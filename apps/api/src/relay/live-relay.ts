@@ -172,25 +172,46 @@ const PCM_BYTES_PER_MS = (16_000 * 2) / 1000;
 // The desktop emits 20ms frames, so coalescing six frames cuts upstream WS
 // message pressure 6x without adding more than 100ms of packetization delay.
 const SONIOX_AUDIO_CHUNK_BYTES = 120 * PCM_BYTES_PER_MS;
-const MAX_UPSTREAM_QUEUE_BYTES = 2_000 * PCM_BYTES_PER_MS;
+// Live-measured 2026-07-15 (LUM-0101 owner session): a 2s cap rode permanently
+// pinned — the 1.2x drain ceiling could never repay it — so every event-loop or
+// vendor stall converted directly into DROPPED audio (2.3s lost at cold start
+// alone). Dropped audio is unrecoverable: Soniox timestamps by audio position,
+// so a dropped byte shifts the vendor clock forever and the span is never
+// embedded. Eight seconds parks a stall RECOVERABLY (the adaptive pump below
+// repays 8s in ~4s of wall clock) instead of deleting it.
+const MAX_UPSTREAM_QUEUE_BYTES = 8_000 * PCM_BYTES_PER_MS;
 const MAX_CONNECTING_QUEUE_BYTES = MAX_UPSTREAM_QUEUE_BYTES;
-// Node's TLS socket can legitimately retain several seconds while the remote
-// stream is healthy. A one-second threshold created a self-inflicted deadband:
-// bufferedAmount sat around 1.08s, the pump refused every subsequent packet,
-// and the application queue began deleting audio. Keep a bounded 30-second
-// network-jitter allowance; the deadline pace remains 1.2x live and overdue
-// recovery stays capped at six packets per pump turn.
-const MAX_UPSTREAM_SOCKET_BUFFER_BYTES = 30_000 * PCM_BYTES_PER_MS;
+// Node's TLS socket retains ~1s while healthy, so a 1s threshold deadbands.
+// But a 30s allowance let the same live session strand 11+ seconds INVISIBLY
+// in the socket buffer while the vendor back-pressured (desktop saw `sent`
+// frozen with an empty app queue — audio neither owned nor observable). Three
+// seconds clears the healthy-idle deadband with margin while keeping backlog
+// in the app queue where it is measured, reported, and drained adaptively.
+const MAX_UPSTREAM_SOCKET_BUFFER_BYTES = 3_000 * PCM_BYTES_PER_MS;
 const SOCKET_DRAIN_POLL_MS = 10;
 const SONIOX_SEND_INTERVAL_MS = 100;
 const MAX_PUMP_BURST_PACKETS = 3;
+// Vendor-stall watchdog (live-measured 2026-07-15): with the relay queue at
+// zero and every byte flushed, Soniox's own processing clock fell behind at a
+// SUSTAINED ~0.63x realtime on a stress stream — 70s+ of caption lag that can
+// never heal in-session, which users experience as "live transcription gets
+// laggier and laggier". Once the vendor is 20s behind and still sinking after
+// a 10s confirmation window (or has produced no progress at all for 30s of
+// accepted audio), the upstream is recycled: the desktop reconnects with a
+// fresh grant and a fresh vendor session that rejoins the LIVE edge. The
+// unprocessed span is a bounded hole — strictly better than unbounded lag.
+const VENDOR_STALL_RECYCLE_MS = 20_000;
+const VENDOR_STALL_CONFIRM_MS = 10_000;
+const VENDOR_SILENT_RECYCLE_MS = 30_000;
 
 /**
- * Keep traffic at a near-realtime cadence. Queue pressure may increase the
- * number of overdue packets handled by one pump turn, but never accelerates
- * the wire cadence itself: Soniox warns that large bursts can destabilize a
- * realtime session. A 100ms deadline for each 120ms packet provides 1.2x
- * bounded recovery headroom without switching into a 2x burst mode.
+ * Deadline-anchored pacing with ADAPTIVE cadence. Cruise is 120ms of audio per
+ * 100ms deadline (1.2x). That ceiling proved insufficient live: timer jitter
+ * alone eats the 0.2x headroom, so a backlog never drains and rides the queue
+ * cap until it turns into drops. Under backlog the interval shortens so the
+ * SUSTAINED drain rate scales with the deficit (up to 3x at >=1.2s queued);
+ * burst counts stay small because Soniox warns that large bursts destabilize a
+ * realtime session — cadence, not burst size, provides the catch-up.
  */
 export function sonioxPumpPolicy(queueBytes: number): {
   intervalMs: number;
@@ -198,10 +219,13 @@ export function sonioxPumpPolicy(queueBytes: number): {
 } {
   const queueMs = Math.max(0, queueBytes) / PCM_BYTES_PER_MS;
   if (queueMs >= 1_200) {
-    return { intervalMs: SONIOX_SEND_INTERVAL_MS, maxBurstPackets: 6 };
+    return { intervalMs: 40, maxBurstPackets: 6 }; // 3.0x sustained
   }
-  if (queueMs >= 500) {
-    return { intervalMs: SONIOX_SEND_INTERVAL_MS, maxBurstPackets: 4 };
+  if (queueMs >= 480) {
+    return { intervalMs: 60, maxBurstPackets: 4 }; // 2.0x sustained
+  }
+  if (queueMs >= 240) {
+    return { intervalMs: 80, maxBurstPackets: 3 }; // 1.5x sustained
   }
   return { intervalMs: SONIOX_SEND_INTERVAL_MS, maxBurstPackets: MAX_PUMP_BURST_PACKETS };
 }
@@ -296,6 +320,201 @@ export function sonioxPartialTiming(
   return { startMs, endMs: provisionalEndMs ?? finalEndMs ?? startMs };
 }
 
+/** One final Soniox token as consumed by the segment assembler. */
+export interface SonioxFinalTokenIn {
+  text: string;
+  speaker?: string | undefined;
+  language?: string | undefined;
+  startMs: number | null;
+  endMs: number | null;
+}
+
+/** A completed segment ready to emit as a normalized `final` frame. */
+export interface AssembledSegment {
+  text: string;
+  startMs: number | null;
+  endMs: number | null;
+  speaker?: string;
+  language?: string;
+}
+
+// A speaker boundary inside an unlabeled run is only trusted at a silence gap
+// of at least this size; without one, the whole unlabeled tail is treated as
+// the NEW speaker's leading words (Soniox diarization labels lag token
+// emission at turn starts — the first words of a turn arrive label-less).
+const BOUNDARY_SPLIT_GAP_MS = 400;
+// Bound the unlabeled tail so a label drought cannot defer flushing forever.
+const MAX_PENDING_UNLABELED_MS = 3_000;
+
+/**
+ * Segment assembler with speaker-boundary correctness (LUM-0101 owner report:
+ * "previous speaker's words land on the next speaker's line and vice versa").
+ *
+ * The old inline accumulator cut a segment ONLY when two consecutive final
+ * tokens both carried (different) speaker labels. Soniox emits the first
+ * token(s) of a new turn unlabeled, so those words were appended to the
+ * previous speaker's segment — and once the new label arrived it overwrote the
+ * whole accumulator's label, committing the previous speaker's tail under the
+ * NEW speaker. Bidirectional bleed, baked into row boundaries that no
+ * downstream relabel/heal can repair (rows relabel wholesale; text is frozen).
+ *
+ * Fix: once a segment has a speaker, unlabeled final tokens buffer in a
+ * pending tail. A same-speaker label absorbs the tail; a DIFFERENT label
+ * splits the tail at its largest silence gap (>= BOUNDARY_SPLIT_GAP_MS) —
+ * before-gap words stay with the old speaker, after-gap words open the new
+ * speaker's segment — and with no usable gap the whole tail follows the new
+ * label. Endpoint/duration/teardown flushes absorb the tail (old behavior).
+ */
+export class SonioxSegmentAssembler {
+  private text = '';
+  private startMs: number | null = null;
+  private endMs: number | null = null;
+  private speaker: string | undefined;
+  private language: string | undefined;
+  private pending: SonioxFinalTokenIn[] = [];
+
+  /** Speaker of the in-flight labeled segment (for partial captions). */
+  get currentSpeaker(): string | undefined {
+    return this.speaker;
+  }
+
+  get currentLanguage(): string | undefined {
+    return this.language;
+  }
+
+  /** Timing of the LABELED portion — drives duration-based flushing. */
+  get segmentStartMs(): number | null {
+    return this.startMs;
+  }
+
+  get segmentEndMs(): number | null {
+    return this.endMs;
+  }
+
+  /** Confirmed-but-unflushed text incl. the buffered tail (for partials). */
+  confirmedText(): string {
+    return this.text + this.pending.map((p) => p.text).join('');
+  }
+
+  confirmedStartMs(): number | null {
+    return this.startMs ?? this.pending[0]?.startMs ?? null;
+  }
+
+  confirmedEndMs(): number | null {
+    const lastPending = this.pending[this.pending.length - 1];
+    return lastPending?.endMs ?? this.endMs;
+  }
+
+  /** Push one FINAL token; returns any segment completed by a speaker change. */
+  pushFinal(tok: SonioxFinalTokenIn): AssembledSegment[] {
+    if (!tok.speaker) {
+      if (this.speaker === undefined) {
+        // No attribution context yet — nothing to mis-attribute.
+        this.append(tok);
+      } else {
+        this.pending.push(tok);
+        if (this.pendingDurationMs() > MAX_PENDING_UNLABELED_MS) this.absorbPending();
+      }
+      return [];
+    }
+    if (this.speaker !== undefined && tok.speaker !== this.speaker) {
+      const keep = this.splitPendingAtBoundary();
+      for (const p of keep) this.append(p); // old speaker's side of the tail
+      const moved = this.pending;
+      this.pending = [];
+      const flushed = this.takeSegment(); // reads the OLD speaker
+      this.speaker = tok.speaker;
+      for (const p of moved) this.append(p); // new speaker's leading words
+      this.append(tok);
+      return flushed ? [flushed] : [];
+    }
+    this.absorbPending();
+    this.append(tok);
+    this.speaker = tok.speaker;
+    return [];
+  }
+
+  /** Endpoint / finished / teardown: absorb the tail and emit. */
+  flush(): AssembledSegment | null {
+    this.absorbPending();
+    return this.takeSegment();
+  }
+
+  /**
+   * Cadence flush (long finalized run): commit only the LABELED portion. The
+   * pending tail may be the next speaker's unlabeled leading words — absorbing
+   * it here would reintroduce the boundary bleed at flush moments.
+   */
+  flushLabeled(): AssembledSegment | null {
+    return this.takeSegment();
+  }
+
+  private append(tok: SonioxFinalTokenIn): void {
+    this.text += tok.text;
+    if (this.startMs === null && tok.startMs !== null) this.startMs = tok.startMs;
+    if (tok.endMs !== null) this.endMs = tok.endMs;
+    if (tok.language) this.language = tok.language;
+  }
+
+  private absorbPending(): void {
+    for (const p of this.pending) this.append(p);
+    this.pending = [];
+  }
+
+  private pendingDurationMs(): number {
+    const first = this.pending[0];
+    const last = this.pending[this.pending.length - 1];
+    if (!first || !last || first.startMs === null || last.endMs === null) return 0;
+    return Math.max(0, last.endMs - first.startMs);
+  }
+
+  /**
+   * Split the tail at its largest silence gap (>= BOUNDARY_SPLIT_GAP_MS).
+   * Returns the tokens that stay with the OLD speaker; `this.pending` keeps
+   * the remainder for the new one. No usable gap → everything moves.
+   */
+  private splitPendingAtBoundary(): SonioxFinalTokenIn[] {
+    if (this.pending.length === 0) return [];
+    let bestGap = 0;
+    let bestIdx = 0;
+    let prevEnd = this.endMs;
+    for (let i = 0; i < this.pending.length; i += 1) {
+      const p = this.pending[i];
+      if (!p) continue;
+      if (prevEnd !== null && p.startMs !== null) {
+        const gap = p.startMs - prevEnd;
+        if (gap > bestGap) {
+          bestGap = gap;
+          bestIdx = i;
+        }
+      }
+      if (p.endMs !== null) prevEnd = p.endMs;
+    }
+    if (bestGap < BOUNDARY_SPLIT_GAP_MS) return [];
+    const keep = this.pending.slice(0, bestIdx);
+    this.pending = this.pending.slice(bestIdx);
+    return keep;
+  }
+
+  private takeSegment(): AssembledSegment | null {
+    const trimmed = this.text.trim();
+    const seg: AssembledSegment | null =
+      trimmed.length === 0
+        ? null
+        : {
+            text: trimmed,
+            startMs: this.startMs,
+            endMs: this.endMs,
+            ...(this.speaker ? { speaker: this.speaker } : {}),
+            ...(this.language ? { language: this.language } : {}),
+          };
+    this.text = '';
+    this.startMs = null;
+    this.endMs = null;
+    return seg;
+  }
+}
+
 /**
  * Soniox upstream: holds the key, streams PCM, and does the vendor-specific
  * segmentation (accumulate final tokens; flush on `<end>`, speaker change, or a
@@ -321,50 +540,44 @@ function openSonioxUpstream(apiKey: string, hooks: RelayUpstreamHooks): RelayUps
   let provisionalTokensReceived = 0;
   let droppedBytesSinceLog = 0;
   let lastDropLogAtMs = 0;
+  // vendor-stall watchdog state
+  let stallCandidateSinceMs: number | null = null;
+  let stallLagAtCandidateMs = 0;
 
-  // in-flight segment
-  let text = '';
-  let startMs: number | null = null;
-  let endMs: number | null = null;
-  let speaker: string | undefined;
-  let language: string | undefined;
+  // in-flight segment (speaker-boundary-safe token assembly)
+  const assembler = new SonioxSegmentAssembler();
   const progressTracker = new SonioxProgressTracker();
   // Last committed final — guards against a duplicate flush (two endpoint signals
   // for one utterance) emitting the same segment twice.
   let lastFinalText = '';
   let lastFinalStart = -1;
 
-  const flush = () => {
-    const trimmed = text.trim();
-    if (trimmed.length === 0) {
-      text = '';
-      startMs = endMs = null;
-      return;
-    }
-    const start = startMs ?? 0;
-    const norm = normalizeForDedup(trimmed);
+  const emitSegment = (seg: AssembledSegment | null) => {
+    if (!seg) return;
+    const start = seg.startMs ?? 0;
+    const norm = normalizeForDedup(seg.text);
     // Same near-identical content at ~the same start = a duplicate flush (e.g. a
     // second endpoint signal, or an incremental vs endpoint-capitalized copy).
     // Compare case/punctuation-insensitively so "Feeling..." vs "feeling..." dedup.
     if (norm === lastFinalText && Math.abs(start - lastFinalStart) < 1500) {
-      console.debug(`[relay:soniox] skipped duplicate final @${start}ms: ${trimmed.slice(0, 40)}`);
-      text = '';
-      startMs = endMs = null;
+      console.debug(`[relay:soniox] skipped duplicate final @${start}ms: ${seg.text.slice(0, 40)}`);
       return;
     }
     lastFinalText = norm;
     lastFinalStart = start;
     hooks.onFrame({
       t: 'final',
-      text: trimmed,
+      text: seg.text,
       startMs: start,
-      endMs: endMs ?? start,
+      endMs: seg.endMs ?? start,
       progress: progressTracker.progress(Date.now(), audioQueue.queuedBytes),
-      ...(speaker ? { speaker } : {}),
-      ...(language ? { language } : {}),
+      ...(seg.speaker ? { speaker: seg.speaker } : {}),
+      ...(seg.language ? { language: seg.language } : {}),
     });
-    text = '';
-    startMs = endMs = null;
+  };
+
+  const flush = () => {
+    emitSegment(assembler.flush());
   };
 
   const fail = (message: string) => {
@@ -507,6 +720,48 @@ function openSonioxUpstream(apiKey: string, hooks: RelayUpstreamHooks): RelayUps
       typeof msg.final_audio_proc_ms === 'number' ? msg.final_audio_proc_ms : 0,
       typeof msg.total_audio_proc_ms === 'number' ? msg.total_audio_proc_ms : 0
     );
+    // Vendor-stall watchdog: recycle a session whose processing clock cannot
+    // keep up (see VENDOR_STALL_RECYCLE_MS). Only armed once the vendor has
+    // shown SOME progress, so a cold handshake never false-triggers; a fully
+    // silent vendor is handled by the separate 30s no-progress guard.
+    {
+      const p = progressTracker.progress(Date.now(), audioQueue.queuedBytes);
+      const recycle = (why: string) => {
+        console.error(`[relay:soniox] ${why} — recycling live session`);
+        hooks.onFrame({ t: 'error', message: `vendor stalled: ${why} — recycling live session` });
+        up.close();
+      };
+      if (p.totalAudioProcMs === 0) {
+        if (!closing && p.upstreamAudioSentMs >= VENDOR_SILENT_RECYCLE_MS) {
+          recycle(
+            `no vendor progress after ${Math.round(p.upstreamAudioSentMs / 1000)}s of accepted audio`
+          );
+          return;
+        }
+      } else if (!closing) {
+        const vendorLagMs = Math.max(0, p.upstreamAudioSentMs - p.totalAudioProcMs);
+        const nowWatchMs = Date.now();
+        if (vendorLagMs < VENDOR_STALL_RECYCLE_MS) {
+          stallCandidateSinceMs = null;
+        } else if (stallCandidateSinceMs === null) {
+          stallCandidateSinceMs = nowWatchMs;
+          stallLagAtCandidateMs = vendorLagMs;
+          console.warn(
+            `[relay:soniox] vendor processing ${Math.round(vendorLagMs / 1000)}s behind — watching for sustained stall`
+          );
+        } else if (nowWatchMs - stallCandidateSinceMs >= VENDOR_STALL_CONFIRM_MS) {
+          if (vendorLagMs > stallLagAtCandidateMs) {
+            recycle(
+              `vendor processing ${Math.round(vendorLagMs / 1000)}s behind live and still growing`
+            );
+            return;
+          }
+          // Lag stopped growing — re-arm and keep watching.
+          stallCandidateSinceMs = nowWatchMs;
+          stallLagAtCandidateMs = vendorLagMs;
+        }
+      }
+    }
     const messageTokens = msg.tokens ?? [];
     if (!sawToken && messageTokens.length > 0) {
       sawToken = true;
@@ -543,18 +798,18 @@ function openSonioxUpstream(apiKey: string, hooks: RelayUpstreamHooks): RelayUps
       const sp = tok.speaker != null && `${tok.speaker}` !== '' ? `${tok.speaker}` : undefined;
       if (tok.is_final) {
         sawFinalToken = true;
-        // Close the current segment when the speaker changes, so distinct
-        // speakers become distinct lines (flush uses the OLD `speaker`, set
-        // below). The dedup guard in flush() prevents any double-emit; two
-        // speakers' segments differ in text so they are never deduped.
-        if (sp && speaker && sp !== speaker && text.trim().length > 0) {
-          flush();
+        // The assembler owns segment cutting: it buffers unlabeled boundary
+        // tokens and closes the previous speaker's segment when a label flip
+        // proves a turn change, so neither side's words leak across the cut.
+        for (const seg of assembler.pushFinal({
+          text: tokText,
+          speaker: sp,
+          language: tok.language,
+          startMs: typeof tok.start_ms === 'number' ? tok.start_ms : null,
+          endMs: typeof tok.end_ms === 'number' ? tok.end_ms : null,
+        })) {
+          emitSegment(seg);
         }
-        text += tokText;
-        if (startMs === null && typeof tok.start_ms === 'number') startMs = tok.start_ms;
-        if (typeof tok.end_ms === 'number') endMs = tok.end_ms;
-        if (sp) speaker = sp;
-        if (tok.language) language = tok.language;
       } else {
         partialTail += tokText;
         if (partialTailStartMs === null && typeof tok.start_ms === 'number') {
@@ -565,19 +820,19 @@ function openSonioxUpstream(apiKey: string, hooks: RelayUpstreamHooks): RelayUps
         if (tok.language) partialTailLanguage = tok.language;
       }
     }
-    if (shouldFlushFinalRun(startMs, endMs, sawFinalToken)) {
-      flush();
+    if (shouldFlushFinalRun(assembler.segmentStartMs, assembler.segmentEndMs, sawFinalToken)) {
+      emitSegment(assembler.flushLabeled());
     }
-    const partial = `${text}${partialTail}`.trim();
+    const partial = `${assembler.confirmedText()}${partialTail}`.trim();
     if (partial.length > 0) {
       const partialTiming = sonioxPartialTiming(
-        startMs,
-        endMs,
+        assembler.confirmedStartMs(),
+        assembler.confirmedEndMs(),
         partialTailStartMs,
         partialTailEndMs
       );
-      const partialSpeaker = speaker ?? partialTailSpeaker;
-      const partialLanguage = language ?? partialTailLanguage;
+      const partialSpeaker = assembler.currentSpeaker ?? partialTailSpeaker;
+      const partialLanguage = assembler.currentLanguage ?? partialTailLanguage;
       hooks.onFrame({
         t: 'partial',
         text: partial,
@@ -613,9 +868,10 @@ function openSonioxUpstream(apiKey: string, hooks: RelayUpstreamHooks): RelayUps
     pushPcm(frame: Buffer) {
       if (closed || closing) return;
       progressTracker.noteAudioReceived(frame.length);
-      // Keep cold negotiation bounded to the same strict live cap. Preserving
-      // more than two seconds invites a catch-up flood and makes "live" text
-      // stale before the vendor has even accepted its first packet.
+      // Cold negotiation shares the recoverable 8s cap: the opening words of a
+      // meeting arrive during the handshake, and deleting them left permanent
+      // transcript holes (2.3s measured on a live cold start). The adaptive
+      // pump repays the connect backlog within seconds once streaming starts.
       const dropped = audioQueue.push(
         frame,
         ready ? MAX_UPSTREAM_QUEUE_BYTES : MAX_CONNECTING_QUEUE_BYTES
