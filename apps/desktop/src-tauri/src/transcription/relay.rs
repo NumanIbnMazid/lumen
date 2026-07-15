@@ -12,7 +12,7 @@
 
 use std::{
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
         mpsc, Arc,
     },
     time::Duration,
@@ -44,12 +44,23 @@ type WsSink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
 type WsSource = SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>;
 
 const RECONNECT_MAX_ATTEMPTS: u32 = 6;
+/// A connection that survived this long proves the grant/path is healthy, so
+/// the retry budget re-arms: a two-hour meeting must not exhaust six attempts
+/// across independent network hiccups hours apart.
+const HEALTHY_CONNECTION_SECS: u64 = 60;
+
+/// Mints a fresh `(relay_wss_url, relay_ticket)` pair for a mid-session
+/// reconnect. Relay tickets are single-use, so every reconnect attempt after
+/// the first connect needs a new grant; the API treats a re-mint for the same
+/// meeting as a reconnect and refreshes the live-session slot (LUM-0065).
+pub type RelayGrantRefresh = Arc<dyn Fn() -> Result<(String, String), String> + Send + Sync>;
 
 pub struct RelayStreamer {
     relay_wss_url: String,
     relay_ticket: String,
     vendor: String,
     uplink: LiveTranscriptUplinkSettings,
+    refresh_grant: Option<RelayGrantRefresh>,
 }
 
 impl RelayStreamer {
@@ -58,12 +69,14 @@ impl RelayStreamer {
         relay_ticket: String,
         vendor: String,
         uplink: LiveTranscriptUplinkSettings,
+        refresh_grant: Option<RelayGrantRefresh>,
     ) -> Self {
         Self {
             relay_wss_url,
             relay_ticket,
             vendor,
             uplink,
+            refresh_grant,
         }
     }
 
@@ -99,9 +112,14 @@ impl RelayStreamer {
     }
 }
 
-/// A relay ticket is single-use: if the socket drops we must NOT reconnect with
-/// the same ticket (the server burns its jti). Only reconnect on a pre-connect
-/// transient; once connected, a drop ends the session.
+/// Relay tickets are single-use, so a reconnect can never reuse the original
+/// ticket (the server burns its jti — retrying it 401s deterministically).
+/// Historically that meant ANY mid-session drop silently ended live captions
+/// for the rest of the recording (LUM-0101 live repro: vendor stall → relay
+/// close → 5+ minutes of a meeting never transcribed). Now every reconnect
+/// attempt mints a FRESH grant via `refresh_grant`, and the vendor's restarted
+/// audio clock is re-anchored onto the meeting timeline with the audio
+/// position already uplinked (`sent_ms`).
 async fn stream_with_reconnect(
     streamer: RelayStreamer,
     app: tauri::AppHandle,
@@ -126,13 +144,64 @@ async fn stream_with_reconnect(
         }
     });
 
+    let vendor = streamer.vendor.clone();
+    let mut relay_wss_url = streamer.relay_wss_url.clone();
+    let mut relay_ticket = streamer.relay_ticket.clone();
+    // Meeting-relative audio position already uplinked, in ms. A reconnected
+    // vendor session restarts its clock at zero; adding this base keeps every
+    // frame on the meeting timeline (otherwise post-reconnect finals would
+    // land at the START of the transcript and be mis-attributed wholesale).
+    let sent_ms = Arc::new(AtomicI64::new(0));
+
     let mut reconnect_attempt = 0u32;
+    let mut ticket_used = false;
     let result = loop {
         if *stop_signal.borrow() {
             break Ok(());
         }
+        if ticket_used {
+            // The original ticket is burned — mint a fresh grant or stop.
+            let Some(refresh) = streamer.refresh_grant.clone() else {
+                break Err("relay ticket already used and no grant refresh available".to_string());
+            };
+            match tokio::task::spawn_blocking(move || refresh()).await {
+                Ok(Ok((url, ticket))) => {
+                    log::info!("[relay:{vendor}] minted fresh relay grant for reconnect");
+                    relay_wss_url = url;
+                    relay_ticket = ticket;
+                }
+                Ok(Err(e)) => {
+                    if *stop_signal.borrow() {
+                        break Ok(());
+                    }
+                    if reconnect_attempt >= RECONNECT_MAX_ATTEMPTS {
+                        break Err(format!("relay grant refresh failed: {e}"));
+                    }
+                    reconnect_attempt += 1;
+                    log::warn!(
+                        "[relay:{vendor}] grant refresh failed (attempt {reconnect_attempt}): {e}"
+                    );
+                    let backoff = reconnect_backoff_ms(reconnect_attempt);
+                    let sleep = tokio::time::sleep(Duration::from_millis(backoff));
+                    tokio::pin!(sleep);
+                    tokio::select! {
+                        _ = &mut sleep => {}
+                        changed = stop_signal.changed() => {
+                            if changed.is_err() || *stop_signal.borrow() { break Ok(()); }
+                        }
+                    }
+                    continue;
+                }
+                Err(e) => break Err(format!("relay grant refresh join: {e}")),
+            }
+        }
+        ticket_used = true;
+        let connect_started = std::time::Instant::now();
         match stream_once(
-            &streamer,
+            &relay_wss_url,
+            &relay_ticket,
+            streamer.uplink,
+            Arc::clone(&sent_ms),
             app.clone(),
             meeting_id.clone(),
             ring.clone(),
@@ -143,18 +212,30 @@ async fn stream_with_reconnect(
         .await
         {
             Ok(StreamExit::Stopped) => break Ok(()),
-            Ok(StreamExit::ConnectedThenClosed) => break Ok(()),
+            Ok(StreamExit::ConnectedThenClosed) => {
+                if *stop_signal.borrow() {
+                    break Ok(());
+                }
+                // The server closed mid-session (vendor upstream died). This
+                // used to silently END live captions; now it reconnects.
+                log::warn!(
+                    "[relay:{vendor}] server closed mid-session; reconnecting with a fresh grant"
+                );
+            }
             Err(err) => {
                 if *stop_signal.borrow() {
                     break Ok(());
                 }
-                // Auth errors mean the ticket was rejected — never retry (it is
-                // single-use and short-lived; a fresh session mints a new one).
-                if is_auth_error(&err) {
+                // An auth error is fatal only when no refresh is possible —
+                // with a refresh hook it just means "mint a new ticket".
+                if is_auth_error(&err) && streamer.refresh_grant.is_none() {
                     break Err(err);
                 }
-                log::warn!("[relay] connect dropped pre-stream: {err}");
+                log::warn!("[relay:{vendor}] stream dropped: {err}");
             }
+        }
+        if connect_started.elapsed() >= Duration::from_secs(HEALTHY_CONNECTION_SECS) {
+            reconnect_attempt = 0;
         }
         if reconnect_attempt >= RECONNECT_MAX_ATTEMPTS {
             break Err("relay reconnect exhausted".to_string());
@@ -181,8 +262,12 @@ enum StreamExit {
     ConnectedThenClosed,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stream_once(
-    streamer: &RelayStreamer,
+    relay_wss_url: &str,
+    relay_ticket: &str,
+    uplink: LiveTranscriptUplinkSettings,
+    sent_ms: Arc<AtomicI64>,
     app: tauri::AppHandle,
     meeting_id: String,
     ring: Arc<AudioRingBuffer>,
@@ -190,15 +275,12 @@ async fn stream_once(
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     stop_signal: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<StreamExit, String> {
-    let sep = if streamer.relay_wss_url.contains('?') {
+    let sep = if relay_wss_url.contains('?') {
         '&'
     } else {
         '?'
     };
-    let url = format!(
-        "{}{}ticket={}",
-        streamer.relay_wss_url, sep, streamer.relay_ticket
-    );
+    let url = format!("{relay_wss_url}{sep}ticket={relay_ticket}");
     let request = url
         .into_client_request()
         .map_err(|e| format!("relay url: {e}"))?;
@@ -207,18 +289,28 @@ async fn stream_once(
         .map_err(|e| format!("relay connect: {e}"))?;
     let (ws_tx, ws_rx) = ws.split();
 
+    // The vendor session behind THIS connection starts its audio clock at 0;
+    // everything already uplinked before it anchors its frames on the meeting
+    // timeline. Zero for the first connection (original behavior).
+    let base_ms = sent_ms.load(Ordering::Relaxed);
+    if base_ms > 0 {
+        log::info!("[relay] reconnected vendor session re-anchored at +{base_ms}ms");
+    }
+
     let mut recv = tokio::spawn(receive_loop(
         ws_rx,
         app.clone(),
         meeting_id.clone(),
         live_buffer.clone(),
+        base_ms,
         stop_signal.clone(),
     ));
     let send = send_audio_loop(
         ws_tx,
         ring,
         native_rate,
-        streamer.uplink,
+        uplink,
+        Arc::clone(&sent_ms),
         stop_signal.clone(),
     );
     tokio::pin!(send);
@@ -249,6 +341,7 @@ async fn send_audio_loop(
     ring: Arc<AudioRingBuffer>,
     native_rate: u32,
     uplink: LiveTranscriptUplinkSettings,
+    sent_ms: Arc<AtomicI64>,
     mut stop_signal: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
     let frame_samples = (FRAME_MS as f64 / 1000.0 * native_rate as f64) as usize;
@@ -256,6 +349,7 @@ async fn send_audio_loop(
     let skip_threshold_frames = seconds_to_frames(uplink.skip_after_seconds);
     let skip_keep_frames = duration_ms_to_frames(uplink.skip_keep_ms as f64);
     let safety_wake = Duration::from_millis(SAFETY_WAKE_MS);
+    let mut last_trim_log = std::time::Instant::now() - Duration::from_secs(60);
 
     loop {
         if *stop_signal.borrow() {
@@ -265,21 +359,51 @@ async fn send_audio_loop(
         }
         if frame_samples > 0 {
             let max_ring_samples = frame_samples.saturating_mul(max_ring_frames);
-            ring.trim_to_max_samples(max_ring_samples);
+            let trimmed = ring.trim_to_max_samples(max_ring_samples);
+            if trimmed > 0 {
+                // Dropped audio still advanced the meeting clock: count it so a
+                // reconnected vendor session re-anchors at the right position.
+                sent_ms.fetch_add(
+                    (trimmed as f64 * 1000.0 / native_rate as f64).round() as i64,
+                    Ordering::Relaxed,
+                );
+                if last_trim_log.elapsed() >= Duration::from_secs(1) {
+                    // Dropped audio is unrecoverable (the vendor clocks by audio
+                    // position) — losing it silently hid real uplink stalls.
+                    log::warn!(
+                        "[relay] uplink ring dropped {:.2}s of audio (cap {:.1}s) — uplink cannot keep up",
+                        trimmed as f64 / native_rate as f64,
+                        uplink.max_ring_seconds
+                    );
+                    last_trim_log = std::time::Instant::now();
+                }
+            }
             let mut backlog_frames = ring.len() / frame_samples;
             if uplink.skip_to_live_enabled && backlog_frames >= skip_threshold_frames {
                 let keep_samples = frame_samples.saturating_mul(skip_keep_frames);
-                ring.skip_to_live(keep_samples);
+                let skipped = ring.skip_to_live(keep_samples);
+                if skipped > 0 {
+                    sent_ms.fetch_add(
+                        (skipped as f64 * 1000.0 / native_rate as f64).round() as i64,
+                        Ordering::Relaxed,
+                    );
+                    log::warn!(
+                        "[relay] skip-to-live: dropped {:.2}s backlog",
+                        skipped as f64 / native_rate as f64
+                    );
+                }
                 backlog_frames = ring.len() / frame_samples;
             }
             for _ in 0..backlog_frames {
                 let Some(samples) = ring.try_drain_chunk(frame_samples) else {
                     break;
                 };
+                let frame_ms = (samples.len() as f64 * 1000.0 / native_rate as f64).round() as i64;
                 ws_tx
                     .send(Message::Binary(pcm16le_bytes(&samples, native_rate)))
                     .await
                     .map_err(|e| e.to_string())?;
+                sent_ms.fetch_add(frame_ms, Ordering::Relaxed);
             }
         }
         let sleep = tokio::time::sleep(safety_wake);
@@ -304,6 +428,7 @@ async fn receive_loop(
     app: tauri::AppHandle,
     meeting_id: String,
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
+    base_ms: i64,
     mut stop_signal: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
     loop {
@@ -327,8 +452,8 @@ async fn receive_loop(
             Err(_) => continue,
         };
         match v.get("t").and_then(|t| t.as_str()).unwrap_or("") {
-            "partial" => emit_partial(&app, &meeting_id, live_buffer.as_ref(), &v),
-            "final" => commit_final(&app, &meeting_id, live_buffer.as_ref(), &v),
+            "partial" => emit_partial(&app, &meeting_id, live_buffer.as_ref(), &v, base_ms),
+            "final" => commit_final(&app, &meeting_id, live_buffer.as_ref(), &v, base_ms),
             "error" => {
                 let m = v
                     .get("message")
@@ -346,13 +471,18 @@ fn emit_partial(
     meeting_id: &str,
     live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
     v: &Value,
+    base_ms: i64,
 ) {
     let txt = v.get("text").and_then(|t| t.as_str()).unwrap_or("").trim();
     if txt.is_empty() {
         return;
     }
-    let start_ms = v.get("startMs").and_then(|m| m.as_i64()).unwrap_or(0);
-    let end_ms = v.get("endMs").and_then(|m| m.as_i64()).unwrap_or(start_ms);
+    let start_ms = v.get("startMs").and_then(|m| m.as_i64()).unwrap_or(0) + base_ms;
+    let end_ms = v
+        .get("endMs")
+        .and_then(|m| m.as_i64())
+        .map(|e| e + base_ms)
+        .unwrap_or(start_ms);
     let vendor_speaker = v.get("speaker").and_then(|s| s.as_str());
     let speaker_id = live_buffer.and_then(|buf| {
         if buf.local_first() {
@@ -384,13 +514,18 @@ fn commit_final(
     meeting_id: &str,
     live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
     v: &Value,
+    base_ms: i64,
 ) {
     let text = v.get("text").and_then(|t| t.as_str()).unwrap_or("").trim();
     if text.is_empty() {
         return;
     }
-    let start_ms = v.get("startMs").and_then(|m| m.as_i64()).unwrap_or(0);
-    let end_ms = v.get("endMs").and_then(|m| m.as_i64()).unwrap_or(start_ms);
+    let start_ms = v.get("startMs").and_then(|m| m.as_i64()).unwrap_or(0) + base_ms;
+    let end_ms = v
+        .get("endMs")
+        .and_then(|m| m.as_i64())
+        .map(|e| e + base_ms)
+        .unwrap_or(start_ms);
     let language = v
         .get("language")
         .and_then(|l| l.as_str())

@@ -216,6 +216,33 @@ pub(crate) fn kick_off_speechmatics(
                 relay_ticket,
                 ..
             }) => {
+                // Relay tickets are single-use: a mid-session reconnect must
+                // mint a FRESH grant (the API refreshes the same meeting's
+                // live-session slot, LUM-0065). Without this hook a vendor
+                // stall killed live captions for the rest of the recording.
+                let refresh_meeting = meeting_id.clone();
+                let refresh_vendor = vendor.clone();
+                let refresh_grant: crate::transcription::relay::RelayGrantRefresh =
+                    Arc::new(move || {
+                        let resp = crate::cloud::api_client::mint_session_token(&refresh_meeting)?;
+                        match resp.grant {
+                            Some(LiveGrant::Relay {
+                                vendor: fresh_vendor,
+                                relay_wss_url,
+                                relay_ticket,
+                                ..
+                            }) if vendor_matches(&fresh_vendor, &refresh_vendor) => {
+                                Ok((relay_wss_url, relay_ticket))
+                            }
+                            Some(LiveGrant::Relay {
+                                vendor: fresh_vendor,
+                                ..
+                            }) => Err(format!(
+                                "relay grant refresh routed to different vendor {fresh_vendor}"
+                            )),
+                            _ => Err("relay grant unavailable on refresh".to_string()),
+                        }
+                    });
                 transcription
                     .start_relay(
                         app,
@@ -228,6 +255,7 @@ pub(crate) fn kick_off_speechmatics(
                         uplink,
                         Arc::clone(db),
                         Some(live_buffer),
+                        Some(refresh_grant),
                     )
                     .map_err(|e| e.to_string())?;
             }

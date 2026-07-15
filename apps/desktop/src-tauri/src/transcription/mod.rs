@@ -244,6 +244,7 @@ impl TranscriptionHandle {
     /// Soniox). The desktop holds no vendor key — only the single-use relay
     /// ticket. `active_backend` is set to the actual vendor for the indicator.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub fn start_relay(
         &self,
         app: tauri::AppHandle,
@@ -256,6 +257,7 @@ impl TranscriptionHandle {
         uplink: LiveTranscriptUplinkSettings,
         db: Arc<DbHandle>,
         live_buffer: Option<Arc<LiveTranscriptBuffer>>,
+        refresh_grant: Option<relay::RelayGrantRefresh>,
     ) -> Result<(), TranscriptionError> {
         let mut tx_guard = self.stop_tx.lock().unwrap();
         if tx_guard.is_some() {
@@ -268,7 +270,8 @@ impl TranscriptionHandle {
         *self.active_backend.lock().unwrap() = Some(vendor.clone());
         let _ = app.emit("transcription-backend-changed", vendor.clone());
 
-        let streamer = relay::RelayStreamer::new(relay_wss_url, relay_ticket, vendor, uplink);
+        let streamer =
+            relay::RelayStreamer::new(relay_wss_url, relay_ticket, vendor, uplink, refresh_grant);
         let handle = std::thread::spawn(move || {
             streamer.run(app, meeting_id, ring, native_rate, db, live_buffer, rx);
         });
