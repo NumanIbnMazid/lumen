@@ -131,6 +131,17 @@ expert-labelled overlapping `cqfmj` gate remains 2/4. The delayed vendor-final
 path and cold-start loss are tracked in LUM-0090; no threshold is being lowered
 to create a misleading lower speaker count.
 
+## Update 2026-07-17 — acoustic-floor A/B rejected
+
+The exact LibriSpeech 15-reader offline score reaches its first 15-cluster
+count at a 0.60 acoustic floor, so this was tested live instead of being made a
+blind default. It did not over-detect speakers, but the managed Soniox replay
+remained 13/15 and the 20-reader Speechmatics replay fell from the 0.45
+baseline's 17/20 to 16/20 with four unresolved rows (session `54449ee2-…`).
+The temporary override was removed; the dashboard default stays 0.45. This
+keeps the documented precision-first policy and records that offline cluster
+count alone is not an acceptable tuning gate.
+
 ## Verification
 
 - [x] `cargo test speaker_engine::gates::tests::sparse_single_obs_heal_is_precision_first -- --nocapture`
@@ -172,6 +183,16 @@ The new sparse 1-obs/1-obs merge path was adversarially audited for the owner-cr
 Added engine-level regression tests locking these invariants at the new cell: `sparse_single_obs_never_overrides_a_manual_identity` (same-voice folds anonymous into manual, name kept) and `sparse_single_obs_distinct_voice_never_touches_a_manual_identity` (different voice never merges into a manual identity). Full `speaker_engine` (127) + `live_transcript_buffer` (17) + `transcription::soniox` (2) suites green; `cargo fmt --check`, `cargo check`, API `tsc`/relay tests/biome all clean.
 
 ## Notes / updates
+
+- 2026-07-17 — Database inspection of the post-budget 20-reader Speechmatics
+  replay isolates the remaining tail defect: the last source turn has valid
+  transcript rows through 158.72 s but the final 3.76 s are unassigned. Its
+  stop-time local context was queued behind historical rolling contexts, so a
+  bounded finalization could persist before it was embedded. The worker now
+  receives that final local context on a one-slot priority lane, then keeps the
+  normal queue's FIFO drain with the remaining timeout. This is a targeted tail
+  coverage hypothesis; the labelled live replay remains required before marking
+  the high-card gate passed.
 
 - 2026-07-17 — The post-budget-fix Speechmatics replay retained **17/20**
   labelled LibriSpeech readers rather than eight and did not attach an unrelated

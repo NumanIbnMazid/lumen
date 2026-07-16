@@ -215,7 +215,65 @@ dominant hop (shared root cause with LUM-0089 — see its clock-desync analysis)
 - [ ] Steady-state Soniox live lag within ~1.5s of Speechmatics; no recurring multi-second spikes.
 - [ ] Owner live verify.
 
-## Update 2026-07-17 — bounded steady state, but cold-start loss remains release-blocking
+## Update 2026-07-17 — explicit upstream readiness and paced post-stop drain
+
+The labelled 15-reader Soniox replay made the remaining cold boundary
+deterministic: the desktop began sending PCM as soon as its relay WebSocket
+opened, while the API was still configuring Soniox. The API's bounded
+connecting queue therefore dropped 0.6–0.8 s before the upstream could accept
+audio. Stop had a second bug: the desktop receive loop observed the stop signal
+and exited before the relay could return Soniox's final tail tokens.
+
+Implemented and verified in session `9a12ffcc-4f0d-40c7-9523-5126a2f01b84`
+(routing policy v46):
+
+- the relay now emits `{t:"ready"}` only after the Soniox meeting config is
+  flushed;
+- desktop retains a bounded four-second startup buffer, then drains 20 ms PCM
+  frames at 1.2× rather than bursting a cold backlog;
+- Stop drains captured ring audio before the zero-length close frame, and the
+  receive loop remains live through the bounded vendor-final wait.
+
+The run kept ingress queue at 0.0–0.1 s and reported **0.0 s dropped**;
+60 transcript rows persisted through audio 120.18 s. The previous 0.8 s cold
+loss is closed. One tiny tail fragment stayed locally unidentified and only
+13/15 labelled speakers persisted, which belong to LUM-0103 rather than this
+transport ticket. Stable finals remain 4.8–6.7 s behind because Soniox still
+holds approximately 4.1 s of provisional context; no endpointing default was
+changed.
+
+The audio-clock local-context experiment described above was also completed
+and rejected: it made initial partial labels earlier but increased unresolved
+final fragments from 2 to 27 on the same fixture. The final-driven local
+context scheduling remains the safer default until a new labelled hypothesis
+passes both recall and fragment coverage.
+
+Verification: `cargo test transcription::relay::tests`,
+`pnpm --filter @lumen/api test -- live-relay`, and API typecheck all pass.
+
+## Rejected experiment 2026-07-17 — local identity scheduler followed the audio clock
+
+The labelled 15-reader Soniox desktop replay `af44db7f-608b-4e26-b8e8-f4404072bb62`
+reproduced a steady **5.6–7.3 s** final-arrival deficit while the relay queue
+remained bounded at **0.7–0.8 s** and vendor processing at **0.2–0.5 s**. The
+remaining ~4.1 s is Soniox finality, not local inference. This exposed a second,
+independent user-visible delay: local-first acoustic contexts were enqueued only
+from `push_final_segment`, so both partial-speaker attribution and the local
+timeline necessarily waited for the late vendor final.
+
+The experiment had the STT-ring drain notify the local-context scheduler after
+it advanced the shared `TurnAudioTap` clock. It enqueued cadence-bounded,
+label-less rolling contexts directly from the audio clock while text finals
+remained the sole persistence path. It was reverted after the same 15-reader
+fixture increased unresolved final fragments from 2 to 27. The final-triggered
+context schedule and priority tail drain remain the shipping behaviour.
+
+This is deliberately separate from endpointing. Soniox's current diarization
+documentation warns that endpoint detection and manual finalization reduce
+diarization accuracy; no lower-latency endpoint profile will become the default
+without a labelled A/B proving that it does not recreate speaker fragmentation.
+
+## Historical baseline 2026-07-17 — bounded steady state, before the readiness fix
 
 A fresh native debug replay through the managed Soniox route (`1987e6e3-…`,
 the public labelled LibriSpeech-derived 15-reader fixture) kept the steady

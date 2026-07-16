@@ -20,6 +20,7 @@ const RELAY_PATH = '/live-relay';
 
 /** Normalized frame sent down to the desktop relay client. */
 export type RelayDownFrame =
+  | { t: 'ready' }
   | {
       t: 'partial';
       text: string;
@@ -46,6 +47,8 @@ export interface RelayUpstream {
 }
 
 export interface RelayUpstreamHooks {
+  /** The vendor configuration is flushed and it can now accept paced PCM. */
+  onReady(): void;
   onFrame(frame: RelayDownFrame): void;
   onClose(): void;
 }
@@ -123,6 +126,7 @@ function handleConnection(ws: WebSocket, claims: RelayTicketClaims, deps: LiveRe
   };
 
   const upstream = openUpstream(claims.vendor, deps, {
+    onReady: () => send({ t: 'ready' }),
     onFrame: send,
     onClose: () => ws.close(),
   });
@@ -479,6 +483,11 @@ function openSonioxUpstream(apiKey: string, hooks: RelayUpstreamHooks): RelayUps
       ready = true;
       phase = 'streaming';
       console.info('[relay:soniox] config flushed; audio pump ready');
+      // Do not make the desktop guess from the relay WebSocket's open event:
+      // its audio must wait until this vendor configuration is actually on the
+      // wire. The desktop keeps a bounded capture buffer and releases it at a
+      // paced 1.2× rate, avoiding both the cold-start loss and a catch-up burst.
+      hooks.onReady();
       pump();
     });
   });
