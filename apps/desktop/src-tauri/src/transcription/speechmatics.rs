@@ -1415,6 +1415,54 @@ fn emit_segment(
         .to_string();
     let speaker_label = diarization_label_from_final(v);
 
+    // Speechmatics can send a completed handoff in a *single* AddTranscript:
+    // the tail of the outgoing speaker followed by words from the incoming
+    // speaker. Assigning the whole message to its dominant label puts valid
+    // words on the wrong line and is especially confusing while following a
+    // live meeting. Split only a genuine contiguous handoff; ordinary
+    // one-speaker messages retain Speechmatics' original transcript string.
+    let split_spans = contiguous_speaker_text_spans(v);
+    if split_spans.len() > 1 {
+        for span in split_spans {
+            emit_segment_values(
+                span.start_ms,
+                span.end_ms,
+                span.text,
+                span.language,
+                Some(span.speaker_label),
+                meeting_id,
+                db,
+                app,
+                live_buffer,
+            );
+        }
+        return;
+    }
+
+    emit_segment_values(
+        start_ms,
+        end_ms,
+        text,
+        lang,
+        speaker_label,
+        meeting_id,
+        db,
+        app,
+        live_buffer,
+    );
+}
+
+fn emit_segment_values(
+    start_ms: i64,
+    end_ms: i64,
+    text: String,
+    lang: String,
+    speaker_label: Option<String>,
+    meeting_id: &str,
+    db: &Arc<DbHandle>,
+    app: &tauri::AppHandle,
+    live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
+) {
     if let Some(buf) = live_buffer {
         // The engine resolves the diarization tag — native `S{n}` or the
         // enrollment wire label (`lumen-{pid}`) Speechmatics substitutes on
@@ -1566,6 +1614,104 @@ struct WordSpeakerSpan {
     label: String,
     start_s: Option<f64>,
     end_s: Option<f64>,
+}
+
+/// A contiguous run of Speechmatics words belonging to one diarization label.
+/// Punctuation has no diarization label of its own, so it is attached to the
+/// preceding word run. These spans are used only when a provider message
+/// really crosses a speaker boundary; otherwise the vendor's transcript text
+/// remains the canonical rendering.
+#[derive(Debug, Clone)]
+struct SpeakerTextSpan {
+    speaker_label: String,
+    start_ms: i64,
+    end_ms: i64,
+    text: String,
+    language: String,
+}
+
+fn append_speechmatics_token(text: &mut String, token: &str, is_punctuation: bool) {
+    let token = token.trim();
+    if token.is_empty() {
+        return;
+    }
+    if !text.is_empty() && !is_punctuation {
+        text.push(' ');
+    }
+    text.push_str(token);
+}
+
+/// Preserve a provider handoff rather than collapsing a mixed message onto one
+/// "dominant" speaker. A label-free word is kept with the current run: some
+/// vendor messages omit the label for a word during revision, and dropping it
+/// would lose transcript content. The result intentionally contains no spans
+/// unless at least a labelled word was seen.
+fn contiguous_speaker_text_spans(v: &Value) -> Vec<SpeakerTextSpan> {
+    let Some(results) = v["results"].as_array() else {
+        return Vec::new();
+    };
+    let fallback_start_ms = (v["metadata"]["start_time"].as_f64().unwrap_or(0.0) * 1000.0) as i64;
+    let fallback_end_ms = (v["metadata"]["end_time"].as_f64().unwrap_or(0.0) * 1000.0) as i64;
+    let mut spans: Vec<SpeakerTextSpan> = Vec::new();
+
+    for result in results {
+        let result_type = result["type"].as_str().unwrap_or("");
+        let Some(alt) = result["alternatives"].as_array().and_then(|a| a.first()) else {
+            continue;
+        };
+        let content = alt["content"].as_str().unwrap_or("");
+        let start_ms = (pick_word_time_s(result, alt, &["time", "start_time", "start"])
+            .unwrap_or(fallback_start_ms as f64 / 1000.0)
+            * 1000.0) as i64;
+        let end_ms = (pick_word_time_s(result, alt, &["end_time", "end"])
+            .unwrap_or(start_ms as f64 / 1000.0)
+            * 1000.0) as i64;
+
+        match result_type {
+            "word" => {
+                let label = alt["speaker"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(label) = label {
+                    let needs_new_span =
+                        spans.last().is_none_or(|span| span.speaker_label != label);
+                    if needs_new_span {
+                        spans.push(SpeakerTextSpan {
+                            speaker_label: label.to_string(),
+                            start_ms,
+                            end_ms: end_ms.max(start_ms),
+                            text: String::new(),
+                            language: alt["language"].as_str().unwrap_or("en").to_string(),
+                        });
+                    }
+                }
+                if let Some(current) = spans.last_mut() {
+                    append_speechmatics_token(&mut current.text, content, false);
+                    current.end_ms = current.end_ms.max(end_ms).max(start_ms);
+                }
+            }
+            "punctuation" => {
+                if let Some(current) = spans.last_mut() {
+                    append_speechmatics_token(&mut current.text, content, true);
+                    current.end_ms = current.end_ms.max(end_ms).max(start_ms);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    spans.retain(|span| !span.text.trim().is_empty());
+    for span in &mut spans {
+        if span.end_ms < span.start_ms {
+            span.end_ms = span.start_ms;
+        }
+        if span.start_ms == 0 && span.end_ms == 0 {
+            span.start_ms = fallback_start_ms;
+            span.end_ms = fallback_end_ms.max(fallback_start_ms);
+        }
+    }
+    spans
 }
 
 fn word_speaker_span(w: &Value) -> Option<WordSpeakerSpan> {
@@ -1737,9 +1883,9 @@ fn emit_partial(
     live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
 ) {
     let meta = &v["metadata"];
-    let start_ms = (meta["start_time"].as_f64().unwrap_or(0.0) * 1000.0) as i64;
-    let end_ms = (meta["end_time"].as_f64().unwrap_or(0.0) * 1000.0) as i64;
-    let text = meta["transcript"].as_str().unwrap_or("").trim().to_string();
+    let mut start_ms = (meta["start_time"].as_f64().unwrap_or(0.0) * 1000.0) as i64;
+    let mut end_ms = (meta["end_time"].as_f64().unwrap_or(0.0) * 1000.0) as i64;
+    let mut text = meta["transcript"].as_str().unwrap_or("").trim().to_string();
     if text.is_empty() {
         return;
     }
@@ -1747,12 +1893,29 @@ fn emit_partial(
     let first_word = v["results"]
         .as_array()
         .and_then(|r| r.iter().find(|w| w["type"] == "word"));
-    let lang = first_word
+    let mut lang = first_word
         .and_then(|w| w["alternatives"][0]["language"].as_str())
         .unwrap_or("en")
         .to_string();
+    let mut partial_label = diarization_label_from_partial(v);
+
+    // A partial can contain the old speaker's tail plus the new speaker's
+    // in-flight words. Displaying the full provider hypothesis under the last
+    // word's label makes captions appear to jump between people. Once there is
+    // a real handoff, render only the incoming contiguous span; its preceding
+    // counterpart remains on the already-stable live/final row.
+    let split_spans = contiguous_speaker_text_spans(v);
+    if split_spans.len() > 1 {
+        if let Some(incoming) = split_spans.last() {
+            start_ms = incoming.start_ms;
+            end_ms = incoming.end_ms;
+            text = incoming.text.clone();
+            lang = incoming.language.clone();
+            partial_label = Some(incoming.speaker_label.clone());
+        }
+    }
     let mut speaker_meta_changed = false;
-    let speaker_id = match (diarization_label_from_partial(v), live_buffer) {
+    let speaker_id = match (partial_label, live_buffer) {
         (Some(label), Some(buf)) => {
             let (sid, changed) = resolve_live_partial_speaker_id(db, buf, &label);
             speaker_meta_changed = changed;
@@ -3027,6 +3190,28 @@ mod tests {
             diarization_label_from_partial(&payload).as_deref(),
             Some("S2")
         );
+    }
+
+    #[test]
+    fn splits_a_mixed_provider_message_at_the_speaker_handoff() {
+        let payload = serde_json::json!({
+            "metadata": {"start_time": 6.0, "end_time": 9.0},
+            "results": [
+                {"type": "word", "start_time": 6.0, "end_time": 6.4, "alternatives": [{"speaker": "S2", "content": "abroad", "language": "en"}]},
+                {"type": "punctuation", "alternatives": [{"content": "."}]},
+                {"type": "word", "start_time": 6.6, "end_time": 7.0, "alternatives": [{"speaker": "S3", "content": "I've", "language": "en"}]},
+                {"type": "word", "start_time": 7.0, "end_time": 7.3, "alternatives": [{"speaker": "S3", "content": "arrived", "language": "en"}]},
+                {"type": "punctuation", "alternatives": [{"content": "."}]}
+            ]
+        });
+
+        let spans = contiguous_speaker_text_spans(&payload);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].speaker_label, "S2");
+        assert_eq!(spans[0].text, "abroad.");
+        assert_eq!(spans[1].speaker_label, "S3");
+        assert_eq!(spans[1].text, "I've arrived.");
+        assert_eq!(spans[1].start_ms, 6_600);
     }
 
     #[test]

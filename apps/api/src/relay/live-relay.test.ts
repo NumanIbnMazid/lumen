@@ -4,6 +4,7 @@ import {
   SonioxPcmQueue,
   SonioxProgressTracker,
   shouldFlushFinalRun,
+  partialCrossesSpeakerBoundary,
   sonioxMeetingConfig,
   sonioxPartialTiming,
   sonioxPumpPolicy,
@@ -31,12 +32,14 @@ describe('JtiGuard — relay ticket single-use / replay defense', () => {
 });
 
 describe('Soniox relay final-run flushing', () => {
-  it('keeps meeting diarization context instead of forcing voice-agent endpoints', () => {
+  it('uses bounded semantic endpoints so a completed meeting turn does not remain live indefinitely', () => {
     const config = sonioxMeetingConfig('secret');
-    expect(config.enable_endpoint_detection).toBe(false);
-    expect(config).not.toHaveProperty('endpoint_latency_adjustment_level');
-    expect(config).not.toHaveProperty('endpoint_sensitivity');
-    expect(config).not.toHaveProperty('max_endpoint_delay_ms');
+    expect(config).toMatchObject({
+      enable_endpoint_detection: true,
+      endpoint_latency_adjustment_level: 2,
+      endpoint_sensitivity: 0.3,
+      max_endpoint_delay_ms: 1000,
+    });
   });
 
   it('flushes finalized runs once they are long enough for live speaker evidence', () => {
@@ -55,6 +58,13 @@ describe('Soniox relay final-run flushing', () => {
       startMs: 40_000,
       endMs: 46_040,
     });
+  });
+
+  it('opens a new live row when provisional words belong to another speaker', () => {
+    expect(partialCrossesSpeakerBoundary('1', '2')).toBe(true);
+    expect(partialCrossesSpeakerBoundary('1', '1')).toBe(false);
+    expect(partialCrossesSpeakerBoundary('1', undefined)).toBe(false);
+    expect(partialCrossesSpeakerBoundary(undefined, '2')).toBe(false);
   });
 });
 

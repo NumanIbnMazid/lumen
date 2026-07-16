@@ -117,8 +117,13 @@ else
   echo "[dev-cloud] note: no LUMEN_SUPABASE_URL — add it to repo .env for desktop sign-in + API auth"
 fi
 
-# Optional real vendors (otherwise API uses safe fakes).
+# Optional real vendors (otherwise API uses safe fakes). These stay in the
+# API process environment only; never write them into desktop/dashboard/landing
+# env files. Every server-proxy live vendor must be forwarded here or the
+# dashboard can route traffic to a relay whose upstream has no credential.
 [[ -n "${LUMEN_SPEECHMATICS_API_KEY:-}" ]] && export LUMEN_SPEECHMATICS_API_KEY
+[[ -n "${LUMEN_SONIOX_API_KEY:-}" ]] && export LUMEN_SONIOX_API_KEY
+[[ -n "${LUMEN_ELEVENLABS_API_KEY:-}" ]] && export LUMEN_ELEVENLABS_API_KEY
 [[ -n "${LUMEN_ASSEMBLYAI_API_KEY:-}" ]] && export LUMEN_ASSEMBLYAI_API_KEY
 
 # Paddle (checkout + webhooks) — must be on the API process, not landing/dashboard .env alone.
