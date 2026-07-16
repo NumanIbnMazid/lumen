@@ -8595,8 +8595,7 @@ impl DbHandle {
 }
 
 fn db_path() -> Result<PathBuf, DbError> {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    Ok(PathBuf::from(home).join(".lumen").join("lumen.db"))
+    Ok(crate::runtime_paths::lumen_data_dir().join("lumen.db"))
 }
 
 pub fn now_ms() -> i64 {

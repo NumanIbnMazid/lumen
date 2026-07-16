@@ -16,6 +16,7 @@ mod pipeline;
 mod playback_http;
 mod post_meeting;
 mod recording_cleanup;
+mod runtime_paths;
 mod session_chat_ai;
 mod speaker_engine;
 mod speechmatics_batch;
