@@ -32,14 +32,12 @@ describe('JtiGuard — relay ticket single-use / replay defense', () => {
 });
 
 describe('Soniox relay final-run flushing', () => {
-  it('uses bounded semantic endpoints so a completed meeting turn does not remain live indefinitely', () => {
+  it('keeps meeting diarization context instead of forcing voice-agent endpoints', () => {
     const config = sonioxMeetingConfig('secret');
-    expect(config).toMatchObject({
-      enable_endpoint_detection: true,
-      endpoint_latency_adjustment_level: 2,
-      endpoint_sensitivity: 0.3,
-      max_endpoint_delay_ms: 1000,
-    });
+    expect(config.enable_endpoint_detection).toBe(false);
+    expect(config).not.toHaveProperty('endpoint_latency_adjustment_level');
+    expect(config).not.toHaveProperty('endpoint_sensitivity');
+    expect(config).not.toHaveProperty('max_endpoint_delay_ms');
   });
 
   it('flushes finalized runs once they are long enough for live speaker evidence', () => {

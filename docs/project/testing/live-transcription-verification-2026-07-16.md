@@ -23,7 +23,9 @@
 
 Soniox now separates a finalized turn from a different-speaker provisional tail before it is
 sent to the desktop. Speechmatics now splits mixed provider messages into contiguous speaker
-spans instead of assigning the entire message to one dominant label.
+spans instead of assigning the entire message to one dominant label. It also has a conservative
+750 ms pause guard for a one/two-word early diarization revision; unit coverage locks the observed
+boundary shape.
 
 ## Additional verification
 

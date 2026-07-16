@@ -1628,7 +1628,14 @@ struct SpeakerTextSpan {
     end_ms: i64,
     text: String,
     language: String,
+    word_count: usize,
 }
+
+// A lone relabelled word immediately before a pause is a common streaming
+// diarization revision. Keep the actual next turn separate, but do not let
+// that blip pull the outgoing speaker's final word into a new caption row.
+const SPEECHMATICS_BOUNDARY_BLIP_MAX_WORDS: usize = 2;
+const SPEECHMATICS_BOUNDARY_PAUSE_MS: i64 = 750;
 
 fn append_speechmatics_token(text: &mut String, token: &str, is_punctuation: bool) {
     let token = token.trim();
@@ -1674,8 +1681,11 @@ fn contiguous_speaker_text_spans(v: &Value) -> Vec<SpeakerTextSpan> {
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
                 if let Some(label) = label {
-                    let needs_new_span =
-                        spans.last().is_none_or(|span| span.speaker_label != label);
+                    let needs_new_span = spans.last().is_none_or(|span| {
+                        span.speaker_label != label
+                            || start_ms.saturating_sub(span.end_ms)
+                                >= SPEECHMATICS_BOUNDARY_PAUSE_MS
+                    });
                     if needs_new_span {
                         spans.push(SpeakerTextSpan {
                             speaker_label: label.to_string(),
@@ -1683,12 +1693,14 @@ fn contiguous_speaker_text_spans(v: &Value) -> Vec<SpeakerTextSpan> {
                             end_ms: end_ms.max(start_ms),
                             text: String::new(),
                             language: alt["language"].as_str().unwrap_or("en").to_string(),
+                            word_count: 0,
                         });
                     }
                 }
                 if let Some(current) = spans.last_mut() {
                     append_speechmatics_token(&mut current.text, content, false);
                     current.end_ms = current.end_ms.max(end_ms).max(start_ms);
+                    current.word_count += 1;
                 }
             }
             "punctuation" => {
@@ -1702,6 +1714,7 @@ fn contiguous_speaker_text_spans(v: &Value) -> Vec<SpeakerTextSpan> {
     }
 
     spans.retain(|span| !span.text.trim().is_empty());
+    smooth_speechmatics_boundary_blips(&mut spans);
     for span in &mut spans {
         if span.end_ms < span.start_ms {
             span.end_ms = span.start_ms;
@@ -1712,6 +1725,31 @@ fn contiguous_speaker_text_spans(v: &Value) -> Vec<SpeakerTextSpan> {
         }
     }
     spans
+}
+
+fn smooth_speechmatics_boundary_blips(spans: &mut Vec<SpeakerTextSpan>) {
+    let mut index = 1usize;
+    while index + 1 < spans.len() {
+        let prev = &spans[index - 1];
+        let current = &spans[index];
+        let next = &spans[index + 1];
+        let is_isolated_early_label = prev.speaker_label != current.speaker_label
+            && current.speaker_label == next.speaker_label
+            && current.word_count <= SPEECHMATICS_BOUNDARY_BLIP_MAX_WORDS
+            && next.start_ms.saturating_sub(current.end_ms) >= SPEECHMATICS_BOUNDARY_PAUSE_MS;
+        if !is_isolated_early_label {
+            index += 1;
+            continue;
+        }
+
+        let blip = spans.remove(index);
+        let previous = &mut spans[index - 1];
+        append_speechmatics_token(&mut previous.text, &blip.text, false);
+        previous.end_ms = previous.end_ms.max(blip.end_ms);
+        previous.word_count += blip.word_count;
+        // Re-check the same index: consecutive revision blips may now be
+        // adjacent after the removal.
+    }
 }
 
 fn word_speaker_span(w: &Value) -> Option<WordSpeakerSpan> {
@@ -3212,6 +3250,26 @@ mod tests {
         assert_eq!(spans[1].speaker_label, "S3");
         assert_eq!(spans[1].text, "I've arrived.");
         assert_eq!(spans[1].start_ms, 6_600);
+    }
+
+    #[test]
+    fn keeps_an_isolated_early_boundary_word_with_the_outgoing_speaker() {
+        let payload = serde_json::json!({
+            "metadata": {"start_time": 6.0, "end_time": 10.0},
+            "results": [
+                {"type": "word", "start_time": 6.0, "end_time": 6.4, "alternatives": [{"speaker": "S2", "content": "widening", "language": "en"}]},
+                {"type": "word", "start_time": 6.4, "end_time": 6.7, "alternatives": [{"speaker": "S3", "content": "tail", "language": "en"}]},
+                {"type": "word", "start_time": 8.0, "end_time": 8.3, "alternatives": [{"speaker": "S3", "content": "I've", "language": "en"}]},
+                {"type": "word", "start_time": 8.3, "end_time": 8.6, "alternatives": [{"speaker": "S3", "content": "arrived", "language": "en"}]}
+            ]
+        });
+
+        let spans = contiguous_speaker_text_spans(&payload);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].speaker_label, "S2");
+        assert_eq!(spans[0].text, "widening tail");
+        assert_eq!(spans[1].speaker_label, "S3");
+        assert_eq!(spans[1].text, "I've arrived");
     }
 
     #[test]

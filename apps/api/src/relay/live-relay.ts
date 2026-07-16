@@ -662,14 +662,11 @@ function openSonioxUpstream(apiKey: string, hooks: RelayUpstreamHooks): RelayUps
 }
 
 /**
- * A live meeting needs both stable speaker context and bounded finality. Leaving
- * endpointing off lets Soniox retain an entire continuing turn indefinitely,
- * which makes the last caption appear stuck until recording stops. Use the
- * low-latency semantic profile recommended by Soniox: level 2, positive
- * sensitivity, and a hard one-second post-turn bound. Local-first acoustic
- * reconciliation remains the authority for speaker
- * identity, so the earlier vendor-label finalization tradeoff cannot create
- * phantom Lumen speakers by itself.
+ * A live meeting needs uninterrupted diarization context. Soniox documents
+ * endpoint detection as a voice-agent latency feature and cautions that it can
+ * reduce diarization accuracy. Lumen already renders partials immediately, so
+ * the stable-final path must not sacrifice speaker boundaries merely to make a
+ * vendor final arrive earlier. Local acoustic identity remains authoritative.
  */
 export function sonioxMeetingConfig(apiKey: string) {
   return {
@@ -682,9 +679,6 @@ export function sonioxMeetingConfig(apiKey: string) {
     num_channels: 1,
     enable_speaker_diarization: true,
     enable_language_identification: true,
-    enable_endpoint_detection: true,
-    endpoint_latency_adjustment_level: 2,
-    endpoint_sensitivity: 0.3,
-    max_endpoint_delay_ms: 1000,
+    enable_endpoint_detection: false,
   };
 }
