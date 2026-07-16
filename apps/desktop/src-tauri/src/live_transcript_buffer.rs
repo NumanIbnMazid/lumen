@@ -302,6 +302,8 @@ impl LiveTranscriptBuffer {
             return true;
         };
 
+        let deadline = std::time::Instant::now() + timeout;
+        let mut tail_complete = true;
         if self.local_first() {
             if let Some(tap) = self
                 .turn_tap
@@ -312,17 +314,27 @@ impl LiveTranscriptBuffer {
             {
                 let end_ms = tap.stream_end_ms();
                 if end_ms > 0 {
-                    sender.enqueue(crate::speaker_engine::embedding_worker::TurnJob {
-                        label: String::new(),
-                        segment_id: String::new(),
-                        start_ms: end_ms.saturating_sub(MIN_EMBED_TURN_MS),
-                        end_ms,
-                    });
+                    // A normal FIFO tail job can sit behind every historical
+                    // rolling context until the stop deadline expires. Give the
+                    // final captured context one bounded priority pass so the
+                    // last speaker does not remain "Identifying…" merely
+                    // because the meeting stopped just before the next cadence.
+                    tail_complete = sender.prioritize_tail(
+                        crate::speaker_engine::embedding_worker::TurnJob {
+                            label: String::new(),
+                            segment_id: String::new(),
+                            start_ms: end_ms.saturating_sub(MIN_EMBED_TURN_MS),
+                            end_ms,
+                        },
+                        deadline.saturating_duration_since(std::time::Instant::now()),
+                    );
                 }
             }
         }
 
-        sender.drain(timeout)
+        let fifo_complete =
+            sender.drain(deadline.saturating_duration_since(std::time::Instant::now()));
+        tail_complete && fifo_complete
     }
 
     pub fn meeting_id(&self) -> &str {

@@ -33,6 +33,8 @@ Speechmatics enhanced mode.
 | Speechmatics direct | 20 readers / 160 s | 17 durable people; 8 tail fragments unassigned | initial 1.82 s uplink ring drop; first final about 2.2 s behind | Improved from the prior 8-person cap, but **fails** 20/20 recall |
 | Soniox managed relay | 15 readers / 120 s | 13 durable people; 2 tail fragments (3.66 s) unassigned | steady final arrival 5.4–7.7 s; telemetry attributes roughly 4.1 s to vendor finality | **Fails** realtime and 15/15 recall |
 | Soniox managed relay (short repeat, session `1987e6e3…`) | first 34 s of the same labelled 15-reader fixture | exactly 2 durable local speakers for the first two reader turns; 16 rows, no unresolved row and no excess speaker | first cold connection deliberately discarded 0.8 s; thereafter queue 0.8→0.2 s, vendor transport 0.2–0.4 s, and stable finals remained 5.6–6.8 s behind | Confirms clean short-turn precision, but **fails** no-loss startup and realtime-final acceptance |
+| Speechmatics direct (threshold experiment, session `54449ee2…`) | 20 readers / 160 s | 16 durable people; 4 rows unresolved; no excess identity in Pulse | A temporary 0.60 acoustic floor was tested because offline exact-audio clustering reaches 15/15 at that value. It regressed the prior 17/20 live result, so the override was removed and the dashboard remains at 0.45. | **Rejected** — do not tune the default from offline count alone |
+| Soniox managed relay (readiness handoff, session `9a12ffcc…`, routing v46) | 15 readers / 120 s | 13 durable people; 1 tiny final fragment unresolved; 60 rows through 120.18 s; no excess identity | explicit `ready` after upstream config, bounded 4 s desktop retention, 1.2× paced release, and post-stop receive drain held queue at 0.0–0.1 s with **0.0 s dropped**. Stable-final arrival remained about 4.8–6.7 s behind because Soniox retained ~4.1 s provisional finality. | **Transport pass; speaker-recall/finality still fail** |
 
 Both routes avoided a new excess-speaker cascade in these clean sequential
 fixtures. That is a precision improvement, not proof that noisy overlapping
@@ -65,9 +67,6 @@ distinct people, exactly the failure this work must avoid.
 - Trace and remove the remaining Soniox finality delay, while rendering stable
   partials as the immediate caption path. Do not trade diarization quality for
   endpointing without a labelled A/B result.
-- Eliminate the measured 0.8 s Soniox cold-start loss with a readiness-aware,
-  paced transport handoff. A larger unpaced connecting queue was tested and
-  rejected because it caused a later stall.
 - Add an exact long-running stall/recovery relay regression; the present run
   measures healthy steady state only.
 - Run the existing 4-speaker overlapping VoxConverse fixture and a multilingual

@@ -23,8 +23,13 @@ Full grounded design (seams, options, cost discipline):
    `cpal`. Gate on `cfg!(debug_assertions)` + `LUMEN_TEST_AUDIO_FILE` so it never
    ships. Exercises the real pipeline with the mic swapped for a file. *(Touches
    `audio/mic.rs`/`mod.rs` — owner's audio lane; land behind the gate, tests green.)*
-2. **Run without a paid subscription** — prefer **BYOK** (own vendor key, no managed
-   minutes) for the test user; a debug entitlement override is the fallback.
+2. **Run against the local managed API without borrowing a human session** — a
+   debug-build-only, process-local `LUMEN_TEST_API_TOKEN` may seed a local-dev
+   API session. It is neither a vendor credential nor an entitlement override:
+   the API still mints the short-lived vendor ticket, enforces its configured
+   routing and quota, and keeps master vendor keys server-side. The hook must
+   not compile into release, must never persist or log the token, and is only
+   used with the local development API's documented static test token.
 3. **Vendor A/B benchmark** — set vendor → run clip → capture transcript + diarization
    → switch vendor → re-run → compare WER/DER/latency/cost. Add a vendor-STT stage to
    the benchmark. Short clips only (billing).
@@ -45,8 +50,14 @@ must be impossible in release. BYOK (option 1) avoids this and is preferred.
       unit-tested headlessly against a committed `.qa-fixtures` clip. **Usage:**
       `LUMEN_TEST_AUDIO_FILE=.qa-fixtures/audio/<clip>.wav` on a debug build → the session runs from the
       file instead of the mic.
-- [ ] One vendor exercised live via BYOK; transcript + diarization render. *(Enabler 2 — needs a test
-      vendor key + a way to set `byokEnabled` locally; owner runs the vendor half. Billing → short clips.)*
+- [x] **Enabler 2 — debug-only local API session.** A process-local
+      `LUMEN_TEST_API_TOKEN` now seeds an in-memory debug session for the local
+      API only; it refuses to replace a real session and never persists, logs,
+      or compiles into a release build. It is not a vendor key or entitlement
+      bypass.
+- [x] Both supported vendors exercised live via the managed local API. The
+      labelled desktop replay rendered and persisted transcript + diarization
+      through Speechmatics and the Soniox relay.
 - [ ] `scripts/diarization-benchmark.sh` (or a sibling) can A/B two vendors on a clip.
 - [ ] **Tier-2 (relay)** repro for LUM-0089/0090: file-as-mic → BYOK Soniox via the relay + a
       reconnect/stall injector (see Scope correction above).
@@ -73,6 +84,14 @@ relay reconnect / uplink stall. Split the harness accordingly:
   Vite fallback ports, and this checkout's debug/packaged desktop executable;
   it verifies a listener's working directory before terminating it so an
   unrelated local service is not stopped.
+
+- 2026-07-17 — Completed the debug-auth and real-vendor half of the harness.
+  The 15/20-reader official labelled fixtures ran through the exact native
+  desktop bundle, dashboard-controlled route changes, local managed API, and
+  both vendor paths. The fixture registry records results and costs are kept
+  bounded by short replays. Remaining harness work is a repeatable scripted
+  two-vendor score comparison and a fault-injection relay repro; neither is
+  needed to validate the live route itself.
 
 - 2026-07-14 — Added an official-source fixture registry at
   `docs/project/testing/labelled-audio-fixture-registry.md`. The first

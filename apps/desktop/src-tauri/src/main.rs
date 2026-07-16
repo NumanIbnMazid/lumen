@@ -211,6 +211,13 @@ fn load_optional_dotenv_files() {
 fn main() {
     install_bootstrap_panic_hook();
     load_optional_dotenv_files();
+    #[cfg(debug_assertions)]
+    if crate::sync::supabase_auth::seed_debug_api_session_from_env() {
+        // Do not include the token or its source in diagnostics. This only
+        // makes the existing local API's static test bearer available to the
+        // debug-only file-as-mic harness.
+        log_bootstrap("debug live-vendor replay session enabled (process-local)");
+    }
     // Snapshot LUMEN_CLOUD_SYNC_URL presence into the IPC cache so the sidebar's 1–2 s status
     // poll skips `env::var` on the hot path (see `ipc::cloud_sync::init_cloud_sync_config_cache`).
     crate::ipc::cloud_sync::init_cloud_sync_config_cache();

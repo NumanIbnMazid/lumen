@@ -14,7 +14,7 @@
 //! evidence", never to a blocked transcript path.
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -216,6 +216,41 @@ enum EmbeddingWorkerMessage {
     Drain(mpsc::Sender<()>),
 }
 
+/// Stop-time tail work travels on a separate one-slot queue so it cannot sit
+/// behind every historical rolling context. The regular queue remains FIFO for
+/// the rest of the session; this only guarantees that the last spoken turn is
+/// attributed before a bounded finalization timeout persists the transcript.
+enum PriorityEmbeddingWorkerMessage {
+    Tail(TurnJob, mpsc::Sender<()>),
+}
+
+enum WorkerInput {
+    Normal(EmbeddingWorkerMessage),
+    Priority(PriorityEmbeddingWorkerMessage),
+}
+
+/// Prefer a stop-time tail job at the next inference boundary, but do not spin
+/// while the regular queue is empty. A short timeout makes the priority lane
+/// responsive without adding a hot-path wake-up to normal captioning.
+fn receive_next_work(
+    rx: &Receiver<EmbeddingWorkerMessage>,
+    priority_rx: &Receiver<PriorityEmbeddingWorkerMessage>,
+) -> Option<WorkerInput> {
+    loop {
+        match priority_rx.try_recv() {
+            Ok(message) => return Some(WorkerInput::Priority(message)),
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => {}
+        }
+        match rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(message) => return Some(WorkerInput::Normal(message)),
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => {
+                return priority_rx.try_recv().ok().map(WorkerInput::Priority);
+            }
+        }
+    }
+}
+
 fn acknowledge_pending_drains(acks: &mut Vec<mpsc::Sender<()>>) {
     for done in acks.drain(..) {
         let _ = done.send(());
@@ -237,6 +272,7 @@ const LOCAL_CONTEXT_MS: i64 = 8_000;
 #[derive(Clone)]
 pub struct EmbeddingJobSender {
     tx: SyncSender<EmbeddingWorkerMessage>,
+    priority_tx: SyncSender<PriorityEmbeddingWorkerMessage>,
 }
 
 impl EmbeddingJobSender {
@@ -247,6 +283,43 @@ impl EmbeddingJobSender {
                 log::debug!("[speaker-embedder] job queue full — dropping turn");
             }
             Err(TrySendError::Disconnected(_)) => {}
+        }
+    }
+
+    /// Process the last captured local context ahead of stale regular work.
+    /// This is used only during stop/finalize, after captioning has stopped.
+    /// The acknowledgement means the tail itself is applied; callers can then
+    /// separately wait for the normal FIFO drain with their remaining budget.
+    pub fn prioritize_tail(&self, job: TurnJob, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let (done_tx, done_rx) = mpsc::channel();
+        let mut message = PriorityEmbeddingWorkerMessage::Tail(job, done_tx);
+        loop {
+            match self.priority_tx.try_send(message) {
+                Ok(()) => break,
+                Err(TrySendError::Full(returned)) if Instant::now() < deadline => {
+                    message = returned;
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(TrySendError::Full(_)) => {
+                    log::warn!(
+                        "[speaker-embedder] final tail priority queue timed out while enqueueing"
+                    );
+                    return false;
+                }
+                Err(TrySendError::Disconnected(_)) => return false,
+            }
+        }
+
+        match done_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(()) => true,
+            Err(_) => {
+                log::warn!(
+                    "[speaker-embedder] final tail priority job timed out after {:?}",
+                    timeout
+                );
+                false
+            }
         }
     }
 
@@ -295,10 +368,12 @@ pub fn spawn_embedding_worker(
     tap: Arc<TurnAudioTap>,
 ) -> EmbeddingJobSender {
     let (tx, rx) = std::sync::mpsc::sync_channel::<EmbeddingWorkerMessage>(JOB_QUEUE_CAP);
-    let handle = EmbeddingJobSender { tx };
+    let (priority_tx, priority_rx) =
+        std::sync::mpsc::sync_channel::<PriorityEmbeddingWorkerMessage>(1);
+    let handle = EmbeddingJobSender { tx, priority_tx };
     std::thread::Builder::new()
         .name("lumen-speaker-embedder".into())
-        .spawn(move || worker_loop(buffer, tap, rx))
+        .spawn(move || worker_loop(buffer, tap, rx, priority_rx))
         .map(|_| ())
         .unwrap_or_else(|e| {
             log::warn!("[speaker-embedder] failed to spawn worker thread: {e}");
@@ -310,6 +385,7 @@ fn worker_loop(
     buffer: Weak<LiveTranscriptBuffer>,
     tap: Arc<TurnAudioTap>,
     rx: Receiver<EmbeddingWorkerMessage>,
+    priority_rx: Receiver<PriorityEmbeddingWorkerMessage>,
 ) {
     // Liveness telemetry (LUM-0073c): grab the shared status once at start so
     // the UI can tell "acoustic engine active" from "never loaded" even when
@@ -367,15 +443,22 @@ fn worker_loop(
     };
 
     let mut consecutive_errors = 0u32;
-    while let Ok(message) = rx.recv() {
-        let first = match message {
-            EmbeddingWorkerMessage::Job(job) => job,
-            EmbeddingWorkerMessage::Drain(done) => {
+    while let Some(input) = receive_next_work(&rx, &priority_rx) {
+        let (first, mut pending_drain_acks) = match input {
+            WorkerInput::Normal(EmbeddingWorkerMessage::Job(job)) => (job, Vec::new()),
+            WorkerInput::Normal(EmbeddingWorkerMessage::Drain(done)) => {
                 let _ = done.send(());
                 continue;
             }
+            WorkerInput::Priority(PriorityEmbeddingWorkerMessage::Tail(job, done)) => {
+                (job, vec![done])
+            }
         };
         let Some(buf) = buffer.upgrade() else {
+            // A caller may be synchronously waiting for a final tail context
+            // while the session is being torn down.  Do not strand that wait
+            // until its timeout when the worker can no longer make progress.
+            acknowledge_pending_drains(&mut pending_drain_acks);
             break; // session torn down
         };
         // In vendor-authority mode, retaining only the freshest queued turn is
@@ -388,7 +471,6 @@ fn worker_loop(
         // "Identifying". Process every deliberately coalesced local context in
         // chronological order; the 4 s scheduler cadence bounds this work.
         let mut job = first;
-        let mut pending_drain_acks = Vec::new();
         if !buf.local_first() {
             let mut skipped = 0u32;
             while let Ok(message) = rx.try_recv() {
@@ -664,13 +746,15 @@ mod worker_tests {
     };
 
     use super::{
-        dominant_range, AcousticEngineStatus, EmbeddingJobSender, EmbeddingWorkerMessage, TurnJob,
+        dominant_range, receive_next_work, AcousticEngineStatus, EmbeddingJobSender,
+        EmbeddingWorkerMessage, PriorityEmbeddingWorkerMessage, TurnJob, WorkerInput,
     };
 
     #[test]
     fn final_drain_barrier_waits_for_preceding_jobs() {
         let (tx, rx) = mpsc::sync_channel(4);
-        let sender = EmbeddingJobSender { tx };
+        let (priority_tx, _priority_rx) = mpsc::sync_channel(1);
+        let sender = EmbeddingJobSender { tx, priority_tx };
         let processed = Arc::new(Mutex::new(Vec::new()));
         let processed_in_worker = Arc::clone(&processed);
         let worker = std::thread::spawn(move || {
@@ -703,6 +787,50 @@ mod worker_tests {
         assert_eq!(processed.lock().unwrap().as_slice(), ["first", "second"]);
         drop(sender);
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn final_tail_priority_preempts_backlogged_regular_contexts() {
+        let (tx, rx) = mpsc::sync_channel(4);
+        let (priority_tx, priority_rx) = mpsc::sync_channel(1);
+        tx.send(EmbeddingWorkerMessage::Job(TurnJob {
+            label: String::new(),
+            segment_id: "historical".into(),
+            start_ms: 0,
+            end_ms: 8_000,
+        }))
+        .unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        priority_tx
+            .send(PriorityEmbeddingWorkerMessage::Tail(
+                TurnJob {
+                    label: String::new(),
+                    segment_id: "tail".into(),
+                    start_ms: 152_000,
+                    end_ms: 160_000,
+                },
+                done_tx,
+            ))
+            .unwrap();
+
+        let worker = std::thread::spawn(move || {
+            let mut processed = Vec::new();
+            match receive_next_work(&rx, &priority_rx).expect("priority tail") {
+                WorkerInput::Priority(PriorityEmbeddingWorkerMessage::Tail(job, done)) => {
+                    processed.push(job.segment_id);
+                    let _ = done.send(());
+                }
+                WorkerInput::Normal(_) => panic!("tail must preempt regular backlog"),
+            }
+            match rx.recv().expect("regular context") {
+                EmbeddingWorkerMessage::Job(job) => processed.push(job.segment_id),
+                EmbeddingWorkerMessage::Drain(_) => panic!("unexpected drain"),
+            }
+            processed
+        });
+
+        assert!(done_rx.recv_timeout(Duration::from_secs(1)).is_ok());
+        assert_eq!(worker.join().unwrap(), ["tail", "historical"]);
     }
 
     #[test]

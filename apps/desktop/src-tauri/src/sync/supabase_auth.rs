@@ -265,6 +265,51 @@ fn unix_now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// Builds the in-memory session used by the live-vendor replay harness.
+///
+/// This is deliberately compiled only for debug builds. The caller gets the
+/// bearer from its process environment; it is never persisted, synchronized,
+/// or written to logs. The local API still owns authorization, entitlement,
+/// quota, vendor routing, and every vendor credential.
+#[cfg(debug_assertions)]
+fn debug_api_session(token: &str, now_unix: i64) -> Option<SupabaseSession> {
+    let token = token.trim();
+    if token.is_empty() {
+        return None;
+    }
+    Some(SupabaseSession {
+        // Matches the documented local static administrator token. This is
+        // display-only; the API derives the actual caller from the bearer.
+        user_id: "admin_user".into(),
+        email: Some("local-live-test@lumen.invalid".into()),
+        access_token: token.to_owned(),
+        refresh_token: String::new(),
+        // A process-local test run cannot refresh this token. Keep it fresh
+        // for a bounded workday; restarting the debug app clears it anyway.
+        expires_at_unix: now_unix.saturating_add(12 * 60 * 60),
+    })
+}
+
+/// Seeds the debug replay harness from `LUMEN_TEST_API_TOKEN`.
+///
+/// There is intentionally no release equivalent. This remains opt-in for a
+/// single process and refuses to replace an already-restored human session.
+#[cfg(debug_assertions)]
+pub fn seed_debug_api_session_from_env() -> bool {
+    let Ok(token) = std::env::var("LUMEN_TEST_API_TOKEN") else {
+        return false;
+    };
+    let mut session = session_guard_recoverable();
+    if session.is_some() {
+        return false;
+    }
+    let Some(debug_session) = debug_api_session(&token, unix_now_secs()) else {
+        return false;
+    };
+    *session = Some(debug_session);
+    true
+}
+
 fn refresh_token_path() -> Option<PathBuf> {
     dirs::data_local_dir().map(|d| d.join(APP_DATA_SUBDIR).join(REFRESH_TOKEN_FILENAME))
 }
@@ -1233,6 +1278,21 @@ mod cloud_api_access_token_tests {
         );
 
         test_reset_session_and_disk();
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+mod debug_live_replay_session_tests {
+    use super::debug_api_session;
+
+    #[test]
+    fn debug_replay_session_is_trimmed_in_memory_and_time_bounded() {
+        let session = debug_api_session("  local-test-token  ", 100).expect("non-empty token");
+        assert_eq!(session.user_id, "admin_user");
+        assert_eq!(session.access_token, "local-test-token");
+        assert_eq!(session.expires_at_unix, 43_300);
+        assert_eq!(session.refresh_token, "");
+        assert!(debug_api_session("   ", 100).is_none());
     }
 }
 
