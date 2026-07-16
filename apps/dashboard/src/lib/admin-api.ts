@@ -43,6 +43,7 @@ export interface GlobalConfigDefaults {
   maxSpeakers?: number;
   speakerThreshold?: number;
   acousticMatchThreshold?: number;
+  localContextAdvanceMs?: number;
   speakerIdentitySource?: 'vendor' | 'local';
   postMeetingBatchEnabled?: boolean;
 }

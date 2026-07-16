@@ -351,6 +351,12 @@ async fn stream_with_reconnect(
     Ok(())
 }
 
+/// The dashboard value is a ceiling for generic vendor diarization, regardless
+/// of how many historical voice-library profiles are supplied as hints.
+fn generic_diarization_speaker_cap(max_speakers: u32) -> u32 {
+    crate::ipc::settings::normalize_max_speakers(max_speakers)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn stream_once(
     api_key: String,
@@ -470,15 +476,15 @@ async fn stream_once(
     // slider's direction (raise = split more readily).
     let strictness = speaker_match_threshold.clamp(0.6, 0.95);
     let speaker_sensitivity = 0.30 + (strictness - 0.60) * (0.40 / 0.35);
-    let configured_max_speakers = crate::ipc::settings::normalize_max_speakers(max_speakers);
+    let configured_max_speakers = generic_diarization_speaker_cap(max_speakers);
     // Speechmatics treats `max_speakers` as a cap for generic diarization clusters;
     // enrolled speakers supplied in `speakers` can appear in addition to that.
-    // Treat Lumen's setting as the total visible-speaker budget: reserve slots
-    // for enrolled profiles and ask the vendor for only the remaining generic
-    // clusters (floor 2 because Speechmatics diarization requires at least 2).
-    let generic_max_speakers = configured_max_speakers
-        .saturating_sub(known_speakers.len() as u32)
-        .clamp(2, configured_max_speakers);
+    // Do NOT reserve generic slots for the voice library: enrolled profiles are
+    // recognition hints, not known participants. Reserving them made a 20-person
+    // call with 16 historical voice profiles request only two generic speakers,
+    // guaranteeing missing/unstable attribution before the local engine could
+    // correct it. The configured budget is therefore the generic cap itself.
+    let generic_max_speakers = configured_max_speakers;
 
     // `max_speakers` caps GENERIC (non-enrolled) cluster fan-out only —
     // enrolled voice-library speakers don't count against it, so it is safe
@@ -503,7 +509,7 @@ async fn stream_once(
             .collect();
         log::info!(
             "[speechmatics] shipping {} enrollment(s) for cross-session voice matching \
-             (speaker_sensitivity={speaker_sensitivity:.2}, generic_max_speakers={generic_max_speakers}, total_budget={configured_max_speakers})",
+             (speaker_sensitivity={speaker_sensitivity:.2}, generic_max_speakers={generic_max_speakers})",
             speakers_payload.len(),
         );
         diarization_cfg["speakers"] = Value::Array(speakers_payload);
@@ -2106,6 +2112,16 @@ mod tests {
             "enhanced"
         );
         assert_eq!(make_streamer("", "speed").operating_point, "enhanced");
+    }
+
+    #[test]
+    fn enrolled_voice_library_does_not_reduce_generic_diarization_cap() {
+        // Regression for the live 20-speaker replay: sixteen historical voice
+        // profiles used to subtract from this value and force the vendor down
+        // to its two-speaker floor.
+        assert_eq!(generic_diarization_speaker_cap(20), 20);
+        assert_eq!(generic_diarization_speaker_cap(1), 2);
+        assert_eq!(generic_diarization_speaker_cap(99), 20);
     }
 
     #[test]

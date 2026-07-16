@@ -49,6 +49,8 @@ const MSG_OAUTH_BROWSER: &str =
 static LAST_AUTH_DIAGNOSTIC: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static OAUTH_FLOW_MUTEX: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static OAUTH_ABORT_TX: OnceLock<Mutex<Option<tokio::sync::oneshot::Sender<()>>>> = OnceLock::new();
+#[cfg(test)]
+static TEST_SESSION_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
 
 /// Returned when a newer OAuth attempt replaced this one — UI should ignore.
 pub(crate) const OAUTH_FLOW_SUPERSEDED: &str = "oauth_flow_superseded";
@@ -1159,6 +1161,17 @@ pub async fn restore_session_from_disk() -> Result<(), String> {
 }
 
 #[cfg(test)]
+/// Serializes tests that mutate the process-global auth session. Production
+/// auth remains concurrent; this guard exists solely because a test session is
+/// shared by every Rust test thread in this process.
+pub fn test_session_guard() -> std::sync::MutexGuard<'static, ()> {
+    TEST_SESSION_MUTEX
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
 pub fn test_reset_session_and_disk() {
     let _ = sign_out();
 }
@@ -1199,10 +1212,12 @@ pub fn test_seed_session_expiring_in_secs(access_token: &str, secs_left: i64) {
 mod cloud_api_access_token_tests {
     use super::{
         cloud_api_access_token, test_reset_session_and_disk, test_seed_session_expiring_in_secs,
+        test_session_guard,
     };
 
     #[test]
     fn cloud_api_access_token_behavior() {
+        let _session = test_session_guard();
         test_reset_session_and_disk();
         assert!(cloud_api_access_token().is_err());
 
@@ -1225,11 +1240,12 @@ mod cloud_api_access_token_tests {
 mod turso_access_token_tests {
     use super::{
         current_access_token_for_turso, test_reset_session_and_disk,
-        test_seed_session_expiring_in_secs,
+        test_seed_session_expiring_in_secs, test_session_guard,
     };
 
     #[test]
     fn access_token_for_turso_available_inside_last_two_minutes_of_jwt_lifetime() {
+        let _session = test_session_guard();
         test_reset_session_and_disk();
         test_seed_session_expiring_in_secs("jwt-near-expiry", 90);
         assert_eq!(
@@ -1241,6 +1257,7 @@ mod turso_access_token_tests {
 
     #[test]
     fn access_token_for_turso_absent_after_hard_expiry() {
+        let _session = test_session_guard();
         test_reset_session_and_disk();
         test_seed_session_expiring_in_secs("jwt-expired", -10);
         assert!(current_access_token_for_turso().is_none());

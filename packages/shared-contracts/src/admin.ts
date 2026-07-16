@@ -33,6 +33,7 @@ export const PlanTechnicalProfileUpdate = z.object({
   maxSpeakers: z.number().int().min(2).max(20).optional(),
   speakerThreshold: z.number().min(0.6).max(0.95).optional(),
   acousticMatchThreshold: z.number().min(0.35).max(0.9).optional(),
+  localContextAdvanceMs: z.number().int().min(2_000).max(8_000).optional(),
   speakerIdentitySource: z.enum(['vendor', 'local']).optional(),
   postMeetingBatchEnabled: z.boolean().optional(),
 });
@@ -97,6 +98,7 @@ export const UpdateGlobalConfigRequest = z.object({
   maxSpeakers: z.number().int().min(2).max(20).optional(),
   speakerThreshold: z.number().min(0.6).max(0.95).optional(),
   acousticMatchThreshold: z.number().min(0.35).max(0.9).optional(),
+  localContextAdvanceMs: z.number().int().min(2_000).max(8_000).optional(),
   speakerIdentitySource: z.enum(['vendor', 'local']).optional(),
   postMeetingBatchEnabled: z.boolean().optional(),
 });
@@ -159,6 +161,7 @@ export const UserConfigOverrideRequest = z.object({
   maxSpeakers: z.number().int().min(2).max(20).optional(),
   speakerThreshold: z.number().min(0.6).max(0.95).optional(),
   acousticMatchThreshold: z.number().min(0.35).max(0.9).optional(),
+  localContextAdvanceMs: z.number().int().min(2_000).max(8_000).optional(),
   speakerIdentitySource: z.enum(['vendor', 'local']).optional(),
   postMeetingBatchEnabled: z.boolean().optional(),
 });

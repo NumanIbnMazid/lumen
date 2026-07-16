@@ -98,6 +98,9 @@ function profile(opts: {
     // ~0.45-0.55, so 0.70 gated the acoustic identity layer off. DER-measured
     // optimum ~0.45 (docs/audits/speaker-diarization-der-findings-2026-07-10.md).
     acousticMatchThreshold: 0.45,
+    // The 20-reader A/B retained more people at this 4 s advance than at 2 s,
+    // while retaining the overlap needed for speaker-boundary evidence.
+    localContextAdvanceMs: 4_000,
     speakerIdentitySource: 'local',
     postMeetingBatchEnabled: false,
   };
@@ -135,7 +138,7 @@ export const DEFAULT_PLAN_REVISIONS: PlanRevision[] = [
       batchAccuracy: 'standard',
       latency: 'speed',
       latencyLocked: true,
-      maxSpeakers: 6,
+      maxSpeakers: 20,
     }),
     effectiveFrom: 0,
     isPublic: false,
@@ -159,7 +162,7 @@ export const DEFAULT_PLAN_REVISIONS: PlanRevision[] = [
       batchAccuracy: 'standard',
       latency: 'balanced',
       latencyLocked: true,
-      maxSpeakers: 8,
+      maxSpeakers: 20,
     }),
     effectiveFrom: 0,
     isPublic: true,
@@ -183,7 +186,7 @@ export const DEFAULT_PLAN_REVISIONS: PlanRevision[] = [
       batchAccuracy: 'enhanced',
       latency: 'accuracy',
       latencyLocked: false,
-      maxSpeakers: 8,
+      maxSpeakers: 20,
     }),
     effectiveFrom: 0,
     isPublic: true,

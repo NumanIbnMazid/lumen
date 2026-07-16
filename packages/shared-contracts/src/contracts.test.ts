@@ -27,6 +27,7 @@ const config: EffectiveManagedConfig = {
   maxSpeakers: 10,
   speakerThreshold: 0.82,
   acousticMatchThreshold: 0.7,
+  localContextAdvanceMs: 4000,
   speakerIdentitySource: 'vendor',
   postMeetingBatchEnabled: false,
 };

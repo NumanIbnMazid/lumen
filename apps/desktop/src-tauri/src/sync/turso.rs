@@ -2404,6 +2404,7 @@ mod remote_credentials_tests {
     #[test]
     fn prefers_lumen_cloud_sync_auth_token_over_supabase_access_jwt() {
         let _g = ENV_LOCK.lock().expect("env test lock");
+        let _session = supabase_auth::test_session_guard();
         supabase_auth::test_reset_session_and_disk();
         std::env::set_var("LUMEN_CLOUD_SYNC_URL", "libsql://example.turso.io");
         std::env::set_var("LUMEN_CLOUD_SYNC_AUTH_TOKEN", "turso-cli-token");
@@ -2419,6 +2420,7 @@ mod remote_credentials_tests {
     #[test]
     fn env_token_without_signin_requires_headless_flag() {
         let _g = ENV_LOCK.lock().expect("env test lock");
+        let _session = supabase_auth::test_session_guard();
         supabase_auth::test_reset_session_and_disk();
         std::env::set_var("LUMEN_CLOUD_SYNC_URL", "libsql://example.turso.io");
         std::env::set_var("LUMEN_CLOUD_SYNC_AUTH_TOKEN", "turso-cli-token");
@@ -2439,6 +2441,7 @@ mod remote_credentials_tests {
     #[test]
     fn falls_back_to_supabase_when_env_token_missing() {
         let _g = ENV_LOCK.lock().expect("env test lock");
+        let _session = supabase_auth::test_session_guard();
         supabase_auth::test_reset_session_and_disk();
         std::env::set_var("LUMEN_CLOUD_SYNC_URL", "libsql://example.turso.io");
         supabase_auth::test_seed_session_with_access_token("only-supabase-jwt");

@@ -215,6 +215,26 @@ dominant hop (shared root cause with LUM-0089 — see its clock-desync analysis)
 - [ ] Steady-state Soniox live lag within ~1.5s of Speechmatics; no recurring multi-second spikes.
 - [ ] Owner live verify.
 
+## Update 2026-07-17 — bounded steady state, but cold-start loss remains release-blocking
+
+A fresh native debug replay through the managed Soniox route (`1987e6e3-…`,
+the public labelled LibriSpeech-derived 15-reader fixture) kept the steady
+transport bounded: queue reduced from 0.8 s to 0.2 s and vendor processing
+stayed 0.2–0.4 s. It also retained exactly two local acoustic people for the
+first two readers, with no provider ghosts.
+
+It nevertheless measured a new explicit failure at the cold boundary:
+`dropped 0.8s` from the relay before the upstream configuration completed.
+Stable-final arrival was still 5.6–6.8 s (the same roughly 4.1 s Soniox
+finality window plus bounded ingress). This is not an acoustic-engine issue.
+
+Do **not** raise `MAX_CONNECTING_QUEUE_BYTES` blindly. The prior five-second
+experiment already showed that draining a cold burst into the vendor socket can
+reduce effective throughput and recreate the long-run stall. The next change
+must introduce an explicit upstream-ready signal plus paced desktop catch-up,
+and it must add a deterministic test that verifies no startup frame is dropped
+without exceeding the existing realtime/backpressure cap.
+
 ## Owner YouTube replay regression (2026-07-14, policy v30)
 
 The exact 135-second `lBVtvOpU80Q` excerpt reproduced the transport failure on

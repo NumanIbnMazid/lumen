@@ -1,0 +1,82 @@
+# Live transcription and speaker verification — 2026-07-17
+
+**Status: In progress; not a release pass.** This run records reproducible,
+real-time desktop-vendor evidence after the speaker-budget and worker-drain
+repairs. It deliberately keeps negative results visible rather than converting
+them into a product claim.
+
+## Test method
+
+1. Download the public CC BY 4.0 LibriSpeech `test-clean` corpus from OpenSLR
+   SLR12 and retain the ignored local manifest described in
+   `labelled-audio-fixture-registry.md`.
+2. Generate 20 distinct reader turns, eight seconds each, into a 16 kHz mono,
+   160 second WAV. The same construction supplies the first 15 turns (120 s)
+   for Soniox because its real-time product limit is 15 speakers.
+3. Start the debug desktop app with `LUMEN_TEST_AUDIO_FILE` set. The dev-only
+   file-as-mic path feeds the normal mixer at wall-clock pace; it does not play
+   audio through the speakers. Disable system-audio capture for every replay.
+4. Change only the dashboard routing policy between runs, record through the
+   desktop UI, inspect Pulse during the run, then inspect the saved SQLite
+   transcript and acoustic telemetry after stopping.
+
+The controlled configuration at the first replay was: local acoustic identity,
+20 maximum speakers, 0.45 acoustic match threshold, `standard` Speechmatics
+accuracy, `speed` transcript latency, and a 4,000 ms local-context advance.
+The signed cache confirms those values; the client was not silently requesting
+Speechmatics enhanced mode.
+
+## Evidence
+
+| Route | Fixture | Speaker result | Caption / transport observation | Verdict |
+|---|---:|---:|---|---|
+| Speechmatics direct | 20 readers / 160 s | 17 durable people; 8 tail fragments unassigned | initial 1.82 s uplink ring drop; first final about 2.2 s behind | Improved from the prior 8-person cap, but **fails** 20/20 recall |
+| Soniox managed relay | 15 readers / 120 s | 13 durable people; 2 tail fragments (3.66 s) unassigned | steady final arrival 5.4–7.7 s; telemetry attributes roughly 4.1 s to vendor finality | **Fails** realtime and 15/15 recall |
+| Soniox managed relay (short repeat, session `1987e6e3…`) | first 34 s of the same labelled 15-reader fixture | exactly 2 durable local speakers for the first two reader turns; 16 rows, no unresolved row and no excess speaker | first cold connection deliberately discarded 0.8 s; thereafter queue 0.8→0.2 s, vendor transport 0.2–0.4 s, and stable finals remained 5.6–6.8 s behind | Confirms clean short-turn precision, but **fails** no-loss startup and realtime-final acceptance |
+
+Both routes avoided a new excess-speaker cascade in these clean sequential
+fixtures. That is a precision improvement, not proof that noisy overlapping
+meetings are solved.
+
+The Soniox short repeat also rules out a safe "make the initial queue larger"
+shortcut. Earlier five-second cold retention caused a hidden WebSocket burst and
+later runaway lag. The replacement must coordinate readiness and paced capture
+at the desktop/relay boundary, with a deterministic no-loss cold-start test;
+it must not trade the first 0.8 s of speech for a multi-second stale backlog.
+
+## Cadence tuning result
+
+The dashboard control is exposed in global and plan technical profiles with
+help text, validation (2,000–8,000 ms), and a global **Use plan defaults**
+reset. A controlled same-fixture A/B tested a 2,000 ms advance against the
+prior 4,000 ms value. It retained **16/20** labelled Speechmatics readers,
+versus **17/20** at 4,000 ms, while adding work. The default and local dashboard
+value are therefore **4,000 ms**. This negative result is retained so the next
+change starts from evidence rather than repeatedly retuning cadence.
+
+This is an evidence-backed cadence change, not an acoustic threshold reduction:
+reducing the 0.45 match threshold would superficially lower counts by merging
+distinct people, exactly the failure this work must avoid.
+
+## Remaining release blockers
+
+- Find and test a new labelled hypothesis for the missing final source turns;
+  cadence alone did not solve the recall failure.
+- Trace and remove the remaining Soniox finality delay, while rendering stable
+  partials as the immediate caption path. Do not trade diarization quality for
+  endpointing without a labelled A/B result.
+- Eliminate the measured 0.8 s Soniox cold-start loss with a readiness-aware,
+  paced transport handoff. A larger unpaced connecting queue was tested and
+  rejected because it caused a later stall.
+- Add an exact long-running stall/recovery relay regression; the present run
+  measures healthy steady state only.
+- Run the existing 4-speaker overlapping VoxConverse fixture and a multilingual
+  labelled fixture after the cardinality gate passes.
+
+## Safety and scope
+
+No vendor key is placed in the desktop app, and no fixture audio is committed
+to Git. The local file-as-mic hook is debug-only. The tests above ran on macOS;
+the shared Rust and TypeScript paths are subject to automated cross-platform
+build/test coverage, but this document does not claim physical Windows or Linux
+desktop execution.

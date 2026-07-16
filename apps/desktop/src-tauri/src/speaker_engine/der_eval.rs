@@ -1895,9 +1895,10 @@ fn headless_session_speaker_correctness() {
     let mut pcm16: Vec<i16> = a[..a_len].iter().copied().map(to_i16).collect();
     pcm16.extend(other[b_beg..b_end].iter().copied().map(to_i16));
 
-    let buffer = Arc::new(LiveTranscriptBuffer::with_threshold(
+    let buffer = Arc::new(LiveTranscriptBuffer::with_settings(
         "harness".into(),
         gates::MIN_ACOUSTIC_COSINE_FOR_MATCH,
+        crate::live_transcript_buffer::DEFAULT_LOCAL_CONTEXT_ADVANCE_MS,
     ));
     let tap = Arc::new(TurnAudioTap::new(16_000, 120));
     let sender = spawn_embedding_worker(Arc::downgrade(&buffer), Arc::clone(&tap));
@@ -1981,9 +1982,10 @@ fn run_headless_session(
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    let buffer = Arc::new(LiveTranscriptBuffer::with_threshold(
+    let buffer = Arc::new(LiveTranscriptBuffer::with_settings(
         "harness".into(),
         gates::MIN_ACOUSTIC_COSINE_FOR_MATCH,
+        crate::live_transcript_buffer::DEFAULT_LOCAL_CONTEXT_ADVANCE_MS,
     ));
     let tap = Arc::new(TurnAudioTap::new(16_000, 120));
     let sender = spawn_embedding_worker(Arc::downgrade(&buffer), Arc::clone(&tap));
@@ -2055,9 +2057,10 @@ fn captured_live_local_first_replay() {
         .map(|sample| (sample.clamp(-1.0, 1.0) * 32_767.0) as i16)
         .collect();
 
-    let buffer = Arc::new(LiveTranscriptBuffer::with_threshold(
+    let buffer = Arc::new(LiveTranscriptBuffer::with_settings(
         "captured-live-replay".into(),
         gates::MIN_ACOUSTIC_COSINE_FOR_MATCH,
+        crate::live_transcript_buffer::DEFAULT_LOCAL_CONTEXT_ADVANCE_MS,
     ));
     buffer.set_local_first(true);
     let tap = Arc::new(TurnAudioTap::new(16_000, 180));

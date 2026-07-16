@@ -379,6 +379,18 @@ pub fn stop_recording(
                 );
             }
 
+            // Once ASR has stopped producing finals, wait for the independent
+            // acoustic queue before taking the durable transcript snapshot. This
+            // prevents stop from discarding already-computed speaker windows and
+            // leaving whole spans permanently in "Identifying…".
+            const ACOUSTIC_DRAIN_TIMEOUT: Duration = Duration::from_secs(45);
+            if !live_transcript.drain_embedding_pipeline(ACOUSTIC_DRAIN_TIMEOUT) {
+                log::warn!(
+                    "Acoustic speaker drain did not complete within {:?} for meeting {meeting_id}; persisting available evidence",
+                    ACOUSTIC_DRAIN_TIMEOUT
+                );
+            }
+
             if let Err(e) = db_clone.flush_live_transcript_buffer(&meeting_id, &live_transcript) {
                 log::warn!("[lumen] flush_live_transcript_buffer failed: {e}");
             }
