@@ -24,12 +24,16 @@ Full grounded design (seams, options, cost discipline):
    ships. Exercises the real pipeline with the mic swapped for a file. *(Touches
    `audio/mic.rs`/`mod.rs` — owner's audio lane; land behind the gate, tests green.)*
 2. **Run against the local managed API without borrowing a human session** — a
-   debug-build-only, process-local `LUMEN_TEST_API_TOKEN` may seed a local-dev
-   API session. It is neither a vendor credential nor an entitlement override:
-   the API still mints the short-lived vendor ticket, enforces its configured
-   routing and quota, and keeps master vendor keys server-side. The hook must
-   not compile into release, must never persist or log the token, and is only
-   used with the local development API's documented static test token.
+   debug-build-only, process-local `LUMEN_TEST_API_TOKEN` plus
+   `LUMEN_TEST_API_USER_ID` may seed a local-dev session. The API maps the
+   non-admin token only when its separate server-only
+   `LUMEN_DEV_LIVE_TEST_USER_ID` names an existing UUID-backed local user.
+   `LUMEN_TEST_DATA_DIR` keeps the replay's SQLite DB, recordings, settings,
+   entitlement cache, and usage outbox separate. It is neither a vendor
+   credential nor an entitlement override: the API still mints the short-lived
+   vendor ticket, enforces the user's real routing and quota, and keeps master
+   vendor keys server-side. The hook must not compile into release, persist,
+   read, delete, or log any human credential.
 3. **Vendor A/B benchmark** — set vendor → run clip → capture transcript + diarization
    → switch vendor → re-run → compare WER/DER/latency/cost. Add a vendor-STT stage to
    the benchmark. Short clips only (billing).
@@ -50,11 +54,13 @@ must be impossible in release. BYOK (option 1) avoids this and is preferred.
       unit-tested headlessly against a committed `.qa-fixtures` clip. **Usage:**
       `LUMEN_TEST_AUDIO_FILE=.qa-fixtures/audio/<clip>.wav` on a debug build → the session runs from the
       file instead of the mic.
-- [x] **Enabler 2 — debug-only local API session.** A process-local
-      `LUMEN_TEST_API_TOKEN` now seeds an in-memory debug session for the local
-      API only; it refuses to replace a real session and never persists, logs,
-      or compiles into a release build. It is not a vendor key or entitlement
-      bypass.
+- [x] **Enabler 2 — debug-only local API session.** A process-local token and
+      explicit UUID-backed test user seed an in-memory debug session. A debug
+      replay bypasses all persisted-auth/keychain reads, writes, and deletes,
+      and `LUMEN_TEST_DATA_DIR` separates replay data from the human profile.
+      The API regression claims a normal trial and verifies a usable
+      entitlement; the hook never persists/logs credentials and does not
+      compile into release.
 - [x] Both supported vendors exercised live via the managed local API. The
       labelled desktop replay rendered and persisted transcript + diarization
       through Speechmatics and the Soniox relay.
@@ -92,6 +98,18 @@ relay reconnect / uplink stall. Split the harness accordingly:
   bounded by short replays. Remaining harness work is a repeatable scripted
   two-vendor score comparison and a fault-injection relay repro; neither is
   needed to validate the live route itself.
+
+- 2026-07-17 — Corrected two fresh-preflight harness defects. The old dashboard
+  `tok-admin` identity is deliberately non-persistable, so it cannot create
+  Postgres-backed trial/session rows and produced a safe 500 rather than a
+  caption. The dedicated replay token now requires an operator-selected
+  existing UUID user and follows the normal entitlement/foreign-key path; API
+  tests prove a trial claim yields a usable entitlement. The desktop now also
+  prevents the shared macOS keychain from restoring, overwriting, or deleting a
+  human session during a replay and isolates its local state under an explicit
+  debug-only data root. The final macOS accessibility bridge did not enumerate
+  the OS-launched isolated window, so no new vendor audio was sent in that
+  attempt; the API and native build checks passed.
 
 - 2026-07-14 — Added an official-source fixture registry at
   `docs/project/testing/labelled-audio-fixture-registry.md`. The first

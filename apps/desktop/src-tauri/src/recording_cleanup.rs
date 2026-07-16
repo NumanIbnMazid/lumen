@@ -25,8 +25,7 @@ fn safe_meeting_tmp_prefix(meeting_id: &str) -> String {
 }
 
 fn tmp_decrypt_dir() -> PathBuf {
-    let base = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    base.join(".lumen").join("tmp")
+    crate::runtime_paths::lumen_data_dir().join("tmp")
 }
 
 /// Removes decrypted `{meeting}_{uuid}.wav` scratch files under `~/.lumen/tmp/`.
@@ -62,10 +61,7 @@ fn tmp_decrypt_matches(name: &str, prefix: &str) -> bool {
 }
 
 fn default_recordings_home_subdir() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".lumen")
-        .join("recordings")
+    crate::runtime_paths::lumen_data_dir().join("recordings")
 }
 
 /// Deletes encrypted audio files listed in the DB and removes `<recordings-root>/<meeting_id>/` for

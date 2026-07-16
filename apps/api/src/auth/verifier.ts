@@ -15,6 +15,20 @@ export interface AuthVerifier {
   verify(bearerToken: string): Promise<AuthedUser | null>;
 }
 
+/** Non-admin token used only by a configured local live-replay harness. */
+export const DEV_LIVE_TEST_TOKEN = 'tok-live-test';
+
+function configuredDevLiveTestUserId(): string | null {
+  const userId = process.env.LUMEN_DEV_LIVE_TEST_USER_ID?.trim();
+  // Local Postgres mirrors Supabase's UUID foreign keys. Never map the replay
+  // token to a made-up id: doing so turns a normal trial/session failure into a
+  // misleading runtime 500 instead of leaving the harness explicitly unready.
+  return userId &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(userId)
+    ? userId
+    : null;
+}
+
 /** Static verifier for tests/dev: maps opaque tokens to users. */
 export class StaticAuthVerifier implements AuthVerifier {
   constructor(private readonly tokens: ReadonlyMap<string, AuthedUser>) {}
@@ -45,11 +59,16 @@ export class CompositeAuthVerifier implements AuthVerifier {
 /** Opaque bearer tokens for local dev + Vitest (dashboard admin, sample users). */
 export function devStaticAuthTokens(): Map<string, AuthedUser> {
   const adminToken = process.env.LUMEN_DEV_ADMIN_TOKEN?.trim() || 'tok-admin';
-  return new Map([
+  const tokens = new Map([
     [adminToken, { userId: 'admin_user', isAdmin: true }],
     ['tok-pro', { userId: 'pro_user', isAdmin: false }],
     ['tok-free', { userId: 'free_user', isAdmin: false }],
   ]);
+  const liveTestUserId = configuredDevLiveTestUserId();
+  if (liveTestUserId) {
+    tokens.set(DEV_LIVE_TEST_TOKEN, { userId: liveTestUserId, isAdmin: false });
+  }
+  return tokens;
 }
 
 export function buildAuthVerifier(

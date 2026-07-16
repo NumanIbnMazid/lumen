@@ -150,10 +150,7 @@ pub fn notify_usage_display_changed() {
 }
 
 fn outbox_path() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home)
-        .join(".lumen")
-        .join("usage_outbox.jsonl")
+    crate::runtime_paths::lumen_data_dir().join("usage_outbox.jsonl")
 }
 
 pub fn queue_event(event: UsageEventRow) -> Result<(), String> {

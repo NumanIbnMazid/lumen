@@ -19,8 +19,7 @@ struct CacheFile {
 }
 
 pub fn cache_path() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".lumen").join(CACHE_FILE)
+    crate::runtime_paths::lumen_data_dir().join(CACHE_FILE)
 }
 
 fn sort_value(v: &Value) -> Value {

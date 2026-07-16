@@ -4,7 +4,7 @@ import type { Subscription, UsageEvent } from '@lumen/shared-contracts';
 import { SignedConfig, SignedEntitlement } from '@lumen/shared-contracts';
 import { describe, expect, it } from 'vitest';
 import { type AppDeps, createApp } from './app.js';
-import { StaticAuthVerifier } from './auth/verifier.js';
+import { DEV_LIVE_TEST_TOKEN, StaticAuthVerifier } from './auth/verifier.js';
 import type { PaddleBillingApi } from './billing/paddle-api.js';
 import { generateSignerKeys, verifyPayload } from './crypto/signing.js';
 import { InMemoryStore } from './db/memory.js';
@@ -17,6 +17,7 @@ import { FakeSpeechmaticsMinter } from './providers/speechmatics.js';
 
 const NOW = 1_700_000_000_000;
 const PADDLE_SECRET = 'test_paddle_webhook_secret';
+const LIVE_TEST_USER_ID = '8f970184-3d42-4c5d-8e1a-6c5c1526e175';
 
 function env(): ApiEnv {
   return {
@@ -146,6 +147,7 @@ function makeDeps(): AppDeps {
       ['tok-pro', { userId: 'pro_user', isAdmin: false }],
       ['tok-free', { userId: 'free_user', isAdmin: false }],
       ['tok-admin', { userId: 'admin_user', isAdmin: true }],
+      [DEV_LIVE_TEST_TOKEN, { userId: LIVE_TEST_USER_ID, isAdmin: false }],
     ])
   );
   store.seedSubscription(proSubscription('pro_user'));
@@ -439,6 +441,22 @@ describe('/me/entitlements', () => {
     expect(env.payload.planSlug).toBe('none');
     expect(env.payload.minutesRemaining).toBe(0);
     expect(env.payload.features.aiAssistant).toBe(false);
+  });
+
+  it('lets the UUID-backed local replay principal claim and use a normal trial', async () => {
+    const app = createApp(makeDeps());
+    const claim = await app.request(
+      '/trial/claim',
+      json({ deviceFingerprint: 'desktop-live-replay-test-device' }, DEV_LIVE_TEST_TOKEN)
+    );
+    expect(claim.status).toBe(200);
+
+    const entitlement = SignedEntitlement.parse(
+      await (await app.request('/me/entitlements', auth(DEV_LIVE_TEST_TOKEN))).json()
+    );
+    expect(entitlement.payload.userId).toBe(LIVE_TEST_USER_ID);
+    expect(entitlement.payload.status).toBe('trialing');
+    expect(entitlement.payload.minutesRemaining).toBeGreaterThan(0);
   });
 
   it('rejects suspended app users before returning entitlements', async () => {
