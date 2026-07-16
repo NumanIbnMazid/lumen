@@ -306,9 +306,7 @@ export function partialCrossesSpeakerBoundary(
   finalizedSpeaker: string | undefined,
   provisionalSpeaker: string | undefined
 ): boolean {
-  return Boolean(
-    finalizedSpeaker && provisionalSpeaker && finalizedSpeaker !== provisionalSpeaker
-  );
+  return Boolean(finalizedSpeaker && provisionalSpeaker && finalizedSpeaker !== provisionalSpeaker);
 }
 
 /**
