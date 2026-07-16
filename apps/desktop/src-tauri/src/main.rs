@@ -87,6 +87,14 @@ use transcription::TranscriptionHandle;
 /// Same identifier as `tauri.conf.json` -> `identifier` (used for log dirs).
 const APP_IDENTIFIER: &str = "app.lumen.desktop";
 
+/// The isolated file-as-mic harness is allowed to use the local control plane,
+/// but never the user's remote library. Keeping this decision in one helper
+/// prevents a future startup path from accidentally re-enabling sync during a
+/// labelled vendor replay.
+fn cloud_library_sync_enabled(isolated_debug_replay: bool) -> bool {
+    !isolated_debug_replay
+}
+
 /// Writes one line to `%LOCALAPPDATA%/<identifier>/logs/bootstrap.log` (Windows) or the
 /// equivalent on other OSes. Runs before `tauri_plugin_log` so installs still get a trail
 /// when early startup fails (release builds use `windows_subsystem = "windows"`,
@@ -249,6 +257,12 @@ fn main() {
         .manage(Arc::new(RecordingHandle::new()))
         .manage(Arc::new(TranscriptionHandle::new()))
         .setup(|app| {
+            // A file-as-mic replay still uses the real local control-plane API,
+            // but it must not sync a human/test account's remote library into
+            // its temporary database. Those voice profiles change acoustic
+            // scoring and invalidate labelled-fixture results.
+            let isolated_debug_replay =
+                crate::sync::supabase_auth::isolated_debug_replay_active();
             let db = match DbHandle::open() {
                 Ok(d) => d,
                 Err(e) => {
@@ -286,7 +300,9 @@ fn main() {
             let db = Arc::new(db);
             crate::sync::push_tick::hydrate_last_successful_sync_from_db(db.as_ref());
 
-            if crate::sync::supabase_auth::is_supabase_env_configured() {
+            if crate::sync::supabase_auth::is_supabase_env_configured()
+                && cloud_library_sync_enabled(isolated_debug_replay)
+            {
                 match tauri::async_runtime::block_on(
                     crate::sync::supabase_auth::restore_session_from_disk(),
                 ) {
@@ -329,7 +345,13 @@ fn main() {
                 });
             }
 
-            crate::sync::push_tick::spawn_background_worker(db.clone());
+            if cloud_library_sync_enabled(isolated_debug_replay) {
+                crate::sync::push_tick::spawn_background_worker(db.clone());
+            } else {
+                log::info!(
+                    "[lumen] debug live replay: cloud library sync disabled; control-plane entitlement and usage remain enabled"
+                );
+            }
             app.manage(db.clone());
             crate::ipc::settings::register_settings_sync_emitter(app.handle().clone());
             crate::sync::register_cloud_sync_emitter(app.handle().clone());
@@ -362,7 +384,9 @@ fn main() {
 
             if crate::sync::supabase_auth::is_supabase_env_configured() {
                 crate::ipc::supabase_auth::emit_supabase_auth_changed(app.handle());
-                if crate::sync::supabase_auth::session_user_id().is_some() {
+                if crate::sync::supabase_auth::session_user_id().is_some()
+                    && cloud_library_sync_enabled(isolated_debug_replay)
+                {
                     crate::sync::notifier::pulse_local_change();
                 }
             }
@@ -568,4 +592,15 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod replay_isolation_tests {
+    use super::cloud_library_sync_enabled;
+
+    #[test]
+    fn isolated_replay_never_starts_cloud_library_sync() {
+        assert!(!cloud_library_sync_enabled(true));
+        assert!(cloud_library_sync_enabled(false));
+    }
 }

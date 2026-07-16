@@ -150,6 +150,7 @@ count alone is not an acceptable tuning gate.
 - [x] `cargo test speaker_engine::tests -- --nocapture`
 - [x] `cargo test live_transcript_buffer::tests -- --nocapture`
 - [x] `cargo check`
+- [x] `cargo test audio_clock_schedules_contexts_before_a_late_cross_speaker_final -- --test-threads=1` — a 13.2 s late first final now has independent 4/8/12 s local contexts instead of collapsing two rapid turns into one first observation.
 - [x] `cargo test live_transcript_buffer::tests` — 19 passed, including rolling-window backfill of five vendor fragments onto three local owners.
 - [x] `cargo test speaker_engine::embedding_worker::worker_tests` — 6 passed after removing the ineffective provider-boundary experiment.
 - [x] `cargo test -p lumen speaker_engine::der_eval::gate_tests -- --nocapture` — 7 passed after adding ignored-eval turn tracing.
@@ -183,6 +184,17 @@ The new sparse 1-obs/1-obs merge path was adversarially audited for the owner-cr
 Added engine-level regression tests locking these invariants at the new cell: `sparse_single_obs_never_overrides_a_manual_identity` (same-voice folds anonymous into manual, name kept) and `sparse_single_obs_distinct_voice_never_touches_a_manual_identity` (different voice never merges into a manual identity). Full `speaker_engine` (127) + `live_transcript_buffer` (17) + `transcription::soniox` (2) suites green; `cargo fmt --check`, `cargo check`, API `tsc`/relay tests/biome all clean.
 
 ## Notes / updates
+
+- 2026-07-17 — A clean isolated 20-reader Speechmatics replay retained 16
+  durable speakers with only one 560 ms explicitly unattributed gap and no
+  phantom excess. It also exposed the remaining initial-boundary mechanism:
+  the first vendor final spanned 0–13.2 s across the intended 8 s speaker
+  change. Local diarization previously woke only when that final arrived, so
+  its first 8 s acoustic context began after the outgoing voice had already
+  been partly lost. The live path now advances 4 s local contexts directly
+  from the audio clock, while provider finals remain text events and only fill
+  a scheduler gap. The focused regression, buffer suite, and `cargo check`
+  pass; the next native replay is the acceptance test.
 
 - 2026-07-17 — Database inspection of the post-budget 20-reader Speechmatics
   replay isolates the remaining tail defect: the last source turn has valid

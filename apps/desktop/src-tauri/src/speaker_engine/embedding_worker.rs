@@ -267,6 +267,39 @@ const JOB_QUEUE_CAP: usize = 64;
 /// would otherwise erase.
 const LOCAL_CONTEXT_MS: i64 = 8_000;
 
+/// The audio-clock scheduler only enqueues at the session's configured cadence
+/// (normally 4 s). Polling is deliberately lightweight: the expensive work is
+/// still bounded by the worker's job queue and happens off the capture thread.
+const LOCAL_CONTEXT_SCHEDULER_POLL: Duration = Duration::from_millis(50);
+
+/// Produces evenly spaced local acoustic context endpoints from the audio
+/// stream clock. Vendor finals are deliberately not part of this clock: they
+/// can arrive late and span a speaker handoff.
+#[derive(Debug, Clone)]
+struct LocalContextClock {
+    advance_ms: i64,
+    next_end_ms: i64,
+}
+
+impl LocalContextClock {
+    fn new(advance_ms: i64) -> Self {
+        let advance_ms = advance_ms.max(1);
+        Self {
+            advance_ms,
+            next_end_ms: advance_ms,
+        }
+    }
+
+    fn due_through(&mut self, stream_end_ms: i64) -> Vec<i64> {
+        let mut due = Vec::new();
+        while self.next_end_ms <= stream_end_ms {
+            due.push(self.next_end_ms);
+            self.next_end_ms = self.next_end_ms.saturating_add(self.advance_ms);
+        }
+        due
+    }
+}
+
 /// Handle stored on the live buffer; `try_send` so the transcript hot path
 /// can never block on embedding backpressure.
 #[derive(Clone)]
@@ -379,6 +412,45 @@ pub fn spawn_embedding_worker(
             log::warn!("[speaker-embedder] failed to spawn worker thread: {e}");
         });
     handle
+}
+
+/// Schedule local-first acoustic contexts directly from audio supplied to the
+/// STT stream. This closes the live gap where a vendor's first final arrives
+/// only after a rapid speaker change: prior code had no acoustic window for
+/// the outgoing speaker, so both turns were attributed to the incoming voice.
+///
+/// The scheduler is started only by the live audio path, after the buffer has
+/// attached its worker sender. It holds no strong buffer reference, so it exits
+/// automatically with the recording and does not affect offline/evaluation
+/// callers that construct an embedding worker directly.
+pub fn spawn_local_context_scheduler(buffer: Weak<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>) {
+    let Some(live_buffer) = buffer.upgrade() else {
+        return;
+    };
+    if !live_buffer.local_first() {
+        return;
+    }
+    let cadence_ms = live_buffer.local_context_advance_ms();
+    drop(live_buffer);
+
+    if let Err(e) = std::thread::Builder::new()
+        .name("lumen-local-speaker-clock".into())
+        .spawn(move || {
+            let mut clock = LocalContextClock::new(cadence_ms);
+            loop {
+                let stream_end_ms = tap.stream_end_ms();
+                for context_end_ms in clock.due_through(stream_end_ms) {
+                    let Some(live_buffer) = buffer.upgrade() else {
+                        return;
+                    };
+                    let _ = live_buffer.enqueue_local_context_at(context_end_ms);
+                }
+                std::thread::sleep(LOCAL_CONTEXT_SCHEDULER_POLL);
+            }
+        })
+    {
+        log::warn!("[speaker-embedder] local context scheduler did not start: {e}");
+    }
 }
 
 fn worker_loop(
@@ -747,8 +819,21 @@ mod worker_tests {
 
     use super::{
         dominant_range, receive_next_work, AcousticEngineStatus, EmbeddingJobSender,
-        EmbeddingWorkerMessage, PriorityEmbeddingWorkerMessage, TurnJob, WorkerInput,
+        EmbeddingWorkerMessage, LocalContextClock, PriorityEmbeddingWorkerMessage, TurnJob,
+        WorkerInput,
     };
+
+    #[test]
+    fn audio_clock_schedules_contexts_before_a_late_cross_speaker_final() {
+        let mut clock = LocalContextClock::new(4_000);
+        // Speechmatics can first finalize a broad 13.2 s span after a rapid
+        // 8 s handoff. The outgoing speaker needs independent windows at 4,
+        // 8, and 12 s; scheduling only that final is the 16/20 regression.
+        assert_eq!(clock.due_through(3_999), Vec::<i64>::new());
+        assert_eq!(clock.due_through(13_200), vec![4_000, 8_000, 12_000]);
+        assert_eq!(clock.due_through(15_999), Vec::<i64>::new());
+        assert_eq!(clock.due_through(16_000), vec![16_000]);
+    }
 
     #[test]
     fn final_drain_barrier_waits_for_preceding_jobs() {

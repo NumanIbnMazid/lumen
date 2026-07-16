@@ -297,6 +297,24 @@ fn debug_replay_requested() -> bool {
     )
 }
 
+/// True only for the explicitly isolated debug live-replay process.
+///
+/// The replay needs a real bearer for the local control plane so it exercises
+/// entitlements, quota, routing, vendor provisioning, and usage. It must not
+/// pull or push a person's cloud library: imported voice profiles contaminate
+/// labelled-fixture scoring and can change acoustic consolidation. Release
+/// builds always return `false`.
+pub fn isolated_debug_replay_active() -> bool {
+    #[cfg(debug_assertions)]
+    {
+        return debug_replay_requested();
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
+}
+
 #[cfg(debug_assertions)]
 fn debug_api_session(token: &str, user_id: &str, now_unix: i64) -> Option<SupabaseSession> {
     let token = token.trim();

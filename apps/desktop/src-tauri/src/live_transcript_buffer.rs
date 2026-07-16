@@ -180,6 +180,14 @@ impl LiveTranscriptBuffer {
         self.local_first.load(Ordering::Relaxed)
     }
 
+    /// Session-frozen interval for the audio-clock local-context scheduler.
+    /// This intentionally does not consult the managed config again: a route or
+    /// dashboard edit mid-recording must not change which acoustic evidence was
+    /// sampled for this meeting.
+    pub(crate) fn local_context_advance_ms(&self) -> i64 {
+        self.local_context_advance_ms
+    }
+
     /// Re-point a committed text final onto the local speaker timeline
     /// (LUM-0073a2): attribute it to the local cluster with max time-overlap of
     /// its span, independent of the vendor's diarization label. Returns that
@@ -286,6 +294,35 @@ impl LiveTranscriptBuffer {
             .embedding_jobs
             .write()
             .unwrap_or_else(|e| e.into_inner()) = Some(sender);
+    }
+
+    /// Queue one local acoustic context from the STT audio clock, independent
+    /// of when a vendor emits a final. A provider may hold its first final
+    /// until it spans two people; using that final as the only wake-up then
+    /// leaves the outgoing speaker with no local evidence and merges the two
+    /// turns in the persisted transcript.
+    pub(crate) fn enqueue_local_context_at(&self, end_ms: i64) -> bool {
+        if !self.local_first() || end_ms <= 0 {
+            return false;
+        }
+        let sender = self
+            .embedding_jobs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(sender) = sender else {
+            return false;
+        };
+        if !self.claim_local_context_end(end_ms) {
+            return false;
+        }
+        sender.enqueue(crate::speaker_engine::embedding_worker::TurnJob {
+            label: String::new(),
+            segment_id: String::new(),
+            start_ms: end_ms.saturating_sub(MIN_EMBED_TURN_MS),
+            end_ms,
+        });
+        true
     }
 
     /// Complete local acoustic attribution before the recording snapshot is
@@ -424,11 +461,6 @@ impl LiveTranscriptBuffer {
         // provisional live-caption label until acoustic evidence lands, but it
         // must never seed local cluster identity.
         let local_first = self.local_first();
-        let should_enqueue = if local_first {
-            self.claim_local_context_end(end_ms)
-        } else {
-            end_ms.saturating_sub(start_ms) >= MIN_EMBED_TURN_MS
-        };
         let mut segments = self.segments.write().expect("segments lock poisoned");
         segments.push_back(row.clone());
         while segments.len() > MAX_SEGMENTS_IN_MEMORY {
@@ -440,7 +472,9 @@ impl LiveTranscriptBuffer {
         // otherwise finish its rolling window before this row exists, leaving
         // an isolated first/last speaker span unassigned until another provider
         // final happens to arrive.
-        if should_enqueue {
+        if local_first {
+            let _ = self.enqueue_local_context_at(end_ms);
+        } else if end_ms.saturating_sub(start_ms) >= MIN_EMBED_TURN_MS {
             if let Some(sender) = self
                 .embedding_jobs
                 .read()
