@@ -29,11 +29,13 @@ Full grounded design (seams, options, cost discipline):
    non-admin token only when its separate server-only
    `LUMEN_DEV_LIVE_TEST_USER_ID` names an existing UUID-backed local user.
    `LUMEN_TEST_DATA_DIR` keeps the replay's SQLite DB, recordings, settings,
-   entitlement cache, and usage outbox separate. It is neither a vendor
-   credential nor an entitlement override: the API still mints the short-lived
-   vendor ticket, enforces the user's real routing and quota, and keeps master
-   vendor keys server-side. The hook must not compile into release, persist,
-   read, delete, or log any human credential.
+   entitlement cache, and usage outbox separate. Its matching
+   `LUMEN_TEST_API_URL` wins over a checkout's desktop `.env` address only when
+   all replay guards are present. It is neither a vendor credential nor an
+   entitlement override: the API still mints the short-lived vendor ticket,
+   enforces the user's real routing and quota, and keeps master vendor keys
+   server-side. The hook must not compile into release, persist, read, delete,
+   or log any human credential.
 3. **Vendor A/B benchmark** — set vendor → run clip → capture transcript + diarization
    → switch vendor → re-run → compare WER/DER/latency/cost. Add a vendor-STT stage to
    the benchmark. Short clips only (billing).
@@ -107,9 +109,18 @@ relay reconnect / uplink stall. Split the harness accordingly:
   tests prove a trial claim yields a usable entitlement. The desktop now also
   prevents the shared macOS keychain from restoring, overwriting, or deleting a
   human session during a replay and isolates its local state under an explicit
-  debug-only data root. The final macOS accessibility bridge did not enumerate
-  the OS-launched isolated window, so no new vendor audio was sent in that
-  attempt; the API and native build checks passed.
+  debug-only data root. A fresh native Speechmatics replay subsequently opened
+  with zero local meetings and voice profiles before recording, then completed
+  without importing human voices. It is valid diagnostic evidence, not yet a
+  passing speaker-recall score.
+
+- 2026-07-17 — A native high-cardinality replay found an additional isolation
+  breach before accepting its score: the temporary local database could still
+  run normal cloud-library sync and import enrolled voices. That contaminates
+  an anonymous labelled fixture and can change acoustic consolidation. Explicit
+  debug replays now keep real control-plane entitlement, quota, routing, vendor
+  provisioning, and usage paths while disabling only cloud-library pull/push.
+  Every scored replay must also use a fresh `LUMEN_TEST_DATA_DIR`.
 
 - 2026-07-14 — Added an official-source fixture registry at
   `docs/project/testing/labelled-audio-fixture-registry.md`. The first

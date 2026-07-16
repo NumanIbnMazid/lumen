@@ -38,6 +38,16 @@ pub(crate) fn resolved_turso_auth_token() -> Option<String> {
 /// Supabase access JWT from [`super::supabase_auth`] after refresh — so you can stay signed in for
 /// `user.id` / sync cursors while Turso still accepts a CLI-issued token without JWKS bridging.
 pub fn remote_credentials() -> Option<(String, String)> {
+    // A file-as-mic live replay uses a real control-plane bearer to exercise
+    // entitlements, quota, routing, vendor provisioning, and usage. It must
+    // never use that bearer to pull or push the user's Turso library: remote
+    // voice profiles would pre-enrol the fixture and invalidate labelled
+    // speaker-recall measurements. This is debug-only and requires the full
+    // explicit replay opt-in; release builds always keep remote sync enabled.
+    if crate::sync::supabase_auth::isolated_debug_replay_active() {
+        return None;
+    }
+
     let url = std::env::var("LUMEN_CLOUD_SYNC_URL").ok()?;
     let url = url.trim();
     if url.is_empty() {
@@ -2448,6 +2458,35 @@ mod remote_credentials_tests {
         let (_, token) = remote_credentials().expect("remote_credentials");
         assert_eq!(token, "only-supabase-jwt");
         std::env::remove_var("LUMEN_CLOUD_SYNC_URL");
+        supabase_auth::test_reset_session_and_disk();
+    }
+
+    #[test]
+    fn isolated_debug_replay_never_exposes_remote_credentials() {
+        let _g = ENV_LOCK.lock().expect("env test lock");
+        let _session = supabase_auth::test_session_guard();
+        supabase_auth::test_reset_session_and_disk();
+        std::env::set_var("LUMEN_CLOUD_SYNC_URL", "libsql://example.turso.io");
+        std::env::set_var("LUMEN_CLOUD_SYNC_AUTH_TOKEN", "turso-cli-token");
+        std::env::set_var("LUMEN_CLOUD_SYNC_HEADLESS", "1");
+        std::env::set_var("LUMEN_TEST_DATA_DIR", "/tmp/lumen-live-replay-test");
+        std::env::set_var("LUMEN_TEST_API_TOKEN", "test-control-plane-token");
+        std::env::set_var(
+            "LUMEN_TEST_API_USER_ID",
+            "00000000-0000-0000-0000-000000000001",
+        );
+
+        assert!(
+            remote_credentials().is_none(),
+            "an isolated replay must be unable to connect to Turso even when a sync token exists"
+        );
+
+        std::env::remove_var("LUMEN_CLOUD_SYNC_URL");
+        std::env::remove_var("LUMEN_CLOUD_SYNC_AUTH_TOKEN");
+        std::env::remove_var("LUMEN_CLOUD_SYNC_HEADLESS");
+        std::env::remove_var("LUMEN_TEST_DATA_DIR");
+        std::env::remove_var("LUMEN_TEST_API_TOKEN");
+        std::env::remove_var("LUMEN_TEST_API_USER_ID");
         supabase_auth::test_reset_session_and_disk();
     }
 

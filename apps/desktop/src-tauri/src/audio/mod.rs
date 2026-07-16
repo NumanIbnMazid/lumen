@@ -267,9 +267,18 @@ impl RecordingHandle {
         live_transcript.attach_turn_tap(Arc::clone(&turn_tap));
         let embedding_sender = crate::speaker_engine::embedding_worker::spawn_embedding_worker(
             Arc::downgrade(&live_transcript),
-            turn_tap,
+            Arc::clone(&turn_tap),
         );
         live_transcript.attach_embedding_pipeline(embedding_sender);
+        // Do not wait for a vendor final to wake local diarization. A provider
+        // can hold a broad final across a rapid speaker change; the audio-clock
+        // scheduler preserves acoustic evidence for both sides of that handoff.
+        if local_first {
+            crate::speaker_engine::embedding_worker::spawn_local_context_scheduler(
+                Arc::downgrade(&live_transcript),
+                turn_tap,
+            );
+        }
 
         *guard = Some(ActiveRecording {
             meeting_id,

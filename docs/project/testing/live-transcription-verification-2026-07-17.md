@@ -35,7 +35,8 @@ Speechmatics enhanced mode.
 | Soniox managed relay (short repeat, session `1987e6e3…`) | first 34 s of the same labelled 15-reader fixture | exactly 2 durable local speakers for the first two reader turns; 16 rows, no unresolved row and no excess speaker | first cold connection deliberately discarded 0.8 s; thereafter queue 0.8→0.2 s, vendor transport 0.2–0.4 s, and stable finals remained 5.6–6.8 s behind | Confirms clean short-turn precision, but **fails** no-loss startup and realtime-final acceptance |
 | Speechmatics direct (threshold experiment, session `54449ee2…`) | 20 readers / 160 s | 16 durable people; 4 rows unresolved; no excess identity in Pulse | A temporary 0.60 acoustic floor was tested because offline exact-audio clustering reaches 15/15 at that value. It regressed the prior 17/20 live result, so the override was removed and the dashboard remains at 0.45. | **Rejected** — do not tune the default from offline count alone |
 | Soniox managed relay (readiness handoff, session `9a12ffcc…`, routing v46) | 15 readers / 120 s | 13 durable people; 1 tiny final fragment unresolved; 60 rows through 120.18 s; no excess identity | explicit `ready` after upstream config, bounded 4 s desktop retention, 1.2× paced release, and post-stop receive drain held queue at 0.0–0.1 s with **0.0 s dropped**. Stable-final arrival remained about 4.8–6.7 s behind because Soniox retained ~4.1 s provisional finality. | **Transport pass; speaker-recall/finality still fail** |
-| Harness entitlement + isolation preflight | 20-reader fixture armed, no vendor audio sent | corrected UUID-backed replay principal returned an active local test-plan entitlement; the debug bundle opened a fresh temporary replay DB | debug mode now bypasses persisted-auth/keychain reads, writes, and deletes, and redirects settings/recordings/cache/outbox to `LUMEN_TEST_DATA_DIR`; macOS accessibility did not enumerate the OS-launched isolated window, so capture was not started | **Harness security pass; native replay deferred** pending desktop-automation attachment |
+| Speechmatics direct (fresh isolated replay) | 20 readers / 160 s | 16 durable local people; one 560 ms unattributed gap; no imported voice profiles and no phantom excess | a 2.7 s cold uplink trim preceded a broad first final covering 0–13.2 s; direct final arrival thereafter was about 2.0 s | **Fail, diagnostic accepted** — under-recall is real, and the late first final crosses the 8 s handoff |
+| Harness entitlement + isolation preflight | 20-reader fixture armed, then completed by the isolated Speechmatics row above | corrected UUID-backed replay principal returned an active local test-plan entitlement; the debug bundle opened a fresh temporary replay DB | debug mode bypasses persisted-auth/keychain reads, writes, and deletes, redirects settings/recordings/cache/outbox to `LUMEN_TEST_DATA_DIR`, disables cloud-library pull/push, and requires `LUMEN_TEST_API_URL` to avoid a checkout `.env` cloud address | **Harness security pass; clean replay complete** |
 
 Both routes avoided a new excess-speaker cascade in these clean sequential
 fixtures. That is a precision improvement, not proof that noisy overlapping
@@ -63,8 +64,9 @@ distinct people, exactly the failure this work must avoid.
 
 ## Remaining release blockers
 
-- Find and test a new labelled hypothesis for the missing final source turns;
-  cadence alone did not solve the recall failure.
+- Repeat the labelled replay after the new audio-clock scheduler. It now sends
+  4/8/12 s acoustic contexts before a late 13.2 s provider final, rather than
+  letting that final be the first local observation.
 - Trace and remove the remaining Soniox finality delay, while rendering stable
   partials as the immediate caption path. Do not trade diarization quality for
   endpointing without a labelled A/B result.
@@ -72,10 +74,9 @@ distinct people, exactly the failure this work must avoid.
   measures healthy steady state only.
 - Run the existing 4-speaker overlapping VoxConverse fixture and a multilingual
   labelled fixture after the cardinality gate passes.
-- Repair or replace the macOS desktop-automation attachment for the
-  OS-launched isolated debug bundle, then repeat the native 20-reader replay.
-  The replay principal and data root are now isolated and must never access a
-  human session or local state.
+- Run the native 20-reader replay after the scheduler change. The replay
+  principal and data root are isolated and must never access a human session or
+  local state.
 
 ## Safety and scope
 

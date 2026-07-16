@@ -9,10 +9,12 @@ import {
   useState,
 } from 'react';
 import { setAdminAccessToken } from './admin-api.js';
+import { type DashboardAuthMode, dashboardAuthMode } from './auth-mode.js';
 
 const SUPABASE_URL = import.meta.env.VITE_LUMEN_SUPABASE_URL ?? '';
 const SUPABASE_ANON = import.meta.env.VITE_LUMEN_SUPABASE_ANON_KEY ?? '';
 const DEV_TOKEN = import.meta.env.VITE_LUMEN_ADMIN_TOKEN ?? 'tok-admin';
+const API_BASE = import.meta.env.VITE_LUMEN_API_URL ?? 'http://127.0.0.1:8787';
 
 /** Comma-separated OAuth providers to show on the sign-in screen (e.g. google,apple). */
 const OAUTH_PROVIDERS: OAuthProvider[] = (import.meta.env.VITE_LUMEN_OAUTH_PROVIDERS ?? 'google')
@@ -20,7 +22,7 @@ const OAUTH_PROVIDERS: OAuthProvider[] = (import.meta.env.VITE_LUMEN_OAUTH_PROVI
   .map((s: string) => s.trim())
   .filter((s: string): s is OAuthProvider => s === 'google' || s === 'apple');
 
-type AuthMode = 'dev-token' | 'supabase';
+type AuthMode = DashboardAuthMode;
 export type OAuthProvider = 'google' | 'apple';
 
 interface AuthContextValue {
@@ -61,9 +63,14 @@ async function syncMfaRequirement(
 }
 
 export function AuthProvider({ children }: { children: ReactNode }) {
+  const mode = dashboardAuthMode({
+    apiBase: API_BASE,
+    explicitDevToken: import.meta.env.VITE_LUMEN_ADMIN_TOKEN,
+    supabaseConfigured: supabaseEnabled(),
+  });
   const supabase = useMemo(
     () =>
-      supabaseEnabled()
+      mode === 'supabase'
         ? createClient(SUPABASE_URL, SUPABASE_ANON, {
             auth: {
               detectSessionInUrl: true,
@@ -72,9 +79,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             },
           })
         : null,
-    []
+    [mode]
   );
-  const mode: AuthMode = supabase ? 'supabase' : 'dev-token';
   const [session, setSession] = useState<Session | null>(null);
   const [loading, setLoading] = useState(mode === 'supabase');
   const [mfaRequired, setMfaRequired] = useState(false);
