@@ -66,6 +66,11 @@ pub const MIXED_RATE: u32 = 48_000;
 /// `disable_nagle` flag on the WebSocket connect, not from shrinking the tick.
 const TICK_MS: u64 = 20;
 const TICK_SAMPLES: usize = (MIXED_RATE as u64 * TICK_MS / 1000) as usize; // 960 @ 48 kHz
+/// Search far enough back to catch speaker-output → microphone loopback without
+/// treating unrelated long-latency audio as a duplicate path.
+const MAX_DEECHO_DELAY_MS: u32 = 80;
+const MAX_DEECHO_DELAY_SAMPLES: usize =
+    (MIXED_RATE as usize * MAX_DEECHO_DELAY_MS as usize) / 1_000;
 
 /// Per-source queue cap (~4 seconds). Hard cap prevents unbounded growth when
 /// one capture path runs ahead of the mixer (bursty loopback on Win/macOS).
@@ -110,6 +115,9 @@ struct MixerState {
     sys_gain: Mutex<f32>,
     /// Smoothed duplicate-mic suppression — avoids step gain jumps per 20 ms tick.
     deecho_gain: Mutex<f32>,
+    /// Recent mic samples let duplicate detection compare a system-loopback
+    /// chunk to the real acoustic delay, which often spans several 20 ms ticks.
+    mic_history: Mutex<VecDeque<f32>>,
     mic_rms_out: Mutex<f32>,
     sys_rms_out: Mutex<f32>,
 }
@@ -134,6 +142,7 @@ impl Mixer {
             mic_gain: Mutex::new(1.0),
             sys_gain: Mutex::new(1.0),
             deecho_gain: Mutex::new(1.0),
+            mic_history: Mutex::new(VecDeque::with_capacity(MAX_DEECHO_DELAY_SAMPLES)),
             mic_rms_out: Mutex::new(0.0),
             sys_rms_out: Mutex::new(0.0),
         });
@@ -177,6 +186,7 @@ impl Mixer {
         self.state.has_system.store(has_system, Ordering::SeqCst);
         if !has_system {
             self.state.sys_buf.lock().unwrap().clear();
+            self.state.mic_history.lock().unwrap().clear();
         }
     }
 
@@ -200,6 +210,7 @@ impl Mixer {
             // Drop whatever was queued so we don't replay it on resume.
             self.state.mic_buf.lock().unwrap().clear();
             self.state.sys_buf.lock().unwrap().clear();
+            self.state.mic_history.lock().unwrap().clear();
         }
     }
 
@@ -363,8 +374,12 @@ fn drain_one_chunk(
     } else {
         *state.sys_gain.lock().unwrap()
     };
-    let deecho_target = duplicate_mic_suppression(mic_chunk, sys_chunk);
+    let deecho_target = {
+        let history = state.mic_history.lock().unwrap();
+        duplicate_mic_suppression(mic_chunk, sys_chunk, &history)
+    };
     let deecho_mic_factor = smooth_deecho_gain(&state.deecho_gain, deecho_target);
+    append_mic_history(&state.mic_history, mic_chunk);
 
     // Sum sample-by-sample. Missing samples on either side are zero-padded.
     // Iterator zips elide per-element bounds checks compared to the previous
@@ -443,14 +458,19 @@ fn write_silence_tick(state: &MixerState, i16_mixed: &mut Vec<i16>) {
 ///
 /// We keep this intentionally lightweight: normalized correlation over a few
 /// small lags. If correlation is weak, no suppression is applied.
-fn duplicate_mic_suppression(mic: &[f32], sys: &[f32]) -> f32 {
+fn duplicate_mic_suppression(mic: &[f32], sys: &[f32], mic_history: &VecDeque<f32>) -> f32 {
     if mic.len() < 32 || sys.len() < 32 {
         return 1.0;
     }
-    let lags = [0isize, 2, 4, 6, 8];
-    let mut best = 0.0f32;
-    for lag in lags {
-        best = best.max(norm_corr(mic, sys, lag).abs());
+    let mut best = delayed_duplicate_correlation(mic, sys, mic_history, 0);
+    // Keep the original fine-grained near-zero probes, then inspect every 1 ms
+    // through the realistic speaker-output loopback envelope. A 20 ms mixer
+    // chunk alone cannot see a 40 ms echo; `mic_history` supplies that context.
+    for delay in [2usize, 4, 6, 8].into_iter().chain(
+        (MIXED_RATE as usize / 1_000..=MAX_DEECHO_DELAY_SAMPLES)
+            .step_by(MIXED_RATE as usize / 1_000),
+    ) {
+        best = best.max(delayed_duplicate_correlation(mic, sys, mic_history, delay));
     }
     if best >= 0.82 {
         0.35
@@ -461,33 +481,63 @@ fn duplicate_mic_suppression(mic: &[f32], sys: &[f32]) -> f32 {
     }
 }
 
+fn append_mic_history(history: &Mutex<VecDeque<f32>>, mic: &[f32]) {
+    if mic.is_empty() {
+        return;
+    }
+    let mut history = history.lock().unwrap();
+    history.extend(mic.iter().copied());
+    while history.len() > MAX_DEECHO_DELAY_SAMPLES {
+        history.pop_front();
+    }
+}
+
+fn delayed_duplicate_correlation(
+    mic: &[f32],
+    sys: &[f32],
+    mic_history: &VecDeque<f32>,
+    delay: usize,
+) -> f32 {
+    let current_start = mic_history.len();
+    let mut dot = 0.0f32;
+    let mut mic_energy = 0.0f32;
+    let mut sys_energy = 0.0f32;
+    let mut samples = 0usize;
+
+    for (i, &system_sample) in sys.iter().enumerate() {
+        let Some(source_index) = current_start
+            .checked_add(i)
+            .and_then(|n| n.checked_sub(delay))
+        else {
+            continue;
+        };
+        let mic_sample = if source_index < current_start {
+            mic_history[source_index]
+        } else {
+            let current_index = source_index - current_start;
+            let Some(&sample) = mic.get(current_index) else {
+                continue;
+            };
+            sample
+        };
+        dot += mic_sample * system_sample;
+        mic_energy += mic_sample * mic_sample;
+        sys_energy += system_sample * system_sample;
+        samples += 1;
+    }
+
+    if samples < 32 || mic_energy <= 1e-8 || sys_energy <= 1e-8 {
+        0.0
+    } else {
+        (dot / (mic_energy.sqrt() * sys_energy.sqrt())).abs()
+    }
+}
+
 fn smooth_deecho_gain(state: &Mutex<f32>, target: f32) -> f32 {
     const ALPHA: f32 = 0.15;
     let mut g = state.lock().unwrap();
     *g += (target - *g) * ALPHA;
     *g
-}
-
-fn norm_corr(a: &[f32], b: &[f32], lag: isize) -> f32 {
-    let mut dot = 0.0f32;
-    let mut ea = 0.0f32;
-    let mut eb = 0.0f32;
-    for i in 0..a.len() {
-        let j = i as isize - lag;
-        if j < 0 || j >= b.len() as isize {
-            continue;
-        }
-        let av = a[i];
-        let bv = b[j as usize];
-        dot += av * bv;
-        ea += av * av;
-        eb += bv * bv;
-    }
-    if ea <= 1e-8 || eb <= 1e-8 {
-        0.0
-    } else {
-        dot / (ea.sqrt() * eb.sqrt())
-    }
 }
 
 /// Drain at most `n` samples from `buf` into `out`, reusing `out`'s capacity.
@@ -840,5 +890,67 @@ mod timeline_tests {
             "expected ~{expected} samples for {feed_ticks} realtime ticks, got {sample_count}"
         );
         let _ = std::fs::remove_file(&wav_path);
+    }
+
+    #[test]
+    fn delayed_loopback_duplicate_is_suppressed() {
+        // A laptop-speaker / microphone echo is commonly tens of milliseconds
+        // late, not the sub-millisecond drift exercised by the original guard.
+        // Use deterministic broadband content so nearby accidental matches do
+        // not hide a missing delayed-correlation search.
+        let mut seed = 0x6d2b_79f5u32;
+        let mic: Vec<f32> = (0..TICK_SAMPLES * 5)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                (seed as f32 / u32::MAX as f32) * 2.0 - 1.0
+            })
+            .collect();
+        let delay = (MIXED_RATE as usize * 40) / 1_000; // 40 ms
+        let mut system = vec![0.0; mic.len()];
+        system[delay..].copy_from_slice(&mic[..mic.len() - delay]);
+
+        assert!(
+            duplicate_mic_suppression(&mic, &system, &VecDeque::new()) < 0.8,
+            "a 40 ms delayed duplicate must be attenuated before mixing"
+        );
+    }
+
+    #[test]
+    fn delayed_loopback_across_mixer_ticks_is_suppressed() {
+        let mut seed = 0x1234_abceu32;
+        let all: Vec<f32> = (0..TICK_SAMPLES * 3)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                (seed as f32 / u32::MAX as f32) * 2.0 - 1.0
+            })
+            .collect();
+        let history: VecDeque<f32> = all[..TICK_SAMPLES * 2].iter().copied().collect();
+        let mic = &all[TICK_SAMPLES * 2..];
+        // The current system chunk is a copy of mic audio from 40 ms ago.
+        let system = &all[..TICK_SAMPLES];
+
+        assert!(
+            duplicate_mic_suppression(mic, system, &history) < 0.8,
+            "delayed loopback crossing 20 ms mixer boundaries must be attenuated"
+        );
+    }
+
+    #[test]
+    fn uncorrelated_system_audio_is_not_suppressed() {
+        let mic: Vec<f32> = (0..TICK_SAMPLES)
+            .map(|i| ((i * 97 % 997) as f32 / 997.0) * 2.0 - 1.0)
+            .collect();
+        let system: Vec<f32> = (0..TICK_SAMPLES)
+            .map(|i| ((i * 389 % 991) as f32 / 991.0) * 2.0 - 1.0)
+            .collect();
+        assert_eq!(
+            duplicate_mic_suppression(&mic, &system, &VecDeque::new()),
+            1.0,
+            "independent local and remote speech must not be attenuated"
+        );
     }
 }

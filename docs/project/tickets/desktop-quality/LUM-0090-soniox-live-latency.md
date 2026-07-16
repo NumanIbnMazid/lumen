@@ -334,3 +334,20 @@ remained append-only while its suffix streamed, and the endpoint-off meeting
 policy retained coherent sentence rows. The run still confirmed only 2/4
 ground-truth speakers, so speaker recall and stable-final latency remain open.
 Routing was restored to Speechmatics at policy v29 after the paid check.
+
+## Progress 2026-07-16 — controlled three-speaker vendor comparison
+
+The debug desktop bundle replayed the local public LibriSpeech-derived fixture
+`librispeech-3speaker-live-20260716.wav` at real-time pace with system capture disabled.
+It contains six alternating turns by three known readers. Soniox completed with exactly
+three local acoustic speakers and separate rows at every handoff. A relay fix now flushes
+the committed portion when a Soniox response contains provisional words for another vendor
+speaker, preventing the live UI from appending the new turn to the prior row and rewriting it later.
+
+Speechmatics completed the same fixture with exactly three speakers. The previous major
+defect (the whole tail of speaker 2 moving under speaker 3) is fixed by splitting mixed
+provider messages into contiguous diarized word spans before persistence/render. A remaining
+vendor-boundary issue labels one or two trailing words as the incoming speaker on uninterrupted
+hand-offs; this remains open under LUM-0103 rather than being concealed by an unsafe text-only
+heuristic. API relay tests 11/11, API typecheck, desktop formatting, mixed-span test, and mixer
+echo tests pass.

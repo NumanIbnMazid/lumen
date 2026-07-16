@@ -297,6 +297,21 @@ export function sonioxPartialTiming(
 }
 
 /**
+ * A vendor can have finalized words for one speaker and provisional words for
+ * the next in the same response. Treat that as a turn boundary immediately;
+ * otherwise the live UI appends the new speaker's words to the prior row and
+ * later rewrites it when final labels arrive.
+ */
+export function partialCrossesSpeakerBoundary(
+  finalizedSpeaker: string | undefined,
+  provisionalSpeaker: string | undefined
+): boolean {
+  return Boolean(
+    finalizedSpeaker && provisionalSpeaker && finalizedSpeaker !== provisionalSpeaker
+  );
+}
+
+/**
  * Soniox upstream: holds the key, streams PCM, and does the vendor-specific
  * segmentation (accumulate final tokens; flush on `<end>`, speaker change, or a
  * long-enough already-final run) so the desktop receives clean partial/final frames.
@@ -350,6 +365,8 @@ function openSonioxUpstream(apiKey: string, hooks: RelayUpstreamHooks): RelayUps
       console.debug(`[relay:soniox] skipped duplicate final @${start}ms: ${trimmed.slice(0, 40)}`);
       text = '';
       startMs = endMs = null;
+      speaker = undefined;
+      language = undefined;
       return;
     }
     lastFinalText = norm;
@@ -365,6 +382,8 @@ function openSonioxUpstream(apiKey: string, hooks: RelayUpstreamHooks): RelayUps
     });
     text = '';
     startMs = endMs = null;
+    speaker = undefined;
+    language = undefined;
   };
 
   const fail = (message: string) => {
@@ -565,7 +584,9 @@ function openSonioxUpstream(apiKey: string, hooks: RelayUpstreamHooks): RelayUps
         if (tok.language) partialTailLanguage = tok.language;
       }
     }
-    if (shouldFlushFinalRun(startMs, endMs, sawFinalToken)) {
+    if (partialCrossesSpeakerBoundary(speaker, partialTailSpeaker) && text.trim().length > 0) {
+      flush();
+    } else if (shouldFlushFinalRun(startMs, endMs, sawFinalToken)) {
       flush();
     }
     const partial = `${text}${partialTail}`.trim();
@@ -643,10 +664,14 @@ function openSonioxUpstream(apiKey: string, hooks: RelayUpstreamHooks): RelayUps
 }
 
 /**
- * Meeting transcription needs uninterrupted acoustic context. Soniox documents
- * endpoint detection as a voice-agent latency feature that finalizes early and
- * reduces diarization accuracy. Live partials already provide immediate text,
- * so meetings keep endpointing disabled and let the vendor stabilize speakers.
+ * A live meeting needs both stable speaker context and bounded finality. Leaving
+ * endpointing off lets Soniox retain an entire continuing turn indefinitely,
+ * which makes the last caption appear stuck until recording stops. Use the
+ * low-latency semantic profile recommended by Soniox: level 2, positive
+ * sensitivity, and a hard one-second post-turn bound. Local-first acoustic
+ * reconciliation remains the authority for speaker
+ * identity, so the earlier vendor-label finalization tradeoff cannot create
+ * phantom Lumen speakers by itself.
  */
 export function sonioxMeetingConfig(apiKey: string) {
   return {
@@ -659,6 +684,9 @@ export function sonioxMeetingConfig(apiKey: string) {
     num_channels: 1,
     enable_speaker_diarization: true,
     enable_language_identification: true,
-    enable_endpoint_detection: false,
+    enable_endpoint_detection: true,
+    endpoint_latency_adjustment_level: 2,
+    endpoint_sensitivity: 0.3,
+    max_endpoint_delay_ms: 1000,
   };
 }
