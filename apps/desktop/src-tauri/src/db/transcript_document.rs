@@ -57,17 +57,19 @@ pub struct TranscriptSpeakerJson {
 /// any version ≥ 1 (fields degrade through serde defaults).
 pub const TRANSCRIPT_DOC_SCHEMA: i32 = 2;
 
+fn normalized_live_speaker_budget(configured_max_speakers: u32) -> usize {
+    configured_max_speakers.clamp(2, 20) as usize
+}
+
 fn effective_live_speaker_budget() -> usize {
-    let mut budget = crate::cloud::entitlements::trusted_config()
+    let configured_max_speakers = crate::cloud::entitlements::trusted_config()
         .map(|c| c.max_speakers as u32)
-        .unwrap_or_else(|| crate::ipc::settings::load_settings_from_disk().max_speakers)
-        .clamp(2, 20);
-    if let Some(ent) = crate::cloud::entitlements::cached_entitlement_payload() {
-        if ent.plan_slug != "team" && ent.plan_slug != "enterprise" {
-            budget = budget.min(8);
-        }
-    }
-    budget as usize
+        .unwrap_or_else(|| crate::ipc::settings::load_settings_from_disk().max_speakers);
+    // `max_speakers` is the signed, dashboard-controlled product policy. Do
+    // not shadow it with a second plan-name rule here: doing so silently
+    // discarded valid local clusters at persistence time while the live engine
+    // correctly continued up to the configured limit.
+    normalized_live_speaker_budget(configured_max_speakers)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -729,5 +731,18 @@ impl DbHandle {
         };
         let json = document_codec::gunzip_json_bytes(&gz).map_err(DbError::Io)?;
         Ok(Some(serde_json::from_slice(&json)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalized_live_speaker_budget;
+
+    #[test]
+    fn live_document_budget_preserves_the_configured_high_cardinality_limit() {
+        assert_eq!(normalized_live_speaker_budget(1), 2);
+        assert_eq!(normalized_live_speaker_budget(8), 8);
+        assert_eq!(normalized_live_speaker_budget(20), 20);
+        assert_eq!(normalized_live_speaker_budget(99), 20);
     }
 }

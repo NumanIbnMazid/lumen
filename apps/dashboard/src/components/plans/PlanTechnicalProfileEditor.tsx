@@ -25,6 +25,7 @@ export type PlanTechnicalDraft = {
   maxSpeakers: string;
   speakerThreshold: string;
   acousticMatchThreshold: string;
+  localContextAdvanceMs: string;
   speakerIdentitySource: string;
   postMeetingBatchEnabled: boolean;
 };
@@ -45,6 +46,7 @@ export function technicalDraftFromPlan(plan: PlanRevision): PlanTechnicalDraft {
     maxSpeakers: String(t.maxSpeakers),
     speakerThreshold: String(t.speakerThreshold),
     acousticMatchThreshold: String(t.acousticMatchThreshold),
+    localContextAdvanceMs: String(t.localContextAdvanceMs),
     speakerIdentitySource: t.speakerIdentitySource,
     postMeetingBatchEnabled: t.postMeetingBatchEnabled,
   };
@@ -78,6 +80,7 @@ export function technicalProfileFromDraft(draft: PlanTechnicalDraft): PlanTechni
     maxSpeakers: Number(draft.maxSpeakers),
     speakerThreshold: Number(draft.speakerThreshold),
     acousticMatchThreshold: Number(draft.acousticMatchThreshold),
+    localContextAdvanceMs: Number(draft.localContextAdvanceMs),
     speakerIdentitySource:
       draft.speakerIdentitySource as PlanTechnicalProfile['speakerIdentitySource'],
     postMeetingBatchEnabled: draft.postMeetingBatchEnabled,
@@ -121,6 +124,9 @@ export function technicalUpdateFromDraft(
     patch.speakerThreshold = next.speakerThreshold;
   if (next.acousticMatchThreshold !== base.acousticMatchThreshold)
     patch.acousticMatchThreshold = next.acousticMatchThreshold;
+  if (next.localContextAdvanceMs !== base.localContextAdvanceMs) {
+    patch.localContextAdvanceMs = next.localContextAdvanceMs;
+  }
   if (next.speakerIdentitySource !== base.speakerIdentitySource)
     patch.speakerIdentitySource = next.speakerIdentitySource;
   if (next.postMeetingBatchEnabled !== base.postMeetingBatchEnabled) {
@@ -325,6 +331,20 @@ export function PlanTechnicalProfileEditor({
             step={0.01}
             value={draft.acousticMatchThreshold}
             onChange={(e) => set({ acousticMatchThreshold: e.target.value })}
+          />
+        </FormField>
+
+        <FormField
+          label="Local speaker context advance (ms)"
+          hint="Recommended: 4000 ms. A controlled 20-speaker A/B retained more readers at 4000 ms than at 2000 ms while preserving overlapping 8-second acoustic handoffs. Valid range: 2000–8000."
+        >
+          <Input
+            type="number"
+            min={2000}
+            max={8000}
+            step={500}
+            value={draft.localContextAdvanceMs}
+            onChange={(e) => set({ localContextAdvanceMs: e.target.value })}
           />
         </FormField>
 

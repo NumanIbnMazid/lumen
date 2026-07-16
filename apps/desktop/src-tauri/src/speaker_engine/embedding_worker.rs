@@ -14,8 +14,9 @@
 //! evidence", never to a blocked transcript path.
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter};
 
@@ -207,6 +208,20 @@ pub struct TurnJob {
     pub end_ms: i64,
 }
 
+/// A stop-time drain barrier is queued after all accepted jobs. The worker
+/// acknowledges it only after it has applied the preceding acoustic evidence,
+/// so persistence cannot race speaker assignment.
+enum EmbeddingWorkerMessage {
+    Job(TurnJob),
+    Drain(mpsc::Sender<()>),
+}
+
+fn acknowledge_pending_drains(acks: &mut Vec<mpsc::Sender<()>>) {
+    for done in acks.drain(..) {
+        let _ = done.send(());
+    }
+}
+
 /// Bounded queue: a burst beyond this simply drops the oldest evidence
 /// opportunity (turns keep arriving; centroids converge regardless).
 const JOB_QUEUE_CAP: usize = 64;
@@ -221,17 +236,53 @@ const LOCAL_CONTEXT_MS: i64 = 8_000;
 /// can never block on embedding backpressure.
 #[derive(Clone)]
 pub struct EmbeddingJobSender {
-    tx: SyncSender<TurnJob>,
+    tx: SyncSender<EmbeddingWorkerMessage>,
 }
 
 impl EmbeddingJobSender {
     pub fn enqueue(&self, job: TurnJob) {
-        match self.tx.try_send(job) {
+        match self.tx.try_send(EmbeddingWorkerMessage::Job(job)) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
                 log::debug!("[speaker-embedder] job queue full — dropping turn");
             }
             Err(TrySendError::Disconnected(_)) => {}
+        }
+    }
+
+    /// Background-finalize only: wait until every job accepted before this
+    /// call has been processed. The live caption path remains non-blocking.
+    pub fn drain(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let (done_tx, done_rx) = mpsc::channel();
+        loop {
+            match self
+                .tx
+                .try_send(EmbeddingWorkerMessage::Drain(done_tx.clone()))
+            {
+                Ok(()) => break,
+                Err(TrySendError::Full(_)) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(TrySendError::Full(_)) => {
+                    log::warn!(
+                        "[speaker-embedder] final acoustic drain timed out while enqueueing barrier"
+                    );
+                    return false;
+                }
+                Err(TrySendError::Disconnected(_)) => return false,
+            }
+        }
+
+        match done_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(()) => true,
+            Err(_) => {
+                log::warn!(
+                    "[speaker-embedder] final acoustic drain timed out after {:?}",
+                    timeout
+                );
+                false
+            }
         }
     }
 }
@@ -243,7 +294,7 @@ pub fn spawn_embedding_worker(
     buffer: Weak<LiveTranscriptBuffer>,
     tap: Arc<TurnAudioTap>,
 ) -> EmbeddingJobSender {
-    let (tx, rx) = std::sync::mpsc::sync_channel::<TurnJob>(JOB_QUEUE_CAP);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<EmbeddingWorkerMessage>(JOB_QUEUE_CAP);
     let handle = EmbeddingJobSender { tx };
     std::thread::Builder::new()
         .name("lumen-speaker-embedder".into())
@@ -255,7 +306,11 @@ pub fn spawn_embedding_worker(
     handle
 }
 
-fn worker_loop(buffer: Weak<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>, rx: Receiver<TurnJob>) {
+fn worker_loop(
+    buffer: Weak<LiveTranscriptBuffer>,
+    tap: Arc<TurnAudioTap>,
+    rx: Receiver<EmbeddingWorkerMessage>,
+) {
     // Liveness telemetry (LUM-0073c): grab the shared status once at start so
     // the UI can tell "acoustic engine active" from "never loaded" even when
     // model acquisition fails below and the worker exits early.
@@ -312,32 +367,50 @@ fn worker_loop(buffer: Weak<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>, rx: R
     };
 
     let mut consecutive_errors = 0u32;
-    while let Ok(first) = rx.recv() {
-        // Embedding skip-to-live (LUM-0090): the on-device inference
-        // (pyannote segmentation + ResNet34 embedding) can fall behind real time
-        // under CPU load. The bounded queue then backs up and speaker identity
-        // drifts further behind live every turn (owner saw the caption lag climb
-        // 11s → 15s and growing). Drain any turns already waiting and keep only
-        // the NEWEST, so identity snaps back to live. This is adaptive — when the
-        // worker is keeping up the queue is empty and nothing is skipped — and
-        // safe: a skipped turn only forgoes acoustic evidence for that span; the
-        // transcript text (emitted by the vendor receive loop) and the WAV are
-        // untouched, and centroids keep converging from the turns we do embed.
-        let mut job = first;
-        let mut skipped = 0u32;
-        while let Ok(newer) = rx.try_recv() {
-            job = newer;
-            skipped += 1;
-        }
-        if skipped > 0 {
-            log::warn!(
-                "[speaker-embedder] embedding backlog: skipped {skipped} stale turn(s) to stay live \
-                 (on-device inference behind real time)"
-            );
-        }
+    while let Ok(message) = rx.recv() {
+        let first = match message {
+            EmbeddingWorkerMessage::Job(job) => job,
+            EmbeddingWorkerMessage::Drain(done) => {
+                let _ = done.send(());
+                continue;
+            }
+        };
         let Some(buf) = buffer.upgrade() else {
             break; // session torn down
         };
+        // In vendor-authority mode, retaining only the freshest queued turn is
+        // safe: each vendor-labelled final is self-contained and stale acoustic
+        // evidence cannot change caption text. In local-first mode that policy
+        // was destructive: each job represents the next point on an 8 s rolling
+        // acoustic timeline, so skipping jobs creates an uncovered time range.
+        // That exact gap produced the reproducible 8/20-speaker high-card
+        // failure: whole speakers had no local segment and remained forever
+        // "Identifying". Process every deliberately coalesced local context in
+        // chronological order; the 4 s scheduler cadence bounds this work.
+        let mut job = first;
+        let mut pending_drain_acks = Vec::new();
+        if !buf.local_first() {
+            let mut skipped = 0u32;
+            while let Ok(message) = rx.try_recv() {
+                match message {
+                    EmbeddingWorkerMessage::Job(newer) => {
+                        job = newer;
+                        skipped += 1;
+                    }
+                    EmbeddingWorkerMessage::Drain(done) => {
+                        // Preserve FIFO semantics: acknowledge only after the
+                        // latest vendor job that preceded this barrier lands.
+                        pending_drain_acks.push(done);
+                        break;
+                    }
+                }
+            }
+            if skipped > 0 {
+                log::warn!(
+                    "[speaker-embedder] embedding backlog: skipped {skipped} stale vendor turn(s) to stay live"
+                );
+            }
+        }
         // Provider timestamps may lead the captured PCM clock by a few
         // milliseconds (VoxConverse fuzfh: 12 ms). Clamp to audio that is
         // actually present instead of rejecting the whole window at the tail.
@@ -363,6 +436,7 @@ fn worker_loop(buffer: Weak<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>, rx: R
                     );
                 }
             }
+            acknowledge_pending_drains(&mut pending_drain_acks);
             continue;
         };
         // Caption-lag / clock-drift gauge (LUM-0090 / LUM-0089): how far the
@@ -467,6 +541,7 @@ fn worker_loop(buffer: Weak<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>, rx: R
                             "[speaker-embedder] 20 consecutive embedding failures — \
                              disabling acoustic evidence for this session"
                         );
+                        acknowledge_pending_drains(&mut pending_drain_acks);
                         return;
                     }
                 }
@@ -474,6 +549,7 @@ fn worker_loop(buffer: Weak<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>, rx: R
         }
 
         if !had_embedding {
+            acknowledge_pending_drains(&mut pending_drain_acks);
             continue;
         }
         if let Some(s) = &status {
@@ -510,6 +586,7 @@ fn worker_loop(buffer: Weak<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>, rx: R
                 emit_speaker_updated(buf.meeting_id());
                 emit_speaker_heal(buf.meeting_id());
             }
+            acknowledge_pending_drains(&mut pending_drain_acks);
             continue;
         }
 
@@ -563,6 +640,7 @@ fn worker_loop(buffer: Weak<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>, rx: R
             emit_speaker_updated(buf.meeting_id());
             emit_speaker_heal(buf.meeting_id());
         }
+        acknowledge_pending_drains(&mut pending_drain_acks);
     }
 }
 
@@ -580,7 +658,52 @@ pub(crate) fn dominant_range(ranges: &[(usize, usize)]) -> Option<(usize, usize)
 
 #[cfg(test)]
 mod worker_tests {
-    use super::{dominant_range, AcousticEngineStatus};
+    use std::{
+        sync::{mpsc, Arc, Mutex},
+        time::Duration,
+    };
+
+    use super::{
+        dominant_range, AcousticEngineStatus, EmbeddingJobSender, EmbeddingWorkerMessage, TurnJob,
+    };
+
+    #[test]
+    fn final_drain_barrier_waits_for_preceding_jobs() {
+        let (tx, rx) = mpsc::sync_channel(4);
+        let sender = EmbeddingJobSender { tx };
+        let processed = Arc::new(Mutex::new(Vec::new()));
+        let processed_in_worker = Arc::clone(&processed);
+        let worker = std::thread::spawn(move || {
+            while let Ok(message) = rx.recv() {
+                match message {
+                    EmbeddingWorkerMessage::Job(job) => {
+                        processed_in_worker.lock().unwrap().push(job.segment_id);
+                    }
+                    EmbeddingWorkerMessage::Drain(done) => {
+                        let _ = done.send(());
+                    }
+                }
+            }
+        });
+
+        sender.enqueue(TurnJob {
+            label: String::new(),
+            segment_id: "first".into(),
+            start_ms: 0,
+            end_ms: 1_000,
+        });
+        sender.enqueue(TurnJob {
+            label: String::new(),
+            segment_id: "second".into(),
+            start_ms: 1_000,
+            end_ms: 2_000,
+        });
+
+        assert!(sender.drain(Duration::from_secs(1)));
+        assert_eq!(processed.lock().unwrap().as_slice(), ["first", "second"]);
+        drop(sender);
+        worker.join().unwrap();
+    }
 
     #[test]
     fn stream_lag_starts_unmeasured_then_tracks_max() {

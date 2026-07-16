@@ -52,6 +52,12 @@ export const EffectiveManagedConfig = z.object({
    */
   acousticMatchThreshold: z.number().min(0.35).max(0.9),
   /**
+   * Advance between overlapping 8 s local acoustic contexts. Four seconds is
+   * the labelled high-card default: the controlled 2 s A/B retained fewer
+   * distinct readers while doing more acoustic work.
+   */
+  localContextAdvanceMs: z.number().int().min(2_000).max(8_000).default(4_000),
+  /**
    * Source of speaker identity (LUM-0073a). `vendor` attributes each
    * transcript final to the cloud ASR vendor's diarization label; `local`
    * attributes to the on-device acoustic pipeline (pyannote-seg + ResNet34),

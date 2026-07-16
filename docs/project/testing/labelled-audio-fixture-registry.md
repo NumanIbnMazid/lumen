@@ -15,15 +15,19 @@ licensing, and ground-truth provenance without committing third-party media.
 - **Ground truth:** `${TMPDIR}/lumen-der-nspk/segments.json` and the generated RTTM
 - **Shape:** 20 distinct LibriSpeech reader IDs, each contributing an 8 s sequential
   turn; total duration 160 s; English read speech; no intended overlap.
-- **Generator:** `scripts/der-nspeaker-benchmark.sh /tmp/lumen-librispeech-20.manifest`
-- **Offline local-acoustic gate:** 20 reference speakers / 20 clusters, B3-F1 1.000
-  at the production 0.45 cosine threshold.
+- **Retained manifest:** `.qa-fixtures/generated/librispeech-20-speaker.manifest`
+  (ignored local test material; each source file, reader ID, start, and duration is explicit).
+- **Generator:** `scripts/der-nspeaker-benchmark.sh .qa-fixtures/generated/librispeech-20-speaker.manifest`
+- **Offline local-acoustic gate:** 20 reference speakers / 20 exact-acoustic clusters,
+  B3-F1 1.000 at the production 0.45 cosine threshold. The full production-like
+  pipeline produced 34 turns for 20 reference speakers, best B3-F1 0.980 at
+  its fixed 0.45 threshold.
 
 The generated manifest lists these source reader IDs: 1089, 1188, 121, 1221,
 1284, 1320, 1580, 1995, 2094, 2300, 237, 260, 2830, 2961, 3570, 3575, 3729,
-4077, 4446, and 4507. The exact source file and selected start/duration for
-every turn are retained in `/tmp/lumen-librispeech-20.manifest` during a test
-run and must be copied into the run record before temporary files are cleaned.
+4077, 4446, and 4507. The manifest retains the exact source file and selected
+start/duration for every turn; only the derived WAV/RTTM under `${TMPDIR}` is
+temporary.
 
 ## Live replay handling
 
@@ -45,6 +49,10 @@ run and must be copied into the run record before temporary files are cleaned.
 |---|---|---|---|---|
 | 2026-07-14 | Speechmatics | LibriSpeech 20 | 8 persisted acoustic clusters; one existing `QA Speaker Y` library profile matched during the first run | **Fail** — live rolling-context speaker recall and library-match precision need investigation before treating this as a release pass. |
 | 2026-07-14 | Speechmatics | LibriSpeech 20 (cadence build) | Pulse reached 19 live labels without the prior library-name match, but final persistence still retained only 8 acoustic clusters | **Fail** — rolling-context overlap attribution is still collapsing the saved transcript. |
+| 2026-07-17 | Speechmatics | LibriSpeech 20 | Correct 160 s fixture; source completed. Only 8 persisted local speakers remained for 20 labelled readers; several complete eight-second spans had no local owner and an unrelated enrolled profile (`Gitlab Smart Boy`) matched one source speaker. | **Fail** — reproduced as local-worker coverage loss plus false-positive voice-library recognition. The coverage-preserving scheduler is now under verification; no threshold was lowered. |
+| 2026-07-17 | Speechmatics | LibriSpeech 20 (post speaker-budget repair) | 17 durable local speakers persisted from 20 sequential labelled readers; no false voice-library name was attached and no temporary phantom identity was observed in Pulse. Eight short tail fragments were still unassigned and the session did not reach 20/20 recall. Signed configuration was `standard` accuracy, `speed` latency, local identity, maximum 20 speakers, acoustic threshold 0.45, and a 4 s local-context advance. | **Fail, improved** — proves the hidden 8-speaker persistence cap was fixed, but high-card speaker recall remains below release target. |
+| 2026-07-17 | Soniox | LibriSpeech 15 (supported live limit) | 13 durable local speakers persisted from 15 sequential labelled readers. Two final fragments (3.66 s total) remained explicitly unassigned; no excess identity was created. Relay telemetry measured 0.6–0.7 s ingress queue, 0.2–0.6 s vendor processing, about 4.1 s finality, and 5.4–7.7 s stable final-arrival lag. | **Fail** — no phantom-speaker regression, but speaker recall and final-caption latency both miss the release target. |
+| 2026-07-17 | Speechmatics | LibriSpeech 20 (2 s cadence A/B) | 16 durable local speakers persisted. Pulse formed only the sequential 1–16 labels with no extra identity, but the final four source turns never arrived before a bounded 30 s drain. This is lower recall than the 17/20 4 s run and adds acoustic work. | **Fail / rejected default** — retain 4,000 ms as the measured dashboard recommendation; do not tune the cadence further without a new labelled hypothesis. |
 
 Related tickets: LUM-0088, LUM-0103.
 ## Product Marketing Meeting YouTube UI regression (local-only working labels)

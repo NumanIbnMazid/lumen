@@ -12,6 +12,7 @@ use std::{
         atomic::{AtomicBool, AtomicI64, Ordering},
         Arc, RwLock,
     },
+    time::Duration,
 };
 
 use uuid::Uuid;
@@ -48,12 +49,21 @@ struct LiveTranscriptSegment {
 /// `MIN_EMBED_SAMPLES` (sub-second turns carry too little speaker signal).
 const MIN_EMBED_TURN_MS: i64 = 1_200;
 
-/// Local-first workers consume an eight-second rolling context. Provider finals
-/// can arrive every few hundred milliseconds, so embedding every final would
-/// repeatedly fold almost identical audio into a centroid and eventually make
-/// sequential speakers look alike. Keep enough wake-ups for timely recovery of
-/// short finals while requiring fresh audio between local windows.
-const MIN_LOCAL_CONTEXT_ADVANCE_MS: i64 = 800;
+/// Recommended cadence between local-first rolling acoustic contexts. A context
+/// itself spans eight seconds (see `embedding_worker::LOCAL_CONTEXT_MS`), so a
+/// four-second advance deliberately overlaps adjacent windows. A controlled
+/// 2 s live A/B retained 16/20 labelled readers versus 17/20 at 4 s while
+/// increasing work, so 4 s remains the measured high-card default. It is the
+/// signed dashboard default, not a hidden tuning value; the compiled value
+/// protects offline/older clients.
+pub const DEFAULT_LOCAL_CONTEXT_ADVANCE_MS: i64 = 4_000;
+
+/// Operator-configurable quality range. Below two seconds the on-device
+/// segmenter repeatedly processes almost identical audio; above eight seconds a
+/// brief speaker can be absent from both neighbouring contexts. These are
+/// product-quality guardrails, not an arbitrary UI restriction.
+pub const MIN_LOCAL_CONTEXT_ADVANCE_MS: i64 = 2_000;
+pub const MAX_LOCAL_CONTEXT_ADVANCE_MS: i64 = 8_000;
 
 /// Maximum silence between an unassigned stop-time fragment and a resolved
 /// neighbour before it is safe to inherit that neighbour's speaker. This is
@@ -108,23 +118,32 @@ pub struct LiveTranscriptBuffer {
     /// End timestamp of the latest local-first rolling context claimed for
     /// acoustic work. Text finals are still retained when they are coalesced.
     last_local_context_end_ms: AtomicI64,
+    /// Session-frozen advance between rolling acoustic contexts, resolved from
+    /// signed managed config at recording start. Freezing it avoids a dashboard
+    /// edit changing evidence scheduling in the middle of a meeting.
+    local_context_advance_ms: i64,
 }
 
 impl LiveTranscriptBuffer {
-    /// Compiled-default constructor — tests only; the live path resolves the
-    /// managed threshold and calls [`Self::with_threshold`].
+    /// Compiled-default constructor — tests only; the live path resolves both
+    /// signed acoustic settings and calls [`Self::with_settings`].
     #[cfg(test)]
     pub fn new(meeting_id: String) -> Self {
-        Self::with_threshold(
+        Self::with_settings(
             meeting_id,
             crate::speaker_engine::gates::MIN_ACOUSTIC_COSINE_FOR_MATCH,
+            DEFAULT_LOCAL_CONTEXT_ADVANCE_MS,
         )
     }
 
-    /// Construct with an explicit acoustic match threshold from managed config
-    /// (LUM-0056). The live path resolves the value once at session start; tests
-    /// and other callers use [`Self::new`] for the compiled default.
-    pub fn with_threshold(meeting_id: String, match_threshold: f32) -> Self {
+    /// Construct with the session's acoustic match threshold and rolling
+    /// context cadence. The cadence comes from the signed managed config and is
+    /// clamped here as a defence-in-depth boundary for older/bad control planes.
+    pub fn with_settings(
+        meeting_id: String,
+        match_threshold: f32,
+        local_context_advance_ms: i64,
+    ) -> Self {
         Self {
             engine: SpeakerEngine::with_threshold(meeting_id.clone(), match_threshold),
             meeting_id,
@@ -137,6 +156,8 @@ impl LiveTranscriptBuffer {
             local_timeline: RwLock::new(VecDeque::new()),
             local_first: AtomicBool::new(false),
             last_local_context_end_ms: AtomicI64::new(i64::MIN),
+            local_context_advance_ms: local_context_advance_ms
+                .clamp(MIN_LOCAL_CONTEXT_ADVANCE_MS, MAX_LOCAL_CONTEXT_ADVANCE_MS),
         }
     }
 
@@ -267,6 +288,43 @@ impl LiveTranscriptBuffer {
             .unwrap_or_else(|e| e.into_inner()) = Some(sender);
     }
 
+    /// Complete local acoustic attribution before the recording snapshot is
+    /// persisted. The final tail context covers audio captured after the last
+    /// vendor final, then a worker barrier waits on the background finalize
+    /// thread only. A timeout remains fail-open for transcript text.
+    pub fn drain_embedding_pipeline(&self, timeout: Duration) -> bool {
+        let sender = self
+            .embedding_jobs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(sender) = sender else {
+            return true;
+        };
+
+        if self.local_first() {
+            if let Some(tap) = self
+                .turn_tap
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .cloned()
+            {
+                let end_ms = tap.stream_end_ms();
+                if end_ms > 0 {
+                    sender.enqueue(crate::speaker_engine::embedding_worker::TurnJob {
+                        label: String::new(),
+                        segment_id: String::new(),
+                        start_ms: end_ms.saturating_sub(MIN_EMBED_TURN_MS),
+                        end_ms,
+                    });
+                }
+            }
+        }
+
+        sender.drain(timeout)
+    }
+
     pub fn meeting_id(&self) -> &str {
         &self.meeting_id
     }
@@ -359,6 +417,17 @@ impl LiveTranscriptBuffer {
         } else {
             end_ms.saturating_sub(start_ms) >= MIN_EMBED_TURN_MS
         };
+        let mut segments = self.segments.write().expect("segments lock poisoned");
+        segments.push_back(row.clone());
+        while segments.len() > MAX_SEGMENTS_IN_MEMORY {
+            let _ = segments.pop_front();
+        }
+        drop(segments);
+
+        // Store the final before signalling the worker. A warm model can
+        // otherwise finish its rolling window before this row exists, leaving
+        // an isolated first/last speaker span unassigned until another provider
+        // final happens to arrive.
         if should_enqueue {
             if let Some(sender) = self
                 .embedding_jobs
@@ -381,12 +450,6 @@ impl LiveTranscriptBuffer {
             }
         }
 
-        let mut segments = self.segments.write().expect("segments lock poisoned");
-        segments.push_back(row.clone());
-        while segments.len() > MAX_SEGMENTS_IN_MEMORY {
-            let _ = segments.pop_front();
-        }
-
         (self.snapshot_row(&row), new_speaker)
     }
 
@@ -397,7 +460,7 @@ impl LiveTranscriptBuffer {
         let mut observed = self.last_local_context_end_ms.load(Ordering::Relaxed);
         loop {
             if observed != i64::MIN
-                && end_ms.saturating_sub(observed) < MIN_LOCAL_CONTEXT_ADVANCE_MS
+                && end_ms.saturating_sub(observed) < self.local_context_advance_ms
             {
                 return false;
             }
@@ -1390,15 +1453,42 @@ mod tests {
         let b = LiveTranscriptBuffer::new("m-local-cadence".into());
         assert!(b.claim_local_context_end(200));
         assert!(
-            !b.claim_local_context_end(999),
+            !b.claim_local_context_end(4_199),
             "dense provider finals must not re-embed the same rolling window"
         );
-        assert!(b.claim_local_context_end(1_000));
+        assert!(b.claim_local_context_end(4_200));
         assert!(
             !b.claim_local_context_end(800),
             "an out-of-order final must not rewind the acoustic frontier"
         );
-        assert!(b.claim_local_context_end(1_800));
+        assert!(b.claim_local_context_end(8_200));
+    }
+
+    #[test]
+    fn local_context_cadence_is_clamped_at_the_session_boundary() {
+        let too_fast = LiveTranscriptBuffer::with_settings("m-fast".into(), 0.45, 1);
+        assert!(too_fast.claim_local_context_end(0));
+        assert!(!too_fast.claim_local_context_end(1_999));
+        assert!(too_fast.claim_local_context_end(2_000));
+
+        let too_slow = LiveTranscriptBuffer::with_settings("m-slow".into(), 0.45, 99_999);
+        assert!(too_slow.claim_local_context_end(0));
+        assert!(!too_slow.claim_local_context_end(7_999));
+        assert!(too_slow.claim_local_context_end(8_000));
+    }
+
+    #[test]
+    fn default_local_context_cadence_preserves_overlapping_observations() {
+        let buffer = LiveTranscriptBuffer::new("m-default-cadence".into());
+        assert!(buffer.claim_local_context_end(0));
+        assert!(
+            !buffer.claim_local_context_end(3_999),
+            "the shipping four-second default must coalesce duplicate work"
+        );
+        assert!(
+            buffer.claim_local_context_end(4_000),
+            "the shipping default must schedule the next overlapping observation at four seconds"
+        );
     }
 
     #[test]

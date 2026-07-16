@@ -222,9 +222,20 @@ impl RecordingHandle {
              (env override > managed config > compiled {:.2})",
             crate::speaker_engine::gates::MIN_ACOUSTIC_COSINE_FOR_MATCH,
         );
-        let live_transcript = Arc::new(LiveTranscriptBuffer::with_threshold(
+        let context_cadence_env = std::env::var("LUMEN_LOCAL_CONTEXT_ADVANCE_MS").ok();
+        let local_context_advance_ms = resolve_local_context_advance_ms(
+            context_cadence_env.as_deref(),
+            crate::cloud::entitlements::trusted_config().and_then(|c| c.local_context_advance_ms),
+        );
+        log::info!(
+            "[lumen] local speaker context cadence: {local_context_advance_ms}ms \
+             (env override > managed config > compiled {}ms)",
+            crate::live_transcript_buffer::DEFAULT_LOCAL_CONTEXT_ADVANCE_MS,
+        );
+        let live_transcript = Arc::new(LiveTranscriptBuffer::with_settings(
             meeting_id.clone(),
             acoustic_match_threshold,
+            local_context_advance_ms,
         ));
         // Local-first attribution (LUM-0073a2): when selected, the worker
         // attributes text to the local speaker timeline instead of vendor
@@ -572,6 +583,21 @@ fn resolve_acoustic_match_threshold(
         .unwrap_or(compiled)
 }
 
+/// Resolve the advance between rolling local acoustic contexts. This is a
+/// quality control rather than a queue/safety knob: 4 s overlaps the 8 s
+/// context window and is the labelled high-card default. The buffer clamps the
+/// result too; doing it here makes the effective startup value observable.
+fn resolve_local_context_advance_ms(env_raw: Option<&str>, managed: Option<i64>) -> i64 {
+    let candidate = env_raw
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .or(managed)
+        .unwrap_or(crate::live_transcript_buffer::DEFAULT_LOCAL_CONTEXT_ADVANCE_MS);
+    candidate.clamp(
+        crate::live_transcript_buffer::MIN_LOCAL_CONTEXT_ADVANCE_MS,
+        crate::live_transcript_buffer::MAX_LOCAL_CONTEXT_ADVANCE_MS,
+    )
+}
+
 /// Resolve speaker-identity authority once per session. The environment wins
 /// over managed config; only an explicit `vendor` value disables local-first.
 /// Unknown values fall through so a typo cannot silently select raw labels.
@@ -619,7 +645,10 @@ pub fn resample_to_16k(samples: &[i16], native_rate: u32) -> Vec<f32> {
 
 #[cfg(test)]
 mod acoustic_threshold_tests {
-    use super::{resolve_acoustic_match_threshold, resolve_speaker_identity_source};
+    use super::{
+        resolve_acoustic_match_threshold, resolve_local_context_advance_ms,
+        resolve_speaker_identity_source,
+    };
 
     // Exactly-representable f32 values so equality is unambiguous.
     const COMPILED: f32 = 0.25;
@@ -661,6 +690,21 @@ mod acoustic_threshold_tests {
             resolve_acoustic_match_threshold(Some(""), None, COMPILED),
             COMPILED
         );
+    }
+
+    #[test]
+    fn local_context_cadence_prefers_managed_and_clamps_unsafe_values() {
+        assert_eq!(resolve_local_context_advance_ms(None, Some(5_000)), 5_000);
+        assert_eq!(
+            resolve_local_context_advance_ms(Some("3000"), Some(5_000)),
+            3_000
+        );
+        assert_eq!(
+            resolve_local_context_advance_ms(Some("abc"), Some(5_000)),
+            5_000
+        );
+        assert_eq!(resolve_local_context_advance_ms(Some("1"), None), 2_000);
+        assert_eq!(resolve_local_context_advance_ms(Some("99999"), None), 8_000);
     }
 
     #[test]

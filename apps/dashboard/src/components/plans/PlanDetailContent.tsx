@@ -114,6 +114,7 @@ export function PlanDetailContent({
             { label: 'Max speakers', value: plan.technical.maxSpeakers },
             { label: 'Speaker threshold', value: plan.technical.speakerThreshold },
             { label: 'Acoustic match threshold', value: plan.technical.acousticMatchThreshold },
+            { label: 'Local context advance', value: `${plan.technical.localContextAdvanceMs} ms` },
             { label: 'Region', value: plan.technical.region.value },
             {
               label: 'Post-meeting batch',

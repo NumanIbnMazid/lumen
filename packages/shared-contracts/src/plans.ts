@@ -31,6 +31,7 @@ export const PlanTechnicalProfile = z.object({
   maxSpeakers: z.number().int().min(2).max(20),
   speakerThreshold: z.number().min(0.6).max(0.95),
   acousticMatchThreshold: z.number().min(0.35).max(0.9),
+  localContextAdvanceMs: z.number().int().min(2_000).max(8_000).default(4_000),
   speakerIdentitySource: z.enum(['vendor', 'local']).default('local'),
   postMeetingBatchEnabled: z.boolean().default(false),
 });

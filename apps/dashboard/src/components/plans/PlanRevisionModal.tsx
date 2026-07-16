@@ -49,9 +49,10 @@ const emptyTechnicalDraft = (): PlanTechnicalDraft => ({
   transcriptLatencyLocked: false,
   recapModel: 'gpt-5-nano',
   chatModel: 'gemini-2.5-flash-lite',
-  maxSpeakers: '8',
+  maxSpeakers: '20',
   speakerThreshold: '0.82',
   acousticMatchThreshold: '0.45',
+  localContextAdvanceMs: '4000',
   speakerIdentitySource: 'local',
   postMeetingBatchEnabled: false,
 });
