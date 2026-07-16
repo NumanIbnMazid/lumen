@@ -156,6 +156,13 @@ Added engine-level regression tests locking these invariants at the new cell: `s
 
 ## Notes / updates
 
+- 2026-07-16 — Controlled three-reader Speechmatics replay reproduced a rolling-diarization
+  boundary blip: a single outgoing word was labelled as the new speaker before a 1.3 s pause.
+  Mixed provider messages are now split into contiguous word spans, and a precision guard moves
+  only a one/two-word early label back to the outgoing row when the same incoming label resumes
+  after at least 750 ms of silence. Regression tests cover both a real mixed handoff and this
+  isolated-boundary shape. A rebuilt bundle replay remains required before closing the ticket.
+
 - 2026-07-14 — Fresh owner Speechmatics session
   `cf5d3938-61da-4351-9c04-d47823f1cfed` reproduced **7 visible acoustic identities for 4
   reported speakers**. The engine created 23 raw acoustic clusters and consolidated many, but seven

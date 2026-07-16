@@ -351,3 +351,11 @@ vendor-boundary issue labels one or two trailing words as the incoming speaker o
 hand-offs; this remains open under LUM-0103 rather than being concealed by an unsafe text-only
 heuristic. API relay tests 11/11, API typecheck, desktop formatting, mixed-span test, and mixer
 echo tests pass.
+
+## Progress 2026-07-16 — endpointing correction
+
+The temporary low-latency Soniox endpoint preset was reverted. The existing labelled A/B showed
+endpointing fragmented meeting turns and reduced diarization quality without materially reducing
+the approximately four-second continuous-speech stable-final interval. Meeting routing now keeps
+endpoint detection off; immediate partial captions carry the realtime experience and stable finals
+retain full speaker context.
