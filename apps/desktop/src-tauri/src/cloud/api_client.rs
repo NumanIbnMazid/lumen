@@ -30,20 +30,23 @@ fn trimmed_nonempty(value: Option<&str>) -> Option<String> {
 /// without changing the configured address of normal desktop runs.
 #[cfg(debug_assertions)]
 fn debug_replay_api_url_from_values(
+    replay_opt_in: Option<&str>,
     data_dir: Option<&str>,
     token: Option<&str>,
     user_id: Option<&str>,
     api_url: Option<&str>,
 ) -> Option<String> {
-    let replay_isolated = [data_dir, token, user_id]
-        .into_iter()
-        .all(|value| value.is_some_and(|value| !value.trim().is_empty()));
+    let replay_isolated = replay_opt_in.is_some_and(|value| value.trim() == "1")
+        && [data_dir, token, user_id]
+            .into_iter()
+            .all(|value| value.is_some_and(|value| !value.trim().is_empty()));
     replay_isolated.then(|| trimmed_nonempty(api_url)).flatten()
 }
 
 pub fn api_base_url() -> Option<String> {
     #[cfg(debug_assertions)]
     if let Some(url) = debug_replay_api_url_from_values(
+        std::env::var("LUMEN_TEST_REPLAY").ok().as_deref(),
         std::env::var("LUMEN_TEST_DATA_DIR").ok().as_deref(),
         std::env::var("LUMEN_TEST_API_TOKEN").ok().as_deref(),
         std::env::var("LUMEN_TEST_API_USER_ID").ok().as_deref(),
@@ -67,6 +70,7 @@ mod tests {
     fn isolated_replay_url_requires_every_explicit_guard() {
         assert_eq!(
             debug_replay_api_url_from_values(
+                Some("1"),
                 Some("/tmp/lumen-replay"),
                 Some("token"),
                 Some("user"),
@@ -75,6 +79,7 @@ mod tests {
             Some("http://127.0.0.1:8787".to_string())
         );
         assert!(debug_replay_api_url_from_values(
+            Some("1"),
             Some("/tmp/lumen-replay"),
             Some("token"),
             None,
@@ -82,10 +87,19 @@ mod tests {
         )
         .is_none());
         assert!(debug_replay_api_url_from_values(
+            Some("1"),
             Some("/tmp/lumen-replay"),
             Some("token"),
             Some("user"),
             Some("  ")
+        )
+        .is_none());
+        assert!(debug_replay_api_url_from_values(
+            None,
+            Some("/tmp/lumen-replay"),
+            Some("token"),
+            Some("user"),
+            Some("http://127.0.0.1:8787")
         )
         .is_none());
     }

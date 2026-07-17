@@ -273,11 +273,13 @@ fn unix_now_secs() -> i64 {
 /// quota, vendor routing, and every vendor credential.
 #[cfg(debug_assertions)]
 fn debug_replay_requested_values(
+    replay_opt_in: Option<&str>,
     data_dir: Option<&str>,
     token: Option<&str>,
     user_id: Option<&str>,
 ) -> bool {
-    data_dir.is_some_and(|value| !value.trim().is_empty())
+    replay_opt_in.is_some_and(|value| value.trim() == "1")
+        && data_dir.is_some_and(|value| !value.trim().is_empty())
         && token.is_some_and(|value| !value.trim().is_empty())
         && user_id.is_some_and(|value| !value.trim().is_empty())
 }
@@ -291,6 +293,7 @@ fn debug_replay_requested_values(
 #[cfg(debug_assertions)]
 fn debug_replay_requested() -> bool {
     debug_replay_requested_values(
+        std::env::var("LUMEN_TEST_REPLAY").ok().as_deref(),
         std::env::var("LUMEN_TEST_DATA_DIR").ok().as_deref(),
         std::env::var("LUMEN_TEST_API_TOKEN").ok().as_deref(),
         std::env::var("LUMEN_TEST_API_USER_ID").ok().as_deref(),
@@ -1382,27 +1385,44 @@ mod debug_live_replay_session_tests {
     #[test]
     fn debug_replay_requires_both_explicit_identity_values() {
         assert!(debug_replay_requested_values(
+            Some("1"),
             Some(" /tmp/lumen-test "),
             Some(" replay-token "),
             Some(" replay-user-id ")
         ));
         assert!(!debug_replay_requested_values(
+            Some("1"),
             Some("/tmp/lumen-test"),
             Some("token"),
             None
         ));
         assert!(!debug_replay_requested_values(
+            Some("1"),
             Some("/tmp/lumen-test"),
             None,
             Some("user-id")
         ));
         assert!(!debug_replay_requested_values(
+            Some("1"),
             None,
             Some("token"),
             Some("user-id")
         ));
         assert!(!debug_replay_requested_values(
+            Some("1"),
             Some("  "),
+            Some("token"),
+            Some("user-id")
+        ));
+        assert!(!debug_replay_requested_values(
+            None,
+            Some("/tmp/lumen-test"),
+            Some("token"),
+            Some("user-id")
+        ));
+        assert!(!debug_replay_requested_values(
+            Some("true"),
+            Some("/tmp/lumen-test"),
             Some("token"),
             Some("user-id")
         ));

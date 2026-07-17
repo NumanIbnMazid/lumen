@@ -2469,6 +2469,7 @@ mod remote_credentials_tests {
         std::env::set_var("LUMEN_CLOUD_SYNC_URL", "libsql://example.turso.io");
         std::env::set_var("LUMEN_CLOUD_SYNC_AUTH_TOKEN", "turso-cli-token");
         std::env::set_var("LUMEN_CLOUD_SYNC_HEADLESS", "1");
+        std::env::set_var("LUMEN_TEST_REPLAY", "1");
         std::env::set_var("LUMEN_TEST_DATA_DIR", "/tmp/lumen-live-replay-test");
         std::env::set_var("LUMEN_TEST_API_TOKEN", "test-control-plane-token");
         std::env::set_var(
@@ -2484,6 +2485,7 @@ mod remote_credentials_tests {
         std::env::remove_var("LUMEN_CLOUD_SYNC_URL");
         std::env::remove_var("LUMEN_CLOUD_SYNC_AUTH_TOKEN");
         std::env::remove_var("LUMEN_CLOUD_SYNC_HEADLESS");
+        std::env::remove_var("LUMEN_TEST_REPLAY");
         std::env::remove_var("LUMEN_TEST_DATA_DIR");
         std::env::remove_var("LUMEN_TEST_API_TOKEN");
         std::env::remove_var("LUMEN_TEST_API_USER_ID");

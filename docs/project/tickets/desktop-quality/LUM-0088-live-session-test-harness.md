@@ -18,7 +18,7 @@ a mic on a subscribed account. The **local** diarization half already runs headl
 Full grounded design (seams, options, cost discipline):
 `docs/project/design/live-session-test-harness-2026-07-12.md`. Summary:
 
-1. **File-as-mic source** (dev-gated) — feed a WAV to the shared `Mixer` (the single
+1. **File-as-mic source** (dev-gated) — `LUMEN_TEST_REPLAY=1` and a WAV feed the shared `Mixer` (the single
    producer for the transcription ring + WAV writer) at real-time pace instead of
    `cpal`. Gate on `cfg!(debug_assertions)` + `LUMEN_TEST_AUDIO_FILE` so it never
    ships. Exercises the real pipeline with the mic swapped for a file. *(Touches
@@ -51,10 +51,10 @@ must be impossible in release. BYOK (option 1) avoids this and is preferred.
 - [x] **Enabler 1 — dev-gated file-as-mic source** (commit pending, iter 27). `mic::start_file_stream`
       reads a WAV → mono f32 → `StreamResampler` → `Mixer::push_mic` at real-time pace (10 ms ticks,
       absolute-time pacing), parks on stop after the clip. Wired at `audio/mod.rs` behind
-      `cfg(debug_assertions)` **AND** `LUMEN_TEST_AUDIO_FILE` (belt + braces; the fn is
+      `cfg(debug_assertions)` **AND** `LUMEN_TEST_REPLAY=1` **AND** `LUMEN_TEST_AUDIO_FILE` (belt + braces; the fn is
       `#[cfg(debug_assertions)]` so it does not compile into release). Decode path (`read_wav_mono_f32`)
       unit-tested headlessly against a committed `.qa-fixtures` clip. **Usage:**
-      `LUMEN_TEST_AUDIO_FILE=.qa-fixtures/audio/<clip>.wav` on a debug build → the session runs from the
+      `LUMEN_TEST_REPLAY=1 LUMEN_TEST_AUDIO_FILE=.qa-fixtures/audio/<clip>.wav` on a debug build → the session runs from the
       file instead of the mic.
 - [x] **Enabler 2 — debug-only local API session.** A process-local token and
       explicit UUID-backed test user seed an in-memory debug session. A debug
@@ -86,6 +86,24 @@ relay reconnect / uplink stall. Split the harness accordingly:
   the measurement surface.
 
 ## Notes / updates
+
+- 2026-07-17 — A debug-harness teardown regression left the complete
+  `LUMEN_TEST_*` replay tuple in `~/.lumen/.env`. The normal desktop then
+  launched as the synthetic `local-live-test` account and correctly disabled
+  Turso library sync, but the UI misreported it as a missing bearer. The
+  harness now needs an additional explicit replay opt-in so stale fixture
+  values cannot redirect a normal debug app, and the sync diagnostic must say
+  that the isolation is intentional. This is a P0 usability repair: benchmark
+  data must never sync, while a user’s normal app must never remain trapped in
+  benchmark mode.
+
+- 2026-07-17 — Implemented and rebuilt the guard. Debug replay now requires
+  `LUMEN_TEST_REPLAY=1` as well as the complete test tuple; its data root,
+  synthetic session, local API endpoint, file-as-mic source, and Turso
+  isolation all use that same gate. Focused replay-auth, runtime-root,
+  API-routing, and Turso-isolation tests plus `cargo check` pass. A native
+  restart with the stale tuple but no opt-in opened the normal data root and
+  showed the expected normal sign-in state rather than `local-live-test`.
 
 - 2026-07-14 — Added `scripts/stop-local.sh` (`pnpm stop:local`) for reliable
   teardown between live-vendor replay runs. It covers API, dashboard, landing,
