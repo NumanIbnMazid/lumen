@@ -643,7 +643,11 @@ pub async fn run_cloud_sync_tick_with_outcome(
                 .map(|s| !s.trim().is_empty())
                 .unwrap_or(false)
             {
-                if super::turso::resolved_turso_auth_token().is_some()
+                if crate::sync::supabase_auth::isolated_debug_replay_active() {
+                    set_last_turso_ping_diagnostic(Some(
+                        "Live-test replay mode is active; cloud sync is intentionally disabled to protect your library. Restart normally without LUMEN_TEST_REPLAY=1 to resume sync.",
+                    ));
+                } else if super::turso::resolved_turso_auth_token().is_some()
                     && !super::turso::cloud_sync_remote_actor_ready()
                 {
                     set_last_turso_ping_diagnostic(Some(
