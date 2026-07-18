@@ -919,7 +919,10 @@ fn default_speaker_match_threshold() -> f32 {
     0.82
 }
 fn default_max_speakers() -> u32 {
-    8
+    // This is a ceiling, not a target: it lets a large meeting retain every
+    // participant without asking diarization to manufacture twenty speakers.
+    // The UI still suppresses weak one-window hypotheses.
+    20
 }
 fn default_meeting_mute_privacy_enabled() -> bool {
     true
@@ -976,10 +979,7 @@ impl Default for Settings {
 
 /// Default base directory when [`Settings::recordings_directory`] is empty (`~/.lumen/recordings`).
 pub fn default_recordings_directory_base() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".lumen")
-        .join("recordings")
+    crate::runtime_paths::lumen_data_dir().join("recordings")
 }
 
 /// Expands `~/…` and resolves empty string to [`default_recordings_directory_base`].
@@ -1005,8 +1005,7 @@ pub fn resolved_recordings_directory() -> PathBuf {
 }
 
 fn settings_path() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".lumen").join("config.json")
+    crate::runtime_paths::lumen_data_dir().join("config.json")
 }
 
 /// `SPEECHMATICS_BATCH_BASE_URL` wins when set. Otherwise

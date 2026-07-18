@@ -108,11 +108,39 @@ None.
 - [x] High managed acoustic thresholds are honored by using the effective floor.
 - [x] Local-first timeline spans are canonicalized after engine merges.
 - [ ] Owner live session no longer shows runaway phantom speakers under the same meeting shape.
+
 - [x] Native VoxConverse `fuzfh` replay settles at exactly 3 speakers (not 5) with no vendor-only phantom rows.
 - [ ] Native VoxConverse `cqfmj` 4-speaker stress replay detects both brief interjection speakers without reintroducing phantom speakers.
 - [ ] LUM-0090 remains open for the unresolved 40s+ vendor-finalization lag.
 - [ ] Dense-final high-cardinality replay does not repeatedly embed unchanged
   rolling local context or collapse sequential distinct speakers.
+
+## Update 2026-07-17 — high-cardinality and short-repeat evidence
+
+The debug desktop replays now keep the control-plane speaker ceiling at 20
+instead of silently applying the legacy 6/8 plan cap. Speechmatics retained
+17/20 distinct labelled readers at the measured 4 s local-context cadence;
+the 2 s A/B retained only 16/20 and was rejected. Soniox retained 13/15 in the
+full run without an excess-speaker cascade. A separate 34 s Soniox repeat
+(`1987e6e3-…`) produced exactly two local speakers over the first two reader
+turns (16 persisted rows, zero unresolved) and no provider-label ghosts.
+
+These runs improve clean sequential precision but do not close the ticket:
+both full high-cardinality fixtures miss late/tail identities, and the
+expert-labelled overlapping `cqfmj` gate remains 2/4. The delayed vendor-final
+path and cold-start loss are tracked in LUM-0090; no threshold is being lowered
+to create a misleading lower speaker count.
+
+## Update 2026-07-17 — acoustic-floor A/B rejected
+
+The exact LibriSpeech 15-reader offline score reaches its first 15-cluster
+count at a 0.60 acoustic floor, so this was tested live instead of being made a
+blind default. It did not over-detect speakers, but the managed Soniox replay
+remained 13/15 and the 20-reader Speechmatics replay fell from the 0.45
+baseline's 17/20 to 16/20 with four unresolved rows (session `54449ee2-…`).
+The temporary override was removed; the dashboard default stays 0.45. This
+keeps the documented precision-first policy and records that offline cluster
+count alone is not an acceptable tuning gate.
 
 ## Verification
 
@@ -122,6 +150,7 @@ None.
 - [x] `cargo test speaker_engine::tests -- --nocapture`
 - [x] `cargo test live_transcript_buffer::tests -- --nocapture`
 - [x] `cargo check`
+- [x] `cargo test audio_clock_schedules_contexts_before_a_late_cross_speaker_final -- --test-threads=1` — a 13.2 s late first final now has independent 4/8/12 s local contexts instead of collapsing two rapid turns into one first observation.
 - [x] `cargo test live_transcript_buffer::tests` — 19 passed, including rolling-window backfill of five vendor fragments onto three local owners.
 - [x] `cargo test speaker_engine::embedding_worker::worker_tests` — 6 passed after removing the ineffective provider-boundary experiment.
 - [x] `cargo test -p lumen speaker_engine::der_eval::gate_tests -- --nocapture` — 7 passed after adding ignored-eval turn tracing.
@@ -155,6 +184,59 @@ The new sparse 1-obs/1-obs merge path was adversarially audited for the owner-cr
 Added engine-level regression tests locking these invariants at the new cell: `sparse_single_obs_never_overrides_a_manual_identity` (same-voice folds anonymous into manual, name kept) and `sparse_single_obs_distinct_voice_never_touches_a_manual_identity` (different voice never merges into a manual identity). Full `speaker_engine` (127) + `live_transcript_buffer` (17) + `transcription::soniox` (2) suites green; `cargo fmt --check`, `cargo check`, API `tsc`/relay tests/biome all clean.
 
 ## Notes / updates
+
+- 2026-07-17 — A clean isolated 20-reader Speechmatics replay retained 16
+  durable speakers with only one 560 ms explicitly unattributed gap and no
+  phantom excess. It also exposed the remaining initial-boundary mechanism:
+  the first vendor final spanned 0–13.2 s across the intended 8 s speaker
+  change. Local diarization previously woke only when that final arrived, so
+  its first 8 s acoustic context began after the outgoing voice had already
+  been partly lost. The live path now advances 4 s local contexts directly
+  from the audio clock, while provider finals remain text events and only fill
+  a scheduler gap. The focused regression, buffer suite, and `cargo check`
+  pass; the next native replay is the acceptance test.
+
+- 2026-07-17 — Database inspection of the post-budget 20-reader Speechmatics
+  replay isolates the remaining tail defect: the last source turn has valid
+  transcript rows through 158.72 s but the final 3.76 s are unassigned. Its
+  stop-time local context was queued behind historical rolling contexts, so a
+  bounded finalization could persist before it was embedded. The worker now
+  receives that final local context on a one-slot priority lane, then keeps the
+  normal queue's FIFO drain with the remaining timeout. This is a targeted tail
+  coverage hypothesis; the labelled live replay remains required before marking
+  the high-card gate passed.
+
+- 2026-07-17 — The post-budget-fix Speechmatics replay retained **17/20**
+  labelled LibriSpeech readers rather than eight and did not attach an unrelated
+  voice-library name. This closes the hidden eight-speaker persistence-cap
+  regression, but it is not an acceptance pass: eight tail fragments remained
+  unassigned and three reader identities were not durable. The Soniox-supported
+  15-reader replay likewise retained **13/15** with no extra people but a 3.66 s
+  unassigned tail. A controlled 2,000 ms A/B then retained only 16/20 readers
+  versus 17/20 at 4,000 ms, so the dashboard recommendation remains 4,000 ms.
+  No acoustic threshold was loosened, since that would risk over-merging
+  distinct people.
+
+- 2026-07-17 — A corrected 20-reader LibriSpeech live replay (160 s, 20 exact
+  sequential ground-truth speakers, file-as-mic, system capture disabled) made
+  the remaining high-card fault deterministic. Speechmatics persisted only
+  **8/20** local speakers. Database inspection showed entire valid 8 s reader
+  spans with `speaker_id = NULL`, not merely a Pulse rendering error. The
+  worker was draining its queue to the newest job while local-first attribution
+  uses 8 s rolling windows; under inference load that discarded time windows
+  permanently. One unrelated enrolled-library profile also falsely matched a
+  source reader, so lowering the acoustic threshold is explicitly rejected.
+  The in-progress fix preserves chronological local contexts at a measured
+  4,000 ms cadence (overlapping 8 s windows) and exposes that value through
+  signed dashboard configuration (LUM-0110). Acceptance remains red until a
+  repeat reaches complete speaker coverage and library-match precision is
+  separately verified.
+- 2026-07-16 — Controlled three-reader Speechmatics replay reproduced a rolling-diarization
+  boundary blip: a single outgoing word was labelled as the new speaker before a 1.3 s pause.
+  Mixed provider messages are now split into contiguous word spans, and a precision guard moves
+  only a one/two-word early label back to the outgoing row when the same incoming label resumes
+  after at least 750 ms of silence. Regression tests cover both a real mixed handoff and this
+  isolated-boundary shape. A rebuilt bundle replay remains required before closing the ticket.
 
 - 2026-07-14 — Fresh owner Speechmatics session
   `cf5d3938-61da-4351-9c04-d47823f1cfed` reproduced **7 visible acoustic identities for 4
@@ -335,3 +417,17 @@ Added engine-level regression tests locking these invariants at the new cell: `s
   (`23bc2440…`), without relaxing the acoustic match threshold. This directly
   covers the one-embedding phantom shape from the owner's 4→7 session; the hard
   four-speaker overlap fixture remains a separate recall failure at 2/4.
+
+## Update 2026-07-19 — clean high-cardinality native regression passes
+
+Fresh isolated 15-reader desktop replays exercised the full UI, vendor route,
+local acoustic engine, and saved Transcript after the signed-config repair.
+Speechmatics session `682d92ec-bf19-4284-99c1-1fb39c188878` and Soniox session
+`6db8dbd0-a90c-4d1a-a349-a8f380847e94` each persisted **exactly 15 speakers**.
+Pulse and the saved Transcript showed 15 rows/chips with no excess identity;
+Soniox had zero unattributed final segments. The measured shipping controls are
+0.55 acoustic match threshold and a 4,000 ms local-context cadence.
+
+This closes the clean sequential high-cardinality regression only. The
+expert-labelled overlapping/brief-speaker `cqfmj` gate and an owner noisy-meeting
+run still decide whether the general no-phantom claim can be closed.

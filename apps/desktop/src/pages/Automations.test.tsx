@@ -26,7 +26,11 @@ describe('AutomationsView (LUM-0034 phase F)', () => {
   it('renders the heading, the Rules section, and the upcoming sections', () => {
     act(() =>
       root?.render(
-        <AutomationsView autoTranscribeEnabled={false} saving={false} onToggleAutoTranscribe={() => {}} />
+        <AutomationsView
+          autoTranscribeEnabled={false}
+          saving={false}
+          onToggleAutoTranscribe={() => {}}
+        />
       )
     );
     const text = container?.textContent ?? '';
@@ -52,7 +56,11 @@ describe('AutomationsView (LUM-0034 phase F)', () => {
     const onToggle = vi.fn();
     act(() =>
       root?.render(
-        <AutomationsView autoTranscribeEnabled={false} onToggleAutoTranscribe={onToggle} saving={false} />
+        <AutomationsView
+          autoTranscribeEnabled={false}
+          onToggleAutoTranscribe={onToggle}
+          saving={false}
+        />
       )
     );
     const sw = container?.querySelector('[role="switch"]') as HTMLButtonElement | null;

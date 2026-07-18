@@ -49,6 +49,8 @@ const MSG_OAUTH_BROWSER: &str =
 static LAST_AUTH_DIAGNOSTIC: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static OAUTH_FLOW_MUTEX: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static OAUTH_ABORT_TX: OnceLock<Mutex<Option<tokio::sync::oneshot::Sender<()>>>> = OnceLock::new();
+#[cfg(test)]
+static TEST_SESSION_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
 
 /// Returned when a newer OAuth attempt replaced this one — UI should ignore.
 pub(crate) const OAUTH_FLOW_SUPERSEDED: &str = "oauth_flow_superseded";
@@ -263,6 +265,106 @@ fn unix_now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// Builds the in-memory session used by the live-vendor replay harness.
+///
+/// This is deliberately compiled only for debug builds. The caller gets the
+/// bearer from its process environment; it is never persisted, synchronized,
+/// or written to logs. The local API still owns authorization, entitlement,
+/// quota, vendor routing, and every vendor credential.
+#[cfg(debug_assertions)]
+fn debug_replay_requested_values(
+    replay_opt_in: Option<&str>,
+    data_dir: Option<&str>,
+    token: Option<&str>,
+    user_id: Option<&str>,
+) -> bool {
+    replay_opt_in.is_some_and(|value| value.trim() == "1")
+        && data_dir.is_some_and(|value| !value.trim().is_empty())
+        && token.is_some_and(|value| !value.trim().is_empty())
+        && user_id.is_some_and(|value| !value.trim().is_empty())
+}
+
+/// Whether this debug process is an explicitly requested file-as-mic replay.
+///
+/// This must be checked before *every* persisted-auth operation. macOS keychain
+/// entries are shared by application identifier, so a test process must never
+/// restore, overwrite, or delete a human's refresh token merely because it was
+/// launched from the same development checkout.
+#[cfg(debug_assertions)]
+fn debug_replay_requested() -> bool {
+    debug_replay_requested_values(
+        std::env::var("LUMEN_TEST_REPLAY").ok().as_deref(),
+        std::env::var("LUMEN_TEST_DATA_DIR").ok().as_deref(),
+        std::env::var("LUMEN_TEST_API_TOKEN").ok().as_deref(),
+        std::env::var("LUMEN_TEST_API_USER_ID").ok().as_deref(),
+    )
+}
+
+/// True only for the explicitly isolated debug live-replay process.
+///
+/// The replay needs a real bearer for the local control plane so it exercises
+/// entitlements, quota, routing, vendor provisioning, and usage. It must not
+/// pull or push a person's cloud library: imported voice profiles contaminate
+/// labelled-fixture scoring and can change acoustic consolidation. Release
+/// builds always return `false`.
+pub fn isolated_debug_replay_active() -> bool {
+    #[cfg(debug_assertions)]
+    {
+        return debug_replay_requested();
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
+}
+
+#[cfg(debug_assertions)]
+fn debug_api_session(token: &str, user_id: &str, now_unix: i64) -> Option<SupabaseSession> {
+    let token = token.trim();
+    let user_id = user_id.trim();
+    if token.is_empty() || user_id.is_empty() {
+        return None;
+    }
+    Some(SupabaseSession {
+        // Matches the API's non-admin UUID-backed replay principal. This is
+        // display-only; the API derives the actual caller from the bearer.
+        user_id: user_id.to_owned(),
+        email: Some("local-live-test@lumen.invalid".into()),
+        access_token: token.to_owned(),
+        refresh_token: String::new(),
+        // A process-local test run cannot refresh this token. Keep it fresh
+        // for a bounded workday; restarting the debug app clears it anyway.
+        expires_at_unix: now_unix.saturating_add(12 * 60 * 60),
+    })
+}
+
+/// Seeds the debug replay harness from `LUMEN_TEST_API_TOKEN`.
+///
+/// There is intentionally no release equivalent. This remains opt-in for a
+/// single process; the replay guards below leave every persisted human session
+/// untouched instead of restoring it into the test process.
+#[cfg(debug_assertions)]
+pub fn seed_debug_api_session_from_env() -> bool {
+    if !debug_replay_requested() {
+        return false;
+    }
+    let Ok(token) = std::env::var("LUMEN_TEST_API_TOKEN") else {
+        return false;
+    };
+    let Ok(user_id) = std::env::var("LUMEN_TEST_API_USER_ID") else {
+        return false;
+    };
+    let mut session = session_guard_recoverable();
+    if session.is_some() {
+        return false;
+    }
+    let Some(debug_session) = debug_api_session(&token, &user_id, unix_now_secs()) else {
+        return false;
+    };
+    *session = Some(debug_session);
+    true
+}
+
 fn refresh_token_path() -> Option<PathBuf> {
     dirs::data_local_dir().map(|d| d.join(APP_DATA_SUBDIR).join(REFRESH_TOKEN_FILENAME))
 }
@@ -311,6 +413,13 @@ fn write_file_refresh_payload(
 /// [`write_persisted_refresh_payload`] — that asymmetry was the bug where every
 /// app restart looked like an implicit sign-out.
 fn read_persisted_refresh_payload() -> Option<PersistedRefreshPayload> {
+    // Keep a debug replay completely in-process. In particular, never read a
+    // real account from the OS keychain and then overwrite the replay bearer.
+    #[cfg(debug_assertions)]
+    if debug_replay_requested() {
+        return None;
+    }
+
     #[cfg(feature = "secure_token_storage")]
     {
         match read_keychain_refresh_payload() {
@@ -332,6 +441,14 @@ fn read_persisted_refresh_payload() -> Option<PersistedRefreshPayload> {
 }
 
 fn write_persisted_refresh_payload(payload: &PersistedRefreshPayload) -> Result<(), String> {
+    // A harness bearer is deliberately ephemeral. Do not let an accidental
+    // sign-in/refresh from the debug UI write any credential for this process.
+    #[cfg(debug_assertions)]
+    if debug_replay_requested() {
+        let _ = payload;
+        return Ok(());
+    }
+
     // Audit F11: refresh token persists to OS keychain when `secure_token_storage` is
     // on (the default); plaintext file fallback narrows permissions to 0600 on Unix as
     // defence-in-depth. The fallback also activates when keychain writes are rejected
@@ -369,6 +486,13 @@ fn write_persisted_refresh_payload(payload: &PersistedRefreshPayload) -> Result<
 }
 
 fn delete_persisted_refresh_payload() {
+    // The debug account is process-local; sign-out only clears the in-memory
+    // bearer below. It must never erase a real account's shared keychain entry.
+    #[cfg(debug_assertions)]
+    if debug_replay_requested() {
+        return;
+    }
+
     // Delete from both surfaces so the user is fully signed out regardless of which
     // path is currently authoritative. A signed-out user who left a stale keychain
     // entry behind would otherwise be silently re-signed-in on next restart.
@@ -1146,6 +1270,14 @@ pub async fn ensure_fresh_access_token() -> Result<(), String> {
 
 /// Loads a persisted refresh token and exchanges it for a session (app cold start).
 pub async fn restore_session_from_disk() -> Result<(), String> {
+    // `seed_debug_api_session_from_env` runs before Tauri setup. Keep that
+    // explicit debug identity authoritative instead of restoring a human
+    // keychain session over it during startup.
+    #[cfg(debug_assertions)]
+    if debug_replay_requested() {
+        return Ok(());
+    }
+
     if !is_supabase_env_configured() {
         return Ok(());
     }
@@ -1156,6 +1288,17 @@ pub async fn restore_session_from_disk() -> Result<(), String> {
     // Audit F6: poison-resilient assign.
     *session_guard_recoverable() = Some(session);
     Ok(())
+}
+
+#[cfg(test)]
+/// Serializes tests that mutate the process-global auth session. Production
+/// auth remains concurrent; this guard exists solely because a test session is
+/// shared by every Rust test thread in this process.
+pub fn test_session_guard() -> std::sync::MutexGuard<'static, ()> {
+    TEST_SESSION_MUTEX
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[cfg(test)]
@@ -1199,10 +1342,12 @@ pub fn test_seed_session_expiring_in_secs(access_token: &str, secs_left: i64) {
 mod cloud_api_access_token_tests {
     use super::{
         cloud_api_access_token, test_reset_session_and_disk, test_seed_session_expiring_in_secs,
+        test_session_guard,
     };
 
     #[test]
     fn cloud_api_access_token_behavior() {
+        let _session = test_session_guard();
         test_reset_session_and_disk();
         assert!(cloud_api_access_token().is_err());
 
@@ -1221,15 +1366,79 @@ mod cloud_api_access_token_tests {
     }
 }
 
+#[cfg(all(test, debug_assertions))]
+mod debug_live_replay_session_tests {
+    use super::{debug_api_session, debug_replay_requested_values};
+
+    #[test]
+    fn debug_replay_session_is_trimmed_in_memory_and_time_bounded() {
+        let session = debug_api_session("  local-test-token  ", " test-user-id ", 100)
+            .expect("non-empty token and user id");
+        assert_eq!(session.user_id, "test-user-id");
+        assert_eq!(session.access_token, "local-test-token");
+        assert_eq!(session.expires_at_unix, 43_300);
+        assert_eq!(session.refresh_token, "");
+        assert!(debug_api_session("   ", "test-user-id", 100).is_none());
+        assert!(debug_api_session("token", "   ", 100).is_none());
+    }
+
+    #[test]
+    fn debug_replay_requires_both_explicit_identity_values() {
+        assert!(debug_replay_requested_values(
+            Some("1"),
+            Some(" /tmp/lumen-test "),
+            Some(" replay-token "),
+            Some(" replay-user-id ")
+        ));
+        assert!(!debug_replay_requested_values(
+            Some("1"),
+            Some("/tmp/lumen-test"),
+            Some("token"),
+            None
+        ));
+        assert!(!debug_replay_requested_values(
+            Some("1"),
+            Some("/tmp/lumen-test"),
+            None,
+            Some("user-id")
+        ));
+        assert!(!debug_replay_requested_values(
+            Some("1"),
+            None,
+            Some("token"),
+            Some("user-id")
+        ));
+        assert!(!debug_replay_requested_values(
+            Some("1"),
+            Some("  "),
+            Some("token"),
+            Some("user-id")
+        ));
+        assert!(!debug_replay_requested_values(
+            None,
+            Some("/tmp/lumen-test"),
+            Some("token"),
+            Some("user-id")
+        ));
+        assert!(!debug_replay_requested_values(
+            Some("true"),
+            Some("/tmp/lumen-test"),
+            Some("token"),
+            Some("user-id")
+        ));
+    }
+}
+
 #[cfg(test)]
 mod turso_access_token_tests {
     use super::{
         current_access_token_for_turso, test_reset_session_and_disk,
-        test_seed_session_expiring_in_secs,
+        test_seed_session_expiring_in_secs, test_session_guard,
     };
 
     #[test]
     fn access_token_for_turso_available_inside_last_two_minutes_of_jwt_lifetime() {
+        let _session = test_session_guard();
         test_reset_session_and_disk();
         test_seed_session_expiring_in_secs("jwt-near-expiry", 90);
         assert_eq!(
@@ -1241,6 +1450,7 @@ mod turso_access_token_tests {
 
     #[test]
     fn access_token_for_turso_absent_after_hard_expiry() {
+        let _session = test_session_guard();
         test_reset_session_and_disk();
         test_seed_session_expiring_in_secs("jwt-expired", -10);
         assert!(current_access_token_for_turso().is_none());

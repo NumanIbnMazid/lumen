@@ -8595,8 +8595,7 @@ impl DbHandle {
 }
 
 fn db_path() -> Result<PathBuf, DbError> {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    Ok(PathBuf::from(home).join(".lumen").join("lumen.db"))
+    Ok(crate::runtime_paths::lumen_data_dir().join("lumen.db"))
 }
 
 pub fn now_ms() -> i64 {
@@ -9274,6 +9273,7 @@ mod overlapping_schema_migration_tests {
     #[test]
     fn list_meetings_hides_other_cloud_accounts_when_signed_in() {
         use super::DbHandle;
+        let _session = crate::sync::supabase_auth::test_session_guard();
         crate::sync::supabase_auth::test_reset_session_and_disk();
         crate::sync::supabase_auth::test_seed_session_for_user_with_access_token(
             "user-b",
@@ -10077,6 +10077,7 @@ mod overlapping_schema_migration_tests {
     fn voice_stack_row_for_cloud_push_reads_snapshots() {
         use super::DbHandle;
         use crate::sync::supabase_auth;
+        let _session = supabase_auth::test_session_guard();
         supabase_auth::test_reset_session_and_disk();
         let db = DbHandle::open_in_memory().unwrap();
         mark_install_device_sync_clean(&db);
@@ -10119,6 +10120,7 @@ mod overlapping_schema_migration_tests {
         // user as DATABASE_ERROR.
         use super::DbHandle;
         use crate::sync::supabase_auth;
+        let _session = supabase_auth::test_session_guard();
         supabase_auth::test_reset_session_and_disk();
         let db = DbHandle::open_in_memory().unwrap();
         mark_install_device_sync_clean(&db);
@@ -10724,6 +10726,7 @@ mod overlapping_schema_migration_tests {
     fn upsert_voice_profile_by_name_scopes_per_actor_and_adopts_orphan() {
         use super::DbHandle;
         use crate::sync::supabase_auth;
+        let _session = supabase_auth::test_session_guard();
         supabase_auth::test_reset_session_and_disk();
         let db = DbHandle::open_in_memory().unwrap();
         let orphan = db.upsert_voice_profile_by_name("Jordan").unwrap();
@@ -10784,6 +10787,7 @@ mod overlapping_schema_migration_tests {
     fn deleting_meeting_preserves_voice_library() {
         use super::DbHandle;
         use crate::sync::supabase_auth;
+        let _session = supabase_auth::test_session_guard();
         supabase_auth::test_reset_session_and_disk();
         let db = DbHandle::open_in_memory().unwrap();
         db.insert_meeting("m-with-alice").unwrap();
@@ -10840,6 +10844,7 @@ mod overlapping_schema_migration_tests {
     fn signed_in_user_deleting_meeting_keeps_orphan_voice_in_library() {
         use super::DbHandle;
         use crate::sync::supabase_auth;
+        let _session = supabase_auth::test_session_guard();
         supabase_auth::test_reset_session_and_disk();
         let db = DbHandle::open_in_memory().unwrap();
         // Signed-out enrollment: profile gets user_id = NULL (orphan).
@@ -10885,6 +10890,7 @@ mod overlapping_schema_migration_tests {
     fn list_voice_library_profiles_includes_orphan_when_signed_in() {
         use super::DbHandle;
         use crate::sync::supabase_auth;
+        let _session = supabase_auth::test_session_guard();
         supabase_auth::test_reset_session_and_disk();
         let db = DbHandle::open_in_memory().unwrap();
         let orphan_id = db.upsert_voice_profile_by_name("Bob").unwrap();

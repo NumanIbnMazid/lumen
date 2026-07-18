@@ -697,6 +697,7 @@ export function createApp(deps: AppDeps): Hono {
           region: config.region.value,
           userId: user.userId,
           sessionId: body.data.sessionId,
+          sonioxEndpointing: config.sonioxEndpointing,
         }
       );
     } catch (err) {

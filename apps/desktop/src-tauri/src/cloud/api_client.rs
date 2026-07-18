@@ -18,17 +18,91 @@ const LLM_TIMEOUT_SECS: u64 = 300;
 /// Batch upload + server-side Speechmatics poll can take a while for long meetings.
 const BATCH_PROXY_TIMEOUT_SECS: u64 = 1800;
 
+fn trimmed_nonempty(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+/// A replay-specific API address must be explicit alongside every other
+/// debug-replay guard. This defeats a checkout's `apps/desktop/.env` override
+/// without changing the configured address of normal desktop runs.
+#[cfg(debug_assertions)]
+fn debug_replay_api_url_from_values(
+    replay_opt_in: Option<&str>,
+    data_dir: Option<&str>,
+    token: Option<&str>,
+    user_id: Option<&str>,
+    api_url: Option<&str>,
+) -> Option<String> {
+    let replay_isolated = replay_opt_in.is_some_and(|value| value.trim() == "1")
+        && [data_dir, token, user_id]
+            .into_iter()
+            .all(|value| value.is_some_and(|value| !value.trim().is_empty()));
+    replay_isolated.then(|| trimmed_nonempty(api_url)).flatten()
+}
+
 pub fn api_base_url() -> Option<String> {
+    #[cfg(debug_assertions)]
+    if let Some(url) = debug_replay_api_url_from_values(
+        std::env::var("LUMEN_TEST_REPLAY").ok().as_deref(),
+        std::env::var("LUMEN_TEST_DATA_DIR").ok().as_deref(),
+        std::env::var("LUMEN_TEST_API_TOKEN").ok().as_deref(),
+        std::env::var("LUMEN_TEST_API_USER_ID").ok().as_deref(),
+        std::env::var("LUMEN_TEST_API_URL").ok().as_deref(),
+    ) {
+        return Some(url);
+    }
     if let Some(url) = option_env!("LUMEN_API_URL") {
-        let trimmed = url.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
+        if let Some(url) = trimmed_nonempty(Some(url)) {
+            return Some(url);
         }
     }
-    std::env::var("LUMEN_API_URL")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    trimmed_nonempty(std::env::var("LUMEN_API_URL").ok().as_deref())
+}
+
+#[cfg(all(test, debug_assertions))]
+mod tests {
+    use super::debug_replay_api_url_from_values;
+
+    #[test]
+    fn isolated_replay_url_requires_every_explicit_guard() {
+        assert_eq!(
+            debug_replay_api_url_from_values(
+                Some("1"),
+                Some("/tmp/lumen-replay"),
+                Some("token"),
+                Some("user"),
+                Some(" http://127.0.0.1:8787 ")
+            ),
+            Some("http://127.0.0.1:8787".to_string())
+        );
+        assert!(debug_replay_api_url_from_values(
+            Some("1"),
+            Some("/tmp/lumen-replay"),
+            Some("token"),
+            None,
+            Some("http://127.0.0.1:8787")
+        )
+        .is_none());
+        assert!(debug_replay_api_url_from_values(
+            Some("1"),
+            Some("/tmp/lumen-replay"),
+            Some("token"),
+            Some("user"),
+            Some("  ")
+        )
+        .is_none());
+        assert!(debug_replay_api_url_from_values(
+            None,
+            Some("/tmp/lumen-replay"),
+            Some("token"),
+            Some("user"),
+            Some("http://127.0.0.1:8787")
+        )
+        .is_none());
+    }
 }
 
 /// Release builds set `LUMEN_MANAGED_RELEASE=1` at compile time to disable BYOK paths.
@@ -114,10 +188,21 @@ pub fn fetch_entitlements() -> Result<SignedEntitlement, String> {
 }
 
 pub fn fetch_config() -> Result<SignedConfig, String> {
+    fetch_config_with_timeout(DEFAULT_TIMEOUT_SECS)
+}
+
+/// Fetch a fresh signed config on the record-start path. Keep this bounded so
+/// an offline control plane never makes the recording button feel stuck; an
+/// already-verified cache remains usable on a timeout.
+pub fn fetch_config_for_live_start() -> Result<SignedConfig, String> {
+    fetch_config_with_timeout(2)
+}
+
+fn fetch_config_with_timeout(timeout_secs: u64) -> Result<SignedConfig, String> {
     let base = api_base_url().ok_or_else(|| "LUMEN_API_URL not configured".to_string())?;
     let token = bearer_token()?;
     let url = format!("{}/me/config", base.trim_end_matches('/'));
-    let resp = client(DEFAULT_TIMEOUT_SECS)?
+    let resp = client(timeout_secs)?
         .get(&url)
         .header("Authorization", format!("Bearer {token}"))
         .send()

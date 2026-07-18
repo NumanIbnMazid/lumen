@@ -172,13 +172,17 @@ impl RecordingHandle {
         mixer.set_mic_muted(start_mic_muted);
 
         // File-as-mic test harness (LUM-0088 Enabler 1): in DEBUG builds only,
-        // `LUMEN_TEST_AUDIO_FILE=<clip.wav>` swaps the cpal mic for a real-time
-        // WAV source so a live session (vendor STT + diarization) can be driven
-        // headlessly. Belt + braces: `cfg(debug_assertions)` AND the env var, so
-        // it can never activate in a release build.
+        // `LUMEN_TEST_REPLAY=1` plus `LUMEN_TEST_AUDIO_FILE=<clip.wav>` swaps
+        // the cpal mic for a real-time WAV source so a live session (vendor STT
+        // + diarization) can be driven headlessly. The explicit mode flag
+        // prevents stale fixture variables from silently replacing a user's
+        // microphone in a debug app. It can never activate in a release build.
         #[cfg(debug_assertions)]
-        let mic_stream = match std::env::var("LUMEN_TEST_AUDIO_FILE") {
-            Ok(path) if !path.trim().is_empty() => {
+        let mic_stream = match (
+            crate::sync::supabase_auth::isolated_debug_replay_active(),
+            std::env::var("LUMEN_TEST_AUDIO_FILE"),
+        ) {
+            (true, Ok(path)) if !path.trim().is_empty() => {
                 mic::start_file_stream(path.trim(), Arc::clone(&mixer)).map_err(AudioError::Cpal)?
             }
             _ => mic::start_stream(mic_device, Arc::clone(&mixer)).map_err(AudioError::Cpal)?,
@@ -222,9 +226,20 @@ impl RecordingHandle {
              (env override > managed config > compiled {:.2})",
             crate::speaker_engine::gates::MIN_ACOUSTIC_COSINE_FOR_MATCH,
         );
-        let live_transcript = Arc::new(LiveTranscriptBuffer::with_threshold(
+        let context_cadence_env = std::env::var("LUMEN_LOCAL_CONTEXT_ADVANCE_MS").ok();
+        let local_context_advance_ms = resolve_local_context_advance_ms(
+            context_cadence_env.as_deref(),
+            crate::cloud::entitlements::trusted_config().and_then(|c| c.local_context_advance_ms),
+        );
+        log::info!(
+            "[lumen] local speaker context cadence: {local_context_advance_ms}ms \
+             (env override > managed config > compiled {}ms)",
+            crate::live_transcript_buffer::DEFAULT_LOCAL_CONTEXT_ADVANCE_MS,
+        );
+        let live_transcript = Arc::new(LiveTranscriptBuffer::with_settings(
             meeting_id.clone(),
             acoustic_match_threshold,
+            local_context_advance_ms,
         ));
         // Local-first attribution (LUM-0073a2): when selected, the worker
         // attributes text to the local speaker timeline instead of vendor
@@ -256,9 +271,18 @@ impl RecordingHandle {
         live_transcript.attach_turn_tap(Arc::clone(&turn_tap));
         let embedding_sender = crate::speaker_engine::embedding_worker::spawn_embedding_worker(
             Arc::downgrade(&live_transcript),
-            turn_tap,
+            Arc::clone(&turn_tap),
         );
         live_transcript.attach_embedding_pipeline(embedding_sender);
+        // Do not wait for a vendor final to wake local diarization. A provider
+        // can hold a broad final across a rapid speaker change; the audio-clock
+        // scheduler preserves acoustic evidence for both sides of that handoff.
+        if local_first {
+            crate::speaker_engine::embedding_worker::spawn_local_context_scheduler(
+                Arc::downgrade(&live_transcript),
+                turn_tap,
+            );
+        }
 
         *guard = Some(ActiveRecording {
             meeting_id,
@@ -572,6 +596,21 @@ fn resolve_acoustic_match_threshold(
         .unwrap_or(compiled)
 }
 
+/// Resolve the advance between rolling local acoustic contexts. This is a
+/// quality control rather than a queue/safety knob: 4 s overlaps the 8 s
+/// context window and is the labelled high-card default. The buffer clamps the
+/// result too; doing it here makes the effective startup value observable.
+fn resolve_local_context_advance_ms(env_raw: Option<&str>, managed: Option<i64>) -> i64 {
+    let candidate = env_raw
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .or(managed)
+        .unwrap_or(crate::live_transcript_buffer::DEFAULT_LOCAL_CONTEXT_ADVANCE_MS);
+    candidate.clamp(
+        crate::live_transcript_buffer::MIN_LOCAL_CONTEXT_ADVANCE_MS,
+        crate::live_transcript_buffer::MAX_LOCAL_CONTEXT_ADVANCE_MS,
+    )
+}
+
 /// Resolve speaker-identity authority once per session. The environment wins
 /// over managed config; only an explicit `vendor` value disables local-first.
 /// Unknown values fall through so a typo cannot silently select raw labels.
@@ -619,7 +658,10 @@ pub fn resample_to_16k(samples: &[i16], native_rate: u32) -> Vec<f32> {
 
 #[cfg(test)]
 mod acoustic_threshold_tests {
-    use super::{resolve_acoustic_match_threshold, resolve_speaker_identity_source};
+    use super::{
+        resolve_acoustic_match_threshold, resolve_local_context_advance_ms,
+        resolve_speaker_identity_source,
+    };
 
     // Exactly-representable f32 values so equality is unambiguous.
     const COMPILED: f32 = 0.25;
@@ -661,6 +703,21 @@ mod acoustic_threshold_tests {
             resolve_acoustic_match_threshold(Some(""), None, COMPILED),
             COMPILED
         );
+    }
+
+    #[test]
+    fn local_context_cadence_prefers_managed_and_clamps_unsafe_values() {
+        assert_eq!(resolve_local_context_advance_ms(None, Some(5_000)), 5_000);
+        assert_eq!(
+            resolve_local_context_advance_ms(Some("3000"), Some(5_000)),
+            3_000
+        );
+        assert_eq!(
+            resolve_local_context_advance_ms(Some("abc"), Some(5_000)),
+            5_000
+        );
+        assert_eq!(resolve_local_context_advance_ms(Some("1"), None), 2_000);
+        assert_eq!(resolve_local_context_advance_ms(Some("99999"), None), 8_000);
     }
 
     #[test]

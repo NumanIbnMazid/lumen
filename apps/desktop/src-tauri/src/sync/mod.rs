@@ -565,6 +565,7 @@ mod cloud_sync_actor_user_id_tests {
 
     #[test]
     fn matches_legacy_placeholder_when_env_unset() {
+        let _session = supabase_auth::test_session_guard();
         supabase_auth::test_reset_session_and_disk();
         assert_eq!(cloud_sync_actor_user_id(), SYNC_PULL_DEFAULT_USER_ID);
     }

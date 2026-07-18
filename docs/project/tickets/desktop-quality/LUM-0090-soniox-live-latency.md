@@ -215,6 +215,84 @@ dominant hop (shared root cause with LUM-0089 — see its clock-desync analysis)
 - [ ] Steady-state Soniox live lag within ~1.5s of Speechmatics; no recurring multi-second spikes.
 - [ ] Owner live verify.
 
+## Update 2026-07-17 — explicit upstream readiness and paced post-stop drain
+
+The labelled 15-reader Soniox replay made the remaining cold boundary
+deterministic: the desktop began sending PCM as soon as its relay WebSocket
+opened, while the API was still configuring Soniox. The API's bounded
+connecting queue therefore dropped 0.6–0.8 s before the upstream could accept
+audio. Stop had a second bug: the desktop receive loop observed the stop signal
+and exited before the relay could return Soniox's final tail tokens.
+
+Implemented and verified in session `9a12ffcc-4f0d-40c7-9523-5126a2f01b84`
+(routing policy v46):
+
+- the relay now emits `{t:"ready"}` only after the Soniox meeting config is
+  flushed;
+- desktop retains a bounded four-second startup buffer, then drains 20 ms PCM
+  frames at 1.2× rather than bursting a cold backlog;
+- Stop drains captured ring audio before the zero-length close frame, and the
+  receive loop remains live through the bounded vendor-final wait.
+
+The run kept ingress queue at 0.0–0.1 s and reported **0.0 s dropped**;
+60 transcript rows persisted through audio 120.18 s. The previous 0.8 s cold
+loss is closed. One tiny tail fragment stayed locally unidentified and only
+13/15 labelled speakers persisted, which belong to LUM-0103 rather than this
+transport ticket. Stable finals remain 4.8–6.7 s behind because Soniox still
+holds approximately 4.1 s of provisional context; no endpointing default was
+changed.
+
+The audio-clock local-context experiment described above was also completed
+and rejected: it made initial partial labels earlier but increased unresolved
+final fragments from 2 to 27 on the same fixture. The final-driven local
+context scheduling remains the safer default until a new labelled hypothesis
+passes both recall and fragment coverage.
+
+Verification: `cargo test transcription::relay::tests`,
+`pnpm --filter @lumen/api test -- live-relay`, and API typecheck all pass.
+
+## Rejected experiment 2026-07-17 — local identity scheduler followed the audio clock
+
+The labelled 15-reader Soniox desktop replay `af44db7f-608b-4e26-b8e8-f4404072bb62`
+reproduced a steady **5.6–7.3 s** final-arrival deficit while the relay queue
+remained bounded at **0.7–0.8 s** and vendor processing at **0.2–0.5 s**. The
+remaining ~4.1 s is Soniox finality, not local inference. This exposed a second,
+independent user-visible delay: local-first acoustic contexts were enqueued only
+from `push_final_segment`, so both partial-speaker attribution and the local
+timeline necessarily waited for the late vendor final.
+
+The experiment had the STT-ring drain notify the local-context scheduler after
+it advanced the shared `TurnAudioTap` clock. It enqueued cadence-bounded,
+label-less rolling contexts directly from the audio clock while text finals
+remained the sole persistence path. It was reverted after the same 15-reader
+fixture increased unresolved final fragments from 2 to 27. The final-triggered
+context schedule and priority tail drain remain the shipping behaviour.
+
+This is deliberately separate from endpointing. Soniox's current diarization
+documentation warns that endpoint detection and manual finalization reduce
+diarization accuracy; no lower-latency endpoint profile will become the default
+without a labelled A/B proving that it does not recreate speaker fragmentation.
+
+## Historical baseline 2026-07-17 — bounded steady state, before the readiness fix
+
+A fresh native debug replay through the managed Soniox route (`1987e6e3-…`,
+the public labelled LibriSpeech-derived 15-reader fixture) kept the steady
+transport bounded: queue reduced from 0.8 s to 0.2 s and vendor processing
+stayed 0.2–0.4 s. It also retained exactly two local acoustic people for the
+first two readers, with no provider ghosts.
+
+It nevertheless measured a new explicit failure at the cold boundary:
+`dropped 0.8s` from the relay before the upstream configuration completed.
+Stable-final arrival was still 5.6–6.8 s (the same roughly 4.1 s Soniox
+finality window plus bounded ingress). This is not an acoustic-engine issue.
+
+Do **not** raise `MAX_CONNECTING_QUEUE_BYTES` blindly. The prior five-second
+experiment already showed that draining a cold burst into the vendor socket can
+reduce effective throughput and recreate the long-run stall. The next change
+must introduce an explicit upstream-ready signal plus paced desktop catch-up,
+and it must add a deterministic test that verifies no startup frame is dropped
+without exceeding the existing realtime/backpressure cap.
+
 ## Owner YouTube replay regression (2026-07-14, policy v30)
 
 The exact 135-second `lBVtvOpU80Q` excerpt reproduced the transport failure on
@@ -334,3 +412,50 @@ remained append-only while its suffix streamed, and the endpoint-off meeting
 policy retained coherent sentence rows. The run still confirmed only 2/4
 ground-truth speakers, so speaker recall and stable-final latency remain open.
 Routing was restored to Speechmatics at policy v29 after the paid check.
+
+## Progress 2026-07-16 — controlled three-speaker vendor comparison
+
+The debug desktop bundle replayed the local public LibriSpeech-derived fixture
+`librispeech-3speaker-live-20260716.wav` at real-time pace with system capture disabled.
+It contains six alternating turns by three known readers. Soniox completed with exactly
+three local acoustic speakers and separate rows at every handoff. A relay fix now flushes
+the committed portion when a Soniox response contains provisional words for another vendor
+speaker, preventing the live UI from appending the new turn to the prior row and rewriting it later.
+
+Speechmatics completed the same fixture with exactly three speakers. The previous major
+defect (the whole tail of speaker 2 moving under speaker 3) is fixed by splitting mixed
+provider messages into contiguous diarized word spans before persistence/render. A remaining
+vendor-boundary issue labels one or two trailing words as the incoming speaker on uninterrupted
+hand-offs; this remains open under LUM-0103 rather than being concealed by an unsafe text-only
+heuristic. API relay tests 11/11, API typecheck, desktop formatting, mixed-span test, and mixer
+echo tests pass.
+
+## Progress 2026-07-16 — endpointing correction
+
+The temporary low-latency Soniox endpoint preset was reverted. The existing labelled A/B showed
+endpointing fragmented meeting turns and reduced diarization quality without materially reducing
+the approximately four-second continuous-speech stable-final interval. Meeting routing now keeps
+endpoint detection off; immediate partial captions carry the realtime experience and stable finals
+retain full speaker context.
+
+## Update 2026-07-19 — deterministic no-caption defect fixed
+
+The current disabled endpoint policy sent `endpoint_sensitivity`,
+`endpoint_latency_adjustment_level`, and `max_endpoint_delay_ms` anyway. Soniox
+rejected the session after its first PCM packet with `invalid_request: Field
+endpoint_sensitivity can only be set when enable_endpoint_detection is true.`
+This exactly explains a recording clock continuing with no captions.
+
+The relay now omits endpoint tuning unless endpointing is enabled. A five-second
+managed relay probe verified both configurations: disabled endpointing returned
+22 partials and one final; enabled endpointing returned first partial at 2.17 s
+and first final at 6.31 s, with zero errors. The dashboard default is now the
+provider-recommended enabled low-latency policy; the disabled setting remains a
+valid, tested operator choice.
+
+The native desktop replay `6db8dbd0-a90c-4d1a-a349-a8f380847e94` completed the
+120 s / 15-reader fixture through Soniox with 15/15 persisted speakers, 32
+final segments through 119.88 s, and zero unattributed final segments. The
+deterministic no-caption path is closed. Long noisy/overlapping soak and owner
+microphone verification remain open; this clean sequential result is not a
+universal realtime guarantee.

@@ -16,9 +16,9 @@
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { wordErrorRate, characterErrorRate } from './metrics.mjs';
-import { diarizationErrorRate } from './scorer.mjs';
 import { FakeVendorAdapter, realAdapters } from './adapters.mjs';
+import { characterErrorRate, wordErrorRate } from './metrics.mjs';
+import { diarizationErrorRate } from './scorer.mjs';
 
 export function cacheKey(meetingId, vendorId, model) {
   return `${meetingId}__${vendorId}__${model}`.replace(/[^A-Za-z0-9_.-]/g, '_');
