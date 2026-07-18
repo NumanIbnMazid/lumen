@@ -1,8 +1,8 @@
-import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { cacheKey, scoreClip, aggregate, renderReport } from './run-bakeoff.mjs';
-import { decryptBlob } from './lib/decrypt.mjs';
 import { createCipheriv, randomBytes } from 'node:crypto';
+import { test } from 'node:test';
+import { decryptBlob } from './lib/decrypt.mjs';
+import { aggregate, cacheKey, renderReport, scoreClip } from './run-bakeoff.mjs';
 
 test('cacheKey is filesystem-safe and stable', () => {
   const k = cacheKey('meet-1', 'soniox', 'stt-async-v3 (bn)');
