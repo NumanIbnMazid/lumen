@@ -71,14 +71,18 @@ fn realtime_ws_endpoint(region_slug: &str) -> String {
     let host = realtime_ws_host_for_batch_region(region);
     format!("wss://{}/v2", host)
 }
-// Audio frame size on the wire — the industry-recommended sweet spot for
-// streaming STT over WebSocket (Speechmatics's own example client uses 256 ms
-// chunks, Deepgram recommends 20-100 ms; below 20 ms only adds per-frame
-// WebSocket framing and tokio scheduling overhead because the server
-// re-buffers before running inference). The dominant wire-side latency win
-// on this codebase is `disable_nagle: true` on the WebSocket connect, not
-// shrinking this further.
-const FRAME_MS: u64 = 20;
+// The mixer supplies audio at 20 ms cadence, but the Speechmatics wire
+// protocol accepts binary chunks. Sending each mixer tick as an individually
+// flushed WebSocket message made a real 160 s replay drain at only ~75% of
+// real time, after which the two-second ring cap silently discarded speech.
+// Batch five capture ticks into a 100 ms message: it stays inside the
+// documented 20–100 ms streaming range while cutting websocket flushes 5×.
+const CAPTURE_TICK_MS: u64 = 20;
+const UPLINK_BATCH_MS: u64 = CAPTURE_TICK_MS * 5;
+/// Each audio message remains a supported 100 ms frame, while flushing two at
+/// once avoids waiting for a socket flush after every message. This adds at
+/// most one 100 ms frame of transport batching under normal capture.
+const UPLINK_FLUSH_BATCHES: usize = 2;
 /// Safety-net wake when no audio has arrived for a while: lets the loop run
 /// its periodic backlog-management and stop checks even if the mixer is
 /// silent. The real driver is `AudioRingBuffer::wait_for_push`, which fires
@@ -156,12 +160,21 @@ pub struct SpeechmaticsStreamer {
     uplink: LiveTranscriptUplinkSettings,
 }
 
-fn duration_ms_to_frames(ms: f64) -> usize {
-    ((ms / FRAME_MS as f64).ceil().max(1.0)) as usize
+fn duration_ms_to_samples(ms: f64, sample_rate: u32) -> usize {
+    ((ms.max(0.0) / 1_000.0) * sample_rate as f64).ceil() as usize
 }
 
-fn seconds_to_frames(seconds: f64) -> usize {
-    duration_ms_to_frames(seconds * 1000.0)
+/// Dropping audio is a conscious product choice, never a hidden consequence of
+/// a small queue. The configured cap bounds the user-selected skip point; it
+/// does not apply when completeness is selected.
+fn should_skip_to_live(
+    uplink: LiveTranscriptUplinkSettings,
+    queued_samples: usize,
+    native_rate: u32,
+) -> bool {
+    let configured_cap = duration_ms_to_samples(uplink.max_ring_seconds * 1_000.0, native_rate);
+    let requested_after = duration_ms_to_samples(uplink.skip_after_seconds * 1_000.0, native_rate);
+    uplink.skip_to_live_enabled && queued_samples >= requested_after.min(configured_cap)
 }
 
 impl SpeechmaticsStreamer {
@@ -351,6 +364,12 @@ async fn stream_with_reconnect(
     Ok(())
 }
 
+/// The dashboard value is a ceiling for generic vendor diarization, regardless
+/// of how many historical voice-library profiles are supplied as hints.
+fn generic_diarization_speaker_cap(max_speakers: u32) -> u32 {
+    crate::ipc::settings::normalize_max_speakers(max_speakers)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn stream_once(
     api_key: String,
@@ -470,15 +489,15 @@ async fn stream_once(
     // slider's direction (raise = split more readily).
     let strictness = speaker_match_threshold.clamp(0.6, 0.95);
     let speaker_sensitivity = 0.30 + (strictness - 0.60) * (0.40 / 0.35);
-    let configured_max_speakers = crate::ipc::settings::normalize_max_speakers(max_speakers);
+    let configured_max_speakers = generic_diarization_speaker_cap(max_speakers);
     // Speechmatics treats `max_speakers` as a cap for generic diarization clusters;
     // enrolled speakers supplied in `speakers` can appear in addition to that.
-    // Treat Lumen's setting as the total visible-speaker budget: reserve slots
-    // for enrolled profiles and ask the vendor for only the remaining generic
-    // clusters (floor 2 because Speechmatics diarization requires at least 2).
-    let generic_max_speakers = configured_max_speakers
-        .saturating_sub(known_speakers.len() as u32)
-        .clamp(2, configured_max_speakers);
+    // Do NOT reserve generic slots for the voice library: enrolled profiles are
+    // recognition hints, not known participants. Reserving them made a 20-person
+    // call with 16 historical voice profiles request only two generic speakers,
+    // guaranteeing missing/unstable attribution before the local engine could
+    // correct it. The configured budget is therefore the generic cap itself.
+    let generic_max_speakers = configured_max_speakers;
 
     // `max_speakers` caps GENERIC (non-enrolled) cluster fan-out only —
     // enrolled voice-library speakers don't count against it, so it is safe
@@ -503,7 +522,7 @@ async fn stream_once(
             .collect();
         log::info!(
             "[speechmatics] shipping {} enrollment(s) for cross-session voice matching \
-             (speaker_sensitivity={speaker_sensitivity:.2}, generic_max_speakers={generic_max_speakers}, total_budget={configured_max_speakers})",
+             (speaker_sensitivity={speaker_sensitivity:.2}, generic_max_speakers={generic_max_speakers})",
             speakers_payload.len(),
         );
         diarization_cfg["speakers"] = Value::Array(speakers_payload);
@@ -638,6 +657,13 @@ fn start_recognition_message(
     })
 }
 
+/// The first audio accumulated while the realtime connection is negotiating is
+/// meeting content, not stale backlog. Steady-state overload protection begins
+/// only after the first frame has crossed the wire.
+fn should_apply_uplink_backlog_limits(sent_initial_audio: bool) -> bool {
+    sent_initial_audio
+}
+
 /// Drains the audio ring buffer into Speechmatics. Owns the WebSocket sink
 /// for the lifetime of this task.
 ///
@@ -648,7 +674,7 @@ fn start_recognition_message(
 /// independent clocks → avg 10 ms of pure waiting per chunk).
 ///
 /// A slow safety-net interval (`SAFETY_WAKE_MS`) still fires so backlog
-/// management (`skip_to_live`, `trim_to_max_samples`) runs even during
+/// management (an explicit `skip_to_live`) runs even during
 /// long silences, and the stop signal is responded to within ~200 ms.
 ///
 /// Exits cleanly after sending `EndOfStream` when `stop_signal` flips, or
@@ -660,12 +686,19 @@ async fn send_audio_loop(
     uplink: LiveTranscriptUplinkSettings,
     mut stop_signal: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
-    let frame_samples = (FRAME_MS as f64 / 1000.0 * native_rate as f64) as usize;
-    let max_ring_frames = seconds_to_frames(uplink.max_ring_seconds);
-    let skip_threshold_frames = seconds_to_frames(uplink.skip_after_seconds);
-    let skip_keep_frames = duration_ms_to_frames(uplink.skip_keep_ms as f64);
+    let frame_samples = duration_ms_to_samples(UPLINK_BATCH_MS as f64, native_rate);
+    let max_ring_samples = duration_ms_to_samples(uplink.max_ring_seconds * 1_000.0, native_rate);
+    let skip_keep_samples = duration_ms_to_samples(uplink.skip_keep_ms as f64, native_rate);
     let safety_wake = Duration::from_millis(SAFETY_WAKE_MS);
     let mut seq_no = 0u64;
+    // Do not apply the normal stale-audio cap before the first uplink frame.
+    // WebSocket/auth/StartRecognition setup routinely takes longer than the
+    // user's steady-state ring limit (2 s by default). Trimming here used to
+    // discard the beginning of a meeting, shift the local acoustic clock by
+    // that amount, and turn exact speaker handoffs into mixed windows. Once
+    // one frame has left the process, the configured cap again protects live
+    // latency exactly as before.
+    let mut sent_initial_audio = false;
     let mut last_backlog_log = std::time::Instant::now() - Duration::from_secs(10);
 
     loop {
@@ -684,43 +717,57 @@ async fn send_audio_loop(
         // voices actually detected in the audio.
 
         if frame_samples > 0 {
-            let max_ring_samples = frame_samples.saturating_mul(max_ring_frames);
-            let trimmed = ring.trim_to_max_samples(max_ring_samples);
-            if trimmed > 0 && last_backlog_log.elapsed() >= Duration::from_secs(1) {
-                log::warn!(
-                    "[speechmatics] uplink ring capped: dropped {:.2}s stale audio",
-                    trimmed as f64 / native_rate as f64
-                );
-                last_backlog_log = std::time::Instant::now();
-            }
-
-            let mut backlog_frames = ring.len() / frame_samples;
-            if uplink.skip_to_live_enabled && backlog_frames >= skip_threshold_frames {
-                let keep_samples = frame_samples.saturating_mul(skip_keep_frames);
-                let skipped = ring.skip_to_live(keep_samples);
+            let mut queued_samples = ring.len();
+            if should_apply_uplink_backlog_limits(sent_initial_audio)
+                && should_skip_to_live(uplink, queued_samples, native_rate)
+            {
+                let skipped = ring.skip_to_live(skip_keep_samples);
                 if skipped > 0 && last_backlog_log.elapsed() >= Duration::from_secs(1) {
                     log::warn!(
-                        "[speechmatics] skip-to-live: dropped {:.2}s backlog (fast speech / uplink lag)",
+                        "[speechmatics] explicit skip-to-live: dropped {:.2}s backlog",
                         skipped as f64 / native_rate as f64
                     );
                     last_backlog_log = std::time::Instant::now();
                 }
-                backlog_frames = ring.len() / frame_samples;
+                queued_samples = ring.len();
+            } else if should_apply_uplink_backlog_limits(sent_initial_audio)
+                && !uplink.skip_to_live_enabled
+                && queued_samples > max_ring_samples
+                && last_backlog_log.elapsed() >= Duration::from_secs(1)
+            {
+                // Completeness is the default.  The queue may briefly exceed
+                // the user-selected fast-catch-up threshold, but losing spoken
+                // content without an explicit opt-in is worse than showing
+                // delayed captions.  Batching above is the normal recovery.
+                log::warn!(
+                    "[speechmatics] lossless uplink backlog: {:.2}s retained; skip-to-live is disabled",
+                    queued_samples as f64 / native_rate as f64
+                );
+                last_backlog_log = std::time::Instant::now();
             }
 
-            // Drain every full frame currently in the ring before sleeping.
-            // Notify-driven wakes coalesce many pushes into one wake, so the
-            // backlog here can be anywhere from 1 to a handful of frames —
-            // we send them all in one shot to keep latency tight.
-            for _ in 0..backlog_frames {
+            let backlog_frames = queued_samples / frame_samples;
+
+            // `SinkExt::send` feeds *and flushes* each message. Under a real
+            // TLS socket that made 50 flushes/s at the old 20 ms frame size
+            // and still 10 flushes/s at 100 ms, allowing capture to outrun
+            // the uplink. Feed a tiny group of valid 100 ms messages, then
+            // flush once. This preserves Speechmatics' individual-message
+            // pacing and keeps the extra capture-to-wire wait below 100 ms.
+            let send_now = backlog_frames.min(UPLINK_FLUSH_BATCHES);
+            for _ in 0..send_now {
                 let Some(samples) = ring.try_drain_chunk(frame_samples) else {
                     break;
                 };
                 ws_tx
-                    .send(Message::Binary(encode_frame_bytes(&samples, native_rate)))
+                    .feed(Message::Binary(encode_frame_bytes(&samples, native_rate)))
                     .await
                     .map_err(|e| e.to_string())?;
+                sent_initial_audio = true;
                 seq_no += 1;
+            }
+            if send_now > 0 {
+                ws_tx.flush().await.map_err(|e| e.to_string())?;
             }
         }
 
@@ -753,11 +800,23 @@ async fn flush_eos(
 ) -> Result<(), String> {
     let tail = ring.drain_all();
     if !tail.is_empty() {
-        ws_tx
-            .send(Message::Binary(encode_frame_bytes(&tail, native_rate)))
-            .await
-            .map_err(|e| e.to_string())?;
-        *seq_no += 1;
+        let frame_samples = duration_ms_to_samples(UPLINK_BATCH_MS as f64, native_rate).max(1);
+        let mut queued_since_flush = 0usize;
+        for frame in tail.chunks(frame_samples) {
+            ws_tx
+                .feed(Message::Binary(encode_frame_bytes(frame, native_rate)))
+                .await
+                .map_err(|e| e.to_string())?;
+            *seq_no += 1;
+            queued_since_flush += 1;
+            if queued_since_flush == UPLINK_FLUSH_BATCHES {
+                ws_tx.flush().await.map_err(|e| e.to_string())?;
+                queued_since_flush = 0;
+            }
+        }
+        if queued_since_flush > 0 {
+            ws_tx.flush().await.map_err(|e| e.to_string())?;
+        }
     }
     ws_tx
         .send(Message::Text(
@@ -1415,6 +1474,54 @@ fn emit_segment(
         .to_string();
     let speaker_label = diarization_label_from_final(v);
 
+    // Speechmatics can send a completed handoff in a *single* AddTranscript:
+    // the tail of the outgoing speaker followed by words from the incoming
+    // speaker. Assigning the whole message to its dominant label puts valid
+    // words on the wrong line and is especially confusing while following a
+    // live meeting. Split only a genuine contiguous handoff; ordinary
+    // one-speaker messages retain Speechmatics' original transcript string.
+    let split_spans = contiguous_speaker_text_spans(v);
+    if split_spans.len() > 1 {
+        for span in split_spans {
+            emit_segment_values(
+                span.start_ms,
+                span.end_ms,
+                span.text,
+                span.language,
+                Some(span.speaker_label),
+                meeting_id,
+                db,
+                app,
+                live_buffer,
+            );
+        }
+        return;
+    }
+
+    emit_segment_values(
+        start_ms,
+        end_ms,
+        text,
+        lang,
+        speaker_label,
+        meeting_id,
+        db,
+        app,
+        live_buffer,
+    );
+}
+
+fn emit_segment_values(
+    start_ms: i64,
+    end_ms: i64,
+    text: String,
+    lang: String,
+    speaker_label: Option<String>,
+    meeting_id: &str,
+    db: &Arc<DbHandle>,
+    app: &tauri::AppHandle,
+    live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
+) {
     if let Some(buf) = live_buffer {
         // The engine resolves the diarization tag — native `S{n}` or the
         // enrollment wire label (`lumen-{pid}`) Speechmatics substitutes on
@@ -1566,6 +1673,142 @@ struct WordSpeakerSpan {
     label: String,
     start_s: Option<f64>,
     end_s: Option<f64>,
+}
+
+/// A contiguous run of Speechmatics words belonging to one diarization label.
+/// Punctuation has no diarization label of its own, so it is attached to the
+/// preceding word run. These spans are used only when a provider message
+/// really crosses a speaker boundary; otherwise the vendor's transcript text
+/// remains the canonical rendering.
+#[derive(Debug, Clone)]
+struct SpeakerTextSpan {
+    speaker_label: String,
+    start_ms: i64,
+    end_ms: i64,
+    text: String,
+    language: String,
+    word_count: usize,
+}
+
+// A lone relabelled word immediately before a pause is a common streaming
+// diarization revision. Keep the actual next turn separate, but do not let
+// that blip pull the outgoing speaker's final word into a new caption row.
+const SPEECHMATICS_BOUNDARY_BLIP_MAX_WORDS: usize = 2;
+const SPEECHMATICS_BOUNDARY_PAUSE_MS: i64 = 750;
+
+fn append_speechmatics_token(text: &mut String, token: &str, is_punctuation: bool) {
+    let token = token.trim();
+    if token.is_empty() {
+        return;
+    }
+    if !text.is_empty() && !is_punctuation {
+        text.push(' ');
+    }
+    text.push_str(token);
+}
+
+/// Preserve a provider handoff rather than collapsing a mixed message onto one
+/// "dominant" speaker. A label-free word is kept with the current run: some
+/// vendor messages omit the label for a word during revision, and dropping it
+/// would lose transcript content. The result intentionally contains no spans
+/// unless at least a labelled word was seen.
+fn contiguous_speaker_text_spans(v: &Value) -> Vec<SpeakerTextSpan> {
+    let Some(results) = v["results"].as_array() else {
+        return Vec::new();
+    };
+    let fallback_start_ms = (v["metadata"]["start_time"].as_f64().unwrap_or(0.0) * 1000.0) as i64;
+    let fallback_end_ms = (v["metadata"]["end_time"].as_f64().unwrap_or(0.0) * 1000.0) as i64;
+    let mut spans: Vec<SpeakerTextSpan> = Vec::new();
+
+    for result in results {
+        let result_type = result["type"].as_str().unwrap_or("");
+        let Some(alt) = result["alternatives"].as_array().and_then(|a| a.first()) else {
+            continue;
+        };
+        let content = alt["content"].as_str().unwrap_or("");
+        let start_ms = (pick_word_time_s(result, alt, &["time", "start_time", "start"])
+            .unwrap_or(fallback_start_ms as f64 / 1000.0)
+            * 1000.0) as i64;
+        let end_ms = (pick_word_time_s(result, alt, &["end_time", "end"])
+            .unwrap_or(start_ms as f64 / 1000.0)
+            * 1000.0) as i64;
+
+        match result_type {
+            "word" => {
+                let label = alt["speaker"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(label) = label {
+                    let needs_new_span = spans.last().is_none_or(|span| {
+                        span.speaker_label != label
+                            || start_ms.saturating_sub(span.end_ms)
+                                >= SPEECHMATICS_BOUNDARY_PAUSE_MS
+                    });
+                    if needs_new_span {
+                        spans.push(SpeakerTextSpan {
+                            speaker_label: label.to_string(),
+                            start_ms,
+                            end_ms: end_ms.max(start_ms),
+                            text: String::new(),
+                            language: alt["language"].as_str().unwrap_or("en").to_string(),
+                            word_count: 0,
+                        });
+                    }
+                }
+                if let Some(current) = spans.last_mut() {
+                    append_speechmatics_token(&mut current.text, content, false);
+                    current.end_ms = current.end_ms.max(end_ms).max(start_ms);
+                    current.word_count += 1;
+                }
+            }
+            "punctuation" => {
+                if let Some(current) = spans.last_mut() {
+                    append_speechmatics_token(&mut current.text, content, true);
+                    current.end_ms = current.end_ms.max(end_ms).max(start_ms);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    spans.retain(|span| !span.text.trim().is_empty());
+    smooth_speechmatics_boundary_blips(&mut spans);
+    for span in &mut spans {
+        if span.end_ms < span.start_ms {
+            span.end_ms = span.start_ms;
+        }
+        if span.start_ms == 0 && span.end_ms == 0 {
+            span.start_ms = fallback_start_ms;
+            span.end_ms = fallback_end_ms.max(fallback_start_ms);
+        }
+    }
+    spans
+}
+
+fn smooth_speechmatics_boundary_blips(spans: &mut Vec<SpeakerTextSpan>) {
+    let mut index = 1usize;
+    while index + 1 < spans.len() {
+        let prev = &spans[index - 1];
+        let current = &spans[index];
+        let next = &spans[index + 1];
+        let is_isolated_early_label = prev.speaker_label != current.speaker_label
+            && current.speaker_label == next.speaker_label
+            && current.word_count <= SPEECHMATICS_BOUNDARY_BLIP_MAX_WORDS
+            && next.start_ms.saturating_sub(current.end_ms) >= SPEECHMATICS_BOUNDARY_PAUSE_MS;
+        if !is_isolated_early_label {
+            index += 1;
+            continue;
+        }
+
+        let blip = spans.remove(index);
+        let previous = &mut spans[index - 1];
+        append_speechmatics_token(&mut previous.text, &blip.text, false);
+        previous.end_ms = previous.end_ms.max(blip.end_ms);
+        previous.word_count += blip.word_count;
+        // Re-check the same index: consecutive revision blips may now be
+        // adjacent after the removal.
+    }
 }
 
 fn word_speaker_span(w: &Value) -> Option<WordSpeakerSpan> {
@@ -1737,9 +1980,9 @@ fn emit_partial(
     live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
 ) {
     let meta = &v["metadata"];
-    let start_ms = (meta["start_time"].as_f64().unwrap_or(0.0) * 1000.0) as i64;
-    let end_ms = (meta["end_time"].as_f64().unwrap_or(0.0) * 1000.0) as i64;
-    let text = meta["transcript"].as_str().unwrap_or("").trim().to_string();
+    let mut start_ms = (meta["start_time"].as_f64().unwrap_or(0.0) * 1000.0) as i64;
+    let mut end_ms = (meta["end_time"].as_f64().unwrap_or(0.0) * 1000.0) as i64;
+    let mut text = meta["transcript"].as_str().unwrap_or("").trim().to_string();
     if text.is_empty() {
         return;
     }
@@ -1747,12 +1990,29 @@ fn emit_partial(
     let first_word = v["results"]
         .as_array()
         .and_then(|r| r.iter().find(|w| w["type"] == "word"));
-    let lang = first_word
+    let mut lang = first_word
         .and_then(|w| w["alternatives"][0]["language"].as_str())
         .unwrap_or("en")
         .to_string();
+    let mut partial_label = diarization_label_from_partial(v);
+
+    // A partial can contain the old speaker's tail plus the new speaker's
+    // in-flight words. Displaying the full provider hypothesis under the last
+    // word's label makes captions appear to jump between people. Once there is
+    // a real handoff, render only the incoming contiguous span; its preceding
+    // counterpart remains on the already-stable live/final row.
+    let split_spans = contiguous_speaker_text_spans(v);
+    if split_spans.len() > 1 {
+        if let Some(incoming) = split_spans.last() {
+            start_ms = incoming.start_ms;
+            end_ms = incoming.end_ms;
+            text = incoming.text.clone();
+            lang = incoming.language.clone();
+            partial_label = Some(incoming.speaker_label.clone());
+        }
+    }
     let mut speaker_meta_changed = false;
-    let speaker_id = match (diarization_label_from_partial(v), live_buffer) {
+    let speaker_id = match (partial_label, live_buffer) {
         (Some(label), Some(buf)) => {
             let (sid, changed) = resolve_live_partial_speaker_id(db, buf, &label);
             speaker_meta_changed = changed;
@@ -1838,6 +2098,18 @@ mod tests {
         assert_eq!(reconnect_backoff_ms(8), 8_000);
     }
 
+    #[test]
+    fn startup_audio_is_protected_until_the_first_frame_is_sent() {
+        assert!(
+            !super::should_apply_uplink_backlog_limits(false),
+            "handshake audio must not be trimmed before the first wire frame"
+        );
+        assert!(
+            super::should_apply_uplink_backlog_limits(true),
+            "the configured steady-state latency cap resumes after startup"
+        );
+    }
+
     fn default_uplink() -> LiveTranscriptUplinkSettings {
         LiveTranscriptUplinkSettings::from_settings(&crate::ipc::settings::Settings::default())
     }
@@ -1905,6 +2177,16 @@ mod tests {
             "enhanced"
         );
         assert_eq!(make_streamer("", "speed").operating_point, "enhanced");
+    }
+
+    #[test]
+    fn enrolled_voice_library_does_not_reduce_generic_diarization_cap() {
+        // Regression for the live 20-speaker replay: sixteen historical voice
+        // profiles used to subtract from this value and force the vendor down
+        // to its two-speaker floor.
+        assert_eq!(generic_diarization_speaker_cap(20), 20);
+        assert_eq!(generic_diarization_speaker_cap(1), 2);
+        assert_eq!(generic_diarization_speaker_cap(99), 20);
     }
 
     #[test]
@@ -3030,6 +3312,48 @@ mod tests {
     }
 
     #[test]
+    fn splits_a_mixed_provider_message_at_the_speaker_handoff() {
+        let payload = serde_json::json!({
+            "metadata": {"start_time": 6.0, "end_time": 9.0},
+            "results": [
+                {"type": "word", "start_time": 6.0, "end_time": 6.4, "alternatives": [{"speaker": "S2", "content": "abroad", "language": "en"}]},
+                {"type": "punctuation", "alternatives": [{"content": "."}]},
+                {"type": "word", "start_time": 6.6, "end_time": 7.0, "alternatives": [{"speaker": "S3", "content": "I've", "language": "en"}]},
+                {"type": "word", "start_time": 7.0, "end_time": 7.3, "alternatives": [{"speaker": "S3", "content": "arrived", "language": "en"}]},
+                {"type": "punctuation", "alternatives": [{"content": "."}]}
+            ]
+        });
+
+        let spans = contiguous_speaker_text_spans(&payload);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].speaker_label, "S2");
+        assert_eq!(spans[0].text, "abroad.");
+        assert_eq!(spans[1].speaker_label, "S3");
+        assert_eq!(spans[1].text, "I've arrived.");
+        assert_eq!(spans[1].start_ms, 6_600);
+    }
+
+    #[test]
+    fn keeps_an_isolated_early_boundary_word_with_the_outgoing_speaker() {
+        let payload = serde_json::json!({
+            "metadata": {"start_time": 6.0, "end_time": 10.0},
+            "results": [
+                {"type": "word", "start_time": 6.0, "end_time": 6.4, "alternatives": [{"speaker": "S2", "content": "widening", "language": "en"}]},
+                {"type": "word", "start_time": 6.4, "end_time": 6.7, "alternatives": [{"speaker": "S3", "content": "tail", "language": "en"}]},
+                {"type": "word", "start_time": 8.0, "end_time": 8.3, "alternatives": [{"speaker": "S3", "content": "I've", "language": "en"}]},
+                {"type": "word", "start_time": 8.3, "end_time": 8.6, "alternatives": [{"speaker": "S3", "content": "arrived", "language": "en"}]}
+            ]
+        });
+
+        let spans = contiguous_speaker_text_spans(&payload);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].speaker_label, "S2");
+        assert_eq!(spans[0].text, "widening tail");
+        assert_eq!(spans[1].speaker_label, "S3");
+        assert_eq!(spans[1].text, "I've arrived");
+    }
+
+    #[test]
     fn diarization_label_from_final_ignores_trailing_speaker_blip() {
         let payload = serde_json::json!({
             "results": [
@@ -3122,13 +3446,7 @@ mod tests {
 
     #[test]
     fn frame_pacing_matches_mixer_tick() {
-        // The Speechmatics send-loop frame size must equal the mixer's tick
-        // size — each mixer tick produces one frame, the send loop ships one
-        // frame per ring push. A mismatch here would create phase jitter (the
-        // mixer would produce partial frames or the send loop would always
-        // see a fractional backlog) which is the exact lag the notify-driven
-        // hand-off is designed to eliminate.
-        assert_eq!(FRAME_MS, crate::audio::mixer::tick_ms_for_tests());
+        assert_eq!(CAPTURE_TICK_MS, crate::audio::mixer::tick_ms_for_tests());
         // Safety wake must be slow enough to be negligible compared to
         // notify-driven activity but tight enough that backlog management
         // (skip-to-live, ring trim) still runs during long silences.
@@ -3151,8 +3469,29 @@ mod tests {
         // latency. This guards future "let's make it more real-time" tweaks
         // from regressing into pure overhead.
         assert!(
-            (20..=100).contains(&FRAME_MS),
-            "FRAME_MS={FRAME_MS} ms is outside the recommended 20-100 ms range"
+            (20..=100).contains(&UPLINK_BATCH_MS),
+            "UPLINK_BATCH_MS={UPLINK_BATCH_MS} ms is outside the recommended 20-100 ms range"
         );
+    }
+
+    #[test]
+    fn backlog_is_lossless_until_skip_to_live_is_explicitly_enabled() {
+        let lossless = LiveTranscriptUplinkSettings {
+            skip_to_live_enabled: false,
+            max_ring_seconds: 2.0,
+            skip_after_seconds: 1.0,
+            skip_keep_ms: 300,
+        };
+        assert!(
+            !should_skip_to_live(lossless, 16_000 * 30, 16_000),
+            "a delayed network must not silently discard a complete transcript"
+        );
+
+        let explicit = LiveTranscriptUplinkSettings {
+            skip_to_live_enabled: true,
+            ..lossless
+        };
+        assert!(!should_skip_to_live(explicit, 16_000 / 2, 16_000));
+        assert!(should_skip_to_live(explicit, 16_000, 16_000));
     }
 }

@@ -15,9 +15,9 @@
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { realAdapters } from './adapters.mjs';
 import { wordErrorRate } from './metrics.mjs';
 import { normalizeMultilingual } from './scorer.mjs';
-import { realAdapters } from './adapters.mjs';
 
 // Rough $/audio-hour — VERIFY against real invoices; vendor pricing pages are
 // dynamic and tier-dependent. Speechmatics Pro is "from $0.129/hr" (+50 free
@@ -33,10 +33,16 @@ function costUsd(vendor, seconds) {
 
 async function runVendor(adapter, clip, cacheDir) {
   const cache = join(cacheDir, `${clip.meetingId}__${adapter.id}.json`);
-  if (existsSync(cache)) return { vendor: adapter.id, status: 'cached', ...JSON.parse(readFileSync(cache, 'utf8')) };
+  if (existsSync(cache))
+    return { vendor: adapter.id, status: 'cached', ...JSON.parse(readFileSync(cache, 'utf8')) };
   try {
     const o = await adapter.transcribe(clip.clipPath, { language: clip.language ?? undefined });
-    const rec = { transcript: o.transcript ?? '', turns: o.turns ?? [], model: o.model, latencyMs: o.latencyMs };
+    const rec = {
+      transcript: o.transcript ?? '',
+      turns: o.turns ?? [],
+      model: o.model,
+      latencyMs: o.latencyMs,
+    };
     writeFileSync(cache, `${JSON.stringify(rec, null, 2)}\n`);
     return { vendor: adapter.id, status: 'ran', ...rec };
   } catch (e) {
@@ -50,7 +56,10 @@ function pairwiseAgreement(results) {
   const mean = {};
   for (const a of ok) {
     const others = ok.filter((b) => b.vendor !== a.vendor);
-    if (!others.length) { mean[a.vendor] = null; continue; }
+    if (!others.length) {
+      mean[a.vendor] = null;
+      continue;
+    }
     const wers = others.map((b) => wordErrorRate(b.transcript, a.transcript));
     mean[a.vendor] = wers.reduce((s, x) => s + x, 0) / wers.length;
   }
@@ -63,7 +72,7 @@ function speakerCount(turns) {
 
 async function main() {
   const argv = process.argv.slice(2);
-  const opt = { fixtures: '.qa-fixtures', limit: Infinity, out: null };
+  const opt = { fixtures: '.qa-fixtures', limit: Number.POSITIVE_INFINITY, out: null };
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === '--fixtures') opt.fixtures = argv[++i];
     else if (argv[i] === '--limit') opt.limit = Number(argv[++i]);
@@ -78,12 +87,21 @@ async function main() {
   const agg = {}; // vendor -> {central:[], latency:[], spk:[], len:[], errors:0, ran:0}
   const perClip = [];
   for (const clip of clips) {
-    process.stderr.write(`clip ${clip.meetingId} (${clip.durationSec}s): running ${adapters.length} vendors...\n`);
+    process.stderr.write(
+      `clip ${clip.meetingId} (${clip.durationSec}s): running ${adapters.length} vendors...\n`
+    );
     const results = await Promise.all(adapters.map((a) => runVendor(a, clip, cacheDir)));
     const central = pairwiseAgreement(results);
     for (const r of results) {
-      const v = (agg[r.vendor] ??= { central: [], latency: [], spk: [], len: [], errors: 0, ran: 0 });
-      if (r.status === 'error') { v.errors += 1; continue; }
+      let v = agg[r.vendor];
+      if (!v) {
+        v = { central: [], latency: [], spk: [], len: [], errors: 0, ran: 0 };
+        agg[r.vendor] = v;
+      }
+      if (r.status === 'error') {
+        v.errors += 1;
+        continue;
+      }
       v.ran += 1;
       if (central[r.vendor] != null) v.central.push(central[r.vendor]);
       if (r.latencyMs != null) v.latency.push(r.latencyMs);
@@ -116,7 +134,10 @@ async function main() {
     '',
     '| Vendor | ran | err | mean central WER↓ | mean latency | mean speakers | mean words | est $/90s |',
     '|---|---|---|---|---|---|---|---|',
-    ...rows.map((r) => `| ${r.vendor} | ${r.ran} | ${r.errors} | ${pct(r.meanCentralWer)} | ${ms(r.meanLatencyMs)} | ${r.meanSpk?.toFixed(1) ?? '—'} | ${Math.round(r.meanWords ?? 0)} | ${r.estCostPer90s != null ? '$' + r.estCostPer90s.toFixed(4) : '—'} |`),
+    ...rows.map(
+      (r) =>
+        `| ${r.vendor} | ${r.ran} | ${r.errors} | ${pct(r.meanCentralWer)} | ${ms(r.meanLatencyMs)} | ${r.meanSpk?.toFixed(1) ?? '—'} | ${Math.round(r.meanWords ?? 0)} | ${r.estCostPer90s != null ? `$${r.estCostPer90s.toFixed(4)}` : '—'} |`
+    ),
     '',
     '**Read with care:** "central WER" measures agreement, not correctness — a vendor that disagrees with the other three could be the best or the worst. Cross-check the per-clip transcripts (owner knows the content). Speaker count is a diarization sanity signal (merging shows as too few).',
     '',

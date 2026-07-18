@@ -27,7 +27,7 @@
 //  - Replace anything that is not a letter, number, or apostrophe with a space,
 //    then collapse whitespace.
 // U+200B zero-width space, U+200C ZWNJ, U+200D ZWJ, U+FEFF BOM.
-const ZERO_WIDTH = /[​‌‍﻿]/g;
+const ZERO_WIDTH = /(?:\u200B|\u200C|\u200D|\uFEFF)/g;
 
 export function foldDecimalDigits(text) {
   // Map any Unicode decimal digit (Nd) to ASCII 0-9. Nd digits are laid out in

@@ -287,9 +287,31 @@ export class PostgresStore implements ControlPlaneStore {
       alter table public.app_config
         add column if not exists post_meeting_batch_enabled boolean
     `);
+    // These settings were originally introduced only through Supabase migration
+    // files. A locally-running API can legitimately point at an older control
+    // plane, though; without defensive patches, opening the new dashboard then
+    // saving any global config 500s because the INSERT names a missing column.
+    // Keep this bootstrap additive so a migration-lagged local/staging database
+    // self-heals on API start just like the newer config columns below.
+    await this.pool.query(`
+      alter table public.app_config
+        add column if not exists acoustic_match_threshold numeric(4, 2)
+    `);
+    await this.pool.query(`
+      alter table public.app_config
+        add column if not exists speaker_identity_source text
+    `);
     await this.pool.query(`
       alter table public.app_config
         add column if not exists routing_policy jsonb
+    `);
+    await this.pool.query(`
+      alter table public.app_config
+        add column if not exists local_context_advance_ms integer
+    `);
+    await this.pool.query(`
+      alter table public.app_config
+        add column if not exists soniox_endpointing jsonb
     `);
     await this.pool.query(`
       alter table public.app_user
@@ -1153,8 +1175,14 @@ export class PostgresStore implements ControlPlaneStore {
     if (r.acoustic_match_threshold !== null && r.acoustic_match_threshold !== undefined) {
       defaults.acousticMatchThreshold = Number(r.acoustic_match_threshold);
     }
+    if (r.local_context_advance_ms !== null && r.local_context_advance_ms !== undefined) {
+      defaults.localContextAdvanceMs = Number(r.local_context_advance_ms);
+    }
     if (r.speaker_identity_source !== null && r.speaker_identity_source !== undefined) {
       defaults.speakerIdentitySource = r.speaker_identity_source as 'vendor' | 'local';
+    }
+    if (r.soniox_endpointing && typeof r.soniox_endpointing === 'object') {
+      defaults.sonioxEndpointing = r.soniox_endpointing;
     }
     if (r.post_meeting_batch_enabled !== null && r.post_meeting_batch_enabled !== undefined) {
       defaults.postMeetingBatchEnabled = Boolean(r.post_meeting_batch_enabled);
@@ -1166,26 +1194,33 @@ export class PostgresStore implements ControlPlaneStore {
     await this.pool.query(
       `insert into app_config (
          id, recap_model, chat_model, max_speakers, speaker_threshold,
-         acoustic_match_threshold, post_meeting_batch_enabled, speaker_identity_source, updated_at
+         acoustic_match_threshold, local_context_advance_ms, post_meeting_batch_enabled,
+         speaker_identity_source, soniox_endpointing, updated_at
        )
-       values (1,$1,$2,$3,$4,$5,$6,$7,now())
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,now())
        on conflict (id) do update set
          recap_model = excluded.recap_model,
          chat_model = excluded.chat_model,
          max_speakers = excluded.max_speakers,
          speaker_threshold = excluded.speaker_threshold,
          acoustic_match_threshold = excluded.acoustic_match_threshold,
+         local_context_advance_ms = excluded.local_context_advance_ms,
          post_meeting_batch_enabled = excluded.post_meeting_batch_enabled,
          speaker_identity_source = excluded.speaker_identity_source,
+         soniox_endpointing = excluded.soniox_endpointing,
          updated_at = now()`,
       [
+        // id is deliberately fixed: app_config is the global singleton.
+        1,
         defaults.recapModel ?? null,
         defaults.chatModel ?? null,
         defaults.maxSpeakers ?? null,
         defaults.speakerThreshold ?? null,
         defaults.acousticMatchThreshold ?? null,
+        defaults.localContextAdvanceMs ?? null,
         defaults.postMeetingBatchEnabled ?? null,
         defaults.speakerIdentitySource ?? null,
+        defaults.sonioxEndpointing ? JSON.stringify(defaults.sonioxEndpointing) : null,
       ]
     );
   }

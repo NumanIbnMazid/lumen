@@ -23,7 +23,8 @@ export function renderIssueBody(file, branch = 'redesign/phase-2') {
   // LUM id comes from the FILENAME — some older tickets have "# LUM — Title"
   // with the number stripped from the H1.
   const lum = (file.match(/LUM-\d{4}/) || [])[0] || '';
-  const meta = (k) => (src.match(new RegExp(`^\\*\\*${k}:\\*\\*\\s*(.+)$`, 'm')) || [])[1]?.trim() || '';
+  const meta = (k) =>
+    (src.match(new RegExp(`^\\*\\*${k}:\\*\\*\\s*(.+)$`, 'm')) || [])[1]?.trim() || '';
   const track = meta('Track').split('|')[0].trim();
   const priority = (meta('Priority').match(/P\d/) || [])[0] || '';
   const owner = meta('Owner') || 'Unassigned';
@@ -42,7 +43,9 @@ export function renderIssueBody(file, branch = 'redesign/phase-2') {
     return '';
   };
   const problem = S.problem || '';
-  const story = ((S['user stories'] || '').split('\n').find((l) => /^-\s/.test(l)) || '').replace(/^-\s*/, '').trim();
+  const story = ((S['user stories'] || '').split('\n').find((l) => /^-\s/.test(l)) || '')
+    .replace(/^-\s*/, '')
+    .trim();
   const inScope = sub(S.scope || '', 'in scope');
   const outScope = sub(S.scope || '', 'out of scope');
   const accept = S['acceptance criteria'] || '';

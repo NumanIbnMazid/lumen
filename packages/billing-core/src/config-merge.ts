@@ -1,3 +1,4 @@
+import { DEFAULT_SONIOX_ENDPOINTING } from '@lumen/shared-contracts';
 import type {
   AccuracyFieldPolicy,
   AccuracyMode,
@@ -5,6 +6,7 @@ import type {
   LatencyFieldPolicy,
   PlanTechnicalProfile,
   RegionFieldPolicy,
+  SonioxEndpointing,
   SpeechmaticsRegion,
   TranscriptLatencyMode,
 } from '@lumen/shared-contracts';
@@ -26,7 +28,9 @@ export interface GlobalConfigDefaults {
   maxSpeakers?: number;
   speakerThreshold?: number;
   acousticMatchThreshold?: number;
+  localContextAdvanceMs?: number;
   speakerIdentitySource?: 'vendor' | 'local';
+  sonioxEndpointing?: SonioxEndpointing;
   postMeetingBatchEnabled?: boolean;
 }
 
@@ -41,6 +45,7 @@ export interface UserConfigOverride {
   maxSpeakers?: number;
   speakerThreshold?: number;
   acousticMatchThreshold?: number;
+  localContextAdvanceMs?: number;
   speakerIdentitySource?: 'vendor' | 'local';
   postMeetingBatchEnabled?: boolean;
 }
@@ -93,6 +98,11 @@ export function mergeEffectiveConfig(args: {
       // LUM-0071/0073: WeSpeaker ResNet34-LM floor (was 0.70 for CAM++, which
       // gated the whole acoustic identity layer off). Field-verified 2026-07-11.
       0.45,
+    localContextAdvanceMs:
+      override.localContextAdvanceMs ??
+      global.localContextAdvanceMs ??
+      plan.localContextAdvanceMs ??
+      4_000,
     speakerIdentitySource:
       override.speakerIdentitySource ??
       global.speakerIdentitySource ??
@@ -100,6 +110,8 @@ export function mergeEffectiveConfig(args: {
       // LUM-0075: local-first cleared the real-vendor DER gate. Vendor remains
       // available as an explicit global/plan/user rollback.
       'local',
+    sonioxEndpointing: global.sonioxEndpointing ??
+      plan.sonioxEndpointing ?? { ...DEFAULT_SONIOX_ENDPOINTING },
     postMeetingBatchEnabled:
       override.postMeetingBatchEnabled ??
       global.postMeetingBatchEnabled ??

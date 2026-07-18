@@ -38,12 +38,22 @@ describe('provisionLive — authMode dispatch', () => {
       ...baseCtx,
       vendor: 'soniox',
       authMode: 'server-proxy',
+      sonioxEndpointing: {
+        enabled: true,
+        latencyAdjustmentLevel: 2,
+        sensitivity: 0.3,
+        maxDelayMs: 1500,
+      },
     });
     expect(g.mode).toBe('relay');
     if (g.mode === 'relay') {
       expect(g.vendor).toBe('soniox');
       expect(g.relayTicket.length).toBeGreaterThan(0);
       expect(g.relayWssUrl).toContain('/live-relay');
+      const ticketClaims = JSON.parse(
+        Buffer.from(g.relayTicket.split('.')[0] ?? '', 'base64url').toString('utf8')
+      ) as { sonioxEndpointing?: { maxDelayMs?: number } };
+      expect(ticketClaims.sonioxEndpointing).toMatchObject({ maxDelayMs: 1500 });
       // A relay grant must never carry a vendor token/key.
       expect(JSON.stringify(g)).not.toContain('token"');
     }
@@ -65,11 +75,18 @@ describe('relay ticket', () => {
       vendor: 'soniox',
       jti: 'j1',
       exp: Date.now() + 30_000,
+      sonioxEndpointing: {
+        enabled: true,
+        latencyAdjustmentLevel: 2,
+        sensitivity: 0.3,
+        maxDelayMs: 1500,
+      },
     };
     const ticket = signRelayTicket(claims, keys.privateKey);
     const ok = verifyRelayTicket(ticket, keys.publicKey);
     expect(ok?.sub).toBe('u1');
     expect(ok?.sessionId).toBe('s1');
+    expect(ok?.sonioxEndpointing).toMatchObject({ maxDelayMs: 1500 });
 
     // Tampered payload fails.
     const tampered = `${'x'}${ticket}`;

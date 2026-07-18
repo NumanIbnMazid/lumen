@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { SonioxEndpointing } from './config.js';
 import { PlanRevision } from './plans.js';
 import {
   AccuracyMode,
@@ -33,7 +34,9 @@ export const PlanTechnicalProfileUpdate = z.object({
   maxSpeakers: z.number().int().min(2).max(20).optional(),
   speakerThreshold: z.number().min(0.6).max(0.95).optional(),
   acousticMatchThreshold: z.number().min(0.35).max(0.9).optional(),
+  localContextAdvanceMs: z.number().int().min(2_000).max(8_000).optional(),
   speakerIdentitySource: z.enum(['vendor', 'local']).optional(),
+  sonioxEndpointing: SonioxEndpointing.optional(),
   postMeetingBatchEnabled: z.boolean().optional(),
 });
 export type PlanTechnicalProfileUpdate = z.infer<typeof PlanTechnicalProfileUpdate>;
@@ -97,7 +100,9 @@ export const UpdateGlobalConfigRequest = z.object({
   maxSpeakers: z.number().int().min(2).max(20).optional(),
   speakerThreshold: z.number().min(0.6).max(0.95).optional(),
   acousticMatchThreshold: z.number().min(0.35).max(0.9).optional(),
+  localContextAdvanceMs: z.number().int().min(2_000).max(8_000).optional(),
   speakerIdentitySource: z.enum(['vendor', 'local']).optional(),
+  sonioxEndpointing: SonioxEndpointing.optional(),
   postMeetingBatchEnabled: z.boolean().optional(),
 });
 export type UpdateGlobalConfigRequest = z.infer<typeof UpdateGlobalConfigRequest>;
@@ -159,6 +164,7 @@ export const UserConfigOverrideRequest = z.object({
   maxSpeakers: z.number().int().min(2).max(20).optional(),
   speakerThreshold: z.number().min(0.6).max(0.95).optional(),
   acousticMatchThreshold: z.number().min(0.35).max(0.9).optional(),
+  localContextAdvanceMs: z.number().int().min(2_000).max(8_000).optional(),
   speakerIdentitySource: z.enum(['vendor', 'local']).optional(),
   postMeetingBatchEnabled: z.boolean().optional(),
 });

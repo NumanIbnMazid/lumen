@@ -33,6 +33,19 @@ export function ConfigPage() {
   };
   const boolVal = (key: keyof typeof cfg, fallback = false) =>
     typeof draft[key] === 'boolean' ? draft[key] : Boolean(cfg[key] ?? fallback);
+  const endpointVal = (
+    key: 'latencyAdjustmentLevel' | 'sensitivity' | 'maxDelayMs',
+    fallback: number
+  ): string => {
+    const draftKey = `sonioxEndpointing.${key}`;
+    const raw = draft[draftKey];
+    if (typeof raw === 'string') return raw;
+    return String(cfg.sonioxEndpointing?.[key] ?? fallback);
+  };
+  const endpointEnabled =
+    typeof draft.sonioxEndpointingEnabled === 'boolean'
+      ? draft.sonioxEndpointingEnabled
+      : (cfg.sonioxEndpointing?.enabled ?? true);
 
   const save = async () => {
     setSaving(true);
@@ -46,9 +59,18 @@ export function ConfigPage() {
         ...(val('acousticMatchThreshold')
           ? { acousticMatchThreshold: Number(val('acousticMatchThreshold')) }
           : {}),
+        ...(val('localContextAdvanceMs')
+          ? { localContextAdvanceMs: Number(val('localContextAdvanceMs')) }
+          : {}),
         ...(val('speakerIdentitySource')
           ? { speakerIdentitySource: val('speakerIdentitySource') as 'vendor' | 'local' }
           : {}),
+        sonioxEndpointing: {
+          enabled: endpointEnabled,
+          latencyAdjustmentLevel: Number(endpointVal('latencyAdjustmentLevel', 2)),
+          sensitivity: Number(endpointVal('sensitivity', 0.3)),
+          maxDelayMs: Number(endpointVal('maxDelayMs', 1500)),
+        },
         postMeetingBatchEnabled: boolVal('postMeetingBatchEnabled', false),
       });
       await reload();
@@ -72,7 +94,10 @@ export function ConfigPage() {
       await reload();
       setDraft({});
       setConfirmReset(false);
-      setMessage({ tone: 'ok', text: 'Global defaults cleared.' });
+      setMessage({
+        tone: 'ok',
+        text: 'Global overrides cleared; plan recommendations are active again.',
+      });
     } catch (e) {
       setMessage({
         tone: 'err',
@@ -91,12 +116,12 @@ export function ConfigPage() {
     <>
       <PageHeader
         title="Managed config"
-        description="Org-wide scalar defaults — layered with plan profiles and per-user overrides."
+        description="Org-wide scalar defaults — layered with plan profiles and per-user overrides. Reset all clears these overrides and restores each plan's measured recommendations."
         action={
           <div className="flex flex-wrap gap-2">
             <AdminHelpButton guideId="managed-config" />
             <Button variant="secondary" onClick={() => setConfirmReset(true)} disabled={saving}>
-              Reset all
+              Use plan defaults
             </Button>
             <Button onClick={save} disabled={saving}>
               {saving ? 'Saving…' : 'Save changes'}
@@ -145,13 +170,13 @@ export function ConfigPage() {
           />
           <FormField
             label="Max speakers"
-            hint="Diarization cap (2–20). Speechmatics floor is 2; 20 bounds cluster fan-out on large calls."
+            hint="Diarization ceiling (2–20), not a target. Recommended: 20, so real 15–20 person calls are not truncated; weak one-window hypotheses remain suppressed by the local engine."
           >
             <Input
               type="number"
               min={2}
               max={20}
-              placeholder="8"
+              placeholder="20"
               value={val('maxSpeakers')}
               onChange={(e) => setDraft((d) => ({ ...d, maxSpeakers: e.target.value }))}
             />
@@ -179,9 +204,83 @@ export function ConfigPage() {
               min={0.35}
               max={0.9}
               step={0.01}
-              placeholder="0.70"
+              placeholder="0.55"
               value={val('acousticMatchThreshold')}
               onChange={(e) => setDraft((d) => ({ ...d, acousticMatchThreshold: e.target.value }))}
+            />
+          </FormField>
+          <FormField
+            label="Soniox stable-caption endpoints"
+            hint="Recommended: on. Semantic endpoints make stable transcript rows arrive promptly; local acoustic identity remains independent of these vendor boundaries."
+          >
+            <Checkbox
+              label="Enable bounded Soniox endpoint detection"
+              checked={endpointEnabled}
+              onChange={(sonioxEndpointingEnabled) =>
+                setDraft((d) => ({ ...d, sonioxEndpointingEnabled }))
+              }
+            />
+          </FormField>
+          <FormField
+            label="Soniox endpoint latency adjustment"
+            hint="0–3. Recommended: 2. Higher values finalize sooner but can create more short endpoint rows."
+          >
+            <Input
+              type="number"
+              min={0}
+              max={3}
+              step={1}
+              value={endpointVal('latencyAdjustmentLevel', 2)}
+              onChange={(e) =>
+                setDraft((d) => ({
+                  ...d,
+                  'sonioxEndpointing.latencyAdjustmentLevel': e.target.value,
+                }))
+              }
+            />
+          </FormField>
+          <FormField
+            label="Soniox endpoint sensitivity"
+            hint="-1.0 to 1.0. Recommended: 0.3, which favors responsive but still semantic turns."
+          >
+            <Input
+              type="number"
+              min={-1}
+              max={1}
+              step={0.1}
+              value={endpointVal('sensitivity', 0.3)}
+              onChange={(e) =>
+                setDraft((d) => ({ ...d, 'sonioxEndpointing.sensitivity': e.target.value }))
+              }
+            />
+          </FormField>
+          <FormField
+            label="Soniox maximum endpoint delay (ms)"
+            hint="500–3000 ms. Recommended: 1500 ms. This bounds silence-to-final delay for new recordings."
+          >
+            <Input
+              type="number"
+              min={500}
+              max={3000}
+              step={100}
+              value={endpointVal('maxDelayMs', 1500)}
+              onChange={(e) =>
+                setDraft((d) => ({ ...d, 'sonioxEndpointing.maxDelayMs': e.target.value }))
+              }
+            />
+          </FormField>
+          <FormField
+            label="Local speaker context advance (ms)"
+            hint="Recommended: 4000 ms. The local engine analyses overlapping 8-second windows; a controlled 20-speaker A/B retained more readers at 4000 ms than at 2000 ms, while preserving handoff overlap. Valid range: 2000–8000. Applies to new recordings."
+          >
+            <Input
+              type="number"
+              min={2000}
+              max={8000}
+              step={500}
+              placeholder="4000"
+              value={val('localContextAdvanceMs')}
+              onChange={(e) => setDraft((d) => ({ ...d, localContextAdvanceMs: e.target.value }))}
             />
           </FormField>
           <FormField
@@ -219,9 +318,9 @@ export function ConfigPage() {
 
       <ConfirmDialog
         open={confirmReset}
-        title="Reset global config?"
-        description="Clears all org-wide defaults. Plan technical profiles are unaffected."
-        confirmLabel="Reset all"
+        title="Use plan recommendations?"
+        description="Clears all org-wide overrides, including speaker tuning. Each account immediately falls back to its plan technical profile; plan profiles are unaffected."
+        confirmLabel="Use plan defaults"
         busy={saving}
         onCancel={() => setConfirmReset(false)}
         onConfirm={() => void reset()}

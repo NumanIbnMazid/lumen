@@ -14,8 +14,9 @@
 //! evidence", never to a blocked transcript path.
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter};
 
@@ -207,31 +208,196 @@ pub struct TurnJob {
     pub end_ms: i64,
 }
 
+/// A stop-time drain barrier is queued after all accepted jobs. The worker
+/// acknowledges it only after it has applied the preceding acoustic evidence,
+/// so persistence cannot race speaker assignment.
+enum EmbeddingWorkerMessage {
+    Job(TurnJob),
+    Drain(mpsc::Sender<()>),
+}
+
+/// Stop-time tail work travels on a separate one-slot queue so it cannot sit
+/// behind every historical rolling context. The regular queue remains FIFO for
+/// the rest of the session; this only guarantees that the last spoken turn is
+/// attributed before a bounded finalization timeout persists the transcript.
+enum PriorityEmbeddingWorkerMessage {
+    Tail(TurnJob, mpsc::Sender<()>),
+}
+
+enum WorkerInput {
+    Normal(EmbeddingWorkerMessage),
+    Priority(PriorityEmbeddingWorkerMessage),
+}
+
+/// Prefer a stop-time tail job at the next inference boundary, but do not spin
+/// while the regular queue is empty. A short timeout makes the priority lane
+/// responsive without adding a hot-path wake-up to normal captioning.
+fn receive_next_work(
+    rx: &Receiver<EmbeddingWorkerMessage>,
+    priority_rx: &Receiver<PriorityEmbeddingWorkerMessage>,
+) -> Option<WorkerInput> {
+    loop {
+        match priority_rx.try_recv() {
+            Ok(message) => return Some(WorkerInput::Priority(message)),
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => {}
+        }
+        match rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(message) => return Some(WorkerInput::Normal(message)),
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => {
+                return priority_rx.try_recv().ok().map(WorkerInput::Priority);
+            }
+        }
+    }
+}
+
+fn acknowledge_pending_drains(acks: &mut Vec<mpsc::Sender<()>>) {
+    for done in acks.drain(..) {
+        let _ = done.send(());
+    }
+}
+
 /// Bounded queue: a burst beyond this simply drops the oldest evidence
 /// opportunity (turns keep arriving; centroids converge regardless).
 const JOB_QUEUE_CAP: usize = 64;
 
-/// Recent continuous audio processed for each local-first wake-up. Provider
-/// finals often arrive as several sub-1.2 s fragments in one late burst; the
-/// rolling window restores the physical speaker turns that fragment boundaries
-/// would otherwise erase.
-const LOCAL_CONTEXT_MS: i64 = 8_000;
+/// Choose the beginning of one audio-clock local context. The context span is
+/// deliberately the same as its signed cadence: with the shipping 4 s value,
+/// the 4–8 s context is wholly on the outgoing side of an 8 s handoff and the
+/// 8–12 s context is wholly on the incoming side. A previous hard-coded 8 s
+/// trailing window overlapped both contexts, letting one wide provider final
+/// make the previous voice dominate the new speaker's opening words.
+///
+/// Keeping this derived from the existing, session-frozen control-plane value
+/// also means operators do not need to tune a hidden second duration. The
+/// buffer validates the cadence to the 2–8 s supported range before it reaches
+/// the worker.
+fn local_context_start_ms(context_end_ms: i64, cadence_ms: i64) -> i64 {
+    context_end_ms.saturating_sub(cadence_ms.max(1)).max(0)
+}
+
+/// The audio-clock scheduler only enqueues at the session's configured cadence
+/// (normally 4 s). Polling is deliberately lightweight: the expensive work is
+/// still bounded by the worker's job queue and happens off the capture thread.
+const LOCAL_CONTEXT_SCHEDULER_POLL: Duration = Duration::from_millis(50);
+
+/// Produces evenly spaced local acoustic context endpoints from the audio
+/// stream clock. Vendor finals are deliberately not part of this clock: they
+/// can arrive late and span a speaker handoff.
+#[derive(Debug, Clone)]
+struct LocalContextClock {
+    advance_ms: i64,
+    next_end_ms: i64,
+}
+
+impl LocalContextClock {
+    fn new(advance_ms: i64) -> Self {
+        let advance_ms = advance_ms.max(1);
+        Self {
+            advance_ms,
+            next_end_ms: advance_ms,
+        }
+    }
+
+    fn due_through(&mut self, stream_end_ms: i64) -> Vec<i64> {
+        let mut due = Vec::new();
+        while self.next_end_ms <= stream_end_ms {
+            due.push(self.next_end_ms);
+            self.next_end_ms = self.next_end_ms.saturating_add(self.advance_ms);
+        }
+        due
+    }
+}
 
 /// Handle stored on the live buffer; `try_send` so the transcript hot path
 /// can never block on embedding backpressure.
 #[derive(Clone)]
 pub struct EmbeddingJobSender {
-    tx: SyncSender<TurnJob>,
+    tx: SyncSender<EmbeddingWorkerMessage>,
+    priority_tx: SyncSender<PriorityEmbeddingWorkerMessage>,
 }
 
 impl EmbeddingJobSender {
     pub fn enqueue(&self, job: TurnJob) {
-        match self.tx.try_send(job) {
+        match self.tx.try_send(EmbeddingWorkerMessage::Job(job)) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
                 log::debug!("[speaker-embedder] job queue full — dropping turn");
             }
             Err(TrySendError::Disconnected(_)) => {}
+        }
+    }
+
+    /// Process the last captured local context ahead of stale regular work.
+    /// This is used only during stop/finalize, after captioning has stopped.
+    /// The acknowledgement means the tail itself is applied; callers can then
+    /// separately wait for the normal FIFO drain with their remaining budget.
+    pub fn prioritize_tail(&self, job: TurnJob, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let (done_tx, done_rx) = mpsc::channel();
+        let mut message = PriorityEmbeddingWorkerMessage::Tail(job, done_tx);
+        loop {
+            match self.priority_tx.try_send(message) {
+                Ok(()) => break,
+                Err(TrySendError::Full(returned)) if Instant::now() < deadline => {
+                    message = returned;
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(TrySendError::Full(_)) => {
+                    log::warn!(
+                        "[speaker-embedder] final tail priority queue timed out while enqueueing"
+                    );
+                    return false;
+                }
+                Err(TrySendError::Disconnected(_)) => return false,
+            }
+        }
+
+        match done_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(()) => true,
+            Err(_) => {
+                log::warn!(
+                    "[speaker-embedder] final tail priority job timed out after {:?}",
+                    timeout
+                );
+                false
+            }
+        }
+    }
+
+    /// Background-finalize only: wait until every job accepted before this
+    /// call has been processed. The live caption path remains non-blocking.
+    pub fn drain(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let (done_tx, done_rx) = mpsc::channel();
+        loop {
+            match self
+                .tx
+                .try_send(EmbeddingWorkerMessage::Drain(done_tx.clone()))
+            {
+                Ok(()) => break,
+                Err(TrySendError::Full(_)) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(TrySendError::Full(_)) => {
+                    log::warn!(
+                        "[speaker-embedder] final acoustic drain timed out while enqueueing barrier"
+                    );
+                    return false;
+                }
+                Err(TrySendError::Disconnected(_)) => return false,
+            }
+        }
+
+        match done_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(()) => true,
+            Err(_) => {
+                log::warn!(
+                    "[speaker-embedder] final acoustic drain timed out after {:?}",
+                    timeout
+                );
+                false
+            }
         }
     }
 }
@@ -243,11 +409,13 @@ pub fn spawn_embedding_worker(
     buffer: Weak<LiveTranscriptBuffer>,
     tap: Arc<TurnAudioTap>,
 ) -> EmbeddingJobSender {
-    let (tx, rx) = std::sync::mpsc::sync_channel::<TurnJob>(JOB_QUEUE_CAP);
-    let handle = EmbeddingJobSender { tx };
+    let (tx, rx) = std::sync::mpsc::sync_channel::<EmbeddingWorkerMessage>(JOB_QUEUE_CAP);
+    let (priority_tx, priority_rx) =
+        std::sync::mpsc::sync_channel::<PriorityEmbeddingWorkerMessage>(1);
+    let handle = EmbeddingJobSender { tx, priority_tx };
     std::thread::Builder::new()
         .name("lumen-speaker-embedder".into())
-        .spawn(move || worker_loop(buffer, tap, rx))
+        .spawn(move || worker_loop(buffer, tap, rx, priority_rx))
         .map(|_| ())
         .unwrap_or_else(|e| {
             log::warn!("[speaker-embedder] failed to spawn worker thread: {e}");
@@ -255,7 +423,55 @@ pub fn spawn_embedding_worker(
     handle
 }
 
-fn worker_loop(buffer: Weak<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>, rx: Receiver<TurnJob>) {
+/// Schedule local-first acoustic contexts directly from audio supplied to the
+/// STT stream. This closes the live gap where a vendor's first final arrives
+/// only after a rapid speaker change: prior code had no acoustic window for
+/// the outgoing speaker, so both turns were attributed to the incoming voice.
+///
+/// The scheduler is started only by the live audio path, after the buffer has
+/// attached its worker sender. It holds no strong buffer reference, so it exits
+/// automatically with the recording and does not affect offline/evaluation
+/// callers that construct an embedding worker directly.
+pub fn spawn_local_context_scheduler(buffer: Weak<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>) {
+    let Some(live_buffer) = buffer.upgrade() else {
+        return;
+    };
+    if !live_buffer.local_first() {
+        return;
+    }
+    // From this point the audio clock exclusively owns local contexts. Set the
+    // guard before the worker thread starts so a concurrently arriving vendor
+    // final cannot phase-shift the cadence frontier.
+    live_buffer.activate_audio_clock_contexts();
+    let cadence_ms = live_buffer.local_context_advance_ms();
+    drop(live_buffer);
+
+    if let Err(e) = std::thread::Builder::new()
+        .name("lumen-local-speaker-clock".into())
+        .spawn(move || {
+            let mut clock = LocalContextClock::new(cadence_ms);
+            loop {
+                let stream_end_ms = tap.stream_end_ms();
+                for context_end_ms in clock.due_through(stream_end_ms) {
+                    let Some(live_buffer) = buffer.upgrade() else {
+                        return;
+                    };
+                    let _ = live_buffer.enqueue_local_context_at(context_end_ms);
+                }
+                std::thread::sleep(LOCAL_CONTEXT_SCHEDULER_POLL);
+            }
+        })
+    {
+        log::warn!("[speaker-embedder] local context scheduler did not start: {e}");
+    }
+}
+
+fn worker_loop(
+    buffer: Weak<LiveTranscriptBuffer>,
+    tap: Arc<TurnAudioTap>,
+    rx: Receiver<EmbeddingWorkerMessage>,
+    priority_rx: Receiver<PriorityEmbeddingWorkerMessage>,
+) {
     // Liveness telemetry (LUM-0073c): grab the shared status once at start so
     // the UI can tell "acoustic engine active" from "never loaded" even when
     // model acquisition fails below and the worker exits early.
@@ -312,38 +528,62 @@ fn worker_loop(buffer: Weak<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>, rx: R
     };
 
     let mut consecutive_errors = 0u32;
-    while let Ok(first) = rx.recv() {
-        // Embedding skip-to-live (LUM-0090): the on-device inference
-        // (pyannote segmentation + ResNet34 embedding) can fall behind real time
-        // under CPU load. The bounded queue then backs up and speaker identity
-        // drifts further behind live every turn (owner saw the caption lag climb
-        // 11s → 15s and growing). Drain any turns already waiting and keep only
-        // the NEWEST, so identity snaps back to live. This is adaptive — when the
-        // worker is keeping up the queue is empty and nothing is skipped — and
-        // safe: a skipped turn only forgoes acoustic evidence for that span; the
-        // transcript text (emitted by the vendor receive loop) and the WAV are
-        // untouched, and centroids keep converging from the turns we do embed.
-        let mut job = first;
-        let mut skipped = 0u32;
-        while let Ok(newer) = rx.try_recv() {
-            job = newer;
-            skipped += 1;
-        }
-        if skipped > 0 {
-            log::warn!(
-                "[speaker-embedder] embedding backlog: skipped {skipped} stale turn(s) to stay live \
-                 (on-device inference behind real time)"
-            );
-        }
+    while let Some(input) = receive_next_work(&rx, &priority_rx) {
+        let (first, mut pending_drain_acks) = match input {
+            WorkerInput::Normal(EmbeddingWorkerMessage::Job(job)) => (job, Vec::new()),
+            WorkerInput::Normal(EmbeddingWorkerMessage::Drain(done)) => {
+                let _ = done.send(());
+                continue;
+            }
+            WorkerInput::Priority(PriorityEmbeddingWorkerMessage::Tail(job, done)) => {
+                (job, vec![done])
+            }
+        };
         let Some(buf) = buffer.upgrade() else {
+            // A caller may be synchronously waiting for a final tail context
+            // while the session is being torn down.  Do not strand that wait
+            // until its timeout when the worker can no longer make progress.
+            acknowledge_pending_drains(&mut pending_drain_acks);
             break; // session torn down
         };
+        // In vendor-authority mode, retaining only the freshest queued turn is
+        // safe: each vendor-labelled final is self-contained and stale acoustic
+        // evidence cannot change caption text. In local-first mode that policy
+        // was destructive: each job represents the next point on a bounded
+        // acoustic timeline, so skipping jobs creates an uncovered time range.
+        // That exact gap produced the reproducible 8/20-speaker high-card
+        // failure: whole speakers had no local segment and remained forever
+        // "Identifying". Process every deliberately coalesced local context in
+        // chronological order; the 4 s scheduler cadence bounds this work.
+        let mut job = first;
+        if !buf.local_first() {
+            let mut skipped = 0u32;
+            while let Ok(message) = rx.try_recv() {
+                match message {
+                    EmbeddingWorkerMessage::Job(newer) => {
+                        job = newer;
+                        skipped += 1;
+                    }
+                    EmbeddingWorkerMessage::Drain(done) => {
+                        // Preserve FIFO semantics: acknowledge only after the
+                        // latest vendor job that preceded this barrier lands.
+                        pending_drain_acks.push(done);
+                        break;
+                    }
+                }
+            }
+            if skipped > 0 {
+                log::warn!(
+                    "[speaker-embedder] embedding backlog: skipped {skipped} stale vendor turn(s) to stay live"
+                );
+            }
+        }
         // Provider timestamps may lead the captured PCM clock by a few
         // milliseconds (VoxConverse fuzfh: 12 ms). Clamp to audio that is
         // actually present instead of rejecting the whole window at the tail.
         let acoustic_end_ms = job.end_ms.min(tap.stream_end_ms());
         let acoustic_start_ms = if buf.local_first() {
-            acoustic_end_ms.saturating_sub(LOCAL_CONTEXT_MS).max(0)
+            local_context_start_ms(acoustic_end_ms, buf.local_context_advance_ms())
         } else {
             job.start_ms.min(acoustic_end_ms)
         };
@@ -363,6 +603,7 @@ fn worker_loop(buffer: Weak<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>, rx: R
                     );
                 }
             }
+            acknowledge_pending_drains(&mut pending_drain_acks);
             continue;
         };
         // Caption-lag / clock-drift gauge (LUM-0090 / LUM-0089): how far the
@@ -467,6 +708,7 @@ fn worker_loop(buffer: Weak<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>, rx: R
                             "[speaker-embedder] 20 consecutive embedding failures — \
                              disabling acoustic evidence for this session"
                         );
+                        acknowledge_pending_drains(&mut pending_drain_acks);
                         return;
                     }
                 }
@@ -474,6 +716,7 @@ fn worker_loop(buffer: Weak<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>, rx: R
         }
 
         if !had_embedding {
+            acknowledge_pending_drains(&mut pending_drain_acks);
             continue;
         }
         if let Some(s) = &status {
@@ -506,10 +749,11 @@ fn worker_loop(buffer: Weak<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>, rx: R
                     }
                 }
             }
-            if buf.consolidate_speaker_clusters() {
+            if buf.consolidate_local_first_speaker_clusters() {
                 emit_speaker_updated(buf.meeting_id());
                 emit_speaker_heal(buf.meeting_id());
             }
+            acknowledge_pending_drains(&mut pending_drain_acks);
             continue;
         }
 
@@ -563,6 +807,7 @@ fn worker_loop(buffer: Weak<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>, rx: R
             emit_speaker_updated(buf.meeting_id());
             emit_speaker_heal(buf.meeting_id());
         }
+        acknowledge_pending_drains(&mut pending_drain_acks);
     }
 }
 
@@ -580,7 +825,122 @@ pub(crate) fn dominant_range(ranges: &[(usize, usize)]) -> Option<(usize, usize)
 
 #[cfg(test)]
 mod worker_tests {
-    use super::{dominant_range, AcousticEngineStatus};
+    use std::{
+        sync::{mpsc, Arc, Mutex},
+        time::Duration,
+    };
+
+    use super::{
+        dominant_range, local_context_start_ms, receive_next_work, AcousticEngineStatus,
+        EmbeddingJobSender, EmbeddingWorkerMessage, LocalContextClock,
+        PriorityEmbeddingWorkerMessage, TurnJob, WorkerInput,
+    };
+
+    #[test]
+    fn audio_clock_schedules_contexts_before_a_late_cross_speaker_final() {
+        let mut clock = LocalContextClock::new(4_000);
+        // Speechmatics can first finalize a broad 13.2 s span after a rapid
+        // 8 s handoff. The outgoing speaker needs independent windows at 4,
+        // 8, and 12 s; scheduling only that final is the 16/20 regression.
+        assert_eq!(clock.due_through(3_999), Vec::<i64>::new());
+        assert_eq!(clock.due_through(13_200), vec![4_000, 8_000, 12_000]);
+        assert_eq!(clock.due_through(15_999), Vec::<i64>::new());
+        assert_eq!(clock.due_through(16_000), vec![16_000]);
+    }
+
+    #[test]
+    fn default_local_contexts_do_not_cross_an_eight_second_handoff() {
+        // A labelled high-cardinality replay has one reader every eight
+        // seconds. At the shipping 4 s cadence, the surrounding local
+        // contexts must stay on their respective side of that handoff; an 8 s
+        // trailing window would make the 8–12 s observation include old audio.
+        assert_eq!(local_context_start_ms(4_000, 4_000), 0);
+        assert_eq!(local_context_start_ms(8_000, 4_000), 4_000);
+        assert_eq!(local_context_start_ms(12_000, 4_000), 8_000);
+    }
+
+    #[test]
+    fn final_drain_barrier_waits_for_preceding_jobs() {
+        let (tx, rx) = mpsc::sync_channel(4);
+        let (priority_tx, _priority_rx) = mpsc::sync_channel(1);
+        let sender = EmbeddingJobSender { tx, priority_tx };
+        let processed = Arc::new(Mutex::new(Vec::new()));
+        let processed_in_worker = Arc::clone(&processed);
+        let worker = std::thread::spawn(move || {
+            while let Ok(message) = rx.recv() {
+                match message {
+                    EmbeddingWorkerMessage::Job(job) => {
+                        processed_in_worker.lock().unwrap().push(job.segment_id);
+                    }
+                    EmbeddingWorkerMessage::Drain(done) => {
+                        let _ = done.send(());
+                    }
+                }
+            }
+        });
+
+        sender.enqueue(TurnJob {
+            label: String::new(),
+            segment_id: "first".into(),
+            start_ms: 0,
+            end_ms: 1_000,
+        });
+        sender.enqueue(TurnJob {
+            label: String::new(),
+            segment_id: "second".into(),
+            start_ms: 1_000,
+            end_ms: 2_000,
+        });
+
+        assert!(sender.drain(Duration::from_secs(1)));
+        assert_eq!(processed.lock().unwrap().as_slice(), ["first", "second"]);
+        drop(sender);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn final_tail_priority_preempts_backlogged_regular_contexts() {
+        let (tx, rx) = mpsc::sync_channel(4);
+        let (priority_tx, priority_rx) = mpsc::sync_channel(1);
+        tx.send(EmbeddingWorkerMessage::Job(TurnJob {
+            label: String::new(),
+            segment_id: "historical".into(),
+            start_ms: 0,
+            end_ms: 8_000,
+        }))
+        .unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        priority_tx
+            .send(PriorityEmbeddingWorkerMessage::Tail(
+                TurnJob {
+                    label: String::new(),
+                    segment_id: "tail".into(),
+                    start_ms: 152_000,
+                    end_ms: 160_000,
+                },
+                done_tx,
+            ))
+            .unwrap();
+
+        let worker = std::thread::spawn(move || {
+            let mut processed = Vec::new();
+            match receive_next_work(&rx, &priority_rx).expect("priority tail") {
+                WorkerInput::Priority(PriorityEmbeddingWorkerMessage::Tail(job, done)) => {
+                    processed.push(job.segment_id);
+                    let _ = done.send(());
+                }
+                WorkerInput::Normal(_) => panic!("tail must preempt regular backlog"),
+            }
+            match rx.recv().expect("regular context") {
+                EmbeddingWorkerMessage::Job(job) => processed.push(job.segment_id),
+                EmbeddingWorkerMessage::Drain(_) => panic!("unexpected drain"),
+            }
+            processed
+        });
+
+        assert!(done_rx.recv_timeout(Duration::from_secs(1)).is_ok());
+        assert_eq!(worker.join().unwrap(), ["tail", "historical"]);
+    }
 
     #[test]
     fn stream_lag_starts_unmeasured_then_tracks_max() {

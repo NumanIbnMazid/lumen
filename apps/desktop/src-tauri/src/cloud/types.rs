@@ -55,6 +55,20 @@ pub struct ManagedFieldPolicy<T> {
     pub allowed: Option<Vec<T>>,
 }
 
+/// Mirrors the signed relay-only Soniox endpoint policy. Even though endpoint
+/// control is consumed by the cloud relay rather than the desktop, the desktop
+/// must preserve this field when it re-serializes a signed managed-config
+/// payload for verification. Omitting it invalidates the complete envelope and
+/// silently discards unrelated controls such as the acoustic match threshold.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SonioxEndpointing {
+    pub enabled: bool,
+    pub latency_adjustment_level: i64,
+    pub sensitivity: f64,
+    pub max_delay_ms: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EffectiveManagedConfig {
@@ -73,6 +87,10 @@ pub struct EffectiveManagedConfig {
     /// until the server serves it → engine falls back to the compiled default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acoustic_match_threshold: Option<f64>,
+    /// Signed cadence (ms) between local speaker-engine rolling contexts. The
+    /// desktop clamps it to the quality-safe 2–8s band before a session starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_context_advance_ms: Option<i64>,
     /// Source of speaker identity (LUM-0073a): `"local"` attributes each vendor
     /// text final to the locally-derived speaker timeline (pyannote-seg +
     /// ResNet34), making identity vendor-independent; anything else (or absent)
@@ -80,6 +98,11 @@ pub struct EffectiveManagedConfig {
     /// per plan after the DER gate passes; defaults to vendor for safety.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speaker_identity_source: Option<String>,
+    /// Optional only for backwards compatibility with envelopes issued before
+    /// relay endpoint controls existed. `None` is omitted again on
+    /// re-serialization so those older signed payloads still verify.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soniox_endpointing: Option<SonioxEndpointing>,
     #[serde(default)]
     pub post_meeting_batch_enabled: bool,
 }

@@ -4,7 +4,7 @@
 //! drain time (`AudioRingBuffer::try_drain_chunk` / `drain_all`) — NOT every
 //! mixer tick. That is what makes stream time here and the vendors' segment
 //! timestamps share one clock: sample 0 == the first sample sent to the vendor,
-//! and backlog drops (`skip_to_live` / `trim_to_max_samples`) bypass the drain
+//! and an explicit skip-to-live drop bypasses the drain
 //! so they never reach the tap or desync it (LUM-0063). When a final transcript
 //! segment arrives with `[start_ms, end_ms]`, the embedding worker slices that
 //! window out of this buffer and embeds it.
