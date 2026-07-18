@@ -60,6 +60,10 @@ The images below are after-state evidence captured from the running implementati
    when it violated them. Runtime now validates exact titles/order/count, section
    word limits, empty behavior, inline evidence, action evidence, and timestamp
    bounds before storage/rendering.
+6. Post-commit exhaustive QA found that closing the template manager from body focus
+   could leave focus on the document. The dialog cleanup now rejects body/document
+   as restore targets and focuses the recap-template trigger instead. A dedicated
+   regression test and live Escape re-test cover the path.
 
 ## Limitations
 

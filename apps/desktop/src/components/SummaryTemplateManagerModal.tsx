@@ -252,8 +252,15 @@ export function SummaryTemplateManagerModal({
       window.cancelAnimationFrame(focusFirst);
       document.removeEventListener('keydown', onKeyDown);
       const previous = previousFocusRef.current;
-      if (previous?.isConnected) previous.focus();
-      else document.querySelector<HTMLElement>('[aria-label="Recap template"]')?.focus();
+      const previousIsUseful =
+        previous?.isConnected &&
+        previous !== document.body &&
+        previous !== document.documentElement;
+      if (previousIsUseful) previous.focus({ preventScroll: true });
+      else
+        document
+          .querySelector<HTMLElement>('[aria-label="Recap template"]')
+          ?.focus({ preventScroll: true });
     };
   }, [open, onClose]);
 
