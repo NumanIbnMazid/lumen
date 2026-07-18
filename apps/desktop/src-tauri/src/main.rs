@@ -44,7 +44,9 @@ use ipc::cloud_sync::{
     retry_sync_row, set_sync_pause_state, trigger_cloud_sync_now,
 };
 use ipc::diagnostics::{get_diagnostic_info, open_external_url, reveal_log_folder};
-use ipc::session_chat::{clear_chat_messages, list_chat_messages, send_chat_message};
+use ipc::session_chat::{
+    cancel_chat_response, clear_chat_messages, list_chat_messages, send_chat_message,
+};
 use ipc::sync_queue::peek_sync_queue;
 use ipc::{
     devices::{get_install_device_id, list_devices, remove_device},
@@ -55,11 +57,12 @@ use ipc::{
     },
     pipeline::{
         delete_voice_profile, generate_summary, get_meeting_playback_path, get_speaker_snippet,
-        get_summary, get_voice_profile_sessions, get_voice_profile_speakers,
+        get_summary, get_voice_profile_sessions, get_voice_profile_speakers, list_summary_versions,
         list_voice_library_profiles, list_voice_library_profiles_for_meeting, merge_voice_profiles,
-        read_playback_wav, rename_voice_profile, run_meeting_followup, speaker_assign_voice,
-        speaker_correct_lines, speaker_merge, speaker_rename, speakers_list, sync_summary_document,
-        unlink_speaker_from_voice_profile, update_summary_section, wipe_all_voice_data,
+        read_playback_wav, rename_voice_profile, restore_summary_version, run_meeting_followup,
+        speaker_assign_voice, speaker_correct_lines, speaker_merge, speaker_rename, speakers_list,
+        sync_summary_document, unlink_speaker_from_voice_profile, update_summary_section,
+        wipe_all_voice_data,
     },
     recording::{
         check_screen_recording_permission, focus_main_window, get_acoustic_diagnostics,
@@ -561,6 +564,7 @@ fn main() {
             // AI assistant chat (brief 0020)
             list_chat_messages,
             send_chat_message,
+            cancel_chat_response,
             clear_chat_messages,
             // export (brief 0021)
             export_transcript,
@@ -576,6 +580,8 @@ fn main() {
             update_summary_section,
             sync_summary_document,
             get_summary,
+            list_summary_versions,
+            restore_summary_version,
             list_voice_library_profiles,
             list_voice_library_profiles_for_meeting,
             get_voice_profile_sessions,

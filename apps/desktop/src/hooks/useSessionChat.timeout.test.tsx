@@ -1,8 +1,9 @@
+import { invoke } from '@tauri-apps/api/core';
 // @vitest-environment happy-dom
 import { act } from 'react';
 import { type Root, createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { type ChatMessage, useSessionChat } from './useSessionChat.js';
+import { type ChatMessage, assistantErrorMessage, useSessionChat } from './useSessionChat.js';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -67,6 +68,19 @@ async function flush() {
 }
 
 describe('useSessionChat response fail-safe', () => {
+  it('maps backend failures to actionable copy without exposing transport payloads', () => {
+    expect(assistantErrorMessage('chat http 401 Unauthorized: {"error":"unauthorized"}')).toBe(
+      'Sign in to Lumen, refresh your plan in Settings → Cloud & sync, then retry.'
+    );
+    expect(assistantErrorMessage('connection refused')).toContain('Check your connection');
+    expect(assistantErrorMessage('provider exploded: internal stack')).not.toContain('stack');
+    expect(assistantErrorMessage('provider exploded: internal stack')).toContain('AI provider');
+    expect(assistantErrorMessage('malformed response parse failed')).toContain(
+      'answer it could not verify'
+    );
+    expect(assistantErrorMessage('malformed response parse failed')).not.toContain('AI provider');
+  });
+
   it('recovers the panel if no chat-response arrives within the timeout', async () => {
     await act(async () => {
       root.render(<Harness meetingId="m1" />);
@@ -134,5 +148,24 @@ describe('useSessionChat response fail-safe', () => {
     await flush();
     expect(api?.messages.map((m) => m.content)).toEqual(['from B']);
     expect(api?.sending).toBe(false);
+  });
+
+  it('stops a pending answer and signals native cancellation', async () => {
+    await act(async () => {
+      root.render(<Harness meetingId="m1" />);
+    });
+    await flush();
+    await act(async () => {
+      void api?.send('slow question');
+    });
+    await flush();
+    expect(api?.sending).toBe(true);
+
+    await act(async () => {
+      await api?.stop();
+    });
+    expect(api?.sending).toBe(false);
+    expect(api?.messages.some((message) => message.pending)).toBe(false);
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith('cancel_chat_response', { meetingId: 'm1' });
   });
 });

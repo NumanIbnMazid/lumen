@@ -299,6 +299,12 @@ const MOCK_SUMMARY = {
     { label: 'Diarization accuracy', timeS: 22 },
   ],
 };
+let currentMockSummary = {
+  ...MOCK_SUMMARY,
+  sections: MOCK_SUMMARY.sections.map((section) => ({ ...section })),
+  actionItems: [...MOCK_SUMMARY.actionItems],
+  keyTimestamps: MOCK_SUMMARY.keyTimestamps.map((timestamp) => ({ ...timestamp })),
+};
 
 // ─── DEV live-session simulator ─────────────────────────────────────────────
 // Turns the otherwise-inert mock into a real event bus so the live transcript /
@@ -313,6 +319,7 @@ const MOCK_SUMMARY = {
 // Core delivers by calling `window._<id>({event,id,payload})`. We mirror exactly that.
 const LIVE_MEETING_ID = 'live-sim';
 const eventListeners = new Map<string, Set<number>>();
+const cancelledMockChatMeetings = new Set<string>();
 
 function emitEvent(event: string, payload: unknown): void {
   const ids = eventListeners.get(event);
@@ -576,7 +583,138 @@ function mockInvoke(cmd: string, args?: unknown): Promise<unknown> {
     return Promise.resolve(MOCK_SESSIONS.find((s) => s.id === gid.id) ?? MOCK_SESSIONS[0]);
   }
   // Recap fixture so the Recap tab renders populated (not the empty state).
-  if (cmd === 'get_summary') return Promise.resolve(MOCK_SUMMARY);
+  if (cmd === 'get_summary') return Promise.resolve(currentMockSummary);
+  if (cmd === 'generate_summary') {
+    const generationArgs = (args ?? {}) as {
+      template?: string;
+      outputLanguage?: string;
+      detailLevel?: string;
+      meetingId?: string;
+    };
+    const meetingId = generationArgs.meetingId ?? 'mock-1';
+    emitEvent('summarization-started', { meetingId });
+    window.setTimeout(() => {
+      currentMockSummary = {
+        ...currentMockSummary,
+        id: `sum-generated-${Date.now()}`,
+        title: 'Weekly product sync — decision brief',
+        template: generationArgs.template ?? currentMockSummary.template,
+        outputLanguage: generationArgs.outputLanguage ?? currentMockSummary.outputLanguage,
+        detailLevel: generationArgs.detailLevel ?? currentMockSummary.detailLevel,
+        createdAt: Date.now(),
+        sections: currentMockSummary.sections.map((section, index) => ({
+          ...section,
+          id: `${section.id}-generated-${index}`,
+          content:
+            index === 0
+              ? '- Appearance work is ready to ship; transcript-tab polish remains the final follow-up. [00:04-00:18, 00:38-00:43]'
+              : section.content,
+        })),
+      };
+      emitEvent('summary-complete', { meetingId });
+    }, 240);
+    return Promise.resolve(null);
+  }
+  if (cmd === 'list_summary_versions') {
+    const versions = [
+      {
+        id: currentMockSummary.id,
+        template: currentMockSummary.template,
+        outputLanguage: currentMockSummary.outputLanguage,
+        detailLevel: currentMockSummary.detailLevel,
+        provider: currentMockSummary.provider,
+        createdAt: currentMockSummary.createdAt,
+      },
+      {
+        id: MOCK_SUMMARY.id,
+        template: 'meeting_minutes',
+        outputLanguage: 'en',
+        detailLevel: 'concise',
+        provider: 'assemblyai_llm_gateway',
+        createdAt: MOCK_SUMMARY.createdAt - 86_400_000,
+      },
+    ];
+    return Promise.resolve(
+      versions.filter((version, index) => index === 0 || version.id !== versions[0]?.id)
+    );
+  }
+  if (cmd === 'restore_summary_version') {
+    currentMockSummary = {
+      ...MOCK_SUMMARY,
+      id: `sum-restored-${Date.now()}`,
+      createdAt: Date.now(),
+      sections: MOCK_SUMMARY.sections.map((section) => ({ ...section })),
+      actionItems: [...MOCK_SUMMARY.actionItems],
+      keyTimestamps: MOCK_SUMMARY.keyTimestamps.map((timestamp) => ({ ...timestamp })),
+    };
+    return Promise.resolve(currentMockSummary);
+  }
+  if (cmd === 'sync_summary_document') {
+    const syncArgs = (args ?? {}) as {
+      title?: string;
+      sections?: Array<{ title: string; content: string }>;
+      actionItems?: string[];
+    };
+    currentMockSummary = {
+      ...currentMockSummary,
+      title: syncArgs.title ?? currentMockSummary.title,
+      sections: (syncArgs.sections ?? []).map((section, index) => {
+        const base =
+          currentMockSummary.sections[index] ??
+          currentMockSummary.sections[0] ??
+          MOCK_SUMMARY.sections[0];
+        if (!base) throw new Error('Mock summary section fixture is empty');
+        return {
+          ...base,
+          id: `mock-merged-section-${index}`,
+          title: section.title,
+          content: section.content,
+        };
+      }),
+      actionItems: syncArgs.actionItems ?? currentMockSummary.actionItems,
+    };
+    return Promise.resolve(currentMockSummary);
+  }
+  if (cmd === 'list_chat_messages') return Promise.resolve([]);
+  if (cmd === 'send_chat_message') {
+    const messageId = `mock-chat-${Date.now()}`;
+    const chatArgs = (args ?? {}) as { meetingId?: string; content?: string };
+    const meetingId = chatArgs.meetingId ?? 'mock-1';
+    cancelledMockChatMeetings.delete(meetingId);
+    window.setTimeout(() => {
+      if (cancelledMockChatMeetings.delete(meetingId)) return;
+      emitEvent('chat-response', {
+        meetingId,
+        messageId: `${messageId}-answer`,
+        content:
+          'The appearance work is ready to ship, while transcript-tab polish remains the only stated follow-up. Ada committed to pick it up this week. [00:04-00:18, 00:38-00:43]',
+      });
+    }, 120);
+    return Promise.resolve(messageId);
+  }
+  if (cmd === 'cancel_chat_response') {
+    const chatArgs = (args ?? {}) as { meetingId?: string };
+    cancelledMockChatMeetings.add(chatArgs.meetingId ?? 'mock-1');
+    return Promise.resolve(null);
+  }
+  if (cmd === 'clear_chat_messages') return Promise.resolve(null);
+  if (cmd === 'list_notes') return Promise.resolve([]);
+  if (cmd === 'add_note') {
+    const noteArgs = (args ?? {}) as {
+      meetingId?: string;
+      text?: string;
+      timestampMs?: number;
+    };
+    return Promise.resolve({
+      id: `mock-note-${Date.now()}`,
+      meetingId: noteArgs.meetingId ?? 'mock-1',
+      timestampMs: noteArgs.timestampMs ?? 0,
+      transcriptSegmentId: null,
+      text: noteArgs.text ?? '',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+  }
   if (cmd === 'speakers_list') return Promise.resolve(sessionSpeakers);
   // Speaker correction flow (design-QA): mutate the in-session speakers and emit
   // `speaker-updated` (meetingId payload) so `useSpeakers` re-fetches, exactly like
@@ -674,9 +812,15 @@ export function installDevBrowserMock(): void {
   // remount cycle (useSpeakers, useVoiceLibrary, …) — throws
   // "Cannot read properties of undefined (reading 'unregisterListener')", surfacing
   // the global "Something went wrong" modal on cold boot in the design-QA browser.
-  // No-op here: the mock has no real event bus, so unregistering does nothing.
+  // Mirror core cleanup so React StrictMode's mount/unmount/remount cycle does
+  // not leave duplicate callbacks that render one native event twice.
   window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
-    unregisterListener: () => {},
+    unregisterListener: (event: string, eventId: number) => {
+      const listeners = eventListeners.get(event);
+      listeners?.delete(eventId);
+      if (listeners?.size === 0) eventListeners.delete(event);
+      delete (window as unknown as Record<string, unknown>)[`_${eventId}`];
+    },
   };
   console.info('[lumen] dev browser mock installed (no Tauri bridge) — design-QA mode');
 }
