@@ -115,6 +115,12 @@ export function PlanDetailContent({
             { label: 'Speaker threshold', value: plan.technical.speakerThreshold },
             { label: 'Acoustic match threshold', value: plan.technical.acousticMatchThreshold },
             { label: 'Local context advance', value: `${plan.technical.localContextAdvanceMs} ms` },
+            {
+              label: 'Soniox endpoints',
+              value: plan.technical.sonioxEndpointing.enabled
+                ? `Level ${plan.technical.sonioxEndpointing.latencyAdjustmentLevel} · ${plan.technical.sonioxEndpointing.maxDelayMs} ms max`
+                : 'Off',
+            },
             { label: 'Region', value: plan.technical.region.value },
             {
               label: 'Post-meeting batch',

@@ -1,6 +1,6 @@
 import { Buffer } from 'node:buffer';
 import { type KeyObject, randomUUID } from 'node:crypto';
-import type { LiveGrant } from '@lumen/shared-contracts';
+import type { LiveGrant, SonioxEndpointing } from '@lumen/shared-contracts';
 import { signPayload, verifyPayload } from '../crypto/signing.js';
 import { SpeechmaticsLiveProvisioner } from './registry.js';
 import type { SpeechmaticsTokenMinter } from './speechmatics.js';
@@ -36,6 +36,8 @@ export interface RelayTicketClaims {
   jti: string;
   /** epoch ms expiry */
   exp: number;
+  /** Signed relay-only endpoint policy; never contains a vendor credential. */
+  sonioxEndpointing?: SonioxEndpointing;
 }
 
 /** Compact `<base64url(claims)>.<base64url(ed25519 sig)>` ticket. */
@@ -76,6 +78,7 @@ export interface LiveProvisionContext {
   region: string;
   userId: string;
   sessionId: string;
+  sonioxEndpointing?: SonioxEndpointing;
 }
 
 export async function provisionLive(
@@ -85,7 +88,14 @@ export async function provisionLive(
   if (ctx.authMode === 'server-proxy') {
     const exp = Date.now() + RELAY_TICKET_TTL_MS;
     const ticket = signRelayTicket(
-      { sub: ctx.userId, sessionId: ctx.sessionId, vendor: ctx.vendor, jti: randomUUID(), exp },
+      {
+        sub: ctx.userId,
+        sessionId: ctx.sessionId,
+        vendor: ctx.vendor,
+        jti: randomUUID(),
+        exp,
+        ...(ctx.sonioxEndpointing ? { sonioxEndpointing: ctx.sonioxEndpointing } : {}),
+      },
       deps.signingPrivateKey
     );
     return {

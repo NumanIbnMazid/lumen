@@ -97,3 +97,30 @@ to Git. The local file-as-mic hook is debug-only. The tests above ran on macOS;
 the shared Rust and TypeScript paths are subject to automated cross-platform
 build/test coverage, but this document does not claim physical Windows or Linux
 desktop execution.
+
+## Update 2026-07-19 — repaired configuration and current vendor acceptance
+
+This rerun used a fresh isolated replay root and the first 15 eight-second
+LibriSpeech reader turns (`nspk15.wav`, 120 s, 15 labelled speakers). The
+file-as-mic source fed the real desktop mixer at wall-clock pace with Capture
+system audio disabled; nothing was played through system output.
+
+Two production defects were repaired before scoring. Desktop did not mirror
+the API's signed `sonioxEndpointing` field, so re-serializing the envelope
+invalidated its signature and silently retained stale acoustic controls. It
+now preserves that field and refreshes verified config before creating the
+recording speaker engine. Separately, Soniox rejects endpoint-tuning fields
+when endpoint detection is disabled; the relay now sends them only for an
+enabled endpointing session. The dashboard default is the provider's
+low-latency endpointing policy (level 2, sensitivity 0.3, maximum delay 1500
+ms); the disabled policy remains a tested, valid operator choice.
+
+| Vendor route | Desktop session | Controlled result | UI and configuration result |
+|---|---|---|---|
+| Speechmatics direct | `682d92ec-bf19-4284-99c1-1fb39c188878` | **15/15** persisted speakers, 248 final segments through 120.44 s | Pulse showed chronological labelled turns without an extra speaker or visible identifying row. The signed config was standard accuracy, speed latency, local identity, 0.55 acoustic threshold, and 4 s local contexts. |
+| Soniox managed relay | `6db8dbd0-a90c-4d1a-a349-a8f380847e94` | **15/15** persisted speakers, 32 final segments through 119.88 s, zero unattributed final segments | Pulse and saved Transcript both rendered 15 stable conversation lines and 15 chips. A five-second relay probe saw first partial at 2.17 s and first stable final at 6.31 s, with zero errors. |
+
+The normal routing policy was restored after testing: **Speechmatics primary,
+Soniox fallback**. All temporary test sessions were explicitly closed. This is
+strong controlled regression evidence for clean sequential high-cardinality
+speech; it is not a 100% claim for arbitrary overlapping or noisy meetings.

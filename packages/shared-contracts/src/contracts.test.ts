@@ -29,6 +29,12 @@ const config: EffectiveManagedConfig = {
   acousticMatchThreshold: 0.7,
   localContextAdvanceMs: 4000,
   speakerIdentitySource: 'vendor',
+  sonioxEndpointing: {
+    enabled: true,
+    latencyAdjustmentLevel: 2,
+    sensitivity: 0.3,
+    maxDelayMs: 1500,
+  },
   postMeetingBatchEnabled: false,
 };
 

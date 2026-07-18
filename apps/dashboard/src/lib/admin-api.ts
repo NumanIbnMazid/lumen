@@ -45,6 +45,12 @@ export interface GlobalConfigDefaults {
   acousticMatchThreshold?: number;
   localContextAdvanceMs?: number;
   speakerIdentitySource?: 'vendor' | 'local';
+  sonioxEndpointing?: {
+    enabled: boolean;
+    latencyAdjustmentLevel: number;
+    sensitivity: number;
+    maxDelayMs: number;
+  };
   postMeetingBatchEnabled?: boolean;
 }
 

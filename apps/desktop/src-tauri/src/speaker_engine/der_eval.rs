@@ -2028,6 +2028,13 @@ fn default_replay_language() -> String {
 ///   cargo test -p lumen --bin lumen \
 ///   speaker_engine::der_eval::captured_live_local_first_replay \
 ///   -- --ignored --nocapture
+///
+/// For a native file-as-mic replay, `LUMEN_LIVE_REPLAY_DB` may replace
+/// `LUMEN_LIVE_REPLAY_FINALS`; the harness reads the persisted final rows in
+/// timestamp order. `LUMEN_LIVE_REPLAY_CADENCE_MS` and
+/// `LUMEN_LIVE_REPLAY_MATCH_THRESHOLD` make a single candidate tunable without
+/// changing the shipping defaults. This gives the live speaker fix a bounded,
+/// no-vendor-cost replay loop after one instrumented desktop run.
 #[test]
 #[ignore = "captured live replay — needs external audio/finals and on-disk ONNX models"]
 fn captured_live_local_first_replay() {
@@ -2041,51 +2048,216 @@ fn captured_live_local_first_replay() {
     let wav = PathBuf::from(
         std::env::var("LUMEN_LIVE_REPLAY_WAV").expect("LUMEN_LIVE_REPLAY_WAV is required"),
     );
-    let finals_path = PathBuf::from(
-        std::env::var("LUMEN_LIVE_REPLAY_FINALS").expect("LUMEN_LIVE_REPLAY_FINALS is required"),
-    );
     let truth: usize = std::env::var("LUMEN_LIVE_REPLAY_TRUTH")
         .expect("LUMEN_LIVE_REPLAY_TRUTH is required")
         .parse()
         .expect("LUMEN_LIVE_REPLAY_TRUTH must be an integer");
-    let finals: Vec<LiveReplayFinal> =
-        serde_json::from_slice(&std::fs::read(&finals_path).expect("read captured finals JSON"))
-            .expect("parse captured finals JSON");
+    let finals: Vec<LiveReplayFinal> = match std::env::var("LUMEN_LIVE_REPLAY_FINALS") {
+        Ok(finals_path) => {
+            serde_json::from_slice(&std::fs::read(&finals_path).expect("read captured finals JSON"))
+                .expect("parse captured finals JSON")
+        }
+        Err(_) => {
+            let db_path = std::env::var("LUMEN_LIVE_REPLAY_DB")
+                .expect("LUMEN_LIVE_REPLAY_FINALS or LUMEN_LIVE_REPLAY_DB is required");
+            let db = rusqlite::Connection::open(&db_path).expect("open captured replay DB");
+            let mut statement = db
+                .prepare(
+                    "SELECT start_ms, end_ms, text, COALESCE(language, 'en') \
+                     FROM transcript_segment ORDER BY start_ms, end_ms, id",
+                )
+                .expect("query captured transcript finals");
+            statement
+                .query_map([], |row| {
+                    Ok(LiveReplayFinal {
+                        start_ms: row.get(0)?,
+                        end_ms: row.get(1)?,
+                        text: row.get(2)?,
+                        language: row.get(3)?,
+                    })
+                })
+                .expect("iterate captured transcript finals")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("read captured transcript finals")
+        }
+    };
     let pcm = load_16k(&wav).expect("decrypt/decode captured recording");
     let pcm16: Vec<i16> = pcm
         .iter()
         .map(|sample| (sample.clamp(-1.0, 1.0) * 32_767.0) as i16)
         .collect();
 
+    let cadence_ms = std::env::var("LUMEN_LIVE_REPLAY_CADENCE_MS")
+        .ok()
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(crate::live_transcript_buffer::DEFAULT_LOCAL_CONTEXT_ADVANCE_MS)
+        .clamp(
+            crate::live_transcript_buffer::MIN_LOCAL_CONTEXT_ADVANCE_MS,
+            crate::live_transcript_buffer::MAX_LOCAL_CONTEXT_ADVANCE_MS,
+        );
+    let match_threshold = std::env::var("LUMEN_LIVE_REPLAY_MATCH_THRESHOLD")
+        .ok()
+        .and_then(|value| value.parse::<f32>().ok())
+        .unwrap_or(gates::MIN_ACOUSTIC_COSINE_FOR_MATCH);
+    let realtime_paced = matches!(
+        std::env::var("LUMEN_LIVE_REPLAY_REALTIME").ok().as_deref(),
+        Some("1" | "true" | "TRUE")
+    );
+    // The regular replay feeds the captured 16 kHz stream straight into the
+    // tap, one local-context cadence at a time. That is intentionally fast,
+    // but it skips two real desktop seams: file-as-mic's 10 ms callbacks and
+    // the 16 kHz → mixed-rate conversion before the tap sees the stream. The
+    // native frame mode is an unattended, vendor-free repro for those seams.
+    // It is opt-in because real-time pacing takes the duration of the clip.
+    let native_frame_paced = matches!(
+        std::env::var("LUMEN_LIVE_REPLAY_NATIVE_FRAME_PACING")
+            .ok()
+            .as_deref(),
+        Some("1" | "true" | "TRUE")
+    );
+    let (tap_rate, mut tap_pcm) = if native_frame_paced {
+        use crate::audio::mixer::{StreamResampler, MIXED_RATE};
+
+        let mut resampler = StreamResampler::new(16_000);
+        let mut mixed_rate_pcm = Vec::with_capacity(pcm16.len() * 3 + MIXED_RATE as usize / 10);
+        // Mirrors `mic::start_file_stream`: a 16 kHz fixture arrives as 10 ms
+        // chunks, then the input-side streaming resampler produces the 48 kHz
+        // samples that are later mirrored into the acoustic tap.
+        for chunk in pcm16.chunks(160) {
+            let input: Vec<f32> = chunk
+                .iter()
+                .map(|&sample| sample as f32 / 32_768.0)
+                .collect();
+            mixed_rate_pcm.extend(
+                resampler
+                    .push_and_resample(&input)
+                    .into_iter()
+                    .map(|sample| (sample.clamp(-1.0, 1.0) * 32_767.0) as i16),
+            );
+        }
+        mixed_rate_pcm.extend(
+            resampler
+                .flush()
+                .into_iter()
+                .map(|sample| (sample.clamp(-1.0, 1.0) * 32_767.0) as i16),
+        );
+        (MIXED_RATE, mixed_rate_pcm)
+    } else {
+        (16_000, pcm16.clone())
+    };
+    // A manually stopped native replay can append silence after the fixture
+    // has exhausted (the file-as-mic thread parks, while the mixer preserves
+    // wall-clock duration). Limit the acoustic replay to the labelled source
+    // duration when supplied, so a silent post-clip tail cannot turn a
+    // correctness assertion into a "no voice embedded" timeout.
+    if let Some(max_audio_ms) = std::env::var("LUMEN_LIVE_REPLAY_MAX_AUDIO_MS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+    {
+        let max_samples = max_audio_ms.saturating_mul(tap_rate as usize) / 1000;
+        tap_pcm.truncate(max_samples.min(tap_pcm.len()));
+    }
     let buffer = Arc::new(LiveTranscriptBuffer::with_settings(
         "captured-live-replay".into(),
-        gates::MIN_ACOUSTIC_COSINE_FOR_MATCH,
-        crate::live_transcript_buffer::DEFAULT_LOCAL_CONTEXT_ADVANCE_MS,
+        match_threshold,
+        cadence_ms,
     ));
     buffer.set_local_first(true);
-    let tap = Arc::new(TurnAudioTap::new(16_000, 180));
+    buffer.activate_audio_clock_contexts();
+    let tap = Arc::new(TurnAudioTap::new(tap_rate, 180));
+    buffer.attach_turn_tap(Arc::clone(&tap));
     let sender = spawn_embedding_worker(Arc::downgrade(&buffer), Arc::clone(&tap));
     buffer.attach_embedding_pipeline(sender);
-    tap.push(&pcm16);
 
-    for (index, final_row) in finals.iter().enumerate() {
-        let embedded_before = buffer.acoustic_diagnostics().turns_embedded;
+    // Drive the same audio-clock contexts that the native file-as-mic path
+    // schedules, one cadence at a time. Pushing the entire WAV and waiting per
+    // vendor final is not equivalent: it either fills the bounded worker queue
+    // or waits fifteen seconds for finals after the context scheduler is done.
+    // The default fast mode waits for each context to land. Set
+    // `LUMEN_LIVE_REPLAY_REALTIME=1` to instead advance the audio clock at its
+    // real cadence while the worker runs concurrently. That slower, vendor-free
+    // mode catches timing-sensitive cluster merges seen only in the desktop
+    // app's file-as-mic replay.
+    let samples_per_context = (cadence_ms as usize) * (tap_rate as usize) / 1000;
+    let samples_per_push = if native_frame_paced {
+        (tap_rate as usize / 100).max(1)
+    } else {
+        samples_per_context
+    };
+    let mut next_context_end_ms = cadence_ms;
+    let mut audio_cursor = 0usize;
+    let mut final_cursor = 0usize;
+    while audio_cursor < tap_pcm.len() {
+        let next_cursor = (audio_cursor + samples_per_push).min(tap_pcm.len());
+        tap.push(&tap_pcm[audio_cursor..next_cursor]);
+        let context_end_ms = (next_cursor as i64) * 1000 / tap_rate as i64;
+        while finals
+            .get(final_cursor)
+            .is_some_and(|final_row| final_row.end_ms <= context_end_ms)
+        {
+            let final_row = &finals[final_cursor];
+            buffer.push_final_segment(
+                final_row.start_ms,
+                final_row.end_ms,
+                final_row.text.clone(),
+                Some(final_row.language.clone()),
+                None,
+                Some(&format!("provider-{final_cursor}")),
+            );
+            final_cursor += 1;
+        }
+        while next_context_end_ms <= context_end_ms {
+            let embedded_before =
+                (!realtime_paced).then(|| buffer.acoustic_diagnostics().turns_embedded);
+            let queued = buffer.enqueue_local_context_at(next_context_end_ms);
+            assert!(
+                queued,
+                "audio-clock context {next_context_end_ms}ms must enter the worker \
+                 (local_first={} cadence={}ms)",
+                buffer.local_first(),
+                buffer.local_context_advance_ms(),
+            );
+            if !realtime_paced {
+                let embedded_before = embedded_before.expect("fast replay records worker baseline");
+                let started = Instant::now();
+                while buffer.acoustic_diagnostics().turns_embedded <= embedded_before
+                    && started.elapsed() < Duration::from_secs(5)
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(
+                    buffer.acoustic_diagnostics().turns_embedded > embedded_before,
+                    "audio-clock context {next_context_end_ms}ms did not embed within the bounded replay window"
+                );
+            }
+            next_context_end_ms = next_context_end_ms.saturating_add(cadence_ms);
+        }
+        if realtime_paced {
+            let delay_ms = if native_frame_paced {
+                10
+            } else {
+                cadence_ms as u64
+            };
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+        audio_cursor = next_cursor;
+    }
+    while let Some(final_row) = finals.get(final_cursor) {
         buffer.push_final_segment(
             final_row.start_ms,
             final_row.end_ms,
             final_row.text.clone(),
             Some(final_row.language.clone()),
             None,
-            Some(&format!("provider-{index}")),
+            Some(&format!("provider-{final_cursor}")),
         );
-        let started = Instant::now();
-        while buffer.acoustic_diagnostics().turns_embedded <= embedded_before
-            && started.elapsed() < Duration::from_secs(15)
-        {
-            std::thread::sleep(Duration::from_millis(25));
-        }
+        final_cursor += 1;
     }
-    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        buffer.drain_embedding_pipeline(Duration::from_secs(20)),
+        "captured audio-clock replay must drain every accepted context"
+    );
+    std::thread::sleep(Duration::from_millis(300));
 
     let segments = buffer.snapshot_segments();
     let distinct: HashSet<_> = segments
@@ -2096,11 +2268,12 @@ fn captured_live_local_first_replay() {
     let diagnostics = buffer.acoustic_diagnostics();
     println!("\n### captured live local-first replay ###");
     println!(
-        "audio={:.3}s finals={} embedded={} extract_misses={}",
-        pcm16.len() as f64 / 16_000.0,
+        "audio={:.3}s finals={} embedded={} extract_misses={} cadence={}ms threshold={match_threshold:.2} paced={realtime_paced} native_frames={native_frame_paced}",
+        tap_pcm.len() as f64 / tap_rate as f64,
         finals.len(),
         diagnostics.turns_embedded,
         diagnostics.extract_misses,
+        cadence_ms,
     );
     println!(
         "distinct transcript owners={} UI speakers={} truth={truth}",

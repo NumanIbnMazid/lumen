@@ -437,3 +437,25 @@ endpointing fragmented meeting turns and reduced diarization quality without mat
 the approximately four-second continuous-speech stable-final interval. Meeting routing now keeps
 endpoint detection off; immediate partial captions carry the realtime experience and stable finals
 retain full speaker context.
+
+## Update 2026-07-19 — deterministic no-caption defect fixed
+
+The current disabled endpoint policy sent `endpoint_sensitivity`,
+`endpoint_latency_adjustment_level`, and `max_endpoint_delay_ms` anyway. Soniox
+rejected the session after its first PCM packet with `invalid_request: Field
+endpoint_sensitivity can only be set when enable_endpoint_detection is true.`
+This exactly explains a recording clock continuing with no captions.
+
+The relay now omits endpoint tuning unless endpointing is enabled. A five-second
+managed relay probe verified both configurations: disabled endpointing returned
+22 partials and one final; enabled endpointing returned first partial at 2.17 s
+and first final at 6.31 s, with zero errors. The dashboard default is now the
+provider-recommended enabled low-latency policy; the disabled setting remains a
+valid, tested operator choice.
+
+The native desktop replay `6db8dbd0-a90c-4d1a-a349-a8f380847e94` completed the
+120 s / 15-reader fixture through Soniox with 15/15 persisted speakers, 32
+final segments through 119.88 s, and zero unattributed final segments. The
+deterministic no-caption path is closed. Long noisy/overlapping soak and owner
+microphone verification remain open; this clean sequential result is not a
+universal realtime guarantee.

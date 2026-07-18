@@ -209,6 +209,39 @@ mod tests {
     }
 
     #[test]
+    fn managed_config_round_trip_preserves_relay_endpoint_policy_for_signature_verification() {
+        // This field is relay-owned, but it is part of the signed envelope.
+        // Losing it in the desktop mirror changes canonical JSON and makes the
+        // entire config look tampered with, including acoustic controls.
+        let raw = serde_json::json!({
+            "region": { "value": "eu", "locked": true },
+            "liveAccuracy": { "value": "standard", "locked": true },
+            "batchAccuracy": { "value": "enhanced", "locked": true },
+            "transcriptLatency": { "value": "speed", "locked": true },
+            "recapModel": "gpt-5-nano",
+            "chatModel": "gpt-5-nano",
+            "maxSpeakers": 20,
+            "speakerThreshold": 0.82,
+            "acousticMatchThreshold": 0.55,
+            "localContextAdvanceMs": 4000,
+            "speakerIdentitySource": "local",
+            "sonioxEndpointing": {
+                "enabled": false,
+                "latencyAdjustmentLevel": 2,
+                "sensitivity": 0.3,
+                "maxDelayMs": 1500
+            },
+            "postMeetingBatchEnabled": false
+        });
+        let parsed: EffectiveManagedConfig = serde_json::from_value(raw.clone()).expect("decode");
+        assert_eq!(
+            parsed.soniox_endpointing.as_ref().map(|p| p.max_delay_ms),
+            Some(1500)
+        );
+        assert_eq!(serde_json::to_value(parsed).expect("encode"), raw);
+    }
+
+    #[test]
     fn config_payload_omits_absent_allowed_fields_on_reserialize() {
         let raw = r#"{
           "region": { "value": "eu1", "locked": true },

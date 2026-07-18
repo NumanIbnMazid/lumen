@@ -33,6 +33,19 @@ export function ConfigPage() {
   };
   const boolVal = (key: keyof typeof cfg, fallback = false) =>
     typeof draft[key] === 'boolean' ? draft[key] : Boolean(cfg[key] ?? fallback);
+  const endpointVal = (
+    key: 'latencyAdjustmentLevel' | 'sensitivity' | 'maxDelayMs',
+    fallback: number
+  ): string => {
+    const draftKey = `sonioxEndpointing.${key}`;
+    const raw = draft[draftKey];
+    if (typeof raw === 'string') return raw;
+    return String(cfg.sonioxEndpointing?.[key] ?? fallback);
+  };
+  const endpointEnabled =
+    typeof draft.sonioxEndpointingEnabled === 'boolean'
+      ? draft.sonioxEndpointingEnabled
+      : (cfg.sonioxEndpointing?.enabled ?? true);
 
   const save = async () => {
     setSaving(true);
@@ -52,6 +65,12 @@ export function ConfigPage() {
         ...(val('speakerIdentitySource')
           ? { speakerIdentitySource: val('speakerIdentitySource') as 'vendor' | 'local' }
           : {}),
+        sonioxEndpointing: {
+          enabled: endpointEnabled,
+          latencyAdjustmentLevel: Number(endpointVal('latencyAdjustmentLevel', 2)),
+          sensitivity: Number(endpointVal('sensitivity', 0.3)),
+          maxDelayMs: Number(endpointVal('maxDelayMs', 1500)),
+        },
         postMeetingBatchEnabled: boolVal('postMeetingBatchEnabled', false),
       });
       await reload();
@@ -185,9 +204,69 @@ export function ConfigPage() {
               min={0.35}
               max={0.9}
               step={0.01}
-              placeholder="0.70"
+              placeholder="0.55"
               value={val('acousticMatchThreshold')}
               onChange={(e) => setDraft((d) => ({ ...d, acousticMatchThreshold: e.target.value }))}
+            />
+          </FormField>
+          <FormField
+            label="Soniox stable-caption endpoints"
+            hint="Recommended: on. Semantic endpoints make stable transcript rows arrive promptly; local acoustic identity remains independent of these vendor boundaries."
+          >
+            <Checkbox
+              label="Enable bounded Soniox endpoint detection"
+              checked={endpointEnabled}
+              onChange={(sonioxEndpointingEnabled) =>
+                setDraft((d) => ({ ...d, sonioxEndpointingEnabled }))
+              }
+            />
+          </FormField>
+          <FormField
+            label="Soniox endpoint latency adjustment"
+            hint="0–3. Recommended: 2. Higher values finalize sooner but can create more short endpoint rows."
+          >
+            <Input
+              type="number"
+              min={0}
+              max={3}
+              step={1}
+              value={endpointVal('latencyAdjustmentLevel', 2)}
+              onChange={(e) =>
+                setDraft((d) => ({
+                  ...d,
+                  'sonioxEndpointing.latencyAdjustmentLevel': e.target.value,
+                }))
+              }
+            />
+          </FormField>
+          <FormField
+            label="Soniox endpoint sensitivity"
+            hint="-1.0 to 1.0. Recommended: 0.3, which favors responsive but still semantic turns."
+          >
+            <Input
+              type="number"
+              min={-1}
+              max={1}
+              step={0.1}
+              value={endpointVal('sensitivity', 0.3)}
+              onChange={(e) =>
+                setDraft((d) => ({ ...d, 'sonioxEndpointing.sensitivity': e.target.value }))
+              }
+            />
+          </FormField>
+          <FormField
+            label="Soniox maximum endpoint delay (ms)"
+            hint="500–3000 ms. Recommended: 1500 ms. This bounds silence-to-final delay for new recordings."
+          >
+            <Input
+              type="number"
+              min={500}
+              max={3000}
+              step={100}
+              value={endpointVal('maxDelayMs', 1500)}
+              onChange={(e) =>
+                setDraft((d) => ({ ...d, 'sonioxEndpointing.maxDelayMs': e.target.value }))
+              }
             />
           </FormField>
           <FormField

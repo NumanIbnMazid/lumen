@@ -32,6 +32,33 @@ export const RegionFieldPolicy = managedField(SpeechmaticsRegion);
 export type RegionFieldPolicy = z.infer<typeof RegionFieldPolicy>;
 
 /**
+ * The relay-owned Soniox endpoint policy. It is deliberately carried in the
+ * signed managed config and relay ticket rather than hard-coded in the proxy:
+ * operators can tune latency without exposing a vendor credential or asking
+ * every desktop client to update.
+ */
+export const DEFAULT_SONIOX_ENDPOINTING = {
+  // Soniox finalizes pending tokens immediately after a detected endpoint.
+  // This is the provider's low-latency live-caption mode. Local-first
+  // acoustic attribution owns speaker identity independently, so prompt
+  // vendor boundaries no longer trade away stable speaker naming.
+  enabled: true,
+  latencyAdjustmentLevel: 2,
+  sensitivity: 0.3,
+  maxDelayMs: 1_500,
+} as const;
+
+export const SonioxEndpointing = z
+  .object({
+    enabled: z.boolean(),
+    latencyAdjustmentLevel: z.number().int().min(0).max(3),
+    sensitivity: z.number().min(-1).max(1),
+    maxDelayMs: z.number().int().min(500).max(3_000),
+  })
+  .default(DEFAULT_SONIOX_ENDPOINTING);
+export type SonioxEndpointing = z.infer<typeof SonioxEndpointing>;
+
+/**
  * The merged, effective managed config delivered to a desktop client via
  * `/me/config`. It is the result of: global app_config <- plan revision <-
  * per-user override. Never contains secrets.
@@ -52,9 +79,9 @@ export const EffectiveManagedConfig = z.object({
    */
   acousticMatchThreshold: z.number().min(0.35).max(0.9),
   /**
-   * Advance between overlapping 8 s local acoustic contexts. Four seconds is
-   * the labelled high-card default: the controlled 2 s A/B retained fewer
-   * distinct readers while doing more acoustic work.
+   * Advance and span of local acoustic contexts. Four seconds is the labelled
+   * high-card default: the controlled 2 s A/B retained fewer distinct readers
+   * while doing more acoustic work.
    */
   localContextAdvanceMs: z.number().int().min(2_000).max(8_000).default(4_000),
   /**
@@ -65,6 +92,11 @@ export const EffectiveManagedConfig = z.object({
    * after the LUM-0074 real-vendor DER gate; `vendor` remains the instant rollback.
    */
   speakerIdentitySource: z.enum(['vendor', 'local']).default('local'),
+  /**
+   * Soniox-only relay finalization settings. They control stable-final latency,
+   * while desktop local-first attribution remains responsible for speaker names.
+   */
+  sonioxEndpointing: SonioxEndpointing,
   /**
    * Whether Lumen runs automatic post-meeting batch transcription after a
    * recording stops. Default OFF: the live transcript is the final transcript

@@ -18,6 +18,26 @@ describe('mergeTechnicalProfile', () => {
     expect(merged.liveAccuracy.value).toBe('enhanced');
     expect(merged.batchAccuracy.value).toBe(base.batchAccuracy.value);
   });
+
+  it('merges the Soniox endpoint policy atomically', () => {
+    const plan = DEFAULT_PLAN_REVISIONS.find((p) => p.id === 'rev_pro_1');
+    expect(plan).toBeDefined();
+    if (!plan) return;
+    const merged = mergeTechnicalProfile(plan.technical, {
+      sonioxEndpointing: {
+        enabled: true,
+        latencyAdjustmentLevel: 1,
+        sensitivity: 0.1,
+        maxDelayMs: 1_000,
+      },
+    });
+    expect(merged.sonioxEndpointing).toEqual({
+      enabled: true,
+      latencyAdjustmentLevel: 1,
+      sensitivity: 0.1,
+      maxDelayMs: 1_000,
+    });
+  });
 });
 
 describe('revisionTechnicalMarginDelta', () => {

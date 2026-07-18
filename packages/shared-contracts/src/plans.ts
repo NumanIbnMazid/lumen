@@ -1,5 +1,10 @@
 import { z } from 'zod';
-import { AccuracyFieldPolicy, LatencyFieldPolicy, RegionFieldPolicy } from './config.js';
+import {
+  AccuracyFieldPolicy,
+  LatencyFieldPolicy,
+  RegionFieldPolicy,
+  SonioxEndpointing,
+} from './config.js';
 import { BillingInterval, Count, EpochMs, UsdAmount } from './primitives.js';
 
 /**
@@ -33,6 +38,7 @@ export const PlanTechnicalProfile = z.object({
   acousticMatchThreshold: z.number().min(0.35).max(0.9),
   localContextAdvanceMs: z.number().int().min(2_000).max(8_000).default(4_000),
   speakerIdentitySource: z.enum(['vendor', 'local']).default('local'),
+  sonioxEndpointing: SonioxEndpointing,
   postMeetingBatchEnabled: z.boolean().default(false),
 });
 export type PlanTechnicalProfile = z.infer<typeof PlanTechnicalProfile>;

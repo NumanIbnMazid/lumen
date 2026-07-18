@@ -71,14 +71,18 @@ fn realtime_ws_endpoint(region_slug: &str) -> String {
     let host = realtime_ws_host_for_batch_region(region);
     format!("wss://{}/v2", host)
 }
-// Audio frame size on the wire — the industry-recommended sweet spot for
-// streaming STT over WebSocket (Speechmatics's own example client uses 256 ms
-// chunks, Deepgram recommends 20-100 ms; below 20 ms only adds per-frame
-// WebSocket framing and tokio scheduling overhead because the server
-// re-buffers before running inference). The dominant wire-side latency win
-// on this codebase is `disable_nagle: true` on the WebSocket connect, not
-// shrinking this further.
-const FRAME_MS: u64 = 20;
+// The mixer supplies audio at 20 ms cadence, but the Speechmatics wire
+// protocol accepts binary chunks. Sending each mixer tick as an individually
+// flushed WebSocket message made a real 160 s replay drain at only ~75% of
+// real time, after which the two-second ring cap silently discarded speech.
+// Batch five capture ticks into a 100 ms message: it stays inside the
+// documented 20–100 ms streaming range while cutting websocket flushes 5×.
+const CAPTURE_TICK_MS: u64 = 20;
+const UPLINK_BATCH_MS: u64 = CAPTURE_TICK_MS * 5;
+/// Each audio message remains a supported 100 ms frame, while flushing two at
+/// once avoids waiting for a socket flush after every message. This adds at
+/// most one 100 ms frame of transport batching under normal capture.
+const UPLINK_FLUSH_BATCHES: usize = 2;
 /// Safety-net wake when no audio has arrived for a while: lets the loop run
 /// its periodic backlog-management and stop checks even if the mixer is
 /// silent. The real driver is `AudioRingBuffer::wait_for_push`, which fires
@@ -156,12 +160,21 @@ pub struct SpeechmaticsStreamer {
     uplink: LiveTranscriptUplinkSettings,
 }
 
-fn duration_ms_to_frames(ms: f64) -> usize {
-    ((ms / FRAME_MS as f64).ceil().max(1.0)) as usize
+fn duration_ms_to_samples(ms: f64, sample_rate: u32) -> usize {
+    ((ms.max(0.0) / 1_000.0) * sample_rate as f64).ceil() as usize
 }
 
-fn seconds_to_frames(seconds: f64) -> usize {
-    duration_ms_to_frames(seconds * 1000.0)
+/// Dropping audio is a conscious product choice, never a hidden consequence of
+/// a small queue. The configured cap bounds the user-selected skip point; it
+/// does not apply when completeness is selected.
+fn should_skip_to_live(
+    uplink: LiveTranscriptUplinkSettings,
+    queued_samples: usize,
+    native_rate: u32,
+) -> bool {
+    let configured_cap = duration_ms_to_samples(uplink.max_ring_seconds * 1_000.0, native_rate);
+    let requested_after = duration_ms_to_samples(uplink.skip_after_seconds * 1_000.0, native_rate);
+    uplink.skip_to_live_enabled && queued_samples >= requested_after.min(configured_cap)
 }
 
 impl SpeechmaticsStreamer {
@@ -644,6 +657,13 @@ fn start_recognition_message(
     })
 }
 
+/// The first audio accumulated while the realtime connection is negotiating is
+/// meeting content, not stale backlog. Steady-state overload protection begins
+/// only after the first frame has crossed the wire.
+fn should_apply_uplink_backlog_limits(sent_initial_audio: bool) -> bool {
+    sent_initial_audio
+}
+
 /// Drains the audio ring buffer into Speechmatics. Owns the WebSocket sink
 /// for the lifetime of this task.
 ///
@@ -654,7 +674,7 @@ fn start_recognition_message(
 /// independent clocks → avg 10 ms of pure waiting per chunk).
 ///
 /// A slow safety-net interval (`SAFETY_WAKE_MS`) still fires so backlog
-/// management (`skip_to_live`, `trim_to_max_samples`) runs even during
+/// management (an explicit `skip_to_live`) runs even during
 /// long silences, and the stop signal is responded to within ~200 ms.
 ///
 /// Exits cleanly after sending `EndOfStream` when `stop_signal` flips, or
@@ -666,12 +686,19 @@ async fn send_audio_loop(
     uplink: LiveTranscriptUplinkSettings,
     mut stop_signal: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
-    let frame_samples = (FRAME_MS as f64 / 1000.0 * native_rate as f64) as usize;
-    let max_ring_frames = seconds_to_frames(uplink.max_ring_seconds);
-    let skip_threshold_frames = seconds_to_frames(uplink.skip_after_seconds);
-    let skip_keep_frames = duration_ms_to_frames(uplink.skip_keep_ms as f64);
+    let frame_samples = duration_ms_to_samples(UPLINK_BATCH_MS as f64, native_rate);
+    let max_ring_samples = duration_ms_to_samples(uplink.max_ring_seconds * 1_000.0, native_rate);
+    let skip_keep_samples = duration_ms_to_samples(uplink.skip_keep_ms as f64, native_rate);
     let safety_wake = Duration::from_millis(SAFETY_WAKE_MS);
     let mut seq_no = 0u64;
+    // Do not apply the normal stale-audio cap before the first uplink frame.
+    // WebSocket/auth/StartRecognition setup routinely takes longer than the
+    // user's steady-state ring limit (2 s by default). Trimming here used to
+    // discard the beginning of a meeting, shift the local acoustic clock by
+    // that amount, and turn exact speaker handoffs into mixed windows. Once
+    // one frame has left the process, the configured cap again protects live
+    // latency exactly as before.
+    let mut sent_initial_audio = false;
     let mut last_backlog_log = std::time::Instant::now() - Duration::from_secs(10);
 
     loop {
@@ -690,43 +717,57 @@ async fn send_audio_loop(
         // voices actually detected in the audio.
 
         if frame_samples > 0 {
-            let max_ring_samples = frame_samples.saturating_mul(max_ring_frames);
-            let trimmed = ring.trim_to_max_samples(max_ring_samples);
-            if trimmed > 0 && last_backlog_log.elapsed() >= Duration::from_secs(1) {
-                log::warn!(
-                    "[speechmatics] uplink ring capped: dropped {:.2}s stale audio",
-                    trimmed as f64 / native_rate as f64
-                );
-                last_backlog_log = std::time::Instant::now();
-            }
-
-            let mut backlog_frames = ring.len() / frame_samples;
-            if uplink.skip_to_live_enabled && backlog_frames >= skip_threshold_frames {
-                let keep_samples = frame_samples.saturating_mul(skip_keep_frames);
-                let skipped = ring.skip_to_live(keep_samples);
+            let mut queued_samples = ring.len();
+            if should_apply_uplink_backlog_limits(sent_initial_audio)
+                && should_skip_to_live(uplink, queued_samples, native_rate)
+            {
+                let skipped = ring.skip_to_live(skip_keep_samples);
                 if skipped > 0 && last_backlog_log.elapsed() >= Duration::from_secs(1) {
                     log::warn!(
-                        "[speechmatics] skip-to-live: dropped {:.2}s backlog (fast speech / uplink lag)",
+                        "[speechmatics] explicit skip-to-live: dropped {:.2}s backlog",
                         skipped as f64 / native_rate as f64
                     );
                     last_backlog_log = std::time::Instant::now();
                 }
-                backlog_frames = ring.len() / frame_samples;
+                queued_samples = ring.len();
+            } else if should_apply_uplink_backlog_limits(sent_initial_audio)
+                && !uplink.skip_to_live_enabled
+                && queued_samples > max_ring_samples
+                && last_backlog_log.elapsed() >= Duration::from_secs(1)
+            {
+                // Completeness is the default.  The queue may briefly exceed
+                // the user-selected fast-catch-up threshold, but losing spoken
+                // content without an explicit opt-in is worse than showing
+                // delayed captions.  Batching above is the normal recovery.
+                log::warn!(
+                    "[speechmatics] lossless uplink backlog: {:.2}s retained; skip-to-live is disabled",
+                    queued_samples as f64 / native_rate as f64
+                );
+                last_backlog_log = std::time::Instant::now();
             }
 
-            // Drain every full frame currently in the ring before sleeping.
-            // Notify-driven wakes coalesce many pushes into one wake, so the
-            // backlog here can be anywhere from 1 to a handful of frames —
-            // we send them all in one shot to keep latency tight.
-            for _ in 0..backlog_frames {
+            let backlog_frames = queued_samples / frame_samples;
+
+            // `SinkExt::send` feeds *and flushes* each message. Under a real
+            // TLS socket that made 50 flushes/s at the old 20 ms frame size
+            // and still 10 flushes/s at 100 ms, allowing capture to outrun
+            // the uplink. Feed a tiny group of valid 100 ms messages, then
+            // flush once. This preserves Speechmatics' individual-message
+            // pacing and keeps the extra capture-to-wire wait below 100 ms.
+            let send_now = backlog_frames.min(UPLINK_FLUSH_BATCHES);
+            for _ in 0..send_now {
                 let Some(samples) = ring.try_drain_chunk(frame_samples) else {
                     break;
                 };
                 ws_tx
-                    .send(Message::Binary(encode_frame_bytes(&samples, native_rate)))
+                    .feed(Message::Binary(encode_frame_bytes(&samples, native_rate)))
                     .await
                     .map_err(|e| e.to_string())?;
+                sent_initial_audio = true;
                 seq_no += 1;
+            }
+            if send_now > 0 {
+                ws_tx.flush().await.map_err(|e| e.to_string())?;
             }
         }
 
@@ -759,11 +800,23 @@ async fn flush_eos(
 ) -> Result<(), String> {
     let tail = ring.drain_all();
     if !tail.is_empty() {
-        ws_tx
-            .send(Message::Binary(encode_frame_bytes(&tail, native_rate)))
-            .await
-            .map_err(|e| e.to_string())?;
-        *seq_no += 1;
+        let frame_samples = duration_ms_to_samples(UPLINK_BATCH_MS as f64, native_rate).max(1);
+        let mut queued_since_flush = 0usize;
+        for frame in tail.chunks(frame_samples) {
+            ws_tx
+                .feed(Message::Binary(encode_frame_bytes(frame, native_rate)))
+                .await
+                .map_err(|e| e.to_string())?;
+            *seq_no += 1;
+            queued_since_flush += 1;
+            if queued_since_flush == UPLINK_FLUSH_BATCHES {
+                ws_tx.flush().await.map_err(|e| e.to_string())?;
+                queued_since_flush = 0;
+            }
+        }
+        if queued_since_flush > 0 {
+            ws_tx.flush().await.map_err(|e| e.to_string())?;
+        }
     }
     ws_tx
         .send(Message::Text(
@@ -2043,6 +2096,18 @@ mod tests {
         assert_eq!(reconnect_backoff_ms(4), 4_000);
         assert_eq!(reconnect_backoff_ms(5), 8_000);
         assert_eq!(reconnect_backoff_ms(8), 8_000);
+    }
+
+    #[test]
+    fn startup_audio_is_protected_until_the_first_frame_is_sent() {
+        assert!(
+            !super::should_apply_uplink_backlog_limits(false),
+            "handshake audio must not be trimmed before the first wire frame"
+        );
+        assert!(
+            super::should_apply_uplink_backlog_limits(true),
+            "the configured steady-state latency cap resumes after startup"
+        );
     }
 
     fn default_uplink() -> LiveTranscriptUplinkSettings {
@@ -3381,13 +3446,7 @@ mod tests {
 
     #[test]
     fn frame_pacing_matches_mixer_tick() {
-        // The Speechmatics send-loop frame size must equal the mixer's tick
-        // size — each mixer tick produces one frame, the send loop ships one
-        // frame per ring push. A mismatch here would create phase jitter (the
-        // mixer would produce partial frames or the send loop would always
-        // see a fractional backlog) which is the exact lag the notify-driven
-        // hand-off is designed to eliminate.
-        assert_eq!(FRAME_MS, crate::audio::mixer::tick_ms_for_tests());
+        assert_eq!(CAPTURE_TICK_MS, crate::audio::mixer::tick_ms_for_tests());
         // Safety wake must be slow enough to be negligible compared to
         // notify-driven activity but tight enough that backlog management
         // (skip-to-live, ring trim) still runs during long silences.
@@ -3410,8 +3469,29 @@ mod tests {
         // latency. This guards future "let's make it more real-time" tweaks
         // from regressing into pure overhead.
         assert!(
-            (20..=100).contains(&FRAME_MS),
-            "FRAME_MS={FRAME_MS} ms is outside the recommended 20-100 ms range"
+            (20..=100).contains(&UPLINK_BATCH_MS),
+            "UPLINK_BATCH_MS={UPLINK_BATCH_MS} ms is outside the recommended 20-100 ms range"
         );
+    }
+
+    #[test]
+    fn backlog_is_lossless_until_skip_to_live_is_explicitly_enabled() {
+        let lossless = LiveTranscriptUplinkSettings {
+            skip_to_live_enabled: false,
+            max_ring_seconds: 2.0,
+            skip_after_seconds: 1.0,
+            skip_keep_ms: 300,
+        };
+        assert!(
+            !should_skip_to_live(lossless, 16_000 * 30, 16_000),
+            "a delayed network must not silently discard a complete transcript"
+        );
+
+        let explicit = LiveTranscriptUplinkSettings {
+            skip_to_live_enabled: true,
+            ..lossless
+        };
+        assert!(!should_skip_to_live(explicit, 16_000 / 2, 16_000));
+        assert!(should_skip_to_live(explicit, 16_000, 16_000));
     }
 }

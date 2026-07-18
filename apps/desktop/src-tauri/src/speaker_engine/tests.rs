@@ -1062,6 +1062,29 @@ fn sparse_single_obs_same_voice_consolidates() {
 }
 
 #[test]
+fn local_first_consolidation_does_not_merge_fresh_anonymous_clusters() {
+    // A local-first session has no trustworthy vendor identity namespace. Two
+    // fresh acoustic clusters must therefore earn a second observation before
+    // they can consolidate: a single boundary window is often a blend of two
+    // nearby real people. The generic/vendor path intentionally keeps its
+    // sparse one-observation heal for provider relabel churn; this narrower
+    // local-first path is the precision guard for live diarization.
+    let e = engine();
+    let a1 = e.observe_final("boundary-a").unwrap().cluster_id;
+    let _ = e.observe_turn_embedding("boundary-a", &voice_a());
+    let _ = e.observe_turn_embedding("boundary-a", &voice_a_take2());
+    let b = e.observe_final("boundary-b").unwrap().cluster_id;
+    let _ = e.observe_turn_embedding("boundary-b", &voice_a_take2());
+    let _ = e.observe_turn_embedding("boundary-b", &voice_a());
+    assert_ne!(a1, b);
+    assert!(
+        e.consolidate_local_first().is_empty(),
+        "local-first acoustic clusters must not erase a newly heard speaker"
+    );
+    assert_eq!(e.snapshot_rows().len(), 2);
+}
+
+#[test]
 fn sparse_single_obs_distinct_voices_never_merge() {
     // The over-merge guard for the sparse path: two DIFFERENT voices, each with
     // one embedding, must stay separate. There is no D-SPK-1 authority veto at

@@ -188,10 +188,21 @@ pub fn fetch_entitlements() -> Result<SignedEntitlement, String> {
 }
 
 pub fn fetch_config() -> Result<SignedConfig, String> {
+    fetch_config_with_timeout(DEFAULT_TIMEOUT_SECS)
+}
+
+/// Fetch a fresh signed config on the record-start path. Keep this bounded so
+/// an offline control plane never makes the recording button feel stuck; an
+/// already-verified cache remains usable on a timeout.
+pub fn fetch_config_for_live_start() -> Result<SignedConfig, String> {
+    fetch_config_with_timeout(2)
+}
+
+fn fetch_config_with_timeout(timeout_secs: u64) -> Result<SignedConfig, String> {
     let base = api_base_url().ok_or_else(|| "LUMEN_API_URL not configured".to_string())?;
     let token = bearer_token()?;
     let url = format!("{}/me/config", base.trim_end_matches('/'));
-    let resp = client(DEFAULT_TIMEOUT_SECS)?
+    let resp = client(timeout_secs)?
         .get(&url)
         .header("Authorization", format!("Bearer {token}"))
         .send()

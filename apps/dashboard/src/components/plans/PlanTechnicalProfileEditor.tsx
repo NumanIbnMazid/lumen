@@ -27,6 +27,10 @@ export type PlanTechnicalDraft = {
   acousticMatchThreshold: string;
   localContextAdvanceMs: string;
   speakerIdentitySource: string;
+  sonioxEndpointingEnabled: boolean;
+  sonioxEndpointLatencyAdjustmentLevel: string;
+  sonioxEndpointSensitivity: string;
+  sonioxEndpointMaxDelayMs: string;
   postMeetingBatchEnabled: boolean;
 };
 
@@ -48,6 +52,10 @@ export function technicalDraftFromPlan(plan: PlanRevision): PlanTechnicalDraft {
     acousticMatchThreshold: String(t.acousticMatchThreshold),
     localContextAdvanceMs: String(t.localContextAdvanceMs),
     speakerIdentitySource: t.speakerIdentitySource,
+    sonioxEndpointingEnabled: t.sonioxEndpointing.enabled,
+    sonioxEndpointLatencyAdjustmentLevel: String(t.sonioxEndpointing.latencyAdjustmentLevel),
+    sonioxEndpointSensitivity: String(t.sonioxEndpointing.sensitivity),
+    sonioxEndpointMaxDelayMs: String(t.sonioxEndpointing.maxDelayMs),
     postMeetingBatchEnabled: t.postMeetingBatchEnabled,
   };
 }
@@ -83,6 +91,12 @@ export function technicalProfileFromDraft(draft: PlanTechnicalDraft): PlanTechni
     localContextAdvanceMs: Number(draft.localContextAdvanceMs),
     speakerIdentitySource:
       draft.speakerIdentitySource as PlanTechnicalProfile['speakerIdentitySource'],
+    sonioxEndpointing: {
+      enabled: draft.sonioxEndpointingEnabled,
+      latencyAdjustmentLevel: Number(draft.sonioxEndpointLatencyAdjustmentLevel),
+      sensitivity: Number(draft.sonioxEndpointSensitivity),
+      maxDelayMs: Number(draft.sonioxEndpointMaxDelayMs),
+    },
     postMeetingBatchEnabled: draft.postMeetingBatchEnabled,
   };
 }
@@ -129,6 +143,15 @@ export function technicalUpdateFromDraft(
   }
   if (next.speakerIdentitySource !== base.speakerIdentitySource)
     patch.speakerIdentitySource = next.speakerIdentitySource;
+  if (
+    next.sonioxEndpointing.enabled !== base.sonioxEndpointing.enabled ||
+    next.sonioxEndpointing.latencyAdjustmentLevel !==
+      base.sonioxEndpointing.latencyAdjustmentLevel ||
+    next.sonioxEndpointing.sensitivity !== base.sonioxEndpointing.sensitivity ||
+    next.sonioxEndpointing.maxDelayMs !== base.sonioxEndpointing.maxDelayMs
+  ) {
+    patch.sonioxEndpointing = next.sonioxEndpointing;
+  }
   if (next.postMeetingBatchEnabled !== base.postMeetingBatchEnabled) {
     patch.postMeetingBatchEnabled = next.postMeetingBatchEnabled;
   }
@@ -359,6 +382,59 @@ export function PlanTechnicalProfileEditor({
             <option value="local">Local acoustic engine (recommended)</option>
             <option value="vendor">Vendor diarization labels (rollback)</option>
           </Select>
+        </FormField>
+
+        <FormField
+          label="Soniox stable-caption endpoints"
+          hint="Recommended: enabled. Semantic endpoints lower final-caption delay; local acoustic identity remains vendor-independent."
+        >
+          <Checkbox
+            label="Enable bounded endpoint detection"
+            checked={draft.sonioxEndpointingEnabled}
+            onChange={(sonioxEndpointingEnabled) => set({ sonioxEndpointingEnabled })}
+          />
+        </FormField>
+
+        <FormField
+          label="Soniox endpoint latency adjustment"
+          hint="0–3. Recommended: 2. Higher values finalize sooner and may create more short endpoint rows."
+        >
+          <Input
+            type="number"
+            min={0}
+            max={3}
+            step={1}
+            value={draft.sonioxEndpointLatencyAdjustmentLevel}
+            onChange={(e) => set({ sonioxEndpointLatencyAdjustmentLevel: e.target.value })}
+          />
+        </FormField>
+
+        <FormField
+          label="Soniox endpoint sensitivity"
+          hint="-1.0 to 1.0. Recommended: 0.3 for responsive semantic boundaries."
+        >
+          <Input
+            type="number"
+            min={-1}
+            max={1}
+            step={0.1}
+            value={draft.sonioxEndpointSensitivity}
+            onChange={(e) => set({ sonioxEndpointSensitivity: e.target.value })}
+          />
+        </FormField>
+
+        <FormField
+          label="Soniox maximum endpoint delay (ms)"
+          hint="500–3000 ms. Recommended: 1500 ms. Applies to newly started Soniox sessions."
+        >
+          <Input
+            type="number"
+            min={500}
+            max={3000}
+            step={100}
+            value={draft.sonioxEndpointMaxDelayMs}
+            onChange={(e) => set({ sonioxEndpointMaxDelayMs: e.target.value })}
+          />
         </FormField>
 
         <div className="sm:col-span-2">
