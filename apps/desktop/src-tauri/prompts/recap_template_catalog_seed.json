@@ -1,47 +1,18 @@
 {
-  "meeting": {
-    "name": "General Meeting",
-    "icon": "document-text",
-    "sessionContext": "General collaboration session. Produce a concise, high-signal recap for busy readers."
-  },
-  "technical_product_meeting": {
-    "name": "Technical Product Meeting",
-    "icon": "code",
-    "sessionContext": "Cross-functional product + engineering meeting focused on tradeoffs, delivery, and metrics."
-  },
-  "client_meeting": {
-    "name": "Client Meeting",
-    "icon": "handshake",
-    "sessionContext": "Customer/stakeholder conversation to capture needs, concerns, and commitments."
-  },
-  "product_meeting": {
-    "name": "Product Meeting",
-    "icon": "target",
-    "sessionContext": "Product strategy/planning session focused on priorities and user outcomes."
-  },
-  "interview": {
-    "name": "Interview",
-    "icon": "microphone",
-    "sessionContext": "Hiring interview summary with emphasis on evidence-backed assessment."
-  },
-  "sales_discovery": {
-    "name": "Sales Discovery",
-    "icon": "money",
-    "sessionContext": "Discovery call to uncover pain, urgency, fit, and buying process."
-  },
-  "product_demo": {
-    "name": "Product Demo",
-    "icon": "sparkles",
-    "sessionContext": "Demo call summary focused on reactions, objections, and follow-through."
-  },
-  "daily_standup": {
-    "name": "Daily Standup",
-    "icon": "calendar",
-    "sessionContext": "Short daily sync focused on progress and blockers."
-  },
-  "coaching": {
-    "name": "Coaching / 1:1",
-    "icon": "heart",
-    "sessionContext": "Manager-coaching conversation with focus on growth, commitments, and support."
-  }
+  "smart_recap": { "name": "Smart Recap", "icon": "document-text", "sessionContext": "General meeting. Lead with the outcome, then supported decisions, actions, open questions, and risks. Omit empty optional content and never infer an owner or deadline." },
+  "meeting_minutes": { "name": "Meeting Minutes", "icon": "clipboard", "sessionContext": "Formal meeting record. Record only attendance, agenda, motions, decisions, votes, and dates explicitly supported by the source." },
+  "one_on_one": { "name": "1:1", "icon": "heart", "sessionContext": "Private one-to-one conversation. Preserve feedback attribution, growth themes, support, and mutual commitments without sentiment, health, or performance diagnosis." },
+  "team_sync": { "name": "Team Sync / Stand-up", "icon": "calendar", "sessionContext": "Operational team sync. Keep progress, next work, blockers, dependencies, and owners concise and avoid performance judgement." },
+  "project_review": { "name": "Project Review", "icon": "flag", "sessionContext": "Project delivery review. Separate stated status from inferred risk and preserve conditions on milestones, decisions, and actions." },
+  "retrospective": { "name": "Retrospective", "icon": "compass", "sessionContext": "Blame-free process review. Preserve individual viewpoints and distinguish suggestions from agreed experiments." },
+  "brainstorm_workshop": { "name": "Brainstorm / Workshop", "icon": "idea", "sessionContext": "Collaborative ideation session. Preserve meaningful options, rejected ideas, constraints, convergence, and next tests without turning suggestions into decisions." },
+  "customer_discovery": { "name": "Customer Discovery", "icon": "chat", "sessionContext": "Exploratory customer conversation. Keep customer evidence separate from interpretation and never invent urgency, budget, or consensus." },
+  "user_research": { "name": "User Interview / Research", "icon": "microphone", "sessionContext": "Qualitative research session. Preserve behavior, needs, counterexamples, and verbatim evidence; never generalize one participant to all users." },
+  "design_engineering_review": { "name": "Design / Engineering Review", "icon": "code", "sessionContext": "Technical decision review. Record constraints, options, trade-offs, dissent, final decisions, and owners without manufacturing rationale." },
+  "sales_discovery": { "name": "Sales Discovery", "icon": "money", "sessionContext": "Sales qualification conversation. Mark framework fields not discussed instead of guessing budget, authority, urgency, or timeline." },
+  "client_call": { "name": "Product Demo / Client Call", "icon": "handshake", "sessionContext": "Client-facing conversation. Separate client voice from seller interpretation and do not convert interest into commitment." },
+  "candidate_interview": { "name": "Candidate Interview", "icon": "users", "sessionContext": "Structured hiring interview. Separate evidence from evaluator judgement and never infer protected traits or an automatic hiring decision." },
+  "training_lecture": { "name": "Training / Lecture", "icon": "graduation", "sessionContext": "Learning session. Organize objectives, concepts, examples, questions, exercises, and resources while distinguishing instruction from verified fact." },
+  "incident_postmortem": { "name": "Incident / Postmortem", "icon": "shield", "sessionContext": "Operational incident review. Reconstruct impact, timeline, response, and supported contributing factors in blame-free language; never manufacture causality." },
+  "executive_review": { "name": "Board / Executive Review", "icon": "chart", "sessionContext": "Leadership governance review. Surface material performance, risks, approvals, strategic questions, and actions; formal decisions require explicit evidence." }
 }

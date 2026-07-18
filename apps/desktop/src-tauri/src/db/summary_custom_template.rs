@@ -25,15 +25,22 @@ const DEFAULT_EDIT_TEMPLATE_PREFIX: &str = "default-edit:";
 
 /// Stable catalog order for seeding built-in recap templates per user.
 const BUILTIN_SEED_ORDER: &[&str] = &[
-    "meeting",
-    "technical_product_meeting",
-    "client_meeting",
-    "product_meeting",
-    "interview",
+    "smart_recap",
+    "meeting_minutes",
+    "one_on_one",
+    "team_sync",
+    "project_review",
+    "retrospective",
+    "brainstorm_workshop",
+    "customer_discovery",
+    "user_research",
+    "design_engineering_review",
     "sales_discovery",
-    "product_demo",
-    "daily_standup",
-    "coaching",
+    "client_call",
+    "candidate_interview",
+    "training_lecture",
+    "incident_postmortem",
+    "executive_review",
 ];
 
 #[derive(Debug, Deserialize)]
@@ -69,7 +76,7 @@ fn recap_builtin_manifest_sections() -> &'static HashMap<String, Vec<ManifestSec
     RECAP_BUILTIN_MANIFEST.get_or_init(|| {
         const RAW: &str = include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/prompts/recap_builtin_manifest.json"
+            "/../meeting-intelligence/recap_builtin_manifest.json"
         ));
         serde_json::from_str(RAW).expect("parse recap_builtin_manifest.json")
     })
@@ -217,20 +224,26 @@ pub fn migrate_default_edit_overrides_to_bare_ids_conn(
             ))
         })?
         .filter_map(|row| row.ok())
-        .filter(|(bare, _, _)| is_builtin_recap_template_id(bare))
+        .filter(|(bare, _, _)| {
+            is_builtin_recap_template_id(&super::sanitize_recap_template_id(bare))
+        })
         .collect();
 
     let mut migrated = 0_usize;
-    for (bare_id, user_id, ov) in overrides {
-        let bare_exists: Option<i64> = conn
+    for (legacy_bare_id, user_id, ov) in overrides {
+        // An edited built-in is user-authored content. Keep it as a personal
+        // template instead of overwriting the immutable canonical catalog row.
+        let canonical_id = super::sanitize_recap_template_id(&legacy_bare_id);
+        let personal_id = format!("personal-legacy-{canonical_id}");
+        let personal_exists: Option<i64> = conn
             .query_row(
                 "SELECT 1 FROM summary_custom_template
                  WHERE id = ?1 AND user_id = ?2 AND deleted_at IS NULL LIMIT 1",
-                params![bare_id, user_id],
+                params![personal_id, user_id],
                 |r| r.get(0),
             )
             .optional()?;
-        if bare_exists.is_none() {
+        if personal_exists.is_none() {
             let sections_json = serde_json::to_string(&ov.sections).map_err(|e| {
                 DbError::Io(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -245,11 +258,11 @@ pub fn migrate_default_edit_overrides_to_bare_ids_conn(
                     COALESCE((SELECT position FROM summary_custom_template WHERE id = ?1 LIMIT 1), 0),
                     ?9, NULL, 1)",
                 params![
-                    bare_id,
+                    personal_id,
                     user_id,
                     ov.name,
                     ov.icon,
-                    "lumen",
+                    "you",
                     ov.session_context,
                     ov.instructions,
                     sections_json,
@@ -257,34 +270,6 @@ pub fn migrate_default_edit_overrides_to_bare_ids_conn(
                 ],
             )?;
             migrated += 1;
-        } else {
-            let sections_json = serde_json::to_string(&ov.sections).map_err(|e| {
-                DbError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    e.to_string(),
-                ))
-            })?;
-            conn.execute(
-                "UPDATE summary_custom_template SET
-                    name = CASE WHEN TRIM(COALESCE(?3, '')) != '' THEN ?3 ELSE name END,
-                    icon = CASE WHEN TRIM(COALESCE(?4, '')) != '' THEN ?4 ELSE icon END,
-                    session_context = CASE WHEN TRIM(COALESCE(?5, '')) != '' THEN ?5 ELSE session_context END,
-                    instructions = CASE WHEN TRIM(COALESCE(?6, '')) != '' THEN ?6 ELSE instructions END,
-                    sections_json = CASE WHEN ?7 != '[]' THEN ?7 ELSE sections_json END,
-                    updated_at = ?8,
-                    row_version = row_version + 1
-                 WHERE id = ?1 AND user_id = ?2 AND deleted_at IS NULL",
-                params![
-                    bare_id,
-                    user_id,
-                    ov.name,
-                    ov.icon,
-                    ov.session_context,
-                    ov.instructions,
-                    sections_json,
-                    now,
-                ],
-            )?;
         }
         conn.execute(
             "UPDATE summary_custom_template SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2",
@@ -294,12 +279,137 @@ pub fn migrate_default_edit_overrides_to_bare_ids_conn(
             DbHandle::sync_enqueue_row_push_conn(
                 conn,
                 crate::sync::SyncPushTable::SummaryCustomTemplate,
-                &bare_id,
+                &personal_id,
             )?;
             DbHandle::sync_enqueue_row_push_conn(
                 conn,
                 crate::sync::SyncPushTable::SummaryCustomTemplate,
                 &ov.id,
+            )?;
+        }
+    }
+    // Older manager builds stored an edited built-in under the canonical bare
+    // id with `created_by = lumen`. Detect semantic differences from the
+    // current seed, preserve the edited row as a personal copy, then restore
+    // the immutable built-in contract in place.
+    let canonical_by_id: HashMap<String, SummaryCustomTemplate> =
+        default_recap_template_seed_rows()
+            .into_iter()
+            .map(|template| (template.id.clone(), template))
+            .collect();
+    let mut bare_stmt = conn.prepare(
+        "SELECT id, user_id, name, icon, created_by, session_context, instructions, sections_json
+         FROM summary_custom_template
+         WHERE deleted_at IS NULL",
+    )?;
+    let bare_rows: Vec<(String, SummaryCustomTemplate)> = bare_stmt
+        .query_map([], |row| {
+            let sections_raw: String = row.get(7)?;
+            Ok((
+                row.get::<_, String>(1)?,
+                SummaryCustomTemplate {
+                    id: row.get(0)?,
+                    name: row.get(2)?,
+                    icon: row.get(3)?,
+                    created_by: row.get(4)?,
+                    session_context: row.get(5)?,
+                    instructions: row.get(6)?,
+                    sections: serde_json::from_str(&sections_raw).unwrap_or_default(),
+                },
+            ))
+        })?
+        .filter_map(Result::ok)
+        .collect();
+    drop(bare_stmt);
+
+    for (user_id, stored) in bare_rows {
+        let canonical_id = super::sanitize_recap_template_id(&stored.id);
+        let Some(canonical) = canonical_by_id.get(&canonical_id) else {
+            continue;
+        };
+        let same_sections = stored.sections.len() == canonical.sections.len()
+            && stored
+                .sections
+                .iter()
+                .zip(&canonical.sections)
+                .all(|(left, right)| {
+                    left.title.trim() == right.title.trim()
+                        && left.details.trim() == right.details.trim()
+                        && left.group.trim() == right.group.trim()
+                });
+        let unchanged = stored.name.trim() == canonical.name.trim()
+            && stored.icon.trim() == canonical.icon.trim()
+            && stored.session_context.trim() == canonical.session_context.trim()
+            && stored.instructions.trim() == canonical.instructions.trim()
+            && same_sections;
+        if unchanged {
+            continue;
+        }
+
+        let personal_id = format!("personal-legacy-bare-{}", canonical.id);
+        let personal_exists: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM summary_custom_template
+                 WHERE id = ?1 AND user_id = ?2 AND deleted_at IS NULL LIMIT 1",
+                params![personal_id, user_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if personal_exists.is_none() {
+            let stored_sections = serde_json::to_string(&stored.sections)?;
+            conn.execute(
+                "INSERT INTO summary_custom_template
+                    (id, user_id, name, icon, created_by, session_context, instructions,
+                     sections_json, position, updated_at, deleted_at, row_version)
+                 SELECT ?1, user_id, name, icon, 'you', session_context, instructions,
+                        ?2, position, ?3, NULL, 1
+                 FROM summary_custom_template WHERE id = ?4 AND user_id = ?5",
+                params![personal_id, stored_sections, now, stored.id, user_id],
+            )?;
+            migrated += 1;
+        }
+
+        let canonical_sections = serde_json::to_string(&canonical.sections)?;
+        if stored.id != canonical.id {
+            conn.execute(
+                "UPDATE summary_custom_template
+                 SET deleted_at = ?1, updated_at = ?1, row_version = row_version + 1
+                 WHERE id = ?2 AND user_id = ?3 AND deleted_at IS NULL",
+                params![now, stored.id, user_id],
+            )?;
+        }
+        conn.execute(
+            "INSERT INTO summary_custom_template
+                (id, user_id, name, icon, created_by, session_context, instructions,
+                 sections_json, position, updated_at, deleted_at, row_version)
+             VALUES (?1, ?2, ?3, ?4, 'lumen', ?5, ?6, ?7, 0, ?8, NULL, 1)
+             ON CONFLICT(id) DO UPDATE SET
+                user_id = excluded.user_id, name = excluded.name, icon = excluded.icon,
+                created_by = 'lumen', session_context = excluded.session_context,
+                instructions = excluded.instructions, sections_json = excluded.sections_json,
+                updated_at = excluded.updated_at, deleted_at = NULL,
+                row_version = summary_custom_template.row_version + 1",
+            params![
+                canonical.id,
+                user_id,
+                canonical.name,
+                canonical.icon,
+                canonical.session_context,
+                canonical.instructions,
+                canonical_sections,
+                now,
+            ],
+        )?;
+        if !crate::sync::cloud_sync_actor_user_id().trim().is_empty() {
+            DbHandle::sync_enqueue_row_push_conn(
+                conn,
+                crate::sync::SyncPushTable::SummaryCustomTemplate,
+                &personal_id,
+            )?;
+            DbHandle::sync_enqueue_row_push_conn(
+                conn,
+                crate::sync::SyncPushTable::SummaryCustomTemplate,
+                &canonical.id,
             )?;
         }
     }
@@ -792,11 +902,11 @@ mod tests {
         assert_eq!(loaded.len(), BUILTIN_SEED_ORDER.len());
         assert!(loaded
             .iter()
-            .any(|t| t.id == "meeting" && t.created_by == "lumen"));
+            .any(|t| t.id == "smart_recap" && t.created_by == "lumen"));
     }
 
     #[test]
-    fn migrate_default_edit_override_to_bare_id() {
+    fn migrate_default_edit_override_to_personal_template() {
         let db = DbHandle::open_in_memory().unwrap();
         let uid = "user-migrate";
         let now = super::super::now_ms();
@@ -821,10 +931,87 @@ mod tests {
         let loaded = db.list_summary_custom_templates(Some(uid)).unwrap();
         let meeting = loaded
             .iter()
-            .find(|t| t.id == "meeting")
-            .expect("bare meeting row");
+            .find(|t| t.id == "personal-legacy-smart_recap")
+            .expect("personal migrated template row");
         assert_eq!(meeting.name, "Custom meeting");
+        assert_eq!(meeting.created_by, "you");
         assert!(!loaded.iter().any(|t| t.id == "default-edit:meeting"));
+    }
+
+    #[test]
+    fn migrate_bare_builtin_edit_to_personal_and_restore_canonical() {
+        let db = DbHandle::open_in_memory().unwrap();
+        let uid = "user-bare-edit";
+        db.seed_default_recap_templates_for_user(uid, false)
+            .unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE summary_custom_template
+                 SET name = 'My edited recap', session_context = 'My private workflow'
+                 WHERE id = 'smart_recap' AND user_id = ?1",
+                params![uid],
+            )
+            .unwrap();
+        }
+
+        let migrated = db.migrate_default_edit_overrides_to_bare_ids().unwrap();
+        assert_eq!(migrated, 1);
+        let loaded = db.list_summary_custom_templates(Some(uid)).unwrap();
+        let personal = loaded
+            .iter()
+            .find(|template| template.id == "personal-legacy-bare-smart_recap")
+            .expect("personal copy");
+        assert_eq!(personal.name, "My edited recap");
+        assert_eq!(personal.created_by, "you");
+        let canonical = loaded
+            .iter()
+            .find(|template| template.id == "smart_recap")
+            .expect("canonical template");
+        assert_eq!(canonical.name, "Smart Recap");
+        assert_eq!(canonical.created_by, "lumen");
+    }
+
+    #[test]
+    fn migrate_actual_legacy_alias_edits_to_personal_and_canonical_rows() {
+        for (legacy_id, canonical_id) in [
+            ("meeting", "smart_recap"),
+            ("daily_standup", "team_sync"),
+            ("technical_product_meeting", "design_engineering_review"),
+        ] {
+            let db = DbHandle::open_in_memory().unwrap();
+            let uid = format!("user-{legacy_id}");
+            let edited = SummaryCustomTemplate {
+                id: legacy_id.into(),
+                name: format!("Edited {legacy_id}"),
+                icon: "flag".into(),
+                created_by: "lumen".into(),
+                session_context: "A legacy custom workflow".into(),
+                sections: vec![SummaryCustomTemplateSection {
+                    id: "legacy-s1".into(),
+                    title: "My section".into(),
+                    details: "My rules".into(),
+                    group: String::new(),
+                }],
+                instructions: "My legacy instructions".into(),
+            };
+            db.replace_summary_custom_templates(Some(&uid), &[edited], super::super::now_ms())
+                .unwrap();
+
+            assert_eq!(db.migrate_default_edit_overrides_to_bare_ids().unwrap(), 1);
+            let loaded = db.list_summary_custom_templates(Some(&uid)).unwrap();
+            assert!(loaded.iter().any(|template| {
+                template.id == format!("personal-legacy-bare-{canonical_id}")
+                    && template.name == format!("Edited {legacy_id}")
+                    && template.created_by == "you"
+            }));
+            assert!(loaded.iter().any(|template| {
+                template.id == canonical_id
+                    && template.created_by == "lumen"
+                    && template.name != format!("Edited {legacy_id}")
+            }));
+            assert!(!loaded.iter().any(|template| template.id == legacy_id));
+        }
     }
 
     #[test]
