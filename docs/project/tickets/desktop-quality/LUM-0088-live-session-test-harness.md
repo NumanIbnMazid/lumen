@@ -105,6 +105,13 @@ relay reconnect / uplink stall. Split the harness accordingly:
   restart with the stale tuple but no opt-in opened the normal data root and
   showed the expected normal sign-in state rather than `local-live-test`.
 
+- 2026-07-18 — Rejected a vendor rerun before scoring after runtime logs
+  showed a fixture voice matched a prior enrolled profile in the replay root.
+  Isolation prevents remote contamination but cannot make a reused temporary
+  database clean. The harness preflight is therefore tightened: create a new
+  root per run and assert zero meetings, voice profiles, and identifiers before
+  pressing Record.
+
 - 2026-07-14 — Added `scripts/stop-local.sh` (`pnpm stop:local`) for reliable
   teardown between live-vendor replay runs. It covers API, dashboard, landing,
   Vite fallback ports, and this checkout's debug/packaged desktop executable;

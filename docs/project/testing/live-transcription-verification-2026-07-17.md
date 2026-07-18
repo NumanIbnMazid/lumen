@@ -38,6 +38,18 @@ Speechmatics enhanced mode.
 | Speechmatics direct (fresh isolated replay) | 20 readers / 160 s | 16 durable local people; one 560 ms unattributed gap; no imported voice profiles and no phantom excess | a 2.7 s cold uplink trim preceded a broad first final covering 0–13.2 s; direct final arrival thereafter was about 2.0 s | **Fail, diagnostic accepted** — under-recall is real, and the late first final crosses the 8 s handoff |
 | Harness entitlement + isolation preflight | 20-reader fixture armed, then completed by the isolated Speechmatics row above | corrected UUID-backed replay principal returned an active local test-plan entitlement; the debug bundle opened a fresh temporary replay DB | debug mode bypasses persisted-auth/keychain reads, writes, and deletes, redirects settings/recordings/cache/outbox to `LUMEN_TEST_DATA_DIR`, disables cloud-library pull/push, and requires `LUMEN_TEST_API_URL` to avoid a checkout `.env` cloud address | **Harness security pass; clean replay complete** |
 
+### 2026-07-18 rerun note — rejected before scoring
+
+An attempted Soniox → Speechmatics native rerun used a replay root with prior
+sessions and a persisted enrolled voice profile. The local engine recognized a
+fixture voice against that profile, so neither resulting speaker count is
+valid labelled evidence. The visible run still reproduced unacceptable live
+symptoms (Soniox began captions at 00:16 and left `Identifying…` rows; the
+Speechmatics view batched 20–30 s spans), but the counts are explicitly
+discarded. Every subsequent replay must create a **new empty**
+`LUMEN_TEST_DATA_DIR` and prove zero meetings, voice profiles, and identifiers
+before recording.
+
 Both routes avoided a new excess-speaker cascade in these clean sequential
 fixtures. That is a precision improvement, not proof that noisy overlapping
 meetings are solved.
