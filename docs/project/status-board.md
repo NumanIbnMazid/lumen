@@ -1,6 +1,9 @@
 # Lumen ticket status board
 
-**Updated:** 2026-07-12 (phase-2: **LUM-0081 (sync phase 1: row_version backfill) done — audit found no gap,
+**Updated:** 2026-07-19 (LUM-0113 — PR #143 merge-gate repair in review: actual
+Biome violations are being normalized; the TypeScript suite passed but GitHub Actions
+artifact storage quota rejected only the coverage upload, so the diagnostic upload is
+being made non-blocking without weakening the test gate.) Prior: 2026-07-12 (phase-2: **LUM-0081 (sync phase 1: row_version backfill) done — audit found no gap,
 no migration needed.** Both schema surfaces (`db/mod.rs` local `SCHEMA` + `sync/turso_bootstrap.rs`
 `TURSO_SCHEMA`) have carried `row_version` on every content table since each table's first
 appearance (brief 0018's forward-only-schema refactor), with the one historical exception
@@ -96,6 +99,7 @@ possible. Prior: 2026-07-11 (phase-2: **Speaker identity v2 (LUM-0073) proven en
 
 | Ticket | Title | Track | Priority | Notes |
 |---|---|---|---|---|
+| [LUM-0113](./tickets/operations/LUM-0113-pr-ci-merge-gate-repair.md) | Repair PR CI merge gate | operations | P1 | **In Review 2026-07-19.** Repository Biome, 23 transcription-QA script tests, full TS coverage suite, and all workspace typechecks pass. The test command stays required; only unavailable short-lived diagnostic upload is non-blocking. Awaiting GitHub PR checks and merge. |
 | [LUM-0106](./tickets/desktop-quality/LUM-0106-pulse-window-compact-responsive-redesign.md) | Pulse window compact responsive redesign | desktop-quality | P1 | **In Review 2026-07-14; native owner follow-up fixed.** Pulse is now a native-safe compact meeting HUD; its transport remains pinned in compact, Details, Captions, and combined states down to 320 px. Details reveals only waveform/capture settings, expanded states preserve user width, and captions flex with height. Native macOS QA found WKWebView's unreported 28 px title-bar inset and the resize bridge now preserves it; rebuilt-app checks confirm all controls and both disclosure rows remain fully visible. 581 desktop tests, typecheck, Biome, Rust regression/fmt green. |
 | [LUM-0099](./tickets/cloud/LUM-0099-admin-users-500-and-error-observability.md) | `/admin/users` HTTP 500 + un-logged 500 causes | cloud | P1 | **In Review 2026-07-14.** Live Postgres verification fixed `uuid = text` by binding active-session user ids as `uuid[]`; the endpoint now returns real counts. Added a pool-level idle-client error listener so transient Postgres network errors log safely instead of terminating the API mid-recording. API typecheck and focused DB tests are green. |
 | [LUM-0105](./tickets/dashboard-landing/LUM-0105-localhost-dashboard-cors.md) | Support dashboard access through localhost in local development | dashboard-landing | P1 | **In Review 2026-07-14.** Default local CORS now permits both localhost and 127.0.0.1 dashboard/landing origins while explicit `LUMEN_CORS_ORIGINS` values remain authoritative. API tests/typecheck and a live localhost preflight are green. |

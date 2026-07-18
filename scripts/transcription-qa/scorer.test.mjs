@@ -1,6 +1,6 @@
-import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizeMultilingual, foldDecimalDigits, diarizationErrorRate } from './scorer.mjs';
+import { test } from 'node:test';
+import { diarizationErrorRate, foldDecimalDigits, normalizeMultilingual } from './scorer.mjs';
 
 // ── normalization spec ───────────────────────────────────────────────────────
 
