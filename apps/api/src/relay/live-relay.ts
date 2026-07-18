@@ -1,10 +1,7 @@
 import type { KeyObject } from 'node:crypto';
 import type { IncomingMessage, Server } from 'node:http';
 import type { Duplex } from 'node:stream';
-import {
-  DEFAULT_SONIOX_ENDPOINTING,
-  type SonioxEndpointing,
-} from '@lumen/shared-contracts';
+import { DEFAULT_SONIOX_ENDPOINTING, type SonioxEndpointing } from '@lumen/shared-contracts';
 import { WebSocket, WebSocketServer } from 'ws';
 import { type RelayTicketClaims, verifyRelayTicket } from '../providers/live-provisioning.js';
 

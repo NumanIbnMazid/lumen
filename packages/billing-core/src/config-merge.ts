@@ -110,8 +110,8 @@ export function mergeEffectiveConfig(args: {
       // LUM-0075: local-first cleared the real-vendor DER gate. Vendor remains
       // available as an explicit global/plan/user rollback.
       'local',
-    sonioxEndpointing:
-      global.sonioxEndpointing ?? plan.sonioxEndpointing ?? { ...DEFAULT_SONIOX_ENDPOINTING },
+    sonioxEndpointing: global.sonioxEndpointing ??
+      plan.sonioxEndpointing ?? { ...DEFAULT_SONIOX_ENDPOINTING },
     postMeetingBatchEnabled:
       override.postMeetingBatchEnabled ??
       global.postMeetingBatchEnabled ??
