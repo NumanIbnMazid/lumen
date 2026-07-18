@@ -12,8 +12,10 @@
  *
  * The engine now emits a second, distinct `speaker-heal` event ONLY when a merge
  * actually happened (at most a handful of times per session). This test proves
- * the frontend always polls on `speaker-heal`, live or not, while still
- * throttling the routine `speaker-updated` event while live.
+ * the frontend always refreshes the live snapshot on `speaker-heal`, even
+ * while recording, while still throttling the routine `speaker-updated`
+ * event. A delta poll is not enough: a local repair can update an old row
+ * after a newer final has advanced the incremental cursor past it.
  */
 import { act } from 'react';
 import { type Root, createRoot } from 'react-dom/client';
@@ -68,6 +70,12 @@ function countDeltaPolls(meetingId: string): number {
   ).length;
 }
 
+function countSnapshotFetches(meetingId: string): number {
+  return invokeCalls.filter(
+    (c) => c.cmd === 'get_transcript_segments' && (c.args?.meeting_id as string) === meetingId
+  ).length;
+}
+
 function fire(event: string, meetingId: string) {
   for (const handler of listenHandlers.get(event) ?? []) {
     handler({ payload: meetingId });
@@ -109,19 +117,21 @@ describe('useTranscript speaker-heal live bypass', () => {
     expect(countDeltaPolls('m-heal-1')).toBe(before);
   });
 
-  it('always polls on speaker-heal, even while live', async () => {
+  it('refreshes the live snapshot on speaker-heal, even while live', async () => {
     await act(async () => {
       root.render(<Probe id="m-heal-2" />);
     });
     await flush();
-    const before = countDeltaPolls('m-heal-2');
+    const beforeSnapshots = countSnapshotFetches('m-heal-2');
+    const beforeDeltas = countDeltaPolls('m-heal-2');
 
     await act(async () => {
       fire('speaker-heal', 'm-heal-2');
     });
     await flush();
 
-    expect(countDeltaPolls('m-heal-2')).toBeGreaterThan(before);
+    expect(countSnapshotFetches('m-heal-2')).toBeGreaterThan(beforeSnapshots);
+    expect(countDeltaPolls('m-heal-2')).toBe(beforeDeltas);
   });
 
   it('ignores speaker-heal events for a different meeting', async () => {

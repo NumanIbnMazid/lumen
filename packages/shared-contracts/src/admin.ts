@@ -8,6 +8,7 @@ import {
   TranscriptLatencyMode,
   UsdAmount,
 } from './primitives.js';
+import { SonioxEndpointing } from './config.js';
 import { UsageRollup } from './usage.js';
 import { VendorId } from './vendor-routing.js';
 
@@ -35,6 +36,7 @@ export const PlanTechnicalProfileUpdate = z.object({
   acousticMatchThreshold: z.number().min(0.35).max(0.9).optional(),
   localContextAdvanceMs: z.number().int().min(2_000).max(8_000).optional(),
   speakerIdentitySource: z.enum(['vendor', 'local']).optional(),
+  sonioxEndpointing: SonioxEndpointing.optional(),
   postMeetingBatchEnabled: z.boolean().optional(),
 });
 export type PlanTechnicalProfileUpdate = z.infer<typeof PlanTechnicalProfileUpdate>;
@@ -100,6 +102,7 @@ export const UpdateGlobalConfigRequest = z.object({
   acousticMatchThreshold: z.number().min(0.35).max(0.9).optional(),
   localContextAdvanceMs: z.number().int().min(2_000).max(8_000).optional(),
   speakerIdentitySource: z.enum(['vendor', 'local']).optional(),
+  sonioxEndpointing: SonioxEndpointing.optional(),
   postMeetingBatchEnabled: z.boolean().optional(),
 });
 export type UpdateGlobalConfigRequest = z.infer<typeof UpdateGlobalConfigRequest>;

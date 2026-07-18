@@ -159,3 +159,11 @@ relay reconnect / uplink stall. Split the harness accordingly:
   path, no auth bypass. `scripts/diarization-benchmark.sh` covers the local half now.
 - 2026-07-12 iteration 26 — Scope corrected (above): LUM-0089 is a relay-hop bug; Tier-1 file-as-mic
   won't catch it. Shipped the caption-lag gauge as the Tier-2 measurement surface ahead of the harness.
+
+- 2026-07-19 — Re-ran the native desktop harness after repairing signed-config
+  preservation and Soniox relay endpoint-policy validation. The fresh 15-reader
+  replay produced exact 15/15 speaker persistence for Speechmatics and Soniox;
+  the source, routing procedure, session ids, latency probe, and UI inspection
+  are recorded in `docs/project/testing/live-transcription-verification-2026-07-17.md`.
+  Remaining harness work is a scripted A/B scorer, long-stall/reconnect injector,
+  multilingual native rerun, and Windows/Linux native smoke.

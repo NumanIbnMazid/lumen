@@ -507,7 +507,7 @@ export function SettingsPage() {
                     <Field
                       label="Fast-speech catch-up"
                       requirement="optional"
-                      hint="When the audio uplink falls behind (fast talkers, heavy CPU load), jump captions to near-live speech instead of transcribing stale audio."
+                      hint="Lumen preserves every spoken word by default. Turn this on only when near-live captions matter more than transcribing the queued audio after a network or CPU slowdown."
                     >
                       <label className="mb-3 flex cursor-pointer items-center gap-2 text-sm">
                         <input
@@ -525,13 +525,14 @@ export function SettingsPage() {
                             className="mb-1 block text-xs"
                             style={{ color: 'var(--lumen-text-secondary)' }}
                           >
-                            Max uplink buffer (s)
+                            Drop backlog after (s)
                           </span>
                           <select
                             className="glass-input w-full rounded-lg px-2 py-1.5 text-sm outline-none focus:glass-input-focus"
                             style={{ color: 'var(--lumen-text-primary)' }}
                             aria-label="Max uplink buffer (seconds)"
                             value={String(form.liveTranscriptUplinkMaxSeconds ?? 2)}
+                            disabled={form.liveTranscriptSkipToLiveEnabled === false}
                             onChange={(e) =>
                               set('liveTranscriptUplinkMaxSeconds', Number(e.target.value))
                             }
@@ -949,7 +950,7 @@ export function SettingsPage() {
                       <Field
                         label="Fast-speech catch-up"
                         requirement="optional"
-                        hint="When the audio uplink falls behind (fast talkers, heavy CPU load), jump captions to near-live speech instead of transcribing stale audio."
+                        hint="Lumen preserves every spoken word by default. Turn this on only when near-live captions matter more than transcribing the queued audio after a network or CPU slowdown."
                       >
                         <label className="mb-3 flex cursor-pointer items-center gap-2 text-sm">
                           <input
@@ -969,13 +970,14 @@ export function SettingsPage() {
                               className="mb-1 block text-xs"
                               style={{ color: 'var(--lumen-text-secondary)' }}
                             >
-                              Max uplink buffer (s)
+                              Drop backlog after (s)
                             </span>
                             <select
                               className="glass-input w-full rounded-lg px-2 py-1.5 text-sm outline-none focus:glass-input-focus"
                               style={{ color: 'var(--lumen-text-primary)' }}
                               aria-label="Max uplink buffer (seconds)"
                               value={String(form.liveTranscriptUplinkMaxSeconds ?? 2)}
+                              disabled={form.liveTranscriptSkipToLiveEnabled === false}
                               onChange={(e) =>
                                 set('liveTranscriptUplinkMaxSeconds', Number(e.target.value))
                               }

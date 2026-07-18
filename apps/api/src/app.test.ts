@@ -1672,20 +1672,57 @@ describe('/admin', () => {
     const app = createApp(makeDeps());
     const res = await app.request(
       '/admin/config',
-      json({ recapModel: 'gpt-5-nano', localContextAdvanceMs: 4_000 }, 'tok-admin', 'PUT')
+      json(
+        {
+          recapModel: 'gpt-5-nano',
+          localContextAdvanceMs: 4_000,
+          sonioxEndpointing: {
+            enabled: true,
+            latencyAdjustmentLevel: 2,
+            sensitivity: 0.3,
+            maxDelayMs: 1_500,
+          },
+        },
+        'tok-admin',
+        'PUT'
+      )
     );
     expect(res.status).toBe(200);
     const body = (await res.json()) as {
-      defaults: { recapModel?: string; localContextAdvanceMs?: number };
+      defaults: {
+        recapModel?: string;
+        localContextAdvanceMs?: number;
+        sonioxEndpointing?: { maxDelayMs?: number };
+      };
     };
     expect(body.defaults.recapModel).toBe('gpt-5-nano');
     expect(body.defaults.localContextAdvanceMs).toBe(4_000);
+    expect(body.defaults.sonioxEndpointing?.maxDelayMs).toBe(1_500);
   });
 
   it('rejects an unsafe local speaker context cadence', async () => {
     const res = await createApp(makeDeps()).request(
       '/admin/config',
       json({ localContextAdvanceMs: 1_000 }, 'tok-admin', 'PUT')
+    );
+    expect(res.status).toBe(400);
+  });
+
+  it('rejects an unsafe Soniox endpoint maximum delay', async () => {
+    const res = await createApp(makeDeps()).request(
+      '/admin/config',
+      json(
+        {
+          sonioxEndpointing: {
+            enabled: true,
+            latencyAdjustmentLevel: 2,
+            sensitivity: 0.3,
+            maxDelayMs: 100,
+          },
+        },
+        'tok-admin',
+        'PUT'
+      )
     );
     expect(res.status).toBe(400);
   });

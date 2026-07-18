@@ -282,11 +282,17 @@ async fn send_audio_loop(
     // A relay WebSocket is accepted before its vendor upstream is ready. Sending
     // PCM during that gap was the direct cause of the reproducible Soniox startup
     // drop: the API's bounded connecting queue discarded the first 0.6–0.8 s.
-    // Retain a bounded local buffer instead, and wait for the explicit config-
-    // flushed `ready` frame. This wait remains cancellable, but a stop still
-    // drains the captured tail once the upstream becomes ready.
+    // Retain audio locally until the explicit config-flushed `ready` frame.
+    // Do not trim it unless the user explicitly enabled skip-to-live: a slow
+    // upstream must make latency visible, not silently erase the meeting.
     while !*relay_ready.borrow() {
-        ring.trim_to_max_samples(frame_samples.saturating_mul(max_ring_frames));
+        if uplink.skip_to_live_enabled {
+            let cap = frame_samples.saturating_mul(max_ring_frames);
+            if ring.len() > cap {
+                let keep = frame_samples.saturating_mul(skip_keep_frames);
+                ring.skip_to_live(keep);
+            }
+        }
         if tokio::time::Instant::now() >= ready_deadline {
             return Err("relay upstream readiness timed out".to_string());
         }
@@ -323,14 +329,25 @@ async fn send_audio_loop(
         }
         if frame_samples > 0 {
             let max_ring_samples = frame_samples.saturating_mul(max_ring_frames);
-            if !stopping {
-                ring.trim_to_max_samples(max_ring_samples);
-            }
             let mut backlog_frames = ring.len() / frame_samples;
-            if !stopping && uplink.skip_to_live_enabled && backlog_frames >= skip_threshold_frames {
+            if !stopping
+                && uplink.skip_to_live_enabled
+                && backlog_frames >= skip_threshold_frames.min(max_ring_frames)
+            {
                 let keep_samples = frame_samples.saturating_mul(skip_keep_frames);
-                ring.skip_to_live(keep_samples);
+                let skipped = ring.skip_to_live(keep_samples);
+                if skipped > 0 {
+                    log::warn!(
+                        "[relay] explicit skip-to-live: dropped {:.2}s backlog",
+                        skipped as f64 / native_rate as f64
+                    );
+                }
                 backlog_frames = ring.len() / frame_samples;
+            } else if !stopping && !uplink.skip_to_live_enabled && ring.len() > max_ring_samples {
+                log::warn!(
+                    "[relay] lossless uplink backlog: {:.2}s retained; skip-to-live is disabled",
+                    ring.len() as f64 / native_rate as f64
+                );
             }
             if backlog_frames > 0 {
                 let now = tokio::time::Instant::now();

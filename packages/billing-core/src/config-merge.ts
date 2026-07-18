@@ -1,3 +1,4 @@
+import { DEFAULT_SONIOX_ENDPOINTING } from '@lumen/shared-contracts';
 import type {
   AccuracyFieldPolicy,
   AccuracyMode,
@@ -5,6 +6,7 @@ import type {
   LatencyFieldPolicy,
   PlanTechnicalProfile,
   RegionFieldPolicy,
+  SonioxEndpointing,
   SpeechmaticsRegion,
   TranscriptLatencyMode,
 } from '@lumen/shared-contracts';
@@ -28,6 +30,7 @@ export interface GlobalConfigDefaults {
   acousticMatchThreshold?: number;
   localContextAdvanceMs?: number;
   speakerIdentitySource?: 'vendor' | 'local';
+  sonioxEndpointing?: SonioxEndpointing;
   postMeetingBatchEnabled?: boolean;
 }
 
@@ -107,6 +110,8 @@ export function mergeEffectiveConfig(args: {
       // LUM-0075: local-first cleared the real-vendor DER gate. Vendor remains
       // available as an explicit global/plan/user rollback.
       'local',
+    sonioxEndpointing:
+      global.sonioxEndpointing ?? plan.sonioxEndpointing ?? { ...DEFAULT_SONIOX_ENDPOINTING },
     postMeetingBatchEnabled:
       override.postMeetingBatchEnabled ??
       global.postMeetingBatchEnabled ??

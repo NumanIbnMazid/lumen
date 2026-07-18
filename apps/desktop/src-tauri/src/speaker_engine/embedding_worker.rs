@@ -261,11 +261,20 @@ fn acknowledge_pending_drains(acks: &mut Vec<mpsc::Sender<()>>) {
 /// opportunity (turns keep arriving; centroids converge regardless).
 const JOB_QUEUE_CAP: usize = 64;
 
-/// Recent continuous audio processed for each local-first wake-up. Provider
-/// finals often arrive as several sub-1.2 s fragments in one late burst; the
-/// rolling window restores the physical speaker turns that fragment boundaries
-/// would otherwise erase.
-const LOCAL_CONTEXT_MS: i64 = 8_000;
+/// Choose the beginning of one audio-clock local context. The context span is
+/// deliberately the same as its signed cadence: with the shipping 4 s value,
+/// the 4–8 s context is wholly on the outgoing side of an 8 s handoff and the
+/// 8–12 s context is wholly on the incoming side. A previous hard-coded 8 s
+/// trailing window overlapped both contexts, letting one wide provider final
+/// make the previous voice dominate the new speaker's opening words.
+///
+/// Keeping this derived from the existing, session-frozen control-plane value
+/// also means operators do not need to tune a hidden second duration. The
+/// buffer validates the cadence to the 2–8 s supported range before it reaches
+/// the worker.
+fn local_context_start_ms(context_end_ms: i64, cadence_ms: i64) -> i64 {
+    context_end_ms.saturating_sub(cadence_ms.max(1)).max(0)
+}
 
 /// The audio-clock scheduler only enqueues at the session's configured cadence
 /// (normally 4 s). Polling is deliberately lightweight: the expensive work is
@@ -430,6 +439,10 @@ pub fn spawn_local_context_scheduler(buffer: Weak<LiveTranscriptBuffer>, tap: Ar
     if !live_buffer.local_first() {
         return;
     }
+    // From this point the audio clock exclusively owns local contexts. Set the
+    // guard before the worker thread starts so a concurrently arriving vendor
+    // final cannot phase-shift the cadence frontier.
+    live_buffer.activate_audio_clock_contexts();
     let cadence_ms = live_buffer.local_context_advance_ms();
     drop(live_buffer);
 
@@ -536,7 +549,7 @@ fn worker_loop(
         // In vendor-authority mode, retaining only the freshest queued turn is
         // safe: each vendor-labelled final is self-contained and stale acoustic
         // evidence cannot change caption text. In local-first mode that policy
-        // was destructive: each job represents the next point on an 8 s rolling
+        // was destructive: each job represents the next point on a bounded
         // acoustic timeline, so skipping jobs creates an uncovered time range.
         // That exact gap produced the reproducible 8/20-speaker high-card
         // failure: whole speakers had no local segment and remained forever
@@ -570,7 +583,7 @@ fn worker_loop(
         // actually present instead of rejecting the whole window at the tail.
         let acoustic_end_ms = job.end_ms.min(tap.stream_end_ms());
         let acoustic_start_ms = if buf.local_first() {
-            acoustic_end_ms.saturating_sub(LOCAL_CONTEXT_MS).max(0)
+            local_context_start_ms(acoustic_end_ms, buf.local_context_advance_ms())
         } else {
             job.start_ms.min(acoustic_end_ms)
         };
@@ -736,7 +749,7 @@ fn worker_loop(
                     }
                 }
             }
-            if buf.consolidate_speaker_clusters() {
+            if buf.consolidate_local_first_speaker_clusters() {
                 emit_speaker_updated(buf.meeting_id());
                 emit_speaker_heal(buf.meeting_id());
             }
@@ -818,9 +831,9 @@ mod worker_tests {
     };
 
     use super::{
-        dominant_range, receive_next_work, AcousticEngineStatus, EmbeddingJobSender,
-        EmbeddingWorkerMessage, LocalContextClock, PriorityEmbeddingWorkerMessage, TurnJob,
-        WorkerInput,
+        dominant_range, local_context_start_ms, receive_next_work, AcousticEngineStatus,
+        EmbeddingJobSender, EmbeddingWorkerMessage, LocalContextClock,
+        PriorityEmbeddingWorkerMessage, TurnJob, WorkerInput,
     };
 
     #[test]
@@ -833,6 +846,17 @@ mod worker_tests {
         assert_eq!(clock.due_through(13_200), vec![4_000, 8_000, 12_000]);
         assert_eq!(clock.due_through(15_999), Vec::<i64>::new());
         assert_eq!(clock.due_through(16_000), vec![16_000]);
+    }
+
+    #[test]
+    fn default_local_contexts_do_not_cross_an_eight_second_handoff() {
+        // A labelled high-cardinality replay has one reader every eight
+        // seconds. At the shipping 4 s cadence, the surrounding local
+        // contexts must stay on their respective side of that handoff; an 8 s
+        // trailing window would make the 8–12 s observation include old audio.
+        assert_eq!(local_context_start_ms(4_000, 4_000), 0);
+        assert_eq!(local_context_start_ms(8_000, 4_000), 4_000);
+        assert_eq!(local_context_start_ms(12_000, 4_000), 8_000);
     }
 
     #[test]

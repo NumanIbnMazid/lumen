@@ -310,6 +310,10 @@ export class PostgresStore implements ControlPlaneStore {
         add column if not exists local_context_advance_ms integer
     `);
     await this.pool.query(`
+      alter table public.app_config
+        add column if not exists soniox_endpointing jsonb
+    `);
+    await this.pool.query(`
       alter table public.app_user
         add column if not exists byok_enabled boolean not null default false
     `);
@@ -1177,6 +1181,9 @@ export class PostgresStore implements ControlPlaneStore {
     if (r.speaker_identity_source !== null && r.speaker_identity_source !== undefined) {
       defaults.speakerIdentitySource = r.speaker_identity_source as 'vendor' | 'local';
     }
+    if (r.soniox_endpointing && typeof r.soniox_endpointing === 'object') {
+      defaults.sonioxEndpointing = r.soniox_endpointing;
+    }
     if (r.post_meeting_batch_enabled !== null && r.post_meeting_batch_enabled !== undefined) {
       defaults.postMeetingBatchEnabled = Boolean(r.post_meeting_batch_enabled);
     }
@@ -1188,9 +1195,9 @@ export class PostgresStore implements ControlPlaneStore {
       `insert into app_config (
          id, recap_model, chat_model, max_speakers, speaker_threshold,
          acoustic_match_threshold, local_context_advance_ms, post_meeting_batch_enabled,
-         speaker_identity_source, updated_at
+         speaker_identity_source, soniox_endpointing, updated_at
        )
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,now())
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,now())
        on conflict (id) do update set
          recap_model = excluded.recap_model,
          chat_model = excluded.chat_model,
@@ -1200,6 +1207,7 @@ export class PostgresStore implements ControlPlaneStore {
          local_context_advance_ms = excluded.local_context_advance_ms,
          post_meeting_batch_enabled = excluded.post_meeting_batch_enabled,
          speaker_identity_source = excluded.speaker_identity_source,
+         soniox_endpointing = excluded.soniox_endpointing,
          updated_at = now()`,
       [
         // id is deliberately fixed: app_config is the global singleton.
@@ -1212,6 +1220,7 @@ export class PostgresStore implements ControlPlaneStore {
         defaults.localContextAdvanceMs ?? null,
         defaults.postMeetingBatchEnabled ?? null,
         defaults.speakerIdentitySource ?? null,
+        defaults.sonioxEndpointing ? JSON.stringify(defaults.sonioxEndpointing) : null,
       ]
     );
   }

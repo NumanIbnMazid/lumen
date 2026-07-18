@@ -102,8 +102,16 @@ struct RecordingStateEvent {
 }
 
 #[tauri::command]
-pub fn list_audio_input_devices() -> Vec<AudioDeviceInfo> {
-    crate::audio::mic::list_input_devices()
+pub async fn list_audio_input_devices() -> Vec<AudioDeviceInfo> {
+    // CoreAudio device capability enumeration may synchronously wait on the
+    // audio daemon (notably while an input is being attached or removed).
+    // Tauri commands execute on the app event loop unless they yield; doing
+    // this work directly therefore froze the entire desktop window, including
+    // Pulse and Stop. Keep the OS query off that loop. A failed worker returns
+    // an empty list and the existing "System default" selection remains usable.
+    tauri::async_runtime::spawn_blocking(crate::audio::mic::list_input_devices)
+        .await
+        .unwrap_or_default()
 }
 
 /// Returns the meeting ID of the currently active recording, or null if idle.
@@ -131,12 +139,32 @@ pub fn get_acoustic_diagnostics(
 }
 
 #[tauri::command]
-pub fn start_recording(
+pub async fn start_recording(
     app: tauri::AppHandle,
     handle: State<'_, Arc<RecordingHandle>>,
     transcription: State<'_, Arc<crate::transcription::TranscriptionHandle>>,
     db: State<'_, Arc<DbHandle>>,
 ) -> Result<StartResponse, String> {
+    // Freeze dashboard-selected acoustic controls before `RecordingHandle`
+    // creates the live speaker engine. This short, off-thread refresh closes a
+    // contract hole where a newly added field in the signed config could leave
+    // a valid user on compiled fallback thresholds for the entire meeting.
+    // Recording remains available offline from the last verified cache.
+    if crate::cloud::api_client::cloud_platform_configured() {
+        let refresh = tauri::async_runtime::spawn_blocking(
+            crate::cloud::api_client::fetch_config_for_live_start,
+        )
+        .await;
+        match refresh {
+            Ok(Err(err)) => {
+                log::warn!("[cloud] managed config refresh before recording failed: {err}")
+            }
+            Err(err) => {
+                log::warn!("[cloud] managed config refresh join before recording failed: {err}")
+            }
+            Ok(Ok(_)) => {}
+        }
+    }
     let settings = crate::ipc::settings::load_settings_from_disk();
     let meeting_id = Uuid::new_v4().to_string();
     crate::ipc::validation::validate_meeting_id(&meeting_id)?;

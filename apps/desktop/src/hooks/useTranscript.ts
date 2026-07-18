@@ -545,12 +545,16 @@ function subscribeEvents(store: TranscriptStore): void {
   // `speaker-heal` (LUM-0101 G1 / LUM-0103) is distinct from
   // `speaker-updated`: it fires when an already-rendered row actually changes
   // owner, either from a cluster merge or rolling local-first backfill. Unlike
-  // routine new-speaker events above, this must always poll while live or the
-  // provisional vendor label stays visible until recording stops.
+  // routine new-speaker events above, this must always refresh while live or
+  // the provisional vendor label stays visible until recording stops. A local
+  // acoustic repair may update an older row after later finals have advanced
+  // the incremental high-water cursor, so a delta request can never include
+  // that repair. This rare path snapshots the live in-memory buffer instead;
+  // routine `speaker-updated` remains throttled to avoid caption flicker.
   listen<string>('speaker-heal', ({ payload }) => {
     if (stores.get(meetingId) !== store) return;
     if (payload !== meetingId) return;
-    pollDelta(store);
+    void fetchSnapshot(store);
   }).then((fn) => {
     if (stores.get(meetingId) !== store) {
       fn();

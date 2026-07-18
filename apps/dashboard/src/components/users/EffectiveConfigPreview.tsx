@@ -34,6 +34,12 @@ function gridFromConfig(config: EffectiveManagedConfig) {
     { label: 'Acoustic match threshold', value: config.acousticMatchThreshold.toFixed(2) },
     { label: 'Local context advance', value: `${config.localContextAdvanceMs} ms` },
     {
+      label: 'Soniox endpoints',
+      value: config.sonioxEndpointing.enabled
+        ? `Level ${config.sonioxEndpointing.latencyAdjustmentLevel} · ${config.sonioxEndpointing.maxDelayMs} ms max`
+        : 'Off',
+    },
+    {
       label: 'Post-meeting batch',
       value: config.postMeetingBatchEnabled ? 'Enabled' : 'Off',
     },

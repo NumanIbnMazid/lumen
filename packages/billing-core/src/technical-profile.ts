@@ -46,6 +46,7 @@ export function mergeTechnicalProfile(
     acousticMatchThreshold: patch.acousticMatchThreshold ?? base.acousticMatchThreshold,
     localContextAdvanceMs: patch.localContextAdvanceMs ?? base.localContextAdvanceMs,
     speakerIdentitySource: patch.speakerIdentitySource ?? base.speakerIdentitySource,
+    sonioxEndpointing: patch.sonioxEndpointing ?? base.sonioxEndpointing,
     postMeetingBatchEnabled: patch.postMeetingBatchEnabled ?? base.postMeetingBatchEnabled,
   };
 }

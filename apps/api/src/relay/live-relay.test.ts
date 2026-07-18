@@ -32,12 +32,30 @@ describe('JtiGuard — relay ticket single-use / replay defense', () => {
 });
 
 describe('Soniox relay final-run flushing', () => {
-  it('keeps meeting diarization context instead of forcing voice-agent endpoints', () => {
-    const config = sonioxMeetingConfig('secret');
-    expect(config.enable_endpoint_detection).toBe(false);
-    expect(config).not.toHaveProperty('endpoint_latency_adjustment_level');
-    expect(config).not.toHaveProperty('endpoint_sensitivity');
-    expect(config).not.toHaveProperty('max_endpoint_delay_ms');
+  it('sends endpoint tuning only when endpoint detection is enabled', () => {
+    expect(sonioxMeetingConfig('secret').enable_endpoint_detection).toBe(true);
+
+    const enabled = sonioxMeetingConfig('secret', {
+      enabled: true,
+      latencyAdjustmentLevel: 2,
+      sensitivity: 0.3,
+      maxDelayMs: 1500,
+    });
+    expect(enabled.enable_endpoint_detection).toBe(true);
+    expect(enabled.endpoint_latency_adjustment_level).toBe(2);
+    expect(enabled.endpoint_sensitivity).toBe(0.3);
+    expect(enabled.max_endpoint_delay_ms).toBe(1500);
+
+    const disabled = sonioxMeetingConfig('secret', {
+      enabled: false,
+      latencyAdjustmentLevel: 2,
+      sensitivity: 0.3,
+      maxDelayMs: 1500,
+    });
+    expect(disabled.enable_endpoint_detection).toBe(false);
+    expect(disabled).not.toHaveProperty('endpoint_latency_adjustment_level');
+    expect(disabled).not.toHaveProperty('endpoint_sensitivity');
+    expect(disabled).not.toHaveProperty('max_endpoint_delay_ms');
   });
 
   it('flushes finalized runs once they are long enough for live speaker evidence', () => {

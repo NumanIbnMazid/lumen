@@ -417,3 +417,17 @@ Added engine-level regression tests locking these invariants at the new cell: `s
   (`23bc2440…`), without relaxing the acoustic match threshold. This directly
   covers the one-embedding phantom shape from the owner's 4→7 session; the hard
   four-speaker overlap fixture remains a separate recall failure at 2/4.
+
+## Update 2026-07-19 — clean high-cardinality native regression passes
+
+Fresh isolated 15-reader desktop replays exercised the full UI, vendor route,
+local acoustic engine, and saved Transcript after the signed-config repair.
+Speechmatics session `682d92ec-bf19-4284-99c1-1fb39c188878` and Soniox session
+`6db8dbd0-a90c-4d1a-a349-a8f380847e94` each persisted **exactly 15 speakers**.
+Pulse and the saved Transcript showed 15 rows/chips with no excess identity;
+Soniox had zero unattributed final segments. The measured shipping controls are
+0.55 acoustic match threshold and a 4,000 ms local-context cadence.
+
+This closes the clean sequential high-cardinality regression only. The
+expert-labelled overlapping/brief-speaker `cqfmj` gate and an owner noisy-meeting
+run still decide whether the general no-phantom claim can be closed.

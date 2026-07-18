@@ -1582,12 +1582,42 @@ impl SpeakerEngine {
     /// - the established (named/profiled) side is canonical; two anonymous
     ///   clusters merge into the earlier one.
     pub fn consolidate(&self) -> Vec<MergeEffect> {
+        self.consolidate_with_single_observation_heal(true)
+    }
+
+    /// Local-first attribution deliberately has a stricter consolidation
+    /// posture than provider-label reconciliation.  It begins with anonymous
+    /// acoustic clusters only, so a new person at a handoff can resemble the
+    /// outgoing speaker in one short or mixed context.  Requiring authority
+    /// on both sides prevents that one-off similarity from permanently
+    /// swallowing the new speaker.  Cross-vendor and named-library healing
+    /// still go through recognition or the normal [`Self::consolidate`] path.
+    pub fn consolidate_local_first(&self) -> Vec<MergeEffect> {
+        // `assign_turn_acoustically` is already the local-first cluster
+        // decision: it compares each context with the current centroids at the
+        // session's managed threshold. Re-running a centroid-to-centroid merge
+        // afterwards is not an independent confirmation. In particular, two
+        // adjacent people can each have several internally consistent contexts
+        // yet still be close enough to collapse here, as the labelled native
+        // Soniox replay demonstrated (15 readers became 13). Preserve the
+        // original acoustic boundaries. A user-named/profiled voice still
+        // reconciles across vendors through `apply_acoustic_recognition`, which
+        // has its own profile and runner-up guards.
+        Vec::new()
+    }
+
+    fn consolidate_with_single_observation_heal(
+        &self,
+        allow_single_observation_heal: bool,
+    ) -> Vec<MergeEffect> {
         let mut effects = Vec::new();
         loop {
             let mut st = self.write();
-            let Some((dup_id, canonical_id)) =
-                Self::find_consolidation_candidate(&st, self.match_threshold)
-            else {
+            let Some((dup_id, canonical_id)) = Self::find_consolidation_candidate(
+                &st,
+                self.match_threshold,
+                allow_single_observation_heal,
+            ) else {
                 break;
             };
             let allow_manual = st
@@ -1613,6 +1643,7 @@ impl SpeakerEngine {
     fn find_consolidation_candidate(
         st: &EngineState,
         merge_threshold: f32,
+        allow_single_observation_heal: bool,
     ) -> Option<(String, String)> {
         let mut rows: Vec<&Cluster> = st
             .clusters
@@ -1685,7 +1716,8 @@ impl SpeakerEngine {
                             // ~0.17, far below 0.60, and the D-SPK-1 veto above
                             // still blocks confidently-distinct pairs.
                             let (min_c, max_c) = (ea.count.min(eb.count), ea.count.max(eb.count));
-                            let confident_single_obs = min_c == 1
+                            let confident_single_obs = allow_single_observation_heal
+                                && min_c == 1
                                 && max_c >= gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY
                                 && cos >= gates::MIN_ACOUSTIC_COSINE_FOR_SINGLE_OBS_MATCH;
                             // Sparse-observation heal (LUM-0103): both sides are
@@ -1703,12 +1735,13 @@ impl SpeakerEngine {
                             // threshold is honored (never undone by this heal).
                             let single_obs_floor = merge_threshold
                                 .max(gates::MIN_ACOUSTIC_COSINE_FOR_SINGLE_OBS_MATCH);
-                            let sparse_single_obs = gates::sparse_single_obs_same_voice(
-                                cos,
-                                ea.count,
-                                eb.count,
-                                single_obs_floor,
-                            );
+                            let sparse_single_obs = allow_single_observation_heal
+                                && gates::sparse_single_obs_same_voice(
+                                    cos,
+                                    ea.count,
+                                    eb.count,
+                                    single_obs_floor,
+                                );
                             (both_authority && cos >= merge_threshold)
                                 || confident_single_obs
                                 || sparse_single_obs

@@ -18,9 +18,9 @@ pub struct AudioRingBuffer {
     /// Optional rolling PCM tap for per-turn speaker embeddings (LUM-0055).
     /// Fed the SAME samples the STT streamer consumes, at drain time — NOT
     /// every produced tick — so the tap's clock matches the vendor segment
-    /// clock exactly. `skip_to_live` / `trim_to_max_samples` drop samples that
+    /// clock exactly. An explicitly enabled `skip_to_live` drops samples that
     /// are never drained and so never reach the tap, keeping the two clocks
-    /// aligned across backlog management (LUM-0063).
+    /// aligned across intentional backlog recovery (LUM-0063).
     turn_tap: Mutex<Option<Arc<TurnAudioTap>>>,
 }
 
@@ -94,17 +94,6 @@ impl AudioRingBuffer {
         self.samples.lock().unwrap().clear();
     }
 
-    /// Keep at most `max_samples`, dropping oldest overflow. Returns samples dropped.
-    pub fn trim_to_max_samples(&self, max_samples: usize) -> usize {
-        let mut buf = self.samples.lock().unwrap();
-        if buf.len() <= max_samples {
-            return 0;
-        }
-        let excess = buf.len() - max_samples;
-        buf.drain(..excess);
-        excess
-    }
-
     /// Jump to near-live audio: retain only the trailing `keep_samples`.
     pub fn skip_to_live(&self, keep_samples: usize) -> usize {
         let mut buf = self.samples.lock().unwrap();
@@ -120,15 +109,6 @@ impl AudioRingBuffer {
 #[cfg(test)]
 mod tests {
     use super::AudioRingBuffer;
-
-    #[test]
-    fn trim_to_max_drops_oldest() {
-        let ring = AudioRingBuffer::new();
-        ring.push(&[1, 2, 3, 4, 5]);
-        assert_eq!(ring.trim_to_max_samples(3), 2);
-        assert_eq!(ring.len(), 3);
-        assert_eq!(ring.try_drain_chunk(3), Some(vec![3, 4, 5]));
-    }
 
     #[test]
     fn skip_to_live_keeps_tail() {

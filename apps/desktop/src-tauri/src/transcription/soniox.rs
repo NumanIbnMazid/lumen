@@ -326,19 +326,24 @@ async fn send_audio_loop(
 
         if frame_samples > 0 {
             let max_ring_samples = frame_samples.saturating_mul(max_ring_frames);
-            ring.trim_to_max_samples(max_ring_samples);
-
             let mut backlog_frames = ring.len() / frame_samples;
-            if uplink.skip_to_live_enabled && backlog_frames >= skip_threshold_frames {
+            if uplink.skip_to_live_enabled
+                && backlog_frames >= skip_threshold_frames.min(max_ring_frames)
+            {
                 let keep_samples = frame_samples.saturating_mul(skip_keep_frames);
                 let skipped = ring.skip_to_live(keep_samples);
                 if skipped > 0 {
                     log::warn!(
-                        "[soniox] skip-to-live: dropped {:.2}s backlog",
+                        "[soniox] explicit skip-to-live: dropped {:.2}s backlog",
                         skipped as f64 / native_rate as f64
                     );
                 }
                 backlog_frames = ring.len() / frame_samples;
+            } else if !uplink.skip_to_live_enabled && ring.len() > max_ring_samples {
+                log::warn!(
+                    "[soniox] lossless uplink backlog: {:.2}s retained; skip-to-live is disabled",
+                    ring.len() as f64 / native_rate as f64
+                );
             }
 
             for _ in 0..backlog_frames {

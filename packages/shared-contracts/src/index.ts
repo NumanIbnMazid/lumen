@@ -21,9 +21,11 @@ export {
 
 export {
   AccuracyFieldPolicy,
+  DEFAULT_SONIOX_ENDPOINTING,
   EffectiveManagedConfig,
   LatencyFieldPolicy,
   RegionFieldPolicy,
+  SonioxEndpointing,
 } from './config.js';
 
 export {

@@ -49,13 +49,13 @@ struct LiveTranscriptSegment {
 /// `MIN_EMBED_SAMPLES` (sub-second turns carry too little speaker signal).
 const MIN_EMBED_TURN_MS: i64 = 1_200;
 
-/// Recommended cadence between local-first rolling acoustic contexts. A context
-/// itself spans eight seconds (see `embedding_worker::LOCAL_CONTEXT_MS`), so a
-/// four-second advance deliberately overlaps adjacent windows. A controlled
-/// 2 s live A/B retained 16/20 labelled readers versus 17/20 at 4 s while
-/// increasing work, so 4 s remains the measured high-card default. It is the
-/// signed dashboard default, not a hidden tuning value; the compiled value
-/// protects offline/older clients.
+/// Recommended cadence and span between local-first acoustic contexts. The
+/// worker derives each context's trailing span from this session-frozen value,
+/// so the 4 s default does not blur either side of an 8 s speaker handoff. The
+/// captured 20-reader audio-clock gate resolves 20/20 at 4 s; 2 s resolved
+/// 18/20 while increasing work, so 4 s remains the measured high-card default.
+/// It is the signed dashboard default, not a hidden tuning value; the compiled
+/// value protects offline/older clients.
 pub const DEFAULT_LOCAL_CONTEXT_ADVANCE_MS: i64 = 4_000;
 
 /// Operator-configurable quality range. Below two seconds the on-device
@@ -118,6 +118,13 @@ pub struct LiveTranscriptBuffer {
     /// End timestamp of the latest local-first rolling context claimed for
     /// acoustic work. Text finals are still retained when they are coalesced.
     last_local_context_end_ms: AtomicI64,
+    /// The live audio-clock scheduler owns context wake-ups once it has been
+    /// attached. Vendor finals must not also claim a context end: a late first
+    /// final at (for example) 40 ms shifts the cadence to 40/2040/4040 and
+    /// defeats the exact audio boundaries the scheduler was introduced to
+    /// preserve. Headless legacy callers without the scheduler retain the
+    /// final-trigger fallback below.
+    audio_clock_contexts_active: AtomicBool,
     /// Session-frozen advance between rolling acoustic contexts, resolved from
     /// signed managed config at recording start. Freezing it avoids a dashboard
     /// edit changing evidence scheduling in the middle of a meeting.
@@ -156,6 +163,7 @@ impl LiveTranscriptBuffer {
             local_timeline: RwLock::new(VecDeque::new()),
             local_first: AtomicBool::new(false),
             last_local_context_end_ms: AtomicI64::new(i64::MIN),
+            audio_clock_contexts_active: AtomicBool::new(false),
             local_context_advance_ms: local_context_advance_ms
                 .clamp(MIN_LOCAL_CONTEXT_ADVANCE_MS, MAX_LOCAL_CONTEXT_ADVANCE_MS),
         }
@@ -186,6 +194,14 @@ impl LiveTranscriptBuffer {
     /// sampled for this meeting.
     pub(crate) fn local_context_advance_ms(&self) -> i64 {
         self.local_context_advance_ms
+    }
+
+    /// Mark this session as owned by the monotonic audio-clock scheduler.
+    /// This is session-scoped and set before the scheduler thread begins, so
+    /// no provider final can race it for the cadence frontier.
+    pub(crate) fn activate_audio_clock_contexts(&self) {
+        self.audio_clock_contexts_active
+            .store(true, Ordering::Relaxed);
     }
 
     /// Re-point a committed text final onto the local speaker timeline
@@ -450,6 +466,16 @@ impl LiveTranscriptBuffer {
                 row.speaker_updated_at = Some(now);
                 row.speaker_update_reason = Some("speechmatics_live".to_string());
             }
+        } else if let Some(cluster_id) = self.local_speaker_at(start_ms, end_ms) {
+            // The audio-clock worker can finish an acoustic window before a
+            // provider sends the corresponding tiny text final. Waiting for a
+            // future window to revisit that row leaves it permanently
+            // `Identifying…` (there may be no future overlap at all). Reuse
+            // the already-established local timeline synchronously; this is a
+            // pure lookup and never creates a vendor-derived speaker.
+            row.speaker_id = Some(cluster_id);
+            row.speaker_updated_at = Some(now);
+            row.speaker_update_reason = Some("local_first_window".to_string());
         }
 
         // Acoustic evidence (LUM-0055/0066): in vendor mode, hand every
@@ -472,7 +498,7 @@ impl LiveTranscriptBuffer {
         // otherwise finish its rolling window before this row exists, leaving
         // an isolated first/last speaker span unassigned until another provider
         // final happens to arrive.
-        if local_first {
+        if local_first && !self.audio_clock_contexts_active.load(Ordering::Relaxed) {
             let _ = self.enqueue_local_context_at(end_ms);
         } else if end_ms.saturating_sub(start_ms) >= MIN_EMBED_TURN_MS {
             if let Some(sender) = self
@@ -620,10 +646,30 @@ impl LiveTranscriptBuffer {
             };
             owners.insert(cluster_id.clone());
             if row.speaker_id.as_deref() != Some(cluster_id.as_str()) {
-                // The first local assignment is immediate. Rewriting an
-                // already-rendered row requires repeated rolling evidence so a
-                // one-window boundary blip cannot make captions oscillate.
-                if row.speaker_id.is_some() && supporting_windows < 2 {
+                // The first local assignment is immediate. An already-rendered
+                // row normally needs repeated evidence so one contradictory,
+                // overlapping window cannot make captions oscillate. Audio-clock
+                // contexts at the shipping 4 s cadence are deliberately
+                // non-overlapping, though: a short final wholly covered by a
+                // new context after an 8 s handoff has only one observation.
+                // Refusing that correction leaves the old speaker on the new
+                // person's opening words forever. Accept one observation only
+                // when it fully covers the row AND no different local cluster
+                // fully covers that same row; an ambiguous full-window conflict
+                // still waits for the existing two-observation hysteresis.
+                let winner_fully_covers_row = timeline.iter().any(|segment| {
+                    segment.cluster_id == cluster_id
+                        && segment.start_ms <= row.start_ms
+                        && segment.end_ms >= row.end_ms
+                });
+                let competing_full_cover = timeline.iter().any(|segment| {
+                    segment.cluster_id != cluster_id
+                        && segment.start_ms <= row.start_ms
+                        && segment.end_ms >= row.end_ms
+                });
+                let safe_single_context_repair = winner_fully_covers_row && !competing_full_cover;
+                if row.speaker_id.is_some() && supporting_windows < 2 && !safe_single_context_repair
+                {
                     continue;
                 }
                 row.speaker_id = Some(cluster_id);
@@ -1155,6 +1201,18 @@ impl LiveTranscriptBuffer {
         !effects.is_empty()
     }
 
+    /// Local-first acoustic capture has no provider identity namespace to
+    /// corroborate a newly created cluster. Keep first-turn clusters distinct
+    /// until each has repeated acoustic evidence; this avoids a boundary
+    /// window permanently merging a real new speaker into the previous one.
+    pub fn consolidate_local_first_speaker_clusters(&self) -> bool {
+        let effects = self.engine.consolidate_local_first();
+        for effect in &effects {
+            self.apply_merge_effect(effect);
+        }
+        !effects.is_empty()
+    }
+
     // ------------------------------------------------------------------
     // Manual operations (delegates)
     // ------------------------------------------------------------------
@@ -1407,9 +1465,10 @@ mod tests {
         b.record_local_speaker_segment(2_000, 6_000, "new".into());
         assert_eq!(b.local_speaker_at(3_000, 5_000).as_deref(), Some("new"));
         let (row, _) = b.push_final_segment(3_000, 5_000, "turn".into(), None, None, None);
+        assert_eq!(row.speaker_id.as_deref(), Some("new"));
 
         let (_, reassigned) = b.attribute_segments_to_local_speakers_in_range(0, 8_000);
-        assert_eq!(reassigned, 1);
+        assert_eq!(reassigned, 0, "the late final was assigned synchronously");
         let stored = b
             .snapshot_segments()
             .into_iter()
@@ -1444,6 +1503,55 @@ mod tests {
             .find(|segment| segment.id == row.id)
             .expect("committed final");
         assert_eq!(stored.speaker_id.as_deref(), Some("later-window"));
+    }
+
+    #[test]
+    fn local_first_repairs_a_fully_covered_non_overlapping_handoff_immediately() {
+        // The audio-clock scheduler uses non-overlapping 4 s contexts at the
+        // shipping cadence. A short final just after the handoff may already
+        // carry the prior local assignment, but only the new context covers its
+        // time span. Waiting for a second (non-existent) overlapping window
+        // would leave this row on the wrong speaker forever.
+        let b = LiveTranscriptBuffer::new("m-local-non-overlap".into());
+        b.set_local_first(true);
+        b.record_local_speaker_segment(0, 8_000, "outgoing".into());
+        let (row, _) = b.push_final_segment(8_200, 8_800, "new speaker".into(), None, None, None);
+        b.assign_segment_speaker(&row.id, "outgoing", "local_first_window");
+
+        b.record_local_speaker_segment(8_000, 12_000, "incoming".into());
+        let (_, reassigned) = b.attribute_segments_to_local_speakers_in_range(8_000, 12_000);
+
+        assert_eq!(reassigned, 1);
+        let stored = b
+            .snapshot_segments()
+            .into_iter()
+            .find(|segment| segment.id == row.id)
+            .expect("committed final");
+        assert_eq!(stored.speaker_id.as_deref(), Some("incoming"));
+    }
+
+    #[test]
+    fn local_first_attributes_a_late_short_final_from_existing_audio_context() {
+        // A provider may commit word-level finals after the 0–4 s local audio
+        // context has already been embedded. The final must not wait for a
+        // later (non-overlapping) context, or it will remain Identifying until
+        // capture stops.
+        let b = LiveTranscriptBuffer::new("m-late-short-final".into());
+        b.set_local_first(true);
+        b.activate_audio_clock_contexts();
+        b.record_local_speaker_segment(0, 4_000, "local-speaker".into());
+
+        let (row, _) = b.push_final_segment(1_280, 3_960, "late words".into(), None, None, None);
+
+        assert_eq!(row.speaker_id.as_deref(), Some("local-speaker"));
+        assert_eq!(
+            row.speaker_update_reason.as_deref(),
+            Some("local_first_window")
+        );
+        assert_eq!(
+            b.snapshot_segments()[0].speaker_id.as_deref(),
+            Some("local-speaker")
+        );
     }
 
     #[test]
@@ -1535,6 +1643,26 @@ mod tests {
             buffer.claim_local_context_end(4_000),
             "the shipping default must schedule the next overlapping observation at four seconds"
         );
+    }
+
+    #[test]
+    fn audio_clock_contexts_are_not_phase_shifted_by_late_vendor_finals() {
+        // Audio-clock scheduling must own the frontier once live capture starts.
+        // A vendor final at 40 ms used to claim that timestamp, making the next
+        // 2 s window end at 2040 ms instead of the physical 2000 ms boundary.
+        // That drift caused a labelled 20-speaker desktop replay to merge
+        // otherwise distinct handoffs.
+        let buffer = LiveTranscriptBuffer::with_settings("m-audio-clock".into(), 0.45, 2_000);
+        buffer.set_local_first(true);
+        buffer.activate_audio_clock_contexts();
+        buffer.push_final_segment(0, 40, "late-first-token".into(), None, None, None);
+
+        assert_eq!(
+            buffer.last_local_context_end_ms.load(Ordering::Relaxed),
+            i64::MIN,
+            "provider finals must not claim the audio-clock frontier"
+        );
+        assert!(buffer.claim_local_context_end(2_000));
     }
 
     #[test]

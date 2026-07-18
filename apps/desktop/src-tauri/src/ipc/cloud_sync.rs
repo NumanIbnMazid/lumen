@@ -42,6 +42,34 @@ pub fn cloud_sync_url_configured() -> bool {
 }
 
 fn build_status_summary(db: &DbHandle, url_configured: bool) -> Result<SyncStatusSummary, String> {
+    // The labelled-audio replay harness deliberately uses an isolated local DB
+    // and disables all remote pushes/pulls. Its setup and usage rows can still
+    // exist in that DB, so reporting their raw outbox count as "N changes
+    // waiting to sync" is both alarming and false. Present replay as disabled
+    // before inspecting the queue; normal installations never take this path.
+    if supabase_auth::isolated_debug_replay_active() {
+        return Ok(SyncStatusSummary {
+            status: SyncUserStatus::Disabled,
+            auth_health: AuthHealth::Disabled,
+            remote_health: RemoteHealth::Disabled,
+            queue_health: QueueHealth::Clean,
+            pending_changes: 0,
+            last_synced_at_unix_ms: None,
+            last_pushed_at_unix_ms: None,
+            last_pulled_at_unix_ms: None,
+            signed_in: false,
+            user_email: None,
+            message: Some(
+                "Live-test replay is isolated; cloud sync is disabled to protect your library."
+                    .to_string(),
+            ),
+            recent_push_error: None,
+            recent_push_failures: vec![],
+            conflict_count: 0,
+            cloud_sync_paused: false,
+        });
+    }
+
     if !url_configured {
         return Ok(SyncStatusSummary {
             status: SyncUserStatus::Disabled,

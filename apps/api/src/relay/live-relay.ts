@@ -1,6 +1,10 @@
 import type { KeyObject } from 'node:crypto';
 import type { IncomingMessage, Server } from 'node:http';
 import type { Duplex } from 'node:stream';
+import {
+  DEFAULT_SONIOX_ENDPOINTING,
+  type SonioxEndpointing,
+} from '@lumen/shared-contracts';
 import { WebSocket, WebSocketServer } from 'ws';
 import { type RelayTicketClaims, verifyRelayTicket } from '../providers/live-provisioning.js';
 
@@ -125,7 +129,7 @@ function handleConnection(ws: WebSocket, claims: RelayTicketClaims, deps: LiveRe
     if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(f));
   };
 
-  const upstream = openUpstream(claims.vendor, deps, {
+  const upstream = openUpstream(claims, deps, {
     onReady: () => send({ t: 'ready' }),
     onFrame: send,
     onClose: () => ws.close(),
@@ -147,13 +151,13 @@ function handleConnection(ws: WebSocket, claims: RelayTicketClaims, deps: LiveRe
 
 /** Registry seam: map a server-proxy vendor to its upstream adapter. */
 function openUpstream(
-  vendor: string,
+  claims: RelayTicketClaims,
   deps: LiveRelayDeps,
   hooks: RelayUpstreamHooks
 ): RelayUpstream | null {
-  if (vendor === 'soniox') {
+  if (claims.vendor === 'soniox') {
     if (!deps.sonioxApiKey) return null;
-    return openSonioxUpstream(deps.sonioxApiKey, hooks);
+    return openSonioxUpstream(deps.sonioxApiKey, hooks, claims.sonioxEndpointing);
   }
   return null;
 }
@@ -318,7 +322,11 @@ export function partialCrossesSpeakerBoundary(
  * segmentation (accumulate final tokens; flush on `<end>`, speaker change, or a
  * long-enough already-final run) so the desktop receives clean partial/final frames.
  */
-function openSonioxUpstream(apiKey: string, hooks: RelayUpstreamHooks): RelayUpstream {
+function openSonioxUpstream(
+  apiKey: string,
+  hooks: RelayUpstreamHooks,
+  endpointing?: SonioxEndpointing
+): RelayUpstream {
   const up = new WebSocket(SONIOX_WS_URL, { handshakeTimeout: 8_000 });
   const audioQueue = new SonioxPcmQueue();
   let ready = false;
@@ -475,7 +483,7 @@ function openSonioxUpstream(apiKey: string, hooks: RelayUpstreamHooks): RelayUps
   up.on('open', () => {
     phase = 'configuring';
     console.info('[relay:soniox] upstream connected; sending config');
-    up.send(JSON.stringify(sonioxMeetingConfig(apiKey)), (err) => {
+    up.send(JSON.stringify(sonioxMeetingConfig(apiKey, endpointing)), (err) => {
       if (err) {
         fail(`soniox config send: ${err.message}`);
         return;
@@ -671,13 +679,13 @@ function openSonioxUpstream(apiKey: string, hooks: RelayUpstreamHooks): RelayUps
 }
 
 /**
- * A live meeting needs uninterrupted diarization context. Soniox documents
- * endpoint detection as a voice-agent latency feature and cautions that it can
- * reduce diarization accuracy. Lumen already renders partials immediately, so
- * the stable-final path must not sacrifice speaker boundaries merely to make a
- * vendor final arrive earlier. Local acoustic identity remains authoritative.
+ * Build the upstream config from the ticket-bound policy. The default uses
+ * Soniox's documented lower-latency semantic endpoint recommendation, with a
+ * 1.5 s ceiling; local-first acoustic attribution remains independent of these
+ * final boundaries and keeps speaker identity vendor-neutral.
  */
-export function sonioxMeetingConfig(apiKey: string) {
+export function sonioxMeetingConfig(apiKey: string, endpointing?: SonioxEndpointing) {
+  const settings = endpointing ?? DEFAULT_SONIOX_ENDPOINTING;
   return {
     api_key: apiKey,
     model: SONIOX_MODEL,
@@ -688,6 +696,18 @@ export function sonioxMeetingConfig(apiKey: string) {
     num_channels: 1,
     enable_speaker_diarization: true,
     enable_language_identification: true,
-    enable_endpoint_detection: false,
+    enable_endpoint_detection: settings.enabled,
+    // Soniox rejects every endpoint tuning field while endpoint detection is
+    // disabled.  Keep the dashboard policy fully configurable, but only put
+    // those fields on the wire for an enabled endpointing session.  Sending
+    // them unconditionally made a disabled (and previously default) policy
+    // fail after the first PCM packet with no transcript at all.
+    ...(settings.enabled
+      ? {
+          endpoint_latency_adjustment_level: settings.latencyAdjustmentLevel,
+          endpoint_sensitivity: settings.sensitivity,
+          max_endpoint_delay_ms: settings.maxDelayMs,
+        }
+      : {}),
   };
 }
