@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { SonioxEndpointing } from './config.js';
 import { PlanRevision } from './plans.js';
 import {
   AccuracyMode,
@@ -8,7 +9,6 @@ import {
   TranscriptLatencyMode,
   UsdAmount,
 } from './primitives.js';
-import { SonioxEndpointing } from './config.js';
 import { UsageRollup } from './usage.js';
 import { VendorId } from './vendor-routing.js';
 
