@@ -2,7 +2,8 @@
 
 **Updated:** 2026-07-19 (LUM-0114 Done: evidence-first recap generation, immutable
 16-template library, grounded per-session Assistant, 16-slice provider gate, and
-owner-machine design/accessibility QA completed on
+owner-machine design/accessibility QA completed, including a post-commit exhaustive
+QA fix that restores keyboard focus after the template manager closes, on
 `feat/lum-0114-summary-template-assistant-redesign`; ongoing production measurement
 is tracked by LUM-0115.) Prior: 2026-07-19
 (LUM-0113 Done: PR #143 merged as `0f89f02` after every

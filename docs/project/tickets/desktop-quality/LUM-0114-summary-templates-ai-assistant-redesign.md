@@ -168,10 +168,16 @@ summary rows remain intact; regeneration and restore create recoverable new vers
   meeting-scoped Assistant, cancellation/feedback/source actions, long-context
   retrieval, safe Markdown/evidence enforcement, legacy migration, and dev/live test
   harnesses. All 16 credentialed provider fixtures passed the critical gate; the
-  workspace suite passed 1,253 tests and the affected Rust suite passed 626 tests.
+  workspace suite passed 1,254 tests and the affected Rust suite passed 626 tests.
   Full Rust has one pre-existing mixer timing failure
   (`mixer_keeps_sample_count_aligned_with_realtime_feed`); the same 626-test suite is
   green when that unrelated flaky test is excluded. Typecheck, frontend production
   build, changeset status, formatting, and live QA at 768 px across Midnight, Eclipse,
   Daybreak, and Aurora passed. Ongoing natural-corpus, two-reviewer, latency, and cost
   measurement is tracked in LUM-0115.
+- 2026-07-19 — Post-commit exhaustive browser QA found one keyboard regression:
+  closing the template manager from body focus left focus on the document instead of
+  returning to the recap-template trigger. The cleanup now treats body/document focus
+  as non-restorable, falls back to the trigger, and is covered by a dedicated
+  regression test. Live Escape re-testing confirms the trigger regains focus with no
+  console errors.
