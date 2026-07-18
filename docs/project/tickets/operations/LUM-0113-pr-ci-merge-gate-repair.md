@@ -1,6 +1,6 @@
 # LUM-0113 — Repair PR CI merge gate
 
-**Status:** In Review
+**Status:** Done
 **Track:** operations
 **Priority:** P1
 **Owner:** Unassigned
@@ -55,13 +55,14 @@ None.
 - [x] `pnpm biome check .` passes.
 - [x] `pnpm test -- --coverage` remains required and passes.
 - [x] Coverage upload does not fail the test job solely due to artifact storage quota.
-- [ ] PR #143 required checks pass and the PR is merged to `main`.
+- [x] PR #143 required checks pass and the PR is merged to `main`.
 
 ## Verification
 
 - [x] `pnpm biome check .`
 - [x] `pnpm test -- --coverage`
-- [ ] `gh pr checks 143 --watch`
+- [x] `gh pr checks 143 --watch` — all required checks, including the aggregate
+  CI gate, passed.
 
 ## Risks / edge cases
 
@@ -78,3 +79,8 @@ None.
   TypeScript suite with coverage, and all workspace typechecks. The upload step
   remains diagnostic-only and short-lived; a failed test command still fails the job.
   Awaiting GitHub's PR run and merge.
+
+- 2026-07-19 — PR #143 merged to `main` as `0f89f02` after every required
+  check passed. This is complete: artifact quota/billing failures can no longer
+  mask a successful test result, while lint, test, typecheck, Rust, Python,
+  version, and security checks remain required.
