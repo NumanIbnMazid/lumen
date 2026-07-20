@@ -1,6 +1,6 @@
 # LUM-0114 — Summary, template library, and AI Assistant redesign
 
-**Status:** Done
+**Status:** In Review
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Product & Desktop
@@ -181,3 +181,10 @@ summary rows remain intact; regeneration and restore create recoverable new vers
   as non-restorable, falls back to the trigger, and is covered by a dedicated
   regression test. Live Escape re-testing confirms the trigger regains focus with no
   console errors.
+- 2026-07-19 — Follow-up Assistant QA found provider answers with wrapped citations
+  (for example `([04:12])` or `**[04:12]**`) were rejected by the Rust guard even though
+  the UI citation parser could render them. The guard now accepts equivalent terminal
+  punctuation, retries one uncited answer with an explicit evidence-repair instruction,
+  and the UI distinguishes intentional abstention from an unverified answer with a
+  retry action. Desktop Vitest (605), focused Rust chat tests (10), typecheck, and
+  Biome are green; live provider verification remains part of review.
