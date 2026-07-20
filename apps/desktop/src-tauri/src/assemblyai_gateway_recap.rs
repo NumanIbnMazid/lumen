@@ -542,6 +542,47 @@ fn parse_timestamp_s(stamp: &str) -> Option<u64> {
     }
 }
 
+fn normalize_anchor_time_s(
+    section_title: &str,
+    source_max_s: Option<u64>,
+    value: Option<f64>,
+    label: &str,
+) -> Option<f64> {
+    let Some(raw) = value else {
+        return None;
+    };
+
+    if !raw.is_finite() {
+        log::warn!(
+            "Recap auto-repair: section {:?} {} is non-finite; dropping anchor",
+            section_title,
+            label
+        );
+        return None;
+    }
+
+    if raw < 0.0 {
+        log::warn!(
+            "Recap auto-repair: section {:?} {} is negative ({raw}); dropping anchor",
+            section_title,
+            label
+        );
+        return None;
+    }
+
+    match source_max_s {
+        Some(max_s) if raw > max_s as f64 => {
+            log::warn!(
+                "Recap auto-repair: section {:?} {} ({raw}) exceeds source max ({max_s}); clamping",
+                section_title,
+                label
+            );
+            Some(max_s as f64)
+        }
+        _ => Some(raw),
+    }
+}
+
 fn valid_recap_citation(candidate: &str, source_max_s: Option<u64>) -> bool {
     let mut saw_stamp = false;
     for range in candidate.split(',') {
@@ -731,6 +772,7 @@ fn validate_builtin_recap_output(
     Ok(())
 }
 
+#[cfg(test)]
 fn parse_recap_json_response(raw: &str) -> Result<GatewayRecapOut, String> {
     parse_recap_json_response_with_contract(raw, None, None)
 }
@@ -789,6 +831,7 @@ fn parse_recap_json_response_with_contract(
                     Some(t)
                 }
             });
+
             let section_title = {
                 let t = s.title.trim();
                 if t.is_empty() {
@@ -797,12 +840,28 @@ fn parse_recap_json_response_with_contract(
                     t.to_string()
                 }
             };
+
+            let mut anchor_time_s =
+                normalize_anchor_time_s(&section_title, source_max_s, s.start_time_s, "start_time_s");
+            let mut end_time_s =
+                normalize_anchor_time_s(&section_title, source_max_s, s.end_time_s, "end_time_s");
+
+            if let (Some(start), Some(end)) = (anchor_time_s, end_time_s) {
+                if start > end {
+                    log::warn!(
+                        "Recap auto-repair: section {:?} has start_time_s ({start}) after end_time_s ({end}); swapping",
+                        section_title
+                    );
+                    std::mem::swap(&mut anchor_time_s, &mut end_time_s);
+                }
+            }
+
             SummarySectionDraft {
                 title: section_title,
                 content: s.content,
                 speakers: s.speakers,
-                anchor_time_s: s.start_time_s,
-                end_time_s: s.end_time_s,
+                anchor_time_s,
+                end_time_s,
                 transcript_context: ev,
             }
         })
@@ -1038,11 +1097,11 @@ mod tests {
           "action_items": [],
           "key_timestamps": []
         }"#;
-        assert!(
+        let repaired =
             parse_recap_json_response_with_contract(invalid_anchor, Some(&contract), Some(60))
-                .expect_err("reversed section anchors must fail")
-                .contains("invalid or out-of-range evidence anchor")
-        );
+                .expect("reversed section anchors should be auto-repaired");
+        assert_eq!(repaired.sections[0].anchor_time_s, Some(12.0));
+        assert_eq!(repaired.sections[0].end_time_s, Some(50.0));
     }
 
     #[test]

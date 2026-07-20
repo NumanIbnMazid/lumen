@@ -34,6 +34,17 @@ export const ASSISTANT_STARTERS = [
   },
 ] as const;
 
+const ASSISTANT_EVIDENCE_FALLBACK_PREFIX =
+  'Not found in this meeting. The generated answer did not include transcript evidence';
+
+function isAssistantAbstention(content: string): boolean {
+  return content.trim().toLowerCase().startsWith('not found in this meeting.');
+}
+
+function isAssistantEvidenceFallback(content: string): boolean {
+  return content.trim().startsWith(ASSISTANT_EVIDENCE_FALLBACK_PREFIX);
+}
+
 interface Props {
   meetingId: string;
   isLive: boolean;
@@ -205,6 +216,8 @@ const Message = memo(function Message({
   if (message.pending) return <TypingState />;
   const isUser = message.role === 'user';
   const hasEvidence = parseTimestampCitations(message.content).length > 0;
+  const isAbstention = !isUser && isAssistantAbstention(message.content);
+  const isEvidenceFallback = !isUser && isAssistantEvidenceFallback(message.content);
 
   if (message.error && !message.content) {
     return (
@@ -261,24 +274,42 @@ const Message = memo(function Message({
             <span
               className="rounded-full px-2.5 py-1 text-xs"
               style={{
-                background: hasEvidence
-                  ? 'var(--lumen-status-info-bg)'
-                  : 'var(--lumen-status-warn-bg)',
-                border: `1px solid ${hasEvidence ? 'var(--lumen-status-info-border)' : 'var(--lumen-status-warn-border)'}`,
-                color: hasEvidence
-                  ? 'var(--lumen-status-info-text)'
-                  : 'var(--lumen-status-warn-text)',
+                background:
+                  hasEvidence || isAbstention
+                    ? 'var(--lumen-status-info-bg)'
+                    : 'var(--lumen-status-warn-bg)',
+                border: `1px solid ${hasEvidence || isAbstention ? 'var(--lumen-status-info-border)' : 'var(--lumen-status-warn-border)'}`,
+                color:
+                  hasEvidence || isAbstention
+                    ? 'var(--lumen-status-info-text)'
+                    : 'var(--lumen-status-warn-text)',
               }}
             >
-              {hasEvidence ? 'Grounded in this meeting' : 'Evidence missing — verify this answer'}
+              {hasEvidence
+                ? 'Grounded in this meeting'
+                : isAbstention
+                  ? 'No supported answer found'
+                  : 'Evidence missing — verify this answer'}
             </span>
             <span className="text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
               {hasEvidence
                 ? 'Select a timestamp to inspect the source.'
-                : 'No transcript timestamp was returned; treat factual claims as unverified.'}
+                : isAbstention
+                  ? 'No transcript evidence supports a factual answer to this question.'
+                  : 'No transcript timestamp was returned; treat factual claims as unverified.'}
             </span>
           </div>
           <div className="mt-2 flex flex-wrap items-center gap-2">
+            {isEvidenceFallback && onRetry ? (
+              <button
+                type="button"
+                className="lumen-interactive-hover min-h-11 rounded-xl px-3 text-xs font-medium"
+                style={{ color: 'var(--lumen-status-info-text)' }}
+                onClick={onRetry}
+              >
+                Retry with evidence
+              </button>
+            ) : null}
             <button
               type="button"
               className="lumen-interactive-hover min-h-11 rounded-xl px-3 text-xs font-medium"
@@ -408,15 +439,19 @@ export function SessionAssistant({
   );
 
   const retryText = useMemo(() => {
-    let lastErrorIndex = -1;
+    let lastRetryIndex = -1;
     for (let index = messages.length - 1; index >= 0; index -= 1) {
-      if (messages[index]?.error) {
-        lastErrorIndex = index;
+      const message = messages[index];
+      if (
+        message?.error ||
+        (message?.role === 'assistant' && isAssistantEvidenceFallback(message.content))
+      ) {
+        lastRetryIndex = index;
         break;
       }
     }
-    if (lastErrorIndex < 0) return '';
-    for (let index = lastErrorIndex - 1; index >= 0; index -= 1) {
+    if (lastRetryIndex < 0) return '';
+    for (let index = lastRetryIndex - 1; index >= 0; index -= 1) {
       const message = messages[index];
       if (message?.role === 'user') return message.content;
     }
