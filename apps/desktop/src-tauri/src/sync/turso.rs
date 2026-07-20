@@ -155,6 +155,81 @@ pub(crate) fn composite_cursor_enabled(table: &str) -> bool {
         .unwrap_or(false)
 }
 
+// ---------------------------------------------------------------------------
+// LUM-0086 — heartbeat-gated remote tombstone purge
+//
+// A soft-deleted (`deleted_at`-set) meeting and its subtree stay in Turso as a
+// *tombstone* so every device observes the delete on its next pull. Without a
+// purge job those tombstones accumulate forever (unbounded storage growth). This
+// job hard-deletes a tombstone once it is provably safe — every still-active
+// device has synced strictly past the delete — or unconditionally after a 90-day
+// TTL for abandoned/never-returning devices. All timestamps are epoch-ms
+// (`crate::db::now_ms`).
+// ---------------------------------------------------------------------------
+
+/// A device counts as "active" for a given tombstone when its heartbeat is newer
+/// than the tombstone's `deleted_at` minus this window. Matches Lumen's 30-day
+/// local Trash retention (same order of magnitude, already user-familiar).
+const TOMBSTONE_ACTIVE_DEVICE_WINDOW_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+/// A tombstone older than this is hard-deleted unconditionally, bounding storage
+/// growth from abandoned devices that would otherwise block the heartbeat gate
+/// forever.
+const TOMBSTONE_PURGE_TTL_MS: i64 = 90 * 24 * 60 * 60 * 1000;
+
+/// One active (non-removed) device's last-seen heartbeat, epoch-ms.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DeviceHeartbeat {
+    pub last_seen_at: i64,
+}
+
+/// Pure gate for `LUMEN_SYNC_TOMBSTONE_PURGE`, extracted so the parsing is
+/// unit-testable without mutating process env. Default **OFF**; any non-empty,
+/// non-`0`, non-`false` value enables it (mirrors the `occ_enabled` grammar).
+fn tombstone_purge_flag_enabled(raw: Option<&str>) -> bool {
+    raw.map(|s| {
+        let s = s.trim();
+        !s.is_empty() && s != "0" && !s.eq_ignore_ascii_case("false")
+    })
+    .unwrap_or(false)
+}
+
+/// Whether the remote tombstone purge job may run. Default **OFF** — landing this
+/// code changes no production behavior until an operator sets
+/// `LUMEN_SYNC_TOMBSTONE_PURGE`. While off, tombstones simply accumulate (safe,
+/// storage-cost-only — today's behavior).
+pub(crate) fn tombstone_purge_enabled() -> bool {
+    tombstone_purge_flag_enabled(std::env::var("LUMEN_SYNC_TOMBSTONE_PURGE").ok().as_deref())
+}
+
+/// Pure purge decision for one tombstone. `deleted_at` is the tombstone's own
+/// timestamp (the moment the row became a tombstone). `devices` are the actor's
+/// active (non-removed) device heartbeats. `now` is the current epoch-ms.
+///
+/// Purge iff either:
+/// - the tombstone is older than the 90-day TTL (`now - deleted_at >= TTL`), or
+/// - every device seen within 30 days *before* the delete has since synced
+///   strictly past it (`last_seen_at > deleted_at`). Devices last seen more than
+///   30 days before the delete are treated as abandoned and never block. Zero
+///   relevant devices ⇒ vacuously purgeable (nothing active can resurrect it).
+///
+/// Strict `>` throughout: a heartbeat exactly equal to `deleted_at` has not
+/// observed the delete and still blocks the purge.
+pub(crate) fn tombstone_purge_decision(
+    deleted_at: i64,
+    devices: &[DeviceHeartbeat],
+    now: i64,
+) -> bool {
+    if now.saturating_sub(deleted_at) >= TOMBSTONE_PURGE_TTL_MS {
+        return true;
+    }
+    let active_window_start = deleted_at.saturating_sub(TOMBSTONE_ACTIVE_DEVICE_WINDOW_MS);
+    devices
+        .iter()
+        .filter(|d| d.last_seen_at > active_window_start)
+        .all(|d| d.last_seen_at > deleted_at)
+}
+
 fn recording_encrypted_path_for_cloud(path: &Option<String>) -> Option<String> {
     path.as_ref().and_then(|p| {
         std::path::Path::new(p)
@@ -2325,6 +2400,147 @@ pub fn try_delete_remote_meeting_scope_best_effort(meeting_id: &str) {
     }
 }
 
+/// Loads the actor's active (`removed_at IS NULL`) device heartbeats from Turso —
+/// the safety gate for [`tombstone_purge_decision`]. Scoped to the actor (plus
+/// legacy empty-`user_id` rows), matching the sync pull predicate.
+pub async fn fetch_active_device_heartbeats_remote(
+    conn: &libsql::Connection,
+    scope_user_id: &str,
+) -> Result<Vec<DeviceHeartbeat>, String> {
+    let sql = "SELECT last_seen_at FROM device \
+               WHERE removed_at IS NULL \
+                 AND (?1 = '' OR user_id = ?2 OR TRIM(COALESCE(user_id, '')) = '')";
+    let mut rows = with_remote_timeout(
+        "tombstone purge: device heartbeats",
+        conn.query(sql, libsql::params![scope_user_id, scope_user_id]),
+    )
+    .await?;
+    let mut out = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .await
+        .map_err(|e| format!("libsql device heartbeat row: {e}"))?
+    {
+        out.push(DeviceHeartbeat {
+            last_seen_at: row.get(0).map_err(|e| format!("{e}"))?,
+        });
+    }
+    Ok(out)
+}
+
+/// Loads tombstoned meetings (`deleted_at IS NOT NULL`) for the actor from Turso,
+/// as `(meeting_id, deleted_at)`.
+pub async fn fetch_tombstoned_meetings_remote(
+    conn: &libsql::Connection,
+    scope_user_id: &str,
+) -> Result<Vec<(String, i64)>, String> {
+    let sql = "SELECT id, deleted_at FROM meeting \
+               WHERE deleted_at IS NOT NULL \
+                 AND (?1 = '' OR user_id = ?2 OR TRIM(COALESCE(user_id, '')) = '')";
+    let mut rows = with_remote_timeout(
+        "tombstone purge: tombstoned meetings",
+        conn.query(sql, libsql::params![scope_user_id, scope_user_id]),
+    )
+    .await?;
+    let mut out = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .await
+        .map_err(|e| format!("libsql tombstoned meeting row: {e}"))?
+    {
+        let id: String = row.get(0).map_err(|e| format!("{e}"))?;
+        let deleted_at: i64 = row.get(1).map_err(|e| format!("{e}"))?;
+        out.push((id, deleted_at));
+    }
+    Ok(out)
+}
+
+/// Runs one remote tombstone-purge pass: load the actor's active-device heartbeats
+/// and tombstoned meetings once, then hard-delete — via the existing FK-safe
+/// [`delete_meeting_scope_remote`] — each tombstone whose [`tombstone_purge_decision`]
+/// passes. Returns the number of meetings purged.
+///
+/// Scope is the meeting subtree (the dominant tombstone volume: transcripts,
+/// recordings, summaries). Non-meeting tombstones (`voice_profile`,
+/// `user_preferences`, `summary_custom_template`, …) are a documented follow-up;
+/// biometric voiceprint tables are erased by LUM-0057's crypto-shred, not this job.
+/// Reusing `delete_meeting_scope_remote` is safe against a read→delete race because
+/// delete-beats-edit is the shipped precedence, so a tombstone every active device
+/// has already observed cannot be resurrected before we hard-delete it.
+pub async fn purge_remote_tombstones(
+    url: &str,
+    token: &str,
+    scope_user_id: &str,
+    now_ms: i64,
+) -> Result<usize, String> {
+    with_remote_timeout("turso tombstone purge (connect+scan+delete)", async {
+        let db = libsql::Builder::new_remote(url.to_string(), token.to_string())
+            .build()
+            .await
+            .map_err(|e| format!("libsql build: {e}"))?;
+        let conn = db.connect().map_err(|e| format!("libsql connect: {e}"))?;
+
+        let devices: Vec<DeviceHeartbeat> =
+            fetch_active_device_heartbeats_remote(&conn, scope_user_id).await?;
+        let tombstones: Vec<(String, i64)> =
+            fetch_tombstoned_meetings_remote(&conn, scope_user_id).await?;
+
+        let mut purged = 0usize;
+        for (meeting_id, deleted_at) in tombstones {
+            if tombstone_purge_decision(deleted_at, &devices, now_ms) {
+                delete_meeting_scope_remote(&conn, &meeting_id).await?;
+                purged += 1;
+            }
+        }
+        // Pin the async block's `Result` type so the generic `with_remote_timeout`
+        // wrapper does not leave inference open (an unpinned block makes the `for`
+        // loop's `IntoIterator` resolution spiral through objc2's `&Retained`
+        // blanket impls — rustc E0275).
+        Ok::<usize, String>(purged)
+    })
+    .await
+}
+
+/// Best-effort remote tombstone purge (LUM-0086). No-op unless
+/// `LUMEN_SYNC_TOMBSTONE_PURGE` is set. Fire-and-forget on its own OS thread with a
+/// current-thread runtime — never nest `block_on` on a Tokio worker
+/// (STATUS_STACK_OVERFLOW on Windows) — and detached (no join) so a slow/flaky
+/// network purge never delays startup. Logs and swallows every error.
+pub fn try_purge_remote_tombstones_best_effort() {
+    if !tombstone_purge_enabled() {
+        return;
+    }
+    let Some((url, tok)) = remote_credentials() else {
+        return;
+    };
+    let scope_user_id = crate::sync::cloud_sync_actor_user_id();
+    let now = crate::db::now_ms();
+    let spawn = std::thread::Builder::new()
+        .name("lumen-turso-tombstone-purge".to_string())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    log::warn!("Turso tombstone purge runtime: {e}");
+                    return;
+                }
+            };
+            match rt.block_on(purge_remote_tombstones(&url, &tok, &scope_user_id, now)) {
+                Ok(0) => {}
+                Ok(count) => {
+                    log::info!("Turso tombstone purge removed {count} tombstoned meeting(s)")
+                }
+                Err(e) => log::warn!("Turso tombstone purge failed (non-fatal): {e}"),
+            }
+        });
+    if let Err(e) = spawn {
+        log::warn!("Turso tombstone purge thread spawn failed: {e}");
+    }
+}
+
 pub async fn fetch_private_notes_changed_since_remote(
     conn: &libsql::Connection,
     scope_user_id: &str,
@@ -2410,6 +2626,125 @@ mod remote_credentials_tests {
     use super::remote_credentials;
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    // ---- LUM-0086: heartbeat-gated remote tombstone purge -----------------
+
+    const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+
+    fn hb(last_seen_at: i64) -> super::DeviceHeartbeat {
+        super::DeviceHeartbeat { last_seen_at }
+    }
+
+    #[test]
+    fn tombstone_purge_flag_defaults_off_and_parses_truthy() {
+        assert!(!super::tombstone_purge_flag_enabled(None));
+        assert!(!super::tombstone_purge_flag_enabled(Some("")));
+        assert!(!super::tombstone_purge_flag_enabled(Some("   ")));
+        assert!(!super::tombstone_purge_flag_enabled(Some("0")));
+        assert!(!super::tombstone_purge_flag_enabled(Some("false")));
+        assert!(!super::tombstone_purge_flag_enabled(Some("FALSE")));
+        assert!(super::tombstone_purge_flag_enabled(Some("1")));
+        assert!(super::tombstone_purge_flag_enabled(Some("true")));
+        assert!(super::tombstone_purge_flag_enabled(Some("on")));
+    }
+
+    #[test]
+    fn tombstone_purge_enabled_reads_env_default_off() {
+        let _g = ENV_LOCK.lock().expect("env test lock");
+        std::env::remove_var("LUMEN_SYNC_TOMBSTONE_PURGE");
+        assert!(!super::tombstone_purge_enabled());
+        std::env::set_var("LUMEN_SYNC_TOMBSTONE_PURGE", "1");
+        assert!(super::tombstone_purge_enabled());
+        std::env::remove_var("LUMEN_SYNC_TOMBSTONE_PURGE");
+    }
+
+    #[test]
+    fn tombstone_blocked_while_active_device_predates_delete() {
+        // Design test #5 / AC regression: a device active within the 30-day window
+        // but last seen BEFORE the delete has not observed it — must block the purge,
+        // else it would resurrect the row on that device's next pull.
+        let deleted_at = 1_000_000_000;
+        let devices = [hb(deleted_at - 5 * DAY_MS)];
+        let now = deleted_at + DAY_MS; // well under the 90-day TTL
+        assert!(!super::tombstone_purge_decision(deleted_at, &devices, now));
+    }
+
+    #[test]
+    fn tombstone_purges_when_all_active_devices_seen_after_delete() {
+        let deleted_at = 1_000_000_000;
+        let devices = [hb(deleted_at + 60 * 60 * 1000), hb(deleted_at + 2 * DAY_MS)];
+        let now = deleted_at + 3 * DAY_MS;
+        assert!(super::tombstone_purge_decision(deleted_at, &devices, now));
+    }
+
+    #[test]
+    fn tombstone_ttl_forces_purge_despite_stale_device() {
+        // A device that predates the delete would normally block, but the 90-day TTL
+        // wins unconditionally for abandoned/never-returning devices.
+        let deleted_at = 1_000_000_000;
+        let devices = [hb(deleted_at - DAY_MS)];
+        let now = deleted_at + 91 * DAY_MS;
+        assert!(super::tombstone_purge_decision(deleted_at, &devices, now));
+    }
+
+    #[test]
+    fn tombstone_ignores_devices_abandoned_before_window() {
+        // A device last seen > 30 days before the delete is abandoned and never blocks.
+        let deleted_at = 1_000_000_000;
+        let devices = [hb(deleted_at - 40 * DAY_MS)];
+        let now = deleted_at + DAY_MS;
+        assert!(super::tombstone_purge_decision(deleted_at, &devices, now));
+    }
+
+    #[test]
+    fn tombstone_no_devices_purges_vacuously() {
+        let deleted_at = 1_000_000_000;
+        let now = deleted_at + DAY_MS;
+        assert!(super::tombstone_purge_decision(deleted_at, &[], now));
+    }
+
+    #[test]
+    fn tombstone_heartbeat_equal_to_delete_still_blocks() {
+        // Strict `>`: a heartbeat exactly at the delete instant has not observed it.
+        let deleted_at = 1_000_000_000;
+        let devices = [hb(deleted_at)];
+        let now = deleted_at + DAY_MS;
+        assert!(!super::tombstone_purge_decision(deleted_at, &devices, now));
+    }
+
+    #[test]
+    fn tombstone_one_stale_active_device_blocks_the_batch() {
+        // Mixed: one synced past, one active-but-not-synced ⇒ blocked.
+        let deleted_at = 1_000_000_000;
+        let devices = [hb(deleted_at + DAY_MS), hb(deleted_at - DAY_MS)];
+        let now = deleted_at + 2 * DAY_MS;
+        assert!(!super::tombstone_purge_decision(deleted_at, &devices, now));
+    }
+
+    #[test]
+    fn tombstone_synced_device_plus_abandoned_device_purges() {
+        // Mixed: one synced past, one abandoned (outside window, ignored) ⇒ purge.
+        let deleted_at = 1_000_000_000;
+        let devices = [hb(deleted_at + DAY_MS), hb(deleted_at - 40 * DAY_MS)];
+        let now = deleted_at + 2 * DAY_MS;
+        assert!(super::tombstone_purge_decision(deleted_at, &devices, now));
+    }
+
+    #[test]
+    fn tombstone_ttl_boundary_is_inclusive() {
+        let deleted_at = 1_000_000_000;
+        let devices = [hb(deleted_at - DAY_MS)]; // would block if not for the TTL
+                                                 // Exactly 90 days ⇒ purge (>=).
+        let at_ttl = deleted_at + super::TOMBSTONE_PURGE_TTL_MS;
+        assert!(super::tombstone_purge_decision(
+            deleted_at, &devices, at_ttl
+        ));
+        // One ms under 90 days ⇒ still blocked by the stale device.
+        let under_ttl = deleted_at + super::TOMBSTONE_PURGE_TTL_MS - 1;
+        assert!(!super::tombstone_purge_decision(
+            deleted_at, &devices, under_ttl
+        ));
+    }
 
     #[test]
     fn prefers_lumen_cloud_sync_auth_token_over_supabase_access_jwt() {
