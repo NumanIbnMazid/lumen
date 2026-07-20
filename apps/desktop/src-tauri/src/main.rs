@@ -350,6 +350,11 @@ fn main() {
 
             if cloud_library_sync_enabled(isolated_debug_replay) {
                 crate::sync::push_tick::spawn_background_worker(db.clone());
+                // LUM-0086: best-effort remote tombstone purge. No-op unless
+                // `LUMEN_SYNC_TOMBSTONE_PURGE` is set; detached so it never delays
+                // launch. Runs after the local 30-day Trash purge above has enqueued
+                // any freshly-tombstoned remote rows.
+                crate::sync::turso::try_purge_remote_tombstones_best_effort();
             } else {
                 log::info!(
                     "[lumen] debug live replay: cloud library sync disabled; control-plane entitlement and usage remain enabled"
