@@ -35,6 +35,14 @@ function parseActionBullets(bodyLines: string[]): string[] {
 
 const ACTIONS_HEADING = new Set(['actions', 'action items', 'action item', 'next steps']);
 
+function isTemplateActionSection(title: string): boolean {
+  // Only the canonical generic Actions block is duplicated by the structured
+  // `actionItems` array. Purpose-specific sections such as Commitments,
+  // Experiments, or Mutual next steps carry template-specific meaning and
+  // must remain in the document.
+  return title.trim().toLocaleLowerCase() === 'actions';
+}
+
 /** True when plain text matches the fixed "Actions" section heading (`## Actions` block). */
 export function isSpecialActionsHeadingText(lowerTrimmed: string): boolean {
   return ACTIONS_HEADING.has(lowerTrimmed);
@@ -63,23 +71,24 @@ export function buildDocumentMarkdown(summary: {
   sections: SummarySectionInput[];
   actionItems: string[];
 }): string {
-  const hasGroups = summary.sections.some((s) => (s.group ?? '').trim().length > 0);
+  const sections = summary.sections.filter((section) => !isTemplateActionSection(section.title));
+  const hasGroups = sections.some((s) => (s.group ?? '').trim().length > 0);
 
   let middle = '';
   if (!hasGroups) {
     const parts: string[] = [];
-    for (const s of summary.sections) {
+    for (const s of sections) {
       parts.push(`## ${s.title}\n\n${s.content}`);
     }
     middle = parts.join('\n\n');
   } else {
     const chunks: string[] = [RECAP_LAYOUT_GROUPED_MARKER];
     let i = 0;
-    while (i < summary.sections.length) {
-      const g = (summary.sections[i]?.group ?? '').trim() || 'General';
+    while (i < sections.length) {
+      const g = (sections[i]?.group ?? '').trim() || 'General';
       chunks.push(`## ${g}`);
-      while (i < summary.sections.length) {
-        const s = summary.sections[i];
+      while (i < sections.length) {
+        const s = sections[i];
         if (!s) break;
         const sg = (s.group ?? '').trim() || 'General';
         if (sg !== g) break;

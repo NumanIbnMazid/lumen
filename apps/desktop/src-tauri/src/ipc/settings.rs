@@ -605,12 +605,12 @@ fn prefs_user_id() -> String {
 
 pub(crate) fn merge_settings_from_db(db: &crate::db::DbHandle, mut s: Settings) -> Settings {
     let uid = prefs_user_id();
-    let _ = db.purge_non_personal_summary_templates_once();
     let _ = db.migrate_summary_templates_from_settings_if_empty(&s);
     if uid != LOCAL_PREFS_USER_ID {
         let _ = db.migrate_local_summary_templates_to_user(&uid);
     }
     let _ = db.migrate_default_edit_overrides_to_bare_ids();
+    let _ = db.purge_non_personal_summary_templates_once();
     let enqueue_seed = uid != LOCAL_PREFS_USER_ID;
     let _ = db.seed_default_recap_templates_for_user(&uid, enqueue_seed);
     let db_authoritative = db.summary_templates_db_authority().unwrap_or(false);
@@ -728,7 +728,7 @@ pub fn apply_remote_user_preferences_pulled_row(
 }
 
 fn default_summary_template() -> String {
-    "meeting".to_string()
+    "smart_recap".to_string()
 }
 fn default_summary_output_language() -> String {
     "en".to_string()

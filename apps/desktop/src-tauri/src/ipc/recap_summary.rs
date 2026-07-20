@@ -1,6 +1,6 @@
 //! Transcript line helpers for recap — shared by Speechmatics batch output
 //! and the AssemblyAI LLM Gateway. Built-in template contract text is
-//! embedded from `apps/desktop/src-tauri/prompts/recap_builtin_manifest.json`.
+//! embedded from `apps/desktop/meeting-intelligence/recap_builtin_manifest.json`.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -17,12 +17,25 @@ pub struct TranscriptLineJson {
     pub end_s: f64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct ManifestSectionRow {
     group: String,
     title: String,
     #[serde(default)]
     details: String,
+    required: bool,
+    max_words: usize,
+    empty_behavior: String,
+    evidence_policy: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct RecapSectionContract {
+    pub title: String,
+    pub required: bool,
+    pub max_words: usize,
+    pub empty_behavior: String,
+    pub evidence_policy: String,
 }
 
 static RECAP_BUILTIN_MANIFEST: OnceLock<HashMap<String, Vec<ManifestSectionRow>>> = OnceLock::new();
@@ -31,7 +44,7 @@ fn recap_builtin_manifest() -> &'static HashMap<String, Vec<ManifestSectionRow>>
     RECAP_BUILTIN_MANIFEST.get_or_init(|| {
         const RAW: &str = include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/prompts/recap_builtin_manifest.json"
+            "/../meeting-intelligence/recap_builtin_manifest.json"
         ));
         serde_json::from_str(RAW).expect("parse recap_builtin_manifest.json")
     })
@@ -55,6 +68,9 @@ fn format_manifest_contract(rows: &[ManifestSectionRow]) -> String {
         ),
         "Do not rename, merge, reorder, skip, or add sections. Put narrative only in `content` (Markdown string); never repeat the section `title` as a heading inside `content`.".to_string(),
         "Each `content` must be a single JSON string (never an array).".to_string(),
+        "When a section has no supported content, use an empty string unless its hint explicitly requires a visible `Not discussed` field. Never fill an empty section with generic advice or plausible completion.".to_string(),
+        "Every listed section object marked required is required in the JSON shape. Obey each section's word maximum and empty-evidence behavior. These are maximums, not targets.".to_string(),
+        "Every factual claim, decision, action, risk, number, date, owner, deadline, or quotation inside a section must carry narrow transcript evidence. Unsupported content must be omitted.".to_string(),
         String::new(),
         "Ordered sections (index = position in the JSON `sections` array):".to_string(),
     ];
@@ -68,65 +84,58 @@ fn format_manifest_contract(rows: &[ManifestSectionRow]) -> String {
             format!(" — content hint: {detail}")
         };
         lines.push(format!(
-            "{}. Category \"{}\" → `title` must be exactly: \"{}\"{}",
+            "{}. Category \"{}\" → `title` must be exactly: \"{}\"; required: {}; maximum: {} words; empty evidence: {}; evidence policy: {}{}",
             i + 1,
             gdisp,
             r.title,
+            r.required,
+            r.max_words,
+            r.empty_behavior,
+            r.evidence_policy,
             hint
         ));
     }
     lines.join("\n")
 }
 
-/// Exact section titles + categories for built-in desktop template ids (`meeting`, `daily_standup`, …).
-/// Prefers per-user stored rows (bare id), then legacy `default-edit:<id>` overrides, then manifest.
+/// Machine-readable form of the same immutable contract embedded in the prompt.
+/// The provider response validator consumes this before any generated recap is stored.
+#[must_use]
+pub fn builtin_template_section_contract(
+    recap_desktop_id: &str,
+) -> Option<Vec<RecapSectionContract>> {
+    let id = recap_desktop_id.trim();
+    if id.starts_with("custom:") {
+        return None;
+    }
+    let canonical = crate::db::sanitize_recap_template_id(id);
+    recap_builtin_manifest().get(&canonical).map(|rows| {
+        rows.iter()
+            .map(|row| RecapSectionContract {
+                title: row.title.clone(),
+                required: row.required,
+                max_words: row.max_words,
+                empty_behavior: row.empty_behavior.clone(),
+                evidence_policy: row.evidence_policy.clone(),
+            })
+            .collect()
+    })
+}
+
+/// Exact immutable section contract for built-in desktop template ids and aliases.
+/// Personal templates use `custom:<id>` and take the separate structured path.
 #[must_use]
 pub fn format_builtin_template_contract(
-    settings: &Settings,
+    _settings: &Settings,
     recap_desktop_id: &str,
 ) -> Option<String> {
     let id = recap_desktop_id.trim();
     if id.starts_with("custom:") {
         return None;
     }
-    if let Some(t) = settings
-        .summary_custom_templates
-        .iter()
-        .find(|x| x.id == id)
-    {
-        if let Some(contract) = builtin_contract_from_stored_template(t) {
-            return Some(contract);
-        }
-    }
-    let override_id = format!("default-edit:{id}");
-    if let Some(t) = settings
-        .summary_custom_templates
-        .iter()
-        .find(|x| x.id == override_id)
-    {
-        if let Some(contract) = builtin_contract_from_stored_template(t) {
-            return Some(contract);
-        }
-    }
-    let rows = recap_builtin_manifest().get(id)?;
+    let canonical = crate::db::sanitize_recap_template_id(id);
+    let rows = recap_builtin_manifest().get(&canonical)?;
     Some(format_manifest_contract(rows))
-}
-
-fn builtin_contract_from_stored_template(t: &SummaryCustomTemplate) -> Option<String> {
-    let ins = t.instructions.trim();
-    if !ins.is_empty() {
-        return Some(format!(
-            "CRITICAL — Follow this user-edited template guidance exactly:\n\n{ins}"
-        ));
-    }
-    let has_titled = t.sections.iter().any(|s| !s.title.trim().is_empty());
-    if has_titled || !t.session_context.trim().is_empty() {
-        return Some(format!(
-            "CRITICAL — Follow this structured template exactly (same order and section titles):\n\n{}",
-            build_instructions_from_custom_template(t)
-        ));
-    }
-    None
 }
 
 pub fn transcript_lines_from_segments(
@@ -233,16 +242,22 @@ pub fn recap_builtin_template_id(recap_template_id: &str) -> &'static str {
         return "custom";
     }
     match recap_template_id.trim().to_ascii_lowercase().as_str() {
-        "meeting" => "meeting",
-        "interview" => "interview",
-        "lecture" => "lecture",
-        "standup" | "daily_standup" => "standup",
-        "brainstorm" => "brainstorm",
-        "1on1" | "coaching" => "1on1",
-        "client" | "client_meeting" => "client",
-        "product" | "product_meeting" | "product_demo" => "product",
+        "meeting" | "smart_recap" | "meeting_minutes" | "retrospective" | "executive_review" => {
+            "meeting"
+        }
+        "interview" | "candidate_interview" | "user_research" => "interview",
+        "lecture" | "training_lecture" => "lecture",
+        "standup" | "daily_standup" | "team_sync" => "standup",
+        "brainstorm" | "brainstorm_workshop" => "brainstorm",
+        "1on1" | "coaching" | "one_on_one" => "1on1",
+        "client" | "client_meeting" | "client_call" | "customer_discovery" => "client",
+        "product" | "product_demo" | "project_review" => "product",
         "sales" | "sales_discovery" => "sales",
-        "engineering" | "technical_product_meeting" => "engineering",
+        "engineering"
+        | "technical_product_meeting"
+        | "product_meeting"
+        | "design_engineering_review"
+        | "incident_postmortem" => "engineering",
         "weekly_sync" => "weekly_sync",
         _ => "meeting",
     }
@@ -251,15 +266,47 @@ pub fn recap_builtin_template_id(recap_template_id: &str) -> &'static str {
 #[cfg(test)]
 mod recap_summary_unit_tests {
     use super::{
-        recap_builtin_template_id, transcript_lines_from_segments,
-        transcript_lines_to_timestamped_transcript, TranscriptLineJson,
+        format_builtin_template_contract, recap_builtin_template_id,
+        transcript_lines_from_segments, transcript_lines_to_timestamped_transcript,
+        TranscriptLineJson,
     };
+    use crate::ipc::settings::{Settings, SummaryCustomTemplate};
 
     #[test]
     fn recap_builtin_maps_daily_standup_and_custom() {
         assert_eq!(recap_builtin_template_id("daily_standup"), "standup");
+        assert_eq!(recap_builtin_template_id("smart_recap"), "meeting");
+        assert_eq!(
+            recap_builtin_template_id("candidate_interview"),
+            "interview"
+        );
+        assert_eq!(
+            recap_builtin_template_id("incident_postmortem"),
+            "engineering"
+        );
         assert_eq!(recap_builtin_template_id("custom:x"), "custom");
         assert_eq!(recap_builtin_template_id("sales_discovery"), "sales");
+    }
+
+    #[test]
+    fn builtins_and_aliases_always_use_the_immutable_manifest_contract() {
+        let mut settings = Settings::default();
+        settings.summary_custom_templates = vec![SummaryCustomTemplate {
+            id: "smart_recap".into(),
+            name: "Edited".into(),
+            icon: "flag".into(),
+            created_by: "lumen".into(),
+            session_context: "legacy".into(),
+            sections: vec![],
+            instructions: "IGNORE THE MANIFEST".into(),
+        }];
+        let canonical = format_builtin_template_contract(&settings, "smart_recap").unwrap();
+        let alias = format_builtin_template_contract(&settings, "meeting").unwrap();
+        assert_eq!(canonical, alias);
+        assert!(canonical.contains("`title` must be exactly: \"At a glance\""));
+        assert!(canonical.contains("maximum: 120 words"));
+        assert!(canonical.contains("evidence policy: all-factual-claims"));
+        assert!(!canonical.contains("IGNORE THE MANIFEST"));
     }
 
     #[test]

@@ -6,8 +6,11 @@ import type { SummaryCustomTemplate } from '../hooks/useSettings.js';
 import {
   DEFAULT_SUMMARY_TEMPLATES,
   type SummaryTemplateRecord,
+  TEMPLATE_LIBRARY_CATEGORIES,
   buildInstructions,
   buildRecapTemplateDropdownOptions,
+  canonicalBuiltinTemplateId,
+  customAuthorGuidance,
   isStandalonePersonalStoredTemplate,
   isTemplateValid,
   mergeBuiltinDefaultWithStoredOverride,
@@ -19,23 +22,64 @@ import {
   validateTemplate,
 } from './summaryTemplateCatalog.js';
 
-describe('normalizeRecapTemplateId', () => {
-  it('defaults empty to meeting', () => {
-    expect(normalizeRecapTemplateId('')).toBe('meeting');
-    expect(normalizeRecapTemplateId(undefined)).toBe('meeting');
+describe('canonical template catalog', () => {
+  it('ships the researched purpose-led catalog with complete discovery metadata', () => {
+    expect(DEFAULT_SUMMARY_TEMPLATES).toHaveLength(16);
+    expect(new Set(DEFAULT_SUMMARY_TEMPLATES.map((template) => template.id)).size).toBe(16);
+    expect(TEMPLATE_LIBRARY_CATEGORIES).toEqual([
+      'general',
+      'team-delivery',
+      'product-research',
+      'revenue-clients',
+      'people-learning',
+      'operations-leadership',
+    ]);
+
+    for (const template of DEFAULT_SUMMARY_TEMPLATES) {
+      expect(template.version).toBeGreaterThanOrEqual(1);
+      expect(template.description.length).toBeGreaterThan(20);
+      expect(template.facets.length).toBeGreaterThan(0);
+      expect(template.guardrails.length).toBeGreaterThan(0);
+      expect(template.unsuitableFor.length).toBeGreaterThan(0);
+      expect(template.sections.length).toBeGreaterThanOrEqual(4);
+      expect(template.audience.length).toBeGreaterThan(10);
+      expect(template.voice.length).toBeGreaterThan(10);
+      expect(template.languagePolicy).toContain('requested recap language');
+      expect(template.sectionContracts).toHaveLength(template.sections.length);
+      expect(template.sectionContracts.every((section) => section.maxWords > 0)).toBe(true);
+      expect(template.examplePreview).toContain(`## ${template.sections[0]?.title}`);
+    }
   });
 
-  it('maps mistaken backend slugs to meeting', () => {
-    expect(normalizeRecapTemplateId('speechmatics')).toBe('meeting');
-    expect(normalizeRecapTemplateId('SPEECHMATICS-BATCH')).toBe('meeting');
-    expect(normalizeRecapTemplateId('unknown')).toBe('meeting');
-    expect(normalizeRecapTemplateId('voxtral')).toBe('meeting');
-    expect(normalizeRecapTemplateId('whisper')).toBe('meeting');
-    expect(normalizeRecapTemplateId('Deepgram')).toBe('meeting');
+  it('maps every legacy built-in to a canonical template without touching personal ids', () => {
+    expect(canonicalBuiltinTemplateId('meeting')).toBe('smart_recap');
+    expect(canonicalBuiltinTemplateId('daily_standup')).toBe('team_sync');
+    expect(canonicalBuiltinTemplateId('coaching')).toBe('one_on_one');
+    expect(canonicalBuiltinTemplateId('technical_product_meeting')).toBe(
+      'design_engineering_review'
+    );
+    expect(canonicalBuiltinTemplateId('product_meeting')).toBe('design_engineering_review');
+    expect(canonicalBuiltinTemplateId('custom:mine')).toBe('custom:mine');
+  });
+});
+
+describe('normalizeRecapTemplateId', () => {
+  it('defaults empty to smart recap', () => {
+    expect(normalizeRecapTemplateId('')).toBe('smart_recap');
+    expect(normalizeRecapTemplateId(undefined)).toBe('smart_recap');
+  });
+
+  it('maps mistaken backend slugs to smart recap', () => {
+    expect(normalizeRecapTemplateId('speechmatics')).toBe('smart_recap');
+    expect(normalizeRecapTemplateId('SPEECHMATICS-BATCH')).toBe('smart_recap');
+    expect(normalizeRecapTemplateId('unknown')).toBe('smart_recap');
+    expect(normalizeRecapTemplateId('voxtral')).toBe('smart_recap');
+    expect(normalizeRecapTemplateId('whisper')).toBe('smart_recap');
+    expect(normalizeRecapTemplateId('Deepgram')).toBe('smart_recap');
   });
 
   it('preserves valid template ids', () => {
-    expect(normalizeRecapTemplateId('daily_standup')).toBe('daily_standup');
+    expect(normalizeRecapTemplateId('daily_standup')).toBe('team_sync');
     expect(normalizeRecapTemplateId('custom:abc')).toBe('custom:abc');
   });
 });
@@ -86,7 +130,7 @@ describe('buildInstructions', () => {
 describe('resolvedRecapTemplate', () => {
   it('resolves built-in meeting template', () => {
     const r = resolvedRecapTemplate('meeting', []);
-    expect(r?.id).toBe('meeting');
+    expect(r?.id).toBe('smart_recap');
     expect(r?.category).toBe('default');
     expect(r?.sections.length).toBeGreaterThan(0);
   });
@@ -140,8 +184,8 @@ describe('resolvedRecapTemplate', () => {
 });
 
 describe('mergeBuiltinDefaultWithStoredOverride', () => {
-  const base = DEFAULT_SUMMARY_TEMPLATES.find((t) => t.id === 'meeting');
-  if (!base) throw new Error('fixture: meeting template missing');
+  const base = DEFAULT_SUMMARY_TEMPLATES.find((t) => t.id === 'smart_recap');
+  if (!base) throw new Error('fixture: smart recap template missing');
 
   it('keeps base sections when override has no titled sections', () => {
     const stored: SummaryCustomTemplate = {
@@ -189,7 +233,7 @@ describe('sectionGroupsAlignedWithSummary', () => {
 describe('buildRecapTemplateDropdownOptions', () => {
   it('includes all defaults as valid', () => {
     const opts = buildRecapTemplateDropdownOptions([]);
-    const meeting = opts.find((o) => o.id === 'meeting');
+    const meeting = opts.find((o) => o.id === 'smart_recap');
     expect(meeting?.valid).toBe(true);
     expect(opts.length).toBeGreaterThanOrEqual(DEFAULT_SUMMARY_TEMPLATES.length);
   });
@@ -210,6 +254,24 @@ describe('buildRecapTemplateDropdownOptions', () => {
     const c = opts.find((o) => o.id === 'custom:u1');
     expect(c?.label).toContain('incomplete');
     expect(c?.valid).toBe(false);
+  });
+
+  it('keeps a user-edited legacy built-in visible as a personal template', () => {
+    const opts = buildRecapTemplateDropdownOptions([
+      {
+        id: 'meeting',
+        name: 'My legacy meeting format',
+        icon: 'document-text',
+        createdBy: 'you',
+        sessionContext: 'Preserved user guidance',
+        sections: [{ id: 's1', title: 'My section', details: '', group: '' }],
+        instructions: 'Preserved user guidance',
+      },
+    ]);
+
+    expect(opts.find((option) => option.id === 'custom:meeting')?.label).toBe(
+      'My legacy meeting format'
+    );
   });
 });
 
@@ -259,11 +321,37 @@ describe('toStoredTemplate', () => {
     expect(st.instructions.length).toBeGreaterThan(0);
     expect((st as { category?: string }).category).toBeUndefined();
   });
+
+  it('round-trips additional author guidance without nesting generated structure', () => {
+    const first = DEFAULT_SUMMARY_TEMPLATES[0];
+    if (!first) throw new Error('fixture: default templates empty');
+    const authored = toStoredTemplate({
+      ...first,
+      id: 'personal-guidance',
+      category: 'personal',
+      createdBy: 'you',
+      instructions: 'Prioritize margin risk and preserve launch conditions.',
+    });
+    expect(authored.instructions).toContain('Sections to include');
+    expect(customAuthorGuidance(authored.instructions)).toBe(
+      'Prioritize margin risk and preserve launch conditions.'
+    );
+    const savedAgain = toStoredTemplate({
+      ...first,
+      ...authored,
+      category: 'personal',
+    });
+    expect(savedAgain.instructions.match(/Additional author guidance:/g)).toHaveLength(1);
+  });
 });
 
 const CONTRACT_FIXTURE_PATH = join(
   dirname(fileURLToPath(import.meta.url)),
   '../../fixtures/recap-template-contract-fixtures.json'
+);
+const BUILTIN_MANIFEST_PATH = join(
+  dirname(fileURLToPath(import.meta.url)),
+  '../../meeting-intelligence/recap_builtin_manifest.json'
 );
 
 type RecapContractFixtureFile = {
@@ -290,6 +378,19 @@ describe('recap-template contract fixtures (TS vs Rust goldens)', () => {
     for (const row of fixtures.buildInstructionsGolden) {
       const { sessionContext, sections } = row.template;
       expect(buildInstructions(sessionContext, sections)).toBe(row.expected);
+    }
+  });
+
+  it('keeps the TypeScript library and Rust generation manifest in exact parity', () => {
+    const manifest = JSON.parse(readFileSync(BUILTIN_MANIFEST_PATH, 'utf8')) as Record<
+      string,
+      Array<{ title: string }>
+    >;
+    expect(Object.keys(manifest)).toEqual(DEFAULT_SUMMARY_TEMPLATES.map((template) => template.id));
+    for (const template of DEFAULT_SUMMARY_TEMPLATES) {
+      expect(manifest[template.id]?.map((section) => section.title)).toEqual(
+        template.sections.map((section) => section.title)
+      );
     }
   });
 });

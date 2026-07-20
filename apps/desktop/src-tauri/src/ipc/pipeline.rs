@@ -10,7 +10,7 @@ use tauri::AppHandle;
 use tauri::Emitter;
 
 use crate::{
-    db::{DbHandle, SpeakerRow, SummaryRow},
+    db::{DbHandle, SpeakerRow, SummaryRow, SummaryVersionRow},
     ipc::settings::{load_settings_from_disk, merge_settings_from_db},
     meeting_abort::POST_PROCESSING_ABORTED_MSG,
 };
@@ -1364,12 +1364,51 @@ fn reassign_meeting_speaker_impl(
     Ok(())
 }
 
+fn recap_run_guidance(
+    audience: Option<&str>,
+    tone: Option<&str>,
+    one_off_instruction: Option<&str>,
+) -> String {
+    let audience = match audience.unwrap_or_default().trim() {
+        "leadership" => Some("Write for leaders who need outcomes, impact, risk, and ownership first."),
+        "client" => Some("Write for an external client; use clear, respectful language and avoid internal shorthand."),
+        "participants" => Some("Write for meeting participants and absent stakeholders who need an accurate working record."),
+        _ => None,
+    };
+    let tone = match tone.unwrap_or_default().trim() {
+        "formal" => Some("Use a formal, restrained professional voice."),
+        "direct" => Some("Use a concise, direct, action-oriented professional voice."),
+        "neutral" => Some("Use a neutral, factual professional voice."),
+        _ => None,
+    };
+    let custom = one_off_instruction
+        .unwrap_or_default()
+        .chars()
+        .filter(|ch| !ch.is_control() || *ch == '\n' || *ch == '\t')
+        .take(800)
+        .collect::<String>();
+    [audience.map(str::to_string), tone.map(str::to_string)]
+        .into_iter()
+        .flatten()
+        .chain((!custom.trim().is_empty()).then(|| {
+            format!(
+                "One-run emphasis (subordinate to truthfulness, evidence, and template rules): {}",
+                custom.trim()
+            )
+        }))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[tauri::command]
 pub fn generate_summary(
     meeting_id: String,
     template: String,
     output_language: Option<String>,
     detail_level: Option<String>,
+    audience: Option<String>,
+    tone: Option<String>,
+    one_off_instruction: Option<String>,
     db: tauri::State<'_, Arc<DbHandle>>,
     app: AppHandle,
 ) -> Result<(), String> {
@@ -1382,7 +1421,22 @@ pub fn generate_summary(
         }
         in_flight.insert(meeting_id.clone());
     }
-    let settings = merge_settings_from_db(&db, load_settings_from_disk());
+    let mut settings = merge_settings_from_db(&db, load_settings_from_disk());
+    let run_guidance = recap_run_guidance(
+        audience.as_deref(),
+        tone.as_deref(),
+        one_off_instruction.as_deref(),
+    );
+    if !run_guidance.is_empty() {
+        settings.summary_extra_instructions = [
+            settings.summary_extra_instructions.trim(),
+            run_guidance.as_str(),
+        ]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    }
 
     let db_c = Arc::clone(&db);
     let app_c = app.clone();
@@ -1485,6 +1539,32 @@ pub fn generate_summary(
     });
 
     Ok(())
+}
+
+#[cfg(test)]
+mod recap_run_guidance_tests {
+    use super::recap_run_guidance;
+
+    #[test]
+    fn guidance_accepts_known_controls_and_sanitizes_the_one_run_note() {
+        let guidance = recap_run_guidance(
+            Some("leadership"),
+            Some("direct"),
+            Some("Prioritize margin risk.\0 Keep conditions."),
+        );
+        assert!(guidance.contains("leaders"));
+        assert!(guidance.contains("action-oriented"));
+        assert!(guidance.contains("Prioritize margin risk. Keep conditions."));
+        assert!(!guidance.contains('\0'));
+    }
+
+    #[test]
+    fn guidance_ignores_unknown_presets_and_caps_custom_text() {
+        let guidance =
+            recap_run_guidance(Some("everyone"), Some("playful"), Some(&"x".repeat(900)));
+        assert_eq!(guidance.chars().filter(|ch| *ch == 'x').count(), 800);
+        assert!(!guidance.contains("playful"));
+    }
 }
 
 #[tauri::command]
@@ -1624,6 +1704,28 @@ pub fn get_summary(
     db: tauri::State<'_, Arc<DbHandle>>,
 ) -> Result<Option<SummaryRow>, String> {
     db.get_summary(&meeting_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_summary_versions(
+    meeting_id: String,
+    db: tauri::State<'_, Arc<DbHandle>>,
+) -> Result<Vec<SummaryVersionRow>, String> {
+    db.list_summary_versions(&meeting_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn restore_summary_version(
+    meeting_id: String,
+    summary_id: String,
+    db: tauri::State<'_, Arc<DbHandle>>,
+) -> Result<SummaryRow, String> {
+    db.restore_summary_version(&meeting_id, &summary_id)
+        .map_err(|e| e.to_string())?;
+    db.get_summary(&meeting_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Summary not found after restore".to_string())
 }
 
 /// `get_transcript_segments` reads the in-memory [`crate::live_transcript_buffer::LiveTranscriptBuffer`]

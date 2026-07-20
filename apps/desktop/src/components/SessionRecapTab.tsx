@@ -27,6 +27,7 @@ import { buildDocumentMarkdown } from '../lib/summaryMarkdown.js';
 import {
   isTemplateValid,
   normalizeRecapTemplateId,
+  resolvedRecapTemplate,
   sectionGroupsAlignedWithSummary,
 } from '../lib/summaryTemplateCatalog.js';
 import { stripTimestampCitations } from '../lib/summaryTimestampCitations.js';
@@ -46,6 +47,16 @@ import { SummaryTemplateManagerModal } from './SummaryTemplateManagerModal.js';
  */
 const SHOW_CITATIONS_STORAGE_KEY = 'lumen.recap.showCitations';
 
+type SummaryVersion = {
+  id: string;
+  template: string;
+  outputLanguage?: string | undefined;
+  detailLevel?: string | undefined;
+  provider: string;
+  model?: string | undefined;
+  createdAt: number;
+};
+
 function readShowCitationsPref(): boolean {
   try {
     return globalThis.localStorage?.getItem(SHOW_CITATIONS_STORAGE_KEY) === 'true';
@@ -63,18 +74,18 @@ function writeShowCitationsPref(enabled: boolean): void {
   }
 }
 
-const LANG_OPTIONS: { code: string; label: string; flag: string }[] = [
-  { code: 'en', label: 'English', flag: '🇬🇧' },
-  { code: 'es', label: 'Español', flag: '🇪🇸' },
-  { code: 'fr', label: 'Français', flag: '🇫🇷' },
-  { code: 'de', label: 'Deutsch', flag: '🇩🇪' },
-  { code: 'bn', label: 'বাংলা', flag: '🇧🇩' },
-  { code: 'hi', label: 'हिन्दी', flag: '🇮🇳' },
-  { code: 'ja', label: '日本語', flag: '🇯🇵' },
-  { code: 'zh', label: '中文', flag: '🇨🇳' },
-  { code: 'pt', label: 'Português', flag: '🇵🇹' },
-  { code: 'ar', label: 'العربية', flag: '🇸🇦' },
-  { code: 'ru', label: 'Русский', flag: '🇷🇺' },
+const LANG_OPTIONS: { code: string; label: string }[] = [
+  { code: 'en', label: 'English' },
+  { code: 'es', label: 'Español' },
+  { code: 'fr', label: 'Français' },
+  { code: 'de', label: 'Deutsch' },
+  { code: 'bn', label: 'বাংলা' },
+  { code: 'hi', label: 'हिन्दी' },
+  { code: 'ja', label: '日本語' },
+  { code: 'zh', label: '中文' },
+  { code: 'pt', label: 'Português' },
+  { code: 'ar', label: 'العربية' },
+  { code: 'ru', label: 'Русский' },
 ];
 
 function normalizeSummaryPayload(row: SummaryPayload | null): SummaryPayload | null {
@@ -252,9 +263,19 @@ function SessionRecapTabInner({
   const [phase, setPhase] = useState<Phase>('idle');
   const [error, setError] = useState<string | null>(null);
   const [regenBusy, setRegenBusy] = useState(false);
-  const [sessionTemplate, setSessionTemplate] = useState('meeting');
+  const [sessionTemplate, setSessionTemplate] = useState('smart_recap');
   const [sessionLanguage, setSessionLanguage] = useState('en');
   const [sessionDetailLevel, setSessionDetailLevel] = useState('standard');
+  const [sessionAudience, setSessionAudience] = useState('participants');
+  const [sessionTone, setSessionTone] = useState('neutral');
+  const [oneOffInstruction, setOneOffInstruction] = useState('');
+  const [showTuneControls, setShowTuneControls] = useState(false);
+  const [comparisonBaseline, setComparisonBaseline] = useState<SummaryPayload | null>(null);
+  const [mergePreviousSections, setMergePreviousSections] = useState<Record<string, boolean>>({});
+  const [mergePreviousActions, setMergePreviousActions] = useState(false);
+  const [versions, setVersions] = useState<SummaryVersion[]>([]);
+  const [showVersionHistory, setShowVersionHistory] = useState(false);
+  const [restoringVersionId, setRestoringVersionId] = useState<string | null>(null);
   const [templateModalOpen, setTemplateModalOpen] = useState(false);
   const [templateModalCreate, setTemplateModalCreate] = useState(false);
   const editorMdRef = useRef<SummaryMarkdownEditorHandle>(null);
@@ -289,11 +310,18 @@ function SessionRecapTabInner({
       const silent = opts?.silent === true;
       if (!silent) setLoading(true);
       try {
-        const row = await invoke<SummaryPayload | null>('get_summary', {
-          meeting_id: meetingId,
-          meetingId,
-        });
+        const [row, versionRows] = await Promise.all([
+          invoke<SummaryPayload | null>('get_summary', {
+            meeting_id: meetingId,
+            meetingId,
+          }),
+          invoke<SummaryVersion[]>('list_summary_versions', {
+            meeting_id: meetingId,
+            meetingId,
+          }),
+        ]);
         setSummary(normalizeSummaryPayload(row ?? null));
+        setVersions(Array.isArray(versionRows) ? versionRows : []);
         if (!silent) setError(null);
 
         const stored = readPipelineState(meetingId);
@@ -527,6 +555,9 @@ function SessionRecapTabInner({
     // state mutation or the invoke. A second click in the same tick fails here.
     if (!regenLatchRef.current.claim()) return;
     localConfigDirtyRef.current = true;
+    setComparisonBaseline(summary);
+    setMergePreviousSections({});
+    setMergePreviousActions(false);
     generationBaselineCreatedAtRef.current = summary?.createdAt ?? null;
     setRegenBusy(true);
     setError(null);
@@ -542,6 +573,10 @@ function SessionRecapTabInner({
         outputLanguage: sessionLanguage,
         detail_level: sessionDetailLevel,
         detailLevel: sessionDetailLevel,
+        audience: sessionAudience,
+        tone: sessionTone,
+        one_off_instruction: oneOffInstruction,
+        oneOffInstruction,
       });
     } catch (e) {
       clearPipelineState(meetingId);
@@ -557,6 +592,80 @@ function SessionRecapTabInner({
     // via `phase === 'summarizing'`.
     setRegenBusy(false);
     regenLatchRef.current.release();
+  };
+
+  const restoreVersion = async (version: SummaryVersion) => {
+    if (restoringVersionId || version.id === summary?.id) return;
+    setRestoringVersionId(version.id);
+    setError(null);
+    try {
+      const row = await invoke<SummaryPayload>('restore_summary_version', {
+        meeting_id: meetingId,
+        meetingId,
+        summary_id: version.id,
+        summaryId: version.id,
+      });
+      setSummary(normalizeSummaryPayload(row));
+      setComparisonBaseline(null);
+      setMergePreviousSections({});
+      setMergePreviousActions(false);
+      setShowVersionHistory(false);
+      await load({ silent: true });
+    } catch (e) {
+      presentAppError(e);
+      setError(typeof e === 'string' && e ? e : 'Could not restore this recap version.');
+    } finally {
+      setRestoringVersionId(null);
+    }
+  };
+
+  const keepGeneratedVersion = () => {
+    setComparisonBaseline(null);
+    setMergePreviousSections({});
+    setMergePreviousActions(false);
+  };
+
+  const saveMergedVersion = async () => {
+    if (!summary || !comparisonBaseline || restoringVersionId) return;
+    setRestoringVersionId(comparisonBaseline.id);
+    setError(null);
+    try {
+      const restored = await invoke<SummaryPayload>('restore_summary_version', {
+        meeting_id: meetingId,
+        meetingId,
+        summary_id: comparisonBaseline.id,
+        summaryId: comparisonBaseline.id,
+      });
+      const previousByTitle = new Map(
+        comparisonBaseline.sections.map((section) => [section.title, section])
+      );
+      const sections = summary.sections.map((section) => {
+        const previous = previousByTitle.get(section.title);
+        return {
+          title: section.title,
+          content:
+            mergePreviousSections[section.title] && previous ? previous.content : section.content,
+        };
+      });
+      const merged = await invoke<SummaryPayload>('sync_summary_document', {
+        meeting_id: meetingId,
+        meetingId,
+        summary_id: restored.id,
+        summaryId: restored.id,
+        title: summary.title,
+        sections,
+        action_items: mergePreviousActions ? comparisonBaseline.actionItems : summary.actionItems,
+        actionItems: mergePreviousActions ? comparisonBaseline.actionItems : summary.actionItems,
+      });
+      setSummary(normalizeSummaryPayload(merged));
+      keepGeneratedVersion();
+      await load({ silent: true });
+    } catch (error) {
+      presentAppError(error);
+      setError('Could not save the merged recap. Both source versions remain in History.');
+    } finally {
+      setRestoringVersionId(null);
+    }
   };
 
   const setSummaryLanguage = async (code: string) => {
@@ -589,6 +698,9 @@ function SessionRecapTabInner({
     hydratedMeetingIdRef.current = null;
     localConfigDirtyRef.current = false;
     generationBaselineCreatedAtRef.current = null;
+    setComparisonBaseline(null);
+    setMergePreviousSections({});
+    setMergePreviousActions(false);
   }, []);
 
   useEffect(() => {
@@ -597,12 +709,12 @@ function SessionRecapTabInner({
     if (hydratedMeetingIdRef.current === meetingId) return;
     if (summaryId) {
       hydratedMeetingIdRef.current = meetingId;
-      setSessionTemplate(summaryTemplateValue || settings.summaryTemplate || 'meeting');
+      setSessionTemplate(summaryTemplateValue || settings.summaryTemplate || 'smart_recap');
       setSessionLanguage(summaryOutputLanguageValue || settings.summaryOutputLanguage || 'en');
       setSessionDetailLevel(summaryDetailLevelValue || settings.summaryDetailLevel || 'standard');
       return;
     }
-    setSessionTemplate(settings.summaryTemplate || 'meeting');
+    setSessionTemplate(settings.summaryTemplate || 'smart_recap');
     setSessionLanguage(settings.summaryOutputLanguage || 'en');
     setSessionDetailLevel(settings.summaryDetailLevel || 'standard');
   }, [
@@ -616,9 +728,13 @@ function SessionRecapTabInner({
 
   const showProgress = phase === 'diarizing' || phase === 'summarizing';
   const hasSummary = Boolean(summary);
-  const actionLabel = hasSummary ? 'Regenerate' : isLive ? 'Generate draft' : 'Generate recap';
+  const actionLabel = hasSummary
+    ? 'Generate new version'
+    : isLive
+      ? 'Generate draft'
+      : 'Generate recap';
   const actionHint = hasSummary
-    ? 'Regenerate the recap using the recap controls above (same as this session’s saved configuration when you change them).'
+    ? 'Generate a new recap version with the selected template and tuning. The current recap stays visible until the new version completes.'
     : isLive
       ? 'Generate an initial recap draft from the transcript captured so far.'
       : 'Generate the first recap for this recording.';
@@ -695,6 +811,14 @@ function SessionRecapTabInner({
     });
   }, [summary, settings]);
 
+  const activeTemplateRecord = useMemo(
+    () =>
+      summary
+        ? resolvedRecapTemplate(summary.template, settings?.summaryCustomTemplates ?? [])
+        : null,
+    [summary, settings]
+  );
+
   if (loading && !summary && !showProgress) {
     return (
       <div className="glass rounded-2xl p-10 text-center">
@@ -725,31 +849,33 @@ function SessionRecapTabInner({
         className="flex flex-wrap items-center gap-2 rounded-2xl border px-3 py-2"
         style={{ borderColor: 'var(--lumen-glass-border)', background: 'var(--lumen-glass-fill)' }}
       >
-        <label
-          className="flex items-center gap-1.5 text-xs"
-          style={{ color: 'var(--lumen-text-secondary)' }}
-          title={`Recap language applies when you tap ${actionLabel}.`}
-        >
-          <span>Recap language</span>
-          <select
-            className="glass-input rounded-lg px-2 py-1.5 text-xs outline-none"
-            style={{ color: 'var(--lumen-text-primary)' }}
-            value={sessionLanguage}
-            onChange={(e) => void setSummaryLanguage(e.target.value)}
-            disabled={summaryPipelineBusy || !settings}
+        {showTuneControls ? (
+          <label
+            className="flex items-center gap-1.5 text-xs"
+            style={{ color: 'var(--lumen-text-secondary)' }}
+            title={`Recap language applies when you tap ${actionLabel}.`}
           >
-            {LANG_OPTIONS.map((o) => (
-              <option key={o.code} value={o.code}>
-                {o.flag} {o.label}
-              </option>
-            ))}
-          </select>
-        </label>
+            <span>Recap language</span>
+            <select
+              className="glass-input min-h-11 rounded-lg px-2 text-xs outline-none"
+              style={{ color: 'var(--lumen-text-primary)' }}
+              value={sessionLanguage}
+              onChange={(e) => void setSummaryLanguage(e.target.value)}
+              disabled={summaryPipelineBusy || !settings}
+            >
+              {LANG_OPTIONS.map((o) => (
+                <option key={o.code} value={o.code}>
+                  {o.label}
+                </option>
+              ))}
+            </select>
+          </label>
+        ) : null}
         <div
           className="flex items-center gap-1.5 text-xs"
           style={{ color: 'var(--lumen-text-secondary)' }}
         >
-          <span>Recap template</span>
+          <span>Template</span>
           {settings ? (
             <RecapTemplatePicker
               variant="session"
@@ -764,23 +890,38 @@ function SessionRecapTabInner({
             />
           ) : null}
         </div>
-        <label
-          className="flex items-center gap-1.5 text-xs"
-          style={{ color: 'var(--lumen-text-secondary)' }}
+        <button
+          type="button"
+          className="lumen-interactive-hover min-h-11 rounded-lg px-3 text-xs font-medium"
+          style={{
+            color: showTuneControls ? 'var(--lumen-accent-from)' : 'var(--lumen-text-secondary)',
+            background: showTuneControls ? 'var(--lumen-status-info-bg)' : 'transparent',
+            border: '1px solid var(--lumen-glass-border)',
+          }}
+          aria-expanded={showTuneControls}
+          onClick={() => setShowTuneControls((visible) => !visible)}
         >
-          Recap length
-          <select
-            className="glass-input rounded-lg px-2 py-1.5 text-xs outline-none"
-            style={{ color: 'var(--lumen-text-primary)' }}
-            value={sessionDetailLevel}
-            onChange={(e) => void setDetailLevel(e.target.value)}
-            disabled={summaryPipelineBusy || !settings}
+          Tune this recap
+        </button>
+        {showTuneControls ? (
+          <label
+            className="flex items-center gap-1.5 text-xs"
+            style={{ color: 'var(--lumen-text-secondary)' }}
           >
-            <option value="concise">Concise</option>
-            <option value="standard">Standard</option>
-            <option value="detailed">Detailed</option>
-          </select>
-        </label>
+            Recap length
+            <select
+              className="glass-input min-h-11 rounded-lg px-2 text-xs outline-none"
+              style={{ color: 'var(--lumen-text-primary)' }}
+              value={sessionDetailLevel}
+              onChange={(e) => void setDetailLevel(e.target.value)}
+              disabled={summaryPipelineBusy || !settings}
+            >
+              <option value="concise">Concise</option>
+              <option value="standard">Standard</option>
+              <option value="detailed">Detailed</option>
+            </select>
+          </label>
+        ) : null}
         <button
           type="button"
           onClick={() => setShowCitations((v) => !v)}
@@ -788,7 +929,7 @@ function SessionRecapTabInner({
           aria-pressed={showCitations}
           aria-label={showCitations ? 'Hide timestamp badges' : 'Show timestamp badges'}
           title={showCitations ? 'Hide timestamps' : 'Show timestamps'}
-          className="lumen-interactive-hover ml-auto inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium disabled:opacity-40"
+          className="lumen-interactive-hover ml-auto inline-flex min-h-11 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs font-medium disabled:opacity-40"
           style={{
             color: showCitations
               ? 'var(--lumen-accent-from, var(--lumen-text-primary))'
@@ -830,14 +971,33 @@ function SessionRecapTabInner({
           )}
           {showCitations ? 'Hide timestamps' : 'Show timestamps'}
         </button>
+        {versions.length > 1 ? (
+          <button
+            type="button"
+            className="lumen-interactive-hover inline-flex min-h-11 items-center justify-center rounded-lg px-3 text-xs font-medium"
+            style={{
+              color: showVersionHistory
+                ? 'var(--lumen-status-info-text)'
+                : 'var(--lumen-text-secondary)',
+              background: showVersionHistory ? 'var(--lumen-status-info-bg)' : 'transparent',
+              border: '1px solid var(--lumen-glass-border)',
+            }}
+            aria-expanded={showVersionHistory}
+            onClick={() => setShowVersionHistory((visible) => !visible)}
+          >
+            History ({versions.length})
+          </button>
+        ) : null}
         <button
           type="button"
           onClick={() => void copyAll()}
           disabled={summaryPipelineBusy || !summary}
           aria-label={copyAllConfirmed ? 'Copied to clipboard' : 'Copy full recap as Markdown'}
-          className="lumen-interactive-hover inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-40"
+          className="lumen-interactive-hover inline-flex min-h-11 items-center justify-center gap-1.5 rounded-lg px-3 text-xs font-medium disabled:opacity-40"
           style={{
-            color: copyAllConfirmed ? 'rgb(167 243 208)' : 'var(--lumen-text-secondary)',
+            color: copyAllConfirmed
+              ? 'var(--lumen-status-success-text)'
+              : 'var(--lumen-text-secondary)',
           }}
         >
           {copyAllConfirmed ? (
@@ -872,11 +1032,11 @@ function SessionRecapTabInner({
                 : 'Generating recap…'
               : actionHint
           }
-          className="rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors disabled:opacity-50 disabled:pointer-events-none"
+          className="min-h-11 rounded-lg px-3 text-xs font-semibold transition-colors disabled:opacity-50 disabled:pointer-events-none"
           style={{
-            background: 'rgb(79 70 229 / 0.22)',
-            color: 'var(--lumen-text-primary)',
-            border: '1px solid rgb(79 70 229 / 0.34)',
+            background: 'var(--lumen-status-info-bg)',
+            color: 'var(--lumen-status-info-text)',
+            border: '1px solid var(--lumen-status-info-border)',
           }}
         >
           {summaryPipelineBusy
@@ -886,6 +1046,279 @@ function SessionRecapTabInner({
             : actionLabel}
         </button>
       </div>
+
+      {showTuneControls ? (
+        <section
+          className="grid gap-3 rounded-2xl border p-4 sm:grid-cols-2 lg:grid-cols-[minmax(0,0.8fr)_minmax(0,0.8fr)_minmax(18rem,2fr)]"
+          style={{
+            borderColor: 'var(--lumen-glass-border)',
+            background: 'var(--lumen-glass-fill)',
+          }}
+          aria-label="Recap tuning controls"
+        >
+          <label className="text-xs" style={{ color: 'var(--lumen-text-secondary)' }}>
+            Primary reader
+            <select
+              className="glass-input mt-1 min-h-11 w-full rounded-lg px-3 text-sm outline-none"
+              value={sessionAudience}
+              onChange={(event) => setSessionAudience(event.target.value)}
+              disabled={summaryPipelineBusy}
+            >
+              <option value="participants">Participants & stakeholders</option>
+              <option value="leadership">Leadership</option>
+              <option value="client">External client</option>
+            </select>
+          </label>
+          <label className="text-xs" style={{ color: 'var(--lumen-text-secondary)' }}>
+            Voice
+            <select
+              className="glass-input mt-1 min-h-11 w-full rounded-lg px-3 text-sm outline-none"
+              value={sessionTone}
+              onChange={(event) => setSessionTone(event.target.value)}
+              disabled={summaryPipelineBusy}
+            >
+              <option value="neutral">Neutral & factual</option>
+              <option value="direct">Direct & action-oriented</option>
+              <option value="formal">Formal & restrained</option>
+            </select>
+          </label>
+          <label className="text-xs" style={{ color: 'var(--lumen-text-secondary)' }}>
+            One-run emphasis <span style={{ color: 'var(--lumen-text-muted)' }}>(optional)</span>
+            <input
+              className="glass-input mt-1 min-h-11 w-full rounded-lg px-3 text-sm outline-none"
+              value={oneOffInstruction}
+              maxLength={800}
+              placeholder="Example: lead with margin risk and preserve the launch condition"
+              onChange={(event) => setOneOffInstruction(event.target.value)}
+              disabled={summaryPipelineBusy}
+            />
+          </label>
+          <p
+            className="text-[11px] leading-5 sm:col-span-2 lg:col-span-3"
+            style={{ color: 'var(--lumen-text-muted)' }}
+          >
+            Reader, voice, and emphasis apply only to the next generation. Evidence and template
+            guardrails always take priority.
+          </p>
+        </section>
+      ) : null}
+
+      {comparisonBaseline && summary && comparisonBaseline.id !== summary.id ? (
+        <section
+          className="rounded-2xl border p-4"
+          style={{
+            borderColor: 'var(--lumen-status-info-border)',
+            background: 'var(--lumen-status-info-bg)',
+          }}
+          aria-label="Compare recap versions"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <p
+                className="text-xs font-semibold uppercase tracking-[0.1em]"
+                style={{ color: 'var(--lumen-status-info-text)' }}
+              >
+                New version ready · review before deciding
+              </p>
+              <h3
+                className="mt-1 text-base font-semibold"
+                style={{ color: 'var(--lumen-text-primary)' }}
+              >
+                Compare generated and previous content
+              </h3>
+              <p className="mt-1 text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
+                The previous version remains in History. Select previous sections to create a merged
+                latest version, or keep/restore either version unchanged.
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                className="lumen-interactive-hover min-h-11 rounded-lg px-3 text-xs"
+                style={{ color: 'var(--lumen-text-secondary)' }}
+                onClick={() =>
+                  void restoreVersion({
+                    id: comparisonBaseline.id,
+                    template: comparisonBaseline.template,
+                    outputLanguage: comparisonBaseline.outputLanguage ?? undefined,
+                    detailLevel: comparisonBaseline.detailLevel ?? undefined,
+                    provider: comparisonBaseline.provider,
+                    createdAt: comparisonBaseline.createdAt,
+                  })
+                }
+              >
+                Restore previous
+              </button>
+              <button
+                type="button"
+                className="lumen-interactive-hover min-h-11 rounded-lg px-3 text-xs font-medium"
+                style={{
+                  color: 'var(--lumen-status-info-text)',
+                  border: '1px solid var(--lumen-status-info-border)',
+                }}
+                onClick={keepGeneratedVersion}
+              >
+                Keep new version
+              </button>
+              <button
+                type="button"
+                className="min-h-11 rounded-lg px-3 text-xs font-semibold disabled:opacity-45"
+                style={{
+                  color: 'var(--lumen-status-info-text)',
+                  background: 'var(--lumen-glass-fill)',
+                  border: '1px solid var(--lumen-status-info-border)',
+                }}
+                disabled={restoringVersionId != null}
+                onClick={() => void saveMergedVersion()}
+              >
+                Save merged version
+              </button>
+            </div>
+          </div>
+          <div className="mt-4 space-y-3">
+            {summary.sections.map((generatedSection) => {
+              const previousSection = comparisonBaseline.sections.find(
+                (section) => section.title === generatedSection.title
+              );
+              return (
+                <div
+                  key={generatedSection.id}
+                  className="grid gap-3 rounded-xl border p-3 md:grid-cols-2"
+                  style={{ borderColor: 'var(--lumen-glass-border)' }}
+                >
+                  <div>
+                    <p
+                      className="text-xs font-semibold"
+                      style={{ color: 'var(--lumen-text-primary)' }}
+                    >
+                      New · {generatedSection.title}
+                    </p>
+                    <p
+                      className="mt-1 line-clamp-4 whitespace-pre-wrap text-xs leading-5"
+                      style={{ color: 'var(--lumen-text-secondary)' }}
+                    >
+                      {generatedSection.content || 'No supported content.'}
+                    </p>
+                  </div>
+                  <div>
+                    <div className="flex items-center justify-between gap-3">
+                      <p
+                        className="text-xs font-semibold"
+                        style={{ color: 'var(--lumen-text-primary)' }}
+                      >
+                        Previous · {generatedSection.title}
+                      </p>
+                      <label
+                        className="inline-flex min-h-11 items-center gap-2 text-xs"
+                        style={{ color: 'var(--lumen-text-secondary)' }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={mergePreviousSections[generatedSection.title] === true}
+                          disabled={!previousSection}
+                          onChange={(event) =>
+                            setMergePreviousSections((current) => ({
+                              ...current,
+                              [generatedSection.title]: event.target.checked,
+                            }))
+                          }
+                        />
+                        Use previous
+                      </label>
+                    </div>
+                    <p
+                      className="mt-1 line-clamp-4 whitespace-pre-wrap text-xs leading-5"
+                      style={{ color: 'var(--lumen-text-secondary)' }}
+                    >
+                      {previousSection?.content || 'No matching section in the previous template.'}
+                    </p>
+                  </div>
+                </div>
+              );
+            })}
+            <label
+              className="inline-flex min-h-11 items-center gap-2 text-xs"
+              style={{ color: 'var(--lumen-text-secondary)' }}
+            >
+              <input
+                type="checkbox"
+                checked={mergePreviousActions}
+                onChange={(event) => setMergePreviousActions(event.target.checked)}
+              />
+              Use the previous action list in the merged version
+            </label>
+          </div>
+        </section>
+      ) : null}
+
+      {showVersionHistory && versions.length > 1 ? (
+        <section
+          className="rounded-2xl border p-4"
+          style={{
+            borderColor: 'var(--lumen-glass-border)',
+            background: 'var(--lumen-glass-fill)',
+          }}
+          aria-label="Recap version history"
+        >
+          <div className="flex items-start justify-between gap-4">
+            <div>
+              <h3 className="text-sm font-semibold" style={{ color: 'var(--lumen-text-primary)' }}>
+                Recap history
+              </h3>
+              <p className="mt-1 text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
+                Restoring creates a new latest version. Nothing in this history is overwritten.
+              </p>
+            </div>
+            <button
+              type="button"
+              className="lumen-interactive-hover min-h-11 rounded-lg px-3 text-xs"
+              style={{ color: 'var(--lumen-text-secondary)' }}
+              onClick={() => setShowVersionHistory(false)}
+            >
+              Close
+            </button>
+          </div>
+          <ol className="mt-3 divide-y" style={{ borderColor: 'var(--lumen-glass-border)' }}>
+            {versions.map((version, index) => {
+              const template = resolvedRecapTemplate(
+                version.template,
+                settings?.summaryCustomTemplates ?? []
+              );
+              const current = version.id === summary?.id;
+              return (
+                <li key={version.id} className="flex flex-wrap items-center gap-3 py-3">
+                  <div className="min-w-0 flex-1">
+                    <p className="text-sm" style={{ color: 'var(--lumen-text-primary)' }}>
+                      {template?.name ?? 'Recap'}
+                      {current ? ' · Current' : index === 0 ? ' · Latest' : ''}
+                    </p>
+                    <p className="mt-1 text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
+                      {new Date(version.createdAt).toLocaleString()}
+                      {version.detailLevel ? ` · ${version.detailLevel}` : ''}
+                      {version.outputLanguage ? ` · ${version.outputLanguage.toUpperCase()}` : ''}
+                      {version.provider === 'restored' ? ' · Restored copy' : ''}
+                    </p>
+                  </div>
+                  {!current ? (
+                    <button
+                      type="button"
+                      className="lumen-interactive-hover min-h-11 rounded-lg px-3 text-xs font-medium disabled:opacity-50"
+                      style={{
+                        color: 'var(--lumen-status-info-text)',
+                        border: '1px solid var(--lumen-status-info-border)',
+                      }}
+                      disabled={restoringVersionId != null}
+                      onClick={() => void restoreVersion(version)}
+                    >
+                      {restoringVersionId === version.id ? 'Restoring…' : 'Restore as new'}
+                    </button>
+                  ) : null}
+                </li>
+              );
+            })}
+          </ol>
+        </section>
+      ) : null}
 
       {showProgress && (
         <output
@@ -973,14 +1406,34 @@ function SessionRecapTabInner({
             <div
               className="rounded-2xl border px-4 py-3 text-sm leading-relaxed"
               style={{
-                borderColor: 'rgb(251 191 36 / 0.35)',
-                background: 'rgb(251 191 36 / 0.08)',
-                color: 'rgb(254 240 200)',
+                borderColor: 'var(--lumen-status-warn-border)',
+                background: 'var(--lumen-status-warn-bg)',
+                color: 'var(--lumen-status-warn-text)',
               }}
             >
               <p>{summary.fallbackNotice}</p>
             </div>
           ) : null}
+          <div
+            className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl px-3 py-2 text-xs"
+            style={{
+              background: 'var(--lumen-glass-fill)',
+              border: '1px solid var(--lumen-glass-border)',
+              color: 'var(--lumen-text-muted)',
+            }}
+          >
+            <span style={{ color: 'var(--lumen-text-secondary)' }}>
+              {activeTemplateRecord?.name ?? 'Recap'}
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>Generated {new Date(summary.createdAt).toLocaleString()}</span>
+            <span aria-hidden="true">·</span>
+            <span>{showCitations ? 'Evidence visible' : 'Evidence hidden'}</span>
+            <span aria-hidden="true">·</span>
+            <span>
+              {versions.length > 1 ? `${versions.length} saved versions` : 'Version saved'}
+            </span>
+          </div>
           <div className="min-w-0">
             {!editorReady && recapMarkdownDoc ? (
               <div

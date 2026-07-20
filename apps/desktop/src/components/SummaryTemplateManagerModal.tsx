@@ -8,9 +8,10 @@ import {
   TEMPLATE_ICON_OPTIONS,
   type TemplateCategory,
   asTemplateRecord,
+  customAuthorGuidance,
   isStandalonePersonalStoredTemplate,
+  isUserEditedLegacyBuiltinTemplate,
   mergeBuiltinDefaultWithStoredOverride,
-  templateIconEmoji,
   toStoredTemplate,
   validateTemplate,
 } from '../lib/summaryTemplateCatalog.js';
@@ -32,29 +33,27 @@ type ImportPlan = {
 
 const DEFAULT_OVERRIDE_PREFIX = 'default-edit:';
 
-function defaultOverrideId(defaultTemplateId: string): string {
-  return `${DEFAULT_OVERRIDE_PREFIX}${defaultTemplateId}`;
-}
-
 function newTemplate(): SummaryTemplateRecord {
   const id = crypto.randomUUID();
-  return {
-    id,
-    name: 'Untitled template',
-    icon: 'document-text',
-    createdBy: 'you',
-    category: 'personal',
-    sessionContext: '',
-    sections: [
-      {
-        id: `${id}-s1`,
-        title: 'Section 1',
-        details: '',
-        group: '',
-      },
-    ],
-    instructions: '',
-  };
+  return asTemplateRecord(
+    {
+      id,
+      name: 'Untitled template',
+      icon: 'document-text',
+      createdBy: 'you',
+      sessionContext: '',
+      sections: [
+        {
+          id: `${id}-s1`,
+          title: 'Section 1',
+          details: '',
+          group: '',
+        },
+      ],
+      instructions: '',
+    },
+    'personal'
+  );
 }
 
 export function SummaryTemplateManagerModal({
@@ -67,6 +66,7 @@ export function SummaryTemplateManagerModal({
 }: Props) {
   const createModeConsumedRef = useRef(false);
   const [category, setCategory] = useState<TemplateCategory>('default');
+  const [templateSearch, setTemplateSearch] = useState('');
   const [selectedId, setSelectedId] = useState<string>('');
   const [draft, setDraft] = useState<SummaryTemplateRecord | null>(null);
   const [showIconPicker, setShowIconPicker] = useState(false);
@@ -86,6 +86,8 @@ export function SummaryTemplateManagerModal({
   const [validationMessage, setValidationMessage] = useState<string | null>(null);
   const [pendingImport, setPendingImport] = useState<ImportPlan | null>(null);
   const importInputRef = useRef<HTMLInputElement | null>(null);
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
   const sectionsListRef = useRef<HTMLDivElement | null>(null);
   const sectionTitleInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
 
@@ -119,7 +121,9 @@ export function SummaryTemplateManagerModal({
   const personalTemplates = useMemo(() => {
     const seenIds = new Set<string>();
     return settings.summaryCustomTemplates
-      .filter((t) => isStandalonePersonalStoredTemplate(t.id))
+      .filter(
+        (t) => isStandalonePersonalStoredTemplate(t.id) || isUserEditedLegacyBuiltinTemplate(t)
+      )
       .filter((t) => {
         const id = t.id.trim();
         if (seenIds.has(id)) return false;
@@ -133,10 +137,17 @@ export function SummaryTemplateManagerModal({
     () => [...defaultTemplates, ...personalTemplates],
     [defaultTemplates, personalTemplates]
   );
-  const visibleTemplates = useMemo(
-    () => allTemplates.filter((t) => t.category === category),
-    [allTemplates, category]
-  );
+  const visibleTemplates = useMemo(() => {
+    const query = templateSearch.trim().toLocaleLowerCase();
+    return allTemplates.filter((template) => {
+      if (template.category !== category) return false;
+      if (!query) return true;
+      return [template.name, template.description, template.intendedFor, ...template.facets]
+        .join(' ')
+        .toLocaleLowerCase()
+        .includes(query);
+    });
+  }, [allTemplates, category, templateSearch]);
 
   const reorderSections = useCallback((fromId: string, toId: string) => {
     if (fromId === toId) return;
@@ -183,6 +194,8 @@ export function SummaryTemplateManagerModal({
 
   useEffect(() => {
     if (!open) return;
+    if (startCreate && createModeConsumedRef.current && !draft) return;
+    if (draft?.id === selectedId) return;
     const tpl = visibleTemplates.find((x) => x.id === selectedId) ?? visibleTemplates[0];
     if (!tpl) return;
     setSelectedId(tpl.id);
@@ -192,7 +205,7 @@ export function SummaryTemplateManagerModal({
       }
       return { ...tpl };
     });
-  }, [visibleTemplates, selectedId, open]);
+  }, [visibleTemplates, selectedId, open, draft, startCreate]);
 
   useEffect(() => {
     if (open) return;
@@ -204,22 +217,52 @@ export function SummaryTemplateManagerModal({
   }, [open, stopDraggingSection]);
 
   useEffect(() => {
-    if (!open || !draft) return;
-    const timer = window.setTimeout(async () => {
-      const storedId = draft.id;
-      const legacyOverrideId = defaultOverrideId(draft.id);
-      const others = settings.summaryCustomTemplates.filter(
-        (t) => t.id !== storedId && t.id !== legacyOverrideId
+    if (!open) return;
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const dialog = dialogRef.current;
+    const focusableSelector =
+      'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+    const focusFirst = window.requestAnimationFrame(() => {
+      dialog?.querySelector<HTMLElement>(focusableSelector)?.focus();
+    });
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        onClose();
+        return;
+      }
+      if (event.key !== 'Tab' || !dialog) return;
+      const focusable = [...dialog.querySelectorAll<HTMLElement>(focusableSelector)].filter(
+        (element) => element.offsetParent !== null
       );
-      const next: SummaryCustomTemplate = {
-        ...toStoredTemplate(draft),
-        id: storedId,
-        createdBy: draft.category === 'default' ? 'lumen' : 'you',
-      };
-      await save({ ...settings, summaryCustomTemplates: [...others, next] });
-    }, 260);
-    return () => window.clearTimeout(timer);
-  }, [draft, open, save, settings]);
+      const first = focusable[0];
+      const last = focusable.at(-1);
+      if (!first || !last) return;
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.cancelAnimationFrame(focusFirst);
+      document.removeEventListener('keydown', onKeyDown);
+      const previous = previousFocusRef.current;
+      const previousIsUseful =
+        previous?.isConnected &&
+        previous !== document.body &&
+        previous !== document.documentElement;
+      if (previousIsUseful) previous.focus({ preventScroll: true });
+      else
+        document
+          .querySelector<HTMLElement>('[aria-label="Recap template"]')
+          ?.focus({ preventScroll: true });
+    };
+  }, [open, onClose]);
 
   useEffect(() => {
     if (!newSectionFocusId) return;
@@ -261,9 +304,19 @@ export function SummaryTemplateManagerModal({
   if (!open) return null;
   const portalTarget = document.body;
 
-  const selected = visibleTemplates.find((x) => x.id === selectedId) ?? null;
+  const selected =
+    draft?.id === selectedId ? draft : (visibleTemplates.find((x) => x.id === selectedId) ?? null);
   const isPersonal = selected?.category === 'personal';
   const editing = draft;
+  const persistedEditing = editing
+    ? (personalTemplates.find((template) => template.id === editing.id) ?? null)
+    : null;
+  const isDirty = Boolean(
+    editing?.category === 'personal' &&
+      (!persistedEditing ||
+        JSON.stringify(toStoredTemplate(editing)) !==
+          JSON.stringify(toStoredTemplate(persistedEditing)))
+  );
   const draggedSection =
     draggingSectionId && editing
       ? (editing.sections.find((s) => s.id === draggingSectionId) ?? null)
@@ -323,12 +376,64 @@ export function SummaryTemplateManagerModal({
   };
 
   const createTemplate = () => {
+    if (isDirty) {
+      setValidationMessage('Save or discard your current draft before creating another template.');
+      return;
+    }
     const tpl = newTemplate();
     setCategory('personal');
     setSelectedId(tpl.id);
     setDraft(tpl);
     setExpandedSections({});
     setValidationMessage(null);
+  };
+
+  const chooseTemplate = (template: SummaryTemplateRecord) => {
+    if (isDirty && template.id !== editing?.id) {
+      setValidationMessage('Save or discard your current draft before switching templates.');
+      return;
+    }
+    setSelectedId(template.id);
+    setDraft({ ...template });
+    setExpandedSections({});
+    setValidationMessage(null);
+  };
+
+  const saveDraft = async (): Promise<boolean> => {
+    if (!editing || editing.category !== 'personal') return true;
+    const next = { ...toStoredTemplate(editing), id: editing.id, createdBy: 'you' as const };
+    const errors = validateTemplate(next);
+    if (errors.length > 0) {
+      setValidationMessage(errors[0] ?? 'Template is incomplete.');
+      return false;
+    }
+    const duplicateName = settings.summaryCustomTemplates.some(
+      (template) =>
+        template.id !== editing.id &&
+        isStandalonePersonalStoredTemplate(template.id) &&
+        template.name.trim().toLocaleLowerCase() === editing.name.trim().toLocaleLowerCase()
+    );
+    if (duplicateName) {
+      setValidationMessage('Template title must be unique across Personal templates.');
+      return false;
+    }
+    const others = settings.summaryCustomTemplates.filter((template) => template.id !== editing.id);
+    await save({ ...settings, summaryCustomTemplates: [...others, next] });
+    setValidationMessage('Draft saved. It is now available on this device and in sync.');
+    return true;
+  };
+
+  const discardDraft = () => {
+    if (!editing || editing.category !== 'personal') return;
+    if (persistedEditing) {
+      setDraft({ ...persistedEditing });
+      setValidationMessage('Unsaved changes discarded.');
+      return;
+    }
+    const first = personalTemplates[0] ?? null;
+    setSelectedId(first?.id ?? '');
+    setDraft(first ? { ...first } : null);
+    setValidationMessage('Unsaved template discarded.');
   };
 
   const exportPersonalTemplates = () => {
@@ -439,7 +544,7 @@ export function SummaryTemplateManagerModal({
     if (!editing || editing.category !== 'personal') return;
     const nextCustoms = settings.summaryCustomTemplates.filter((t) => t.id !== editing.id);
     let nextTemplate = settings.summaryTemplate;
-    if (nextTemplate === `custom:${editing.id}`) nextTemplate = 'meeting';
+    if (nextTemplate === `custom:${editing.id}`) nextTemplate = 'smart_recap';
     await save({ ...settings, summaryCustomTemplates: nextCustoms, summaryTemplate: nextTemplate });
     setSelectedId('');
     setDraft(null);
@@ -498,6 +603,7 @@ export function SummaryTemplateManagerModal({
         setValidationMessage(errs[0] ?? 'Template is incomplete.');
         return;
       }
+      if (!(await saveDraft())) return;
       onApplyTemplate(`custom:${selected.id}`);
       onClose();
       return;
@@ -510,6 +616,8 @@ export function SummaryTemplateManagerModal({
 
   return createPortal(
     <dialog
+      ref={dialogRef}
+      open
       aria-modal="true"
       className="fixed inset-0 z-[2147483000] flex items-center justify-center border-0 bg-transparent p-3 sm:p-5"
       style={{ background: 'var(--lumen-modal-scrim, rgb(0 0 0 / 0.5))' }}
@@ -545,8 +653,18 @@ export function SummaryTemplateManagerModal({
                 <button
                   key={c}
                   type="button"
-                  onClick={() => setCategory(c)}
-                  className={`w-full rounded-lg px-3 py-2 text-left text-sm ${
+                  onClick={() => {
+                    if (isDirty && c !== category) {
+                      setValidationMessage(
+                        'Save or discard your current draft before switching libraries.'
+                      );
+                      return;
+                    }
+                    setCategory(c);
+                    setSelectedId('');
+                    setDraft(null);
+                  }}
+                  className={`min-h-11 w-full rounded-lg px-3 py-2 text-left text-sm ${
                     category === c ? '' : 'lumen-interactive-hover'
                   }`}
                   style={{
@@ -554,25 +672,25 @@ export function SummaryTemplateManagerModal({
                     backgroundColor: category === c ? 'var(--lumen-hover-surface)' : undefined,
                   }}
                 >
-                  {c === 'default' ? 'Default' : 'Personal'}
+                  {c === 'default' ? 'Lumen library' : 'Personal'}
                 </button>
               ))}
             </div>
             <button
               type="button"
               onClick={createTemplate}
-              className="mt-4 w-full rounded-lg border px-3 py-2 text-sm lumen-interactive-hover"
+              className="mt-4 min-h-11 w-full rounded-lg border px-3 py-2 text-sm lumen-interactive-hover"
               style={{
                 borderColor: 'var(--lumen-glass-border)',
                 color: 'var(--lumen-text-secondary)',
               }}
             >
-              + Create new
+              Create template
             </button>
             <button
               type="button"
               onClick={exportPersonalTemplates}
-              className="mt-2 w-full rounded-lg border px-3 py-2 text-sm lumen-interactive-hover"
+              className="mt-2 min-h-11 w-full rounded-lg border px-3 py-2 text-sm lumen-interactive-hover"
               style={{
                 borderColor: 'var(--lumen-glass-border)',
                 color: 'var(--lumen-text-secondary)',
@@ -583,7 +701,7 @@ export function SummaryTemplateManagerModal({
             <button
               type="button"
               onClick={() => importInputRef.current?.click()}
-              className="mt-2 w-full rounded-lg border px-3 py-2 text-sm lumen-interactive-hover"
+              className="mt-2 min-h-11 w-full rounded-lg border px-3 py-2 text-sm lumen-interactive-hover"
               style={{
                 borderColor: 'var(--lumen-glass-border)',
                 color: 'var(--lumen-text-secondary)',
@@ -618,7 +736,7 @@ export function SummaryTemplateManagerModal({
                   <button
                     type="button"
                     onClick={() => void confirmImportPlan()}
-                    className="rounded border px-2 py-1 lumen-interactive-hover"
+                    className="min-h-11 rounded border px-3 lumen-interactive-hover"
                     style={{
                       borderColor: 'var(--lumen-glass-border)',
                       color: 'var(--lumen-text-secondary)',
@@ -629,7 +747,7 @@ export function SummaryTemplateManagerModal({
                   <button
                     type="button"
                     onClick={() => setPendingImport(null)}
-                    className="rounded border px-2 py-1 lumen-interactive-hover"
+                    className="min-h-11 rounded border px-3 lumen-interactive-hover"
                     style={{
                       borderColor: 'var(--lumen-glass-border)',
                       color: 'var(--lumen-text-muted)',
@@ -648,15 +766,23 @@ export function SummaryTemplateManagerModal({
               style={{ borderColor: 'var(--lumen-glass-border)' }}
             >
               <p className="mb-2 text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
-                {category === 'default' ? `${APP_NAME} defaults` : 'Your templates'}
+                {category === 'default' ? 'Purpose-led templates' : 'Your templates'}
               </p>
+              <input
+                type="search"
+                className="glass-input mb-3 min-h-11 w-full rounded-xl px-3 text-sm"
+                placeholder="Search purpose or outcome…"
+                value={templateSearch}
+                onChange={(event) => setTemplateSearch(event.target.value)}
+                aria-label="Search templates"
+              />
               <div className="space-y-1 overflow-y-auto">
                 {visibleTemplates.map((t) => (
                   <button
                     key={t.id}
                     type="button"
-                    onClick={() => setSelectedId(t.id)}
-                    className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left ${
+                    onClick={() => chooseTemplate(t)}
+                    className={`flex min-h-14 w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left ${
                       selectedId === t.id ? '' : 'lumen-interactive-hover'
                     }`}
                     style={
@@ -665,12 +791,29 @@ export function SummaryTemplateManagerModal({
                         : undefined
                     }
                   >
-                    <span>{templateIconEmoji(t.icon)}</span>
                     <span
-                      className="truncate text-sm"
-                      style={{ color: 'var(--lumen-text-secondary)' }}
+                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-xs font-semibold"
+                      style={{
+                        background: 'color-mix(in srgb, var(--lumen-accent-from) 13%, transparent)',
+                        color: 'var(--lumen-accent-from)',
+                      }}
+                      aria-hidden="true"
                     >
-                      {t.name}
+                      {t.name.slice(0, 1).toLocaleUpperCase()}
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span
+                        className="block truncate text-sm font-medium"
+                        style={{ color: 'var(--lumen-text-secondary)' }}
+                      >
+                        {t.name}
+                      </span>
+                      <span
+                        className="mt-0.5 block truncate text-[11px]"
+                        style={{ color: 'var(--lumen-text-muted)' }}
+                      >
+                        {t.description}
+                      </span>
                     </span>
                   </button>
                 ))}
@@ -695,31 +838,56 @@ export function SummaryTemplateManagerModal({
                           <button
                             type="button"
                             onClick={() => void duplicateTemplate()}
-                            className="rounded-lg px-3 py-1.5 text-xs lumen-interactive-hover"
+                            className="min-h-11 rounded-lg px-3 text-xs lumen-interactive-hover"
                             style={{ color: 'var(--lumen-text-secondary)' }}
                           >
                             Duplicate
                           </button>
                           {isPersonal && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setDeleteTemplateCandidate({
-                                  id: editing.id,
-                                  title: editing.name.trim() || 'Untitled template',
-                                })
-                              }
-                              className="lumen-btn-danger rounded-lg px-3 py-1.5 text-xs font-medium"
-                            >
-                              Delete
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                onClick={discardDraft}
+                                disabled={!isDirty}
+                                className="min-h-11 rounded-lg px-3 text-xs lumen-interactive-hover disabled:opacity-40"
+                                style={{ color: 'var(--lumen-text-secondary)' }}
+                              >
+                                Discard draft
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void saveDraft()}
+                                disabled={!isDirty}
+                                className="min-h-11 rounded-lg px-3 text-xs font-medium disabled:opacity-40"
+                                style={{
+                                  color: 'var(--lumen-status-info-text)',
+                                  backgroundColor: 'var(--lumen-status-info-bg)',
+                                  border: '1px solid var(--lumen-status-info-border)',
+                                }}
+                              >
+                                Save draft
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setDeleteTemplateCandidate({
+                                    id: editing.id,
+                                    title: editing.name.trim() || 'Untitled template',
+                                  })
+                                }
+                                disabled={!persistedEditing}
+                                className="lumen-btn-danger min-h-11 rounded-lg px-3 text-xs font-medium disabled:opacity-40"
+                              >
+                                Delete
+                              </button>
+                            </>
                           )}
                         </>
                       )}
                       <button
                         type="button"
                         onClick={applySelected}
-                        className="rounded-lg px-3 py-1.5 text-xs font-medium"
+                        className="min-h-11 rounded-lg px-3 text-xs font-medium"
                         style={{
                           color: 'var(--lumen-status-info-text)',
                           backgroundColor: 'var(--lumen-status-info-bg)',
@@ -731,7 +899,7 @@ export function SummaryTemplateManagerModal({
                       <button
                         type="button"
                         onClick={onClose}
-                        className="lumen-interactive-hover rounded-lg px-3 py-1.5 text-xs"
+                        className="lumen-interactive-hover min-h-11 rounded-lg px-3 text-xs"
                         style={{ color: 'var(--lumen-text-secondary)' }}
                       >
                         Close
@@ -739,7 +907,7 @@ export function SummaryTemplateManagerModal({
                     </div>
                   </div>
 
-                  {editing ? (
+                  {editing && isPersonal ? (
                     <>
                       <label
                         className="block text-xs"
@@ -763,6 +931,66 @@ export function SummaryTemplateManagerModal({
                         </span>
                       </p>
 
+                      <div
+                        className="rounded-xl border p-3"
+                        style={{
+                          borderColor: isDirty
+                            ? 'var(--lumen-status-warn-border)'
+                            : 'var(--lumen-glass-border)',
+                          background: isDirty
+                            ? 'var(--lumen-status-warn-bg)'
+                            : 'var(--lumen-glass-fill)',
+                        }}
+                      >
+                        <div className="flex items-center justify-between gap-3">
+                          <p
+                            className="text-xs font-semibold"
+                            style={{ color: 'var(--lumen-text-primary)' }}
+                          >
+                            Live output preview
+                          </p>
+                          <span
+                            className="text-[10px] font-medium uppercase tracking-[0.08em]"
+                            style={{
+                              color: isDirty
+                                ? 'var(--lumen-status-warn-text)'
+                                : 'var(--lumen-text-muted)',
+                            }}
+                          >
+                            {isDirty
+                              ? persistedEditing
+                                ? 'Unsaved changes'
+                                : 'New draft'
+                              : 'Matches saved version'}
+                          </span>
+                        </div>
+                        <p
+                          className="mt-2 text-sm font-semibold"
+                          style={{ color: 'var(--lumen-text-primary)' }}
+                        >
+                          {editing.name.trim() || 'Untitled meeting recap'}
+                        </p>
+                        <div className="mt-2 space-y-2">
+                          {editing.sections.map((section) => (
+                            <div key={`preview-${section.id}`}>
+                              <p
+                                className="text-xs font-medium"
+                                style={{ color: 'var(--lumen-text-secondary)' }}
+                              >
+                                {section.title.trim() || 'Untitled section'}
+                              </p>
+                              <p
+                                className="text-[11px] leading-5"
+                                style={{ color: 'var(--lumen-text-muted)' }}
+                              >
+                                {section.details.trim() ||
+                                  'Evidence-grounded meeting content will appear here.'}
+                              </p>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+
                       <div>
                         <p
                           className="mb-1 text-xs"
@@ -773,13 +1001,13 @@ export function SummaryTemplateManagerModal({
                         <button
                           type="button"
                           onClick={() => setShowIconPicker((x) => !x)}
-                          className="rounded-lg border px-3 py-2 text-sm lumen-interactive-hover"
+                          className="min-h-11 rounded-lg border px-3 py-2 text-sm lumen-interactive-hover"
                           style={{
                             borderColor: 'var(--lumen-glass-border)',
                             color: 'var(--lumen-text-secondary)',
                           }}
                         >
-                          {templateIconEmoji(editing.icon)} Choose icon
+                          Choose icon
                         </button>
                         {showIconPicker && (
                           <div className="mt-2 grid grid-cols-10 gap-1 rounded-lg border p-2">
@@ -792,9 +1020,10 @@ export function SummaryTemplateManagerModal({
                                   updateDraft({ icon: ic.id });
                                   setShowIconPicker(false);
                                 }}
-                                className="rounded p-1.5 lumen-interactive-hover"
+                                className="min-h-11 min-w-11 rounded p-1.5 lumen-interactive-hover"
+                                aria-label={ic.label}
                               >
-                                {ic.emoji}
+                                <span aria-hidden="true">{ic.label.slice(0, 1)}</span>
                               </button>
                             ))}
                           </div>
@@ -816,6 +1045,22 @@ export function SummaryTemplateManagerModal({
                         />
                       </label>
 
+                      <label
+                        className="block text-xs"
+                        style={{ color: 'var(--lumen-text-secondary)' }}
+                      >
+                        Additional generation guidance
+                        <textarea
+                          className="glass-input mt-1 min-h-[88px] w-full rounded-lg px-3 py-2 text-sm"
+                          value={customAuthorGuidance(editing.instructions)}
+                          placeholder="Describe the audience, tone, evidence rules, and what this recap must prioritize."
+                          onChange={(e) => {
+                            setValidationMessage(null);
+                            updateDraft({ instructions: e.target.value });
+                          }}
+                        />
+                      </label>
+
                       <div>
                         <div className="mb-2 flex items-center justify-between">
                           <div>
@@ -829,7 +1074,7 @@ export function SummaryTemplateManagerModal({
                           <button
                             type="button"
                             onClick={addSection}
-                            className="rounded-lg border px-2 py-1 text-xs lumen-interactive-hover"
+                            className="min-h-11 rounded-lg border px-3 text-xs lumen-interactive-hover"
                             style={{
                               borderColor: 'var(--lumen-glass-border)',
                               color: 'var(--lumen-text-secondary)',
@@ -868,7 +1113,7 @@ export function SummaryTemplateManagerModal({
                                         startDraggingSection(s.id);
                                         e.preventDefault();
                                       }}
-                                      className={`cursor-grab rounded border px-1.5 py-0.5 text-[11px] font-semibold ${
+                                      className={`min-h-11 min-w-11 cursor-grab rounded border px-1.5 text-[11px] font-semibold ${
                                         draggingSectionId === s.id ? '' : 'lumen-interactive-hover'
                                       }`}
                                       style={{
@@ -892,7 +1137,7 @@ export function SummaryTemplateManagerModal({
                                     </button>
                                     <button
                                       type="button"
-                                      className="rounded p-1 text-[10px] leading-none lumen-interactive-hover disabled:opacity-35 disabled:hover:bg-transparent"
+                                      className="min-h-11 min-w-11 rounded p-1 text-xs leading-none lumen-interactive-hover disabled:opacity-35 disabled:hover:bg-transparent"
                                       style={{ color: 'var(--lumen-text-secondary)' }}
                                       onClick={() => moveSection(s.id, 'up')}
                                       aria-label="Move section up"
@@ -903,7 +1148,7 @@ export function SummaryTemplateManagerModal({
                                     </button>
                                     <button
                                       type="button"
-                                      className="rounded p-1 text-[10px] leading-none lumen-interactive-hover disabled:opacity-35 disabled:hover:bg-transparent"
+                                      className="min-h-11 min-w-11 rounded p-1 text-xs leading-none lumen-interactive-hover disabled:opacity-35 disabled:hover:bg-transparent"
                                       style={{ color: 'var(--lumen-text-secondary)' }}
                                       onClick={() => moveSection(s.id, 'down')}
                                       aria-label="Move section down"
@@ -925,7 +1170,7 @@ export function SummaryTemplateManagerModal({
                                     />
                                     <button
                                       type="button"
-                                      className="rounded px-2 py-1 text-xs lumen-interactive-hover"
+                                      className="min-h-11 rounded px-3 text-xs lumen-interactive-hover"
                                       style={{ color: 'var(--lumen-text-secondary)' }}
                                       onClick={() =>
                                         setExpandedSections((prev) => ({
@@ -938,7 +1183,7 @@ export function SummaryTemplateManagerModal({
                                     </button>
                                     <button
                                       type="button"
-                                      className="lumen-interactive-hover rounded px-2 py-1 text-xs"
+                                      className="lumen-interactive-hover min-h-11 rounded px-3 text-xs"
                                       style={{ color: 'var(--lumen-error)' }}
                                       aria-label="Delete section"
                                       title="Delete section"
@@ -949,7 +1194,7 @@ export function SummaryTemplateManagerModal({
                                         })
                                       }
                                     >
-                                      🗑
+                                      Delete
                                     </button>
                                   </div>
                                 </div>
@@ -973,11 +1218,111 @@ export function SummaryTemplateManagerModal({
                   ) : (
                     <div className="space-y-3">
                       <p className="text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
-                        Created by:{' '}
-                        <span style={{ color: 'var(--lumen-text-secondary)' }}>{APP_NAME}</span>
+                        Curated by{' '}
+                        <span style={{ color: 'var(--lumen-text-secondary)' }}>{APP_NAME}</span> ·
+                        version {selected.version}
                       </p>
-                      <p className="text-sm" style={{ color: 'var(--lumen-text-secondary)' }}>
-                        {selected.sessionContext}
+                      <div
+                        className="rounded-2xl p-4"
+                        style={{
+                          background: 'var(--lumen-status-info-bg)',
+                          border: '1px solid var(--lumen-status-info-border)',
+                        }}
+                      >
+                        <p
+                          className="text-sm font-medium"
+                          style={{ color: 'var(--lumen-text-primary)' }}
+                        >
+                          {selected.description}
+                        </p>
+                        <p
+                          className="mt-2 text-xs leading-5"
+                          style={{ color: 'var(--lumen-text-secondary)' }}
+                        >
+                          {selected.intendedFor}
+                        </p>
+                      </div>
+                      <div className="grid gap-3 sm:grid-cols-2">
+                        <div
+                          className="rounded-xl border p-3"
+                          style={{ borderColor: 'var(--lumen-glass-border)' }}
+                        >
+                          <p
+                            className="text-xs font-semibold"
+                            style={{ color: 'var(--lumen-text-primary)' }}
+                          >
+                            Guardrails
+                          </p>
+                          <ul
+                            className="mt-2 space-y-1 text-xs leading-5"
+                            style={{ color: 'var(--lumen-text-secondary)' }}
+                          >
+                            {selected.guardrails.map((guardrail) => (
+                              <li key={guardrail}>• {guardrail}</li>
+                            ))}
+                          </ul>
+                        </div>
+                        <div
+                          className="rounded-xl border p-3"
+                          style={{ borderColor: 'var(--lumen-glass-border)' }}
+                        >
+                          <p
+                            className="text-xs font-semibold"
+                            style={{ color: 'var(--lumen-text-primary)' }}
+                          >
+                            Not designed for
+                          </p>
+                          <ul
+                            className="mt-2 space-y-1 text-xs leading-5"
+                            style={{ color: 'var(--lumen-text-secondary)' }}
+                          >
+                            {selected.unsuitableFor.map((use) => (
+                              <li key={use}>• {use}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      </div>
+                      <div className="grid gap-3 sm:grid-cols-2">
+                        <div
+                          className="rounded-xl border p-3"
+                          style={{ borderColor: 'var(--lumen-glass-border)' }}
+                        >
+                          <p
+                            className="text-xs font-semibold"
+                            style={{ color: 'var(--lumen-text-primary)' }}
+                          >
+                            Reader & voice
+                          </p>
+                          <p
+                            className="mt-2 text-xs leading-5"
+                            style={{ color: 'var(--lumen-text-secondary)' }}
+                          >
+                            {selected.audience}. {selected.voice}.
+                          </p>
+                        </div>
+                        <div
+                          className="rounded-xl border p-3"
+                          style={{ borderColor: 'var(--lumen-glass-border)' }}
+                        >
+                          <p
+                            className="text-xs font-semibold"
+                            style={{ color: 'var(--lumen-text-primary)' }}
+                          >
+                            Language policy
+                          </p>
+                          <p
+                            className="mt-2 text-xs leading-5"
+                            style={{ color: 'var(--lumen-text-secondary)' }}
+                          >
+                            {selected.languagePolicy}
+                          </p>
+                        </div>
+                      </div>
+                      <p
+                        className="text-xs font-semibold uppercase tracking-[0.08em]"
+                        style={{ color: 'var(--lumen-text-muted)' }}
+                      >
+                        Output structure
                       </p>
                       <div className="space-y-1">
                         {selected.sections.map((s, idx) => (
@@ -993,14 +1338,42 @@ export function SummaryTemplateManagerModal({
                                 {s.details}
                               </p>
                             ) : null}
+                            <p
+                              className="mt-1 text-[10px]"
+                              style={{ color: 'var(--lumen-text-muted)' }}
+                            >
+                              Required block · up to{' '}
+                              {selected.sectionContracts[idx]?.maxWords ?? 220} words · factual
+                              claims need evidence · empty when unsupported
+                            </p>
                           </div>
                         ))}
                       </div>
+                      <details
+                        className="rounded-xl border p-3"
+                        style={{ borderColor: 'var(--lumen-glass-border)' }}
+                      >
+                        <summary
+                          className="min-h-11 cursor-pointer py-3 text-xs font-semibold"
+                          style={{ color: 'var(--lumen-text-primary)' }}
+                        >
+                          Example output preview
+                        </summary>
+                        <pre
+                          className="mt-2 overflow-x-auto whitespace-pre-wrap rounded-lg p-3 text-xs leading-5"
+                          style={{
+                            background: 'var(--lumen-input-fill)',
+                            color: 'var(--lumen-text-secondary)',
+                          }}
+                        >
+                          {selected.examplePreview}
+                        </pre>
+                      </details>
                     </div>
                   )}
 
                   {validationMessage && (
-                    <p className="text-xs" style={{ color: 'rgb(251 113 133)' }}>
+                    <p className="text-xs" style={{ color: 'var(--lumen-status-live-text)' }}>
                       {validationMessage}
                     </p>
                   )}
@@ -1022,7 +1395,7 @@ export function SummaryTemplateManagerModal({
               <div className="flex justify-end gap-2 pt-1">
                 <button
                   type="button"
-                  className="lumen-interactive-hover rounded-lg border px-3 py-1.5 text-xs"
+                  className="lumen-interactive-hover min-h-11 rounded-lg border px-3 text-xs"
                   style={{
                     borderColor: 'var(--lumen-glass-border)',
                     color: 'var(--lumen-text-secondary)',
@@ -1033,7 +1406,7 @@ export function SummaryTemplateManagerModal({
                 </button>
                 <button
                   type="button"
-                  className="lumen-btn-danger rounded-lg px-3 py-1.5 text-xs font-medium"
+                  className="lumen-btn-danger min-h-11 rounded-lg px-3 text-xs font-medium"
                   onClick={() => deleteSection(deleteSectionCandidate.id)}
                 >
                   Delete
@@ -1055,7 +1428,7 @@ export function SummaryTemplateManagerModal({
               <div className="flex justify-end gap-2 pt-1">
                 <button
                   type="button"
-                  className="lumen-interactive-hover rounded-lg border px-3 py-1.5 text-xs"
+                  className="lumen-interactive-hover min-h-11 rounded-lg border px-3 text-xs"
                   style={{
                     borderColor: 'var(--lumen-glass-border)',
                     color: 'var(--lumen-text-secondary)',
@@ -1066,7 +1439,7 @@ export function SummaryTemplateManagerModal({
                 </button>
                 <button
                   type="button"
-                  className="lumen-btn-danger rounded-lg px-3 py-1.5 text-xs font-medium"
+                  className="lumen-btn-danger min-h-11 rounded-lg px-3 text-xs font-medium"
                   onClick={async () => {
                     await removeTemplate();
                     setDeleteTemplateCandidate(null);

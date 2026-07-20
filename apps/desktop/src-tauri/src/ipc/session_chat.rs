@@ -4,13 +4,17 @@
 //! that calls the AssemblyAI LLM Gateway, then emits a `chat-response` event.
 //! This matches the non-blocking pattern used by `generate_summary`.
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, LazyLock};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 use uuid::Uuid;
 
 use crate::db::{ChatMessageRow, DbHandle};
+
+static CANCELLED_CHAT_MEETINGS: LazyLock<std::sync::Mutex<HashSet<String>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
 
 // ---------------------------------------------------------------------------
 // Commands
@@ -32,6 +36,17 @@ pub fn clear_chat_messages(meeting_id: String, db: State<'_, Arc<DbHandle>>) -> 
         .map_err(|e| e.to_string())
 }
 
+/// Stops delivery and persistence for the current Assistant request. The
+/// provider call may finish in its worker thread, but its result is discarded.
+#[tauri::command]
+pub fn cancel_chat_response(meeting_id: String) -> Result<(), String> {
+    CANCELLED_CHAT_MEETINGS
+        .lock()
+        .map_err(|_| "Assistant cancellation lock poisoned".to_string())?
+        .insert(meeting_id);
+    Ok(())
+}
+
 /// Persists the user message and spawns an LLM call on a worker thread.
 /// Returns immediately; the assistant reply arrives via the `chat-response` event.
 #[tauri::command]
@@ -45,6 +60,9 @@ pub fn send_chat_message(
     let content = content.trim().to_string();
     if content.is_empty() {
         return Err("Message cannot be empty.".into());
+    }
+    if let Ok(mut cancelled) = CANCELLED_CHAT_MEETINGS.lock() {
+        cancelled.remove(&meeting_id);
     }
 
     let settings =
@@ -104,6 +122,14 @@ pub fn send_chat_message(
                 &content,
                 live_snapshot,
             );
+
+            let cancelled = CANCELLED_CHAT_MEETINGS
+                .lock()
+                .map(|mut meetings| meetings.remove(&meeting_id_clone))
+                .unwrap_or(false);
+            if cancelled {
+                return;
+            }
 
             match result {
                 Ok(reply) => {

@@ -152,7 +152,7 @@ fn run_recap_and_persist(
     recap_lang: &str,
     recap_detail: &str,
     transcript_lines: &[TranscriptLineJson],
-    replace_existing_recap: bool,
+    _replace_existing_recap: bool,
     settings: &Settings,
     db: &Arc<DbHandle>,
     app: &AppHandle,
@@ -164,11 +164,6 @@ fn run_recap_and_persist(
     let is_first_summary = !db
         .meeting_has_summary(meeting_id)
         .map_err(|e| format!("meeting_has_summary: {e}"))?;
-
-    if replace_existing_recap {
-        db.soft_delete_summaries_for_meeting_regen(meeting_id)
-            .map_err(|e| format!("soft_delete_summaries_for_meeting_regen: {e}"))?;
-    }
 
     let db_recap_abort = Arc::clone(db);
     let mid_recap_abort = meeting_id.to_string();

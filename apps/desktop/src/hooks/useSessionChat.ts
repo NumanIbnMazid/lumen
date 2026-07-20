@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { describeQuotaBlockedError } from '../lib/userFacingError.js';
 
 export interface ChatMessage {
   id: string;
@@ -30,11 +31,57 @@ interface ChatResponsePayload {
  */
 const CHAT_RESPONSE_TIMEOUT_MS = 90_000;
 
+export function assistantErrorMessage(reason: unknown): string {
+  const quota = describeQuotaBlockedError(reason);
+  if (quota) return quota.userMessage;
+
+  const raw = reason instanceof Error ? reason.message : String(reason ?? '');
+  const lower = raw.toLowerCase();
+  if (lower.includes('401') || lower.includes('unauthorized') || lower.includes('not signed in')) {
+    return 'Sign in to Lumen, refresh your plan in Settings → Cloud & sync, then retry.';
+  }
+  if (
+    lower.includes('network') ||
+    lower.includes('offline') ||
+    lower.includes('connection') ||
+    lower.includes('fetch')
+  ) {
+    return 'The Assistant could not reach Lumen Cloud. Check your connection and retry.';
+  }
+  if (lower.includes('timeout') || lower.includes('timed out')) {
+    return 'The Assistant did not respond in time. Retry the same question.';
+  }
+  if (lower.includes('cancel')) {
+    return 'The answer was cancelled before it finished. Retry when you are ready.';
+  }
+  if (
+    lower.includes('invalid response') ||
+    lower.includes('malformed') ||
+    lower.includes('parse') ||
+    lower.includes('invalid json') ||
+    lower.includes('did not include transcript evidence') ||
+    lower.includes('uncited')
+  ) {
+    return 'Lumen received an answer it could not verify, so it was not shown. Try a narrower question; if it repeats, switch the Assistant model in Settings.';
+  }
+  if (
+    lower.includes('provider') ||
+    lower.includes('gateway') ||
+    lower.includes('upstream') ||
+    lower.includes('model') ||
+    /http 5\d\d/.test(lower)
+  ) {
+    return 'The AI provider could not complete this answer. Retry once; if it continues, switch the Assistant model in Settings.';
+  }
+  return 'The Assistant could not complete this answer. Retry, or open Help → Diagnostics if it continues.';
+}
+
 interface UseSessionChatReturn {
   messages: ChatMessage[];
   sending: boolean;
   send: (text: string) => Promise<void>;
   clearHistory: () => Promise<void>;
+  stop: () => Promise<void>;
   reload: () => Promise<void>;
 }
 
@@ -83,10 +130,13 @@ export function useSessionChat(meetingId: string | undefined): UseSessionChatRet
         // Remove the optimistic pending placeholder if present.
         const without = prev.filter((m) => !m.pending);
         if (error) {
+          const safeError = assistantErrorMessage(error);
           // Mark the last user message's error inline.
           return without
             .map((m) =>
-              m.id === pendingAssistantIdRef.current ? { ...m, error: error, pending: false } : m
+              m.id === pendingAssistantIdRef.current
+                ? { ...m, error: safeError, pending: false }
+                : m
             )
             .concat({
               id: messageId,
@@ -94,7 +144,7 @@ export function useSessionChat(meetingId: string | undefined): UseSessionChatRet
               role: 'assistant',
               content: '',
               createdAt: Date.now(),
-              error,
+              error: safeError,
               pending: false,
             });
         }
@@ -171,12 +221,13 @@ export function useSessionChat(meetingId: string | undefined): UseSessionChatRet
           );
         }, CHAT_RESPONSE_TIMEOUT_MS);
       } catch (err) {
+        console.warn('Assistant request failed', err);
         clearResponseTimeout();
         setSending(false);
         setMessages((prev) =>
           prev
             .filter((m) => m.id !== pendingId)
-            .map((m) => (m.id === optimisticId ? { ...m, error: String(err) } : m))
+            .map((m) => (m.id === optimisticId ? { ...m, error: assistantErrorMessage(err) } : m))
         );
       }
     },
@@ -189,5 +240,18 @@ export function useSessionChat(meetingId: string | undefined): UseSessionChatRet
     setMessages([]);
   }, [meetingId]);
 
-  return { messages, sending, send, clearHistory, reload };
+  const stop = useCallback(async () => {
+    if (!meetingId || !sending) return;
+    clearResponseTimeout();
+    pendingAssistantIdRef.current = null;
+    setSending(false);
+    setMessages((previous) => previous.filter((message) => !message.pending));
+    try {
+      await invoke('cancel_chat_response', { meetingId });
+    } catch {
+      // The UI still stops immediately if the native cancellation signal fails.
+    }
+  }, [meetingId, sending, clearResponseTimeout]);
+
+  return { messages, sending, send, clearHistory, stop, reload };
 }

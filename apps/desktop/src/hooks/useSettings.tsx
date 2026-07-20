@@ -301,7 +301,7 @@ export function normalizeSettingsInbound(s: Settings): Settings {
     captureSystemAudio: Boolean(s.captureSystemAudio),
     meetingMutePrivacyEnabled:
       s.meetingMutePrivacyEnabled !== undefined ? Boolean(s.meetingMutePrivacyEnabled) : true,
-    summaryTemplate: normalizeRecapTemplateId(s.summaryTemplate ?? 'meeting'),
+    summaryTemplate: normalizeRecapTemplateId(s.summaryTemplate ?? 'smart_recap'),
     speechmaticsRegion: region,
     liveTranscriptionBackend,
     sonioxApiKey: s.sonioxApiKey ?? null,
