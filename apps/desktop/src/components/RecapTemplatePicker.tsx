@@ -4,8 +4,44 @@ import type { SummaryCustomTemplate } from '../hooks/useSettings.js';
 import {
   type RecapTemplateDropdownOption,
   buildRecapTemplateDropdownOptions,
-  templateIconEmoji,
 } from '../lib/summaryTemplateCatalog.js';
+
+const CATEGORY_LABELS: Record<RecapTemplateDropdownOption['libraryCategory'], string> = {
+  general: 'General',
+  'team-delivery': 'Team & delivery',
+  'product-research': 'Product & research',
+  'revenue-clients': 'Revenue & clients',
+  'people-learning': 'People & learning',
+  'operations-leadership': 'Operations & leadership',
+};
+
+function TemplateGlyph() {
+  return (
+    <span
+      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
+      style={{
+        background: 'color-mix(in srgb, var(--lumen-accent-from) 13%, transparent)',
+        color: 'var(--lumen-accent-from)',
+      }}
+      aria-hidden="true"
+    >
+      <svg
+        aria-hidden="true"
+        width="16"
+        height="16"
+        viewBox="0 0 16 16"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      >
+        <path d="M4 2.5h5l3 3v8H4z" />
+        <path d="M9 2.5v3h3M6 8h4M6 10.5h4" />
+      </svg>
+    </span>
+  );
+}
 
 function highlightTemplateLabel(
   label: string,
@@ -76,7 +112,12 @@ export function RecapTemplatePicker({
   const filteredTemplateOptions = useMemo(() => {
     const q = templateSearch.trim().toLowerCase();
     if (!q) return templateOptions;
-    return templateOptions.filter((o) => o.label.toLowerCase().includes(q));
+    return templateOptions.filter((o) =>
+      [o.label, o.description, CATEGORY_LABELS[o.libraryCategory], ...o.facets]
+        .join(' ')
+        .toLowerCase()
+        .includes(q)
+    );
   }, [templateSearch, templateOptions]);
 
   const activeFilteredTemplateId = filteredTemplateOptions[templatePickerIndex]?.id;
@@ -147,6 +188,7 @@ export function RecapTemplatePicker({
       setTemplatePickerIndex(0);
       setPanelRect(null);
       onChange(id);
+      window.requestAnimationFrame(() => anchorRef.current?.focus({ preventScroll: true }));
     },
     [onChange, templateOptions]
   );
@@ -201,10 +243,10 @@ export function RecapTemplatePicker({
     variant === 'settings'
       ? 'w-full max-w-md'
       : variant === 'session'
-        ? 'min-w-[260px] w-[min(100%,28rem)] max-w-[32rem]'
+        ? 'min-w-[220px] w-[min(100%,24rem)] max-w-[28rem]'
         : 'w-[220px]';
   const triggerSurface = elevatedChrome
-    ? 'lumen-settings-control-surface rounded-xl px-3.5 py-0.5 text-sm'
+    ? 'lumen-settings-control-surface min-h-11 rounded-xl px-3.5 text-sm'
     : 'glass-input rounded-lg px-2 py-1.5 text-xs';
 
   const dropdownPanel =
@@ -278,10 +320,12 @@ export function RecapTemplatePicker({
               return;
             }
             if (e.key === 'Escape') {
+              e.preventDefault();
               setTemplatePickerOpen(false);
+              window.requestAnimationFrame(() => anchorRef.current?.focus({ preventScroll: true }));
             }
           }}
-          placeholder="Search templates…"
+          placeholder="Search by purpose, team, or outcome…"
         />
         <div className="min-h-0 flex-1 overflow-y-auto px-1 pb-1">
           {filteredTemplateOptions.length === 0 ? (
@@ -292,6 +336,7 @@ export function RecapTemplatePicker({
               No templates match.
             </div>
           ) : (
+            // biome-ignore lint/a11y/useSemanticElements: This is the WAI-ARIA combobox popup; a native select cannot provide search, grouped descriptions, or active-descendant navigation.
             <div
               role="listbox"
               tabIndex={-1}
@@ -307,6 +352,7 @@ export function RecapTemplatePicker({
                   <button
                     key={o.id}
                     type="button"
+                    // biome-ignore lint/a11y/useSemanticElements: A native option cannot provide the required interactive custom-combobox behavior.
                     role="option"
                     id={optionDomId(o.id)}
                     aria-selected={isSelected}
@@ -317,10 +363,7 @@ export function RecapTemplatePicker({
                         templatePickerHighlightedRef.current = null;
                       }
                     }}
-                    className={[
-                      'flex w-full cursor-pointer items-center justify-between rounded-lg text-left transition-[background] duration-100',
-                      largeBody ? 'px-2.5 py-2.5 text-sm' : 'px-2 py-2 text-xs',
-                    ].join(' ')}
+                    className="flex min-h-14 w-full cursor-pointer items-center justify-between rounded-xl px-2.5 py-2.5 text-left transition-[background] duration-100"
                     style={{
                       color: 'var(--lumen-text-primary)',
                       background: isHighlighted
@@ -336,51 +379,55 @@ export function RecapTemplatePicker({
                       chooseTemplate(o.id);
                     }}
                   >
-                    <span className="flex min-w-0 flex-1 items-center gap-1.5">
-                      <span aria-hidden>{templateIconEmoji(o.icon)}</span>
-                      <span
-                        className={[
-                          'shrink-0 rounded border font-medium',
-                          largeBody ? 'px-1.5 py-0.5 text-[11px]' : 'px-1 py-0.5 text-[10px]',
-                        ].join(' ')}
-                        style={
-                          o.category === 'default'
-                            ? {
-                                background: 'var(--lumen-status-info-bg)',
-                                border: '1px solid var(--lumen-status-info-border)',
-                                color: 'var(--lumen-status-info-text)',
-                              }
-                            : {
-                                background: 'var(--lumen-status-success-bg)',
-                                border: '1px solid var(--lumen-status-success-border)',
-                                color: 'var(--lumen-status-success-text)',
-                              }
-                        }
-                      >
-                        {o.category === 'default' ? 'Default' : 'Personal'}
-                      </span>
-                      <span className="min-w-0 truncate">
-                        {h.before}
-                        {h.match ? (
-                          <mark
-                            className="bg-transparent font-semibold"
-                            style={{ color: 'var(--lumen-accent-from)' }}
+                    <span className="flex min-w-0 flex-1 items-center gap-2.5">
+                      <TemplateGlyph />
+                      <span className="min-w-0 flex-1">
+                        <span className="flex min-w-0 items-center gap-2">
+                          <span className="min-w-0 truncate text-sm font-medium">
+                            {h.before}
+                            {h.match ? (
+                              <mark
+                                className="bg-transparent font-semibold"
+                                style={{ color: 'var(--lumen-accent-from)' }}
+                              >
+                                {h.match}
+                              </mark>
+                            ) : null}
+                            {h.after}
+                          </span>
+                          <span
+                            className="shrink-0 text-[10px]"
+                            style={{ color: 'var(--lumen-text-muted)' }}
                           >
-                            {h.match}
-                          </mark>
-                        ) : null}
-                        {h.after}
+                            {o.category === 'personal'
+                              ? 'Personal'
+                              : CATEGORY_LABELS[o.libraryCategory]}
+                          </span>
+                        </span>
+                        <span
+                          className="mt-0.5 block truncate text-xs"
+                          style={{ color: 'var(--lumen-text-muted)' }}
+                        >
+                          {o.description}
+                        </span>
                       </span>
                     </span>
                     <span className="ml-2 flex shrink-0 items-center gap-1">
                       {isSelected ? (
-                        <span
-                          aria-hidden
-                          className={largeBody ? 'text-xs' : 'text-[10px]'}
+                        <svg
+                          width="16"
+                          height="16"
+                          viewBox="0 0 16 16"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="1.8"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
                           style={{ color: 'var(--lumen-accent-from)' }}
+                          aria-hidden="true"
                         >
-                          ✓
-                        </span>
+                          <path d="M3 8.5l3 3 7-7" />
+                        </svg>
                       ) : null}
                       {o.category === 'personal' && !o.valid ? (
                         <span
@@ -421,9 +468,19 @@ export function RecapTemplatePicker({
             }}
           >
             <span>View all templates</span>
-            <span aria-hidden style={{ color: 'var(--lumen-text-muted)' }}>
-              ↗
-            </span>
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 14 14"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M3 7h8M8 4l3 3-3 3" />
+            </svg>
           </button>
           <button
             type="button"
@@ -438,9 +495,18 @@ export function RecapTemplatePicker({
             }}
           >
             <span>Create new template</span>
-            <span aria-hidden style={{ color: 'var(--lumen-text-muted)' }}>
-              ＋
-            </span>
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 14 14"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+              aria-hidden="true"
+            >
+              <path d="M7 2v10M2 7h10" />
+            </svg>
           </button>
         </div>
       </div>

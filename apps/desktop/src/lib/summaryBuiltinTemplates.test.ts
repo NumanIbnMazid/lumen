@@ -15,8 +15,8 @@ describe('SUMMARY_BUILTIN_TEMPLATE_OPTIONS', () => {
 
   it('includes core meeting shapes', () => {
     const ids = SUMMARY_BUILTIN_TEMPLATE_OPTIONS.map((o) => o.id);
-    expect(ids).toContain('meeting');
-    expect(ids).toContain('standup');
-    expect(ids).toContain('interview');
+    expect(ids).toContain('smart_recap');
+    expect(ids).toContain('team_sync');
+    expect(ids).toContain('candidate_interview');
   });
 });

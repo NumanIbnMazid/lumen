@@ -61,6 +61,36 @@ describe('buildDocumentMarkdown', () => {
     expect(md).toContain('- One task');
     expect(md).toContain('- Two');
   });
+
+  it('renders structured action items once when the template also returned an Actions section', () => {
+    const md = buildDocumentMarkdown({
+      title: 'T',
+      sections: [
+        { title: 'Decisions', content: '- Ship Tuesday.' },
+        { title: 'Actions', content: '- Mina to run the check.' },
+      ],
+      actionItems: ['Mina to run the check.'],
+    });
+
+    expect(md.match(/Mina to run the check\./g)).toHaveLength(1);
+    expect(md).toContain('## Actions');
+  });
+
+  it('preserves purpose-specific follow-through sections', () => {
+    const md = buildDocumentMarkdown({
+      title: 'Retrospective',
+      sections: [
+        { title: 'Commitments', content: 'Keep pairing.' },
+        { title: 'Experiments & owners', content: 'Mina will trial smaller batches.' },
+        { title: 'Mutual next steps', content: 'Review together next week.' },
+      ],
+      actionItems: [],
+    });
+
+    expect(md).toContain('## Commitments');
+    expect(md).toContain('## Experiments & owners');
+    expect(md).toContain('## Mutual next steps');
+  });
 });
 
 describe('parseSummaryMarkdown', () => {

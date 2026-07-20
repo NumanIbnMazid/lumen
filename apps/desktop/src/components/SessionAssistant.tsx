@@ -1,466 +1,764 @@
-/**
- * SessionAssistant — slide-in AI chat panel for a meeting session.
- *
- * Displays a conversational interface grounded exclusively in the session
- * transcript. Shows a live badge when the session is recording, and a
- * scope notice reminding users that only this session's transcript is in context.
- *
- * Assistant replies are rendered as Markdown using `marked`.
- */
 import { marked } from 'marked';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useMargins } from '../hooks/useMargins.js';
 import { type ChatMessage, useSessionChat } from '../hooks/useSessionChat.js';
 import { APP_NAME } from '../lib/brand.js';
+import { parseTimestampCitations } from '../lib/summaryTimestampCitations.js';
 
 marked.use({ breaks: true });
 
-const QUICK_QUESTIONS_LIVE = [
-  'Summarise what I missed',
-  "What's been decided so far?",
-  'What are the open questions?',
-  'Catch me up in 3 bullet points',
-];
+export const ASSISTANT_STARTERS = [
+  {
+    title: 'Catch me up',
+    description: 'A concise brief of the outcome and what matters now.',
+    prompt:
+      'Catch me up on this meeting. Lead with the outcome, then decisions, actions, and open questions. Cite every factual point.',
+  },
+  {
+    title: 'What changed?',
+    description: 'Find reversals, scope changes, new dates, and superseded plans.',
+    prompt:
+      'What changed during this meeting? Preserve the final state and cite both the earlier and later evidence for reversals.',
+  },
+  {
+    title: 'Unresolved decisions',
+    description: 'Surface open choices, disagreement, risks, and missing owners.',
+    prompt:
+      'List unresolved decisions and blockers. Do not turn suggestions into decisions. Cite each item.',
+  },
+  {
+    title: 'Draft follow-up',
+    description: 'Create a professional email using only confirmed meeting facts.',
+    prompt:
+      'Draft a concise follow-up email from this meeting. Include only confirmed decisions and commitments, preserve conditions, and cite the source after each factual paragraph.',
+  },
+] as const;
 
-const QUICK_QUESTIONS_ENDED = [
-  'What are the key takeaways?',
-  'What action items were discussed?',
-  'Draft a follow-up email',
-  'What decisions were made?',
-];
+const ASSISTANT_EVIDENCE_FALLBACK_PREFIX =
+  'Not found in this meeting. The generated answer did not include transcript evidence';
+
+function isAssistantAbstention(content: string): boolean {
+  return content.trim().toLowerCase().startsWith('not found in this meeting.');
+}
+
+function isAssistantEvidenceFallback(content: string): boolean {
+  return content.trim().startsWith(ASSISTANT_EVIDENCE_FALLBACK_PREFIX);
+}
 
 interface Props {
   meetingId: string;
   isLive: boolean;
+  captureDurationMs?: number | null;
   onClose: () => void;
+  onJumpToTranscript?: ((startMs: number) => void) | undefined;
 }
 
-function TypingDots() {
-  return (
-    <span className="inline-flex items-center gap-0.5 py-0.5">
-      {[0, 1, 2].map((i) => (
-        <span key={i} className="lumen-spinner-dot" style={{ animationDelay: `${i * 150}ms` }} />
-      ))}
-    </span>
-  );
+function formatCaptureEnd(durationMs: number | null | undefined): string | null {
+  if (durationMs == null || !Number.isFinite(durationMs) || durationMs <= 0) return null;
+  const totalSeconds = Math.floor(durationMs / 1000);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  return hours > 0
+    ? `${hours}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`
+    : `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
 }
 
-const MarkdownContent = memo(function MarkdownContent({ content }: { content: string }) {
+function escapeSourceHtml(value: string): string {
+  return value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+}
+
+function citationLinks(value: string): string {
+  const citations = parseTimestampCitations(value);
+  if (citations.length === 0) return value;
+  let result = value;
+  for (let index = citations.length - 1; index >= 0; index -= 1) {
+    const citation = citations[index];
+    if (!citation) continue;
+    const startMs = citation.ranges[0]?.startMs;
+    if (startMs === undefined) continue;
+    const label = citation.rawText.slice(1, -1);
+    const replacement = `[${label}](#lumen-evidence-${startMs} "Open transcript evidence")`;
+    result = `${result.slice(0, citation.index)}${replacement}${result.slice(citation.index + citation.length)}`;
+  }
+  return result;
+}
+
+const ASSISTANT_MARKDOWN_TAGS = new Set([
+  'A',
+  'BLOCKQUOTE',
+  'BR',
+  'CODE',
+  'DEL',
+  'EM',
+  'H1',
+  'H2',
+  'H3',
+  'H4',
+  'H5',
+  'H6',
+  'HR',
+  'LI',
+  'OL',
+  'P',
+  'PRE',
+  'STRONG',
+  'TABLE',
+  'TBODY',
+  'TD',
+  'TH',
+  'THEAD',
+  'TR',
+  'UL',
+]);
+
+/** Sanitizes marked output and permits only Lumen's local evidence links. */
+export function sanitizeAssistantHtml(html: string): string {
+  if (typeof DOMParser === 'undefined') return escapeSourceHtml(html);
+  const document = new DOMParser().parseFromString(`<body>${html}</body>`, 'text/html');
+  for (const element of Array.from(document.body.querySelectorAll('*'))) {
+    if (element.tagName === 'IMG') {
+      element.remove();
+      continue;
+    }
+    if (!ASSISTANT_MARKDOWN_TAGS.has(element.tagName)) {
+      element.replaceWith(...Array.from(element.childNodes));
+      continue;
+    }
+    const evidenceHref =
+      element.tagName === 'A' && element.getAttribute('href')?.match(/^#lumen-evidence-\d+$/)?.[0];
+    for (const attribute of Array.from(element.attributes)) {
+      element.removeAttribute(attribute.name);
+    }
+    if (evidenceHref) {
+      element.setAttribute('href', evidenceHref);
+      element.setAttribute('title', 'Open transcript evidence');
+    } else if (element.tagName === 'A') {
+      element.replaceWith(...Array.from(element.childNodes));
+    }
+  }
+  return document.body.innerHTML;
+}
+
+const MarkdownContent = memo(function MarkdownContent({
+  content,
+  onJumpToTranscript,
+}: {
+  content: string;
+  onJumpToTranscript?: ((startMs: number) => void) | undefined;
+}) {
   const html = useMemo(() => {
     try {
-      const result = marked.parse(content);
-      return typeof result === 'string' ? result : content;
+      const safeMarkdown = citationLinks(escapeSourceHtml(content));
+      const result = marked.parse(safeMarkdown);
+      return typeof result === 'string' ? sanitizeAssistantHtml(result) : escapeSourceHtml(content);
     } catch {
-      return content;
+      return escapeSourceHtml(content);
     }
   }, [content]);
+
   return (
     <div
       className="lumen-md"
-      // biome-ignore lint/security/noDangerouslySetInnerHtml: AI output rendered locally in desktop app
+      onClick={(event) => {
+        const target = (event.target as HTMLElement).closest<HTMLAnchorElement>('a');
+        const match = target?.getAttribute('href')?.match(/^#lumen-evidence-(\d+)$/);
+        if (!match?.[1]) return;
+        event.preventDefault();
+        onJumpToTranscript?.(Number(match[1]));
+      }}
+      onKeyDown={(event) => {
+        if (event.key !== 'Enter') return;
+        const target = (event.target as HTMLElement).closest<HTMLAnchorElement>('a');
+        const match = target?.getAttribute('href')?.match(/^#lumen-evidence-(\d+)$/);
+        if (!match?.[1]) return;
+        event.preventDefault();
+        onJumpToTranscript?.(Number(match[1]));
+      }}
+      // biome-ignore lint/security/noDangerouslySetInnerHtml: source HTML is escaped before Markdown rendering
       dangerouslySetInnerHTML={{ __html: html }}
     />
   );
 });
 
-const MessageBubble = memo(function MessageBubble({ msg }: { msg: ChatMessage }) {
-  const isUser = msg.role === 'user';
+function TypingState() {
+  return (
+    <div className="flex items-center gap-3 py-3" aria-live="polite">
+      <span className="inline-flex items-center gap-1" aria-hidden="true">
+        {[0, 1, 2].map((index) => (
+          <span
+            key={index}
+            className="lumen-spinner-dot"
+            style={{ animationDelay: `${index * 150}ms` }}
+          />
+        ))}
+      </span>
+      <span className="text-sm" style={{ color: 'var(--lumen-text-secondary)' }}>
+        Finding evidence in this meeting…
+      </span>
+    </div>
+  );
+}
 
-  if (msg.pending) {
-    return (
-      <div className="flex justify-start">
-        <div
-          className="max-w-[88%] rounded-2xl rounded-tl-md px-4 py-3 text-sm"
-          style={{
-            backgroundColor: 'var(--lumen-glass-fill)',
-            border: '1px solid var(--lumen-glass-border)',
-            color: 'var(--lumen-text-secondary)',
-          }}
-        >
-          <TypingDots />
-        </div>
-      </div>
-    );
-  }
+const Message = memo(function Message({
+  message,
+  onJumpToTranscript,
+  onRetry,
+  onSave,
+}: {
+  message: ChatMessage;
+  onJumpToTranscript?: ((startMs: number) => void) | undefined;
+  onRetry?: (() => void) | undefined;
+  onSave?: ((content: string) => Promise<boolean>) | undefined;
+}) {
+  const [actionStatus, setActionStatus] = useState<'idle' | 'copied' | 'saved' | 'error'>('idle');
+  const [feedback, setFeedback] = useState<string | null>(null);
+  if (message.pending) return <TypingState />;
+  const isUser = message.role === 'user';
+  const hasEvidence = parseTimestampCitations(message.content).length > 0;
+  const isAbstention = !isUser && isAssistantAbstention(message.content);
+  const isEvidenceFallback = !isUser && isAssistantEvidenceFallback(message.content);
 
-  if (msg.error && !msg.content) {
+  if (message.error && !message.content) {
     return (
-      <div className="flex justify-start">
-        <div
-          className="max-w-[88%] rounded-2xl rounded-tl-md px-4 py-3 text-sm"
-          style={{
-            backgroundColor: 'var(--lumen-status-warn-bg)',
-            border: '1px solid var(--lumen-status-warn-border)',
-            color: 'var(--lumen-status-warn-text)',
-          }}
-        >
-          {msg.error}
-        </div>
+      <div
+        className="rounded-2xl p-4"
+        style={{
+          background: 'var(--lumen-status-warn-bg)',
+          border: '1px solid var(--lumen-status-warn-border)',
+          color: 'var(--lumen-status-warn-text)',
+        }}
+      >
+        <p className="text-sm font-medium">The Assistant could not finish that answer.</p>
+        <p className="mt-1 text-sm">{message.error}</p>
+        {onRetry ? (
+          <button
+            type="button"
+            className="lumen-interactive-hover mt-3 min-h-11 rounded-xl px-4 text-sm font-medium"
+            style={{ border: '1px solid var(--lumen-status-warn-border)' }}
+            onClick={onRetry}
+          >
+            Retry the same question
+          </button>
+        ) : null}
       </div>
     );
   }
 
   return (
-    <div className={`flex ${isUser ? 'justify-end' : 'justify-start'}`}>
+    <article
+      className={isUser ? 'ml-auto max-w-[78%]' : 'max-w-3xl'}
+      aria-label={isUser ? 'Your question' : `${APP_NAME} answer`}
+    >
       <div
-        className={`max-w-[88%] rounded-2xl px-4 py-3 text-sm leading-relaxed ${
-          isUser ? 'rounded-tr-md' : 'rounded-tl-md'
-        }`}
+        className={isUser ? 'rounded-2xl rounded-br-md px-4 py-3 text-sm' : 'text-sm leading-7'}
         style={
           isUser
             ? {
-                background:
-                  'linear-gradient(135deg, var(--lumen-accent-from), var(--lumen-accent-via))',
-                color: '#fff',
-              }
-            : {
-                backgroundColor: 'var(--lumen-glass-fill)',
-                border: '1px solid var(--lumen-glass-border)',
+                background: 'color-mix(in srgb, var(--lumen-accent-from) 16%, transparent)',
+                border: '1px solid color-mix(in srgb, var(--lumen-accent-from) 38%, transparent)',
                 color: 'var(--lumen-text-primary)',
               }
+            : { color: 'var(--lumen-text-primary)' }
         }
       >
         {isUser ? (
-          <span className="whitespace-pre-wrap">{msg.content}</span>
+          <span className="whitespace-pre-wrap">{message.content}</span>
         ) : (
-          <MarkdownContent content={msg.content} />
+          <MarkdownContent content={message.content} onJumpToTranscript={onJumpToTranscript} />
         )}
       </div>
-    </div>
+      {!isUser && message.content ? (
+        <div className="mt-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <span
+              className="rounded-full px-2.5 py-1 text-xs"
+              style={{
+                background:
+                  hasEvidence || isAbstention
+                    ? 'var(--lumen-status-info-bg)'
+                    : 'var(--lumen-status-warn-bg)',
+                border: `1px solid ${hasEvidence || isAbstention ? 'var(--lumen-status-info-border)' : 'var(--lumen-status-warn-border)'}`,
+                color:
+                  hasEvidence || isAbstention
+                    ? 'var(--lumen-status-info-text)'
+                    : 'var(--lumen-status-warn-text)',
+              }}
+            >
+              {hasEvidence
+                ? 'Grounded in this meeting'
+                : isAbstention
+                  ? 'No supported answer found'
+                  : 'Evidence missing — verify this answer'}
+            </span>
+            <span className="text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
+              {hasEvidence
+                ? 'Select a timestamp to inspect the source.'
+                : isAbstention
+                  ? 'No transcript evidence supports a factual answer to this question.'
+                  : 'No transcript timestamp was returned; treat factual claims as unverified.'}
+            </span>
+          </div>
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            {isEvidenceFallback && onRetry ? (
+              <button
+                type="button"
+                className="lumen-interactive-hover min-h-11 rounded-xl px-3 text-xs font-medium"
+                style={{ color: 'var(--lumen-status-info-text)' }}
+                onClick={onRetry}
+              >
+                Retry with evidence
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="lumen-interactive-hover min-h-11 rounded-xl px-3 text-xs font-medium"
+              style={{ color: 'var(--lumen-text-secondary)' }}
+              onClick={async () => {
+                try {
+                  await navigator.clipboard.writeText(message.content);
+                  setActionStatus('copied');
+                } catch {
+                  setActionStatus('error');
+                }
+              }}
+            >
+              Copy answer
+            </button>
+            {onSave ? (
+              <button
+                type="button"
+                className="lumen-interactive-hover min-h-11 rounded-xl px-3 text-xs font-medium"
+                style={{ color: 'var(--lumen-text-secondary)' }}
+                onClick={async () => {
+                  setActionStatus((await onSave(message.content)) ? 'saved' : 'error');
+                }}
+              >
+                Save to notes
+              </button>
+            ) : null}
+            {actionStatus !== 'idle' ? (
+              <output
+                className="text-xs"
+                style={{
+                  color:
+                    actionStatus === 'error'
+                      ? 'var(--lumen-status-warn-text)'
+                      : 'var(--lumen-text-muted)',
+                }}
+              >
+                {actionStatus === 'copied'
+                  ? 'Copied'
+                  : actionStatus === 'saved'
+                    ? 'Saved as a private note'
+                    : 'Could not complete that action'}
+              </output>
+            ) : null}
+          </div>
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <span className="text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
+              Was this answer useful?
+            </span>
+            {(
+              [
+                ['helpful', 'Helpful'],
+                ['unsupported', 'Unsupported'],
+                ['incomplete', 'Incomplete'],
+                ['wrong-attribution', 'Wrong attribution'],
+                ['wrong-scope', 'Wrong scope'],
+                ['unhelpful', 'Unhelpful'],
+              ] as const
+            ).map(([value, label]) => (
+              <button
+                key={value}
+                type="button"
+                aria-pressed={feedback === value}
+                className="lumen-interactive-hover min-h-11 rounded-xl px-3 text-xs"
+                style={{
+                  color:
+                    feedback === value
+                      ? 'var(--lumen-status-info-text)'
+                      : 'var(--lumen-text-secondary)',
+                  border: '1px solid var(--lumen-glass-border)',
+                  background: feedback === value ? 'var(--lumen-status-info-bg)' : 'transparent',
+                }}
+                onClick={() => {
+                  setFeedback(value);
+                  try {
+                    localStorage.setItem(`lumen:assistant-feedback:${message.id}`, value);
+                  } catch {
+                    // Feedback remains visible for this open panel if storage is unavailable.
+                  }
+                }}
+              >
+                {label}
+              </button>
+            ))}
+            {feedback ? (
+              <output className="text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
+                Saved on this device
+              </output>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+    </article>
   );
 });
 
-export function SessionAssistant({ meetingId, isLive, onClose }: Props) {
-  const { messages, sending, send, clearHistory } = useSessionChat(meetingId);
+export function SessionAssistant({
+  meetingId,
+  isLive,
+  captureDurationMs,
+  onClose,
+  onJumpToTranscript,
+}: Props) {
+  const { messages, sending, send, clearHistory, stop } = useSessionChat(meetingId);
+  const { addNote } = useMargins(meetingId);
   const [inputValue, setInputValue] = useState('');
+  const [showClearConfirm, setShowClearConfirm] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
-  const [showClearConfirm, setShowClearConfirm] = useState(false);
+  const captureEnd = formatCaptureEnd(captureDurationMs);
 
-  // Auto-scroll to newest message. `messages` is the trigger, not used in the body.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional scroll trigger
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    if (messages.length > 0) {
+      messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
   }, [messages]);
 
-  const handleSend = useCallback(async () => {
-    const text = inputValue.trim();
-    if (!text || sending) return;
-    setInputValue('');
-    // Reset textarea height
-    if (inputRef.current) inputRef.current.style.height = 'auto';
-    await send(text);
-  }, [inputValue, sending, send]);
+  const submit = useCallback(
+    async (text = inputValue) => {
+      const value = text.trim();
+      if (!value || sending) return;
+      setInputValue('');
+      if (inputRef.current) inputRef.current.style.height = 'auto';
+      await send(value);
+    },
+    [inputValue, send, sending]
+  );
 
-  const handleKeyDown = useCallback(
-    (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-      if (e.key === 'Enter' && !e.shiftKey) {
-        e.preventDefault();
-        void handleSend();
+  const retryText = useMemo(() => {
+    let lastRetryIndex = -1;
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      const message = messages[index];
+      if (
+        message?.error ||
+        (message?.role === 'assistant' && isAssistantEvidenceFallback(message.content))
+      ) {
+        lastRetryIndex = index;
+        break;
       }
-    },
-    [handleSend]
-  );
+    }
+    if (lastRetryIndex < 0) return '';
+    for (let index = lastRetryIndex - 1; index >= 0; index -= 1) {
+      const message = messages[index];
+      if (message?.role === 'user') return message.content;
+    }
+    return '';
+  }, [messages]);
 
-  const handleQuickQuestion = useCallback(
-    (q: string) => {
-      if (sending) return;
-      void send(q);
-    },
-    [sending, send]
-  );
-
-  const isEmpty = messages.length === 0;
+  const empty = messages.length === 0;
 
   return (
-    <div
-      className="flex flex-col h-full"
-      style={{
-        backgroundColor: 'var(--lumen-glass-fill)',
-      }}
+    <section
+      className="mx-auto flex h-full w-full max-w-6xl flex-col overflow-hidden"
+      aria-label="AI Assistant"
     >
-      {/* Header */}
-      <div
-        className="flex items-center justify-between px-4 py-3.5 flex-shrink-0"
-        style={{
-          borderBottom: '1px solid var(--lumen-glass-border)',
-          background: 'var(--lumen-glass-fill)',
-          borderRadius: '16px 16px 0 0',
-        }}
+      <header
+        className="flex items-center justify-between gap-3 border-b px-4 py-3 sm:px-6"
+        style={{ borderColor: 'var(--lumen-glass-border)' }}
       >
-        <div className="flex items-center gap-2">
-          {/* Bot icon */}
-          <div
-            className="flex h-7 w-7 flex-shrink-0 items-center justify-center rounded-xl"
-            style={{
-              background:
-                'linear-gradient(135deg, var(--lumen-accent-from), var(--lumen-accent-via))',
-            }}
-          >
-            <svg
-              width="14"
-              height="14"
-              viewBox="0 0 14 14"
-              fill="none"
-              stroke="white"
-              strokeWidth="1.6"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            <h2 className="text-base font-semibold" style={{ color: 'var(--lumen-text-primary)' }}>
+              AI Assistant
+            </h2>
+            {isLive ? (
+              <span className="lumen-pill-live rounded-full px-2 py-0.5 text-[10px]">Live</span>
+            ) : null}
+            <span
+              className="rounded-full px-2 py-0.5 text-[10px] font-medium"
+              style={{
+                background: 'var(--lumen-status-success-bg)',
+                border: '1px solid var(--lumen-status-success-border)',
+                color: 'var(--lumen-status-success-text)',
+              }}
             >
-              <path d="M2 10C2 11 2.8 11.8 3.8 11.8H11L13 14V4C13 3 12.2 2.2 11.2 2.2h-7.4C2.8 2.2 2 3 2 4V10z" />
-              <circle cx="5.5" cy="7" r="0.7" fill="white" stroke="none" />
-              <circle cx="7.5" cy="7" r="0.7" fill="white" stroke="none" />
-              <circle cx="9.5" cy="7" r="0.7" fill="white" stroke="none" />
-            </svg>
-          </div>
-          <div className="flex flex-col">
-            <div className="flex items-center gap-1.5">
-              <span
-                className="text-sm font-semibold"
-                style={{ color: 'var(--lumen-text-primary)' }}
-              >
-                AI Assistant
-              </span>
-              {isLive && (
-                <span className="lumen-pill-live text-[10px] px-1.5 py-0.5 rounded-full">Live</span>
-              )}
-            </div>
-            <span className="text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
-              Scoped to this session
+              Private
             </span>
           </div>
+          <p
+            className="mt-0.5 hidden text-xs sm:block"
+            style={{ color: 'var(--lumen-text-muted)' }}
+          >
+            This meeting ·{' '}
+            {isLive
+              ? captureEnd
+                ? `captured 00:00–${captureEnd} · provisional`
+                : 'captured so far · provisional'
+              : captureEnd
+                ? `completed transcript · captured 00:00–${captureEnd}`
+                : 'completed transcript'}{' '}
+            · general knowledge off
+          </p>
         </div>
-        <div className="flex items-center gap-1">
-          {messages.length > 0 && (
+        <div className="flex items-center gap-2">
+          {sending ? (
             <button
               type="button"
-              title="Clear chat history"
-              className="lumen-interactive-hover rounded-lg px-2 py-1 text-xs"
-              style={{ color: 'var(--lumen-text-muted)' }}
+              className="lumen-danger-hover min-h-11 rounded-xl px-3 text-sm font-medium"
+              style={{ color: 'var(--lumen-status-warn-text)' }}
+              onClick={() => void stop()}
+            >
+              Stop answer
+            </button>
+          ) : null}
+          {messages.length > 0 ? (
+            <button
+              type="button"
+              className="lumen-interactive-hover min-h-11 rounded-xl px-3 text-sm"
+              style={{ color: 'var(--lumen-text-secondary)' }}
               onClick={() => setShowClearConfirm(true)}
             >
-              Clear
+              Clear thread
             </button>
-          )}
+          ) : null}
           <button
             type="button"
-            title="Close AI Assistant"
-            aria-label="Close AI Assistant"
-            className="lumen-interactive-hover rounded-lg p-1.5"
-            style={{ color: 'var(--lumen-text-muted)' }}
+            className="lumen-interactive-hover flex h-11 w-11 items-center justify-center rounded-xl"
+            style={{ color: 'var(--lumen-text-secondary)' }}
             onClick={onClose}
+            aria-label="Close AI Assistant"
+            title="Close AI Assistant"
           >
             <svg
-              width="14"
-              height="14"
-              viewBox="0 0 14 14"
+              width="18"
+              height="18"
+              viewBox="0 0 18 18"
               fill="none"
               stroke="currentColor"
               strokeWidth="1.8"
               strokeLinecap="round"
               aria-hidden="true"
             >
-              <path d="M1 1l12 12M13 1L1 13" />
+              <path d="M3 3l12 12M15 3L3 15" />
             </svg>
           </button>
         </div>
-      </div>
+      </header>
 
-      {/* Clear confirm */}
-      {showClearConfirm && (
+      {showClearConfirm ? (
         <div
-          className="mx-3 my-2 rounded-2xl px-3 py-2.5 flex items-center justify-between gap-3 text-sm flex-shrink-0"
+          className="mx-4 mt-3 flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-3 text-sm sm:mx-6"
           style={{
-            backgroundColor: 'var(--lumen-status-warn-bg)',
+            background: 'var(--lumen-status-warn-bg)',
             border: '1px solid var(--lumen-status-warn-border)',
             color: 'var(--lumen-status-warn-text)',
           }}
         >
-          <span>Clear all chat history?</span>
+          <span>Clear this private thread? The meeting and recap stay unchanged.</span>
           <div className="flex gap-2">
             <button
               type="button"
-              className="lumen-interactive-hover rounded-lg px-2 py-0.5 text-xs"
+              className="lumen-interactive-hover min-h-11 rounded-xl px-3"
               onClick={() => setShowClearConfirm(false)}
             >
               Cancel
             </button>
             <button
               type="button"
-              className="lumen-danger-hover rounded-lg px-2 py-0.5 text-xs font-medium"
+              className="lumen-danger-hover min-h-11 rounded-xl px-3 font-medium"
               onClick={() => {
                 void clearHistory();
                 setShowClearConfirm(false);
               }}
             >
-              Clear
+              Clear thread
             </button>
           </div>
         </div>
-      )}
+      ) : null}
 
-      {/* Messages */}
-      <div className="flex-1 overflow-y-auto px-4 py-4 flex flex-col gap-3 min-h-0">
-        {isEmpty ? (
-          /* Welcome state */
-          <div className="flex flex-col gap-3 pt-1">
-            <div
-              className="rounded-2xl rounded-tl-md px-4 py-3.5 text-sm leading-relaxed"
-              style={{
-                backgroundColor: 'var(--lumen-glass-fill)',
-                border: '1px solid var(--lumen-glass-border)',
-                color: 'var(--lumen-text-primary)',
-              }}
-            >
-              {isLive ? (
-                <>
-                  <p className="mb-1 font-medium" style={{ color: 'var(--lumen-text-primary)' }}>
-                    I&apos;m {APP_NAME}, your AI assistant for live meetings.
-                  </p>
-                  <p style={{ color: 'var(--lumen-text-secondary)' }}>
-                    Since you&apos;re in a meeting, I keep answers short and scannable — think of me
-                    as a knowledgeable colleague sitting next to you who can instantly pull up the
-                    key details you need.
-                  </p>
-                  <p className="mt-2" style={{ color: 'var(--lumen-text-secondary)' }}>
-                    What can I help you with from this meeting?
-                  </p>
-                </>
-              ) : (
-                <>
-                  <p className="mb-1 font-medium" style={{ color: 'var(--lumen-text-primary)' }}>
-                    I&apos;m {APP_NAME}, your meeting assistant.
-                  </p>
-                  <p style={{ color: 'var(--lumen-text-secondary)' }}>
-                    Ask me anything about this session — I can summarise key points, find what was
-                    discussed on a specific topic, or help you draft follow-ups. My answers are
-                    grounded only in this session&apos;s transcript.
-                  </p>
-                </>
-              )}
+      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-6 sm:px-6 lg:px-10">
+        {empty ? (
+          <div className="mx-auto max-w-4xl">
+            <div className="max-w-2xl">
+              <p
+                className="text-xs font-semibold uppercase tracking-[0.12em]"
+                style={{ color: 'var(--lumen-accent-from)' }}
+              >
+                Meeting-grounded workspace
+              </p>
+              <h3
+                className="mt-2 text-xl font-semibold leading-tight sm:text-2xl"
+                style={{ color: 'var(--lumen-text-primary)' }}
+              >
+                Investigate the conversation, not the model&apos;s memory.
+              </h3>
+              <p
+                className="mt-3 text-sm leading-6"
+                style={{ color: 'var(--lumen-text-secondary)' }}
+              >
+                Ask about decisions, changes, commitments, or draft follow-up. Factual answers
+                should include transcript evidence; when the source is silent, {APP_NAME} will say
+                so.
+              </p>
             </div>
 
-            {/* Scope notice */}
             <div
-              className="flex items-start gap-2 rounded-xl px-3 py-2.5 text-xs"
+              className="mt-5 flex items-start gap-3 rounded-2xl p-4 text-sm"
               style={{
-                backgroundColor: 'var(--lumen-status-info-bg)',
+                background: 'var(--lumen-status-info-bg)',
                 border: '1px solid var(--lumen-status-info-border)',
                 color: 'var(--lumen-status-info-text)',
               }}
             >
               <svg
-                className="mt-px flex-shrink-0"
-                width="12"
-                height="12"
-                viewBox="0 0 12 12"
-                fill="currentColor"
+                className="mt-0.5 shrink-0"
+                width="16"
+                height="16"
+                viewBox="0 0 16 16"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.5"
                 aria-hidden="true"
               >
-                <circle cx="6" cy="6" r="5.5" stroke="currentColor" strokeWidth="1" fill="none" />
-                <rect x="5.25" y="5" width="1.5" height="4.5" rx="0.75" />
-                <circle cx="6" cy="3.5" r="0.75" />
+                <circle cx="8" cy="8" r="6.5" />
+                <path d="M8 7v4M8 4.5h.01" />
               </svg>
               <span>
                 {isLive
-                  ? 'Answers are based on the transcript captured so far in this live session.'
-                  : 'Answers are limited to this session only — previous sessions are not in context.'}
+                  ? 'Coverage begins when capture started. Live answers are provisional and cannot recover discussion from before capture.'
+                  : 'Scope is limited to this meeting. Previous meetings, email, files, and the web are not searched.'}
               </span>
             </div>
 
-            {/* Quick questions */}
-            <div className="flex flex-col gap-1.5 mt-1">
-              <p className="text-xs font-medium" style={{ color: 'var(--lumen-text-muted)' }}>
-                Try asking:
-              </p>
-              {(isLive ? QUICK_QUESTIONS_LIVE : QUICK_QUESTIONS_ENDED).map((q) => (
+            <div className="mt-8 grid gap-3 sm:grid-cols-2">
+              {ASSISTANT_STARTERS.map((starter) => (
                 <button
-                  key={q}
+                  key={starter.title}
                   type="button"
-                  className="lumen-interactive-hover text-left rounded-xl px-3 py-2.5 text-sm transition-colors"
+                  className="lumen-interactive-hover min-h-24 rounded-2xl p-4 text-left transition-colors"
                   style={{
-                    color: 'var(--lumen-text-secondary)',
+                    background: 'var(--lumen-glass-fill)',
                     border: '1px solid var(--lumen-glass-border)',
-                    backgroundColor: 'var(--lumen-glass-fill)',
                   }}
-                  onClick={() => handleQuickQuestion(q)}
+                  onClick={() => void submit(starter.prompt)}
+                  disabled={sending}
                 >
-                  {q}
+                  <span
+                    className="block text-sm font-semibold"
+                    style={{ color: 'var(--lumen-text-primary)' }}
+                  >
+                    {starter.title}
+                  </span>
+                  <span
+                    className="mt-1.5 block text-xs leading-5"
+                    style={{ color: 'var(--lumen-text-secondary)' }}
+                  >
+                    {starter.description}
+                  </span>
                 </button>
               ))}
             </div>
           </div>
         ) : (
-          /* Conversation */
-          messages.map((msg) => <MessageBubble key={msg.id} msg={msg} />)
+          <div className="mx-auto flex max-w-4xl flex-col gap-7">
+            {messages.map((message) => (
+              <Message
+                key={message.id}
+                message={message}
+                onJumpToTranscript={onJumpToTranscript}
+                onRetry={
+                  message.error && retryText
+                    ? () => {
+                        void submit(retryText);
+                      }
+                    : undefined
+                }
+                onSave={async (content) => {
+                  const note = await addNote(`Assistant answer\n\n${content}`, 0);
+                  return note !== null;
+                }}
+              />
+            ))}
+          </div>
         )}
         <div ref={messagesEndRef} />
       </div>
 
-      {/* Input */}
-      <div
-        className="px-3 py-3 flex-shrink-0"
-        style={{ borderTop: '1px solid var(--lumen-glass-border)' }}
+      <footer
+        className="border-t px-4 py-3 sm:px-6"
+        style={{ borderColor: 'var(--lumen-glass-border)' }}
       >
-        <div
-          className="flex items-end gap-2 rounded-2xl px-3 py-2.5"
-          style={{
-            backgroundColor: 'var(--lumen-input-fill)',
-            border: '1px solid var(--lumen-input-border)',
-          }}
-        >
-          <textarea
-            ref={inputRef}
-            rows={1}
-            className="flex-1 resize-none bg-transparent text-sm outline-none placeholder:opacity-50 min-h-[20px] max-h-[120px]"
+        <div className="mx-auto max-w-4xl">
+          <div
+            className="flex items-end gap-2 rounded-2xl p-2 pl-4"
             style={{
-              color: 'var(--lumen-text-primary)',
-              lineHeight: '1.5',
+              background: 'var(--lumen-input-fill)',
+              border: '1px solid var(--lumen-input-border)',
             }}
-            placeholder={sending ? 'Thinking…' : 'Ask about this meeting…'}
-            value={inputValue}
-            disabled={sending}
-            onChange={(e) => {
-              setInputValue(e.target.value);
-              e.target.style.height = 'auto';
-              e.target.style.height = `${e.target.scrollHeight}px`;
-            }}
-            onKeyDown={handleKeyDown}
-          />
-          <button
-            type="button"
-            disabled={!inputValue.trim() || sending}
-            onClick={() => void handleSend()}
-            className="flex-shrink-0 rounded-xl p-1.5 transition-all"
-            style={{
-              background:
-                !inputValue.trim() || sending
-                  ? 'var(--lumen-hover-surface)'
-                  : 'linear-gradient(135deg, var(--lumen-accent-from), var(--lumen-accent-via))',
-              color: !inputValue.trim() || sending ? 'var(--lumen-text-muted)' : '#fff',
-              opacity: !inputValue.trim() || sending ? 0.4 : 1,
-            }}
-            aria-label="Send message"
           >
-            <svg
-              width="14"
-              height="14"
-              viewBox="0 0 14 14"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.8"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
+            <textarea
+              ref={inputRef}
+              rows={1}
+              className="min-h-11 max-h-36 flex-1 resize-none bg-transparent py-2.5 text-sm outline-none"
+              style={{ color: 'var(--lumen-text-primary)' }}
+              placeholder={sending ? 'Finding evidence…' : 'Ask about this meeting…'}
+              value={inputValue}
+              disabled={sending}
+              onChange={(event) => {
+                setInputValue(event.target.value);
+                event.target.style.height = 'auto';
+                event.target.style.height = `${event.target.scrollHeight}px`;
+              }}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' && !event.shiftKey) {
+                  event.preventDefault();
+                  void submit();
+                }
+              }}
+            />
+            <button
+              type="button"
+              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl transition-opacity"
+              style={{
+                background:
+                  inputValue.trim() && !sending
+                    ? 'color-mix(in srgb, var(--lumen-accent-from) 18%, transparent)'
+                    : 'var(--lumen-hover-surface)',
+                border: '1px solid var(--lumen-input-border)',
+                color:
+                  inputValue.trim() && !sending
+                    ? 'var(--lumen-accent-from)'
+                    : 'var(--lumen-text-muted)',
+                opacity: inputValue.trim() && !sending ? 1 : 0.55,
+              }}
+              disabled={!inputValue.trim() || sending}
+              onClick={() => void submit()}
+              aria-label="Send question"
             >
-              <path d="M12 7L2 2l2.5 5L2 12l10-5z" />
-            </svg>
-          </button>
+              <svg
+                width="18"
+                height="18"
+                viewBox="0 0 18 18"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.8"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M15 9L3 3l2.7 6L3 15l12-6z" />
+              </svg>
+            </button>
+          </div>
+          <p className="mt-2 text-center text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
+            Enter to send · Shift + Enter for a new line · verify important decisions in the source
+          </p>
         </div>
-        <p className="mt-1.5 text-center text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
-          ↵ send &nbsp;·&nbsp; ⇧↵ new line
-        </p>
-      </div>
-    </div>
+      </footer>
+    </section>
   );
 }

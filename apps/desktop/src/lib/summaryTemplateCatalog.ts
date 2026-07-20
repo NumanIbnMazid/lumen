@@ -1,7 +1,19 @@
+import recapBuiltinManifest from '../../meeting-intelligence/recap_builtin_manifest.json';
 import type { SummaryCustomTemplate } from '../hooks/useSettings.js';
 import { APP_NAME } from './brand.js';
 
 export type TemplateCategory = 'default' | 'personal';
+
+export const TEMPLATE_LIBRARY_CATEGORIES = [
+  'general',
+  'team-delivery',
+  'product-research',
+  'revenue-clients',
+  'people-learning',
+  'operations-leadership',
+] as const;
+
+export type TemplateLibraryCategory = (typeof TEMPLATE_LIBRARY_CATEGORIES)[number];
 
 /** Stored rows that are not user-owned personal templates (UUIDs). */
 const STORED_NON_PERSONAL_TEMPLATE_PREFIXES = ['sys-', 'default-edit:'] as const;
@@ -63,7 +75,71 @@ function mergeDefaultTemplateIcon(baseIcon: string, storedIcon: string | undefin
 
 export type SummaryTemplateRecord = SummaryCustomTemplate & {
   category: TemplateCategory;
+  version: number;
+  description: string;
+  libraryCategory: TemplateLibraryCategory;
+  facets: string[];
+  intendedFor: string;
+  unsuitableFor: string[];
+  guardrails: string[];
+  privacyDefault: 'standard' | 'private' | 'sensitive';
+  audience: string;
+  voice: string;
+  languagePolicy: string;
+  sectionContracts: Array<{
+    sectionId: string;
+    required: boolean;
+    maxWords: number;
+    evidencePolicy: 'consequential-claims' | 'all-factual-claims';
+    emptyBehavior: 'empty-string' | 'not-discussed';
+  }>;
+  examplePreview: string;
 };
+
+function operationalMetadata(
+  sections: SummaryCustomTemplate['sections'],
+  libraryCategory: TemplateLibraryCategory
+): Pick<
+  SummaryTemplateRecord,
+  'audience' | 'voice' | 'languagePolicy' | 'sectionContracts' | 'examplePreview'
+> {
+  const audienceByCategory: Record<TemplateLibraryCategory, string> = {
+    general: 'Meeting participants and absent stakeholders',
+    'team-delivery': 'Delivery teams, managers, and project stakeholders',
+    'product-research': 'Product, design, engineering, and research teams',
+    'revenue-clients': 'Account teams and customer-facing stakeholders',
+    'people-learning': 'Interviewers, managers, learners, and facilitators',
+    'operations-leadership': 'Operators, incident teams, and executive readers',
+  };
+  const sectionContracts = sections.map((section, index) => {
+    const detail = section.details.toLowerCase();
+    return {
+      sectionId: section.id,
+      required: true,
+      maxWords: index === 0 ? 120 : 220,
+      evidencePolicy: 'all-factual-claims' as const,
+      emptyBehavior:
+        detail.includes('not discussed') || detail.includes('not recorded')
+          ? ('not-discussed' as const)
+          : ('empty-string' as const),
+    };
+  });
+  const examplePreview = sections
+    .slice(0, 3)
+    .map(
+      (section) =>
+        `## ${section.title}\n\n[${section.details || 'Evidence-backed meeting content appears here.'}]`
+    )
+    .join('\n\n');
+  return {
+    audience: audienceByCategory[libraryCategory],
+    voice: 'Direct, neutral, professional, and easy to scan',
+    languagePolicy:
+      'Use the requested recap language while preserving names, numbers, quoted wording, and domain terms.',
+    sectionContracts,
+    examplePreview,
+  };
+}
 
 /** Grouped section instructions for custom templates — keep aligned with Rust `build_instructions_from_custom_template` and `apps/desktop/fixtures/recap-template-contract-fixtures.json`. */
 export function buildInstructions(
@@ -112,6 +188,234 @@ export function buildInstructions(
   return lines.join('\n').trim();
 }
 
+const ADDITIONAL_GUIDANCE_MARKER = '\n\nAdditional author guidance:\n';
+
+/** Returns only the author-written portion of a custom template's stored prompt. */
+export function customAuthorGuidance(instructions: string): string {
+  const markerIndex = instructions.indexOf(ADDITIONAL_GUIDANCE_MARKER);
+  if (markerIndex >= 0) {
+    return instructions.slice(markerIndex + ADDITIONAL_GUIDANCE_MARKER.length).trim();
+  }
+  const trimmed = instructions.trim();
+  if (
+    trimmed.startsWith('Session context:') ||
+    trimmed.startsWith('Sections to include (preserve order')
+  ) {
+    return '';
+  }
+  // Preserve pre-redesign imported templates whose instructions were free-form.
+  return trimmed;
+}
+
+function storedCustomInstructions(
+  sessionContext: string,
+  sections: SummaryCustomTemplate['sections'],
+  instructions: string
+): string {
+  const structured = buildInstructions(sessionContext, sections);
+  const authorGuidance = customAuthorGuidance(instructions);
+  if (!authorGuidance) return structured;
+  return `${structured}${ADDITIONAL_GUIDANCE_MARKER}${authorGuidance}`.trim();
+}
+
+type BuiltinTemplateMetadata = {
+  description: string;
+  libraryCategory: TemplateLibraryCategory;
+  facets: string[];
+  intendedFor: string;
+  unsuitableFor: string[];
+  guardrails: string[];
+  privacyDefault?: SummaryTemplateRecord['privacyDefault'];
+};
+
+const BUILTIN_TEMPLATE_METADATA: Record<string, BuiltinTemplateMetadata> = {
+  smart_recap: {
+    description:
+      'A concise, evidence-backed record of the outcome, commitments, and unresolved work.',
+    libraryCategory: 'general',
+    facets: ['universal', 'decisions', 'actions'],
+    intendedFor: 'Use for general meetings when no specialist framework is needed.',
+    unsuitableFor: ['formal minutes', 'regulated decisions'],
+    guardrails: ['Omit empty optional blocks.', 'Never infer a decision, owner, or deadline.'],
+  },
+  meeting_minutes: {
+    description:
+      'A formal chronological record of agenda topics, motions, decisions, and follow-through.',
+    libraryCategory: 'general',
+    facets: ['formal', 'governance', 'chronological'],
+    intendedFor: 'Use when attendees need a durable formal record.',
+    unsuitableFor: ['informal catch-ups', 'private coaching'],
+    guardrails: [
+      'Never infer attendance, a vote, approval, or quorum.',
+      'Show required empty fields as not recorded.',
+    ],
+  },
+  one_on_one: {
+    description: 'A private record of themes, feedback, growth, support, and mutual commitments.',
+    libraryCategory: 'team-delivery',
+    facets: ['people', 'coaching', 'private'],
+    intendedFor: 'Use for recurring manager, peer, mentor, or coaching conversations.',
+    unsuitableFor: ['performance diagnosis', 'team-wide sharing'],
+    guardrails: [
+      'Avoid sentiment, health, and performance diagnosis.',
+      'Preserve the speaker of feedback.',
+    ],
+    privacyDefault: 'sensitive',
+  },
+  team_sync: {
+    description:
+      'A fast operational view of progress, next work, blockers, dependencies, and owners.',
+    libraryCategory: 'team-delivery',
+    facets: ['stand-up', 'weekly', 'execution'],
+    intendedFor: 'Use for stand-ups, weekly syncs, and execution check-ins.',
+    unsuitableFor: ['performance evaluation', 'deep design review'],
+    guardrails: [
+      'Do not judge individual performance.',
+      'Keep work grouped by person or workstream.',
+    ],
+  },
+  project_review: {
+    description:
+      'A status-and-change record covering workstreams, milestones, dependencies, risks, and actions.',
+    libraryCategory: 'team-delivery',
+    facets: ['project', 'status', 'milestones'],
+    intendedFor: 'Use for delivery reviews and project steering meetings.',
+    unsuitableFor: ['daily stand-ups', 'unstructured ideation'],
+    guardrails: [
+      'Separate stated status from inferred risk.',
+      'Keep conditional milestones conditional.',
+    ],
+  },
+  retrospective: {
+    description:
+      'A blame-free learning record of wins, friction, causes raised, and owned experiments.',
+    libraryCategory: 'team-delivery',
+    facets: ['retro', 'learning', 'process'],
+    intendedFor: 'Use for sprint, project, or incident retrospectives.',
+    unsuitableFor: ['individual performance review', 'incident timeline'],
+    guardrails: ['Distinguish participant views from consensus.', 'Use blame-free language.'],
+    privacyDefault: 'private',
+  },
+  brainstorm_workshop: {
+    description:
+      'A structured map of ideas, themes, constraints, convergence, and next experiments.',
+    libraryCategory: 'product-research',
+    facets: ['ideation', 'workshop', 'options'],
+    intendedFor: 'Use for brainstorming, framing, and collaborative workshops.',
+    unsuitableFor: ['formal approval records', 'status reporting'],
+    guardrails: [
+      'Preserve rejected ideas when rationale matters.',
+      'Do not turn suggestions into decisions.',
+    ],
+  },
+  customer_discovery: {
+    description:
+      'An evidence-led view of customer context, jobs, pains, workarounds, and desired outcomes.',
+    libraryCategory: 'product-research',
+    facets: ['customer', 'discovery', 'quotes'],
+    intendedFor: 'Use for exploratory customer and problem interviews.',
+    unsuitableFor: ['sales qualification', 'market-wide conclusions'],
+    guardrails: [
+      'Do not invent urgency, budget, or consensus.',
+      'Keep customer evidence separate from interpretation.',
+    ],
+  },
+  user_research: {
+    description:
+      'A research-ready record of observed behavior, needs, counterexamples, evidence, and hypotheses.',
+    libraryCategory: 'product-research',
+    facets: ['research', 'interview', 'evidence'],
+    intendedFor: 'Use for usability studies and qualitative user interviews.',
+    unsuitableFor: ['candidate interviews', 'generalizing one participant'],
+    guardrails: ['Preserve counterexamples.', 'Never generalize one interview to all users.'],
+    privacyDefault: 'private',
+  },
+  design_engineering_review: {
+    description:
+      'A technical decision record of constraints, options, trade-offs, dissent, and owners.',
+    libraryCategory: 'product-research',
+    facets: ['design', 'engineering', 'trade-offs'],
+    intendedFor: 'Use for architecture, product design, and engineering reviews.',
+    unsuitableFor: ['routine status sync', 'customer discovery'],
+    guardrails: [
+      'Preserve dissent and conditional decisions.',
+      'Do not manufacture technical rationale.',
+    ],
+  },
+  sales_discovery: {
+    description:
+      'A grounded qualification record of needs, impact, stakeholders, objections, and mutual next steps.',
+    libraryCategory: 'revenue-clients',
+    facets: ['sales', 'qualification', 'next-step'],
+    intendedFor: 'Use for discovery and qualification conversations.',
+    unsuitableFor: ['customer research', 'pipeline forecasting from one call'],
+    guardrails: [
+      'Mark framework fields not discussed instead of guessing.',
+      'Do not infer budget, authority, or urgency.',
+    ],
+  },
+  client_call: {
+    description:
+      'A client-facing record of goals, demonstrated work, reactions, questions, and commitments.',
+    libraryCategory: 'revenue-clients',
+    facets: ['client', 'demo', 'follow-up'],
+    intendedFor: 'Use for demos, client reviews, and stakeholder calls.',
+    unsuitableFor: ['pure sales discovery', 'internal design review'],
+    guardrails: [
+      'Separate client voice from seller interpretation.',
+      'Do not convert interest into commitment.',
+    ],
+  },
+  candidate_interview: {
+    description:
+      'A fair, evidence-by-competency interview record with candidate questions and follow-up checks.',
+    libraryCategory: 'people-learning',
+    facets: ['hiring', 'competencies', 'fairness'],
+    intendedFor: 'Use for structured candidate interviews.',
+    unsuitableFor: ['protected-trait inference', 'automatic hiring decision'],
+    guardrails: [
+      'Never infer protected traits.',
+      'Separate quotes and evidence from evaluator judgement.',
+    ],
+    privacyDefault: 'sensitive',
+  },
+  training_lecture: {
+    description:
+      'A study-ready record of objectives, concepts, examples, questions, exercises, and resources.',
+    libraryCategory: 'people-learning',
+    facets: ['training', 'lecture', 'learning'],
+    intendedFor: 'Use for training sessions, lectures, and educational workshops.',
+    unsuitableFor: ['verified factual reference without review', 'meeting minutes'],
+    guardrails: [
+      'Distinguish instructor statements from verified facts.',
+      'Preserve examples and questions.',
+    ],
+  },
+  incident_postmortem: {
+    description:
+      'A blame-free operational record of impact, timeline, response, contributing factors, and actions.',
+    libraryCategory: 'operations-leadership',
+    facets: ['incident', 'timeline', 'reliability'],
+    intendedFor: 'Use for incident review and postmortem meetings.',
+    unsuitableFor: ['assigning blame', 'unsupported root-cause claims'],
+    guardrails: ['Make no causal claim without evidence.', 'Keep the language blame-free.'],
+    privacyDefault: 'private',
+  },
+  executive_review: {
+    description:
+      'A governance-grade brief of performance, material risks, approvals, strategic questions, and actions.',
+    libraryCategory: 'operations-leadership',
+    facets: ['board', 'executive', 'governance'],
+    intendedFor: 'Use for board, leadership, and executive operating reviews.',
+    unsuitableFor: ['informal team sync', 'unconfirmed formal approval'],
+    guardrails: [
+      'Formal decisions need explicit evidence.',
+      'Never infer attendee confirmation or approval.',
+    ],
+    privacyDefault: 'sensitive',
+  },
+};
+
 function mkDefault(
   id: string,
   name: string,
@@ -119,18 +423,37 @@ function mkDefault(
   sessionContext: string,
   sections: Array<{ title: string; details?: string; group?: string }>
 ): SummaryTemplateRecord {
-  const sectionRows = sections.map((s, i) => ({
+  const metadata = BUILTIN_TEMPLATE_METADATA[id];
+  if (!metadata) throw new Error(`Missing built-in template metadata for ${id}`);
+  const manifestSections = (
+    recapBuiltinManifest as Record<
+      string,
+      Array<{ title: string; details?: string; group?: string }>
+    >
+  )[id];
+  const canonicalSections = manifestSections ?? sections;
+  const sectionRows = canonicalSections.map((s, i) => ({
     id: `${id}-s${i + 1}`,
     title: s.title,
     details: s.details ?? '',
     group: s.group ?? '',
   }));
+  const operations = operationalMetadata(sectionRows, metadata.libraryCategory);
   return {
     id,
     name,
     icon,
     createdBy: 'lumen',
     category: 'default',
+    version: 1,
+    description: metadata.description,
+    libraryCategory: metadata.libraryCategory,
+    facets: metadata.facets,
+    intendedFor: metadata.intendedFor,
+    unsuitableFor: metadata.unsuitableFor,
+    guardrails: metadata.guardrails,
+    privacyDefault: metadata.privacyDefault ?? 'standard',
+    ...operations,
     sessionContext,
     sections: sectionRows,
     instructions: buildInstructions(sessionContext, sectionRows),
@@ -142,6 +465,7 @@ export function resolvedRecapTemplate(
   templateId: string,
   customs: SummaryCustomTemplate[]
 ): SummaryTemplateRecord | null {
+  const requestedId = (templateId ?? '').trim();
   const id = normalizeRecapTemplateId(templateId);
   if (id.startsWith('custom:')) {
     const rest = id.slice('custom:'.length).trim();
@@ -150,8 +474,10 @@ export function resolvedRecapTemplate(
   }
   const base = DEFAULT_SUMMARY_TEMPLATES.find((t) => t.id === id);
   if (!base) return null;
-  const storedBare = customs.find((x) => x.id === id);
-  const ovLegacy = customs.find((x) => x.id === `default-edit:${id}`);
+  const storedBare = customs.find((x) => x.id === requestedId) ?? customs.find((x) => x.id === id);
+  const ovLegacy =
+    customs.find((x) => x.id === `default-edit:${requestedId}`) ??
+    customs.find((x) => x.id === `default-edit:${id}`);
   const ov = storedBare ?? ovLegacy;
   if (!ov) return base;
   return mergeBuiltinDefaultWithStoredOverride(base, ov);
@@ -209,10 +535,10 @@ export function mergeBuiltinDefaultWithStoredOverride(
   };
 }
 
-export const DEFAULT_SUMMARY_TEMPLATES: SummaryTemplateRecord[] = [
+const UNORDERED_DEFAULT_SUMMARY_TEMPLATES: SummaryTemplateRecord[] = [
   mkDefault(
-    'meeting',
-    'General Meeting',
+    'smart_recap',
+    'Smart Recap',
     'document-text',
     `General collaboration session. Produce a concise, high-signal recap for busy readers at ${APP_NAME}.`,
     [
@@ -244,8 +570,8 @@ export const DEFAULT_SUMMARY_TEMPLATES: SummaryTemplateRecord[] = [
     ]
   ),
   mkDefault(
-    'technical_product_meeting',
-    'Technical Product Meeting',
+    'design_engineering_review',
+    'Design / Engineering Review',
     'code',
     'Cross-functional product + engineering meeting focused on tradeoffs, delivery, and metrics.',
     [
@@ -277,8 +603,8 @@ export const DEFAULT_SUMMARY_TEMPLATES: SummaryTemplateRecord[] = [
     ]
   ),
   mkDefault(
-    'client_meeting',
-    'Client Meeting',
+    'client_call',
+    'Product Demo / Client Call',
     'handshake',
     'Customer/stakeholder conversation to capture needs, concerns, and commitments.',
     [
@@ -310,8 +636,8 @@ export const DEFAULT_SUMMARY_TEMPLATES: SummaryTemplateRecord[] = [
     ]
   ),
   mkDefault(
-    'product_meeting',
-    'Product Meeting',
+    'project_review',
+    'Project Review',
     'target',
     'Product strategy/planning session focused on priorities and user outcomes.',
     [
@@ -343,8 +669,8 @@ export const DEFAULT_SUMMARY_TEMPLATES: SummaryTemplateRecord[] = [
     ]
   ),
   mkDefault(
-    'interview',
-    'Interview',
+    'candidate_interview',
+    'Candidate Interview',
     'microphone',
     'Hiring interview summary with emphasis on evidence-backed assessment.',
     [
@@ -409,8 +735,8 @@ export const DEFAULT_SUMMARY_TEMPLATES: SummaryTemplateRecord[] = [
     ]
   ),
   mkDefault(
-    'product_demo',
-    'Product Demo',
+    'customer_discovery',
+    'Customer Discovery',
     'sparkles',
     'Demo call summary focused on reactions, objections, and follow-through.',
     [
@@ -442,8 +768,8 @@ export const DEFAULT_SUMMARY_TEMPLATES: SummaryTemplateRecord[] = [
     ]
   ),
   mkDefault(
-    'daily_standup',
-    'Daily Standup',
+    'team_sync',
+    'Team Sync / Stand-up',
     'calendar',
     'Short daily sync focused on progress and blockers.',
     [
@@ -475,8 +801,8 @@ export const DEFAULT_SUMMARY_TEMPLATES: SummaryTemplateRecord[] = [
     ]
   ),
   mkDefault(
-    'coaching',
-    'Coaching / 1:1',
+    'one_on_one',
+    '1:1',
     'heart',
     'Manager-coaching conversation with focus on growth, commitments, and support.',
     [
@@ -507,15 +833,292 @@ export const DEFAULT_SUMMARY_TEMPLATES: SummaryTemplateRecord[] = [
       },
     ]
   ),
+  mkDefault(
+    'meeting_minutes',
+    'Meeting Minutes',
+    'clipboard',
+    'Formal meeting record. Record only attendance, agenda, motions, decisions, and dates explicitly supported by the source.',
+    [
+      {
+        title: 'Meeting record',
+        details: 'Date, purpose, and attendance only when known.',
+        group: 'Record',
+      },
+      {
+        title: 'Agenda & discussion',
+        details: 'Topics in meeting order with concise context.',
+        group: 'Record',
+      },
+      {
+        title: 'Motions & decisions',
+        details: 'Exact status, rationale, and evidence; say not recorded when required.',
+        group: 'Commitments',
+      },
+      {
+        title: 'Actions',
+        details: 'Task, owner, due date, condition, and evidence when stated.',
+        group: 'Commitments',
+      },
+      {
+        title: 'Next meeting',
+        details: 'Date, agenda, or preparation only when explicitly stated.',
+        group: 'Follow-through',
+      },
+    ]
+  ),
+  mkDefault(
+    'retrospective',
+    'Retrospective',
+    'compass',
+    'Blame-free process review. Preserve individual viewpoints and distinguish suggestions from agreed experiments.',
+    [
+      {
+        title: 'Outcome',
+        details: 'What period or event was reviewed and the overall result.',
+        group: 'At a glance',
+      },
+      {
+        title: 'What worked',
+        details: 'Evidence-backed strengths and helpful practices.',
+        group: 'Learning',
+      },
+      {
+        title: 'What created friction',
+        details: 'Problems and impact without assigning blame.',
+        group: 'Learning',
+      },
+      {
+        title: 'Causes raised',
+        details: 'Participant hypotheses labelled as claims unless confirmed.',
+        group: 'Learning',
+      },
+      {
+        title: 'Experiments & owners',
+        details: 'Agreed changes, owners, review date, and evidence.',
+        group: 'Commitments',
+      },
+    ]
+  ),
+  mkDefault(
+    'brainstorm_workshop',
+    'Brainstorm / Workshop',
+    'idea',
+    'Collaborative ideation session. Preserve the breadth of meaningful options while making convergence and next tests clear.',
+    [
+      {
+        title: 'Goal & constraints',
+        details: 'Problem, success criteria, and constraints stated by participants.',
+        group: 'At a glance',
+      },
+      {
+        title: 'Ideas explored',
+        details: 'Distinct ideas grouped by theme without converting them into commitments.',
+        group: 'Exploration',
+      },
+      {
+        title: 'Shortlisted options',
+        details: 'Options that received explicit support and why.',
+        group: 'Convergence',
+      },
+      {
+        title: 'Decisions & open questions',
+        details: 'Final decisions, unresolved choices, dissent, and evidence.',
+        group: 'Commitments',
+      },
+      {
+        title: 'Next experiments',
+        details: 'Tests, owners, conditions, and dates only when stated.',
+        group: 'Follow-through',
+      },
+    ]
+  ),
+  mkDefault(
+    'user_research',
+    'User Interview / Research',
+    'microphone',
+    'Qualitative research session. Keep participant evidence, researcher interpretation, and unresolved hypotheses separate.',
+    [
+      {
+        title: 'Participant context',
+        details: 'Relevant context stated in the session; avoid demographic inference.',
+        group: 'Context',
+      },
+      {
+        title: 'Behaviors & needs',
+        details: 'Observed or described behavior, jobs, needs, and circumstances.',
+        group: 'Evidence',
+      },
+      {
+        title: 'Pain points & counterexamples',
+        details: 'Friction, exceptions, and contradictory evidence.',
+        group: 'Evidence',
+      },
+      {
+        title: 'Verbatim evidence',
+        details: 'Short attributed excerpts with transcript citations.',
+        group: 'Evidence',
+      },
+      {
+        title: 'Hypotheses & follow-ups',
+        details: 'Researcher hypotheses labelled as such and next questions.',
+        group: 'Synthesis',
+      },
+    ]
+  ),
+  mkDefault(
+    'training_lecture',
+    'Training / Lecture',
+    'graduation',
+    'Learning session. Organize the material for recall while distinguishing instruction from independently verified fact.',
+    [
+      {
+        title: 'Objectives',
+        details: 'What learners should understand or be able to do.',
+        group: 'At a glance',
+      },
+      {
+        title: 'Core concepts',
+        details: 'Main concepts and definitions in a coherent order.',
+        group: 'Learning',
+      },
+      {
+        title: 'Examples & demonstrations',
+        details: 'Examples, walkthroughs, and caveats used by the instructor.',
+        group: 'Learning',
+      },
+      {
+        title: 'Questions & answers',
+        details: 'Participant questions and the answers actually given.',
+        group: 'Learning',
+      },
+      {
+        title: 'Practice & resources',
+        details: 'Exercises, references, takeaways, and follow-up work.',
+        group: 'Follow-through',
+      },
+    ]
+  ),
+  mkDefault(
+    'incident_postmortem',
+    'Incident / Postmortem',
+    'shield',
+    'Operational incident review. Reconstruct the supported timeline and contributing factors in blame-free language.',
+    [
+      {
+        title: 'Impact & current state',
+        details: 'Affected users/systems, duration, severity, and recovery state when stated.',
+        group: 'At a glance',
+      },
+      {
+        title: 'Timeline',
+        details: 'Detection, response, decisions, and recovery in chronological order.',
+        group: 'Evidence',
+      },
+      {
+        title: 'Contributing factors',
+        details: 'Supported factors; do not promote hypotheses to root causes.',
+        group: 'Learning',
+      },
+      {
+        title: 'What helped / hindered',
+        details: 'Response strengths and gaps without assigning blame.',
+        group: 'Learning',
+      },
+      {
+        title: 'Corrective actions',
+        details: 'Action, owner, priority, due date, and evidence only when stated.',
+        group: 'Commitments',
+      },
+    ]
+  ),
+  mkDefault(
+    'executive_review',
+    'Board / Executive Review',
+    'chart',
+    'Leadership and governance review. Surface material performance, risks, approvals, and strategic questions with strict evidence.',
+    [
+      {
+        title: 'Executive headline',
+        details: 'Outcome and material change in a few sentences.',
+        group: 'At a glance',
+      },
+      {
+        title: 'Performance & material risks',
+        details: 'Reported metrics, trends, risks, and exact qualifiers.',
+        group: 'Review',
+      },
+      {
+        title: 'Decisions & approvals',
+        details: 'Formal status, conditions, dissent, and evidence; never infer approval.',
+        group: 'Governance',
+      },
+      {
+        title: 'Strategic questions',
+        details: 'Open questions, alternatives, and requested analysis.',
+        group: 'Governance',
+      },
+      {
+        title: 'Actions & owners',
+        details: 'Owned follow-through with dates and conditions when stated.',
+        group: 'Commitments',
+      },
+    ]
+  ),
 ];
+
+/** Product-research order; do not sort alphabetically because the picker leads with broad jobs. */
+export const DEFAULT_SUMMARY_TEMPLATES: SummaryTemplateRecord[] = Object.keys(
+  BUILTIN_TEMPLATE_METADATA
+).map((id) => {
+  const template = UNORDERED_DEFAULT_SUMMARY_TEMPLATES.find((candidate) => candidate.id === id);
+  if (!template) throw new Error(`Missing built-in template definition for ${id}`);
+  return template;
+});
 
 /** Built-in recap template ids from the desktop catalog (also stored per user in SQLite/Turso). */
 export const BUILTIN_RECAP_TEMPLATE_IDS = new Set(DEFAULT_SUMMARY_TEMPLATES.map((t) => t.id));
 
+const LEGACY_TEMPLATE_ALIASES: Record<string, string> = {
+  meeting: 'smart_recap',
+  weekly_sync: 'team_sync',
+  standup: 'team_sync',
+  daily_standup: 'team_sync',
+  '1on1': 'one_on_one',
+  coaching: 'one_on_one',
+  client: 'client_call',
+  client_meeting: 'client_call',
+  product_demo: 'client_call',
+  product: 'design_engineering_review',
+  product_meeting: 'design_engineering_review',
+  engineering: 'design_engineering_review',
+  technical_product_meeting: 'design_engineering_review',
+  sales: 'sales_discovery',
+  interview: 'candidate_interview',
+  brainstorm: 'brainstorm_workshop',
+  lecture: 'training_lecture',
+};
+
+export function canonicalBuiltinTemplateId(id: string): string {
+  const trimmed = id.trim();
+  if (!trimmed || trimmed.startsWith('custom:') || trimmed.startsWith('default-edit:')) {
+    return trimmed;
+  }
+  return LEGACY_TEMPLATE_ALIASES[trimmed.toLocaleLowerCase()] ?? trimmed;
+}
+
+export function isUserEditedLegacyBuiltinTemplate(template: SummaryCustomTemplate): boolean {
+  const id = template.id.trim();
+  return (
+    template.createdBy === 'you' &&
+    isBuiltinRecapTemplateId(id) &&
+    canonicalBuiltinTemplateId(id) !== id
+  );
+}
+
 export function isBuiltinRecapTemplateId(id: string): boolean {
   const t = id.trim();
   if (!t || t.startsWith('default-edit:')) return false;
-  return BUILTIN_RECAP_TEMPLATE_IDS.has(t);
+  return BUILTIN_RECAP_TEMPLATE_IDS.has(canonicalBuiltinTemplateId(t));
 }
 
 /** Options for recap template dropdowns (session toolbar + Settings). */
@@ -525,6 +1128,9 @@ export type RecapTemplateDropdownOption = {
   valid: boolean;
   category: TemplateCategory;
   icon: string;
+  description: string;
+  libraryCategory: TemplateLibraryCategory;
+  facets: string[];
 };
 
 export function buildRecapTemplateDropdownOptions(
@@ -535,12 +1141,16 @@ export function buildRecapTemplateDropdownOptions(
     label: t.name,
     category: 'default' as const,
     icon: t.icon,
+    description: t.description,
+    libraryCategory: t.libraryCategory,
+    facets: t.facets,
   }));
   const seenCustomIds = new Set<string>();
   const customOpts = customs
     .filter((t) => {
       const rawId = typeof t.id === 'string' ? t.id.trim() : '';
-      if (!isStandalonePersonalStoredTemplate(rawId)) return false;
+      const isUserEditedLegacyBuiltin = isUserEditedLegacyBuiltinTemplate(t);
+      if (!isStandalonePersonalStoredTemplate(rawId) && !isUserEditedLegacyBuiltin) return false;
       if (seenCustomIds.has(rawId)) return false;
       seenCustomIds.add(rawId);
       return true;
@@ -551,6 +1161,9 @@ export function buildRecapTemplateDropdownOptions(
       valid: isTemplateValid(t),
       category: 'personal' as const,
       icon: t.icon ?? 'document-text',
+      description: t.sessionContext.trim() || 'A personal recap template.',
+      libraryCategory: 'general' as const,
+      facets: ['personal'],
     }));
   return [
     ...defaults.map((d) => ({ ...d, valid: true })),
@@ -562,7 +1175,20 @@ export function asTemplateRecord(
   t: SummaryCustomTemplate,
   category: TemplateCategory
 ): SummaryTemplateRecord {
-  return { ...t, category };
+  const operations = operationalMetadata(t.sections, 'general');
+  return {
+    ...t,
+    category,
+    version: 1,
+    description: 'A personal recap template.',
+    libraryCategory: 'general',
+    facets: ['personal'],
+    intendedFor: t.sessionContext || 'Use when its custom guidance matches the meeting.',
+    unsuitableFor: ['meetings outside its stated context'],
+    guardrails: ['Only include claims supported by the meeting source.'],
+    privacyDefault: 'standard',
+    ...operations,
+  };
 }
 
 export function templateIconEmoji(iconId: string): string {
@@ -583,7 +1209,7 @@ export function toStoredTemplate(t: SummaryTemplateRecord): SummaryCustomTemplat
     createdBy: t.createdBy,
     sessionContext: t.sessionContext,
     sections,
-    instructions: buildInstructions(t.sessionContext, sections),
+    instructions: storedCustomInstructions(t.sessionContext, sections, t.instructions),
   };
 }
 
@@ -604,7 +1230,7 @@ export function isTemplateValid(t: SummaryCustomTemplate): boolean {
 /** Heal mistaken `summary.template` / settings values (provider slugs, etc.). */
 export function normalizeRecapTemplateId(id: string | null | undefined): string {
   const t = (id ?? '').trim();
-  if (!t) return 'meeting';
+  if (!t) return 'smart_recap';
   const lower = t.toLowerCase();
   if (
     lower === 'speechmatics' ||
@@ -615,7 +1241,7 @@ export function normalizeRecapTemplateId(id: string | null | undefined): string 
     lower === 'deepgram' ||
     lower === 'whisper'
   ) {
-    return 'meeting';
+    return 'smart_recap';
   }
-  return t;
+  return canonicalBuiltinTemplateId(t);
 }

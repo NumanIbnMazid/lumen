@@ -106,9 +106,10 @@ Key outcomes:
 
 1. Stabilize the Lumen 2.0 redesign command center and handoff (`LUM-0030`).
 2. Complete competitive/product synthesis and speech vendor benchmark planning (`LUM-0031`, `LUM-0032`).
-3. Lock the desktop UI/theme redesign and dashboard/landing IA before broad implementation (`LUM-0034`, `LUM-0037`, `LUM-0038`).
-4. Review cloud sync, payment, privacy/security, and loop automation choices (`LUM-0033`, `LUM-0039`, `LUM-0040`, `LUM-0041`).
-5. Continue launch QA and observability hardening for existing managed cloud flows (`LUM-0021`, `LUM-0022`).
+3. Maintain the completed recap/template/Assistant redesign and expand its production-quality evidence program (`LUM-0114` done; `LUM-0115` follow-up).
+4. Lock the remaining desktop UI/theme redesign and dashboard/landing IA before broad implementation (`LUM-0034`, `LUM-0037`, `LUM-0038`).
+5. Review cloud sync, payment, privacy/security, and loop automation choices (`LUM-0033`, `LUM-0039`, `LUM-0040`, `LUM-0041`).
+6. Continue launch QA and observability hardening for existing managed cloud flows (`LUM-0021`, `LUM-0022`).
 
 ## Maintenance rules
 

@@ -83,6 +83,8 @@ pub enum DbError {
     /// Claimed `pending_push` keys did not all update — should not happen on the single-writer path.
     #[error("sync queue claim mismatch")]
     SyncQueueClaimMismatch,
+    #[error("database lock is unavailable")]
+    LockPoisoned,
     /// Post-commit pull side-effect failed (e.g. user_preferences merge into config.json).
     #[error("pull apply: {0}")]
     PullApply(String),
@@ -659,11 +661,22 @@ pub const TRASH_RETENTION_MS: i64 = 30_i64 * 24 * 60 * 60 * 1000;
 pub fn sanitize_recap_template_id(raw: &str) -> String {
     let t = raw.trim();
     if t.is_empty() {
-        return "meeting".to_string();
+        return "smart_recap".to_string();
     }
     match t.to_ascii_lowercase().as_str() {
         "speechmatics" | "speechmatics-batch" | "speechmatics_batch" | "unknown" | "deepgram"
-        | "whisper" | "voxtral" => "meeting".to_string(),
+        | "whisper" | "voxtral" | "meeting" => "smart_recap".to_string(),
+        "weekly_sync" | "standup" | "daily_standup" => "team_sync".to_string(),
+        "1on1" | "coaching" => "one_on_one".to_string(),
+        "client" | "client_meeting" | "product_demo" => "client_call".to_string(),
+        "product" | "engineering" | "technical_product_meeting" => {
+            "design_engineering_review".to_string()
+        }
+        "product_meeting" => "design_engineering_review".to_string(),
+        "sales" => "sales_discovery".to_string(),
+        "interview" => "candidate_interview".to_string(),
+        "brainstorm" => "brainstorm_workshop".to_string(),
+        "lecture" => "training_lecture".to_string(),
         _ => t.to_string(),
     }
 }
@@ -877,6 +890,21 @@ pub struct SummarySectionDraft {
 pub struct SummaryTimestampRow {
     pub label: String,
     pub time_s: f64,
+}
+
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct SummaryVersionRow {
+    pub id: String,
+    pub template: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail_level: Option<String>,
+    pub provider: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub created_at: i64,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -7918,8 +7946,9 @@ impl DbHandle {
         Ok(n > 0)
     }
 
-    /// Soft-deletes every active summary stack for `meeting_id` (regenerate / replace recap).
-    /// Tombstones sync to Turso via `deleted_at` + push queue.
+    /// Legacy replacement behavior retained only for migration/sync regression tests.
+    /// Production regeneration is versioned and never calls this path.
+    #[cfg(test)]
     pub fn soft_delete_summaries_for_meeting_regen(&self, meeting_id: &str) -> Result<(), DbError> {
         use SyncPushTable as T;
 
@@ -8569,6 +8598,183 @@ impl DbHandle {
             key_timestamps,
             created_at,
         }))
+    }
+
+    pub fn list_summary_versions(
+        &self,
+        meeting_id: &str,
+    ) -> Result<Vec<SummaryVersionRow>, DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT id, template, output_language, detail_level, provider, model, created_at
+             FROM summary
+             WHERE meeting_id = ?1 AND deleted_at IS NULL
+             ORDER BY created_at DESC, id DESC",
+        )?;
+        let rows = stmt.query_map(params![meeting_id], |row| {
+            let template: String = row.get(1)?;
+            Ok(SummaryVersionRow {
+                id: row.get(0)?,
+                template: sanitize_recap_template_id(&template),
+                output_language: row.get(2)?,
+                detail_level: row.get(3)?,
+                provider: row.get(4)?,
+                model: row.get(5)?,
+                created_at: row.get(6)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+    }
+
+    /// Restores a historical recap by cloning it into a new latest version.
+    /// The historical row and the current row remain unchanged, so restore is
+    /// itself reversible and synchronises through the normal summary stack.
+    pub fn restore_summary_version(
+        &self,
+        meeting_id: &str,
+        source_summary_id: &str,
+    ) -> Result<(), DbError> {
+        let new_summary_id = Uuid::new_v4().to_string();
+        let now = now_ms();
+        let mut conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let row_uid = resolve_replicated_user_id_for_meeting_conn(&tx, meeting_id)?;
+
+        let inserted = tx.execute(
+            "INSERT INTO summary
+                (id, meeting_id, title, template, output_language, detail_level, provider, model,
+                 fallback_notice, created_at, user_id, updated_at, deleted_at)
+             SELECT ?1, meeting_id, title, template, output_language, detail_level, provider, model,
+                    fallback_notice, ?2, ?3, ?2, NULL
+             FROM summary
+             WHERE id = ?4 AND meeting_id = ?5 AND deleted_at IS NULL",
+            params![
+                new_summary_id,
+                now,
+                row_uid.clone(),
+                source_summary_id,
+                meeting_id
+            ],
+        )?;
+        if inserted == 0 {
+            return Err(DbError::NotFound);
+        }
+
+        let mut section_ids = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT position, title, content, speakers_json, anchor_time_s, end_time_s,
+                        transcript_context, original_content, manually_edited_at
+                 FROM summary_section
+                 WHERE summary_id = ?1 AND deleted_at IS NULL
+                 ORDER BY position",
+            )?;
+            let source_rows = stmt
+                .query_map(params![source_summary_id], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<f64>>(4)?,
+                        row.get::<_, Option<f64>>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                        row.get::<_, Option<i64>>(8)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+            for row in source_rows {
+                let id = Uuid::new_v4().to_string();
+                tx.execute(
+                    "INSERT INTO summary_section
+                        (id, summary_id, position, title, content, speakers_json, anchor_time_s,
+                         end_time_s, transcript_context, original_content, manually_edited_at,
+                         user_id, updated_at, deleted_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL)",
+                    params![
+                        id,
+                        new_summary_id,
+                        row.0,
+                        row.1,
+                        row.2,
+                        row.3,
+                        row.4,
+                        row.5,
+                        row.6,
+                        row.7,
+                        row.8,
+                        row_uid.clone(),
+                        now
+                    ],
+                )?;
+                section_ids.push(id);
+            }
+        }
+
+        let mut action_ids = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT position, text FROM summary_action_item
+                 WHERE summary_id = ?1 AND deleted_at IS NULL ORDER BY position",
+            )?;
+            let source_rows = stmt
+                .query_map(params![source_summary_id], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+            for (position, text) in source_rows {
+                let id = Uuid::new_v4().to_string();
+                tx.execute(
+                    "INSERT INTO summary_action_item
+                        (id, summary_id, position, text, user_id, updated_at, deleted_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
+                    params![id, new_summary_id, position, text, row_uid.clone(), now],
+                )?;
+                action_ids.push(id);
+            }
+        }
+
+        let mut timestamp_ids = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT label, time_s FROM summary_timestamp
+                 WHERE summary_id = ?1 AND deleted_at IS NULL ORDER BY time_s",
+            )?;
+            let source_rows = stmt
+                .query_map(params![source_summary_id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+            for (label, time_s) in source_rows {
+                let id = Uuid::new_v4().to_string();
+                tx.execute(
+                    "INSERT INTO summary_timestamp
+                        (id, summary_id, label, time_s, user_id, updated_at, deleted_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
+                    params![id, new_summary_id, label, time_s, row_uid.clone(), now],
+                )?;
+                timestamp_ids.push(id);
+            }
+        }
+
+        Self::sync_enqueue_row_push_conn(&*tx, SyncPushTable::Summary, &new_summary_id)?;
+        Self::sync_enqueue_row_push_conn(&*tx, SyncPushTable::Meeting, meeting_id)?;
+        for id in section_ids {
+            Self::sync_enqueue_row_push_conn(&*tx, SyncPushTable::SummarySection, &id)?;
+        }
+        for id in action_ids {
+            Self::sync_enqueue_row_push_conn(&*tx, SyncPushTable::SummaryActionItem, &id)?;
+        }
+        for id in timestamp_ids {
+            Self::sync_enqueue_row_push_conn(&*tx, SyncPushTable::SummaryTimestamp, &id)?;
+        }
+        refresh_meeting_search_row(&tx, meeting_id)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Test hook (brief 0015 phase 3): `sync_state` rows for legacy per-row transcript tables
@@ -9923,7 +10129,7 @@ mod overlapping_schema_migration_tests {
             .expect("summary");
         assert_eq!(s_row.meeting_id, "m-sum-stack");
         assert_eq!(s_row.title, "Recap");
-        assert_eq!(s_row.template, "meeting");
+        assert_eq!(s_row.template, "smart_recap");
         assert_eq!(s_row.provider, "openai");
 
         let sec_id = sum.sections[0].id.clone();
@@ -12101,6 +12307,70 @@ mod streaming_insert_tests {
             )
             .unwrap();
         assert_eq!(uid, "u-test");
+    }
+
+    #[test]
+    fn restore_summary_version_clones_history_without_mutating_existing_rows() {
+        let (db, mid) = fresh_db_with_meeting();
+        let first = db
+            .insert_summary(
+                &mid,
+                "First recap",
+                "smart_recap",
+                Some("en"),
+                Some("standard"),
+                "assemblyai_llm_gateway",
+                Some("gpt-test"),
+                None,
+                &[SummarySectionDraft {
+                    title: "Decision".into(),
+                    content: "Ship Tuesday [00:12].".into(),
+                    speakers: vec!["Maya".into()],
+                    anchor_time_s: Some(12.0),
+                    end_time_s: Some(14.0),
+                    transcript_context: Some("Maya: Ship Tuesday".into()),
+                }],
+                &["Maya — verify migration — Monday".into()],
+                &[("Final decision".into(), 12.0)],
+            )
+            .expect("first summary");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let second = db
+            .insert_summary(
+                &mid,
+                "Second recap",
+                "meeting_minutes",
+                Some("en"),
+                Some("detailed"),
+                "assemblyai_llm_gateway",
+                None,
+                None,
+                &[],
+                &[],
+                &[],
+            )
+            .expect("second summary");
+
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        db.restore_summary_version(&mid, &first.id)
+            .expect("restore historical summary");
+
+        let versions = db.list_summary_versions(&mid).expect("list versions");
+        assert_eq!(versions.len(), 3);
+        assert_eq!(versions[0].provider, "assemblyai_llm_gateway");
+        assert_eq!(versions[1].id, second.id);
+        assert_eq!(versions[2].id, first.id);
+
+        let restored = db.get_summary(&mid).expect("get latest").expect("summary");
+        assert_ne!(restored.id, first.id);
+        assert_eq!(restored.title, "First recap");
+        assert_eq!(restored.template, "smart_recap");
+        assert_eq!(restored.sections[0].content, "Ship Tuesday [00:12].");
+        assert_eq!(
+            restored.action_items,
+            vec!["Maya — verify migration — Monday"]
+        );
+        assert_eq!(restored.key_timestamps[0].label, "Final decision");
     }
 
     #[test]

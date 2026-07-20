@@ -1,0 +1,754 @@
+{
+  "smart_recap": [
+    {
+      "group": "At a glance",
+      "title": "At a glance",
+      "details": "Outcome and 2–4 highest-signal points.",
+      "required": true,
+      "max_words": 120,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Commitments",
+      "title": "Decisions",
+      "details": "Final status, conditions, rationale, dissent, and evidence.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Commitments",
+      "title": "Actions",
+      "details": "Task, owner, due date, condition, and evidence only when stated.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Commitments",
+      "title": "Risks & open questions",
+      "details": "Unresolved choices, blockers, and missing information.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Discussion",
+      "title": "Discussion",
+      "details": "Important topic context without repetition.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    }
+  ],
+  "meeting_minutes": [
+    {
+      "group": "Record",
+      "title": "Meeting record",
+      "details": "Date, purpose, and attendance only when known.",
+      "required": true,
+      "max_words": 120,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Record",
+      "title": "Agenda & discussion",
+      "details": "Topics in meeting order with concise context.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Commitments",
+      "title": "Motions & decisions",
+      "details": "Exact status, rationale, and evidence; say not recorded when required.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "not-discussed"
+    },
+    {
+      "group": "Commitments",
+      "title": "Actions",
+      "details": "Task, owner, due date, condition, and evidence when stated.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Follow-through",
+      "title": "Next meeting",
+      "details": "Date, agenda, or preparation only when explicitly stated.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    }
+  ],
+  "one_on_one": [
+    {
+      "group": "At a glance",
+      "title": "Current themes",
+      "details": "What matters now, attributed to the speaker.",
+      "required": true,
+      "max_words": 120,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Discussion",
+      "title": "Wins & growth",
+      "details": "Concrete progress, feedback, and goals without diagnosis.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Discussion",
+      "title": "Challenges",
+      "details": "Obstacles and context without performance judgement.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Commitments",
+      "title": "Support agreed",
+      "details": "Support explicitly offered or agreed.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Commitments",
+      "title": "Commitments",
+      "details": "Mutual actions, owners, conditions, and dates when stated.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    }
+  ],
+  "team_sync": [
+    {
+      "group": "At a glance",
+      "title": "Progress",
+      "details": "Completed or materially advanced work by person or workstream.",
+      "required": true,
+      "max_words": 120,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Discussion",
+      "title": "Next work",
+      "details": "Planned work and intended outcomes.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Risks",
+      "title": "Blockers & dependencies",
+      "details": "Constraints, dependencies, and help needed.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Commitments",
+      "title": "Decisions",
+      "details": "Confirmed coordination decisions only.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Commitments",
+      "title": "Actions",
+      "details": "Immediate owned follow-through with dates when stated.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    }
+  ],
+  "project_review": [
+    {
+      "group": "At a glance",
+      "title": "Status",
+      "details": "Outcome and status by workstream.",
+      "required": true,
+      "max_words": 120,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Review",
+      "title": "Milestones & dependencies",
+      "details": "Dates, changes, dependencies, and conditions.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Commitments",
+      "title": "Decisions",
+      "details": "Confirmed scope, priority, or sequencing decisions.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Risks",
+      "title": "Risks & open questions",
+      "details": "Stated risks separated from inference.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Commitments",
+      "title": "Actions",
+      "details": "Task, owner, due date, and condition when stated.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    }
+  ],
+  "retrospective": [
+    {
+      "group": "At a glance",
+      "title": "Outcome",
+      "details": "Period or event reviewed and overall result.",
+      "required": true,
+      "max_words": 120,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Learning",
+      "title": "What worked",
+      "details": "Evidence-backed strengths and helpful practices.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Learning",
+      "title": "What created friction",
+      "details": "Problems and impact without blame.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Learning",
+      "title": "Causes raised",
+      "details": "Participant hypotheses labelled as claims unless confirmed.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Commitments",
+      "title": "Experiments & owners",
+      "details": "Agreed changes, owners, review dates, and evidence.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    }
+  ],
+  "brainstorm_workshop": [
+    {
+      "group": "At a glance",
+      "title": "Goal & constraints",
+      "details": "Problem, success criteria, and stated constraints.",
+      "required": true,
+      "max_words": 120,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Exploration",
+      "title": "Ideas explored",
+      "details": "Distinct ideas grouped by theme.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Convergence",
+      "title": "Shortlisted options",
+      "details": "Options with explicit support and rationale.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Commitments",
+      "title": "Decisions & open questions",
+      "details": "Final decisions, unresolved choices, and dissent.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Follow-through",
+      "title": "Next experiments",
+      "details": "Tests, owners, conditions, and dates only when stated.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    }
+  ],
+  "customer_discovery": [
+    {
+      "group": "Context",
+      "title": "Customer context",
+      "details": "Role, situation, and current environment when stated.",
+      "required": true,
+      "max_words": 120,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Evidence",
+      "title": "Jobs & desired outcomes",
+      "details": "What the customer is trying to accomplish.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Evidence",
+      "title": "Pains & workarounds",
+      "details": "Problems, impact, and current behavior with evidence.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Evidence",
+      "title": "Customer evidence",
+      "details": "Short attributed excerpts and counterexamples.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Follow-through",
+      "title": "Open questions & follow-ups",
+      "details": "Unknowns and agreed research follow-up.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    }
+  ],
+  "user_research": [
+    {
+      "group": "Context",
+      "title": "Participant context",
+      "details": "Relevant stated context without demographic inference.",
+      "required": true,
+      "max_words": 120,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Evidence",
+      "title": "Behaviors & needs",
+      "details": "Observed or described behavior and circumstances.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Evidence",
+      "title": "Pain points & counterexamples",
+      "details": "Friction, exceptions, and contradictory evidence.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Evidence",
+      "title": "Verbatim evidence",
+      "details": "Short attributed excerpts with citations.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Synthesis",
+      "title": "Hypotheses & follow-ups",
+      "details": "Labelled hypotheses and next research questions.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    }
+  ],
+  "design_engineering_review": [
+    {
+      "group": "At a glance",
+      "title": "Problem & constraints",
+      "details": "Decision problem, requirements, and technical constraints.",
+      "required": true,
+      "max_words": 120,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Discussion",
+      "title": "Options & trade-offs",
+      "details": "Alternatives, advantages, costs, and dissent.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Commitments",
+      "title": "Decisions & unresolved questions",
+      "details": "Final state, conditions, rationale, and open choices.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Risks",
+      "title": "Risks & dependencies",
+      "details": "Supported risks, assumptions, and dependencies.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Commitments",
+      "title": "Owners & follow-through",
+      "details": "Owned actions and dates only when stated.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    }
+  ],
+  "sales_discovery": [
+    {
+      "group": "Context",
+      "title": "Account context",
+      "details": "Organization, role, current setup, and stakeholders when stated.",
+      "required": true,
+      "max_words": 120,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Evidence",
+      "title": "Needs & impact",
+      "details": "Problems and quantified consequences actually discussed.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Qualification",
+      "title": "Buying context",
+      "details": "Budget, authority, process, timing, and urgency; say not discussed rather than guess.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "not-discussed"
+    },
+    {
+      "group": "Risks",
+      "title": "Constraints & objections",
+      "details": "Concerns, alternatives, and blockers.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Commitments",
+      "title": "Mutual next steps",
+      "details": "Commitments, owners, and dates from both sides.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    }
+  ],
+  "client_call": [
+    {
+      "group": "At a glance",
+      "title": "Goals & outcome",
+      "details": "Client goals and current outcome.",
+      "required": true,
+      "max_words": 120,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Discussion",
+      "title": "Areas covered",
+      "details": "Demonstrated or reviewed work in a useful order.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Evidence",
+      "title": "Client reactions & questions",
+      "details": "Client voice separated from internal interpretation.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Risks",
+      "title": "Concerns & open questions",
+      "details": "Objections, unknowns, and promised answers.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Commitments",
+      "title": "Commitments & follow-ups",
+      "details": "Confirmed actions, owners, conditions, and dates.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    }
+  ],
+  "candidate_interview": [
+    {
+      "group": "Context",
+      "title": "Role criteria",
+      "details": "Competencies evaluated in this interview.",
+      "required": true,
+      "max_words": 120,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Evidence",
+      "title": "Evidence by competency",
+      "details": "Specific answers and examples separated from judgement.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Evidence",
+      "title": "Gaps & follow-up checks",
+      "details": "Missing evidence and role-relevant follow-up.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Candidate",
+      "title": "Candidate questions",
+      "details": "Questions asked and answers given.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Evaluation",
+      "title": "Evaluator notes",
+      "details": "Evidence-linked assessment without protected-trait inference.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    }
+  ],
+  "training_lecture": [
+    {
+      "group": "At a glance",
+      "title": "Objectives",
+      "details": "What learners should understand or do.",
+      "required": true,
+      "max_words": 120,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Learning",
+      "title": "Core concepts",
+      "details": "Concepts and definitions in a coherent order.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Learning",
+      "title": "Examples & demonstrations",
+      "details": "Examples, walkthroughs, and caveats.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Learning",
+      "title": "Questions & answers",
+      "details": "Participant questions and answers actually given.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Follow-through",
+      "title": "Practice & resources",
+      "details": "Exercises, references, takeaways, and follow-up work.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    }
+  ],
+  "incident_postmortem": [
+    {
+      "group": "At a glance",
+      "title": "Impact & current state",
+      "details": "Affected users/systems, duration, severity, and recovery state when stated.",
+      "required": true,
+      "max_words": 120,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Evidence",
+      "title": "Timeline",
+      "details": "Detection, response, decisions, and recovery chronologically.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Learning",
+      "title": "Contributing factors",
+      "details": "Supported factors; do not promote hypotheses to root causes.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Learning",
+      "title": "What helped / hindered",
+      "details": "Response strengths and gaps without blame.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Commitments",
+      "title": "Corrective actions",
+      "details": "Action, owner, priority, due date, and evidence when stated.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    }
+  ],
+  "executive_review": [
+    {
+      "group": "At a glance",
+      "title": "Executive headline",
+      "details": "Outcome and material change in a few sentences.",
+      "required": true,
+      "max_words": 120,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Review",
+      "title": "Performance & material risks",
+      "details": "Reported metrics, trends, risks, and qualifiers.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Governance",
+      "title": "Decisions & approvals",
+      "details": "Formal status, conditions, dissent, and evidence; never infer approval.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Governance",
+      "title": "Strategic questions",
+      "details": "Open questions, alternatives, and requested analysis.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    },
+    {
+      "group": "Commitments",
+      "title": "Actions & owners",
+      "details": "Owned follow-through with dates and conditions when stated.",
+      "required": true,
+      "max_words": 220,
+      "evidence_policy": "all-factual-claims",
+      "empty_behavior": "empty-string"
+    }
+  ]
+}
