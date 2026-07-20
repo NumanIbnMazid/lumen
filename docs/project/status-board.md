@@ -1,6 +1,14 @@
 # Lumen ticket status board
 
-**Updated:** 2026-07-19 (LUM-0114 moved to In Review after Assistant evidence-guard
+**Updated:** 2026-07-20 (LUM-0086 (sync phase 6: remote tombstone purge) moved Todo → In
+Review — desktop-triggered, heartbeat-gated hard-delete of tombstoned meetings via the
+existing FK-safe `delete_meeting_scope_remote`, 90-day TTL fallback, behind default-OFF
+`LUMEN_SYNC_TOMBSTONE_PURGE`. Pure decision fn + 14 fixture tests (safety-invariant, TTL,
+boundaries); full `cargo test -p lumen sync` 133/133, check+fmt clean. Owner-gated remainder:
+flip the flag in prod + a live two-tick Turso verification. Non-meeting tombstones split to
+new **LUM-0116**. Also: 5 owner-gated Todo items (LUM-0039 payments, LUM-0057/0078/0079
+biometric voiceprint egress, LUM-0107 live-capture) moved Todo → Blocked with owner asks on
+their GitHub issues.) Prior: 2026-07-19 (LUM-0114 moved to In Review after Assistant evidence-guard
 follow-up: wrapped citations are accepted, one evidence-repair retry is added, and
 abstention UI/retry behavior is covered; live provider verification remains in review.
 Ongoing production measurement is tracked by LUM-0115.) Prior: 2026-07-19
@@ -151,7 +159,7 @@ possible. Prior: 2026-07-11 (phase-2: **Speaker identity v2 (LUM-0073) proven en
 
 | Ticket                                                                       | Title                                                                   | Track          | Priority |
 | ---------------------------------------------------------------------------- | ----------------------------------------------------------------------- | -------------- | -------- |
-| [LUM-0086](./tickets/cloud-platform/LUM-0086-sync-remote-tombstone-purge.md) | Sync phase 6: heartbeat-gated remote tombstone purge job                | cloud-platform | P1       |
+| [LUM-0086](./tickets/cloud-platform/LUM-0086-sync-remote-tombstone-purge.md) | Sync phase 6: heartbeat-gated remote tombstone purge job **(In Review 2026-07-20 — code complete + 133/133 sync tests; owner-gated prod flag-flip + live verify remain)** | cloud-platform | P1       |
 | [LUM-0087](./tickets/cloud-platform/LUM-0087-sync-contract-cleanup.md)       | Sync phase 8: contract — remove dormant pre-redesign cursor/upsert code | cloud-platform | P2       |
 
 **Backlog:**
