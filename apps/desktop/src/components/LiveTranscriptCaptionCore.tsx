@@ -8,7 +8,7 @@ import {
   speakerLabelsFingerprint,
   useStableSpeakerChromeResolvers,
 } from '../lib/stableSpeakerChrome.js';
-import { speakerColor, speakerOrder } from '../lib/transcript.js';
+import { speakerColor } from '../lib/transcript.js';
 import type { Sentence } from '../lib/transcript.js';
 import { LiveTranscriptPartialLayer } from './LiveTranscriptPartialLayer.js';
 import { TranscriptSentenceRow } from './TranscriptSentenceRow.js';
@@ -33,8 +33,8 @@ export interface LiveTranscriptCaptionCoreProps {
   rowSize?: 'sm' | 'md';
   speakerCorrection?: TranscriptSpeakerCorrectionUi;
   /**
-   * Pulse: skip live `speakers_list` polling — derive Speaker N from transcript
-   * order only so the prefix does not reconcile on every diarization event.
+   * Pulse: keep row labels stable while the authoritative speaker projection
+   * changes; transcript-only hypotheses remain `Identifying…`.
    */
   stableSpeakerChrome?: boolean;
   /**
@@ -76,17 +76,13 @@ export const LiveTranscriptCaptionCore = memo(function LiveTranscriptCaptionCore
   const liveSpeakers = useSpeakers(meetingId);
   const listIsEmpty = !assumeHasContent && finalSegments.length === 0 && partialStructure == null;
 
-  // Union the backend speaker-list order with transcript-present ids (finals +
-  // in-flight partial) so a freshly-heard speaker is numbered on their first
-  // line, even before the debounced speaker-strip refresh lands.
-  const partialSpeakerId = partialStructure?.speakerId ?? partialStructure?.speaker_id ?? null;
-  const snapshotOrder = useMemo(() => {
-    return speakerNumberingOrder(
-      liveSpeakers.speakers,
-      [...speakerOrder(finalSentences), partialSpeakerId],
-      liveSpeakers.provisionalSpeakerIds
-    );
-  }, [finalSentences, liveSpeakers.speakers, liveSpeakers.provisionalSpeakerIds, partialSpeakerId]);
+  // Only the authoritative backend projection may reserve a Speaker N slot.
+  // Transcript-only acoustic hypotheses remain `Identifying…` until they have
+  // enough settled evidence to appear in the speaker rail.
+  const snapshotOrder = useMemo(
+    () => speakerNumberingOrder(liveSpeakers.speakers),
+    [liveSpeakers.speakers]
+  );
   // Session-sticky: once numbered, a speaker keeps their "Speaker N" even when
   // a backend fork/merge/evidence-filter reshuffles the snapshot (LUM-0055).
   const order = useStickySpeakerNumbering(meetingId, snapshotOrder);

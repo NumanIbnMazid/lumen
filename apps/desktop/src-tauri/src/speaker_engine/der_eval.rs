@@ -2031,7 +2031,9 @@ fn default_replay_language() -> String {
 ///
 /// For a native file-as-mic replay, `LUMEN_LIVE_REPLAY_DB` may replace
 /// `LUMEN_LIVE_REPLAY_FINALS`; the harness reads the persisted final rows in
-/// timestamp order. `LUMEN_LIVE_REPLAY_CADENCE_MS` and
+/// timestamp order. When the database contains more than one meeting,
+/// `LUMEN_LIVE_REPLAY_MEETING_ID` is required so unrelated finals cannot
+/// silently contaminate the result. `LUMEN_LIVE_REPLAY_CADENCE_MS` and
 /// `LUMEN_LIVE_REPLAY_MATCH_THRESHOLD` make a single candidate tunable without
 /// changing the shipping defaults. This gives the live speaker fix a bounded,
 /// no-vendor-cost replay loop after one instrumented desktop run.
@@ -2043,7 +2045,7 @@ fn captured_live_local_first_replay() {
     use crate::speaker_engine::turn_audio::TurnAudioTap;
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     let wav = PathBuf::from(
         std::env::var("LUMEN_LIVE_REPLAY_WAV").expect("LUMEN_LIVE_REPLAY_WAV is required"),
@@ -2061,14 +2063,30 @@ fn captured_live_local_first_replay() {
             let db_path = std::env::var("LUMEN_LIVE_REPLAY_DB")
                 .expect("LUMEN_LIVE_REPLAY_FINALS or LUMEN_LIVE_REPLAY_DB is required");
             let db = rusqlite::Connection::open(&db_path).expect("open captured replay DB");
+            let meeting_id = std::env::var("LUMEN_LIVE_REPLAY_MEETING_ID").ok();
+            let meeting_count: i64 = db
+                .query_row(
+                    "SELECT COUNT(DISTINCT meeting_id) FROM transcript_segment \
+                     WHERE deleted_at IS NULL",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("count captured replay meetings");
+            assert!(
+                meeting_count <= 1 || meeting_id.is_some(),
+                "captured replay DB contains {meeting_count} meetings; set \
+                 LUMEN_LIVE_REPLAY_MEETING_ID to select one"
+            );
             let mut statement = db
                 .prepare(
                     "SELECT start_ms, end_ms, text, COALESCE(language, 'en') \
-                     FROM transcript_segment ORDER BY start_ms, end_ms, id",
+                     FROM transcript_segment \
+                     WHERE deleted_at IS NULL AND (?1 IS NULL OR meeting_id = ?1) \
+                     ORDER BY start_ms, end_ms, id",
                 )
                 .expect("query captured transcript finals");
             statement
-                .query_map([], |row| {
+                .query_map([meeting_id.as_deref()], |row| {
                     Ok(LiveReplayFinal {
                         start_ms: row.get(0)?,
                         end_ms: row.get(1)?,
@@ -2167,7 +2185,7 @@ fn captured_live_local_first_replay() {
     let tap = Arc::new(TurnAudioTap::new(tap_rate, 180));
     buffer.attach_turn_tap(Arc::clone(&tap));
     let sender = spawn_embedding_worker(Arc::downgrade(&buffer), Arc::clone(&tap));
-    buffer.attach_embedding_pipeline(sender);
+    buffer.attach_embedding_pipeline(sender.clone());
 
     // Drive the same audio-clock contexts that the native file-as-mic path
     // schedules, one cadence at a time. Pushing the entire WAV and waiting per
@@ -2207,8 +2225,6 @@ fn captured_live_local_first_replay() {
             final_cursor += 1;
         }
         while next_context_end_ms <= context_end_ms {
-            let embedded_before =
-                (!realtime_paced).then(|| buffer.acoustic_diagnostics().turns_embedded);
             let queued = buffer.enqueue_local_context_at(next_context_end_ms);
             assert!(
                 queued,
@@ -2218,16 +2234,9 @@ fn captured_live_local_first_replay() {
                 buffer.local_context_advance_ms(),
             );
             if !realtime_paced {
-                let embedded_before = embedded_before.expect("fast replay records worker baseline");
-                let started = Instant::now();
-                while buffer.acoustic_diagnostics().turns_embedded <= embedded_before
-                    && started.elapsed() < Duration::from_secs(5)
-                {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
                 assert!(
-                    buffer.acoustic_diagnostics().turns_embedded > embedded_before,
-                    "audio-clock context {next_context_end_ms}ms did not embed within the bounded replay window"
+                    sender.drain(Duration::from_secs(5)),
+                    "audio-clock context {next_context_end_ms}ms did not finish within the bounded replay window"
                 );
             }
             next_context_end_ms = next_context_end_ms.saturating_add(cadence_ms);
@@ -2265,6 +2274,16 @@ fn captured_live_local_first_replay() {
         .filter_map(|segment| segment.speaker_id.as_deref())
         .collect();
     let ui_speakers = buffer.snapshot_speakers_for_ui();
+    let durable_speakers: Vec<_> = ui_speakers
+        .iter()
+        .filter(|speaker| speaker.match_source != "provisional")
+        .collect();
+    let durable_document = crate::db::transcript_document::transcript_json_from_live_buffer(
+        &buffer,
+        "captured_live_replay",
+    )
+    .expect("project captured replay into durable transcript")
+    .expect("captured replay transcript document");
     let diagnostics = buffer.acoustic_diagnostics();
     println!("\n### captured live local-first replay ###");
     println!(
@@ -2276,9 +2295,10 @@ fn captured_live_local_first_replay() {
         cadence_ms,
     );
     println!(
-        "distinct transcript owners={} UI speakers={} truth={truth}",
+        "distinct transcript owners={} local hypotheses={} durable speakers={} truth={truth}",
         distinct.len(),
         ui_speakers.len(),
+        durable_speakers.len(),
     );
     for speaker in &ui_speakers {
         let owned: Vec<_> = segments
@@ -2323,11 +2343,17 @@ fn captured_live_local_first_replay() {
         }
     }
     assert_eq!(
-        ui_speakers.len(),
+        durable_speakers.len(),
         truth,
-        "captured {truth}-speaker session over/under-detected: transcript owners={} UI speakers={}",
+        "captured {truth}-speaker session over/under-detected: transcript owners={} local hypotheses={} durable speakers={}",
         distinct.len(),
         ui_speakers.len(),
+        durable_speakers.len(),
+    );
+    assert_eq!(
+        durable_document.speakers.len(),
+        truth,
+        "durable transcript projection must persist exactly the physical speakers"
     );
 }
 

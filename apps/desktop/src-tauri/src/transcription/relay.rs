@@ -55,6 +55,31 @@ const RELAY_READY_TIMEOUT: Duration = Duration::from_secs(12);
 /// receiving the multi-second burst that Soniox rejects or turns into stale
 /// captions. At normal live cadence (one frame every 20 ms) this adds no delay.
 const RELAY_RECOVERY_SPEED: f64 = 1.2;
+const LOSSLESS_BACKLOG_WARN_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct BacklogWarningGate {
+    last_warn: Option<tokio::time::Instant>,
+}
+
+impl BacklogWarningGate {
+    fn should_warn(&mut self, now: tokio::time::Instant) -> bool {
+        let due = match self.last_warn {
+            None => true,
+            Some(last_warn) => {
+                now.saturating_duration_since(last_warn) >= LOSSLESS_BACKLOG_WARN_INTERVAL
+            }
+        };
+        if due {
+            self.last_warn = Some(now);
+        }
+        due
+    }
+
+    fn mark_recovered(&mut self) {
+        self.last_warn = None;
+    }
+}
 
 fn relay_recovery_ring_frames(uplink: LiveTranscriptUplinkSettings) -> usize {
     seconds_to_frames(uplink.max_ring_seconds.max(RELAY_READY_MIN_RING_SECONDS))
@@ -278,6 +303,7 @@ async fn send_audio_loop(
         Duration::from_secs_f64((FRAME_MS as f64 / 1_000.0) / RELAY_RECOVERY_SPEED);
     let ready_deadline = tokio::time::Instant::now() + RELAY_READY_TIMEOUT;
     let mut stopping = *stop_signal.borrow();
+    let mut backlog_warning_gate = BacklogWarningGate::default();
 
     // A relay WebSocket is accepted before its vendor upstream is ready. Sending
     // PCM during that gap was the direct cause of the reproducible Soniox startup
@@ -343,11 +369,18 @@ async fn send_audio_loop(
                     );
                 }
                 backlog_frames = ring.len() / frame_samples;
-            } else if !stopping && !uplink.skip_to_live_enabled && ring.len() > max_ring_samples {
-                log::warn!(
-                    "[relay] lossless uplink backlog: {:.2}s retained; skip-to-live is disabled",
-                    ring.len() as f64 / native_rate as f64
-                );
+            }
+            let lossless_backlogged =
+                !stopping && !uplink.skip_to_live_enabled && ring.len() > max_ring_samples;
+            if lossless_backlogged {
+                if backlog_warning_gate.should_warn(tokio::time::Instant::now()) {
+                    log::warn!(
+                        "[relay] lossless uplink backlog: {:.2}s retained; skip-to-live is disabled",
+                        ring.len() as f64 / native_rate as f64
+                    );
+                }
+            } else {
+                backlog_warning_gate.mark_recovered();
             }
             if backlog_frames > 0 {
                 let now = tokio::time::Instant::now();
@@ -568,7 +601,8 @@ fn commit_final(
 
 #[cfg(test)]
 mod tests {
-    use super::{relay_recovery_ring_frames, LiveTranscriptUplinkSettings};
+    use super::{relay_recovery_ring_frames, BacklogWarningGate, LiveTranscriptUplinkSettings};
+    use std::time::Duration;
 
     #[test]
     fn relay_ready_retention_preserves_a_bounded_handshake_window() {
@@ -589,5 +623,22 @@ mod tests {
             ..defaults
         };
         assert_eq!(relay_recovery_ring_frames(larger_user_cap), 300);
+    }
+
+    #[test]
+    fn lossless_backlog_warning_is_rate_limited() {
+        let started = tokio::time::Instant::now();
+        let mut gate = BacklogWarningGate::default();
+
+        assert!(gate.should_warn(started));
+        assert!(!gate.should_warn(started + Duration::from_secs(1)));
+        assert!(!gate.should_warn(started + Duration::from_secs(4)));
+        assert!(gate.should_warn(started + Duration::from_secs(5)));
+
+        gate.mark_recovered();
+        assert!(
+            gate.should_warn(started + Duration::from_secs(6)),
+            "a separate backlog episode warns immediately"
+        );
     }
 }

@@ -615,6 +615,7 @@ fn build_transcript_from_snapshot(
     // Build a speaker-id → display name map from the in-memory speaker rows.
     let speaker_map: HashMap<&str, String> = speakers
         .iter()
+        .filter(|speaker| speaker.match_source != "provisional")
         .map(|s| {
             let name = s
                 .name
@@ -709,9 +710,9 @@ fn is_meeting_live(db: &DbHandle, meeting_id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_system_prompt, every_factual_unit_has_evidence, fit_transcript_lines,
-        guard_assistant_reply, recent_history, transcript_max_timestamp_s, ChatTurn,
-        MAX_HISTORY_TURNS, TRANSCRIPT_CLOSE,
+        build_system_prompt, build_transcript_from_snapshot, every_factual_unit_has_evidence,
+        fit_transcript_lines, guard_assistant_reply, recent_history, transcript_max_timestamp_s,
+        ChatTurn, MAX_HISTORY_TURNS, TRANSCRIPT_CLOSE,
     };
 
     fn turns(n: usize) -> Vec<ChatTurn> {
@@ -737,6 +738,37 @@ mod tests {
     fn recent_history_keeps_everything_under_the_cap() {
         let all = turns(3);
         assert_eq!(recent_history(&all).len(), 3);
+    }
+
+    #[test]
+    fn live_snapshot_never_exposes_a_provisional_cluster_label() {
+        let segments = vec![crate::db::TranscriptSegmentRow {
+            id: "seg-1".into(),
+            meeting_id: "meeting-1".into(),
+            start_ms: 1_000,
+            end_ms: 2_000,
+            text: "boundary words".into(),
+            language: Some("en".into()),
+            confidence: None,
+            speaker_id: Some("phantom-id".into()),
+            speaker_updated_at: None,
+            speaker_update_reason: None,
+            created_at: 0,
+        }];
+        let speakers = vec![crate::db::SpeakerRow {
+            id: "phantom-id".into(),
+            meeting_id: "meeting-1".into(),
+            label: "A17".into(),
+            name: None,
+            voice_profile_id: None,
+            match_source: "provisional".into(),
+            created_at: 0,
+            updated_at: None,
+        }];
+
+        let transcript = build_transcript_from_snapshot(&segments, &speakers, "who spoke?");
+        assert!(!transcript.contains("A17"));
+        assert!(transcript.contains("Speaker: boundary words"));
     }
 
     #[test]
