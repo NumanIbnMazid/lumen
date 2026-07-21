@@ -96,17 +96,14 @@ describe('speakerDisplay', () => {
   });
 
   describe('speakerNumberingOrder', () => {
-    it('numbers a transcript speaker missing from the list (strip not caught up yet)', () => {
+    it('keeps a transcript speaker identifying until the authoritative list promotes it', () => {
       const speakers = [
         speaker({ id: 'sp-1', created_at: 100 }),
         speaker({ id: 'sp-2', created_at: 200 }),
       ];
-      // The brand-new speaker `sp-3` is already in the transcript but the
-      // speaker-strip refresh has not landed, so it is absent from `speakers`.
-      const order = speakerNumberingOrder(speakers, ['sp-1', 'sp-2', 'sp-3']);
-      expect(order).toEqual(['sp-1', 'sp-2', 'sp-3']);
-      // Previously this rendered as a bare "Speaker"; now it gets a number.
-      expect(speakerCaptionName('sp-3', new Map(), order)).toBe('Speaker 3');
+      const order = speakerNumberingOrder(speakers);
+      expect(order).toEqual(['sp-1', 'sp-2']);
+      expect(speakerCaptionName('sp-3', new Map(), order)).toBe('Identifying…');
     });
 
     it('keeps existing list indices fixed and ignores nullish / duplicate ids', () => {
@@ -114,26 +111,21 @@ describe('speakerDisplay', () => {
         speaker({ id: 'sp-b', created_at: 200 }),
         speaker({ id: 'sp-a', created_at: 100 }),
       ];
-      const order = speakerNumberingOrder(speakers, [null, 'sp-a', undefined, 'sp-a', 'sp-c']);
-      // List order is first-seen (created_at): sp-a, sp-b; sp-c appended once.
-      expect(order).toEqual(['sp-a', 'sp-b', 'sp-c']);
+      const order = speakerNumberingOrder(speakers);
+      expect(order).toEqual(['sp-a', 'sp-b']);
     });
 
-    it('falls back to transcript-only order when the list is empty', () => {
-      const order = speakerNumberingOrder([], ['sp-x', 'sp-y']);
-      expect(order).toEqual(['sp-x', 'sp-y']);
-      expect(speakerCaptionName('sp-y', new Map(), order)).toBe('Speaker 2');
+    it('does not manufacture numbered speakers before the first list snapshot', () => {
+      const order = speakerNumberingOrder([]);
+      expect(order).toEqual([]);
+      expect(speakerCaptionName('sp-y', new Map(), order)).toBe('Identifying…');
     });
 
     it('does not reserve a speaker number for a provisional partial hypothesis', () => {
       // A startup cluster can be visible only as "Identifying…" and then be
       // discarded. It must never occupy the session-sticky Speaker 1 slot,
       // otherwise the first confirmed real person starts as Speaker 2.
-      const order = speakerNumberingOrder(
-        [],
-        ['startup-hypothesis', 'real-speaker'],
-        new Set(['startup-hypothesis'])
-      );
+      const order = speakerNumberingOrder([speaker({ id: 'real-speaker', created_at: 100 })]);
       expect(order).toEqual(['real-speaker']);
       expect(speakerCaptionName('real-speaker', new Map(), order)).toBe('Speaker 1');
     });
