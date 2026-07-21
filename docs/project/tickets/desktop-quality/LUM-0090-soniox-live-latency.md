@@ -459,3 +459,40 @@ final segments through 119.88 s, and zero unattributed final segments. The
 deterministic no-caption path is closed. Long noisy/overlapping soak and owner
 microphone verification remain open; this clean sequential result is not a
 universal realtime guarantee.
+
+## Update 2026-07-21 — Sentrana owner call isolates bounded Soniox finality
+
+The 568.7 s `Sentrana 07/21` owner/client call provides a fresh long-session
+observation. Relay ingress stayed around 0.0–0.1 s, vendor processing around
+0.2–0.6 s, and no audio was dropped, while stable final arrival remained about
+5 s behind the audio clock. Soniox's progress clocks consistently account for
+approximately 4.1 s of that deficit as finality context. This rules out a local
+ONNX backlog and a recurring transport-queue stall for this session and agrees
+with the prior labelled replays: immediate partials are the realtime caption
+path; stable finals remain deliberately slower to preserve meeting-quality
+context. No endpointing policy was changed from this evidence because the prior
+controlled A/B showed aggressive meeting endpoints fragment turns without
+materially improving the continuous-speech finality window. LUM-0090 remains
+open for the stable-final acceptance target and fresh owner live verification.
+
+## Update 2026-07-22 — Same-call Speechmatics comparison
+
+The same 568.7 s audio was exercised through the real Speechmatics live route,
+not an offline transcript substitute. It delivered 957 final segments with a
+median final latency of 894 ms, p95 of 1,116 ms, mean of 913 ms, and observed
+range of 710–2,031 ms relative to the replay audio clock. This confirms that the
+client/relay path can sustain sub-second median finality and provides a concrete
+vendor comparison for the remaining Soniox finality work. Routing was restored
+to the original Soniox policy after the controlled pass.
+
+## Update 2026-07-22 — Lossless recovery warning throttled
+
+A fresh current-build Soniox replay exposed an observability defect during the
+normal 1.2× startup recovery drain: once retained lossless audio crossed the
+configured ring threshold, the send loop emitted the same warning on every
+20 ms frame. Audio remained lossless, but a long recovery could flood the log
+and obscure the progress telemetry that explains the delay. The warning is now
+rate-limited to one immediate message and at most one every five seconds while
+the condition persists. Skip-to-live behavior, ring retention, pacing, and
+audio delivery are unchanged; focused tests cover both recovery retention and
+the warning interval.

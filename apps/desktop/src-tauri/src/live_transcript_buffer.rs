@@ -76,6 +76,22 @@ const FINALIZE_ADJACENCY_GAP_MS: i64 = 750;
 /// turn simply because every adjacent token has zero gap.
 const FINALIZE_MAX_UNATTRIBUTED_RUN_MS: i64 = 1_200;
 
+/// Minimum unique attributed speech before an anonymous acoustic hypothesis
+/// with several transcript observations becomes durable.
+const MIN_CONFIRMED_LOCAL_SPEECH_MS: i64 = 5_000;
+/// Wide provider finals can give a mixed-boundary hypothesis 5–7 s of text in
+/// one or two rows. Three finals distinguish the short real Sentrana speaker
+/// from those sparse phantoms without treating word-level fragmentation alone
+/// as sufficient evidence.
+const MIN_CONFIRMED_LOCAL_FINALS: usize = 3;
+/// A clean sustained turn can establish a participant without waiting for a
+/// provider to split it. This preserves the 15-reader × 8 s acceptance gate.
+const MIN_SUSTAINED_LOCAL_SPEECH_MS: i64 = 8_000;
+/// A local owner can still be rewritten by the next two rolling contexts.
+/// Only older spans contribute to live numbering; stop-time drain removes the
+/// delay after all queued correction evidence has completed.
+const LOCAL_SPEAKER_SETTLE_CADENCES: i64 = 2;
+
 /// Cap on the local speaker timeline (LUM-0073a1). One entry per embedded
 /// single-speaker sub-turn; a 2-hour meeting at ~1 turn/1.5s is well under this,
 /// and the oldest entries are pruned first (attribution only queries recent
@@ -125,6 +141,10 @@ pub struct LiveTranscriptBuffer {
     /// preserve. Headless legacy callers without the scheduler retain the
     /// final-trigger fallback below.
     audio_clock_contexts_active: AtomicBool,
+    /// Set only after the stop-time acoustic barrier completes. Live speaker
+    /// promotion uses a correction watermark; the durable snapshot can use all
+    /// final ownership once no later local context can rewrite it.
+    acoustic_finalized: AtomicBool,
     /// Session-frozen advance between rolling acoustic contexts, resolved from
     /// signed managed config at recording start. Freezing it avoids a dashboard
     /// edit changing evidence scheduling in the middle of a meeting.
@@ -164,6 +184,7 @@ impl LiveTranscriptBuffer {
             local_first: AtomicBool::new(false),
             last_local_context_end_ms: AtomicI64::new(i64::MIN),
             audio_clock_contexts_active: AtomicBool::new(false),
+            acoustic_finalized: AtomicBool::new(false),
             local_context_advance_ms: local_context_advance_ms
                 .clamp(MIN_LOCAL_CONTEXT_ADVANCE_MS, MAX_LOCAL_CONTEXT_ADVANCE_MS),
         }
@@ -352,6 +373,7 @@ impl LiveTranscriptBuffer {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let Some(sender) = sender else {
+            self.acoustic_finalized.store(true, Ordering::Relaxed);
             return true;
         };
 
@@ -387,7 +409,11 @@ impl LiveTranscriptBuffer {
 
         let fifo_complete =
             sender.drain(deadline.saturating_duration_since(std::time::Instant::now()));
-        tail_complete && fifo_complete
+        let complete = tail_complete && fifo_complete;
+        if complete {
+            self.acoustic_finalized.store(true, Ordering::Relaxed);
+        }
+        complete
     }
 
     pub fn meeting_id(&self) -> &str {
@@ -908,34 +934,96 @@ impl LiveTranscriptBuffer {
         struct Stat {
             count: usize,
             duration_ms: i64,
+            max_contiguous_ms: i64,
             first_start_ms: i64,
         }
 
-        let mut stats: HashMap<String, Stat> = HashMap::new();
+        let settled_before_ms = if self.local_first()
+            && self.audio_clock_contexts_active.load(Ordering::Relaxed)
+            && !self.acoustic_finalized.load(Ordering::Relaxed)
+        {
+            self.last_local_context_end_ms
+                .load(Ordering::Relaxed)
+                .checked_sub(
+                    self.local_context_advance_ms
+                        .saturating_mul(LOCAL_SPEAKER_SETTLE_CADENCES),
+                )
+        } else {
+            None
+        };
+        let mut intervals: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
         {
             let g = self.segments.read().unwrap_or_else(|e| e.into_inner());
             for seg in g.iter() {
                 let Some(sid) = seg.speaker_id.as_ref() else {
                     continue;
                 };
-                let entry = stats.entry(sid.clone()).or_insert(Stat {
-                    count: 0,
-                    duration_ms: 0,
-                    first_start_ms: seg.start_ms,
-                });
-                entry.count += 1;
-                entry.duration_ms += seg.end_ms.saturating_sub(seg.start_ms).max(0);
-                entry.first_start_ms = entry.first_start_ms.min(seg.start_ms);
+                if settled_before_ms.is_some_and(|watermark| seg.end_ms > watermark) {
+                    continue;
+                }
+                intervals
+                    .entry(sid.clone())
+                    .or_default()
+                    .push((seg.start_ms, seg.end_ms));
             }
         }
+        let mut stats: HashMap<String, Stat> = HashMap::new();
+        for (speaker_id, mut spans) in intervals {
+            spans.sort_unstable();
+            let mut stat = Stat {
+                first_start_ms: spans.first().map_or(0, |span| span.0),
+                ..Stat::default()
+            };
+            let mut covered_until: Option<i64> = None;
+            let mut contiguous_run: Option<(i64, i64)> = None;
+            for (start_ms, end_ms) in spans {
+                let end_ms = end_ms.max(start_ms);
+                if end_ms == start_ms {
+                    continue;
+                }
+                let added_ms = end_ms.saturating_sub(
+                    covered_until.map_or(start_ms, |last_end| last_end.max(start_ms)),
+                );
+                if match covered_until {
+                    None => true,
+                    Some(last_end) => start_ms >= last_end,
+                } {
+                    // Adjacent/disjoint provider finals are separate textual
+                    // observations; overlapping revisions of the same span are
+                    // not allowed to multiply this count.
+                    stat.count += 1;
+                }
+                stat.duration_ms = stat.duration_ms.saturating_add(added_ms);
+                covered_until = Some(covered_until.map_or(end_ms, |last_end| last_end.max(end_ms)));
 
-        let first_spoken_ms = stats.values().map(|stat| stat.first_start_ms).min();
+                contiguous_run = Some(match contiguous_run {
+                    Some((run_start, run_end)) if start_ms <= run_end => {
+                        (run_start, run_end.max(end_ms))
+                    }
+                    Some((run_start, run_end)) => {
+                        stat.max_contiguous_ms = stat
+                            .max_contiguous_ms
+                            .max(run_end.saturating_sub(run_start));
+                        (start_ms, end_ms)
+                    }
+                    None => (start_ms, end_ms),
+                });
+            }
+            if let Some((run_start, run_end)) = contiguous_run {
+                stat.max_contiguous_ms = stat
+                    .max_contiguous_ms
+                    .max(run_end.saturating_sub(run_start));
+            }
+            stats.insert(speaker_id, stat);
+        }
 
-        // Any short, single-turn local acoustic identity is provisional. The
-        // fresh owner replay retained a 1.04 s A7 hypothesis in the middle of a
-        // sentence, proving this ambiguity is not startup-only. Do not allocate
-        // a numbered person until independent text-turn evidence confirms it.
-        // The words and embedding remain available for later recognition/heal.
+        // Weak local acoustic identities are provisional. Overlapping finals
+        // and 4 s contexts can observe the same mixed boundary several times,
+        // so raw embedding/row counts alone are not confirmation. Require both
+        // unique speech coverage and repeated finalized text evidence, unless
+        // one clean sustained span is already long enough. The words and
+        // embeddings remain available for recognition/heal, but no durable
+        // person is created from one acknowledgement or boundary run.
         for row in &mut rows {
             let stat = stats.get(&row.id).copied().unwrap_or_default();
             let anonymous = row.name.as_ref().is_none_or(|n| n.trim().is_empty())
@@ -950,18 +1038,13 @@ impl LiveTranscriptBuffer {
                 // row with no embedding evidence must not disappear merely
                 // because its first final was short.
                 && embedding_count > 0;
-            // The owner-session A7 phantom had one acoustic observation; the
-            // expert-labelled short `fuzfh` speaker accumulated three. Evidence
-            // count separates those cases without guessing from duration.
-            let short_single_turn = local_hypothesis
-                && embedding_count == 1
-                && stat.count <= 2
-                && stat.duration_ms <= 3_000;
-            let startup_single_shot = local_hypothesis
-                && stat.count == 1
-                && stat.duration_ms <= 3_000
-                && first_spoken_ms.is_some_and(|first| stat.first_start_ms <= first + 250);
-            if short_single_turn || startup_single_shot {
+            let confirmed_by_repeated_finals = stat.duration_ms > MIN_CONFIRMED_LOCAL_SPEECH_MS
+                && stat.count >= MIN_CONFIRMED_LOCAL_FINALS;
+            let confirmed_by_sustained_speech =
+                stat.max_contiguous_ms >= MIN_SUSTAINED_LOCAL_SPEECH_MS;
+            let insufficient_evidence =
+                !confirmed_by_repeated_finals && !confirmed_by_sustained_speech;
+            if local_hypothesis && insufficient_evidence {
                 row.match_source = "provisional".to_string();
             }
         }
@@ -990,11 +1073,15 @@ impl LiveTranscriptBuffer {
         anonymous.sort_by(|a, b| {
             let sa = stats.get(&a.id).copied().unwrap_or_default();
             let sb = stats.get(&b.id).copied().unwrap_or_default();
-            sb.count
-                .cmp(&sa.count)
-                .then_with(|| sb.duration_ms.cmp(&sa.duration_ms))
-                .then_with(|| sa.first_start_ms.cmp(&sb.first_start_ms))
-                .then_with(|| a.label.cmp(&b.label))
+            (a.match_source == "provisional")
+                .cmp(&(b.match_source == "provisional"))
+                .then_with(|| {
+                    sb.count
+                        .cmp(&sa.count)
+                        .then_with(|| sb.duration_ms.cmp(&sa.duration_ms))
+                        .then_with(|| sa.first_start_ms.cmp(&sb.first_start_ms))
+                        .then_with(|| a.label.cmp(&b.label))
+                })
         });
         protected.extend(anonymous.into_iter().take(slots));
         protected.sort_by(|a, b| {
@@ -1948,10 +2035,13 @@ mod tests {
         );
         assert_eq!(b.snapshot_speakers_for_ui()[0].match_source, "provisional");
 
-        // A second transcript turn confirms that this is a repeatable voice.
+        // Several finalized observations confirm that this is not one wide,
+        // mixed provider boundary.
         let (followup, _) =
-            b.push_final_segment(6_000, 7_200, "more words".into(), None, None, None);
+            b.push_final_segment(6_000, 8_100, "more words".into(), None, None, None);
         assert!(b.assign_segment_speaker(&followup.id, &sid, "local_first"));
+        let (third, _) = b.push_final_segment(8_100, 9_000, "confirmed".into(), None, None, None);
+        assert!(b.assign_segment_speaker(&third.id, &sid, "local_first"));
         let confirmed = b.snapshot_speakers_for_ui();
         assert_eq!(confirmed[0].match_source, "unknown");
     }
@@ -1978,8 +2068,10 @@ mod tests {
         assert_eq!(later.match_source, "provisional");
 
         let (confirmation, _) =
-            b.push_final_segment(12_000, 13_600, "confirmed reply".into(), None, None, None);
+            b.push_final_segment(12_000, 16_000, "confirmed reply".into(), None, None, None);
         assert!(b.assign_segment_speaker(&confirmation.id, &sid, "local_first"));
+        let (third, _) = b.push_final_segment(16_000, 17_000, "one more".into(), None, None, None);
+        assert!(b.assign_segment_speaker(&third.id, &sid, "local_first"));
         assert_eq!(
             b.assign_turn_acoustically(&[0.0, 1.0, 0.0, 0.0]),
             Some(sid.clone())
@@ -1992,6 +2084,216 @@ mod tests {
                 .unwrap()
                 .match_source,
             "unknown"
+        );
+    }
+
+    #[test]
+    fn ui_snapshot_keeps_two_sparse_brief_turns_provisional() {
+        let b = LiveTranscriptBuffer::new("m-brief-repeat".into());
+        let embedding = [0.0, 1.0, 0.0, 0.0];
+        let sid = b
+            .assign_turn_acoustically(&embedding)
+            .expect("brief acoustic cluster");
+
+        for (start, end, text) in [
+            (2_000, 3_500, "first brief answer"),
+            (12_000, 13_500, "second brief answer"),
+        ] {
+            let (segment, _) = b.push_final_segment(start, end, text.into(), None, None, None);
+            assert!(b.assign_segment_speaker(&segment.id, &sid, "local_first"));
+            assert_eq!(b.assign_turn_acoustically(&embedding), Some(sid.clone()));
+        }
+
+        let speaker = b
+            .snapshot_speakers_for_ui()
+            .into_iter()
+            .find(|speaker| speaker.id == sid)
+            .expect("brief repeating voice");
+        assert_eq!(speaker.match_source, "provisional");
+        let document = crate::db::transcript_document::transcript_json_from_live_buffer(
+            &b,
+            "brief-repeat-test",
+        )
+        .expect("project brief repeat")
+        .expect("brief repeat document");
+        assert!(document.speakers.is_empty());
+    }
+
+    #[test]
+    fn overlapping_final_revisions_do_not_inflate_speaker_evidence() {
+        let b = LiveTranscriptBuffer::new("m-overlapping-finals".into());
+        let embedding = [1.0, 0.0, 0.0, 0.0];
+        let sid = b
+            .assign_turn_acoustically(&embedding)
+            .expect("acoustic hypothesis");
+
+        for text in ["draft words", "revised words", "final words"] {
+            let (segment, _) = b.push_final_segment(0, 6_000, text.into(), None, None, None);
+            assert!(b.assign_segment_speaker(&segment.id, &sid, "local_first"));
+        }
+
+        assert_eq!(
+            b.snapshot_speakers_for_ui()[0].match_source,
+            "provisional",
+            "three copies of one long time span are still one evidence run"
+        );
+    }
+
+    #[test]
+    fn disconnected_fragments_do_not_become_one_sustained_turn() {
+        let b = LiveTranscriptBuffer::new("m-disconnected-fragments".into());
+        let sid = b
+            .assign_turn_acoustically(&[1.0, 0.0, 0.0, 0.0])
+            .expect("acoustic hypothesis");
+
+        for index in 0..2 {
+            let start = index * 20_000;
+            let (segment, _) = b.push_final_segment(
+                start,
+                start + 4_100,
+                format!("fragment {index}"),
+                None,
+                None,
+                None,
+            );
+            assert!(b.assign_segment_speaker(&segment.id, &sid, "local_first"));
+        }
+
+        assert_eq!(
+            b.snapshot_speakers_for_ui()[0].match_source,
+            "provisional",
+            "8.2 seconds across two disconnected fragments is not one sustained turn"
+        );
+    }
+
+    #[test]
+    fn live_speaker_promotion_waits_for_boundary_corrections_to_settle() {
+        let b = LiveTranscriptBuffer::new("m-settled-evidence".into());
+        b.set_local_first(true);
+        b.activate_audio_clock_contexts();
+        assert!(b.claim_local_context_end(8_000));
+
+        let (segment, _) =
+            b.push_final_segment(0, 8_000, "long boundary run".into(), None, None, None);
+        let sid = b
+            .assign_turn_acoustically(&[1.0, 0.0, 0.0, 0.0])
+            .expect("acoustic hypothesis");
+        assert!(b.assign_segment_speaker(&segment.id, &sid, "local_first"));
+        assert_eq!(
+            b.snapshot_speakers_for_ui()[0].match_source,
+            "provisional",
+            "fresh ownership must not reserve a speaker number before two future contexts can correct it"
+        );
+
+        assert!(b.claim_local_context_end(16_000));
+        assert_eq!(b.snapshot_speakers_for_ui()[0].match_source, "unknown");
+    }
+
+    #[test]
+    fn live_evidence_gate_rejects_wide_sparse_phantoms() {
+        let b = LiveTranscriptBuffer::new("m-wide-sparse".into());
+
+        let cases = [
+            (
+                [1.0, 0.0, 0.0, 0.0],
+                vec![(0, 2_100), (2_100, 4_200), (4_200, 6_300)],
+                true,
+            ),
+            ([0.0, 1.0, 0.0, 0.0], vec![(10_000, 18_000)], true),
+            (
+                [0.0, 0.0, 1.0, 0.0],
+                vec![(30_000, 33_400), (100_000, 103_600)],
+                false,
+            ),
+            (
+                [0.0, 0.0, 0.0, 1.0],
+                (0..8)
+                    .map(|index| (120_000 + index * 600, 120_600 + index * 600))
+                    .collect(),
+                false,
+            ),
+        ];
+
+        for (embedding, spans, should_be_durable) in cases {
+            let sid = b
+                .assign_turn_acoustically(&embedding)
+                .expect("distinct acoustic hypothesis");
+            for (start_ms, end_ms) in spans {
+                let (segment, _) =
+                    b.push_final_segment(start_ms, end_ms, "evidence".into(), None, None, None);
+                assert!(b.assign_segment_speaker(&segment.id, &sid, "local_first"));
+            }
+            let row = b
+                .snapshot_speakers_for_ui()
+                .into_iter()
+                .find(|row| row.id == sid)
+                .expect("speaker projection");
+            assert_eq!(row.match_source != "provisional", should_be_durable);
+        }
+    }
+
+    #[test]
+    fn repeated_boundary_fragments_stay_provisional_until_speech_is_sustained() {
+        let b = LiveTranscriptBuffer::new("m-boundary-fragments".into());
+        let embedding = [1.0, 0.0, 0.0, 0.0];
+        let sid = b
+            .assign_turn_acoustically(&embedding)
+            .expect("acoustic hypothesis");
+
+        for index in 0..4 {
+            let start = index * 1_000;
+            let (segment, _) = b.push_final_segment(
+                start,
+                start + 900,
+                format!("fragment {index}"),
+                None,
+                None,
+                None,
+            );
+            assert!(b.assign_segment_speaker(&segment.id, &sid, "local_first"));
+            assert_eq!(b.assign_turn_acoustically(&embedding), Some(sid.clone()));
+        }
+
+        assert_eq!(
+            b.snapshot_speakers_for_ui()[0].match_source,
+            "provisional",
+            "repeated overlapping contexts are not independent person evidence"
+        );
+
+        let (sustained, _) =
+            b.push_final_segment(4_000, 5_500, "sustained".into(), None, None, None);
+        assert!(b.assign_segment_speaker(&sustained.id, &sid, "local_first"));
+        assert_eq!(b.snapshot_speakers_for_ui()[0].match_source, "unknown");
+    }
+
+    #[test]
+    fn eight_second_high_cardinality_turns_remain_durable() {
+        let b = LiveTranscriptBuffer::new("m-high-card".into());
+        for index in 0..15usize {
+            let start = index as i64 * 8_000;
+            let (segment, _) = b.push_final_segment(
+                start,
+                start + 8_000,
+                format!("reader {index}"),
+                None,
+                None,
+                None,
+            );
+            let mut embedding = vec![0.0; 15];
+            embedding[index] = 1.0;
+            let sid = b
+                .assign_turn_acoustically(&embedding)
+                .expect("distinct reader cluster");
+            assert!(b.assign_segment_speaker(&segment.id, &sid, "local_first"));
+        }
+
+        let speakers = b.snapshot_speakers_for_ui();
+        assert_eq!(speakers.len(), 15);
+        assert!(
+            speakers
+                .iter()
+                .all(|speaker| speaker.match_source != "provisional"),
+            "the clean 15-reader acceptance shape must stay 15 durable people"
         );
     }
 
@@ -2043,6 +2345,47 @@ mod tests {
         assert!(ui.iter().any(|s| s.label == "S7"));
         assert!(!ui.iter().any(|s| s.label == "S10"));
         assert!(!ui.iter().any(|s| s.label == "S11"));
+    }
+
+    #[test]
+    fn limited_ui_snapshot_never_lets_provisional_fragments_evict_a_confirmed_speaker() {
+        let b = LiveTranscriptBuffer::new("m-provisional-budget".into());
+        let confirmed_id = b
+            .assign_turn_acoustically(&[1.0, 0.0])
+            .expect("confirmed acoustic cluster");
+        for index in 0..3 {
+            let start = index * 2_100;
+            let (segment, _) = b.push_final_segment(
+                start,
+                start + 2_100,
+                format!("confirmed {index}"),
+                None,
+                None,
+                None,
+            );
+            assert!(b.assign_segment_speaker(&segment.id, &confirmed_id, "local_first"));
+        }
+
+        let provisional_id = b
+            .assign_turn_acoustically(&[0.0, 1.0])
+            .expect("provisional acoustic cluster");
+        for index in 0..20 {
+            let start = 20_000 + index * 1_000;
+            let (segment, _) = b.push_final_segment(
+                start,
+                start + 200,
+                format!("boundary {index}"),
+                None,
+                None,
+                None,
+            );
+            assert!(b.assign_segment_speaker(&segment.id, &provisional_id, "local_first"));
+        }
+
+        let limited = b.snapshot_speakers_for_ui_limited(1);
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].id, confirmed_id);
+        assert_ne!(limited[0].match_source, "provisional");
     }
 
     #[test]

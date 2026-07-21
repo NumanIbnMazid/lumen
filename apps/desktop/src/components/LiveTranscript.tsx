@@ -33,7 +33,6 @@ import {
   sentenceIndexAtPlayhead,
   sentenceIndexAtRecapJump,
   speakerColor,
-  speakerOrder,
 } from '../lib/transcript.js';
 import { coalesceTrailingProvisionalTurn } from '../lib/transcriptTailView.js';
 import {
@@ -362,24 +361,11 @@ export function LiveTranscript({
   );
   // Playback / deep-link paths use finals only (no live partial in this pane).
   const sentences = visibleFinalSentences;
-  // Match the speaker strip: backend speaker list order drives "Speaker N" labels
-  // and palette indices. Fall back to first-seen order in the transcript when
-  // diarization rows have not landed yet.
-  // Union the backend speaker-list order with ids already present in the
-  // transcript (finals + the in-flight partial). This keeps "Speaker N"
-  // numbering stable while guaranteeing a freshly-heard speaker gets a number
-  // on their first line, even before the debounced speaker-strip refresh lands.
-  const livePartialSpeakerId =
-    livePartialSegment?.speakerId ?? livePartialSegment?.speaker_id ?? null;
-  const snapshotOrder = useMemo(
-    () =>
-      speakerNumberingOrder(
-        speakers,
-        [...speakerOrder(visibleFinalSentences), livePartialSpeakerId],
-        provisionalSpeakerIds
-      ),
-    [speakers, visibleFinalSentences, livePartialSpeakerId, provisionalSpeakerIds]
-  );
+  // Match the speaker strip: only the authoritative backend projection drives
+  // "Speaker N" labels and palette indices. Transcript-only acoustic
+  // hypotheses stay `Identifying…` instead of flashing phantom numbers while
+  // the evidence window settles.
+  const snapshotOrder = useMemo(() => speakerNumberingOrder(speakers), [speakers]);
   // Session-sticky: once numbered, a speaker keeps their "Speaker N" even when
   // a backend fork/merge/evidence-filter reshuffles the snapshot (LUM-0055).
   const order = useStickySpeakerNumbering(meetingId, snapshotOrder);

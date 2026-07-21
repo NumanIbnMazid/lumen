@@ -22,35 +22,16 @@ export function stableSpeakerOrder(speakers: Speaker[]): string[] {
 }
 
 /**
- * Numbering order that never leaves a transcript line unnumbered.
+ * Authoritative numbering order for live speakers.
  *
- * {@link stableSpeakerOrder} only knows about speakers the backend has already
- * projected into `speakers_list`. During a brand-new speaker's first live
- * partial / first final, the transcript line already carries that speaker's id
- * while the speaker-strip refresh (debounced behind the `speaker-updated`
- * event) is still in flight, so the id is momentarily absent from the list and
- * the line would render as a bare "Speaker" with no number. Appending any
- * transcript-present ids (in first-seen order) keeps existing "Speaker N"
- * indices fixed and gives the newcomer the next number immediately; the chip
- * lands a beat later once the strip catches up — at the same index, because
- * the backend also orders speakers by first appearance.
+ * Transcript rows can carry an internal acoustic hypothesis before the backend
+ * has enough stable evidence to promote it. Numbering such ids optimistically
+ * caused Pulse to flash Speaker 4/5 for hypotheses the speaker rail correctly
+ * kept provisional. Only the backend speaker projection may reserve a number;
+ * transcript-only ids render as `Identifying…` until that projection arrives.
  */
-export function speakerNumberingOrder(
-  speakers: Speaker[],
-  transcriptSpeakerIds: Array<string | null | undefined>,
-  provisionalSpeakerIds: ReadonlySet<string> = new Set()
-): string[] {
-  const order = stableSpeakerOrder(speakers);
-  const seen = new Set(order);
-  for (const sid of transcriptSpeakerIds) {
-    // Startup hypotheses are intentionally visible as "Identifying…", but
-    // they are not yet people. Letting one enter the sticky order permanently
-    // reserves Speaker 1 when the hypothesis is later discarded.
-    if (!sid || provisionalSpeakerIds.has(sid) || seen.has(sid)) continue;
-    seen.add(sid);
-    order.push(sid);
-  }
-  return order;
+export function speakerNumberingOrder(speakers: Speaker[]): string[] {
+  return stableSpeakerOrder(speakers);
 }
 
 /**
@@ -125,7 +106,7 @@ export function speakerCaptionName(
   const name = speakerMap.get(speakerId)?.trim();
   if (name) return name;
   const idx = order.indexOf(speakerId);
-  return idx >= 0 ? `Speaker ${idx + 1}` : 'Speaker';
+  return idx >= 0 ? `Speaker ${idx + 1}` : 'Identifying…';
 }
 
 export function matchStatusLabel(status: SpeakerMatchStatus): string {

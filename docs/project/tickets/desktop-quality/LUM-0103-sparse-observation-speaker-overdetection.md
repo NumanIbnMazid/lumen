@@ -5,7 +5,7 @@
 **Priority:** P0  
 **Owner:** Unassigned  
 **Created:** 2026-07-14  
-**Updated:** 2026-07-14  
+**Updated:** 2026-07-22
 **Related:** LUM-0089, LUM-0090, LUM-0091, LUM-0095, `speaker_engine/gates.rs`, `speaker_engine/mod.rs`, `live_transcript_buffer.rs`
 
 ## Problem
@@ -107,12 +107,12 @@ None.
 - [x] Single-observation pairs in the unsure band below 0.60 do not merge.
 - [x] High managed acoustic thresholds are honored by using the effective floor.
 - [x] Local-first timeline spans are canonicalized after engine merges.
-- [ ] Owner live session no longer shows runaway phantom speakers under the same meeting shape.
+- [x] Full isolated desktop replay of the owner call no longer shows runaway phantom speakers: the rail stayed at exactly three through the 568.7 s recording and the stopped meeting persisted exactly three.
 
 - [x] Native VoxConverse `fuzfh` replay settles at exactly 3 speakers (not 5) with no vendor-only phantom rows.
 - [ ] Native VoxConverse `cqfmj` 4-speaker stress replay detects both brief interjection speakers without reintroducing phantom speakers.
-- [ ] LUM-0090 remains open for the unresolved 40s+ vendor-finalization lag.
-- [ ] Dense-final high-cardinality replay does not repeatedly embed unchanged
+- [x] LUM-0090 remains open for the separate vendor-finalization latency work.
+- [x] Dense-final high-cardinality replay does not repeatedly embed unchanged
   rolling local context or collapse sequential distinct speakers.
 
 ## Update 2026-07-17 — high-cardinality and short-repeat evidence
@@ -184,6 +184,91 @@ The new sparse 1-obs/1-obs merge path was adversarially audited for the owner-cr
 Added engine-level regression tests locking these invariants at the new cell: `sparse_single_obs_never_overrides_a_manual_identity` (same-voice folds anonymous into manual, name kept) and `sparse_single_obs_distinct_voice_never_touches_a_manual_identity` (different voice never merges into a manual identity). Full `speaker_engine` (127) + `live_transcript_buffer` (17) + `transcription::soniox` (2) suites green; `cargo fmt --check`, `cargo check`, API `tsc`/relay tests/biome all clean.
 
 ## Notes / updates
+
+- 2026-07-22 — Implemented the precision-first fix against the exact incident
+  recording. Anonymous local acoustic hypotheses now remain provisional until
+  they own more than 5.0 s of attributed transcript speech. This uses speech
+  duration rather than embedding/row count because overlapping 4 s acoustic
+  contexts can observe the same mixed handoff repeatedly without constituting
+  independent evidence. Provisional hypotheses keep their words and embeddings
+  for later healing, render as `Identifying…`, reserve no speaker number, and
+  are removed from the durable transcript projection. Named, manually assigned,
+  and voice-profile-linked identities bypass the floor. A regression also locks
+  the opposite case: fifteen distinct 8 s readers must still persist as fifteen
+  people.
+
+  The full 568.7 s WAV was then replayed through the production 16→48 kHz
+  streaming resampler, native 10 ms file-as-mic framing, audio-clock scheduler,
+  pyannote segmentation, ResNet34 embeddings, live buffer, and durable document
+  projection, using all 232 original finals and the shipping 4 s cadence / 0.55
+  threshold. Result: 31 local hypotheses, **3 durable UI speakers, 3 persisted
+  speakers, truth 3**.
+
+  A second full pass routed the actual live session through Speechmatics and
+  captured all 957 vendor finals. Replaying that exact capture through the
+  current code found 34 acoustic hypotheses. At the initial 4.0 s floor it
+  retained 11 people; inspection showed every false identity owned at most
+  4.88 s while the three real identities owned 29.04 s, 268.88 s, and 60.08 s.
+  Raising the floor to 5.0 s produced **3 durable UI speakers, 3 persisted
+  speakers, truth 3** for Speechmatics while the Soniox capture remained 3/3.
+  The 15-reader × 8 s high-cardinality regression remains durable, preventing
+  the fix from imposing a three-person cap. No private fixture was added to the
+  repo.
+
+  The durable-evidence rule was then generalized so the measured 5.0 s floor
+  is not a meeting-specific magic cutoff. It counts the union of attributed
+  speech spans, preventing overlapping/revised finals from multiplying the
+  apparent evidence. An anonymous hypothesis is promoted only after more than
+  5.0 s across at least three non-overlapping finalized observations, or after
+  one contiguous 8.0 s span. Named, manual, and voice-profile identities still
+  bypass this gate. A
+  two-context correction watermark keeps the newest live evidence provisional
+  while attribution can still change; the final stop-time acoustic drain then
+  evaluates the complete settled meeting. This preserves the 15-reader × 8 s
+  high-cardinality gate without turning two mixed handoff fragments into a
+  numbered person.
+
+  A first fresh current-route desktop run proved why duration alone was not a
+  permanent fix: it persisted seven speakers, including three false identities
+  supported by only one or two finalized rows. After adding repeated-final and
+  settled-evidence requirements, a second isolated current-build run recorded
+  and transcribed the full 568.7 s WAV through the real Record/Stop path. The
+  live speaker rail was 2 while the first two people spoke, reached exactly 3
+  when the third person entered, stayed at 3 through 09:53, and showed 3 after
+  stop. SQLite stored 230 finals through 565.56 s and exactly three speaker
+  rows. Sixty-one fine-grained boundary finals remained deliberately
+  unattributed instead of manufacturing extra people; their text was retained.
+
+  The exact saved Soniox capture (232 finals) and the independently captured
+  Speechmatics session (957 finals) both replay as **3 durable speakers for 3
+  physical people**. Speechmatics commit latency measured 894 ms median and
+  1.116 s p95. Pulse's initial-mount path was also hardened: transcript-only
+  hypothesis ids now show `Identifying…` until the authoritative speaker list
+  promotes them, so opening Pulse late cannot briefly flash Speaker 4/5 while
+  the rail correctly shows three. Provisional identities are ranked behind
+  confirmed people when applying a speaker budget and are excluded from live
+  Assistant labels, so neither persistence limits nor chat can resurrect a
+  phantom identity.
+
+  Unit/regression verification: 137 speaker-engine tests, 40 live-buffer tests,
+  focused frontend speaker tests, transcript-document test, Rust check,
+  frontend typecheck, formatting, and diff checks pass. Status stays In
+  Progress only because the broader brief/overlapping-speaker recall fixture
+  (`cqfmj`, currently 2/4) is a separate upstream segmentation gap tracked with
+  LUM-0068/LUM-0091; no unsafe threshold relaxation is included here.
+
+- 2026-07-21 — Fresh owner/client call `Sentrana 07/21` reproduced the open P0
+  at much higher severity: **3 physical speakers became 15 durable speaker rows**
+  during a 568.7 s Soniox/local-first session. The local engine originated 39
+  acoustic clusters at the managed 0.55 floor; the retained phantoms are mostly
+  tiny transcript fragments (10 retained identities own only 0.12–3.54 s each).
+  The production-model offline replay of the same WAV still yields 7 clusters
+  (sizes 57/19/15/1/1/1/1) at 0.45, confirming three coherent voices plus
+  boundary/singleton artifacts rather than 15 people. The existing captured-live
+  harness is now pointed at the exact meeting through an explicit meeting-id
+  filter and is the red/green acceptance gate. Work resumed; owner verification
+  is no longer the blocker because the original audio, finals, DB, and logs are
+  all available locally.
 
 - 2026-07-17 — A clean isolated 20-reader Speechmatics replay retained 16
   durable speakers with only one 560 ms explicitly unattributed gap and no
