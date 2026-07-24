@@ -1,6 +1,6 @@
 # LUM — Regression fixtures for transcription/speaker/sync
 
-**Status:** Todo  
+**Status:** In Review  
 **Track:** desktop-quality  
 **Priority:** P1  
 **Owner:** Unassigned  
@@ -78,3 +78,38 @@ No production schema changes.
 ## Notes / updates
 
 - 2026-06-27 — Not implemented yet. This ticket is ready to be picked up once dependencies are satisfied.
+- 2026-07-25 — **Moved In Review after a coverage audit + targeted gap closure**
+  (`feat/lum-0023-regression-fixtures`). The ticket predates most of the landed test estate, so the
+  first step was a five-area audit of what already exists vs. what is genuinely missing.
+
+  **Audit result (existing coverage, verified):** transcription segmentation — 100+ inline Rust tests
+  (`live_transcript_buffer.rs` 40, `speechmatics.rs` 47) + 130+ TS tests across `transcript*`; speaker
+  identity — 80 `speaker_engine/tests.rs` tests incl. the CI-run `NAMED_SPEAKER_FIXTURES` catalog;
+  manual correction — strong Rust coverage (`db/mod.rs` reassign/merge matrix, pipeline wire-shape
+  tests); sync conflict — full OCC decision matrix in `sync/conflict.rs` + ledger tests; recap
+  citations — 16-fixture corpus + 39 citation-parser tests + the committed
+  `recap-template-contract-fixtures.json` golden file.
+
+  **Gaps closed on this branch (+175 tests, all offline-deterministic):**
+  1. `meetingIntelligenceOfflineGate.test.ts` (161 tests) — the 16-fixture corpus and BOTH release
+     gates now execute on every test run with no credentials: per fixture, a compliant candidate
+     derived from the fixture's own labelled expectations must PASS, and six violation mutations
+     (forbidden claim, stripped citation, scrambled sections, unsupported action, dropped
+     expectation, missing abstention) must FAIL with the expected failure class. Previously the
+     corpus ran only under the credential-gated provider eval (default: 4 of 16 fixtures, never in CI).
+  2. `SyncConflictResolveDialog.interaction.test.tsx` (8) — pins the button → IPC payload chain for
+     the data-survival choice ("Keep this device" ⇒ `keep_local` for exactly the clicked row), bulk
+     dispatch, partial-failure alert + continue-on-error, non-meeting row rendering.
+  3. `CloudSyncConflictsSection.interaction.test.tsx` (6) — visibility gating, per-entity grouping,
+     bulk dispatch through the real hook, dialog opening.
+
+  **Split off:** the real-audio speaker harness being dead in CI (all 8 `der_eval.rs` fixture tests
+  `#[ignore]`d, inputs gitignored, no runner passes `--ignored`) needs owner decisions on fixture
+  distribution + CI model provisioning → **LUM-0119**.
+
+  **Known remaining (reviewer's call whether in-scope here or follow-up):** component tests for
+  `SpeakerQuickPicker`/`SpeakerManagementPanel` (lib-layer `speakerAssignActions` is tested; the
+  hook wiring is not), Rust tests for `ipc/cloud_sync.rs` and `batch_transcript_persist.rs`, and
+  hardening the E2E reassign specs that silently pass when the control is absent.
+
+  **Verified:** desktop Vitest 788 passed / 1 skipped (was 613), `tsc --noEmit` clean, Biome clean.
