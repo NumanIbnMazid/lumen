@@ -39,7 +39,7 @@ export function TranscriptSpeakerCorrectionBadge({
       type="button"
       aria-haspopup="menu"
       aria-expanded={isOpen}
-      aria-label="Tap to change who spoke this line"
+      aria-label={`${currentLabel}. Change speaker`}
       title="Change speaker"
       onClick={(e) => {
         e.stopPropagation();

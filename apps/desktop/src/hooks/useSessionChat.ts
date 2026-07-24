@@ -9,6 +9,7 @@ export interface ChatMessage {
   role: 'user' | 'assistant';
   content: string;
   model?: string | null;
+  outcome?: 'supported' | 'not_in_capture' | 'verification_failed' | 'service_failed' | null;
   createdAt: number;
   /** Transient — true while awaiting the assistant reply for this turn. */
   pending?: boolean;
@@ -21,6 +22,7 @@ interface ChatResponsePayload {
   messageId: string;
   content: string;
   error?: string | null;
+  outcome?: ChatMessage['outcome'];
 }
 
 /**
@@ -79,6 +81,8 @@ export function assistantErrorMessage(reason: unknown): string {
 interface UseSessionChatReturn {
   messages: ChatMessage[];
   sending: boolean;
+  historyLoading: boolean;
+  historyError: string | null;
   send: (text: string) => Promise<void>;
   clearHistory: () => Promise<void>;
   stop: () => Promise<void>;
@@ -88,6 +92,8 @@ interface UseSessionChatReturn {
 export function useSessionChat(meetingId: string | undefined): UseSessionChatReturn {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [sending, setSending] = useState(false);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
   const pendingAssistantIdRef = useRef<string | null>(null);
   const responseTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -100,8 +106,17 @@ export function useSessionChat(meetingId: string | undefined): UseSessionChatRet
 
   const reload = useCallback(async () => {
     if (!meetingId) return;
-    const rows = await invoke<ChatMessage[]>('list_chat_messages', { meetingId });
-    setMessages(rows);
+    setHistoryLoading(true);
+    setHistoryError(null);
+    try {
+      const rows = await invoke<ChatMessage[]>('list_chat_messages', { meetingId });
+      setMessages(rows);
+    } catch (reason) {
+      setMessages([]);
+      setHistoryError(assistantErrorMessage(reason));
+    } finally {
+      setHistoryLoading(false);
+    }
   }, [meetingId]);
 
   // Load history on mount / when meetingId changes. Clear the prior session's
@@ -112,9 +127,10 @@ export function useSessionChat(meetingId: string | undefined): UseSessionChatRet
     if (!meetingId) return;
     setMessages([]);
     setSending(false);
+    setHistoryError(null);
     pendingAssistantIdRef.current = null;
     clearResponseTimeout();
-    reload().catch(() => setMessages([]));
+    void reload();
     return () => clearResponseTimeout();
   }, [meetingId, reload, clearResponseTimeout]);
 
@@ -122,7 +138,7 @@ export function useSessionChat(meetingId: string | undefined): UseSessionChatRet
   useEffect(() => {
     if (!meetingId) return;
     const unlisten = listen<ChatResponsePayload>('chat-response', (event) => {
-      const { meetingId: respMid, messageId, content, error } = event.payload;
+      const { meetingId: respMid, messageId, content, error, outcome } = event.payload;
       if (respMid !== meetingId) return;
       clearResponseTimeout();
 
@@ -145,6 +161,7 @@ export function useSessionChat(meetingId: string | undefined): UseSessionChatRet
               content: '',
               createdAt: Date.now(),
               error: safeError,
+              outcome: outcome ?? 'service_failed',
               pending: false,
             });
         }
@@ -153,6 +170,7 @@ export function useSessionChat(meetingId: string | undefined): UseSessionChatRet
           meetingId,
           role: 'assistant',
           content,
+          outcome: outcome ?? null,
           createdAt: Date.now(),
           pending: false,
         });
@@ -224,11 +242,19 @@ export function useSessionChat(meetingId: string | undefined): UseSessionChatRet
         console.warn('Assistant request failed', err);
         clearResponseTimeout();
         setSending(false);
-        setMessages((prev) =>
-          prev
-            .filter((m) => m.id !== pendingId)
-            .map((m) => (m.id === optimisticId ? { ...m, error: assistantErrorMessage(err) } : m))
-        );
+        const safeError = assistantErrorMessage(err);
+        setMessages((prev) => [
+          ...prev.filter((m) => m.id !== pendingId),
+          {
+            id: `error-${Date.now()}`,
+            meetingId,
+            role: 'assistant',
+            content: '',
+            createdAt: Date.now(),
+            error: safeError,
+            pending: false,
+          },
+        ]);
       }
     },
     [meetingId, sending, clearResponseTimeout]
@@ -253,5 +279,14 @@ export function useSessionChat(meetingId: string | undefined): UseSessionChatRet
     }
   }, [meetingId, sending, clearResponseTimeout]);
 
-  return { messages, sending, send, clearHistory, stop, reload };
+  return {
+    messages,
+    sending,
+    historyLoading,
+    historyError,
+    send,
+    clearHistory,
+    stop,
+    reload,
+  };
 }

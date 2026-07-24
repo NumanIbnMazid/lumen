@@ -45,7 +45,7 @@ import { SummaryTemplateManagerModal } from './SummaryTemplateManagerModal.js';
  * Single boolean shared across all sessions because the toggle is a
  * viewing preference, not part of the saved recap.
  */
-const SHOW_CITATIONS_STORAGE_KEY = 'lumen.recap.showCitations';
+const SHOW_CITATIONS_STORAGE_KEY = 'lumen.recap.showCitations.v2';
 
 type SummaryVersion = {
   id: string;
@@ -59,10 +59,25 @@ type SummaryVersion = {
 
 function readShowCitationsPref(): boolean {
   try {
-    return globalThis.localStorage?.getItem(SHOW_CITATIONS_STORAGE_KEY) === 'true';
+    const stored = globalThis.localStorage?.getItem(SHOW_CITATIONS_STORAGE_KEY);
+    return stored == null ? true : stored === 'true';
   } catch {
-    return false;
+    return true;
   }
+}
+
+export function recapLoadErrorMessage(reason: unknown): string {
+  const raw = reason instanceof Error ? reason.message : String(reason ?? '');
+  const lower = raw.toLowerCase();
+  if (
+    lower.includes('network') ||
+    lower.includes('offline') ||
+    lower.includes('connection') ||
+    lower.includes('fetch')
+  ) {
+    return 'The saved recap could not be loaded while Lumen was offline. Your recording is safe; reconnect and try again.';
+  }
+  return 'The saved recap could not be loaded. Your recording and existing recap are safe; try loading it again.';
 }
 
 function writeShowCitationsPref(enabled: boolean): void {
@@ -260,6 +275,7 @@ function SessionRecapTabInner({
   const navigate = useNavigate();
   const [summary, setSummary] = useState<SummaryPayload | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [phase, setPhase] = useState<Phase>('idle');
   const [error, setError] = useState<string | null>(null);
   const [regenBusy, setRegenBusy] = useState(false);
@@ -308,7 +324,10 @@ function SessionRecapTabInner({
   const load = useCallback(
     async (opts?: { silent?: boolean }) => {
       const silent = opts?.silent === true;
-      if (!silent) setLoading(true);
+      if (!silent) {
+        setLoading(true);
+        setLoadError(null);
+      }
       try {
         const [row, versionRows] = await Promise.all([
           invoke<SummaryPayload | null>('get_summary', {
@@ -322,7 +341,10 @@ function SessionRecapTabInner({
         ]);
         setSummary(normalizeSummaryPayload(row ?? null));
         setVersions(Array.isArray(versionRows) ? versionRows : []);
-        if (!silent) setError(null);
+        if (!silent) {
+          setError(null);
+          setLoadError(null);
+        }
 
         const stored = readPipelineState(meetingId);
         const baselineCreatedAt = generationBaselineCreatedAtRef.current;
@@ -334,7 +356,7 @@ function SessionRecapTabInner({
         }
       } catch (e) {
         if (!silent) {
-          presentAppError(e);
+          setLoadError(recapLoadErrorMessage(e));
           setSummary(null);
         }
       } finally {
@@ -826,6 +848,31 @@ function SessionRecapTabInner({
         <p className="mt-4 text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
           Loading recap…
         </p>
+      </div>
+    );
+  }
+
+  if (loadError && !summary && !showProgress) {
+    return (
+      <div
+        className="glass rounded-2xl border p-6"
+        role="alert"
+        style={{
+          borderColor: 'var(--lumen-status-warn-border)',
+          background: 'var(--lumen-status-warn-bg)',
+          color: 'var(--lumen-status-warn-text)',
+        }}
+      >
+        <h3 className="text-base font-semibold">Recap temporarily unavailable</h3>
+        <p className="mt-2 max-w-2xl text-sm leading-6">{loadError}</p>
+        <button
+          type="button"
+          className="lumen-interactive-hover mt-4 min-h-11 rounded-xl px-4 text-sm font-medium"
+          style={{ border: '1px solid var(--lumen-status-warn-border)' }}
+          onClick={() => void load()}
+        >
+          Try loading recap again
+        </button>
       </div>
     );
   }
@@ -1392,13 +1439,31 @@ function SessionRecapTabInner({
       )}
 
       {!summary && !showProgress ? (
-        <div className="glass rounded-2xl p-8 text-center space-y-2">
-          <p className="text-sm font-medium" style={{ color: 'var(--lumen-text-primary)' }}>
-            No recap yet
+        <div className="glass rounded-2xl p-8 text-center">
+          <p className="text-base font-semibold" style={{ color: 'var(--lumen-text-primary)' }}>
+            Turn this recording into a useful recap
           </p>
-          <p className="text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
-            Recaps run automatically after you stop recording, or tap Regenerate.
+          <p
+            className="mx-auto mt-2 max-w-xl text-sm leading-6"
+            style={{ color: 'var(--lumen-text-muted)' }}
+          >
+            Lumen will extract supported decisions, actions, risks, and key context from this
+            transcript. Evidence timestamps are shown by default so you can verify important
+            details.
           </p>
+          <button
+            type="button"
+            className="mt-5 min-h-11 rounded-xl px-5 text-sm font-semibold disabled:opacity-50"
+            style={{
+              background: 'var(--lumen-status-info-bg)',
+              color: 'var(--lumen-status-info-text)',
+              border: '1px solid var(--lumen-status-info-border)',
+            }}
+            disabled={summaryPipelineBusy || !settings}
+            onClick={() => void regenerate()}
+          >
+            {isLive ? 'Create recap from capture so far' : 'Create recap'}
+          </button>
         </div>
       ) : summary ? (
         <div className="space-y-6">
