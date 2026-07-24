@@ -1,6 +1,6 @@
 # Lumen ticket status board
 
-**Updated:** 2026-07-25 (LUM-0116 moved Todo → In Review on `feat/board-batch-todos` (batch branch,
+**Updated:** 2026-07-25 (LUM-0053 sync backbone moved Ready → In Review on `feat/board-batch-todos`: `TranscriptAnnotation` contract (segment-anchored, OCC), `GET/PUT /sync/annotations` mirroring the speaker-correction endpoints, both store adapters incl. the Postgres schema patch, 5-test OCC matrix + contract parity; api 279/279, packages 285/285. UI surfaces await LUM-0034.) Prior: 2026-07-25 (LUM-0116 moved Todo → In Review on `feat/board-batch-todos` (batch branch,
 owner reviews/merges): non-meeting tombstone purge implemented via the LUM-0086 policy with a
 revive-guarded DELETE, and the audit found + fixed a real privacy defect — `session_chat_message` +
 `private_notes_document` missing from the remote subtree delete and `private_notes_document` +
@@ -210,7 +210,7 @@ possible. Prior: 2026-07-11 (phase-2: **Speaker identity v2 (LUM-0073) proven en
 | [LUM-0023](./tickets/desktop-quality/LUM-0023-regression-fixtures-for-core-quality.md)             | Regression fixtures for transcription/speaker/sync **(In Review 2026-07-25 — audit + 175 new offline tests; real-audio harness split to LUM-0119)** | desktop-quality   | P1       |
 | [LUM-0119](./tickets/desktop-quality/LUM-0119-real-audio-speaker-harness-runnability.md)           | Make the real-audio speaker harness runnable from a clean clone    | desktop-quality   | P2       |
 | [LUM-0088](./tickets/desktop-quality/LUM-0088-live-session-test-harness.md)                        | Live-session + vendor-switching test harness (file-as-mic + BYOK)  | desktop-quality   | P1       | **In Progress.** The dev-gated file-as-mic harness now has current native evidence: fresh 15-reader desktop runs were exact **15/15** for both vendor routes after the signed-config and Soniox relay repairs. Replay remains isolated from a human profile; normal routing is restored after each run. **Remaining:** scripted A/B scorer, long-stall/reconnect injector, multilingual native rerun, and Windows/Linux native smoke. |
-| [LUM-0053](./tickets/dashboard-landing/LUM-0053-collaborative-annotations.md)                      | Collaborative annotations (comments, highlights, action items)     | dashboard-landing | P1       |
+| [LUM-0053](./tickets/dashboard-landing/LUM-0053-collaborative-annotations.md)                      | Collaborative annotations (comments, highlights, action items) **(sync backbone In Review 2026-07-25 on `feat/board-batch-todos` — contracts + API OCC endpoints + tests; UI surfaces await LUM-0034)** | dashboard-landing | P1       |
 | [LUM-0078](./tickets/cloud-platform/LUM-0078-voiceprint-sync-merge.md)                             | Track B/3: voiceprint sync push/pull + count-weighted merge        | cloud-platform    | P1       |
 | [LUM-0079](./tickets/desktop-quality/LUM-0079-voiceprint-optin-recovery-onboarding.md)             | Track B/4: opt-in + recovery-passphrase UI + new-device onboarding | desktop-quality   | P1       |
 

@@ -11,6 +11,7 @@ import type { GlobalConfigDefaults, UserConfigOverride } from '@lumen/billing-co
  */
 export const STALE_LIVE_SESSION_TTL_MS = 120_000;
 import type {
+  AnnotationKind,
   ApiCallLogEntry,
   ApiCallLogListResponse,
   ApiCallLogQuery,
@@ -27,6 +28,8 @@ import type {
   SpeakerCorrection,
   SpeakerCorrectionWrite,
   Subscription,
+  TranscriptAnnotation,
+  TranscriptAnnotationWrite,
   TrialGrant,
   UsageAdjustmentTotals,
   UsageAdminAdjustment,
@@ -249,4 +252,25 @@ export interface ControlPlaneStore {
     { status: 'applied'; speaker: NamedSpeaker } | { status: 'conflict'; server: NamedSpeaker }
   >;
   listNamedSpeakers(userId: string): Promise<NamedSpeaker[]>;
+
+  // Transcript-annotation sync (LUM-0053: comments, highlights, action items).
+  // Same per-row OCC contract as speaker corrections: applied → revision =
+  // baseRevision + 1; conflict → current server state; content-equal retry is
+  // applied idempotently. Deletion is a soft tombstone (deletedAt) so every
+  // device observes it through the same OCC channel.
+  upsertTranscriptAnnotation(
+    userId: string,
+    write: TranscriptAnnotationWrite
+  ): Promise<
+    | { status: 'applied'; annotation: TranscriptAnnotation }
+    | { status: 'conflict'; server: TranscriptAnnotation }
+  >;
+  listTranscriptAnnotations(
+    userId: string,
+    filter: {
+      meetingId?: string | undefined;
+      kind?: AnnotationKind | undefined;
+      openOnly?: boolean | undefined;
+    }
+  ): Promise<TranscriptAnnotation[]>;
 }

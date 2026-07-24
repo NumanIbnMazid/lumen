@@ -5,6 +5,7 @@ import {
   type UserConfigOverride,
 } from '@lumen/billing-core';
 import type {
+  AnnotationKind,
   ApiCallLogEntry,
   ApiCallLogListResponse,
   ApiCallLogQuery,
@@ -21,6 +22,8 @@ import type {
   SpeakerCorrection,
   SpeakerCorrectionWrite,
   Subscription,
+  TranscriptAnnotation,
+  TranscriptAnnotationWrite,
   TrialGrant,
   UsageAdjustmentTotals,
   UsageAdminAdjustment,
@@ -79,6 +82,8 @@ export class InMemoryStore implements ControlPlaneStore {
   private speakerCorrections = new Map<string, SpeakerCorrection>();
   /** Keyed `${userId}:${speakerId}` — named-speaker profiles are per-user rows. */
   private namedSpeakers = new Map<string, NamedSpeaker>();
+
+  private transcriptAnnotations = new Map<string, TranscriptAnnotation>();
 
   constructor(revisions: readonly PlanRevision[] = DEFAULT_PLAN_REVISIONS) {
     for (const r of revisions) this.revisions.set(r.id, r);
@@ -699,6 +704,73 @@ export class InMemoryStore implements ControlPlaneStore {
       .map(([, value]) => value)
       .sort((a, b) => a.createdAt - b.createdAt);
   }
+
+  async upsertTranscriptAnnotation(
+    userId: string,
+    write: TranscriptAnnotationWrite
+  ): Promise<
+    | { status: 'applied'; annotation: TranscriptAnnotation }
+    | { status: 'conflict'; server: TranscriptAnnotation }
+  > {
+    const key = `${userId}:${write.id}`;
+    const existing = this.transcriptAnnotations.get(key) ?? null;
+    const { baseRevision, ...content } = write;
+    const currentRevision = existing?.revision ?? 0;
+    if (currentRevision !== baseRevision) {
+      // Retry-safety: a re-put matching the server row is applied (lost ack).
+      if (existing && sameAnnotationContent(existing, content)) {
+        return { status: 'applied', annotation: existing };
+      }
+      if (existing) return { status: 'conflict', server: existing };
+      // baseRevision > 0 against a missing row — client is out of sync.
+      return { status: 'conflict', server: { ...content, revision: 0 } };
+    }
+    const annotation: TranscriptAnnotation = { ...content, revision: baseRevision + 1 };
+    this.transcriptAnnotations.set(key, annotation);
+    return { status: 'applied', annotation };
+  }
+
+  async listTranscriptAnnotations(
+    userId: string,
+    filter: {
+      meetingId?: string | undefined;
+      kind?: AnnotationKind | undefined;
+      openOnly?: boolean | undefined;
+    }
+  ): Promise<TranscriptAnnotation[]> {
+    const prefix = `${userId}:`;
+    return [...this.transcriptAnnotations.entries()]
+      .filter(([key]) => key.startsWith(prefix))
+      .map(([, value]) => value)
+      .filter((row) => filter.meetingId === undefined || row.meetingId === filter.meetingId)
+      .filter((row) => filter.kind === undefined || row.kind === filter.kind)
+      .filter((row) => !filter.openOnly || (row.resolvedAt === null && row.deletedAt === null))
+      .sort((a, b) => a.createdAt - b.createdAt);
+  }
+}
+
+/** Content equality ignoring the server-owned revision. */
+function sameAnnotationContent(
+  a: Omit<TranscriptAnnotation, 'revision'>,
+  b: Omit<TranscriptAnnotation, 'revision'>
+): boolean {
+  return (
+    a.id === b.id &&
+    a.meetingId === b.meetingId &&
+    a.anchor.segmentId === b.anchor.segmentId &&
+    a.anchor.startWord === b.anchor.startWord &&
+    a.anchor.endSegmentId === b.anchor.endSegmentId &&
+    a.anchor.endWord === b.anchor.endWord &&
+    a.kind === b.kind &&
+    a.body === b.body &&
+    a.assignee === b.assignee &&
+    a.dueAt === b.dueAt &&
+    a.resolvedAt === b.resolvedAt &&
+    a.createdAt === b.createdAt &&
+    a.updatedAt === b.updatedAt &&
+    a.deletedAt === b.deletedAt &&
+    a.deviceId === b.deviceId
+  );
 }
 
 /** Content equality ignoring the server-owned revision. */

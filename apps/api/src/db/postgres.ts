@@ -5,6 +5,7 @@ import {
   type UserConfigOverride,
 } from '@lumen/billing-core';
 import type {
+  AnnotationKind,
   ApiCallLogEntry,
   ApiCallLogListResponse,
   ApiCallLogQuery,
@@ -21,6 +22,8 @@ import type {
   SpeakerCorrection,
   SpeakerCorrectionWrite,
   Subscription,
+  TranscriptAnnotation,
+  TranscriptAnnotationWrite,
   TrialGrant,
   UsageAdjustmentTotals,
   UsageAdminAdjustment,
@@ -378,6 +381,38 @@ export class PostgresStore implements ControlPlaneStore {
         synced_at timestamptz not null default now(),
         primary key (user_id, id)
       )
+    `);
+    await this.pool.query(`
+      create table if not exists public.transcript_annotation (
+        user_id uuid not null references public.app_user (id) on delete cascade,
+        id text not null,
+        meeting_id text not null,
+        anchor_segment_id text not null,
+        anchor_start_word integer not null check (anchor_start_word >= 0),
+        anchor_end_segment_id text not null,
+        anchor_end_word integer not null check (anchor_end_word >= 0),
+        kind text not null check (kind in ('comment','highlight','action')),
+        body text not null,
+        assignee text,
+        due_at timestamptz,
+        resolved_at timestamptz,
+        created_at timestamptz not null,
+        updated_at timestamptz not null,
+        deleted_at timestamptz,
+        device_id text not null,
+        revision integer not null check (revision >= 1),
+        synced_at timestamptz not null default now(),
+        primary key (user_id, id)
+      )
+    `);
+    await this.pool.query(`
+      create index if not exists transcript_annotation_meeting_idx
+        on public.transcript_annotation (user_id, meeting_id)
+    `);
+    await this.pool.query(`
+      create index if not exists transcript_annotation_open_action_idx
+        on public.transcript_annotation (user_id, kind)
+        where resolved_at is null and deleted_at is null
     `);
     await this.pool.query('alter table public.live_session enable row level security');
     await this.pool.query('alter table public.app_config enable row level security');
@@ -1798,6 +1833,121 @@ export class PostgresStore implements ControlPlaneStore {
     );
     return rows.map(rowToNamedSpeaker);
   }
+
+  async upsertTranscriptAnnotation(
+    userId: string,
+    write: TranscriptAnnotationWrite
+  ): Promise<
+    | { status: 'applied'; annotation: TranscriptAnnotation }
+    | { status: 'conflict'; server: TranscriptAnnotation }
+  > {
+    const { baseRevision, ...content } = write;
+    if (!isPersistableUserId(userId)) {
+      // Dev-auth users are not uuid-backed; report absence rather than lying.
+      return { status: 'conflict', server: { ...content, revision: 0 } };
+    }
+    // Split create/update so a baseRevision > 0 write against a missing row
+    // conflicts instead of silently creating (matches the memory store).
+    const values = [
+      userId,
+      content.id,
+      content.meetingId,
+      content.anchor.segmentId,
+      content.anchor.startWord,
+      content.anchor.endSegmentId,
+      content.anchor.endWord,
+      content.kind,
+      content.body,
+      content.assignee,
+      content.dueAt,
+      content.resolvedAt,
+      content.createdAt,
+      content.updatedAt,
+      content.deletedAt,
+      content.deviceId,
+    ];
+    const { rows } =
+      baseRevision === 0
+        ? await this.pool.query(
+            `insert into transcript_annotation
+               (user_id, id, meeting_id, anchor_segment_id, anchor_start_word,
+                anchor_end_segment_id, anchor_end_word, kind, body, assignee,
+                due_at, resolved_at, created_at, updated_at, deleted_at,
+                device_id, revision, synced_at)
+             values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,
+                     to_timestamp($11/1000.0),to_timestamp($12/1000.0),
+                     to_timestamp($13/1000.0),to_timestamp($14/1000.0),
+                     to_timestamp($15/1000.0),$16,1,now())
+             on conflict (user_id, id) do nothing
+             returning *`,
+            values
+          )
+        : await this.pool.query(
+            `update transcript_annotation set
+               meeting_id = $3,
+               anchor_segment_id = $4,
+               anchor_start_word = $5,
+               anchor_end_segment_id = $6,
+               anchor_end_word = $7,
+               kind = $8,
+               body = $9,
+               assignee = $10,
+               due_at = to_timestamp($11/1000.0),
+               resolved_at = to_timestamp($12/1000.0),
+               created_at = to_timestamp($13/1000.0),
+               updated_at = to_timestamp($14/1000.0),
+               deleted_at = to_timestamp($15/1000.0),
+               device_id = $16,
+               revision = $17,
+               synced_at = now()
+             where user_id = $1 and id = $2 and revision = $18
+             returning *`,
+            [...values, baseRevision + 1, baseRevision]
+          );
+    if (rows[0]) return { status: 'applied', annotation: rowToTranscriptAnnotation(rows[0]) };
+    // OCC refused the write (or insert path with baseRevision > 0): fetch the
+    // server state; a retry whose content already matches is applied.
+    const current = await this.pool.query(
+      'select * from transcript_annotation where user_id = $1 and id = $2',
+      [userId, content.id]
+    );
+    const server = current.rows[0] ? rowToTranscriptAnnotation(current.rows[0]) : null;
+    if (!server) return { status: 'conflict', server: { ...content, revision: 0 } };
+    const { revision: _rev, ...serverContent } = server;
+    if (JSON.stringify(serverContent) === JSON.stringify(content)) {
+      return { status: 'applied', annotation: server };
+    }
+    return { status: 'conflict', server };
+  }
+
+  async listTranscriptAnnotations(
+    userId: string,
+    filter: {
+      meetingId?: string | undefined;
+      kind?: AnnotationKind | undefined;
+      openOnly?: boolean | undefined;
+    }
+  ): Promise<TranscriptAnnotation[]> {
+    if (!isPersistableUserId(userId)) return [];
+    const params: unknown[] = [userId];
+    let where = 'user_id = $1';
+    if (filter.meetingId !== undefined) {
+      params.push(filter.meetingId);
+      where += ` and meeting_id = $${params.length}`;
+    }
+    if (filter.kind !== undefined) {
+      params.push(filter.kind);
+      where += ` and kind = $${params.length}`;
+    }
+    if (filter.openOnly) {
+      where += ' and resolved_at is null and deleted_at is null';
+    }
+    const { rows } = await this.pool.query(
+      `select * from transcript_annotation where ${where} order by created_at asc`,
+      params
+    );
+    return rows.map(rowToTranscriptAnnotation);
+  }
 }
 
 function rowToNamedSpeaker(r: pg.QueryResultRow): NamedSpeaker {
@@ -1807,6 +1957,34 @@ function rowToNamedSpeaker(r: pg.QueryResultRow): NamedSpeaker {
     embeddingRef: r.embedding_ref ?? null,
     createdAt: new Date(r.created_at).getTime(),
     updatedAt: new Date(r.updated_at).getTime(),
+    deviceId: r.device_id,
+    revision: Number(r.revision),
+  };
+}
+
+/**
+ * Key order mirrors the `TranscriptAnnotation` schema declaration — the OCC
+ * idempotent-retry check compares `JSON.stringify` of this object against the
+ * incoming write content, and stringify is key-order sensitive.
+ */
+function rowToTranscriptAnnotation(r: pg.QueryResultRow): TranscriptAnnotation {
+  return {
+    id: r.id,
+    meetingId: r.meeting_id,
+    anchor: {
+      segmentId: r.anchor_segment_id,
+      startWord: Number(r.anchor_start_word),
+      endSegmentId: r.anchor_end_segment_id,
+      endWord: Number(r.anchor_end_word),
+    },
+    kind: r.kind,
+    body: r.body,
+    assignee: r.assignee ?? null,
+    dueAt: r.due_at === null ? null : new Date(r.due_at).getTime(),
+    resolvedAt: r.resolved_at === null ? null : new Date(r.resolved_at).getTime(),
+    createdAt: new Date(r.created_at).getTime(),
+    updatedAt: new Date(r.updated_at).getTime(),
+    deletedAt: r.deleted_at === null ? null : new Date(r.deleted_at).getTime(),
     deviceId: r.device_id,
     revision: Number(r.revision),
   };

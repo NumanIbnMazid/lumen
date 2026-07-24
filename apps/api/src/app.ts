@@ -55,6 +55,8 @@ import {
   UserConfigOverrideRequest,
 } from '@lumen/shared-contracts';
 import {
+  AnnotationKind,
+  AnnotationSyncRequest,
   type LiveGrant,
   NamedSpeakerSyncRequest,
   ProblemReport,
@@ -829,6 +831,46 @@ export function createApp(deps: AppDeps): Hono {
     for (const write of body.data.speakers) {
       const result = await deps.store.upsertNamedSpeaker(user.userId, write);
       if (result.status === 'applied') applied.push(result.speaker);
+      else conflicts.push({ id: write.id, server: result.server });
+    }
+    if (conflicts.length > 0) {
+      return c.json({ error: 'conflict', applied, conflicts }, 409);
+    }
+    return c.json({ applied, conflicts });
+  });
+
+  // Transcript-annotation sync (LUM-0053: comments, highlights, action items
+  // anchored to transcript ranges). Same per-row OCC semantics as speaker
+  // corrections; deletion is a soft tombstone carried through the same channel.
+  // `?kind=action&openOnly=1` (no meetingId) is the cross-meeting action list.
+  app.get('/sync/annotations', async (c) => {
+    const user = await authed(c.req.header('authorization'), deps);
+    if (!user) return c.json({ error: 'unauthorized' }, 401);
+    const meetingId = c.req.query('meetingId');
+    const kindRaw = c.req.query('kind');
+    const kind = AnnotationKind.safeParse(kindRaw);
+    if (kindRaw !== undefined && kindRaw !== '' && !kind.success) {
+      return c.json({ error: 'bad_request' }, 400);
+    }
+    const openOnly = c.req.query('openOnly');
+    const annotations = await deps.store.listTranscriptAnnotations(user.userId, {
+      meetingId: meetingId === undefined || meetingId === '' ? undefined : meetingId,
+      kind: kind.success ? kind.data : undefined,
+      openOnly: openOnly === '1' || openOnly === 'true',
+    });
+    return c.json({ annotations });
+  });
+
+  app.put('/sync/annotations', async (c) => {
+    const user = await authed(c.req.header('authorization'), deps);
+    if (!user) return c.json({ error: 'unauthorized' }, 401);
+    const body = AnnotationSyncRequest.safeParse(await safeJson(c));
+    if (!body.success) return c.json({ error: 'bad_request' }, 400);
+    const applied = [];
+    const conflicts = [];
+    for (const write of body.data.annotations) {
+      const result = await deps.store.upsertTranscriptAnnotation(user.userId, write);
+      if (result.status === 'applied') applied.push(result.annotation);
       else conflicts.push({ id: write.id, server: result.server });
     }
     if (conflicts.length > 0) {
