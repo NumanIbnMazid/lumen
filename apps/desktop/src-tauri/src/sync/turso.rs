@@ -2281,6 +2281,34 @@ pub(crate) fn private_note_pull_watermark(row: &super::PrivateNotePushRow) -> i6
     row.updated_at.max(row.created_at)
 }
 
+/// Remote child tables keyed by `summary_id`, deleted via the summary subquery
+/// before `summary` itself. Guarded against `TURSO_SCHEMA` drift by
+/// `every_meeting_scoped_remote_table_is_covered_by_the_subtree_delete`.
+const SUMMARY_SCOPED_REMOTE_TABLES: &[&str] = &[
+    "summary_action_item",
+    "summary_section",
+    "summary_timestamp",
+];
+
+/// Remote tables keyed directly by `meeting_id`, deleted before the `meeting`
+/// row itself. `session_chat_message` and `private_notes_document` were missing
+/// here until LUM-0116 — meeting deletion left their rows orphaned in Turso
+/// forever (a privacy leak, since chat + private-notes content survived a
+/// permanent delete). Same drift guard as above.
+///
+/// `transcript_segment`, `speaker_embedding`, and `speaker` were dropped from
+/// the remote in brief 0015 phase 5 (docs/sql/turso-cleanup-0015.sql). Cloud
+/// transcripts live entirely in `transcript_document`; the device materialises
+/// per-row tables locally on the fly.
+const MEETING_SCOPED_REMOTE_TABLES: &[&str] = &[
+    "summary",
+    "private_note",
+    "session_chat_message",
+    "private_notes_document",
+    "transcript_document",
+    "recording",
+];
+
 /// Deletes replicated Turso rows for `meeting_id` in FK-safe order (mirrors local
 /// [`crate::db::DbHandle::hard_delete_meeting_in_conn`], minus `meeting_search` and local-only
 /// tables). Idempotent when remote rows are already absent.
@@ -2291,47 +2319,24 @@ pub async fn delete_meeting_scope_remote(
     let e = |err: libsql::Error| format!("libsql execute: {err}");
     let mid = meeting_id.to_string();
 
-    conn.execute(
-        "DELETE FROM summary_action_item WHERE summary_id IN (SELECT id FROM summary WHERE meeting_id = ?1)",
-        [mid.clone()],
-    )
-    .await
-    .map_err(e)?;
-    conn.execute(
-        "DELETE FROM summary_section WHERE summary_id IN (SELECT id FROM summary WHERE meeting_id = ?1)",
-        [mid.clone()],
-    )
-    .await
-    .map_err(e)?;
-    conn.execute(
-        "DELETE FROM summary_timestamp WHERE summary_id IN (SELECT id FROM summary WHERE meeting_id = ?1)",
-        [mid.clone()],
-    )
-    .await
-    .map_err(e)?;
-    conn.execute("DELETE FROM summary WHERE meeting_id = ?1", [mid.clone()])
+    for table in SUMMARY_SCOPED_REMOTE_TABLES {
+        conn.execute(
+            &format!(
+                "DELETE FROM {table} WHERE summary_id IN (SELECT id FROM summary WHERE meeting_id = ?1)"
+            ),
+            [mid.clone()],
+        )
         .await
         .map_err(e)?;
-
-    conn.execute(
-        "DELETE FROM private_note WHERE meeting_id = ?1",
-        [mid.clone()],
-    )
-    .await
-    .map_err(e)?;
-
-    // `transcript_segment`, `speaker_embedding`, and `speaker` were dropped from the remote
-    // in brief 0015 phase 5 (docs/sql/turso-cleanup-0015.sql). Cloud transcripts live entirely
-    // in `transcript_document`; the device materialises per-row tables locally on the fly.
-    conn.execute(
-        "DELETE FROM transcript_document WHERE meeting_id = ?1",
-        [mid.clone()],
-    )
-    .await
-    .map_err(e)?;
-    conn.execute("DELETE FROM recording WHERE meeting_id = ?1", [mid.clone()])
+    }
+    for table in MEETING_SCOPED_REMOTE_TABLES {
+        conn.execute(
+            &format!("DELETE FROM {table} WHERE meeting_id = ?1"),
+            [mid.clone()],
+        )
         .await
         .map_err(e)?;
+    }
     conn.execute("DELETE FROM meeting WHERE id = ?1", [mid])
         .await
         .map_err(e)?;
@@ -2428,6 +2433,51 @@ pub async fn fetch_active_device_heartbeats_remote(
     Ok(out)
 }
 
+/// User-scoped remote tables whose tombstones are purged row-by-row (LUM-0116),
+/// as `(table, primary-key column)`. Children precede parents
+/// (`voice_profile_identifier` before `voice_profile`). Biometric voiceprint
+/// tables are NOT here — their erasure is LUM-0057's crypto-shred, not this
+/// hygiene job. Guarded against `TURSO_SCHEMA` drift by
+/// `non_meeting_tombstone_tables_exist_with_pk_scope_and_deleted_at`.
+const NON_MEETING_TOMBSTONE_TABLES: &[(&str, &str)] = &[
+    ("voice_profile_identifier", "id"),
+    ("voice_profile", "id"),
+    ("user_preferences", "user_id"),
+    ("summary_custom_template", "id"),
+];
+
+/// Loads one table's tombstoned rows (`deleted_at IS NOT NULL`) for the actor,
+/// as `(primary key, deleted_at)`. `table`/`pk` come from the compile-time
+/// [`NON_MEETING_TOMBSTONE_TABLES`] list, never from input.
+pub async fn fetch_table_tombstones_remote(
+    conn: &libsql::Connection,
+    table: &str,
+    pk: &str,
+    scope_user_id: &str,
+) -> Result<Vec<(String, i64)>, String> {
+    let sql = format!(
+        "SELECT {pk}, deleted_at FROM {table} \
+         WHERE deleted_at IS NOT NULL \
+           AND (?1 = '' OR user_id = ?2 OR TRIM(COALESCE(user_id, '')) = '')"
+    );
+    let mut rows = with_remote_timeout(
+        "tombstone purge: table tombstones",
+        conn.query(&sql, libsql::params![scope_user_id, scope_user_id]),
+    )
+    .await?;
+    let mut out = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .await
+        .map_err(|e| format!("libsql {table} tombstone row: {e}"))?
+    {
+        let key: String = row.get(0).map_err(|e| format!("{e}"))?;
+        let deleted_at: i64 = row.get(1).map_err(|e| format!("{e}"))?;
+        out.push((key, deleted_at));
+    }
+    Ok(out)
+}
+
 /// Loads tombstoned meetings (`deleted_at IS NOT NULL`) for the actor from Turso,
 /// as `(meeting_id, deleted_at)`.
 pub async fn fetch_tombstoned_meetings_remote(
@@ -2490,6 +2540,27 @@ pub async fn purge_remote_tombstones(
             if tombstone_purge_decision(deleted_at, &devices, now_ms) {
                 delete_meeting_scope_remote(&conn, &meeting_id).await?;
                 purged += 1;
+            }
+        }
+
+        // LUM-0116: user-scoped tables whose tombstones purge row-by-row under
+        // the same heartbeat/TTL policy.
+        for (table, pk) in NON_MEETING_TOMBSTONE_TABLES {
+            let rows: Vec<(String, i64)> =
+                fetch_table_tombstones_remote(&conn, table, pk, scope_user_id).await?;
+            for (key, deleted_at) in rows {
+                if tombstone_purge_decision(deleted_at, &devices, now_ms) {
+                    // Guard on the exact `deleted_at` we read: a row revived (or
+                    // re-tombstoned) between scan and delete no longer matches and
+                    // is skipped — a live row can never be lost to this DELETE.
+                    conn.execute(
+                        &format!("DELETE FROM {table} WHERE {pk} = ?1 AND deleted_at = ?2"),
+                        libsql::params![key, deleted_at],
+                    )
+                    .await
+                    .map_err(|err| format!("libsql execute: {err}"))?;
+                    purged += 1;
+                }
             }
         }
         // Pin the async block's `Result` type so the generic `with_remote_timeout`
@@ -2728,6 +2799,81 @@ mod remote_credentials_tests {
         let devices = [hb(deleted_at + DAY_MS), hb(deleted_at - 40 * DAY_MS)];
         let now = deleted_at + 2 * DAY_MS;
         assert!(super::tombstone_purge_decision(deleted_at, &devices, now));
+    }
+
+    fn turso_tables_with_column(column: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for block in crate::sync::turso_bootstrap::TURSO_SCHEMA
+            .split("CREATE TABLE IF NOT EXISTS ")
+            .skip(1)
+        {
+            let name = block.split('(').next().unwrap_or("").trim();
+            let body = block.split(");").next().unwrap_or("");
+            let has = body
+                .lines()
+                .map(str::trim)
+                .any(|line| line.starts_with(column) && line.len() > column.len());
+            if has {
+                out.push(name.to_string());
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Schema-drift tripwire (LUM-0116): every remote table keyed by
+    /// `meeting_id`/`summary_id` must be in the subtree-delete lists. This is
+    /// exactly how `session_chat_message` and `private_notes_document`
+    /// previously leaked — added to `TURSO_SCHEMA` but never to
+    /// `delete_meeting_scope_remote`.
+    #[test]
+    fn every_meeting_scoped_remote_table_is_covered_by_the_subtree_delete() {
+        let mut meeting_scoped = turso_tables_with_column("meeting_id");
+        meeting_scoped.retain(|t| t != "meeting");
+        let mut expected: Vec<String> = super::MEETING_SCOPED_REMOTE_TABLES
+            .iter()
+            .map(|t| t.to_string())
+            .collect();
+        expected.sort();
+        assert_eq!(
+            meeting_scoped, expected,
+            "a meeting-scoped remote table is not covered by delete_meeting_scope_remote — update MEETING_SCOPED_REMOTE_TABLES"
+        );
+
+        let summary_scoped = turso_tables_with_column("summary_id");
+        let mut expected: Vec<String> = super::SUMMARY_SCOPED_REMOTE_TABLES
+            .iter()
+            .map(|t| t.to_string())
+            .collect();
+        expected.sort();
+        assert_eq!(
+            summary_scoped, expected,
+            "a summary-scoped remote table is not covered by delete_meeting_scope_remote — update SUMMARY_SCOPED_REMOTE_TABLES"
+        );
+    }
+
+    /// The non-meeting purge builds SQL from `NON_MEETING_TOMBSTONE_TABLES`;
+    /// each entry must exist in `TURSO_SCHEMA` with its stated primary key, a
+    /// `deleted_at` tombstone column, and the `user_id` column the scoping
+    /// predicate relies on.
+    #[test]
+    fn non_meeting_tombstone_tables_exist_with_pk_scope_and_deleted_at() {
+        for (table, pk) in super::NON_MEETING_TOMBSTONE_TABLES {
+            let block = crate::sync::turso_bootstrap::TURSO_SCHEMA
+                .split("CREATE TABLE IF NOT EXISTS ")
+                .skip(1)
+                .find(|b| b.split('(').next().unwrap_or("").trim() == *table)
+                .unwrap_or_else(|| panic!("{table} missing from TURSO_SCHEMA"));
+            let body = block.split(");").next().unwrap_or("");
+            for column in [*pk, "deleted_at", "user_id"] {
+                assert!(
+                    body.lines()
+                        .map(str::trim)
+                        .any(|line| line.starts_with(column) && line.len() > column.len()),
+                    "{table} lacks required column {column}"
+                );
+            }
+        }
     }
 
     #[test]

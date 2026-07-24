@@ -27,7 +27,7 @@ use super::turso::connect_remote_libsql;
 ///   text search, that's a local-only concern.
 /// - No `locally_purged_meeting` — that's a per-device opt-out, never
 ///   replicated.
-const TURSO_SCHEMA: &str = "
+pub(crate) const TURSO_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meeting (
     id                      TEXT PRIMARY KEY,
     title                   TEXT,
