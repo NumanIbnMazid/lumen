@@ -139,7 +139,7 @@ export function useSpeakers(meetingId: string | null) {
     const map = new Map<string, string>();
     for (const s of rawSpeakers) {
       if (speakerIsProvisional(s)) {
-        map.set(s.id, 'Identifying…');
+        map.set(s.id, 'Unknown speaker');
         continue;
       }
       const name = s.name?.trim();

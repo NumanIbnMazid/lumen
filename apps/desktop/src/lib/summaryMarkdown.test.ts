@@ -51,6 +51,25 @@ describe('buildDocumentMarkdown', () => {
     expect(md).toContain('Shipped X.');
   });
 
+  it('does not repeat provider or single-section group headings', () => {
+    const md = buildDocumentMarkdown({
+      title: 'Sync',
+      sections: [
+        {
+          title: 'At a glance',
+          content: '### Key outcomes\n\n- Shipped the redirect.',
+          group: 'At a glance',
+        },
+      ],
+      actionItems: [],
+    });
+
+    expect(md.match(/^## At a glance$/gm)).toHaveLength(1);
+    expect(md).not.toContain('### At a glance');
+    expect(md).not.toContain('### Key outcomes');
+    expect(md).toContain('- Shipped the redirect.');
+  });
+
   it('appends Actions list when action items exist', () => {
     const md = buildDocumentMarkdown({
       title: 'T',

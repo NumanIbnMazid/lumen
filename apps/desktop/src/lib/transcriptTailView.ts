@@ -153,30 +153,9 @@ export function coalesceTrailingProvisionalTurn(
       continue;
     }
 
-    const attachToPrevious = previousIsNear && (!nextIsNear || last.isComplete);
-    if (attachToPrevious && previous) {
-      output[output.length - 1] = {
-        ...previous,
-        endMs: Math.max(previous.endMs, last.endMs),
-        text: joinTurnText(previous.text, runText),
-        isComplete: last.isComplete,
-      };
-      changed = true;
-      index = runEnd;
-      continue;
-    }
-
-    if (nextIsNear && next) {
-      output.push({
-        ...next,
-        startMs: Math.min(first.startMs, next.startMs),
-        text: joinTurnText(runText, next.text),
-      });
-      changed = true;
-      index = runEnd + 1;
-      continue;
-    }
-
+    // One-sided or different-speaker adjacency is not identity evidence. The
+    // unresolved words may be the opening of a new turn; guessing here is what
+    // made a new speaker's transcript appear inside the previous person's row.
     output.push(...run);
     index = runEnd;
   }

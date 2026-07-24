@@ -43,6 +43,14 @@ function isTemplateActionSection(title: string): boolean {
   return title.trim().toLocaleLowerCase() === 'actions';
 }
 
+function contentWithoutLeadingHeading(content: string): string {
+  // Section hierarchy belongs to the document builder. Some providers still
+  // return a Markdown heading as the first line of a section body, which creates
+  // a confusing third, often synonymous label (for example Decisions → Key
+  // decisions). Keep the body while removing that provider-authored wrapper.
+  return content.replace(/^\s{0,3}#{1,6}\s+[^\n]+\n+/, '').trimStart();
+}
+
 /** True when plain text matches the fixed "Actions" section heading (`## Actions` block). */
 export function isSpecialActionsHeadingText(lowerTrimmed: string): boolean {
   return ACTIONS_HEADING.has(lowerTrimmed);
@@ -78,7 +86,7 @@ export function buildDocumentMarkdown(summary: {
   if (!hasGroups) {
     const parts: string[] = [];
     for (const s of sections) {
-      parts.push(`## ${s.title}\n\n${s.content}`);
+      parts.push(`## ${s.title}\n\n${contentWithoutLeadingHeading(s.content)}`);
     }
     middle = parts.join('\n\n');
   } else {
@@ -87,12 +95,24 @@ export function buildDocumentMarkdown(summary: {
     while (i < sections.length) {
       const g = (sections[i]?.group ?? '').trim() || 'General';
       chunks.push(`## ${g}`);
+      const groupStart = i;
+      let groupEnd = i;
+      while (groupEnd < sections.length) {
+        const candidate = sections[groupEnd];
+        const candidateGroup = (candidate?.group ?? '').trim() || 'General';
+        if (candidateGroup !== g) break;
+        groupEnd++;
+      }
       while (i < sections.length) {
         const s = sections[i];
         if (!s) break;
         const sg = (s.group ?? '').trim() || 'General';
         if (sg !== g) break;
-        chunks.push(`### ${s.title}\n\n${s.content}`.trimEnd());
+        const body = contentWithoutLeadingHeading(s.content);
+        const groupAlreadyNamesOnlySection =
+          groupEnd - groupStart === 1 &&
+          s.title.trim().toLocaleLowerCase() === g.toLocaleLowerCase();
+        chunks.push((groupAlreadyNamesOnlySection ? body : `### ${s.title}\n\n${body}`).trimEnd());
         i++;
       }
     }

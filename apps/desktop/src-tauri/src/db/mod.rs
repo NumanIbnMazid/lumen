@@ -959,6 +959,7 @@ pub struct ChatMessageRow {
     pub role: String,
     pub content: String,
     pub model: Option<String>,
+    pub outcome: Option<String>,
     pub created_at: i64,
 }
 
@@ -5156,11 +5157,15 @@ impl DbHandle {
         )?;
         let rows = stmt
             .query_map(params![meeting_id], |r| {
+                let role: String = r.get(2)?;
+                let content: String = r.get(3)?;
                 Ok(ChatMessageRow {
                     id: r.get(0)?,
                     meeting_id: r.get(1)?,
-                    role: r.get(2)?,
-                    content: r.get(3)?,
+                    outcome: (role == "assistant")
+                        .then(|| crate::session_chat_ai::classify_assistant_reply(&content).into()),
+                    role,
+                    content,
                     model: r.get(4)?,
                     created_at: r.get(5)?,
                 })
@@ -12621,7 +12626,7 @@ mod streaming_insert_tests {
     }
 
     #[test]
-    fn flush_does_not_persist_one_turn_startup_acoustic_hypothesis() {
+    fn flush_preserves_one_turn_attribution_without_promoting_the_hypothesis() {
         let (db, mid) = fresh_db_with_meeting();
         let buf = crate::live_transcript_buffer::LiveTranscriptBuffer::new(mid.clone());
         let (segment, _) =
@@ -12638,8 +12643,10 @@ mod streaming_insert_tests {
         db.flush_live_transcript_buffer(&mid, &buf).expect("flush");
         let segments = db.get_transcript_segments(&mid).expect("segments");
         assert_eq!(segments.len(), 1);
-        assert!(segments[0].speaker_id.is_none());
-        assert!(db.get_speakers(&mid).expect("speakers").is_empty());
+        assert_eq!(segments[0].speaker_id.as_deref(), Some(sid.as_str()));
+        let speakers = db.get_speakers(&mid).expect("speakers");
+        assert_eq!(speakers.len(), 1);
+        assert_eq!(speakers[0].match_source, "provisional");
     }
 
     #[test]

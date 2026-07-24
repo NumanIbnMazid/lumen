@@ -34,15 +34,21 @@ export const ASSISTANT_STARTERS = [
   },
 ] as const;
 
-const ASSISTANT_EVIDENCE_FALLBACK_PREFIX =
-  'Not found in this meeting. The generated answer did not include transcript evidence';
+const ASSISTANT_EVIDENCE_FALLBACK_PREFIXES = [
+  "I couldn't verify that answer against this meeting's transcript",
+  'Not found in this meeting. The generated answer did not include transcript evidence',
+] as const;
 
 function isAssistantAbstention(content: string): boolean {
-  return content.trim().toLowerCase().startsWith('not found in this meeting.');
+  return (
+    !isAssistantEvidenceFallback(content) &&
+    content.trim().toLowerCase().startsWith('not found in this meeting.')
+  );
 }
 
 function isAssistantEvidenceFallback(content: string): boolean {
-  return content.trim().startsWith(ASSISTANT_EVIDENCE_FALLBACK_PREFIX);
+  const value = content.trim();
+  return ASSISTANT_EVIDENCE_FALLBACK_PREFIXES.some((prefix) => value.startsWith(prefix));
 }
 
 interface Props {
@@ -204,20 +210,29 @@ const Message = memo(function Message({
   message,
   onJumpToTranscript,
   onRetry,
+  onRefine,
   onSave,
 }: {
   message: ChatMessage;
   onJumpToTranscript?: ((startMs: number) => void) | undefined;
   onRetry?: (() => void) | undefined;
+  onRefine?: (() => void) | undefined;
   onSave?: ((content: string) => Promise<boolean>) | undefined;
 }) {
   const [actionStatus, setActionStatus] = useState<'idle' | 'copied' | 'saved' | 'error'>('idle');
   const [feedback, setFeedback] = useState<string | null>(null);
   if (message.pending) return <TypingState />;
   const isUser = message.role === 'user';
-  const hasEvidence = parseTimestampCitations(message.content).length > 0;
-  const isAbstention = !isUser && isAssistantAbstention(message.content);
-  const isEvidenceFallback = !isUser && isAssistantEvidenceFallback(message.content);
+  const evidenceCount = parseTimestampCitations(message.content).length;
+  const hasEvidence = evidenceCount > 0;
+  const isAbstention =
+    !isUser &&
+    (message.outcome === 'not_in_capture' ||
+      (message.outcome == null && isAssistantAbstention(message.content)));
+  const isEvidenceFallback =
+    !isUser &&
+    (message.outcome === 'verification_failed' ||
+      (message.outcome == null && isAssistantEvidenceFallback(message.content)));
 
   if (message.error && !message.content) {
     return (
@@ -264,6 +279,21 @@ const Message = memo(function Message({
       >
         {isUser ? (
           <span className="whitespace-pre-wrap">{message.content}</span>
+        ) : isEvidenceFallback ? (
+          <output
+            className="rounded-2xl p-4"
+            style={{
+              background: 'var(--lumen-status-warn-bg)',
+              border: '1px solid var(--lumen-status-warn-border)',
+              color: 'var(--lumen-status-warn-text)',
+            }}
+          >
+            <p className="font-semibold">I couldn&apos;t verify an answer</p>
+            <p className="mt-1 leading-6">
+              The response did not include usable transcript timestamps, so Lumen withheld it. This
+              is a verification failure—not proof that the topic was absent.
+            </p>
+          </output>
         ) : (
           <MarkdownContent content={message.content} onJumpToTranscript={onJumpToTranscript} />
         )}
@@ -286,17 +316,21 @@ const Message = memo(function Message({
               }}
             >
               {hasEvidence
-                ? 'Grounded in this meeting'
-                : isAbstention
-                  ? 'No supported answer found'
-                  : 'Evidence missing — verify this answer'}
+                ? `${evidenceCount} transcript ${evidenceCount === 1 ? 'source' : 'sources'}`
+                : isEvidenceFallback
+                  ? 'Answer withheld for verification'
+                  : isAbstention
+                    ? 'No supported answer found'
+                    : 'Evidence missing — verify this answer'}
             </span>
             <span className="text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
               {hasEvidence
                 ? 'Select a timestamp to inspect the source.'
-                : isAbstention
-                  ? 'No transcript evidence supports a factual answer to this question.'
-                  : 'No transcript timestamp was returned; treat factual claims as unverified.'}
+                : isEvidenceFallback
+                  ? 'Retry once, or edit the question to ask for one specific decision, owner, or topic.'
+                  : isAbstention
+                    ? 'No transcript evidence supports a factual answer to this question.'
+                    : 'No transcript timestamp was returned; treat factual claims as unverified.'}
             </span>
           </div>
           <div className="mt-2 flex flex-wrap items-center gap-2">
@@ -310,22 +344,34 @@ const Message = memo(function Message({
                 Retry with evidence
               </button>
             ) : null}
-            <button
-              type="button"
-              className="lumen-interactive-hover min-h-11 rounded-xl px-3 text-xs font-medium"
-              style={{ color: 'var(--lumen-text-secondary)' }}
-              onClick={async () => {
-                try {
-                  await navigator.clipboard.writeText(message.content);
-                  setActionStatus('copied');
-                } catch {
-                  setActionStatus('error');
-                }
-              }}
-            >
-              Copy answer
-            </button>
-            {onSave ? (
+            {(isEvidenceFallback || isAbstention) && onRefine ? (
+              <button
+                type="button"
+                className="lumen-interactive-hover min-h-11 rounded-xl px-3 text-xs font-medium"
+                style={{ color: 'var(--lumen-text-secondary)' }}
+                onClick={onRefine}
+              >
+                Edit question
+              </button>
+            ) : null}
+            {isEvidenceFallback ? null : (
+              <button
+                type="button"
+                className="lumen-interactive-hover min-h-11 rounded-xl px-3 text-xs font-medium"
+                style={{ color: 'var(--lumen-text-secondary)' }}
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(message.content);
+                    setActionStatus('copied');
+                  } catch {
+                    setActionStatus('error');
+                  }
+                }}
+              >
+                Copy answer
+              </button>
+            )}
+            {onSave && !isEvidenceFallback ? (
               <button
                 type="button"
                 className="lumen-interactive-hover min-h-11 rounded-xl px-3 text-xs font-medium"
@@ -355,51 +401,108 @@ const Message = memo(function Message({
               </output>
             ) : null}
           </div>
-          <div className="mt-2 flex flex-wrap items-center gap-2">
-            <span className="text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
-              Was this answer useful?
-            </span>
-            {(
-              [
-                ['helpful', 'Helpful'],
-                ['unsupported', 'Unsupported'],
-                ['incomplete', 'Incomplete'],
-                ['wrong-attribution', 'Wrong attribution'],
-                ['wrong-scope', 'Wrong scope'],
-                ['unhelpful', 'Unhelpful'],
-              ] as const
-            ).map(([value, label]) => (
-              <button
-                key={value}
-                type="button"
-                aria-pressed={feedback === value}
-                className="lumen-interactive-hover min-h-11 rounded-xl px-3 text-xs"
-                style={{
-                  color:
-                    feedback === value
-                      ? 'var(--lumen-status-info-text)'
-                      : 'var(--lumen-text-secondary)',
-                  border: '1px solid var(--lumen-glass-border)',
-                  background: feedback === value ? 'var(--lumen-status-info-bg)' : 'transparent',
-                }}
-                onClick={() => {
-                  setFeedback(value);
-                  try {
-                    localStorage.setItem(`lumen:assistant-feedback:${message.id}`, value);
-                  } catch {
-                    // Feedback remains visible for this open panel if storage is unavailable.
-                  }
-                }}
-              >
-                {label}
-              </button>
-            ))}
-            {feedback ? (
-              <output className="text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
-                Saved on this device
-              </output>
-            ) : null}
-          </div>
+          {isEvidenceFallback ? null : (
+            <div className="mt-2 space-y-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
+                  Was this answer useful?
+                </span>
+                {(
+                  [
+                    ['helpful', 'Helpful'],
+                    ['needs-work', 'Needs work'],
+                  ] as const
+                ).map(([value, label]) => (
+                  <button
+                    key={value}
+                    type="button"
+                    aria-pressed={
+                      feedback === value ||
+                      (value === 'needs-work' && feedback != null && feedback !== 'helpful')
+                    }
+                    className="lumen-interactive-hover min-h-11 rounded-xl px-3 text-xs"
+                    style={{
+                      color:
+                        feedback === value ||
+                        (value === 'needs-work' && feedback != null && feedback !== 'helpful')
+                          ? 'var(--lumen-status-info-text)'
+                          : 'var(--lumen-text-secondary)',
+                      border: '1px solid var(--lumen-glass-border)',
+                      background:
+                        feedback === value ||
+                        (value === 'needs-work' && feedback != null && feedback !== 'helpful')
+                          ? 'var(--lumen-status-info-bg)'
+                          : 'transparent',
+                    }}
+                    onClick={() => {
+                      setFeedback(value);
+                      if (value === 'helpful') {
+                        try {
+                          localStorage.setItem(`lumen:assistant-feedback:${message.id}`, value);
+                        } catch {
+                          // Feedback remains visible for this open panel if storage is unavailable.
+                        }
+                      }
+                    }}
+                  >
+                    {label}
+                  </button>
+                ))}
+                {feedback === 'helpful' ? (
+                  <output className="text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
+                    Saved on this device
+                  </output>
+                ) : null}
+              </div>
+              {feedback && feedback !== 'helpful' ? (
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
+                    What needs work?
+                  </span>
+                  {(
+                    [
+                      ['unsupported', 'Unsupported'],
+                      ['incomplete', 'Incomplete'],
+                      ['wrong-attribution', 'Wrong attribution'],
+                      ['wrong-scope', 'Wrong scope'],
+                      ['unhelpful', 'Unhelpful'],
+                    ] as const
+                  ).map(([value, label]) => (
+                    <button
+                      key={value}
+                      type="button"
+                      aria-pressed={feedback === value}
+                      className="lumen-interactive-hover min-h-11 rounded-xl px-3 text-xs"
+                      style={{
+                        color:
+                          feedback === value
+                            ? 'var(--lumen-status-info-text)'
+                            : 'var(--lumen-text-secondary)',
+                        border: '1px solid var(--lumen-glass-border)',
+                        background:
+                          feedback === value ? 'var(--lumen-status-info-bg)' : 'transparent',
+                      }}
+                      onClick={() => {
+                        setFeedback(value);
+                        try {
+                          localStorage.setItem(`lumen:assistant-feedback:${message.id}`, value);
+                        } catch {
+                          // Feedback remains visible for this open panel if storage is unavailable.
+                        }
+                      }}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                  {feedback !== 'needs-work' ? (
+                    <output className="text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
+                      Saved on this device
+                    </output>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          )}
         </div>
       ) : null}
     </article>
@@ -413,7 +516,8 @@ export function SessionAssistant({
   onClose,
   onJumpToTranscript,
 }: Props) {
-  const { messages, sending, send, clearHistory, stop } = useSessionChat(meetingId);
+  const { messages, sending, historyLoading, historyError, send, clearHistory, stop, reload } =
+    useSessionChat(meetingId);
   const { addNote } = useMargins(meetingId);
   const [inputValue, setInputValue] = useState('');
   const [showClearConfirm, setShowClearConfirm] = useState(false);
@@ -444,7 +548,9 @@ export function SessionAssistant({
       const message = messages[index];
       if (
         message?.error ||
-        (message?.role === 'assistant' && isAssistantEvidenceFallback(message.content))
+        (message?.role === 'assistant' &&
+          (message.outcome === 'verification_failed' ||
+            isAssistantEvidenceFallback(message.content)))
       ) {
         lastRetryIndex = index;
         break;
@@ -459,6 +565,8 @@ export function SessionAssistant({
   }, [messages]);
 
   const empty = messages.length === 0;
+  const orphanedQuestion =
+    !sending && messages.at(-1)?.role === 'user' ? (messages.at(-1)?.content ?? '') : '';
 
   return (
     <section
@@ -581,7 +689,39 @@ export function SessionAssistant({
       ) : null}
 
       <div className="min-h-0 flex-1 overflow-y-auto px-4 py-6 sm:px-6 lg:px-10">
-        {empty ? (
+        {historyLoading ? (
+          <output
+            className="mx-auto max-w-4xl rounded-2xl p-5 text-sm"
+            style={{
+              background: 'var(--lumen-glass-fill)',
+              border: '1px solid var(--lumen-glass-border)',
+              color: 'var(--lumen-text-secondary)',
+            }}
+          >
+            Loading this private thread…
+          </output>
+        ) : historyError ? (
+          <div
+            className="mx-auto max-w-4xl rounded-2xl p-5"
+            role="alert"
+            style={{
+              background: 'var(--lumen-status-warn-bg)',
+              border: '1px solid var(--lumen-status-warn-border)',
+              color: 'var(--lumen-status-warn-text)',
+            }}
+          >
+            <p className="text-sm font-semibold">Couldn&apos;t load this private thread</p>
+            <p className="mt-1 text-sm leading-6">{historyError}</p>
+            <button
+              type="button"
+              className="lumen-interactive-hover mt-3 min-h-11 rounded-xl px-4 text-sm font-medium"
+              style={{ border: '1px solid var(--lumen-status-warn-border)' }}
+              onClick={() => void reload()}
+            >
+              Retry loading thread
+            </button>
+          </div>
+        ) : empty ? (
           <div className="mx-auto max-w-4xl">
             <div className="max-w-2xl">
               <p
@@ -665,24 +805,77 @@ export function SessionAssistant({
           </div>
         ) : (
           <div className="mx-auto flex max-w-4xl flex-col gap-7">
-            {messages.map((message) => (
-              <Message
-                key={message.id}
-                message={message}
-                onJumpToTranscript={onJumpToTranscript}
-                onRetry={
-                  message.error && retryText
-                    ? () => {
-                        void submit(retryText);
-                      }
-                    : undefined
+            {messages.map((message, messageIndex) => {
+              let priorQuestion = '';
+              for (let index = messageIndex - 1; index >= 0; index -= 1) {
+                if (messages[index]?.role === 'user') {
+                  priorQuestion = messages[index]?.content ?? '';
+                  break;
                 }
-                onSave={async (content) => {
-                  const note = await addNote(`Assistant answer\n\n${content}`, 0);
-                  return note !== null;
+              }
+              const needsRecovery =
+                message.error ||
+                (message.role === 'assistant' &&
+                  (message.outcome === 'verification_failed' ||
+                    isAssistantEvidenceFallback(message.content)));
+              const canRefine =
+                message.role === 'assistant' &&
+                (message.outcome === 'verification_failed' ||
+                  message.outcome === 'not_in_capture' ||
+                  isAssistantEvidenceFallback(message.content) ||
+                  isAssistantAbstention(message.content));
+              return (
+                <Message
+                  key={message.id}
+                  message={message}
+                  onJumpToTranscript={onJumpToTranscript}
+                  onRetry={
+                    needsRecovery && retryText
+                      ? () => {
+                          void submit(retryText);
+                        }
+                      : undefined
+                  }
+                  onRefine={
+                    canRefine && priorQuestion
+                      ? () => {
+                          setInputValue(priorQuestion);
+                          queueMicrotask(() => inputRef.current?.focus());
+                        }
+                      : undefined
+                  }
+                  onSave={async (content) => {
+                    const note = await addNote(`Assistant answer\n\n${content}`, 0);
+                    return note !== null;
+                  }}
+                />
+              );
+            })}
+            {orphanedQuestion ? (
+              <div
+                className="max-w-3xl rounded-2xl p-4"
+                role="alert"
+                style={{
+                  background: 'var(--lumen-status-warn-bg)',
+                  border: '1px solid var(--lumen-status-warn-border)',
+                  color: 'var(--lumen-status-warn-text)',
                 }}
-              />
-            ))}
+              >
+                <p className="text-sm font-semibold">The previous answer was interrupted</p>
+                <p className="mt-1 text-sm leading-6">
+                  Your question is saved, but no answer was completed. You can retry it without
+                  retyping.
+                </p>
+                <button
+                  type="button"
+                  className="lumen-interactive-hover mt-3 min-h-11 rounded-xl px-4 text-sm font-medium"
+                  style={{ border: '1px solid var(--lumen-status-warn-border)' }}
+                  onClick={() => void submit(orphanedQuestion)}
+                >
+                  Retry interrupted question
+                </button>
+              </div>
+            ) : null}
           </div>
         )}
         <div ref={messagesEndRef} />
