@@ -1,6 +1,12 @@
 # Lumen ticket status board
 
-**Updated:** 2026-07-25 (LUM-0023 moved Todo → In Review — five-area fixture-coverage audit, then
+**Updated:** 2026-07-25 (LUM-0116 moved Todo → In Review on `feat/board-batch-todos` (batch branch,
+owner reviews/merges): non-meeting tombstone purge implemented via the LUM-0086 policy with a
+revive-guarded DELETE, and the audit found + fixed a real privacy defect — `session_chat_message` +
+`private_notes_document` missing from the remote subtree delete and `private_notes_document` +
+`export_log` missing from the local hard delete (FKs OFF ⇒ no cascade ⇒ "empty trash" left content
+behind). Schema-drift tripwire tests added on both sides. sync 135/135, db 147/147, fmt clean.)
+Prior: 2026-07-25 (LUM-0023 moved Todo → In Review — five-area fixture-coverage audit, then
 +175 offline-deterministic tests: the 16-fixture meeting-intelligence corpus now executes both
 release gates on every run (compliant candidates must pass, six violation classes must fail), and
 the previously untested conflict-resolution UI dispatch chain (keep_local/keep_remote per row, bulk,
@@ -185,6 +191,7 @@ possible. Prior: 2026-07-11 (phase-2: **Speaker identity v2 (LUM-0073) proven en
 | ---------------------------------------------------------------------------- | ----------------------------------------------------------------------- | -------------- | -------- |
 | [LUM-0086](./tickets/cloud-platform/LUM-0086-sync-remote-tombstone-purge.md) | Sync phase 6: heartbeat-gated remote tombstone purge job **(In Review 2026-07-20 — code complete + 133/133 sync tests; owner-gated prod flag-flip + live verify remain)** | cloud-platform | P1       |
 | [LUM-0087](./tickets/cloud-platform/LUM-0087-sync-contract-cleanup.md)       | Sync phase 8: contract — remove dormant pre-redesign cursor/upsert code | cloud-platform | P2       |
+| [LUM-0116](./tickets/cloud-platform/LUM-0116-sync-non-meeting-tombstone-purge.md) | Cloud sync: extend tombstone purge to non-meeting tables **(In Review 2026-07-25 on `feat/board-batch-todos` — incl. subtree/hard-delete privacy fix + drift guards)** | cloud-platform | P3       |
 
 **Backlog:**
 
