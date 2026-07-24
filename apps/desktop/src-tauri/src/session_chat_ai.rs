@@ -21,7 +21,27 @@ const TRANSCRIPT_CHAR_LIMIT: usize = 300_000;
 const MAX_HISTORY_TURNS: usize = 20;
 
 const UNVERIFIED_ASSISTANT_REPLY: &str =
-    "Not found in this meeting. The generated answer did not include transcript evidence, so its factual claims were withheld. Try a narrower question.";
+    "I couldn't verify that answer against this meeting's transcript, so I didn't show it. This does not necessarily mean the topic was absent. Retry with evidence or ask a more specific question.";
+
+/// Stable semantic result used by the native event and chat-history IPC. The
+/// UI must not infer that a verification failure means the topic was absent.
+pub fn classify_assistant_reply(content: &str) -> &'static str {
+    let value = content.trim();
+    if value.starts_with(UNVERIFIED_ASSISTANT_REPLY)
+        || value.starts_with(
+            "Not found in this meeting. The generated answer did not include transcript evidence",
+        )
+    {
+        "verification_failed"
+    } else if value
+        .to_ascii_lowercase()
+        .starts_with("not found in this meeting.")
+    {
+        "not_in_capture"
+    } else {
+        "supported"
+    }
+}
 
 const EVIDENCE_REPAIR_INSTRUCTION: &str = r#"Your previous answer was withheld because one or more factual paragraphs or list items did not end with a valid transcript timestamp citation. Rewrite the answer using only the meeting transcript.
 
@@ -450,29 +470,43 @@ fn every_factual_unit_has_evidence(answer: &str, source_max_s: Option<u64>) -> b
 
     let mut units: Vec<String> = Vec::new();
     let mut paragraph = String::new();
+    let mut list_item = String::new();
     let flush_paragraph = |paragraph: &mut String, units: &mut Vec<String>| {
         if !paragraph.trim().is_empty() {
             units.push(std::mem::take(paragraph));
+        }
+    };
+    let flush_list_item = |list_item: &mut String, units: &mut Vec<String>| {
+        if !list_item.trim().is_empty() {
+            units.push(std::mem::take(list_item));
         }
     };
 
     for raw_line in answer.lines() {
         let line = raw_line.trim();
         if line.is_empty() {
+            flush_list_item(&mut list_item, &mut units);
             flush_paragraph(&mut paragraph, &mut units);
         } else if is_markdown_list_item(line) {
+            flush_list_item(&mut list_item, &mut units);
             flush_paragraph(&mut paragraph, &mut units);
-            units.push(line.to_string());
+            list_item.push_str(line);
         } else if line.starts_with('#') {
+            flush_list_item(&mut list_item, &mut units);
             flush_paragraph(&mut paragraph, &mut units);
             units.push(line.to_string());
+        } else if !list_item.is_empty() && raw_line.starts_with(char::is_whitespace) {
+            list_item.push(' ');
+            list_item.push_str(line);
         } else {
+            flush_list_item(&mut list_item, &mut units);
             if !paragraph.is_empty() {
                 paragraph.push(' ');
             }
             paragraph.push_str(line);
         }
     }
+    flush_list_item(&mut list_item, &mut units);
     flush_paragraph(&mut paragraph, &mut units);
 
     units
@@ -710,9 +744,10 @@ fn is_meeting_live(db: &DbHandle, meeting_id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_system_prompt, build_transcript_from_snapshot, every_factual_unit_has_evidence,
-        fit_transcript_lines, guard_assistant_reply, recent_history, transcript_max_timestamp_s,
-        ChatTurn, MAX_HISTORY_TURNS, TRANSCRIPT_CLOSE,
+        build_system_prompt, build_transcript_from_snapshot, classify_assistant_reply,
+        every_factual_unit_has_evidence, fit_transcript_lines, guard_assistant_reply,
+        recent_history, transcript_max_timestamp_s, ChatTurn, MAX_HISTORY_TURNS, TRANSCRIPT_CLOSE,
+        UNVERIFIED_ASSISTANT_REPLY,
     };
 
     fn turns(n: usize) -> Vec<ChatTurn> {
@@ -851,11 +886,27 @@ mod tests {
         ));
         assert_eq!(
             guard_assistant_reply("Approved Tuesday.".into(), Some(3_000)),
-            "Not found in this meeting. The generated answer did not include transcript evidence, so its factual claims were withheld. Try a narrower question."
+            "I couldn't verify that answer against this meeting's transcript, so I didn't show it. This does not necessarily mean the topic was absent. Retry with evidence or ask a more specific question."
         );
         assert_eq!(
             guard_assistant_reply("Approved Tuesday. [42:11]".into(), Some(3_000)),
             "Approved Tuesday. [42:11]"
+        );
+    }
+
+    #[test]
+    fn assistant_outcomes_keep_source_silence_distinct_from_verification_failure() {
+        assert_eq!(
+            classify_assistant_reply("Not found in this meeting. No budget was discussed."),
+            "not_in_capture"
+        );
+        assert_eq!(
+            classify_assistant_reply(UNVERIFIED_ASSISTANT_REPLY),
+            "verification_failed"
+        );
+        assert_eq!(
+            classify_assistant_reply("The owner is Imran. [00:42]"),
+            "supported"
         );
     }
 
@@ -877,6 +928,14 @@ mod tests {
         ));
         assert!(every_factual_unit_has_evidence(
             "- **Launch moved.** ([01:10])\n- Mina owns it. **[01:20]**",
+            Some(120)
+        ));
+        assert!(every_factual_unit_has_evidence(
+            "- **Launch moved after review.**\n  The final date is Tuesday. [01:10-01:20]",
+            Some(120)
+        ));
+        assert!(!every_factual_unit_has_evidence(
+            "- **Launch moved after review.**\n  The final date is Tuesday.",
             Some(120)
         ));
         assert!(!every_factual_unit_has_evidence(
@@ -908,7 +967,7 @@ mod tests {
                 "I am your meeting assistant. Mina owns the launch.".into(),
                 Some(120)
             ),
-            "Not found in this meeting. The generated answer did not include transcript evidence, so its factual claims were withheld. Try a narrower question."
+            "I couldn't verify that answer against this meeting's transcript, so I didn't show it. This does not necessarily mean the topic was absent. Retry with evidence or ask a more specific question."
         );
         assert_eq!(
             transcript_max_timestamp_s("[00:10] A: hi\n[42:11] B: later"),

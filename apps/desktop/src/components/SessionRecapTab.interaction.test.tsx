@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const handlers = new Map<string, (event: { payload: unknown }) => void>();
 let currentSummary = summary('old', 'Previous outcome. [00:10]', 100);
+let loadFailure = false;
 
 function summary(id: string, content: string, createdAt: number) {
   return {
@@ -39,7 +40,11 @@ function summary(id: string, content: string, createdAt: number) {
 
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn((command: string) => {
-    if (command === 'get_summary') return Promise.resolve(currentSummary);
+    if (command === 'get_summary') {
+      return loadFailure
+        ? Promise.reject(new Error('network offline'))
+        : Promise.resolve(currentSummary);
+    }
     if (command === 'list_summary_versions') {
       return Promise.resolve([
         {
@@ -115,6 +120,18 @@ async function flush(): Promise<void> {
 beforeEach(() => {
   handlers.clear();
   currentSummary = summary('old', 'Previous outcome. [00:10]', 100);
+  loadFailure = false;
+  const stored = new Map<string, string>();
+  vi.stubGlobal('localStorage', {
+    getItem: (key: string) => stored.get(key) ?? null,
+    setItem: (key: string, value: string) => stored.set(key, value),
+    removeItem: (key: string) => stored.delete(key),
+    clear: () => stored.clear(),
+    key: (index: number) => [...stored.keys()][index] ?? null,
+    get length() {
+      return stored.size;
+    },
+  } satisfies Storage);
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
@@ -124,9 +141,40 @@ afterEach(() => {
   act(() => root.unmount());
   container.remove();
   vi.clearAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe('SessionRecapTab regeneration review', () => {
+  it('shows transcript evidence by default', async () => {
+    await act(async () => {
+      root.render(<SessionRecapTab meetingId="m1" isLive={false} onReloadSession={vi.fn()} />);
+    });
+    await flush();
+
+    expect(container.textContent).toContain('Evidence visible');
+    expect(container.textContent).toContain('Hide timestamps');
+  });
+
+  it('keeps a load failure distinct from an empty recap and offers recovery', async () => {
+    loadFailure = true;
+    await act(async () => {
+      root.render(<SessionRecapTab meetingId="m1" isLive={false} onReloadSession={vi.fn()} />);
+    });
+    await flush();
+
+    expect(container.textContent).toContain('Recap temporarily unavailable');
+    expect(container.textContent).toContain('Your recording is safe');
+    expect(container.textContent).not.toContain('Turn this recording into a useful recap');
+
+    loadFailure = false;
+    const retry = [...container.querySelectorAll('button')].find((button) =>
+      button.textContent?.includes('Try loading recap again')
+    );
+    await act(async () => retry?.click());
+    await flush();
+    expect(container.textContent).toContain('Previous outcome');
+  });
+
   it('shows a side-by-side decision before the user keeps a generated version', async () => {
     await act(async () => {
       root.render(<SessionRecapTab meetingId="m1" isLive={false} onReloadSession={vi.fn()} />);

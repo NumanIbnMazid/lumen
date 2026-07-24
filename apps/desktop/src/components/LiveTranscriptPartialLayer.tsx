@@ -94,7 +94,7 @@ export const LiveTranscriptPartialLayer = memo(function LiveTranscriptPartialLay
     void tailSpeakerRevision;
     return coalesceTrailingProvisionalTurn(
       finalSentences,
-      (speakerId) => speakerName(speakerId) === 'Identifying…'
+      (speakerId) => speakerName(speakerId) === 'Unknown speaker'
     );
   }, [finalSentences, speakerName, tailSpeakerRevision]);
   const tail = useMemo(

@@ -133,6 +133,7 @@ pub fn send_chat_message(
 
             match result {
                 Ok(reply) => {
+                    let outcome = crate::session_chat_ai::classify_assistant_reply(&reply).into();
                     if let Err(e) = db_arc.insert_chat_message(
                         &assistant_id_clone,
                         &meeting_id_clone,
@@ -149,6 +150,7 @@ pub fn send_chat_message(
                             message_id: assistant_id_clone,
                             content: reply,
                             error: None,
+                            outcome: Some(outcome),
                         },
                     );
                 }
@@ -161,6 +163,7 @@ pub fn send_chat_message(
                             message_id: assistant_id_clone,
                             content: String::new(),
                             error: Some(e),
+                            outcome: Some("service_failed".into()),
                         },
                     );
                 }
@@ -182,4 +185,5 @@ pub struct ChatResponsePayload {
     pub message_id: String,
     pub content: String,
     pub error: Option<String>,
+    pub outcome: Option<String>,
 }

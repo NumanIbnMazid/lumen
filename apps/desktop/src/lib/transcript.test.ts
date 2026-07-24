@@ -379,7 +379,7 @@ describe('appendSegmentsToSentences', () => {
 });
 
 describe('resolveLiveTurnViewState', () => {
-  it('coalesces a trailing provisional final until its speaker is confirmed', () => {
+  it('does not append an unresolved trailing final to the previous speaker', () => {
     const confirmed = S({
       id: 'turn-1',
       text: 'It will be moderated by NBC anchor Lester',
@@ -397,14 +397,7 @@ describe('resolveLiveTurnViewState', () => {
 
     expect(
       coalesceTrailingProvisionalTurn([confirmed, provisional], (speakerId) => speakerId == null)
-    ).toEqual([
-      expect.objectContaining({
-        id: 'turn-1',
-        speakerId: 'sp1',
-        text: 'It will be moderated by NBC anchor Lester Holt',
-        endMs: 45_300,
-      }),
-    ]);
+    ).toEqual([confirmed, provisional]);
   });
 
   it('heals provisional rows that are no longer at the live tail', () => {
@@ -445,7 +438,7 @@ describe('resolveLiveTurnViewState', () => {
     ]);
   });
 
-  it('attaches an incomplete unresolved handoff to the following confirmed speaker', () => {
+  it('does not guess ownership for an unresolved handoff between different speakers', () => {
     const first = S({
       id: 'first',
       speakerId: 'speaker-2',
@@ -473,14 +466,7 @@ describe('resolveLiveTurnViewState', () => {
 
     expect(
       coalesceTrailingProvisionalTurn([first, unresolved, next], (speakerId) => speakerId == null)
-    ).toEqual([
-      first,
-      expect.objectContaining({
-        speakerId: 'speaker-1',
-        startMs: 75_000,
-        text: "That's so I guess the next.",
-      }),
-    ]);
+    ).toEqual([first, unresolved, next]);
   });
 
   it('does not guess a speaker for a long unresolved run', () => {

@@ -9,16 +9,21 @@ const answer = 'The rollout remains paused pending the checksum fix. [00:42]';
 const writeText = vi.fn(async () => undefined);
 const addNote = vi.fn(async () => ({ id: 'note-1' }));
 const send = vi.fn(async () => undefined);
+let chatMessages = [
+  { id: 'q1', role: 'user' as const, content: 'What is the rollout status?', createdAt: 1 },
+  { id: 'a1', role: 'assistant' as const, content: answer, createdAt: 2 },
+];
 
 vi.mock('../hooks/useSessionChat.js', () => ({
   useSessionChat: () => ({
-    messages: [
-      { id: 'q1', role: 'user', content: 'What is the rollout status?', createdAt: 1 },
-      { id: 'a1', role: 'assistant', content: answer, createdAt: 2 },
-    ],
+    messages: chatMessages,
     sending: false,
+    historyLoading: false,
+    historyError: null,
     send,
     clearHistory: vi.fn(async () => undefined),
+    stop: vi.fn(async () => undefined),
+    reload: vi.fn(async () => undefined),
   }),
 }));
 
@@ -55,6 +60,10 @@ beforeEach(() => {
   document.body.appendChild(container);
   root = createRoot(container);
   vi.clearAllMocks();
+  chatMessages = [
+    { id: 'q1', role: 'user', content: 'What is the rollout status?', createdAt: 1 },
+    { id: 'a1', role: 'assistant', content: answer, createdAt: 2 },
+  ];
   Object.defineProperty(navigator, 'clipboard', {
     configurable: true,
     value: { writeText },
@@ -82,7 +91,7 @@ describe('SessionAssistant answer actions', () => {
       );
     });
 
-    expect(container.textContent).toContain('Grounded in this meeting');
+    expect(container.textContent).toContain('1 transcript source');
     const evidence = container.querySelector('a[href="#lumen-evidence-42000"]');
     expect(evidence).toBeInstanceOf(HTMLAnchorElement);
 
@@ -106,9 +115,57 @@ describe('SessionAssistant answer actions', () => {
     expect(onJumpToTranscript).toHaveBeenCalledWith(42_000);
 
     await act(async () => {
+      button('Needs work').click();
+    });
+    await act(async () => {
       button('Unsupported').click();
     });
     expect(button('Unsupported').getAttribute('aria-pressed')).toBe('true');
     expect(localStorage.getItem('lumen:assistant-feedback:a1')).toBe('unsupported');
+  });
+
+  it('explains a verification failure and lets the user retry or edit the question', async () => {
+    chatMessages = [
+      { id: 'q2', role: 'user', content: 'Which decisions are unresolved?', createdAt: 1 },
+      {
+        id: 'a2',
+        role: 'assistant',
+        content:
+          "I couldn't verify that answer against this meeting's transcript, so I didn't show it.",
+        createdAt: 2,
+      },
+    ];
+    await act(async () => {
+      root.render(
+        <SessionAssistant meetingId="meeting-1" isLive={false} onClose={() => undefined} />
+      );
+    });
+
+    expect(container.textContent).toContain("I couldn't verify an answer");
+    expect(container.textContent).toContain('not proof that the topic was absent');
+    expect(container.textContent).toContain('Answer withheld for verification');
+
+    await act(async () => button('Retry with evidence').click());
+    expect(send).toHaveBeenCalledWith('Which decisions are unresolved?');
+
+    await act(async () => button('Edit question').click());
+    const composer = container.querySelector('textarea');
+    expect(composer).toBeInstanceOf(HTMLTextAreaElement);
+    expect((composer as HTMLTextAreaElement).value).toBe('Which decisions are unresolved?');
+  });
+
+  it('makes an interrupted persisted question recoverable after reopening', async () => {
+    chatMessages = [
+      { id: 'q3', role: 'user', content: 'Who owns the production test?', createdAt: 1 },
+    ];
+    await act(async () => {
+      root.render(
+        <SessionAssistant meetingId="meeting-1" isLive={false} onClose={() => undefined} />
+      );
+    });
+
+    expect(container.textContent).toContain('The previous answer was interrupted');
+    await act(async () => button('Retry interrupted question').click());
+    expect(send).toHaveBeenCalledWith('Who owns the production test?');
   });
 });

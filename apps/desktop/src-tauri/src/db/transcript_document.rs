@@ -72,6 +72,131 @@ fn effective_live_speaker_budget() -> usize {
     normalized_live_speaker_budget(configured_max_speakers)
 }
 
+/// A manual/named speaker owns every diarization alias explicitly routed to
+/// it. If an anonymous fork survives with one of those labels, keeping both
+/// rows makes the speaker rail say the rename worked while transcript rows
+/// still render the orphan as `Speaker N`. Collapse that contradiction at the
+/// durable snapshot boundary; ambiguous aliases shared by named people are
+/// deliberately left untouched.
+fn manual_alias_redirects(
+    speakers: &[super::SpeakerRow],
+    aliases_by_speaker: &std::collections::HashMap<String, Vec<String>>,
+) -> std::collections::HashMap<String, String> {
+    let mut alias_owner = std::collections::HashMap::<String, String>::new();
+    let mut ambiguous = std::collections::HashSet::<String>::new();
+
+    for speaker in speakers {
+        let authoritative = speaker
+            .name
+            .as_ref()
+            .is_some_and(|name| !name.trim().is_empty())
+            || speaker
+                .voice_profile_id
+                .as_ref()
+                .is_some_and(|profile| !profile.trim().is_empty())
+            || speaker.match_source == "manual";
+        if !authoritative {
+            continue;
+        }
+        for alias in aliases_by_speaker
+            .get(&speaker.id)
+            .into_iter()
+            .flatten()
+            .chain(std::iter::once(&speaker.label))
+        {
+            match alias_owner.get(alias) {
+                Some(existing) if existing != &speaker.id => {
+                    ambiguous.insert(alias.clone());
+                }
+                None => {
+                    alias_owner.insert(alias.clone(), speaker.id.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut redirects = std::collections::HashMap::new();
+    for speaker in speakers {
+        let anonymous = speaker
+            .name
+            .as_ref()
+            .is_none_or(|name| name.trim().is_empty())
+            && speaker
+                .voice_profile_id
+                .as_ref()
+                .is_none_or(|profile| profile.trim().is_empty())
+            && speaker.match_source != "manual";
+        if !anonymous || ambiguous.contains(&speaker.label) {
+            continue;
+        }
+        if let Some(owner) = alias_owner.get(&speaker.label) {
+            if owner != &speaker.id {
+                redirects.insert(speaker.id.clone(), owner.clone());
+            }
+        }
+    }
+    redirects
+}
+
+fn document_manual_alias_redirects(
+    speakers: &[TranscriptSpeakerJson],
+) -> std::collections::HashMap<String, String> {
+    let mut alias_owner = std::collections::HashMap::<String, String>::new();
+    let mut ambiguous = std::collections::HashSet::<String>::new();
+    for speaker in speakers {
+        let authoritative = speaker
+            .name
+            .as_ref()
+            .is_some_and(|name| !name.trim().is_empty())
+            || speaker
+                .voice_profile_id
+                .as_ref()
+                .is_some_and(|profile| !profile.trim().is_empty())
+            || speaker.match_source == "manual";
+        if !authoritative {
+            continue;
+        }
+        for alias in speaker
+            .aliases
+            .iter()
+            .chain(std::iter::once(&speaker.label))
+        {
+            match alias_owner.get(alias) {
+                Some(existing) if existing != &speaker.id => {
+                    ambiguous.insert(alias.clone());
+                }
+                None => {
+                    alias_owner.insert(alias.clone(), speaker.id.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    speakers
+        .iter()
+        .filter(|speaker| {
+            speaker
+                .name
+                .as_ref()
+                .is_none_or(|name| name.trim().is_empty())
+                && speaker
+                    .voice_profile_id
+                    .as_ref()
+                    .is_none_or(|profile| profile.trim().is_empty())
+                && speaker.match_source != "manual"
+                && !ambiguous.contains(&speaker.label)
+        })
+        .filter_map(|speaker| {
+            alias_owner
+                .get(&speaker.label)
+                .filter(|owner| *owner != &speaker.id)
+                .map(|owner| (speaker.id.clone(), owner.clone()))
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct TranscriptSegmentJson {
@@ -226,6 +351,8 @@ fn build_json_from_db(
         }
     }
 
+    let redirects = document_manual_alias_redirects(&speaker_json);
+    speaker_json.retain(|speaker| !redirects.contains_key(&speaker.id));
     speaker_json.sort_by(|a, b| {
         a.label
             .to_lowercase()
@@ -248,7 +375,10 @@ fn build_json_from_db(
             text: t.text.clone(),
             language: t.language.clone(),
             confidence: t.confidence,
-            speaker_id: t.speaker_id.clone(),
+            speaker_id: t
+                .speaker_id
+                .as_ref()
+                .map(|id| redirects.get(id).cloned().unwrap_or_else(|| id.clone())),
             speaker_update_reason: t.speaker_update_reason.clone(),
             created_at: Some(t.created_at),
             speaker_updated_at: t.speaker_updated_at,
@@ -277,12 +407,16 @@ pub(crate) fn transcript_json_from_live_buffer(
     // partial/SpeakersResult creations, abandoned forks) must not be
     // persisted into SQLite or the synced transcript document.
     let mut speakers = buffer.snapshot_speakers_for_ui_limited(effective_live_speaker_budget());
-    // A one-turn startup hypothesis is useful live (the UI renders/attaches it
-    // provisionally), but it is not established enough to become a durable
-    // person. Dropping it also nulls its segment attribution below, allowing
-    // the saved transcript projection to fold the opening words into the next
-    // confirmed turn instead of permanently inflating the meeting count.
-    speakers.retain(|speaker| speaker.match_source != "provisional");
+    // A weak local cluster stays hidden from the speaker rail via its
+    // `provisional` source, but its turn boundary remains valuable evidence.
+    // Persist both together: discarding the speaker while retaining its words
+    // manufactured permanent null/`Identifying…` transcript rows.
+    let aliases_by_speaker: std::collections::HashMap<String, Vec<String>> = speakers
+        .iter()
+        .map(|speaker| (speaker.id.clone(), buffer.aliases_for_speaker(&speaker.id)))
+        .collect();
+    let redirects = manual_alias_redirects(&speakers, &aliases_by_speaker);
+    speakers.retain(|speaker| !redirects.contains_key(&speaker.id));
     let visible_speaker_ids: std::collections::HashSet<String> =
         speakers.iter().map(|s| s.id.clone()).collect();
     if speakers.is_empty() && segments.is_empty() {
@@ -298,7 +432,7 @@ pub(crate) fn transcript_json_from_live_buffer(
         .into_iter()
         .map(|s| {
             let pending = buffer.pending_identifiers_for_speaker(&s.id);
-            let aliases = buffer.aliases_for_speaker(&s.id);
+            let aliases = aliases_by_speaker.get(&s.id).cloned().unwrap_or_default();
             TranscriptSpeakerJson {
                 id: s.id,
                 label: s.label,
@@ -329,7 +463,12 @@ pub(crate) fn transcript_json_from_live_buffer(
             text: t.text,
             language: t.language,
             confidence: t.confidence,
-            speaker_id: t.speaker_id.filter(|id| visible_speaker_ids.contains(id)),
+            speaker_id: t.speaker_id.and_then(|id| {
+                let canonical = redirects.get(&id).cloned().unwrap_or(id);
+                visible_speaker_ids
+                    .contains(&canonical)
+                    .then_some(canonical)
+            }),
             speaker_update_reason: t.speaker_update_reason,
             created_at: Some(t.created_at),
             speaker_updated_at: t.speaker_updated_at,
@@ -736,7 +875,13 @@ impl DbHandle {
 
 #[cfg(test)]
 mod tests {
-    use super::normalized_live_speaker_budget;
+    use super::{
+        document_manual_alias_redirects, manual_alias_redirects, normalized_live_speaker_budget,
+        transcript_json_from_live_buffer,
+    };
+    use crate::db::SpeakerRow;
+    use crate::live_transcript_buffer::LiveTranscriptBuffer;
+    use std::collections::HashMap;
 
     #[test]
     fn live_document_budget_preserves_the_configured_high_cardinality_limit() {
@@ -744,5 +889,99 @@ mod tests {
         assert_eq!(normalized_live_speaker_budget(8), 8);
         assert_eq!(normalized_live_speaker_budget(20), 20);
         assert_eq!(normalized_live_speaker_budget(99), 20);
+    }
+
+    #[test]
+    fn live_document_preserves_attribution_to_an_evidence_bearing_provisional_cluster() {
+        let buffer = LiveTranscriptBuffer::new("m-provisional-persist".into());
+        buffer.set_local_first(true);
+        let speaker_id = buffer
+            .assign_turn_acoustically(&[1.0, 0.0, 0.0, 0.0])
+            .expect("local cluster");
+        buffer.record_local_speaker_segment(0, 1_000, speaker_id.clone());
+        let (segment, _) =
+            buffer.push_final_segment(0, 1_000, "Short turn".into(), None, None, None);
+        assert_eq!(segment.speaker_id.as_deref(), Some(speaker_id.as_str()));
+
+        let document = transcript_json_from_live_buffer(&buffer, "live_only")
+            .expect("snapshot")
+            .expect("document");
+
+        assert_eq!(document.speakers.len(), 1);
+        assert_eq!(document.speakers[0].match_source, "provisional");
+        assert_eq!(
+            document.segments[0].speaker_id.as_deref(),
+            Some(speaker_id.as_str())
+        );
+    }
+
+    #[test]
+    fn manual_alias_redirects_a_duplicate_anonymous_fork_to_the_named_speaker() {
+        let named = SpeakerRow {
+            id: "imran".into(),
+            meeting_id: "m".into(),
+            label: "M1".into(),
+            name: Some("Imran".into()),
+            voice_profile_id: Some("profile-imran".into()),
+            match_source: "manual".into(),
+            created_at: 1,
+            updated_at: Some(2),
+        };
+        let fork = SpeakerRow {
+            id: "fork".into(),
+            meeting_id: "m".into(),
+            label: "A19".into(),
+            name: None,
+            voice_profile_id: None,
+            match_source: "unknown".into(),
+            created_at: 3,
+            updated_at: None,
+        };
+        let aliases = HashMap::from([
+            ("imran".into(), vec!["M1".into(), "A19".into()]),
+            ("fork".into(), Vec::new()),
+        ]);
+
+        assert_eq!(
+            manual_alias_redirects(&[named, fork], &aliases),
+            HashMap::from([("fork".into(), "imran".into())])
+        );
+    }
+
+    #[test]
+    fn persisted_document_alias_redirects_the_reported_a19_fork_to_imran() {
+        let speaker = |id: &str,
+                       label: &str,
+                       name: Option<&str>,
+                       profile: Option<&str>,
+                       source: &str,
+                       aliases: Vec<&str>| super::TranscriptSpeakerJson {
+            id: id.into(),
+            label: label.into(),
+            name: name.map(str::to_string),
+            voice_profile_id: profile.map(str::to_string),
+            match_source: source.into(),
+            created_at: 1,
+            updated_at: 1,
+            embedding_b64: None,
+            pending_speechmatics_identifiers: Vec::new(),
+            aliases: aliases.into_iter().map(str::to_string).collect(),
+        };
+        let speakers = vec![
+            speaker(
+                "imran",
+                "M1",
+                Some("Imran"),
+                Some("profile-imran"),
+                "manual",
+                vec!["A19", "M1"],
+            ),
+            speaker("fork", "A19", None, None, "unknown", Vec::new()),
+        ];
+
+        assert_eq!(
+            document_manual_alias_redirects(&speakers),
+            HashMap::from([("fork".into(), "imran".into())])
+        );
     }
 }
