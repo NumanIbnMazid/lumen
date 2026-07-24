@@ -2267,6 +2267,7 @@ fn captured_live_local_first_replay() {
         "captured audio-clock replay must drain every accepted context"
     );
     std::thread::sleep(Duration::from_millis(300));
+    let _ = buffer.finalize_adjacent_unattributed_fragments();
 
     let segments = buffer.snapshot_segments();
     let distinct: HashSet<_> = segments
@@ -2351,9 +2352,24 @@ fn captured_live_local_first_replay() {
         durable_speakers.len(),
     );
     assert_eq!(
-        durable_document.speakers.len(),
+        durable_document
+            .speakers
+            .iter()
+            .filter(|speaker| speaker.match_source != "provisional")
+            .count(),
         truth,
-        "durable transcript projection must persist exactly the physical speakers"
+        "durable transcript projection must expose exactly the physical speakers"
+    );
+    assert!(
+        durable_document.segments.iter().all(|segment| {
+            segment.speaker_id.as_ref().is_none_or(|speaker_id| {
+                durable_document
+                    .speakers
+                    .iter()
+                    .any(|speaker| &speaker.id == speaker_id)
+            })
+        }),
+        "every durable speaker reference must retain its speaker projection"
     );
 }
 

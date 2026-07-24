@@ -22,6 +22,21 @@ describe('applyAdminUsageAdjustment', () => {
     expect(result.response.usageAdjustments.bonusAiCredits).toBe(50);
   });
 
+  it('does not persist a development admin token identity into UUID actor storage', async () => {
+    const store = new InMemoryStore();
+    const result = await applyAdminUsageAdjustment(
+      store,
+      'user_1',
+      { direction: 'bonus', minutes: 100 },
+      'dev-admin',
+      NOW
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.response.adjustment.actorUserId).toBeNull();
+  });
+
   it('records a usage reduction against recorded usage', async () => {
     const store = new InMemoryStore();
     await store.recordUsageEvents('user_1', [

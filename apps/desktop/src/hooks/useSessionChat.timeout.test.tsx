@@ -9,11 +9,17 @@ import { type ChatMessage, assistantErrorMessage, useSessionChat } from './useSe
 
 const eventHandlers = new Map<string, Set<(event: { payload: unknown }) => void>>();
 let listRows: ChatMessage[] = [];
+let listFailure: unknown = null;
+let sendFailure: unknown = null;
 
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn((cmd: string) => {
-    if (cmd === 'list_chat_messages') return Promise.resolve(listRows);
-    if (cmd === 'send_chat_message') return Promise.resolve('user-msg-persisted');
+    if (cmd === 'list_chat_messages') {
+      return listFailure ? Promise.reject(listFailure) : Promise.resolve(listRows);
+    }
+    if (cmd === 'send_chat_message') {
+      return sendFailure ? Promise.reject(sendFailure) : Promise.resolve('user-msg-persisted');
+    }
     if (cmd === 'clear_chat_messages') return Promise.resolve(undefined);
     return Promise.resolve(undefined);
   }),
@@ -48,6 +54,8 @@ beforeEach(() => {
   vi.useFakeTimers();
   eventHandlers.clear();
   listRows = [];
+  listFailure = null;
+  sendFailure = null;
   api = null;
   container = document.createElement('div');
   root = createRoot(container);
@@ -103,6 +111,44 @@ describe('useSessionChat response fail-safe', () => {
     const erroredAssistant = api?.messages.find((m) => m.role === 'assistant' && m.error);
     expect(erroredAssistant?.error).toMatch(/didn.t respond/i);
     expect(api?.messages.some((m) => m.pending)).toBe(false);
+  });
+
+  it('surfaces an immediate send failure as an assistant error message', async () => {
+    sendFailure = new Error('connection refused');
+    await act(async () => {
+      root.render(<Harness meetingId="m1" />);
+    });
+    await flush();
+
+    await act(async () => {
+      await api?.send('Can you find the owner?');
+    });
+    await flush();
+
+    expect(api?.messages.find((message) => message.role === 'user')?.content).toBe(
+      'Can you find the owner?'
+    );
+    const error = api?.messages.find((message) => message.role === 'assistant')?.error;
+    expect(error).toContain('Check your connection');
+    expect(api?.sending).toBe(false);
+  });
+
+  it('exposes history load failures and clears them after a successful retry', async () => {
+    listFailure = new Error('network offline');
+    await act(async () => {
+      root.render(<Harness meetingId="m1" />);
+    });
+    await flush();
+    expect(api?.historyLoading).toBe(false);
+    expect(api?.historyError).toContain('Check your connection');
+
+    listFailure = null;
+    listRows = [{ id: 'q1', meetingId: 'm1', role: 'user', content: 'restored', createdAt: 1 }];
+    await act(async () => {
+      await api?.reload();
+    });
+    expect(api?.historyError).toBeNull();
+    expect(api?.messages[0]?.content).toBe('restored');
   });
 
   it('clears the timeout when a chat-response arrives (no false timeout error)', async () => {

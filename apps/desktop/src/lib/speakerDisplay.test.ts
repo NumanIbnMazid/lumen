@@ -53,13 +53,13 @@ describe('speakerDisplay', () => {
     expect(speakerCaptionName('sp-1', map, ['sp-1', 'sp-2'])).toBe('Alice');
   });
 
-  it('keeps a low-evidence startup voice in an identifying state', () => {
+  it('labels a low-evidence voice honestly without promising background work', () => {
     const provisional = speaker({ id: 'startup', match_source: 'provisional' });
-    expect(speakerChipLabel(provisional, ['startup'])).toBe('Identifying…');
+    expect(speakerChipLabel(provisional, ['startup'])).toBe('Unknown speaker');
   });
 
-  it('labels an unassigned live row as identifying instead of a numbered speaker', () => {
-    expect(speakerCaptionName(null, new Map(), [])).toBe('Identifying…');
+  it('labels an unassigned row as unknown instead of showing a permanent progress state', () => {
+    expect(speakerCaptionName(null, new Map(), [])).toBe('Unknown speaker');
   });
 
   it('speakerChipLabel maps diarization labels to stable Speaker N (not S1/S2)', () => {
@@ -96,14 +96,14 @@ describe('speakerDisplay', () => {
   });
 
   describe('speakerNumberingOrder', () => {
-    it('keeps a transcript speaker identifying until the authoritative list promotes it', () => {
+    it('keeps an unpromoted transcript identity unnumbered', () => {
       const speakers = [
         speaker({ id: 'sp-1', created_at: 100 }),
         speaker({ id: 'sp-2', created_at: 200 }),
       ];
       const order = speakerNumberingOrder(speakers);
       expect(order).toEqual(['sp-1', 'sp-2']);
-      expect(speakerCaptionName('sp-3', new Map(), order)).toBe('Identifying…');
+      expect(speakerCaptionName('sp-3', new Map(), order)).toBe('Unknown speaker');
     });
 
     it('keeps existing list indices fixed and ignores nullish / duplicate ids', () => {
@@ -118,7 +118,7 @@ describe('speakerDisplay', () => {
     it('does not manufacture numbered speakers before the first list snapshot', () => {
       const order = speakerNumberingOrder([]);
       expect(order).toEqual([]);
-      expect(speakerCaptionName('sp-y', new Map(), order)).toBe('Identifying…');
+      expect(speakerCaptionName('sp-y', new Map(), order)).toBe('Unknown speaker');
     });
 
     it('does not reserve a speaker number for a provisional partial hypothesis', () => {

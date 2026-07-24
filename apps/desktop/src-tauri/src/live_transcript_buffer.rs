@@ -714,7 +714,8 @@ impl LiveTranscriptBuffer {
     /// have both stopped. A vendor can deliver its last word after the final
     /// local window has drained, leaving a permanent `Identifying…` row even
     /// though it is contiguous with an already-resolved utterance. Inherit only
-    /// a close neighbour; when close neighbours disagree, preserve ambiguity.
+    /// when close neighbours on both sides agree; one-sided adjacency may be a
+    /// new speaker's first words and must remain explicitly unknown.
     pub fn finalize_adjacent_unattributed_fragments(&self) -> usize {
         let now = now_ms();
         let mut segments = self.segments.write().expect("segments lock poisoned");
@@ -757,10 +758,7 @@ impl LiveTranscriptBuffer {
                 });
                 let inherited = match (previous, next) {
                     (Some(left), Some(right)) if left == right => Some(left),
-                    (Some(_), Some(_)) => None,
-                    (Some(left), None) => Some(left),
-                    (None, Some(right)) => Some(right),
-                    (None, None) => None,
+                    _ => None,
                 };
 
                 if let Some(speaker_id) = inherited {
@@ -1493,20 +1491,16 @@ mod tests {
     }
 
     #[test]
-    fn finalize_inherits_close_unattributed_tail_but_not_distant_audio() {
+    fn finalize_does_not_guess_a_one_sided_unattributed_tail() {
         let b = LiveTranscriptBuffer::new("m-final-tail".into());
         let (resolved, _) = b.push_final_segment(0, 1_000, "resolved".into(), None, None, None);
         b.assign_segment_speaker(&resolved.id, "speaker-a", "local_first_window");
         let _ = b.push_final_segment(1_000, 1_400, "tail".into(), None, None, None);
         let _ = b.push_final_segment(3_000, 3_400, "distant".into(), None, None, None);
 
-        assert_eq!(b.finalize_adjacent_unattributed_fragments(), 1);
+        assert_eq!(b.finalize_adjacent_unattributed_fragments(), 0);
         let rows = b.snapshot_segments();
-        assert_eq!(rows[1].speaker_id.as_deref(), Some("speaker-a"));
-        assert_eq!(
-            rows[1].speaker_update_reason.as_deref(),
-            Some("finalize_adjacent")
-        );
+        assert!(rows[1].speaker_id.is_none());
         assert!(rows[2].speaker_id.is_none());
     }
 
@@ -2116,7 +2110,13 @@ mod tests {
         )
         .expect("project brief repeat")
         .expect("brief repeat document");
-        assert!(document.speakers.is_empty());
+        assert_eq!(document.speakers.len(), 1);
+        assert_eq!(document.speakers[0].id, sid);
+        assert_eq!(document.speakers[0].match_source, "provisional");
+        assert!(document
+            .segments
+            .iter()
+            .all(|segment| segment.speaker_id.as_deref() == Some(sid.as_str())));
     }
 
     #[test]

@@ -10,6 +10,7 @@ import type {
   UsageRollup,
 } from '@lumen/shared-contracts';
 import type { ControlPlaneStore } from '../db/port.js';
+import { isPersistableUserId } from '../db/user-id.js';
 
 export function withEffectiveUsage(raw: UsageRollup, totals: UsageAdjustmentTotals): UsageRollup {
   return {
@@ -62,7 +63,7 @@ export async function applyAdminUsageAdjustment(
     direction: body.direction,
     minutes,
     aiCredits,
-    actorUserId,
+    actorUserId: actorUserId && isPersistableUserId(actorUserId) ? actorUserId : null,
   });
 
   const nextAdjustments = await store.getUsageAdjustmentTotals(

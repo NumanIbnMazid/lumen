@@ -209,14 +209,22 @@ export function UsersPage() {
     setBusy(true);
     setError(null);
     try {
-      await adjustUserUsage(selected.userId, {
+      const response = await adjustUserUsage(selected.userId, {
         direction: adjustDirection,
         ...(minutes > 0 ? { minutes } : {}),
         ...(aiCredits > 0 ? { aiCredits } : {}),
       });
+      setSelected((current) =>
+        current?.userId === selected.userId
+          ? {
+              ...current,
+              usage: response.usage,
+              usageAdjustments: response.usageAdjustments,
+            }
+          : current
+      );
       await reload();
       setAdjustOpen(false);
-      setSelected(null);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {

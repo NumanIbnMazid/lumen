@@ -87,7 +87,7 @@ export function speakerIsUnidentified(speaker: Speaker): boolean {
 
 /** Chip / caption label — "Speaker 1" for unnamed, display name otherwise. */
 export function speakerChipLabel(speaker: Speaker, order: string[]): string {
-  if (speakerIsProvisional(speaker)) return 'Identifying…';
+  if (speakerIsProvisional(speaker)) return 'Unknown speaker';
   if (!speakerIsUnidentified(speaker)) return speakerDisplayName(speaker);
   const idx = order.indexOf(speaker.id);
   return idx >= 0 ? `Speaker ${idx + 1}` : speaker.label;
@@ -102,11 +102,11 @@ export function speakerCaptionName(
   speakerMap: Map<string, string>,
   order: string[]
 ): string {
-  if (!speakerId) return 'Identifying…';
+  if (!speakerId) return 'Unknown speaker';
   const name = speakerMap.get(speakerId)?.trim();
   if (name) return name;
   const idx = order.indexOf(speakerId);
-  return idx >= 0 ? `Speaker ${idx + 1}` : 'Identifying…';
+  return idx >= 0 ? `Speaker ${idx + 1}` : 'Unknown speaker';
 }
 
 export function matchStatusLabel(status: SpeakerMatchStatus): string {

@@ -1,11 +1,11 @@
 # LUM-0114 — Summary, template library, and AI Assistant redesign
 
-**Status:** In Review
+**Status:** Done
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Product & Desktop
 **Created:** 2026-07-19
-**Updated:** 2026-07-19
+**Updated:** 2026-07-22
 **Related:** LUM-0008, LUM-0029, LUM-0031, LUM-0034, LUM-0045, LUM-0052,
 LUM-0092, LUM-0115; `docs/project/redesign/competitive-feature-deep-dive.md`;
 `docs/project/audits/summary-template-assistant-live-qa-2026-07-19.md`
@@ -188,3 +188,22 @@ summary rows remain intact; regeneration and restore create recoverable new vers
   and the UI distinguishes intentional abstention from an unverified answer with a
   retry action. Desktop Vitest (605), focused Rust chat tests (10), typecheck, and
   Biome are green; live provider verification remains part of review.
+- 2026-07-22 — Reopened from In Review after owner dogfooding reproduced an
+  evidence-guard fallback during quick questions. The fallback currently conflates
+  two different outcomes—source silence and provider output that failed verification—
+  under “Not found in this meeting,” which is technically safe but misleading and
+  offers only a blind retry. Deep live QA, primary-source research, typed outcome
+  handling, contextual recovery actions, and recap-load resilience are in progress.
+- 2026-07-22 — Closed the dogfooding gaps with a typed Assistant outcome contract
+  (`supported`, `not_in_capture`, `verification_failed`, `service_failed`), distinct
+  verification/source-silence UI, visible and recoverable chat/recap load failures,
+  immediate-send and interrupted-question recovery, evidence counts, progressive
+  feedback, and evidence-visible-by-default recaps. Live QA on the affected Egg Fund
+  meeting also found and removed duplicated recap hierarchy labels. Direct live
+  provider checks on the real transcript returned a fully cited three-item answer and
+  correctly abstained from an unsupported budget question. Final verification: 613
+  desktop tests passed (one credentialed suite intentionally skipped), 652 Rust tests
+  passed (nine ignored), typecheck/Biome/rustfmt passed, and the rebuilt macOS bundle
+  passed native recap/Assistant inspection. The desktop's persisted development cloud
+  session is stale and returns 401 on entitlement refresh; the UI now exposes that
+  failure correctly, while direct credentialed provider verification passed.
