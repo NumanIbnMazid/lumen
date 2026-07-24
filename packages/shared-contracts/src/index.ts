@@ -132,6 +132,17 @@ export {
   NamedSpeakerWrite,
 } from './named-speaker.js';
 export {
+  ANNOTATION_KINDS,
+  AnnotationAnchor,
+  AnnotationConflict,
+  AnnotationKind,
+  AnnotationListResponse,
+  AnnotationSyncRequest,
+  AnnotationSyncResponse,
+  TranscriptAnnotation,
+  TranscriptAnnotationWrite,
+} from './transcript-annotation.js';
+export {
   API_CALL_OPERATIONS,
   API_CALL_STATUSES,
   ApiCallLogEntry,

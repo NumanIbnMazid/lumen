@@ -751,6 +751,126 @@ describe('/sync/speaker-corrections', () => {
   });
 });
 
+describe('/sync/annotations', () => {
+  const write = (over: Record<string, unknown> = {}) => ({
+    id: 'ann-1',
+    meetingId: 'm1',
+    anchor: { segmentId: 'seg-1', startWord: 2, endSegmentId: 'seg-1', endWord: 6 },
+    kind: 'comment',
+    body: 'Follow up on this claim',
+    assignee: null,
+    dueAt: null,
+    resolvedAt: null,
+    createdAt: NOW,
+    updatedAt: NOW,
+    deletedAt: null,
+    deviceId: 'dev-a',
+    baseRevision: 0,
+    ...over,
+  });
+
+  it('roundtrips: PUT create then GET by meeting returns it at revision 1', async () => {
+    const deps = makeDeps();
+    const app = createApp(deps);
+    const put = await app.request(
+      '/sync/annotations',
+      json({ annotations: [write()] }, 'tok-pro', 'PUT')
+    );
+    expect(put.status).toBe(200);
+    const putBody = (await put.json()) as { applied: { revision: number }[] };
+    expect(putBody.applied[0]?.revision).toBe(1);
+
+    const get = await app.request('/sync/annotations?meetingId=m1', auth('tok-pro'));
+    expect(get.status).toBe(200);
+    const body = (await get.json()) as {
+      annotations: { id: string; body: string; anchor: { segmentId: string } }[];
+    };
+    expect(body.annotations).toHaveLength(1);
+    expect(body.annotations[0]?.body).toBe('Follow up on this claim');
+    expect(body.annotations[0]?.anchor.segmentId).toBe('seg-1');
+  });
+
+  it('OCC conflict: stale baseRevision returns 409 with the server state, rebase applies', async () => {
+    const deps = makeDeps();
+    const app = createApp(deps);
+    await app.request('/sync/annotations', json({ annotations: [write()] }, 'tok-pro', 'PUT'));
+    // Second device writes against baseRevision 0 with DIFFERENT content.
+    const res = await app.request(
+      '/sync/annotations',
+      json(
+        { annotations: [write({ body: 'Different note', deviceId: 'dev-b' })] },
+        'tok-pro',
+        'PUT'
+      )
+    );
+    expect(res.status).toBe(409);
+    const body = (await res.json()) as {
+      error: string;
+      conflicts: { id: string; server: { body: string; revision: number } }[];
+    };
+    expect(body.error).toBe('conflict');
+    expect(body.conflicts[0]?.server.body).toBe('Follow up on this claim');
+    expect(body.conflicts[0]?.server.revision).toBe(1);
+    // Rebase on the server revision → applies.
+    const rebased = await app.request(
+      '/sync/annotations',
+      json(
+        { annotations: [write({ body: 'Different note', deviceId: 'dev-b', baseRevision: 1 })] },
+        'tok-pro',
+        'PUT'
+      )
+    );
+    expect(rebased.status).toBe(200);
+    const rebasedBody = (await rebased.json()) as { applied: { revision: number }[] };
+    expect(rebasedBody.applied[0]?.revision).toBe(2);
+  });
+
+  it('idempotent re-put: identical retry after a lost ack is applied, not conflicted', async () => {
+    const deps = makeDeps();
+    const app = createApp(deps);
+    await app.request('/sync/annotations', json({ annotations: [write()] }, 'tok-pro', 'PUT'));
+    const retry = await app.request(
+      '/sync/annotations',
+      json({ annotations: [write()] }, 'tok-pro', 'PUT')
+    );
+    expect(retry.status).toBe(200);
+    const body = (await retry.json()) as { applied: { revision: number }[] };
+    expect(body.applied[0]?.revision).toBe(1);
+  });
+
+  it('cross-meeting open-action list: kind=action&openOnly=1 spans meetings, skips resolved/tombstoned', async () => {
+    const deps = makeDeps();
+    const app = createApp(deps);
+    const rows = [
+      write({ id: 'a-open', meetingId: 'm1', kind: 'action', assignee: 'Mina', dueAt: NOW }),
+      write({ id: 'a-done', meetingId: 'm2', kind: 'action', resolvedAt: NOW }),
+      write({ id: 'a-gone', meetingId: 'm2', kind: 'action', deletedAt: NOW }),
+      write({ id: 'c-1', meetingId: 'm1', kind: 'comment' }),
+    ];
+    const put = await app.request(
+      '/sync/annotations',
+      json({ annotations: rows }, 'tok-pro', 'PUT')
+    );
+    expect(put.status).toBe(200);
+    const res = await app.request('/sync/annotations?kind=action&openOnly=1', auth('tok-pro'));
+    const body = (await res.json()) as { annotations: { id: string }[] };
+    expect(body.annotations.map((a) => a.id)).toEqual(['a-open']);
+    // An invalid kind is rejected, not silently ignored.
+    const bad = await app.request('/sync/annotations?kind=bogus', auth('tok-pro'));
+    expect(bad.status).toBe(400);
+  });
+
+  it('scopes annotations per user and rejects unauthenticated access', async () => {
+    const deps = makeDeps();
+    const app = createApp(deps);
+    await app.request('/sync/annotations', json({ annotations: [write()] }, 'tok-pro', 'PUT'));
+    const other = await app.request('/sync/annotations', auth('tok-free'));
+    expect(((await other.json()) as { annotations: unknown[] }).annotations).toHaveLength(0);
+    const anon = await app.request('/sync/annotations');
+    expect(anon.status).toBe(401);
+  });
+});
+
 describe('/sync/named-speakers', () => {
   const write = (over: Record<string, unknown> = {}) => ({
     id: 'spk-1',
