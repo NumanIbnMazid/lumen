@@ -1,6 +1,12 @@
 # Lumen ticket status board
 
-**Updated:** 2026-07-22 (LUM-0114 Done: Summary and Assistant now have typed evidence
+**Updated:** 2026-07-25 (LUM-0023 moved Todo → In Review — five-area fixture-coverage audit, then
++175 offline-deterministic tests: the 16-fixture meeting-intelligence corpus now executes both
+release gates on every run (compliant candidates must pass, six violation classes must fail), and
+the previously untested conflict-resolution UI dispatch chain (keep_local/keep_remote per row, bulk,
+partial failure) is pinned. Desktop Vitest 788/789, tsc + Biome clean. The dead real-audio speaker
+harness (8 `#[ignore]`d der_eval tests, gitignored inputs, no runner) split to new **LUM-0119**
+(needs owner calls on fixture distribution + CI model provisioning).) Prior: 2026-07-22 (LUM-0114 Done: Summary and Assistant now have typed evidence
 outcomes, terminal/recoverable failure states, evidence-visible recaps, interrupted-turn
 recovery, non-duplicated recap hierarchy, and real-transcript provider verification.
 LUM-0117 Done: development-admin bonus grants no longer
@@ -194,7 +200,8 @@ possible. Prior: 2026-07-11 (phase-2: **Speaker identity v2 (LUM-0073) proven en
 | [LUM-0046](./tickets/dashboard-landing/LUM-0046-crm-webhook-and-export-automation-packs.md)        | CRM, webhook, and export automation packs                          | dashboard-landing | P2       |
 | [LUM-0047](./tickets/dashboard-landing/LUM-0047-meeting-clips-and-shareable-moments.md)            | Meeting clips and shareable moments                                | dashboard-landing | P2       |
 | [LUM-0048](./tickets/desktop-quality/LUM-0048-audio-preprocessing-and-noise-reduction-strategy.md) | Audio preprocessing and noise reduction strategy                   | desktop-quality   | P2       |
-| [LUM-0023](./tickets/desktop-quality/LUM-0023-regression-fixtures-for-core-quality.md)             | Regression fixtures for transcription/speaker/sync                 | desktop-quality   | P1       |
+| [LUM-0023](./tickets/desktop-quality/LUM-0023-regression-fixtures-for-core-quality.md)             | Regression fixtures for transcription/speaker/sync **(In Review 2026-07-25 — audit + 175 new offline tests; real-audio harness split to LUM-0119)** | desktop-quality   | P1       |
+| [LUM-0119](./tickets/desktop-quality/LUM-0119-real-audio-speaker-harness-runnability.md)           | Make the real-audio speaker harness runnable from a clean clone    | desktop-quality   | P2       |
 | [LUM-0088](./tickets/desktop-quality/LUM-0088-live-session-test-harness.md)                        | Live-session + vendor-switching test harness (file-as-mic + BYOK)  | desktop-quality   | P1       | **In Progress.** The dev-gated file-as-mic harness now has current native evidence: fresh 15-reader desktop runs were exact **15/15** for both vendor routes after the signed-config and Soniox relay repairs. Replay remains isolated from a human profile; normal routing is restored after each run. **Remaining:** scripted A/B scorer, long-stall/reconnect injector, multilingual native rerun, and Windows/Linux native smoke. |
 | [LUM-0053](./tickets/dashboard-landing/LUM-0053-collaborative-annotations.md)                      | Collaborative annotations (comments, highlights, action items)     | dashboard-landing | P1       |
 | [LUM-0078](./tickets/cloud-platform/LUM-0078-voiceprint-sync-merge.md)                             | Track B/3: voiceprint sync push/pull + count-weighted merge        | cloud-platform    | P1       |
