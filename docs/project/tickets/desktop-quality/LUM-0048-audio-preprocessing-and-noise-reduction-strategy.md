@@ -1,6 +1,6 @@
 # LUM-0048 — Audio preprocessing and noise reduction strategy
 
-**Status:** Todo  
+**Status:** In Review  
 **Track:** desktop-quality  
 **Priority:** P2  
 **Owner:** Unassigned  
@@ -54,11 +54,11 @@ TBD by implementation plan. Update `packages/shared-contracts` first if cloud da
 
 ## Acceptance criteria
 
-- [ ] Requirements are written with borrow/adapt/reject rationale from `LUM-0031`.
-- [ ] Privacy/security/cost implications are documented.
-- [ ] Desktop/dashboard/landing/API surfaces are named before implementation.
-- [ ] Verification plan covers unit tests and a manual product smoke.
-- [ ] `docs/project/status-board.md` reflects the current status.
+- [x] Requirements are written with borrow/adapt/reject rationale from `LUM-0031`.
+- [x] Privacy/security/cost implications are documented.
+- [x] Desktop/dashboard/landing/API surfaces are named before implementation.
+- [x] Verification plan covers unit tests and a manual product smoke.
+- [x] `docs/project/status-board.md` reflects the current status.
 
 ## Verification
 
@@ -71,5 +71,19 @@ TBD by implementation plan. Update `packages/shared-contracts` first if cloud da
 - External integrations may require credentials, paid plans, or account approval; document blockers rather than stopping unrelated work.
 
 ## Notes / updates
+
+- 2026-07-25 — **Strategy doc delivered, moved In Review** on `feat/board-batch-todos`:
+  `docs/project/research/audio-preprocessing-noise-reduction-strategy-2026-07-25.md`.
+  Decision: do NOT clone Krisp; do NOT denoise the model feed (2025–26 evidence: enhancement
+  degrades modern ASR 1.1%–46.6%, and NS artifacts risk shifting Lumen's acoustic embeddings past
+  the 0.45 voiceprint floor — our sharpest exposure). Adopt: (1) OS Voice Isolation surfaced as a
+  user-controlled capture option (same audio seen by vendors + voiceprints — no dual-reality),
+  (2) shipped AGC stays the only model-feed preprocessing, (3) optional `nnnoiseless` (BSD, pure
+  Rust) "enhance playback" on the human-listening path only, OFF by default. Defer DeepFilterNet;
+  reject WebRTC APM (build burden, duplicate AGC, no AEC need) and Krisp SDK (vendor/cost/wedge).
+  Hard gates defined for ever touching the model feed: WER (LUM-0056 fixtures) + DER/identity
+  (LUM-0074) + live two-vendor replay (LUM-0088). Surfaces named (mixer tap point, settings
+  toggle, managed-config default, one contract boolean). Implementation ticket to be filed when
+  prioritized — explicitly does not block current redesign ships.
 
 - 2026-07-05 — Created from `LUM-0031` competitive feature synthesis so accepted/later matrix rows have durable backlog owners.
