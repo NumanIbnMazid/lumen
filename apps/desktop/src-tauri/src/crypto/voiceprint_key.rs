@@ -54,6 +54,23 @@ pub fn voiceprint_sync_enabled() -> bool {
         .unwrap_or(false)
 }
 
+/// THE biometric-egress gate (LUM-0078, D1 conditions C1+C3): the ONLY profile
+/// id whose ciphertext may leave this device, or `None`. Requires ALL of:
+/// the dark-dev env flag, a recorded explicit consent for `user_id`, and the
+/// self-profile marker (third-party profiles are unreachable by construction —
+/// see `DbHandle::voiceprint_push_scope`). Every future push call site MUST
+/// route through this fn; nothing else may read the encrypted columns for
+/// network purposes.
+pub fn voiceprint_egress_scope(
+    db: &crate::db::DbHandle,
+    user_id: &str,
+) -> Result<Option<String>, crate::db::DbError> {
+    if !voiceprint_sync_enabled() {
+        return Ok(None);
+    }
+    db.voiceprint_push_scope(user_id)
+}
+
 fn lumen_dir() -> PathBuf {
     dirs::home_dir()
         .unwrap_or_else(|| {

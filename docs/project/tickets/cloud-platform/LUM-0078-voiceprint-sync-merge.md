@@ -1,6 +1,6 @@
 # LUM-0078 — Track B/3: voiceprint sync push/pull + count-weighted merge
 
-**Status:** Todo
+**Status:** In Progress
 **Track:** cloud-platform
 **Priority:** P1
 **Owner:** Unassigned
@@ -57,3 +57,20 @@ in-session, and pull-time merge should reuse that math.
 - Decrypt → merge → re-encrypt must be atomic per profile.
 - DEK must be present on both devices (depends on LUM-0079 onboarding).
 - Do not regress existing (non-biometric) profile-row sync.
+
+## Notes / updates
+- 2026-07-26 — **Leg A landed (C3 consent record + C1 self-scope, both code-enforced).**
+  Per the recorded PROCEED-BEHIND-CONSENT decision: append-only `voiceprint_sync_consent`
+  table (version id + SHA-256 of the copy + app version + timestamps; withdrawal stamps,
+  re-grant inserts — Art. 7(1) demonstrability, Art. 7(3) instant stop). The D1 §2 copy is a
+  pinned VERBATIM constant (`VOICEPRINT_CONSENT_TEXT_V1`; a byte change fails the pin test and
+  requires a new version id + fresh consent). C1: `app_meta` self-profile marker +
+  `voiceprint_push_scope` returns AT MOST the marked self profile and only under active
+  consent — third-party profiles are unreachable by construction (tests assert the colleague
+  profile can never enter scope). Single egress choke point:
+  `crypto::voiceprint_key::voiceprint_egress_scope` (env dark-flag AND consent AND self-scope).
+  C2 keychain DEK was already in place. 5 new tests; Rust 718/718; clippy clean.
+  **Leg B next:** push/pull carrying `encrypted_acoustic_embedding` + `dek_key_id` +
+  model tag through the C1 choke point; pull-time count-weighted centroid merge (reuse
+  in-session math); tag guard; OCC round-trip + conflict tests. /cso review of the assembled
+  egress path BEFORE the push call site merges.
