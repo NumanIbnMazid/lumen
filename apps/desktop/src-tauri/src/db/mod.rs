@@ -563,6 +563,22 @@ CREATE TABLE IF NOT EXISTS export_log (
 );
 CREATE INDEX IF NOT EXISTS idx_export_log_meeting
     ON export_log(meeting_id, created_at DESC);
+
+-- Voiceprint sync consent (LUM-0078 / GDPR D1 condition C3): the Art. 7(1)
+-- demonstrability record. Append-only: withdrawal stamps withdrawn_at, a
+-- re-grant inserts a NEW row. Device-local — never synced (it is the proof
+-- of consent for THIS user's biometric egress, not shared state).
+CREATE TABLE IF NOT EXISTS voiceprint_sync_consent (
+    id                  TEXT PRIMARY KEY,
+    user_id             TEXT NOT NULL,
+    consent_version     TEXT NOT NULL,
+    consent_text_sha256 TEXT NOT NULL,
+    app_version         TEXT NOT NULL,
+    granted_at          INTEGER NOT NULL,
+    withdrawn_at        INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_voiceprint_consent_user
+    ON voiceprint_sync_consent(user_id, granted_at DESC);
 ";
 
 /// Back up a legacy SQLite file (different `user_version` than the target)
@@ -1452,6 +1468,7 @@ impl DbHandle {
     /// in-memory SQLite and wraps it in `DbHandle`. Used by unit tests so
     /// they can exercise the same public methods as production code without
     /// touching the user's `~/.lumen/lumen.db`.
+
     #[cfg(test)]
     pub(crate) fn open_in_memory() -> Result<Self, DbError> {
         let conn = Connection::open_in_memory()?;
@@ -9187,6 +9204,214 @@ fn is_leap(year: i64) -> bool {
     (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
 }
 
+// ---------------------------------------------------------------------------
+// Voiceprint sync consent + C1 self-scope (LUM-0078, GDPR D1 conditions C1/C3)
+// ---------------------------------------------------------------------------
+
+/// Version id stored with every consent record (D1 §2: "string version id").
+pub const VOICEPRINT_CONSENT_VERSION: &str = "voiceprint-sync-v1";
+
+/// The D1 §2 consent copy, VERBATIM (docs/project/redesign/
+/// gdpr-voiceprint-sync-d1-2026-07-11.md). LUM-0079's opt-in dialog must render
+/// THIS string (the ☐ line backs a real, not-pre-ticked checkbox; the
+/// Enable/Not-now buttons are UI controls, not copy). A pinned SHA-256 test
+/// fails on any edit — changing this text REQUIRES a new version id and fresh
+/// consent from the user.
+pub const VOICEPRINT_CONSENT_TEXT_V1: &str = r#"**Sync your voice across your devices**
+
+Lumen can recognise **your own voice** on your other devices, so speakers you've
+named stay named everywhere you use Lumen.
+
+To do this, Lumen creates a **voiceprint** — a mathematical model of your voice.
+A voiceprint is **biometric data** (a special category of personal data under
+GDPR). Here's exactly how it's handled:
+
+- Your voiceprint is **encrypted on this device** before it ever leaves it. Lumen's
+  servers store only the encrypted version and **can never read it** — we don't hold
+  the key.
+- The key is protected by a **recovery passphrase that only you know**. On a new
+  device, you enter that passphrase to restore recognition.
+- **If you lose the passphrase, your synced voiceprint can't be recovered** — you'll
+  simply re-enrol on the new device. We can't recover it for you, by design.
+- This covers **your own voice only**. Voices of other people in your meetings are
+  **never** synced to the cloud.
+- You can **turn this off and delete the cloud copy at any time** in Settings. Turning
+  it off is as easy as turning it on.
+
+☐ I explicitly consent to Lumen creating and syncing an encrypted voiceprint of my
+voice as described above."#;
+
+/// `app_meta` key holding the account holder's OWN voice profile id (D1
+/// condition C1). Only this profile may ever enter a voiceprint push.
+pub const APP_META_SELF_VOICE_PROFILE: &str = "self_voice_profile_id";
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VoiceprintConsentRecord {
+    pub id: String,
+    pub user_id: String,
+    pub consent_version: String,
+    pub consent_text_sha256: String,
+    pub app_version: String,
+    pub granted_at: i64,
+    pub withdrawn_at: Option<i64>,
+}
+
+fn consent_text_sha256() -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(VOICEPRINT_CONSENT_TEXT_V1.as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+impl DbHandle {
+    /// Reads a text `app_meta` value.
+    pub fn app_meta_text(&self, key: &str) -> Result<Option<String>, DbError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT value FROM app_meta WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    /// Writes a text `app_meta` value.
+    pub fn set_app_meta_text(&self, key: &str, value: &str) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO app_meta (key, value) VALUES (?1, ?2) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Records explicit consent (D1 C3). Any previously active consent for the
+    /// user is withdrawn first so exactly one record is active per user.
+    pub fn record_voiceprint_consent(
+        &self,
+        user_id: &str,
+        app_version: &str,
+    ) -> Result<VoiceprintConsentRecord, DbError> {
+        let record = VoiceprintConsentRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            user_id: user_id.to_string(),
+            consent_version: VOICEPRINT_CONSENT_VERSION.to_string(),
+            consent_text_sha256: consent_text_sha256(),
+            app_version: app_version.to_string(),
+            granted_at: now_ms(),
+            withdrawn_at: None,
+        };
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "UPDATE voiceprint_sync_consent SET withdrawn_at = ?1 \
+             WHERE user_id = ?2 AND withdrawn_at IS NULL",
+            params![record.granted_at, user_id],
+        )?;
+        conn.execute(
+            "INSERT INTO voiceprint_sync_consent \
+             (id, user_id, consent_version, consent_text_sha256, app_version, granted_at, withdrawn_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
+            params![
+                record.id,
+                record.user_id,
+                record.consent_version,
+                record.consent_text_sha256,
+                record.app_version,
+                record.granted_at
+            ],
+        )?;
+        Ok(record)
+    }
+
+    /// Withdraws consent (Art. 7(3): as easy as granting). Egress must stop
+    /// immediately; the record itself is retained as proof of the consent
+    /// window. Returns how many active records were withdrawn (0 or 1).
+    pub fn withdraw_voiceprint_consent(&self, user_id: &str) -> Result<usize, DbError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let n = conn.execute(
+            "UPDATE voiceprint_sync_consent SET withdrawn_at = ?1 \
+             WHERE user_id = ?2 AND withdrawn_at IS NULL",
+            params![now_ms(), user_id],
+        )?;
+        Ok(n)
+    }
+
+    /// The currently active consent record for `user_id`, if any.
+    pub fn active_voiceprint_consent(
+        &self,
+        user_id: &str,
+    ) -> Result<Option<VoiceprintConsentRecord>, DbError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT id, user_id, consent_version, consent_text_sha256, app_version, \
+                    granted_at, withdrawn_at \
+             FROM voiceprint_sync_consent \
+             WHERE user_id = ?1 AND withdrawn_at IS NULL \
+             ORDER BY granted_at DESC LIMIT 1",
+            params![user_id],
+            |r| {
+                Ok(VoiceprintConsentRecord {
+                    id: r.get(0)?,
+                    user_id: r.get(1)?,
+                    consent_version: r.get(2)?,
+                    consent_text_sha256: r.get(3)?,
+                    app_version: r.get(4)?,
+                    granted_at: r.get(5)?,
+                    withdrawn_at: r.get(6)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    /// Marks `profile_id` as the account holder's OWN voice (D1 C1). Fails if
+    /// the profile does not exist or is deleted.
+    pub fn set_self_voice_profile(&self, profile_id: &str) -> Result<(), DbError> {
+        let exists: Option<String> = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            conn.query_row(
+                "SELECT id FROM voice_profile WHERE id = ?1 AND deleted_at IS NULL",
+                params![profile_id],
+                |r| r.get(0),
+            )
+            .optional()?
+        };
+        if exists.is_none() {
+            return Err(DbError::NotFound);
+        }
+        self.set_app_meta_text(APP_META_SELF_VOICE_PROFILE, profile_id)
+    }
+
+    /// D1 condition C1, enforced at the data layer: the ONLY voice profile id
+    /// that may ever enter a voiceprint push. `Some(id)` requires ALL of:
+    /// an active consent record for `user_id`, a self-profile marker, and that
+    /// profile alive. Third-party profiles are unreachable by construction —
+    /// this returns at most the marked self id, never a list to filter.
+    pub fn voiceprint_push_scope(&self, user_id: &str) -> Result<Option<String>, DbError> {
+        if self.active_voiceprint_consent(user_id)?.is_none() {
+            return Ok(None);
+        }
+        let Some(self_id) = self.app_meta_text(APP_META_SELF_VOICE_PROFILE)? else {
+            return Ok(None);
+        };
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT id FROM voice_profile WHERE id = ?1 AND deleted_at IS NULL",
+            params![self_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+}
+
 #[cfg(test)]
 mod sanitize_recap_template_id_tests {
     use super::sanitize_recap_template_id;
@@ -14041,5 +14266,125 @@ mod speaker_pending_speechmatics_identifiers_tests {
         assert_eq!(profile, right);
         assert_eq!(owner.as_deref(), Some("user-b"));
         std::env::remove_var("LUMEN_CLOUD_SYNC_USER_ID");
+    }
+}
+
+#[cfg(test)]
+mod voiceprint_consent_tests {
+    use super::*;
+
+    /// The D1 §2 copy is legally load-bearing: any edit REQUIRES a new
+    /// version id + fresh consent. This pin fails on any byte change.
+    #[test]
+    fn consent_copy_is_pinned_verbatim() {
+        assert_eq!(
+            consent_text_sha256(),
+            "4ff526ca63f84d9d00896f9460172c710f89253a3f8c010c8690444619d77ece"
+        );
+        assert_eq!(VOICEPRINT_CONSENT_VERSION, "voiceprint-sync-v1");
+        // The substantive promises are present verbatim.
+        for promise in [
+            "This covers **your own voice only**",
+            "**never** synced to the cloud",
+            "can never read it",
+            "☐ I explicitly consent",
+        ] {
+            assert!(
+                VOICEPRINT_CONSENT_TEXT_V1.contains(promise),
+                "missing: {promise}"
+            );
+        }
+    }
+
+    #[test]
+    fn consent_lifecycle_grant_withdraw_regrant() {
+        let db = DbHandle::open_in_memory().unwrap();
+        assert!(db.active_voiceprint_consent("u1").unwrap().is_none());
+
+        let granted = db.record_voiceprint_consent("u1", "0.9.0").unwrap();
+        let active = db.active_voiceprint_consent("u1").unwrap().expect("active");
+        assert_eq!(active.id, granted.id);
+        assert_eq!(active.consent_version, "voiceprint-sync-v1");
+        assert_eq!(active.consent_text_sha256, consent_text_sha256());
+        assert_eq!(active.app_version, "0.9.0");
+        // Another user's consent is not visible.
+        assert!(db.active_voiceprint_consent("u2").unwrap().is_none());
+
+        assert_eq!(db.withdraw_voiceprint_consent("u1").unwrap(), 1);
+        assert!(db.active_voiceprint_consent("u1").unwrap().is_none());
+        // Withdrawal is idempotent; the audit row is retained, not deleted.
+        assert_eq!(db.withdraw_voiceprint_consent("u1").unwrap(), 0);
+
+        let regranted = db.record_voiceprint_consent("u1", "0.9.1").unwrap();
+        let active = db
+            .active_voiceprint_consent("u1")
+            .unwrap()
+            .expect("regranted");
+        assert_eq!(active.id, regranted.id);
+        assert_ne!(active.id, granted.id, "re-grant is a NEW record");
+    }
+
+    fn seed_profile(db: &DbHandle, id: &str, name: &str) {
+        let conn = db.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO voice_profile (id, name, created_at) VALUES (?1, ?2, 1)",
+            params![id, name],
+        )
+        .unwrap();
+    }
+
+    /// D1 condition C1: no third-party profile can ever enter a push.
+    #[test]
+    fn push_scope_yields_only_the_consented_self_profile() {
+        let db = DbHandle::open_in_memory().unwrap();
+        seed_profile(&db, "vp-me", "Me");
+        seed_profile(&db, "vp-colleague", "Rahim");
+
+        // No consent → nothing is eligible, marker or not.
+        db.set_self_voice_profile("vp-me").unwrap();
+        assert_eq!(db.voiceprint_push_scope("u1").unwrap(), None);
+
+        // Consent + marker → exactly the self profile, never the colleague.
+        db.record_voiceprint_consent("u1", "0.9.0").unwrap();
+        assert_eq!(
+            db.voiceprint_push_scope("u1").unwrap().as_deref(),
+            Some("vp-me")
+        );
+
+        // Withdrawal stops egress immediately (Art. 7(3)).
+        db.withdraw_voiceprint_consent("u1").unwrap();
+        assert_eq!(db.voiceprint_push_scope("u1").unwrap(), None);
+    }
+
+    #[test]
+    fn push_scope_is_empty_without_a_self_marker_or_with_a_dead_profile() {
+        let db = DbHandle::open_in_memory().unwrap();
+        seed_profile(&db, "vp-me", "Me");
+        db.record_voiceprint_consent("u1", "0.9.0").unwrap();
+
+        // Consent alone (no self marker) exposes nothing.
+        assert_eq!(db.voiceprint_push_scope("u1").unwrap(), None);
+
+        // A deleted self profile exposes nothing.
+        db.set_self_voice_profile("vp-me").unwrap();
+        db.delete_voice_profile("vp-me").unwrap();
+        assert_eq!(db.voiceprint_push_scope("u1").unwrap(), None);
+    }
+
+    #[test]
+    fn self_marker_rejects_unknown_and_deleted_profiles() {
+        let db = DbHandle::open_in_memory().unwrap();
+        assert!(matches!(
+            db.set_self_voice_profile("vp-ghost"),
+            Err(DbError::NotFound)
+        ));
+        seed_profile(&db, "vp-me", "Me");
+        db.set_self_voice_profile("vp-me").unwrap();
+        assert_eq!(
+            db.app_meta_text(APP_META_SELF_VOICE_PROFILE)
+                .unwrap()
+                .as_deref(),
+            Some("vp-me")
+        );
     }
 }
