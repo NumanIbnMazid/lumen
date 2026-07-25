@@ -101,6 +101,7 @@ impl TranscriptionHandle {
         native_rate: u32,
         language: Option<String>,
         api_key: String,
+        managed_wss_url: Option<String>,
         speechmatics_region: String,
         live_caption_mode: String,
         live_transcript_max_delay: f64,
@@ -125,6 +126,7 @@ impl TranscriptionHandle {
 
         let streamer = speechmatics::SpeechmaticsStreamer::new(
             api_key,
+            managed_wss_url,
             speechmatics_region,
             live_caption_mode,
             live_transcript_max_delay,
@@ -150,10 +152,10 @@ impl TranscriptionHandle {
         Ok(())
     }
 
-    /// Starts the **Soniox** real-time streamer on a worker thread. Mirrors
+    /// Starts the **Soniox** direct real-time streamer on a worker thread. Mirrors
     /// `start_speechmatics`: same ring/live-buffer wiring, so the frontend
-    /// renders a Soniox session identically. Soniox needs no region/token —
-    /// just the BYO API key — so it takes a slimmer parameter set.
+    /// renders a Soniox session identically. `api_key` may be a BYO master key
+    /// or a managed, scoped temporary key.
     #[allow(clippy::too_many_arguments)]
     pub fn start_soniox(
         &self,
@@ -163,7 +165,9 @@ impl TranscriptionHandle {
         native_rate: u32,
         language: Option<String>,
         api_key: String,
+        managed_wss_url: Option<String>,
         uplink: LiveTranscriptUplinkSettings,
+        endpointing: Option<crate::cloud::types::SonioxEndpointing>,
         db: Arc<DbHandle>,
         live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     ) -> Result<(), TranscriptionError> {
@@ -178,7 +182,7 @@ impl TranscriptionHandle {
         *self.active_backend.lock().unwrap() = Some("soniox".to_string());
         let _ = app.emit("transcription-backend-changed", "soniox");
 
-        let streamer = soniox::SonioxStreamer::new(api_key, uplink);
+        let streamer = soniox::SonioxStreamer::new(api_key, managed_wss_url, uplink, endpointing);
         let handle = std::thread::spawn(move || {
             streamer.run(
                 app,
@@ -207,6 +211,7 @@ impl TranscriptionHandle {
         native_rate: u32,
         language: Option<String>,
         auth: elevenlabs::ElevenLabsAuth,
+        managed_wss_url: Option<String>,
         uplink: LiveTranscriptUplinkSettings,
         db: Arc<DbHandle>,
         live_buffer: Option<Arc<LiveTranscriptBuffer>>,
@@ -222,7 +227,7 @@ impl TranscriptionHandle {
         *self.active_backend.lock().unwrap() = Some("elevenlabs".to_string());
         let _ = app.emit("transcription-backend-changed", "elevenlabs");
 
-        let streamer = elevenlabs::ElevenLabsStreamer::from_auth(auth, uplink);
+        let streamer = elevenlabs::ElevenLabsStreamer::from_auth(auth, managed_wss_url, uplink);
         let handle = std::thread::spawn(move || {
             streamer.run(
                 app,
@@ -240,8 +245,8 @@ impl TranscriptionHandle {
         Ok(())
     }
 
-    /// Starts the **Lumen relay** client (managed server-proxy vendors, e.g.
-    /// Soniox). The desktop holds no vendor key — only the single-use relay
+    /// Starts the **Lumen relay** fallback client for a server-proxy vendor.
+    /// The desktop holds no vendor key — only the single-use relay
     /// ticket. `active_backend` is set to the actual vendor for the indicator.
     #[allow(clippy::too_many_arguments)]
     pub fn start_relay(

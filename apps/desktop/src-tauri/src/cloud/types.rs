@@ -55,11 +55,8 @@ pub struct ManagedFieldPolicy<T> {
     pub allowed: Option<Vec<T>>,
 }
 
-/// Mirrors the signed relay-only Soniox endpoint policy. Even though endpoint
-/// control is consumed by the cloud relay rather than the desktop, the desktop
-/// must preserve this field when it re-serializes a signed managed-config
-/// payload for verification. Omitting it invalidates the complete envelope and
-/// silently discards unrelated controls such as the acoustic match threshold.
+/// Signed Soniox endpoint policy. The direct desktop streamer consumes it; the
+/// relay fallback also receives the same policy in its one-shot ticket.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SonioxEndpointing {
