@@ -583,6 +583,8 @@ fn main() {
             ipc::voiceprint_sync::get_voiceprint_sync_state,
             ipc::voiceprint_sync::enable_voiceprint_sync,
             ipc::voiceprint_sync::disable_voiceprint_sync,
+            ipc::voiceprint_sync::set_voiceprint_recovery_passphrase,
+            ipc::voiceprint_sync::restore_voiceprint_dek,
             export_summary,
             // pipeline — speaker IPC v2 (brief 0024)
             speaker_rename,

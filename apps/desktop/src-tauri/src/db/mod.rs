@@ -9271,6 +9271,10 @@ voice as described above."#;
 /// condition C1). Only this profile may ever enter a voiceprint push.
 pub const APP_META_SELF_VOICE_PROFILE: &str = "self_voice_profile_id";
 
+/// `app_meta` key stamped (ms epoch) when the recovery-passphrase escrow was
+/// last pushed for this device's DEK (LUM-0079). Cleared on withdrawal.
+pub const APP_META_VOICEPRINT_ESCROW_SET_AT: &str = "voiceprint_escrow_set_at";
+
 /// Local acoustic state consumed by the LUM-0078 pull-time merge.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VoiceProfileAcousticState {
@@ -9313,6 +9317,13 @@ impl DbHandle {
         )
         .optional()
         .map_err(Into::into)
+    }
+
+    /// Removes an `app_meta` key.
+    pub fn delete_app_meta(&self, key: &str) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute("DELETE FROM app_meta WHERE key = ?1", params![key])?;
+        Ok(())
     }
 
     /// Writes a text `app_meta` value.

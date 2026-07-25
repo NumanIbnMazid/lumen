@@ -98,39 +98,61 @@ describe('VoiceprintSyncSection', () => {
     expect(checkbox?.checked).toBe(false);
   });
 
-  it('gates Enable on the checkbox AND a chosen profile, then sends the exact payload', async () => {
+  it('walks copy → passphrase → enable, gating each step, then sends both payloads', async () => {
     await render();
     click(
       [...document.querySelectorAll('button')].find((b) =>
         b.textContent?.includes('Set up voice sync')
       ) ?? null
     );
-    const enable = () =>
+    const byText = (t: string) =>
       [...document.querySelectorAll('button')].find((b) =>
-        b.textContent?.includes('Enable voice sync')
+        b.textContent?.includes(t)
       ) as HTMLButtonElement;
-    expect(enable().disabled).toBe(true);
 
-    const checkbox = document.querySelector<HTMLInputElement>('input[type="checkbox"]');
+    // Step 1: Continue gated on checkbox AND profile.
+    expect(byText('Continue').disabled).toBe(true);
     act(() => {
-      checkbox?.click();
+      document.querySelector<HTMLInputElement>('input[type="checkbox"]')?.click();
     });
-    expect(enable().disabled).toBe(true); // still needs a profile
-
+    expect(byText('Continue').disabled).toBe(true);
     const select = document.querySelector<HTMLSelectElement>('select');
     act(() => {
       const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
       setter?.call(select, 'vp-me');
       select?.dispatchEvent(new Event('change', { bubbles: true }));
     });
-    expect(enable().disabled).toBe(false);
+    expect(byText('Continue').disabled).toBe(false);
+    click(byText('Continue'));
+
+    // Step 2: passphrase gated on length + match.
+    const setField = (id: string, value: string) => {
+      const input = document.getElementById(id) as HTMLInputElement;
+      act(() => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+        setter?.call(input, value);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    };
+    expect(byText('Enable voice sync').disabled).toBe(true);
+    setField('voiceprint-passphrase', 'short');
+    setField('voiceprint-passphrase-confirm', 'short');
+    expect(byText('Enable voice sync').disabled).toBe(true); // too short
+    setField('voiceprint-passphrase', 'long-enough-secret');
+    setField('voiceprint-passphrase-confirm', 'different-secret');
+    expect(byText('Enable voice sync').disabled).toBe(true); // mismatch
+    setField('voiceprint-passphrase-confirm', 'long-enough-secret');
+    expect(byText('Enable voice sync').disabled).toBe(false);
 
     await act(async () => {
-      enable().click();
+      byText('Enable voice sync').click();
     });
-    expect(invokeCalls.map((c) => c.cmd)).toContain('enable_voiceprint_sync');
-    const call = invokeCalls.find((c) => c.cmd === 'enable_voiceprint_sync');
-    expect(call?.args).toEqual({ selfProfileId: 'vp-me' });
+    expect(invokeCalls.find((c) => c.cmd === 'enable_voiceprint_sync')?.args).toEqual({
+      selfProfileId: 'vp-me',
+    });
+    expect(invokeCalls.find((c) => c.cmd === 'set_voiceprint_recovery_passphrase')?.args).toEqual({
+      passphrase: 'long-enough-secret',
+    });
     expect(document.body.textContent).toContain('On — your encrypted voiceprint');
   });
 

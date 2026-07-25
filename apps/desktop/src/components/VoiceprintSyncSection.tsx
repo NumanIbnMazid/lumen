@@ -14,6 +14,7 @@ interface VoiceprintSyncState {
   profiles: Array<{ id: string; name: string; isSelf: boolean }>;
   egressArmed: boolean;
   pendingWipes: number;
+  escrowSet: boolean;
 }
 
 /** Inline `**bold**` spans without any HTML injection surface. */
@@ -98,6 +99,97 @@ function ConsentCopy({
   );
 }
 
+function PassphraseFields({
+  passphrase,
+  confirm,
+  onPassphrase,
+  onConfirm,
+  busy,
+  submitLabel,
+  canSubmit,
+  onSubmit,
+  onCancel,
+}: {
+  passphrase: string;
+  confirm: string;
+  onPassphrase: (v: string) => void;
+  onConfirm: (v: string) => void;
+  busy: boolean;
+  submitLabel: string;
+  canSubmit: boolean;
+  onSubmit: () => void;
+  onCancel: () => void;
+}) {
+  return (
+    <div className="space-y-2.5">
+      <div className="space-y-1.5">
+        <label
+          htmlFor="voiceprint-passphrase"
+          className="text-xs font-medium"
+          style={{ color: 'var(--lumen-text-secondary)' }}
+        >
+          Recovery passphrase (10+ characters)
+        </label>
+        <input
+          id="voiceprint-passphrase"
+          type="password"
+          value={passphrase}
+          onChange={(e) => onPassphrase(e.target.value)}
+          className="w-full rounded-lg px-2 py-1.5 text-sm glass-input"
+          autoComplete="new-password"
+        />
+        <label
+          htmlFor="voiceprint-passphrase-confirm"
+          className="text-xs font-medium"
+          style={{ color: 'var(--lumen-text-secondary)' }}
+        >
+          Repeat it
+        </label>
+        <input
+          id="voiceprint-passphrase-confirm"
+          type="password"
+          value={confirm}
+          onChange={(e) => onConfirm(e.target.value)}
+          className="w-full rounded-lg px-2 py-1.5 text-sm glass-input"
+          autoComplete="new-password"
+        />
+        <p className="text-xs" style={{ color: 'var(--lumen-status-warn-text)' }}>
+          Only you know this passphrase. If you lose it, your synced voiceprint cannot be recovered
+          — you would simply re-enrol.
+        </p>
+        {confirm !== '' && passphrase !== confirm && (
+          <p className="text-xs" style={{ color: 'var(--lumen-status-warn-text)' }}>
+            The passphrases do not match yet.
+          </p>
+        )}
+      </div>
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          onClick={onSubmit}
+          disabled={!canSubmit || busy}
+          className="rounded-lg px-3 py-1.5 text-xs font-semibold lumen-interactive-hover disabled:opacity-40"
+          style={{
+            background: 'color-mix(in srgb, var(--lumen-accent-from) 16%, transparent)',
+            color: 'var(--lumen-text-primary)',
+          }}
+        >
+          {submitLabel}
+        </button>
+        <button
+          type="button"
+          onClick={onCancel}
+          disabled={busy}
+          className="rounded-lg px-3 py-1.5 text-xs font-medium lumen-interactive-hover"
+          style={{ color: 'var(--lumen-text-muted)' }}
+        >
+          Back
+        </button>
+      </div>
+    </div>
+  );
+}
+
 /**
  * Settings › Cloud Sync › "Sync your voice across your devices" (LUM-0079).
  * Explicit-consent opt-in for encrypted voiceprint sync; turning it off runs
@@ -109,7 +201,16 @@ export function VoiceprintSyncSection() {
   const [expanded, setExpanded] = useState(false);
   const [consentChecked, setConsentChecked] = useState(false);
   const [selectedProfile, setSelectedProfile] = useState('');
+  /** 'copy' → consent + picker; 'passphrase' → set new; 'restore' → unwrap existing. */
+  const [step, setStep] = useState<'copy' | 'passphrase' | 'restore'>('copy');
+  const [passphrase, setPassphrase] = useState('');
+  const [passphraseConfirm, setPassphraseConfirm] = useState('');
   const [busy, setBusy] = useState(false);
+
+  const clearSecrets = useCallback(() => {
+    setPassphrase('');
+    setPassphraseConfirm('');
+  }, []);
 
   const refresh = useCallback(async () => {
     try {
@@ -124,21 +225,63 @@ export function VoiceprintSyncSection() {
     void refresh();
   }, [refresh]);
 
+  const passphraseLongEnough = passphrase.length >= 10;
+  const passphrasesMatch = passphrase !== '' && passphrase === passphraseConfirm;
+
+  const finishEnable = useCallback(
+    (secondCall: { cmd: string; args: Record<string, unknown> }) => {
+      setBusy(true);
+      void invokeWithFeedback<VoiceprintSyncState>('enable_voiceprint_sync', {
+        selfProfileId: selectedProfile,
+      })
+        .then(async (consent) => {
+          if (!consent.ok) return;
+          const escrow = await invokeWithFeedback<VoiceprintSyncState>(
+            secondCall.cmd,
+            secondCall.args
+          );
+          // Consent stands even if the escrow leg failed; the section will
+          // show "recovery passphrase not set" with a retry.
+          setState(escrow.ok ? escrow.data : consent.data);
+          setExpanded(false);
+          setConsentChecked(false);
+          setStep('copy');
+        })
+        .finally(() => {
+          clearSecrets();
+          setBusy(false);
+        });
+    },
+    [selectedProfile, clearSecrets]
+  );
+
   const handleEnable = useCallback(() => {
-    if (!consentChecked || !selectedProfile || busy) return;
+    if (!passphraseLongEnough || !passphrasesMatch || busy) return;
+    finishEnable({ cmd: 'set_voiceprint_recovery_passphrase', args: { passphrase } });
+  }, [passphraseLongEnough, passphrasesMatch, busy, finishEnable, passphrase]);
+
+  const handleRestore = useCallback(() => {
+    if (passphrase === '' || busy) return;
+    finishEnable({ cmd: 'restore_voiceprint_dek', args: { passphrase } });
+  }, [passphrase, busy, finishEnable]);
+
+  const handleRetryEscrow = useCallback(() => {
+    if (!passphraseLongEnough || !passphrasesMatch || busy) return;
     setBusy(true);
-    void invokeWithFeedback<VoiceprintSyncState>('enable_voiceprint_sync', {
-      selfProfileId: selectedProfile,
+    void invokeWithFeedback<VoiceprintSyncState>('set_voiceprint_recovery_passphrase', {
+      passphrase,
     })
       .then((result) => {
         if (result.ok) {
           setState(result.data);
-          setExpanded(false);
-          setConsentChecked(false);
+          setStep('copy');
         }
       })
-      .finally(() => setBusy(false));
-  }, [consentChecked, selectedProfile, busy]);
+      .finally(() => {
+        clearSecrets();
+        setBusy(false);
+      });
+  }, [passphraseLongEnough, passphrasesMatch, busy, passphrase, clearSecrets]);
 
   const handleDisable = useCallback(() => {
     if (busy) return;
@@ -198,10 +341,40 @@ export function VoiceprintSyncSection() {
             Your voice:{' '}
             {state.profiles.find((p) => p.isSelf)?.name ?? state.selfProfileId ?? 'not set'}
           </p>
+          {!state.escrowSet && (
+            <p>
+              <strong>Recovery passphrase not set</strong> — without it, a new device cannot restore
+              recognition.{' '}
+              <button
+                type="button"
+                className="underline lumen-interactive-hover"
+                onClick={() => setStep('passphrase')}
+                style={{ color: 'var(--lumen-text-secondary)' }}
+              >
+                Set it now
+              </button>
+            </p>
+          )}
           {!state.egressArmed && (
             <p>
               Cloud upload is <strong>not armed yet</strong> — nothing has left this device.
             </p>
+          )}
+          {step === 'passphrase' && (
+            <PassphraseFields
+              passphrase={passphrase}
+              confirm={passphraseConfirm}
+              onPassphrase={setPassphrase}
+              onConfirm={setPassphraseConfirm}
+              busy={busy}
+              submitLabel="Save recovery passphrase"
+              canSubmit={passphraseLongEnough && passphrasesMatch}
+              onSubmit={handleRetryEscrow}
+              onCancel={() => {
+                clearSecrets();
+                setStep('copy');
+              }}
+            />
           )}
         </div>
       ) : expanded ? (
@@ -239,31 +412,107 @@ export function VoiceprintSyncSection() {
               </p>
             )}
           </div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={handleEnable}
-              disabled={!consentChecked || !selectedProfile || busy}
-              className="rounded-lg px-3 py-1.5 text-xs font-semibold lumen-interactive-hover disabled:opacity-40"
-              style={{
-                background: 'color-mix(in srgb, var(--lumen-accent-from) 16%, transparent)',
-                color: 'var(--lumen-text-primary)',
-              }}
-            >
-              {busy ? 'Enabling…' : 'Enable voice sync'}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setExpanded(false);
-                setConsentChecked(false);
-              }}
-              className="rounded-lg px-3 py-1.5 text-xs font-medium lumen-interactive-hover"
-              style={{ color: 'var(--lumen-text-muted)' }}
-            >
-              Not now
-            </button>
-          </div>
+          {step === 'copy' ? (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setStep('passphrase')}
+                disabled={!consentChecked || !selectedProfile || busy}
+                className="rounded-lg px-3 py-1.5 text-xs font-semibold lumen-interactive-hover disabled:opacity-40"
+                style={{
+                  background: 'color-mix(in srgb, var(--lumen-accent-from) 16%, transparent)',
+                  color: 'var(--lumen-text-primary)',
+                }}
+              >
+                Continue
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setExpanded(false);
+                  setConsentChecked(false);
+                  setStep('copy');
+                }}
+                className="rounded-lg px-3 py-1.5 text-xs font-medium lumen-interactive-hover"
+                style={{ color: 'var(--lumen-text-muted)' }}
+              >
+                Not now
+              </button>
+            </div>
+          ) : step === 'passphrase' ? (
+            <div className="space-y-3">
+              <PassphraseFields
+                passphrase={passphrase}
+                confirm={passphraseConfirm}
+                onPassphrase={setPassphrase}
+                onConfirm={setPassphraseConfirm}
+                busy={busy}
+                submitLabel={busy ? 'Enabling…' : 'Enable voice sync'}
+                canSubmit={passphraseLongEnough && passphrasesMatch}
+                onSubmit={handleEnable}
+                onCancel={() => {
+                  clearSecrets();
+                  setStep('copy');
+                }}
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  clearSecrets();
+                  setStep('restore');
+                }}
+                className="text-xs underline lumen-interactive-hover"
+                style={{ color: 'var(--lumen-text-muted)' }}
+              >
+                Already synced from another device? Restore with your recovery passphrase
+              </button>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="voiceprint-restore-passphrase"
+                  className="text-xs font-medium"
+                  style={{ color: 'var(--lumen-text-secondary)' }}
+                >
+                  Recovery passphrase from your other device
+                </label>
+                <input
+                  id="voiceprint-restore-passphrase"
+                  type="password"
+                  value={passphrase}
+                  onChange={(e) => setPassphrase(e.target.value)}
+                  className="w-full rounded-lg px-2 py-1.5 text-sm glass-input"
+                  autoComplete="off"
+                />
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleRestore}
+                  disabled={passphrase === '' || busy}
+                  className="rounded-lg px-3 py-1.5 text-xs font-semibold lumen-interactive-hover disabled:opacity-40"
+                  style={{
+                    background: 'color-mix(in srgb, var(--lumen-accent-from) 16%, transparent)',
+                    color: 'var(--lumen-text-primary)',
+                  }}
+                >
+                  {busy ? 'Restoring…' : 'Restore voice sync'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearSecrets();
+                    setStep('passphrase');
+                  }}
+                  className="rounded-lg px-3 py-1.5 text-xs font-medium lumen-interactive-hover"
+                  style={{ color: 'var(--lumen-text-muted)' }}
+                >
+                  Back
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       ) : null}
       {state.pendingWipes > 0 && (
