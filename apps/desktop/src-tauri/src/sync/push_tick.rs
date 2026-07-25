@@ -1157,11 +1157,25 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
         }
     }
 
+    // LUM-0078 (D1 C1/C3): resolve the biometric egress scope ONCE per tick via
+    // the single choke point. At most the consented self profile id; None for
+    // everything else — rows outside the scope push without ciphertext columns.
+    let voiceprint_egress_scope = {
+        let db_read = db.clone();
+        let actor = super::cloud_sync_actor_user_id();
+        tokio::task::spawn_blocking(move || {
+            crate::crypto::voiceprint_key::voiceprint_egress_scope(&db_read, &actor)
+        })
+        .await
+        .map_err(|e| format!("egress scope join: {e}"))?
+        .map_err(|e| format!("egress scope: {e}"))?
+    };
     for vpid in voice_profile_ids {
         let profile_id = vpid.clone();
         let db_read = db.clone();
+        let egress = voiceprint_egress_scope.clone();
         let snapshot = tokio::task::spawn_blocking(move || {
-            db_read.voice_profile_row_for_cloud_push(&profile_id)
+            db_read.voice_profile_row_for_cloud_push(&profile_id, egress.as_deref())
         })
         .await
         .map_err(|e| format!("voice_profile read join: {e}"))?
@@ -1181,6 +1195,28 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
 
         match super::turso::upsert_voice_profile_remote(&remote_conn, &snap).await {
             Ok(super::UpsertOutcome::Applied) => {
+                // LUM-0078: the sealed voiceprint envelope is written by a
+                // SEPARATE deliberate statement, only for the egress-scope
+                // profile and only when ciphertext exists — the base upsert
+                // stays byte-identical, so sibling devices without local
+                // consent can never clobber an uploaded ciphertext.
+                if let (Some(ciphertext), Some(dek), Some(model)) = (
+                    snap.encrypted_acoustic_embedding.as_deref(),
+                    snap.dek_key_id.as_deref(),
+                    snap.acoustic_embedding_model.as_deref(),
+                ) {
+                    if let Err(e) = super::turso::update_voice_profile_ciphertext_remote(
+                        &remote_conn,
+                        &snap.id,
+                        ciphertext,
+                        dek,
+                        model,
+                    )
+                    .await
+                    {
+                        log::warn!("voiceprint ciphertext push {}: {e}", snap.id);
+                    }
+                }
                 succeeded.push((voice_profile_table.to_string(), snap.id.clone()));
                 // LUM-0033 phased migration (decision 9b2ff08e): shadow dual-write
                 // the profile label graph to the Postgres plane when

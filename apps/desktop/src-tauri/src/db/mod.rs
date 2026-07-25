@@ -3693,13 +3693,20 @@ impl DbHandle {
     }
 
     /// Reads one `voice_profile` row for upsert into a Turso / libSQL remote that mirrors local DDL.
+    /// Reads one `voice_profile` row for the cloud push. `egress_profile_id`
+    /// is the result of the `voiceprint_egress_scope` choke point (LUM-0078,
+    /// D1 C1): the ciphertext columns are attached ONLY when this row IS that
+    /// profile — every other row (and every row when egress is off) pushes
+    /// with the biometric columns absent, exactly as before LUM-0078.
     pub fn voice_profile_row_for_cloud_push(
         &self,
         profile_id: &str,
+        egress_profile_id: Option<&str>,
     ) -> Result<Option<crate::sync::VoiceProfilePushRow>, DbError> {
+        let attach_ciphertext = egress_profile_id == Some(profile_id);
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, name, created_at, user_id, updated_at, deleted_at, row_version
+            "SELECT id, name, created_at, user_id, updated_at, deleted_at, row_version,                     encrypted_acoustic_embedding, dek_key_id, acoustic_embedding_model,                     acoustic_embedding_count
              FROM voice_profile WHERE id = ?1",
         )?;
         let row = stmt
@@ -3712,6 +3719,9 @@ impl DbHandle {
                     updated_at: r.get(4)?,
                     deleted_at: r.get(5)?,
                     row_version: r.get(6)?,
+                    encrypted_acoustic_embedding: if attach_ciphertext { r.get(7)? } else { None },
+                    dek_key_id: if attach_ciphertext { r.get(8)? } else { None },
+                    acoustic_embedding_model: if attach_ciphertext { r.get(9)? } else { None },
                 })
             })
             .optional()?;
@@ -10569,7 +10579,7 @@ mod overlapping_schema_migration_tests {
         db.insert_voice_profile_identifier(&pid, "speechmatics", "id-1")
             .unwrap();
         let vp = db
-            .voice_profile_row_for_cloud_push(&pid)
+            .voice_profile_row_for_cloud_push(&pid, None)
             .unwrap()
             .expect("vp");
         assert_eq!(vp.name, "Alice");
@@ -10589,7 +10599,7 @@ mod overlapping_schema_migration_tests {
         assert_eq!(idn.vendor, "speechmatics");
         assert_eq!(idn.identifier, "id-1");
         assert!(db
-            .voice_profile_row_for_cloud_push("nope")
+            .voice_profile_row_for_cloud_push("nope", None)
             .unwrap()
             .is_none());
     }
@@ -10854,6 +10864,9 @@ mod overlapping_schema_migration_tests {
             updated_at: Some(rv * 10),
             deleted_at: None,
             row_version: rv,
+            encrypted_acoustic_embedding: None,
+            dek_key_id: None,
+            acoustic_embedding_model: None,
         };
         let db = DbHandle::open_in_memory().unwrap();
         db.record_voice_profile_conflict(&mk("Local", 3), &mk("Remote", 5), 777)
@@ -10892,6 +10905,9 @@ mod overlapping_schema_migration_tests {
             updated_at: Some(rv * 10),
             deleted_at: None,
             row_version: rv,
+            encrypted_acoustic_embedding: None,
+            dek_key_id: None,
+            acoustic_embedding_model: None,
         };
         let db = DbHandle::open_in_memory().unwrap();
         // A voice_profile row so the entity_title JOIN resolves to a name.
@@ -10954,6 +10970,9 @@ mod overlapping_schema_migration_tests {
             updated_at: Some(rv * 10),
             deleted_at: None,
             row_version: rv,
+            encrypted_acoustic_embedding: None,
+            dek_key_id: None,
+            acoustic_embedding_model: None,
         };
         let db = DbHandle::open_in_memory().unwrap();
         db.conn
@@ -11174,6 +11193,9 @@ mod overlapping_schema_migration_tests {
             updated_at: Some(rv * 10),
             deleted_at: None,
             row_version: rv,
+            encrypted_acoustic_embedding: None,
+            dek_key_id: None,
+            acoustic_embedding_model: None,
         };
         let read = |db: &DbHandle| -> (String, i64) {
             let conn = db.conn.lock().unwrap();
@@ -14369,6 +14391,47 @@ mod voiceprint_consent_tests {
         db.set_self_voice_profile("vp-me").unwrap();
         db.delete_voice_profile("vp-me").unwrap();
         assert_eq!(db.voiceprint_push_scope("u1").unwrap(), None);
+    }
+
+    /// /cso review condition (wire-shape): a push row OUTSIDE the egress scope
+    /// carries NO ciphertext, even when the local row has it.
+    #[test]
+    fn push_row_outside_egress_scope_never_carries_ciphertext() {
+        let db = DbHandle::open_in_memory().unwrap();
+        seed_profile(&db, "vp-me", "Me");
+        seed_profile(&db, "vp-colleague", "Rahim");
+        db.save_voice_profile_encrypted_embedding("vp-me", &[1, 2, 3], "dek-1")
+            .unwrap();
+        db.save_voice_profile_encrypted_embedding("vp-colleague", &[9, 9, 9], "dek-1")
+            .unwrap();
+
+        // In scope: ciphertext attached.
+        let row = db
+            .voice_profile_row_for_cloud_push("vp-me", Some("vp-me"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.encrypted_acoustic_embedding.as_deref(),
+            Some(&[1u8, 2, 3][..])
+        );
+        assert_eq!(row.dek_key_id.as_deref(), Some("dek-1"));
+
+        // Same row, no scope (no consent / dark flag off): no ciphertext.
+        let row = db
+            .voice_profile_row_for_cloud_push("vp-me", None)
+            .unwrap()
+            .unwrap();
+        assert!(row.encrypted_acoustic_embedding.is_none());
+        assert!(row.dek_key_id.is_none());
+        assert!(row.acoustic_embedding_model.is_none());
+
+        // A DIFFERENT profile is never in scope even when a scope exists.
+        let row = db
+            .voice_profile_row_for_cloud_push("vp-colleague", Some("vp-me"))
+            .unwrap()
+            .unwrap();
+        assert!(row.encrypted_acoustic_embedding.is_none());
+        assert!(row.dek_key_id.is_none());
     }
 
     #[test]

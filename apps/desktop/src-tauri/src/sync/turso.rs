@@ -574,6 +574,15 @@ const VOICE_PROFILE_OCC_INSERT_SQL: &str =
     "INSERT OR IGNORE INTO voice_profile (id, name, created_at, user_id, updated_at, \
      deleted_at, row_version) \
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
+/// LUM-0078: the ONLY statement that writes biometric ciphertext remotely — a
+/// separate, deliberate write so the base row upserts stay byte-identical to
+/// the pre-biometric shape (a sibling device without local consent can rename
+/// the profile without clobbering another device's uploaded ciphertext), and
+/// so the future consent-withdrawal wipe is an explicit operation.
+const VOICE_PROFILE_CIPHERTEXT_UPDATE_SQL: &str =
+    "UPDATE voice_profile SET encrypted_acoustic_embedding = ?1, dek_key_id = ?2, \
+     acoustic_embedding_model = ?3 \
+     WHERE id = ?4";
 const VOICE_PROFILE_IDENT_OCC_UPDATE_SQL: &str =
     "UPDATE voice_profile_identifier SET voice_profile_id = ?1, vendor = ?2, identifier = ?3, \
      created_at = ?4, user_id = ?5, updated_at = ?6, deleted_at = ?7, row_version = ?8 \
@@ -671,6 +680,32 @@ async fn upsert_voice_profile_remote_inner(
     } else {
         Ok(super::UpsertOutcome::Conflict)
     }
+}
+
+/// LUM-0078: writes the sealed voiceprint envelope for ONE profile — called by
+/// the push tick strictly for the `voiceprint_egress_scope` profile, after the
+/// base row upsert. Never called with `None` fields: absence of ciphertext
+/// means this statement is simply not executed (nothing to clobber).
+pub async fn update_voice_profile_ciphertext_remote(
+    conn: &libsql::Connection,
+    profile_id: &str,
+    ciphertext: &[u8],
+    dek_key_id: &str,
+    model_tag: &str,
+) -> Result<(), String> {
+    remote_execute(
+        "voice_profile ciphertext update",
+        conn,
+        VOICE_PROFILE_CIPHERTEXT_UPDATE_SQL,
+        (
+            ciphertext.to_vec(),
+            dek_key_id.to_string(),
+            model_tag.to_string(),
+            profile_id.to_string(),
+        ),
+    )
+    .await?;
+    Ok(())
 }
 
 pub async fn upsert_summary_custom_template_remote(
@@ -1630,7 +1665,8 @@ pub async fn fetch_voice_profile_by_id_remote(
     let mut rows = with_remote_timeout(
         "voice_profile by id",
         conn.query(
-            "SELECT id, name, created_at, user_id, updated_at, deleted_at, row_version \
+            "SELECT id, name, created_at, user_id, updated_at, deleted_at, row_version, \
+             encrypted_acoustic_embedding, dek_key_id, acoustic_embedding_model \
              FROM voice_profile WHERE id = ?1 LIMIT 1",
             libsql::params![id],
         ),
@@ -1651,6 +1687,9 @@ pub async fn fetch_voice_profile_by_id_remote(
         updated_at: row.get(4).map_err(|e| format!("{e}"))?,
         deleted_at: row.get(5).map_err(|e| format!("{e}"))?,
         row_version: row.get(6).map_err(|e| format!("{e}"))?,
+        encrypted_acoustic_embedding: row.get(7).map_err(|e| format!("{e}"))?,
+        dek_key_id: row.get(8).map_err(|e| format!("{e}"))?,
+        acoustic_embedding_model: row.get(9).map_err(|e| format!("{e}"))?,
     }))
 }
 
@@ -1700,7 +1739,8 @@ pub async fn fetch_voice_profiles_changed_since_remote(
     // watermark cursor, byte-identical to before.
     let mut rows = if composite_cursor_enabled("voice_profile") {
         conn.query(
-            "SELECT id, name, created_at, user_id, updated_at, deleted_at, row_version \
+            "SELECT id, name, created_at, user_id, updated_at, deleted_at, row_version, \
+             encrypted_acoustic_embedding, dek_key_id, acoustic_embedding_model \
              FROM voice_profile \
              WHERE (COALESCE(updated_at, created_at) > ?1 \
                     OR (COALESCE(updated_at, created_at) = ?1 AND id > ?2)) \
@@ -1718,7 +1758,8 @@ pub async fn fetch_voice_profiles_changed_since_remote(
         .await
     } else {
         conn.query(
-            "SELECT id, name, created_at, user_id, updated_at, deleted_at, row_version \
+            "SELECT id, name, created_at, user_id, updated_at, deleted_at, row_version, \
+             encrypted_acoustic_embedding, dek_key_id, acoustic_embedding_model \
              FROM voice_profile \
              WHERE COALESCE(updated_at, created_at) > ?1 \
                AND (?2 = '' OR user_id = ?3 OR TRIM(COALESCE(user_id, '')) = '') \
@@ -1743,6 +1784,9 @@ pub async fn fetch_voice_profiles_changed_since_remote(
             updated_at: row.get(4).map_err(|e| format!("{e}"))?,
             deleted_at: row.get(5).map_err(|e| format!("{e}"))?,
             row_version: row.get(6).map_err(|e| format!("{e}"))?,
+            encrypted_acoustic_embedding: row.get(7).map_err(|e| format!("{e}"))?,
+            dek_key_id: row.get(8).map_err(|e| format!("{e}"))?,
+            acoustic_embedding_model: row.get(9).map_err(|e| format!("{e}"))?,
         });
     }
     Ok(out)
@@ -3233,9 +3277,9 @@ mod orphan_scan_tests {
 #[cfg(test)]
 mod occ_guard_tests {
     use super::{
-        occ_guard_table_in_allowlist, VOICE_PROFILE_IDENT_OCC_INSERT_SQL,
-        VOICE_PROFILE_IDENT_OCC_UPDATE_SQL, VOICE_PROFILE_OCC_INSERT_SQL,
-        VOICE_PROFILE_OCC_UPDATE_SQL,
+        occ_guard_table_in_allowlist, VOICE_PROFILE_CIPHERTEXT_UPDATE_SQL,
+        VOICE_PROFILE_IDENT_OCC_INSERT_SQL, VOICE_PROFILE_IDENT_OCC_UPDATE_SQL,
+        VOICE_PROFILE_OCC_INSERT_SQL, VOICE_PROFILE_OCC_UPDATE_SQL,
     };
     use crate::sync::UpsertOutcome;
     use rusqlite::{params, Connection};
@@ -3316,6 +3360,51 @@ mod occ_guard_tests {
         } else {
             UpsertOutcome::Conflict
         }
+    }
+
+    /// LUM-0078 (/cso review): the base OCC statements never mention the
+    /// biometric columns — a sibling device's plain row push cannot clobber
+    /// uploaded ciphertext — and the separate deliberate statement writes it.
+    #[test]
+    fn ciphertext_travels_only_via_the_deliberate_statement() {
+        let conn = profile_conn();
+        conn.execute_batch(
+            "ALTER TABLE voice_profile ADD COLUMN encrypted_acoustic_embedding BLOB; \
+             ALTER TABLE voice_profile ADD COLUMN dek_key_id TEXT; \
+             ALTER TABLE voice_profile ADD COLUMN acoustic_embedding_model TEXT;",
+        )
+        .unwrap();
+        for sql in [VOICE_PROFILE_OCC_UPDATE_SQL, VOICE_PROFILE_OCC_INSERT_SQL] {
+            assert!(
+                !sql.contains("encrypted_acoustic_embedding"),
+                "base OCC statements must not touch biometric columns"
+            );
+        }
+
+        assert_eq!(
+            guarded_upsert_profile(&conn, "p1", "Me", 1, None),
+            UpsertOutcome::Applied
+        );
+        conn.execute(
+            VOICE_PROFILE_CIPHERTEXT_UPDATE_SQL,
+            params![vec![7u8, 7, 7], "dek-1", "resnet34-lm", "p1"],
+        )
+        .unwrap();
+        // A later plain-row push (rename from a non-consented sibling device)
+        // leaves the uploaded ciphertext intact.
+        assert_eq!(
+            guarded_upsert_profile(&conn, "p1", "Renamed", 2, None),
+            UpsertOutcome::Applied
+        );
+        let (blob, dek): (Option<Vec<u8>>, Option<String>) = conn
+            .query_row(
+                "SELECT encrypted_acoustic_embedding, dek_key_id FROM voice_profile WHERE id='p1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(blob.as_deref(), Some(&[7u8, 7, 7][..]));
+        assert_eq!(dek.as_deref(), Some("dek-1"));
     }
 
     fn profile_conn() -> Connection {

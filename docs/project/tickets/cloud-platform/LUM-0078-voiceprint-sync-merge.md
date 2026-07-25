@@ -74,3 +74,24 @@ in-session, and pull-time merge should reuse that math.
   model tag through the C1 choke point; pull-time count-weighted centroid merge (reuse
   in-session math); tag guard; OCC round-trip + conflict tests. /cso review of the assembled
   egress path BEFORE the push call site merges.
+- 2026-07-26 — **/cso review of the assembled egress design: GO-WITH-CHANGES — all changes
+  applied to the push leg (landed this iteration):**
+  1. The merge weight is AUTHENTICATED: `acoustic_embedding_count` lives INSIDE the sealed
+     payload (`encode/decode_voiceprint_envelope`, versioned) — no plaintext biometric metadata
+     column exists remotely, and the `turso_bootstrap` "plaintext never replicated" absence
+     sentinel stays intact (it caught the first draft, working as designed).
+  2. Base row upserts stay byte-identical to the pre-biometric shape; ciphertext travels ONLY
+     via a separate deliberate statement (`update_voice_profile_ciphertext_remote`), executed by
+     the push tick strictly for the egress-scope profile — a sibling device without local
+     consent renaming the profile can never clobber uploaded ciphertext (regression-tested).
+  3. Wire-shape tests: a push row outside the egress scope never carries ciphertext; conflict
+     snapshots are ciphertext-free by construction (narrow field list).
+  4. Accepted v1 residual (threat model): replay/rollback of an OLD legitimate ciphertext by a
+     malicious server — the AEAD (AAD = profile_id|model_tag) blocks forgery/lifting but not
+     staleness. Documented; revisit with signed sync epochs post-GA if warranted.
+  **Pull/merge leg remaining (with review hardening):** clamp decoded counts (reject ≤0, cap
+  absolute + relative), use the LOCAL model tag as the AAD input, never overwrite existing local
+  ciphertext with foreign-dek bytes (adopt opaquely only when local has none), decrypt-fail →
+  keep local, and merge idempotency via a last-merged-ciphertext hash per profile.
+  **Remote-wipe leg → LUM-0122 (hard blocker of LUM-0079/GA):** the consent copy promises
+  "delete the cloud copy"; withdrawal must clear remote ciphertext + escrow.

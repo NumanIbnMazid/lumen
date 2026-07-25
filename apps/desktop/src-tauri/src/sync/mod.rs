@@ -529,6 +529,16 @@ pub struct VoiceProfilePushRow {
     pub deleted_at: Option<i64>,
     /// Monotonic version for the LUM-0083 OCC-guarded push (mirrors `transcript_document`).
     pub row_version: i64,
+    /// LUM-0078: ciphertext of the voiceprint (device-DEK-sealed **envelope**:
+    /// the observation count is INSIDE the sealed payload — see
+    /// `crypto::voiceprint::seal_voiceprint_envelope` — so the merge weight is
+    /// authenticated and no plaintext biometric metadata column exists
+    /// remotely). Populated ONLY when this row is the consented self profile —
+    /// the row reader attaches it strictly via the `voiceprint_egress_scope`
+    /// choke point.
+    pub encrypted_acoustic_embedding: Option<Vec<u8>>,
+    pub dek_key_id: Option<String>,
+    pub acoustic_embedding_model: Option<String>,
 }
 
 #[derive(Debug, Clone)]
