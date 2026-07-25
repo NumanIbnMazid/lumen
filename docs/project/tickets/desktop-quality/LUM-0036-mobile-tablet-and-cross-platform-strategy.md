@@ -1,6 +1,6 @@
 # LUM-0036 — Mobile, tablet, iOS, and Android strategy
 
-**Status:** In Review  
+**Status:** Done
 **Track:** desktop-quality  
 **Priority:** P2  
 **Owner:** Unassigned  
@@ -79,3 +79,5 @@ None for planning. Any implementation ticket that changes data shapes must updat
   2026, reuses the existing Rust core + React frontend). Contracts already mobile-ready
   (shared-contracts + OCC sync + LUM-0053 annotations); one additive ask: platform column in
   device diagnostics. Sequencing non-goal enforced: nothing starts before desktop/cloud stability.
+
+- 2026-07-25 — **Owner reviewed → Done.** Delivered via PR #152 (merged `3424542`).
