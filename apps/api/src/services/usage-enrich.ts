@@ -15,7 +15,11 @@ import type { ControlPlaneStore } from '../db/port.js';
 import { buildEffectiveConfig } from './config.js';
 
 const STT_KINDS = new Set<string>(['stt.stream.tick', 'stt.batch.complete']);
-const LLM_KINDS = new Set<string>(['recap.complete', 'chat.complete']);
+const LLM_KINDS = new Set<string>([
+  'recap.complete',
+  'chat.complete',
+  'chat.cross_meeting.complete',
+]);
 
 /**
  * The capability a usage kind consumed — authoritative from the kind, so usage

@@ -242,3 +242,82 @@ pub fn persist_batch_segments_replace_live(
     let _ = app.emit("speaker-updated", meeting_id.to_string());
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::best_speaker_id_by_live_overlap;
+    use crate::db::TranscriptSegmentRow;
+
+    fn seg(speaker_id: Option<&str>, start_ms: i64, end_ms: i64) -> TranscriptSegmentRow {
+        TranscriptSegmentRow {
+            id: format!("seg-{start_ms}"),
+            meeting_id: "m1".into(),
+            start_ms,
+            end_ms,
+            text: "hello".into(),
+            language: None,
+            confidence: None,
+            speaker_id: speaker_id.map(str::to_string),
+            speaker_updated_at: None,
+            speaker_update_reason: None,
+            created_at: 0,
+        }
+    }
+
+    // LUM-0023 (owner-commissioned): the live-overlap resolver is assignment
+    // rule #1 for batch persist — it is what preserves DISTINCT live speakers
+    // when a batch vendor merges labels. These pin its exact semantics.
+
+    #[test]
+    fn picks_the_speaker_with_the_largest_cumulative_overlap() {
+        // s1 overlaps 2000ms total across two segments; s2 overlaps 1500ms.
+        let live = vec![
+            seg(Some("s1"), 0, 1_000),
+            seg(Some("s2"), 1_000, 2_500),
+            seg(Some("s1"), 2_500, 3_500),
+        ];
+        assert_eq!(
+            best_speaker_id_by_live_overlap(&live, 0, 3_500),
+            Some("s1".into())
+        );
+    }
+
+    #[test]
+    fn unattributed_live_segments_never_win() {
+        let live = vec![seg(None, 0, 10_000), seg(Some("s2"), 9_000, 9_500)];
+        assert_eq!(
+            best_speaker_id_by_live_overlap(&live, 0, 10_000),
+            Some("s2".into())
+        );
+    }
+
+    #[test]
+    fn zero_overlap_returns_none() {
+        let live = vec![seg(Some("s1"), 0, 1_000)];
+        assert_eq!(best_speaker_id_by_live_overlap(&live, 5_000, 6_000), None);
+    }
+
+    #[test]
+    fn touching_boundaries_do_not_count_as_overlap() {
+        // Live segment ends exactly where the batch segment starts.
+        let live = vec![seg(Some("s1"), 0, 1_000)];
+        assert_eq!(best_speaker_id_by_live_overlap(&live, 1_000, 2_000), None);
+    }
+
+    #[test]
+    fn overlap_is_clamped_to_the_batch_range() {
+        // s1's live segment is 60s long but only its last 100ms falls inside
+        // the batch range; s2 contributes 1000ms inside it — s2 must win
+        // because only the CLAMPED portion counts, not the raw segment size.
+        let live = vec![seg(Some("s1"), 0, 60_000), seg(Some("s2"), 59_900, 60_900)];
+        assert_eq!(
+            best_speaker_id_by_live_overlap(&live, 59_900, 61_000),
+            Some("s2".into())
+        );
+    }
+
+    #[test]
+    fn empty_live_transcript_returns_none() {
+        assert_eq!(best_speaker_id_by_live_overlap(&[], 0, 1_000), None);
+    }
+}

@@ -409,7 +409,12 @@ test.describe('Recording Journey', () => {
       const reassign = page
         .getByRole('button', { name: /Change speaker for all their lines/i })
         .first();
-      if ((await reassign.count()) === 0) return;
+      // LUM-0023: a missing control must surface as a SKIP in the report,
+      // never as a silent pass that reads like coverage.
+      test.skip(
+        (await reassign.count()) === 0,
+        'reassign control absent — mock session precondition unmet'
+      );
 
       await reassign.click();
       await expect(page.getByRole('menu')).toBeVisible({ timeout: 5_000 });
@@ -427,7 +432,12 @@ test.describe('Recording Journey', () => {
       const reassign = page
         .getByRole('button', { name: /Change speaker for all their lines/i })
         .first();
-      if ((await reassign.count()) === 0) return;
+      // LUM-0023: a missing control must surface as a SKIP in the report,
+      // never as a silent pass that reads like coverage.
+      test.skip(
+        (await reassign.count()) === 0,
+        'reassign control absent — mock session precondition unmet'
+      );
 
       await reassign.click();
       await expect(page.getByRole('menu')).toBeVisible({ timeout: 5_000 });
@@ -540,7 +550,10 @@ test.describe('Recording Journey', () => {
 
     test('toggle timestamp (citation) badges button works', async ({ page }) => {
       const toggleBtn = page.getByRole('button', { name: /Show timestamp badges/i });
-      if ((await toggleBtn.count()) === 0) return; // summary may not be loaded yet
+      test.skip(
+        (await toggleBtn.count()) === 0,
+        'summary toggle absent — recap not loaded in mock session'
+      );
       await expect(toggleBtn).toBeVisible();
       await toggleBtn.click();
       await expect(page.getByRole('button', { name: /Hide timestamp badges/i })).toBeVisible({
@@ -555,7 +568,10 @@ test.describe('Recording Journey', () => {
 
     test('copy recap as Markdown — button label changes to Copied', async ({ page }) => {
       const copyBtn = page.getByRole('button', { name: /Copy full recap as Markdown/i });
-      if ((await copyBtn.count()) === 0) return;
+      test.skip(
+        (await copyBtn.count()) === 0,
+        'copy control absent — recap not loaded in mock session'
+      );
       // Grant clipboard permission so the copy succeeds in headless Chromium.
       await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
       await copyBtn.click({ force: true });
@@ -625,7 +641,10 @@ test.describe('Recording Journey', () => {
       const firstLabel = page
         .getByRole('button', { name: /Tap to change who spoke this line/i })
         .first();
-      if ((await firstLabel.count()) === 0) return;
+      test.skip(
+        (await firstLabel.count()) === 0,
+        'speaker label absent — mock transcript precondition unmet'
+      );
       await firstLabel.click();
       await expect(page.getByRole('menu').first()).toBeVisible({ timeout: 5_000 });
       await expect(page.getByText(/Who spoke this line/i)).toBeVisible();
@@ -744,7 +763,10 @@ test.describe('Recording Journey', () => {
       // Open the RecapTemplatePicker dropdown to expose "View all templates"
       await page.getByRole('button', { name: 'Recap template' }).click();
       const viewAllBtn = page.getByRole('button', { name: /View all templates/i }).first();
-      if ((await viewAllBtn.count()) === 0) return;
+      test.skip(
+        (await viewAllBtn.count()) === 0,
+        'view-all control absent — mock library precondition unmet'
+      );
       await viewAllBtn.click();
       // The SummaryTemplateManagerModal has role="dialog"
       const modal = page.getByRole('dialog').first();
