@@ -128,31 +128,40 @@ fn occ_guard_table_in_allowlist(allowlist: &str, table: &str) -> bool {
     })
 }
 
-/// Per-table gate for the LUM-0083 OCC-guard generalization. Unlike [`occ_enabled`]
-/// (which governs the already-soaked `transcript_document` guard and defaults ON), the
-/// newly-guarded tables default **OFF**: landing this code changes no production behavior
-/// until an operator opts a table into `LUMEN_SYNC_OCC_GUARD`, per the design doc's
-/// "owner skim before enabling" checkpoint. The global `LUMEN_CLOUD_SYNC_OCC_ENABLED=0`
-/// kill-switch still disables everything (checked at each call site via `occ_enabled()`).
+/// Tables whose OCC guard is ON by default: the loop-safe pair LUM-0084 made
+/// convergent. The remaining LUM-0083 tables join this list as their guarded
+/// push lands. (Decision 2026-07-26, delegated eng+CEO review: pre-launch,
+/// default-OFF flags meant the soak clock could never start while the legacy
+/// paths — with the known F1/F2 defects — stayed the exercised reality.)
+const DEFAULT_OCC_GUARD_TABLES: &[&str] = &["voice_profile", "voice_profile_identifier"];
+
+/// Per-table gate for the LUM-0083 OCC-guard generalization. Default **ON**
+/// for [`DEFAULT_OCC_GUARD_TABLES`]; setting `LUMEN_SYNC_OCC_GUARD` OVERRIDES
+/// the default entirely (comma-separated allowlist, `*`/`all` for every table,
+/// empty/`none` disables all) — the env var is a kill-switch/scoping override,
+/// not an opt-in. The global `LUMEN_CLOUD_SYNC_OCC_ENABLED=0` kill-switch
+/// still disables everything (checked at each call site via `occ_enabled()`).
 pub(crate) fn occ_guard_enabled(table: &str) -> bool {
-    std::env::var("LUMEN_SYNC_OCC_GUARD")
-        .map(|v| occ_guard_table_in_allowlist(&v, table))
-        .unwrap_or(false)
+    match std::env::var("LUMEN_SYNC_OCC_GUARD") {
+        Ok(v) => occ_guard_table_in_allowlist(&v, table),
+        Err(_) => DEFAULT_OCC_GUARD_TABLES.contains(&table),
+    }
 }
 
 /// Per-table gate for the LUM-0082 composite pull-cursor generalization. Same
 /// allowlist grammar as [`occ_guard_enabled`] (`LUMEN_SYNC_COMPOSITE_CURSOR` =
-/// comma-separated tables, or `*`/`all`), default **OFF** so landing the SQL
-/// changes no production behavior until a table is opted in. When ON, a table's
-/// pull uses the collision-safe keyset cursor `(watermark > ?1 OR (watermark = ?1
-/// AND id > ?2)) ORDER BY watermark, id` — matching `meeting`'s proven shape — so
-/// rows sharing a millisecond at a LIMIT boundary can never be permanently
-/// skipped (audit F2). Reuses `since_last_id`, already tracked by
+/// comma-separated tables, or `*`/`all`). Default **ON for every table**
+/// (decision 2026-07-26): the collision-safe keyset cursor `(watermark > ?1 OR
+/// (watermark = ?1 AND id > ?2)) ORDER BY watermark, id` is `meeting`'s proven
+/// shape, and leaving it dormant kept the F2 permanent-row-skip defect as the
+/// exercised default. Setting the env var OVERRIDES the default (empty/`none`
+/// disables all — the rollback path); `since_last_id` is already tracked by
 /// `pull_tick::advance_cursor` for every table.
 pub(crate) fn composite_cursor_enabled(table: &str) -> bool {
-    std::env::var("LUMEN_SYNC_COMPOSITE_CURSOR")
-        .map(|v| occ_guard_table_in_allowlist(&v, table))
-        .unwrap_or(false)
+    match std::env::var("LUMEN_SYNC_COMPOSITE_CURSOR") {
+        Ok(v) => occ_guard_table_in_allowlist(&v, table),
+        Err(_) => true,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2697,6 +2706,42 @@ mod remote_credentials_tests {
     use super::remote_credentials;
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    // ---- LUM-0087 decision (2026-07-26): default-ON flag semantics --------
+
+    #[test]
+    fn occ_guard_defaults_on_for_loop_safe_pair_and_env_overrides() {
+        let _g = ENV_LOCK.lock().expect("env test lock");
+        std::env::remove_var("LUMEN_SYNC_OCC_GUARD");
+        // Unset env → the loop-safe pair is ON, everything else OFF.
+        assert!(super::occ_guard_enabled("voice_profile"));
+        assert!(super::occ_guard_enabled("voice_profile_identifier"));
+        assert!(!super::occ_guard_enabled("private_note"));
+        // Set env → full override: empty disables even the defaults (rollback).
+        std::env::set_var("LUMEN_SYNC_OCC_GUARD", "");
+        assert!(!super::occ_guard_enabled("voice_profile"));
+        // Set env → scoping override wins in both directions.
+        std::env::set_var("LUMEN_SYNC_OCC_GUARD", "private_note");
+        assert!(super::occ_guard_enabled("private_note"));
+        assert!(!super::occ_guard_enabled("voice_profile"));
+        std::env::remove_var("LUMEN_SYNC_OCC_GUARD");
+    }
+
+    #[test]
+    fn composite_cursor_defaults_on_for_all_and_env_overrides() {
+        let _g = ENV_LOCK.lock().expect("env test lock");
+        std::env::remove_var("LUMEN_SYNC_COMPOSITE_CURSOR");
+        assert!(super::composite_cursor_enabled("recording"));
+        assert!(super::composite_cursor_enabled("user_preferences"));
+        // Empty env value = kill-switch for every table (the rollback path).
+        std::env::set_var("LUMEN_SYNC_COMPOSITE_CURSOR", "");
+        assert!(!super::composite_cursor_enabled("recording"));
+        // Partial list scopes per-table.
+        std::env::set_var("LUMEN_SYNC_COMPOSITE_CURSOR", "recording");
+        assert!(super::composite_cursor_enabled("recording"));
+        assert!(!super::composite_cursor_enabled("device"));
+        std::env::remove_var("LUMEN_SYNC_COMPOSITE_CURSOR");
+    }
 
     // ---- LUM-0086: heartbeat-gated remote tombstone purge -----------------
 
