@@ -113,6 +113,7 @@ pub fn send_chat_message(
                 })
                 .collect();
 
+            let ask_started = std::time::Instant::now();
             let result = crate::session_chat_ai::send_chat(
                 &settings,
                 &db_arc,
@@ -122,6 +123,11 @@ pub fn send_chat_message(
                 &content,
                 live_snapshot,
             );
+            crate::ai_latency::log_ask_latency(crate::ai_latency::AskLatency {
+                kind: "chat_session",
+                retrieval_ms: 0,
+                provider_ms: ask_started.elapsed().as_millis() as u64,
+            });
 
             let cancelled = CANCELLED_CHAT_MEETINGS
                 .lock()

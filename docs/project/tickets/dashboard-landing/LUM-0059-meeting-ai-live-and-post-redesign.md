@@ -105,3 +105,11 @@ engineering-advanced-skills:rag-architect for retrieval/grounding design; senior
   `/sessions/<id>/echo?t=<ms>` (the transcript tab — the only route consuming the anchor, same
   navigation the per-session assistant uses). Browser-verified: ask → citation → transcript tab at
   the cited moment. **Remaining:** Gap 2 latency harness (LUM-0094 extension), Stage B recall@k.
+- 2026-07-26 — **Gap 2 groundwork landed: ask-latency instrumentation.** New `ai_latency` module
+  emits one stable machine-parseable line per AI ask
+  (`ai-latency kind=<chat_session|chat_cross> retrieval_ms=<n> provider_ms=<n> total_ms=<n>`),
+  wired into both the per-session worker and the cross-meeting ask (retrieval vs provider split).
+  Line shape is unit-pinned so it cannot drift under refactors. **LUM-0094 checklist item (owner's
+  machine):** run a live session with several asks, grep `ai-latency`, and verify p90 total_ms ≤
+  6 000 on the managed proxy — that measurement is the release gate; this leg only guarantees the
+  data exists. **Remaining:** Stage B recall@k fixture.
