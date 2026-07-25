@@ -1,6 +1,6 @@
 # LUM-0059 — Meeting AI: live in-meeting Q&A + post-meeting chat, redesigned
 
-**Status:** Todo
+**Status:** In Review
 **Track:** dashboard-landing
 **Priority:** P1
 **Owner:** Unassigned
@@ -50,3 +50,15 @@ engineering-advanced-skills:rag-architect for retrieval/grounding design; senior
 
 - 2026-07-12 — **Pre-redesign quality fix landed (bb05f7f):** the existing session AI-chat truncated the transcript context from the START, so on a meeting over the 120k-char budget it kept the opening and silently dropped the END — exactly where decisions + action items live (what users ask the chat about). Added a pure `fit_transcript_lines` head+tail fitter (~30% opening + ~70% recent + an elision marker; recency weighted heavier for Q&A) and routed both the live-snapshot and SQLite context builders through it. 3 Rust unit tests. This hardens the current chat while the ticket's larger redesign (live Q&A + post-meeting chat, absorbs LUM-0045) stays Todo pending product scoping.
 - 2026-07-12 — **Pre-redesign quality fix #2 (77e1b12):** bounded the AI-chat multi-turn history. `send_chat` was pushing the FULL persisted conversation into every LLM request; an ever-growing chat inflated tokens/cost/latency and compounded the 120k transcript toward the model's context limit. Added `recent_history` (keep the last 20 turns at the send_chat choke point — protects both managed-proxy and direct paths). 2 Rust tests. Together with the transcript head+tail fit (bb05f7f) + fence sanitization (3a470df), the current chat's context handling is now budget-safe + injection-hardened while the larger redesign stays Todo.
+
+## Notes / updates (2026-07-25)
+
+- **Reconciled + gap spec delivered, moved In Review** on `feat/board-batch-todos`:
+  `docs/project/research/meeting-ai-reconciliation-and-gap-spec-2026-07-25.md`. Both
+  single-meeting legs shipped via LUM-0114 (evidence-first post chat; live snapshot Q&A off the
+  audio path) — verified in code, not assumed. Remaining scope specced: Gap 1 cross-meeting Q&A
+  with **on-device retrieval** (server-side vector index would break zero-knowledge; Stage A
+  reuses meeting_search FTS, Stage B local ONNX embedding re-rank behind a recall@k fixture
+  gate), snippets-only egress, `[Meeting · MM:SS]` deep-link citations; Gap 2 live latency budget
+  (p90 ≤ 6 s) measured via the LUM-0094 harness; Gap 3 `ai_chat` metering kind + billing-core
+  margin cap on retrieved context. Non-goal (no autonomous actions) unchanged.

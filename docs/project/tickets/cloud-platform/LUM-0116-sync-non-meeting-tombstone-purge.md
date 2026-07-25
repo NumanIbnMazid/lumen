@@ -1,6 +1,6 @@
 # LUM-0116 — Cloud sync: extend tombstone purge to non-meeting tables
 
-**Status:** Todo
+**Status:** In Review
 **Track:** cloud-platform
 **Priority:** P3
 **Owner:** Unassigned
@@ -45,6 +45,25 @@ just at far lower volume:
 - [ ] `docs/project/status-board.md` reflects the current status.
 
 ## Notes / updates
+- 2026-07-25 — **In Review on `feat/board-batch-todos`.** Implemented, plus the audit the ticket
+  asked for found a live defect and fixed it:
+  - **Audit result (defect):** `session_chat_message` and `private_notes_document` were missing from
+    the REMOTE subtree delete, and `private_notes_document` + `export_log` were missing from the
+    LOCAL `hard_delete_meeting_in_conn` — FKs are OFF during purges, so nothing cascades: emptying
+    trash left private-notes content and chat rows behind (privacy leak). Both delete paths fixed.
+  - **Schema-drift tripwires added on both sides:** tests parse the local `SCHEMA` and remote
+    `TURSO_SCHEMA` and fail if any `meeting_id`/`summary_id` table is not covered by its hard-delete
+    list — the exact mechanism by which these tables leaked originally.
+  - **Non-meeting purge:** `voice_profile_identifier` → `voice_profile` → `user_preferences` →
+    `summary_custom_template` scanned per-table (actor-scoped), each tombstone passed through the
+    LUM-0086 pure `tombstone_purge_decision`, hard-deleted with a `WHERE pk = ? AND deleted_at = ?`
+    guard so a row revived between scan and delete is skipped, never lost. A schema test pins each
+    (table, pk) + `deleted_at` + `user_id` against `TURSO_SCHEMA`.
+  - Same `LUMEN_SYNC_TOMBSTONE_PURGE` flag (default OFF); biometric voiceprint tables remain
+    excluded (LUM-0057 crypto-shred).
+  - **Verified:** tombstone tests 15, permanent-delete tests 2, drift guards 2; `cargo test -p lumen
+    sync` 135/135; `db::` 147/147 (one unrelated documented parallel-run flake on first pass,
+    green single-run — LUM-0111); `cargo fmt --check` clean.
 - 2026-07-20 — Split from LUM-0086 during implementation. Deferred as P3: non-meeting tombstones are
   low-volume, and the meeting subtree (LUM-0086) captures the storage-growth risk the parent design
   (phase 6) was primarily concerned with.

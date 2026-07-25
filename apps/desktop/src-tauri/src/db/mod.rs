@@ -4954,6 +4954,14 @@ impl DbHandle {
             params![meeting_id],
         )?;
         conn.execute(
+            "DELETE FROM private_notes_document WHERE meeting_id = ?1",
+            params![meeting_id],
+        )?;
+        conn.execute(
+            "DELETE FROM export_log WHERE meeting_id = ?1",
+            params![meeting_id],
+        )?;
+        conn.execute(
             "DELETE FROM sync_conflict WHERE meeting_id = ?1",
             params![meeting_id],
         )?;
@@ -11364,6 +11372,107 @@ mod overlapping_schema_migration_tests {
             .unwrap()
         };
         assert_eq!(after, 0);
+    }
+
+    /// LUM-0116 regression: `private_notes_document` and `export_log` were missing
+    /// from the hard-delete sweep, so "empty trash" left the private-notes blob
+    /// and export records behind (FKs are OFF during the purge — nothing cascades).
+    #[test]
+    fn permanent_delete_removes_private_notes_document_and_export_log() {
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m-notes-purge").unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO private_notes_document \
+                 (meeting_id, content, content_size, note_count, updated_at, created_at) \
+                 VALUES ('m-notes-purge', X'00', 1, 0, 1, 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO export_log (id, meeting_id, kind, format, output_path, created_at) \
+                 VALUES ('e1', 'm-notes-purge', 'transcript', 'txt', '/tmp/x.txt', 1)",
+                [],
+            )
+            .unwrap();
+        }
+        db.permanently_delete_meeting("m-notes-purge").unwrap();
+        let (notes, exports): (i64, i64) = {
+            let conn = db.conn.lock().unwrap();
+            (
+                conn.query_row(
+                    "SELECT COUNT(*) FROM private_notes_document WHERE meeting_id = 'm-notes-purge'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap(),
+                conn.query_row(
+                    "SELECT COUNT(*) FROM export_log WHERE meeting_id = 'm-notes-purge'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap(),
+            )
+        };
+        assert_eq!(
+            notes, 0,
+            "private_notes_document row must not survive permanent delete"
+        );
+        assert_eq!(
+            exports, 0,
+            "export_log rows must not survive permanent delete"
+        );
+    }
+
+    /// Schema-drift tripwire (LUM-0116): FKs are OFF during the hard-delete purge,
+    /// so every meeting-scoped table needs an explicit DELETE in
+    /// `hard_delete_meeting_in_conn`. A new `meeting_id`/`summary_id` table must be
+    /// added BOTH there and to this expected list — this is exactly how
+    /// `private_notes_document` and `export_log` previously leaked.
+    #[test]
+    fn every_meeting_scoped_local_table_is_covered_by_the_hard_delete() {
+        let mut meeting_scoped = Vec::new();
+        let mut summary_scoped = Vec::new();
+        for block in super::SCHEMA.split("CREATE TABLE IF NOT EXISTS ").skip(1) {
+            let name = block.split('(').next().unwrap_or("").trim();
+            let body = block.split(");").next().unwrap_or("");
+            let has_col = |col: &str| {
+                body.lines()
+                    .map(str::trim)
+                    .any(|line| line.starts_with(col) && line.len() > col.len())
+            };
+            if has_col("meeting_id") && name != "meeting" {
+                meeting_scoped.push(name.to_string());
+            }
+            if has_col("summary_id") {
+                summary_scoped.push(name.to_string());
+            }
+        }
+        meeting_scoped.sort();
+        summary_scoped.sort();
+        assert_eq!(
+            meeting_scoped,
+            vec![
+                "export_log",
+                "private_note",
+                "private_notes_document",
+                "recording",
+                "session_chat_message",
+                "speaker",
+                "summary",
+                "sync_conflict",
+                "transcript_document",
+                "transcript_segment",
+            ],
+            "a meeting-scoped table was added or removed — update hard_delete_meeting_in_conn AND this list"
+        );
+        assert_eq!(
+            summary_scoped,
+            vec!["summary_action_item", "summary_section", "summary_timestamp"],
+            "a summary-scoped table was added or removed — update hard_delete_meeting_in_conn AND this list"
+        );
     }
 
     #[test]
