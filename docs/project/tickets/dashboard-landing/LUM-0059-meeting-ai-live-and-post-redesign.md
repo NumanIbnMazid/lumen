@@ -72,3 +72,11 @@ engineering-advanced-skills:rag-architect for retrieval/grounding design; senior
   A legs (next iteration):** `ask_across_meetings` IPC command + prompt build (snippets-only
   egress), extended evidence guard, Library scope-switcher UI, `ai_chat` usage kind + margin cap;
   then Stage B recall@k gate and the Gap 2 latency harness.
+- 2026-07-26 — **Stage A leg 2 landed** (`cross_meeting_chat.rs`): snippets-only prompt (numbered
+  `[S<n>]` blocks, fence-injection neutralized) + tagged-citation evidence guard — every factual
+  unit must end `[S<n> MM:SS(-MM:SS)]` with the timestamp inside that snippet's span (bare
+  `[MM:SS]` rejected as cross-meeting-ambiguous); exact abstention "Not found in your meetings.";
+  wrapped-citation tolerance mirrors the per-session guard. Shared unit-splitter refactored out of
+  `session_chat_ai` (pure refactor, 12/12 chat tests green). 6 new tests; full Rust 675/675.
+  **Remaining:** `ask_across_meetings` IPC command wiring the retrieval→prompt→proxy→guard chain,
+  Library scope-switcher UI, `ai_chat` metering, latency harness, Stage B recall@k gate.

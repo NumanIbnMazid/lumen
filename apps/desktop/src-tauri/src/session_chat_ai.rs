@@ -357,7 +357,7 @@ pub fn send_chat(
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn parse_timestamp_s(stamp: &str) -> Option<u64> {
+pub(crate) fn parse_timestamp_s(stamp: &str) -> Option<u64> {
     let parts: Vec<u64> = stamp
         .trim()
         .split(':')
@@ -454,20 +454,22 @@ fn is_markdown_list_item(line: &str) -> bool {
     matches!(line.get(digit_count..), Some(rest) if rest.starts_with(". ") || rest.starts_with(") "))
 }
 
-fn every_factual_unit_has_evidence(answer: &str, source_max_s: Option<u64>) -> bool {
-    fn is_scaffolding(unit: &str) -> bool {
-        let trimmed = unit.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        trimmed.starts_with('#')
-            || matches!(lower.as_str(), "best" | "thanks" | "regards" | "thank you")
-            || ((lower.starts_with("hi ")
-                || lower.starts_with("hello ")
-                || lower.starts_with("dear "))
-                && !trimmed.contains('.')
-                && !trimmed.contains(';')
-                && trimmed.lines().count() == 1)
-    }
+/// Non-factual scaffolding (headings, greetings, sign-offs) exempt from the
+/// citation rule. Shared with the cross-meeting guard (LUM-0059).
+pub(crate) fn is_scaffolding_unit(unit: &str) -> bool {
+    let trimmed = unit.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    trimmed.starts_with('#')
+        || matches!(lower.as_str(), "best" | "thanks" | "regards" | "thank you")
+        || ((lower.starts_with("hi ") || lower.starts_with("hello ") || lower.starts_with("dear "))
+            && !trimmed.contains('.')
+            && !trimmed.contains(';')
+            && trimmed.lines().count() == 1)
+}
 
+/// Splits an answer into factual units (paragraphs, list items, headings).
+/// Shared with the cross-meeting guard (LUM-0059).
+pub(crate) fn factual_units(answer: &str) -> Vec<String> {
     let mut units: Vec<String> = Vec::new();
     let mut paragraph = String::new();
     let mut list_item = String::new();
@@ -510,8 +512,12 @@ fn every_factual_unit_has_evidence(answer: &str, source_max_s: Option<u64>) -> b
     flush_paragraph(&mut paragraph, &mut units);
 
     units
+}
+
+fn every_factual_unit_has_evidence(answer: &str, source_max_s: Option<u64>) -> bool {
+    factual_units(answer)
         .iter()
-        .all(|unit| is_scaffolding(unit) || unit_ends_with_valid_citation(unit, source_max_s))
+        .all(|unit| is_scaffolding_unit(unit) || unit_ends_with_valid_citation(unit, source_max_s))
 }
 
 fn assistant_reply_has_evidence(answer: &str, source_max_s: Option<u64>) -> bool {
