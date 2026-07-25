@@ -1,6 +1,6 @@
 # LUM-0059 — Meeting AI: live in-meeting Q&A + post-meeting chat, redesigned
 
-**Status:** In Review
+**Status:** In Progress
 **Track:** dashboard-landing
 **Priority:** P1
 **Owner:** Unassigned
@@ -62,3 +62,5 @@ engineering-advanced-skills:rag-architect for retrieval/grounding design; senior
   gate), snippets-only egress, `[Meeting · MM:SS]` deep-link citations; Gap 2 live latency budget
   (p90 ≤ 6 s) measured via the LUM-0094 harness; Gap 3 `ai_chat` metering kind + billing-core
   margin cap on retrieved context. Non-goal (no autonomous actions) unchanged.
+
+- 2026-07-25 — **Owner: "Go ahead." → In Progress.** Implementing the gap spec: Stage A cross-meeting Q&A (FTS retrieval, snippets-only egress, guard extension), `ai_chat` metering, latency-gate harness extension to follow.

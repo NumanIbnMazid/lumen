@@ -1,6 +1,6 @@
 # LUM-0046 — CRM, webhook, and export automation packs
 
-**Status:** In Review  
+**Status:** Done
 **Track:** dashboard-landing  
 **Priority:** P2  
 **Owner:** Unassigned  
@@ -84,3 +84,5 @@ TBD by implementation plan. Update `packages/shared-contracts` first if cloud da
   (zero-credential), W3 CRM packs (Slack + Notion first) each individually owner-gated for
   credentials/vendor review. Rejected: cloud automation middleman default, sales-persona default
   UX. No API/billing/contract change in W1/W2.
+
+- 2026-07-25 — **Owner reviewed → Done.** Delivered via PR #152 (merged `3424542`).
