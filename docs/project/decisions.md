@@ -114,3 +114,21 @@ plumbed, so phase F ships something real with zero new backend/schema (keeping t
 and low-risk). The setting is cost-adjacent (batch transcription can incur Speechmatics cost), so the
 card preserves the existing cost caveat and the loop does NOT flip it — it's a user-operated control,
 default off. Templates/Integrations remain sign-posted for their own tickets. Commit 653976b.
+
+- 2026-07-26 **LUM-0119 fixtures/CI** (delegated decision, CEO+eng review): commit derived
+  LibriSpeech excerpts (~5 MB, CC BY 4.0 + ATTRIBUTION) under `fixtures/audio/librispeech/`;
+  VoxConverse stays manifest+fetch (RTTM committed, audio never). Harness runs in a scheduled +
+  dispatch CI lane with cached token-free sherpa-onnx model downloads; the same
+  `scripts/speaker-harness.sh` doubles as the release-checklist gate. Supersedes the local-only
+  `--ignored` status quo.
+- 2026-07-26 **LUM-0087 sync-flag defaults** (delegated decision, eng+CEO review): flip default-ON
+  pre-launch — composite cursor for all tables, OCC guard for the loop-safe `voice_profile` pair
+  (remaining LUM-0083 tables default-ON as they land). Env vars become kill-switches/scoping
+  overrides. The 30-day soak clock starts at the flip on the owner install. Supersedes
+  wait-for-prod-soak, which structurally could never start while defaults were OFF.
+- 2026-07-26 **Voiceprint cloud sync LUM-0057/0078/0079** (delegated decision, CSO/GDPR+CEO review):
+  PROCEED-BEHIND-CONSENT per the existing D1 GO-WITH-CONDITIONS
+  (`docs/project/redesign/gdpr-voiceprint-sync-d1-2026-07-11.md`). C1 self-voiceprint-only scope,
+  C2 keychain DEK, C3 versioned consent record with D1 §2 copy verbatim are BUILD requirements;
+  C4 (Turso DPA/region/RoPA) + C5 (full DPIA) are GA launch blockers, not build blockers. Parked
+  status lifted.
