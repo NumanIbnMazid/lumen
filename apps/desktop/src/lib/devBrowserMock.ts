@@ -767,6 +767,25 @@ function mockInvoke(cmd: string, args?: unknown): Promise<unknown> {
   // Acoustic diagnostics: idle in the browser (no live recording).
   if (cmd === 'get_acoustic_diagnostics') return Promise.resolve(null);
 
+  // LUM-0059 design-QA: canned grounded cross-meeting answer so the Ask flow
+  // is exercisable in the browser (snippets reference the mock library).
+  if (cmd === 'ask_across_meetings') {
+    return Promise.resolve({
+      reply:
+        '- The Liquid Glass appearance work ships this release. [S1 04:12]\n- Daybreak muted text now clears the WCAG AA floor. [S1 04:30-04:55]',
+      snippets: [
+        {
+          meeting_id: 'mock-1',
+          meeting_title: 'Weekly product sync',
+          meeting_created_at: Date.now() - 86_400_000,
+          start_ms: 240_000,
+          end_ms: 300_000,
+          text: 'liquid glass appearance ships this release; daybreak muted text clears WCAG AA',
+        },
+      ],
+    });
+  }
+
   // Anything else that yields a collection → empty; scalars → null. Pages
   // then render their empty states rather than crashing on undefined.
   if (/^(list_|get_.*(s|list)$)|sessions|meetings|voices|profiles|templates/.test(cmd)) {

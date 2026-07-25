@@ -80,3 +80,15 @@ engineering-advanced-skills:rag-architect for retrieval/grounding design; senior
   `session_chat_ai` (pure refactor, 12/12 chat tests green). 6 new tests; full Rust 675/675.
   **Remaining:** `ask_across_meetings` IPC command wiring the retrieval→prompt→proxy→guard chain,
   Library scope-switcher UI, `ai_chat` metering, latency harness, Stage B recall@k gate.
+- 2026-07-26 — **Stage A leg 4 landed: "Ask your meetings" UI.** `LibraryAskPanel` on the Meetings
+  page (entry button → panel), `crossMeetingCitations.ts` (parse/linkify `[S<n> MM:SS]` → safe
+  `#lumen-xm-…` hrefs; out-of-range tags stay plain text), sanitizer allowlist extended for the new
+  href class, citation click deep-links `/sessions/<id>?t=<ms>`. **Browser-verified end-to-end**
+  (dev mock mode): panel opens, grounded chip renders, citations clickable, deep-link navigates to
+  the cited meeting+moment. Live verification also CAUGHT+FIXED a real crash: the dev mock returned
+  `null` for the unknown command and `answer.reply` took down the page via the error boundary —
+  panel now validates the IPC payload shape (regression-tested) and the mock serves a canned
+  grounded answer for design QA. Desktop Vitest 816/817, tsc + Biome clean.
+  **Remaining:** `ai_chat` metering (Gap 3), latency harness (Gap 2), Stage B recall@k,
+  session-page `?t=` scroll-to-moment (currently lands on the meeting; jump uses existing recap
+  navigation next).
