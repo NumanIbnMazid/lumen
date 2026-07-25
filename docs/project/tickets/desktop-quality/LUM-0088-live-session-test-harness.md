@@ -206,3 +206,10 @@ relay reconnect / uplink stall. Split the harness accordingly:
   captions resume ⇒ clean stop. Runs in 0.7 s in the normal suite — the long-stall/reconnect
   class is no longer invisible to CI. Closes LUM-0121's socket-drop AC. Remaining here:
   scripted A/B scorer, multilingual native rerun, Windows/Linux native smoke.
+- 2026-07-26 — **Scripted A/B scorer landed** (`apps/api/scripts/live-stt-score.mjs`,
+  `npm run live:score -- <report.json>…`): purely offline — consumes `live:probe --out` report
+  JSONs (any mix of vendors/runs) and emits a side-by-side WER + first-partial/first-final/
+  completion + lag-p50/p90 table with independent accuracy/latency verdict lines; failed runs
+  never win a verdict. 5 tests; exercised end-to-end on sample reports. Credentialed probe runs
+  remain owner-triggered. Remaining here (machine/owner-gated): multilingual native rerun,
+  Windows/Linux native smoke.
