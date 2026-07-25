@@ -36,3 +36,12 @@ marked as needing a deliberate go/no-go rather than a silent auto-cutover.
 - [ ] `cargo test -p lumen sync` full suite green.
 - [ ] Explicit go/no-go note recorded in this ticket before the removal PR merges (per the design
       doc's review report — this is the one phase that isn't a pure flag-flip rollback).
+
+## Notes / updates
+- 2026-07-26 — **Delegated decision (eng+CEO review, recorded in `docs/project/decisions.md`):**
+  defaults flipped ON pre-launch — composite cursor for ALL tables, OCC guard for the loop-safe
+  `voice_profile` pair (remaining LUM-0083 tables default-ON as their guarded push lands). Env vars
+  are now kill-switches/scoping overrides (empty value = all off = rollback). **Soak clock started
+  2026-07-26** on the owner install. Gate re-worded: 30 days default-ON, no kill-switch activation,
+  no pathological conflict-ledger rows → then this cleanup proceeds. Note: LUM-0083 still owes the
+  guarded push for 8 tables; the removal diff waits for that regardless.
