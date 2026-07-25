@@ -583,6 +583,17 @@ CREATE TABLE IF NOT EXISTS voiceprint_sync_consent (
 );
 CREATE INDEX IF NOT EXISTS idx_voiceprint_consent_user
     ON voiceprint_sync_consent(user_id, granted_at DESC);
+
+-- Durable remote-wipe outbox (LUM-0122): a consent withdrawal MUST erase the
+-- cloud ciphertext + escrow even if the device is offline at withdrawal time.
+-- Rows stay pending until the remote wipe is acknowledged; the push tick
+-- retries them every tick. Device-local, never synced.
+CREATE TABLE IF NOT EXISTS voiceprint_wipe_outbox (
+    id            TEXT PRIMARY KEY,
+    user_id       TEXT NOT NULL,
+    requested_at  INTEGER NOT NULL,
+    completed_at  INTEGER
+);
 ";
 
 /// Back up a legacy SQLite file (different `user_version` than the target)
@@ -9506,6 +9517,58 @@ impl DbHandle {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Enqueues a durable remote-wipe intent (LUM-0122). Survives restarts and
+    /// offline periods; the push tick retries until acknowledged.
+    pub fn enqueue_voiceprint_wipe(&self, user_id: &str) -> Result<String, DbError> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO voiceprint_wipe_outbox (id, user_id, requested_at) VALUES (?1, ?2, ?3)",
+            params![id, user_id, now_ms()],
+        )?;
+        Ok(id)
+    }
+
+    /// All wipe intents not yet acknowledged by the remote.
+    pub fn pending_voiceprint_wipes(&self) -> Result<Vec<(String, String)>, DbError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT id, user_id FROM voiceprint_wipe_outbox \
+             WHERE completed_at IS NULL ORDER BY requested_at ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Marks a wipe intent acknowledged (kept as an audit row, like consent).
+    pub fn complete_voiceprint_wipe(&self, wipe_id: &str) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "UPDATE voiceprint_wipe_outbox SET completed_at = ?1 WHERE id = ?2",
+            params![now_ms(), wipe_id],
+        )?;
+        Ok(())
+    }
+
+    /// Clears every local voiceprint ciphertext + merge hash (LUM-0122): after
+    /// withdrawal nothing sealed remains at rest on this device, and nothing
+    /// is left for a future push to resurrect. Plaintext embeddings stay —
+    /// they are device-local recognition state, never synced, and D1 scopes
+    /// withdrawal to the CLOUD copy.
+    pub fn clear_local_voiceprint_ciphertext(&self) -> Result<usize, DbError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let n = conn.execute(
+            "UPDATE voice_profile SET encrypted_acoustic_embedding = NULL, dek_key_id = NULL, \
+             merged_ciphertext_sha256 = NULL \
+             WHERE encrypted_acoustic_embedding IS NOT NULL OR dek_key_id IS NOT NULL \
+                OR merged_ciphertext_sha256 IS NOT NULL",
+            [],
+        )?;
+        Ok(n)
     }
 
     /// D1 condition C1, enforced at the data layer: the ONLY voice profile id

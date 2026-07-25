@@ -811,6 +811,13 @@ async fn maybe_reconcile_after_empty_remote(
         .map_err(|e| format!("libsql connect: {e}"))?;
 
     let user_id = super::cloud_sync_actor_user_id();
+
+    // LUM-0122: consent-withdrawal wipes run FIRST, before any push work — the
+    // Art. 17 erasure outranks new uploads, and a failure only leaves the
+    // intent pending for the next tick.
+    if let Err(e) = super::voiceprint_wipe::process_pending_wipes(db, &remote_conn).await {
+        log::warn!("voiceprint wipe processing: {e}");
+    }
     let remote_meetings =
         super::turso::count_remote_active_meetings(&remote_conn, &user_id).await?;
     let remote_meetings_any =

@@ -682,6 +682,38 @@ async fn upsert_voice_profile_remote_inner(
     }
 }
 
+/// LUM-0122: the consent-withdrawal remote wipe. Scoped by user_id (the data
+/// plane's isolation model): every one of the user's rows loses its ciphertext
+/// columns, honouring the pinned consent promise "delete the cloud copy".
+const VOICE_PROFILE_WIPE_CIPHERTEXT_SQL: &str =
+    "UPDATE voice_profile SET encrypted_acoustic_embedding = NULL, dek_key_id = NULL, \
+     acoustic_embedding_model = NULL \
+     WHERE user_id = ?1 AND (encrypted_acoustic_embedding IS NOT NULL OR dek_key_id IS NOT NULL)";
+const VOICEPRINT_ESCROW_DELETE_SQL: &str = "DELETE FROM voiceprint_key_escrow WHERE user_id = ?1";
+
+/// Executes both halves of the Art. 17 wipe (ciphertext columns + escrow row)
+/// for `user_id`. Caller marks the outbox row complete only on Ok.
+pub async fn wipe_voiceprint_remote(
+    conn: &libsql::Connection,
+    user_id: &str,
+) -> Result<(), String> {
+    remote_execute(
+        "voiceprint wipe ciphertext",
+        conn,
+        VOICE_PROFILE_WIPE_CIPHERTEXT_SQL,
+        libsql::params![user_id.to_string()],
+    )
+    .await?;
+    remote_execute(
+        "voiceprint wipe escrow",
+        conn,
+        VOICEPRINT_ESCROW_DELETE_SQL,
+        libsql::params![user_id.to_string()],
+    )
+    .await?;
+    Ok(())
+}
+
 /// LUM-0078: writes the sealed voiceprint envelope for ONE profile — called by
 /// the push tick strictly for the `voiceprint_egress_scope` profile, after the
 /// base row upsert. Never called with `None` fields: absence of ciphertext
@@ -3277,9 +3309,10 @@ mod orphan_scan_tests {
 #[cfg(test)]
 mod occ_guard_tests {
     use super::{
-        occ_guard_table_in_allowlist, VOICE_PROFILE_CIPHERTEXT_UPDATE_SQL,
-        VOICE_PROFILE_IDENT_OCC_INSERT_SQL, VOICE_PROFILE_IDENT_OCC_UPDATE_SQL,
-        VOICE_PROFILE_OCC_INSERT_SQL, VOICE_PROFILE_OCC_UPDATE_SQL,
+        occ_guard_table_in_allowlist, VOICEPRINT_ESCROW_DELETE_SQL,
+        VOICE_PROFILE_CIPHERTEXT_UPDATE_SQL, VOICE_PROFILE_IDENT_OCC_INSERT_SQL,
+        VOICE_PROFILE_IDENT_OCC_UPDATE_SQL, VOICE_PROFILE_OCC_INSERT_SQL,
+        VOICE_PROFILE_OCC_UPDATE_SQL, VOICE_PROFILE_WIPE_CIPHERTEXT_SQL,
     };
     use crate::sync::UpsertOutcome;
     use rusqlite::{params, Connection};
@@ -3405,6 +3438,59 @@ mod occ_guard_tests {
             .unwrap();
         assert_eq!(blob.as_deref(), Some(&[7u8, 7, 7][..]));
         assert_eq!(dek.as_deref(), Some("dek-1"));
+    }
+
+    /// LUM-0122: the wipe statements clear ONLY the target user's ciphertext
+    /// (and the escrow row), leaving other users' rows and non-biometric
+    /// columns untouched.
+    #[test]
+    fn withdrawal_wipe_clears_only_the_users_ciphertext_and_escrow() {
+        let conn = profile_conn();
+        conn.execute_batch(
+            "ALTER TABLE voice_profile ADD COLUMN encrypted_acoustic_embedding BLOB; \
+             ALTER TABLE voice_profile ADD COLUMN dek_key_id TEXT; \
+             ALTER TABLE voice_profile ADD COLUMN acoustic_embedding_model TEXT; \
+             CREATE TABLE voiceprint_key_escrow (user_id TEXT PRIMARY KEY, escrow_blob BLOB NOT NULL, \
+               dek_key_id TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER, \
+               deleted_at INTEGER, row_version INTEGER NOT NULL DEFAULT 1); \
+             INSERT INTO voice_profile (id, name, created_at, user_id, row_version, \
+               encrypted_acoustic_embedding, dek_key_id, acoustic_embedding_model) \
+               VALUES ('p1', 'Me', 1, 'u1', 1, x'0102', 'dek-1', 'resnet34-lm'); \
+             INSERT INTO voice_profile (id, name, created_at, user_id, row_version, \
+               encrypted_acoustic_embedding, dek_key_id, acoustic_embedding_model) \
+               VALUES ('p2', 'Other', 1, 'u2', 1, x'0304', 'dek-2', 'resnet34-lm'); \
+             INSERT INTO voiceprint_key_escrow (user_id, escrow_blob, dek_key_id, created_at) \
+               VALUES ('u1', x'AA', 'dek-1', 1), ('u2', x'BB', 'dek-2', 1);",
+        )
+        .unwrap();
+        conn.execute(VOICE_PROFILE_WIPE_CIPHERTEXT_SQL, params!["u1"])
+            .unwrap();
+        conn.execute(VOICEPRINT_ESCROW_DELETE_SQL, params!["u1"])
+            .unwrap();
+
+        let (p1_blob, p1_name): (Option<Vec<u8>>, String) = conn
+            .query_row(
+                "SELECT encrypted_acoustic_embedding, name FROM voice_profile WHERE id='p1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(p1_blob.is_none(), "u1 ciphertext wiped");
+        assert_eq!(p1_name, "Me", "non-biometric columns untouched");
+        let p2_blob: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT encrypted_acoustic_embedding FROM voice_profile WHERE id='p2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(p2_blob.is_some(), "another user's ciphertext untouched");
+        let escrows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM voiceprint_key_escrow", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(escrows, 1, "only u1's escrow deleted");
     }
 
     fn profile_conn() -> Connection {
