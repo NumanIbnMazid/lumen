@@ -325,3 +325,31 @@ pub fn reconcile_local_library_cloud_push(db: State<'_, Arc<DbHandle>>) -> Resul
     db.reconcile_local_library_cloud_push_queue()
         .map_err(|e| format!("reconcile cloud push queue: {e}"))
 }
+
+#[cfg(test)]
+mod tests {
+    // LUM-0023 (owner-commissioned): hermetic coverage for the sync-status
+    // command layer. Only the env-free path is exercised here — the
+    // env-mutating paths (replay isolation, URL cache reload) belong to the
+    // serialized-env suite once LUM-0111's isolation work lands, so these
+    // tests can never contribute to the documented parallel-run flake class.
+    use super::build_status_summary;
+    use crate::db::DbHandle;
+    use crate::sync::{AuthHealth, QueueHealth, RemoteHealth, SyncUserStatus};
+
+    #[test]
+    fn unconfigured_url_reports_fully_disabled_and_calm() {
+        let db = DbHandle::open_in_memory().expect("db");
+        let summary = build_status_summary(&db, false).expect("summary");
+        assert_eq!(summary.status, SyncUserStatus::Disabled);
+        assert_eq!(summary.auth_health, AuthHealth::Disabled);
+        assert_eq!(summary.remote_health, RemoteHealth::Disabled);
+        assert_eq!(summary.queue_health, QueueHealth::Clean);
+        assert_eq!(summary.pending_changes, 0);
+        assert_eq!(summary.conflict_count, 0);
+        assert!(!summary.signed_in);
+        // No scary copy for a deliberately-unconfigured install.
+        assert!(summary.message.is_none());
+        assert!(summary.recent_push_failures.is_empty());
+    }
+}
