@@ -569,6 +569,9 @@ mod tests {
             updated_at: Some(10),
             deleted_at,
             row_version: rv,
+            encrypted_acoustic_embedding: None,
+            dek_key_id: None,
+            acoustic_embedding_model: None,
         }
     }
 
