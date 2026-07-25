@@ -1,6 +1,6 @@
 # LUM-0059 — Meeting AI: live in-meeting Q&A + post-meeting chat, redesigned
 
-**Status:** In Review
+**Status:** Done
 **Track:** dashboard-landing
 **Priority:** P1
 **Owner:** Unassigned
@@ -127,3 +127,5 @@ engineering-advanced-skills:rag-architect for retrieval/grounding design; senior
   landing → `chat.cross_meeting.complete` metering + margin ceiling test → ask-latency
   instrumentation → recall@k baseline gate. **Owner checklist:** live p90 ≤ 6 s via LUM-0094
   (`grep ai-latency`), and PR #154 review/merge.
+
+- 2026-07-26 — **Done.** Owner merged PR #154 (`5ece8e0`). Live p90 check + embedding-stage gate remain recorded above as owner/future items.
