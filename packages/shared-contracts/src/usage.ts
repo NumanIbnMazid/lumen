@@ -14,6 +14,7 @@ export const USAGE_EVENT_KINDS = [
   'stt.batch.complete',
   'recap.complete',
   'chat.complete',
+  'chat.cross_meeting.complete',
 ] as const;
 export const UsageEventKind = z.enum(USAGE_EVENT_KINDS);
 export type UsageEventKind = z.infer<typeof UsageEventKind>;

@@ -221,6 +221,7 @@ CITATION CHECK:
 // Public API
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 pub struct ChatTurn {
     pub role: String,
     pub content: String,
@@ -353,11 +354,103 @@ pub fn send_chat(
     Ok(guard_assistant_reply(repaired, source_max_s))
 }
 
+/// One grounded provider round-trip (managed proxy → metered as `chat`, or the
+/// local BYO-key gateway), returning the raw reply. Shared by the single-session
+/// assistant's building blocks and the cross-meeting path (LUM-0059) so provider
+/// selection, sign-in gating, and key/model validation live in exactly one place.
+/// Callers apply their own evidence guard. `meeting_id` is the managed-proxy
+/// attribution tag (cost is metered against the caller's account).
+/// Managed-proxy metering channel for a raw chat completion.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum ChatMeteringOp {
+    /// Per-session assistant → `chat.complete`.
+    Session,
+    /// Cross-meeting ask → `chat.cross_meeting.complete` (LUM-0059 Gap 3).
+    CrossMeeting,
+}
+
+pub(crate) fn complete_chat_raw(
+    settings: &Settings,
+    meeting_id: &str,
+    system_content: &str,
+    history: &[ChatTurn],
+    user_message: &str,
+) -> Result<String, String> {
+    complete_chat_raw_with_op(
+        settings,
+        meeting_id,
+        system_content,
+        history,
+        user_message,
+        ChatMeteringOp::Session,
+    )
+}
+
+pub(crate) fn complete_chat_raw_with_op(
+    settings: &Settings,
+    meeting_id: &str,
+    system_content: &str,
+    history: &[ChatTurn],
+    user_message: &str,
+    op: ChatMeteringOp,
+) -> Result<String, String> {
+    if crate::cloud::api_client::is_managed_mode() {
+        let mut proxy_msgs: Vec<(&str, &str)> = vec![("system", system_content)];
+        for turn in history {
+            proxy_msgs.push((turn.role.as_str(), turn.content.as_str()));
+        }
+        proxy_msgs.push(("user", user_message));
+        return match op {
+            ChatMeteringOp::Session => {
+                crate::cloud::api_client::proxy_chat(meeting_id, &proxy_msgs)
+            }
+            ChatMeteringOp::CrossMeeting => {
+                crate::cloud::api_client::proxy_chat_cross(meeting_id, &proxy_msgs)
+            }
+        };
+    }
+    if crate::cloud::api_client::cloud_platform_configured()
+        || crate::cloud::api_client::managed_release_build()
+    {
+        return Err(crate::cloud::api_client::managed_sign_in_required_message());
+    }
+
+    let api_key = settings
+        .assembly_ai_api_key
+        .as_deref()
+        .filter(|k| !k.trim().is_empty())
+        .ok_or_else(|| {
+            "Add your AssemblyAI API key in Settings → Transcription to use the AI Assistant."
+                .to_string()
+        })?;
+    let model = settings.chat_model.trim().to_string();
+    if model.is_empty() {
+        return Err("Chat model is not configured. Check Settings → Recap → AI Assistant.".into());
+    }
+
+    let mut messages: Vec<ChatMessageBody> = vec![ChatMessageBody {
+        role: "system".into(),
+        content: system_content.to_string(),
+    }];
+    for turn in history {
+        messages.push(ChatMessageBody {
+            role: turn.role.clone(),
+            content: turn.content.clone(),
+        });
+    }
+    messages.push(ChatMessageBody {
+        role: "user".into(),
+        content: user_message.to_string(),
+    });
+    let region = settings.assembly_ai_llm_gateway_region.as_str();
+    request_local_chat(&api_key, region, &model, &messages)
+}
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn parse_timestamp_s(stamp: &str) -> Option<u64> {
+pub(crate) fn parse_timestamp_s(stamp: &str) -> Option<u64> {
     let parts: Vec<u64> = stamp
         .trim()
         .split(':')
@@ -454,20 +547,22 @@ fn is_markdown_list_item(line: &str) -> bool {
     matches!(line.get(digit_count..), Some(rest) if rest.starts_with(". ") || rest.starts_with(") "))
 }
 
-fn every_factual_unit_has_evidence(answer: &str, source_max_s: Option<u64>) -> bool {
-    fn is_scaffolding(unit: &str) -> bool {
-        let trimmed = unit.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        trimmed.starts_with('#')
-            || matches!(lower.as_str(), "best" | "thanks" | "regards" | "thank you")
-            || ((lower.starts_with("hi ")
-                || lower.starts_with("hello ")
-                || lower.starts_with("dear "))
-                && !trimmed.contains('.')
-                && !trimmed.contains(';')
-                && trimmed.lines().count() == 1)
-    }
+/// Non-factual scaffolding (headings, greetings, sign-offs) exempt from the
+/// citation rule. Shared with the cross-meeting guard (LUM-0059).
+pub(crate) fn is_scaffolding_unit(unit: &str) -> bool {
+    let trimmed = unit.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    trimmed.starts_with('#')
+        || matches!(lower.as_str(), "best" | "thanks" | "regards" | "thank you")
+        || ((lower.starts_with("hi ") || lower.starts_with("hello ") || lower.starts_with("dear "))
+            && !trimmed.contains('.')
+            && !trimmed.contains(';')
+            && trimmed.lines().count() == 1)
+}
 
+/// Splits an answer into factual units (paragraphs, list items, headings).
+/// Shared with the cross-meeting guard (LUM-0059).
+pub(crate) fn factual_units(answer: &str) -> Vec<String> {
     let mut units: Vec<String> = Vec::new();
     let mut paragraph = String::new();
     let mut list_item = String::new();
@@ -510,8 +605,12 @@ fn every_factual_unit_has_evidence(answer: &str, source_max_s: Option<u64>) -> b
     flush_paragraph(&mut paragraph, &mut units);
 
     units
+}
+
+fn every_factual_unit_has_evidence(answer: &str, source_max_s: Option<u64>) -> bool {
+    factual_units(answer)
         .iter()
-        .all(|unit| is_scaffolding(unit) || unit_ends_with_valid_citation(unit, source_max_s))
+        .all(|unit| is_scaffolding_unit(unit) || unit_ends_with_valid_citation(unit, source_max_s))
 }
 
 fn assistant_reply_has_evidence(answer: &str, source_max_s: Option<u64>) -> bool {

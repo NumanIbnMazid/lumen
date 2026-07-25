@@ -1,10 +1,13 @@
 // Prevents a console window from appearing on Windows in release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ai_latency;
 mod assemblyai_gateway_recap;
 mod audio;
 mod batch_transcript_persist;
 mod cloud;
+mod cross_meeting_chat;
+mod cross_meeting_search;
 mod crypto;
 mod db;
 mod export;
@@ -45,7 +48,8 @@ use ipc::cloud_sync::{
 };
 use ipc::diagnostics::{get_diagnostic_info, open_external_url, reveal_log_folder};
 use ipc::session_chat::{
-    cancel_chat_response, clear_chat_messages, list_chat_messages, send_chat_message,
+    ask_across_meetings, cancel_chat_response, clear_chat_messages, list_chat_messages,
+    send_chat_message,
 };
 use ipc::sync_queue::peek_sync_queue;
 use ipc::{
@@ -569,6 +573,7 @@ fn main() {
             // AI assistant chat (brief 0020)
             list_chat_messages,
             send_chat_message,
+            ask_across_meetings,
             cancel_chat_response,
             clear_chat_messages,
             // export (brief 0021)

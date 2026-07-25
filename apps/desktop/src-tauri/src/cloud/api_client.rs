@@ -541,6 +541,12 @@ pub fn proxy_chat(meeting_id: &str, messages: &[(&str, &str)]) -> Result<String,
     proxy_llm("chat", meeting_id, messages)
 }
 
+/// Cross-meeting ask (LUM-0059): same chat pipeline server-side, but metered as
+/// `chat.cross_meeting.complete` so retrieval-heavy context is margin-visible.
+pub fn proxy_chat_cross(meeting_id: &str, messages: &[(&str, &str)]) -> Result<String, String> {
+    proxy_llm("chat-cross", meeting_id, messages)
+}
+
 pub fn build_status(now_ms: i64) -> CloudStatusPayload {
     let managed = is_managed_mode();
     let entitlement = super::entitlements::cached_entitlement_payload()
