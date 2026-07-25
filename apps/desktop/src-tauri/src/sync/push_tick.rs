@@ -1148,7 +1148,77 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
         };
 
         match super::turso::upsert_summary_custom_template_remote(&remote_conn, &snap).await {
-            Ok(()) => succeeded.push((summary_custom_template_table.to_string(), snap.id.clone())),
+            Ok(super::UpsertOutcome::Applied) => {
+                succeeded.push((summary_custom_template_table.to_string(), snap.id.clone()))
+            }
+            Ok(super::UpsertOutcome::Conflict) => {
+                // LUM-0083/0084: guard ON and remote is newer. Converged → ack
+                // (loop broken); genuinely divergent → record a sync_conflict
+                // for LUM-0085 and ack (remote is the current winner; the pull
+                // path applies it locally). Only a failed fetch retries.
+                let remote = super::turso::fetch_summary_custom_template_by_id_remote(
+                    &remote_conn,
+                    &snap.id,
+                )
+                .await
+                .ok()
+                .flatten();
+                match remote {
+                    Some(r)
+                        if super::conflict::summary_custom_template_synced_fields_equal(
+                            &snap, &r,
+                        ) =>
+                    {
+                        log::info!(
+                            "cloud sync push summary_custom_template {}: converged with remote (v{}); clearing pending",
+                            snap.id,
+                            r.row_version
+                        );
+                        succeeded
+                            .push((summary_custom_template_table.to_string(), snap.id.clone()));
+                    }
+                    Some(r) => {
+                        log::warn!(
+                            "cloud sync push summary_custom_template {}: OCC conflict recorded (local v{} vs remote v{})",
+                            snap.id,
+                            snap.row_version,
+                            r.row_version
+                        );
+                        let dbf = db.clone();
+                        let (local_row, remote_row) = (snap.clone(), r.clone());
+                        let record = tokio::task::spawn_blocking(move || {
+                            dbf.record_summary_custom_template_conflict(
+                                &local_row,
+                                &remote_row,
+                                crate::db::now_ms(),
+                            )
+                        })
+                        .await;
+                        if let Err(e) = record
+                            .map_err(|e| e.to_string())
+                            .and_then(|r| r.map_err(|e| e.to_string()))
+                        {
+                            log::warn!("record summary_custom_template conflict {}: {e}", snap.id);
+                        }
+                        succeeded
+                            .push((summary_custom_template_table.to_string(), snap.id.clone()));
+                    }
+                    None => {
+                        let dbf = db.clone();
+                        let key =
+                            vec![(summary_custom_template_table.to_string(), snap.id.clone())];
+                        tokio::task::spawn_blocking(move || {
+                            dbf.sync_revert_in_flight_to_pending_push(
+                                &key,
+                                "OCC conflict: remote fetch failed",
+                            )
+                        })
+                        .await
+                        .map_err(|e| format!("revert conflict join: {e}"))?
+                        .map_err(|e| format!("revert conflict: {e}"))?;
+                    }
+                }
+            }
             Err(e) => {
                 log::warn!("cloud sync push summary_custom_template {}: {}", snap.id, e);
                 let dbf = db.clone();

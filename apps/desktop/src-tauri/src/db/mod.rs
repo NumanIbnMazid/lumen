@@ -4056,6 +4056,30 @@ impl DbHandle {
     /// the local + remote synced fields as the conflict blobs (for the resolution UI,
     /// LUM-0085). Called from the push tick's OCC-`Conflict` arm only when the two rows
     /// genuinely diverge (the converged case clears pending without a ledger row).
+    /// Records a `summary_custom_template` push conflict (LUM-0083/0084
+    /// generalization) — NULL-`meeting_id` ledger row keyed by template id.
+    pub(crate) fn record_summary_custom_template_conflict(
+        &self,
+        local: &crate::sync::SummaryCustomTemplatePushRow,
+        remote: &crate::sync::SummaryCustomTemplatePushRow,
+        observed_at: i64,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        let local_blob = crate::sync::conflict::summary_custom_template_conflict_snapshot(local);
+        let remote_blob = crate::sync::conflict::summary_custom_template_conflict_snapshot(remote);
+        crate::sync::conflict::record_sync_conflict_row(
+            &conn,
+            "summary_custom_template",
+            None,
+            &local.id,
+            local.row_version,
+            remote.row_version,
+            &local_blob,
+            &remote_blob,
+            observed_at,
+        )
+    }
+
     pub(crate) fn record_voice_profile_conflict(
         &self,
         local: &crate::sync::VoiceProfilePushRow,

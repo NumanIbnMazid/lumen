@@ -799,28 +799,99 @@ pub async fn update_voice_profile_ciphertext_remote(
     Ok(())
 }
 
+// LUM-0083: guarded-push SQL for summary_custom_template, shared with the
+// rusqlite regression tests (same no-drift discipline as the voice pair).
+const SUMMARY_CUSTOM_TEMPLATE_OCC_UPDATE_SQL: &str =
+    "UPDATE summary_custom_template SET user_id = ?1, name = ?2, icon = ?3, created_by = ?4, \
+     session_context = ?5, instructions = ?6, sections_json = ?7, position = ?8, \
+     updated_at = ?9, deleted_at = ?10, row_version = ?11 \
+     WHERE id = ?12 AND row_version < ?13";
+const SUMMARY_CUSTOM_TEMPLATE_OCC_INSERT_SQL: &str =
+    "INSERT OR IGNORE INTO summary_custom_template (id, user_id, name, icon, created_by, \
+     session_context, instructions, sections_json, position, updated_at, deleted_at, row_version) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)";
+
+/// Upserts one `summary_custom_template` row (LUM-0083). Guard ON: a stale
+/// device's push cannot clobber a newer remote row or tombstone. Guard OFF:
+/// byte-identical to the historical unconditional upsert.
 pub async fn upsert_summary_custom_template_remote(
     conn: &libsql::Connection,
     row: &super::SummaryCustomTemplatePushRow,
-) -> Result<(), String> {
-    remote_execute(
-        "summary_custom_template upsert",
+) -> Result<super::UpsertOutcome, String> {
+    let occ = occ_enabled() && occ_guard_enabled("summary_custom_template");
+    upsert_summary_custom_template_remote_inner(conn, row, occ).await
+}
+
+async fn upsert_summary_custom_template_remote_inner(
+    conn: &libsql::Connection,
+    row: &super::SummaryCustomTemplatePushRow,
+    occ: bool,
+) -> Result<super::UpsertOutcome, String> {
+    if !occ {
+        remote_execute(
+            "summary_custom_template upsert",
+            conn,
+            "INSERT INTO summary_custom_template (
+                id, user_id, name, icon, created_by, session_context, instructions,
+                sections_json, position, updated_at, deleted_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(id) DO UPDATE SET
+               user_id = excluded.user_id,
+               name = excluded.name,
+               icon = excluded.icon,
+               created_by = excluded.created_by,
+               session_context = excluded.session_context,
+               instructions = excluded.instructions,
+               sections_json = excluded.sections_json,
+               position = excluded.position,
+               updated_at = excluded.updated_at,
+               deleted_at = excluded.deleted_at",
+            (
+                row.id.clone(),
+                row.user_id.clone(),
+                row.name.clone(),
+                row.icon.clone(),
+                row.created_by.clone(),
+                row.session_context.clone(),
+                row.instructions.clone(),
+                row.sections_json.clone(),
+                row.position,
+                row.updated_at,
+                row.deleted_at,
+            ),
+        )
+        .await?;
+        return Ok(super::UpsertOutcome::Applied);
+    }
+
+    let updated = remote_execute(
+        "summary_custom_template OCC update",
         conn,
-        "INSERT INTO summary_custom_template (
-            id, user_id, name, icon, created_by, session_context, instructions,
-            sections_json, position, updated_at, deleted_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-         ON CONFLICT(id) DO UPDATE SET
-           user_id = excluded.user_id,
-           name = excluded.name,
-           icon = excluded.icon,
-           created_by = excluded.created_by,
-           session_context = excluded.session_context,
-           instructions = excluded.instructions,
-           sections_json = excluded.sections_json,
-           position = excluded.position,
-           updated_at = excluded.updated_at,
-           deleted_at = excluded.deleted_at",
+        SUMMARY_CUSTOM_TEMPLATE_OCC_UPDATE_SQL,
+        (
+            row.user_id.clone(),
+            row.name.clone(),
+            row.icon.clone(),
+            row.created_by.clone(),
+            row.session_context.clone(),
+            row.instructions.clone(),
+            row.sections_json.clone(),
+            row.position,
+            row.updated_at,
+            row.deleted_at,
+            row.row_version,
+            row.id.clone(),
+            row.row_version,
+        ),
+    )
+    .await?;
+    if updated > 0 {
+        return Ok(super::UpsertOutcome::Applied);
+    }
+    let inserted = remote_execute(
+        "summary_custom_template OCC insert",
+        conn,
+        SUMMARY_CUSTOM_TEMPLATE_OCC_INSERT_SQL,
         (
             row.id.clone(),
             row.user_id.clone(),
@@ -833,10 +904,60 @@ pub async fn upsert_summary_custom_template_remote(
             row.position,
             row.updated_at,
             row.deleted_at,
+            row.row_version,
         ),
     )
     .await?;
-    Ok(())
+    if inserted > 0 {
+        Ok(super::UpsertOutcome::Applied)
+    } else {
+        Ok(super::UpsertOutcome::Conflict)
+    }
+}
+
+/// Fetches one remote `summary_custom_template` row by id — the push tick's
+/// `Conflict` arm uses it to distinguish converged from divergent (LUM-0084).
+pub async fn fetch_summary_custom_template_by_id_remote(
+    conn: &libsql::Connection,
+    id: &str,
+) -> Result<Option<super::SummaryCustomTemplatePushRow>, String> {
+    let mut rows = with_remote_timeout(
+        "summary_custom_template by id",
+        conn.query(
+            "SELECT id, user_id, name, icon, created_by, session_context, instructions, \
+                    sections_json, position, updated_at, deleted_at, row_version \
+             FROM summary_custom_template WHERE id = ?1 LIMIT 1",
+            libsql::params![id],
+        ),
+    )
+    .await?;
+    let Some(row) = rows
+        .next()
+        .await
+        .map_err(|e| format!("libsql summary_custom_template by id row: {e}"))?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(read_summary_custom_template_row(&row)?))
+}
+
+fn read_summary_custom_template_row(
+    row: &libsql::Row,
+) -> Result<super::SummaryCustomTemplatePushRow, String> {
+    Ok(super::SummaryCustomTemplatePushRow {
+        id: row.get(0).map_err(|e| format!("{e}"))?,
+        user_id: row.get(1).map_err(|e| format!("{e}"))?,
+        name: row.get(2).map_err(|e| format!("{e}"))?,
+        icon: row.get(3).map_err(|e| format!("{e}"))?,
+        created_by: row.get(4).map_err(|e| format!("{e}"))?,
+        session_context: row.get(5).map_err(|e| format!("{e}"))?,
+        instructions: row.get(6).map_err(|e| format!("{e}"))?,
+        sections_json: row.get(7).map_err(|e| format!("{e}"))?,
+        position: row.get(8).map_err(|e| format!("{e}"))?,
+        updated_at: row.get(9).map_err(|e| format!("{e}"))?,
+        deleted_at: row.get(10).map_err(|e| format!("{e}"))?,
+        row_version: row.get(11).map_err(|e| format!("{e}"))?,
+    })
 }
 
 /// Upserts one `voice_profile_identifier` row (LUM-0083 phase 3). The remote database must
@@ -1900,7 +2021,7 @@ pub async fn fetch_summary_custom_templates_changed_since_remote(
     let mut rows = if composite_cursor_enabled("summary_custom_template") {
         conn.query(
             "SELECT id, user_id, name, icon, created_by, session_context, instructions,
-                    sections_json, position, updated_at, deleted_at
+                    sections_json, position, updated_at, deleted_at, row_version
              FROM summary_custom_template
              WHERE (updated_at > ?1 OR (updated_at = ?1 AND id > ?2))
                AND (?3 = '' OR user_id = ?4 OR user_id = ?5 OR TRIM(COALESCE(user_id, '')) = '')
@@ -1919,7 +2040,7 @@ pub async fn fetch_summary_custom_templates_changed_since_remote(
     } else {
         conn.query(
             "SELECT id, user_id, name, icon, created_by, session_context, instructions,
-                    sections_json, position, updated_at, deleted_at
+                    sections_json, position, updated_at, deleted_at, row_version
              FROM summary_custom_template
              WHERE updated_at > ?1
                AND (?2 = '' OR user_id = ?3 OR user_id = ?4 OR TRIM(COALESCE(user_id, '')) = '')
@@ -1954,6 +2075,7 @@ pub async fn fetch_summary_custom_templates_changed_since_remote(
             position: row.get(8).map_err(|e| format!("{e}"))?,
             updated_at: row.get(9).map_err(|e| format!("{e}"))?,
             deleted_at: row.get(10).map_err(|e| format!("{e}"))?,
+            row_version: row.get(11).map_err(|e| format!("{e}"))?,
         });
     }
     Ok(out)
@@ -3368,7 +3490,8 @@ mod orphan_scan_tests {
 #[cfg(test)]
 mod occ_guard_tests {
     use super::{
-        occ_guard_table_in_allowlist, VOICEPRINT_ESCROW_DELETE_SQL,
+        occ_guard_table_in_allowlist, SUMMARY_CUSTOM_TEMPLATE_OCC_INSERT_SQL,
+        SUMMARY_CUSTOM_TEMPLATE_OCC_UPDATE_SQL, VOICEPRINT_ESCROW_DELETE_SQL,
         VOICE_PROFILE_CIPHERTEXT_UPDATE_SQL, VOICE_PROFILE_IDENT_OCC_INSERT_SQL,
         VOICE_PROFILE_IDENT_OCC_UPDATE_SQL, VOICE_PROFILE_OCC_INSERT_SQL,
         VOICE_PROFILE_OCC_UPDATE_SQL, VOICE_PROFILE_WIPE_CIPHERTEXT_SQL,
@@ -3550,6 +3673,129 @@ mod occ_guard_tests {
             })
             .unwrap();
         assert_eq!(escrows, 1, "only u1's escrow deleted");
+    }
+
+    fn template_conn() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE summary_custom_template (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, \
+             name TEXT NOT NULL, icon TEXT NOT NULL, created_by TEXT NOT NULL, \
+             session_context TEXT NOT NULL, instructions TEXT NOT NULL, \
+             sections_json TEXT NOT NULL, position INTEGER NOT NULL, updated_at INTEGER NOT NULL, \
+             deleted_at INTEGER, row_version INTEGER NOT NULL DEFAULT 1);",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn guarded_upsert_template(
+        conn: &Connection,
+        id: &str,
+        name: &str,
+        row_version: i64,
+        deleted_at: Option<i64>,
+    ) -> UpsertOutcome {
+        let updated = conn
+            .execute(
+                SUMMARY_CUSTOM_TEMPLATE_OCC_UPDATE_SQL,
+                params![
+                    "u1",
+                    name,
+                    "✨",
+                    "user",
+                    "ctx",
+                    "instr",
+                    "[]",
+                    0_i64,
+                    row_version * 10,
+                    deleted_at,
+                    row_version,
+                    id,
+                    row_version
+                ],
+            )
+            .unwrap();
+        if updated > 0 {
+            return UpsertOutcome::Applied;
+        }
+        let inserted = conn
+            .execute(
+                SUMMARY_CUSTOM_TEMPLATE_OCC_INSERT_SQL,
+                params![
+                    id,
+                    "u1",
+                    name,
+                    "✨",
+                    "user",
+                    "ctx",
+                    "instr",
+                    "[]",
+                    0_i64,
+                    row_version * 10,
+                    deleted_at,
+                    row_version
+                ],
+            )
+            .unwrap();
+        if inserted > 0 {
+            UpsertOutcome::Applied
+        } else {
+            UpsertOutcome::Conflict
+        }
+    }
+
+    /// LUM-0083: the template guard matches the voice pair's semantics —
+    /// stale pushes (including over a newer tombstone) are rejected, newer
+    /// wins, equal versions conflict, new rows insert.
+    #[test]
+    fn summary_custom_template_occ_guard_matrix() {
+        let conn = template_conn();
+        assert_eq!(
+            guarded_upsert_template(&conn, "t1", "Standup", 1, None),
+            UpsertOutcome::Applied,
+            "new row inserts"
+        );
+        assert_eq!(
+            guarded_upsert_template(&conn, "t1", "Standup v3", 3, None),
+            UpsertOutcome::Applied,
+            "newer wins"
+        );
+        assert_eq!(
+            guarded_upsert_template(&conn, "t1", "stale rename", 2, None),
+            UpsertOutcome::Conflict,
+            "stale push rejected"
+        );
+        assert_eq!(
+            guarded_upsert_template(&conn, "t1", "same-version", 3, None),
+            UpsertOutcome::Conflict,
+            "equal version conflicts (no silent last-writer)"
+        );
+        let name: String = conn
+            .query_row(
+                "SELECT name FROM summary_custom_template WHERE id='t1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(name, "Standup v3");
+
+        // Delete-resurrection: a newer tombstone survives a stale live push.
+        assert_eq!(
+            guarded_upsert_template(&conn, "t1", "Standup v5", 5, Some(999)),
+            UpsertOutcome::Applied
+        );
+        assert_eq!(
+            guarded_upsert_template(&conn, "t1", "resurrect attempt", 4, None),
+            UpsertOutcome::Conflict
+        );
+        let deleted: Option<i64> = conn
+            .query_row(
+                "SELECT deleted_at FROM summary_custom_template WHERE id='t1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(deleted, Some(999), "tombstone survives the stale push");
     }
 
     fn profile_conn() -> Connection {
