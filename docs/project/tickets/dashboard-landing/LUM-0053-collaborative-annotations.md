@@ -1,6 +1,6 @@
 # LUM-0053 — Collaborative annotations (comments, highlights, action-item assignment)
 
-**Status:** In Review  
+**Status:** Done
 **Track:** dashboard-landing  
 **Priority:** P1  
 **Owner:** Unassigned  
@@ -72,3 +72,5 @@ in "team searchable archive."
     (the in-memory adapter carries the OCC tests today, matching the speaker-correction precedent).
 
 - 2026-07-05 — Created from the coverage verification gap (in-transcript collaboration implicit only).
+
+- 2026-07-25 — **Owner reviewed → Done.** Delivered via PR #152 (merged `3424542`).

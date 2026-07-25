@@ -1,6 +1,6 @@
 # LUM-0116 — Cloud sync: extend tombstone purge to non-meeting tables
 
-**Status:** In Review
+**Status:** Done
 **Track:** cloud-platform
 **Priority:** P3
 **Owner:** Unassigned
@@ -67,3 +67,5 @@ just at far lower volume:
 - 2026-07-20 — Split from LUM-0086 during implementation. Deferred as P3: non-meeting tombstones are
   low-volume, and the meeting subtree (LUM-0086) captures the storage-growth risk the parent design
   (phase 6) was primarily concerned with.
+
+- 2026-07-25 — **Owner reviewed → Done.** Delivered via PR #152 (merged `3424542`).

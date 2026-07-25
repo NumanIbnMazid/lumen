@@ -1,6 +1,6 @@
 # LUM — Regression fixtures for transcription/speaker/sync
 
-**Status:** In Review  
+**Status:** In Progress
 **Track:** desktop-quality  
 **Priority:** P1  
 **Owner:** Unassigned  
@@ -113,3 +113,5 @@ No production schema changes.
   hardening the E2E reassign specs that silently pass when the control is absent.
 
   **Verified:** desktop Vitest 788 passed / 1 skipped (was 613), `tsc --noEmit` clean, Biome clean.
+
+- 2026-07-25 — **Owner: "Yes, do these." → back to In Progress.** Commissioned scope: SpeakerQuickPicker/SpeakerManagementPanel component tests, `ipc/cloud_sync.rs` + `batch_transcript_persist.rs` Rust tests, E2E reassign silent-skip hardening.

@@ -1,6 +1,6 @@
 # LUM-0047 — Meeting clips and shareable moments
 
-**Status:** In Review  
+**Status:** Done
 **Track:** dashboard-landing  
 **Priority:** P2  
 **Owner:** Unassigned  
@@ -84,3 +84,5 @@ TBD by implementation plan. Update `packages/shared-contracts` first if cloud da
   precondition is unmet and link-sharing needs owner-reviewed retention/permission/revocation
   infra. Rejected: AI "best moments" reels (wedge dilution) and video clips (Lumen captures
   audio). No cloud egress, no new vendor, no billing change in C1.
+
+- 2026-07-25 — **Owner reviewed → Done.** Delivered via PR #152 (merged `3424542`).
