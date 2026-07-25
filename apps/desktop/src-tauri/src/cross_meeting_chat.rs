@@ -1,4 +1,5 @@
-//! Cross-meeting Q&A prompt + evidence guard (LUM-0059 Stage A, leg 2).
+//! Cross-meeting Q&A: retrieval → prompt → provider → evidence guard
+//! (LUM-0059 Stage A). [`answer_across_meetings`] is the entry point.
 //!
 //! Builds the snippets-only prompt over [`crate::cross_meeting_search`]
 //! results (data minimization: retrieved snippets — never whole transcripts —
@@ -176,6 +177,43 @@ pub fn cross_meeting_reply_has_evidence(reply: &str, snippets: &[CrossMeetingSni
         .all(|unit| is_scaffolding_unit(unit) || unit_ends_with_tagged_citation(unit, snippets))
 }
 
+/// Answer + the snippets it was verified against — the UI resolves `[S<n> …]`
+/// citations through this list to deep-link the right meeting.
+#[derive(Debug, serde::Serialize)]
+pub struct CrossMeetingAnswer {
+    pub reply: String,
+    pub snippets: Vec<CrossMeetingSnippet>,
+}
+
+/// Ask-across-meetings orchestration (retrieval → prompt → provider → guard).
+/// Zero retrieved snippets short-circuits to the abstention without a provider
+/// call — nothing to verify against means nothing may be claimed.
+pub fn ask_across_meetings(
+    settings: &crate::ipc::settings::Settings,
+    db: &crate::db::DbHandle,
+    app_name: &str,
+    query: &str,
+) -> Result<CrossMeetingAnswer, String> {
+    let snippets = crate::cross_meeting_search::cross_meeting_snippets(db, query)?;
+    if snippets.is_empty() {
+        return Ok(CrossMeetingAnswer {
+            reply: CROSS_MEETING_ABSTENTION.to_string(),
+            snippets,
+        });
+    }
+    let prompt = build_cross_meeting_prompt(app_name, &snippets);
+    // Proxy metering keys on a meeting the user owns; the top-ranked snippet's
+    // meeting is the natural attribution for a library-wide ask (Stage A —
+    // a dedicated ai_chat usage kind is the Gap 3 follow-up).
+    let metering_ref = snippets[0].meeting_id.clone();
+    let reply =
+        crate::session_chat_ai::complete_chat_raw(settings, &metering_ref, &prompt, &[], query)?;
+    Ok(CrossMeetingAnswer {
+        reply: guard_cross_meeting_reply(reply, &snippets),
+        snippets,
+    })
+}
+
 /// Never pass an unverified cross-meeting answer to the UI as grounded.
 pub fn guard_cross_meeting_reply(reply: String, snippets: &[CrossMeetingSnippet]) -> String {
     let answer = reply.trim();
@@ -280,6 +318,19 @@ mod tests {
         ));
         // A factual claim with zero retrieved snippets can never verify.
         assert!(!cross_meeting_reply_has_evidence("The plan is fine.", &[]));
+    }
+
+    #[test]
+    fn empty_library_ask_abstains_without_a_provider_call() {
+        // No meetings in the DB → retrieval is empty → the orchestrator must
+        // return the exact abstention without ever reaching a provider (which
+        // would error in tests — no key, no proxy — proving it wasn't called).
+        let db = crate::db::DbHandle::open_in_memory().expect("db");
+        let settings = crate::ipc::settings::Settings::default();
+        let answer = ask_across_meetings(&settings, &db, "Lumen", "anything at all")
+            .expect("abstention path must not error");
+        assert_eq!(answer.reply, CROSS_MEETING_ABSTENTION);
+        assert!(answer.snippets.is_empty());
     }
 
     #[test]

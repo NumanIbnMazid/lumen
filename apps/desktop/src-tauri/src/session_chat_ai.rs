@@ -221,6 +221,7 @@ CITATION CHECK:
 // Public API
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 pub struct ChatTurn {
     pub role: String,
     pub content: String,
@@ -351,6 +352,64 @@ pub fn send_chat(
         }
     };
     Ok(guard_assistant_reply(repaired, source_max_s))
+}
+
+/// One grounded provider round-trip (managed proxy → metered as `chat`, or the
+/// local BYO-key gateway), returning the raw reply. Shared by the single-session
+/// assistant's building blocks and the cross-meeting path (LUM-0059) so provider
+/// selection, sign-in gating, and key/model validation live in exactly one place.
+/// Callers apply their own evidence guard. `meeting_id` is the managed-proxy
+/// attribution tag (cost is metered against the caller's account).
+pub(crate) fn complete_chat_raw(
+    settings: &Settings,
+    meeting_id: &str,
+    system_content: &str,
+    history: &[ChatTurn],
+    user_message: &str,
+) -> Result<String, String> {
+    if crate::cloud::api_client::is_managed_mode() {
+        let mut proxy_msgs: Vec<(&str, &str)> = vec![("system", system_content)];
+        for turn in history {
+            proxy_msgs.push((turn.role.as_str(), turn.content.as_str()));
+        }
+        proxy_msgs.push(("user", user_message));
+        return crate::cloud::api_client::proxy_chat(meeting_id, &proxy_msgs);
+    }
+    if crate::cloud::api_client::cloud_platform_configured()
+        || crate::cloud::api_client::managed_release_build()
+    {
+        return Err(crate::cloud::api_client::managed_sign_in_required_message());
+    }
+
+    let api_key = settings
+        .assembly_ai_api_key
+        .as_deref()
+        .filter(|k| !k.trim().is_empty())
+        .ok_or_else(|| {
+            "Add your AssemblyAI API key in Settings → Transcription to use the AI Assistant."
+                .to_string()
+        })?;
+    let model = settings.chat_model.trim().to_string();
+    if model.is_empty() {
+        return Err("Chat model is not configured. Check Settings → Recap → AI Assistant.".into());
+    }
+
+    let mut messages: Vec<ChatMessageBody> = vec![ChatMessageBody {
+        role: "system".into(),
+        content: system_content.to_string(),
+    }];
+    for turn in history {
+        messages.push(ChatMessageBody {
+            role: turn.role.clone(),
+            content: turn.content.clone(),
+        });
+    }
+    messages.push(ChatMessageBody {
+        role: "user".into(),
+        content: user_message.to_string(),
+    });
+    let region = settings.assembly_ai_llm_gateway_region.as_str();
+    request_local_chat(&api_key, region, &model, &messages)
 }
 
 // ---------------------------------------------------------------------------
