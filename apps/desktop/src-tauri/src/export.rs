@@ -523,6 +523,36 @@ pub fn export_clip(
     Ok(())
 }
 
+/// Export the full decrypted recording of a meeting as a WAV file.
+///
+/// Same deliberate decrypt-and-write contract as `export_clip`: the frontend
+/// collects `output_path` via the save dialog, this writes the plaintext WAV
+/// there and records an `export_log` row (`kind = 'audio'`) for auditability.
+#[tauri::command]
+pub fn export_audio(
+    meeting_id: String,
+    output_path: String,
+    db: State<'_, Arc<DbHandle>>,
+) -> Result<(), String> {
+    let info = db
+        .get_meeting_recording_playback_info(&meeting_id)
+        .map_err(|e| e.to_string())?;
+    let encrypted = info
+        .encrypted_path
+        .filter(|p| !p.trim().is_empty())
+        .ok_or_else(|| "No recording is available for this meeting.".to_string())?;
+
+    let wav_path = crate::crypto::decrypt_to_temp(std::path::Path::new(&encrypted), &meeting_id)
+        .map_err(|e| format!("Could not open the recording: {e}"))?;
+    std::fs::copy(&wav_path, &output_path)
+        .map_err(|e| format!("Failed to write the audio file: {e}"))?;
+
+    let log_id = Uuid::new_v4().to_string();
+    db.insert_export_log(&log_id, &meeting_id, "audio", "wav", &output_path)
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod clip_tests {
     use super::clip_bounds;

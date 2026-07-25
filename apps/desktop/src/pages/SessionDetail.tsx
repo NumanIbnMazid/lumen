@@ -27,7 +27,7 @@ import { useSyncStatus } from '../hooks/useSyncStatus.js';
 import { useTranscript, useTranscriptFinals } from '../hooks/useTranscript.js';
 import { deriveConversationAnalytics } from '../lib/conversationAnalyticsAdapter.js';
 import { displayDeviceLabel, formatDevicePlatform } from '../lib/deviceDisplay.js';
-import { exportClipForRange } from '../lib/exportClip.js';
+import { exportClipForRange, exportFullAudio } from '../lib/exportClip.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
 import { resolveNoteAnchorMs } from '../lib/noteAnchor.js';
@@ -678,6 +678,7 @@ export function SessionDetail() {
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
               <PlaybackTab
                 meetingId={id ?? null}
+                sessionTitle={displayTitle}
                 isLive={isLive}
                 cloudLastSyncedAtUnixMs={cloudLastSyncedAtUnixMs ?? null}
               />
@@ -876,10 +877,12 @@ const DECRYPT_STAGE_LABEL: Record<DecryptStage, string> = {
 
 function PlaybackTab({
   meetingId,
+  sessionTitle,
   isLive,
   cloudLastSyncedAtUnixMs,
 }: {
   meetingId: string | null;
+  sessionTitle: string;
   isLive: boolean;
   cloudLastSyncedAtUnixMs?: number | null;
 }) {
@@ -920,6 +923,13 @@ function PlaybackTab({
     devicePlatform?: string;
   } | null>(null);
   const [showTranscript, setShowTranscript] = useState(true);
+  /** Double-dispatch latch for the full-audio export (dialog + decrypt are async). */
+  const [exportingAudio, setExportingAudio] = useState(false);
+  const handleExportAudio = useCallback(() => {
+    if (!meetingId || exportingAudio) return;
+    setExportingAudio(true);
+    void exportFullAudio(meetingId, sessionTitle).finally(() => setExportingAudio(false));
+  }, [meetingId, exportingAudio, sessionTitle]);
   const [isPlaying, setIsPlaying] = useState(false);
   const [playbackRate, setPlaybackRate] = useState(1);
   const playbackHotkeyScopeRef = useRef<HTMLDivElement | null>(null);
@@ -1563,6 +1573,30 @@ function PlaybackTab({
                 </svg>
                 {showTranscript ? 'Hide Transcript' : 'Show Transcript'}
               </button>
+              {!isLive && meetingId && (
+                <button
+                  type="button"
+                  onClick={handleExportAudio}
+                  disabled={exportingAudio}
+                  title="Export the full session audio as a WAV file"
+                  className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium lumen-interactive-hover disabled:opacity-50"
+                  style={{ color: 'var(--lumen-text-secondary)' }}
+                >
+                  <svg
+                    viewBox="0 0 16 16"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.6"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    className="h-3.5 w-3.5"
+                    aria-hidden="true"
+                  >
+                    <path d="M8 2v8m0 0 3-3m-3 3L5 7M3 13h10" />
+                  </svg>
+                  {exportingAudio ? 'Exporting…' : 'Export Audio'}
+                </button>
+              )}
             </div>
           </div>
           {playbackUnavailable ? (

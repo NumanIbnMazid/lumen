@@ -21,7 +21,7 @@ vi.mock('@tauri-apps/plugin-dialog', () => ({
 }));
 let lastDefaultPath: string | null = null;
 
-import { exportClipForRange } from './exportClip.js';
+import { exportClipForRange, exportFullAudio } from './exportClip.js';
 
 beforeEach(() => {
   invokeCalls.length = 0;
@@ -45,6 +45,24 @@ describe('exportClipForRange', () => {
   it('a cancelled dialog exports nothing', async () => {
     savedPath = null;
     const out = await exportClipForRange('m1', 'T', 0, 1_000);
+    expect(out).toBeNull();
+    expect(invokeCalls).toHaveLength(0);
+  });
+});
+
+describe('exportFullAudio', () => {
+  it('names the file from the title slug and sends the exact payload', async () => {
+    const out = await exportFullAudio('m1', 'Weekly Product Sync!');
+    expect(out).toBe('/tmp/out.wav');
+    expect(lastDefaultPath).toBe('Weekly-Product-Sync-audio.wav');
+    expect(invokeCalls).toEqual([
+      { cmd: 'export_audio', args: { meetingId: 'm1', outputPath: '/tmp/out.wav' } },
+    ]);
+  });
+
+  it('a cancelled dialog exports nothing', async () => {
+    savedPath = null;
+    const out = await exportFullAudio('m1', 'T');
     expect(out).toBeNull();
     expect(invokeCalls).toHaveLength(0);
   });

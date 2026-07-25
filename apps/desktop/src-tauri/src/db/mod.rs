@@ -556,7 +556,7 @@ CREATE INDEX IF NOT EXISTS idx_chat_user_updated
 CREATE TABLE IF NOT EXISTS export_log (
     id          TEXT PRIMARY KEY,
     meeting_id  TEXT NOT NULL,
-    kind        TEXT NOT NULL CHECK(kind IN ('transcript','summary','clip')),
+    kind        TEXT NOT NULL CHECK(kind IN ('transcript','summary','clip','audio')),
     format      TEXT NOT NULL CHECK(format IN ('txt','srt','md','json','wav')),
     output_path TEXT NOT NULL,
     created_at  INTEGER NOT NULL
@@ -578,11 +578,13 @@ CREATE INDEX IF NOT EXISTS idx_export_log_meeting
 /// `row_key` column is expected to already exist (added by the defensive ALTER before
 /// this runs). FK toggling is deliberately OUTSIDE the transaction — `PRAGMA
 /// foreign_keys` is a silent no-op inside one — per the SQLite table-alter recipe.
-/// LUM-0120 (clips C1): widen `export_log.kind` to accept `'clip'`. SQLite
-/// cannot alter a CHECK constraint in place, so this recreates the table
-/// preserving every row. Guarded on the current constraint text → idempotent
-/// (no-op on fresh DBs, whose SCHEMA already includes 'clip').
-fn migrate_export_log_allow_clip_kind(conn: &Connection) -> Result<(), DbError> {
+/// LUM-0120: widen `export_log.kind` to accept `'clip'` (clips C1) and
+/// `'audio'` (full-recording export). SQLite cannot alter a CHECK constraint
+/// in place, so this recreates the table preserving every row. Guarded on the
+/// current constraint text → idempotent (no-op on fresh DBs, whose SCHEMA
+/// already includes both), and DBs migrated by the earlier clip-only shape of
+/// this function are re-migrated to gain `'audio'`.
+fn migrate_export_log_widen_kinds(conn: &Connection) -> Result<(), DbError> {
     let create_sql: Option<String> = conn
         .query_row(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'export_log'",
@@ -593,14 +595,14 @@ fn migrate_export_log_allow_clip_kind(conn: &Connection) -> Result<(), DbError> 
     let Some(create_sql) = create_sql else {
         return Ok(()); // fresh DB path creates the table from SCHEMA afterwards
     };
-    if create_sql.contains("'clip'") {
+    if create_sql.contains("'audio'") {
         return Ok(());
     }
     conn.execute_batch(
         "CREATE TABLE export_log_new (
              id          TEXT PRIMARY KEY,
              meeting_id  TEXT NOT NULL,
-             kind        TEXT NOT NULL CHECK(kind IN ('transcript','summary','clip')),
+             kind        TEXT NOT NULL CHECK(kind IN ('transcript','summary','clip','audio')),
              format      TEXT NOT NULL CHECK(format IN ('txt','srt','md','json','wav')),
              output_path TEXT NOT NULL,
              created_at  INTEGER NOT NULL
@@ -1386,7 +1388,7 @@ impl DbHandle {
         // (SQLite can't ALTER away NOT NULL in place). Guarded + idempotent + data-
         // preserving; fresh installs already get the nullable shape from SCHEMA above.
         migrate_sync_conflict_meeting_id_nullable(&conn)?;
-        migrate_export_log_allow_clip_kind(&conn)?;
+        migrate_export_log_widen_kinds(&conn)?;
 
         // Launch-time garbage collection. Cleans state that would
         // otherwise accumulate forever when cloud sync is not configured
@@ -10762,8 +10764,8 @@ mod overlapping_schema_migration_tests {
     // nullable on a pre-existing (NOT NULL) DB, preserving rows, so non-meeting
     // conflicts can be stored. Idempotent.
     #[test]
-    fn export_log_clip_kind_migration_recreates_and_preserves() {
-        // Legacy table without 'clip'/'wav' in its CHECKs, with one old row.
+    fn export_log_widen_kinds_migration_recreates_and_preserves() {
+        // Legacy table without 'clip'/'audio'/'wav' in its CHECKs, with one old row.
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE export_log (
@@ -10777,8 +10779,8 @@ mod overlapping_schema_migration_tests {
              INSERT INTO export_log VALUES ('e1','m1','transcript','txt','/tmp/a.txt',1);",
         )
         .unwrap();
-        super::migrate_export_log_allow_clip_kind(&conn).unwrap();
-        // Old row preserved; clip/wav now insertable; second run is a no-op.
+        super::migrate_export_log_widen_kinds(&conn).unwrap();
+        // Old row preserved; clip/audio now insertable; second run is a no-op.
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM export_log", [], |r| r.get(0))
             .unwrap();
@@ -10788,18 +10790,54 @@ mod overlapping_schema_migration_tests {
             [],
         )
         .unwrap();
-        super::migrate_export_log_allow_clip_kind(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO export_log VALUES ('e3','m1','audio','wav','/tmp/full.wav',3)",
+            [],
+        )
+        .unwrap();
+        super::migrate_export_log_widen_kinds(&conn).unwrap();
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM export_log", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(n, 2);
+        assert_eq!(n, 3);
     }
 
     #[test]
-    fn fresh_schema_accepts_clip_exports() {
+    fn export_log_widen_kinds_upgrades_clip_only_shape() {
+        // A DB migrated by the earlier clip-only shape of this function
+        // (has 'clip' but not 'audio') must be re-migrated, keeping rows.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE export_log (
+                 id          TEXT PRIMARY KEY,
+                 meeting_id  TEXT NOT NULL,
+                 kind        TEXT NOT NULL CHECK(kind IN ('transcript','summary','clip')),
+                 format      TEXT NOT NULL CHECK(format IN ('txt','srt','md','json','wav')),
+                 output_path TEXT NOT NULL,
+                 created_at  INTEGER NOT NULL
+             );
+             INSERT INTO export_log VALUES ('e1','m1','clip','wav','/tmp/c.wav',1);",
+        )
+        .unwrap();
+        super::migrate_export_log_widen_kinds(&conn).unwrap();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM export_log", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+        conn.execute(
+            "INSERT INTO export_log VALUES ('e2','m1','audio','wav','/tmp/full.wav',2)",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn fresh_schema_accepts_clip_and_audio_exports() {
         let db = super::DbHandle::open_in_memory().unwrap();
         db.insert_meeting("m-clip").unwrap();
         db.insert_export_log("ec1", "m-clip", "clip", "wav", "/tmp/x.wav")
+            .unwrap();
+        db.insert_export_log("ea1", "m-clip", "audio", "wav", "/tmp/full.wav")
             .unwrap();
     }
 
