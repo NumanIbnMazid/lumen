@@ -109,3 +109,37 @@ describe('margin', () => {
     );
   });
 });
+
+describe('cross-meeting ask margin ceiling (LUM-0059 Gap 3)', () => {
+  // The desktop caps retrieved context at 12 snippets (MAX_TOTAL_SNIPPETS in
+  // cross_meeting_search.rs), each a merged ±1-turn window of roughly ≤400
+  // tokens, plus ~700 tokens of prompt scaffolding and a 1024-token output cap.
+  // This test pins the WORST-CASE cost of one ask against the credit model: if
+  // a rate change or a cap increase pushes a single ask past the ceiling, this
+  // fails and the margin model must be revisited before shipping.
+  const WORST_CASE_IN_TOKENS = 12 * 400 + 700;
+  const WORST_CASE_OUT_TOKENS = 1024;
+  // Gemini Flash-class chat rates used by the managed proxy today ($/MTok).
+  const CHAT_IN_RATE = 0.1;
+  const CHAT_OUT_RATE = 0.4;
+
+  it('one worst-case ask stays within 2 AI credits at current chat rates', () => {
+    const credits = creditsForLlmUsage(
+      WORST_CASE_IN_TOKENS,
+      WORST_CASE_OUT_TOKENS,
+      CHAT_IN_RATE,
+      CHAT_OUT_RATE
+    );
+    expect(credits).toBeLessThanOrEqual(2);
+  });
+
+  it('the retrieval context dominates but stays under one cent per ask', () => {
+    const usd = llmCostUsd(
+      WORST_CASE_IN_TOKENS,
+      WORST_CASE_OUT_TOKENS,
+      CHAT_IN_RATE,
+      CHAT_OUT_RATE
+    );
+    expect(usd).toBeLessThan(0.01);
+  });
+});

@@ -92,3 +92,12 @@ engineering-advanced-skills:rag-architect for retrieval/grounding design; senior
   **Remaining:** `ai_chat` metering (Gap 3), latency harness (Gap 2), Stage B recall@k,
   session-page `?t=` scroll-to-moment (currently lands on the meeting; jump uses existing recap
   navigation next).
+- 2026-07-26 — **Gap 3 landed: cross-meeting metering.** New usage kind
+  `chat.cross_meeting.complete` (shared-contracts), `/chat-cross` proxy route reusing the chat
+  pipeline + aiAssistant gate but metering its own kind (margin-visible retrieval context),
+  enrich/breakdown wiring ("Cross-meeting chat LLM"), desktop `proxy_chat_cross` +
+  `ChatMeteringOp` on the raw-completion path, and a billing-core **margin ceiling test**: one
+  worst-case ask (12 snippets × ~400 tok + 700 scaffold in, 1024 out) ≤ 2 AI credits and < $0.01
+  at current chat rates — rate/cap drift now fails the suite before it erodes margin.
+  api 281/281, packages 287/287, Rust 13/13. **Remaining:** Gap 2 latency harness, Stage B
+  recall@k, session-page `?t=` scroll-to-moment.

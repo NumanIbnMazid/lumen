@@ -206,8 +206,14 @@ pub fn ask_across_meetings(
     // meeting is the natural attribution for a library-wide ask (Stage A —
     // a dedicated ai_chat usage kind is the Gap 3 follow-up).
     let metering_ref = snippets[0].meeting_id.clone();
-    let reply =
-        crate::session_chat_ai::complete_chat_raw(settings, &metering_ref, &prompt, &[], query)?;
+    let reply = crate::session_chat_ai::complete_chat_raw_with_op(
+        settings,
+        &metering_ref,
+        &prompt,
+        &[],
+        query,
+        crate::session_chat_ai::ChatMeteringOp::CrossMeeting,
+    )?;
     Ok(CrossMeetingAnswer {
         reply: guard_cross_meeting_reply(reply, &snippets),
         snippets,

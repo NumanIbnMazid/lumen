@@ -360,6 +360,15 @@ pub fn send_chat(
 /// selection, sign-in gating, and key/model validation live in exactly one place.
 /// Callers apply their own evidence guard. `meeting_id` is the managed-proxy
 /// attribution tag (cost is metered against the caller's account).
+/// Managed-proxy metering channel for a raw chat completion.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum ChatMeteringOp {
+    /// Per-session assistant → `chat.complete`.
+    Session,
+    /// Cross-meeting ask → `chat.cross_meeting.complete` (LUM-0059 Gap 3).
+    CrossMeeting,
+}
+
 pub(crate) fn complete_chat_raw(
     settings: &Settings,
     meeting_id: &str,
@@ -367,13 +376,38 @@ pub(crate) fn complete_chat_raw(
     history: &[ChatTurn],
     user_message: &str,
 ) -> Result<String, String> {
+    complete_chat_raw_with_op(
+        settings,
+        meeting_id,
+        system_content,
+        history,
+        user_message,
+        ChatMeteringOp::Session,
+    )
+}
+
+pub(crate) fn complete_chat_raw_with_op(
+    settings: &Settings,
+    meeting_id: &str,
+    system_content: &str,
+    history: &[ChatTurn],
+    user_message: &str,
+    op: ChatMeteringOp,
+) -> Result<String, String> {
     if crate::cloud::api_client::is_managed_mode() {
         let mut proxy_msgs: Vec<(&str, &str)> = vec![("system", system_content)];
         for turn in history {
             proxy_msgs.push((turn.role.as_str(), turn.content.as_str()));
         }
         proxy_msgs.push(("user", user_message));
-        return crate::cloud::api_client::proxy_chat(meeting_id, &proxy_msgs);
+        return match op {
+            ChatMeteringOp::Session => {
+                crate::cloud::api_client::proxy_chat(meeting_id, &proxy_msgs)
+            }
+            ChatMeteringOp::CrossMeeting => {
+                crate::cloud::api_client::proxy_chat_cross(meeting_id, &proxy_msgs)
+            }
+        };
     }
     if crate::cloud::api_client::cloud_platform_configured()
         || crate::cloud::api_client::managed_release_build()
