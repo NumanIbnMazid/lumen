@@ -1,0 +1,29 @@
+# LUM-0120 — Meeting clips C1: local clip export
+
+**Status:** In Progress
+**Track:** desktop-quality
+**Priority:** P2
+**Owner:** Claude (loopdriver)
+**Created:** 2026-07-26
+**Related:** LUM-0047 (requirements: `docs/project/research/meeting-clips-requirements-2026-07-25.md`),
+LUM-0053 (highlights are the eventual clip source), `apps/desktop/src-tauri/src/audio/wav_slice.rs`
+
+## Scope (per the approved C1 requirements)
+
+- **Backend (THIS ticket's first leg — landed):** `export_clip` IPC command — padded/validated
+  bounds (±2 s, clamp ≥0, ≤10 min), deliberate decrypt via the existing playback crypto path, slice
+  via `extract_wav_range_ms`, audited `export_log` row with new `'clip'` kind + `'wav'` format
+  (SCHEMA CHECK widened; guarded recreate migration for existing DBs, LUM-0084 pattern).
+- **UI (next leg):** transcript-selection / highlight action → save dialog → `export_clip`; "Copy
+  moment" text affordance.
+- Out of scope: cloud share links (C2 — owner-gated on retention/permissions).
+
+## Acceptance criteria
+- [x] Bounds math unit-tested (pad, clamp, inverted/negative/marathon rejection, 10-min boundary).
+- [x] `export_log` accepts `'clip'`/`'wav'` on fresh DBs AND via migration preserving legacy rows.
+- [x] Rust suite + fmt green.
+- [ ] UI affordance + browser-verified flow (next leg).
+- [ ] Manual smoke: export a clip from a real session, play the WAV (owner machine).
+
+## Notes / updates
+- 2026-07-26 — Backend leg landed on `feat/lum-0120-clip-export`; UI leg queued next.
