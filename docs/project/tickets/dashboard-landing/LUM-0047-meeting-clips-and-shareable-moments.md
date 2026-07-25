@@ -1,6 +1,6 @@
 # LUM-0047 — Meeting clips and shareable moments
 
-**Status:** Todo  
+**Status:** In Review  
 **Track:** dashboard-landing  
 **Priority:** P2  
 **Owner:** Unassigned  
@@ -54,10 +54,10 @@ TBD by implementation plan. Update `packages/shared-contracts` first if cloud da
 
 ## Acceptance criteria
 
-- [ ] Requirements are written with borrow/adapt/reject rationale from `LUM-0031`.
-- [ ] Privacy/security/cost implications are documented.
-- [ ] Desktop/dashboard/landing/API surfaces are named before implementation.
-- [ ] Verification plan covers unit tests and a manual product smoke.
+- [x] Requirements are written with borrow/adapt/reject rationale from `LUM-0031`.
+- [x] Privacy/security/cost implications are documented.
+- [x] Desktop/dashboard/landing/API surfaces are named before implementation.
+- [x] Verification plan covers unit tests and a manual product smoke.
 - [ ] `docs/project/status-board.md` reflects the current status.
 
 ## Verification
@@ -73,3 +73,14 @@ TBD by implementation plan. Update `packages/shared-contracts` first if cloud da
 ## Notes / updates
 
 - 2026-07-05 — Created from `LUM-0031` competitive feature synthesis so accepted/later matrix rows have durable backlog owners.
+
+## Notes / updates (2026-07-25)
+
+- **Requirements delivered, moved In Review** on `feat/board-batch-todos`:
+  `docs/project/research/meeting-clips-requirements-2026-07-25.md`. A clip = a *rendering* of a
+  LUM-0053 highlight annotation, not a new entity. C1 ships local-only ("Copy moment" + WAV clip
+  export via the existing `extract_wav_range_ms`, audited via `export_log` with an additive
+  `'clip'` kind). C2 cloud share links deliberately deferred — the ticket's own robustness
+  precondition is unmet and link-sharing needs owner-reviewed retention/permission/revocation
+  infra. Rejected: AI "best moments" reels (wedge dilution) and video clips (Lumen captures
+  audio). No cloud egress, no new vendor, no billing change in C1.

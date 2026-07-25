@@ -4,6 +4,8 @@
 // wire drift before it reaches a client. (LUM-0025 / LUM-0051 / LUM-0043.)
 import { defaultRoutingPolicy } from '@lumen/ai-providers';
 import {
+  AnnotationListResponse,
+  AnnotationSyncResponse,
   NamedSpeakerListResponse,
   NamedSpeakerSyncResponse,
   PaidPathStatus,
@@ -122,6 +124,21 @@ const speakerWrite = {
   deviceId: 'd',
   baseRevision: 0,
 };
+const annotationWrite = {
+  id: 'ann1',
+  meetingId: 'm1',
+  anchor: { segmentId: 'seg-1', startWord: 0, endSegmentId: 'seg-1', endWord: 3 },
+  kind: 'action',
+  body: 'Send the recap',
+  assignee: 'Mina',
+  dueAt: NOW,
+  resolvedAt: null,
+  createdAt: NOW,
+  updatedAt: NOW,
+  deletedAt: null,
+  deviceId: 'd',
+  baseRevision: 0,
+};
 
 describe('contract parity: responses match published zod schemas', () => {
   it('speaker-correction PUT + GET parse as their contracts', async () => {
@@ -145,6 +162,18 @@ describe('contract parity: responses match published zod schemas', () => {
     expect(() => NamedSpeakerSyncResponse.parse(putBody)).not.toThrow();
     const listBody = await (await app.request('/sync/named-speakers', get())).json();
     expect(() => NamedSpeakerListResponse.parse(listBody)).not.toThrow();
+  });
+
+  it('annotation PUT + GET parse as their contracts', async () => {
+    const app = createApp(makeDeps());
+    const putRes = await app.request('/sync/annotations', put({ annotations: [annotationWrite] }));
+    expect(putRes.status).toBe(200);
+    const putBody = await putRes.json();
+    expect(() => AnnotationSyncResponse.parse(putBody)).not.toThrow();
+    const listBody = await (
+      await app.request('/sync/annotations?kind=action&openOnly=1', get())
+    ).json();
+    expect(() => AnnotationListResponse.parse(listBody)).not.toThrow();
   });
 
   it('paid-path-status parses as PaidPathStatus', async () => {

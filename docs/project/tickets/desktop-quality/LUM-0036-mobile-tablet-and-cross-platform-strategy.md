@@ -1,6 +1,6 @@
 # LUM-0036 — Mobile, tablet, iOS, and Android strategy
 
-**Status:** Todo  
+**Status:** In Review  
 **Track:** desktop-quality  
 **Priority:** P2  
 **Owner:** Unassigned  
@@ -70,3 +70,12 @@ None for planning. Any implementation ticket that changes data shapes must updat
 ## Notes / updates
 
 - 2026-07-05 — Ticket created for Lumen 2.0 redesign planning.
+
+- 2026-07-25 — **Strategy doc delivered, moved In Review** on `feat/board-batch-todos`:
+  `docs/project/research/mobile-cross-platform-strategy-2026-07-25.md`. Companion-first (M1
+  read/act, zero capture code) → in-person mic-only recorder (M2, spike-gated); meeting-app/call
+  capture on mobile permanently out (OS-forbidden on iOS + Android — the honest split: mobile
+  records the room, desktop records the meeting). Framework: Tauri 2 mobile (production-functional
+  2026, reuses the existing Rust core + React frontend). Contracts already mobile-ready
+  (shared-contracts + OCC sync + LUM-0053 annotations); one additive ask: platform column in
+  device diagnostics. Sequencing non-goal enforced: nothing starts before desktop/cloud stability.

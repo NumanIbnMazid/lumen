@@ -1,6 +1,6 @@
 # LUM-0035 — Meeting calendar and app integrations
 
-**Status:** Todo  
+**Status:** In Review  
 **Track:** dashboard-landing  
 **Priority:** P1  
 **Owner:** Unassigned  
@@ -74,3 +74,15 @@ None for planning. Any implementation ticket that changes data shapes must updat
 ## Notes / updates
 
 - 2026-07-05 — Ticket created for Lumen 2.0 redesign planning.
+
+## Notes / updates (2026-07-25)
+
+- **Requirements delivered, moved In Review** on `feat/board-batch-todos`:
+  `docs/project/research/calendar-meeting-app-integrations-requirements-2026-07-25.md`.
+  C1 local-first + OAuth-free calendar awareness (macOS EventKit + universal ICS subscription):
+  meeting-start prompts, session pre-titling, local attendee-name suggestions. C2 direct
+  Google/Graph OAuth deferred + owner-gated (OAuth app, restricted-scope audit, token custody).
+  Meeting apps: detection + deep links only; per-platform mute table documents that Meet/Teams
+  offer no local mute API and Zoom needs SDK/ToS review — actual mute behavior stays with
+  LUM-0108. Bot-join services rejected. All ACs (evaluate calendars, evaluate Zoom/Meet/Teams,
+  settings/permission flows, mute documentation) satisfied by the doc.
