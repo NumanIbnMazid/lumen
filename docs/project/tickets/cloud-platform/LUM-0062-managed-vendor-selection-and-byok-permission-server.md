@@ -79,3 +79,21 @@ The desktop + contract halves of (2) are DONE (see LUM-0061 / below). What remai
   `rt_standard` channel in the active Postgres catalog. Treat per-vendor attribution as incomplete:
   align the canonical SKU/channel, seed it idempotently, and add an ingest integration test using the
   exact desktop usage event before closing this ticket.
+- 2026-07-25 — Soniox provisioning moved from `server-proxy` to `temp-token`.
+  The provider now documents a scoped temporary-key API and identifies direct
+  streaming as its lowest-latency architecture. `/session/token` mints a
+  single-use, 60-second `transcribe_websocket` key with the Lumen session id
+  bound for usage attribution; the native desktop Soniox streamer consumes the
+  direct grant and signed endpoint policy. The master key stays server-only.
+  The existing relay remains a tested fallback with a 3-second hidden-wire cap
+  and 60-second lossless PCM queue. This amends, rather than deletes, the
+  original relay threat model and rollback path. Owner live verification of the
+  direct managed grant remains open under LUM-0090.
+- 2026-07-25 — Corrected the direct-grant contract across all three live
+  vendors. `/session/token` now checks the selected vendor's own configured key
+  instead of unconditionally requiring Speechmatics, ElevenLabs provisioning
+  includes timestamp events, and the desktop consumes the grant's `wssUrl`.
+  Before a temporary token is attached, the URL is pinned to the selected
+  Speechmatics, Soniox, or ElevenLabs host; redirect/mismatched-host tests fail
+  closed. Credentialed paced probes completed successfully for all three
+  providers.

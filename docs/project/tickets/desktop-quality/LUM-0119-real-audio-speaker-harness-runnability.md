@@ -1,10 +1,11 @@
 # LUM-0119 — Make the real-audio speaker harness runnable from a clean clone
 
-**Status:** Todo
+**Status:** In Progress
 **Track:** desktop-quality
-**Priority:** P2
+**Priority:** P1
 **Owner:** Unassigned
 **Created:** 2026-07-21
+**Updated:** 2026-07-25
 **Related:** LUM-0023 (fixture audit that surfaced this), LUM-0056 (DER scorer), LUM-0088/0103
 (live harness work), `docs/project/testing/labelled-audio-fixture-registry.md`
 
@@ -42,6 +43,16 @@ hand.
 ### In scope
 - A deterministic, documented path from clean clone → runnable `--ignored` suite (fetch/generate
   fixtures + model, then `cargo test -p lumen -- --ignored der_eval`).
+- Official-source, time-aligned fixtures that cover clean turns plus adverse
+  overlap, background noise/reverberation, short turns, high speaker count, and
+  multilingual speech. Source audio remains local/ignored unless redistribution
+  is explicitly permitted.
+- Machine-readable speaker and transcript references with DER/JER and WER/CER
+  output; fixture manifests record source URL, licence, checksum, selected
+  subset, and expected failure mode.
+- A captured relay-progress trace fixture that asserts live transport does not
+  silently turn bounded backpressure into tens of seconds of stale captions or
+  misaligned acoustic windows.
 - A dedicated CI lane (scheduled or manual dispatch) that actually executes the harness and fails on
   regression, or — if the owner opts against CI — a scripted local gate wired into the release
   checklist.
@@ -56,8 +67,30 @@ hand.
 - [ ] A clean clone can produce every fixture the `#[ignore]`d tests need via one documented command.
 - [ ] At least one automated runner (CI lane or release-checklist script) executes the harness.
 - [ ] A VoxConverse RTTM-based DER bound is machine-asserted, not hand-recorded.
+- [x] At least one deliberately adverse official-source fixture is scored for
+      overlap/noise/short-turn behavior and retains the failing baseline as
+      regression evidence.
+- [ ] A recorded 40s+ relay-lag trace has a deterministic red/green assertion
+      covering transport backlog, audio loss, and vendor↔capture clock alignment.
 - [ ] `docs/project/status-board.md` reflects the current status.
 
 ## Notes / updates
 - 2026-07-21 — Filed from the LUM-0023 coverage audit (gap #1 of 3). Gaps #2 (offline recap gate)
   and #3 (conflict-UI dispatch tests) were closed directly on LUM-0023's branch.
+- 2026-07-25 — Reopened as P1 for the owner-reported speaker/live-transcription
+  audit. The live session reached 44.4 s arrival/acoustic lag with 104 embedded
+  turns and 18 enrolled voices loaded. The captured relay clocks show upstream
+  send progress stalling, bounded buffers filling, audio being discarded, and
+  transcript audio ending 32 s before the saved recording. Public labeled and
+  deliberately adverse fixtures plus a deterministic transport-trace gate are
+  now explicitly in scope.
+- 2026-07-25 — Replaced the misleading B3-only “full pipeline DER” output with
+  true zero-collar, overlap-aware DER components. The clean `cqfmj` result is
+  12.34%, not the former apparent 1.000; deterministic clipping, narrowband,
+  low-level, and 0 dB SNR variants are recorded in
+  `docs/project/audits/2026-07-25-speaker-identification-live-transcription-labelled-audit.md`.
+  Added an opt-in, read-only profile-library impostor test; 20 clean and noisy
+  public readers produced zero false accepts against 18 loaded profiles.
+  Remaining runnability work is unchanged: committed preparation tooling,
+  a machine assertion rather than a hand-recorded baseline, and an automated
+  runner.
