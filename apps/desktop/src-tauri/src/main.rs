@@ -5,6 +5,7 @@ mod assemblyai_gateway_recap;
 mod audio;
 mod batch_transcript_persist;
 mod cloud;
+mod cross_meeting_search;
 mod crypto;
 mod db;
 mod export;
