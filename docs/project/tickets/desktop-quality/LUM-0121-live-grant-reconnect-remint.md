@@ -1,6 +1,6 @@
 # LUM-0121 — Re-mint the live grant on mid-session vendor reconnect
 
-**Status:** Todo
+**Status:** In Review
 **Track:** desktop-quality
 **Priority:** P2
 **Owner:** Unassigned
@@ -40,10 +40,22 @@ work (commits `3a2ab00`, `7204164`).
 
 ## Acceptance criteria
 - [ ] A managed direct Soniox/ElevenLabs session survives a forced mid-session socket
-      drop without user action (new grant, resumed captions).
-- [ ] No duplicate session-start metering from re-grants.
-- [ ] Regression test exercising the reconnect + re-grant path.
-- [ ] `docs/project/status-board.md` reflects the current status.
+      drop without user action — **implemented; live verification pairs with the LUM-0088
+      long-stall/reconnect injector** (unit level: renewal helper is fully covered).
+- [x] No duplicate session-start metering from re-grants (`openSession` is an upsert keyed
+      on (user, session) — a re-grant refreshes the same row; verified in `postgres.ts`).
+- [x] Regression tests exercising the re-grant path (4 minter-injected unit tests: BYO never
+      mints, fresh pinned credential on managed reconnect, vendor/relay/missing-grant switches
+      rejected, redirected URL re-pinned). Socket-level drop test = LUM-0088 injector.
+- [x] `docs/project/status-board.md` reflects the current status.
 
 ## Notes / updates
 - 2026-07-26 — Filed from the review pass on the live-STT direct-provisioning work.
+- 2026-07-26 — **Implemented → In Review.** `LiveCredentialRenewal` (Reusable | Managed) +
+  `fresh_direct_credential` in `cloud/types.rs` (minter injected; re-validates the vendor WSS pin —
+  a redirected URL never receives the token). Both adapters re-mint via `spawn_blocking` +
+  `/session/token` after the reconnect backoff; re-grant failures consume reconnect attempts and
+  back off (during a network blip the API is unreachable too) instead of hard-failing or replaying
+  the spent key. BYO paths unchanged. `validate_direct_wss_url` moved to `cloud/types.rs` (shared).
+  Speechmatics managed tokens share the TTL-expiry class — the helper is vendor-generic and ready;
+  wiring it is a small follow-up if its 60 s TTL bites in practice. Rust 713/713, clippy clean.

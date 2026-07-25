@@ -41,8 +41,11 @@ use super::live_common::{
     SegmentEvent, SAFETY_WAKE_MS,
 };
 use crate::{
-    audio::AudioRingBuffer, cloud::types::SonioxEndpointing, db::DbHandle,
-    ipc::settings::LiveTranscriptUplinkSettings, live_transcript_buffer::LiveTranscriptBuffer,
+    audio::AudioRingBuffer,
+    cloud::types::{LiveCredentialRenewal, SonioxEndpointing},
+    db::DbHandle,
+    ipc::settings::LiveTranscriptUplinkSettings,
+    live_transcript_buffer::LiveTranscriptBuffer,
 };
 
 type WsSink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
@@ -78,6 +81,7 @@ pub struct SonioxStreamer {
     managed_wss_url: Option<String>,
     uplink: LiveTranscriptUplinkSettings,
     endpointing: Option<SonioxEndpointing>,
+    renewal: LiveCredentialRenewal,
 }
 
 impl SonioxStreamer {
@@ -86,12 +90,14 @@ impl SonioxStreamer {
         managed_wss_url: Option<String>,
         uplink: LiveTranscriptUplinkSettings,
         endpointing: Option<SonioxEndpointing>,
+        renewal: LiveCredentialRenewal,
     ) -> Self {
         Self {
             api_key,
             managed_wss_url,
             uplink,
             endpointing,
+            renewal,
         }
     }
 
@@ -116,6 +122,7 @@ impl SonioxStreamer {
         if let Err(e) = rt.block_on(stream_with_reconnect(
             self.api_key,
             self.managed_wss_url,
+            self.renewal,
             app.clone(),
             meeting_id,
             ring,
@@ -134,8 +141,9 @@ impl SonioxStreamer {
 
 #[allow(clippy::too_many_arguments)]
 async fn stream_with_reconnect(
-    api_key: String,
-    managed_wss_url: Option<String>,
+    mut api_key: String,
+    mut managed_wss_url: Option<String>,
+    renewal: LiveCredentialRenewal,
     app: tauri::AppHandle,
     meeting_id: String,
     ring: Arc<AudioRingBuffer>,
@@ -163,7 +171,7 @@ async fn stream_with_reconnect(
     });
 
     let mut reconnect_attempt = 0u32;
-    let result = loop {
+    let result = 'stream: loop {
         if *stop_signal.borrow() {
             break Ok(());
         }
@@ -213,6 +221,59 @@ async fn stream_with_reconnect(
             changed = stop_signal.changed() => {
                 if changed.is_err() || *stop_signal.borrow() {
                     break Ok(());
+                }
+            }
+        }
+
+        // LUM-0121: the managed direct credential is SINGLE-USE — a reconnect
+        // must carry a fresh grant or it can never authenticate. Re-grant
+        // failures consume reconnect attempts and back off like connection
+        // failures (during a network blip the API is likely unreachable too).
+        if matches!(renewal, LiveCredentialRenewal::Managed { .. }) {
+            loop {
+                if *stop_signal.borrow() {
+                    break 'stream Ok(());
+                }
+                let renewal_for_mint = renewal.clone();
+                let minted = tokio::task::spawn_blocking(move || {
+                    crate::cloud::types::fresh_direct_credential(
+                        &renewal_for_mint,
+                        "soniox",
+                        &|meeting_id| crate::cloud::api_client::mint_session_token(meeting_id),
+                    )
+                })
+                .await
+                .map_err(|e| format!("re-grant task: {e}"))
+                .and_then(|inner| inner);
+                match minted {
+                    Ok(Some(fresh)) => {
+                        api_key = fresh.token;
+                        managed_wss_url = Some(fresh.wss_url);
+                        break;
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        log::warn!(
+                            "[soniox] managed re-grant failed (attempt {reconnect_attempt}): {e}"
+                        );
+                        if reconnect_attempt >= RECONNECT_MAX_ATTEMPTS {
+                            break 'stream Err(format!(
+                            "Soniox reconnect exhausted after {RECONNECT_MAX_ATTEMPTS} attempts (managed re-grant failing: {e})"
+                        ));
+                        }
+                        reconnect_attempt += 1;
+                        let backoff = reconnect_backoff_ms(reconnect_attempt);
+                        let sleep = tokio::time::sleep(Duration::from_millis(backoff));
+                        tokio::pin!(sleep);
+                        tokio::select! {
+                            _ = &mut sleep => {}
+                            changed = stop_signal.changed() => {
+                                if changed.is_err() || *stop_signal.borrow() {
+                                    break 'stream Ok(());
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

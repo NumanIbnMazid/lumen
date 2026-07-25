@@ -80,6 +80,7 @@ pub struct ElevenLabsStreamer {
     auth: ElevenLabsAuth,
     managed_wss_url: Option<String>,
     uplink: LiveTranscriptUplinkSettings,
+    renewal: crate::cloud::types::LiveCredentialRenewal,
 }
 
 impl ElevenLabsStreamer {
@@ -88,11 +89,13 @@ impl ElevenLabsStreamer {
         auth: ElevenLabsAuth,
         managed_wss_url: Option<String>,
         uplink: LiveTranscriptUplinkSettings,
+        renewal: crate::cloud::types::LiveCredentialRenewal,
     ) -> Self {
         Self {
             auth,
             managed_wss_url,
             uplink,
+            renewal,
         }
     }
 
@@ -117,6 +120,7 @@ impl ElevenLabsStreamer {
         if let Err(e) = rt.block_on(stream_with_reconnect(
             self.auth,
             self.managed_wss_url,
+            self.renewal,
             app.clone(),
             meeting_id,
             ring,
@@ -147,8 +151,9 @@ fn build_url(managed_wss_url: Option<&str>, language: Option<&str>) -> String {
 
 #[allow(clippy::too_many_arguments)]
 async fn stream_with_reconnect(
-    auth: ElevenLabsAuth,
-    managed_wss_url: Option<String>,
+    mut auth: ElevenLabsAuth,
+    mut managed_wss_url: Option<String>,
+    renewal: crate::cloud::types::LiveCredentialRenewal,
     app: tauri::AppHandle,
     meeting_id: String,
     ring: Arc<AudioRingBuffer>,
@@ -174,7 +179,7 @@ async fn stream_with_reconnect(
     });
 
     let mut reconnect_attempt = 0u32;
-    let result = loop {
+    let result = 'stream: loop {
         if *stop_signal.borrow() {
             break Ok(());
         }
@@ -221,6 +226,59 @@ async fn stream_with_reconnect(
             _ = &mut sleep => {}
             changed = stop_signal.changed() => {
                 if changed.is_err() || *stop_signal.borrow() { break Ok(()); }
+            }
+        }
+
+        // LUM-0121: the managed single-use realtime token is spent — a
+        // reconnect must carry a fresh grant. Re-grant failures consume
+        // reconnect attempts and back off like connection failures.
+        if matches!(
+            renewal,
+            crate::cloud::types::LiveCredentialRenewal::Managed { .. }
+        ) {
+            loop {
+                if *stop_signal.borrow() {
+                    break 'stream Ok(());
+                }
+                let renewal_for_mint = renewal.clone();
+                let minted = tokio::task::spawn_blocking(move || {
+                    crate::cloud::types::fresh_direct_credential(
+                        &renewal_for_mint,
+                        "elevenlabs",
+                        &|meeting_id| crate::cloud::api_client::mint_session_token(meeting_id),
+                    )
+                })
+                .await
+                .map_err(|e| format!("re-grant task: {e}"))
+                .and_then(|inner| inner);
+                match minted {
+                    Ok(Some(fresh)) => {
+                        auth = ElevenLabsAuth::Token(fresh.token);
+                        managed_wss_url = Some(fresh.wss_url);
+                        break;
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        log::warn!(
+                        "[elevenlabs] managed re-grant failed (attempt {reconnect_attempt}): {e}"
+                    );
+                        if reconnect_attempt >= RECONNECT_MAX_ATTEMPTS {
+                            break 'stream Err(format!(
+                            "ElevenLabs reconnect exhausted after {RECONNECT_MAX_ATTEMPTS} attempts (managed re-grant failing: {e})"
+                        ));
+                        }
+                        reconnect_attempt += 1;
+                        let backoff = reconnect_backoff_ms(reconnect_attempt);
+                        let sleep = tokio::time::sleep(Duration::from_millis(backoff));
+                        tokio::pin!(sleep);
+                        tokio::select! {
+                            _ = &mut sleep => {}
+                            changed = stop_signal.changed() => {
+                                if changed.is_err() || *stop_signal.borrow() { break 'stream Ok(()); }
+                            }
+                        }
+                    }
+                }
             }
         }
     };
