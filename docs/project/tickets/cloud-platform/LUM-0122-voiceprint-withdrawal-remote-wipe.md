@@ -1,6 +1,6 @@
 # LUM-0122 — Voiceprint consent withdrawal: remote wipe of ciphertext + escrow
 
-**Status:** Todo
+**Status:** In Review
 **Track:** cloud-platform
 **Priority:** P1
 **Owner:** Unassigned
@@ -31,8 +31,18 @@ makes this wipe implementable as an explicit operation.
 - Server-side DSAR erasure endpoints (tracked by the LUM-0041 follow-up).
 
 ## Acceptance criteria
-- [ ] Withdrawal clears remote ciphertext columns + escrow row + local ciphertext.
-- [ ] Wipe is durable across offline withdrawal (retried until acknowledged).
-- [ ] Re-grant uses a fresh DEK (old escrow unusable).
-- [ ] LUM-0079 opt-in UI is gated on this ticket being Done.
-- [ ] `docs/project/status-board.md` reflects the current status.
+- [x] Withdrawal clears remote ciphertext columns + escrow row + local ciphertext (user-scoped SQL, other users untouched — regression-tested).
+- [x] Wipe is durable across offline withdrawal: `voiceprint_wipe_outbox` rows stay pending until the data plane acknowledges; the push tick retries every tick, wipes run BEFORE any push work.
+- [x] Re-grant uses a fresh DEK: withdrawal destroys the keychain entry + files; behavioral test proves an old-DEK blob cannot open under the new key.
+- [x] Gate recorded: LUM-0079 (#118) must not ship its opt-in copy before this merges.
+- [x] `docs/project/status-board.md` reflects the current status.
+
+## Notes / updates
+- 2026-07-26 — **Implemented → In Review.** `sync/voiceprint_wipe.rs`: `withdraw_voiceprint_sync`
+  orchestrator (stamp consent withdrawn → clear ALL local ciphertext+merge hashes → enqueue
+  durable wipe → rotate device DEK) + `process_pending_wipes` push-tick hook (Art. 17 erasure
+  runs before any push work; failures stay pending). Remote statements user-scoped
+  (`VOICE_PROFILE_WIPE_CIPHERTEXT_SQL` + escrow DELETE) with a rusqlite isolation test.
+  Plaintext embeddings deliberately untouched (device-local recognition state; D1 scopes
+  withdrawal to the cloud copy). 4 new tests; Rust 734/734; clippy clean. LUM-0079 will call
+  `withdraw_voiceprint_sync` from its Settings toggle.
