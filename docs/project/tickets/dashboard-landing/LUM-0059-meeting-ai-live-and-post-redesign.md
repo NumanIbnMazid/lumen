@@ -64,3 +64,11 @@ engineering-advanced-skills:rag-architect for retrieval/grounding design; senior
   margin cap on retrieved context. Non-goal (no autonomous actions) unchanged.
 
 - 2026-07-25 — **Owner: "Go ahead." → In Progress.** Implementing the gap spec: Stage A cross-meeting Q&A (FTS retrieval, snippets-only egress, guard extension), `ai_chat` metering, latency-gate harness extension to follow.
+- 2026-07-25 (later) — **Stage A retrieval core landed** (`cross_meeting_search.rs` on
+  `feat/lum-0023-0059-commissioned`): on-device lexical retrieval — `search_meetings` ranking →
+  matched segments → merged ±1-turn windows, capped 3/meeting + 12 global (the Gap 3 context
+  ceiling), snippets carry meeting id/title/date + ms range for `[Meeting · MM:SS]` citations.
+  6 tests incl. an in-memory end-to-end (right meeting, right span, caps hold). **Remaining Stage
+  A legs (next iteration):** `ask_across_meetings` IPC command + prompt build (snippets-only
+  egress), extended evidence guard, Library scope-switcher UI, `ai_chat` usage kind + margin cap;
+  then Stage B recall@k gate and the Gap 2 latency harness.
