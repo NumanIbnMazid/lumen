@@ -1,0 +1,2 @@
+# file	source_url	sha256	notes
+cqfmj.wav	https://huggingface.co/datasets/ggfox00000/dia-voxconverse-test/resolve/main/audio/test/cqfmj.wav	d0c81a22937ab33cdfc3297cfa23f34fa8faa2180f2e6762cbe557a6c8ae68cc	fetched at harness runtime — NEVER committed. Mirror verified byte-identical to the local official copy; authoritative source: voxconverse test set (https://mm.kaist.ac.kr/datasets/voxconverse/).
