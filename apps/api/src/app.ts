@@ -990,6 +990,9 @@ export function createApp(deps: AppDeps): Hono {
   // --- recap + chat proxy (credit-metered) ------------------------------
   app.post('/recap', (c) => proxyAi(c, deps, apiCalls, now, 'recap'));
   app.post('/chat', (c) => proxyAi(c, deps, apiCalls, now, 'chat'));
+  // Cross-meeting ask (LUM-0059): same chat pipeline, metered as its own kind so
+  // margin can watch the retrieval-heavy context separately.
+  app.post('/chat-cross', (c) => proxyAi(c, deps, apiCalls, now, 'chat_cross'));
 
   // --- batch re-transcription gate -------------------------------------
   app.post('/transcribe/batch', async (c) => {
@@ -2465,12 +2468,13 @@ async function proxyAi(
   deps: AppDeps,
   apiCalls: ApiCallRecorder,
   now: () => number,
-  kind: 'recap' | 'chat'
+  kind: 'recap' | 'chat' | 'chat_cross'
 ) {
   const apiCtx = beginApiCall(c.get('requestId'));
   // Operation ids stay on the closed ApiCallOperation enum; only the provider
   // attribution below follows the routed vendor (LUM-0043).
   const operation = kind === 'recap' ? 'assemblyai.recap' : 'assemblyai.chat';
+  const chatLike = kind !== 'recap';
   // Vendor routing (LUM-0043): resolve the llm.recap/llm.chat vendor from the
   // active policy so usage/observability attribute to the routed vendor. Only
   // assemblyai has an LLM gateway today, so the resolved vendor is assemblyai
@@ -2526,7 +2530,7 @@ async function proxyAi(
     now(),
     deps.env.snapshotTtlMs
   );
-  if (kind === 'chat') {
+  if (chatLike) {
     const gate = checkFeature(entitlement, 'aiAssistant');
     if (!gate.allow) {
       await finishApiCall(apiCalls, apiCtx, {
@@ -2610,7 +2614,12 @@ async function proxyAi(
   const event: UsageEvent = {
     clientEventId: randomUUID(),
     userId: user.userId,
-    kind: kind === 'recap' ? 'recap.complete' : 'chat.complete',
+    kind:
+      kind === 'recap'
+        ? 'recap.complete'
+        : kind === 'chat_cross'
+          ? 'chat.cross_meeting.complete'
+          : 'chat.complete',
     meetingId: body.data.meetingId,
     inTokens: result.inTokens,
     outTokens: result.outTokens,

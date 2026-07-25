@@ -1357,6 +1357,32 @@ describe('/chat + /recap proxy', () => {
     expect(res.status).toBe(402);
   });
 
+  it('meters a cross-meeting ask as its own usage kind (LUM-0059 Gap 3)', async () => {
+    const deps = makeDeps();
+    const res = await createApp(deps).request(
+      '/chat-cross',
+      json(
+        { meetingId: 'm1', messages: [{ role: 'user', content: 'across meetings?' }] },
+        'tok-pro'
+      )
+    );
+    expect(res.status).toBe(200);
+    const rows = await deps.store.aggregateUsageInRange(0, Number.MAX_SAFE_INTEGER);
+    const crossRow = rows.find((r) => r.kind === 'chat.cross_meeting.complete');
+    expect(crossRow).toBeTruthy();
+    expect(crossRow?.eventCount).toBe(1);
+    // The plain chat kind is untouched by a cross-meeting ask.
+    expect(rows.find((r) => r.kind === 'chat.complete')).toBeUndefined();
+  });
+
+  it('gates cross-meeting asks behind aiAssistant like regular chat', async () => {
+    const res = await createApp(makeDeps()).request(
+      '/chat-cross',
+      json({ meetingId: 'm1', messages: [{ role: 'user', content: 'hi' }] }, 'tok-free')
+    );
+    expect(res.status).toBe(402);
+  });
+
   it('proxies chat for a Pro user and records usage', async () => {
     const deps = makeDeps();
     const res = await createApp(deps).request(

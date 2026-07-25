@@ -21,6 +21,7 @@ const KIND_LABEL: Record<string, string> = {
   'stt.batch.complete': 'Batch STT (managed ingest)',
   'recap.complete': 'Recap LLM',
   'chat.complete': 'Chat LLM',
+  'chat.cross_meeting.complete': 'Cross-meeting chat LLM',
 };
 
 function skuForChannel(channel: SpeechmaticsUsageChannel): string {
@@ -103,7 +104,9 @@ export function buildInternalUsageBreakdown(
         ? 'Recap LLM'
         : row.kind === 'chat.complete'
           ? 'Chat LLM'
-          : (KIND_LABEL[row.kind] ?? row.kind));
+          : row.kind === 'chat.cross_meeting.complete'
+            ? 'Cross-meeting chat LLM'
+            : (KIND_LABEL[row.kind] ?? row.kind));
 
     out.push({
       id: `internal_${channel}_${row.kind}`,
