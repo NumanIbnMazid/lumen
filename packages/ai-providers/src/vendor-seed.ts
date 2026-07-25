@@ -63,9 +63,9 @@ const SEED: SeedVendor[] = [
     languages: ['en', 'bn', 'hi', 'ur', 'ar', 'es', 'fr', 'de'],
     supportsBengali: true,
     supportsCodeSwitching: true,
-    authMode: 'server-proxy',
+    authMode: 'temp-token',
     notes:
-      'Live adapter implemented (stt-rt-v5, real-time WebSocket, multilingual code-switch). Bengali/DER accuracy still pending the LUM-0056 bakeoff.',
+      'Live adapter implemented (stt-rt-v5, direct WebSocket with scoped temporary key, multilingual code-switch). Bengali/DER accuracy still pending the LUM-0056 bakeoff.',
   },
   {
     id: 'gladia',

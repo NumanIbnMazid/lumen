@@ -10,8 +10,8 @@ import { EpochMs } from './primitives.js';
  *   connects straight to the vendor WSS with it (Speechmatics, ElevenLabs).
  * - `relay`   — no client-safe vendor token exists; the desktop connects to
  *   Lumen's own relay WSS with a single-use `relayTicket`, and the server holds
- *   the vendor key and forwards audio (Soniox, and any future server-proxy
- *   vendor). The ticket only opens a Lumen relay socket — it is not a vendor
+ *   the vendor key and forwards audio (any future server-proxy vendor, plus
+ *   Soniox as an operational fallback). The ticket only opens a Lumen relay socket — it is not a vendor
  *   credential.
  */
 export const LiveGrant = z.discriminatedUnion('mode', [

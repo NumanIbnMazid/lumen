@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { generateSignerKeys } from '../crypto/signing.js';
 import {
   type LiveProvisionDeps,
@@ -12,6 +12,7 @@ function deps(): LiveProvisionDeps {
   return {
     speechmatics: new FakeSpeechmaticsMinter(),
     elevenLabsApiKey: null,
+    sonioxApiKey: 'soniox-master',
     relayWssBaseUrl: 'ws://127.0.0.1:8787/live-relay',
     signingPrivateKey: generateSignerKeys().privateKey,
   };
@@ -20,6 +21,10 @@ function deps(): LiveProvisionDeps {
 const baseCtx = { region: 'eu1', userId: 'u1', sessionId: 's1' };
 
 describe('provisionLive — authMode dispatch', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it('temp-token vendor (speechmatics) → direct grant with a token', async () => {
     const g = await provisionLive(deps(), {
       ...baseCtx,
@@ -33,11 +38,20 @@ describe('provisionLive — authMode dispatch', () => {
     }
   });
 
-  it('server-proxy vendor (soniox) → relay grant with a ticket, no vendor token', async () => {
+  it('soniox uses a scoped temporary key for the lowest-latency direct stream', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          api_key: 'temp:soniox-single-use',
+          expires_at: '2026-07-25T15:00:00.000Z',
+        }),
+        { status: 201, headers: { 'content-type': 'application/json' } }
+      )
+    );
     const g = await provisionLive(deps(), {
       ...baseCtx,
       vendor: 'soniox',
-      authMode: 'server-proxy',
+      authMode: 'temp-token',
       sonioxEndpointing: {
         enabled: true,
         latencyAdjustmentLevel: 2,
@@ -45,24 +59,57 @@ describe('provisionLive — authMode dispatch', () => {
         maxDelayMs: 1500,
       },
     });
-    expect(g.mode).toBe('relay');
-    if (g.mode === 'relay') {
+    expect(g.mode).toBe('direct');
+    if (g.mode === 'direct') {
       expect(g.vendor).toBe('soniox');
-      expect(g.relayTicket.length).toBeGreaterThan(0);
-      expect(g.relayWssUrl).toContain('/live-relay');
-      const ticketClaims = JSON.parse(
-        Buffer.from(g.relayTicket.split('.')[0] ?? '', 'base64url').toString('utf8')
-      ) as { sonioxEndpointing?: { maxDelayMs?: number } };
-      expect(ticketClaims.sonioxEndpointing).toMatchObject({ maxDelayMs: 1500 });
-      // A relay grant must never carry a vendor token/key.
-      expect(JSON.stringify(g)).not.toContain('token"');
+      expect(g.token).toBe('temp:soniox-single-use');
+      expect(g.wssUrl).toBe('wss://stt-rt.soniox.com/transcribe-websocket');
     }
+    expect(fetch).toHaveBeenCalledWith(
+      'https://api.soniox.com/v1/auth/temporary-api-key',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          usage_type: 'transcribe_websocket',
+          expires_in_seconds: 60,
+          client_reference_id: 's1',
+          single_use: true,
+          max_session_duration_seconds: 3_600,
+        }),
+      })
+    );
   });
 
   it('elevenlabs temp-token without a key configured → clean error', async () => {
     await expect(
       provisionLive(deps(), { ...baseCtx, vendor: 'elevenlabs', authMode: 'temp-token' })
     ).rejects.toThrow(/elevenlabs_unconfigured/);
+  });
+
+  it('elevenlabs mints a single-use direct grant with timestamped finals enabled', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ token: 'elevenlabs-single-use' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    );
+    const g = await provisionLive(
+      { ...deps(), elevenLabsApiKey: 'elevenlabs-master' },
+      { ...baseCtx, vendor: 'elevenlabs', authMode: 'temp-token' }
+    );
+    expect(g.mode).toBe('direct');
+    if (g.mode === 'direct') {
+      expect(g.vendor).toBe('elevenlabs');
+      expect(g.token).toBe('elevenlabs-single-use');
+      expect(g.wssUrl).toContain('include_timestamps=true');
+    }
+    expect(fetch).toHaveBeenCalledWith(
+      'https://api.elevenlabs.io/v1/single-use-token/realtime_scribe',
+      expect.objectContaining({
+        method: 'POST',
+        headers: { 'xi-api-key': 'elevenlabs-master' },
+      })
+    );
   });
 });
 

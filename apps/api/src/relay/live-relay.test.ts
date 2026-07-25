@@ -8,6 +8,7 @@ import {
   sonioxMeetingConfig,
   sonioxPartialTiming,
   sonioxPumpPolicy,
+  sonioxRelayBufferLimits,
 } from './live-relay.js';
 
 describe('JtiGuard — relay ticket single-use / replay defense', () => {
@@ -85,8 +86,16 @@ describe('Soniox relay final-run flushing', () => {
 });
 
 describe('Soniox serialized upstream audio queue', () => {
-  it('uses bounded adaptive catch-up only when the relay queue is falling behind', () => {
+  it('keeps hidden wire backlog below the live-lag budget', () => {
+    expect(sonioxRelayBufferLimits()).toEqual({
+      applicationQueueMs: 60_000,
+      socketBufferMs: 3_000,
+    });
+  });
+
+  it('keeps fallback-relay delivery near realtime even under backlog', () => {
     expect(sonioxPumpPolicy(120 * 32)).toEqual({ intervalMs: 100, maxBurstPackets: 3 });
+    expect(sonioxPumpPolicy(300 * 32)).toEqual({ intervalMs: 100, maxBurstPackets: 3 });
     expect(sonioxPumpPolicy(600 * 32)).toEqual({ intervalMs: 100, maxBurstPackets: 4 });
     expect(sonioxPumpPolicy(1_500 * 32)).toEqual({ intervalMs: 100, maxBurstPackets: 6 });
   });
@@ -100,10 +109,12 @@ describe('Soniox serialized upstream audio queue', () => {
     expect(queue.queuedBytes).toBe(0);
   });
 
-  it('bounds hidden websocket backlog at two seconds and drops oldest audio', () => {
+  it('absorbs the observed 44-second stall without deleting speaker evidence', () => {
     const queue = new SonioxPcmQueue();
-    expect(queue.push(Buffer.alloc(70_000, 1))).toBe(6_000);
-    expect(queue.queuedBytes).toBe(64_000);
+    expect(queue.push(Buffer.alloc(45_000 * 32, 1))).toBe(0);
+    expect(queue.queuedBytes).toBe(45_000 * 32);
+    expect(queue.push(Buffer.alloc(20_000 * 32, 2))).toBe(5_000 * 32);
+    expect(queue.queuedBytes).toBe(60_000 * 32);
     expect(queue.take()).toHaveLength(3_840);
   });
 

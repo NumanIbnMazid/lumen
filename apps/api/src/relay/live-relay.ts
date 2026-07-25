@@ -57,7 +57,7 @@ export interface RelayUpstreamHooks {
 export interface SonioxRelayProgress {
   /** Audio accepted from the desktop relay, derived from 16 kHz mono PCM bytes. */
   relayAudioReceivedMs: number;
-  /** Audio whose WebSocket send callback completed toward Soniox. */
+  /** Audio handed to the Soniox WebSocket for transport. */
   upstreamAudioSentMs: number;
   /** Application-owned audio waiting for the serialized upstream pump. */
   upstreamQueueMs: number;
@@ -177,25 +177,38 @@ const PCM_BYTES_PER_MS = (16_000 * 2) / 1000;
 // The desktop emits 20ms frames, so coalescing six frames cuts upstream WS
 // message pressure 6x without adding more than 100ms of packetization delay.
 const SONIOX_AUDIO_CHUNK_BYTES = 120 * PCM_BYTES_PER_MS;
-const MAX_UPSTREAM_QUEUE_BYTES = 2_000 * PCM_BYTES_PER_MS;
+// The managed primary route uses Soniox's temporary-key direct stream. Keep the
+// relay fallback lossless across the 44.4-second owner incident: deleting PCM
+// also shifts every later vendor timestamp away from the desktop capture clock,
+// which corrupts local speaker-attribution windows even after transport heals.
+// Sixty seconds of mono PCM is 1.92 MB per authenticated connection.
+const MAX_UPSTREAM_QUEUE_BYTES = 60_000 * PCM_BYTES_PER_MS;
 const MAX_CONNECTING_QUEUE_BYTES = MAX_UPSTREAM_QUEUE_BYTES;
-// Node's TLS socket can legitimately retain several seconds while the remote
-// stream is healthy. A one-second threshold created a self-inflicted deadband:
-// bufferedAmount sat around 1.08s, the pump refused every subsequent packet,
-// and the application queue began deleting audio. Keep a bounded 30-second
-// network-jitter allowance; the deadline pace remains 1.2x live and overdue
-// recovery stays capped at six packets per pump turn.
-const MAX_UPSTREAM_SOCKET_BUFFER_BYTES = 30_000 * PCM_BYTES_PER_MS;
+// A one-second allowance previously created a deadband around a healthy
+// ~1.08-second TLS buffer, but 30 seconds hid the 2026-07-25 owner-session
+// failure from the application queue. Three seconds leaves healthy margin
+// while keeping backpressure observable and recoverable in the app queue.
+const MAX_UPSTREAM_SOCKET_BUFFER_BYTES = 3_000 * PCM_BYTES_PER_MS;
 const SOCKET_DRAIN_POLL_MS = 10;
 const SONIOX_SEND_INTERVAL_MS = 100;
 const MAX_PUMP_BURST_PACKETS = 3;
 
+/** Observable policy seam for regression tests and relay health diagnostics. */
+export function sonioxRelayBufferLimits(): {
+  applicationQueueMs: number;
+  socketBufferMs: number;
+} {
+  return {
+    applicationQueueMs: MAX_UPSTREAM_QUEUE_BYTES / PCM_BYTES_PER_MS,
+    socketBufferMs: MAX_UPSTREAM_SOCKET_BUFFER_BYTES / PCM_BYTES_PER_MS,
+  };
+}
+
 /**
- * Keep traffic at a near-realtime cadence. Queue pressure may increase the
- * number of overdue packets handled by one pump turn, but never accelerates
- * the wire cadence itself: Soniox warns that large bursts can destabilize a
- * realtime session. A 100ms deadline for each 120ms packet provides 1.2x
- * bounded recovery headroom without switching into a 2x burst mode.
+ * Keep fallback-relay traffic at a near-realtime cadence. Soniox explicitly
+ * warns that large bursts of queued audio may close a realtime connection, so
+ * queue pressure may increase only the bounded per-turn catch-up after an
+ * event-loop delay; it must not turn into a sustained 2–3x upload rate.
  */
 export function sonioxPumpPolicy(queueBytes: number): {
   intervalMs: number;
@@ -205,7 +218,7 @@ export function sonioxPumpPolicy(queueBytes: number): {
   if (queueMs >= 1_200) {
     return { intervalMs: SONIOX_SEND_INTERVAL_MS, maxBurstPackets: 6 };
   }
-  if (queueMs >= 500) {
+  if (queueMs >= 480) {
     return { intervalMs: SONIOX_SEND_INTERVAL_MS, maxBurstPackets: 4 };
   }
   return { intervalMs: SONIOX_SEND_INTERVAL_MS, maxBurstPackets: MAX_PUMP_BURST_PACKETS };
@@ -458,12 +471,15 @@ function openSonioxUpstream(
         }
         audioSampleCount += chunk.length / 2;
       }
+      // `ws.send` accepts the chunk into the transport synchronously. Count it
+      // here rather than in the callback: callback delivery is also delayed by
+      // the same event-loop stalls we are diagnosing and made the progress
+      // clock falsely appear tens of seconds behind.
+      progressTracker.noteAudioSent(chunk.length);
       up.send(chunk, (err) => {
         if (err) {
           fail(`soniox audio send: ${err.message}`);
-          return;
         }
-        progressTracker.noteAudioSent(chunk.length);
       });
       if (progressTracker.progress(Date.now(), audioQueue.queuedBytes).upstreamAudioSentMs === 0) {
         console.info(`[relay:soniox] first ${chunk.length}-byte audio packet sent`);
