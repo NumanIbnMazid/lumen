@@ -26,3 +26,23 @@ export async function exportClipForRange(
   const result = await invokeWithFeedback('export_clip', { meetingId, startMs, endMs, outputPath });
   return result.ok ? outputPath : null;
 }
+
+/**
+ * Full-recording export flow: save dialog → `export_audio` command. The
+ * backend decrypts the whole recording, writes it to the chosen path, and
+ * audits via `export_log` (`kind = 'audio'`).
+ * Returns the written path, or null when the user cancels the dialog.
+ */
+export async function exportFullAudio(
+  meetingId: string,
+  sessionTitle: string
+): Promise<string | null> {
+  const slug = safeTitleSlug(sessionTitle);
+  const outputPath = await save({
+    defaultPath: `${slug}-audio.wav`,
+    filters: [{ name: 'WAV audio', extensions: ['wav'] }],
+  });
+  if (!outputPath) return null;
+  const result = await invokeWithFeedback('export_audio', { meetingId, outputPath });
+  return result.ok ? outputPath : null;
+}

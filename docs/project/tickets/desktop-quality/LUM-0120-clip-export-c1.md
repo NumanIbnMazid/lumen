@@ -28,3 +28,4 @@ LUM-0053 (highlights are the eventual clip source), `apps/desktop/src-tauri/src/
 ## Notes / updates
 - 2026-07-26 — Backend leg landed on `feat/lum-0120-clip-export`; UI leg queued next.
 - 2026-07-26 — **UI leg landed → In Review.** Per-row export icon (review mode only, memo-stable callback threading), errors surface via the standard `invokeWithFeedback` dialog. Remaining: owner smoke — export a clip from a real session and play the WAV.
+- 2026-07-26 — **Owner approved on PR #156 + commissioned full-audio export.** Added `export_audio` (decrypt whole recording → WAV, `export_log` kind `'audio'` + widened guarded migration incl. clip-only-shape upgrade), Export Audio button on the Audio Playback tab header (double-dispatch latch, hidden while live), honest mock playback-failure card. Browser-verified; desktop 820/821, Rust 690/690. Merging per owner instruction (CI skipped — billing).
