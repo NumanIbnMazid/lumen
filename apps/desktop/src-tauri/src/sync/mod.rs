@@ -36,6 +36,7 @@ pub mod push_tick;
 pub mod supabase_auth;
 pub mod turso;
 pub mod turso_bootstrap;
+pub mod voiceprint_pull;
 
 use std::sync::{Mutex, OnceLock};
 

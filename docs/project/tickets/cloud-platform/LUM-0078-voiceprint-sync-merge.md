@@ -1,6 +1,6 @@
 # LUM-0078 — Track B/3: voiceprint sync push/pull + count-weighted merge
 
-**Status:** In Progress
+**Status:** In Review
 **Track:** cloud-platform
 **Priority:** P1
 **Owner:** Unassigned
@@ -95,3 +95,14 @@ in-session, and pull-time merge should reuse that math.
   keep local, and merge idempotency via a last-merged-ciphertext hash per profile.
   **Remote-wipe leg → LUM-0122 (hard blocker of LUM-0079/GA):** the consent copy promises
   "delete the cloud copy"; withdrawal must clear remote ciphertext + escrow.
+- 2026-07-26 — **Leg B2 landed → In Review (build scope complete).** Pull-time merge in
+  `sync/voiceprint_pull.rs`, implementing every /cso hardening item: authenticated count decoded
+  from the sealed envelope AND clamped (≤10k absolute, ≤100× local); AAD uses the LOCAL engine
+  tag; foreign-DEK bytes adopt only into an empty slot (never overwrite, never decrypt);
+  decrypt/decode failure always keeps local; re-pull idempotency via `merged_ciphertext_sha256`
+  (counts cannot inflate on round trips); the fold IS `speaker_engine::count_weighted_fold`
+  (extracted, in-session merge refactored onto it); atomic persist. Wired after the row-level
+  pull apply in `pull_tick`. 7 merge tests (round-trip, count-weighted-not-LWW, idempotent
+  re-pull, inflated-count clamp, cross-tag refusal, foreign-DEK matrix, tamper/wrong-key).
+  Rust 730/730; clippy clean. **Remaining outside this ticket:** LUM-0122 remote wipe (hard
+  blocker of LUM-0079 UI), LUM-0079 opt-in surface, C4/C5 at GA.
