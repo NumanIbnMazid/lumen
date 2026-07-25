@@ -56,8 +56,7 @@ export function LibraryAskPanel({ onClose }: { onClose: () => void }) {
     }
   }, [asking, query]);
 
-  const isAbstention =
-    answer?.reply.trim().toLowerCase().startsWith(ABSTENTION_PREFIX) ?? false;
+  const isAbstention = answer?.reply.trim().toLowerCase().startsWith(ABSTENTION_PREFIX) ?? false;
   const isUnverified = answer?.reply.trim().startsWith(UNVERIFIED_PREFIX) ?? false;
   const grounded = answer !== null && !isAbstention && !isUnverified;
 
