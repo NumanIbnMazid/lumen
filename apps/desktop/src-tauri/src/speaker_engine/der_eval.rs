@@ -1600,15 +1600,15 @@ fn evaluate_pipeline_der(
     embed: &dyn Fn(&[f32]) -> Option<Vec<f32>>,
     pcm: &[f32],
     ref_segs: &[RefSeg],
-) {
+) -> Option<PipelineSweepBest> {
     let turns = match segmenter.speaker_turns(pcm) {
         Ok(t) => t,
         Err(e) => {
             println!("  [{label}] SKIP — segmentation failed: {e}");
-            return;
+            return None;
         }
     };
-    evaluate_pipeline_der_with_turns(label, turns, embed, pcm, ref_segs);
+    evaluate_pipeline_der_with_turns(label, turns, embed, pcm, ref_segs)
 }
 
 fn evaluate_pipeline_der_with_turns(
@@ -1617,7 +1617,7 @@ fn evaluate_pipeline_der_with_turns(
     embed: &dyn Fn(&[f32]) -> Option<Vec<f32>>,
     pcm: &[f32],
     ref_segs: &[RefSeg],
-) {
+) -> Option<PipelineSweepBest> {
     use std::collections::{BTreeSet, HashMap};
     let ref_speakers: BTreeSet<&str> = ref_segs.iter().map(|seg| seg.speaker.as_str()).collect();
     let ref_ids: HashMap<&str, usize> = ref_speakers
@@ -1674,7 +1674,7 @@ fn evaluate_pipeline_der_with_turns(
     );
     if embeddings.len() < 2 {
         println!("  too few — skip");
-        return;
+        return None;
     }
     println!(
         "  {:>6}  {:>8}  {:>6}  {:>7}  {:>7}  {:>7}  {:>7}  {:>7}",
@@ -1737,6 +1737,57 @@ fn evaluate_pipeline_der_with_turns(
             t
         );
     }
+    match (best_der, best) {
+        (Some((der, _)), Some((f1, _))) => Some(PipelineSweepBest { der, b3_f1: f1 }),
+        _ => None,
+    }
+}
+
+/// Sweep-best pipeline scores, used by the LUM-0119 machine regression gate.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PipelineSweepBest {
+    /// Best (lowest) zero-collar overlap-aware DER across the threshold sweep.
+    der: f64,
+    /// Best (highest) B-cubed F1 across the threshold sweep.
+    b3_f1: f32,
+}
+
+/// LUM-0119: the machine-asserted regression gate. Bounds come from the
+/// harness (recorded baseline + tolerance), not hand-recorded ledger rows.
+/// `None` bounds are not asserted, so exploratory sweeps keep working.
+fn der_gate_verdict(
+    best: Option<PipelineSweepBest>,
+    max_der: Option<f64>,
+    min_b3_f1: Option<f32>,
+) -> Result<(), String> {
+    if max_der.is_none() && min_b3_f1.is_none() {
+        return Ok(());
+    }
+    let Some(best) = best else {
+        return Err(
+            "DER gate: the pipeline sweep produced no scores (segmentation or embedding failed) \
+             but LUMEN_EVAL_ASSERT_* bounds were requested"
+                .to_string(),
+        );
+    };
+    if let Some(max_der) = max_der {
+        if best.der > max_der {
+            return Err(format!(
+                "DER gate REGRESSION: best zero-collar DER {:.2}% exceeds the bound {:.2}%",
+                best.der * 100.0,
+                max_der * 100.0
+            ));
+        }
+    }
+    if let Some(min_f1) = min_b3_f1 {
+        if best.b3_f1 < min_f1 {
+            return Err(format!(
+                "DER gate REGRESSION: best B3-F1 {:.3} is below the bound {:.3}",
+                best.b3_f1, min_f1
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// LUM-0074 live-path gate: score the shippable LOCAL pipeline (pyannote-seg →
@@ -3098,6 +3149,7 @@ fn threshold_eval() {
         // Full-pipeline DER: score the selected local segmentation (not the
         // reference's segments) for modes that represent a candidate local
         // evidence source.
+        let mut pipeline_best: Option<PipelineSweepBest> = None;
         if seg_mode == "pyannote"
             || seg_mode == "pyannote-padded"
             || seg_mode == "pyannote-padded-dense"
@@ -3105,7 +3157,7 @@ fn threshold_eval() {
             let mp = segmentation::ensure_segmentation_model_available().expect("ensure seg model");
             let sg = PyannoteSegmenter::load(&mp).expect("load pyannote segmentation");
             if seg_mode == "pyannote-padded" || seg_mode == "pyannote-padded-dense" {
-                evaluate_pipeline_der_with_turns(
+                pipeline_best = evaluate_pipeline_der_with_turns(
                     &format!(
                         "PIPELINE seg={} emb={}",
                         seg_mode,
@@ -3122,7 +3174,7 @@ fn threshold_eval() {
                     &segs,
                 );
             } else {
-                evaluate_pipeline_der(
+                pipeline_best = evaluate_pipeline_der(
                     &format!(
                         "PIPELINE seg=pyannote emb={}",
                         embedder::EMBEDDING_MODEL_TAG
@@ -3154,7 +3206,7 @@ fn threshold_eval() {
                 );
             }
         } else if seg_mode == "change-candidates" {
-            evaluate_pipeline_der_with_turns(
+            pipeline_best = evaluate_pipeline_der_with_turns(
                 &format!(
                     "PIPELINE seg=change-candidates emb={}",
                     embedder::EMBEDDING_MODEL_TAG
@@ -3164,6 +3216,20 @@ fn threshold_eval() {
                 &pcm,
                 &segs,
             );
+        }
+        // LUM-0119 machine gate: the harness records a baseline and sets these
+        // bounds; a regression fails the test instead of a hand-read ledger.
+        let max_der = std::env::var("LUMEN_EVAL_ASSERT_DER_MAX")
+            .ok()
+            .and_then(|value| value.parse::<f64>().ok());
+        let min_b3_f1 = std::env::var("LUMEN_EVAL_ASSERT_MIN_B3F1")
+            .ok()
+            .and_then(|value| value.parse::<f32>().ok());
+        if let Err(message) = der_gate_verdict(pipeline_best, max_der, min_b3_f1) {
+            panic!("{message}");
+        }
+        if max_der.is_some() || min_b3_f1.is_some() {
+            println!("  DER gate PASS (bounds: max_der={max_der:?} min_b3_f1={min_b3_f1:?})");
         }
         println!("\n### done — DER/purity ###");
         return;
@@ -3264,7 +3330,8 @@ fn threshold_eval() {
 #[cfg(test)]
 mod gate_tests {
     use super::{
-        bcubed, label_turns_by_segments, local_first_gate, purity, time_weighted_der, RefSeg,
+        bcubed, der_gate_verdict, label_turns_by_segments, local_first_gate, purity,
+        time_weighted_der, PipelineSweepBest, RefSeg,
     };
 
     fn approx(a: f32, b: f32) {
@@ -3368,6 +3435,40 @@ mod gate_tests {
         // Now a genuine purity regression at equal-or-better F1 is surfaced.
         let regressed = local_first_gate(&[0, 0, 0, 1], &[0, 0, 1, 1], &refs);
         assert!(regressed.purity_regressed);
+    }
+
+    #[test]
+    fn der_gate_passes_within_bounds_and_without_bounds() {
+        let best = Some(PipelineSweepBest {
+            der: 0.12,
+            b3_f1: 0.91,
+        });
+        assert!(der_gate_verdict(best, Some(0.16), Some(0.85)).is_ok());
+        assert!(der_gate_verdict(best, None, None).is_ok());
+        assert!(der_gate_verdict(None, None, None).is_ok());
+    }
+
+    #[test]
+    fn der_gate_fails_on_der_regression() {
+        let best = Some(PipelineSweepBest {
+            der: 0.19,
+            b3_f1: 0.95,
+        });
+        let err = der_gate_verdict(best, Some(0.16), None).unwrap_err();
+        assert!(err.contains("19.00%"), "actual DER in message: {err}");
+        assert!(err.contains("16.00%"), "bound in message: {err}");
+    }
+
+    #[test]
+    fn der_gate_fails_on_b3_f1_regression_and_on_missing_scores() {
+        let best = Some(PipelineSweepBest {
+            der: 0.10,
+            b3_f1: 0.70,
+        });
+        assert!(der_gate_verdict(best, None, Some(0.85)).is_err());
+        // Bounds requested but the sweep produced nothing → loud failure, not
+        // a silent pass.
+        assert!(der_gate_verdict(None, Some(0.16), None).is_err());
     }
 
     #[test]
