@@ -111,7 +111,7 @@ describe('LibraryAskPanel', () => {
       (link as HTMLAnchorElement).click();
       for (let i = 0; i < 4; i++) await Promise.resolve();
     });
-    expect(lastLocation).toBe('/sessions/mA?t=252000');
+    expect(lastLocation).toBe('/sessions/mA/echo?t=252000');
   });
 
   it('shows the abstention state distinctly', async () => {

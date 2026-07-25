@@ -76,7 +76,9 @@ export function LibraryAskPanel({ onClose }: { onClose: () => void }) {
       if (!answer) return;
       const target = resolveCrossMeetingHref(href, answer.snippets);
       if (!target) return;
-      navigate(`/sessions/${target.meetingId}?t=${target.startMs}`);
+      // `/echo` is the transcript tab — the only route that consumes the `?t=`
+      // anchor (same navigation the per-session assistant's citations use).
+      navigate(`/sessions/${target.meetingId}/echo?t=${target.startMs}`);
     },
     [answer, navigate]
   );
