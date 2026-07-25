@@ -41,6 +41,8 @@ export interface TranscriptSentenceRowProps {
   isNewRow?: boolean;
   /** Invalidates memo when stable speaker callbacks refresh assigned names. */
   speakerLabelRevision?: string;
+  /** Review-mode clip export (LUM-0120). Stable identity — memo-compared. */
+  onExportClip?: ((sentence: Sentence) => void) | undefined;
 }
 
 function TranscriptSentenceRowInner({
@@ -63,6 +65,7 @@ function TranscriptSentenceRowInner({
   speakerCorrection,
   isNewRow = false,
   speakerLabelRevision: _speakerLabelRevision,
+  onExportClip,
 }: TranscriptSentenceRowProps) {
   const textClass = transcriptSentenceTextClass({
     isComplete: sentence.isComplete,
@@ -137,6 +140,30 @@ function TranscriptSentenceRowInner({
     <article ref={activeLineRef} className={rowClass}>
       <header className="lumen-transcript-turn-meta">
         {timeEl}
+        {onExportClip && sentence.isComplete ? (
+          <button
+            type="button"
+            className="lumen-interactive-hover rounded px-1"
+            style={{ color: 'var(--lumen-text-muted)', lineHeight: 1 }}
+            title="Export an audio clip of this moment (±2s)"
+            aria-label="Export an audio clip of this moment"
+            onClick={() => onExportClip(sentence)}
+          >
+            <svg
+              width="11"
+              height="11"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.6"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M8 2v8m0 0 3-3m-3 3L5 7M3 13h10" />
+            </svg>
+          </button>
+        ) : null}
         {sentence.speakerId && order ? (
           <SpeakerAvatar
             name={speakerName}
@@ -208,6 +235,7 @@ export const TranscriptSentenceRow = memo(TranscriptSentenceRowInner, (prev, nex
     prev.displayMs === next.displayMs &&
     prev.liveTextRef === next.liveTextRef &&
     prev.speakerCorrection === next.speakerCorrection &&
+    prev.onExportClip === next.onExportClip &&
     prev.isNewRow === next.isNewRow &&
     prev.speakerLabelRevision === next.speakerLabelRevision
   );
