@@ -1,6 +1,6 @@
 # LUM-0059 — Meeting AI: live in-meeting Q&A + post-meeting chat, redesigned
 
-**Status:** In Progress
+**Status:** In Review
 **Track:** dashboard-landing
 **Priority:** P1
 **Owner:** Unassigned
@@ -113,3 +113,17 @@ engineering-advanced-skills:rag-architect for retrieval/grounding design; senior
   machine):** run a live session with several asks, grep `ai-latency`, and verify p90 total_ms ≤
   6 000 on the managed proxy — that measurement is the release gate; this leg only guarantees the
   data exists. **Remaining:** Stage B recall@k fixture.
+- 2026-07-26 — **Stage B recall@k fixture landed — ALL open legs complete → In Review.**
+  Labeled 5-meeting corpus (incl. a "boat launch" distractor and a paraphrase-only target) with 6
+  labeled evidence spans. Lexical baseline pinned at **5/6** (`recall_fixture_pins_the_lexical_baseline`);
+  a companion test proves the paraphrase headroom is REAL today (0/1 lexically) so the baseline
+  cannot silently move; the distractor test proves "launch date" is not displaced by the offsite's
+  boat launch. **Decision gate:** the embedding re-rank stage (Stage B proper) only lands if it
+  brings this fixture to 6/6 — measured, not argued.
+
+  **In Review summary — everything landed on `feat/lum-0023-0059-commissioned` (PR #154):**
+  retrieval core → tagged evidence guard → `ask_across_meetings` IPC → Ask-your-meetings UI with
+  citation deep links (browser-verified, incl. a caught+fixed page-crash) → `?t=` transcript-tab
+  landing → `chat.cross_meeting.complete` metering + margin ceiling test → ask-latency
+  instrumentation → recall@k baseline gate. **Owner checklist:** live p90 ≤ 6 s via LUM-0094
+  (`grep ai-latency`), and PR #154 review/merge.
