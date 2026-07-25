@@ -168,6 +168,7 @@ impl TranscriptionHandle {
         managed_wss_url: Option<String>,
         uplink: LiveTranscriptUplinkSettings,
         endpointing: Option<crate::cloud::types::SonioxEndpointing>,
+        renewal: crate::cloud::types::LiveCredentialRenewal,
         db: Arc<DbHandle>,
         live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     ) -> Result<(), TranscriptionError> {
@@ -182,7 +183,8 @@ impl TranscriptionHandle {
         *self.active_backend.lock().unwrap() = Some("soniox".to_string());
         let _ = app.emit("transcription-backend-changed", "soniox");
 
-        let streamer = soniox::SonioxStreamer::new(api_key, managed_wss_url, uplink, endpointing);
+        let streamer =
+            soniox::SonioxStreamer::new(api_key, managed_wss_url, uplink, endpointing, renewal);
         let handle = std::thread::spawn(move || {
             streamer.run(
                 app,
@@ -213,6 +215,7 @@ impl TranscriptionHandle {
         auth: elevenlabs::ElevenLabsAuth,
         managed_wss_url: Option<String>,
         uplink: LiveTranscriptUplinkSettings,
+        renewal: crate::cloud::types::LiveCredentialRenewal,
         db: Arc<DbHandle>,
         live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     ) -> Result<(), TranscriptionError> {
@@ -227,7 +230,8 @@ impl TranscriptionHandle {
         *self.active_backend.lock().unwrap() = Some("elevenlabs".to_string());
         let _ = app.emit("transcription-backend-changed", "elevenlabs");
 
-        let streamer = elevenlabs::ElevenLabsStreamer::from_auth(auth, managed_wss_url, uplink);
+        let streamer =
+            elevenlabs::ElevenLabsStreamer::from_auth(auth, managed_wss_url, uplink, renewal);
         let handle = std::thread::spawn(move || {
             streamer.run(
                 app,

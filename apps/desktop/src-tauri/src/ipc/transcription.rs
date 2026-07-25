@@ -16,44 +16,10 @@ use crate::{
 /// fell through to the Speechmatics arm — a wrong-vendor session. This mirrors
 /// the BYO path's `eq_ignore_ascii_case` and the settings/batch normalization,
 /// so vendor routing is consistently tolerant of the string's exact form.
+use crate::cloud::types::{validate_direct_wss_url, LiveCredentialRenewal};
+
 fn vendor_matches(vendor: &str, expected: &str) -> bool {
     vendor.trim().eq_ignore_ascii_case(expected)
-}
-
-/// Accept a managed direct URL only when it is pinned to the selected vendor.
-/// The token is short-lived, but sending it to a redirected host would still
-/// disclose a live-session credential.
-fn validate_direct_wss_url(vendor: &str, wss_url: &str) -> Result<String, String> {
-    let url = wss_url.trim();
-    let valid = if vendor_matches(vendor, "soniox") {
-        url == "wss://stt-rt.soniox.com/transcribe-websocket"
-    } else if vendor_matches(vendor, "elevenlabs") {
-        const BASE: &str = "wss://api.elevenlabs.io/v1/speech-to-text/realtime";
-        url == BASE
-            || url
-                .strip_prefix(BASE)
-                .is_some_and(|tail| tail.starts_with('?'))
-    } else if vendor_matches(vendor, "speechmatics") {
-        let Some(rest) = url.strip_prefix("wss://") else {
-            return Err("Managed live grant URL must use wss://".to_string());
-        };
-        let Some((host, path)) = rest.split_once('/') else {
-            return Err("Managed Speechmatics grant URL is missing /v2".to_string());
-        };
-        matches!(
-            host,
-            "global.rt.speechmatics.com"
-                | "eu.rt.speechmatics.com"
-                | "us.rt.speechmatics.com"
-                | "eu2.rt.speechmatics.com"
-                | "au.rt.speechmatics.com"
-        ) && (path == "v2" || path.starts_with("v2?"))
-    } else {
-        false
-    };
-    valid
-        .then(|| url.to_string())
-        .ok_or_else(|| format!("Managed live grant returned an invalid {vendor} WebSocket URL"))
 }
 
 fn emit_live_captions_kickoff_failure(app: &tauri::AppHandle, meeting_id: &str, err: String) {
@@ -277,6 +243,9 @@ pub(crate) fn kick_off_speechmatics(
                 ..
             }) if vendor_matches(&vendor, "soniox") => {
                 let wss_url = validate_direct_wss_url(&vendor, &wss_url)?;
+                let renewal = LiveCredentialRenewal::Managed {
+                    meeting_id: meeting_id.clone(),
+                };
                 transcription
                     .start_soniox(
                         app,
@@ -288,6 +257,7 @@ pub(crate) fn kick_off_speechmatics(
                         Some(wss_url),
                         uplink,
                         soniox_endpointing,
+                        renewal,
                         Arc::clone(db),
                         Some(live_buffer),
                     )
@@ -300,6 +270,9 @@ pub(crate) fn kick_off_speechmatics(
                 ..
             }) if vendor_matches(&vendor, "elevenlabs") => {
                 let wss_url = validate_direct_wss_url(&vendor, &wss_url)?;
+                let renewal = LiveCredentialRenewal::Managed {
+                    meeting_id: meeting_id.clone(),
+                };
                 transcription
                     .start_elevenlabs(
                         app,
@@ -310,6 +283,7 @@ pub(crate) fn kick_off_speechmatics(
                         crate::transcription::elevenlabs::ElevenLabsAuth::Token(token),
                         Some(wss_url),
                         uplink,
+                        renewal,
                         Arc::clone(db),
                         Some(live_buffer),
                     )
@@ -410,6 +384,7 @@ pub(crate) fn kick_off_speechmatics(
                 None,
                 uplink,
                 None,
+                LiveCredentialRenewal::Reusable,
                 Arc::clone(db),
                 Some(live_buffer),
             )
@@ -439,6 +414,7 @@ pub(crate) fn kick_off_speechmatics(
                 crate::transcription::elevenlabs::ElevenLabsAuth::ApiKey(key),
                 None,
                 uplink,
+                LiveCredentialRenewal::Reusable,
                 Arc::clone(db),
                 Some(live_buffer),
             )
@@ -629,7 +605,8 @@ pub fn close_overlay_window(app: tauri::AppHandle) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{validate_direct_wss_url, vendor_matches};
+    use super::vendor_matches;
+    use crate::cloud::types::validate_direct_wss_url;
 
     #[test]
     fn vendor_matches_is_case_and_whitespace_insensitive() {
