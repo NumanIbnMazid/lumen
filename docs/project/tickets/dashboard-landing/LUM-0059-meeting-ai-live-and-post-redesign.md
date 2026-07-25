@@ -101,3 +101,7 @@ engineering-advanced-skills:rag-architect for retrieval/grounding design; senior
   at current chat rates — rate/cap drift now fails the suite before it erodes margin.
   api 281/281, packages 287/287, Rust 13/13. **Remaining:** Gap 2 latency harness, Stage B
   recall@k, session-page `?t=` scroll-to-moment.
+- 2026-07-26 — **`?t=` scroll-to-moment closed.** Citation deep links now navigate to
+  `/sessions/<id>/echo?t=<ms>` (the transcript tab — the only route consuming the anchor, same
+  navigation the per-session assistant uses). Browser-verified: ask → citation → transcript tab at
+  the cited moment. **Remaining:** Gap 2 latency harness (LUM-0094 extension), Stage B recall@k.
