@@ -1,6 +1,6 @@
 # LUM-0048 — Audio preprocessing and noise reduction strategy
 
-**Status:** In Review  
+**Status:** Done
 **Track:** desktop-quality  
 **Priority:** P2  
 **Owner:** Unassigned  
@@ -87,3 +87,5 @@ TBD by implementation plan. Update `packages/shared-contracts` first if cloud da
   prioritized — explicitly does not block current redesign ships.
 
 - 2026-07-05 — Created from `LUM-0031` competitive feature synthesis so accepted/later matrix rows have durable backlog owners.
+
+- 2026-07-25 — **Owner reviewed → Done.** Delivered via PR #152 (merged `3424542`).
