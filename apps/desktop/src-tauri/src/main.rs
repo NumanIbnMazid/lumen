@@ -36,7 +36,7 @@ use std::{path::Path, sync::Arc};
 
 use audio::RecordingHandle;
 use db::DbHandle;
-use export::{export_summary, export_transcript};
+use export::{export_clip, export_summary, export_transcript};
 use ipc::account_profile::{import_profile_avatar, resolve_profile_avatar_path};
 use ipc::cloud_platform::{
     cloud_claim_trial, cloud_flush_usage_outbox, cloud_get_status, cloud_refresh_platform,
@@ -578,6 +578,7 @@ fn main() {
             clear_chat_messages,
             // export (brief 0021)
             export_transcript,
+            export_clip,
             export_summary,
             // pipeline — speaker IPC v2 (brief 0024)
             speaker_rename,

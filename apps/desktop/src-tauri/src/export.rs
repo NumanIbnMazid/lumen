@@ -451,3 +451,98 @@ mod tests {
         assert_eq!(days_to_ymd(59 + 365), (1971, 3, 1));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Clip export (LUM-0120 / clips C1 — see
+// docs/project/research/meeting-clips-requirements-2026-07-25.md)
+// ---------------------------------------------------------------------------
+
+/// Breathing room added on each side of the cited range so a clip doesn't cut
+/// a word mid-syllable.
+const CLIP_PAD_MS: i64 = 2_000;
+/// Hard ceiling on one clip — a "moment", not a re-export of the meeting.
+const MAX_CLIP_MS: i64 = 10 * 60 * 1_000;
+
+/// Padded, validated clip bounds from a cited range. Pure.
+///
+/// Pads ±2 s, clamps the start at 0, and rejects inverted or absurd ranges.
+/// The END is not clamped here — `extract_wav_range_ms` clamps to the actual
+/// audio length, which this layer does not know.
+fn clip_bounds(start_ms: i64, end_ms: i64) -> Result<(u32, u32), String> {
+    if start_ms < 0 || end_ms < 0 {
+        return Err("Clip range cannot be negative.".into());
+    }
+    if end_ms <= start_ms {
+        return Err("Clip end must be after its start.".into());
+    }
+    if end_ms - start_ms > MAX_CLIP_MS {
+        return Err("Clips are limited to 10 minutes. Export the full audio instead.".into());
+    }
+    let padded_start = (start_ms - CLIP_PAD_MS).max(0);
+    let padded_end = end_ms + CLIP_PAD_MS;
+    Ok((padded_start as u32, padded_end as u32))
+}
+
+/// Export the cited moment of a meeting's recording as a WAV clip.
+///
+/// Decrypting the recording is a deliberate, user-initiated act (identical in
+/// kind to the existing audio-export path): the frontend collects
+/// `output_path` via the save dialog, this writes the plaintext clip there and
+/// records an `export_log` row (`kind = 'clip'`) for auditability.
+#[tauri::command]
+pub fn export_clip(
+    meeting_id: String,
+    start_ms: i64,
+    end_ms: i64,
+    output_path: String,
+    db: State<'_, Arc<DbHandle>>,
+) -> Result<(), String> {
+    let (clip_start, clip_end) = clip_bounds(start_ms, end_ms)?;
+
+    let info = db
+        .get_meeting_recording_playback_info(&meeting_id)
+        .map_err(|e| e.to_string())?;
+    let encrypted = info
+        .encrypted_path
+        .filter(|p| !p.trim().is_empty())
+        .ok_or_else(|| "No recording is available for this meeting.".to_string())?;
+
+    let wav_path = crate::crypto::decrypt_to_temp(std::path::Path::new(&encrypted), &meeting_id)
+        .map_err(|e| format!("Could not open the recording: {e}"))?;
+    let bytes =
+        std::fs::read(&wav_path).map_err(|e| format!("Could not read the recording: {e}"))?;
+
+    let clip = crate::audio::wav_slice::extract_wav_range_ms(&bytes, clip_start, clip_end)
+        .ok_or_else(|| "The cited range is outside the recorded audio.".to_string())?;
+
+    std::fs::write(&output_path, &clip).map_err(|e| format!("Failed to write the clip: {e}"))?;
+
+    let log_id = Uuid::new_v4().to_string();
+    db.insert_export_log(&log_id, &meeting_id, "clip", "wav", &output_path)
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod clip_tests {
+    use super::clip_bounds;
+
+    #[test]
+    fn pads_both_sides_and_clamps_start_at_zero() {
+        assert_eq!(clip_bounds(1_000, 5_000).unwrap(), (0, 7_000));
+        assert_eq!(clip_bounds(10_000, 12_000).unwrap(), (8_000, 14_000));
+    }
+
+    #[test]
+    fn rejects_inverted_negative_and_marathon_ranges() {
+        assert!(clip_bounds(5_000, 5_000).is_err());
+        assert!(clip_bounds(5_000, 1_000).is_err());
+        assert!(clip_bounds(-1, 1_000).is_err());
+        assert!(clip_bounds(0, 10 * 60 * 1_000 + 1).is_err());
+    }
+
+    #[test]
+    fn exactly_ten_minutes_is_allowed() {
+        assert!(clip_bounds(0, 10 * 60 * 1_000).is_ok());
+    }
+}
