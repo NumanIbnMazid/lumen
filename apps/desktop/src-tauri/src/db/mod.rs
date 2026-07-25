@@ -293,7 +293,11 @@ CREATE TABLE IF NOT EXISTS voice_profile (
     -- voiceprint (device-DEK-sealed, AAD = profile_id|model_tag) + the DEK id.
     -- Plaintext `acoustic_embedding` stays device-local; only this leaves.
     encrypted_acoustic_embedding BLOB,
-    dek_key_id                  TEXT
+    dek_key_id                  TEXT,
+    -- LUM-0078 pull-merge idempotency (device-local, never synced): SHA-256 of
+    -- the last REMOTE ciphertext folded into this profile, so a re-pull of the
+    -- same blob is skipped instead of double-counting observations.
+    merged_ciphertext_sha256    TEXT
 );
 
 -- Negative acoustic examples (LUM-0025 continuous learning / LUM-0055):
@@ -1362,6 +1366,7 @@ impl DbHandle {
             // Cross-device voiceprint sync (LUM-0076): sealed ciphertext + DEK id.
             "ALTER TABLE voice_profile ADD COLUMN encrypted_acoustic_embedding BLOB",
             "ALTER TABLE voice_profile ADD COLUMN dek_key_id TEXT",
+            "ALTER TABLE voice_profile ADD COLUMN merged_ciphertext_sha256 TEXT",
             // Generic conflict-row key (LUM-0084): scopes sync_conflict rows for
             // tables not keyed by a meeting. Backfilled below to meeting_id.
             "ALTER TABLE sync_conflict ADD COLUMN row_key TEXT",
@@ -9255,6 +9260,15 @@ voice as described above."#;
 /// condition C1). Only this profile may ever enter a voiceprint push.
 pub const APP_META_SELF_VOICE_PROFILE: &str = "self_voice_profile_id";
 
+/// Local acoustic state consumed by the LUM-0078 pull-time merge.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VoiceProfileAcousticState {
+    pub embedding: Option<Vec<f32>>,
+    pub count: u32,
+    pub ciphertext: Option<Vec<u8>>,
+    pub merged_ciphertext_sha256: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct VoiceprintConsentRecord {
     pub id: String,
@@ -9397,6 +9411,101 @@ impl DbHandle {
             return Err(DbError::NotFound);
         }
         self.set_app_meta_text(APP_META_SELF_VOICE_PROFILE, profile_id)
+    }
+
+    /// Test-only raw connection access for cross-module test seeding.
+    #[cfg(test)]
+    pub(crate) fn test_conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Everything the LUM-0078 pull-time merge needs about a profile's local
+    /// acoustic state, in one read.
+    pub fn voice_profile_acoustic_state(
+        &self,
+        profile_id: &str,
+    ) -> Result<Option<VoiceProfileAcousticState>, DbError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT acoustic_embedding, acoustic_embedding_count, \
+                    encrypted_acoustic_embedding, merged_ciphertext_sha256 \
+             FROM voice_profile WHERE id = ?1 AND deleted_at IS NULL",
+            params![profile_id],
+            |r| {
+                let blob: Option<Vec<u8>> = r.get(0)?;
+                Ok(VoiceProfileAcousticState {
+                    embedding: blob.filter(|b| !b.is_empty()).map(|b| {
+                        b.chunks_exact(4)
+                            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                            .collect()
+                    }),
+                    count: r.get::<_, i64>(1)?.max(0) as u32,
+                    ciphertext: r.get::<_, Option<Vec<u8>>>(2)?.filter(|b| !b.is_empty()),
+                    merged_ciphertext_sha256: r.get(3)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    /// Stores foreign-DEK ciphertext opaquely (LUM-0078 hardening 3): only for
+    /// an EMPTY local slot, never decrypted, plaintext untouched.
+    pub fn adopt_opaque_voiceprint_ciphertext(
+        &self,
+        profile_id: &str,
+        ciphertext: &[u8],
+        dek_key_id: &str,
+        model_tag: Option<&str>,
+        merged_sha256: &str,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "UPDATE voice_profile SET encrypted_acoustic_embedding = ?1, dek_key_id = ?2, \
+             acoustic_embedding_model = COALESCE(?3, acoustic_embedding_model), \
+             merged_ciphertext_sha256 = ?4, updated_at = ?5 \
+             WHERE id = ?6 AND deleted_at IS NULL \
+               AND (encrypted_acoustic_embedding IS NULL OR length(encrypted_acoustic_embedding) = 0)",
+            params![ciphertext, dek_key_id, model_tag, merged_sha256, now_ms(), profile_id],
+        )?;
+        Ok(())
+    }
+
+    /// Persists the outcome of a pull-time voiceprint merge atomically
+    /// (LUM-0078 hardening 7): plaintext centroid + count + re-sealed
+    /// ciphertext + the idempotency hash, one transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn persist_merged_voiceprint(
+        &self,
+        profile_id: &str,
+        embedding: &[f32],
+        count: u32,
+        ciphertext: &[u8],
+        dek_key_id: &str,
+        model_tag: &str,
+        merged_sha256: &str,
+    ) -> Result<(), DbError> {
+        let blob: Vec<u8> = embedding.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE voice_profile SET acoustic_embedding = ?1, acoustic_embedding_model = ?2, \
+             acoustic_embedding_count = ?3, encrypted_acoustic_embedding = ?4, dek_key_id = ?5, \
+             merged_ciphertext_sha256 = ?6, updated_at = ?7 \
+             WHERE id = ?8 AND deleted_at IS NULL",
+            params![
+                blob,
+                model_tag,
+                count as i64,
+                ciphertext,
+                dek_key_id,
+                merged_sha256,
+                now_ms(),
+                profile_id
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// D1 condition C1, enforced at the data layer: the ONLY voice profile id

@@ -311,7 +311,26 @@ fn push_negative_dedup(bucket: &mut Vec<Vec<f32>>, emb: Vec<f32>) -> bool {
 }
 
 /// L2-normalize in place; leaves an all-zero vector untouched.
-fn l2_normalize(v: &mut [f32]) {
+/// Count-weighted centroid fold (shared by the in-session cluster merge and
+/// the LUM-0078 pull-time voiceprint merge): folds `other` (n_b observations)
+/// into `centroid` (n_a observations), L2-normalizes, and returns the merged
+/// observation count. No-ops on dimension mismatch or zero total weight.
+pub(crate) fn count_weighted_fold(centroid: &mut [f32], n_a: u32, other: &[f32], n_b: u32) -> u32 {
+    if centroid.len() != other.len() {
+        return n_a;
+    }
+    let (wa, wb) = (n_a as f32, n_b as f32);
+    if wa + wb <= 0.0 {
+        return n_a;
+    }
+    for (acc, x) in centroid.iter_mut().zip(other.iter()) {
+        *acc = (*acc * wa + *x * wb) / (wa + wb);
+    }
+    l2_normalize(centroid);
+    n_a.saturating_add(n_b)
+}
+
+pub(crate) fn l2_normalize(v: &mut [f32]) {
     let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
     if norm > 0.0 {
         for x in v.iter_mut() {
@@ -1530,16 +1549,12 @@ impl SpeakerEngine {
                         c.embedding_count = orphan_embedding_count;
                     }
                     Some(centroid) if centroid.len() == orphan_emb.len() => {
-                        let n_a = c.embedding_count as f32;
-                        let n_b = orphan_embedding_count as f32;
-                        if n_a + n_b > 0.0 {
-                            for (acc, x) in centroid.iter_mut().zip(orphan_emb.iter()) {
-                                *acc = (*acc * n_a + *x * n_b) / (n_a + n_b);
-                            }
-                            l2_normalize(centroid);
-                            c.embedding_count =
-                                c.embedding_count.saturating_add(orphan_embedding_count);
-                        }
+                        c.embedding_count = count_weighted_fold(
+                            centroid,
+                            c.embedding_count,
+                            &orphan_emb,
+                            orphan_embedding_count,
+                        );
                     }
                     Some(_) => {}
                 }

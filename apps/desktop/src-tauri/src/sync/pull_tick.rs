@@ -587,7 +587,20 @@ async fn pull_voice_profiles(
                 crate::db::now_ms(),
             )?;
             Ok(())
-        })
+        })?;
+        // LUM-0078 Leg B2: after the row-level apply commits, fold any sealed
+        // voiceprints into local acoustic state (dark-flag + DEK gated inside;
+        // decrypt-fail / foreign-DEK / stale blobs all keep local state).
+        for r in rows
+            .iter()
+            .filter(|r| r.encrypted_acoustic_embedding.is_some())
+        {
+            match crate::sync::voiceprint_pull::apply_pulled_voiceprint(&db_apply, r) {
+                Ok(outcome) => log::debug!("voiceprint pull {}: {outcome:?}", r.id),
+                Err(e) => log::warn!("voiceprint pull {}: {e}", r.id),
+            }
+        }
+        Ok::<(), crate::db::DbError>(())
     })
     .await
     .map_err(|e| format!("pull voice_profile apply join: {e}"))?
