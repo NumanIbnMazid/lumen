@@ -1,6 +1,6 @@
 # LUM-0119 — Make the real-audio speaker harness runnable from a clean clone
 
-**Status:** In Progress
+**Status:** In Review
 **Track:** desktop-quality
 **Priority:** P1
 **Owner:** Unassigned
@@ -64,15 +64,15 @@ hand.
 - Committing third-party audio whose licence does not permit redistribution.
 
 ## Acceptance criteria
-- [ ] A clean clone can produce every fixture the `#[ignore]`d tests need via one documented command.
-- [ ] At least one automated runner (CI lane or release-checklist script) executes the harness.
-- [ ] A VoxConverse RTTM-based DER bound is machine-asserted, not hand-recorded.
+- [x] A clean clone can produce the DER-suite fixtures + models via one documented command (`scripts/speaker-harness.sh`; owner-recording/profile-DB tests remain inherently local).
+- [x] At least one automated runner executes the harness (`.github/workflows/speaker-harness.yml` — dispatch + weekly cron + speaker-engine path trigger; the script doubles as the release-checklist gate).
+- [x] A VoxConverse RTTM-based DER bound is machine-asserted (`LUMEN_EVAL_ASSERT_DER_MAX=0.16` vs the committed official `cqfmj.rttm`; run reproduces the 12.34% baseline exactly).
 - [x] At least one deliberately adverse official-source fixture is scored for
       overlap/noise/short-turn behavior and retains the failing baseline as
       regression evidence.
 - [ ] A recorded 40s+ relay-lag trace has a deterministic red/green assertion
       covering transport backlog, audio loss, and vendor↔capture clock alignment.
-- [ ] `docs/project/status-board.md` reflects the current status.
+- [x] `docs/project/status-board.md` reflects the current status.
 
 ## Notes / updates
 - 2026-07-21 — Filed from the LUM-0023 coverage audit (gap #1 of 3). Gaps #2 (offline recap gate)
@@ -94,3 +94,15 @@ hand.
   Remaining runnability work is unchanged: committed preparation tooling,
   a machine assertion rather than a hand-recorded baseline, and an automated
   runner.
+- 2026-07-26 — **Runnability legs delivered → In Review.** (1) `LUMEN_EVAL_ASSERT_DER_MAX` /
+  `LUMEN_EVAL_ASSERT_MIN_B3F1` machine gate in `threshold_eval` (pure-fn verdict, 4 unit tests).
+  (2) 20 CC BY 4.0 LibriSpeech excerpts committed under `fixtures/audio/librispeech/` (4.9 MB,
+  manifest + SHA-256 + ATTRIBUTION) — the 687 MB local corpus is no longer required. (3)
+  `scripts/speaker-harness.sh`: models (token-free sherpa-onnx) → exact-ground-truth 20-speaker
+  fixture → gated run; VoxConverse leg fetches `cqfmj.wav` (SHA-pinned, mirror verified
+  byte-identical to the official copy; audio never committed) and scores against the committed
+  official RTTM. Verified end-to-end locally: nspk DER 15.95% ≤ 20%, B3-F1 0.980 ≥ 0.93; cqfmj
+  DER 12.34% ≤ 16% — PASS. (4) CI lane `.github/workflows/speaker-harness.yml` (cached models/
+  audio/cargo; billing-conscious). **Remaining (evidence-gated):** the 40 s+ relay-lag trace
+  red/green assertion needs an instrumented live capture with the new relay counters — same
+  evidence class as LUM-0108; pairs with the owner live-verification ask on LUM-0090.

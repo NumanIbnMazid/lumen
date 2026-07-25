@@ -1,0 +1,60 @@
+# LUM-0119 — real-audio speaker-diarization regression gate.
+#
+# Runs scripts/speaker-harness.sh: committed LibriSpeech 20-speaker fixture
+# (exact synthetic ground truth) + VoxConverse cqfmj vs the official RTTM,
+# with machine-asserted zero-collar DER / B3-F1 bounds.
+#
+# Billing-conscious: weekly cron + manual dispatch + speaker-engine path
+# trigger only; ONNX models, the fetched VoxConverse audio, and the cargo
+# build are all cached. If Actions billing is unavailable, run the same gate
+# locally — `scripts/speaker-harness.sh` is also the release-checklist entry.
+name: Speaker harness
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 4 * * 1' # Mondays 04:17 UTC
+  pull_request:
+    paths:
+      - 'apps/desktop/src-tauri/src/speaker_engine/**'
+      - 'fixtures/audio/**'
+      - 'scripts/speaker-harness.sh'
+      - '.github/workflows/speaker-harness.yml'
+
+concurrency:
+  group: speaker-harness-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  der-gate:
+    name: DER regression gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
+            librsvg2-dev libasound2-dev patchelf build-essential pkg-config ffmpeg
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+      - name: Cache models + fetched eval audio
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.lumen/models
+            ~/.lumen/eval-cache
+          key: speaker-harness-assets-v1
+      - name: Run the speaker harness
+        run: bash scripts/speaker-harness.sh
+      - name: Upload gate logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: speaker-harness-logs
+          path: /tmp/lumen-speaker-harness/*.log
+          if-no-files-found: ignore
