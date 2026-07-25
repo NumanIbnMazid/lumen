@@ -714,6 +714,65 @@ pub async fn wipe_voiceprint_remote(
     Ok(())
 }
 
+/// LUM-0079: server escrow of the passphrase-wrapped DEK. One row per user;
+/// re-setting the passphrase overwrites (and un-tombstones) the row. The blob
+/// is opaque to the server — no decryption-capable key ever leaves the device.
+const VOICEPRINT_ESCROW_UPSERT_SQL: &str =
+    "INSERT INTO voiceprint_key_escrow (user_id, escrow_blob, dek_key_id, created_at, updated_at) \
+     VALUES (?1, ?2, ?3, ?4, ?4) \
+     ON CONFLICT(user_id) DO UPDATE SET escrow_blob = excluded.escrow_blob, \
+       dek_key_id = excluded.dek_key_id, updated_at = excluded.updated_at, \
+       deleted_at = NULL, row_version = voiceprint_key_escrow.row_version + 1";
+const VOICEPRINT_ESCROW_FETCH_SQL: &str =
+    "SELECT escrow_blob, dek_key_id FROM voiceprint_key_escrow \
+     WHERE user_id = ?1 AND deleted_at IS NULL";
+
+pub async fn upsert_voiceprint_escrow_remote(
+    conn: &libsql::Connection,
+    user_id: &str,
+    escrow_blob: &[u8],
+    dek_key_id: &str,
+) -> Result<(), String> {
+    remote_execute(
+        "voiceprint escrow upsert",
+        conn,
+        VOICEPRINT_ESCROW_UPSERT_SQL,
+        libsql::params![
+            user_id.to_string(),
+            escrow_blob.to_vec(),
+            dek_key_id.to_string(),
+            crate::db::now_ms()
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn fetch_voiceprint_escrow_remote(
+    conn: &libsql::Connection,
+    user_id: &str,
+) -> Result<Option<(Vec<u8>, String)>, String> {
+    let mut rows = with_remote_timeout(
+        "voiceprint escrow fetch",
+        conn.query(
+            VOICEPRINT_ESCROW_FETCH_SQL,
+            libsql::params![user_id.to_string()],
+        ),
+    )
+    .await?;
+    let Some(row) = rows
+        .next()
+        .await
+        .map_err(|e| format!("escrow fetch row: {e}"))?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((
+        row.get(0).map_err(|e| format!("{e}"))?,
+        row.get(1).map_err(|e| format!("{e}"))?,
+    )))
+}
+
 /// LUM-0078: writes the sealed voiceprint envelope for ONE profile — called by
 /// the push tick strictly for the `voiceprint_egress_scope` profile, after the
 /// base row upsert. Never called with `None` fields: absence of ciphertext

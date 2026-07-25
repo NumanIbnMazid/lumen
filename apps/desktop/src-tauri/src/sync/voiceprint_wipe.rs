@@ -42,6 +42,8 @@ pub fn withdraw_voiceprint_sync(db: &DbHandle, user_id: &str) -> Result<Withdraw
     let wipe_outbox_id = db
         .enqueue_voiceprint_wipe(user_id)
         .map_err(|e| format!("enqueue wipe: {e}"))?;
+    db.delete_app_meta(crate::db::APP_META_VOICEPRINT_ESCROW_SET_AT)
+        .map_err(|e| format!("clear escrow marker: {e}"))?;
     crate::crypto::voiceprint_key::rotate_device_dek().map_err(|e| format!("rotate dek: {e}"))?;
     Ok(WithdrawalSummary {
         consents_withdrawn,

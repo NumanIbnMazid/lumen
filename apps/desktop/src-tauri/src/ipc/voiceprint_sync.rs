@@ -40,6 +40,8 @@ pub struct VoiceprintSyncState {
     pub egress_armed: bool,
     /// Remote wipes queued but not yet acknowledged by the data plane.
     pub pending_wipes: usize,
+    /// Whether a recovery-passphrase escrow has been pushed for this DEK.
+    pub escrow_set: bool,
 }
 
 fn current_user_id() -> String {
@@ -68,6 +70,10 @@ fn state_for(db: &DbHandle) -> Result<VoiceprintSyncState, String> {
         .pending_voiceprint_wipes()
         .map_err(|e| e.to_string())?
         .len();
+    let escrow_set = db
+        .app_meta_text(crate::db::APP_META_VOICEPRINT_ESCROW_SET_AT)
+        .map_err(|e| e.to_string())?
+        .is_some();
     Ok(VoiceprintSyncState {
         consent_text: crate::db::VOICEPRINT_CONSENT_TEXT_V1.to_string(),
         consent_version: crate::db::VOICEPRINT_CONSENT_VERSION.to_string(),
@@ -78,6 +84,7 @@ fn state_for(db: &DbHandle) -> Result<VoiceprintSyncState, String> {
         profiles,
         egress_armed: crate::crypto::voiceprint_key::voiceprint_sync_enabled(),
         pending_wipes,
+        escrow_set,
     })
 }
 
@@ -116,5 +123,98 @@ pub fn disable_voiceprint_sync(
 ) -> Result<VoiceprintSyncState, String> {
     let user_id = current_user_id();
     crate::sync::voiceprint_wipe::withdraw_voiceprint_sync(&db, &user_id)?;
+    state_for(&db)
+}
+
+const MIN_PASSPHRASE_CHARS: usize = 10;
+
+/// Wraps the device DEK under the recovery passphrase (Argon2id KEK, LUM-0079)
+/// and escrows the opaque blob server-side. The passphrase is zeroized before
+/// return and never persisted anywhere.
+#[tauri::command]
+pub async fn set_voiceprint_recovery_passphrase(
+    mut passphrase: String,
+    db: State<'_, Arc<DbHandle>>,
+) -> Result<VoiceprintSyncState, String> {
+    use zeroize::Zeroize;
+    let result = async {
+        if passphrase.chars().count() < MIN_PASSPHRASE_CHARS {
+            return Err(format!(
+                "Recovery passphrase must be at least {MIN_PASSPHRASE_CHARS} characters."
+            ));
+        }
+        let user_id = current_user_id();
+        if db
+            .active_voiceprint_consent(&user_id)
+            .map_err(|e| e.to_string())?
+            .is_none()
+        {
+            return Err("Enable voice sync first.".to_string());
+        }
+        let (dek, dek_id) = crate::crypto::voiceprint_key::load_or_create_device_dek()
+            .map_err(|e| format!("device key: {e}"))?;
+        let escrow = crate::crypto::voiceprint::escrow_dek(&dek, &passphrase)
+            .map_err(|e| format!("escrow wrap: {e}"))?;
+        let (url, _) = crate::sync::turso::remote_credentials()
+            .ok_or("Cloud sync is not configured on this device yet.")?;
+        let conn = crate::sync::turso::connect_remote_libsql(&url).await?;
+        crate::sync::turso::upsert_voiceprint_escrow_remote(
+            &conn,
+            &user_id,
+            escrow.as_bytes(),
+            &dek_id,
+        )
+        .await?;
+        db.set_app_meta_text(
+            crate::db::APP_META_VOICEPRINT_ESCROW_SET_AT,
+            &crate::db::now_ms().to_string(),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    .await;
+    passphrase.zeroize();
+    result?;
+    state_for(&db)
+}
+
+/// New-device restore: fetch the escrow, unwrap with the passphrase (a wrong
+/// passphrase fails the AEAD tag — it can never yield a wrong key), install
+/// the recovered DEK. The passphrase is zeroized before return.
+#[tauri::command]
+pub async fn restore_voiceprint_dek(
+    mut passphrase: String,
+    db: State<'_, Arc<DbHandle>>,
+) -> Result<VoiceprintSyncState, String> {
+    use zeroize::Zeroize;
+    let result = async {
+        let user_id = current_user_id();
+        let (url, _) = crate::sync::turso::remote_credentials()
+            .ok_or("Cloud sync is not configured on this device yet.")?;
+        let conn = crate::sync::turso::connect_remote_libsql(&url).await?;
+        let Some((blob, dek_id)) =
+            crate::sync::turso::fetch_voiceprint_escrow_remote(&conn, &user_id).await?
+        else {
+            return Err(
+                "No recovery escrow found for your account — set a recovery passphrase on the \
+                 device where voice sync is enabled."
+                    .to_string(),
+            );
+        };
+        let escrow = crate::crypto::voiceprint::EscrowBlob::from_bytes(blob);
+        let dek = crate::crypto::voiceprint::recover_dek(&escrow, &passphrase)
+            .map_err(|_| "That recovery passphrase is not correct.".to_string())?;
+        crate::crypto::voiceprint_key::install_device_dek(&dek, &dek_id)
+            .map_err(|e| format!("install key: {e}"))?;
+        db.set_app_meta_text(
+            crate::db::APP_META_VOICEPRINT_ESCROW_SET_AT,
+            &crate::db::now_ms().to_string(),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    .await;
+    passphrase.zeroize();
+    result?;
     state_for(&db)
 }

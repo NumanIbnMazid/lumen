@@ -1,6 +1,6 @@
 # LUM-0079 — Track B/4: opt-in + recovery-passphrase UI + new-device onboarding
 
-**Status:** In Progress
+**Status:** In Review
 **Track:** desktop-quality
 **Priority:** P1
 **Owner:** Unassigned
@@ -89,3 +89,16 @@ risk and a data-loss footgun.
   recovery-passphrase escrow flow (seal DEK via Argon2id escrow API, push to
   `voiceprint_key_escrow`, new-device restore prompt) — the dark egress flag stays OFF until it
   lands, so consent alone still cannot egress anything.
+- 2026-07-26 — **Slice 2 landed → In Review (both slices complete).** Recovery-passphrase escrow:
+  the enable flow is now consent → self-profile → passphrase (10+ chars, confirm field, mismatch
+  warning, the irrecoverability warning restated at the point of choice). `set_voiceprint_recovery_
+  passphrase` wraps the device DEK (Argon2id KEK, existing /cso-reviewed crypto) and upserts the
+  opaque blob to `voiceprint_key_escrow` (user-scoped; re-set overwrites + un-tombstones);
+  `restore_voiceprint_dek` fetches + unwraps (wrong passphrase fails the AEAD tag — can never
+  yield a wrong key) and installs via the new keychain-primary `install_device_dek`. Passphrases
+  zeroized after use, never persisted. Escrow-set marker cleared on withdrawal (fresh DEK ⇒ old
+  escrow unusable ⇒ new passphrase required). Consented-but-no-escrow shows a "Set it now" retry.
+  Browser-QAed end-to-end (two-step gating, mismatch warning, both IPC payloads, zero console
+  errors); 4 interaction tests updated. **Owner smoke remaining:** real two-device restore
+  (enable + passphrase on device A → restore on device B) once the owner arms the dark egress
+  flag — recorded on the owner checklist. Egress default stays OFF.

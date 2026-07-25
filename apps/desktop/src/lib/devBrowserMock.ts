@@ -517,6 +517,7 @@ let voiceprintSyncMockState = {
   ],
   egressArmed: false,
   pendingWipes: 0,
+  escrowSet: false,
 };
 
 function mockInvoke(cmd: string, args?: unknown): Promise<unknown> {
@@ -832,7 +833,12 @@ function mockInvoke(cmd: string, args?: unknown): Promise<unknown> {
       grantedAtMs: null,
       consentedAppVersion: null,
       pendingWipes: 1,
+      escrowSet: false,
     };
+    return Promise.resolve({ ...voiceprintSyncMockState });
+  }
+  if (cmd === 'set_voiceprint_recovery_passphrase' || cmd === 'restore_voiceprint_dek') {
+    voiceprintSyncMockState = { ...voiceprintSyncMockState, escrowSet: true };
     return Promise.resolve({ ...voiceprintSyncMockState });
   }
   // Browser mock has no recorded audio: report a well-formed playback failure

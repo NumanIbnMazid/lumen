@@ -181,6 +181,27 @@ pub fn load_or_create_device_dek_in(dir: &Path) -> Result<(Dek, String), Voicepr
     Ok((dek, id))
 }
 
+/// Installs a RECOVERED DEK (LUM-0079 new-device restore): keychain-primary
+/// like the create path, 0600 file fallback. Overwrites any existing device
+/// DEK — restore is an explicit, user-driven act.
+pub fn install_device_dek(dek: &Dek, id: &str) -> Result<(), VoiceprintKeyError> {
+    #[cfg(feature = "secure_token_storage")]
+    {
+        if write_keychain_dek(dek, id).is_ok() {
+            let dir = lumen_dir();
+            let _ = std::fs::remove_file(dir.join(DEK_FILE));
+            let _ = std::fs::remove_file(dir.join(DEK_ID_FILE));
+            return Ok(());
+        }
+        log::warn!("[voiceprint] DEK keychain write failed on restore; degrading to 0600 file");
+    }
+    install_device_dek_in(&lumen_dir(), dek, id)
+}
+
+pub fn install_device_dek_in(dir: &Path, dek: &Dek, id: &str) -> Result<(), VoiceprintKeyError> {
+    write_file_dek(dir, dek, id)
+}
+
 /// Persist the DEK to the 0600 fallback file (raw bytes) + its id.
 fn write_file_dek(dir: &Path, dek: &Dek, id: &str) -> Result<(), VoiceprintKeyError> {
     std::fs::create_dir_all(dir)?;
