@@ -2,7 +2,7 @@ import { createHmac } from 'node:crypto';
 import { defaultRoutingPolicy } from '@lumen/ai-providers';
 import type { Subscription, UsageEvent } from '@lumen/shared-contracts';
 import { SignedConfig, SignedEntitlement } from '@lumen/shared-contracts';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { type AppDeps, createApp } from './app.js';
 import { DEV_LIVE_TEST_TOKEN, StaticAuthVerifier } from './auth/verifier.js';
 import type { PaddleBillingApi } from './billing/paddle-api.js';
@@ -651,6 +651,53 @@ describe('/session/token', () => {
     expect(body.token).toContain('fake-rt-token');
     const entry = calls.find((e) => e.operation === 'speechmatics.session_token');
     expect(entry?.provider).toBe('phantom-live');
+  });
+
+  it('does not require a Speechmatics key when the live route is Soniox', async () => {
+    const base = defaultRoutingPolicy(NOW);
+    const deps = makeDeps();
+    deps.env = {
+      ...deps.env,
+      speechmaticsApiKey: null,
+      sonioxApiKey: 'soniox-master',
+    };
+    deps.routingPolicy = {
+      ...base,
+      routes: base.routes.map((route) =>
+        route.capability === 'stt.live'
+          ? { ...route, primaryVendorId: 'soniox', selectors: [] }
+          : route
+      ),
+    };
+    const originalVitest = process.env.VITEST;
+    process.env.VITEST = 'false';
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          api_key: 'temp:soniox-route',
+          expires_at: '2026-07-25T15:00:00.000Z',
+        }),
+        { status: 201, headers: { 'content-type': 'application/json' } }
+      )
+    );
+    try {
+      const res = await createApp(deps).request(
+        '/session/token',
+        json({ sessionId: 's-soniox-independent' }, 'tok-pro')
+      );
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({
+        grant: {
+          mode: 'direct',
+          vendor: 'soniox',
+          token: 'temp:soniox-route',
+        },
+      });
+    } finally {
+      fetchSpy.mockRestore();
+      if (originalVitest === undefined) Reflect.deleteProperty(process.env, 'VITEST');
+      else process.env.VITEST = originalVitest;
+    }
   });
 });
 

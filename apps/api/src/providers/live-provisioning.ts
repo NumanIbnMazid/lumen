@@ -12,9 +12,10 @@ import type { SpeechmaticsTokenMinter } from './speechmatics.js';
  * is a change here + the registry, nothing else.
  *
  *   authMode 'temp-token'  -> mint a short-lived scoped vendor token; the desktop
- *                             connects DIRECT to the vendor WSS. (Speechmatics, ElevenLabs)
+ *                             connects DIRECT to the vendor WSS.
+ *                             (Speechmatics, Soniox, ElevenLabs)
  *   authMode 'server-proxy'-> issue a single-use relay ticket; the desktop connects
- *                             to Lumen's /live-relay and the server holds the key. (Soniox)
+ *                             to Lumen's /live-relay and the server holds the key.
  *
  * The vendor master key never reaches the client in either arm.
  */
@@ -25,7 +26,11 @@ const RELAY_TICKET_TTL_MS = 30_000;
 const TEMP_TOKEN_TTL_SECONDS = 60;
 const ELEVENLABS_TOKEN_TTL_MS = 15 * 60_000;
 const ELEVENLABS_RT_WSS =
-  'wss://api.elevenlabs.io/v1/speech-to-text/realtime?model_id=scribe_v2_realtime&audio_format=pcm_16000&commit_strategy=vad&include_language_detection=true';
+  'wss://api.elevenlabs.io/v1/speech-to-text/realtime?model_id=scribe_v2_realtime&audio_format=pcm_16000&commit_strategy=vad&include_language_detection=true&include_timestamps=true';
+const SONIOX_TEMP_KEY_URL = 'https://api.soniox.com/v1/auth/temporary-api-key';
+const SONIOX_RT_WSS = 'wss://stt-rt.soniox.com/transcribe-websocket';
+const SONIOX_TEMP_KEY_TTL_SECONDS = 60;
+const SONIOX_SESSION_MAX_SECONDS = 3_600;
 
 export interface RelayTicketClaims {
   /** userId */
@@ -68,6 +73,7 @@ export function verifyRelayTicket(ticket: string, publicKey: KeyObject): RelayTi
 export interface LiveProvisionDeps {
   speechmatics: SpeechmaticsTokenMinter;
   elevenLabsApiKey: string | null;
+  sonioxApiKey: string | null;
   relayWssBaseUrl: string;
   signingPrivateKey: KeyObject;
 }
@@ -120,6 +126,22 @@ export async function provisionLive(
     };
   }
 
+  if (ctx.vendor === 'soniox') {
+    if (!deps.sonioxApiKey) throw new Error('soniox_unconfigured');
+    const grant = await mintSonioxTemporaryKey(
+      deps.sonioxApiKey,
+      ctx.sessionId,
+      SONIOX_TEMP_KEY_TTL_SECONDS
+    );
+    return {
+      mode: 'direct',
+      vendor: 'soniox',
+      token: grant.token,
+      wssUrl: SONIOX_RT_WSS,
+      expiresAtMs: grant.expiresAtMs,
+    };
+  }
+
   // Default temp-token vendor: Speechmatics (preserves the existing working path).
   const grant = await new SpeechmaticsLiveProvisioner(deps.speechmatics).provisionLiveAccess({
     region: ctx.region,
@@ -132,6 +154,37 @@ export async function provisionLive(
     token: grant.token,
     wssUrl: grant.wssUrl ?? '',
     expiresAtMs: grant.expiresAtMs,
+  };
+}
+
+async function mintSonioxTemporaryKey(
+  apiKey: string,
+  sessionId: string,
+  expiresInSeconds: number
+): Promise<{ token: string; expiresAtMs: number }> {
+  const res = await fetch(SONIOX_TEMP_KEY_URL, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${apiKey}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      usage_type: 'transcribe_websocket',
+      expires_in_seconds: expiresInSeconds,
+      client_reference_id: sessionId,
+      single_use: true,
+      max_session_duration_seconds: SONIOX_SESSION_MAX_SECONDS,
+    }),
+  });
+  if (!res.ok) throw new Error(`soniox temporary key mint failed: ${res.status}`);
+  const json = (await res.json()) as { api_key?: string; expires_at?: string };
+  if (!json.api_key) throw new Error('soniox temporary key mint: missing api_key');
+  const parsedExpiry = json.expires_at ? Date.parse(json.expires_at) : Number.NaN;
+  return {
+    token: json.api_key,
+    expiresAtMs: Number.isFinite(parsedExpiry)
+      ? parsedExpiry
+      : Date.now() + expiresInSeconds * 1_000,
   };
 }
 

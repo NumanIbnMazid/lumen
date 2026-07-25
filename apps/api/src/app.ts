@@ -193,6 +193,39 @@ const ASSEMBLYAI_UNCONFIGURED_BODY = {
     'LUMEN_ASSEMBLYAI_API_KEY is not set on this API host. Recap and chat cannot run until the operator configures it.',
 } as const;
 
+function liveVendorUnconfiguredResponse(
+  c: { json: (body: unknown, status: number) => Response },
+  env: ApiEnv,
+  vendor: string
+): Response | null {
+  if (process.env.VITEST === 'true') return null;
+  if (vendor === 'soniox') {
+    return env.sonioxApiKey
+      ? null
+      : c.json(
+          {
+            error: 'soniox_unconfigured',
+            message:
+              'LUMEN_SONIOX_API_KEY is not set on this API host. Soniox live STT cannot run until the operator configures it.',
+          },
+          503
+        );
+  }
+  if (vendor === 'elevenlabs') {
+    return env.elevenLabsApiKey
+      ? null
+      : c.json(
+          {
+            error: 'elevenlabs_unconfigured',
+            message:
+              'LUMEN_ELEVENLABS_API_KEY is not set on this API host. ElevenLabs live STT cannot run until the operator configures it.',
+          },
+          503
+        );
+  }
+  return env.speechmaticsApiKey ? null : c.json(SPEECHMATICS_UNCONFIGURED_BODY, 503);
+}
+
 /** Block token mint when the operator has not configured Speechmatics (except Vitest). */
 function speechmaticsUnconfiguredResponse(
   c: { json: (body: unknown, status: number) => Response },
@@ -659,8 +692,8 @@ export function createApp(deps: AppDeps): Hono {
       return c.json({ error: 'blocked', reason: 'concurrency_limit' }, 429);
     }
 
-    const speechmaticsBlocked = speechmaticsUnconfiguredResponse(c, deps.env);
-    if (speechmaticsBlocked) {
+    const liveVendorBlocked = liveVendorUnconfiguredResponse(c, deps.env, liveVendor);
+    if (liveVendorBlocked) {
       await deps.store.closeSession(user.userId, body.data.sessionId);
       await finishApiCall(apiCalls, apiCtx, {
         provider: liveVendor,
@@ -670,9 +703,9 @@ export function createApp(deps: AppDeps): Hono {
         sessionId: body.data.sessionId,
         status: 'error',
         httpStatus: 503,
-        errorCode: 'speechmatics_unconfigured',
+        errorCode: `${liveVendor}_unconfigured`,
       });
-      return speechmaticsBlocked;
+      return liveVendorBlocked;
     }
 
     const config = await buildEffectiveConfig(deps.store, user.userId);
@@ -690,6 +723,7 @@ export function createApp(deps: AppDeps): Hono {
         {
           speechmatics: deps.speechmatics,
           elevenLabsApiKey: deps.env.elevenLabsApiKey,
+          sonioxApiKey: deps.env.sonioxApiKey,
           relayWssBaseUrl: deps.env.relayWssBaseUrl,
           signingPrivateKey: deps.signer.privateKey,
         },

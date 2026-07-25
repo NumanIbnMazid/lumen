@@ -32,10 +32,9 @@ export const RegionFieldPolicy = managedField(SpeechmaticsRegion);
 export type RegionFieldPolicy = z.infer<typeof RegionFieldPolicy>;
 
 /**
- * The relay-owned Soniox endpoint policy. It is deliberately carried in the
- * signed managed config and relay ticket rather than hard-coded in the proxy:
- * operators can tune latency without exposing a vendor credential or asking
- * every desktop client to update.
+ * The managed Soniox endpoint policy. Direct clients consume it from the signed
+ * managed config; the relay fallback also binds it into its signed ticket.
+ * Operators can tune latency without exposing a master vendor credential.
  */
 export const DEFAULT_SONIOX_ENDPOINTING = {
   // Soniox finalizes pending tokens immediately after a detected endpoint.
@@ -93,7 +92,7 @@ export const EffectiveManagedConfig = z.object({
    */
   speakerIdentitySource: z.enum(['vendor', 'local']).default('local'),
   /**
-   * Soniox-only relay finalization settings. They control stable-final latency,
+   * Soniox-only finalization settings. They control stable-final latency,
    * while desktop local-first attribution remains responsible for speaker names.
    */
   sonioxEndpointing: SonioxEndpointing,
