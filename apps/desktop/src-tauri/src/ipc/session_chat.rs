@@ -187,3 +187,27 @@ pub struct ChatResponsePayload {
     pub error: Option<String>,
     pub outcome: Option<String>,
 }
+
+/// Ask across the whole meeting library (LUM-0059 Stage A). Single-turn:
+/// retrieval → snippets-only prompt → provider → tagged-citation guard, on a
+/// blocking worker so the provider round-trip never stalls the main thread.
+#[tauri::command]
+pub async fn ask_across_meetings(
+    query: String,
+    db: State<'_, Arc<DbHandle>>,
+) -> Result<crate::cross_meeting_chat::CrossMeetingAnswer, String> {
+    let query = query.trim().to_string();
+    if query.is_empty() {
+        return Err("Question cannot be empty.".into());
+    }
+    let db = db.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let settings = super::settings::merge_settings_from_db(
+            &db,
+            super::settings::load_settings_from_disk(),
+        );
+        crate::cross_meeting_chat::ask_across_meetings(&settings, &db, crate::APP_NAME, &query)
+    })
+    .await
+    .map_err(|e| format!("cross-meeting worker: {e}"))?
+}

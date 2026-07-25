@@ -47,7 +47,8 @@ use ipc::cloud_sync::{
 };
 use ipc::diagnostics::{get_diagnostic_info, open_external_url, reveal_log_folder};
 use ipc::session_chat::{
-    cancel_chat_response, clear_chat_messages, list_chat_messages, send_chat_message,
+    ask_across_meetings, cancel_chat_response, clear_chat_messages, list_chat_messages,
+    send_chat_message,
 };
 use ipc::sync_queue::peek_sync_queue;
 use ipc::{
@@ -571,6 +572,7 @@ fn main() {
             // AI assistant chat (brief 0020)
             list_chat_messages,
             send_chat_message,
+            ask_across_meetings,
             cancel_chat_response,
             clear_chat_messages,
             // export (brief 0021)
