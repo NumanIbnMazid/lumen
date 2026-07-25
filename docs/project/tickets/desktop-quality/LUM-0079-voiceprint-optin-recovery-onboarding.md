@@ -1,6 +1,6 @@
 # LUM-0079 — Track B/4: opt-in + recovery-passphrase UI + new-device onboarding
 
-**Status:** Todo
+**Status:** In Progress
 **Track:** desktop-quality
 **Priority:** P1
 **Owner:** Unassigned
@@ -77,3 +77,15 @@ risk and a data-loss footgun.
 - D1 consent wording is legal-gated (owner).
 - Passphrase loss = data loss by design — the copy must be unambiguous.
 - Onboarding wizard accessibility.
+
+- 2026-07-26 — **Consent surface landed (slice 1 of 2).** Settings › Cloud & sync gains the
+  "Voice sync" section: renders `VOICEPRINT_CONSENT_TEXT_V1` VERBATIM (bold/list presentation
+  only; the ☐ statement backs a REAL, never pre-ticked checkbox), Enable gated on checkbox AND
+  a self-profile pick (C1 picker), one-click "Turn off & delete cloud copy" running the full
+  LUM-0122 withdrawal, honest "not armed yet" + queued-deletion status lines. IPC:
+  `get/enable/disable_voiceprint_sync` (app version recorded with consent). 4 interaction tests
+  + full browser QA of the opt-in→withdraw loop in mock mode (zero console errors; the pending-
+  wipe status invisible-after-withdrawal gap was caught by test and fixed). **Slice 2 remaining:**
+  recovery-passphrase escrow flow (seal DEK via Argon2id escrow API, push to
+  `voiceprint_key_escrow`, new-device restore prompt) — the dark egress flag stays OFF until it
+  lands, so consent alone still cannot egress anything.

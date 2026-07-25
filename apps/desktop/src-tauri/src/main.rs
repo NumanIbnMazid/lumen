@@ -580,6 +580,9 @@ fn main() {
             export_transcript,
             export_clip,
             export_audio,
+            ipc::voiceprint_sync::get_voiceprint_sync_state,
+            ipc::voiceprint_sync::enable_voiceprint_sync,
+            ipc::voiceprint_sync::disable_voiceprint_sync,
             export_summary,
             // pipeline — speaker IPC v2 (brief 0024)
             speaker_rename,

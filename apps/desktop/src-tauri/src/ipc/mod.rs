@@ -1,4 +1,5 @@
 pub mod validation;
+pub mod voiceprint_sync;
 
 pub mod account_profile;
 pub mod cloud_platform;

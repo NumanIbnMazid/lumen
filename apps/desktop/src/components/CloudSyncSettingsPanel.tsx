@@ -15,6 +15,7 @@ import { describeUnknownError } from '../lib/userFacingError.js';
 import { TimeoutError, withTimeout } from '../lib/withTimeout.js';
 import { CloudSyncConflictsSection } from './CloudSyncConflictsSection.js';
 import { PlanUsagePanel } from './PlanUsagePanel.js';
+import { VoiceprintSyncSection } from './VoiceprintSyncSection.js';
 
 // #5: bound every user-triggered Tauri command so a hung Rust call (e.g. a stalled
 // remote round-trip) can't wedge the panel in a busy state forever.
@@ -290,6 +291,7 @@ export function CloudSyncSettingsPanel() {
         </label>
 
         <CloudSyncConflictsSection signedIn={!!auth.signedIn} />
+        <VoiceprintSyncSection />
 
         {summary?.recentPushError ? (
           <div
