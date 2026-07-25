@@ -20,6 +20,42 @@ fn vendor_matches(vendor: &str, expected: &str) -> bool {
     vendor.trim().eq_ignore_ascii_case(expected)
 }
 
+/// Accept a managed direct URL only when it is pinned to the selected vendor.
+/// The token is short-lived, but sending it to a redirected host would still
+/// disclose a live-session credential.
+fn validate_direct_wss_url(vendor: &str, wss_url: &str) -> Result<String, String> {
+    let url = wss_url.trim();
+    let valid = if vendor_matches(vendor, "soniox") {
+        url == "wss://stt-rt.soniox.com/transcribe-websocket"
+    } else if vendor_matches(vendor, "elevenlabs") {
+        const BASE: &str = "wss://api.elevenlabs.io/v1/speech-to-text/realtime";
+        url == BASE
+            || url
+                .strip_prefix(BASE)
+                .is_some_and(|tail| tail.starts_with('?'))
+    } else if vendor_matches(vendor, "speechmatics") {
+        let Some(rest) = url.strip_prefix("wss://") else {
+            return Err("Managed live grant URL must use wss://".to_string());
+        };
+        let Some((host, path)) = rest.split_once('/') else {
+            return Err("Managed Speechmatics grant URL is missing /v2".to_string());
+        };
+        matches!(
+            host,
+            "global.rt.speechmatics.com"
+                | "eu.rt.speechmatics.com"
+                | "us.rt.speechmatics.com"
+                | "eu2.rt.speechmatics.com"
+                | "au.rt.speechmatics.com"
+        ) && (path == "v2" || path.starts_with("v2?"))
+    } else {
+        false
+    };
+    valid
+        .then(|| url.to_string())
+        .ok_or_else(|| format!("Managed live grant returned an invalid {vendor} WebSocket URL"))
+}
+
 fn emit_live_captions_kickoff_failure(app: &tauri::AppHandle, meeting_id: &str, err: String) {
     if crate::cloud::quota::is_quota_blocked_err(&err) {
         let reason = crate::cloud::quota::parse_quota_blocked(&err);
@@ -188,6 +224,9 @@ pub(crate) fn kick_off_speechmatics(
             .as_ref()
             .map(|c| c.max_speakers as u32)
             .unwrap_or(settings.max_speakers);
+        let soniox_endpointing = managed
+            .as_ref()
+            .and_then(|config| config.soniox_endpointing.clone());
         let (live_transcript_max_delay, _) =
             crate::ipc::settings::live_transcript_mode_to_streamer_params(&transcript_mode);
         let configured_language = settings.transcription_language.trim().to_string();
@@ -231,9 +270,36 @@ pub(crate) fn kick_off_speechmatics(
                     )
                     .map_err(|e| e.to_string())?;
             }
-            Some(LiveGrant::Direct { vendor, token, .. })
-                if vendor_matches(&vendor, "elevenlabs") =>
-            {
+            Some(LiveGrant::Direct {
+                vendor,
+                token,
+                wss_url,
+                ..
+            }) if vendor_matches(&vendor, "soniox") => {
+                let wss_url = validate_direct_wss_url(&vendor, &wss_url)?;
+                transcription
+                    .start_soniox(
+                        app,
+                        meeting_id,
+                        ring,
+                        native_rate,
+                        configured_language,
+                        token,
+                        Some(wss_url),
+                        uplink,
+                        soniox_endpointing,
+                        Arc::clone(db),
+                        Some(live_buffer),
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+            Some(LiveGrant::Direct {
+                vendor,
+                token,
+                wss_url,
+                ..
+            }) if vendor_matches(&vendor, "elevenlabs") => {
+                let wss_url = validate_direct_wss_url(&vendor, &wss_url)?;
                 transcription
                     .start_elevenlabs(
                         app,
@@ -242,6 +308,7 @@ pub(crate) fn kick_off_speechmatics(
                         native_rate,
                         configured_language,
                         crate::transcription::elevenlabs::ElevenLabsAuth::Token(token),
+                        Some(wss_url),
                         uplink,
                         Arc::clone(db),
                         Some(live_buffer),
@@ -250,9 +317,14 @@ pub(crate) fn kick_off_speechmatics(
             }
             _ => {
                 // Direct Speechmatics (or older API without a grant).
-                let token = match token_resp.grant.clone() {
-                    Some(LiveGrant::Direct { token, .. }) => token,
-                    _ => token_resp.token,
+                let (token, wss_url) = match token_resp.grant.clone() {
+                    Some(LiveGrant::Direct {
+                        vendor,
+                        token,
+                        wss_url,
+                        ..
+                    }) => (token, Some(validate_direct_wss_url(&vendor, &wss_url)?)),
+                    _ => (token_resp.token, None),
                 };
                 transcription
                     .start_speechmatics(
@@ -262,6 +334,7 @@ pub(crate) fn kick_off_speechmatics(
                         native_rate,
                         configured_language,
                         token,
+                        wss_url,
                         region,
                         live_caption_mode,
                         live_transcript_max_delay,
@@ -334,7 +407,9 @@ pub(crate) fn kick_off_speechmatics(
                 native_rate,
                 configured_language,
                 key,
+                None,
                 uplink,
+                None,
                 Arc::clone(db),
                 Some(live_buffer),
             )
@@ -362,6 +437,7 @@ pub(crate) fn kick_off_speechmatics(
                 native_rate,
                 configured_language,
                 crate::transcription::elevenlabs::ElevenLabsAuth::ApiKey(key),
+                None,
                 uplink,
                 Arc::clone(db),
                 Some(live_buffer),
@@ -390,6 +466,7 @@ pub(crate) fn kick_off_speechmatics(
             native_rate,
             configured_language,
             key,
+            None,
             region,
             live_caption_mode,
             live_transcript_max_delay,
@@ -552,7 +629,7 @@ pub fn close_overlay_window(app: tauri::AppHandle) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::vendor_matches;
+    use super::{validate_direct_wss_url, vendor_matches};
 
     #[test]
     fn vendor_matches_is_case_and_whitespace_insensitive() {
@@ -571,5 +648,38 @@ mod tests {
         assert!(!vendor_matches("soniox", "elevenlabs"));
         assert!(!vendor_matches("eleven", "elevenlabs"));
         assert!(!vendor_matches("", "elevenlabs"));
+    }
+
+    #[test]
+    fn direct_grant_urls_are_scoped_to_the_selected_vendor() {
+        assert!(validate_direct_wss_url("speechmatics", "wss://eu.rt.speechmatics.com/v2").is_ok());
+        assert!(
+            validate_direct_wss_url("soniox", "wss://stt-rt.soniox.com/transcribe-websocket")
+                .is_ok()
+        );
+        assert!(validate_direct_wss_url(
+            "elevenlabs",
+            "wss://api.elevenlabs.io/v1/speech-to-text/realtime?model_id=scribe_v2_realtime"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn direct_grant_url_cannot_redirect_a_temporary_token() {
+        assert!(validate_direct_wss_url(
+            "speechmatics",
+            "wss://eu.rt.speechmatics.com.attacker.example/v2"
+        )
+        .is_err());
+        assert!(validate_direct_wss_url(
+            "soniox",
+            "wss://stt-rt.soniox.com@attacker.example/transcribe-websocket"
+        )
+        .is_err());
+        assert!(validate_direct_wss_url(
+            "elevenlabs",
+            "https://api.elevenlabs.io/v1/speech-to-text/realtime"
+        )
+        .is_err());
     }
 }

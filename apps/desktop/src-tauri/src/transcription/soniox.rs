@@ -14,8 +14,8 @@
 //! 16 kHz mono PCM binary frames. The server replies with `{ tokens: [...] }`
 //! messages; tokens carry `is_final`, `speaker`, `language`, `start_ms`,
 //! `end_ms`. Endpoint detection emits a final `"<end>"` token that closes a
-//! segment. End the stream with an empty text frame; the server sends a final
-//! `{ finished: true }` and closes.
+//! segment. At recording Stop, Lumen sends one manual-finalize request and
+//! drains through the server's `<fin>` acknowledgement before closing.
 
 use std::{
     sync::{
@@ -37,12 +37,12 @@ use tokio_tungstenite::{
 };
 
 use super::live_common::{
-    duration_ms_to_frames, emit_nonblocking, pcm16le_bytes, reconnect_backoff_ms,
-    seconds_to_frames, wall_clock_ms, PartialEvent, SegmentEvent, FRAME_MS, SAFETY_WAKE_MS,
+    emit_nonblocking, pcm16le_bytes, reconnect_backoff_ms, wall_clock_ms, PartialEvent,
+    SegmentEvent, SAFETY_WAKE_MS,
 };
 use crate::{
-    audio::AudioRingBuffer, db::DbHandle, ipc::settings::LiveTranscriptUplinkSettings,
-    live_transcript_buffer::LiveTranscriptBuffer,
+    audio::AudioRingBuffer, cloud::types::SonioxEndpointing, db::DbHandle,
+    ipc::settings::LiveTranscriptUplinkSettings, live_transcript_buffer::LiveTranscriptBuffer,
 };
 
 type WsSink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
@@ -53,6 +53,16 @@ const SONIOX_MODEL: &str = "stt-rt-v5";
 const RECONNECT_MAX_ATTEMPTS: u32 = 6;
 /// The endpoint-detection sentinel Soniox emits to close a segment.
 const ENDPOINT_TOKEN: &str = "<end>";
+/// Acknowledges that every token before a stop-time manual-finalize request is
+/// immutable. This is Lumen's terminal drain barrier because this account did
+/// not return `finished:true` after either documented empty-frame EOS variant.
+const FINALIZE_TOKEN: &str = "<fin>";
+/// Soniox's first-party examples pace 100–120 ms chunks. Coalescing the
+/// capture frames also reduced completion variance in the credentialed probe.
+const SONIOX_UPLINK_BATCH_MS: u64 = 100;
+/// The measured stop-time `<fin>` has ranged from sub-second to about 11 s.
+/// Keep this bounded so stopping a meeting can never reproduce a 44 s hang.
+const FINAL_DRAIN_MS: u64 = 15_000;
 /// Soniox can stream many already-final tokens before it emits an endpoint
 /// sentinel. Waiting for the endpoint means live captions and speaker jobs lag
 /// for the whole utterance. Flush finalized runs once they are long enough to
@@ -65,12 +75,24 @@ const MAX_FINAL_RUN_MS_BEFORE_FLUSH: i64 = 1_200;
 
 pub struct SonioxStreamer {
     api_key: String,
+    managed_wss_url: Option<String>,
     uplink: LiveTranscriptUplinkSettings,
+    endpointing: Option<SonioxEndpointing>,
 }
 
 impl SonioxStreamer {
-    pub fn new(api_key: String, uplink: LiveTranscriptUplinkSettings) -> Self {
-        Self { api_key, uplink }
+    pub fn new(
+        api_key: String,
+        managed_wss_url: Option<String>,
+        uplink: LiveTranscriptUplinkSettings,
+        endpointing: Option<SonioxEndpointing>,
+    ) -> Self {
+        Self {
+            api_key,
+            managed_wss_url,
+            uplink,
+            endpointing,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -93,12 +115,14 @@ impl SonioxStreamer {
 
         if let Err(e) = rt.block_on(stream_with_reconnect(
             self.api_key,
+            self.managed_wss_url,
             app.clone(),
             meeting_id,
             ring,
             native_rate,
             language,
             self.uplink,
+            self.endpointing,
             live_buffer,
             stop_rx,
         )) {
@@ -111,12 +135,14 @@ impl SonioxStreamer {
 #[allow(clippy::too_many_arguments)]
 async fn stream_with_reconnect(
     api_key: String,
+    managed_wss_url: Option<String>,
     app: tauri::AppHandle,
     meeting_id: String,
     ring: Arc<AudioRingBuffer>,
     native_rate: u32,
     language: Option<String>,
     uplink: LiveTranscriptUplinkSettings,
+    endpointing: Option<SonioxEndpointing>,
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     stop_rx: mpsc::Receiver<()>,
 ) -> Result<(), String> {
@@ -143,12 +169,14 @@ async fn stream_with_reconnect(
         }
         match stream_once(
             api_key.clone(),
+            managed_wss_url.clone(),
             app.clone(),
             meeting_id.clone(),
             ring.clone(),
             native_rate,
             language.clone(),
             uplink,
+            endpointing.clone(),
             live_buffer.clone(),
             &mut stop_signal,
         )
@@ -210,8 +238,9 @@ fn is_non_retryable_error(err: &str) -> bool {
         || e.contains("api key")
 }
 
-fn soniox_meeting_config(api_key: &str) -> Value {
-    json!({
+fn soniox_meeting_config(api_key: &str, endpointing: Option<&SonioxEndpointing>) -> Value {
+    let enabled = endpointing.is_some_and(|settings| settings.enabled);
+    let mut config = json!({
         "api_key": api_key,
         "model": SONIOX_MODEL,
         "audio_format": "pcm_s16le",
@@ -219,32 +248,50 @@ fn soniox_meeting_config(api_key: &str) -> Value {
         "num_channels": 1,
         "enable_speaker_diarization": true,
         "enable_language_identification": true,
-        // Endpoint detection is intended for voice-agent response latency.
-        // Soniox documents that early finalization reduces diarization quality;
-        // live partials keep meeting captions responsive without that tradeoff.
-        "enable_endpoint_detection": false,
-    })
+        "enable_endpoint_detection": enabled,
+    });
+    if let Some(settings) = endpointing.filter(|settings| settings.enabled) {
+        config["endpoint_latency_adjustment_level"] = json!(settings.latency_adjustment_level);
+        config["endpoint_sensitivity"] = json!(settings.sensitivity);
+        config["max_endpoint_delay_ms"] = json!(settings.max_delay_ms);
+    }
+    config
+}
+
+fn samples_for_duration_ms(ms: f64, native_rate: u32) -> usize {
+    (ms.max(0.0) / 1_000.0 * native_rate as f64).round() as usize
+}
+
+fn uplink_frame_samples(native_rate: u32) -> usize {
+    samples_for_duration_ms(SONIOX_UPLINK_BATCH_MS as f64, native_rate)
+}
+
+fn finalize_control_text() -> String {
+    json!({ "type": "finalize" }).to_string()
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn stream_once(
     api_key: String,
+    managed_wss_url: Option<String>,
     app: tauri::AppHandle,
     meeting_id: String,
     ring: Arc<AudioRingBuffer>,
     native_rate: u32,
     language: Option<String>,
     uplink: LiveTranscriptUplinkSettings,
+    endpointing: Option<SonioxEndpointing>,
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     stop_signal: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<StreamExit, String> {
-    let (ws, _resp) = connect_async_with_config(SONIOX_WS_URL, None, true)
+    let endpoint = managed_wss_url.as_deref().unwrap_or(SONIOX_WS_URL);
+    let (ws, _resp) = connect_async_with_config(endpoint, None, true)
         .await
         .map_err(|e| format!("soniox connect: {e}"))?;
     let (mut ws_tx, ws_rx) = ws.split();
 
     // First frame: the JSON config. Raw PCM needs sample_rate + num_channels.
-    let mut config = soniox_meeting_config(&api_key);
+    let mut config = soniox_meeting_config(&api_key, endpointing.as_ref());
     // A configured language biases recognition; "auto"/none lets Soniox
     // auto-detect and code-switch across languages (multilingual-first).
     if let Some(lang) = language
@@ -272,10 +319,13 @@ async fn stream_once(
 
     tokio::select! {
         send_res = &mut send => {
-            // Sender finished (stop or send error). Let the receiver drain the
-            // server's final tokens briefly, then tear down (dropping the handle
-            // detaches the task; the closed sink makes its socket read end soon).
-            let _ = tokio::time::timeout(Duration::from_millis(1500), &mut recv).await;
+            // At Stop, retain the receiver until Soniox acknowledges the
+            // explicit finalization barrier or the bounded drain expires.
+            let _ =
+                tokio::time::timeout(Duration::from_millis(FINAL_DRAIN_MS + 250), &mut recv).await;
+            if !recv.is_finished() {
+                recv.abort();
+            }
             match send_res {
                 Ok(()) if *stop_signal.borrow() => Ok(StreamExit::Stopped),
                 Ok(()) => Ok(StreamExit::Reconnect),
@@ -303,49 +353,40 @@ async fn send_audio_loop(
     uplink: LiveTranscriptUplinkSettings,
     mut stop_signal: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
-    let frame_samples = (FRAME_MS as f64 / 1000.0 * native_rate as f64) as usize;
-    let max_ring_frames = seconds_to_frames(uplink.max_ring_seconds);
-    let skip_threshold_frames = seconds_to_frames(uplink.skip_after_seconds);
-    let skip_keep_frames = duration_ms_to_frames(uplink.skip_keep_ms as f64);
+    let frame_samples = uplink_frame_samples(native_rate);
+    let max_ring_samples = samples_for_duration_ms(uplink.max_ring_seconds * 1_000.0, native_rate);
+    let skip_threshold_samples =
+        samples_for_duration_ms(uplink.skip_after_seconds * 1_000.0, native_rate);
+    let skip_keep_samples = samples_for_duration_ms(uplink.skip_keep_ms as f64, native_rate);
     let safety_wake = Duration::from_millis(SAFETY_WAKE_MS);
 
     loop {
         if *stop_signal.borrow() {
-            // Flush remaining audio then signal end-of-stream (empty frame).
-            if frame_samples > 0 {
-                while let Some(samples) = ring.try_drain_chunk(frame_samples) {
-                    let _ = ws_tx
-                        .send(Message::Binary(pcm16le_bytes(&samples, native_rate)))
-                        .await;
-                }
-            }
-            let _ = ws_tx.send(Message::Text(String::new())).await;
-            let _ = ws_tx.flush().await;
+            flush_and_finalize(&mut ws_tx, &ring, native_rate, frame_samples).await;
             return Ok(());
         }
 
         if frame_samples > 0 {
-            let max_ring_samples = frame_samples.saturating_mul(max_ring_frames);
-            let mut backlog_frames = ring.len() / frame_samples;
+            let mut queued_samples = ring.len();
             if uplink.skip_to_live_enabled
-                && backlog_frames >= skip_threshold_frames.min(max_ring_frames)
+                && queued_samples >= skip_threshold_samples.min(max_ring_samples)
             {
-                let keep_samples = frame_samples.saturating_mul(skip_keep_frames);
-                let skipped = ring.skip_to_live(keep_samples);
+                let skipped = ring.skip_to_live(skip_keep_samples);
                 if skipped > 0 {
                     log::warn!(
                         "[soniox] explicit skip-to-live: dropped {:.2}s backlog",
                         skipped as f64 / native_rate as f64
                     );
                 }
-                backlog_frames = ring.len() / frame_samples;
-            } else if !uplink.skip_to_live_enabled && ring.len() > max_ring_samples {
+                queued_samples = ring.len();
+            } else if !uplink.skip_to_live_enabled && queued_samples > max_ring_samples {
                 log::warn!(
                     "[soniox] lossless uplink backlog: {:.2}s retained; skip-to-live is disabled",
-                    ring.len() as f64 / native_rate as f64
+                    queued_samples as f64 / native_rate as f64
                 );
             }
 
+            let backlog_frames = queued_samples / frame_samples;
             for _ in 0..backlog_frames {
                 let Some(samples) = ring.try_drain_chunk(frame_samples) else {
                     break;
@@ -363,15 +404,7 @@ async fn send_audio_loop(
             biased;
             changed = stop_signal.changed() => {
                 if changed.is_err() || *stop_signal.borrow() {
-                    if frame_samples > 0 {
-                        while let Some(samples) = ring.try_drain_chunk(frame_samples) {
-                            let _ = ws_tx
-                                .send(Message::Binary(pcm16le_bytes(&samples, native_rate)))
-                                .await;
-                        }
-                    }
-                    let _ = ws_tx.send(Message::Text(String::new())).await;
-                    let _ = ws_tx.flush().await;
+                    flush_and_finalize(&mut ws_tx, &ring, native_rate, frame_samples).await;
                     return Ok(());
                 }
             }
@@ -379,6 +412,32 @@ async fn send_audio_loop(
             _ = &mut sleep => {}
         }
     }
+}
+
+/// Drain every captured sample, then request one terminal finalization. The
+/// `<fin>` acknowledgement is consumed by `receive_loop`; no periodic
+/// finalization is used because Soniox documents its diarization trade-off.
+async fn flush_and_finalize(
+    ws_tx: &mut WsSink,
+    ring: &Arc<AudioRingBuffer>,
+    native_rate: u32,
+    frame_samples: usize,
+) {
+    if frame_samples > 0 {
+        while let Some(samples) = ring.try_drain_chunk(frame_samples) {
+            let _ = ws_tx
+                .send(Message::Binary(pcm16le_bytes(&samples, native_rate)))
+                .await;
+        }
+    }
+    let tail = ring.drain_all();
+    if !tail.is_empty() {
+        let _ = ws_tx
+            .send(Message::Binary(pcm16le_bytes(&tail, native_rate)))
+            .await;
+    }
+    let _ = ws_tx.send(Message::Text(finalize_control_text())).await;
+    let _ = ws_tx.flush().await;
 }
 
 /// In-flight segment accumulated from Soniox final tokens until an endpoint
@@ -419,18 +478,31 @@ async fn receive_loop(
     mut stop_signal: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
     let mut seg = SegmentAccum::default();
+    let mut drain_deadline = None;
 
     loop {
-        let msg = tokio::select! {
-            biased;
-            changed = stop_signal.changed() => {
-                if changed.is_err() || *stop_signal.borrow() {
+        let msg = if let Some(deadline) = drain_deadline {
+            tokio::select! {
+                biased;
+                m = ws_rx.next() => m,
+                _ = tokio::time::sleep_until(deadline) => {
+                    log::warn!("[soniox] stop-time finalization drain expired");
                     flush_segment(&app, &meeting_id, live_buffer.as_ref(), &mut seg);
                     return Ok(());
                 }
-                continue;
             }
-            m = ws_rx.next() => m,
+        } else {
+            tokio::select! {
+                biased;
+                changed = stop_signal.changed() => {
+                    if changed.is_err() || *stop_signal.borrow() {
+                        drain_deadline =
+                            Some(tokio::time::Instant::now() + Duration::from_millis(FINAL_DRAIN_MS));
+                    }
+                    continue;
+                }
+                m = ws_rx.next() => m,
+            }
         };
 
         let Some(msg) = msg else {
@@ -486,6 +558,13 @@ async fn receive_loop(
                 // Endpoint sentinel → close the current segment.
                 if tok_text == ENDPOINT_TOKEN {
                     flush_segment(&app, &meeting_id, live_buffer.as_ref(), &mut seg);
+                    continue;
+                }
+                if tok_text == FINALIZE_TOKEN {
+                    flush_segment(&app, &meeting_id, live_buffer.as_ref(), &mut seg);
+                    if drain_deadline.is_some() {
+                        return Ok(());
+                    }
                     continue;
                 }
 
@@ -636,11 +715,28 @@ mod tests {
 
     #[test]
     fn meeting_config_preserves_context_for_diarization() {
-        let config = soniox_meeting_config("secret");
+        let config = soniox_meeting_config("secret", None);
         assert_eq!(config["enable_endpoint_detection"], false);
         assert!(config.get("endpoint_latency_adjustment_level").is_none());
         assert!(config.get("endpoint_sensitivity").is_none());
         assert!(config.get("max_endpoint_delay_ms").is_none());
+    }
+
+    #[test]
+    fn meeting_config_applies_the_managed_endpoint_latency_policy() {
+        let config = soniox_meeting_config(
+            "secret",
+            Some(&crate::cloud::types::SonioxEndpointing {
+                enabled: true,
+                latency_adjustment_level: 2,
+                sensitivity: 0.3,
+                max_delay_ms: 1_500,
+            }),
+        );
+        assert_eq!(config["enable_endpoint_detection"], true);
+        assert_eq!(config["endpoint_latency_adjustment_level"], 2);
+        assert_eq!(config["endpoint_sensitivity"], 0.3);
+        assert_eq!(config["max_endpoint_delay_ms"], 1_500);
     }
 
     #[test]
@@ -650,6 +746,18 @@ mod tests {
         ));
         assert!(is_non_retryable_error("invalid api key"));
         assert!(!is_non_retryable_error("soniox recv: connection reset"));
+    }
+
+    #[test]
+    fn direct_uplink_coalesces_capture_into_recommended_100ms_batches() {
+        assert_eq!(uplink_frame_samples(16_000), 1_600);
+        assert_eq!(uplink_frame_samples(48_000), 4_800);
+    }
+
+    #[test]
+    fn stop_control_uses_the_documented_manual_finalize_barrier() {
+        assert_eq!(finalize_control_text(), r#"{"type":"finalize"}"#);
+        assert_eq!(FINALIZE_TOKEN, "<fin>");
     }
 
     #[test]

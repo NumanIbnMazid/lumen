@@ -141,6 +141,7 @@ fn wall_clock_ms() -> i64 {
 
 pub struct SpeechmaticsStreamer {
     api_key: String,
+    managed_wss_url: Option<String>,
     region: String,
     /// Speechmatics `operating_point` (`enhanced` or `standard`), validated at
     /// construction so we never send an unknown value to the realtime API
@@ -180,6 +181,7 @@ fn should_skip_to_live(
 impl SpeechmaticsStreamer {
     pub fn new(
         api_key: String,
+        managed_wss_url: Option<String>,
         region: String,
         live_caption_mode: String,
         live_transcript_max_delay: f64,
@@ -203,6 +205,7 @@ impl SpeechmaticsStreamer {
         let _ = live_transcript_max_delay;
         Self {
             api_key,
+            managed_wss_url,
             region,
             operating_point,
             max_delay: mode_delay,
@@ -236,6 +239,7 @@ impl SpeechmaticsStreamer {
 
         if let Err(e) = rt.block_on(stream_with_reconnect(
             self.api_key,
+            self.managed_wss_url,
             app.clone(),
             meeting_id,
             ring,
@@ -261,6 +265,7 @@ impl SpeechmaticsStreamer {
 #[allow(clippy::too_many_arguments)]
 async fn stream_with_reconnect(
     api_key: String,
+    managed_wss_url: Option<String>,
     app: tauri::AppHandle,
     meeting_id: String,
     ring: Arc<AudioRingBuffer>,
@@ -300,6 +305,7 @@ async fn stream_with_reconnect(
 
         match stream_once(
             api_key.clone(),
+            managed_wss_url.clone(),
             app.clone(),
             meeting_id.clone(),
             ring.clone(),
@@ -373,6 +379,7 @@ fn generic_diarization_speaker_cap(max_speakers: u32) -> u32 {
 #[allow(clippy::too_many_arguments)]
 async fn stream_once(
     api_key: String,
+    managed_wss_url: Option<String>,
     app: tauri::AppHandle,
     meeting_id: String,
     ring: Arc<AudioRingBuffer>,
@@ -400,16 +407,19 @@ async fn stream_once(
         .unwrap_or("en");
 
     // `SPEECHMATICS_RT_URL` overrides wss host (same region-scoping rules as batch).
-    let endpoint_url = match std::env::var("SPEECHMATICS_RT_URL") {
-        Ok(s) => {
-            let t = s.trim();
-            if t.is_empty() {
-                realtime_ws_endpoint(&region_slug)
-            } else {
-                t.to_string()
+    let endpoint_url = match managed_wss_url {
+        Some(url) => url,
+        None => match std::env::var("SPEECHMATICS_RT_URL") {
+            Ok(s) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    realtime_ws_endpoint(&region_slug)
+                } else {
+                    t.to_string()
+                }
             }
-        }
-        Err(_) => realtime_ws_endpoint(&region_slug),
+            Err(_) => realtime_ws_endpoint(&region_slug),
+        },
     };
 
     // Build the WebSocket upgrade request with the auth header.
@@ -2137,6 +2147,7 @@ mod tests {
     fn make_streamer(caption_mode: &str, transcript_mode: &str) -> SpeechmaticsStreamer {
         SpeechmaticsStreamer::new(
             "k".into(),
+            None,
             "eu1".into(),
             caption_mode.into(),
             0.7,
