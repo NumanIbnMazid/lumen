@@ -1,0 +1,166 @@
+// @vitest-environment happy-dom
+/**
+ * LUM-0079 — the explicit-consent contract of the voiceprint opt-in:
+ * verbatim copy rendered, checkbox never pre-ticked, Enable gated on
+ * checkbox + profile, exact IPC payloads, one-click withdrawal.
+ */
+import { act } from 'react';
+import { type Root, createRoot } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const invokeCalls: Array<{ cmd: string; args: unknown }> = [];
+let mockState: Record<string, unknown>;
+
+function baseState(over: Record<string, unknown> = {}) {
+  return {
+    consentText:
+      '**Sync your voice across your devices**\n\nA voiceprint is **biometric data** here.\n\n- This covers **your own voice only**. Voices of other people are **never** synced to the cloud.\n- You can **turn this off and delete the cloud copy at any time** in Settings.\n\n☐ I explicitly consent to Lumen creating and syncing an encrypted voiceprint of my\nvoice as described above.',
+    consentVersion: 'voiceprint-sync-v1',
+    consented: false,
+    grantedAtMs: null,
+    consentedAppVersion: null,
+    selfProfileId: null,
+    profiles: [
+      { id: 'vp-me', name: 'Numan', isSelf: false },
+      { id: 'vp-colleague', name: 'Rahim', isSelf: false },
+    ],
+    egressArmed: false,
+    pendingWipes: 0,
+    ...over,
+  };
+}
+
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: vi.fn((cmd: string, args?: unknown) => {
+    invokeCalls.push({ cmd, args });
+    if (cmd === 'enable_voiceprint_sync') {
+      mockState = baseState({
+        consented: true,
+        grantedAtMs: 1_790_000_000_000,
+        selfProfileId: (args as { selfProfileId: string }).selfProfileId,
+      });
+    }
+    if (cmd === 'disable_voiceprint_sync') {
+      mockState = baseState({ pendingWipes: 1 });
+    }
+    return Promise.resolve(mockState);
+  }),
+}));
+
+import { VoiceprintSyncSection } from './VoiceprintSyncSection.js';
+
+let host: HTMLDivElement;
+let root: Root | null = null;
+
+async function render() {
+  root = createRoot(host);
+  await act(async () => {
+    root?.render(<VoiceprintSyncSection />);
+  });
+}
+
+function click(el: Element | null) {
+  expect(el).not.toBeNull();
+  act(() => {
+    (el as HTMLElement).click();
+  });
+}
+
+beforeEach(() => {
+  invokeCalls.length = 0;
+  mockState = baseState();
+  host = document.createElement('div');
+  document.body.appendChild(host);
+});
+
+afterEach(() => {
+  act(() => root?.unmount());
+  root = null;
+  host.remove();
+});
+
+describe('VoiceprintSyncSection', () => {
+  it('renders the consent promises verbatim and never pre-ticks the checkbox', async () => {
+    await render();
+    click(document.querySelector('button')); // "Set up voice sync"
+    const text = document.body.textContent ?? '';
+    for (const promise of [
+      'your own voice only',
+      'never synced to the cloud',
+      'turn this off and delete the cloud copy at any time',
+      'I explicitly consent',
+    ]) {
+      expect(text).toContain(promise);
+    }
+    const checkbox = document.querySelector<HTMLInputElement>('input[type="checkbox"]');
+    expect(checkbox?.checked).toBe(false);
+  });
+
+  it('gates Enable on the checkbox AND a chosen profile, then sends the exact payload', async () => {
+    await render();
+    click(
+      [...document.querySelectorAll('button')].find((b) =>
+        b.textContent?.includes('Set up voice sync')
+      ) ?? null
+    );
+    const enable = () =>
+      [...document.querySelectorAll('button')].find((b) =>
+        b.textContent?.includes('Enable voice sync')
+      ) as HTMLButtonElement;
+    expect(enable().disabled).toBe(true);
+
+    const checkbox = document.querySelector<HTMLInputElement>('input[type="checkbox"]');
+    act(() => {
+      checkbox?.click();
+    });
+    expect(enable().disabled).toBe(true); // still needs a profile
+
+    const select = document.querySelector<HTMLSelectElement>('select');
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
+      setter?.call(select, 'vp-me');
+      select?.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(enable().disabled).toBe(false);
+
+    await act(async () => {
+      enable().click();
+    });
+    expect(invokeCalls.map((c) => c.cmd)).toContain('enable_voiceprint_sync');
+    const call = invokeCalls.find((c) => c.cmd === 'enable_voiceprint_sync');
+    expect(call?.args).toEqual({ selfProfileId: 'vp-me' });
+    expect(document.body.textContent).toContain('On — your encrypted voiceprint');
+  });
+
+  it('withdrawal is one click and surfaces the pending cloud deletion', async () => {
+    mockState = baseState({
+      consented: true,
+      grantedAtMs: 1_790_000_000_000,
+      selfProfileId: 'vp-me',
+      profiles: [{ id: 'vp-me', name: 'Numan', isSelf: true }],
+    });
+    await render();
+    const off = [...document.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Turn off & delete cloud copy')
+    );
+    await act(async () => {
+      (off as HTMLElement).click();
+    });
+    expect(invokeCalls.map((c) => c.cmd)).toContain('disable_voiceprint_sync');
+    expect(document.body.textContent).toContain('Off — your voiceprint never leaves this device.');
+    expect(document.body.textContent).toContain('deletion is queued');
+  });
+
+  it('states plainly when cloud upload is not armed', async () => {
+    mockState = baseState({
+      consented: true,
+      selfProfileId: 'vp-me',
+      profiles: [{ id: 'vp-me', name: 'Numan', isSelf: true }],
+      egressArmed: false,
+    });
+    await render();
+    expect(document.body.textContent).toContain('not armed yet');
+  });
+});

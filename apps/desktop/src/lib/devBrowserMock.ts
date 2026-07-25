@@ -480,6 +480,45 @@ function healLastSpeaker(toSpeakerId?: string): string | null {
   return healed.id;
 }
 
+const VOICEPRINT_CONSENT_MOCK_TEXT = `**Sync your voice across your devices**
+
+Lumen can recognise **your own voice** on your other devices, so speakers you've
+named stay named everywhere you use Lumen.
+
+To do this, Lumen creates a **voiceprint** — a mathematical model of your voice.
+A voiceprint is **biometric data** (a special category of personal data under
+GDPR). Here's exactly how it's handled:
+
+- Your voiceprint is **encrypted on this device** before it ever leaves it. Lumen's
+  servers store only the encrypted version and **can never read it** — we don't hold
+  the key.
+- The key is protected by a **recovery passphrase that only you know**. On a new
+  device, you enter that passphrase to restore recognition.
+- **If you lose the passphrase, your synced voiceprint can't be recovered** — you'll
+  simply re-enrol on the new device. We can't recover it for you, by design.
+- This covers **your own voice only**. Voices of other people in your meetings are
+  **never** synced to the cloud.
+- You can **turn this off and delete the cloud copy at any time** in Settings. Turning
+  it off is as easy as turning it on.
+
+☐ I explicitly consent to Lumen creating and syncing an encrypted voiceprint of my
+voice as described above.`;
+
+let voiceprintSyncMockState = {
+  consentText: VOICEPRINT_CONSENT_MOCK_TEXT,
+  consentVersion: 'voiceprint-sync-v1',
+  consented: false,
+  grantedAtMs: null as number | null,
+  consentedAppVersion: null as string | null,
+  selfProfileId: null as string | null,
+  profiles: [
+    { id: 'vp-me', name: 'Numan', isSelf: false },
+    { id: 'vp-colleague', name: 'Rahim', isSelf: false },
+  ],
+  egressArmed: false,
+  pendingWipes: 0,
+};
+
 function mockInvoke(cmd: string, args?: unknown): Promise<unknown> {
   // Event plugin: `listen` records the (event → handler-id) mapping so the live
   // simulator can dispatch to it; the rest are inert.
@@ -771,6 +810,31 @@ function mockInvoke(cmd: string, args?: unknown): Promise<unknown> {
   // browser; the save dialog is also mocked upstream by plugin-dialog absence).
   if (cmd === 'export_clip') return Promise.resolve(null);
   if (cmd === 'export_audio') return Promise.resolve(null);
+  // LUM-0079 design-QA: stateful voiceprint-sync mock so the full opt-in →
+  // withdraw flow is exercisable in the browser.
+  if (cmd === 'get_voiceprint_sync_state') return Promise.resolve({ ...voiceprintSyncMockState });
+  if (cmd === 'enable_voiceprint_sync') {
+    const selfId = (args as { selfProfileId?: string } | undefined)?.selfProfileId ?? null;
+    voiceprintSyncMockState = {
+      ...voiceprintSyncMockState,
+      consented: true,
+      grantedAtMs: 1_790_000_000_000,
+      consentedAppVersion: '0.9.0-mock',
+      selfProfileId: selfId,
+      profiles: voiceprintSyncMockState.profiles.map((p) => ({ ...p, isSelf: p.id === selfId })),
+    };
+    return Promise.resolve({ ...voiceprintSyncMockState });
+  }
+  if (cmd === 'disable_voiceprint_sync') {
+    voiceprintSyncMockState = {
+      ...voiceprintSyncMockState,
+      consented: false,
+      grantedAtMs: null,
+      consentedAppVersion: null,
+      pendingWipes: 1,
+    };
+    return Promise.resolve({ ...voiceprintSyncMockState });
+  }
   // Browser mock has no recorded audio: report a well-formed playback failure
   // so the Audio Playback tab renders its honest unavailable card (instead of
   // crashing on the generic null fallthrough).

@@ -9571,6 +9571,20 @@ impl DbHandle {
         Ok(n)
     }
 
+    /// Named, non-deleted profiles for the LUM-0079 "this is my voice" picker.
+    pub fn named_voice_profiles_for_picker(&self) -> Result<Vec<(String, String)>, DbError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT id, name FROM voice_profile \
+             WHERE deleted_at IS NULL AND name IS NOT NULL AND TRIM(name) != '' \
+             ORDER BY name COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// D1 condition C1, enforced at the data layer: the ONLY voice profile id
     /// that may ever enter a voiceprint push. `Some(id)` requires ALL of:
     /// an active consent record for `user_id`, a self-profile marker, and that
