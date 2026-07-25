@@ -1,6 +1,7 @@
 // Prevents a console window from appearing on Windows in release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ai_latency;
 mod assemblyai_gateway_recap;
 mod audio;
 mod batch_transcript_persist;

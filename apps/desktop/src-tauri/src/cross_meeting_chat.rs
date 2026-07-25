@@ -194,7 +194,9 @@ pub fn ask_across_meetings(
     app_name: &str,
     query: &str,
 ) -> Result<CrossMeetingAnswer, String> {
+    let retrieval_started = std::time::Instant::now();
     let snippets = crate::cross_meeting_search::cross_meeting_snippets(db, query)?;
+    let retrieval_ms = retrieval_started.elapsed().as_millis() as u64;
     if snippets.is_empty() {
         return Ok(CrossMeetingAnswer {
             reply: CROSS_MEETING_ABSTENTION.to_string(),
@@ -206,6 +208,7 @@ pub fn ask_across_meetings(
     // meeting is the natural attribution for a library-wide ask (Stage A —
     // a dedicated ai_chat usage kind is the Gap 3 follow-up).
     let metering_ref = snippets[0].meeting_id.clone();
+    let provider_started = std::time::Instant::now();
     let reply = crate::session_chat_ai::complete_chat_raw_with_op(
         settings,
         &metering_ref,
@@ -214,6 +217,11 @@ pub fn ask_across_meetings(
         query,
         crate::session_chat_ai::ChatMeteringOp::CrossMeeting,
     )?;
+    crate::ai_latency::log_ask_latency(crate::ai_latency::AskLatency {
+        kind: "chat_cross",
+        retrieval_ms,
+        provider_ms: provider_started.elapsed().as_millis() as u64,
+    });
     Ok(CrossMeetingAnswer {
         reply: guard_cross_meeting_reply(reply, &snippets),
         snippets,
