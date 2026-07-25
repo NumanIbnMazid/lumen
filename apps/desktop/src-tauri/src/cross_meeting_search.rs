@@ -186,6 +186,188 @@ mod tests {
         assert_eq!(text, "before the launch moved after");
     }
 
+    // ------------------------------------------------------------------
+    // Stage B recall@k fixture (LUM-0059): the retrieval-quality decision
+    // gate. Pins the lexical (FTS + overlap-window) baseline on a labeled
+    // corpus with distractors and one paraphrase query. Any retrieval change
+    // must keep recall@k >= the pinned baseline, and the embedding re-rank
+    // stage (Stage B proper) only ever lands if it BEATS this fixture —
+    // measured here, not argued in review.
+    // ------------------------------------------------------------------
+
+    struct LabeledQuery {
+        query: &'static str,
+        /// Relevant evidence as (meeting_id, span_start_ms..span_end_ms).
+        relevant: &'static [(&'static str, i64, i64)],
+        /// True when lexical retrieval is EXPECTED to miss (paraphrase-only
+        /// wording) — documents the headroom an embedding stage must capture.
+        lexical_miss_expected: bool,
+    }
+
+    fn seed_recall_corpus(db: &DbHandle) {
+        let corpus: &[(&str, &[&str])] = &[
+            (
+                "m-launch",
+                &[
+                    "morning everyone thanks for joining",
+                    "the launch date moves to the fourteenth of august",
+                    "marketing will prepare the announcement post",
+                ],
+            ),
+            (
+                "m-budget",
+                &[
+                    "we reviewed the quarterly budget in detail",
+                    "the infra budget grows by ten percent next quarter",
+                    "headcount stays flat until revenue improves",
+                ],
+            ),
+            (
+                "m-hiring",
+                &[
+                    "the hiring pipeline for the backend role looks thin",
+                    "we agreed to open a staff engineer position",
+                    "recruiting will post the role on monday",
+                ],
+            ),
+            // Distractor: mentions "launch" but about a boat, not the product.
+            (
+                "m-offsite",
+                &[
+                    "the offsite plan includes a boat launch at the lake",
+                    "food preferences are collected in the sheet",
+                ],
+            ),
+            // Paraphrase-only target: talks about postponing shipping without
+            // the words "launch" or "date".
+            (
+                "m-shipping",
+                &[
+                    "we will push the release out by two weeks",
+                    "customers get an email about the new timeline",
+                ],
+            ),
+        ];
+        for (mid, lines) in corpus {
+            db.insert_meeting(mid).unwrap();
+            for (i, text) in lines.iter().enumerate() {
+                db.insert_transcript_segment_streaming(
+                    mid,
+                    (i as i64) * 10_000,
+                    (i as i64) * 10_000 + 9_000,
+                    text,
+                    None,
+                    None,
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    fn labeled_queries() -> Vec<LabeledQuery> {
+        vec![
+            LabeledQuery {
+                query: "when is the launch date",
+                relevant: &[("m-launch", 10_000, 19_000)],
+                lexical_miss_expected: false,
+            },
+            LabeledQuery {
+                query: "infra budget increase",
+                relevant: &[("m-budget", 10_000, 19_000)],
+                lexical_miss_expected: false,
+            },
+            LabeledQuery {
+                query: "staff engineer position",
+                relevant: &[("m-hiring", 10_000, 19_000)],
+                lexical_miss_expected: false,
+            },
+            LabeledQuery {
+                query: "headcount plans",
+                relevant: &[("m-budget", 20_000, 29_000)],
+                lexical_miss_expected: false,
+            },
+            LabeledQuery {
+                query: "marketing announcement",
+                relevant: &[("m-launch", 20_000, 29_000)],
+                lexical_miss_expected: false,
+            },
+            // Paraphrase: asks about "delay" — the relevant meeting says
+            // "push the release out"; no shared content words.
+            LabeledQuery {
+                query: "was anything delayed",
+                relevant: &[("m-shipping", 0, 9_000)],
+                lexical_miss_expected: true,
+            },
+        ]
+    }
+
+    /// A labeled span counts as recalled when any returned snippet from the
+    /// SAME meeting overlaps it.
+    fn recall_at_k(db: &DbHandle, queries: &[LabeledQuery]) -> (usize, usize) {
+        let mut hits = 0;
+        let mut total = 0;
+        for lq in queries {
+            let snippets = cross_meeting_snippets(db, lq.query).expect("retrieval");
+            for (mid, start, end) in lq.relevant {
+                total += 1;
+                let hit = snippets
+                    .iter()
+                    .any(|s| s.meeting_id == *mid && s.start_ms <= *end && *start <= s.end_ms);
+                if hit {
+                    hits += 1;
+                }
+            }
+        }
+        (hits, total)
+    }
+
+    #[test]
+    fn recall_fixture_pins_the_lexical_baseline() {
+        let db = DbHandle::open_in_memory().expect("db");
+        seed_recall_corpus(&db);
+        let queries = labeled_queries();
+        let (hits, total) = recall_at_k(&db, &queries);
+        // BASELINE: lexical retrieval recalls every keyword-bearing label and
+        // misses exactly the paraphrase-only label. If a retrieval change drops
+        // below 5/6, it regressed; the embedding re-rank stage (Stage B proper)
+        // must land with this fixture at 6/6 to justify its cost.
+        assert_eq!(total, 6, "fixture size changed — re-baseline deliberately");
+        assert!(
+            hits >= 5,
+            "lexical retrieval regressed: recall {hits}/{total}, baseline is 5/6"
+        );
+    }
+
+    #[test]
+    fn recall_fixture_paraphrase_headroom_is_real() {
+        // Prove the paraphrase label actually fails lexically today — if this
+        // starts PASSING, the baseline moved and the fixture must be re-pinned
+        // (and the embedding stage's bar raised to keep a real headroom gap).
+        let db = DbHandle::open_in_memory().expect("db");
+        seed_recall_corpus(&db);
+        let paraphrase: Vec<LabeledQuery> = labeled_queries()
+            .into_iter()
+            .filter(|q| q.lexical_miss_expected)
+            .collect();
+        assert_eq!(paraphrase.len(), 1);
+        let (hits, total) = recall_at_k(&db, &paraphrase);
+        assert_eq!(total, 1);
+        assert_eq!(
+            hits, 0,
+            "paraphrase query now recalls lexically — re-pin the baseline"
+        );
+    }
+
+    #[test]
+    fn recall_fixture_distractor_does_not_displace_the_true_launch_meeting() {
+        // "launch" appears in m-offsite (boat launch) too; the true product
+        // meeting must still be recalled for the launch-date query.
+        let db = DbHandle::open_in_memory().expect("db");
+        seed_recall_corpus(&db);
+        let snippets = cross_meeting_snippets(&db, "when is the launch date").expect("retrieval");
+        assert!(snippets.iter().any(|s| s.meeting_id == "m-launch"));
+    }
+
     #[test]
     fn retrieval_finds_the_right_meeting_and_span() {
         let db = DbHandle::open_in_memory().expect("db");
