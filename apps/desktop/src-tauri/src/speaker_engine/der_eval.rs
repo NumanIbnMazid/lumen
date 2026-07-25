@@ -1205,6 +1205,228 @@ struct RefSeg {
     speaker: String,
 }
 
+/// Zero-collar, overlap-aware diarization error components. Durations are
+/// speaker-seconds, so simultaneous reference speakers contribute separately
+/// to the denominator and missed-speech term.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TimeWeightedDer {
+    der: f64,
+    reference_speaker_seconds: f64,
+    missed_speech_seconds: f64,
+    false_alarm_seconds: f64,
+    confusion_seconds: f64,
+}
+
+/// Optimal one-to-one row→column assignment for a non-negative overlap matrix.
+/// This is the square-padded Hungarian algorithm; rows/columns that exist only
+/// for padding are discarded from the returned mapping.
+fn max_weight_assignment(weights: &[Vec<f64>], column_count: usize) -> Vec<Option<usize>> {
+    let row_count = weights.len();
+    let n = row_count.max(column_count);
+    if n == 0 {
+        return Vec::new();
+    }
+    let max_weight = weights
+        .iter()
+        .flat_map(|row| row.iter())
+        .copied()
+        .fold(0.0_f64, f64::max);
+    let cost = |row: usize, col: usize| -> f64 {
+        max_weight
+            - weights
+                .get(row)
+                .and_then(|values| values.get(col))
+                .copied()
+                .unwrap_or(0.0)
+    };
+
+    // 1-indexed implementation of the shortest augmenting-path form.
+    let mut u = vec![0.0_f64; n + 1];
+    let mut v = vec![0.0_f64; n + 1];
+    let mut p = vec![0_usize; n + 1];
+    let mut way = vec![0_usize; n + 1];
+    for row in 1..=n {
+        p[0] = row;
+        let mut column = 0_usize;
+        let mut minv = vec![f64::INFINITY; n + 1];
+        let mut used = vec![false; n + 1];
+        loop {
+            used[column] = true;
+            let current_row = p[column];
+            let mut delta = f64::INFINITY;
+            let mut next_column = 0_usize;
+            for candidate in 1..=n {
+                if used[candidate] {
+                    continue;
+                }
+                let reduced = cost(current_row - 1, candidate - 1) - u[current_row] - v[candidate];
+                if reduced < minv[candidate] {
+                    minv[candidate] = reduced;
+                    way[candidate] = column;
+                }
+                if minv[candidate] < delta {
+                    delta = minv[candidate];
+                    next_column = candidate;
+                }
+            }
+            for candidate in 0..=n {
+                if used[candidate] {
+                    u[p[candidate]] += delta;
+                    v[candidate] -= delta;
+                } else {
+                    minv[candidate] -= delta;
+                }
+            }
+            column = next_column;
+            if p[column] == 0 {
+                break;
+            }
+        }
+        loop {
+            let previous = way[column];
+            p[column] = p[previous];
+            column = previous;
+            if column == 0 {
+                break;
+            }
+        }
+    }
+
+    let mut assignment = vec![None; row_count];
+    for column in 1..=n {
+        let row = p[column];
+        if row > 0 && row <= row_count && column <= column_count {
+            assignment[row - 1] = Some(column - 1);
+        }
+    }
+    assignment
+}
+
+/// Standard time-weighted DER:
+///
+/// `(missed speaker time + false-alarm speaker time + confusion) /
+///  reference speaker time`.
+///
+/// It scores every reference/hypothesis boundary, includes overlap, applies no
+/// collar, and chooses the global one-to-one speaker mapping that maximizes
+/// co-active duration. Unlike the historical B-cubed turn score below, a
+/// reference speaker omitted by segmentation remains in the denominator.
+fn time_weighted_der(reference: &[RefSeg], hypothesis: &[RefSeg]) -> TimeWeightedDer {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let valid = |seg: &&RefSeg| {
+        seg.start.is_finite()
+            && seg.end.is_finite()
+            && seg.end > seg.start
+            && !seg.speaker.is_empty()
+    };
+    let reference: Vec<&RefSeg> = reference.iter().filter(valid).collect();
+    let hypothesis: Vec<&RefSeg> = hypothesis.iter().filter(valid).collect();
+    let reference_speakers: Vec<&str> = reference
+        .iter()
+        .map(|seg| seg.speaker.as_str())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let hypothesis_speakers: Vec<&str> = hypothesis
+        .iter()
+        .map(|seg| seg.speaker.as_str())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let reference_ids: BTreeMap<&str, usize> = reference_speakers
+        .iter()
+        .enumerate()
+        .map(|(index, speaker)| (*speaker, index))
+        .collect();
+    let hypothesis_ids: BTreeMap<&str, usize> = hypothesis_speakers
+        .iter()
+        .enumerate()
+        .map(|(index, speaker)| (*speaker, index))
+        .collect();
+
+    let mut boundaries: Vec<f64> = reference
+        .iter()
+        .chain(hypothesis.iter())
+        .flat_map(|seg| [seg.start, seg.end])
+        .collect();
+    boundaries.sort_by(f64::total_cmp);
+    boundaries.dedup();
+
+    let active_ids = |segments: &[&RefSeg], time: f64, ids: &BTreeMap<&str, usize>| {
+        segments
+            .iter()
+            .filter(|seg| time >= seg.start && time < seg.end)
+            .filter_map(|seg| ids.get(seg.speaker.as_str()).copied())
+            .collect::<BTreeSet<_>>()
+    };
+
+    let mut overlap = vec![vec![0.0_f64; hypothesis_speakers.len()]; reference_speakers.len()];
+    for window in boundaries.windows(2) {
+        let start = window[0];
+        let end = window[1];
+        let duration = end - start;
+        if duration <= 0.0 {
+            continue;
+        }
+        let midpoint = start + duration / 2.0;
+        let active_ref = active_ids(&reference, midpoint, &reference_ids);
+        let active_hyp = active_ids(&hypothesis, midpoint, &hypothesis_ids);
+        for &reference_id in &active_ref {
+            for &hypothesis_id in &active_hyp {
+                overlap[reference_id][hypothesis_id] += duration;
+            }
+        }
+    }
+    let mapping = max_weight_assignment(&overlap, hypothesis_speakers.len());
+
+    let (mut reference_time, mut missed, mut false_alarm, mut confusion) =
+        (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    for window in boundaries.windows(2) {
+        let start = window[0];
+        let end = window[1];
+        let duration = end - start;
+        if duration <= 0.0 {
+            continue;
+        }
+        let midpoint = start + duration / 2.0;
+        let active_ref = active_ids(&reference, midpoint, &reference_ids);
+        let active_hyp = active_ids(&hypothesis, midpoint, &hypothesis_ids);
+        let reference_count = active_ref.len();
+        let hypothesis_count = active_hyp.len();
+        let correct = active_ref
+            .iter()
+            .filter(|&&reference_id| {
+                mapping[reference_id]
+                    .is_some_and(|hypothesis_id| active_hyp.contains(&hypothesis_id))
+            })
+            .count();
+        reference_time += reference_count as f64 * duration;
+        missed += reference_count.saturating_sub(hypothesis_count) as f64 * duration;
+        false_alarm += hypothesis_count.saturating_sub(reference_count) as f64 * duration;
+        confusion += reference_count
+            .min(hypothesis_count)
+            .saturating_sub(correct) as f64
+            * duration;
+    }
+
+    let errors = missed + false_alarm + confusion;
+    let der = if reference_time > 0.0 {
+        errors / reference_time
+    } else if errors == 0.0 {
+        0.0
+    } else {
+        f64::INFINITY
+    };
+    TimeWeightedDer {
+        der,
+        reference_speaker_seconds: reference_time,
+        missed_speech_seconds: missed,
+        false_alarm_seconds: false_alarm,
+        confusion_seconds: confusion,
+    }
+}
+
 /// B-cubed precision/recall/F1 between our cluster ids `ours` and reference
 /// labels `refs` (same length, element-aligned). The standard diarization-
 /// friendly clustering metric: F1 near 1 = same-speaker segments share a
@@ -1396,10 +1618,16 @@ fn evaluate_pipeline_der_with_turns(
     pcm: &[f32],
     ref_segs: &[RefSeg],
 ) {
-    use std::collections::HashMap;
-    let mut ref_ids: HashMap<String, usize> = HashMap::new();
+    use std::collections::{BTreeSet, HashMap};
+    let ref_speakers: BTreeSet<&str> = ref_segs.iter().map(|seg| seg.speaker.as_str()).collect();
+    let ref_ids: HashMap<&str, usize> = ref_speakers
+        .iter()
+        .enumerate()
+        .map(|(index, speaker)| (*speaker, index))
+        .collect();
     let mut embeddings: Vec<Vec<f32>> = Vec::new();
-    let mut refs: Vec<usize> = Vec::new();
+    let mut embedded_turns: Vec<(f64, f64)> = Vec::new();
+    let mut embedded_refs: Vec<Option<usize>> = Vec::new();
     let mut unlabelled = 0usize;
     let trace_turns = std::env::var("LUMEN_EVAL_TRACE_TURNS").is_ok();
     for &(a, b) in &turns {
@@ -1428,22 +1656,20 @@ fn evaluate_pipeline_der_with_turns(
                 detail
             );
         }
-        let Some(spk) = ref_label else {
+        if ref_label.is_none() {
             unlabelled += 1;
-            continue;
-        };
+        }
         if let Some(e) = embed(&pcm[a..b]) {
-            let next = ref_ids.len();
-            let id = *ref_ids.entry(spk.to_string()).or_insert(next);
             embeddings.push(e);
-            refs.push(id);
+            embedded_turns.push((start_sec, end_sec));
+            embedded_refs.push(ref_label.and_then(|speaker| ref_ids.get(speaker).copied()));
         }
     }
     println!(
         "\n  [{label}] full pipeline: {} turns → {} embedded, {} ref speakers ({} turns in ref gaps)",
         turns.len(),
         embeddings.len(),
-        ref_ids.len(),
+        ref_speakers.len(),
         unlabelled
     );
     if embeddings.len() < 2 {
@@ -1451,14 +1677,34 @@ fn evaluate_pipeline_der_with_turns(
         return;
     }
     println!(
-        "  {:>6}  {:>8}  {:>6}  {:>7}",
-        "thresh", "clusters", "B3-F1", "purity"
+        "  {:>6}  {:>8}  {:>6}  {:>7}  {:>7}  {:>7}  {:>7}  {:>7}",
+        "thresh", "clusters", "B3-F1", "purity", "DER%", "miss%", "FA%", "conf%"
     );
     let mut best: Option<(f32, f32)> = None;
+    let mut best_der: Option<(f64, f32)> = None;
     for &t in SWEEP {
         let (_c, labels) = cluster(&embeddings, t);
-        let (_p, _r, f1) = bcubed(&labels, &refs);
-        let pur = purity(&labels, &refs);
+        let (paired_hyp, paired_ref): (Vec<usize>, Vec<usize>) = labels
+            .iter()
+            .copied()
+            .zip(embedded_refs.iter().copied())
+            .filter_map(|(hypothesis, reference)| {
+                reference.map(|reference| (hypothesis, reference))
+            })
+            .unzip();
+        let (_p, _r, f1) = bcubed(&paired_hyp, &paired_ref);
+        let pur = purity(&paired_hyp, &paired_ref);
+        let hypothesis: Vec<RefSeg> = embedded_turns
+            .iter()
+            .zip(labels.iter())
+            .map(|(&(start, end), cluster)| RefSeg {
+                start,
+                end,
+                speaker: format!("cluster-{cluster}"),
+            })
+            .collect();
+        let der = time_weighted_der(ref_segs, &hypothesis);
+        let denominator = der.reference_speaker_seconds.max(f64::EPSILON);
         let ncl = labels
             .iter()
             .collect::<std::collections::BTreeSet<_>>()
@@ -1466,10 +1712,30 @@ fn evaluate_pipeline_der_with_turns(
         if best.is_none_or(|(b, _)| f1 > b) {
             best = Some((f1, t));
         }
-        println!("  {:>6.2}  {:>8}  {:>6.3}  {:>7.3}", t, ncl, f1, pur);
+        if best_der.is_none_or(|(value, _)| der.der < value) {
+            best_der = Some((der.der, t));
+        }
+        println!(
+            "  {:>6.2}  {:>8}  {:>6.3}  {:>7.3}  {:>7.2}  {:>7.2}  {:>7.2}  {:>7.2}",
+            t,
+            ncl,
+            f1,
+            pur,
+            der.der * 100.0,
+            der.missed_speech_seconds / denominator * 100.0,
+            der.false_alarm_seconds / denominator * 100.0,
+            der.confusion_seconds / denominator * 100.0
+        );
     }
     if let Some((f1, t)) = best {
         println!("  => best pipeline B3-F1 {:.3} @ thresh {:.2}", f1, t);
+    }
+    if let Some((der, t)) = best_der {
+        println!(
+            "  => best zero-collar overlap-aware DER {:.2}% @ thresh {:.2}",
+            der * 100.0,
+            t
+        );
     }
 }
 
@@ -1769,6 +2035,205 @@ fn real_audio_cross_session_identity() {
         "a DIFFERENT voice was mis-recognised as the enrolled profile: {verdict:?}"
     );
     println!("PASS: same voice re-recognised across sessions; different voice rejected.\n");
+}
+
+/// Open-set impostor audit against the actual device-local voice library.
+///
+/// The fixture must contain speakers known not to be enrolled in the supplied
+/// DB, with exact non-overlapping speaker segments in the same JSON form used
+/// by `threshold_eval`. It tests both the single-observation fast-name gate and
+/// the lower two-observation authority gate without writing to the database.
+///
+/// ```text
+/// LUMEN_EVAL_IMPOSTOR_WAV=/tmp/lumen-der-nspk/nspk.wav \
+/// LUMEN_EVAL_IMPOSTOR_RTTM=/tmp/lumen-der-nspk/segments.json \
+/// LUMEN_EVAL_PROFILE_DB="$HOME/.lumen/lumen.db" \
+/// LUMEN_EVAL_ASSERT_ZERO_FALSE_ACCEPT=1 \
+/// cargo test speaker_engine::der_eval::open_set_voice_library_impostor_rejection \
+///   -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "open-set audit — needs labelled audio, ONNX model, and a read-only profile DB"]
+fn open_set_voice_library_impostor_rejection() {
+    use rusqlite::{Connection, OpenFlags};
+
+    let wav = std::env::var("LUMEN_EVAL_IMPOSTOR_WAV").expect("impostor wav required");
+    let rttm = std::env::var("LUMEN_EVAL_IMPOSTOR_RTTM").expect("impostor RTTM JSON required");
+    let db_path = std::env::var("LUMEN_EVAL_PROFILE_DB").expect("profile DB required");
+    let model = embedder::embedding_model_path().expect("no home dir for model path");
+    assert!(
+        model.is_file(),
+        "embedding model missing: {}",
+        model.display()
+    );
+    let embedder = SpeakerEmbedder::load(&model).expect("load embedding model");
+    let pcm = load_16k(Path::new(&wav)).expect("load impostor audio");
+    let segments: Vec<RefSeg> =
+        serde_json::from_str(&std::fs::read_to_string(&rttm).expect("read impostor RTTM"))
+            .expect("parse impostor RTTM");
+
+    // SQLITE_OPEN_READ_ONLY is deliberate: this audit must never learn from,
+    // rename, or otherwise contaminate the user's biometric library.
+    let conn = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .expect("open profile DB read-only");
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, acoustic_embedding FROM voice_profile
+             WHERE deleted_at IS NULL
+               AND acoustic_embedding IS NOT NULL
+               AND acoustic_embedding_model = ?1",
+        )
+        .expect("prepare profile query");
+    let candidates: Vec<(String, Vec<f32>)> = stmt
+        .query_map([embedder::EMBEDDING_MODEL_TAG], |row| {
+            let id: String = row.get(0)?;
+            let blob: Vec<u8> = row.get(1)?;
+            let embedding: Vec<f32> = blob
+                .chunks_exact(4)
+                .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                .collect();
+            Ok((id, embedding))
+        })
+        .expect("query profiles")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("read profiles")
+        .into_iter()
+        .filter(|(_, embedding)| !embedding.is_empty())
+        .collect();
+    assert!(
+        !candidates.is_empty(),
+        "profile DB has no compatible embeddings"
+    );
+
+    let mut negative_stmt = conn
+        .prepare(
+            "SELECT voice_profile_id, embedding
+             FROM voice_profile_negative_embedding
+             WHERE embedding_model = ?1",
+        )
+        .expect("prepare negative query");
+    let negatives: Vec<(String, Vec<f32>)> = negative_stmt
+        .query_map([embedder::EMBEDDING_MODEL_TAG], |row| {
+            let profile_id: String = row.get(0)?;
+            let blob: Vec<u8> = row.get(1)?;
+            let embedding: Vec<f32> = blob
+                .chunks_exact(4)
+                .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                .collect();
+            Ok((profile_id, embedding))
+        })
+        .expect("query negatives")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("read negatives");
+
+    let mut evaluated = 0_usize;
+    let mut single_false_accepts = 0_usize;
+    let mut authority_false_accepts = 0_usize;
+    let mut best_cosines = Vec::new();
+    let mut best_margins = Vec::new();
+    for segment in &segments {
+        let start = (segment.start * 16_000.0).round().max(0.0) as usize;
+        let end = (segment.end * 16_000.0).round().max(0.0) as usize;
+        let end = end.min(pcm.len());
+        if end <= start || end - start < MIN_EMBED_SAMPLES * 2 {
+            continue;
+        }
+        let midpoint = start + (end - start) / 2;
+        let Some(first) = embedder
+            .embed_turn_16k(&pcm[start..midpoint])
+            .expect("embed impostor first half")
+        else {
+            continue;
+        };
+        let Some(second) = embedder
+            .embed_turn_16k(&pcm[midpoint..end])
+            .expect("embed impostor second half")
+        else {
+            continue;
+        };
+        evaluated += 1;
+
+        let single = SpeakerEngine::with_threshold(
+            format!("impostor-single-{evaluated}"),
+            gates::MIN_ACOUSTIC_COSINE_FOR_MATCH,
+        );
+        single.load_profile_negatives(negatives.clone());
+        let single_cluster = single
+            .assign_turn_acoustically(&first)
+            .expect("single-observation cluster");
+        if matches!(
+            single.acoustic_library_match(&single_cluster, &candidates),
+            super::LibraryMatchVerdict::Match { .. }
+        ) {
+            single_false_accepts += 1;
+        }
+
+        let authority = SpeakerEngine::with_threshold(
+            format!("impostor-authority-{evaluated}"),
+            gates::MIN_ACOUSTIC_COSINE_FOR_MATCH,
+        );
+        authority.load_profile_negatives(negatives.clone());
+        let cluster = authority
+            .assign_turn_acoustically(&first)
+            .expect("authority cluster");
+        authority.observe_turn_embedding(&cluster, &second);
+        if matches!(
+            authority.acoustic_library_match(&cluster, &candidates),
+            super::LibraryMatchVerdict::Match { .. }
+        ) {
+            authority_false_accepts += 1;
+        }
+        let (centroid, _) = authority
+            .embedding_for_cluster(&cluster)
+            .expect("authority centroid");
+        let mut similarities: Vec<f32> = candidates
+            .iter()
+            .map(|(_, candidate)| gates::cosine_similarity(&centroid, candidate))
+            .collect();
+        similarities.sort_by(|a, b| b.total_cmp(a));
+        if let Some(best) = similarities.first().copied() {
+            best_cosines.push(best);
+            best_margins.push(best - similarities.get(1).copied().unwrap_or(-1.0));
+        }
+    }
+    assert!(evaluated > 0, "no impostor segments were embeddable");
+    best_cosines.sort_by(f32::total_cmp);
+    best_margins.sort_by(f32::total_cmp);
+    let percentile = |values: &[f32], p: f32| {
+        let index = ((values.len().saturating_sub(1)) as f32 * p).round() as usize;
+        values[index]
+    };
+    println!("\n### open-set voice-library impostor audit ###");
+    println!(
+        "{} public speakers × {} enrolled profiles; false accepts: single={}/{}, authority={}/{}",
+        evaluated,
+        candidates.len(),
+        single_false_accepts,
+        evaluated,
+        authority_false_accepts,
+        evaluated
+    );
+    println!(
+        "best-profile cosine p50={:.3} p95={:.3} max={:.3}; runner-up margin p50={:.3} p95={:.3}",
+        percentile(&best_cosines, 0.50),
+        percentile(&best_cosines, 0.95),
+        *best_cosines.last().expect("cosines"),
+        percentile(&best_margins, 0.50),
+        percentile(&best_margins, 0.95),
+    );
+    if std::env::var("LUMEN_EVAL_ASSERT_ZERO_FALSE_ACCEPT").is_ok() {
+        assert_eq!(
+            single_false_accepts, 0,
+            "single-observation fast naming accepted an out-of-library speaker"
+        );
+        assert_eq!(
+            authority_false_accepts, 0,
+            "two-observation authority naming accepted an out-of-library speaker"
+        );
+    }
 }
 
 /// LUM-0089 slice A — proves the **offline re-embed** path (rebuild a speaker's
@@ -2798,7 +3263,9 @@ fn threshold_eval() {
 /// gate's arithmetic is regression-guarded even before a fixture exists.
 #[cfg(test)]
 mod gate_tests {
-    use super::{bcubed, label_turns_by_segments, local_first_gate, purity, RefSeg};
+    use super::{
+        bcubed, label_turns_by_segments, local_first_gate, purity, time_weighted_der, RefSeg,
+    };
 
     fn approx(a: f32, b: f32) {
         assert!((a - b).abs() < 1e-3, "expected {b}, got {a}");
@@ -2901,5 +3368,96 @@ mod gate_tests {
         // Now a genuine purity regression at equal-or-better F1 is surfaced.
         let regressed = local_first_gate(&[0, 0, 0, 1], &[0, 0, 1, 1], &refs);
         assert!(regressed.purity_regressed);
+    }
+
+    #[test]
+    fn time_weighted_der_is_label_permutation_invariant() {
+        let reference = vec![
+            RefSeg {
+                start: 0.0,
+                end: 1.0,
+                speaker: "A".into(),
+            },
+            RefSeg {
+                start: 1.0,
+                end: 2.0,
+                speaker: "B".into(),
+            },
+        ];
+        let hypothesis = vec![
+            RefSeg {
+                start: 0.0,
+                end: 1.0,
+                speaker: "cluster-9".into(),
+            },
+            RefSeg {
+                start: 1.0,
+                end: 2.0,
+                speaker: "cluster-4".into(),
+            },
+        ];
+        let score = time_weighted_der(&reference, &hypothesis);
+        approx(score.der as f32, 0.0);
+        approx(score.missed_speech_seconds as f32, 0.0);
+        approx(score.false_alarm_seconds as f32, 0.0);
+        approx(score.confusion_seconds as f32, 0.0);
+    }
+
+    #[test]
+    fn time_weighted_der_counts_a_missed_brief_overlapping_speaker() {
+        let reference = vec![
+            RefSeg {
+                start: 0.0,
+                end: 2.0,
+                speaker: "A".into(),
+            },
+            RefSeg {
+                start: 0.5,
+                end: 0.75,
+                speaker: "brief-B".into(),
+            },
+        ];
+        let hypothesis = vec![RefSeg {
+            start: 0.0,
+            end: 2.0,
+            speaker: "only-A".into(),
+        }];
+        let score = time_weighted_der(&reference, &hypothesis);
+        approx(score.reference_speaker_seconds as f32, 2.25);
+        approx(score.missed_speech_seconds as f32, 0.25);
+        approx(score.der as f32, 0.25 / 2.25);
+    }
+
+    #[test]
+    fn time_weighted_der_separates_false_alarm_and_confusion() {
+        let reference = vec![
+            RefSeg {
+                start: 0.0,
+                end: 1.0,
+                speaker: "A".into(),
+            },
+            RefSeg {
+                start: 1.0,
+                end: 2.0,
+                speaker: "B".into(),
+            },
+        ];
+        let hypothesis = vec![
+            RefSeg {
+                start: 0.0,
+                end: 2.0,
+                speaker: "merged".into(),
+            },
+            RefSeg {
+                start: 2.0,
+                end: 3.0,
+                speaker: "noise".into(),
+            },
+        ];
+        let score = time_weighted_der(&reference, &hypothesis);
+        approx(score.confusion_seconds as f32, 1.0);
+        approx(score.false_alarm_seconds as f32, 1.0);
+        approx(score.missed_speech_seconds as f32, 0.0);
+        approx(score.der as f32, 1.0);
     }
 }
