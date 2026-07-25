@@ -767,6 +767,25 @@ function mockInvoke(cmd: string, args?: unknown): Promise<unknown> {
   // Acoustic diagnostics: idle in the browser (no live recording).
   if (cmd === 'get_acoustic_diagnostics') return Promise.resolve(null);
 
+  // LUM-0120 design-QA: clip export succeeds silently (no filesystem in the
+  // browser; the save dialog is also mocked upstream by plugin-dialog absence).
+  if (cmd === 'export_clip') return Promise.resolve(null);
+  if (cmd === 'export_audio') return Promise.resolve(null);
+  // Browser mock has no recorded audio: report a well-formed playback failure
+  // so the Audio Playback tab renders its honest unavailable card (instead of
+  // crashing on the generic null fallthrough).
+  if (cmd === 'get_meeting_playback_path') {
+    const meetingId = (args as { meetingId?: string } | undefined)?.meetingId ?? 'unknown';
+    return Promise.resolve({
+      path: null,
+      failure: {
+        meetingId,
+        code: 'no_recording_file',
+        message: 'Mock mode has no recorded audio to play.',
+      },
+    });
+  }
+
   // LUM-0059 design-QA: canned grounded cross-meeting answer so the Ask flow
   // is exercisable in the browser (snippets reference the mock library).
   if (cmd === 'ask_across_meetings') {
