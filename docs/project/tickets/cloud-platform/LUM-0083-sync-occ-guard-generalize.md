@@ -117,3 +117,22 @@ before continuing to the remaining tables, per the design doc's review-report co
       non-deleted version at an old `row_version`. Assert the push is rejected/rebased, tombstone
       survives.
 - [ ] `cargo test -p lumen sync` green.
+
+## Progress (2026-07-26)
+
+**`summary_custom_template` fully activated (3rd table, complete 5-leg pattern).** Guarded push
+(OCC UPDATE + INSERT OR IGNORE → Conflict, SQL consts shared with rusqlite tests), row_version
+through push/pull/fetch-by-id readers (local bumps pre-existed), OCC-aware pull apply
+(KeepLocal for older remotes; AcceptRemote adopts the remote row_version so a losing device
+converges; guard-OFF byte-identical), push-tick Conflict arm with the converged-ack /
+divergence-ledger / fetch-fail-retry treatment (`record_summary_custom_template_conflict`,
+NULL-meeting ledger rows), snapshot + synced-fields-equality helpers. Tests: full guard matrix
+incl. tombstone-resurrection rejection, OCC-aware pull (KeepLocal / adopt-version / OFF
+unconditional), equality-ignores-version + snapshot determinism. Rust 738/738; clippy clean.
+Flag stays default-OFF for this table (only the voice pair is default-ON per LUM-0087).
+
+**Remaining 7 tables** (private_note, summary, summary_section, summary_action_item,
+summary_timestamp, session_chat_message, user_preferences): apply the same 5-leg pattern —
+this slice is the clean template to copy (the summary family shares meeting-scoped parent/child
+shape; do those as one batch). Sequenced before any OCC-flag-removal diff after the LUM-0087
+soak (~2026-08-25).

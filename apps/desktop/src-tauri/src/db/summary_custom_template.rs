@@ -754,7 +754,7 @@ impl DbHandle {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, user_id, name, icon, created_by, session_context, instructions,
-                    sections_json, position, updated_at, deleted_at
+                    sections_json, position, updated_at, deleted_at, row_version
              FROM summary_custom_template WHERE id = ?1",
         )?;
         let row = stmt
@@ -771,6 +771,7 @@ impl DbHandle {
                     position: r.get(8)?,
                     updated_at: r.get(9)?,
                     deleted_at: r.get(10)?,
+                    row_version: r.get(11)?,
                 })
             })
             .optional()?;
@@ -781,6 +782,95 @@ impl DbHandle {
         tx: &rusqlite::Transaction<'_>,
         row: &crate::sync::SummaryCustomTemplatePushRow,
     ) -> Result<(), DbError> {
+        Self::apply_summary_custom_template_from_remote_pull_conn_inner(
+            tx,
+            row,
+            crate::sync::turso::occ_guard_enabled("summary_custom_template"),
+        )
+    }
+
+    /// Testable core (LUM-0083 pull-side convergence, mirroring voice_profile):
+    /// guard OFF = byte-identical unconditional upsert; guard ON = OCC-aware —
+    /// older remote keeps local (an unpushed edit is not clobbered), newer/insert
+    /// applies AND adopts the remote `row_version` so a losing device converges.
+    pub(crate) fn apply_summary_custom_template_from_remote_pull_conn_inner(
+        tx: &rusqlite::Transaction<'_>,
+        row: &crate::sync::SummaryCustomTemplatePushRow,
+        occ: bool,
+    ) -> Result<(), DbError> {
+        if occ {
+            let local: Option<(i64, i64, String, Option<i64>)> = tx
+                .query_row(
+                    "SELECT row_version, updated_at, name || '\u{1f}' || icon || '\u{1f}' || \
+                            session_context || '\u{1f}' || instructions || '\u{1f}' || \
+                            sections_json || '\u{1f}' || CAST(position AS TEXT) || '\u{1f}' || \
+                            COALESCE(user_id, ''), deleted_at \
+                     FROM summary_custom_template WHERE id = ?1",
+                    rusqlite::params![row.id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            let decision = match &local {
+                None => crate::sync::conflict::PullMergeDecision::Insert,
+                Some((lv, lu, lfields, ldel)) => {
+                    let sep = '\u{1f}';
+                    let remote_fields = format!(
+                        "{}{sep}{}{sep}{}{sep}{}{sep}{}{sep}{}{sep}{}",
+                        row.name,
+                        row.icon,
+                        row.session_context,
+                        row.instructions,
+                        row.sections_json,
+                        row.position,
+                        row.user_id
+                    );
+                    let content_equal = lfields == &remote_fields && ldel == &row.deleted_at;
+                    crate::sync::conflict::classify_pull_merge(
+                        Some(*lv),
+                        Some(*lu),
+                        row.row_version,
+                        Some(row.updated_at),
+                        content_equal,
+                    )
+                }
+            };
+            if decision == crate::sync::conflict::PullMergeDecision::KeepLocal {
+                return Ok(());
+            }
+            tx.execute(
+                "INSERT INTO summary_custom_template (
+                    id, user_id, name, icon, created_by, session_context, instructions,
+                    sections_json, position, updated_at, deleted_at, row_version
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 ON CONFLICT(id) DO UPDATE SET
+                   user_id = excluded.user_id,
+                   name = excluded.name,
+                   icon = excluded.icon,
+                   created_by = excluded.created_by,
+                   session_context = excluded.session_context,
+                   instructions = excluded.instructions,
+                   sections_json = excluded.sections_json,
+                   position = excluded.position,
+                   updated_at = excluded.updated_at,
+                   deleted_at = excluded.deleted_at,
+                   row_version = excluded.row_version",
+                params![
+                    row.id,
+                    row.user_id,
+                    row.name,
+                    row.icon,
+                    row.created_by,
+                    row.session_context,
+                    row.instructions,
+                    row.sections_json,
+                    row.position,
+                    row.updated_at,
+                    row.deleted_at,
+                    row.row_version,
+                ],
+            )?;
+            return Ok(());
+        }
         tx.execute(
             "INSERT INTO summary_custom_template (
                 id, user_id, name, icon, created_by, session_context, instructions,
@@ -1053,5 +1143,79 @@ mod tests {
             pending_delete, 1,
             "deleted template should enqueue cloud tombstone"
         );
+    }
+}
+
+#[cfg(test)]
+mod occ_pull_tests {
+    use crate::db::DbHandle;
+    use crate::sync::SummaryCustomTemplatePushRow;
+
+    fn remote_row(name: &str, row_version: i64, updated_at: i64) -> SummaryCustomTemplatePushRow {
+        SummaryCustomTemplatePushRow {
+            id: "t1".into(),
+            user_id: "u1".into(),
+            name: name.into(),
+            icon: "✨".into(),
+            created_by: "user".into(),
+            session_context: "ctx".into(),
+            instructions: "instr".into(),
+            sections_json: "[]".into(),
+            position: 0,
+            updated_at,
+            deleted_at: None,
+            row_version,
+        }
+    }
+
+    fn local_state(db: &DbHandle) -> (String, i64) {
+        let conn = db.test_conn();
+        conn.query_row(
+            "SELECT name, row_version FROM summary_custom_template WHERE id='t1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    }
+
+    fn seed_local(db: &DbHandle, name: &str, row_version: i64, updated_at: i64) {
+        let conn = db.test_conn();
+        conn.execute(
+            "INSERT INTO summary_custom_template (id, user_id, name, icon, created_by, \
+             session_context, instructions, sections_json, position, updated_at, row_version) \
+             VALUES ('t1', 'u1', ?1, '✨', 'user', 'ctx', 'instr', '[]', 0, ?2, ?3)",
+            rusqlite::params![name, updated_at, row_version],
+        )
+        .unwrap();
+    }
+
+    fn apply(db: &DbHandle, row: &SummaryCustomTemplatePushRow, occ: bool) {
+        let mut conn = db.test_conn();
+        let tx = conn.transaction().unwrap();
+        DbHandle::apply_summary_custom_template_from_remote_pull_conn_inner(&tx, row, occ).unwrap();
+        tx.commit().unwrap();
+    }
+
+    /// LUM-0083 pull-side convergence, template edition: guard ON keeps a
+    /// newer local edit, adopts a newer remote INCLUDING its row_version.
+    #[test]
+    fn pull_apply_is_occ_aware_when_guarded() {
+        // Older remote → KeepLocal (unpushed local edit survives).
+        let db = DbHandle::open_in_memory().unwrap();
+        seed_local(&db, "local newer", 5, 500);
+        apply(&db, &remote_row("older remote", 3, 300), true);
+        assert_eq!(local_state(&db), ("local newer".into(), 5));
+
+        // Newer remote → applied AND row_version adopted (loser converges).
+        apply(&db, &remote_row("newer remote", 8, 800), true);
+        assert_eq!(local_state(&db), ("newer remote".into(), 8));
+
+        // Guard OFF → unconditional apply, historical bump-by-one behavior.
+        let db2 = DbHandle::open_in_memory().unwrap();
+        seed_local(&db2, "local newer", 5, 500);
+        apply(&db2, &remote_row("older remote", 3, 300), false);
+        let (name, version) = local_state(&db2);
+        assert_eq!(name, "older remote", "OFF path stays unconditional");
+        assert_eq!(version, 6, "OFF path keeps the historical local bump");
     }
 }

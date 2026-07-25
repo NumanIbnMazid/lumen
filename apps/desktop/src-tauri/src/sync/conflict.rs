@@ -322,6 +322,46 @@ pub(crate) fn voice_profile_conflict_snapshot(row: &super::VoiceProfilePushRow) 
 /// deleted_at) — i.e. the rows have already converged and a push `Conflict` is spurious
 /// (clear pending instead of looping). Ignores `row_version` (a version bump alone isn't a
 /// content difference) and the device-local acoustic columns (never synced).
+/// JSON snapshot of a `summary_custom_template`'s synced fields for the
+/// `sync_conflict` ledger (LUM-0083/0084 generalization). Deterministic key
+/// order (serde_json sorts), so equal rows serialize byte-identically.
+pub(crate) fn summary_custom_template_conflict_snapshot(
+    row: &super::SummaryCustomTemplatePushRow,
+) -> Vec<u8> {
+    serde_json::json!({
+        "user_id": row.user_id,
+        "name": row.name,
+        "icon": row.icon,
+        "created_by": row.created_by,
+        "session_context": row.session_context,
+        "instructions": row.instructions,
+        "sections_json": row.sections_json,
+        "position": row.position,
+        "deleted_at": row.deleted_at,
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// True when two `summary_custom_template` rows agree on every SYNCED field —
+/// a push `Conflict` between such rows is spurious (already converged) and is
+/// acked instead of retried. Ignores `row_version` and `updated_at` (clock
+/// skew alone is not a content difference).
+pub(crate) fn summary_custom_template_synced_fields_equal(
+    a: &super::SummaryCustomTemplatePushRow,
+    b: &super::SummaryCustomTemplatePushRow,
+) -> bool {
+    a.user_id == b.user_id
+        && a.name == b.name
+        && a.icon == b.icon
+        && a.created_by == b.created_by
+        && a.session_context == b.session_context
+        && a.instructions == b.instructions
+        && a.sections_json == b.sections_json
+        && a.position == b.position
+        && a.deleted_at == b.deleted_at
+}
+
 pub(crate) fn voice_profile_synced_fields_equal(
     a: &super::VoiceProfilePushRow,
     b: &super::VoiceProfilePushRow,
@@ -573,6 +613,40 @@ mod tests {
             dek_key_id: None,
             acoustic_embedding_model: None,
         }
+    }
+
+    fn summary_custom_template_row(
+        name: &str,
+        version: i64,
+    ) -> crate::sync::SummaryCustomTemplatePushRow {
+        crate::sync::SummaryCustomTemplatePushRow {
+            id: "t1".into(),
+            user_id: "u1".into(),
+            name: name.into(),
+            icon: "✨".into(),
+            created_by: "user".into(),
+            session_context: "ctx".into(),
+            instructions: "instr".into(),
+            sections_json: "[]".into(),
+            position: 0,
+            updated_at: version * 10,
+            deleted_at: None,
+            row_version: version,
+        }
+    }
+
+    #[test]
+    fn summary_custom_template_equality_ignores_version_and_snapshot_is_deterministic() {
+        let a = summary_custom_template_row("Standup", 3);
+        let b = summary_custom_template_row("Standup", 9);
+        assert!(super::summary_custom_template_synced_fields_equal(&a, &b));
+        let c = summary_custom_template_row("Retro", 3);
+        assert!(!super::summary_custom_template_synced_fields_equal(&a, &c));
+        assert_eq!(
+            super::summary_custom_template_conflict_snapshot(&a),
+            super::summary_custom_template_conflict_snapshot(&b),
+            "snapshots of converged rows are byte-identical"
+        );
     }
 
     #[test]

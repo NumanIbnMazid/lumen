@@ -519,6 +519,8 @@ pub struct SummaryCustomTemplatePushRow {
     pub position: i64,
     pub updated_at: i64,
     pub deleted_at: Option<i64>,
+    /// Monotonic version for the LUM-0083 OCC-guarded push (mirrors `transcript_document`).
+    pub row_version: i64,
 }
 
 #[derive(Debug, Clone)]
