@@ -306,6 +306,38 @@ impl LiveTranscriptBuffer {
         best.map(|(_, id)| (id.to_string(), observations.get(id).copied().unwrap_or(0)))
     }
 
+    /// Stop-time repair is stricter than the live max-overlap lookup: every
+    /// overlapping acoustic observation must agree on one cluster, and that
+    /// cluster must cover at least half of the text-final span. Otherwise the
+    /// row is a real turn boundary and remains explicitly unknown.
+    fn unambiguous_local_speaker_at<'a>(
+        timeline: impl Iterator<Item = &'a LocalSpeakerSegment>,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Option<String> {
+        let duration_ms = end_ms.saturating_sub(start_ms);
+        if duration_ms <= 0 {
+            return None;
+        }
+        let mut candidate: Option<&str> = None;
+        let mut max_overlap_ms = 0i64;
+        for segment in timeline {
+            let overlap_ms = (end_ms.min(segment.end_ms) - start_ms.max(segment.start_ms)).max(0);
+            if overlap_ms == 0 {
+                continue;
+            }
+            if candidate.is_some_and(|speaker| speaker != segment.cluster_id) {
+                return None;
+            }
+            candidate = Some(segment.cluster_id.as_str());
+            max_overlap_ms = max_overlap_ms.max(overlap_ms);
+        }
+        if max_overlap_ms.saturating_mul(2) < duration_ms {
+            return None;
+        }
+        candidate.map(ToString::to_string)
+    }
+
     /// Shared acoustic-engine status handle for the embedding worker (LUM-0073c).
     pub fn acoustic_status_arc(
         &self,
@@ -718,19 +750,60 @@ impl LiveTranscriptBuffer {
     /// new speaker's first words and must remain explicitly unknown.
     pub fn finalize_adjacent_unattributed_fragments(&self) -> usize {
         let now = now_ms();
+        // A local cluster backed only by a tiny boundary fragment is rendered
+        // as provisional/Unknown. Treat that row like a null attribution for
+        // the conservative two-sided adjacency repair below. This does not
+        // promote the weak cluster or guess across a real speaker boundary.
+        let provisional_ids: HashSet<String> = self
+            .snapshot_speakers_for_ui()
+            .into_iter()
+            .filter(|speaker| speaker.match_source == "provisional")
+            .map(|speaker| speaker.id)
+            .collect();
+        // The worker drain completes before this method runs. A short vendor
+        // final may have committed before its covering acoustic context, so
+        // replay the now-complete local timeline before falling back to textual
+        // adjacency. Snapshot first to preserve the timeline -> segments lock
+        // order used throughout this buffer.
+        let timeline: Vec<LocalSpeakerSegment> = self
+            .local_timeline
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect();
         let mut segments = self.segments.write().expect("segments lock poisoned");
         let mut resolved = 0usize;
 
+        if self.local_first() && !timeline.is_empty() {
+            for row in segments.iter_mut().filter(|row| row.speaker_id.is_none()) {
+                let Some(speaker_id) =
+                    Self::unambiguous_local_speaker_at(timeline.iter(), row.start_ms, row.end_ms)
+                else {
+                    continue;
+                };
+                row.speaker_id = Some(speaker_id);
+                row.speaker_updated_at = Some(now);
+                row.speaker_update_reason = Some("finalize_local_timeline".to_string());
+                resolved += 1;
+            }
+        }
+
         let mut run_start = 0usize;
         while run_start < segments.len() {
-            if segments[run_start].speaker_id.is_some() {
+            let repairable = |row: &LiveTranscriptSegment| {
+                row.speaker_id
+                    .as_ref()
+                    .is_none_or(|speaker_id| provisional_ids.contains(speaker_id))
+            };
+            if !repairable(&segments[run_start]) {
                 run_start += 1;
                 continue;
             }
 
             let mut run_end = run_start;
             while run_end + 1 < segments.len()
-                && segments[run_end + 1].speaker_id.is_none()
+                && repairable(&segments[run_end + 1])
                 && segments[run_end + 1]
                     .start_ms
                     .saturating_sub(segments[run_end].end_ms)
@@ -1502,6 +1575,79 @@ mod tests {
         let rows = b.snapshot_segments();
         assert!(rows[1].speaker_id.is_none());
         assert!(rows[2].speaker_id.is_none());
+    }
+
+    #[test]
+    fn finalize_uses_acoustic_evidence_that_landed_after_the_vendor_final() {
+        // Soniox/ElevenLabs can commit a short final before the rolling local
+        // context that covers it has finished embedding. Stop-time drain makes
+        // that acoustic timeline authoritative, but the old finalizer looked
+        // only at neighbouring transcript rows and left the segment unknown.
+        let b = LiveTranscriptBuffer::new("m-final-late-acoustic".into());
+        b.set_local_first(true);
+        let (late_final, _) =
+            b.push_final_segment(10_000, 11_140, "late short final".into(), None, None, None);
+        assert!(late_final.speaker_id.is_none());
+
+        let speaker_id = b
+            .assign_turn_acoustically(&[1.0, 0.0, 0.0, 0.0])
+            .expect("local cluster");
+        b.record_local_speaker_segment(9_500, 11_500, speaker_id.clone());
+
+        assert_eq!(b.finalize_adjacent_unattributed_fragments(), 1);
+        let finalized = b.snapshot_segments();
+        assert_eq!(
+            finalized[0].speaker_id.as_deref(),
+            Some(speaker_id.as_str())
+        );
+        assert_eq!(
+            finalized[0].speaker_update_reason.as_deref(),
+            Some("finalize_local_timeline")
+        );
+    }
+
+    #[test]
+    fn finalize_keeps_conflicting_acoustic_boundary_evidence_unknown() {
+        let b = LiveTranscriptBuffer::new("m-final-acoustic-boundary".into());
+        b.set_local_first(true);
+        let (boundary, _) =
+            b.push_final_segment(1_000, 1_200, "brief overlap".into(), None, None, None);
+        assert!(boundary.speaker_id.is_none());
+
+        b.record_local_speaker_segment(0, 1_200, "speaker-a".into());
+        b.record_local_speaker_segment(1_000, 2_000, "speaker-b".into());
+
+        assert_eq!(b.finalize_adjacent_unattributed_fragments(), 0);
+        assert!(b.snapshot_segments()[0].speaker_id.is_none());
+    }
+
+    #[test]
+    fn finalize_collapses_a_brief_provisional_fragment_between_the_same_speaker() {
+        let b = LiveTranscriptBuffer::new("m-final-provisional-fragment".into());
+        let (left, _) = b.push_final_segment(0, 1_000, "left".into(), None, None, Some("S1"));
+        let (fragment, _) = b.push_final_segment(1_000, 1_120, "uh".into(), None, None, None);
+        let local_fragment = b
+            .assign_turn_acoustically(&[1.0, 0.0, 0.0, 0.0])
+            .expect("brief local hypothesis");
+        assert!(b.assign_segment_speaker(&fragment.id, &local_fragment, "local_first_window"));
+        let (right, _) = b.push_final_segment(1_120, 2_000, "right".into(), None, None, Some("S1"));
+        assert_eq!(left.speaker_id, right.speaker_id);
+        assert_eq!(
+            b.snapshot_speakers_for_ui()
+                .into_iter()
+                .find(|speaker| speaker.id == local_fragment)
+                .expect("provisional row")
+                .match_source,
+            "provisional"
+        );
+
+        assert_eq!(b.finalize_adjacent_unattributed_fragments(), 1);
+        let finalized = b.snapshot_segments();
+        assert_eq!(finalized[1].speaker_id, finalized[0].speaker_id);
+        assert_eq!(
+            finalized[1].speaker_update_reason.as_deref(),
+            Some("finalize_adjacent")
+        );
     }
 
     #[test]
