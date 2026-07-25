@@ -1,11 +1,11 @@
 # LUM-0118 — Speaker attribution terminal convergence
 
-**Status:** Done
+**Status:** In Progress
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-22
-**Updated:** 2026-07-22
+**Updated:** 2026-07-25
 **Related:** LUM-0091, LUM-0103, LUM-0089
 
 ## Problem
@@ -67,6 +67,8 @@ None; repair uses the existing document schema and alias metadata.
 - [x] A named/manual alias wins over a duplicate anonymous fork, including all
       transcript rows.
 - [x] Exact Sentrana replay is verified after the changes.
+- [ ] Fresh isolated replay measures the reopened stop-time convergence change
+      against the reported 10/88 visible-unknown baseline.
 
 ## Verification
 
@@ -82,6 +84,21 @@ None; repair uses the existing document schema and alias metadata.
 
 ## Notes / updates
 
+- 2026-07-25 — Reopened after the owner reported a high volume of terminal
+  `Unknown speaker` rows. Read-only inspection of the newest completed session
+  found 10/88 visible-unknown rows (11.4%): six truly unattributed rows plus
+  four rows attached to valid but provisional local clusters. The 2026-07-23
+  relay-affected session had 125/466 (26.8%). Work in progress separates
+  unattributed from unnamed/provisional presentation, adds bounded stop-time
+  acoustic reconciliation, and verifies the same coverage contract across all
+  implemented live vendors.
+- 2026-07-25 — Implemented the bounded stop-time repair. Null rows may consume
+  late acoustic evidence only when every overlapping observation agrees and
+  covers at least half the row. A short null/provisional run inherits a speaker
+  only when close neighbours on both sides agree. Tests prove conflicting
+  evidence, different-speaker handoffs, one-sided tails, and long runs remain
+  unknown. The newest session's one 120 ms same-speaker interjection is now
+  repairable; startup and genuine-boundary fragments remain honest abstentions.
 - 2026-07-22 — Exact persisted meeting inspected: 56 null speaker references,
   42 carrying prior local-attribution reasons; Imran’s manual row aliases A19
   while a separate anonymous A19 row still owns 21 segments.

@@ -516,3 +516,33 @@ Soniox had zero unattributed final segments. The measured shipping controls are
 This closes the clean sequential high-cardinality regression only. The
 expert-labelled overlapping/brief-speaker `cqfmj` gate and an owner noisy-meeting
 run still decide whether the general no-phantom claim can be closed.
+
+## Update 2026-07-25 — honest DER and bad-data audit
+
+The full-pipeline harness was giving a false perfect result: B3-F1 scored only
+turns that segmentation found and successfully embedded, so both missed
+`cqfmj` interjection speakers vanished from the denominator. The harness now
+computes zero-collar, overlap-aware, time-weighted DER with optimal global
+speaker mapping and separate miss/false-alarm/confusion components.
+
+At the shipping 0.45 clustering threshold:
+
+- `cqfmj`: 4 reference speakers, 2 clusters, B3-F1 1.000 but honest DER 12.34%
+  (11.12% missed speaker time);
+- `fuzfh`: 3/3 clusters, DER 12.81%;
+- exact-boundary 20-reader LibriSpeech mixture: 19/20 clusters, DER 17.05%.
+
+Short-turn padding improved `cqfmj` to 11.57% DER but did not recover all four
+speakers. Dense padding reached a best 9.12% on `cqfmj` yet regressed `fuzfh`
+to 17.52%, so both remain harness-only. Threshold 0.60 recovered exactly 20
+LibriSpeech speakers but worsened `cqfmj`; no global threshold change is
+retained.
+
+Deterministic `cqfmj` corruptions measured 13.24% DER under hard clipping,
+15.46% narrowband, and 30.05% at 0 dB SNR white noise. A separate read-only
+open-set test compared 20 public LibriSpeech speakers against all 18 device
+profiles, clean and at 0 dB SNR: zero false accepts at both the one-observation
+and authority gates. This shifts the open defect from “known names accepted
+for arbitrary outsiders” to short-turn/overlap coverage and noisy
+within-meeting confusion. Results:
+`docs/project/audits/2026-07-25-speaker-identification-live-transcription-labelled-audit.md`.

@@ -496,3 +496,68 @@ rate-limited to one immediate message and at most one every five seconds while
 the condition persists. Skip-to-live behavior, ring retention, pacing, and
 audio delivery are unchanged; focused tests cover both recovery retention and
 the warning interval.
+
+## Update 2026-07-25 — 44.4-second relay backlog reproduced; managed route moved direct
+
+The owner run reached `44.4s caption gap` and `44.4s upstream` with 104
+embedded turns and 18 enrolled voices loaded. Equal caption/upstream values
+localize the delay before the acoustic worker. Relay progress provided the
+missing decomposition: desktop ingress was 234.18 s, WebSocket send callbacks
+were 189.72 s, the application queue was pinned at 2 s, and 12.5 s had already
+been discarded. The remaining deficit matched the 30 s hidden socket
+allowance. The transcript ended about 32 s before the saved recording.
+
+This also explains degraded speaker identity after a stall. Deleting audio
+shortens Soniox's token clock but not the desktop capture clock, so subsequent
+token timestamps select the wrong local acoustic windows.
+
+Implemented:
+
+- Soniox is now `temp-token`; `/session/token` mints a single-use,
+  `transcribe_websocket`-scoped 60 s temporary key with a 3,600 s connection
+  ceiling and returns a direct grant. The master key remains server-only.
+- The desktop dispatches a direct Soniox grant to the native streamer and
+  applies the signed endpoint policy.
+- The relay remains as fallback. Hidden WebSocket audio is capped at 3 s, its
+  observable application queue retains 60 s (1.92 MB) so this incident cannot
+  delete the capture, and sent progress advances when the transport accepts
+  audio rather than in a delayed completion callback.
+- A sustained 2–3× catch-up experiment was rejected because Soniox documents
+  realtime/near-realtime pacing and warns that large queued bursts may close a
+  session.
+- The UI label now distinguishes `caption gap` and pre-engine `upstream` from
+  acoustic ID status.
+
+Focused API provisioning, relay, vendor-seed, desktop Soniox config tests,
+typechecks, and `cargo check` pass. Owner live verification is still required;
+the route change is not accepted until a fresh session proves the grant is
+`direct/soniox`, no monotonic backlog forms, and the final tail is complete.
+Full evidence and sources:
+`docs/project/audits/2026-07-25-speaker-identification-live-transcription-labelled-audit.md`.
+
+## Update 2026-07-25 — credentialed direct-protocol completion and cadence gate
+
+A sample-clock-paced credentialed runner exercised every implemented live
+adapter with fresh scoped credentials and the same PCM. Soniox's documented
+empty-frame EOS did not produce `finished:true` on this account; one combined
+finalize/EOS run eventually returned `request_timeout`. The manual-finalize
+control did produce `<fin>`, a complete tail, and
+`final_audio_proc_ms == total_audio_proc_ms` beyond the fixture duration.
+
+The native direct path now sends 100 ms wire batches, drains the final partial
+batch, requests manual finalization once at recording Stop, and waits on `<fin>`
+for at most 15 seconds. Periodic forced finalization remains disabled because
+Soniox documents a diarization-quality trade-off.
+
+Measured evidence:
+
+- exact 20.055 s / 49-word LibriSpeech utterance: first partial 1.377 s, first
+  stable final 7.028 s, completion 20.656 s, WER 4.08%, both cursors 20.160 s;
+- 24 s / three-reader lane: first partial 1.378 s, exact anonymous labels
+  `1/2/3`, completion 24.324 s, both cursors 24.120 s;
+- repeated eight-second comparison: 100 ms lane completed at 9.185 s, while
+  the 20 ms lane completed at 18.645 s.
+
+The pass closes the concrete tail-loss and unbounded-stop defects. The ticket
+remains In Progress because stable Soniox finals are still slower than
+Speechmatics and the required long noisy/overlap soak has not run.

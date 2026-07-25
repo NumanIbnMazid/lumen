@@ -10,7 +10,7 @@ interface AcousticDiagnostics {
   extractMisses: number;
   /** Live caption lag (ms): tap stream position − latest vendor final end. -1 = none yet. */
   lastStreamLagMs: number;
-  /** Worst caption lag this session (ms). Sustained high = Soniox relay clock desync. -1 = none yet. */
+  /** Worst caption-timeline gap this session (ms). -1 = none yet. */
   maxStreamLagMs: number;
   /** Tap-at-commit − vendor-final-end (ms), independent of the on-device worker. -1 = none yet. */
   lastArrivalLagMs: number;
@@ -50,7 +50,7 @@ export function AcousticEngineDiagnostics() {
   if (diag === null) {
     return (
       <p className="mt-3 text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
-        Acoustic engine: idle — start a recording to see live speaker-ID status.
+        Live captions + acoustic ID: idle — start a recording to see diagnostics.
       </p>
     );
   }
@@ -62,12 +62,12 @@ export function AcousticEngineDiagnostics() {
         className="text-[10px] font-semibold uppercase tracking-wider"
         style={{ color: 'var(--lumen-text-muted)' }}
       >
-        Acoustic engine
+        Live captions + acoustic ID
       </span>
       <span
         className={`lumen-pill px-2 py-0.5 text-[10px] ${active ? 'lumen-pill-success' : 'lumen-pill-warn'}`}
       >
-        {active ? 'Active' : diag.workerStarted ? 'Model not loaded' : 'Not started'}
+        {active ? 'ID active' : diag.workerStarted ? 'ID model not loaded' : 'ID not started'}
       </span>
       {active ? (
         <>
@@ -93,9 +93,9 @@ export function AcousticEngineDiagnostics() {
               className={`lumen-pill px-2 py-0.5 text-[10px] lumen-tabular-nums ${
                 diag.maxStreamLagMs >= LAG_WARN_MS ? 'lumen-pill-warn' : 'lumen-pill-neutral'
               }`}
-              title="Caption lag: how far behind live the captions are (tap stream position − latest vendor final). A sustained high peak is the Soniox relay clock desync behind cross-vendor identity gaps + turn mislabels (LUM-0089/0090/0091)."
+              title="Caption timeline gap: how far the vendor's latest final timestamp trails captured audio. This includes upstream transport/finalization delay and is not, by itself, acoustic-engine processing time."
             >
-              {(diag.lastStreamLagMs / 1000).toFixed(1)}s lag
+              {(diag.lastStreamLagMs / 1000).toFixed(1)}s caption gap
               {diag.maxStreamLagMs >= LAG_WARN_MS
                 ? ` · peak ${(diag.maxStreamLagMs / 1000).toFixed(1)}s`
                 : ''}
@@ -108,9 +108,9 @@ export function AcousticEngineDiagnostics() {
           className={`lumen-pill px-2 py-0.5 text-[10px] lumen-tabular-nums ${
             diag.maxArrivalLagMs >= LAG_WARN_MS ? 'lumen-pill-warn' : 'lumen-pill-neutral'
           }`}
-          title="Arrival lag: tap stream position at final commit − vendor final end, measured BEFORE the on-device engine (every vendor: Speechmatics, Soniox, ElevenLabs, managed relay). If this is high, the delay is upstream — vendor/relay/uplink finalization, not the acoustic engine (LUM-0090)."
+          title="Upstream arrival gap: tap stream position at final commit − vendor final end, measured before the on-device acoustic engine. A high value localizes delay to capture/uplink/vendor finalization."
         >
-          {(diag.lastArrivalLagMs / 1000).toFixed(1)}s arrival
+          {(diag.lastArrivalLagMs / 1000).toFixed(1)}s upstream
           {diag.maxArrivalLagMs >= LAG_WARN_MS
             ? ` · peak ${(diag.maxArrivalLagMs / 1000).toFixed(1)}s`
             : ''}

@@ -1,5 +1,28 @@
 # Lumen ticket status board
 
+> **Cross-vendor speaker convergence update (2026-07-25):** LUM-0118 is
+> reopened **In Progress** after the newest completed session showed 10/88
+> visible-unknown transcript rows (six null, four valid provisional clusters).
+> LUM-0088 is expanding from prior Soniox/Speechmatics evidence to an explicit
+> Speechmatics/Soniox/ElevenLabs live-adapter matrix; AssemblyAI is not a live
+> adapter and will not be counted as one.
+> Credentialed paced runs now pass for all three implemented adapters on one
+> exact-transcript utterance and one three-reader speaker lane. Soniox required
+> a stop-time `<fin>` barrier and 100 ms wire cadence; ElevenLabs requires the
+> partial path because an uninterrupted utterance commits only at Stop. The
+> frozen multi-meeting/adverse suite and a fresh native unknown-row replay
+> remain open, so no perfection claim is recorded.
+>
+> **Quality audit update (2026-07-25):** LUM-0090 remains **In Progress** after
+> the 44.4 s relay failure was localized and the managed Soniox route moved to
+> scoped temporary-key direct streaming; owner live verification is required.
+> LUM-0103 remains **In Progress**: open-set naming passed 0/20 false accepts
+> against 18 profiles, but honest overlap-aware DER exposes `cqfmj` at 2/4
+> speakers and 12.34% DER, with no cross-fixture-safe segmentation change yet.
+> LUM-0119 remains **In Progress**: true DER and adverse/public/read-only
+> impostor audit support landed; clean-clone fixture preparation, a machine
+> baseline assertion, and an automated runner remain open.
+
 **Updated:** 2026-07-26 (LUM-0120 **Done** — owner approved the clip leg on PR #156 and commissioned full-audio export, delivered same PR: `export_audio` + Export Audio button on the Audio Playback tab + widened export_log migration; merged as `799c145` per owner instruction with CI skipped (billing). Prior: LUM-0120 clip export → In Review on PR #156 (ready for review): backend + migration + frontend plumbing + per-row export UI, browser-verified; owner smoke = play an exported WAV. Loopdriver DISARMED by owner. Delegated decisions recorded in decisions.md: LUM-0119 fixture/CI plan, LUM-0087 defaults ON + soak started (merged #158, review ~2026-08-25), voiceprint sync PROCEED-BEHIND-CONSENT per D1.) Prior: 2026-07-26 (Owner merged PR #154 as `5ece8e0`: LUM-0023 and LUM-0059 → Done. LUM-0059 shipped all 8 legs (retrieval, tagged guard, IPC, Ask-your-meetings UI, deep links, cross-meeting metering + margin ceiling, ai-latency instrumentation, recall@k baseline gate). Owner checklist: live p90 via grep ai-latency (LUM-0094). Remaining board: LUM-0087 soak-gated, LUM-0108 live-gated, LUM-0119 owner decisions.) Prior: 2026-07-25 (Owner-commissioned work landed on `feat/lum-0023-0059-commissioned` (draft PR #154): LUM-0023 commissioned scope COMPLETE (+15 component tests incl. SC2 merge-confirm + LUM-0101 double-dispatch latch, +7 Rust tests, 6 E2E silent-passes now visible skips; desktop 803/804, Rust 669/669) → In Review. LUM-0059 Stage A retrieval core landed (cross_meeting_search.rs, 6 tests) — IPC/prompt/UI/metering legs next, stays In Progress.) Prior: 2026-07-25 (Owner review pass complete: PR #152 merged as `3424542`. Done: LUM-0116,
 LUM-0048, LUM-0036, LUM-0047, LUM-0046, LUM-0035, LUM-0053, LUM-0086 (owner enabled the purge flag
 in local .env — pre-launch, local IS the deployment; go-live checklist carries the prod env var).
@@ -215,7 +238,7 @@ possible. Prior: 2026-07-11 (phase-2: **Speaker identity v2 (LUM-0073) proven en
 | [LUM-0047](./tickets/dashboard-landing/LUM-0047-meeting-clips-and-shareable-moments.md)            | Meeting clips and shareable moments **(In Review 2026-07-25 — requirements doc on `feat/board-batch-todos`)**                                | dashboard-landing | P2       |
 | [LUM-0048](./tickets/desktop-quality/LUM-0048-audio-preprocessing-and-noise-reduction-strategy.md) | Audio preprocessing and noise reduction strategy **(In Review 2026-07-25 — strategy doc delivered on `feat/board-batch-todos`)**                   | desktop-quality   | P2       |
 | [LUM-0023](./tickets/desktop-quality/LUM-0023-regression-fixtures-for-core-quality.md)             | Regression fixtures for transcription/speaker/sync **(In Review 2026-07-25 — audit + 175 new offline tests; real-audio harness split to LUM-0119)** | desktop-quality   | P1       |
-| [LUM-0119](./tickets/desktop-quality/LUM-0119-real-audio-speaker-harness-runnability.md)           | Make the real-audio speaker harness runnable from a clean clone    | desktop-quality   | P2       |
+| [LUM-0119](./tickets/desktop-quality/LUM-0119-real-audio-speaker-harness-runnability.md)           | Make the real-audio speaker harness runnable from a clean clone **(In Progress 2026-07-25 — public labelled/adversarial DER+WER fixtures and a 44s relay-lag trace gate commissioned)**    | desktop-quality   | P1       |
 | [LUM-0088](./tickets/desktop-quality/LUM-0088-live-session-test-harness.md)                        | Live-session + vendor-switching test harness (file-as-mic + BYOK)  | desktop-quality   | P1       | **In Progress.** The dev-gated file-as-mic harness now has current native evidence: fresh 15-reader desktop runs were exact **15/15** for both vendor routes after the signed-config and Soniox relay repairs. Replay remains isolated from a human profile; normal routing is restored after each run. **Remaining:** scripted A/B scorer, long-stall/reconnect injector, multilingual native rerun, and Windows/Linux native smoke. |
 | [LUM-0053](./tickets/dashboard-landing/LUM-0053-collaborative-annotations.md)                      | Collaborative annotations (comments, highlights, action items) **(sync backbone In Review 2026-07-25 on `feat/board-batch-todos` — contracts + API OCC endpoints + tests; UI surfaces await LUM-0034)** | dashboard-landing | P1       |
 | [LUM-0078](./tickets/cloud-platform/LUM-0078-voiceprint-sync-merge.md)                             | Track B/3: voiceprint sync push/pull + count-weighted merge        | cloud-platform    | P1       |

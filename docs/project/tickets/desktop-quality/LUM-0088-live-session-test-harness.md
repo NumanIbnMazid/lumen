@@ -63,9 +63,11 @@ must be impossible in release. BYOK (option 1) avoids this and is preferred.
       The API regression claims a normal trial and verifies a usable
       entitlement; the hook never persists/logs credentials and does not
       compile into release.
-- [x] Both supported vendors exercised live via the managed local API. The
-      labelled desktop replay rendered and persisted transcript + diarization
-      through Speechmatics and the Soniox relay.
+- [x] All implemented live vendors exercised with real credentials on the
+      sample-clock probe. Prior labelled native desktop replays rendered and
+      persisted transcript + diarization through Speechmatics and Soniox; the
+      new Speechmatics/Soniox/ElevenLabs protocol lane verifies partials,
+      stable finals, tail completion, and each vendor's real speaker contract.
 - [ ] `scripts/diarization-benchmark.sh` (or a sibling) can A/B two vendors on a clip.
 - [ ] **Tier-2 (relay)** repro for LUM-0089/0090: file-as-mic → BYOK Soniox via the relay + a
       reconnect/stall injector (see Scope correction above).
@@ -86,6 +88,33 @@ relay reconnect / uplink stall. Split the harness accordingly:
   the measurement surface.
 
 ## Notes / updates
+
+- 2026-07-25 — Owner requested an explicit all-vendor re-verification after
+  the Soniox-specific latency audit. The acceptance matrix now covers every
+  implemented live adapter (Speechmatics, Soniox, ElevenLabs) through the
+  normalized event seam and a credentialed labelled file-as-mic run where a
+  usable key/token is present. AssemblyAI is tracked explicitly as recap/batch
+  infrastructure rather than falsely counted as a live-caption adapter.
+
+- 2026-07-25 — Added `apps/api/scripts/live-stt-probe.mjs`
+  (`pnpm --filter @lumen/api live:probe`). It mints scoped credentials, validates
+  PCM16 mono 16 kHz WAVs, replays on an absolute sample clock, records raw
+  partial/final/completion timing, and supports explicit chunk/stop lanes. WER
+  is accepted only from a caller-asserted exact selected-waveform reference;
+  the clipped reader fixture is deliberately not scored against full source
+  sentences. Credentialed same-audio results passed all three live adapters:
+  the complete 20.055 s LibriSpeech utterance scored Speechmatics 0.00% WER,
+  Soniox 4.08%, and ElevenLabs 0.00%; the separate 24 s three-reader lane
+  returned exactly three vendor labels from Speechmatics and Soniox and none
+  from ElevenLabs, matching its no-realtime-diarization contract. Remaining
+  work is the native scripted A/B wrapper, repetitions/fault injection, and the
+  frozen multi-meeting acceptance suite.
+
+- 2026-07-25 — Hardened the ElevenLabs normalization seam for the no-vendor-
+  diarization case. A timestamped commit spanning several people is split at
+  local acoustic-speaker changes before persistence; otherwise a single
+  max-overlap lookup could assign the full commit to one person. Focused tests
+  cover a two-speaker commit and exact word/timestamp boundaries.
 
 - 2026-07-17 — A debug-harness teardown regression left the complete
   `LUMEN_TEST_*` replay tuple in `~/.lumen/.env`. The normal desktop then
