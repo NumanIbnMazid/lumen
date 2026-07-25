@@ -27,6 +27,7 @@ import { useSyncStatus } from '../hooks/useSyncStatus.js';
 import { useTranscript, useTranscriptFinals } from '../hooks/useTranscript.js';
 import { deriveConversationAnalytics } from '../lib/conversationAnalyticsAdapter.js';
 import { displayDeviceLabel, formatDevicePlatform } from '../lib/deviceDisplay.js';
+import { exportClipForRange } from '../lib/exportClip.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
 import { resolveNoteAnchorMs } from '../lib/noteAnchor.js';
@@ -48,7 +49,7 @@ import {
 } from '../lib/recapJumpNavigation.js';
 import { clampSeekSeconds } from '../lib/seekClamp.js';
 import { speakerCaptionName, stableSpeakerOrder } from '../lib/speakerDisplay.js';
-import { groupIntoSentences, speakerColor } from '../lib/transcript.js';
+import { type Sentence, groupIntoSentences, speakerColor } from '../lib/transcript.js';
 import { userMessageForQuotaReason } from '../lib/userFacingError.js';
 
 type Tab = 'summary' | 'transcript' | 'notes' | 'audioPlayback' | 'videoPlayback';
@@ -659,6 +660,7 @@ export function SessionDetail() {
               <EchoTab
                 meetingId={id ?? null}
                 isLive={isLive}
+                sessionTitle={displayTitle}
                 cloudLastSyncedAtUnixMs={cloudLastSyncedAtUnixMs ?? null}
                 onSeek={(ms) => navigate(`/sessions/${id}/playback?t=${Math.floor(ms)}`)}
               />
@@ -738,17 +740,28 @@ export function SessionDetail() {
 function EchoTab({
   meetingId,
   isLive,
+  sessionTitle,
   cloudLastSyncedAtUnixMs,
   onSeek,
 }: {
   meetingId: string | null;
   isLive: boolean;
+  sessionTitle: string;
   cloudLastSyncedAtUnixMs?: number | null;
   onSeek: (ms: number) => void;
 }) {
   const [searchParams] = useSearchParams();
   const location = useLocation();
   const navigate = useNavigate();
+  // LUM-0120: per-row clip export — stable identity so memoized transcript
+  // rows don't re-render; the row passes its own sentence back.
+  const handleExportClip = useCallback(
+    (sentence: Sentence) => {
+      if (!meetingId) return;
+      void exportClipForRange(meetingId, sessionTitle, sentence.startMs, sentence.endMs);
+    },
+    [meetingId, sessionTitle]
+  );
   const anchorParam = searchParams.get('t');
   const transcriptAnchorMs = useMemo(() => {
     const fromState = readRecapJumpMsFromLocationState(location.state);
@@ -838,6 +851,7 @@ function EchoTab({
           key={meetingId ?? 'echo-transcript'}
           meetingId={meetingId}
           onSeek={onSeek}
+          {...(!isLive && meetingId ? { onExportClip: handleExportClip } : {})}
           activeMs={transcriptAnchorMs}
           transcriptJumpAnchorPending={transcriptJumpAnchorPending}
           isFollowingLiveRecording={isLive}

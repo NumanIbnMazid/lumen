@@ -1,6 +1,6 @@
 # LUM-0120 — Meeting clips C1: local clip export
 
-**Status:** In Progress
+**Status:** In Review
 **Track:** desktop-quality
 **Priority:** P2
 **Owner:** Claude (loopdriver)
@@ -22,8 +22,9 @@ LUM-0053 (highlights are the eventual clip source), `apps/desktop/src-tauri/src/
 - [x] Bounds math unit-tested (pad, clamp, inverted/negative/marathon rejection, 10-min boundary).
 - [x] `export_log` accepts `'clip'`/`'wav'` on fresh DBs AND via migration preserving legacy rows.
 - [x] Rust suite + fmt green.
-- [ ] UI affordance + browser-verified flow (next leg).
+- [x] UI affordance + browser-verified flow (per-row export icon on completed review-transcript rows; verified in mock mode: 10 rows rendered the control, click exercises the dialog flow, zero console errors).
 - [ ] Manual smoke: export a clip from a real session, play the WAV (owner machine).
 
 ## Notes / updates
 - 2026-07-26 — Backend leg landed on `feat/lum-0120-clip-export`; UI leg queued next.
+- 2026-07-26 — **UI leg landed → In Review.** Per-row export icon (review mode only, memo-stable callback threading), errors surface via the standard `invokeWithFeedback` dialog. Remaining: owner smoke — export a clip from a real session and play the WAV.

@@ -79,6 +79,8 @@ function useLiveTranscriptShellHeightPx(enabled: boolean): number {
 }
 
 interface Props {
+  /** Review-mode per-row clip export (LUM-0120); omit during live capture. */
+  onExportClip?: ((sentence: Sentence) => void) | undefined;
   meetingId: string | null;
   onSeek?: (ms: number) => void;
   activeMs?: number | null;
@@ -169,6 +171,7 @@ function shouldSortByTimestamp(sentences: Sentence[]): boolean {
 }
 
 export function LiveTranscript({
+  onExportClip,
   meetingId,
   onSeek,
   activeMs = null,
@@ -1230,6 +1233,7 @@ export function LiveTranscript({
                     onSeek: onSeek ? () => onSeek(seekMs) : undefined,
                     isNewRow,
                     ...(speakerCorrection ? { speakerCorrection } : {}),
+                    ...(onExportClip && s.isComplete ? { onExportClip } : {}),
                   };
                   if (isLiveTailHighlight && !s.isComplete) {
                     return <TranscriptStreamingTailRow key={s.id} {...rowProps} />;

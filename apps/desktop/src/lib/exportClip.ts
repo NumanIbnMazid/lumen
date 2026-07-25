@@ -1,6 +1,6 @@
-import { invoke } from '@tauri-apps/api/core';
 import { save } from '@tauri-apps/plugin-dialog';
 import { safeTitleSlug } from '../components/ExportMenu.js';
+import { invokeWithFeedback } from './invokeWithFeedback.js';
 
 /**
  * Clip export flow (LUM-0120, clips C1): save dialog → `export_clip` command.
@@ -23,6 +23,6 @@ export async function exportClipForRange(
     filters: [{ name: 'WAV audio', extensions: ['wav'] }],
   });
   if (!outputPath) return null;
-  await invoke('export_clip', { meetingId, startMs, endMs, outputPath });
-  return outputPath;
+  const result = await invokeWithFeedback('export_clip', { meetingId, startMs, endMs, outputPath });
+  return result.ok ? outputPath : null;
 }
