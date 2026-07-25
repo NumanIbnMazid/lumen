@@ -3,6 +3,7 @@ import DatePicker from 'react-datepicker';
 import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
 import { LanguageChip } from '../components/LanguageChip.js';
+import { LibraryAskPanel } from '../components/LibraryAskPanel.js';
 import { ParticipantAvatars } from '../components/ParticipantAvatars.js';
 import { PageHeader } from '../components/ui/index.js';
 import {
@@ -60,6 +61,7 @@ function buildPageItems(currentPage: number, totalPages: number): Array<number |
 
 export function SessionsList() {
   const [searchInput, setSearchInput] = useState('');
+  const [askOpen, setAskOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
@@ -225,6 +227,22 @@ export function SessionsList() {
             </>
           }
         />
+
+        {askOpen ? (
+          <LibraryAskPanel onClose={() => setAskOpen(false)} />
+        ) : (
+          <button
+            type="button"
+            className="lumen-interactive-hover rounded-xl border px-3 py-2 text-sm"
+            style={{
+              borderColor: 'var(--lumen-glass-border)',
+              color: 'var(--lumen-text-secondary)',
+            }}
+            onClick={() => setAskOpen(true)}
+          >
+            ✦ Ask your meetings…
+          </button>
+        )}
 
         <div className="glass space-y-3 rounded-2xl p-3">
           <div className="grid gap-2 md:grid-cols-4">

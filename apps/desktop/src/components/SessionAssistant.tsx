@@ -132,7 +132,10 @@ export function sanitizeAssistantHtml(html: string): string {
       continue;
     }
     const evidenceHref =
-      element.tagName === 'A' && element.getAttribute('href')?.match(/^#lumen-evidence-\d+$/)?.[0];
+      element.tagName === 'A' &&
+      // Per-session evidence links AND cross-meeting citation links (LUM-0059)
+      // are the only hrefs allowed to survive sanitization.
+      element.getAttribute('href')?.match(/^#lumen-(evidence-\d+|xm-\d+-\d+)$/)?.[0];
     for (const attribute of Array.from(element.attributes)) {
       element.removeAttribute(attribute.name);
     }
