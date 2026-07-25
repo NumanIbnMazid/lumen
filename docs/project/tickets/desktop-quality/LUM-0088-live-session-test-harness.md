@@ -196,3 +196,13 @@ relay reconnect / uplink stall. Split the harness accordingly:
   are recorded in `docs/project/testing/live-transcription-verification-2026-07-17.md`.
   Remaining harness work is a scripted A/B scorer, long-stall/reconnect injector,
   multilingual native rerun, and Windows/Linux native smoke.
+
+- 2026-07-26 — **Reconnect injector landed** (`transcription/reconnect_injector.rs`): in-process
+  loopback mock Soniox WSS (abrupt mid-stream socket kill, then a second serving connection that
+  acks the `<fin>` finalize) + loopback mock `/session/token`, driving the REAL
+  `stream_with_reconnect` under a Tauri mock runtime (soniox chain genericized over `Runtime`;
+  a `cfg(test)`-only loopback allowance in the WSS pin — absent from shipping builds). Asserts:
+  one drop ⇒ exactly one re-grant ⇒ second connection authenticates with the re-minted token ⇒
+  captions resume ⇒ clean stop. Runs in 0.7 s in the normal suite — the long-stall/reconnect
+  class is no longer invisible to CI. Closes LUM-0121's socket-drop AC. Remaining here:
+  scripted A/B scorer, multilingual native rerun, Windows/Linux native smoke.
