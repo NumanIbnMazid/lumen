@@ -182,6 +182,13 @@ pub struct TrialClaimPayload {
 pub(crate) fn validate_direct_wss_url(vendor: &str, wss_url: &str) -> Result<String, String> {
     let matches = |expected: &str| vendor.trim().eq_ignore_ascii_case(expected);
     let url = wss_url.trim();
+    // Test-only loopback allowance for the reconnect injector (LUM-0088/0121):
+    // `cfg(test)` code does not exist in shipping builds, so the production pin
+    // set is unchanged.
+    #[cfg(test)]
+    if url.starts_with("ws://127.0.0.1:") {
+        return Ok(url.to_string());
+    }
     let valid = if matches("soniox") {
         url == "wss://stt-rt.soniox.com/transcribe-websocket"
     } else if matches("elevenlabs") {

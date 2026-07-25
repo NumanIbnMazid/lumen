@@ -358,3 +358,6 @@ mod kickoff_latch_tests {
         assert!(!h.try_begin_kickoff());
     }
 }
+
+#[cfg(test)]
+mod reconnect_injector;

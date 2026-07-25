@@ -46,8 +46,8 @@ pub fn wall_clock_ms() -> i64 {
 
 /// Emit off the async runtime so a stop-time worker join can never deadlock the
 /// WebView (the same guard the Speechmatics streamer uses for finals).
-pub fn emit_nonblocking<S: Serialize + Send + 'static + Clone>(
-    app: &tauri::AppHandle,
+pub fn emit_nonblocking<R: tauri::Runtime, S: Serialize + Send + 'static + Clone>(
+    app: &tauri::AppHandle<R>,
     event: &'static str,
     payload: S,
 ) {

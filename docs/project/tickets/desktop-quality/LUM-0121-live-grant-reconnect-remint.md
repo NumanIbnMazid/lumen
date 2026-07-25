@@ -39,9 +39,11 @@ work (commits `3a2ab00`, `7204164`).
   tolerates that).
 
 ## Acceptance criteria
-- [ ] A managed direct Soniox/ElevenLabs session survives a forced mid-session socket
-      drop without user action — **implemented; live verification pairs with the LUM-0088
-      long-stall/reconnect injector** (unit level: renewal helper is fully covered).
+- [x] A managed direct session survives a forced mid-session socket drop without user
+      action — proven by the LUM-0088 reconnect injector (`transcription/reconnect_injector.rs`):
+      loopback mock vendor kills the socket mid-stream → exactly ONE re-grant is minted from the
+      mock `/session/token` → the second connection authenticates with the re-minted token →
+      captions from both connections commit → clean stop through the `<fin>` barrier.
 - [x] No duplicate session-start metering from re-grants (`openSession` is an upsert keyed
       on (user, session) — a re-grant refreshes the same row; verified in `postgres.ts`).
 - [x] Regression tests exercising the re-grant path (4 minter-injected unit tests: BYO never
@@ -59,3 +61,4 @@ work (commits `3a2ab00`, `7204164`).
   the spent key. BYO paths unchanged. `validate_direct_wss_url` moved to `cloud/types.rs` (shared).
   Speechmatics managed tokens share the TTL-expiry class — the helper is vendor-generic and ready;
   wiring it is a small follow-up if its 60 s TTL bites in practice. Rust 713/713, clippy clean.
+- 2026-07-26 — **Socket-drop AC closed by the reconnect injector** (see LUM-0088 note). All ACs now met.

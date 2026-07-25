@@ -140,11 +140,11 @@ impl SonioxStreamer {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn stream_with_reconnect(
+pub(crate) async fn stream_with_reconnect<R: tauri::Runtime>(
     mut api_key: String,
     mut managed_wss_url: Option<String>,
     renewal: LiveCredentialRenewal,
-    app: tauri::AppHandle,
+    app: tauri::AppHandle<R>,
     meeting_id: String,
     ring: Arc<AudioRingBuffer>,
     native_rate: u32,
@@ -332,10 +332,10 @@ fn finalize_control_text() -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn stream_once(
+async fn stream_once<R: tauri::Runtime>(
     api_key: String,
     managed_wss_url: Option<String>,
-    app: tauri::AppHandle,
+    app: tauri::AppHandle<R>,
     meeting_id: String,
     ring: Arc<AudioRingBuffer>,
     native_rate: u32,
@@ -531,9 +531,9 @@ fn should_flush_final_run(seg: &SegmentAccum, saw_final_token: bool) -> bool {
     saw_final_token && seg.duration_ms() >= MAX_FINAL_RUN_MS_BEFORE_FLUSH
 }
 
-async fn receive_loop(
+async fn receive_loop<R: tauri::Runtime>(
     mut ws_rx: WsSource,
-    app: tauri::AppHandle,
+    app: tauri::AppHandle<R>,
     meeting_id: String,
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     mut stop_signal: tokio::sync::watch::Receiver<bool>,
@@ -723,8 +723,8 @@ fn resolve_partial_speaker(
 }
 
 /// Commit the accumulated segment to the live buffer + emit `transcript-segment`.
-fn flush_segment(
-    app: &tauri::AppHandle,
+fn flush_segment<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
     meeting_id: &str,
     live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
     seg: &mut SegmentAccum,
