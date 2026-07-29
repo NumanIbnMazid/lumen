@@ -1,0 +1,17 @@
+mode: agentic
+
+# AI session mode switch — read by every tool at session start (routed via
+# AGENTS.md / CLAUDE.md / .cursor rules). Owner-editable; takes effect at the
+# next session start or resume.
+#
+#   agentic  (default) AGENTIC-WORKFLOW.md governs EVERY AI session here:
+#            prompt refinement before non-trivial work, task lifecycle,
+#            budget discipline, checkpointing for anything long-running.
+#   regular  Normal assistant behavior. Base .rules/ stay fully mandatory
+#            (process, git/authorship, security, shipping, theming), but the
+#            agentic operations machinery (PRP formality, run directories,
+#            manifests/ceilings) applies only when the owner explicitly asks
+#            for an autonomous run.
+#
+# Switch: change the first line to "mode: regular" (or back to
+# "mode: agentic").

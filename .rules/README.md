@@ -20,11 +20,16 @@ Before non-trivial work:
 1. Read `.rules/PROCESS.md` for tickets, GitHub Project synchronization, skill
    selection, owner-friendly communication, and completion rules.
 2. Read `.rules/git-and-authorship.mdc` before any commit, PR, or push.
-3. Read `.rules/shipping-and-tests.mdc` before implementation and again before
+3. Read `.rules/security-and-privacy.mdc` before touching secrets, config,
+   dependencies, user data, or anything that gets published.
+4. Read `.rules/shipping-and-tests.mdc` before implementation and again before
    handoff or shipping.
-4. For desktop UI work, also read `.rules/lumen-theming.mdc`.
-5. For autonomous, long-running, multi-agent, or underspecified-prompt work,
-   also read root `AGENTIC-WORKFLOW.md`.
+5. For desktop UI work, also read `.rules/lumen-theming.mdc`.
+6. Read root `AGENTIC-WORKFLOW.md` whenever root `.agent-mode` says
+   `mode: agentic` (the default — it then governs the whole session), and in
+   `mode: regular` whenever work is autonomous, long-running, multi-agent,
+   or the prompt is underspecified. Agents never edit `.agent-mode`; the
+   switch is the owner's.
 
 All rules marked mandatory or `alwaysApply: true` apply together. If two rules
 appear to conflict, stop at the narrower safe boundary, record the conflict in

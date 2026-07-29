@@ -7,9 +7,14 @@ any rule — read the files below at the start of every session.
 
 ## Required reading, in order
 
+0. `.agent-mode` (root) — session mode switch. `mode: agentic` (default):
+   `AGENTIC-WORKFLOW.md` governs this entire session. `mode: regular`:
+   base `.rules/` stay fully mandatory, the agentic machinery applies only
+   on explicit request. Never edit this file yourself; missing = agentic.
 1. `.rules/README.md` — canonical rule index; follow its reading order
    (`.rules/PROCESS.md`, `.rules/git-and-authorship.mdc`,
-   `.rules/shipping-and-tests.mdc`, `.rules/lumen-theming.mdc` for UI work).
+   `.rules/security-and-privacy.mdc`, `.rules/shipping-and-tests.mdc`,
+   `.rules/lumen-theming.mdc` for UI work).
 2. `AGENTIC-WORKFLOW.md` — the agentic operations manual: prompt
    refinement, autonomous/overnight runs, budgets, checkpoints, usage-limit
    resume, owner-attention escalation, multi-tool parity.

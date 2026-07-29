@@ -24,6 +24,12 @@ const REQUIRED = [
   ['.rules/git-and-authorship.mdc', ['alwaysApply: true', 'Never add AI/tool signatures']],
   ['.rules/shipping-and-tests.mdc', ['alwaysApply: true', 'git status --short --branch']],
   ['.rules/lumen-theming.mdc', ['alwaysApply: true', 'daybreak']],
+  [
+    '.rules/security-and-privacy.mdc',
+    ['alwaysApply: true', 'Never commit secrets', 'fail closed'],
+  ],
+  ['.agent-mode', ['mode:']],
+  ['AGENTIC-WORKFLOW.md', ['.agent-mode', 'Prompt Refinement Protocol', 'checkpoint.md']],
   ['docs/project/PROCESS.md', ['../../.rules/PROCESS.md', 'compatibility entrypoint']],
   [
     'docs/project/templates/ticket-template.md',

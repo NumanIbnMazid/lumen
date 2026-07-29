@@ -14,6 +14,15 @@ Every session — new or resumed, any tool — starts by discovering the rules
 fresh from disk (Section 2). If a behavior must always happen, it lives in a
 discoverable file, never in a past conversation.
 
+**Enforcement and the mode switch.** This manual is ON by default for every
+session: the root `.agent-mode` file says `mode: agentic`, and every
+entrypoint routes agents through it. The owner can switch to `mode: regular`
+by editing that file — normal assistant behavior, where the base `.rules/`
+remain fully mandatory but the machinery here (formal prompt refinement, run
+directories, manifests and ceilings) applies only when the owner explicitly
+starts an autonomous run. Agents never change `.agent-mode` themselves; a
+missing or unreadable file means `agentic`.
+
 ---
 
 ## 1. Golden rules (read first, non-negotiable)
@@ -59,7 +68,8 @@ bridge file; duplicated copies drift and drift causes rule violations.
 Required reading chain for every session:
 
 1. `.rules/README.md` → its listed reading order (`PROCESS.md`,
-   `git-and-authorship.mdc`, `shipping-and-tests.mdc`, theming when UI).
+   `git-and-authorship.mdc`, `security-and-privacy.mdc`,
+   `shipping-and-tests.mdc`, theming when UI).
 2. This manual, when the session is autonomous, long-running, multi-agent,
    or the prompt is underspecified.
 3. The active ticket in `docs/project/tickets/` and, when resuming, the run
@@ -269,7 +279,9 @@ safe to kill (Section 9).
 
 ### 8.1 Layout
 
-Each autonomous run (M1 optional, M2 mandatory) owns one directory:
+Each autonomous run (M1 optional, M2 mandatory) owns one directory —
+bootstrap it with `scripts/agents/new-run.sh <slug> [ticket] [goal]` rather
+than hand-writing the layout:
 
 ```
 reports/agent-runs/<YYYYMMDD-slug>/

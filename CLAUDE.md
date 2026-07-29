@@ -6,6 +6,10 @@ resume or compaction; never act from memory.
 
 ## Required reading, in order
 
+0. `.agent-mode` (root) — session mode switch. `mode: agentic` (default):
+   `AGENTIC-WORKFLOW.md` governs this entire session. `mode: regular`:
+   base `.rules/` stay fully mandatory, the agentic machinery applies only
+   on explicit request. Never edit this file yourself; missing = agentic.
 1. `.rules/README.md` — canonical rule index; follow its reading order.
 2. `AGENTIC-WORKFLOW.md` — agentic operations manual (prompt refinement,
    long/unattended runs, budgets, checkpoints, usage-limit resume,
