@@ -79,6 +79,9 @@ reports/
 test-data/
 .gstack/
 
+# Local scratch recordings, encryption fixtures, and development keys.
+/x/
+
 # Local agentic-loop automation (loopdriver / codex hooks) — machine-local, never committed
 .loopdriver/
 .codex/
