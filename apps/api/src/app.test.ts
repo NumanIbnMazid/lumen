@@ -12,7 +12,7 @@ import type { ApiEnv } from './env.js';
 import type { EventLogEntry } from './observability/event-log.js';
 import { FakeBatchTranscriber } from './providers/batch.js';
 import { FakeLanguageDetector } from './providers/language.js';
-import { FakeLlmGateway } from './providers/llm.js';
+import { FakeLlmGateway, type LlmChatRequest } from './providers/llm.js';
 import { FakeSpeechmaticsMinter } from './providers/speechmatics.js';
 
 const NOW = 1_700_000_000_000;
@@ -563,6 +563,33 @@ describe('/session/token', () => {
       json({ sessionId: 'c' }, 'tok-pro')
     );
     expect(res.status).toBe(429);
+  });
+
+  it('lets an already-open session re-grant at the concurrency limit (LUM-0138)', async () => {
+    // A mid-meeting vendor drop makes the desktop re-mint a token for the SAME
+    // session. Counting the slot that session already holds against it deadlocks
+    // the reconnect — on a concurrency-1 plan that silently kills the rest of the
+    // meeting. Observed live: 97 s of a real 17.5-minute meeting lost.
+    const deps = makeDeps();
+    await deps.store.openSession('pro_user', 'a');
+    await deps.store.openSession('pro_user', 'b'); // pro concurrency = 2, now full
+    const res = await createApp(deps).request(
+      '/session/token',
+      json({ sessionId: 'a' }, 'tok-pro')
+    );
+    expect(res.status).toBe(200);
+  });
+
+  it('still blocks a NEW session once the concurrency limit is full (LUM-0138)', async () => {
+    const deps = makeDeps();
+    await deps.store.openSession('pro_user', 'a');
+    await deps.store.openSession('pro_user', 'b');
+    const res = await createApp(deps).request(
+      '/session/token',
+      json({ sessionId: 'fresh' }, 'tok-pro')
+    );
+    expect(res.status).toBe(429);
+    expect(((await res.json()) as { reason: string }).reason).toBe('concurrency_limit');
   });
 
   it('emits session.open only when a live session actually starts (LUM-0060)', async () => {
@@ -1443,6 +1470,63 @@ describe('/chat + /recap proxy', () => {
     expect(rollup.aiCreditsUsed).toBeGreaterThanOrEqual(0);
   });
 
+  it('sends the desktop chat token ceiling and passes the provider stop reason back', async () => {
+    // LUM-0143 fix-order item 1 + 2b. Without `finishReason` the desktop guard
+    // cannot tell a length cut-off from a grounding failure, so a truncated
+    // answer reaches the user as "I couldn't verify that answer". And the
+    // managed ceiling must match `CHAT_MAX_TOKENS` in
+    // `apps/desktop/src-tauri/src/session_chat_ai.rs` — it had drifted to half.
+    const deps = makeDeps();
+    let seen: LlmChatRequest | undefined;
+    deps.llm = {
+      chat: async (req: LlmChatRequest) => {
+        seen = req;
+        return {
+          content: 'cut off mid-sen',
+          inTokens: 10,
+          outTokens: 2048,
+          finishReason: 'length',
+        };
+      },
+    };
+    const res = await createApp(deps).request(
+      '/chat',
+      json({ meetingId: 'm1', messages: [{ role: 'user', content: 'list everything' }] }, 'tok-pro')
+    );
+
+    expect(res.status).toBe(200);
+    expect(seen?.maxTokens).toBe(2_048);
+    expect(await res.json()).toMatchObject({ finishReason: 'length' });
+
+    // The ordinary complete answer reports 'stop' and is not flagged as cut off.
+    // (`llm.test.ts` covers the gateway omitting the field entirely — the field
+    // is then absent rather than a fabricated 'stop'.)
+    const quietRes = await createApp(makeDeps()).request(
+      '/chat',
+      json({ meetingId: 'm1', messages: [{ role: 'user', content: 'hi' }] }, 'tok-pro')
+    );
+    expect(await quietRes.json()).toMatchObject({ finishReason: 'stop' });
+  });
+
+  it('blocks an unpriced effective model before calling the LLM gateway', async () => {
+    const deps = makeDeps();
+    await deps.store.setGlobalConfigDefaults({ chatModel: 'unpriced-model' });
+    const gateway = deps.llm as FakeLlmGateway;
+    const res = await createApp(deps).request(
+      '/chat',
+      json({ meetingId: 'm1', messages: [{ role: 'user', content: 'summarise' }] }, 'tok-pro')
+    );
+
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({
+      error: 'llm_rate_card_missing',
+      reason: 'The configured managed AI model is temporarily unavailable.',
+    });
+    expect(gateway.calls).toBe(0);
+    const rows = await deps.store.aggregateUsageInRange(0, Number.MAX_SAFE_INTEGER);
+    expect(rows.find((row) => row.kind === 'chat.complete')).toBeUndefined();
+  });
+
   // Capture recorder: test users aren't UUIDs so entries never persist to the
   // store (isPersistableUserId gate) — observe attribution at the record() call.
   const captureRecorder = () => {
@@ -1484,6 +1568,26 @@ describe('/chat + /recap proxy', () => {
         ),
       },
     };
+    await deps.store.updateRateCard({
+      id: 'rc_aai_flash_in',
+      provider: 'phantom-llm',
+      sku: 'llm:gemini-2.5-flash-lite',
+      unit: 'mtok_in',
+      unitCostUsd: 0.1,
+      effectiveFrom: 0,
+      source: 'test',
+      verifiedAt: NOW,
+    });
+    await deps.store.updateRateCard({
+      id: 'rc_aai_flash_out',
+      provider: 'phantom-llm',
+      sku: 'llm:gemini-2.5-flash-lite',
+      unit: 'mtok_out',
+      unitCostUsd: 0.4,
+      effectiveFrom: 0,
+      source: 'test',
+      verifiedAt: NOW,
+    });
     const res = await createApp(deps).request(
       '/chat',
       json({ meetingId: 'm1', messages: [{ role: 'user', content: 'hi' }] }, 'tok-pro')
@@ -1669,6 +1773,52 @@ describe('/billing/webhook', () => {
 });
 
 describe('/admin', () => {
+  it('filters API logs for every routed vendor and rejects malformed providers', async () => {
+    const deps = makeDeps();
+    const base = {
+      userId: null,
+      userEmail: null,
+      operation: 'speechmatics.session_token' as const,
+      channel: 'rt_standard',
+      meetingId: null,
+      sessionId: null,
+      status: 'ok' as const,
+      httpStatus: 200,
+      durationMs: 10,
+      billableSeconds: null,
+      inTokens: null,
+      outTokens: null,
+      estCostUsd: null,
+      errorCode: null,
+      metadata: {},
+      createdAt: NOW,
+    };
+    await deps.store.appendApiCallLog({
+      ...base,
+      id: 'log-elevenlabs',
+      requestId: 'req-elevenlabs',
+      provider: 'elevenlabs',
+    });
+    await deps.store.appendApiCallLog({
+      ...base,
+      id: 'log-speechmatics',
+      requestId: 'req-speechmatics',
+      provider: 'speechmatics',
+    });
+
+    const app = createApp(deps);
+    const filtered = await app.request('/admin/api-logs?provider=elevenlabs', auth('tok-admin'));
+    expect(filtered.status).toBe(200);
+    expect(await filtered.json()).toMatchObject({
+      total: 1,
+      entries: [{ id: 'log-elevenlabs', provider: 'elevenlabs' }],
+    });
+
+    const malformed = await app.request('/admin/api-logs?provider=Speechmatics', auth('tok-admin'));
+    expect(malformed.status).toBe(400);
+    expect(await malformed.json()).toEqual({ error: 'invalid_query' });
+  });
+
   it('forbids non-admins', async () => {
     const res = await createApp(makeDeps()).request('/admin/plans', auth('tok-pro'));
     expect(res.status).toBe(403);
@@ -1891,6 +2041,77 @@ describe('/admin', () => {
     expect(body.defaults.recapModel).toBe('gpt-5-nano');
     expect(body.defaults.localContextAdvanceMs).toBe(4_000);
     expect(body.defaults.sonioxEndpointing?.maxDelayMs).toBe(1_500);
+  });
+
+  it('rejects a global model unless both routed-vendor token rate cards exist', async () => {
+    const deps = makeDeps();
+    await deps.store.updateRateCard({
+      id: 'rc_aai_nano_in',
+      provider: 'assemblyai',
+      sku: 'llm:custom-priced-model',
+      unit: 'mtok_in',
+      unitCostUsd: 1,
+      effectiveFrom: 0,
+      source: 'test',
+      verifiedAt: NOW,
+    });
+    const res = await createApp(deps).request(
+      '/admin/config',
+      json({ recapModel: 'custom-priced-model' }, 'tok-admin', 'PUT')
+    );
+
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({
+      error: 'llm_rate_card_missing',
+      provider: 'assemblyai',
+      model: 'custom-priced-model',
+      sku: 'llm:custom-priced-model',
+      missingUnits: ['mtok_out'],
+    });
+    expect(await deps.store.getGlobalConfigDefaults()).not.toHaveProperty(
+      'recapModel',
+      'custom-priced-model'
+    );
+  });
+
+  it.each([
+    {
+      path: '/admin/plans/revisions',
+      method: 'POST',
+      body: { baseRevisionId: 'rev_starter_1', technical: { recapModel: 'unpriced-model' } },
+    },
+    {
+      path: '/admin/plans/revisions/rev_starter_1',
+      method: 'PATCH',
+      body: { technical: { chatModel: 'unpriced-model' } },
+    },
+    {
+      path: '/admin/users/pro_user/config-override',
+      method: 'PUT',
+      body: { chatModel: 'unpriced-model' },
+    },
+    {
+      path: '/admin/users/config-override/bulk',
+      method: 'POST',
+      body: { userIds: ['pro_user'], override: { recapModel: 'unpriced-model' } },
+    },
+    {
+      path: '/admin/config-rollouts',
+      method: 'POST',
+      body: {
+        target: { userIds: ['pro_user'] },
+        override: { recapModel: 'unpriced-model' },
+      },
+    },
+  ])('rejects unpriced models through $method $path', async ({ path, method, body }) => {
+    const res = await createApp(makeDeps()).request(path, json(body, 'tok-admin', method));
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({
+      error: 'llm_rate_card_missing',
+      provider: 'assemblyai',
+      model: 'unpriced-model',
+      missingUnits: ['mtok_in', 'mtok_out'],
+    });
   });
 
   it('rejects an unsafe local speaker context cadence', async () => {

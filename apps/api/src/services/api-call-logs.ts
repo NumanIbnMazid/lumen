@@ -22,9 +22,7 @@ export function parseApiCallLogQuery(args: {
   const parsed = ApiCallLogQuerySchema.safeParse({
     ...(args.userId ? { userId: args.userId } : {}),
     ...(args.userEmail ? { userEmail: args.userEmail } : {}),
-    ...(args.provider === 'speechmatics' || args.provider === 'assemblyai'
-      ? { provider: args.provider }
-      : {}),
+    ...(args.provider ? { provider: args.provider } : {}),
     ...(args.operation ? { operation: args.operation } : {}),
     ...(args.status === 'ok' || args.status === 'error' || args.status === 'blocked'
       ? { status: args.status }

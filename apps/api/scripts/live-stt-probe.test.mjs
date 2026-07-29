@@ -2,7 +2,15 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { parseArgs, readExactReference, readPcm16Wav, wordErrorRate } from './live-stt-probe.mjs';
+import {
+  characterErrorRate,
+  meanNativeScore,
+  parseArgs,
+  partialRevisionMetrics,
+  readExactReference,
+  readPcm16Wav,
+  wordErrorRate,
+} from './live-stt-probe.mjs';
 
 function pcm16MonoWav(samples, sampleRate = 16_000) {
   const dataBytes = samples.length * 2;
@@ -69,6 +77,29 @@ describe('live STT probe', () => {
     expect(wordErrorRate('one two three', 'one four three')).toBeCloseTo(1 / 3);
   });
 
+  it('preserves Bengali combining marks that distinguish words', () => {
+    expect(wordErrorRate('এটিকে মঙ্গলবার।', 'এটিকে মঙ্গলবার')).toBe(0);
+    expect(wordErrorRate('দিন', 'দীন')).toBe(1);
+    expect(characterErrorRate('এটিকে মঙ্গলবার।', 'এটিকে মঙ্গলবার')).toBe(0);
+    expect(characterErrorRate('দিন', 'দীন')).toBeCloseTo(1 / 3);
+  });
+
+  it('separates monotonic partial growth from non-monotonic retractions', () => {
+    expect(
+      partialRevisionMetrics([
+        { type: 'partial', text: 'hello' },
+        { type: 'partial', text: 'hello wrong' },
+        { type: 'partial', text: 'hello right' },
+        { type: 'final', text: 'hello right' },
+        { type: 'partial', text: 'a new utterance does not retract the prior one' },
+      ])
+    ).toEqual({
+      partialCount: 4,
+      nonMonotonicRevisionCount: 1,
+      maxRetractedCharacters: 5,
+    });
+  });
+
   it('accepts transcription truth only as an explicit exact-reference file', () => {
     const dir = mkdtempSync(join(tmpdir(), 'lumen-live-reference-'));
     try {
@@ -79,5 +110,11 @@ describe('live STT probe', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('keeps unavailable native evidence distinct from a genuine zero', () => {
+    expect(meanNativeScore([undefined, Number.NaN, 2], (value) => value <= 1)).toBeNull();
+    expect(meanNativeScore([0, 0.8, undefined], (value) => value >= 0 && value <= 1)).toBe(0.4);
+    expect(meanNativeScore([-0.2, -0.6, 0.1], (value) => value <= 0)).toBeCloseTo(-0.4);
   });
 });

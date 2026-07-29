@@ -132,17 +132,20 @@ function readExactReference(path) {
 }
 
 function normalizeWords(text) {
-  return text
-    .toLowerCase()
-    .normalize('NFKC')
-    .replace(/[^\p{L}\p{N}' ]+/gu, ' ')
-    .split(/\s+/)
-    .filter(Boolean);
+  return (
+    text
+      .toLowerCase()
+      .normalize('NFKC')
+      // Keep combining marks: Bengali and many other scripts encode vowel signs,
+      // virama, and related distinctions as \p{M}. Dropping them can collapse
+      // genuinely different words and under-report WER.
+      .replace(/[^\p{L}\p{M}\p{N}' ]+/gu, ' ')
+      .split(/\s+/)
+      .filter(Boolean)
+  );
 }
 
-function wordErrorRate(reference, hypothesis) {
-  const ref = normalizeWords(reference);
-  const hyp = normalizeWords(hypothesis);
+function errorRate(ref, hyp) {
   if (ref.length === 0) return null;
   let prior = Array.from({ length: hyp.length + 1 }, (_, index) => index);
   for (let i = 1; i <= ref.length; i += 1) {
@@ -157,6 +160,65 @@ function wordErrorRate(reference, hypothesis) {
     prior = next;
   }
   return prior[hyp.length] / ref.length;
+}
+
+function wordErrorRate(reference, hypothesis) {
+  return errorRate(normalizeWords(reference), normalizeWords(hypothesis));
+}
+
+function normalizeCharacters(text) {
+  // CER is over NFKC Unicode code points, excluding whitespace and punctuation.
+  // Keeping marks is essential for Indic scripts: a vowel-sign substitution
+  // must remain visible even when the surrounding consonants are identical.
+  return Array.from(
+    text
+      .toLowerCase()
+      .normalize('NFKC')
+      .replace(/[^\p{L}\p{M}\p{N}]+/gu, '')
+  );
+}
+
+function characterErrorRate(reference, hypothesis) {
+  return errorRate(normalizeCharacters(reference), normalizeCharacters(hypothesis));
+}
+
+function partialRevisionMetrics(events) {
+  let partialCount = 0;
+  let nonMonotonicRevisionCount = 0;
+  let maxRetractedCharacters = 0;
+  let previous = null;
+  for (const event of events) {
+    if (event.type === 'final') {
+      previous = null;
+      continue;
+    }
+    if (event.type !== 'partial' || typeof event.text !== 'string') continue;
+    partialCount += 1;
+    const current = normalizeCharacters(event.text);
+    if (previous === null) {
+      previous = current;
+      continue;
+    }
+    let common = 0;
+    while (
+      common < previous.length &&
+      common < current.length &&
+      previous[common] === current[common]
+    ) {
+      common += 1;
+    }
+    const retracted = previous.length - common;
+    if (retracted > 0) {
+      nonMonotonicRevisionCount += 1;
+      maxRetractedCharacters = Math.max(maxRetractedCharacters, retracted);
+    }
+    previous = current;
+  }
+  return {
+    partialCount,
+    nonMonotonicRevisionCount,
+    maxRetractedCharacters,
+  };
 }
 
 const sleep = (ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, Math.max(0, ms)));
@@ -194,8 +256,18 @@ function makeLedger(vendor) {
     firstFinalMs: null,
     completionMs: null,
     finalArrivalLagMs: [],
+    nativeScoreKind: null,
+    nativeScoreValues: [],
     events: [],
   };
+}
+
+function meanNativeScore(values, predicate) {
+  const valid = values.filter(
+    (value) => typeof value === 'number' && Number.isFinite(value) && predicate(value)
+  );
+  if (valid.length === 0) return null;
+  return valid.reduce((sum, value) => sum + value, 0) / valid.length;
 }
 
 function noteEvent(ledger, startedAt, type, data = {}) {
@@ -276,6 +348,7 @@ async function elevenLabsToken() {
 async function runSpeechmatics(audio, language, options) {
   const ledger = makeLedger('speechmatics');
   ledger.model = 'standard';
+  ledger.nativeScoreKind = 'speechmatics_final_alternative_confidence_mean';
   ledger.durationMs = audio.length / PCM_BYTES_PER_MS;
   const { token, url } = await speechmaticsToken();
   const ws = new WebSocket(url, {
@@ -349,8 +422,29 @@ async function runSpeechmatics(audio, language, options) {
           if (speaker) speakers.add(`${speaker}`);
         }
         if (text) {
+          const nativeScore = meanNativeScore(
+            results
+              .filter((result) => result.type === 'word')
+              .map((result) => result.alternatives?.[0]?.confidence),
+            (value) => value >= 0 && value <= 1
+          );
+          if (nativeScore !== null) ledger.nativeScoreValues.push(nativeScore);
+          const speakerLabels = [
+            ...new Set(
+              results
+                .map((result) => result.alternatives?.[0]?.speaker)
+                .filter(Boolean)
+                .map(String)
+            ),
+          ];
           finals.push(text);
-          noteEvent(ledger, audioStartedAt, 'final', { text, startMs, endMs });
+          noteEvent(ledger, audioStartedAt, 'final', {
+            text,
+            startMs,
+            endMs,
+            speakerLabels,
+            nativeScore,
+          });
         }
       } else if (msg.message === 'EndOfTranscript') {
         completed = true;
@@ -377,6 +471,7 @@ async function runSpeechmatics(audio, language, options) {
 async function runSoniox(audio, language, options) {
   const ledger = makeLedger('soniox');
   ledger.model = 'stt-rt-v5';
+  ledger.nativeScoreKind = 'soniox_final_token_confidence';
   ledger.durationMs = audio.length / PCM_BYTES_PER_MS;
   const token = await sonioxToken(`lumen-live-probe-${Date.now()}`);
   const ws = new WebSocket('wss://stt-rt.soniox.com/transcribe-websocket', {
@@ -462,12 +557,19 @@ async function runSoniox(audio, language, options) {
         }
         if (tokenRow.text === '<end>') continue;
         if (tokenRow.is_final) {
+          const nativeScore = meanNativeScore(
+            [tokenRow.confidence],
+            (value) => value >= 0 && value <= 1
+          );
+          if (nativeScore !== null) ledger.nativeScoreValues.push(nativeScore);
           finalTokens.push(tokenRow.text ?? '');
           if (tokenRow.speaker != null) speakers.add(`${tokenRow.speaker}`);
           noteEvent(ledger, audioStartedAt, 'final', {
             text: tokenRow.text ?? '',
             startMs: tokenRow.start_ms ?? 0,
             endMs: tokenRow.end_ms ?? 0,
+            speaker: tokenRow.speaker == null ? null : String(tokenRow.speaker),
+            nativeScore,
           });
         } else {
           partial.push(tokenRow.text ?? '');
@@ -513,6 +615,7 @@ async function runSoniox(audio, language, options) {
 async function runElevenLabs(audio, language, options) {
   const ledger = makeLedger('elevenlabs');
   ledger.model = 'scribe_v2_realtime';
+  ledger.nativeScoreKind = 'elevenlabs_final_word_logprob_mean';
   ledger.durationMs = audio.length / PCM_BYTES_PER_MS;
   const token = await elevenLabsToken();
   const url = new URL('wss://api.elevenlabs.io/v1/speech-to-text/realtime');
@@ -574,8 +677,15 @@ async function runElevenLabs(audio, language, options) {
         const startMs = Math.round((msg.words?.[0]?.start ?? 0) * 1000);
         const endMs = Math.round((msg.words?.at(-1)?.end ?? startMs / 1000) * 1000);
         if (text) {
+          const nativeScore = meanNativeScore(
+            (msg.words ?? [])
+              .filter((word) => word.type == null || word.type === 'word')
+              .map((word) => word.logprob),
+            (value) => value <= 0
+          );
+          if (nativeScore !== null) ledger.nativeScoreValues.push(nativeScore);
           finals.push(text);
-          noteEvent(ledger, audioStartedAt, 'final', { text, startMs, endMs });
+          noteEvent(ledger, audioStartedAt, 'final', { text, startMs, endMs, nativeScore });
         }
         if (committedAfterStop) {
           if (completionTimer) clearTimeout(completionTimer);
@@ -638,11 +748,14 @@ async function main() {
     try {
       const result = await runByVendor[vendor](audio, options.language, options);
       result.wer = reference ? wordErrorRate(reference, result.transcript) : null;
+      result.cer = reference ? characterErrorRate(reference, result.transcript) : null;
+      result.partialRevisions = partialRevisionMetrics(result.events ?? []);
       result.p95FinalArrivalLagMs = percentile(result.finalArrivalLagMs, 0.95);
+      result.nativeScoreMean = meanNativeScore(result.nativeScoreValues ?? [], () => true);
       results.push(result);
       if (result.status === 'passed') {
         process.stderr.write(
-          `[live-probe] ${vendor}: PASS partial=${result.firstPartialMs ?? 'n/a'} ms final=${result.firstFinalMs ?? 'n/a'} ms completion=${result.completionMs ?? 'n/a'} ms WER=${result.wer == null ? 'n/a' : result.wer.toFixed(3)}\n`
+          `[live-probe] ${vendor}: PASS partial=${result.firstPartialMs ?? 'n/a'} ms final=${result.firstFinalMs ?? 'n/a'} ms completion=${result.completionMs ?? 'n/a'} ms WER=${result.wer == null ? 'n/a' : result.wer.toFixed(3)} CER=${result.cer == null ? 'n/a' : result.cer.toFixed(3)} rewrites=${result.partialRevisions.nonMonotonicRevisionCount} maxRetractedCharacters=${result.partialRevisions.maxRetractedCharacters}\n`
         );
       } else {
         process.stderr.write(`[live-probe] ${vendor}: FAIL ${result.error ?? 'unknown'}\n`);
@@ -664,6 +777,7 @@ async function main() {
     },
     referenceKind: reference ? 'caller-asserted-exact-selected-waveform' : null,
     referenceWords: normalizeWords(reference).length,
+    referenceCharacters: normalizeCharacters(reference).length,
     results,
   };
   if (options.out) {
@@ -684,4 +798,12 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   });
 }
 
-export { parseArgs, readExactReference, readPcm16Wav, wordErrorRate };
+export {
+  characterErrorRate,
+  parseArgs,
+  partialRevisionMetrics,
+  meanNativeScore,
+  readExactReference,
+  readPcm16Wav,
+  wordErrorRate,
+};

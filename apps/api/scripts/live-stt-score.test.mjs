@@ -8,6 +8,12 @@ function ledger(over = {}) {
     status: 'passed',
     transcript: 'hello world from the probe',
     wer: 0.1,
+    cer: 0.02,
+    partialRevisions: {
+      partialCount: 4,
+      nonMonotonicRevisionCount: 2,
+      maxRetractedCharacters: 16,
+    },
     firstPartialMs: 900,
     firstFinalMs: 2_000,
     completionMs: 9_000,
@@ -44,6 +50,10 @@ describe('live-stt-score', () => {
       reports: ['a.json', 'b.json'],
       out: 't.md',
     });
+    expect(parseScoreArgs(['--', 'a.json', '--out', 't.md'])).toEqual({
+      reports: ['a.json'],
+      out: 't.md',
+    });
   });
 
   it('flattens every result across reports with lag percentiles', () => {
@@ -54,11 +64,14 @@ describe('live-stt-score', () => {
       source: 'run-a',
       lagP50Ms: 300,
       lagP90Ms: 1_000,
+      cer: 0.02,
+      partialRewrites: 2,
+      maxRetractedCharacters: 16,
       transcriptWords: 5,
     });
     // Absent metrics degrade to null, never NaN.
     const eleven = rows.find((r) => r.vendor === 'elevenlabs');
-    expect(eleven).toMatchObject({ wer: null, firstPartialMs: null, lagP50Ms: null });
+    expect(eleven).toMatchObject({ wer: null, cer: 0.02, firstPartialMs: null, lagP50Ms: null });
   });
 
   it('names the accuracy and latency winners independently', () => {
@@ -88,7 +101,7 @@ describe('live-stt-score', () => {
     const rows = scoreReports(reports);
     const table = renderMarkdown(rows, verdicts(rows));
     expect(table).toContain(
-      '| run-a | soniox | stt-rt-v5 | passed | 0.100 | 900 | 2000 | 9000 | 300 | 1000 | 5 |'
+      '| run-a | soniox | stt-rt-v5 | passed | 0.100 | 0.020 | 2 | 16 | 900 | 2000 | 9000 | 300 | 1000 | 5 |'
     );
     expect(table).toContain('| run-b | elevenlabs |');
     expect(table).toContain('n/a');
