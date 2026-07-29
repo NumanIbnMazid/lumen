@@ -22,8 +22,8 @@ forget after scope or phase changes.
 
 ## Goals
 
-- Make `.rules/` the complete canonical rule surface and preserve the existing
-  Cursor discovery bridge.
+- Make `.rules/` the complete canonical rule surface without depending on
+  owner-managed tool entrypoints.
 - Require catalog-wide skill discovery and phase-aware selection.
 - Make local ticket, GitHub issue, status board, and Project transitions one
   continuous workflow.
@@ -50,7 +50,7 @@ forget after scope or phase changes.
 ### In scope
 
 - `.rules/` canonical index, process, shipping, theming, and authorship rules.
-- Compatibility entrypoints for Cursor and historical process links.
+- Compatibility entrypoints for historical process links.
 - Project-management README/template and guard references.
 - Live synchronization of this ticket and the current branch ticket.
 
@@ -69,7 +69,6 @@ forget after scope or phase changes.
 - `.rules/shipping-and-tests.mdc` — add worktree, verification, and pre-push
   gates.
 - `.rules/lumen-theming.mdc` — preserve the deleted cross-theme guard.
-- `.cursor/rules/` — retain a short discovery bridge to canonical rules.
 - `docs/project/*` and ticket guards — point live references at the canonical
   process.
 - `scripts/render-issue-body.mjs` — preserve wrapped user stories and show
@@ -83,7 +82,8 @@ None.
 ## Acceptance criteria
 
 - [x] The task has a matching GitHub issue and fully populated Project item.
-- [x] `.rules/` is self-contained and the existing Cursor bridge discovers it.
+- [x] `.rules/` is self-contained and does not require owner-managed root or
+      tool-specific entrypoints.
 - [x] The process requires local and GitHub Project status transitions together
       at start, block, review, completion, deferral, pause, and handoff.
 - [x] The process requires skill discovery at start/resume and reassessment at
@@ -151,6 +151,9 @@ required hosted checks.
 - 2026-07-30 — Owner confirmed `AGENTS.md` and `CLAUDE.md` were intentionally
   deleted and will be recreated later. They remain deleted and are not required
   by the rule-integrity guard.
+- 2026-07-30 — Owner later deleted the Cursor rule bridge as well. It remains
+  deleted; `.rules/` is canonical, and the integrity check no longer treats
+  owner-managed tool entrypoints as required repository files.
 - 2026-07-30 — Expanded the process after owner feedback that project writing
   was difficult to follow. Tickets, Project updates, reviews, documentation,
   handoffs, and session summaries must now lead with the result, explain hard

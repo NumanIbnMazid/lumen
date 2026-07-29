@@ -24,10 +24,6 @@ const REQUIRED = [
   ['.rules/git-and-authorship.mdc', ['alwaysApply: true', 'Never add AI/tool signatures']],
   ['.rules/shipping-and-tests.mdc', ['alwaysApply: true', 'git status --short --branch']],
   ['.rules/lumen-theming.mdc', ['alwaysApply: true', 'daybreak']],
-  [
-    '.cursor/rules/repository-rules.mdc',
-    ['alwaysApply: true', '.rules/PROCESS.md', '.rules/shipping-and-tests.mdc'],
-  ],
   ['docs/project/PROCESS.md', ['../../.rules/PROCESS.md', 'compatibility entrypoint']],
   [
     'docs/project/templates/ticket-template.md',
