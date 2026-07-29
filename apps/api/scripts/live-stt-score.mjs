@@ -3,7 +3,7 @@
  * Offline A/B scorer for live-STT probe reports (LUM-0088).
  *
  * Consumes one or more `live-stt-probe.mjs --out` report JSONs (any mix of
- * vendors/runs) and emits a side-by-side WER + latency table plus a plain
+ * vendors/runs) and emits a side-by-side WER/CER + latency table plus a plain
  * verdict line per dimension. Purely offline — the credentialed probe runs
  * stay explicitly owner-triggered; this script never touches the network.
  *
@@ -16,6 +16,7 @@ export function parseScoreArgs(argv) {
   const out = { reports: [], out: '' };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
+    if (arg === '--') continue;
     if (arg === '--out') out.out = argv[++index] ?? '';
     else if (arg.startsWith('--')) throw new Error(`unknown argument: ${arg}`);
     else out.reports.push(arg);
@@ -42,6 +43,9 @@ export function scoreReports(namedReports) {
         model: result.model ?? '',
         status: result.status ?? 'unknown',
         wer: typeof result.wer === 'number' ? result.wer : null,
+        cer: typeof result.cer === 'number' ? result.cer : null,
+        partialRewrites: result.partialRevisions?.nonMonotonicRevisionCount ?? null,
+        maxRetractedCharacters: result.partialRevisions?.maxRetractedCharacters ?? null,
         firstPartialMs: result.firstPartialMs ?? null,
         firstFinalMs: result.firstFinalMs ?? null,
         completionMs: result.completionMs ?? null,
@@ -76,12 +80,12 @@ const fmt = (value, digits = 0) =>
 
 export function renderMarkdown(rows, verdictLines) {
   const lines = [
-    '| source | vendor | model | status | WER | first partial (ms) | first final (ms) | completion (ms) | lag p50 (ms) | lag p90 (ms) | words |',
-    '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
+    '| source | vendor | model | status | WER | CER | partial rewrites | max retracted chars | first partial (ms) | first final (ms) | completion (ms) | lag p50 (ms) | lag p90 (ms) | words |',
+    '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
   ];
   for (const row of rows) {
     lines.push(
-      `| ${row.source} | ${row.vendor} | ${row.model || 'n/a'} | ${row.status} | ${fmt(row.wer, 3)} | ${fmt(row.firstPartialMs)} | ${fmt(row.firstFinalMs)} | ${fmt(row.completionMs)} | ${fmt(row.lagP50Ms)} | ${fmt(row.lagP90Ms)} | ${row.transcriptWords} |`
+      `| ${row.source} | ${row.vendor} | ${row.model || 'n/a'} | ${row.status} | ${fmt(row.wer, 3)} | ${fmt(row.cer, 3)} | ${fmt(row.partialRewrites)} | ${fmt(row.maxRetractedCharacters)} | ${fmt(row.firstPartialMs)} | ${fmt(row.firstFinalMs)} | ${fmt(row.completionMs)} | ${fmt(row.lagP50Ms)} | ${fmt(row.lagP90Ms)} | ${row.transcriptWords} |`
     );
   }
   if (verdictLines.length > 0) {

@@ -22,6 +22,15 @@ export interface LlmChatResult {
   content: string;
   inTokens: number;
   outTokens: number;
+  /**
+   * The provider's own stop reason (`stop`, `length`, …), passed straight
+   * through. The desktop evidence guard needs it to tell "the answer ran out of
+   * tokens" from "the answer was not grounded" — without it a truncated reply
+   * ends mid-sentence with no citation and is reported to the user as a
+   * grounding failure (LUM-0143 fix-order item 1). `undefined` when the gateway
+   * omits it; never invent a value, an assumed `stop` is a silent lie.
+   */
+  finishReason?: string;
 }
 
 export interface LlmGateway {
@@ -38,6 +47,7 @@ export class FakeLlmGateway implements LlmGateway {
       content: `[fake completion for ${req.model}]`,
       inTokens: Math.ceil(inChars / 4),
       outTokens: 64,
+      finishReason: 'stop',
     };
   }
 }
@@ -73,11 +83,46 @@ function isRetryableLlmError(err: unknown): boolean {
   return false;
 }
 
+class LlmGatewayHttpError extends Error {
+  constructor(
+    readonly status: number,
+    readonly detail: string
+  ) {
+    super(`llm gateway failed: ${status}${detail ? ` ${detail}` : ''}`);
+  }
+}
+
+function isUnsupportedResponseFormat(err: unknown): boolean {
+  return (
+    err instanceof LlmGatewayHttpError &&
+    err.status === 400 &&
+    err.detail.toLocaleLowerCase().includes('does not support response_format')
+  );
+}
+
 /** Real implementation over the AssemblyAI LLM Gateway (OpenAI-compatible). */
 export class HttpLlmGateway implements LlmGateway {
   constructor(private readonly apiKey: string) {}
 
   async chat(req: LlmChatRequest): Promise<LlmChatResult> {
+    try {
+      return await this.chatWithResponseFormat(req, req.responseFormat);
+    } catch (err) {
+      // Some gateway models accept recap JSON but reject the legacy
+      // `json_object` hint. Retry only that explicit compatibility error. The
+      // desktop still parses and validates the complete recap contract before
+      // storing anything, so this does not relax the product safety gate.
+      if (req.responseFormat && isUnsupportedResponseFormat(err)) {
+        return this.chatWithResponseFormat(req, undefined);
+      }
+      throw err;
+    }
+  }
+
+  private async chatWithResponseFormat(
+    req: LlmChatRequest,
+    responseFormat: LlmChatRequest['responseFormat']
+  ): Promise<LlmChatResult> {
     const host =
       req.region === 'eu'
         ? 'https://llm-gateway.eu.assemblyai.com'
@@ -87,7 +132,7 @@ export class HttpLlmGateway implements LlmGateway {
       messages: req.messages,
       max_tokens: req.maxTokens,
       temperature: req.temperature,
-      ...(req.responseFormat ? { response_format: req.responseFormat } : {}),
+      ...(responseFormat ? { response_format: responseFormat } : {}),
     });
 
     let lastErr: unknown;
@@ -108,7 +153,7 @@ export class HttpLlmGateway implements LlmGateway {
           // auth) are not — surface them immediately.
           const retryableStatus = res.status === 429 || res.status >= 500;
           const detail = (await res.text().catch(() => '')).slice(0, 200);
-          const err = new Error(`llm gateway failed: ${res.status}${detail ? ` ${detail}` : ''}`);
+          const err = new LlmGatewayHttpError(res.status, detail);
           if (retryableStatus && attempt < LLM_MAX_ATTEMPTS) {
             lastErr = err;
             continue;
@@ -116,13 +161,18 @@ export class HttpLlmGateway implements LlmGateway {
           throw err;
         }
         const json = (await res.json()) as {
-          choices: { message: { content: string } }[];
+          choices: { message: { content: string }; finish_reason?: string }[];
           usage?: { prompt_tokens?: number; completion_tokens?: number };
         };
+        const finishReason = json.choices[0]?.finish_reason;
         return {
           content: json.choices[0]?.message.content ?? '',
           inTokens: json.usage?.prompt_tokens ?? 0,
           outTokens: json.usage?.completion_tokens ?? 0,
+          // Conditional spread, not `finishReason: undefined` — the project
+          // builds with `exactOptionalPropertyTypes`, so "absent" and "present
+          // and undefined" are different types, and absent is what we mean.
+          ...(finishReason ? { finishReason } : {}),
         };
       } catch (err) {
         lastErr = err;

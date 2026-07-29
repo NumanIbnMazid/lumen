@@ -18,6 +18,14 @@ import { type RelayTicketClaims, verifyRelayTicket } from '../providers/live-pro
  */
 
 const RELAY_PATH = '/live-relay';
+const MAX_LEXICAL_EVIDENCE_UNITS_PER_SEGMENT = 512;
+
+export interface RelayLexicalEvidence {
+  text: string;
+  startMs: number;
+  endMs: number;
+  score?: number;
+}
 
 /** Normalized frame sent down to the desktop relay client. */
 export type RelayDownFrame =
@@ -37,9 +45,12 @@ export type RelayDownFrame =
       language?: string;
       startMs: number;
       endMs: number;
+      confidence?: number;
+      lexicalEvidence?: RelayLexicalEvidence[];
       progress?: SonioxRelayProgress;
     }
-  | { t: 'error'; message: string };
+  | { t: 'complete'; progress: SonioxRelayProgress }
+  | { t: 'error'; message: string; code?: string };
 
 /** A vendor upstream: holds the key, ingests PCM, emits normalized frames. */
 export interface RelayUpstream {
@@ -69,6 +80,69 @@ export interface SonioxRelayProgress {
   totalAudioProcMs: number;
   /** Relay wall clock immediately before the normalized final is sent. */
   relayEmittedAtMs: number;
+}
+
+export function stableRelayErrorCode(provider: string, rawKind: unknown): string {
+  const raw = typeof rawKind === 'string' || typeof rawKind === 'number' ? `${rawKind}` : 'error';
+  const candidate = raw.trim().toLowerCase();
+  const kind = /^[a-z0-9_-]{1,64}$/.test(candidate) ? candidate : 'error';
+  return `${provider}:${kind}`;
+}
+
+/** Segment-scoped provider-native confidence; malformed/missing is not zero. */
+export class ProviderConfidenceAccumulator {
+  private sum = 0;
+  private count = 0;
+
+  observe(value: unknown): void {
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1) {
+      this.sum += value;
+      this.count += 1;
+    }
+  }
+
+  value(): number | undefined {
+    return this.count > 0 ? this.sum / this.count : undefined;
+  }
+
+  reset(): void {
+    this.sum = 0;
+    this.count = 0;
+  }
+}
+
+export function sonioxLexicalEvidenceFromFinalToken(token: {
+  text?: string;
+  start_ms?: number;
+  end_ms?: number;
+  confidence?: number;
+}): RelayLexicalEvidence | undefined {
+  if (
+    typeof token.text !== 'string' ||
+    token.text.trim().length === 0 ||
+    [...token.text].length > 128 ||
+    typeof token.start_ms !== 'number' ||
+    !Number.isFinite(token.start_ms) ||
+    token.start_ms < 0 ||
+    typeof token.end_ms !== 'number' ||
+    !Number.isFinite(token.end_ms) ||
+    token.end_ms < token.start_ms
+  ) {
+    return undefined;
+  }
+  const score =
+    typeof token.confidence === 'number' &&
+    Number.isFinite(token.confidence) &&
+    token.confidence >= 0 &&
+    token.confidence <= 1
+      ? token.confidence
+      : undefined;
+  return {
+    text: token.text,
+    startMs: token.start_ms,
+    endMs: token.end_ms,
+    ...(score !== undefined ? { score } : {}),
+  };
 }
 
 export interface LiveRelayDeps {
@@ -132,7 +206,11 @@ function handleConnection(ws: WebSocket, claims: RelayTicketClaims, deps: LiveRe
     onClose: () => ws.close(),
   });
   if (!upstream) {
-    send({ t: 'error', message: `no relay upstream for vendor ${claims.vendor}` });
+    send({
+      t: 'error',
+      message: `no relay upstream for vendor ${claims.vendor}`,
+      code: 'relay:no_upstream',
+    });
     ws.close();
     return;
   }
@@ -167,6 +245,7 @@ function normalizeForDedup(s: string): string {
 const SONIOX_WS_URL = 'wss://stt-rt.soniox.com/transcribe-websocket';
 const SONIOX_MODEL = 'stt-rt-v5';
 const ENDPOINT_TOKEN = '<end>';
+const FINALIZE_TOKEN = '<fin>';
 // Soniox can stream already-final tokens for a long utterance before emitting
 // an endpoint sentinel. Relay clients need stable final frames during that run
 // so live captions + speaker jobs stay near-live instead of waiting for VAD.
@@ -314,6 +393,10 @@ export function sonioxPartialTiming(
   return { startMs, endMs: provisionalEndMs ?? finalEndMs ?? startMs };
 }
 
+export function sonioxFinalizeControlText(): string {
+  return JSON.stringify({ type: 'finalize' });
+}
+
 /**
  * A vendor can have finalized words for one speaker and provisional words for
  * the next in the same response. Treat that as a turn boundary immediately;
@@ -343,6 +426,7 @@ function openSonioxUpstream(
   let closed = false;
   let closing = false;
   let endSent = false;
+  let completionSent = false;
   let pumpTimer: ReturnType<typeof setTimeout> | null = null;
   let nextPumpAtMs: number | null = null;
   let phase = 'connecting';
@@ -363,6 +447,8 @@ function openSonioxUpstream(
   let endMs: number | null = null;
   let speaker: string | undefined;
   let language: string | undefined;
+  const confidence = new ProviderConfidenceAccumulator();
+  let lexicalEvidence: RelayLexicalEvidence[] = [];
   const progressTracker = new SonioxProgressTracker();
   // Last committed final — guards against a duplicate flush (two endpoint signals
   // for one utterance) emitting the same segment twice.
@@ -374,6 +460,7 @@ function openSonioxUpstream(
     if (trimmed.length === 0) {
       text = '';
       startMs = endMs = null;
+      lexicalEvidence = [];
       return;
     }
     const start = startMs ?? 0;
@@ -387,10 +474,13 @@ function openSonioxUpstream(
       startMs = endMs = null;
       speaker = undefined;
       language = undefined;
+      confidence.reset();
+      lexicalEvidence = [];
       return;
     }
     lastFinalText = norm;
     lastFinalStart = start;
+    const nativeConfidence = confidence.value();
     hooks.onFrame({
       t: 'final',
       text: trimmed,
@@ -399,18 +489,33 @@ function openSonioxUpstream(
       progress: progressTracker.progress(Date.now(), audioQueue.queuedBytes),
       ...(speaker ? { speaker } : {}),
       ...(language ? { language } : {}),
+      ...(nativeConfidence !== undefined ? { confidence: nativeConfidence } : {}),
+      ...(lexicalEvidence.length > 0 ? { lexicalEvidence } : {}),
     });
     text = '';
     startMs = endMs = null;
     speaker = undefined;
     language = undefined;
+    confidence.reset();
+    lexicalEvidence = [];
   };
 
-  const fail = (message: string) => {
+  const fail = (message: string, code?: string) => {
     if (closed) return;
-    hooks.onFrame({ t: 'error', message });
+    hooks.onFrame({ t: 'error', message, ...(code ? { code } : {}) });
     closed = true;
     hooks.onClose();
+  };
+
+  const complete = () => {
+    if (completionSent || closed) return;
+    flush();
+    completionSent = true;
+    hooks.onFrame({
+      t: 'complete',
+      progress: progressTracker.progress(Date.now(), audioQueue.queuedBytes),
+    });
+    up.close();
   };
 
   const schedulePump = (delayMs: number) => {
@@ -446,7 +551,7 @@ function openSonioxUpstream(
       if (!chunk) {
         if (closing && !endSent) {
           endSent = true;
-          up.send('', (err) => {
+          up.send(sonioxFinalizeControlText(), (err) => {
             if (err) fail(`soniox end send: ${err.message}`);
           });
         }
@@ -522,6 +627,7 @@ function openSonioxUpstream(
         language?: string;
         start_ms?: number;
         end_ms?: number;
+        confidence?: number;
       }>;
       finished?: boolean;
       final_audio_proc_ms?: number;
@@ -546,6 +652,7 @@ function openSonioxUpstream(
       hooks.onFrame({
         t: 'error',
         message: `soniox ${msg.error_type ?? msg.error_code}: ${detail}`,
+        code: stableRelayErrorCode('soniox', msg.error_type ?? msg.error_code),
       });
       up.close();
       return;
@@ -587,6 +694,10 @@ function openSonioxUpstream(
         flush();
         continue;
       }
+      if (tokText === FINALIZE_TOKEN) {
+        complete();
+        return;
+      }
       const sp = tok.speaker != null && `${tok.speaker}` !== '' ? `${tok.speaker}` : undefined;
       if (tok.is_final) {
         sawFinalToken = true;
@@ -602,6 +713,11 @@ function openSonioxUpstream(
         if (typeof tok.end_ms === 'number') endMs = tok.end_ms;
         if (sp) speaker = sp;
         if (tok.language) language = tok.language;
+        confidence.observe(tok.confidence);
+        const evidence = sonioxLexicalEvidenceFromFinalToken(tok);
+        if (evidence && lexicalEvidence.length < MAX_LEXICAL_EVIDENCE_UNITS_PER_SEGMENT) {
+          lexicalEvidence.push(evidence);
+        }
       } else {
         partialTail += tokText;
         if (partialTailStartMs === null && typeof tok.start_ms === 'number') {
@@ -636,8 +752,7 @@ function openSonioxUpstream(
       });
     }
     if (msg.finished) {
-      flush();
-      up.close();
+      complete();
     }
   });
 
@@ -652,7 +767,11 @@ function openSonioxUpstream(
   up.on('error', (err: Error) => {
     if (pumpTimer) clearTimeout(pumpTimer);
     if (!closed) {
-      hooks.onFrame({ t: 'error', message: `soniox upstream: ${err.message}` });
+      hooks.onFrame({
+        t: 'error',
+        message: `soniox upstream: ${err.message}`,
+        code: 'soniox:upstream_socket_error',
+      });
       closed = true;
       hooks.onClose();
     }
