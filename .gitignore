@@ -82,7 +82,9 @@ test-data/
 # Local scratch recordings, encryption fixtures, and development keys.
 /x/
 
-# Local agentic-loop automation (loopdriver / codex hooks) — machine-local, never committed
+# Local agent automation state (codex hooks, agent registries, retired
+# loopdriver leftovers) — machine-local, never committed. Agent run state
+# lives under reports/agent-runs/ (covered by the reports/ ignore above).
 .loopdriver/
 .codex/
 .agents/

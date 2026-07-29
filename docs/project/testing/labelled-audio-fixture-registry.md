@@ -371,8 +371,10 @@ human-answered questions.
 
 - **Source:** `https://www.youtube.com/watch?v=lBVtvOpU80Q` — *Product Marketing
   Meeting (weekly) 2021-06-28*.
-- **Local path:** `.loopdriver/fixtures/youtube/lBVtvOpU80Q/` (ignored; never
-  redistributed).
+- **Local path:** formerly `.loopdriver/fixtures/youtube/lBVtvOpU80Q/`; that
+  cache was deleted when loopdriver was retired (2026-07-30). Re-download
+  from the source into any gitignored local directory (never redistributed)
+  and point `LUMEN_TEST_AUDIO_FILE` at it.
 - **Excerpt:** 00:00–02:15, 16 kHz mono WAV; four sequential voices in the
   excerpt, with the second voice entering at 01:10 and voices three/four after
   01:52.
@@ -380,7 +382,7 @@ human-answered questions.
   speaker/transcript handoffs. It is a UI/cardinality regression fixture, not
   expert DER truth and does not annotate overlap.
 - **Reproduction:** launch the debug bundle with
-  `LUMEN_TEST_AUDIO_FILE="$PWD/.loopdriver/fixtures/youtube/lBVtvOpU80Q/replay-16k-mono.wav"`,
+  `LUMEN_TEST_AUDIO_FILE="<local fixture dir>/youtube/lBVtvOpU80Q/replay-16k-mono.wav"`,
   disable system-audio capture, open Pulse → Transcript, and verify sequential
   `Speaker 1`/`2`/`3`/`4` labels with no permanent `Identifying…` rows.
 
