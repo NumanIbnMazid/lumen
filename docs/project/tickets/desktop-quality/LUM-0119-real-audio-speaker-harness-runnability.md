@@ -6,6 +6,7 @@
 **Owner:** Unassigned
 **Created:** 2026-07-21
 **Updated:** 2026-07-25
+**Issue:** #151
 **Related:** LUM-0023 (fixture audit that surfaced this), LUM-0056 (DER scorer), LUM-0088/0103
 (live harness work), `docs/project/testing/labelled-audio-fixture-registry.md`
 

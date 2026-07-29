@@ -6,6 +6,7 @@
 **Owner:** Product & Desktop
 **Created:** 2026-07-19
 **Updated:** 2026-07-22
+**Issue:** #226
 **Related:** LUM-0008, LUM-0029, LUM-0031, LUM-0034, LUM-0045, LUM-0052,
 LUM-0092, LUM-0115; `docs/project/redesign/competitive-feature-deep-dive.md`;
 `docs/project/audits/summary-template-assistant-live-qa-2026-07-19.md`

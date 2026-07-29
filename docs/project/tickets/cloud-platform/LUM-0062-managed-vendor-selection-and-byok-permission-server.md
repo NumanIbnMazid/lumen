@@ -5,6 +5,7 @@
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-09
+**Issue:** #102
 **Related:** LUM-0061 (vendor routing + live backends — this completes its managed/server half), LUM-0043 (vendor abstraction). Touches `apps/api`, `apps/dashboard`, `packages/shared-contracts`, `apps/desktop/src-tauri/src/cloud` + `src/ipc/transcription.rs`.
 
 ## Problem

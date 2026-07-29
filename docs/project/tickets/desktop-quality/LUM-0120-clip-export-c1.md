@@ -5,6 +5,7 @@
 **Priority:** P2
 **Owner:** Claude (loopdriver)
 **Created:** 2026-07-26
+**Issue:** #157
 **Related:** LUM-0047 (requirements: `docs/project/research/meeting-clips-requirements-2026-07-25.md`),
 LUM-0053 (highlights are the eventual clip source), `apps/desktop/src-tauri/src/audio/wav_slice.rs`
 

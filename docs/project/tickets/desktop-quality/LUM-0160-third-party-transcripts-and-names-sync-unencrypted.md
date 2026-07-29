@@ -6,6 +6,7 @@
 **Owner:** Unassigned
 **Created:** 2026-07-29
 **Updated:** 2026-07-29
+**Issue:** #201
 **Landed:**
 **Related:** LUM-0159 (removes the vendor prints — **does not close this**), LUM-0155, LUM-0149, LUM-0150; `docs/project/handoffs/session6/W13-transcript-document-egress.md`, `docs/project/handoffs/session6/W13-REFUTE.md`
 

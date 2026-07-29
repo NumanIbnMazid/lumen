@@ -6,6 +6,7 @@
 **Owner:** Unassigned  
 **Created:** 2026-07-29  
 **Updated:** 2026-07-29  
+**Issue:** #197
 **Related:** LUM-0143 (parent — this is its open fix-order item 3), LUM-0126,
 LUM-0141, LUM-0147
 

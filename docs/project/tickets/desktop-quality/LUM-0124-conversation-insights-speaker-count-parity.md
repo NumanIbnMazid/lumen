@@ -6,6 +6,7 @@
 **Owner:** Unassigned  
 **Created:** 2026-07-26  
 **Updated:** 2026-07-26  
+**Issue:** #165
 **Related:** LUM-0118; `docs/project/audits/core-feature-all-vendor-hardening-run-2026-07-26.md`
 
 ## Problem

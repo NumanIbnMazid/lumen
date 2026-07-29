@@ -6,6 +6,7 @@
 **Owner:** Product & Data
 **Created:** 2026-07-19
 **Updated:** 2026-07-26
+**Issue:** #162
 **Related:** LUM-0114; `briefs/0026-meeting-intelligence-workspace.md`;
 `docs/project/audits/summary-template-assistant-evaluation-2026-07-19.md`;
 `docs/project/research/core-feature-labelled-evaluation-corpus-and-scorecard-2026-07-26.md`

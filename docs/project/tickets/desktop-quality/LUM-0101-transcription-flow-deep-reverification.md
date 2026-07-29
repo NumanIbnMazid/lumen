@@ -5,6 +5,7 @@
 **Priority:** P1
 **Owner:** Unassigned
 **Created:** 2026-07-13
+**Issue:** #218
 **Related:** LUM-0091 (turn-boundary latency), LUM-0056/0068 (DER + segmentation), LUM-0098 (`__lumenLiveSim`),
 LUM-0088/0090 (live vendor harness — owner-gated), `NEEDS_OWNER.md`
 

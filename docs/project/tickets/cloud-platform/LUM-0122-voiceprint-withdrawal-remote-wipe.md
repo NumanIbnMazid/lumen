@@ -5,6 +5,7 @@
 **Priority:** P1
 **Owner:** Unassigned
 **Created:** 2026-07-26
+**Issue:** #160
 **Related:** LUM-0078 (push/pull), LUM-0079 (opt-in UI — HARD DEPENDENCY: the consent copy may not be shown to a user before this exists), D1 §4 (Art. 17)
 
 ## Problem

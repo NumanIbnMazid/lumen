@@ -6,6 +6,7 @@
 **Owner:** Unassigned
 **Created:** 2026-07-29
 **Updated:** 2026-07-29
+**Issue:** #202
 **Landed:**
 **Related:** LUM-0103, LUM-0146, LUM-0154, LUM-0068; `docs/project/handoffs/session6/W12-degenerate-attribution.md` §2b/§3, `docs/project/handoffs/session6/W12-REFUTE.md`, `docs/project/handoffs/session5/W8-subfloor-turns.md` §6c
 
@@ -448,3 +449,58 @@ the confound and the reason that measurement is not available today).
   AMI-to-Soniox population transfer, the n=9 headline, the query-window emulation, and the
   fairness of the control; its verdict lands in `handoffs/session6/W12-REFUTE.md` and **this
   ticket must be re-scored against it before anyone acts.**
+
+---
+
+## W22 (session 7) — the LUM-0163 confound is measured; NOT shipped; the correctness gate is still unmet
+
+**Nothing was implemented for this ticket. Abstention + demotion are NOT applied.** Decision 0003's
+own precondition — a validated AMI→Soniox population transfer — remains unmet, and shipping on an
+unvalidated transfer is the failure this ticket has already made four times.
+
+### What the native replay settled
+
+LUM-0163 was fixed first (see that ticket) and both worlds were replayed on the owner's real audio
+through the production seam. Two results bear directly here:
+
+1. **The exposure counts are the right order of magnitude.** The set of rows the `overlap > 0`
+   predicate can name differs between the sparse replay timeline and the true production timeline by
+   only **2.0%** (`a6ee2513`, 882→900 of 1002) and **3.0%** (`0e2e0bee`, 333→347 of 459). The
+   objection that "every correctness number was computed on a sparse timeline while production's is
+   denser" is therefore **real but small at the population level** — it does not overturn the 234-row
+   / 161-named exposure figures.
+2. **The tie-break objection is confirmed and is NOT resolved.** The designed grid is **0.0%**
+   self-overlapping; production is **83.3% / 66.9%**. So "ties to newest" is load-bearing in
+   production and effectively never fires in the replay. **Which cluster wins a contested row can
+   therefore differ between the replay and production even when both name it, and this was not
+   measured** — it requires online clustering, which the subfloor probe does not perform. This is now
+   the ticket's sharpest open methodological gap.
+
+   After the LUM-0163 fix production collapses onto the grid, so this gap closes *by construction*
+   for future measurements — but only for measurements taken after that fix lands.
+
+### Why (c) fraction CORRECT still cannot be reported
+
+There is **no ground truth for the owner's two meetings**, and none can be made on this machine:
+`whisper`, `whisperx` and `mfa` are absent and Python has no `torch`/`torchaudio`/`whisperx`/
+`onnxruntime`. Every correctness figure in this ticket is measured on **AMI**, not on the owner's
+rows. Reporting rows-attributed without fraction-correct is exactly what this ticket forbids.
+
+**Recorded so nobody re-derives it:** the AMI numbers are **not** contaminated by the superseded
+segment-layer truth. I suspected they were — `build-ami-speaker-truth.mjs`'s header warns that
+"every attribution number measured against the segment layer inherits that bias", and the bias it
+describes (short interjections inside a longer block) is this ticket's exact case. It is false:
+`w12/s3_score_lookup.mjs:38` loads `ami-*.word-truth.json` and `w8/score-ami.mjs:45` loads
+`ami-*.turn-truth.json`. Both are word-derived. **Do not use this as a reason to hold.**
+
+### The cheapest thing that would unblock this ticket
+
+**An owner listening pass over a random sample of 60 of the ~234 degenerate rows.** The owner was
+present at both meetings. At p≈0.2, n=60 gives a Wilson 95% CI of roughly ±11 points — enough to
+separate the 13–23% hypothesis from the 86–91% control cleanly. This is owner-gated and is by a wide
+margin the fastest route to a decision. The alternative is installing WhisperX/MFA and producing
+word-level speaker truth for the two WAVs, which would additionally settle **"backchannel ⇒ a
+listener said it"** — still **NOT ESTABLISHED**, and deliberately not attacked here because the only
+available test was the one the record already marks partly circular.
+
+Stays **In Progress**: nothing committed, nothing shipped.

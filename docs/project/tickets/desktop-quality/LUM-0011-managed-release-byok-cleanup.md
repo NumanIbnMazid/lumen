@@ -6,6 +6,7 @@
 **Owner:** Unassigned  
 **Created:** 2026-06-27  
 **Updated:** 2026-06-27  
+**Issue:** #51
 **Related:** briefs/0025-cloud-monetization-platform.md
 
 ## Problem

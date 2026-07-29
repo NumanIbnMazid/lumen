@@ -6,6 +6,7 @@
 **Owner:** Unassigned  
 **Created:** 2026-06-27  
 **Updated:** 2026-06-27  
+**Issue:** #46
 **Related:** docs/audits/cloud-monetization-platform-branch-audit-2026-06-27.md#med-6
 
 ## Problem

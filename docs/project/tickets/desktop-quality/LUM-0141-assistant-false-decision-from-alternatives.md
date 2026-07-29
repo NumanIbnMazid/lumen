@@ -6,6 +6,7 @@
 **Owner:** Unassigned
 **Created:** 2026-07-28
 **Updated:** 2026-07-28
+**Issue:** #182
 **Related:** LUM-0115, LUM-0126, LUM-0130, LUM-0137, LUM-0140;
 `docs/project/testing/fixtures/ami-ts3004a-fragile-claims.json`
 

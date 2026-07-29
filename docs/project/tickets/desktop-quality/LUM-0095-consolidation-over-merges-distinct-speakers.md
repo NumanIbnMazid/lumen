@@ -5,6 +5,7 @@
 **Priority:** P3
 **Owner:** Unassigned
 **Created:** 2026-07-12
+**Issue:** #134
 **Related:** LUM-0055 (acoustic engine), LUM-0070 (consolidation), LUM-0071 (0.70→0.45 recalibration),
 LUM-0068 (pyannote segmentation), LUM-0056 (DER scorer), `scripts/diarization-benchmark.sh`,
 `speaker_engine/der_eval.rs`

@@ -1,14 +1,17 @@
 # LUM-0147 — A ticket can reach "In Review" with every criterion checked and zero commits
 
-**Status:** In Progress  
-<!-- Not In Review: the guard itself is uncommitted. Setting this ticket to In Review
-     with unlanded code would be the exact defect it exists to prevent. -->
-**Landed:** <pending — guard is uncommitted working-tree code>  
-**Track:** operations  
-**Priority:** P1  
-**Owner:** Unassigned  
-**Created:** 2026-07-28  
-**Updated:** 2026-07-28  
+**Status:** In Progress
+<!-- Not In Review: the guard is committed but NOT merged. `git merge-base --is-ancestor
+     46ae469 main` fails, so the guard's own rule (a status of In Review/Done must name a
+     commit reachable from the integration branch) is not satisfied yet. Setting this ticket
+     to In Review would be the exact defect it exists to prevent. -->
+**Landed:** <not merged — committed as 46ae469 on `feat/lum-0119-speaker-harness`; `main` is at 95b44b8 and is not a descendant>
+**Track:** operations
+**Priority:** P1
+**Owner:** Unassigned
+**Created:** 2026-07-28
+**Updated:** 2026-07-28
+**Issue:** #188
 **Related:** LUM-0090, LUM-0138, LUM-0144
 
 ## Problem

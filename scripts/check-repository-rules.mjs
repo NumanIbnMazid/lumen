@@ -15,6 +15,7 @@ const REQUIRED = [
       'Lumen Status',
       'Skill discovery and selection',
       'read the Project item back',
+      'both active and archived items',
       'Write for the owner, not for the system',
       'plain, natural English',
       'owner-gated choice',

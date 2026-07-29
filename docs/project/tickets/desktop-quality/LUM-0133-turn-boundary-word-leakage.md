@@ -6,6 +6,7 @@
 **Owner:** Unassigned  
 **Created:** 2026-07-26  
 **Updated:** 2026-07-26  
+**Issue:** #174
 **Related:** LUM-0103, LUM-0118, LUM-0124, LUM-0130,
 `docs/project/testing/labelled-audio-fixture-registry.md`
 

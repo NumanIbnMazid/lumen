@@ -6,6 +6,7 @@
 **Owner:** Codex
 **Created:** 2026-07-16
 **Updated:** 2026-07-16
+**Issue:** #141
 **Related:** LUM-0107
 
 ## Problem

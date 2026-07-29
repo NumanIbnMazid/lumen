@@ -6,7 +6,7 @@
 **Owner:** Unassigned
 **Created:** 2026-07-08
 **Updated:** 2026-07-10
-
+**Issue:** #96
 > **Update 2026-07-10 — DER scorer + diarization bakeoff DELIVERED (WER/CER vendor bakeoff still open).**
 > Built `speaker_engine/der_eval.rs`: offline harness driving the exact production embedder + clustering,
 > parity-asserted vs the live engine, with threshold sweeps, Silero VAD / pyannote-RTTM segmentation, an

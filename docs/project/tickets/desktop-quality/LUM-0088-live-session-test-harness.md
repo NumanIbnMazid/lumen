@@ -6,6 +6,7 @@
 **Owner:** Unassigned
 **Created:** 2026-07-12
 **Updated:** 2026-07-28
+**Issue:** #127
 **Related:** LUM-0089, LUM-0090, LUM-0091;
 `docs/project/design/live-session-test-harness-2026-07-12.md`;
 `docs/project/audits/core-feature-all-vendor-hardening-run-2026-07-26.md`

@@ -69,6 +69,7 @@ step; this is the owner-skim checkpoint the design doc called for before the rem
 Original priority note preserved below.
 **Owner:** Unassigned
 **Created:** 2026-07-12
+**Issue:** #122
 **Related:** LUM-0058 (parent design), `docs/project/redesign/cloud-sync-redesign-2026-07-12.md`
 (phase 3), `docs/audits/cloud-sync-feature-audit-2026-05-17.md` F1, LUM-0057 (this ticket's
 `voice_profile`/`voice_profile_identifier` slice directly fixes LUM-0057's stated delete-resurrection

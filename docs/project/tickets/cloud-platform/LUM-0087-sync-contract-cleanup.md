@@ -5,6 +5,7 @@
 **Priority:** P2
 **Owner:** Unassigned
 **Created:** 2026-07-12
+**Issue:** #126
 **Related:** LUM-0058 (parent design), `docs/project/redesign/cloud-sync-redesign-2026-07-12.md`
 (phase 8), depends on LUM-0082 + LUM-0083 (all 12 tables cut over and soaked ≥30 days)
 

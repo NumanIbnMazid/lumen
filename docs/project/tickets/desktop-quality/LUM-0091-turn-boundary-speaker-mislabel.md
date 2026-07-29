@@ -5,6 +5,7 @@
 **Priority:** P1
 **Owner:** Unassigned
 **Created:** 2026-07-12
+**Issue:** #130
 **Related:** LUM-0068 (pyannote segmentation), LUM-0069 (fork over-split hysteresis), LUM-0070
 (consolidation/heal), LUM-0088 (live harness), `speaker_engine/segmentation.rs`,
 `speaker_engine/embedding_worker.rs`, `live_transcript_buffer.rs`

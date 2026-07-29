@@ -6,6 +6,7 @@
 **Owner:** Unassigned  
 **Created:** 2026-07-02  
 **Updated:** 2026-07-28
+**Issue:** #68
 **Related:** LUM-0022, LUM-0027, `docs/guides/10-OBSERVABILITY_GRAFANA.md`
 
 ## Problem

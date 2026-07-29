@@ -6,6 +6,7 @@
 **Owner:** Unassigned
 **Created:** 2026-07-28
 **Updated:** 2026-07-28
+**Issue:** #181
 **Related:** LUM-0115, LUM-0130, LUM-0132, LUM-0136, LUM-0137;
 `docs/project/testing/core-feature-hardening-handoff-2026-07-28.md`;
 `docs/project/testing/fixtures/ami-ts3004a-fragile-claims.json`
