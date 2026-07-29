@@ -661,7 +661,7 @@ pub fn clear_cloud_identity_from_config() -> Result<(), String> {
     if let Some(p) = path.parent() {
         std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
     }
-    std::fs::write(&path, json).map_err(|e| e.to_string())?;
+    write_settings_file(&path, &json)?;
     emit_settings_sync_event(&current);
     Ok(())
 }
@@ -710,7 +710,7 @@ pub fn apply_remote_user_preferences_pulled_row(
     if let Some(p) = path.parent() {
         std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
     }
-    std::fs::write(&path, json).map_err(|e| e.to_string())?;
+    write_settings_file(&path, &json)?;
     let uid = row.user_id.trim();
     if !uid.is_empty() && uid != LOCAL_PREFS_USER_ID {
         db.upsert_summary_template_prefs(
@@ -1008,6 +1008,142 @@ fn settings_path() -> PathBuf {
     crate::runtime_paths::lumen_data_dir().join("config.json")
 }
 
+/// Write `config.json` and leave it readable only by its owner (LUM-0166).
+///
+/// `std::fs::write` creates at the process umask — 0644 on a default macOS or
+/// Linux account. This file carries `hf_token`, `assembly_ai_api_key`,
+/// `speechmatics_api_key`, `soniox_api_key` and `elevenlabs_api_key` as
+/// plaintext `Option<String>`, so at 0644 every other local account can read
+/// whichever of them the user has set.
+///
+/// Measured on the owner's own install, read-only: `~/.lumen/config.json` is
+/// `-rw-r--r--` while `lumen.db` beside it is `-rw-------`, because the DB sweep
+/// (LUM-0145 / LUM-0166) covers the DB and its backups and nothing covered this
+/// file. **The exposure there is latent, not active** — all five credential
+/// fields are currently empty on that install, so what was measured is the mode
+/// and the schema, not leaked keys. It becomes real the moment a key is saved.
+///
+/// **Every writer of this file must route through here.** There are four, and an
+/// earlier draft of this comment claimed there was one:
+/// `clear_cloud_identity_from_config`, `apply_remote_user_preferences_pulled_row`,
+/// `load_settings_from_disk`'s heal path, and `save_settings_inner`. Tightening
+/// only the last of those would leave a sign-out or a Turso pull silently
+/// re-widening the file.
+///
+/// The tighten runs on every write rather than on create, so an install that
+/// already has a 0644 file is repaired the next time settings are written — the
+/// same repair-on-use shape the DB sweep uses. `restrict_file_permissions`
+/// skips the `chmod` when the mode is already 0600, so this is not churn.
+fn write_settings_file(path: &std::path::Path, json: &str) -> Result<(), String> {
+    std::fs::write(path, json).map_err(|e| e.to_string())?;
+    crate::db::restrict_file_permissions(path);
+    Ok(())
+}
+
+#[cfg(test)]
+mod settings_file_mode_tests {
+    use super::*;
+
+    /// Deliberately NOT `settings_path()`. That resolves to the per-process
+    /// LUM-0162 scratch root, which every test in this binary shares — creating
+    /// a `config.json` there would make unrelated tests that call
+    /// `load_settings_from_disk()` read a file where they currently get
+    /// `Settings::default()`. A unique path keeps this test from perturbing the
+    /// suite it runs beside.
+    fn scratch_config_path() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "lumen_settings_mode_{}_{}.json",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_json_is_written_owner_only_even_over_a_world_readable_file() {
+        // LUM-0166. `std::fs::write` creates at the process umask (0644 on a
+        // default account) and does NOT narrow an existing file's mode, so both
+        // halves matter: a fresh install must not be created 0644, and an
+        // existing 0644 install must be repaired rather than left alone.
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = scratch_config_path();
+
+        // Arrange the exact shape measured on the owner's install: the file
+        // already exists at 0644 (`~/.lumen/config.json` is `-rw-r--r--` while
+        // `lumen.db` beside it is `-rw-------`).
+        // Seeded without `std::fs::write` on purpose: the sibling test below
+        // scans this very source for direct writes, and a fixture line would
+        // register as an offender.
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&path).expect("seed");
+            f.write_all(b"{}").expect("seed body");
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("seed mode");
+        assert_eq!(
+            std::fs::metadata(&path)
+                .expect("seed meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644,
+            "fixture must start world-readable or it proves nothing"
+        );
+
+        let json = r#"{"assemblyAiApiKey":"secret-value-that-must-not-be-world-readable"}"#;
+        write_settings_file(&path, json).expect("write settings");
+
+        // Observe, then clean up, THEN assert. Asserting first orphans the
+        // fixture in the temp dir on every red run — which this test's own
+        // red-proof run duly did.
+        let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+        let written_back = std::fs::read_to_string(&path).expect("read back");
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(
+            mode, 0o600,
+            "config.json carries vendor API keys in plaintext; it was left {mode:04o}, readable \
+             by every other local account"
+        );
+        // The tighten must not disturb what was written.
+        assert_eq!(written_back, json);
+    }
+
+    /// The mode test above only proves the helper works. This proves the helper
+    /// is the *only* way `config.json` gets written — which is the part that
+    /// silently regresses, because adding a fifth writer is a one-line change
+    /// that compiles and passes every other test.
+    ///
+    /// A source-level assertion is used because Rust cannot express "this
+    /// module may not call `std::fs::write` on this path" in the type system,
+    /// and the alternative — driving all four writers — needs a Tauri
+    /// `AppHandle` and a `DbHandle` for two of them and would write to the
+    /// shared scratch `config.json` for the others. Its known limit: it matches
+    /// on the `&path` / `path` argument shape, so a writer that binds the path
+    /// to a differently-named variable would slip past.
+    #[test]
+    fn every_config_json_writer_routes_through_write_settings_file() {
+        let source = include_str!("settings.rs");
+        // Assembled at runtime so this scanner's own source does not contain
+        // the literal it scans for — an earlier draft matched itself.
+        let needle = format!("std::fs::{}(", "write");
+        let offenders: Vec<&str> = source
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.starts_with("//"))
+            .filter(|line| line.contains(&needle))
+            .collect();
+        assert!(
+            offenders.len() == 1 && offenders[0].starts_with(&needle),
+            "config.json must only ever be written through write_settings_file, which chmods it \
+             0600 afterwards; the only direct write may be the one inside that helper, but found \
+             {}: {offenders:#?}",
+            offenders.len()
+        );
+    }
+}
+
 /// `SPEECHMATICS_BATCH_BASE_URL` wins when set. Otherwise
 /// `https://{region}.asr.api.speechmatics.com/v2` from saved Settings.
 /// Speechmatics API keys are region-scoped; wrong host → HTTP 401 from nginx.
@@ -1131,7 +1267,7 @@ pub(crate) fn load_settings_from_disk() -> Settings {
     if healed {
         s.config_revision = s.config_revision.saturating_add(1);
         if let Ok(json) = serde_json::to_string_pretty(&s) {
-            let _ = std::fs::write(&path, json);
+            let _ = write_settings_file(&path, &json);
         }
     }
     s
@@ -1208,7 +1344,7 @@ pub fn save_settings_inner(
     disk_settings.summary_custom_templates = Vec::new();
     disk_settings.summary_template_store_version = None;
     let json = serde_json::to_string_pretty(&disk_settings).map_err(|e| e.to_string())?;
-    std::fs::write(&path, json).map_err(|e| e.to_string())?;
+    write_settings_file(&path, &json)?;
     let prefs_uid = prefs_user_id();
     let enqueue_cloud = prefs_uid != LOCAL_PREFS_USER_ID;
     let now = crate::db::now_ms();
