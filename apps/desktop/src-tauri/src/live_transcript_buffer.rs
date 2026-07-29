@@ -246,6 +246,52 @@ struct LiveTranscriptSegment {
 /// `MIN_EMBED_SAMPLES` (sub-second turns carry too little speaker signal).
 const MIN_EMBED_TURN_MS: i64 = 1_200;
 
+/// What acoustic work (if any) a newly committed final should trigger.
+///
+/// LUM-0163: this was previously an inline `if local_first && !audio_clock … {}
+/// else if duration >= MIN_EMBED_TURN_MS {}` chain. Putting the audio-clock
+/// guard on the *first* arm of an if/else-if chain does not suppress the final's
+/// wake-up — it falls through into the vendor arm — so every final ≥ 1.2 s was
+/// still enqueuing an off-grid context while the clock was running, which is the
+/// exact opposite of what that guard was added (in `21347f4`) to do. The rule is
+/// extracted here so it is stated once and can be asserted directly; the old
+/// regression test used a 40 ms final, which never reached the vendor arm and so
+/// could not observe the fall-through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FinalAcousticWakeup {
+    /// Nothing: the audio-clock scheduler owns context scheduling for this
+    /// session, or the turn is too short for the vendor path to embed.
+    None,
+    /// Local-first *without* the audio-clock scheduler attached (headless and
+    /// legacy callers): the final itself is the only wake-up available.
+    LocalContextAtFinalEnd,
+    /// Vendor mode: hand this specific turn to the embedder for late binding.
+    VendorTurnJob,
+}
+
+/// Decide the wake-up for one committed final. Pure so the exclusivity rule is
+/// testable without an embedding worker, an audio tap, or a live recording.
+fn final_acoustic_wakeup(
+    local_first: bool,
+    audio_clock_contexts_active: bool,
+    duration_ms: i64,
+) -> FinalAcousticWakeup {
+    if local_first {
+        // The audio clock exclusively owns local contexts once attached. A
+        // vendor final must not add an off-grid, overlapping context on top of
+        // the cadence grid, and must not phase-shift the grid either.
+        if audio_clock_contexts_active {
+            FinalAcousticWakeup::None
+        } else {
+            FinalAcousticWakeup::LocalContextAtFinalEnd
+        }
+    } else if duration_ms >= MIN_EMBED_TURN_MS {
+        FinalAcousticWakeup::VendorTurnJob
+    } else {
+        FinalAcousticWakeup::None
+    }
+}
+
 /// Recommended cadence and span between local-first acoustic contexts. The
 /// worker derives each context's trailing span from this session-frozen value,
 /// so the 4 s default does not blur either side of an 8 s speaker handoff. The
@@ -860,6 +906,24 @@ impl LiveTranscriptBuffer {
     /// Counting observations is used only as rewrite hysteresis; summing their
     /// overlap would let a long-running speaker's many old windows drown out a
     /// brief real speaker (caught by the labelled `fuzfh` native replay).
+    ///
+    /// **On the tie-break (LUM-0163).** `overlap >= *amount` means the *latest
+    /// recorded* entry wins an equal-coverage tie. That is only defensible when
+    /// contexts are scheduled in time order and do not overlap, which the audio
+    /// clock guarantees: consecutive ends are exactly one cadence apart and each
+    /// context spans `[end − cadence, end]`. Before LUM-0163 every vendor final
+    /// ≥ `MIN_EMBED_TURN_MS` also added an off-grid context, and **83.3% of the
+    /// live timeline overlapped something else** on the owner's own meeting — so
+    /// ties were common and "latest recorded" meant *whichever async embedding
+    /// job happened to finish last*, which is not a choice at all.
+    ///
+    /// One deliberate overlap survives: the stop-time tail
+    /// (`drain_embedding_pipeline`) enqueues a context at the audio end without
+    /// going through `claim_local_context_end`, so it can overlap the last grid
+    /// context. It is applied through the priority queue during stop, after the
+    /// FIFO grid work, so it is the newest entry and wins the tie — the freshest
+    /// acoustic evidence for the final turn, which is the point of scheduling
+    /// it. That is one context per session, at a known position, not a race.
     fn local_speaker_evidence<'a>(
         timeline: impl Iterator<Item = &'a LocalSpeakerSegment>,
         start_ms: i64,
@@ -1147,27 +1211,33 @@ impl LiveTranscriptBuffer {
         // otherwise finish its rolling window before this row exists, leaving
         // an isolated first/last speaker span unassigned until another provider
         // final happens to arrive.
-        if local_first && !self.audio_clock_contexts_active.load(Ordering::Relaxed) {
-            let _ = self.enqueue_local_context_at(end_ms);
-        } else if end_ms.saturating_sub(start_ms) >= MIN_EMBED_TURN_MS {
-            if let Some(sender) = self
-                .embedding_jobs
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-            {
-                sender.enqueue(crate::speaker_engine::embedding_worker::TurnJob {
-                    label: if local_first {
-                        String::new()
-                    } else {
-                        speaker_label
+        match final_acoustic_wakeup(
+            local_first,
+            self.audio_clock_contexts_active.load(Ordering::Relaxed),
+            end_ms.saturating_sub(start_ms),
+        ) {
+            FinalAcousticWakeup::None => {}
+            FinalAcousticWakeup::LocalContextAtFinalEnd => {
+                let _ = self.enqueue_local_context_at(end_ms);
+            }
+            FinalAcousticWakeup::VendorTurnJob => {
+                if let Some(sender) = self
+                    .embedding_jobs
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                {
+                    // Reached only when `local_first` is false, so the label is
+                    // always the vendor's own diarization label.
+                    sender.enqueue(crate::speaker_engine::embedding_worker::TurnJob {
+                        label: speaker_label
                             .map(|l| l.trim().to_string())
-                            .unwrap_or_default()
-                    },
-                    segment_id: row.id.clone(),
-                    start_ms,
-                    end_ms,
-                });
+                            .unwrap_or_default(),
+                        segment_id: row.id.clone(),
+                        start_ms,
+                        end_ms,
+                    });
+                }
             }
         }
 
@@ -2950,6 +3020,136 @@ mod tests {
             "provider finals must not claim the audio-clock frontier"
         );
         assert!(buffer.claim_local_context_end(2_000));
+    }
+
+    #[test]
+    fn audio_clock_ownership_suppresses_off_grid_contexts_from_long_vendor_finals() {
+        // LUM-0163. The sibling test above uses a 40 ms final. That is below
+        // MIN_EMBED_TURN_MS, so it never reached the vendor arm and could not
+        // observe the actual defect: the audio-clock guard sat on the *first*
+        // arm of an if/else-if chain, so every final ≥ 1.2 s fell THROUGH it
+        // and enqueued an off-grid 4 s context on top of the cadence grid.
+        // Measured on the owner's own meetings: +135% and +77% extra contexts.
+        assert_eq!(
+            final_acoustic_wakeup(true, true, 2_680),
+            FinalAcousticWakeup::None,
+            "a long vendor final must schedule no acoustic work while the audio clock owns contexts"
+        );
+        assert_eq!(
+            final_acoustic_wakeup(true, true, 40),
+            FinalAcousticWakeup::None
+        );
+
+        // Headless/legacy local-first callers (no scheduler attached) keep the
+        // final-trigger fallback that guard's own comment promised them.
+        assert_eq!(
+            final_acoustic_wakeup(true, false, 2_680),
+            FinalAcousticWakeup::LocalContextAtFinalEnd
+        );
+        assert_eq!(
+            final_acoustic_wakeup(true, false, 40),
+            FinalAcousticWakeup::LocalContextAtFinalEnd,
+            "the local-context claim is duration-independent; the cadence claim dedupes it"
+        );
+
+        // Vendor mode is untouched: the duration floor still gates embedding.
+        assert_eq!(
+            final_acoustic_wakeup(false, false, 2_680),
+            FinalAcousticWakeup::VendorTurnJob
+        );
+        assert_eq!(
+            final_acoustic_wakeup(false, false, 1_199),
+            FinalAcousticWakeup::None
+        );
+    }
+
+    #[test]
+    fn one_minute_of_audio_schedules_exactly_the_cadence_grid_of_contexts() {
+        // LUM-0163 acceptance: pin contexts-per-minute at the REAL call site,
+        // not on the pure rule, so a future change cannot silently double the
+        // live embedding budget again.
+        //
+        // The sibling test above asserts the decision. This one asserts the
+        // consequence: one minute of audio at the shipping 4 s cadence must
+        // schedule 15 contexts, on the grid, whatever the vendor's finals do.
+        // Before the fix this same fixture scheduled 15 + 27 = 42 (+180%),
+        // because every final ≥ MIN_EMBED_TURN_MS fell through the audio-clock
+        // guard and added an off-grid [end−4000, end] context of its own.
+        const CADENCE_MS: i64 = DEFAULT_LOCAL_CONTEXT_ADVANCE_MS;
+        const SESSION_MS: i64 = 60_000;
+        // The owner's measured median qualifying-final duration on meeting
+        // a6ee2513; finals every 2_200 ms is that meeting's rough density, and
+        // every one of them clears MIN_EMBED_TURN_MS.
+        const FINAL_MS: i64 = 1_920;
+        const FINAL_PERIOD_MS: i64 = 2_200;
+
+        let buffer = LiveTranscriptBuffer::new("m-context-budget".into());
+        buffer.set_local_first(true);
+        let (sender, scheduled) = crate::speaker_engine::embedding_worker::test_job_channel();
+        buffer.attach_embedding_pipeline(sender);
+        // What `spawn_local_context_scheduler` does before its thread starts.
+        buffer.activate_audio_clock_contexts();
+
+        // Interleave the audio clock's grid wake-ups with the vendor's finals in
+        // real time order, because the defect was an interaction between them.
+        let mut next_grid_ms = CADENCE_MS;
+        let mut finals = 0usize;
+        let mut final_start_ms = 0i64;
+        while final_start_ms + FINAL_MS <= SESSION_MS {
+            let final_end_ms = final_start_ms + FINAL_MS;
+            while next_grid_ms <= final_end_ms {
+                assert!(
+                    buffer.enqueue_local_context_at(next_grid_ms),
+                    "the audio clock must be able to claim its own grid point {next_grid_ms}"
+                );
+                next_grid_ms += CADENCE_MS;
+            }
+            buffer.push_final_segment(
+                final_start_ms,
+                final_end_ms,
+                format!("turn {finals}"),
+                None,
+                None,
+                None,
+            );
+            finals += 1;
+            final_start_ms += FINAL_PERIOD_MS;
+        }
+        while next_grid_ms <= SESSION_MS {
+            assert!(buffer.enqueue_local_context_at(next_grid_ms));
+            next_grid_ms += CADENCE_MS;
+        }
+
+        assert!(
+            finals >= 25,
+            "fixture must actually exercise a dense vendor-final stream, got {finals}"
+        );
+
+        let ends: Vec<i64> = scheduled.drain().iter().map(|job| job.end_ms).collect();
+        let grid: Vec<i64> = (1..=SESSION_MS / CADENCE_MS)
+            .map(|k| k * CADENCE_MS)
+            .collect();
+        assert_eq!(
+            ends,
+            grid,
+            "one minute of audio must schedule exactly the cadence grid — {} contexts, on the \
+             grid, in order — and nothing off it; {finals} vendor finals contributed none",
+            grid.len()
+        );
+        assert_eq!(
+            ends.len() as i64 * CADENCE_MS,
+            SESSION_MS,
+            "contexts per minute must equal 60_000/cadence ({} at the shipping {CADENCE_MS} ms)",
+            SESSION_MS / CADENCE_MS
+        );
+        // Non-overlap follows from the grid: the worker spans each context
+        // [end − cadence, end] (see embedding_worker::local_context_start_ms),
+        // and consecutive ends are exactly one cadence apart. That is what makes
+        // the `local_speaker_evidence` tie-break unreachable on the live path
+        // rather than merely unlikely.
+        for pair in ends.windows(2) {
+            assert_eq!(pair[1] - pair[0], CADENCE_MS);
+        }
     }
 
     #[test]

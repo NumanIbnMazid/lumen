@@ -1921,6 +1921,102 @@ mod uplink_replay {
             runtime_arm.drain_rate()
         );
     }
+
+    /// **LUM-0165's own verification item: the drain, through the real uplink,
+    /// on the production runtime topology — and it refutes the ticket's title.**
+    ///
+    /// The `VecDeque` change was justified by microbenchmarks of
+    /// `AudioRingBuffer` itself. That is the right tier for "is this call
+    /// O(chunk)" (see `audio::buffer::tests::front_drain_does_not_relocate_the_ring_tail`,
+    /// which is red against the `Vec` form) and the wrong tier for "does ring
+    /// depth slow the uplink down". This runs the real `send_audio_loop` over a
+    /// real loopback socket with `flavor = "current_thread"` — production's
+    /// shape (`soniox.rs:158-164`), and the reason no `multi_thread` harness in
+    /// this file could ever see a single-threaded stall.
+    ///
+    /// Both arms use a greedy vendor and no hog, so socket backpressure and
+    /// head-of-line blocking — the two causes the sibling test separates — are
+    /// excluded by construction. The only difference is ring depth at start.
+    ///
+    /// **Measured result, and it is a negative one.** At a 300 s preload — 30×
+    /// the shipped 10 s ceiling — the drain rate is **49.78x** realtime. Re-run
+    /// with the ring reverted to `Vec`, i.e. the O(ring-length) drain this
+    /// ticket is about: **49.72x**. At a 900 s preload, `Vec` gives **49.89x**.
+    /// There is no end-to-end difference at any depth this harness can reach.
+    ///
+    /// The ~50x is a *structural* ceiling, not a drain measurement: the feeder
+    /// pushes every 20 ms, `Notify` stores at most one permit, and each wake
+    /// sends at most `MAX_FRAMES_PER_WAKE` (10) × 100 ms = 1 s of audio. 50
+    /// wakes/s × 1 s = 50x, which is what both forms sit at. The drain, even
+    /// moving hundreds of MB per wake, fits inside that budget.
+    ///
+    /// **So this test is deliberately NOT red against the pre-fix code, and
+    /// that is its finding.** It is the end-to-end confirmation of the W24
+    /// refutation: "amplifies runtime starvation" in this ticket's title is not
+    /// supported. The reproduced sufficient cause of the ~1/5-realtime tap
+    /// remains head-of-line blocking (sibling test, 74x separation), which this
+    /// change does not touch. What the test does pin going forward is the
+    /// catch-up ceiling itself — a future change that made the drain, or
+    /// anything else on this loop, cost more than the 20 ms wake budget would
+    /// drop below it.
+    ///
+    /// One shape is **not** covered: the sibling SOCKET arm (slow vendor,
+    /// blocked socket) has ~10× the wall time at sustained depth, so it pays the
+    /// old drain far more times. Its comment about a 300 s preload never
+    /// finishing is about that regime, not this one, and is left standing —
+    /// refuting it needs that arm re-run, which I did not do.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_deep_ring_is_drained_faster_than_realtime_through_the_real_uplink() {
+        // No hog, greedy vendor. `max_ring_seconds` is set above the preload so
+        // the shed rule cannot quietly discard the backlog and turn a slow drain
+        // into a fast one — the point is to actually push 300 s through.
+        const DEEP_SECONDS: usize = 300;
+        const RUN_SECS: u64 = 5;
+
+        let shallow = run_stall_arm(0.0, Duration::ZERO, 0, 600.0, RUN_SECS).await;
+        let deep = run_stall_arm(0.0, Duration::ZERO, DEEP_SECONDS, 600.0, RUN_SECS).await;
+        println!(
+            "[ring] SHALLOW: wire {:.2}s wall {:.2}s drain {:.2}x | DEEP({DEEP_SECONDS}s): wire \
+             {:.2}s wall {:.2}s drain {:.2}x",
+            shallow.wire_ms as f64 / 1_000.0,
+            shallow.wall_ms as f64 / 1_000.0,
+            shallow.drain_rate(),
+            deep.wire_ms as f64 / 1_000.0,
+            deep.wall_ms as f64 / 1_000.0,
+            deep.drain_rate(),
+        );
+
+        // The control: with nothing banked, the uplink can only send what the
+        // feeder produces, so it tracks realtime. If this drifts far from 1.0x
+        // the harness is measuring something other than the drain.
+        assert!(
+            shallow.drain_rate() > 0.8 && shallow.drain_rate() < 1.3,
+            "control arm should track realtime, got {:.2}x",
+            shallow.drain_rate()
+        );
+
+        // The result: ring depth does not slow the loop down. The observed rate
+        // is ~50x on both ring implementations, which is the per-wake ceiling
+        // (`MAX_FRAMES_PER_WAKE` × frame_ms × the 50 Hz wake rate), so the
+        // threshold is set an order of magnitude under it — this must not flake
+        // on a loaded machine, and it is not trying to detect a few percent.
+        // What it catches is a change that pushes per-wake work past the 20 ms
+        // budget and drops the uplink's catch-up rate toward realtime.
+        assert!(
+            deep.drain_rate() > 4.0,
+            "a deep ring must drain far faster than realtime, got {:.2}x ({}ms of wire in {}ms)",
+            deep.drain_rate(),
+            deep.wire_ms,
+            deep.wall_ms
+        );
+        assert!(
+            deep.wire_ms > shallow.wire_ms * 3,
+            "the deep arm must deliver far more audio in the same wall time; deep={}ms \
+             shallow={}ms",
+            deep.wire_ms,
+            shallow.wire_ms
+        );
+    }
 }
 
 #[cfg(test)]
