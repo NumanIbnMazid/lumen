@@ -1,6 +1,6 @@
 # LUM-0181 — Harden repository rules, skill routing, and project-board synchronization
 
-**Status:** In Progress
+**Status:** Blocked
 **Track:** operations
 **Priority:** P1
 **Owner:** Unassigned
@@ -113,6 +113,8 @@ None.
 - [x] Rule/reference audit with `rg --hidden`
 - [x] `git diff --check`
 - [x] GitHub Project items read back after updates
+- [ ] GitHub Actions jobs start and complete after the owner resolves the
+      account billing/spending-limit block
 
 ## Risks / edge cases
 
@@ -125,8 +127,17 @@ None.
 
 ## Owner review / decision
 
-None needed. The owner has already requested these repository-wide process and
-writing standards.
+Owner action is required in GitHub:
+
+1. Open the account's **Settings → Billing & plans**.
+2. Resolve the failed payment or increase the GitHub Actions spending limit.
+3. Re-run the failed checks on PR #161.
+
+Recommendation: restore Actions billing and rerun the existing checks. Do not
+bypass the merge gate. The jobs did not run and therefore did not test the
+code; GitHub created each job with zero steps and attached the same billing
+failure message. Local verification is green, but it cannot replace the
+required hosted checks.
 
 ## Notes / updates
 
@@ -165,5 +176,11 @@ writing standards.
 - 2026-07-30 — Pushed the complete verified implementation series to
   `feat/lum-0119-speaker-harness` through `e70c910`. The remote branch matched
   local `HEAD`, and the worktree was clean after the push. This ticket remains
-  `In Progress`, not `In Review` or `Done`, because the branch has not merged
-  into `main`; PR #161 carries the review.
+  unmerged; PR #161 carries the review.
+- 2026-07-30 — Moved `In Progress` → `Blocked` after the final remote read-back.
+  Local `HEAD` and the remote branch match at `e355aad`, but every GitHub
+  Actions job was prevented from starting. GitHub's annotation says an account
+  payment failed or the Actions spending limit must be increased. The jobs
+  contain zero steps, so these are billing/startup failures rather than test
+  failures. GitGuardian passed. The owner action and safe next step are stated
+  above.
