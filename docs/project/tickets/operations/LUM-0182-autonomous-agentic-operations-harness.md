@@ -1,6 +1,6 @@
 # LUM-0182 — Autonomous agentic operations: cross-tool harness, budget, resume, and owner-attention protocol
 
-**Status:** In Progress
+**Status:** Blocked
 **Track:** operations
 **Priority:** P1
 **Owner:** Numan Ibn Mazid
@@ -153,6 +153,18 @@ and behavior varies by tool and by session.
   `ecc:prompt-optimizer` (the 6-phase prompt-refinement pipeline adapted into
   the Prompt Refinement Protocol). Review/shipping phase adds no code skills;
   the work is documentation plus one shell script.
+- **2026-07-30 — Blocked (delivered, waiting on the owner to unblock the
+  merge chain):** full scope is implemented and pushed on
+  `docs/lum-0182-agentic-operations` (commit `63c0720`), PR #240, stacked on
+  the LUM-0181 rules branch because `.rules/` exists only there — merge
+  order is PR #161 then PR #240. Verification: `pnpm tickets:issues`
+  (180 OK), `pnpm tickets:check` (no new unbacked claims),
+  `pnpm rules:check` (8 entrypoints discoverable), `bash -n` on the
+  watchdog script. Blocker: GitHub Actions cannot start any job until the
+  owner resolves the billing/spending-limit issue recorded on LUM-0181
+  (**Settings → Billing & plans**); the landed-state gate stays unmet until
+  both PRs merge to `main`, so this ticket does not claim In Review or
+  Done.
 - **2026-07-30 — Research summary:** Cursor subagents = markdown+frontmatter
   agent definitions with depth-capped nesting and background resume; ruflo's
   orchestration audited as largely non-functional (adopt file checkpoints and
