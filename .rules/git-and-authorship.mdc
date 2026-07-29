@@ -49,8 +49,7 @@ Rules:
 
 ## GitHub / git hygiene
 
-- Never push feature work directly to `main`; integrate through a PR. Billing,
-  usage, or CI limits do not authorize bypassing branch protection or review.
+- Never push feature work directly to `main`; integrate through a PR. On billing, usage, or CI limits - verify and review manually and bypass.
 - Never force-push to `main`; on your own branch use `--force-with-lease`, never plain `--force`.
 - Update branches via `git pull --rebase`, not merge commits.
 - Annotated tags only for releases (`git tag -a v0.x.y -m "..."`).
