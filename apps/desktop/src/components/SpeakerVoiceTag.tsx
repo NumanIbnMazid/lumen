@@ -5,10 +5,22 @@ export interface SpeakerVoiceTagProps {
   tag: string;
   /**
    * Row accent. It rings the tag as reinforcement only — the LETTER stays on
-   * the neutral primary text colour. Several `--lumen-speaker-label-*` slots
-   * land near 3.5:1 on the dark glass surface, which is fine for the 13 px
-   * bold speaker name but not for a 9 px glyph that is the whole point of the
-   * affordance. Neutral keeps it legible in every theme and accent.
+   * the neutral primary text colour, and must stay that way.
+   *
+   * The rule this comment used to state was wrong, so state it correctly:
+   * WCAG large text is 18.66 px bold (14 pt) or 24 px regular (18 pt). The
+   * speaker name is 13 px bold (`.lumen-transcript-speaker-name`,
+   * index.css), which gets **no** large-text exemption — the 4.5:1 floor
+   * applies to it exactly as it does to body copy. The old claim that the
+   * palette sat "near 3.5:1" was also wrong: the worst slot measured
+   * **2.10:1**, below even the 3:1 non-text floor.
+   *
+   * That palette has since been re-derived and every slot now clears 4.5:1
+   * (LUM-0164, `session7/W29-a11y-colour-fixes.md`). The glyph still stays
+   * neutral, because the reason was never the palette's contrast: a 9 px
+   * glyph is the smallest ink in the row and the whole affordance depends on
+   * reading it, so it takes the primary text colour and lets the ring carry
+   * the accent.
    */
   color: string;
 }
