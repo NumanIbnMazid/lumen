@@ -162,8 +162,8 @@ synchronize status everywhere
   the implementer prompt: constrained implementers under-test.
 - **Author-bias rule**: the reviewer never wrote the code it reviews. Use a
   fresh subagent/context for review. Self-review is not review.
-- **Ship** per `.rules/shipping-and-tests.mdc` and PROCESS §8's landed-state
-  gate. Branch work that is pushed but unmerged stays at its honest
+- **Ship** per `.rules/shipping-and-tests.mdc` and the landed-state gate in
+  `.rules/PROCESS.md` §7 (Definition of Done). Branch work that is pushed but unmerged stays at its honest
   pre-merge status.
 
 ---

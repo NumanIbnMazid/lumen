@@ -147,17 +147,7 @@ opening the code or already knowing the jargon? If not, rewrite it. Accuracy
 and evidence still come first; friendly wording must never hide a blocker,
 risk, failure, or uncertainty.
 
-## 6. Relationship to audits and plans
-
-- Each audit finding that requires work maps to one or more tickets.
-- Audit implementation plans under `docs/audits/plans/` reference the tickets
-  that execute them.
-- Tickets may supersede older TODO lists; do not keep hidden TODOs only in code
-  comments or handoffs.
-- Process requirements expressed only as prose should gain an automated guard
-  when a deterministic, credential-safe check is practical.
-
-## 7. Ticket ids
+## 6. Ticket ids
 
 Use monotonically increasing ids:
 
@@ -169,7 +159,7 @@ LUM-0002-signed-entitlements.md
 Do not renumber existing tickets. If a ticket is split, create new ids and mark
 the old ticket as superseded/closed with links.
 
-## 8. Definition of Done
+## 7. Definition of Done
 
 A ticket is `Done` only when:
 
