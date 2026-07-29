@@ -30,7 +30,7 @@
  */
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, join, relative, resolve } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const STATUSES_REQUIRING_LANDED = ['In Review', 'Done'];
@@ -45,7 +45,7 @@ export const EXEMPT_STATUSES = [
 ];
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const TICKETS_DIR = join(REPO_ROOT, 'docs/project/tickets');
+export const TICKETS_DIR = join(REPO_ROOT, 'docs/project/tickets');
 const BOARD_PATH = join(REPO_ROOT, 'docs/project/status-board.md');
 const BASELINE_PATH = join(REPO_ROOT, 'docs/project/ticket-status-baseline.json');
 
@@ -64,13 +64,34 @@ export function normalizeStatus(raw) {
   return match ?? cleaned.split(/\s{2,}|—|\|/)[0].trim();
 }
 
-/** Extracts the fields the guard cares about from a ticket markdown file. */
-export function parseTicketFile(text) {
+/**
+ * Recovers a ticket id from its path. Only the basename names the ticket — a directory
+ * called `LUM-0001-something/` must not lend its id to the files inside it.
+ */
+export function idFromFilename(filePath) {
+  if (!filePath) return null;
+  return /^(LUM-\d{4})/.exec(basename(filePath))?.[1] ?? null;
+}
+
+/**
+ * Extracts the fields the guard cares about from a ticket markdown file.
+ *
+ * `filePath` is optional only so the pure-text tests stay pure; every real call passes
+ * it. The id came from the H1 alone until W48, and the 24 oldest tickets are titled
+ * `# LUM — Title` with the number stripped — so `id` was null, `evaluate()` dropped them
+ * at the `!ticket.id` guard, and the run still printed `OK — 177 tickets checked`. The
+ * filename records the same fact and `listTicketFiles` already requires the `LUM-####`
+ * prefix to select a file at all, so it is always available.
+ *
+ * The H1 keeps precedence: this widens *which* tickets are evaluated and changes nothing
+ * about a ticket that already identified itself.
+ */
+export function parseTicketFile(text, filePath = null) {
   const field = (name) => {
     const re = new RegExp(`^\\s*\\*\\*${name}:\\*\\*\\s*(.*)$`, 'im');
     return re.exec(text)?.[1]?.trim() ?? null;
   };
-  const id = /^#\s*(LUM-\d{4})/m.exec(text)?.[1] ?? null;
+  const id = /^#\s*(LUM-\d{4})/m.exec(text)?.[1] ?? idFromFilename(filePath);
   const landedRaw = field('Landed');
   return {
     id,
@@ -116,7 +137,7 @@ export function parseStatusBoard(text) {
   return sections;
 }
 
-function listTicketFiles(dir) {
+export function listTicketFiles(dir) {
   const out = [];
   for (const entry of readdirSync(dir)) {
     const full = join(dir, entry);
@@ -222,9 +243,15 @@ export function main(argv = process.argv.slice(2)) {
   const baseRef = baseIndex === -1 ? 'main' : (argv[baseIndex + 1] ?? 'main');
 
   const tickets = listTicketFiles(TICKETS_DIR).map((path) => ({
-    ...parseTicketFile(readFileSync(path, 'utf8')),
+    ...parseTicketFile(readFileSync(path, 'utf8'), path),
     path: relative(REPO_ROOT, path),
   }));
+  // A file the guard cannot identify is skipped by `evaluate()`, so it must never be
+  // counted as checked — reporting coverage it does not have is how the blind spot
+  // stayed invisible for 24 tickets. `listTicketFiles` only selects `LUM-####*.md`, so
+  // `idFromFilename` now always succeeds and this list should be empty; it is kept as a
+  // tripwire in case the selection and the id ever drift apart again.
+  const unidentified = tickets.filter((t) => !t.id);
   const board = parseStatusBoard(readFileSync(BOARD_PATH, 'utf8'));
 
   const haveGit = gitAvailable();
@@ -244,7 +271,10 @@ export function main(argv = process.argv.slice(2)) {
       note:
         'LUM-0147 ratchet. Violations already present when the guard was introduced. ' +
         'This list may shrink, never grow — a new entry means a ticket claimed a status ' +
-        'its code does not support.',
+        'its code does not support. It grew once, at W48: the guard read a ticket id from ' +
+        'the H1 alone, so the 24 oldest tickets (LUM-0001..LUM-0024, titled "# LUM — Title" ' +
+        'with the number stripped) were never evaluated and 101 of 124 violations were all ' +
+        'it could see. The 23 entries added then are newly VISIBLE, not newly introduced.',
       generated: new Date().toISOString().slice(0, 10),
       known: violations.map((v) => v.key).sort(),
     };
@@ -273,9 +303,15 @@ export function main(argv = process.argv.slice(2)) {
     );
   }
 
+  if (unidentified.length > 0) {
+    process.stdout.write(
+      `\nWARNING — ${unidentified.length} ticket file(s) carry no LUM id and were NOT evaluated:\n${unidentified.map((t) => `  ${t.path}\n`).join('')}`
+    );
+  }
+
   if (fresh.length === 0) {
     process.stdout.write(
-      `\nOK — ${tickets.length} tickets checked, no new unbacked status claims.\n`
+      `\nOK — ${tickets.length - unidentified.length} tickets evaluated, no new unbacked status claims.\n`
     );
     return 0;
   }

@@ -49,10 +49,12 @@ Rules:
 
 ## GitHub / git hygiene
 
-- Never push feature work directly to `main`; integrate via PR only.
+- Never push feature work directly to `main`; integrate through a PR. Billing,
+  usage, or CI limits do not authorize bypassing branch protection or review.
 - Never force-push to `main`; on your own branch use `--force-with-lease`, never plain `--force`.
 - Update branches via `git pull --rebase`, not merge commits.
 - Annotated tags only for releases (`git tag -a v0.x.y -m "..."`).
 - Never commit secrets, API keys, or user audio/transcript fixtures.
-
-Authoritative detail: `docs/guides/02-ENGINEERING_BEST_PRACTICES.md` §2 (delivery + authorship), `docs/07-DEVELOPMENT.md` §3 (branching + PR rules), `docs/guides/01-DEVELOPER_GUIDE.md` §11 (constraints).
+- Before every push, reconcile the active local ticket with its GitHub issue and
+  both Lumen Redesign Project status fields as required by
+  `.rules/PROCESS.md`.

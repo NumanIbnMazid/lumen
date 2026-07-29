@@ -17,7 +17,20 @@ import { readFileSync } from 'node:fs';
 
 const REPO = 'NumanIbnMazid/lumen';
 
-export function renderIssueBody(file, branch = 'redesign/phase-2') {
+function firstListItem(text) {
+  const lines = text.split('\n');
+  const start = lines.findIndex((line) => /^-\s+\S/.test(line));
+  if (start === -1) return '';
+
+  const parts = [lines[start].replace(/^-\s+/, '').trim()];
+  for (const line of lines.slice(start + 1)) {
+    if (/^-\s+\S/.test(line) || /^#{1,6}\s/.test(line)) break;
+    if (line.trim()) parts.push(line.trim());
+  }
+  return parts.join(' ');
+}
+
+export function renderIssueBody(file, branch = 'main') {
   const repoRel = file.replace(/^.*\/(docs\/project\/tickets\/)/, '$1');
   const src = readFileSync(file, 'utf8').replace(/\r/g, '');
   // LUM id comes from the FILENAME — some older tickets have "# LUM — Title"
@@ -28,6 +41,8 @@ export function renderIssueBody(file, branch = 'redesign/phase-2') {
   const track = meta('Track').split('|')[0].trim();
   const priority = (meta('Priority').match(/P\d/) || [])[0] || '';
   const owner = meta('Owner') || 'Unassigned';
+  const status = meta('Status') || 'Unknown';
+  const updated = meta('Updated');
   const related = meta('Related');
 
   const S = {};
@@ -43,39 +58,48 @@ export function renderIssueBody(file, branch = 'redesign/phase-2') {
     return '';
   };
   const problem = S.problem || '';
-  const story = ((S['user stories'] || '').split('\n').find((l) => /^-\s/.test(l)) || '')
-    .replace(/^-\s*/, '')
-    .trim();
+  const goals = S.goals || '';
+  const story = firstListItem(S['user stories'] || '');
   const inScope = sub(S.scope || '', 'in scope');
   const outScope = sub(S.scope || '', 'out of scope');
   const accept = S['acceptance criteria'] || '';
   const verify = S.verification || '';
   const risks = S['risks / edge cases'] || S.risks || '';
-  const context = problem.split('\n\n')[0].replace(/\n/g, ' ').trim();
+  const ownerDecision = S['owner review / decision'] || '';
+  const context = problem.replace(/\n(?![-*]\s)/g, ' ').trim();
 
-  return `> **${lum}** · \`${track}\` · **${priority}** · Owner: ${owner}
-> **Context —** ${context}
+  return `# ${lum}
 
-${story ? `**User story**\n${story}\n\n` : ''}---
+> **Status:** ${status} · **Priority:** ${priority} · **Track:** ${track} · **Owner:** ${owner}${updated ? ` · **Updated:** ${updated}` : ''}
 
-### Scope
-**In**
+## Why this matters
+
+${context || '_See the canonical ticket for context._'}
+${goals ? `\n## What good looks like\n\n${goals}\n` : ''}
+${story ? `\n## A user-level example\n\n${story}\n` : ''}
+## Work included
+
+### In scope
 ${inScope || '_See canonical ticket._'}
 
-**Out**
+### Out of scope
 ${outScope || '_Nothing beyond genuinely unrelated work._'}
 
-### Acceptance criteria
+## How we will know it is complete
+
 ${accept || '_See canonical ticket._'}
 
-### Verification
+## Verification
+
 ${verify || '_See canonical ticket._'}
-${risks ? `\n### Risks / edge cases\n${risks}\n` : ''}
-### Dependencies & links
+${ownerDecision ? `\n## Owner review / decision\n\n${ownerDecision}\n` : ''}
+${risks ? `\n## Risks and edge cases\n\n${risks}\n` : ''}
+## Related work
+
 ${related ? `- Related: ${related}` : '- Related: —'}
 
 ---
-<sub>Canonical ticket (source of truth): [\`${repoRel}\`](https://github.com/${REPO}/blob/${branch}/${repoRel}) — edit the markdown, then re-sync this issue.</sub>
+<sub>The local ticket is the detailed source of truth: [\`${repoRel}\`](https://github.com/${REPO}/blob/${branch}/${repoRel}). Update it first, then keep this issue and the Project item in sync.</sub>
 `;
 }
 
