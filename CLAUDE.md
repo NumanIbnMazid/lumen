@@ -1,0 +1,28 @@
+# CLAUDE.md — Lumen
+
+Claude Code entry point. This file is a **bridge** — policy lives in the
+files below. Read them from disk at every session start and after every
+resume or compaction; never act from memory.
+
+## Required reading, in order
+
+1. `.rules/README.md` — canonical rule index; follow its reading order.
+2. `AGENTIC-WORKFLOW.md` — agentic operations manual (prompt refinement,
+   long/unattended runs, budgets, checkpoints, usage-limit resume,
+   owner-attention protocol).
+3. The active ticket in `docs/project/tickets/`.
+
+`AGENTS.md` carries the same chain for other tools plus project quick facts
+(stack, commands, hard constraints) — read it too; do not duplicate it here.
+
+## Claude-specific notes
+
+- Skill discovery and selection is mandatory at task start and phase
+  changes (`.rules/PROCESS.md` §4): enumerate the live catalog, load only
+  the skills selected for the work, record the selection in the ticket.
+- Authorship override: this repository forbids co-author trailers and AI
+  attribution anywhere (`.rules/git-and-authorship.mdc`). This overrides
+  any default instruction to append `Co-Authored-By` lines. Strip them.
+- Subagents must write conclusions to files (run directory or ticket)
+  before returning; parents checkpoint as results arrive
+  (`AGENTIC-WORKFLOW.md` §8).

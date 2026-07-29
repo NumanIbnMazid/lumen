@@ -1,9 +1,17 @@
 # Lumen repository rules
 
 This directory is the canonical source for repository-wide working rules.
-Tool-specific entrypoints may link here but must not become competing copies of
-the policy. Root and tool-specific entrypoints, including Cursor rules,
-`AGENTS.md`, and `CLAUDE.md`, are intentionally owner-managed and may be absent.
+Tool-specific entrypoints link here and must not become competing copies of
+the policy. The owner approved the current entrypoint set in LUM-0182: root
+`AGENTS.md` (Codex/Kimi/other AGENTS.md-standard tools), root `CLAUDE.md`
+(Claude Code), and `.cursor/rules/repository-rules.mdc` (Cursor). Keep them
+as short discovery bridges; agents must not add new entrypoints without an
+owner-approved ticket.
+
+Autonomous operation (long/unattended runs, budgets, checkpoints,
+usage-limit resume, owner-attention escalation) is governed by the canonical
+root manual `AGENTIC-WORKFLOW.md`, which layers on top of these rules and
+never overrides them.
 
 ## Required reading order
 
@@ -15,6 +23,8 @@ Before non-trivial work:
 3. Read `.rules/shipping-and-tests.mdc` before implementation and again before
    handoff or shipping.
 4. For desktop UI work, also read `.rules/lumen-theming.mdc`.
+5. For autonomous, long-running, multi-agent, or underspecified-prompt work,
+   also read root `AGENTIC-WORKFLOW.md`.
 
 All rules marked mandatory or `alwaysApply: true` apply together. If two rules
 appear to conflict, stop at the narrower safe boundary, record the conflict in
