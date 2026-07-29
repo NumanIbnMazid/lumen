@@ -7,6 +7,8 @@ use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
+use crate::model_transcript::{coalesce_model_transcript, ModelTranscriptFragment};
+
 use super::settings::{Settings, SummaryCustomTemplate, SummaryCustomTemplateSection};
 
 #[derive(Debug, Clone, Serialize)]
@@ -141,20 +143,25 @@ pub fn format_builtin_template_contract(
 pub fn transcript_lines_from_segments(
     segments: Vec<(i64, i64, String, Option<String>, Option<String>)>,
 ) -> Vec<TranscriptLineJson> {
-    segments
-        .into_iter()
-        .map(
-            |(start_ms, end_ms, text, sp, _asr_lang)| TranscriptLineJson {
-                speaker_label: sp
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "Speaker".to_string()),
-                text,
-                start_s: start_ms as f64 / 1000.0,
-                end_s: end_ms as f64 / 1000.0,
-            },
-        )
-        .filter(|ln| !ln.text.trim().is_empty())
-        .collect()
+    coalesce_model_transcript(segments.into_iter().map(
+        |(start_ms, end_ms, text, raw_speaker_id, _asr_lang)| ModelTranscriptFragment {
+            raw_speaker_id,
+            text,
+            start_ms,
+            end_ms,
+        },
+    ))
+    .into_iter()
+    .map(|turn| TranscriptLineJson {
+        speaker_label: turn
+            .raw_speaker_id
+            .filter(|speaker| !speaker.trim().is_empty())
+            .unwrap_or_else(|| "Speaker".to_string()),
+        text: turn.text,
+        start_s: turn.start_ms as f64 / 1000.0,
+        end_s: turn.end_ms as f64 / 1000.0,
+    })
+    .collect()
 }
 
 /// Session context + grouped section list for LLM prompts.
@@ -329,6 +336,28 @@ mod recap_summary_unit_tests {
         ]);
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].text, "Hello");
+    }
+
+    #[test]
+    fn batch_recap_lines_coalesce_only_the_same_raw_speaker() {
+        let lines = transcript_lines_from_segments(vec![
+            (0, 400, "Marketing owns".into(), Some("S1".into()), None),
+            (
+                500,
+                900,
+                "the user research.".into(),
+                Some("S1".into()),
+                None,
+            ),
+            (910, 1_200, "Agreed.".into(), Some("S2".into()), None),
+        ]);
+
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].speaker_label, "S1");
+        assert_eq!(lines[0].text, "Marketing owns the user research.");
+        assert_eq!(lines[0].start_s, 0.0);
+        assert_eq!(lines[0].end_s, 0.9);
+        assert_eq!(lines[1].speaker_label, "S2");
     }
 
     #[test]

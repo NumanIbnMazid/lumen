@@ -3,6 +3,8 @@
 //! backends build on these so the audio-path constants, event shapes, and
 //! backpressure math stay identical across vendors.
 
+use std::time::Duration;
+
 use serde::Serialize;
 use tauri::Emitter;
 
@@ -10,6 +12,361 @@ use tauri::Emitter;
 pub const FRAME_MS: u64 = 20;
 /// Slow safety wake so backlog management + stop still run during long silences.
 pub const SAFETY_WAKE_MS: u64 = 200;
+
+/// Hard floor for the live uplink ring, in seconds of retained audio
+/// (decision 0001 — "bound the live uplink ring over strict losslessness").
+///
+/// Chosen from the measured drain rate, not rounded for taste:
+///
+/// 1. **Recovery.** Sustained recovery drain measures **1.09–1.16× realtime**
+///    (LUM-0090 2026-07-28; independently, the real 37-minute meeting's
+///    per-decile mean latency falls 142 s → 64.5 s across the back half — a
+///    78 s surplus over 892 s, i.e. 1.087×). A backlog of `C` seconds needs
+///    `C / (rate − 1)` seconds of speech to clear: C = 4 s ⇒ **25–46 s**,
+///    recoverable inside a meeting. C = 12 s ⇒ 75–138 s, already past the delay
+///    the owner called unusable. C = 35 s ⇒ 219–402 s.
+/// 2. **Liveness.** Soniox holds ≈4.1 s of provisional context before a stable
+///    final. Capping the uplink at 4 s keeps this link at most equal to the
+///    vendor's own irreducible term, so the uplink stops being the dominant
+///    contributor.
+///
+/// It is also ≥5× the largest *benign* backlog ever measured on this path
+/// (0.6–0.8 s of cold upstream negotiation), so ordinary jitter never sheds.
+pub const LIVE_UPLINK_RING_CAP_SECONDS: f64 = 4.0;
+
+/// Hard ceiling, above which retained audio is shed **regardless** of whether
+/// the uplink is currently recovering.
+///
+/// Derived from the stop path, not from taste: `flush_and_finalize` gets a 10 s
+/// flush budget before the `<fin>` barrier. A ring deeper than ~10 s of audio
+/// cannot be delivered before Stop completes, so retaining it is not
+/// losslessness — it is audio that will be discarded later anyway, after having
+/// delayed every caption in the meantime. Shedding here is the same loss, made
+/// visible and made early.
+pub const LIVE_UPLINK_RING_CEILING_SECONDS: f64 = 10.0;
+
+/// Effective soft bound for a session. The user-facing "max uplink buffer"
+/// setting may *raise* retention (an explicit completeness-over-liveness
+/// choice) but can never lower it below the transport floor above.
+pub fn uplink_ring_cap_seconds(max_ring_seconds: f64) -> f64 {
+    if !max_ring_seconds.is_finite() {
+        return LIVE_UPLINK_RING_CAP_SECONDS;
+    }
+    max_ring_seconds.max(LIVE_UPLINK_RING_CAP_SECONDS)
+}
+
+pub fn uplink_ring_ceiling_seconds(max_ring_seconds: f64) -> f64 {
+    uplink_ring_cap_seconds(max_ring_seconds).max(LIVE_UPLINK_RING_CEILING_SECONDS)
+}
+
+/// How much of the cap to retain after shedding. Keeping a slice rather than
+/// draining to zero avoids a hard discontinuity in the vendor's acoustic
+/// context at the splice point.
+pub const UPLINK_SHED_KEEP_FRACTION: f64 = 0.5;
+
+/// Whether the uplink must shed now.
+///
+/// Deliberately **not** a flat cap. The real 37-minute failure was episodic, not
+/// a permanently starved consumer: latency stepped up ~45 s inside one 3.7-min
+/// window, peaked mid-meeting, then recovered ~55% because the uplink ran
+/// *faster* than realtime in the back half. A flat cap would have converted that
+/// recoverable excursion into permanently missing words — trading a fixable
+/// delay for an unfixable hole.
+///
+/// So: above the soft cap, shed only when the backlog **cannot** clear inside
+/// `UPLINK_RECOVERY_BUDGET` at the currently measured rate. Above the hard
+/// ceiling, shed regardless, because past that depth the stop path cannot
+/// deliver the audio anyway.
+///
+/// `recent_drain_rate` is `None` until the meter has a reading, in which case
+/// only the ceiling applies — an unmeasured uplink is never assumed starved.
+pub fn should_shed_uplink(
+    queued_samples: usize,
+    cap_samples: usize,
+    ceiling_samples: usize,
+    native_rate: u32,
+    recent_drain_rate: Option<f64>,
+) -> bool {
+    if ceiling_samples > 0 && queued_samples > ceiling_samples {
+        return true;
+    }
+    if cap_samples == 0 || queued_samples <= cap_samples {
+        return false;
+    }
+    let Some(rate) = recent_drain_rate else {
+        return false;
+    };
+    // At or below realtime the surplus is zero or negative: the backlog is
+    // permanent, so retaining it only delays every later caption.
+    if rate <= 1.0 {
+        return true;
+    }
+    let backlog_secs = samples_to_ms(queued_samples, native_rate) as f64 / 1_000.0;
+    backlog_secs / (rate - 1.0) > UPLINK_RECOVERY_BUDGET.as_secs_f64()
+}
+
+/// How long the user may be asked to tolerate elevated caption lag while a
+/// transient backlog works itself off.
+///
+/// 60 s is the outer edge of "the meeting is still usable" — the owner reported
+/// "more than 1 minute delay" as the thing that made it unusable. Combined with
+/// the measured drain rates this is what makes the shed rule concrete: at
+/// 1.20× a 12 s backlog clears inside the budget and is kept; at 1.09× only
+/// 5.4 s is; and the observed 58 s stall clears at neither, so it is shed
+/// rather than allowed to poison the next eleven minutes.
+pub const UPLINK_RECOVERY_BUDGET: Duration = Duration::from_secs(60);
+
+const LOSSLESS_BACKLOG_WARN_INTERVAL: Duration = Duration::from_secs(5);
+
+/// One-shot-then-every-5-s gate for a condition that persists across a tight
+/// send loop. Without it a 20 ms loop emits thousands of identical warnings and
+/// buries the progress telemetry that explains the delay.
+#[derive(Default)]
+pub struct BacklogWarningGate {
+    last_warn: Option<tokio::time::Instant>,
+}
+
+impl BacklogWarningGate {
+    pub fn should_warn(&mut self, now: tokio::time::Instant) -> bool {
+        let due = match self.last_warn {
+            None => true,
+            Some(last_warn) => {
+                now.saturating_duration_since(last_warn) >= LOSSLESS_BACKLOG_WARN_INTERVAL
+            }
+        };
+        if due {
+            self.last_warn = Some(now);
+        }
+        due
+    }
+
+    pub fn mark_recovered(&mut self) {
+        self.last_warn = None;
+    }
+}
+
+/// Link-2 instrument for the LUM-0090 latency chain: how fast the uplink
+/// actually hands audio to the wire, and how much of that wall time was spent
+/// blocked inside `Sink::send`.
+///
+/// This is the measurement the ticket had been missing. `arrival lag` is taken
+/// from the tap, and the tap is fed *at drain*, so it is structurally blind to
+/// everything upstream of the wire. Without a drain-rate meter, a consumer that
+/// runs at 0.2× realtime and a vendor that finalizes 40 s late look identical.
+pub struct UplinkDrainMeter {
+    started: tokio::time::Instant,
+    /// **Wire clock.** Audio the socket has *accepted* — advanced only once the
+    /// flush that carried it returned Ok. See `record_flush`.
+    audio_ms_sent: u64,
+    /// Raw PCM bytes the socket has accepted, same accounting point as above.
+    bytes_written: u64,
+    /// Fed into the sink but not yet confirmed by a flush. Held separately so a
+    /// blocked write can never inflate the wire clock.
+    audio_ms_pending: u64,
+    bytes_pending: u64,
+    blocked: Duration,
+    last_report: tokio::time::Instant,
+    last_report_audio_ms: u64,
+    last_report_at: tokio::time::Instant,
+    window_started: tokio::time::Instant,
+    window_audio_ms: u64,
+    recent_rate: Option<f64>,
+    /// End of the previous send-loop iteration, for the starvation gauge below.
+    last_iteration_at: tokio::time::Instant,
+}
+
+/// Rolling window over which `recent_rate` is recomputed. Short enough to react
+/// to a stall within a couple of seconds, long enough not to read scheduler
+/// jitter as starvation.
+const DRAIN_RATE_WINDOW: Duration = Duration::from_secs(2);
+
+/// One drain-rate reading, expressed relative to realtime.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UplinkDrainReading {
+    /// Audio seconds delivered per wall second since the previous reading.
+    pub interval_rate: f64,
+    /// Audio seconds delivered per wall second since the stream opened.
+    pub session_rate: f64,
+    /// Fraction of session wall time spent awaiting the socket.
+    pub blocked_fraction: f64,
+    pub blocked_ms: i64,
+}
+
+impl UplinkDrainMeter {
+    pub fn new() -> Self {
+        let now = tokio::time::Instant::now();
+        Self {
+            started: now,
+            audio_ms_sent: 0,
+            bytes_written: 0,
+            audio_ms_pending: 0,
+            bytes_pending: 0,
+            blocked: Duration::ZERO,
+            last_report: now,
+            last_report_audio_ms: 0,
+            last_report_at: now,
+            window_started: now,
+            window_audio_ms: 0,
+            recent_rate: None,
+            last_iteration_at: now,
+        }
+    }
+
+    /// One frame handed to the sink. Nothing is on the wire yet: `feed` only
+    /// queues, so this audio is *pending* until a flush confirms it.
+    pub fn record_feed(&mut self, bytes: usize, audio_ms: u64, blocked: Duration) {
+        self.bytes_pending = self.bytes_pending.saturating_add(bytes as u64);
+        self.audio_ms_pending = self.audio_ms_pending.saturating_add(audio_ms);
+        self.blocked = self.blocked.saturating_add(blocked);
+    }
+    /// **The byte counter at the socket write** (LUM-0090 B3). Called only after
+    /// `Sink::flush` returned `Ok`, i.e. once the bytes really are in the kernel
+    /// socket buffer, so `audio_ms_sent`/`bytes_written` are a *wire* clock.
+    ///
+    /// This is the instrument the ticket has been missing since 2026-07-28. The
+    /// tap clock (`stream_end_ms`, persisted as `sent_audio_ms`) advances when a
+    /// chunk leaves the ring — before it is written — so on its own it cannot
+    /// tell "the loop never read from the ring" from "the loop read from the
+    /// ring and the socket refused it". The difference between the two clocks
+    /// is exactly the audio taken from the ring and not delivered.
+    ///
+    /// A flush that never returns therefore leaves this clock *stationary*
+    /// rather than optimistically advanced, which is the property that makes
+    /// the persisted evidence diagnostic after the fact.
+    pub fn record_flush(&mut self, blocked: Duration) {
+        self.blocked = self.blocked.saturating_add(blocked);
+        let audio_ms = std::mem::take(&mut self.audio_ms_pending);
+        self.bytes_written = self
+            .bytes_written
+            .saturating_add(std::mem::take(&mut self.bytes_pending));
+        self.audio_ms_sent = self.audio_ms_sent.saturating_add(audio_ms);
+        self.window_audio_ms = self.window_audio_ms.saturating_add(audio_ms);
+        let elapsed = self.window_started.elapsed();
+        if elapsed >= DRAIN_RATE_WINDOW {
+            self.recent_rate = Some(self.window_audio_ms as f64 / 1_000.0 / elapsed.as_secs_f64());
+            self.window_started = tokio::time::Instant::now();
+            self.window_audio_ms = 0;
+        }
+    }
+
+    /// Audio seconds delivered per wall second over the last ~2 s, or `None`
+    /// before the first full window. Never guessed.
+    pub fn recent_rate(&self) -> Option<f64> {
+        self.recent_rate
+    }
+
+    /// Close out a send-loop iteration and report the wall gap since the
+    /// previous one, together with how much of that gap was spent inside the
+    /// socket.
+    ///
+    /// This is the instrument that separates the two stall signatures the
+    /// LUM-0090 evidence cannot currently distinguish. Both loops of a vendor
+    /// session share one **current-thread** tokio runtime, so:
+    ///
+    /// * gap large, mostly `blocked` ⇒ the vendor/socket is not accepting audio;
+    /// * gap large, barely `blocked` ⇒ something else on the same runtime held
+    ///   it — head-of-line blocking, not backpressure. The receive loop commits
+    ///   finals synchronously on this runtime, so a slow commit starves the
+    ///   uplink and produces exactly the observed "wall clock advances, audio
+    ///   clock does not" bursts.
+    pub fn close_iteration(&mut self, blocked_this_iteration: Duration) -> IterationGap {
+        let now = tokio::time::Instant::now();
+        let total = now.saturating_duration_since(self.last_iteration_at);
+        self.last_iteration_at = now;
+        IterationGap {
+            total,
+            blocked: blocked_this_iteration.min(total),
+        }
+    }
+}
+
+/// Wall time spanned by one send-loop iteration, split by cause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IterationGap {
+    pub total: Duration,
+    pub blocked: Duration,
+}
+
+impl IterationGap {
+    /// Wall time unaccounted for by the socket — i.e. time the send loop was
+    /// runnable but not running.
+    pub fn starved(&self) -> Duration {
+        self.total.saturating_sub(self.blocked)
+    }
+}
+
+impl UplinkDrainMeter {
+    pub fn blocked_ms(&self) -> i64 {
+        self.blocked.as_millis().min(i64::MAX as u128) as i64
+    }
+
+    /// Wire clock: audio milliseconds the socket has accepted this stream.
+    pub fn audio_ms_sent(&self) -> u64 {
+        self.audio_ms_sent
+    }
+
+    /// Raw PCM bytes the socket has accepted this stream.
+    pub fn bytes_written(&self) -> u64 {
+        self.bytes_written
+    }
+
+    /// Audio fed to the sink but not yet confirmed by a flush. Non-zero while a
+    /// write is pended; a large value beside a stationary wire clock is the
+    /// signature of a peer that has stopped reading.
+    pub fn audio_ms_pending(&self) -> u64 {
+        self.audio_ms_pending
+    }
+
+    /// Returns a reading at most once per `interval`. Rate-limited because the
+    /// caller is a hot loop.
+    pub fn poll_report(&mut self, interval: Duration) -> Option<UplinkDrainReading> {
+        let now = tokio::time::Instant::now();
+        if now.saturating_duration_since(self.last_report) < interval {
+            return None;
+        }
+        let interval_wall = now
+            .saturating_duration_since(self.last_report_at)
+            .as_secs_f64();
+        let session_wall = now.saturating_duration_since(self.started).as_secs_f64();
+        let interval_audio = self.audio_ms_sent.saturating_sub(self.last_report_audio_ms) as f64;
+        let reading = UplinkDrainReading {
+            interval_rate: if interval_wall > 0.0 {
+                interval_audio / 1_000.0 / interval_wall
+            } else {
+                0.0
+            },
+            session_rate: if session_wall > 0.0 {
+                self.audio_ms_sent as f64 / 1_000.0 / session_wall
+            } else {
+                0.0
+            },
+            blocked_fraction: if session_wall > 0.0 {
+                (self.blocked.as_secs_f64() / session_wall).min(1.0)
+            } else {
+                0.0
+            },
+            blocked_ms: self.blocked_ms(),
+        };
+        self.last_report = now;
+        self.last_report_at = now;
+        self.last_report_audio_ms = self.audio_ms_sent;
+        Some(reading)
+    }
+}
+
+impl Default for UplinkDrainMeter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Convert a sample count on `native_rate` into milliseconds of audio.
+pub fn samples_to_ms(samples: usize, native_rate: u32) -> i64 {
+    if native_rate == 0 {
+        return 0;
+    }
+    (samples as i64).saturating_mul(1_000) / native_rate as i64
+}
 
 /// Tauri `transcript-segment` payload — identical JSON to the Speechmatics
 /// streamer's so the frontend listener is reused verbatim across vendors.
@@ -42,6 +399,40 @@ pub fn wall_clock_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// Accept a provider-native confidence value only when it is a finite
+/// probability. Missing or malformed evidence stays missing: callers must
+/// never turn "unavailable" into a low score.
+pub fn provider_confidence(value: Option<f64>) -> Option<f64> {
+    value.filter(|confidence| confidence.is_finite() && (0.0..=1.0).contains(confidence))
+}
+
+/// Mean of provider-native word confidences within one provider segment.
+///
+/// This is useful evidence only inside that provider/model/language cohort. It
+/// is deliberately not called "accuracy" and must not be compared across
+/// vendors without labelled calibration.
+pub fn mean_provider_confidence(sum: f64, count: usize) -> Option<f64> {
+    (count > 0).then(|| sum / count as f64)
+}
+
+/// Convert a provider-owned error discriminator into a bounded telemetry code.
+/// Human-readable messages may contain request data or credentials and must
+/// never be persisted in transcript metadata.
+pub fn stable_stream_signal(provider: &str, raw_kind: Option<&str>) -> String {
+    let candidate = raw_kind.unwrap_or("error").trim().to_ascii_lowercase();
+    let kind = if !candidate.is_empty()
+        && candidate.len() <= 64
+        && candidate
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
+    {
+        candidate
+    } else {
+        "error".to_string()
+    };
+    format!("{provider}:{kind}")
 }
 
 /// Emit off the async runtime so a stop-time worker join can never deadlock the
@@ -87,6 +478,82 @@ pub fn pcm16le_bytes(samples: &[i16], native_rate: u32) -> Vec<u8> {
         .collect()
 }
 
+/// Longest interior a `<|…|>` run may have before we stop treating it as a
+/// decoder marker. Real control tokens are short (`en`, `nospeech`, `0.00`);
+/// anything longer is far more likely to be something a person actually said.
+const MAX_CONTROL_TOKEN_INTERIOR_CHARS: usize = 32;
+
+/// True when the whole string is a model control token such as `<|en|>` or
+/// `<|nospeech|>` (LUM-0131).
+///
+/// These are decoder artifacts, never speech. The match is deliberately narrow —
+/// a non-empty, whitespace-free, bounded interior inside a single `<|…|>`
+/// wrapper — so ordinary speech that merely contains `<`, `|`, or `>` is never
+/// mistaken for one.
+pub fn is_provider_control_token(text: &str) -> bool {
+    let trimmed = text.trim();
+    let Some(interior) = trimmed
+        .strip_prefix("<|")
+        .and_then(|rest| rest.strip_suffix("|>"))
+    else {
+        return false;
+    };
+    !interior.is_empty()
+        && interior.chars().count() <= MAX_CONTROL_TOKEN_INTERIOR_CHARS
+        && !interior.chars().any(char::is_whitespace)
+        && !interior.contains("<|")
+        && !interior.contains("|>")
+}
+
+/// Remove model control tokens from provider-rendered transcript text.
+///
+/// Returns the input unchanged when it contains no control token, so ordinary
+/// spacing and punctuation are preserved byte for byte. When a token is removed
+/// the surrounding whitespace is collapsed so the reader never sees the gap the
+/// token left behind.
+pub fn sanitize_provider_transcript_text(text: &str) -> String {
+    if !text.contains("<|") {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut removed = false;
+    while let Some(open) = rest.find("<|") {
+        let after_open = &rest[open + 2..];
+        match after_open.find("|>") {
+            Some(close) if is_provider_control_token(&rest[open..open + 2 + close + 2]) => {
+                out.push_str(&rest[..open]);
+                rest = &after_open[close + 2..];
+                removed = true;
+            }
+            // Not a control token (unterminated, empty, spaced, or overlong):
+            // keep the literal `<|` and carry on past it.
+            _ => {
+                out.push_str(&rest[..open + 2]);
+                rest = after_open;
+            }
+        }
+    }
+    out.push_str(rest);
+    if !removed {
+        return text.to_string();
+    }
+    let mut collapsed = String::with_capacity(out.len());
+    let mut in_space = false;
+    for character in out.chars() {
+        if character.is_whitespace() {
+            in_space = true;
+            continue;
+        }
+        if in_space && !collapsed.is_empty() {
+            collapsed.push(' ');
+        }
+        in_space = false;
+        collapsed.push(character);
+    }
+    collapsed
+}
+
 /// A generic auth-error classifier: 4xx/auth messages must not be retried.
 pub fn is_auth_error(err: &str) -> bool {
     let e = err.to_ascii_lowercase();
@@ -118,8 +585,157 @@ mod tests {
     }
 
     #[test]
+    fn provider_confidence_keeps_unavailable_distinct_from_low() {
+        assert_eq!(provider_confidence(Some(0.0)), Some(0.0));
+        assert_eq!(provider_confidence(Some(0.91)), Some(0.91));
+        assert_eq!(provider_confidence(None), None);
+        assert_eq!(provider_confidence(Some(f64::NAN)), None);
+        assert_eq!(provider_confidence(Some(-0.01)), None);
+        assert_eq!(provider_confidence(Some(1.01)), None);
+        assert_eq!(mean_provider_confidence(0.0, 0), None);
+        assert_eq!(mean_provider_confidence(1.4, 2), Some(0.7));
+    }
+
+    #[test]
+    fn stream_signal_keeps_only_a_bounded_typed_discriminator() {
+        assert_eq!(
+            stable_stream_signal("soniox", Some("request_timeout")),
+            "soniox:request_timeout"
+        );
+        assert_eq!(
+            stable_stream_signal("elevenlabs", Some("  ")),
+            "elevenlabs:error"
+        );
+        assert_eq!(
+            stable_stream_signal("vendor", Some("secret=a/b")),
+            "vendor:error"
+        );
+    }
+
+    #[test]
     fn auth_errors_classified() {
         assert!(is_auth_error("HTTP 401 Unauthorized"));
         assert!(!is_auth_error("connection reset"));
+    }
+
+    #[test]
+    fn ring_cap_floors_at_the_measured_recovery_bound_and_honours_a_larger_request() {
+        // Default user setting (2.0 s) must still yield the 4 s transport floor:
+        // the cap exists to keep the stop-time barrier solvent, not to express a
+        // preference. See LIVE_UPLINK_RING_CAP_SECONDS for the arithmetic.
+        assert_eq!(uplink_ring_cap_seconds(2.0), 4.0);
+        assert_eq!(uplink_ring_cap_seconds(0.5), 4.0);
+        // An explicit completeness-over-liveness choice is honoured upward.
+        assert_eq!(uplink_ring_cap_seconds(10.0), 10.0);
+        assert_eq!(uplink_ring_cap_seconds(f64::NAN), 4.0);
+    }
+
+    #[test]
+    fn ring_cap_clears_within_a_meeting_at_the_measured_drain_rate() {
+        // The bound is only defensible if a full ring can actually drain. At the
+        // measured 1.16x sustained recovery, 4 s clears in 25 s of speech; the
+        // 35 s backlog the owner hit needs 219 s and never recovers.
+        let recovery = |backlog: f64| backlog / (1.16 - 1.0);
+        assert!(recovery(LIVE_UPLINK_RING_CAP_SECONDS) < 30.0);
+        assert!(recovery(35.0) > 200.0);
+    }
+
+    #[test]
+    fn drain_meter_separates_throughput_from_time_blocked_on_the_socket() {
+        let mut meter = UplinkDrainMeter::new();
+        // 100 ms of audio delivered, 400 ms of it spent awaiting the sink: a
+        // consumer running well under realtime, which is exactly the signature
+        // the arrival-lag gauge cannot see.
+        meter.record_feed(3_200, 100, Duration::from_millis(400));
+        // Fed but NOT flushed: the wire clock must not have moved. This is the
+        // whole point of the counter — a pended write must read as "not
+        // delivered", never as "delivered".
+        assert_eq!(meter.audio_ms_sent(), 0);
+        assert_eq!(meter.bytes_written(), 0);
+        assert_eq!(meter.audio_ms_pending(), 100);
+        meter.record_flush(Duration::ZERO);
+        assert_eq!(meter.audio_ms_sent(), 100);
+        assert_eq!(meter.bytes_written(), 3_200);
+        assert_eq!(meter.audio_ms_pending(), 0);
+        assert_eq!(meter.blocked_ms(), 400);
+        // Rate-limited: an immediate poll on a fresh meter yields nothing.
+        assert!(meter.poll_report(Duration::from_secs(5)).is_none());
+        let reading = meter
+            .poll_report(Duration::ZERO)
+            .expect("zero interval always reports");
+        assert!(reading.blocked_fraction > 0.0);
+        assert_eq!(reading.blocked_ms, 400);
+    }
+
+    #[test]
+    fn backlog_warning_gate_emits_once_then_throttles() {
+        let mut gate = BacklogWarningGate::default();
+        let t0 = tokio::time::Instant::now();
+        assert!(gate.should_warn(t0), "first occurrence warns immediately");
+        assert!(!gate.should_warn(t0 + Duration::from_secs(1)));
+        assert!(gate.should_warn(t0 + LOSSLESS_BACKLOG_WARN_INTERVAL));
+        gate.mark_recovered();
+        assert!(
+            gate.should_warn(t0 + LOSSLESS_BACKLOG_WARN_INTERVAL),
+            "a recovered-then-recurring condition warns again immediately"
+        );
+    }
+
+    #[test]
+    fn samples_convert_to_audio_ms_on_the_capture_clock() {
+        assert_eq!(samples_to_ms(48_000, 48_000), 1_000);
+        assert_eq!(samples_to_ms(960, 48_000), 20);
+        assert_eq!(samples_to_ms(1_600, 16_000), 100);
+        assert_eq!(samples_to_ms(100, 0), 0);
+    }
+
+    #[test]
+    fn model_control_tokens_are_recognized_without_catching_ordinary_speech() {
+        assert!(is_provider_control_token("<|en|>"));
+        assert!(is_provider_control_token("  <|nospeech|> "));
+        assert!(is_provider_control_token("<|0.00|>"));
+        // Not a control token: empty interior, embedded whitespace, unbounded
+        // length, or ordinary speech that merely uses the characters.
+        assert!(!is_provider_control_token("<||>"));
+        assert!(!is_provider_control_token("<|two words|>"));
+        assert!(!is_provider_control_token(&format!(
+            "<|{}|>",
+            "a".repeat(64)
+        )));
+        assert!(!is_provider_control_token("<"));
+        assert!(!is_provider_control_token("a < b"));
+        assert!(!is_provider_control_token("pipe | operator"));
+        assert!(!is_provider_control_token(""));
+    }
+
+    #[test]
+    fn control_tokens_are_stripped_while_ordinary_speech_is_untouched() {
+        assert_eq!(
+            sanitize_provider_transcript_text("<|en|> Alice ships"),
+            "Alice ships"
+        );
+        assert_eq!(
+            sanitize_provider_transcript_text("Alice <|nospeech|> ships"),
+            "Alice ships"
+        );
+        assert_eq!(sanitize_provider_transcript_text("<|en|>"), "");
+        // Untouched: no control token present, so spacing is preserved verbatim.
+        assert_eq!(
+            sanitize_provider_transcript_text("Use a < b and the pipe | operator"),
+            "Use a < b and the pipe | operator"
+        );
+        assert_eq!(
+            sanitize_provider_transcript_text("double  space stays"),
+            "double  space stays"
+        );
+        // An unterminated or non-token `<|` run is speech, not a marker.
+        assert_eq!(
+            sanitize_provider_transcript_text("he wrote <| then stopped"),
+            "he wrote <| then stopped"
+        );
+        assert_eq!(
+            sanitize_provider_transcript_text("<|two words|> stay"),
+            "<|two words|> stay"
+        );
     }
 }

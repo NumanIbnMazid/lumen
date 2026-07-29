@@ -221,9 +221,65 @@ pub fn rebase_conflicted_named_speakers(
         .collect()
 }
 
+/// Proof that a named-speaker write has been checked against the biometric
+/// egress scope (LUM-0145).
+///
+/// The private field is the point: a `NamedSpeakerEgressScope` cannot be
+/// constructed anywhere except [`NamedSpeakerEgressScope::from_egress_scope`],
+/// so no future call site can reach [`push_named_speakers_lww`] without first
+/// having resolved the scope through
+/// `crate::crypto::voiceprint_key::voiceprint_egress_scope`.
+#[derive(Debug, Clone)]
+pub struct NamedSpeakerEgressScope(Option<String>);
+
+impl NamedSpeakerEgressScope {
+    /// Wrap the result of the `voiceprint_egress_scope` choke point. `None`
+    /// (no consent, no self-profile marker, or the scope lookup failed) means
+    /// nothing may be pushed.
+    pub fn from_egress_scope(scope: Option<String>) -> Self {
+        Self(scope)
+    }
+
+    /// A scope that permits nothing. Used when the scope could not be read at
+    /// all — an unreadable consent record must mean "do not send", never
+    /// "send everything".
+    pub fn denied() -> Self {
+        Self(None)
+    }
+
+    fn permits(&self, id: &str) -> bool {
+        self.0.as_deref() == Some(id)
+    }
+}
+
 /// Push with ONE last-write-wins rebase retry on conflicts. Returns the number
 /// of rows applied across both attempts. Best-effort caller-side logging.
-pub fn push_named_speakers_lww(writes: &[NamedSpeakerWrite]) -> Result<usize, String> {
+///
+/// FAILS CLOSED (LUM-0145): `writes` is filtered to the consented self profile
+/// before any HTTP call. `/sync/named-speakers` carries speaker *display names*
+/// — for third-party profiles that is another person's name, personal data
+/// belonging to someone who is not the account holder and has consented to
+/// nothing. An empty filtered set short-circuits with zero network traffic, so
+/// a device with no consent record makes no request at all.
+pub fn push_named_speakers_lww(
+    writes: &[NamedSpeakerWrite],
+    scope: &NamedSpeakerEgressScope,
+) -> Result<usize, String> {
+    let permitted: Vec<NamedSpeakerWrite> = writes
+        .iter()
+        .filter(|w| scope.permits(&w.id))
+        .cloned()
+        .collect();
+    let withheld = writes.len() - permitted.len();
+    if withheld > 0 {
+        log::debug!(
+            "[named-speakers] withheld {withheld} row(s) outside the consented egress scope"
+        );
+    }
+    if permitted.is_empty() {
+        return Ok(0);
+    }
+    let writes = &permitted[..];
     let first = push_named_speakers(writes)?;
     let mut applied = first.applied.len();
     if first.has_conflicts() {
@@ -493,6 +549,56 @@ mod tests {
         assert_eq!(parse_sync_plane(Some("yes")), SyncPlane::Turso);
         assert_eq!(parse_sync_plane(Some("Postgres")), SyncPlane::Postgres);
         assert_eq!(parse_sync_plane(Some("  postgres ")), SyncPlane::Postgres);
+    }
+
+    /// Fail-closed proof for the name path (LUM-0145): with no consent the
+    /// egress scope is `None`, every write is filtered out, and
+    /// `push_named_speakers_lww` returns without attempting any HTTP call.
+    ///
+    /// This test runs with no sync base URL or token configured, so if the
+    /// filter ever regressed the call would reach `sync_base()` and fail —
+    /// `Ok(0)` therefore proves no request was attempted.
+    #[test]
+    fn no_consent_scope_pushes_no_named_speakers_and_makes_no_request() {
+        let writes = vec![
+            NamedSpeakerWrite {
+                id: "vp-me".into(),
+                display_name: "Me".into(),
+                embedding_ref: None,
+                created_at: 1,
+                updated_at: 1,
+                device_id: "dev-a".into(),
+                base_revision: 0,
+            },
+            NamedSpeakerWrite {
+                id: "vp-colleague".into(),
+                display_name: "Rahim".into(),
+                embedding_ref: None,
+                created_at: 1,
+                updated_at: 1,
+                device_id: "dev-a".into(),
+                base_revision: 0,
+            },
+        ];
+
+        let denied = NamedSpeakerEgressScope::denied();
+        assert_eq!(push_named_speakers_lww(&writes, &denied).unwrap(), 0);
+
+        let no_consent = NamedSpeakerEgressScope::from_egress_scope(None);
+        assert_eq!(push_named_speakers_lww(&writes, &no_consent).unwrap(), 0);
+
+        // A scope naming a profile that is not in the batch also sends nothing.
+        let other = NamedSpeakerEgressScope::from_egress_scope(Some("vp-someone-else".into()));
+        assert_eq!(push_named_speakers_lww(&writes, &other).unwrap(), 0);
+    }
+
+    /// The scope permits exactly its own id — never a sibling in the same batch.
+    #[test]
+    fn named_speaker_scope_permits_only_the_consented_self_profile() {
+        let scope = NamedSpeakerEgressScope::from_egress_scope(Some("vp-me".into()));
+        assert!(scope.permits("vp-me"));
+        assert!(!scope.permits("vp-colleague"));
+        assert!(!NamedSpeakerEgressScope::denied().permits("vp-me"));
     }
 
     #[test]

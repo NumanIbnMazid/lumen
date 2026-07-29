@@ -109,6 +109,25 @@ fn normalize_language_tag(s: &str) -> String {
     }
 }
 
+/// Maps a product language tag to the tag Speechmatics actually accepts, and canonicalises
+/// "no selection" to `auto`.
+///
+/// Both language pickers offer `zh` (`Settings.tsx:1200`, `RecordingInputControls.tsx:60`),
+/// but the vendor has no such language pack — verified against the live API 2026-07-29:
+/// `zh` -> 400 `Languagepack 'zh' is not supported`, while `cmn` -> 201 (Mandarin) and
+/// `yue` -> 201 (Cantonese). Without this mapping a Chinese user's batch transcription
+/// fails outright. Mandarin is the safe reading of a bare `zh`.
+fn vendor_language_tag(s: &str) -> String {
+    let t = s.trim().to_ascii_lowercase();
+    if t.is_empty() || t == "auto" {
+        return "auto".to_string();
+    }
+    match t.as_str() {
+        "zh" => "cmn".to_string(),
+        _ => t,
+    }
+}
+
 /// Builds batch job JSON: fixed language, or `language: "auto"` plus identification settings per Speechmatics docs.
 /// The `operating_point` parameter controls quality vs speed (`enhanced` or `standard`).
 fn build_transcription_job_config(
@@ -116,9 +135,9 @@ fn build_transcription_job_config(
     identification_fallback: &str,
     operating_point: &str,
 ) -> Value {
-    let fallback = normalize_language_tag(identification_fallback);
-    let raw = transcription_language.trim();
-    let auto = raw.is_empty() || raw.eq_ignore_ascii_case("auto");
+    let _ = identification_fallback; // see the `default_language` note below
+    let raw = vendor_language_tag(transcription_language);
+    let auto = raw == "auto";
     // Validate operating_point — fall back to enhanced if invalid
     let op = match operating_point.trim().to_ascii_lowercase().as_str() {
         "standard" => "standard",
@@ -132,9 +151,18 @@ fn build_transcription_job_config(
                 "operating_point": op,
                 "diarization": "speaker"
             },
+            // `default_language` is deliberately omitted. The vendor supports a NARROWER
+            // language set for identification than for transcription and rejects the
+            // rest outright — verified against the live API 2026-07-29:
+            //   default_language "bn" -> 400 "not supported for language identification"
+            //   language "bn" (transcription) -> 201
+            // The only value available here is the *recap output* language preference,
+            // which says nothing about what was spoken, so asserting it as the ASR
+            // fallback was wrong on the merits as well as rejected in practice. Omitting
+            // the field is accepted (verified 201) and needs no allowlist to maintain.
+            // Same fix as `apps/api/src/providers/batch.ts` (LUM-0153 / LUM-0158).
             "language_identification_config": {
-                "low_confidence_action": "allow",
-                "default_language": fallback
+                "low_confidence_action": "allow"
             }
         })
     } else {
@@ -686,16 +714,52 @@ mod tests {
                 cfg["transcription_config"]["language"], "auto",
                 "lang={lang:?}"
             );
-            // auto mode attaches language identification with the caller's fallback
-            assert_eq!(
-                cfg["language_identification_config"]["default_language"],
-                "es"
-            );
             assert_eq!(
                 cfg["language_identification_config"]["low_confidence_action"],
                 "allow"
             );
             assert_eq!(cfg["transcription_config"]["diarization"], "speaker");
+        }
+    }
+
+    /// The vendor supports a NARROWER language set for identification than for
+    /// transcription and rejects the rest — live-verified 2026-07-29:
+    /// `default_language: "bn"` -> 400, while `language: "bn"` -> 201. The value we used
+    /// to send came from the *recap output* language preference, so a Bengali recap user
+    /// got a hard failure on every batch job. Omitting the field is accepted (201).
+    #[test]
+    fn job_config_never_sends_a_default_language() {
+        for fallback in ["es", "bn", "zh", "en", "", "  ", "auto"] {
+            let cfg = build_transcription_job_config("auto", fallback, "enhanced");
+            let lid = &cfg["language_identification_config"];
+            assert!(
+                lid.get("default_language").is_none(),
+                "default_language leaked for fallback={fallback:?}: {lid}"
+            );
+            assert_eq!(lid["low_confidence_action"], "allow");
+        }
+    }
+
+    /// Both language pickers offer `zh`, which the vendor has no language pack for —
+    /// live-verified: `zh` -> 400 `Languagepack 'zh' is not supported`, `cmn` -> 201.
+    #[test]
+    fn job_config_maps_zh_to_the_tag_the_vendor_accepts() {
+        for input in ["zh", "ZH", "  zh  "] {
+            assert_eq!(
+                build_transcription_job_config(input, "en", "enhanced")["transcription_config"]
+                    ["language"],
+                "cmn",
+                "input={input:?}"
+            );
+        }
+        assert_eq!(vendor_language_tag("zh"), "cmn");
+        // Languages the vendor does accept must pass through untouched.
+        for input in ["bn", "fr", "cmn", "yue"] {
+            assert_eq!(vendor_language_tag(input), input, "input={input:?}");
+        }
+        // Blank and `auto` both mean "identify it for me".
+        for input in ["", "  ", "auto", "AUTO"] {
+            assert_eq!(vendor_language_tag(input), "auto", "input={input:?}");
         }
     }
 
@@ -730,11 +794,12 @@ mod tests {
         assert_eq!(normalize_language_tag("  "), "en");
         assert_eq!(normalize_language_tag(""), "en");
         assert_eq!(normalize_language_tag("  bn "), "bn");
+        // `normalize_language_tag` still backs the recap/summary language at :606; it is
+        // no longer used for `default_language`, which is not sent at all.
         let cfg = build_transcription_job_config("", "", "enhanced");
-        assert_eq!(
-            cfg["language_identification_config"]["default_language"],
-            "en"
-        );
+        assert!(cfg["language_identification_config"]
+            .get("default_language")
+            .is_none());
     }
 
     #[test]

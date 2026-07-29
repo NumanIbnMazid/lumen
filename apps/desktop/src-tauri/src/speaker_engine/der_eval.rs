@@ -2528,6 +2528,8 @@ struct LiveReplayFinal {
     text: String,
     #[serde(default = "default_replay_language")]
     language: String,
+    #[serde(default)]
+    speaker_label: Option<String>,
 }
 
 fn default_replay_language() -> String {
@@ -2608,6 +2610,7 @@ fn captured_live_local_first_replay() {
                         end_ms: row.get(1)?,
                         text: row.get(2)?,
                         language: row.get(3)?,
+                        speaker_label: None,
                     })
                 })
                 .expect("iterate captured transcript finals")
@@ -2730,13 +2733,17 @@ fn captured_live_local_first_replay() {
             .is_some_and(|final_row| final_row.end_ms <= context_end_ms)
         {
             let final_row = &finals[final_cursor];
+            let provider_label = final_row
+                .speaker_label
+                .clone()
+                .unwrap_or_else(|| format!("provider-{final_cursor}"));
             buffer.push_final_segment(
                 final_row.start_ms,
                 final_row.end_ms,
                 final_row.text.clone(),
                 Some(final_row.language.clone()),
                 None,
-                Some(&format!("provider-{final_cursor}")),
+                Some(&provider_label),
             );
             final_cursor += 1;
         }
@@ -2768,13 +2775,17 @@ fn captured_live_local_first_replay() {
         audio_cursor = next_cursor;
     }
     while let Some(final_row) = finals.get(final_cursor) {
+        let provider_label = final_row
+            .speaker_label
+            .clone()
+            .unwrap_or_else(|| format!("provider-{final_cursor}"));
         buffer.push_final_segment(
             final_row.start_ms,
             final_row.end_ms,
             final_row.text.clone(),
             Some(final_row.language.clone()),
             None,
-            Some(&format!("provider-{final_cursor}")),
+            Some(&provider_label),
         );
         final_cursor += 1;
     }
@@ -2783,6 +2794,7 @@ fn captured_live_local_first_replay() {
         "captured audio-clock replay must drain every accepted context"
     );
     std::thread::sleep(Duration::from_millis(300));
+    let provider_correlated = buffer.finalize_provider_correlated_fragments();
     let _ = buffer.finalize_adjacent_unattributed_fragments();
 
     let segments = buffer.snapshot_segments();
@@ -2795,6 +2807,24 @@ fn captured_live_local_first_replay() {
         .iter()
         .filter(|speaker| speaker.match_source != "provisional")
         .collect();
+    let durable_ids: HashSet<_> = durable_speakers
+        .iter()
+        .map(|speaker| speaker.id.as_str())
+        .collect();
+    let visible_unidentified = segments
+        .iter()
+        .filter(|segment| {
+            segment
+                .speaker_id
+                .as_deref()
+                .is_none_or(|speaker_id| !durable_ids.contains(speaker_id))
+        })
+        .count();
+    let visible_unidentified_rate = if segments.is_empty() {
+        0.0
+    } else {
+        visible_unidentified as f64 / segments.len() as f64
+    };
     let durable_document = crate::db::transcript_document::transcript_json_from_live_buffer(
         &buffer,
         "captured_live_replay",
@@ -2812,10 +2842,14 @@ fn captured_live_local_first_replay() {
         cadence_ms,
     );
     println!(
-        "distinct transcript owners={} local hypotheses={} durable speakers={} truth={truth}",
+        "distinct transcript owners={} local hypotheses={} durable speakers={} truth={truth} provider-correlated={} visible-unidentified={}/{} ({:.1}%)",
         distinct.len(),
         ui_speakers.len(),
         durable_speakers.len(),
+        provider_correlated,
+        visible_unidentified,
+        segments.len(),
+        visible_unidentified_rate * 100.0,
     );
     for speaker in &ui_speakers {
         let owned: Vec<_> = segments
@@ -2887,6 +2921,18 @@ fn captured_live_local_first_replay() {
         }),
         "every durable speaker reference must retain its speaker projection"
     );
+    if let Some(max_rate) = std::env::var("LUMEN_LIVE_REPLAY_MAX_VISIBLE_UNKNOWN_RATE")
+        .ok()
+        .and_then(|value| value.parse::<f64>().ok())
+    {
+        assert!(
+            visible_unidentified_rate <= max_rate,
+            "visible-unidentified rate {:.1}% exceeds the {:.1}% gate ({visible_unidentified}/{})",
+            visible_unidentified_rate * 100.0,
+            max_rate * 100.0,
+            segments.len(),
+        );
+    }
 }
 
 /// Cross-vendor identity heal (LUM-0089, the owner's #1 bug) on the headless

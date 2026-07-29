@@ -349,7 +349,7 @@ pub fn stop_recording(
     crate::cloud::usage::record_stt_stream_tick_deferred(
         &meeting_id,
         billable_seconds,
-        served_vendor,
+        served_vendor.clone(),
     );
     crate::cloud::quota::end_live_session();
     crate::cloud::usage::reset_live_stt_session();
@@ -401,6 +401,7 @@ pub fn stop_recording(
 
             const ASR_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
             if asr_done_rx.recv_timeout(ASR_DRAIN_TIMEOUT).is_err() {
+                live_transcript.mark_stream_incomplete("asr_drain_timeout");
                 log::warn!(
                     "Speechmatics stop join timed out after {:?} for meeting {meeting_id}",
                     ASR_DRAIN_TIMEOUT
@@ -419,7 +420,15 @@ pub fn stop_recording(
                 );
             }
 
-            if let Err(e) = db_clone.flush_live_transcript_buffer(&meeting_id, &live_transcript) {
+            let transcript_source = served_vendor
+                .as_deref()
+                .map(|vendor| format!("live_{}", vendor.trim().to_ascii_lowercase()))
+                .unwrap_or_else(|| "live_only".to_string());
+            if let Err(e) = db_clone.flush_live_transcript_buffer_with_source(
+                &meeting_id,
+                &live_transcript,
+                &transcript_source,
+            ) {
                 log::warn!("[lumen] flush_live_transcript_buffer failed: {e}");
             }
             let speakers_changed =
@@ -427,7 +436,9 @@ pub fn stop_recording(
                     &db_clone,
                 );
 
-            if let Err(e) = db_clone.sync_transcript_document_snapshot(&meeting_id, "live_only") {
+            if let Err(e) =
+                db_clone.sync_transcript_document_snapshot(&meeting_id, &transcript_source)
+            {
                 log::warn!("[lumen] sync_transcript_document_snapshot failed: {e}");
             }
             if speakers_changed {

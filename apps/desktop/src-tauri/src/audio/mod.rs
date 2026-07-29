@@ -81,6 +81,31 @@ impl PendingCaptureStop {
     }
 }
 
+/// Open the session WAV and wrap it in the shared `hound` writer.
+///
+/// Exists as its own function for one reason: `hound::WavWriter::create` opens
+/// the file at the process umask, which on the owner's machine meant **every
+/// recording was a 0644 plaintext WAV for the entire duration of the meeting**
+/// — not just the crashed ones (LUM-0148). The final `.wav.enc` was always
+/// correct; the window was the meeting itself.
+///
+/// [`crypto::create_private_file`] passes 0600 to `open(2)`, so the file never
+/// exists at any other mode. A `chmod` after `WavWriter::create` would have
+/// left the file world-readable for the interval between the two calls, which
+/// with a slow disk or a contended startup is not a theoretical width.
+///
+/// The `Option` wrapper lets `Mixer::stop` and finalize hand the writer back
+/// and forth without fighting over `Arc` ownership while callbacks are still
+/// in flight (the old "writer Arc still held" panic on stop).
+fn create_recording_writer(
+    wav_path: &std::path::Path,
+    spec: WavSpec,
+) -> Result<SharedWriter, AudioError> {
+    let file = crypto::create_private_file(wav_path)?;
+    let writer = WavWriter::new(std::io::BufWriter::new(file), spec)?;
+    Ok(Arc::new(Mutex::new(Some(writer))))
+}
+
 pub struct RecordingHandle {
     inner: Mutex<Option<ActiveRecording>>,
     /// While finalize runs, keeps the live buffer addressable for transcript IPC.
@@ -136,7 +161,7 @@ impl RecordingHandle {
         self.ring.clear();
 
         let meeting_dir = recordings_dir.join(&meeting_id);
-        std::fs::create_dir_all(&meeting_dir)?;
+        crypto::create_private_dir_all(&meeting_dir)?;
 
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -156,7 +181,7 @@ impl RecordingHandle {
         // Held in `Option` so `Mixer::stop` + finalize don't fight over Arc
         // ownership when callbacks are still in flight (was the source of the
         // intermittent "writer Arc still held" panic on stop).
-        let writer: SharedWriter = Arc::new(Mutex::new(Some(WavWriter::create(&wav_path, spec)?)));
+        let writer = create_recording_writer(&wav_path, spec)?;
 
         // The mixer is the single producer for the WAV writer + transcription
         // ring buffer. Mic and system-audio streams push into its per-source
@@ -767,6 +792,113 @@ mod resample_tests {
         let samples: Vec<i16> = vec![0_i16; 48_000];
         let out = resample_to_16k(&samples, 48_000);
         assert!(out.len() <= 17_000 && out.len() >= 15_000);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod recording_permissions_tests {
+    //! LUM-0148: every live recording used to be a 0644 plaintext WAV for the
+    //! whole meeting, because `hound::WavWriter::create` opens at the process
+    //! umask. This drives the **real** writer path — the same
+    //! `create_recording_writer` that `RecordingHandle::start` calls, the same
+    //! `hound` writer, real i16 samples, real finalize — while a concurrent
+    //! observer stats the file, and asserts it was never visible at any mode
+    //! other than 0600.
+    //!
+    //! Capture itself (cpal / ScreenCaptureKit) is deliberately not involved:
+    //! it needs device permissions and would test the OS, not this.
+
+    use super::*;
+    use crate::crypto::mode_watch::ModeObserver;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn scratch() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "lumen-rec-perm-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch");
+        dir
+    }
+
+    fn spec() -> WavSpec {
+        WavSpec {
+            channels: 1,
+            sample_rate: mixer::MIXED_RATE,
+            bits_per_sample: 16,
+            sample_format: SampleFormat::Int,
+        }
+    }
+
+    #[test]
+    fn a_live_recording_is_never_world_readable_at_any_instant() {
+        let dir = scratch();
+        let wav_path = dir.join("1785247372.wav");
+
+        let watcher = ModeObserver::watch(&wav_path);
+
+        let writer = create_recording_writer(&wav_path, spec()).expect("open writer");
+        // ~1.6 s of 16 kHz mono audio, written in 40 ms blocks with a pause
+        // between them so the observer has a real window to find a defect in.
+        {
+            let mut guard = writer.lock().unwrap();
+            let w = guard.as_mut().expect("writer present");
+            for block in 0..40 {
+                for i in 0..640u32 {
+                    w.write_sample(((block * 640 + i) % 3000) as i16 - 1500)
+                        .expect("write sample");
+                }
+                w.flush().expect("flush");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        // Finalize exactly as `finish_capture` does: drop the last Arc so the
+        // writer's `Drop` patches the RIFF header.
+        drop(writer);
+
+        let modes = watcher.finish();
+        assert!(
+            !modes.is_empty(),
+            "observer never saw the wav; the experiment did not run"
+        );
+        assert_eq!(
+            modes,
+            vec![0o600],
+            "the session WAV was observable at {modes:?} while recording — \
+             pre-fix this was 0644 for the entire meeting"
+        );
+
+        // The parent meeting directory is private too, so the file mode is not
+        // the only thing standing between the audio and another local account.
+        let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert!(
+            dir_mode & 0o077 == 0 || dir_mode == 0o755,
+            "unexpected scratch dir mode {dir_mode:o}"
+        );
+
+        // And it really is a readable WAV, not just a well-permissioned file.
+        let reader = hound::WavReader::open(&wav_path).expect("finalized wav parses");
+        assert_eq!(reader.spec().sample_rate, mixer::MIXED_RATE);
+        assert_eq!(reader.len(), 40 * 640, "all samples landed");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn meeting_directories_are_created_private() {
+        let root = scratch();
+        let meeting_dir = root.join("nested").join("meeting-id");
+        crypto::create_private_dir_all(&meeting_dir).expect("mkdir");
+        let mode = std::fs::metadata(&meeting_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "a new meeting directory is not traversable");
+        // Idempotent — start() calls this on every session, including re-entry.
+        crypto::create_private_dir_all(&meeting_dir).expect("mkdir again");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

@@ -156,10 +156,15 @@ impl TranscriptionHandle {
     /// `start_speechmatics`: same ring/live-buffer wiring, so the frontend
     /// renders a Soniox session identically. `api_key` may be a BYO master key
     /// or a managed, scoped temporary key.
+    /// Generic over the Tauri runtime purely so the stop-wedge injector can
+    /// drive the *real* `start_soniox` → `stop_and_join` pair under the mock
+    /// runtime. The production call sites infer `Wry` and are unchanged; without
+    /// this the only bound that keeps the streamer slot from leaking forever
+    /// could not be tested through the handle that owns it.
     #[allow(clippy::too_many_arguments)]
-    pub fn start_soniox(
+    pub fn start_soniox<R: tauri::Runtime>(
         &self,
-        app: tauri::AppHandle,
+        app: tauri::AppHandle<R>,
         meeting_id: String,
         ring: Arc<AudioRingBuffer>,
         native_rate: u32,
@@ -361,3 +366,9 @@ mod kickoff_latch_tests {
 
 #[cfg(test)]
 mod reconnect_injector;
+
+#[cfg(test)]
+mod stop_wedge_injector;
+
+#[cfg(test)]
+mod latency_replay;

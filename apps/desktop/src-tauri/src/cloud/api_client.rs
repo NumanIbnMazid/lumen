@@ -492,14 +492,47 @@ pub fn wav_duration_seconds(path: &Path) -> u64 {
         .unwrap_or(0)
 }
 
+/// One completion from the managed LLM proxy.
+///
+/// `finish_reason` is the provider's stop reason, forwarded verbatim by the
+/// control plane as `finishReason` (`apps/api/src/app.ts`, from
+/// `LlmChatResult.finishReason` in `providers/llm.ts`). It is carried here
+/// rather than dropped because a completion cut off at the token ceiling and a
+/// completion that simply failed to cite the transcript are **indistinguishable
+/// in the reply text**: both end with an uncited trailing claim that the
+/// evidence guard removes. Without this field the managed path reported a
+/// length cut-off as "I couldn't verify that answer against this meeting's
+/// transcript", which is both wrong and unactionable (LUM-0166).
+pub struct ProxyCompletion {
+    pub content: String,
+    /// `Some("length")` on a token-ceiling cut-off, `Some("stop")` on a normal
+    /// finish, `None` when the provider did not report one.
+    pub finish_reason: Option<String>,
+}
+
 /// Proxy recap or chat through `apps/api` (server injects AssemblyAI key).
 pub fn proxy_llm(
     endpoint: &str,
     meeting_id: &str,
     messages: &[(&str, &str)],
-) -> Result<String, String> {
+) -> Result<ProxyCompletion, String> {
     let base = api_base_url().ok_or_else(|| "LUMEN_API_URL not configured".to_string())?;
     let token = bearer_token()?;
+    proxy_llm_at(&base, &token, endpoint, meeting_id, messages)
+}
+
+/// `proxy_llm` with the address and credential supplied by the caller.
+///
+/// Split out purely so the wire hop can be replayed against a loopback server
+/// in a test without setting `LUMEN_API_URL`, which is process-global and would
+/// race the rest of the parallel suite.
+fn proxy_llm_at(
+    base: &str,
+    token: &str,
+    endpoint: &str,
+    meeting_id: &str,
+    messages: &[(&str, &str)],
+) -> Result<ProxyCompletion, String> {
     let url = format!("{}/{}", base.trim_end_matches('/'), endpoint);
     let msg_json: Vec<_> = messages
         .iter()
@@ -526,24 +559,133 @@ pub fn proxy_llm(
         ));
     }
     let parsed: serde_json::Value = resp.json().map_err(|e| format!("{endpoint} json: {e}"))?;
-    parsed
+    parse_proxy_completion(&parsed, endpoint)
+}
+
+/// Read the control plane's chat/recap response body.
+///
+/// The key is `finishReason` — camelCase, flat, alongside `content`. It is
+/// deliberately matched exactly and not also accepted as `finish_reason`: a
+/// tolerant reader would have silently kept passing `None` if the server
+/// renamed the field, which is the exact failure this fix exists to end.
+fn parse_proxy_completion(
+    parsed: &serde_json::Value,
+    endpoint: &str,
+) -> Result<ProxyCompletion, String> {
+    let content = parsed
         .get("content")
         .and_then(|c| c.as_str())
         .map(|s| s.to_string())
-        .ok_or_else(|| format!("{endpoint}: missing content in response"))
+        .ok_or_else(|| format!("{endpoint}: missing content in response"))?;
+    let finish_reason = parsed
+        .get("finishReason")
+        .and_then(|c| c.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Ok(ProxyCompletion {
+        content,
+        finish_reason,
+    })
+}
+
+#[cfg(test)]
+mod proxy_completion_tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    use super::{parse_proxy_completion, proxy_llm_at};
+
+    /// Serve exactly one HTTP request with `body`, then close. Returns the
+    /// bound address.
+    fn serve_once(body: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("addr").to_string();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(response.as_bytes());
+            let _ = sock.flush();
+        });
+        format!("http://{addr}")
+    }
+
+    /// Native replay of the hop that was broken: a real reqwest round trip over
+    /// a real loopback socket, against the exact body shape `apps/api` emits
+    /// (`{ content, usage, finishReason }` — flat, camelCase, `app.ts`). Reading
+    /// the diff would not have caught a key-name mismatch; this does.
+    #[test]
+    fn a_length_cutoff_survives_the_managed_wire_hop() {
+        let base = serve_once(
+            r#"{"content":"Ship on Tuesday. [01:10] And then we","usage":{"inTokens":10,"outTokens":2048},"finishReason":"length"}"#,
+        );
+        let completion = proxy_llm_at(&base, "test-token", "chat", "m-1", &[("user", "hi")])
+            .expect("proxy call");
+        assert_eq!(completion.content, "Ship on Tuesday. [01:10] And then we");
+        assert_eq!(
+            completion.finish_reason.as_deref(),
+            Some("length"),
+            "the stop reason must survive the managed hop"
+        );
+    }
+
+    #[test]
+    fn a_normal_finish_survives_too() {
+        let base = serve_once(r#"{"content":"Done. [01:10]","finishReason":"stop"}"#);
+        let completion = proxy_llm_at(&base, "test-token", "chat", "m-1", &[("user", "hi")])
+            .expect("proxy call");
+        assert_eq!(completion.finish_reason.as_deref(), Some("stop"));
+    }
+
+    #[test]
+    fn an_absent_or_blank_finish_reason_is_none_not_a_false_stop() {
+        // The server omits the key entirely when the provider did not report
+        // one (`...(result.finishReason ? { finishReason } : {})`). That must
+        // read as "unknown", never as a confident "stop".
+        for body in [
+            r#"{"content":"hello"}"#,
+            r#"{"content":"hello","finishReason":""}"#,
+            r#"{"content":"hello","finishReason":"   "}"#,
+            r#"{"content":"hello","finishReason":null}"#,
+            // Guards the deliberate choice not to accept snake_case: if the
+            // server ever renames the field, this must read as unknown rather
+            // than keep silently working through a tolerant alias.
+            r#"{"content":"hello","finish_reason":"length"}"#,
+        ] {
+            let parsed: serde_json::Value = serde_json::from_str(body).expect("json");
+            let completion = parse_proxy_completion(&parsed, "chat").expect("parse");
+            assert_eq!(completion.finish_reason, None, "body was {body}");
+        }
+    }
+
+    #[test]
+    fn a_missing_content_is_still_an_error() {
+        let parsed: serde_json::Value =
+            serde_json::from_str(r#"{"finishReason":"length"}"#).expect("json");
+        assert!(parse_proxy_completion(&parsed, "chat").is_err());
+    }
 }
 
 pub fn proxy_recap(meeting_id: &str, messages: &[(&str, &str)]) -> Result<String, String> {
-    proxy_llm("recap", meeting_id, messages)
+    proxy_llm("recap", meeting_id, messages).map(|completion| completion.content)
 }
 
-pub fn proxy_chat(meeting_id: &str, messages: &[(&str, &str)]) -> Result<String, String> {
+pub fn proxy_chat(meeting_id: &str, messages: &[(&str, &str)]) -> Result<ProxyCompletion, String> {
     proxy_llm("chat", meeting_id, messages)
 }
 
 /// Cross-meeting ask (LUM-0059): same chat pipeline server-side, but metered as
 /// `chat.cross_meeting.complete` so retrieval-heavy context is margin-visible.
-pub fn proxy_chat_cross(meeting_id: &str, messages: &[(&str, &str)]) -> Result<String, String> {
+pub fn proxy_chat_cross(
+    meeting_id: &str,
+    messages: &[(&str, &str)],
+) -> Result<ProxyCompletion, String> {
     proxy_llm("chat-cross", meeting_id, messages)
 }
 
