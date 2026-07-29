@@ -81,6 +81,14 @@ fn maybe_stop_live_for_quota(
     transcription.stop();
     crate::cloud::quota::end_live_session();
     let message = crate::cloud::quota::quota_blocked_err(&reason);
+    // Mid-session stop: the same durable carrier the kick-off refusal uses, so a
+    // window that opens (or reloads) after this point still learns that captions
+    // ended rather than showing them as running.
+    crate::ipc::transcription::set_live_caption_block(
+        meeting_id,
+        Some(reason.clone()),
+        message.clone(),
+    );
     let _ = app.emit(
         "live-captions-blocked",
         serde_json::json!({
@@ -220,6 +228,8 @@ pub async fn start_recording(
     }
 
     crate::cloud::usage::reset_live_stt_session();
+    // A new capture starts with no refusal on record (LUM-0174).
+    crate::ipc::transcription::clear_live_caption_block();
 
     // Lengthen the cloud-sync debounce before any live transcript rows enqueue so the
     // worker does not run a full Turso tick on the IPC thread pool during capture.

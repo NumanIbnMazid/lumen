@@ -3,10 +3,12 @@ import { act } from 'react';
 import { type Root, createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
+  CAPTURE_BLOCKED_LABEL,
   CAPTURE_FIRST_CAPTION_HINT,
   CAPTURE_LISTENING_LABEL,
   CAPTURE_SLOW_CAPTION_MS,
 } from '../lib/captureProgress.js';
+import { userMessageForQuotaReason } from '../lib/userFacingError.js';
 import { PulseCaptureProgress } from './PulseCaptureProgress.js';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -59,8 +61,9 @@ describe('PulseCaptureProgress (LUM-0134)', () => {
     render({ elapsedMs: 2_000 });
     const region = container?.querySelector('output');
     expect(region).not.toBeNull();
-    // <output> carries an implicit role="status" (biome useSemanticElements).
-    expect(region?.getAttribute('aria-live')).toBe('polite');
+    // <output> carries an implicit role="status" (biome useSemanticElements),
+    // so this stays navigable — its label is the queryable answer to "what is
+    // capture doing right now?".
     expect(region?.getAttribute('aria-label')).toBe(`Listening. ${CAPTURE_FIRST_CAPTION_HINT}`);
     // Motion is decoration only; the sentence above carries the state.
     expect(
@@ -113,5 +116,51 @@ describe('PulseCaptureProgress (LUM-0134)', () => {
     expect(container?.querySelector('.pulse-capture-detail')?.getAttribute('class')).toContain(
       'truncate'
     );
+  });
+});
+
+describe('PulseCaptureProgress — refused capture (LUM-0174)', () => {
+  const PLAN = userMessageForQuotaReason('subscription_inactive');
+
+  it('reports the refusal and its remedy instead of promising captions', () => {
+    render({ elapsedMs: 2_000, blockedMessage: PLAN });
+    const region = container?.querySelector('output');
+    expect(region?.getAttribute('data-kind')).toBe('blocked');
+    const text = container?.textContent ?? '';
+    expect(text).toContain(CAPTURE_BLOCKED_LABEL);
+    expect(text).toContain('lumen.app');
+    expect(text).not.toContain(CAPTURE_FIRST_CAPTION_HINT);
+  });
+
+  it('never announces on its own — CaptureAnnouncer owns the push channel', () => {
+    // LUM-0164. This row cannot be the announcer: it returns `null` while
+    // inactive, so at idle -> recording its region is inserted ALREADY holding
+    // its first message, and a live region created in the same tick as its
+    // content announces nothing. Leaving it live as well would also speak every
+    // later transition twice in one realm — once here from the truncated visual
+    // copy, once from the sentence written for speech.
+    // `<output>`'s implicit role="status" implies aria-live="polite", so
+    // silencing it needs the explicit attribute, not its absence.
+    render({ elapsedMs: 2_000, blockedMessage: PLAN });
+    expect(container?.querySelector('output')?.getAttribute('aria-live')).toBe('off');
+    render({ elapsedMs: 2_000 });
+    expect(container?.querySelector('output')?.getAttribute('aria-live')).toBe('off');
+  });
+
+  it('announces the same sentence it shows', () => {
+    render({ elapsedMs: 2_000, blockedMessage: PLAN });
+    const region = container?.querySelector('output');
+    expect(region?.getAttribute('aria-label')).toBe(`${CAPTURE_BLOCKED_LABEL}. ${PLAN}`);
+  });
+
+  it('stops the marching dots, which would contradict the words', () => {
+    render({ elapsedMs: 2_000, blockedMessage: PLAN });
+    expect(container?.querySelector('.lumen-spinner-dot')).toBeNull();
+  });
+
+  it('still fits the fixed 28px row when the reason is long', () => {
+    render({ elapsedMs: 2_000, blockedMessage: PLAN });
+    const className = container?.querySelector('output')?.getAttribute('class') ?? '';
+    expect(className.split(/\s+/)).toContain('h-7');
   });
 });

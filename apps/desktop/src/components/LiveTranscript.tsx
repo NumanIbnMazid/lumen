@@ -15,6 +15,7 @@ import { useStickySpeakerNumbering } from '../hooks/useStickySpeakerNumbering.js
 import { useTranscriptFinals, useTranscriptPartial } from '../hooks/useTranscript.js';
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import { useVoiceTagResolver, voiceTagBudgetForSurface } from '../hooks/useVoiceTags.js';
+import { liveTranscriptStatusLabel } from '../lib/liveTranscriptAnnouncer.js';
 import {
   SMOOTH_JUMP_SUPPRESS_MS,
   distanceFromBottom,
@@ -46,6 +47,7 @@ import {
   expandWindowToIncludeIndexWithHeights,
   scrollTopToCenterRowIndex,
 } from '../lib/transcriptVirtualizer.js';
+import { LiveTranscriptAnnouncer } from './LiveTranscriptAnnouncer.js';
 import { LiveTranscriptPartialLayer } from './LiveTranscriptPartialLayer.js';
 import { SessionRecoveryAction } from './SessionRecoveryAction.js';
 import { TranscriptSentenceRow, TranscriptStreamingTailRow } from './TranscriptSentenceRow.js';
@@ -1095,6 +1097,18 @@ export function LiveTranscript({
             }
       }
     >
+      {/*
+        LUM-0164 / WCAG 4.1.3. Mounted unconditionally so the region exists in
+        the accessibility tree before any content lands in it — a live region
+        created at the same moment as its first message announces nothing. It
+        renders no visible output and stays silent unless `isLive`.
+      */}
+      <LiveTranscriptAnnouncer
+        isLive={isLiveCaptionMode}
+        hasEvidence={sentenceCount > 0 || livePartialSegment != null}
+        rowCount={sentenceCount}
+      />
+
       {!compactChrome || isFollowingLiveRecording || sentenceCount > 0 ? (
         <div
           className="flex items-center justify-between border-b px-4 py-2"
@@ -1114,7 +1128,19 @@ export function LiveTranscript({
             ) : null}
           </div>
           {sentenceCount > 0 ? (
-            <span className="text-[10px] tabular-nums" style={{ color: 'var(--lumen-text-muted)' }}>
+            <span
+              className="text-[10px] tabular-nums"
+              style={{ color: 'var(--lumen-text-muted)' }}
+              /*
+               * LUM-0164. The queryable half of the live-region design: a
+               * screen-reader user's "is this still working?" is answered when
+               * they navigate here, rather than pushed on a timer. Pushing a
+               * count is the flooding failure in miniature — a 30 s heartbeat
+               * is 120 content-free announcements over an hour of meeting.
+               * `aria-label` supplies the framing the bare number lacks.
+               */
+              aria-label={liveTranscriptStatusLabel(sentenceCount, isFollowingLiveRecording)}
+            >
               {sentenceCount} {sentenceCount === 1 ? 'line' : 'lines'}
             </span>
           ) : null}

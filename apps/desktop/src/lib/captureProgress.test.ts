@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   CAPTURE_AUDIBLE_LEVEL,
+  CAPTURE_BLOCKED_LABEL,
   CAPTURE_FIRST_CAPTION_HINT,
   CAPTURE_LISTENING_LABEL,
   CAPTURE_SILENCE_HINT_MS,
@@ -11,6 +12,7 @@ import {
   type CaptureProgressInput,
   captureProgressState,
 } from './captureProgress.js';
+import { userMessageForQuotaReason } from './userFacingError.js';
 
 function state(overrides: Partial<CaptureProgressInput> = {}) {
   return captureProgressState({
@@ -123,5 +125,67 @@ describe('captureProgressState (LUM-0134)', () => {
     const panel = readFileSync(join(here, '../windows/PulseTranscriptPanel.tsx'), 'utf8');
     expect(panel).toContain(CAPTURE_LISTENING_LABEL);
     expect(panel).toContain(CAPTURE_FIRST_CAPTION_HINT);
+  });
+});
+
+describe('captureProgressState — a refused stream (LUM-0174)', () => {
+  const PLAN = userMessageForQuotaReason('subscription_inactive');
+
+  it('reports the refusal instead of any form of "captions are coming"', () => {
+    const s = state({ elapsedMs: 2_000, blockedMessage: PLAN });
+    expect(s.kind).toBe('blocked');
+    expect(s.label).toBe(CAPTURE_BLOCKED_LABEL);
+    expect(s.detail).toBe(PLAN);
+    expect(`${s.label} ${s.detail}`).not.toContain(CAPTURE_LISTENING_LABEL);
+    expect(`${s.label} ${s.detail}`).not.toContain(CAPTURE_FIRST_CAPTION_HINT);
+  });
+
+  it('outranks every other state, including captions that already landed', () => {
+    // `maybe_stop_live_for_quota` can refuse mid-session, after finals exist.
+    // "Captions are coming through" would then be false about the rest of it.
+    const cases: Partial<CaptureProgressInput>[] = [
+      { elapsedMs: 0 },
+      { elapsedMs: CAPTURE_SILENCE_HINT_MS },
+      { elapsedMs: CAPTURE_SLOW_CAPTION_MS, heardAudio: true },
+      { elapsedMs: 300_000, heardAudio: true, finalCount: 42 },
+      { status: 'paused', elapsedMs: 90_000, finalCount: 12 },
+    ];
+    for (const input of cases) {
+      expect(state({ ...input, blockedMessage: PLAN }).kind).toBe('blocked');
+    }
+  });
+
+  it('carries the same sentence to the screen and to the live region', () => {
+    // One string. A parallel announcement is how the two drift apart.
+    const s = state({ blockedMessage: PLAN });
+    expect(s.announcement).toBe(`${CAPTURE_BLOCKED_LABEL}. ${PLAN}`);
+    expect(s.announcement).toContain(s.detail);
+  });
+
+  it('names the remedy for every reason the backend can actually emit', () => {
+    // Enumerated from `cloud/quota.rs` (live_block_reason / live_continue_blocked)
+    // and the API's 402/429 bodies — not invented.
+    const reasons = [
+      'subscription_inactive',
+      'minutes_exhausted',
+      'snapshot_expired',
+      'concurrency_limit',
+      null,
+    ] as const;
+    for (const reason of reasons) {
+      const s = state({ blockedMessage: userMessageForQuotaReason(reason) });
+      expect(s.kind).toBe('blocked');
+      // Every one of these tells the user where to go next.
+      expect(s.detail).toMatch(/lumen\.app|Settings|Upgrade|Stop it first/);
+    }
+  });
+
+  it('ignores a blank message rather than showing an empty refusal', () => {
+    expect(state({ elapsedMs: 1_000, blockedMessage: '   ' }).kind).toBe('listening');
+    expect(state({ elapsedMs: 1_000, blockedMessage: null }).kind).toBe('listening');
+  });
+
+  it('still says nothing at all when no session is live', () => {
+    expect(state({ status: 'idle', blockedMessage: PLAN }).kind).toBe('inactive');
   });
 });

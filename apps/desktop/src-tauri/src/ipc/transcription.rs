@@ -25,6 +25,80 @@ fn vendor_matches(vendor: &str, expected: &str) -> bool {
     vendor.trim().eq_ignore_ascii_case(expected)
 }
 
+// ---------------------------------------------------------------------------
+// Live-caption refusal state — the answer to "why are there no captions?"
+// ---------------------------------------------------------------------------
+//
+// `live-captions-blocked` is fire-and-forget, and Tauri replays nothing to a
+// listener that registers afterwards. The frontend store that consumes it lives
+// **per webview**, so a Pulse window that reloaded, or one built by
+// `open_pulse_window`'s cold-start fallback after `start_recording` had already
+// spawned and failed the kick-off, never learns that captures were refused — and
+// its placeholder then promises captions for the rest of the meeting (LUM-0174).
+//
+// This is the queryable half. The event stays the fast path; this is the one a
+// window can ask for at any point in the session. It is deliberately *not* the
+// post-meeting `capture_failure` sidecar: that one answers "why did this
+// finished session end up with no transcript" and is written at the end of the
+// pass. This answers "what is true right now", and is gone when the process is.
+
+/// Why live captions are not running for the capture in progress.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveCaptionBlock {
+    pub meeting_id: String,
+    /// Plan reason from the `userMessageForQuotaReason` vocabulary, when the
+    /// refusal was a plan block. `None` for every other cause.
+    pub reason: Option<String>,
+    /// The `quota_blocked:{…}` envelope, or a user-ready sentence. The frontend
+    /// maps the former to plan copy and shows the latter as written.
+    pub message: String,
+}
+
+static LIVE_CAPTION_BLOCK: Mutex<Option<LiveCaptionBlock>> = Mutex::new(None);
+
+/// What Pulse says when the kick-off failed for a reason that is not a plan
+/// block. Deliberately fixed rather than the raw error: those carry endpoint
+/// URLs and vendor wording, and this string has to be safe to put on screen and
+/// read aloud. The raw error still goes to the log and to `transcription-error`.
+/// It names the remedy that actually exists — LUM-0151's recovery affordance.
+const LIVE_CAPTIONS_UNAVAILABLE_MESSAGE: &str =
+    "Live captions could not start, so this session is recording audio only. Your audio is safe \
+     on this device — you can transcribe it from the saved recording after you stop.";
+
+pub(crate) fn set_live_caption_block(meeting_id: &str, reason: Option<String>, message: String) {
+    if let Ok(mut guard) = LIVE_CAPTION_BLOCK.lock() {
+        *guard = Some(LiveCaptionBlock {
+            meeting_id: meeting_id.to_string(),
+            reason,
+            message,
+        });
+    }
+}
+
+/// Forget the refusal. Called when a kick-off succeeds and when a new capture
+/// starts, so a previous session's reason can never colour the current one.
+pub(crate) fn clear_live_caption_block() {
+    if let Ok(mut guard) = LIVE_CAPTION_BLOCK.lock() {
+        *guard = None;
+    }
+}
+
+/// The refusal for the capture that is running right now, or `None`.
+///
+/// Keyed against the live `RecordingHandle` rather than against whatever was
+/// stored last: a stale entry from an earlier meeting must read as "no block",
+/// not as a block on this one.
+#[tauri::command]
+pub fn get_live_captions_block(audio: State<'_, Arc<RecordingHandle>>) -> Option<LiveCaptionBlock> {
+    let active = audio.active_meeting_id()?;
+    let guard = LIVE_CAPTION_BLOCK.lock().ok()?;
+    guard
+        .as_ref()
+        .filter(|block| block.meeting_id == active)
+        .cloned()
+}
+
 fn emit_live_captions_kickoff_failure(app: &tauri::AppHandle, meeting_id: &str, err: String) {
     if crate::cloud::quota::is_quota_blocked_err(&err) {
         let reason = crate::cloud::quota::parse_quota_blocked(&err);
@@ -32,6 +106,7 @@ fn emit_live_captions_kickoff_failure(app: &tauri::AppHandle, meeting_id: &str, 
             "[recording] live captions blocked: {}",
             reason.as_deref().unwrap_or("plan_limit")
         );
+        set_live_caption_block(meeting_id, reason.clone(), err.clone());
         let _ = app.emit(
             "live-captions-blocked",
             serde_json::json!({
@@ -42,6 +117,24 @@ fn emit_live_captions_kickoff_failure(app: &tauri::AppHandle, meeting_id: &str, 
         );
     } else {
         log::warn!("[recording] Speechmatics kick-off failed: {err}");
+        // Previously this class ended here: `transcription-error` is rendered by
+        // Pulse only behind the collapsed-by-default `Details` disclosure, so a
+        // dead API or a missing sign-in produced a recording with no captions and
+        // no visible explanation at all. Give it the same always-visible carrier
+        // the plan block has.
+        set_live_caption_block(
+            meeting_id,
+            None,
+            LIVE_CAPTIONS_UNAVAILABLE_MESSAGE.to_string(),
+        );
+        let _ = app.emit(
+            "live-captions-blocked",
+            serde_json::json!({
+                "meetingId": meeting_id,
+                "reason": serde_json::Value::Null,
+                "message": LIVE_CAPTIONS_UNAVAILABLE_MESSAGE,
+            }),
+        );
         let _ = app.emit("transcription-error", err);
     }
 }
@@ -532,6 +625,9 @@ fn run_kickoff_with_retry(
             };
             match result {
                 Ok(Some(())) => {
+                    // A later attempt succeeding retires an earlier attempt's
+                    // refusal — leaving it set would be its own dishonesty.
+                    clear_live_caption_block();
                     if announced.get() {
                         emit_kickoff_state(
                             &app,

@@ -336,8 +336,8 @@ export function RecapTemplatePicker({
               No templates match.
             </div>
           ) : (
-            // biome-ignore lint/a11y/useSemanticElements: This is the WAI-ARIA combobox popup; a native select cannot provide search, grouped descriptions, or active-descendant navigation.
             <div
+              // biome-ignore lint/a11y/useSemanticElements: This WAI-ARIA combobox popup needs search, grouped descriptions, and active-descendant navigation that a native select cannot provide.
               role="listbox"
               tabIndex={-1}
               id={listboxId}
