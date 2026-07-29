@@ -1,4 +1,5 @@
 mode: agentic
+watchdog: on
 
 # AI session mode switch — read by every tool at session start (routed via
 # AGENTS.md / CLAUDE.md / .cursor rules). Owner-editable; takes effect at the
@@ -13,5 +14,12 @@ mode: agentic
 #            manifests/ceilings) applies only when the owner explicitly asks
 #            for an autonomous run.
 #
-# Switch: change the first line to "mode: regular" (or back to
-# "mode: agentic").
+# watchdog: controls unattended-run supervision (AGENTIC-WORKFLOW.md §9).
+#   on   (default) every unattended (M2) run must be launched under
+#        scripts/agents/resume-watchdog.sh so usage-limit cuts auto-resume.
+#        new-run.sh prints the exact launch command.
+#   off  owner accepts that unattended runs stop at usage limits and wait
+#        for a manual restart. Checkpointing stays mandatory either way.
+#
+# Switch: edit the lines above ("mode: regular", "watchdog: off"). Agents
+# never edit this file.

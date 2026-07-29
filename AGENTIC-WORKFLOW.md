@@ -85,12 +85,12 @@ cadence, and escalation.
 | | M0 Interactive | M1 Supervised autonomous | M2 Unattended long-run |
 |---|---|---|---|
 | Owner | present, replies in minutes | reachable, replies in hours | away (overnight / days) |
-| Clarifying questions | ask freely (≤3 at a time) | ask, keep working on parallel safe work | **never wait** — assume conservatively, record assumption |
+| Clarifying questions | ask freely (≤3 at a time) | ask, keep working on parallel safe work | **never wait** — assume / take decision conservatively chosing proper skill (if not risky and reasonable), record assumption / decision |
 | Checkpoint cadence | at phase ends | after each work unit | after each work unit **and** ≥ every 30 min |
 | Budget ceiling | session judgment | declared up front | **mandatory** manifest ceiling (Section 7) |
 | Subagent fan-out | as needed | ≤ 6 concurrent | ≤ 10 concurrent, stop spawning at 80% budget |
 | Owner attention | just ask | ATTENTION file + ticket | ATTENTION file + ticket + issue comment (Section 10) |
-| Watchdog | no | optional | **required** (Section 9) |
+| Watchdog | no | optional | **required while `.agent-mode` says `watchdog: on` (the default)**; `watchdog: off` is the owner's opt-out (Section 9) |
 
 Mode M2 exists because the failure profile changes when nobody is watching:
 questions become deadlocks, small errors compound for hours, and usage
@@ -101,56 +101,17 @@ degrades gracefully to the simpler modes.
 
 ## 4. Prompt Refinement Protocol (PRP)
 
-The owner may hand any tool a one-line, novice, or ambiguous prompt. **Never
-feed a raw underspecified prompt into expensive work.** Refine first — the
-refinement costs a few hundred tokens and routinely saves six figures of
-tokens in misdirected implementation.
+Canonical home: **`.rules/prompt-refinement.mdc`** (always-apply, part of
+the required reading order). Summary of the contract, not a copy:
 
-### 4.1 Classify
-
-- **Trivial** (single file, obvious intent, reversible): just do it.
-- **Conversational** (question, thinking out loud): answer; do not build.
-- **Everything else**: run the pipeline below before implementation.
-
-### 4.2 Refinement pipeline
-
-1. **Detect intent** — feature / bug fix / refactor / research / testing /
-   review / docs / infra / design.
-2. **Detect context from the repo, not the owner** — tech stack, existing
-   patterns, related tickets, prior briefs in `briefs/`. Only ask the owner
-   what the repository genuinely cannot answer.
-3. **Find the gaps** — scope boundaries, acceptance criteria, verification
-   method, security/privacy impact, performance constraints.
-4. **Rewrite the prompt** into the structured form below.
-5. **Confirm or proceed:**
-   - M0/M1: show the rewritten prompt; one confirmation, then execute.
-   - M2: choose the most conservative reading, write the rewritten prompt
-     and every assumption into the ticket and run journal, then execute.
-     A wrong-but-recorded assumption is recoverable; an invisible one is not.
-
-### 4.3 Structured prompt form
-
-```
-GOAL: <one sentence, user-visible outcome>
-CONTEXT: <repo facts: stack, files, patterns, related tickets/briefs>
-SCOPE: <what will change; explicit out-of-scope list>
-ACCEPTANCE: <observable criteria; how "done" is measured>
-VERIFICATION: <exact commands / manual checks that must pass>
-BUDGET: <mode, model routing, token/cost ceiling, time ceiling>
-ASSUMPTIONS: <anything decided without the owner, flagged for review>
-```
-
-### 4.4 Worked example
-
-Owner prompt: *"make the transcript export better"*
-
-Refined (M2, recorded in ticket): GOAL: exported transcripts open cleanly in
-Word and preserve speaker labels. CONTEXT: export code in
-`apps/desktop/src/lib/export/`, formats in brief 0021. SCOPE: DOCX + SRT
-label fidelity; out of scope: new formats, styling redesign. ACCEPTANCE:
-existing export tests pass plus new fixture with 3 speakers round-trips.
-VERIFICATION: `pnpm test -- export`. BUDGET: M2 defaults. ASSUMPTIONS:
-"better" = correctness, not aesthetics — flagged for owner review.
+- Classify every incoming prompt: trivial → do it; conversational →
+  answer; everything else → refine before implementation.
+- Refine from the repository first (intent, context, gaps), rewrite into
+  the structured GOAL/CONTEXT/SCOPE/ACCEPTANCE/VERIFICATION/BUDGET/
+  ASSUMPTIONS form, then confirm with the owner (M0/M1) or proceed on the
+  most conservative recorded reading (M2).
+- In M2 every assumption lands in the ticket and run journal — a
+  wrong-but-recorded assumption is recoverable; an invisible one is not.
 
 ---
 
@@ -220,7 +181,44 @@ failure modes; most work is T0/T1.
 - Complexity tiers set pipeline depth: trivial units skip research/review;
   large units get plan + independent review.
 
-### 6.4 What we deliberately do not use
+### 6.4 Organizational delegation model (own the task from the root)
+
+Think of any T1–T3 effort as a small company built for one ticket. The
+mapping is real, but every role exists only because it produces a distinct
+work product:
+
+| Org role | Here | Work product |
+|---|---|---|
+| CEO / board | **The owner.** Sets goals, budgets, and every gated decision. Nothing outranks them. | prompts, approvals, decisions |
+| Engineering lead (CTO/PM) | **The parent/orchestrator agent.** Owns the ticket root-level, end to end: refines the prompt, plans, staffs the roles below, integrates results, reports to the owner. Exactly one accountable parent per run. | plan, checkpoint, status reports, final integration |
+| Researcher | read-only exploration agents | findings file with citations to code/docs |
+| Staff engineer | implementer agents, one per work unit/worktree | branch + passing gate |
+| UI/UX | design-lens agents on UI work (theming rule is their gate) | reviewed surfaces in both themes |
+| QA / tester | verification agents | executed test/gate evidence |
+| Review board | independent reviewer agents — never the author (§5); multiple lenses (correctness, security, spec) for risky work | written verdicts |
+| Operations | the process machinery itself: guards, checkpoints, watchdog | green guards, live run state |
+| Finance | the budget ledger and ceilings (§7) | `budget.jsonl`, wind-down at 80% |
+
+Rules that keep the org honest:
+
+- **Delegate work products, not meetings.** A child agent returns an
+  artifact (plan, diff, findings, verdict) written to a file. "Discussion"
+  between agents is artifact exchange — no simulated standups, debates, or
+  chat theater; that burns budget and produces nothing reviewable.
+- **Decisions flow on evidence.** Disagreement between agents is resolved
+  by tests, measurements, or spec text; if evidence cannot settle it, it is
+  an owner decision (A1), not a vote among models.
+- **Report up the same chain.** Workers report to the orchestrator via
+  files; the orchestrator reports to the owner via ticket/journal/PR — the
+  only "executive summary" that exists.
+- **Hierarchy stays flat: depth ≤ 2** (orchestrator → workers). Middle
+  management multiplies cost and context loss without adding a work
+  product.
+- **No department without a deliverable.** Roles like finance and
+  operations exist here as machinery (ledger, guards), not as staffed
+  agents; never spawn an agent whose only output is commentary.
+
+### 6.5 What we deliberately do not use
 
 Swarm frameworks with consensus protocols, trust scoring, and hundred-agent
 topologies (e.g., ruflo/claude-flow). An independent audit found most of
@@ -352,6 +350,14 @@ names a reset time (e.g., "limit reached · resets 3pm"). Auto-resume is a
 **watchdog process outside the agent** — the agent cannot reschedule itself
 once it can no longer run.
 
+**Who controls the watchdog:** the `watchdog:` line in root `.agent-mode`.
+`on` (the default) means launching an unattended run *without* the watchdog
+is a process violation — whoever starts an M2 run starts it through
+`scripts/agents/resume-watchdog.sh` (`new-run.sh` prints the exact
+command). `off` is the owner's explicit opt-out: runs still checkpoint, but
+a usage cut waits for a human restart. Agents read the switch, never flip
+it.
+
 `scripts/agents/resume-watchdog.sh` implements the standard pattern:
 
 1. Launch or wrap the run; capture output to the run directory.
@@ -446,7 +452,8 @@ Any tool may start, and any tool may resume, any run — because state is
 plain files (Section 8) and rules are discovered from disk (Section 2).
 Per-tool duties:
 
-- **Claude Code** — reads `CLAUDE.md`. Honors skill discovery per PROCESS
+- **Claude Code** — reads `CLAUDE.md`. Honors capability discovery (skills,
+  specialized agents, commands) per PROCESS
   §4. Must strip its default co-author/attribution trailers (Golden rule 3).
 - **Cursor** — reads `.cursor/rules/` + `AGENTS.md`. Subagent definitions
   under `.cursor/agents/` must not embed policy; they link here. Do not

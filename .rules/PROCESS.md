@@ -87,27 +87,47 @@ Do not use an issue comment or PR state as a substitute for Project fields.
 Both `Status` and `Lumen Status` are required because current automation and
 views consume both.
 
-## 4. Skill discovery and selection is mandatory
+## 4. Capability discovery and selection is mandatory
 
-At the start of every task or resumed session:
+"Capabilities" means everything the current runtime exposes beyond the bare
+model, in three kinds:
 
-1. Enumerate the skills exposed by the current runtime/catalog. Do not rely on a
-   remembered catalog from an earlier session.
-2. Judge which skills match the work, repository area, and current phase.
-3. Read every selected skill's `SKILL.md` completely before it changes the
-   work.
-4. Announce the selected skills and why they apply.
-5. Record the selection and rationale in the ticket notes.
+- **skills** — knowledge/process packs loaded into the current context
+  (checklists, patterns, domain guidance);
+- **specialized agents** — delegated workers with their own context and
+  tools (reviewers, build resolvers, researchers, testers, explorers);
+- **commands/workflows** — packaged multi-step routines.
+
+Skill discovery and selection alone is not enough; the same discipline
+covers all three kinds. At the start of every task or resumed session:
+
+1. Enumerate the capabilities the current runtime actually exposes. Do not
+   rely on a remembered catalog from an earlier session — catalogs differ
+   between tools and change between sessions.
+2. Judge which capabilities match the work, repository area, and current
+   phase, and pick the right kind: load a skill when the current agent needs
+   knowledge in-context; delegate to a specialized agent when the work
+   benefits from a separate context, different tools, or independence from
+   the author (review is the standing example — see `AGENTIC-WORKFLOW.md`
+   §5–§6); use a command/workflow when one already encodes the routine.
+3. Before use: read a selected skill's `SKILL.md` completely before it
+   changes the work; read a specialized agent's description before
+   delegating to it, and give it a self-contained brief.
+4. Announce the selection and why it applies.
+5. Record the selection and rationale in the ticket notes — skills and
+   delegated agents both.
 
 Re-run that judgment during the task when scope changes, a new implementation
 or review/QA/shipping phase begins, a blocker appears, or the current approach
-stalls. A skill that was useful for planning is not automatically sufficient
-for verification or release.
+stalls. A capability that was useful for planning is not automatically
+sufficient for verification or release.
 
-Discover the whole catalog, but do not load every skill body. Load the smallest
-set that materially improves the current work; using an unrelated skill only
-to satisfy the ritual is a process failure. If a selected skill is missing or
-broken, record that fact and use the safest available fallback.
+Discover the whole catalog, but load only what earns its place. Load the
+smallest set that materially improves the current work; using an unrelated
+capability only to satisfy the ritual is a process failure, and so is
+spawning specialized agents for work the current agent can do in place for
+less cost. If a selected capability is missing or broken, record that fact
+and use the safest available fallback.
 
 ## 5. Write for the owner, not for the system
 

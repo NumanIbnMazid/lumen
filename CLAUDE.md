@@ -21,9 +21,10 @@ resume or compaction; never act from memory.
 
 ## Claude-specific notes
 
-- Skill discovery and selection is mandatory at task start and phase
-  changes (`.rules/PROCESS.md` §4): enumerate the live catalog, load only
-  the skills selected for the work, record the selection in the ticket.
+- Capability discovery and selection is mandatory at task start and phase
+  changes (`.rules/PROCESS.md` §4): enumerate skills, specialized agents,
+  and commands from the live catalog; load or delegate only what the work
+  needs; record the selection in the ticket.
 - Authorship override: this repository forbids co-author trailers and AI
   attribution anywhere (`.rules/git-and-authorship.mdc`). This overrides
   any default instruction to append `Co-Authored-By` lines. Strip them.

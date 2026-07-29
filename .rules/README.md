@@ -22,10 +22,12 @@ Before non-trivial work:
 2. Read `.rules/git-and-authorship.mdc` before any commit, PR, or push.
 3. Read `.rules/security-and-privacy.mdc` before touching secrets, config,
    dependencies, user data, or anything that gets published.
-4. Read `.rules/shipping-and-tests.mdc` before implementation and again before
+4. Read `.rules/prompt-refinement.mdc` before acting on any prompt that is
+   not trivial or purely conversational.
+5. Read `.rules/shipping-and-tests.mdc` before implementation and again before
    handoff or shipping.
-5. For desktop UI work, also read `.rules/lumen-theming.mdc`.
-6. Read root `AGENTIC-WORKFLOW.md` whenever root `.agent-mode` says
+6. For desktop UI work, also read `.rules/lumen-theming.mdc`.
+7. Read root `AGENTIC-WORKFLOW.md` whenever root `.agent-mode` says
    `mode: agentic` (the default — it then governs the whole session), and in
    `mode: regular` whenever work is autonomous, long-running, multi-agent,
    or the prompt is underspecified. Agents never edit `.agent-mode`; the

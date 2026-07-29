@@ -15,9 +15,10 @@ Read and follow these files before non-trivial work:
 1. `.rules/PROCESS.md`
 2. `.rules/git-and-authorship.mdc`
 3. `.rules/security-and-privacy.mdc`
-4. `.rules/shipping-and-tests.mdc`
-5. `.rules/lumen-theming.mdc` for desktop UI work
-6. `AGENTIC-WORKFLOW.md` (repo root) for autonomous, long-running,
+4. `.rules/prompt-refinement.mdc`
+5. `.rules/shipping-and-tests.mdc`
+6. `.rules/lumen-theming.mdc` for desktop UI work
+7. `AGENTIC-WORKFLOW.md` (repo root) for autonomous, long-running,
    multi-agent, or underspecified-prompt work
 
 The `.rules/` directory is canonical. Keep this file as a short discovery

@@ -113,6 +113,26 @@ Three loose ends after the LUM-0181/LUM-0182 rules-and-agents work:
 
 ## Notes
 
+- **2026-07-30 — Owner review round 2 (in session):**
+  - Prompt refinement moved from `AGENTIC-WORKFLOW.md` §4 into
+    `.rules/prompt-refinement.mdc` (always-apply, guard-enforced); the
+    manual keeps a summary pointer so section numbering stays stable.
+  - `PROCESS.md` §4 rewritten from "skill discovery" to **capability
+    discovery**: one selection discipline across skills, specialized
+    agents, and commands/workflows, with guidance on which kind fits which
+    situation. Guard fragment updated to match.
+  - Watchdog governance made explicit: `.agent-mode` gains `watchdog: on`
+    (default) / `off`; `on` makes launching an unattended run outside
+    `resume-watchdog.sh` a process violation; `new-run.sh` reads the switch
+    and prints the required launch command. Owner-only toggle.
+  - Owner's organization idea adopted as `AGENTIC-WORKFLOW.md` §6.4
+    "Organizational delegation model": owner=CEO, orchestrator=engineering
+    lead owning the task from the root, staffed specialist roles mapped to
+    real work products; bounded by artifact-only communication, evidence
+    over debate, depth ≤ 2, and no department without a deliverable —
+    simulated meetings/role theater explicitly rejected (aligned with the
+    ruflo audit findings from LUM-0182 research).
+
 - **2026-07-30 — Rule-review findings (researched criteria: imperative and
   concrete, one concern per file, every "never" paired with a safe
   alternative, nothing that tooling already enforces, no stale

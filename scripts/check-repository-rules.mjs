@@ -13,7 +13,7 @@ const REQUIRED = [
     [
       'Status',
       'Lumen Status',
-      'Skill discovery and selection',
+      'Capability discovery and selection',
       'read the Project item back',
       'both active and archived items',
       'Write for the owner, not for the system',
@@ -28,7 +28,11 @@ const REQUIRED = [
     '.rules/security-and-privacy.mdc',
     ['alwaysApply: true', 'Never commit secrets', 'fail closed'],
   ],
-  ['.agent-mode', ['mode:']],
+  [
+    '.rules/prompt-refinement.mdc',
+    ['alwaysApply: true', 'Structured prompt form', 'ASSUMPTIONS'],
+  ],
+  ['.agent-mode', ['mode:', 'watchdog:']],
   ['AGENTIC-WORKFLOW.md', ['.agent-mode', 'Prompt Refinement Protocol', 'checkpoint.md']],
   ['docs/project/PROCESS.md', ['../../.rules/PROCESS.md', 'compatibility entrypoint']],
   [

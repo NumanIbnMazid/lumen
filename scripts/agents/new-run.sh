@@ -93,5 +93,11 @@ EOF
 : > "$DIR/budget.jsonl"
 
 echo "created $DIR"
-echo "start unattended with:"
-echo "  scripts/agents/resume-watchdog.sh reports/agent-runs/$RUN_ID \"<initial prompt>\""
+WD="$(grep -E '^watchdog:' "$ROOT/.agent-mode" 2>/dev/null | awk '{print $2}')"
+if [ "${WD:-on}" = "off" ]; then
+  echo "watchdog is OFF in .agent-mode (owner opt-out) — unattended runs"
+  echo "will stop at usage limits and wait for a manual restart."
+else
+  echo "watchdog is ON (.agent-mode) — unattended (M2) runs MUST start via:"
+  echo "  scripts/agents/resume-watchdog.sh reports/agent-runs/$RUN_ID \"<initial prompt>\""
+fi
