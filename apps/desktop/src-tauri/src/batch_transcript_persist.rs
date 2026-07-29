@@ -194,6 +194,7 @@ pub fn persist_batch_segments_replace_live(
             text,
             language: lang,
             confidence: None,
+            lexical_evidence: Vec::new(),
             speaker_id: spk,
             speaker_update_reason: sp_reason,
             created_at: Some(now),
@@ -216,6 +217,9 @@ pub fn persist_batch_segments_replace_live(
             source: "speechmatics_batch".to_string(),
             asr_duration_ms: Some(max_end_ms),
             language: first_lang,
+            confidence_kind: None,
+            lexical_evidence_score_kind: None,
+            stream_evidence: None,
         },
     };
 

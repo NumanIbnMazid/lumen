@@ -1251,26 +1251,53 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
         let profile_id = vpid.clone();
         let db_read = db.clone();
         let egress = voiceprint_egress_scope.clone();
-        let snapshot = tokio::task::spawn_blocking(move || {
-            db_read.voice_profile_row_for_cloud_push(&profile_id, egress.as_deref())
+        // LUM-0155: `voice_profile.name` is a display name — for a third-party
+        // profile, another person's name. It used to push unconditionally on
+        // this (primary, always-on) plane while the identical datum was scoped
+        // on the postgres shadow plane twenty lines below. Both planes now ask
+        // the same gate.
+        let decision = tokio::task::spawn_blocking(move || {
+            db_read.voice_profile_push_decision(&profile_id, egress.as_deref())
         })
         .await
         .map_err(|e| format!("voice_profile read join: {e}"))?
         .map_err(|e| format!("voice_profile read: {e}"))?;
 
-        let Some(snap) = snapshot else {
-            let dbf = db.clone();
-            let key = vec![(voice_profile_table.to_string(), vpid)];
-            tokio::task::spawn_blocking(move || {
-                dbf.sync_revert_in_flight_to_pending_push(&key, "voice_profile row missing locally")
-            })
-            .await
-            .map_err(|e| format!("revert missing join: {e}"))?
-            .map_err(|e| format!("revert missing: {e}"))?;
-            continue;
+        let (snap, tombstone_only) = match decision {
+            crate::db::VoiceProfilePushDecision::Allowed(row) => (*row, false),
+            crate::db::VoiceProfilePushDecision::TombstoneOnly(row) => (*row, true),
+            crate::db::VoiceProfilePushDecision::Suppressed => {
+                // Withheld by consent, not a failure. ACK so the row leaves the
+                // queue permanently instead of being retried every tick.
+                log::debug!(
+                    "[voiceprint] voice_profile {vpid} withheld: display name outside the \
+                     consented egress scope"
+                );
+                succeeded.push((voice_profile_table.to_string(), vpid));
+                continue;
+            }
+            crate::db::VoiceProfilePushDecision::Missing => {
+                let dbf = db.clone();
+                let key = vec![(voice_profile_table.to_string(), vpid)];
+                tokio::task::spawn_blocking(move || {
+                    dbf.sync_revert_in_flight_to_pending_push(
+                        &key,
+                        "voice_profile row missing locally",
+                    )
+                })
+                .await
+                .map_err(|e| format!("revert missing join: {e}"))?
+                .map_err(|e| format!("revert missing: {e}"))?;
+                continue;
+            }
         };
 
-        match super::turso::upsert_voice_profile_remote(&remote_conn, &snap).await {
+        let push_result = if tombstone_only {
+            super::turso::tombstone_voice_profile_remote(&remote_conn, &snap).await
+        } else {
+            super::turso::upsert_voice_profile_remote(&remote_conn, &snap).await
+        };
+        match push_result {
             Ok(super::UpsertOutcome::Applied) => {
                 // LUM-0078: the sealed voiceprint envelope is written by a
                 // SEPARATE deliberate statement, only for the egress-scope
@@ -1313,8 +1340,15 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
                         base_revision: 0,
                     };
                     let profile_id = snap.id.clone();
+                    // LUM-0145: the shadow plane pushed display names with no
+                    // consent scoping at all. Reuse this tick's biometric egress
+                    // scope so a third party's name cannot reach the Postgres
+                    // plane either.
+                    let ns_scope = crate::cloud::sync::NamedSpeakerEgressScope::from_egress_scope(
+                        voiceprint_egress_scope.clone(),
+                    );
                     let shadow = tokio::task::spawn_blocking(move || {
-                        crate::cloud::sync::push_named_speakers_lww(&[write])
+                        crate::cloud::sync::push_named_speakers_lww(&[write], &ns_scope)
                     })
                     .await;
                     match shadow {
@@ -1411,26 +1445,42 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
     for vii_id in voice_profile_identifier_ids {
         let ident_id = vii_id.clone();
         let db_read = db.clone();
-        let snapshot = tokio::task::spawn_blocking(move || {
-            db_read.voice_profile_identifier_row_for_cloud_push(&ident_id)
+        // LUM-0145: identifiers are vendor speaker prints (voice-derived, and
+        // covering third parties). They ride the SAME egress scope as the sealed
+        // embedding — resolved once above — instead of pushing unscoped.
+        let egress = voiceprint_egress_scope.clone();
+        let decision = tokio::task::spawn_blocking(move || {
+            db_read.voice_profile_identifier_row_for_cloud_push(&ident_id, egress.as_deref())
         })
         .await
         .map_err(|e| format!("voice_profile_identifier read join: {e}"))?
         .map_err(|e| format!("voice_profile_identifier read: {e}"))?;
 
-        let Some(snap) = snapshot else {
-            let dbf = db.clone();
-            let key = vec![(voice_profile_identifier_table.to_string(), vii_id)];
-            tokio::task::spawn_blocking(move || {
-                dbf.sync_revert_in_flight_to_pending_push(
-                    &key,
-                    "voice_profile_identifier row missing locally",
-                )
-            })
-            .await
-            .map_err(|e| format!("revert missing join: {e}"))?
-            .map_err(|e| format!("revert missing: {e}"))?;
-            continue;
+        let snap = match decision {
+            crate::db::IdentifierPushDecision::Allowed(row) => *row,
+            crate::db::IdentifierPushDecision::Suppressed => {
+                // Withheld by consent, not a failure. ACK so the row leaves the
+                // queue permanently instead of being retried every tick.
+                log::debug!(
+                    "[voiceprint] identifier {vii_id} withheld: outside consented egress scope"
+                );
+                succeeded.push((voice_profile_identifier_table.to_string(), vii_id));
+                continue;
+            }
+            crate::db::IdentifierPushDecision::Missing => {
+                let dbf = db.clone();
+                let key = vec![(voice_profile_identifier_table.to_string(), vii_id)];
+                tokio::task::spawn_blocking(move || {
+                    dbf.sync_revert_in_flight_to_pending_push(
+                        &key,
+                        "voice_profile_identifier row missing locally",
+                    )
+                })
+                .await
+                .map_err(|e| format!("revert missing join: {e}"))?
+                .map_err(|e| format!("revert missing: {e}"))?;
+                continue;
+            }
         };
 
         if failed_voice_profile_ids.contains(&snap.voice_profile_id) {

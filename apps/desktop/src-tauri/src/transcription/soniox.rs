@@ -37,8 +37,9 @@ use tokio_tungstenite::{
 };
 
 use super::live_common::{
-    emit_nonblocking, pcm16le_bytes, reconnect_backoff_ms, wall_clock_ms, PartialEvent,
-    SegmentEvent, SAFETY_WAKE_MS,
+    emit_nonblocking, pcm16le_bytes, reconnect_backoff_ms, samples_to_ms, should_shed_uplink,
+    uplink_ring_cap_seconds, uplink_ring_ceiling_seconds, wall_clock_ms, BacklogWarningGate,
+    PartialEvent, SegmentEvent, UplinkDrainMeter, SAFETY_WAKE_MS, UPLINK_SHED_KEEP_FRACTION,
 };
 use crate::{
     audio::AudioRingBuffer,
@@ -65,7 +66,48 @@ const FINALIZE_TOKEN: &str = "<fin>";
 const SONIOX_UPLINK_BATCH_MS: u64 = 100;
 /// The measured stop-time `<fin>` has ranged from sub-second to about 11 s.
 /// Keep this bounded so stopping a meeting can never reproduce a 44 s hang.
+///
+/// This budget is for the **acknowledgement only**. It used to be armed the
+/// instant stop was pressed, concurrently with `flush_and_finalize` still
+/// pushing the ring — so a 35 s backlog could not possibly drain inside a 15 s
+/// deadline. That is arithmetic, not tuning, and it is why sessions committed
+/// nothing at all. The deadline now starts when the finalize control has
+/// actually been sent; see `FINALIZE_SENT`/`stop_flush_budget`.
 const FINAL_DRAIN_MS: u64 = 15_000;
+/// Ceiling on the stop-time ring flush, sized from the residual backlog rather
+/// than fixed. The uplink can only shift audio at roughly realtime, so a flush
+/// budget is `backlog / observed_rate` plus slack; this caps the pathological
+/// case where the socket has stopped accepting entirely.
+const MAX_STOP_FLUSH_MS: u64 = 10_000;
+/// Slack added on top of `backlog / 1.0x` when sizing the flush budget.
+const STOP_FLUSH_SLACK_MS: u64 = 1_500;
+
+/// Worst-case wall time this backend can hold the exclusive streamer slot after
+/// Stop, before `stop_and_join` clears `active_backend`.
+///
+/// The flush and the `<fin>` barrier are **sequential** (the barrier is armed by
+/// `flush_and_finalize` on its way out), so the worst case is their sum — not
+/// the max, and not `FINAL_DRAIN_MS` alone. Exported because
+/// `ipc::transcription` must size its kick-off retry budget against this; when
+/// the two were maintained independently they drifted 200 ms apart and
+/// reintroduced the retry trap. Anything that changes the stop path must change
+/// this constant.
+pub(crate) const WORST_CASE_STOP_HOLD_MS: u64 =
+    MAX_STOP_FLUSH_MS + FINAL_DRAIN_MS + DRAIN_RECV_MARGIN_MS;
+
+/// Extra time the receiver waits past `FINAL_DRAIN_MS` before abandoning the
+/// `<fin>` acknowledgement.
+pub(crate) const DRAIN_RECV_MARGIN_MS: u64 = 250;
+/// Emit the uplink throughput reading at most this often.
+const DRAIN_REPORT_INTERVAL: Duration = Duration::from_secs(10);
+/// Below this sustained drain rate the uplink cannot keep up with capture, so
+/// any backlog is permanent rather than transient. Realtime is 1.0.
+const STARVED_DRAIN_RATE: f64 = 0.95;
+/// Audio frames sent per wake before the loop re-observes the ring. 10 × 100 ms
+/// = 1 s of audio, so the ring bound is re-evaluated at least once per second of
+/// delivered audio even when the socket is slow. Without this the loop drains
+/// the whole backlog in one pass and cannot notice the ring growing behind it.
+const MAX_FRAMES_PER_WAKE: usize = 10;
 /// Soniox can stream many already-final tokens before it emits an endpoint
 /// sentinel. Waiting for the endpoint means live captions and speaker jobs lag
 /// for the whole utterance. Flush finalized runs once they are long enough to
@@ -102,9 +144,9 @@ impl SonioxStreamer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn run(
+    pub fn run<R: tauri::Runtime>(
         self,
-        app: tauri::AppHandle,
+        app: tauri::AppHandle<R>,
         meeting_id: String,
         ring: Arc<AudioRingBuffer>,
         native_rate: u32,
@@ -366,26 +408,82 @@ async fn stream_once<R: tauri::Runtime>(
         .await
         .map_err(|e| format!("soniox config send: {e}"))?;
 
-    let stop_for_recv = stop_signal.clone();
+    // The `<fin>` barrier must start when the finalize control is actually on
+    // the wire — NOT when Stop is pressed. Arming it at Stop ran the deadline
+    // concurrently with the ring flush, so any backlog larger than the deadline
+    // could never drain in time (LUM-0090: 35 s backlog vs 15 s deadline).
+    let (finalize_sent_tx, finalize_sent_rx) = tokio::sync::watch::channel(false);
     let mut recv = tokio::spawn(receive_loop(
         ws_rx,
         app.clone(),
         meeting_id.clone(),
         live_buffer.clone(),
-        stop_for_recv,
+        finalize_sent_rx,
     ));
 
-    let send = send_audio_loop(ws_tx, ring, native_rate, uplink, stop_signal.clone());
+    let send = send_audio_loop(
+        ws_tx,
+        ring,
+        native_rate,
+        uplink,
+        live_buffer.clone(),
+        finalize_sent_tx,
+        stop_signal.clone(),
+    );
     tokio::pin!(send);
+
+    // HARD, UNCONDITIONAL bound on the whole session — not just on the stop
+    // flush. `flush_and_finalize` is wrapped in a timeout, but that only covers
+    // a socket that wedges *after* Stop was observed. The identical wedge one
+    // statement earlier is not covered and is not reachable from inside either
+    // loop: if `send_audio_loop`'s `feed`/`flush` pends (peer stopped reading ⇒
+    // zero TCP window ⇒ indefinite write), the loop never reaches its
+    // `stop_signal` check, so `flush_and_finalize` — and its timeout — is never
+    // entered, `finalize_sent` is never armed, and `receive_loop` stays in its
+    // untimed `drain_deadline == None` arm awaiting a peer that says nothing.
+    // NEITHER arm below can then complete: `stop_and_join` blocks on `h.join()`
+    // for the life of the process, `active_backend` is never cleared, and every
+    // later recording is refused. That is the exact user-visible signature of
+    // the 2026-07-28 incident ("recording works, captions never come back").
+    //
+    // This arm also turns `WORST_CASE_STOP_HOLD_MS` from an arithmetic claim
+    // into an enforced bound. `ipc::transcription::KICKOFF_RETRY_BUDGET_MS` is
+    // derived from that constant, so before this existed the derivation rested
+    // on nothing the runtime actually guaranteed.
+    let mut hard_stop_watch = stop_signal.clone();
+    let hard_stop = async move {
+        loop {
+            let stopped = *hard_stop_watch.borrow();
+            if stopped {
+                break;
+            }
+            if hard_stop_watch.changed().await.is_err() {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(WORST_CASE_STOP_HOLD_MS)).await;
+    };
+    tokio::pin!(hard_stop);
 
     tokio::select! {
         send_res = &mut send => {
             // At Stop, retain the receiver until Soniox acknowledges the
             // explicit finalization barrier or the bounded drain expires.
-            let _ =
-                tokio::time::timeout(Duration::from_millis(FINAL_DRAIN_MS + 250), &mut recv).await;
+            if tokio::time::timeout(Duration::from_millis(FINAL_DRAIN_MS + DRAIN_RECV_MARGIN_MS), &mut recv)
+                .await
+                .is_err()
+            {
+                if let Some(buffer) = live_buffer.as_ref() {
+                    buffer.mark_stream_incomplete("soniox_finalize_timeout");
+                }
+            }
             if !recv.is_finished() {
                 recv.abort();
+            }
+            // Only at a real stop: mid-session reconnects legitimately have no
+            // committed lines yet, and must not raise a dead-session error.
+            if *stop_signal.borrow() {
+                report_terminal_state(&app, live_buffer.as_ref());
             }
             match send_res {
                 Ok(()) if *stop_signal.borrow() => Ok(StreamExit::Stopped),
@@ -394,6 +492,9 @@ async fn stream_once<R: tauri::Runtime>(
             }
         }
         recv_res = &mut recv => {
+            if *stop_signal.borrow() {
+                report_terminal_state(&app, live_buffer.as_ref());
+            }
             match recv_res {
                 Ok(Ok(())) if *stop_signal.borrow() => Ok(StreamExit::Stopped),
                 Ok(Ok(())) => Ok(StreamExit::Reconnect),
@@ -401,61 +502,245 @@ async fn stream_once<R: tauri::Runtime>(
                 Err(e) => Err(format!("soniox recv join: {e}")),
             }
         }
+        _ = &mut hard_stop => {
+            // Dropping this `select!` drops the pinned send future, cancelling
+            // whatever write was pended, and the abort below stops the receiver
+            // so the socket is actually released.
+            if let Some(buffer) = live_buffer.as_ref() {
+                buffer.mark_stream_incomplete("soniox_stop_hold_exceeded");
+            }
+            log::error!(
+                "[soniox] session still had not closed {WORST_CASE_STOP_HOLD_MS} ms after Stop — \
+                 abandoning the socket so the streamer slot is released. Without this the \
+                 process refuses every later recording."
+            );
+            if !recv.is_finished() {
+                recv.abort();
+            }
+            report_terminal_state(&app, live_buffer.as_ref());
+            Ok(StreamExit::Stopped)
+        }
     }
 }
 
-/// Drains the audio ring into Soniox as raw `s16le` binary frames. Identical
-/// notify-driven backpressure model as the Speechmatics uplink: coalesced
-/// wakes, ring cap, and skip-to-live so fast speech can't build unbounded lag.
+/// A send-loop iteration gap this large is a stall, not jitter, and is logged
+/// with its cause split (socket-blocked vs runtime-starved).
+const STALL_GAP: Duration = Duration::from_secs(2);
+
+/// Stop-time flush budget, sized from the audio still in the ring rather than
+/// fixed. The uplink shifts audio at roughly realtime, so `backlog + slack` is
+/// the honest expectation; `MAX_STOP_FLUSH_MS` caps a socket that has stopped
+/// accepting entirely.
+fn stop_flush_budget(backlog_ms: i64) -> Duration {
+    let needed = backlog_ms.max(0) as u64 + STOP_FLUSH_SLACK_MS;
+    Duration::from_millis(needed.min(MAX_STOP_FLUSH_MS))
+}
+
+/// Drains the audio ring into Soniox as raw `s16le` binary frames.
+///
+/// Three properties this loop must hold, each of which was violated before:
+/// the ring is bounded (decision 0001), the backlog is *reported* so the commit
+/// seam can attribute latency to it, and shed audio is typed rather than silent.
 async fn send_audio_loop(
     mut ws_tx: WsSink,
     ring: Arc<AudioRingBuffer>,
     native_rate: u32,
     uplink: LiveTranscriptUplinkSettings,
+    live_buffer: Option<Arc<LiveTranscriptBuffer>>,
+    finalize_sent: tokio::sync::watch::Sender<bool>,
     mut stop_signal: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
     let frame_samples = uplink_frame_samples(native_rate);
-    let max_ring_samples = samples_for_duration_ms(uplink.max_ring_seconds * 1_000.0, native_rate);
+    let cap_samples = samples_for_duration_ms(
+        uplink_ring_cap_seconds(uplink.max_ring_seconds) * 1_000.0,
+        native_rate,
+    );
+    let ceiling_samples = samples_for_duration_ms(
+        uplink_ring_ceiling_seconds(uplink.max_ring_seconds) * 1_000.0,
+        native_rate,
+    );
+    // An explicit skip-to-live keeps its own (tighter, user-chosen) threshold;
+    // the unconditional bound above is the safety floor underneath it.
     let skip_threshold_samples =
         samples_for_duration_ms(uplink.skip_after_seconds * 1_000.0, native_rate);
     let skip_keep_samples = samples_for_duration_ms(uplink.skip_keep_ms as f64, native_rate);
+    let cap_keep_samples = (cap_samples as f64 * UPLINK_SHED_KEEP_FRACTION).round() as usize;
     let safety_wake = Duration::from_millis(SAFETY_WAKE_MS);
+    let mut shed_gate = BacklogWarningGate::default();
+    let mut stall_gate = BacklogWarningGate::default();
+    let mut meter = UplinkDrainMeter::new();
 
     loop {
         if *stop_signal.borrow() {
-            flush_and_finalize(&mut ws_tx, &ring, native_rate, frame_samples).await;
+            flush_and_finalize(
+                &mut ws_tx,
+                &ring,
+                native_rate,
+                frame_samples,
+                live_buffer.as_ref(),
+                &finalize_sent,
+            )
+            .await;
             return Ok(());
         }
 
         if frame_samples > 0 {
             let mut queued_samples = ring.len();
-            if uplink.skip_to_live_enabled
-                && queued_samples >= skip_threshold_samples.min(max_ring_samples)
-            {
+
+            // Explicit user-enabled skip-to-live: jump to near-live early.
+            if uplink.skip_to_live_enabled && queued_samples >= skip_threshold_samples {
                 let skipped = ring.skip_to_live(skip_keep_samples);
                 if skipped > 0 {
-                    log::warn!(
-                        "[soniox] explicit skip-to-live: dropped {:.2}s backlog",
-                        skipped as f64 / native_rate as f64
+                    report_shed(
+                        live_buffer.as_ref(),
+                        skipped,
+                        native_rate,
+                        "soniox_dropped_audio",
+                        meter.recent_rate(),
+                        &mut shed_gate,
                     );
                 }
                 queued_samples = ring.len();
-            } else if !uplink.skip_to_live_enabled && queued_samples > max_ring_samples {
-                log::warn!(
-                    "[soniox] lossless uplink backlog: {:.2}s retained; skip-to-live is disabled",
-                    queued_samples as f64 / native_rate as f64
-                );
             }
 
-            let backlog_frames = queued_samples / frame_samples;
+            // Bound the ring (decision 0001). Not a flat cap: above the soft cap
+            // we shed only what the measured drain rate says cannot clear inside
+            // the recovery budget, so a recoverable excursion still costs delay
+            // rather than words. Above the ceiling we shed regardless.
+            if should_shed_uplink(
+                queued_samples,
+                cap_samples,
+                ceiling_samples,
+                native_rate,
+                meter.recent_rate(),
+            ) {
+                let skipped = ring.skip_to_live(cap_keep_samples.min(cap_samples));
+                if skipped > 0 {
+                    report_shed(
+                        live_buffer.as_ref(),
+                        skipped,
+                        native_rate,
+                        "soniox_uplink_ring_overflow",
+                        meter.recent_rate(),
+                        &mut shed_gate,
+                    );
+                }
+                queued_samples = ring.len();
+            } else if queued_samples <= cap_samples / 2 {
+                shed_gate.mark_recovered();
+            }
+
+            if let Some(buffer) = live_buffer.as_ref() {
+                buffer.record_uplink_backlog_ms(samples_to_ms(queued_samples, native_rate));
+            }
+
+            // Cap the audio sent per wake so the bound above is re-evaluated
+            // often. Draining the *entire* backlog in one pass means the ring is
+            // only observed between passes, and a pass blocked on a slow socket
+            // can span tens of seconds — during which the ring grows unchecked.
+            // The native replay measured a 15 s peak against a 10 s ceiling from
+            // exactly this. Speechmatics has always capped its per-wake sends
+            // (`UPLINK_FLUSH_BATCHES`); Soniox had no equivalent.
+            let backlog_frames = (queued_samples / frame_samples).min(MAX_FRAMES_PER_WAKE);
+            let mut queued_for_flush = 0usize;
+            let mut blocked_this_iteration = Duration::ZERO;
             for _ in 0..backlog_frames {
+                // Enforce the ceiling mid-drain too: a single blocked send is
+                // long enough for the producer to overrun it.
+                if ceiling_samples > 0 && ring.len() > ceiling_samples {
+                    break;
+                }
                 let Some(samples) = ring.try_drain_chunk(frame_samples) else {
                     break;
                 };
+                let audio_ms = samples_to_ms(samples.len(), native_rate).max(0) as u64;
+                let payload = pcm16le_bytes(&samples, native_rate);
+                let payload_bytes = payload.len();
+                let started = tokio::time::Instant::now();
+                // `feed` queues without flushing; one flush per burst instead of
+                // per frame turns N socket writes into one.
                 ws_tx
-                    .send(Message::Binary(pcm16le_bytes(&samples, native_rate)))
+                    .feed(Message::Binary(payload))
                     .await
                     .map_err(|e| e.to_string())?;
+                queued_for_flush += 1;
+                let elapsed = started.elapsed();
+                blocked_this_iteration += elapsed;
+                meter.record_feed(payload_bytes, audio_ms, elapsed);
+            }
+            if queued_for_flush > 0 {
+                let started = tokio::time::Instant::now();
+                ws_tx.flush().await.map_err(|e| e.to_string())?;
+                let elapsed = started.elapsed();
+                blocked_this_iteration += elapsed;
+                // Wire clock advances ONLY here: the bytes are now in the kernel
+                // socket buffer. Persist it beside the tap clock so the next
+                // failure can be attributed without the rotated log.
+                meter.record_flush(elapsed);
+                if let Some(buffer) = live_buffer.as_ref() {
+                    buffer.record_uplink_send_blocked_ms(meter.blocked_ms());
+                    buffer.record_uplink_wire(
+                        meter.audio_ms_sent() as i64,
+                        meter.bytes_written() as i64,
+                    );
+                    buffer.record_uplink_backlog_ms(samples_to_ms(ring.len(), native_rate));
+                }
+            }
+
+            // Attribute a stalled iteration. This is the measurement the
+            // existing logs cannot make: `arrival lag` stayed flat at ~9 s while
+            // the tap itself crawled at 0.11–0.19x realtime, so nothing in the
+            // record said whether the socket refused audio or the send loop
+            // simply never got to run.
+            let gap = meter.close_iteration(blocked_this_iteration);
+            // LUM-0166: persist the split, not just log it. The verdict below is
+            // gated at 2 s behind a 5 s rate limiter and lands in a rotating
+            // log, so it cannot settle anything after the fact — and a gated
+            // sample is how this project's retracted "median 5.0 s, n=6" was
+            // produced. Recorded only when the ring had a full frame waiting at
+            // wake: with an empty ring the gap is an idle wait, and scoring that
+            // as starvation would bury the signal under the session's idle time.
+            if backlog_frames > 0 {
+                if let Some(buffer) = live_buffer.as_ref() {
+                    buffer.record_uplink_iteration(
+                        gap.total.as_millis().min(i64::MAX as u128) as i64,
+                        gap.blocked.as_millis().min(i64::MAX as u128) as i64,
+                    );
+                }
+            }
+            if gap.total >= STALL_GAP && stall_gate.should_warn(tokio::time::Instant::now()) {
+                let starved = gap.starved();
+                let cause = if gap.blocked > starved {
+                    "SOCKET (vendor is not accepting audio)"
+                } else {
+                    "RUNTIME (send loop was runnable but not scheduled — head-of-line \
+                     blocking from the shared current-thread runtime, not backpressure)"
+                };
+                log::warn!(
+                    "[soniox] uplink stalled {:.1}s ({:.1}s blocked in socket, {:.1}s starved); \
+                     backlog {:.2}s; wire clock {:.2}s delivered, {:.2}s taken from the ring but \
+                     not yet accepted by the socket — dominant cause: {cause}",
+                    gap.total.as_secs_f64(),
+                    gap.blocked.as_secs_f64(),
+                    starved.as_secs_f64(),
+                    ring.len() as f64 / native_rate.max(1) as f64,
+                    meter.audio_ms_sent() as f64 / 1_000.0,
+                    meter.audio_ms_pending() as f64 / 1_000.0,
+                );
+            }
+
+            if let Some(reading) = meter.poll_report(DRAIN_REPORT_INTERVAL) {
+                let backlog_s = ring.len() as f64 / native_rate.max(1) as f64;
+                if reading.interval_rate < STARVED_DRAIN_RATE || backlog_s >= 1.0 {
+                    log::warn!(
+                        "[soniox] uplink drain {:.2}x realtime (session {:.2}x, \
+                         {:.0}% of wall time blocked on the socket); backlog {backlog_s:.2}s. \
+                         Below 1.00x the backlog can only grow.",
+                        reading.interval_rate,
+                        reading.session_rate,
+                        reading.blocked_fraction * 100.0,
+                    );
+                }
             }
         }
 
@@ -465,7 +750,15 @@ async fn send_audio_loop(
             biased;
             changed = stop_signal.changed() => {
                 if changed.is_err() || *stop_signal.borrow() {
-                    flush_and_finalize(&mut ws_tx, &ring, native_rate, frame_samples).await;
+                    flush_and_finalize(
+                        &mut ws_tx,
+                        &ring,
+                        native_rate,
+                        frame_samples,
+                        live_buffer.as_ref(),
+                        &finalize_sent,
+                    )
+                    .await;
                     return Ok(());
                 }
             }
@@ -475,10 +768,149 @@ async fn send_audio_loop(
     }
 }
 
+/// Record shed audio as typed, durable evidence and log it at most once every
+/// five seconds. Dropping audio is a product decision (0001), so it has to be
+/// observable — never a silent hole.
+fn report_shed(
+    live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
+    skipped_samples: usize,
+    native_rate: u32,
+    signal: &str,
+    drain_rate: Option<f64>,
+    gate: &mut BacklogWarningGate,
+) {
+    let dropped_ms = samples_to_ms(skipped_samples, native_rate);
+    if let Some(buffer) = live_buffer {
+        buffer.record_dropped_audio(dropped_ms, signal);
+    }
+    if gate.should_warn(tokio::time::Instant::now()) {
+        let rate = match drain_rate {
+            Some(rate) => format!("{rate:.2}x realtime"),
+            None => "unmeasured".to_string(),
+        };
+        log::warn!(
+            "[soniox] uplink shed {:.2}s of captured audio to keep captions live \
+             (drain {rate}; signal {signal}). The recording WAV is unaffected — this \
+             window can be recovered by batch re-transcription.",
+            dropped_ms as f64 / 1_000.0,
+        );
+    }
+}
+
 /// Drain every captured sample, then request one terminal finalization. The
 /// `<fin>` acknowledgement is consumed by `receive_loop`; no periodic
 /// finalization is used because Soniox documents its diarization trade-off.
+///
+/// The flush is bounded by `stop_flush_budget`. Previously it was unbounded
+/// while the receiver's 15 s barrier was *already running*, so a large backlog
+/// guaranteed the barrier expired before the finalize control was even sent.
+/// `finalize_sent` is what now arms that barrier, so the two are sequential.
 async fn flush_and_finalize(
+    ws_tx: &mut WsSink,
+    ring: &Arc<AudioRingBuffer>,
+    native_rate: u32,
+    frame_samples: usize,
+    live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
+    finalize_sent: &tokio::sync::watch::Sender<bool>,
+) {
+    let backlog_ms = samples_to_ms(ring.len(), native_rate);
+    let budget = stop_flush_budget(backlog_ms);
+
+    // HARD, UNCONDITIONAL bound — do not remove without replacing it.
+    //
+    // Every await in `drain_then_finalize` writes to a socket that can block
+    // forever once the peer stops reading and the TCP window closes. Sequencing
+    // the `<fin>` barrier behind the flush (which is what fixed LUM-0090) also
+    // deleted the escape hatch that used to cover that: at HEAD the barrier was
+    // armed on `stop_signal`, so the receiver's own expiry fired and
+    // `stream_once`'s `select!` cancelled the pinned send future. Now the
+    // receiver waits on `finalize_sent`, which a wedged write never reaches — so
+    // NEITHER select arm can complete, `stop_and_join` blocks on `h.join()`
+    // forever, `active_backend` is never cleared, and every later recording is
+    // refused for the life of the process. That is strictly worse than the
+    // 15 s trap it replaced, and it presents to the user identically.
+    let wedged = tokio::time::timeout(
+        budget,
+        drain_then_finalize(ws_tx, ring, native_rate, frame_samples),
+    )
+    .await
+    .is_err();
+
+    if wedged {
+        if let Some(buffer) = live_buffer {
+            buffer.mark_stream_incomplete("soniox_stop_flush_wedged");
+        }
+        log::error!(
+            "[soniox] stop-time flush wedged after {:.2}s — the socket stopped accepting writes; \
+             abandoning the flush so the session can still close",
+            budget.as_secs_f64(),
+        );
+    }
+
+    // Anything still queued never reached the vendor. Say so rather than letting
+    // it vanish between the ring and the transcript. (One in-flight frame — at
+    // most `frame_samples` — can be lost to the cancellation itself; it is
+    // already out of the ring by then and is not counted here.)
+    let undrained = ring.len();
+    if undrained > 0 {
+        let dropped_ms = samples_to_ms(undrained, native_rate);
+        ring.clear();
+        if let Some(buffer) = live_buffer {
+            buffer.record_dropped_audio(
+                dropped_ms,
+                if wedged {
+                    "soniox_stop_flush_wedged"
+                } else {
+                    "soniox_stop_flush_timeout"
+                },
+            );
+        }
+        log::warn!(
+            "[soniox] stop-time flush budget expired with {:.2}s of captured audio undelivered",
+            dropped_ms as f64 / 1_000.0,
+        );
+    }
+
+    // Arm the receiver's `<fin>` barrier on EVERY path, wedged included. Leaving
+    // it unarmed is precisely what converts a slow socket into a permanent,
+    // process-wide stall.
+    let _ = finalize_sent.send(true);
+}
+
+/// Test seams for the stop-wedge injector. The bound under test lives inside
+/// `flush_and_finalize`, so the injector has to call the real function against a
+/// real wedged socket — re-implementing it in the test would prove nothing.
+#[cfg(test)]
+pub(crate) fn stop_flush_budget_for_test(backlog_ms: i64) -> Duration {
+    stop_flush_budget(backlog_ms)
+}
+
+#[cfg(test)]
+pub(crate) async fn flush_and_finalize_for_test(
+    ws_tx: &mut WsSink,
+    ring: &Arc<AudioRingBuffer>,
+    native_rate: u32,
+    frame_samples: usize,
+    live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
+    finalize_sent: &tokio::sync::watch::Sender<bool>,
+) {
+    flush_and_finalize(
+        ws_tx,
+        ring,
+        native_rate,
+        frame_samples,
+        live_buffer,
+        finalize_sent,
+    )
+    .await
+}
+
+/// The drain and the terminal finalize control, split out so the whole sequence
+/// sits under one timeout in `flush_and_finalize`. Deliberately holds no
+/// deadline of its own: checking a deadline *after* `try_drain_chunk` had
+/// already removed a chunk from the ring silently ate that chunk and desynced
+/// the tap from the vendor clock.
+async fn drain_then_finalize(
     ws_tx: &mut WsSink,
     ring: &Arc<AudioRingBuffer>,
     native_rate: u32,
@@ -487,14 +919,14 @@ async fn flush_and_finalize(
     if frame_samples > 0 {
         while let Some(samples) = ring.try_drain_chunk(frame_samples) {
             let _ = ws_tx
-                .send(Message::Binary(pcm16le_bytes(&samples, native_rate)))
+                .feed(Message::Binary(pcm16le_bytes(&samples, native_rate)))
                 .await;
         }
     }
     let tail = ring.drain_all();
     if !tail.is_empty() {
         let _ = ws_tx
-            .send(Message::Binary(pcm16le_bytes(&tail, native_rate)))
+            .feed(Message::Binary(pcm16le_bytes(&tail, native_rate)))
             .await;
     }
     let _ = ws_tx.send(Message::Text(finalize_control_text())).await;
@@ -510,6 +942,9 @@ struct SegmentAccum {
     end_ms: Option<i64>,
     speaker: Option<String>,
     language: Option<String>,
+    confidence_sum: f64,
+    confidence_count: usize,
+    lexical_evidence: Vec<crate::db::TranscriptLexicalEvidenceJson>,
 }
 
 impl SegmentAccum {
@@ -525,10 +960,73 @@ impl SegmentAccum {
     fn reset(&mut self) {
         *self = SegmentAccum::default();
     }
+    fn confidence(&self) -> Option<f64> {
+        super::live_common::mean_provider_confidence(self.confidence_sum, self.confidence_count)
+    }
 }
 
 fn should_flush_final_run(seg: &SegmentAccum, saw_final_token: bool) -> bool {
     saw_final_token && seg.duration_ms() >= MAX_FINAL_RUN_MS_BEFORE_FLUSH
+}
+
+fn lexical_evidence_from_final_token(
+    token: &Value,
+) -> Option<crate::db::TranscriptLexicalEvidenceJson> {
+    let text = token.get("text").and_then(Value::as_str)?;
+    // LUM-0131: reject decoder control tokens defensively, so a future model
+    // change cannot reintroduce the ElevenLabs leak on this adapter.
+    if text.trim().is_empty() || super::live_common::is_provider_control_token(text) {
+        return None;
+    }
+    let start_ms = token.get("start_ms").and_then(Value::as_i64)?;
+    let end_ms = token.get("end_ms").and_then(Value::as_i64)?;
+    Some(crate::db::TranscriptLexicalEvidenceJson {
+        text: text.to_string(),
+        start_ms,
+        end_ms,
+        score: super::live_common::provider_confidence(
+            token.get("confidence").and_then(Value::as_f64),
+        ),
+    })
+}
+
+/// Surface a genuinely dead stream to the user instead of handing them an empty
+/// transcript. "Delayed" and "stalled" are already visible as lag; "produced
+/// nothing" was not visible anywhere until post-processing failed much later.
+fn report_terminal_state<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
+) {
+    let Some(buffer) = live_buffer else {
+        return;
+    };
+    if buffer.committed_line_count() > 0 {
+        return;
+    }
+    let evidence = buffer.stream_evidence_snapshot();
+    // No audio was ever sent ⇒ dead session, not a silent room. Distinguishing
+    // these two is the whole point of the completion evidence.
+    let sent_ms = evidence.sent_audio_ms.unwrap_or(0);
+    if sent_ms <= 0 {
+        return;
+    }
+    buffer.mark_stream_incomplete("soniox_no_committed_lines");
+    let detail = if evidence.dropped_audio_ms > 0 {
+        format!(
+            "no transcript lines were produced for {:.0}s of audio ({:.0}s could not be \
+             delivered to Soniox in time)",
+            sent_ms as f64 / 1_000.0,
+            evidence.dropped_audio_ms as f64 / 1_000.0,
+        )
+    } else {
+        format!(
+            "no transcript lines were produced for {:.0}s of audio (completion state: {})",
+            sent_ms as f64 / 1_000.0,
+            evidence.completion_state,
+        )
+    };
+    log::error!("[soniox] {detail}");
+    emit_nonblocking(app, "transcription-error", detail);
 }
 
 async fn receive_loop<R: tauri::Runtime>(
@@ -536,7 +1034,7 @@ async fn receive_loop<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     meeting_id: String,
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
-    mut stop_signal: tokio::sync::watch::Receiver<bool>,
+    mut finalize_sent: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
     let mut seg = SegmentAccum::default();
     let mut drain_deadline = None;
@@ -548,6 +1046,9 @@ async fn receive_loop<R: tauri::Runtime>(
                 m = ws_rx.next() => m,
                 _ = tokio::time::sleep_until(deadline) => {
                     log::warn!("[soniox] stop-time finalization drain expired");
+                    if let Some(buffer) = live_buffer.as_ref() {
+                        buffer.mark_stream_incomplete("soniox_finalize_timeout");
+                    }
                     flush_segment(&app, &meeting_id, live_buffer.as_ref(), &mut seg);
                     return Ok(());
                 }
@@ -555,8 +1056,11 @@ async fn receive_loop<R: tauri::Runtime>(
         } else {
             tokio::select! {
                 biased;
-                changed = stop_signal.changed() => {
-                    if changed.is_err() || *stop_signal.borrow() {
+                changed = finalize_sent.changed() => {
+                    // Armed by `flush_and_finalize` once the ring is drained and
+                    // the finalize control is flushed — so this budget is spent
+                    // entirely on waiting for `<fin>`, never on the drain.
+                    if changed.is_err() || *finalize_sent.borrow() {
                         drain_deadline =
                             Some(tokio::time::Instant::now() + Duration::from_millis(FINAL_DRAIN_MS));
                     }
@@ -568,13 +1072,35 @@ async fn receive_loop<R: tauri::Runtime>(
 
         let Some(msg) = msg else {
             // Socket closed by server.
+            if let Some(buffer) = live_buffer.as_ref() {
+                if drain_deadline.is_some() {
+                    buffer.mark_stream_incomplete("soniox_socket_closed_before_barrier");
+                } else {
+                    buffer.note_stream_degradation("soniox_socket_closed");
+                }
+            }
             flush_segment(&app, &meeting_id, live_buffer.as_ref(), &mut seg);
             return Ok(());
         };
-        let msg = msg.map_err(|e| format!("soniox recv: {e}"))?;
+        let msg = match msg {
+            Ok(message) => message,
+            Err(error) => {
+                if let Some(buffer) = live_buffer.as_ref() {
+                    buffer.mark_stream_incomplete("soniox_receive_error");
+                }
+                return Err(format!("soniox recv: {error}"));
+            }
+        };
         let text = match msg {
             Message::Text(t) => t,
             Message::Close(_) => {
+                if let Some(buffer) = live_buffer.as_ref() {
+                    if drain_deadline.is_some() {
+                        buffer.mark_stream_incomplete("soniox_socket_closed_before_barrier");
+                    } else {
+                        buffer.note_stream_degradation("soniox_socket_closed");
+                    }
+                }
                 flush_segment(&app, &meeting_id, live_buffer.as_ref(), &mut seg);
                 return Ok(());
             }
@@ -586,12 +1112,44 @@ async fn receive_loop<R: tauri::Runtime>(
             Err(_) => continue,
         };
 
-        if let Some(code) = v.get("error_code").and_then(|c| c.as_i64()) {
+        if let Some(buffer) = live_buffer.as_ref() {
+            let final_audio_ms = v
+                .get("final_audio_proc_ms")
+                .and_then(Value::as_i64)
+                .unwrap_or(-1);
+            let total_audio_ms = v
+                .get("total_audio_proc_ms")
+                .and_then(Value::as_i64)
+                .unwrap_or(-1);
+            if final_audio_ms >= 0 || total_audio_ms >= 0 {
+                buffer.record_provider_audio_progress(final_audio_ms, total_audio_ms);
+            }
+        }
+
+        if v.get("error_code").is_some_and(|code| !code.is_null())
+            || v.get("error_type").is_some_and(|kind| !kind.is_null())
+        {
+            let code = v
+                .get("error_code")
+                .and_then(Value::as_i64)
+                .map(|code| code.to_string());
+            let kind = v
+                .get("error_type")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or(code)
+                .unwrap_or_else(|| "error".to_string());
             let msg = v
                 .get("error_message")
                 .and_then(|m| m.as_str())
                 .unwrap_or("unknown");
-            return Err(format!("soniox error {code}: {msg}"));
+            if let Some(buffer) = live_buffer.as_ref() {
+                buffer.mark_stream_incomplete(&super::live_common::stable_stream_signal(
+                    "soniox",
+                    Some(&kind),
+                ));
+            }
+            return Err(format!("soniox error {kind}: {msg}"));
         }
 
         // Provisional (non-final) text for the live partial caption.
@@ -624,6 +1182,9 @@ async fn receive_loop<R: tauri::Runtime>(
                 if tok_text == FINALIZE_TOKEN {
                     flush_segment(&app, &meeting_id, live_buffer.as_ref(), &mut seg);
                     if drain_deadline.is_some() {
+                        if let Some(buffer) = live_buffer.as_ref() {
+                            buffer.mark_stream_complete("soniox_finalize_ack");
+                        }
                         return Ok(());
                     }
                     continue;
@@ -650,6 +1211,15 @@ async fn receive_loop<R: tauri::Runtime>(
                     }
                     if let Some(lang) = tok.get("language").and_then(|l| l.as_str()) {
                         seg.language = Some(lang.to_string());
+                    }
+                    if let Some(confidence) = super::live_common::provider_confidence(
+                        tok.get("confidence").and_then(Value::as_f64),
+                    ) {
+                        seg.confidence_sum += confidence;
+                        seg.confidence_count += 1;
+                    }
+                    if let Some(evidence) = lexical_evidence_from_final_token(tok) {
+                        seg.lexical_evidence.push(evidence);
                     }
                 } else {
                     partial_tail.push_str(tok_text);
@@ -694,6 +1264,9 @@ async fn receive_loop<R: tauri::Runtime>(
 
         if v.get("finished").and_then(|f| f.as_bool()).unwrap_or(false) {
             flush_segment(&app, &meeting_id, live_buffer.as_ref(), &mut seg);
+            if let Some(buffer) = live_buffer.as_ref() {
+                buffer.mark_stream_complete("soniox_finished");
+            }
             return Ok(());
         }
     }
@@ -737,18 +1310,21 @@ fn flush_segment<R: tauri::Runtime>(
     let end_ms = seg.end_ms.unwrap_or(start_ms);
     let text = seg.text.trim().to_string();
     let language = seg.language.clone();
+    let confidence = seg.confidence();
+    let lexical_evidence = std::mem::take(&mut seg.lexical_evidence);
 
     let Some(buf) = live_buffer else {
         seg.reset();
         return;
     };
-    let (row, is_new_speaker) = buf.push_final_segment(
+    let (row, is_new_speaker) = buf.push_final_segment_with_lexical_evidence(
         start_ms,
         end_ms,
         text.clone(),
         language.clone(),
-        None,
+        confidence,
         seg.speaker.as_deref(),
+        lexical_evidence,
     );
     if is_new_speaker {
         emit_nonblocking(app, "speaker-updated", meeting_id.to_string());
@@ -768,6 +1344,583 @@ fn flush_segment<R: tauri::Runtime>(
         },
     );
     seg.reset();
+}
+
+/// Native uplink replay (LUM-0090). Not a unit test: it runs the real
+/// `stream_with_reconnect` over a real loopback WebSocket, fed by a real
+/// committed WAV fixture at real-time pace, against a mock vendor that consumes
+/// audio at a controllable rate.
+///
+/// It exists because the defect is a *timing* defect. Every prior diagnosis on
+/// this ticket was made from an instrument that could not see the uplink, and a
+/// bound that is only unit-tested is not evidence that a real socket, a real
+/// tokio runtime and a real producer keep the ring bounded.
+#[cfg(test)]
+mod uplink_replay {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    use crate::audio::AudioRingBuffer;
+    use crate::cloud::types::LiveCredentialRenewal;
+    use crate::ipc::settings::LiveTranscriptUplinkSettings;
+    use crate::live_transcript_buffer::LiveTranscriptBuffer;
+
+    const REPLAY_RATE: u32 = 16_000;
+    /// Committed, CC BY 4.0, 8 s / 16 kHz mono PCM16 (fixtures/audio/ATTRIBUTION.md).
+    const FIXTURE: &str = "../../../fixtures/audio/librispeech/1089.wav";
+
+    fn fixture_samples() -> Vec<i16> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE);
+        let mut reader = hound::WavReader::open(&path)
+            .unwrap_or_else(|e| panic!("open replay fixture {}: {e}", path.display()));
+        assert_eq!(reader.spec().sample_rate, REPLAY_RATE, "fixture rate");
+        assert_eq!(reader.spec().channels, 1, "fixture must be mono");
+        reader.samples::<i16>().map(|s| s.expect("pcm")).collect()
+    }
+
+    /// Mock Soniox that consumes audio at `consume_rate` × realtime, then
+    /// acknowledges the manual-finalize barrier. Reading slowly is what creates
+    /// genuine socket backpressure on the client — no fake sink involved.
+    async fn run_mock_vendor(
+        listener: tokio::net::TcpListener,
+        consume_rate: f64,
+        audio_ms_consumed: Arc<AtomicUsize>,
+        saw_finalize: Arc<AtomicBool>,
+    ) {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+            return;
+        };
+        let mut audio_ms = 0u64;
+        let mut emitted_ms = 0i64;
+        while let Some(Ok(msg)) = ws.next().await {
+            match msg {
+                Message::Binary(bytes) => {
+                    let frame_ms = (bytes.len() as u64 / 2) * 1_000 / u64::from(REPLAY_RATE);
+                    audio_ms += frame_ms;
+                    audio_ms_consumed.store(audio_ms as usize, Ordering::Relaxed);
+                    // Consume at the configured fraction of realtime.
+                    if consume_rate > 0.0 {
+                        tokio::time::sleep(Duration::from_secs_f64(
+                            frame_ms as f64 / 1_000.0 / consume_rate,
+                        ))
+                        .await;
+                    }
+                    // Emit a final roughly once a second of consumed audio.
+                    while emitted_ms + 1_000 <= audio_ms as i64 {
+                        emitted_ms += 1_000;
+                        let frame = serde_json::json!({
+                            "final_audio_proc_ms": emitted_ms,
+                            "total_audio_proc_ms": audio_ms as i64,
+                            "tokens": [{
+                                "text": "replay ",
+                                "is_final": true,
+                                "start_ms": emitted_ms - 1_000,
+                                "end_ms": emitted_ms,
+                                "speaker": "1"
+                            }]
+                        })
+                        .to_string();
+                        if ws.send(Message::Text(frame)).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                Message::Text(text) if text.contains("finalize") => {
+                    saw_finalize.store(true, Ordering::Relaxed);
+                    let ack = serde_json::json!({
+                        "tokens": [{ "text": "<fin>", "is_final": true }]
+                    })
+                    .to_string();
+                    let _ = ws.send(Message::Text(ack)).await;
+                    return;
+                }
+                Message::Close(_) => return,
+                _ => {}
+            }
+        }
+    }
+
+    /// A vendor consuming below realtime must not be allowed to grow the local
+    /// ring without limit. Reproduces the owner's 2026-07-28 signature — the
+    /// backlog climbed to 149.92 s while `skip-to-live is disabled` — and
+    /// asserts the bound holds with the loss typed rather than silent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn slow_vendor_cannot_grow_the_uplink_ring_without_bound() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let consumed = Arc::new(AtomicUsize::new(0));
+        let saw_finalize = Arc::new(AtomicBool::new(false));
+        // 0.4x realtime: the growth-phase rate measured from the owner's log
+        // (tap advanced 0.11-0.19x at the worst, 0.4x on average).
+        let vendor = tokio::spawn(run_mock_vendor(
+            listener,
+            0.4,
+            Arc::clone(&consumed),
+            Arc::clone(&saw_finalize),
+        ));
+
+        let ring = Arc::new(AudioRingBuffer::new());
+        let live_buffer = Arc::new(LiveTranscriptBuffer::new("m-replay".into()));
+        let app = tauri::test::mock_app();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+
+        // Producer: the real fixture at real-time 20 ms cadence, exactly like
+        // the mixer. Looped so the run outlasts the fixture.
+        let samples = fixture_samples();
+
+        // Start from the condition the owner's log actually recorded rather than
+        // trying to induce it through loopback TCP (whose buffers are large
+        // enough to absorb a whole short test). At 20:15:28 the ring held
+        // 65.58 s; PRELOAD_SECONDS reproduces that regime. How the ring got deep
+        // is the open question — the bound's job is to clamp it whatever the
+        // cause, and pushing this much at once also produces real socket
+        // backpressure against the sub-realtime vendor.
+        const PRELOAD_SECONDS: usize = 30;
+        let mut preload = Vec::with_capacity(PRELOAD_SECONDS * REPLAY_RATE as usize);
+        while preload.len() < PRELOAD_SECONDS * REPLAY_RATE as usize {
+            preload.extend_from_slice(&samples);
+        }
+        preload.truncate(PRELOAD_SECONDS * REPLAY_RATE as usize);
+        ring.push(&preload);
+        let feed_ring = Arc::clone(&ring);
+        let feeding = Arc::new(AtomicBool::new(true));
+        let feeding_flag = Arc::clone(&feeding);
+        let feeder = std::thread::spawn(move || {
+            let tick = (REPLAY_RATE as usize) / 50; // 20 ms
+            let mut cursor = 0usize;
+            let mut next = std::time::Instant::now();
+            while feeding_flag.load(Ordering::Relaxed) {
+                let end = (cursor + tick).min(samples.len());
+                feed_ring.push(&samples[cursor..end]);
+                cursor = if end >= samples.len() { 0 } else { end };
+                next += Duration::from_millis(20);
+                let now = std::time::Instant::now();
+                if next > now {
+                    std::thread::sleep(next - now);
+                } else {
+                    next = now;
+                }
+            }
+        });
+
+        // Sample the ring depth twice over: the all-time peak (which necessarily
+        // includes the seeded preload, so it is REPORTING ONLY) and the
+        // steady-state peak measured after the bound has had a chance to act.
+        //
+        // Asserting on the all-time peak is unsatisfiable by construction: the
+        // ring is deliberately seeded at `PRELOAD_SECONDS` *before* the stream is
+        // polled, so the sampler's first read returns the initial condition and
+        // no bound, however correct, could ever clamp it retroactively. Reading
+        // that number as a measurement is the same error as the retracted
+        // "20 clusters for 4 speakers" — a harness constant mistaken for a
+        // finding. The property the product actually needs is that the ring
+        // *converges* and stays bounded, which is what `peak_steady` measures.
+        const SETTLE_MS: u64 = 1_500;
+        let watch_ring = Arc::clone(&ring);
+        let peak_backlog = Arc::new(AtomicUsize::new(0));
+        let peak_for_task = Arc::clone(&peak_backlog);
+        let peak_steady = Arc::new(AtomicUsize::new(0));
+        let steady_for_task = Arc::clone(&peak_steady);
+        let sampling = Arc::new(AtomicBool::new(true));
+        let sampling_flag = Arc::clone(&sampling);
+        let sampler = tokio::spawn(async move {
+            let started = tokio::time::Instant::now();
+            while sampling_flag.load(Ordering::Relaxed) {
+                let depth = watch_ring.len();
+                peak_for_task.fetch_max(depth, Ordering::Relaxed);
+                if started.elapsed() >= Duration::from_millis(SETTLE_MS) {
+                    steady_for_task.fetch_max(depth, Ordering::Relaxed);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+
+        // Stop capture and sampling at the same instant as the stop signal —
+        // the real mixer stops feeding the ring when recording stops, and
+        // letting the producer run through the stop drain would measure the
+        // harness rather than the bound.
+        let stop_feeding = Arc::clone(&feeding);
+        let stop_sampling = Arc::clone(&sampling);
+        let stopper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            stop_feeding.store(false, Ordering::Relaxed);
+            stop_sampling.store(false, Ordering::Relaxed);
+            let _ = stop_tx.send(());
+        });
+
+        let uplink = LiveTranscriptUplinkSettings {
+            skip_to_live_enabled: false, // the shipped default — the failing config
+            max_ring_seconds: 2.0,       // the shipped default
+            skip_after_seconds: 1.0,
+            skip_keep_ms: 2_000,
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(45),
+            super::stream_with_reconnect(
+                "replay-key".to_string(),
+                Some(format!("ws://127.0.0.1:{port}")),
+                LiveCredentialRenewal::Reusable,
+                app.handle().clone(),
+                "m-replay".into(),
+                Arc::clone(&ring),
+                REPLAY_RATE,
+                None,
+                uplink,
+                None,
+                Some(Arc::clone(&live_buffer)),
+                stop_rx,
+            ),
+        )
+        .await;
+
+        feeding.store(false, Ordering::Relaxed);
+        sampling.store(false, Ordering::Relaxed);
+        let _ = feeder.join();
+        let _ = sampler.await;
+        let _ = stopper.await;
+        vendor.abort();
+
+        assert!(result.is_ok(), "replay wedged (timeout)");
+        let peak_ms = peak_backlog.load(Ordering::Relaxed) as f64 / REPLAY_RATE as f64;
+        let steady_ms = peak_steady.load(Ordering::Relaxed) as f64 / REPLAY_RATE as f64;
+        let evidence = live_buffer.stream_evidence_snapshot();
+        println!(
+            "[replay] all-time peak {peak_ms:.2}s (incl. {PRELOAD_SECONDS}s preload) | \
+             steady-state peak {steady_ms:.2}s | dropped {:.2}s | vendor consumed {:.2}s \
+             | lines {} | state {} | evidence peak {:?}ms",
+            evidence.dropped_audio_ms as f64 / 1_000.0,
+            consumed.load(Ordering::Relaxed) as f64 / 1_000.0,
+            live_buffer.committed_line_count(),
+            evidence.completion_state,
+            evidence.uplink_backlog_peak_ms,
+        );
+
+        // Loss accounting FIRST. When the peak assertion ran first, a peak
+        // regression masked whether the shed was even being recorded — the two
+        // failures are independent and both matter.
+        assert!(
+            evidence.dropped_audio_ms > 0,
+            "shed audio must be recorded as dropped_audio_ms, got {evidence:?}"
+        );
+        assert!(
+            evidence
+                .degradation_signals
+                .iter()
+                .any(|s| s == "soniox_uplink_ring_overflow"),
+            "shed must carry its typed signal, got {:?}",
+            evidence.degradation_signals
+        );
+
+        // Sanity on the harness itself: if the preload never landed, the test
+        // proves nothing and would pass trivially.
+        assert!(
+            peak_ms >= PRELOAD_SECONDS as f64,
+            "harness defect: the {PRELOAD_SECONDS}s preload never reached the ring (peak {peak_ms:.2}s)"
+        );
+
+        // THE BOUND. Steady state, not all-time — see the sampler comment.
+        // Ceiling is 10 s; allow one 100 ms wire batch of overshoot plus
+        // scheduler slack before the send loop next observes the depth.
+        assert!(
+            steady_ms < 13.0,
+            "uplink ring must converge to a bounded steady state under a sub-realtime vendor; \
+             steady-state peak {steady_ms:.2}s (all-time {peak_ms:.2}s incl. preload). \
+             Pre-fix this grew monotonically to 149.92s on the owner's meeting."
+        );
+        assert_eq!(
+            evidence.completion_state, "incomplete",
+            "a session that shed audio is not complete"
+        );
+        // And the backlog telemetry must be persisted, not just logged.
+        assert!(
+            evidence.uplink_backlog_peak_ms.unwrap_or(0) > 0,
+            "uplink backlog peak must reach the durable stream evidence"
+        );
+        assert!(
+            consumed.load(Ordering::Relaxed) > 0,
+            "vendor received no audio at all — the replay did not exercise the uplink"
+        );
+    }
+
+    /// Outcome of one arm of the discriminator replay.
+    struct StallSplit {
+        blocked_ms: i64,
+        starved_ms: i64,
+        wire_ms: i64,
+        wall_ms: i64,
+    }
+
+    impl StallSplit {
+        fn drain_rate(&self) -> f64 {
+            if self.wall_ms <= 0 {
+                return 0.0;
+            }
+            self.wire_ms as f64 / self.wall_ms as f64
+        }
+    }
+
+    /// Run the real uplink against a real loopback vendor on a runtime with the
+    /// **production topology**, and return the persisted blocked/starved split.
+    ///
+    /// `consume_rate` sets vendor greed (`0.0` = as fast as it can, i.e. no
+    /// backpressure). `hog_duty` co-schedules a synchronous hog on the same
+    /// runtime for that fraction of each 1 s cycle, standing in for
+    /// `flush_segment` — which is a **non-async fn** called from `receive_loop`
+    /// (`soniox.rs:1051`, `:1074`) and therefore holds the single thread for the
+    /// whole of `push_final_segment_with_lexical_evidence`.
+    async fn run_stall_arm(
+        consume_rate: f64,
+        hog_busy: Duration,
+        preload_seconds: usize,
+        max_ring_seconds: f64,
+        run_secs: u64,
+    ) -> StallSplit {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let consumed = Arc::new(AtomicUsize::new(0));
+        let saw_finalize = Arc::new(AtomicBool::new(false));
+
+        // The vendor gets its OWN thread and its OWN runtime. In production it
+        // is a remote machine; co-scheduling it here would let the harness's
+        // own mock compete for the thread under test and manufacture the very
+        // starvation the test is trying to attribute.
+        let vendor_consumed = Arc::clone(&consumed);
+        let vendor_finalize = Arc::clone(&saw_finalize);
+        let vendor = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .enable_time()
+                .build()
+                .expect("vendor runtime");
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).expect("adopt listener");
+                run_mock_vendor(listener, consume_rate, vendor_consumed, vendor_finalize).await;
+            });
+        });
+
+        let ring = Arc::new(AudioRingBuffer::new());
+        let live_buffer = Arc::new(LiveTranscriptBuffer::new("m-hol".into()));
+        let app = tauri::test::mock_app();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+
+        let samples = fixture_samples();
+        // Loopback TCP socket buffers are large enough to absorb a whole short
+        // test, so a merely slow peer never blocks the client. Preloading the
+        // ring makes the send loop push far more than realtime at once, which
+        // is what actually fills the kernel buffer and collapses the window.
+        if preload_seconds > 0 {
+            let want = preload_seconds * REPLAY_RATE as usize;
+            let mut preload = Vec::with_capacity(want);
+            while preload.len() < want {
+                preload.extend_from_slice(&samples);
+            }
+            preload.truncate(want);
+            ring.push(&preload);
+        }
+        let feed_ring = Arc::clone(&ring);
+        let feeding = Arc::new(AtomicBool::new(true));
+        let feeding_flag = Arc::clone(&feeding);
+        let feeder = std::thread::spawn(move || {
+            let tick = (REPLAY_RATE as usize) / 50; // 20 ms, the mixer cadence
+            let mut cursor = 0usize;
+            let mut next = std::time::Instant::now();
+            while feeding_flag.load(Ordering::Relaxed) {
+                let end = (cursor + tick).min(samples.len());
+                feed_ring.push(&samples[cursor..end]);
+                cursor = if end >= samples.len() { 0 } else { end };
+                next += Duration::from_millis(20);
+                let now = std::time::Instant::now();
+                if next > now {
+                    std::thread::sleep(next - now);
+                } else {
+                    next = now;
+                }
+            }
+        });
+
+        // The head-of-line blocker, co-scheduled on the SAME current-thread
+        // runtime as the uplink — `std::thread::sleep`, not `tokio::time::sleep`,
+        // because the point is to hold the executor, not to yield it.
+        //
+        // `hog_busy` must exceed `MAX_FRAMES_PER_WAKE × frame_ms` (= 1 s) to
+        // produce a sub-realtime tap: the send loop drains up to a full second
+        // of audio per wake, so a hog shorter than that is absorbed by the
+        // per-wake cap and the tap stays at ~1.0x. Measured, not assumed — an
+        // 800 ms hog on an 8 s run gave `starved 6011ms` with the tap still at
+        // 0.90x realtime.
+        let hogging = Arc::new(AtomicBool::new(true));
+        let hog_flag = Arc::clone(&hogging);
+        let hog = tokio::spawn(async move {
+            if hog_busy.is_zero() {
+                return;
+            }
+            while hog_flag.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                std::thread::sleep(hog_busy);
+            }
+        });
+
+        let stop_feeding = Arc::clone(&feeding);
+        let stop_hog = Arc::clone(&hogging);
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(run_secs));
+            stop_feeding.store(false, Ordering::Relaxed);
+            stop_hog.store(false, Ordering::Relaxed);
+            let _ = stop_tx.send(());
+        });
+
+        let uplink = LiveTranscriptUplinkSettings {
+            skip_to_live_enabled: false,
+            max_ring_seconds,
+            skip_after_seconds: 1.0,
+            skip_keep_ms: 2_000,
+        };
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(run_secs + 40),
+            super::stream_with_reconnect(
+                "replay-key".to_string(),
+                Some(format!("ws://127.0.0.1:{port}")),
+                LiveCredentialRenewal::Reusable,
+                app.handle().clone(),
+                "m-hol".into(),
+                Arc::clone(&ring),
+                REPLAY_RATE,
+                None,
+                uplink,
+                None,
+                Some(Arc::clone(&live_buffer)),
+                stop_rx,
+            ),
+        )
+        .await;
+        let wall_ms = started.elapsed().as_millis() as i64;
+
+        feeding.store(false, Ordering::Relaxed);
+        hogging.store(false, Ordering::Relaxed);
+        let _ = feeder.join();
+        let _ = stopper.join();
+        hog.abort();
+        let _ = vendor.join();
+
+        assert!(result.is_ok(), "arm wedged (timeout)");
+        let evidence = live_buffer.stream_evidence_snapshot();
+        assert!(
+            consumed.load(Ordering::Relaxed) > 0,
+            "harness defect: the vendor received no audio, so the arm measured nothing"
+        );
+        StallSplit {
+            blocked_ms: evidence.uplink_stall_blocked_ms.unwrap_or(0),
+            starved_ms: evidence.uplink_stall_starved_ms.unwrap_or(0),
+            wire_ms: evidence.uplink_wire_audio_ms.unwrap_or(0),
+            wall_ms,
+        }
+    }
+
+    /// **The Item-B discriminator, proven on both arms.**
+    ///
+    /// The two surviving candidate causes of the ~1/5-realtime tap — socket
+    /// backpressure and head-of-line blocking on the shared current-thread
+    /// runtime — produce *identical* tap/wire evidence and were therefore
+    /// indistinguishable in the old data. This runs each cause in isolation
+    /// against the real `send_audio_loop`, a real loopback socket and the real
+    /// production runtime topology, and asserts that the newly persisted
+    /// blocked/starved pair names the right one each time.
+    ///
+    /// Note `flavor = "current_thread"`. Every existing uplink harness in this
+    /// file uses `multi_thread`, which is exactly why none of them could ever
+    /// reproduce head-of-line blocking: with spare workers the send loop always
+    /// gets a thread. Production has one (`soniox.rs:158-164`).
+    ///
+    /// **What this establishes and what it does not.** It establishes that
+    /// runtime head-of-line blocking is *sufficient* to produce a sub-realtime
+    /// tap with a flat wire clock, and that the instrument separates the two
+    /// causes. It does **not** establish which one occurred in the owner's
+    /// 2026-07-28 meeting — nothing short of a recurrence with this field
+    /// present can do that. That is the honest boundary.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_persisted_split_tells_runtime_starvation_from_socket_backpressure() {
+        // ARM 1 — RUNTIME. Vendor reads as fast as it can, so the socket cannot
+        // be the cause by construction; a 4 s synchronous hog on a 4.2 s cycle
+        // shares the uplink's thread. Expected tap ≈ 1 s of audio per 4.2 s of
+        // wall = 0.24x — the reported ~1/5.
+        let runtime_arm = run_stall_arm(0.0, Duration::from_millis(4_000), 0, 2.0, 10).await;
+        println!(
+            "[hol] RUNTIME arm: blocked {}ms starved {}ms wire {:.2}s wall {:.2}s drain {:.2}x",
+            runtime_arm.blocked_ms,
+            runtime_arm.starved_ms,
+            runtime_arm.wire_ms as f64 / 1_000.0,
+            runtime_arm.wall_ms as f64 / 1_000.0,
+            runtime_arm.drain_rate(),
+        );
+
+        // ARM 2 — SOCKET. No hog. Two things are needed to make a loopback
+        // peer apply real backpressure, and the first attempt had neither:
+        //   * enough audio to push that the kernel buffer actually fills — a
+        //     60 s preload was shed by the 2 s ring cap before it ever reached
+        //     the socket, and 12 s of PCM (384 KB) does not fill a loopback
+        //     buffer, which is why that run measured `blocked=0`;
+        //   * a peer slow enough to block but not so slow that a single flush
+        //     outlives the run — a flush that never returns never reaches
+        //     `close_iteration`, so it records nothing at all.
+        // A third constraint, found the hard way: the preload cannot be large.
+        // `try_drain_chunk` is `Vec::drain(..n)`, which memmoves the whole
+        // remaining tail on every call, so a 300 s preload (14.4 M samples)
+        // made each wake move ~288 MB in a debug build and the arm never
+        // finished. 30 s is enough to fill a loopback buffer and cheap enough
+        // to drain. (That O(ring) drain is itself a lead — see Item C.)
+        let socket_arm = run_stall_arm(0.5, Duration::ZERO, 30, 600.0, 12).await;
+        println!(
+            "[hol] SOCKET arm: blocked {}ms starved {}ms wire {:.2}s wall {:.2}s drain {:.2}x",
+            socket_arm.blocked_ms,
+            socket_arm.starved_ms,
+            socket_arm.wire_ms as f64 / 1_000.0,
+            socket_arm.wall_ms as f64 / 1_000.0,
+            socket_arm.drain_rate(),
+        );
+
+        // Harness sanity: both arms must have produced backlogged iterations,
+        // otherwise the assertions below are vacuous.
+        assert!(
+            runtime_arm.blocked_ms + runtime_arm.starved_ms > 0,
+            "RUNTIME arm recorded no backlogged iteration at all"
+        );
+        assert!(
+            socket_arm.blocked_ms + socket_arm.starved_ms > 0,
+            "SOCKET arm recorded no backlogged iteration at all"
+        );
+
+        // THE DISCRIMINATION. Each arm must be attributed to its own cause by
+        // the persisted pair alone — no log, no timing reconstruction.
+        assert!(
+            runtime_arm.starved_ms > runtime_arm.blocked_ms * 2,
+            "head-of-line blocking must read as STARVED, got blocked={}ms starved={}ms",
+            runtime_arm.blocked_ms,
+            runtime_arm.starved_ms
+        );
+        assert!(
+            socket_arm.blocked_ms > socket_arm.starved_ms * 2,
+            "socket backpressure must read as BLOCKED, got blocked={}ms starved={}ms",
+            socket_arm.blocked_ms,
+            socket_arm.starved_ms
+        );
+
+        // And the cause under test genuinely reproduces the reported symptom: a
+        // tap well below realtime with the socket entirely willing.
+        assert!(
+            runtime_arm.drain_rate() < 0.6,
+            "the RUNTIME arm did not reproduce a sub-realtime tap (drain {:.2}x)",
+            runtime_arm.drain_rate()
+        );
+    }
 }
 
 #[cfg(test)]
@@ -822,6 +1975,79 @@ mod tests {
     }
 
     #[test]
+    fn stop_flush_budget_scales_with_the_backlog_it_must_actually_drain() {
+        // The defect this replaces: a fixed 15 s deadline armed at Stop while an
+        // unbounded ring was still flushing. A 35 s backlog cannot drain inside
+        // 15 s at any achievable rate, so the barrier always expired first and
+        // the session committed nothing. Arithmetic, not tuning.
+        assert_eq!(stop_flush_budget(0), Duration::from_millis(1_500));
+        assert_eq!(stop_flush_budget(4_000), Duration::from_millis(5_500));
+        // Capped: a socket that has stopped accepting must not hang Stop.
+        assert_eq!(
+            stop_flush_budget(120_000),
+            Duration::from_millis(MAX_STOP_FLUSH_MS)
+        );
+        // The bounded ring keeps the whole stop path inside the `<fin>` budget:
+        // flushing the ceiling costs at most MAX_STOP_FLUSH_MS, leaving the rest
+        // of FINAL_DRAIN_MS for the acknowledgement itself.
+        assert!(MAX_STOP_FLUSH_MS < FINAL_DRAIN_MS);
+    }
+
+    #[test]
+    fn ring_is_bounded_even_though_skip_to_live_defaults_off() {
+        use crate::transcription::live_common::should_shed_uplink;
+        let rate = 16_000u32;
+        let secs = |s: f64| (s * rate as f64) as usize;
+        // Shipped default: skip_to_live off, max_ring_seconds 2.0. Pre-fix this
+        // capped nothing at all — it was a log threshold inside a disabled
+        // branch — and retention reached a measured 149.92 s.
+        let cap = secs(super::uplink_ring_cap_seconds(2.0));
+        let ceiling = secs(super::uplink_ring_ceiling_seconds(2.0));
+        assert_eq!(cap, secs(4.0));
+        assert_eq!(ceiling, secs(10.0));
+
+        // Under the cap: never shed, whatever the rate.
+        assert!(!should_shed_uplink(
+            secs(3.0),
+            cap,
+            ceiling,
+            rate,
+            Some(0.4)
+        ));
+        // Over the cap while the uplink cannot keep up: shed.
+        assert!(should_shed_uplink(secs(6.0), cap, ceiling, rate, Some(0.4)));
+        // Over the cap but recovering fast enough to clear inside the budget:
+        // keep it. A recoverable excursion must cost delay, not words.
+        assert!(!should_shed_uplink(
+            secs(6.0),
+            cap,
+            ceiling,
+            rate,
+            Some(1.2)
+        ));
+        // Recovering, but not fast enough to clear 30 s inside 60 s at 1.09x.
+        assert!(should_shed_uplink(
+            secs(30.0),
+            cap,
+            ceiling,
+            rate,
+            Some(1.09)
+        ));
+        // Past the ceiling: shed regardless of rate, because beyond this depth
+        // the stop path cannot deliver the audio anyway.
+        assert!(should_shed_uplink(
+            secs(30.0),
+            cap,
+            ceiling,
+            rate,
+            Some(9.0)
+        ));
+        // Unmeasured drain rate is never assumed starved.
+        assert!(!should_shed_uplink(secs(6.0), cap, ceiling, rate, None));
+        assert!(should_shed_uplink(secs(30.0), cap, ceiling, rate, None));
+    }
+
+    #[test]
     fn final_runs_flush_before_endpoint_once_embed_length() {
         let mut seg = SegmentAccum {
             text: "hello world".into(),
@@ -829,6 +2055,7 @@ mod tests {
             end_ms: Some(2_199),
             speaker: Some("1".into()),
             language: Some("en".into()),
+            ..Default::default()
         };
         assert!(
             !should_flush_final_run(&seg, true),
@@ -859,10 +2086,56 @@ mod tests {
             end_ms: Some(44_900),
             speaker: Some("1".into()),
             language: Some("en".into()),
+            ..Default::default()
         };
         assert_eq!(
             partial_timing(&seg, Some(45_120), Some(46_040)),
             (40_000, 46_040)
+        );
+    }
+
+    #[test]
+    fn final_token_confidence_is_aggregated_without_inventing_missing_evidence() {
+        let mut segment = SegmentAccum::default();
+        for value in [Some(0.9), None, Some(0.7)] {
+            if let Some(confidence) = crate::transcription::live_common::provider_confidence(value)
+            {
+                segment.confidence_sum += confidence;
+                segment.confidence_count += 1;
+            }
+        }
+        assert_eq!(segment.confidence(), Some(0.8));
+        assert_eq!(SegmentAccum::default().confidence(), None);
+    }
+
+    #[test]
+    fn final_token_becomes_timestamped_lexical_evidence_with_optional_score() {
+        let scored = serde_json::json!({
+            "text": " Alice",
+            "start_ms": 120,
+            "end_ms": 360,
+            "confidence": 0.92
+        });
+        let unavailable = serde_json::json!({
+            "text": "ships",
+            "start_ms": 360,
+            "end_ms": 700
+        });
+
+        assert_eq!(
+            lexical_evidence_from_final_token(&scored),
+            Some(crate::db::TranscriptLexicalEvidenceJson {
+                text: " Alice".into(),
+                start_ms: 120,
+                end_ms: 360,
+                score: Some(0.92),
+            })
+        );
+        assert_eq!(
+            lexical_evidence_from_final_token(&unavailable)
+                .expect("missing score remains evidence")
+                .score,
+            None
         );
     }
 }

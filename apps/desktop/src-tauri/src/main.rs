@@ -14,10 +14,13 @@ mod export;
 mod ipc;
 mod live_transcript_buffer;
 mod meeting_abort;
+mod model_transcript;
 mod observability;
 mod pipeline;
 mod playback_http;
 mod post_meeting;
+#[cfg(test)]
+mod recap_outcome_ledger;
 mod recording_cleanup;
 mod runtime_paths;
 mod session_chat_ai;
@@ -26,6 +29,7 @@ mod speechmatics_batch;
 mod sync;
 mod sync_util;
 mod theme_surface;
+mod transcript_reliability;
 mod transcription;
 
 /// App display name — kept as a single constant so it can be referenced from
@@ -76,6 +80,7 @@ use ipc::{
         request_screen_recording_permission, resize_pulse_window, resume_recording,
         set_capture_system_audio_live, start_recording, stop_recording,
     },
+    recovery::{meeting_recovery_status, retranscribe_meeting},
     settings::{get_settings, get_settings_boot, save_settings},
     supabase_auth::{
         get_supabase_auth_status, supabase_delete_my_account, supabase_request_password_reset,
@@ -286,19 +291,62 @@ fn main() {
                 Err(e) => log::warn!("recover sync queue in_flight: {e}"),
             }
 
-            match db.recover_orphaned_meetings_after_unclean_shutdown() {
-                Ok(0) => {}
-                Ok(n) => log::info!(
-                    "marked {n} session(s) as interrupted after unclean shutdown (were stuck as recording)"
-                ),
-                Err(e) => log::warn!("recover orphaned meetings: {e}"),
-            }
+            // LUM-0144: the sweep below repairs the LOCAL rows, but the
+            // server-side `live_session` those meetings opened is still counted
+            // against the plan's concurrency limit until the 120 s liveness TTL
+            // reaps it. An 8-second-old orphan is not stale under any defensible
+            // TTL, so restarting after a crash and pressing Record is refused
+            // with `concurrency_limit`. Only an explicit release fixes that.
+            //
+            // The sweep stamps `ended_at = now` on exactly the rows it touches,
+            // so bracketing it by wall clock identifies that set without a
+            // second scan on the overwhelmingly common clean-start path.
+            let orphan_sweep_from_ms = crate::db::now_ms();
+            let orphaned_session_count = match db.recover_orphaned_meetings_after_unclean_shutdown()
+            {
+                Ok(0) => 0,
+                Ok(n) => {
+                    log::info!(
+                        "marked {n} session(s) as interrupted after unclean shutdown (were stuck as recording)"
+                    );
+                    n
+                }
+                Err(e) => {
+                    log::warn!("recover orphaned meetings: {e}");
+                    0
+                }
+            };
 
             match recording_cleanup::purge_expired_trash(&db) {
                 Ok(0) => {}
                 Ok(n) => log::info!("permanently removed {n} trashed session(s) past the 30-day retention"),
                 Err(e) => log::warn!("purge expired trash: {e}"),
             }
+
+            // LUM-0148: seal plaintext meeting audio left on disk. Two sources,
+            // both world-readable at the process umask until now:
+            //   - a crash before finalize leaves the session `.wav` unencrypted;
+            //   - every playback and batch-STT run leaves a *fully decrypted*
+            //     copy in `~/.lumen/tmp` that nothing ever removed (measured on
+            //     the owner's machine: 123 files, 7.9 GiB, all 0644).
+            //
+            // Deliberately synchronous and deliberately here: `setup` completes
+            // before Tauri dispatches any IPC, so no recording or playback this
+            // process will ever start can be in flight while it runs. That
+            // ordering is what makes it safe to touch files that are otherwise
+            // indistinguishable from a live recording. See
+            // `crypto::sweep_plaintext_at_startup` for what it will and will not
+            // delete — in short, it never removes a copy it cannot prove is
+            // redundant.
+            //
+            // Ordered after `purge_expired_trash` so a meeting the user deleted
+            // has already lost its ciphertext, and its stale decrypted copies
+            // are correctly seen as unprovable and retained rather than silently
+            // reaped as part of someone else's cleanup.
+            crate::crypto::sweep_plaintext_at_startup(
+                &crate::ipc::settings::resolved_recordings_directory(),
+                &crate::runtime_paths::lumen_data_dir().join("tmp"),
+            );
 
             if let Err(e) = playback_http::init() {
                 log::warn!("playback HTTP server failed to start: {e}");
@@ -350,6 +398,50 @@ fn main() {
                         crate::sync::supabase_auth::spawn_proactive_token_refresh();
                     }
                 });
+            }
+
+            // LUM-0144: release the server-side live-session slot each orphaned
+            // meeting still holds. Deliberately placed AFTER the Supabase session
+            // restore above — `close_session` needs a bearer token, and at the
+            // point of the local sweep there is none yet, so a release there
+            // would silently no-op. Fully detached and best-effort: startup never
+            // waits on it, an offline launch just leaves the 120 s TTL as the
+            // backstop, and only ids the local sweep just marked `interrupted`
+            // are released (never a session that might still be alive elsewhere).
+            if orphaned_session_count > 0 && crate::cloud::api_client::is_managed_mode() {
+                let db_for_release = db.clone();
+                std::thread::Builder::new()
+                    .name("lumen-orphan-session-release".into())
+                    .spawn(move || {
+                        let swept: Vec<String> = match db_for_release.list_meetings() {
+                            Ok(rows) => rows
+                                .into_iter()
+                                .filter(|m| {
+                                    m.status == "interrupted"
+                                        && m.ended_at.is_some_and(|t| t >= orphan_sweep_from_ms)
+                                })
+                                .map(|m| m.id)
+                                .collect(),
+                            Err(e) => {
+                                log::warn!("[cloud] orphan live-session release: {e}");
+                                return;
+                            }
+                        };
+                        if swept.is_empty() {
+                            return;
+                        }
+                        log::info!(
+                            "[cloud] releasing {} orphaned live-session slot(s) after unclean shutdown",
+                            swept.len()
+                        );
+                        for meeting_id in swept {
+                            crate::cloud::api_client::close_session(&meeting_id);
+                        }
+                    })
+                    .map(|_| ())
+                    .unwrap_or_else(|e| {
+                        log::warn!("[cloud] failed to spawn orphan live-session release: {e}");
+                    });
             }
 
             if cloud_library_sync_enabled(isolated_debug_replay) {
@@ -594,6 +686,8 @@ fn main() {
             speakers_list,
             generate_summary,
             run_meeting_followup,
+            meeting_recovery_status,
+            retranscribe_meeting,
             update_summary_section,
             sync_summary_document,
             get_summary,

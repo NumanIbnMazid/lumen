@@ -276,8 +276,10 @@ mod tests {
 
     #[test]
     fn register_media_returns_loopback_playback_url() {
-        let home = dirs::home_dir().expect("home");
-        let tmp = home.join(".lumen").join("tmp");
+        // Not `dirs::home_dir().join(".lumen")` — this test used to write a real WAV
+        // into the owner's live `~/.lumen/tmp`, which is both pollution and, since that
+        // directory is the LUM-0148 plaintext-audio hot spot, a bad habit to model.
+        let tmp = crate::runtime_paths::lumen_data_dir().join("tmp");
         std::fs::create_dir_all(&tmp).expect("tmp");
         let wav = tmp.join(format!("playback_http_test_{}.wav", uuid::Uuid::new_v4()));
         let spec = hound::WavSpec {

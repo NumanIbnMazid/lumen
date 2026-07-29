@@ -219,6 +219,57 @@ impl PyannoteSegmenter {
         Ok(turns)
     }
 
+    /// Test/eval-only LUM-0103 instrumentation (W8): every maximal run of an
+    /// IDENTICAL powerset mask in `pcm16k`, as `(start, end, mask)` — with the
+    /// [`MIN_TURN_SAMPLES`] floor NOT applied and with silence (`mask == 0`)
+    /// and overlap (`mask.count_ones() >= 2`) runs retained.
+    ///
+    /// [`Self::speaker_turns`] keeps only single-speaker runs and silently
+    /// drops every one under the floor, so two populations are invisible to any
+    /// offline analysis: speech the floor discarded, and audio where pyannote
+    /// never produced a single-speaker run at all. Both are needed to attribute
+    /// an unattributed transcript row to a cause rather than guess at one.
+    /// `mask` is pyannote's per-window local speaker bitset — stable only
+    /// WITHIN one 10 s window, never across windows.
+    #[cfg(test)]
+    pub(crate) fn mask_runs_unfiltered(
+        &self,
+        pcm16k: &[f32],
+    ) -> Result<Vec<(usize, usize, u8)>, String> {
+        let mut runs: Vec<(usize, usize, u8)> = Vec::new();
+        let mut win_start = 0usize;
+        while win_start < pcm16k.len() {
+            let end = (win_start + WINDOW_SAMPLES).min(pcm16k.len());
+            let mut window = vec![0.0f32; WINDOW_SAMPLES];
+            window[..end - win_start].copy_from_slice(&pcm16k[win_start..end]);
+            let masks = self.window_masks(&window)?;
+            let valid_frames = ((end - win_start) / FRAME_SHIFT).min(masks.len());
+            let mut run_mask = masks.first().copied().unwrap_or(0);
+            let mut run_start_frame = 0usize;
+            let mut push = |f_start: usize, f_end: usize, mask: u8| {
+                let a = win_start + f_start * FRAME_SHIFT;
+                let b = (win_start + f_end * FRAME_SHIFT).min(pcm16k.len());
+                if b > a {
+                    runs.push((a, b, mask));
+                }
+            };
+            for f in 0..valid_frames {
+                let m = masks[f];
+                if m == run_mask {
+                    continue;
+                }
+                push(run_start_frame, f, run_mask);
+                run_mask = m;
+                run_start_frame = f;
+            }
+            if valid_frames > 0 {
+                push(run_start_frame, valid_frames, run_mask);
+            }
+            win_start += WINDOW_SAMPLES;
+        }
+        Ok(runs)
+    }
+
     /// Test/eval-only LUM-0103 spike: keep the production pyannote turn shape,
     /// but when pyannote emits a short single-local-speaker run, pad it to the
     /// calibrated embedding floor instead of dropping it. This is deliberately

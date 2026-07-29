@@ -336,12 +336,26 @@ async fn stream_once(
         stop_signal.clone(),
     ));
 
-    let send = send_audio_loop(ws_tx, ring, native_rate, uplink, stop_signal.clone());
+    let send = send_audio_loop(
+        ws_tx,
+        ring,
+        native_rate,
+        uplink,
+        live_buffer.clone(),
+        stop_signal.clone(),
+    );
     tokio::pin!(send);
 
     tokio::select! {
         send_res = &mut send => {
-            let _ = tokio::time::timeout(Duration::from_millis(FINAL_DRAIN_MS + 250), &mut recv).await;
+            if tokio::time::timeout(Duration::from_millis(FINAL_DRAIN_MS + 250), &mut recv)
+                .await
+                .is_err()
+            {
+                if let Some(buffer) = live_buffer.as_ref() {
+                    buffer.note_stream_degradation("elevenlabs_completion_unverifiable");
+                }
+            }
             if !recv.is_finished() {
                 recv.abort();
             }
@@ -380,6 +394,7 @@ async fn send_audio_loop(
     ring: Arc<AudioRingBuffer>,
     native_rate: u32,
     uplink: LiveTranscriptUplinkSettings,
+    live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     mut stop_signal: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
     let frame_samples = uplink_frame_samples(native_rate);
@@ -402,6 +417,12 @@ async fn send_audio_loop(
             {
                 let skipped = ring.skip_to_live(skip_keep_samples);
                 if skipped > 0 {
+                    if let Some(buffer) = live_buffer.as_ref() {
+                        buffer.record_dropped_audio(
+                            skipped.saturating_mul(1_000) as i64 / native_rate.max(1) as i64,
+                            "elevenlabs_dropped_audio",
+                        );
+                    }
                     log::warn!(
                         "[elevenlabs] explicit skip-to-live: dropped {:.2}s backlog",
                         skipped as f64 / native_rate as f64
@@ -475,6 +496,76 @@ async fn flush_and_commit(
     let _ = ws_tx.flush().await;
 }
 
+#[derive(Default)]
+struct ConsecutivePartialStabilizer {
+    previous_raw: Option<String>,
+    last_emitted: Option<String>,
+}
+
+impl ConsecutivePartialStabilizer {
+    /// ElevenLabs can radically rewrite the uncommitted tail. Expose only
+    /// complete whitespace-delimited tokens repeated in two consecutive
+    /// hypotheses. The raw vendor stream remains available in the protocol
+    /// probe; this guard only controls product-facing provisional text.
+    fn observe(&mut self, raw: &str) -> Option<String> {
+        let current = raw.trim();
+        if current.is_empty() {
+            return None;
+        }
+        let Some(previous) = self.previous_raw.replace(current.to_string()) else {
+            return None;
+        };
+
+        let previous_tokens = token_spans(&previous);
+        let current_tokens = token_spans(current);
+        let common_tokens = previous_tokens
+            .iter()
+            .zip(&current_tokens)
+            .take_while(|(left, right)| left.0 == right.0)
+            .count();
+        let stable = if common_tokens == 0 {
+            String::new()
+        } else {
+            current[..current_tokens[common_tokens - 1].1]
+                .trim()
+                .to_string()
+        };
+        if self.last_emitted.as_deref() == Some(stable.as_str()) {
+            return None;
+        }
+        // An empty update retracts a formerly corroborated prefix when the
+        // vendor later rewrites it. Leaving stale text visible would be worse.
+        if stable.is_empty() && self.last_emitted.is_none() {
+            return None;
+        }
+        self.last_emitted = Some(stable.clone());
+        Some(stable)
+    }
+
+    fn reset(&mut self) {
+        self.previous_raw = None;
+        self.last_emitted = None;
+    }
+}
+
+fn token_spans(text: &str) -> Vec<(&str, usize)> {
+    let mut spans = Vec::new();
+    let mut start = None;
+    for (index, ch) in text.char_indices() {
+        if ch.is_whitespace() {
+            if let Some(token_start) = start.take() {
+                spans.push((&text[token_start..index], index));
+            }
+        } else if start.is_none() {
+            start = Some(index);
+        }
+    }
+    if let Some(token_start) = start {
+        spans.push((&text[token_start..], text.len()));
+    }
+    spans
+}
+
 async fn receive_loop(
     mut ws_rx: WsSource,
     app: tauri::AppHandle,
@@ -486,6 +577,7 @@ async fn receive_loop(
     // by the timestamped representation of the same utterance. Hold the bare
     // event briefly so the transcript gets one row with useful audio bounds.
     let mut commits = CommitAccumulator::default();
+    let mut partials = ConsecutivePartialStabilizer::default();
     let mut drain_deadline = None;
     loop {
         let msg = if let Some(deadline) = drain_deadline {
@@ -495,6 +587,9 @@ async fn receive_loop(
                 _ = tokio::time::sleep_until(deadline) => {
                     for segment in commits.finish() {
                         commit_segment(&app, &meeting_id, live_buffer.as_ref(), segment);
+                    }
+                    if let Some(buffer) = live_buffer.as_ref() {
+                        buffer.note_stream_degradation("elevenlabs_completion_unverifiable");
                     }
                     return Ok(());
                 }
@@ -517,12 +612,36 @@ async fn receive_loop(
             for segment in commits.finish() {
                 commit_segment(&app, &meeting_id, live_buffer.as_ref(), segment);
             }
+            if let Some(buffer) = live_buffer.as_ref() {
+                if drain_deadline.is_some() {
+                    buffer.note_stream_degradation("elevenlabs_completion_unverifiable");
+                } else {
+                    buffer.note_stream_degradation("elevenlabs_socket_closed");
+                }
+            }
             return Ok(());
         };
-        let msg = msg.map_err(|e| format!("elevenlabs recv: {e}"))?;
+        let msg = match msg {
+            Ok(message) => message,
+            Err(error) => {
+                if let Some(buffer) = live_buffer.as_ref() {
+                    buffer.mark_stream_incomplete("elevenlabs_receive_error");
+                }
+                return Err(format!("elevenlabs recv: {error}"));
+            }
+        };
         let text = match msg {
             Message::Text(t) => t,
-            Message::Close(_) => return Ok(()),
+            Message::Close(_) => {
+                if let Some(buffer) = live_buffer.as_ref() {
+                    if drain_deadline.is_some() {
+                        buffer.note_stream_degradation("elevenlabs_completion_unverifiable");
+                    } else {
+                        buffer.note_stream_degradation("elevenlabs_socket_closed");
+                    }
+                }
+                return Ok(());
+            }
             _ => continue,
         };
         let v: Value = match serde_json::from_str(&text) {
@@ -533,8 +652,13 @@ async fn receive_loop(
         let kind = v.get("message_type").and_then(|m| m.as_str()).unwrap_or("");
         match kind {
             "partial_transcript" => {
-                let txt = v.get("text").and_then(|t| t.as_str()).unwrap_or("").trim();
-                if !txt.is_empty() {
+                // Same LUM-0131 rule as the committed path: a control token must
+                // never render as a live caption either.
+                let sanitized = super::live_common::sanitize_provider_transcript_text(
+                    v.get("text").and_then(|t| t.as_str()).unwrap_or(""),
+                );
+                let txt = sanitized.trim();
+                if let Some(stable_text) = partials.observe(txt) {
                     let lang = v
                         .get("language_code")
                         .and_then(|l| l.as_str())
@@ -547,7 +671,7 @@ async fn receive_loop(
                             meeting_id: meeting_id.clone(),
                             start_ms: 0,
                             end_ms: 0,
-                            text: txt.to_string(),
+                            text: stable_text,
                             language: lang,
                             speaker_id: None,
                             server_emitted_at_ms: wall_clock_ms(),
@@ -556,11 +680,30 @@ async fn receive_loop(
                 }
             }
             "committed_transcript" | "committed_transcript_with_timestamps" => {
+                partials.reset();
                 for segment in commits.accept(&v) {
                     commit_segment(&app, &meeting_id, live_buffer.as_ref(), segment);
                 }
             }
-            "error" | "auth_error" | "quota_exceeded" | "rate_limited" => {
+            "error"
+            | "auth_error"
+            | "quota_exceeded"
+            | "commit_throttled"
+            | "unaccepted_terms"
+            | "rate_limited"
+            | "queue_overflow"
+            | "resource_exhausted"
+            | "session_time_limit_exceeded"
+            | "input_error"
+            | "chunk_size_exceeded"
+            | "insufficient_audio_activity"
+            | "transcriber_error" => {
+                if let Some(buffer) = live_buffer.as_ref() {
+                    buffer.mark_stream_incomplete(&super::live_common::stable_stream_signal(
+                        "elevenlabs",
+                        Some(kind),
+                    ));
+                }
                 let m = v
                     .get("message")
                     .and_then(|m| m.as_str())
@@ -578,6 +721,8 @@ struct TimedWord {
     text: String,
     start_ms: i64,
     end_ms: i64,
+    lexical: bool,
+    logprob: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -589,8 +734,38 @@ struct CommittedSegment {
     words: Vec<TimedWord>,
 }
 
+impl CommittedSegment {
+    fn confidence(&self) -> Option<f64> {
+        let values = self.words.iter().filter_map(|word| word.logprob);
+        let (sum, count) = values.fold((0.0, 0usize), |(sum, count), value| {
+            (sum + value, count + 1)
+        });
+        (count > 0).then(|| sum / count as f64)
+    }
+
+    fn lexical_evidence(&self) -> Vec<crate::db::TranscriptLexicalEvidenceJson> {
+        self.words
+            .iter()
+            .filter(|word| word.lexical)
+            .map(|word| crate::db::TranscriptLexicalEvidenceJson {
+                text: word.text.clone(),
+                start_ms: word.start_ms,
+                end_ms: word.end_ms,
+                score: word.logprob,
+            })
+            .collect()
+    }
+}
+
 fn parse_committed_segment(v: &Value) -> Option<CommittedSegment> {
-    let text = v.get("text").and_then(|t| t.as_str()).unwrap_or("").trim();
+    // LUM-0131: decoder control tokens (`<|en|>`, `<|nospeech|>`) arrive typed as
+    // ordinary words. Strip them before anything downstream — text, lexical
+    // evidence, the segment mean, and the per-word speaker split all read from
+    // here, and a token that survives becomes a durable, unattributed row.
+    let text = super::live_common::sanitize_provider_transcript_text(
+        v.get("text").and_then(|t| t.as_str()).unwrap_or(""),
+    );
+    let text = text.trim();
     if text.is_empty() {
         return None;
     }
@@ -606,13 +781,27 @@ fn parse_committed_segment(v: &Value) -> Option<CommittedSegment> {
         .into_iter()
         .flatten()
         .filter_map(|word| {
-            let text = word.get("text").and_then(Value::as_str)?.to_string();
+            let raw = word.get("text").and_then(Value::as_str)?;
+            if super::live_common::is_provider_control_token(raw) {
+                return None;
+            }
+            let text = raw.to_string();
             let start_ms = (word.get("start").and_then(Value::as_f64)? * 1_000.0) as i64;
             let end_ms = (word.get("end").and_then(Value::as_f64)? * 1_000.0) as i64;
+            let lexical = word
+                .get("type")
+                .and_then(Value::as_str)
+                .is_none_or(|kind| kind == "word");
+            let logprob = lexical
+                .then(|| word.get("logprob").and_then(Value::as_f64))
+                .flatten()
+                .filter(|value| value.is_finite() && *value <= 0.0);
             Some(TimedWord {
                 text,
                 start_ms,
                 end_ms: end_ms.max(start_ms),
+                lexical,
+                logprob,
             })
         })
         .collect::<Vec<_>>();
@@ -749,18 +938,22 @@ fn commit_segment(
     let Some(buf) = live_buffer else {
         return;
     };
+    buf.record_provider_audio_progress(segment.end_ms, -1);
     let turns = split_committed_segment_by_speaker(segment, |start_ms, end_ms| {
         buf.local_speaker_at(start_ms, end_ms)
     });
     for turn in turns {
         let segment = turn.segment;
-        let (row, _is_new) = buf.push_final_segment(
+        let confidence = segment.confidence();
+        let lexical_evidence = segment.lexical_evidence();
+        let (row, _is_new) = buf.push_final_segment_with_lexical_evidence(
             segment.start_ms,
             segment.end_ms,
             segment.text.clone(),
             segment.language.clone(),
+            confidence,
             None,
-            None,
+            lexical_evidence,
         );
         let mut speaker_id = row.speaker_id;
         if speaker_id.is_none() {
@@ -829,6 +1022,56 @@ mod tests {
     }
 
     #[test]
+    fn partials_withhold_uncorroborated_hallucinated_tails() {
+        let mut partials = ConsecutivePartialStabilizer::default();
+        assert_eq!(partials.observe("এটিকে মঙ্গলবার দুপুর ১২:০০ টায়।"), None);
+        assert_eq!(
+            partials.observe("এটিকে মঙ্গলবার কেটে ফেলার কথা ছিল। আপনি কি এটিকে"),
+            Some("এটিকে মঙ্গলবার".to_string())
+        );
+        assert_eq!(
+            partials.observe("এটিকে মঙ্গলবার কেটে ফেলার কথা ছিল, তবে আদালতের"),
+            Some("এটিকে মঙ্গলবার কেটে ফেলার কথা".to_string())
+        );
+    }
+
+    #[test]
+    fn partials_dedupe_repeat_and_retract_a_rewritten_prefix() {
+        let mut partials = ConsecutivePartialStabilizer::default();
+        assert_eq!(partials.observe("one two wrong"), None);
+        assert_eq!(
+            partials.observe("one two wrong"),
+            Some("one two wrong".to_string())
+        );
+        assert_eq!(partials.observe("one two wrong"), None);
+        assert_eq!(partials.observe("corrected opening"), Some(String::new()));
+        assert_eq!(
+            partials.observe("corrected opening now"),
+            Some("corrected opening".to_string())
+        );
+        assert_eq!(
+            partials.observe("corrected opening now please"),
+            Some("corrected opening now".to_string())
+        );
+    }
+
+    #[test]
+    fn partial_stability_resets_after_a_commit() {
+        let mut partials = ConsecutivePartialStabilizer::default();
+        assert_eq!(partials.observe("first utterance"), None);
+        assert_eq!(
+            partials.observe("first utterance"),
+            Some("first utterance".to_string())
+        );
+        partials.reset();
+        assert_eq!(partials.observe("next utterance"), None);
+        assert_eq!(
+            partials.observe("next utterance continues"),
+            Some("next utterance".to_string())
+        );
+    }
+
+    #[test]
     fn committed_pair_emits_once_with_the_timestamped_bounds() {
         let mut commits = CommitAccumulator::default();
         let bare = json!({
@@ -856,6 +1099,134 @@ mod tests {
         assert_eq!((ready[0].start_ms, ready[0].end_ms), (10_250, 11_140));
         assert_eq!(ready[0].words.len(), 4);
         assert!(commits.finish().is_empty());
+    }
+
+    #[test]
+    fn timestamped_commit_preserves_native_word_logprob_only_for_lexical_words() {
+        let payload = serde_json::json!({
+            "message_type": "committed_transcript_with_timestamps",
+            "text": "Hello world",
+            "language_code": "en",
+            "words": [
+                {"text": "Hello", "type": "word", "start": 0.0, "end": 0.4, "logprob": -0.2},
+                {"text": " ", "type": "spacing", "start": 0.4, "end": 0.4, "logprob": -9.0},
+                {"text": "world", "type": "word", "start": 0.4, "end": 0.9, "logprob": -0.6}
+            ]
+        });
+        let segment = parse_committed_segment(&payload).expect("committed segment");
+        assert_eq!(segment.confidence(), Some(-0.4));
+        assert_eq!(segment.words[1].logprob, None);
+
+        let bare = serde_json::json!({
+            "message_type": "committed_transcript",
+            "text": "No timestamp evidence"
+        });
+        assert_eq!(
+            parse_committed_segment(&bare)
+                .expect("bare committed segment")
+                .confidence(),
+            None
+        );
+    }
+
+    #[test]
+    fn timestamped_commit_exposes_only_lexical_units_and_keeps_missing_logprob() {
+        let payload = serde_json::json!({
+            "message_type": "committed_transcript_with_timestamps",
+            "text": "Alice ships",
+            "words": [
+                {"text": "Alice", "type": "word", "start": 0.1, "end": 0.4, "logprob": -0.2},
+                {"text": " ", "type": "spacing", "start": 0.4, "end": 0.4, "logprob": -9.0},
+                {"text": "ships", "type": "word", "start": 0.4, "end": 0.8}
+            ]
+        });
+        let segment = parse_committed_segment(&payload).expect("committed segment");
+
+        assert_eq!(
+            segment.lexical_evidence(),
+            vec![
+                crate::db::TranscriptLexicalEvidenceJson {
+                    text: "Alice".into(),
+                    start_ms: 100,
+                    end_ms: 400,
+                    score: Some(-0.2),
+                },
+                crate::db::TranscriptLexicalEvidenceJson {
+                    text: "ships".into(),
+                    start_ms: 400,
+                    end_ms: 800,
+                    score: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn committed_final_drops_model_control_tokens_from_text_and_lexical_evidence() {
+        // LUM-0131: a native ElevenLabs replay persisted a durable segment whose
+        // text was literally `<|en|>`. Decoder control tokens are not speech and
+        // must never reach transcript text, lexical evidence, or the segment mean.
+        let payload = serde_json::json!({
+            "message_type": "committed_transcript_with_timestamps",
+            "text": "<|en|> Alice ships",
+            "words": [
+                {"text": "<|en|>", "type": "word", "start": 0.0, "end": 0.02, "logprob": -6.0},
+                {"text": "Alice", "type": "word", "start": 0.1, "end": 0.4, "logprob": -0.2},
+                {"text": " ", "type": "spacing", "start": 0.4, "end": 0.4},
+                {"text": "ships", "type": "word", "start": 0.4, "end": 0.8, "logprob": -0.4}
+            ]
+        });
+        let segment = parse_committed_segment(&payload).expect("committed segment");
+
+        assert_eq!(segment.text, "Alice ships");
+        assert!(
+            segment.words.iter().all(|word| word.text != "<|en|>"),
+            "control token survived as a timed word: {:?}",
+            segment.words
+        );
+        assert_eq!(
+            segment
+                .lexical_evidence()
+                .into_iter()
+                .map(|unit| unit.text)
+                .collect::<Vec<_>>(),
+            vec!["Alice".to_string(), "ships".to_string()]
+        );
+        // The dropped token must not drag the segment mean down either.
+        let mean = segment.confidence().expect("segment mean");
+        assert!((mean - -0.3).abs() < 1e-9, "segment mean was {mean}");
+        // Bounds follow the surviving speech, not the control token.
+        assert_eq!(segment.start_ms, 100);
+        assert_eq!(segment.end_ms, 800);
+    }
+
+    #[test]
+    fn committed_final_containing_only_a_control_token_produces_no_segment() {
+        let payload = serde_json::json!({
+            "message_type": "committed_transcript_with_timestamps",
+            "text": "<|en|>",
+            "words": [
+                {"text": "<|en|>", "type": "word", "start": 218.919, "end": 218.94}
+            ]
+        });
+        assert_eq!(parse_committed_segment(&payload), None);
+    }
+
+    #[test]
+    fn ordinary_speech_containing_angle_or_pipe_characters_is_preserved() {
+        let payload = serde_json::json!({
+            "message_type": "committed_transcript_with_timestamps",
+            "text": "Use a < b and the pipe | operator",
+            "words": [
+                {"text": "Use", "type": "word", "start": 0.0, "end": 0.2},
+                {"text": "a", "type": "word", "start": 0.2, "end": 0.3},
+                {"text": "<", "type": "word", "start": 0.3, "end": 0.4},
+                {"text": "b", "type": "word", "start": 0.4, "end": 0.5}
+            ]
+        });
+        let segment = parse_committed_segment(&payload).expect("committed segment");
+        assert_eq!(segment.text, "Use a < b and the pipe | operator");
+        assert_eq!(segment.words.len(), 4);
     }
 
     #[test]

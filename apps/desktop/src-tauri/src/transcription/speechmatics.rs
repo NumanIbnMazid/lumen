@@ -616,6 +616,7 @@ async fn stream_once(
         Arc::clone(&ring),
         native_rate,
         uplink,
+        live_buffer.clone(),
         send_signal,
     ));
 
@@ -694,6 +695,7 @@ async fn send_audio_loop(
     ring: Arc<AudioRingBuffer>,
     native_rate: u32,
     uplink: LiveTranscriptUplinkSettings,
+    live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     mut stop_signal: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
     let frame_samples = duration_ms_to_samples(UPLINK_BATCH_MS as f64, native_rate);
@@ -732,6 +734,12 @@ async fn send_audio_loop(
                 && should_skip_to_live(uplink, queued_samples, native_rate)
             {
                 let skipped = ring.skip_to_live(skip_keep_samples);
+                if let Some(buffer) = live_buffer.as_ref() {
+                    buffer.record_dropped_audio(
+                        skipped.saturating_mul(1_000) as i64 / native_rate.max(1) as i64,
+                        "speechmatics_dropped_audio",
+                    );
+                }
                 if skipped > 0 && last_backlog_log.elapsed() >= Duration::from_secs(1) {
                     log::warn!(
                         "[speechmatics] explicit skip-to-live: dropped {:.2}s backlog",
@@ -894,8 +902,25 @@ async fn recv_messages_loop(
                             Some(&app),
                         );
                     }
-                    Some("EndOfTranscript") => return Ok(StreamExit::Stopped),
+                    Some("EndOfTranscript") => {
+                        if let Some(buffer) = live_buffer.as_ref() {
+                            buffer.mark_stream_complete("speechmatics_end_of_transcript");
+                        }
+                        return Ok(StreamExit::Stopped);
+                    }
                     Some("Error") => {
+                        if let Some(buffer) = live_buffer.as_ref() {
+                            let kind = v["type"]
+                                .as_str()
+                                .or_else(|| v["error_type"].as_str())
+                                .unwrap_or("error");
+                            buffer.mark_stream_incomplete(
+                                &super::live_common::stable_stream_signal(
+                                    "speechmatics",
+                                    Some(kind),
+                                ),
+                            );
+                        }
                         return Err(format!(
                             "Speechmatics: {}",
                             v["reason"].as_str().unwrap_or("unknown")
@@ -905,6 +930,15 @@ async fn recv_messages_loop(
                 }
             }
             None | Some(Err(_)) => {
+                if let Some(buffer) = live_buffer.as_ref() {
+                    if *stop_signal.borrow() {
+                        buffer.mark_stream_incomplete(
+                            "speechmatics_closed_without_end_of_transcript",
+                        );
+                    } else {
+                        buffer.note_stream_degradation("speechmatics_socket_closed");
+                    }
+                }
                 if *stop_signal.borrow() {
                     return Ok(StreamExit::Stopped);
                 }
@@ -1483,6 +1517,8 @@ fn emit_segment(
         .unwrap_or("en")
         .to_string();
     let speaker_label = diarization_label_from_final(v);
+    let confidence = mean_word_confidence(v);
+    let lexical_evidence = lexical_evidence_from_results(v);
 
     // Speechmatics can send a completed handoff in a *single* AddTranscript:
     // the tail of the outgoing speaker followed by words from the incoming
@@ -1490,14 +1526,20 @@ fn emit_segment(
     // words on the wrong line and is especially confusing while following a
     // live meeting. Split only a genuine contiguous handoff; ordinary
     // one-speaker messages retain Speechmatics' original transcript string.
+    // LUM-0133: sub-splitting this further on the LOCAL acoustic timeline was
+    // implemented and measured as a REGRESSION — see the note on
+    // `acoustic_speaker_text_spans` below. The vendor pass stands.
     let split_spans = contiguous_speaker_text_spans(v);
     if split_spans.len() > 1 {
         for span in split_spans {
+            let confidence = span.confidence();
             emit_segment_values(
                 span.start_ms,
                 span.end_ms,
                 span.text,
                 span.language,
+                confidence,
+                span.lexical_evidence,
                 Some(span.speaker_label),
                 meeting_id,
                 db,
@@ -1513,6 +1555,8 @@ fn emit_segment(
         end_ms,
         text,
         lang,
+        confidence,
+        lexical_evidence,
         speaker_label,
         meeting_id,
         db,
@@ -1526,6 +1570,8 @@ fn emit_segment_values(
     end_ms: i64,
     text: String,
     lang: String,
+    confidence: Option<f64>,
+    lexical_evidence: Vec<crate::db::TranscriptLexicalEvidenceJson>,
     speaker_label: Option<String>,
     meeting_id: &str,
     db: &Arc<DbHandle>,
@@ -1539,13 +1585,14 @@ fn emit_segment_values(
         // label can never collapse multiple voices into a single row. It also
         // clears the active-partial marker: the in-flight utterance just
         // closed into a committed segment.
-        let (row, is_new_speaker) = buf.push_final_segment(
+        let (row, is_new_speaker) = buf.push_final_segment_with_lexical_evidence(
             start_ms,
             end_ms,
             text.clone(),
             Some(lang.clone()),
-            None,
+            confidence,
             speaker_label.as_deref(),
+            lexical_evidence,
         );
         // Cross-session recognition: when Speechmatics echoes an enrollment
         // wire label on the word stream, apply the enrolled name. The engine
@@ -1698,6 +1745,15 @@ struct SpeakerTextSpan {
     text: String,
     language: String,
     word_count: usize,
+    confidence_sum: f64,
+    confidence_count: usize,
+    lexical_evidence: Vec<crate::db::TranscriptLexicalEvidenceJson>,
+}
+
+impl SpeakerTextSpan {
+    fn confidence(&self) -> Option<f64> {
+        super::live_common::mean_provider_confidence(self.confidence_sum, self.confidence_count)
+    }
 }
 
 // A lone relabelled word immediately before a pause is a common streaming
@@ -1763,6 +1819,9 @@ fn contiguous_speaker_text_spans(v: &Value) -> Vec<SpeakerTextSpan> {
                             text: String::new(),
                             language: alt["language"].as_str().unwrap_or("en").to_string(),
                             word_count: 0,
+                            confidence_sum: 0.0,
+                            confidence_count: 0,
+                            lexical_evidence: Vec::new(),
                         });
                     }
                 }
@@ -1770,6 +1829,20 @@ fn contiguous_speaker_text_spans(v: &Value) -> Vec<SpeakerTextSpan> {
                     append_speechmatics_token(&mut current.text, content, false);
                     current.end_ms = current.end_ms.max(end_ms).max(start_ms);
                     current.word_count += 1;
+                    let confidence =
+                        super::live_common::provider_confidence(alt["confidence"].as_f64());
+                    current
+                        .lexical_evidence
+                        .push(crate::db::TranscriptLexicalEvidenceJson {
+                            text: content.to_string(),
+                            start_ms,
+                            end_ms: end_ms.max(start_ms),
+                            score: confidence,
+                        });
+                    if let Some(confidence) = confidence {
+                        current.confidence_sum += confidence;
+                        current.confidence_count += 1;
+                    }
                 }
             }
             "punctuation" => {
@@ -1796,6 +1869,25 @@ fn contiguous_speaker_text_spans(v: &Value) -> Vec<SpeakerTextSpan> {
     spans
 }
 
+// LUM-0133 negative result, kept as a warning rather than code.
+//
+// Sub-splitting a single-vendor-label final by LOCAL acoustic owner per word —
+// the symmetric equivalent of what the ElevenLabs adapter does — was implemented
+// behind a bounded guard (2..=4 spans, every span carrying words) and measured on
+// the registered three-reader fixture. It made the product WORSE, so it was
+// reverted:
+//
+//   terminal WER/CER 0.0253/0.0114 -> 0.0823/0.0712
+//   persisted words  158 -> 148 (text silently lost)
+//   speakers         4 -> 5, with real turns fragmented mid-sentence
+//
+// Two mechanisms. Words whose lookup returns `None` have no span to append to
+// and vanish, because the span builder only appends to `spans.last_mut()`. And
+// the acoustic timeline's ~1.2 s resolution floor means a mid-utterance lookup is
+// simply not trustworthy enough to cut a turn on. Any future attempt must first
+// prove, on a model-free harness, that it preserves the word count exactly and
+// does not fragment single-speaker finals.
+
 fn smooth_speechmatics_boundary_blips(spans: &mut Vec<SpeakerTextSpan>) {
     let mut index = 1usize;
     while index + 1 < spans.len() {
@@ -1816,9 +1908,64 @@ fn smooth_speechmatics_boundary_blips(spans: &mut Vec<SpeakerTextSpan>) {
         append_speechmatics_token(&mut previous.text, &blip.text, false);
         previous.end_ms = previous.end_ms.max(blip.end_ms);
         previous.word_count += blip.word_count;
+        previous.confidence_sum += blip.confidence_sum;
+        previous.confidence_count += blip.confidence_count;
+        previous.lexical_evidence.extend(blip.lexical_evidence);
         // Re-check the same index: consecutive revision blips may now be
         // adjacent after the removal.
     }
+}
+
+fn mean_word_confidence(v: &Value) -> Option<f64> {
+    let mut sum = 0.0;
+    let mut count = 0usize;
+    for result in v["results"].as_array().into_iter().flatten() {
+        if result["type"].as_str() != Some("word") {
+            continue;
+        }
+        let confidence = result["alternatives"]
+            .as_array()
+            .and_then(|alternatives| alternatives.first())
+            .and_then(|alternative| {
+                super::live_common::provider_confidence(alternative["confidence"].as_f64())
+            });
+        if let Some(confidence) = confidence {
+            sum += confidence;
+            count += 1;
+        }
+    }
+    super::live_common::mean_provider_confidence(sum, count)
+}
+
+fn lexical_evidence_from_results(v: &Value) -> Vec<crate::db::TranscriptLexicalEvidenceJson> {
+    v["results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|result| result["type"].as_str() == Some("word"))
+        .filter_map(|result| {
+            let alternative = result["alternatives"].as_array()?.first()?;
+            let raw = alternative["content"].as_str()?;
+            // LUM-0131: defensive parity with the other live adapters.
+            if super::live_common::is_provider_control_token(raw) {
+                return None;
+            }
+            let text = raw.to_string();
+            let start_ms = (pick_word_time_s(
+                result,
+                alternative,
+                &["time", "start_time", "start"],
+            )? * 1_000.0) as i64;
+            let end_ms =
+                (pick_word_time_s(result, alternative, &["end_time", "end"])? * 1_000.0) as i64;
+            Some(crate::db::TranscriptLexicalEvidenceJson {
+                text,
+                start_ms,
+                end_ms: end_ms.max(start_ms),
+                score: super::live_common::provider_confidence(alternative["confidence"].as_f64()),
+            })
+        })
+        .collect()
 }
 
 fn word_speaker_span(w: &Value) -> Option<WordSpeakerSpan> {
@@ -3342,6 +3489,89 @@ mod tests {
         assert_eq!(spans[1].speaker_label, "S3");
         assert_eq!(spans[1].text, "I've arrived.");
         assert_eq!(spans[1].start_ms, 6_600);
+    }
+
+    #[test]
+    fn final_confidence_is_meaned_per_emitted_speaker_span() {
+        let payload = serde_json::json!({
+            "metadata": {"start_time": 0.0, "end_time": 2.0},
+            "results": [
+                {"type": "word", "start_time": 0.0, "end_time": 0.5, "alternatives": [{"speaker": "S1", "content": "one", "confidence": 0.9}]},
+                {"type": "punctuation", "alternatives": [{"content": ".", "confidence": 0.01}]},
+                {"type": "word", "start_time": 1.0, "end_time": 1.5, "alternatives": [{"speaker": "S2", "content": "two", "confidence": 0.6}]},
+                {"type": "word", "start_time": 1.5, "end_time": 2.0, "alternatives": [{"speaker": "S2", "content": "three", "confidence": 0.8}]}
+            ]
+        });
+
+        assert!(
+            (mean_word_confidence(&payload).expect("final confidence") - 0.766_666_666_666_666_7)
+                .abs()
+                < 1e-12
+        );
+        let spans = contiguous_speaker_text_spans(&payload);
+        assert_eq!(spans[0].confidence(), Some(0.9));
+        assert_eq!(spans[1].confidence(), Some(0.7));
+
+        let unavailable = serde_json::json!({
+            "results": [{"type": "word", "alternatives": [{"content": "word"}]}]
+        });
+        assert_eq!(mean_word_confidence(&unavailable), None);
+    }
+
+    #[test]
+    fn final_words_become_timestamped_lexical_evidence_without_invented_scores() {
+        let payload = serde_json::json!({
+            "metadata": {"start_time": 4.0, "end_time": 5.0},
+            "results": [
+                {"type": "word", "start_time": 4.0, "end_time": 4.4, "alternatives": [{"content": "Alice", "confidence": 0.91}]},
+                {"type": "punctuation", "alternatives": [{"content": ","}]},
+                {"type": "word", "start_time": 4.5, "end_time": 5.0, "alternatives": [{"content": "ships"}]}
+            ]
+        });
+
+        assert_eq!(
+            lexical_evidence_from_results(&payload),
+            vec![
+                crate::db::TranscriptLexicalEvidenceJson {
+                    text: "Alice".into(),
+                    start_ms: 4_000,
+                    end_ms: 4_400,
+                    score: Some(0.91),
+                },
+                crate::db::TranscriptLexicalEvidenceJson {
+                    text: "ships".into(),
+                    start_ms: 4_500,
+                    end_ms: 5_000,
+                    score: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn mixed_speaker_final_keeps_lexical_evidence_with_its_emitted_span() {
+        let payload = serde_json::json!({
+            "metadata": {"start_time": 0.0, "end_time": 2.0},
+            "results": [
+                {"type": "word", "start_time": 0.0, "end_time": 0.5, "alternatives": [{"speaker": "S1", "content": "Alice", "confidence": 0.9}]},
+                {"type": "word", "start_time": 1.0, "end_time": 1.5, "alternatives": [{"speaker": "S2", "content": "Bob", "confidence": 0.7}]},
+                {"type": "word", "start_time": 1.5, "end_time": 2.0, "alternatives": [{"speaker": "S2", "content": "ships", "confidence": 0.8}]}
+            ]
+        });
+
+        let spans = contiguous_speaker_text_spans(&payload);
+        assert_eq!(
+            spans
+                .iter()
+                .map(|span| {
+                    span.lexical_evidence
+                        .iter()
+                        .map(|unit| unit.text.as_str())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>(),
+            vec![vec!["Alice"], vec!["Bob", "ships"]]
+        );
     }
 
     #[test]

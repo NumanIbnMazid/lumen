@@ -12,6 +12,7 @@ pub mod pipeline;
 pub mod recap_prompt;
 pub mod recap_summary;
 pub mod recording;
+pub mod recovery;
 pub mod session_chat;
 pub mod settings;
 pub mod supabase_auth;

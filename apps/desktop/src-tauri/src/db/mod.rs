@@ -21,7 +21,8 @@ pub(crate) mod transcript_document;
 
 pub use summary_custom_template::SummaryTemplatePrefs;
 pub use transcript_document::{
-    TranscriptJson, TranscriptMetadataJson, TranscriptSegmentJson, TranscriptSpeakerJson,
+    TranscriptJson, TranscriptLexicalEvidenceJson, TranscriptMetadataJson, TranscriptSegmentJson,
+    TranscriptSpeakerJson,
 };
 
 /// Non-empty Supabase user id (or `LUMEN_CLOUD_SYNC_USER_ID`) for stamping voice-library rows at
@@ -711,6 +712,11 @@ fn backup_and_remove_legacy_db(path: &std::path::Path) -> Result<(), DbError> {
     let backup_name = format!("{file_name}.legacy-{ts}.sqlite.bak");
     let backup_path = path.with_file_name(&backup_name);
     std::fs::copy(path, &backup_path)?;
+    // A backup is a full second copy of every transcript in the DB. `fs::copy`
+    // reproduces the SOURCE mode, so a 0644 original silently minted a 0644
+    // backup — the owner's `~/.lumen` holds four such files. Tighten explicitly
+    // rather than relying on the source already being correct (LUM-0145).
+    restrict_file_permissions(&backup_path);
     log::warn!(
         "[lumen] DB schema mismatch; backed up legacy file to {} and recreating",
         backup_path.display()
@@ -722,6 +728,532 @@ fn backup_and_remove_legacy_db(path: &std::path::Path) -> Result<(), DbError> {
     }
     Ok(())
 }
+
+/// Best-effort `chmod 0600` on one file. No-op off Unix, and never fatal: a
+/// missing file or a filesystem that does not carry Unix modes must not stop
+/// the app from starting.
+///
+/// Returns whether this call actually narrowed the mode, so the caller can
+/// report how much it tightened. A successful tighten is otherwise invisible,
+/// which is exactly why "is this wired?" was previously unanswerable from a
+/// log (LUM-0166).
+pub(crate) fn restrict_file_permissions(path: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if !path.exists() {
+            return false;
+        }
+        // Skip the write when the mode is already correct so repeated startups
+        // do not churn inode ctime.
+        if let Ok(meta) = std::fs::metadata(path) {
+            if meta.permissions().mode() & 0o777 == 0o600 {
+                return false;
+            }
+        }
+        if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+            log::warn!("[lumen] could not restrict {} to 0600: {e}", path.display());
+            return false;
+        }
+        true
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Whether `name` is a copy of, or a sidecar of, the local SQLite database
+/// called `base` (`lumen.db`).
+///
+/// Three families, all full or partial plaintext transcript content:
+///   - the file itself (`lumen.db`) — matters inside `backups/<stamp>/`, where
+///     the copy keeps the *original* name rather than a `.bak` suffix;
+///   - `-wal` / `-shm` / `-journal` sidecars, which hold recently written
+///     transcript text verbatim;
+///   - `.bak` copies in either naming scheme — `lumen.db.legacy-<ts>.sqlite.bak`
+///     and the ad-hoc `lumen.db.bak-<stamp>`.
+fn is_local_db_artifact(name: &str, base: &str) -> bool {
+    if name == base {
+        return true;
+    }
+    if !name.starts_with(base) {
+        return false;
+    }
+    // `lumen.db-wal`, `lumen.db-shm`, `lumen.db-journal`.
+    name[base.len()..].starts_with('-') || name.contains(".bak")
+}
+
+/// Tighten the SQLite file set to owner-only (LUM-0145, extended by LUM-0166).
+///
+/// Covers the DB itself, the `-wal`/`-shm`/`-journal` sidecars (the WAL holds
+/// recently written transcript text verbatim), every sibling backup this code
+/// has ever produced — `*.bak`, `*.sqlite.bak`, `lumen.db.bak-*` — **and**
+/// `<dir>/backups/<stamp>/lumen.db{,-wal,-shm}`, the residue of the staged
+/// backup scheme removed in `265403f`. That last set is why this function had
+/// to grow: nothing in the tree writes `backups/` any more, but the owner's
+/// machine still holds a 19 MB full DB copy plus an 8 MB WAL there at 0644, and
+/// the previous sibling-only scan could never have reached them — it does not
+/// recurse, and those copies keep the *original* file name rather than a `.bak`
+/// suffix, so both of its filters missed them.
+///
+/// Runs on every `DbHandle::open`, i.e. every app start — not just on create —
+/// because the whole point is to repair installs whose files were minted at a
+/// 0644 umask by an older build. It repairs pre-existing files in place; it
+/// never creates, moves, or deletes anything.
+///
+/// Idempotent and non-fatal by construction: a DB that opens with loose
+/// permissions is bad, but refusing to open at all would be worse. Failure is
+/// nonetheless made visible — every unreadable directory and every failed
+/// `chmod` warns, and the main DB staying non-0600 is logged at error.
+pub(crate) fn restrict_local_db_permissions(path: &std::path::Path) {
+    let mut tightened = usize::from(restrict_file_permissions(path));
+
+    let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+        return;
+    };
+    for ext in &["-wal", "-shm", "-journal"] {
+        tightened += usize::from(restrict_file_permissions(
+            &path.with_file_name(format!("{file_name}{ext}")),
+        ));
+    }
+
+    // Sibling copies in the data root, plus one level of `backups/<stamp>/`.
+    let Some(dir) = path.parent() else { return };
+    tightened += restrict_db_artifacts_in_dir(dir, file_name, Some(file_name));
+    let backups_root = dir.join("backups");
+    if backups_root.is_dir() {
+        match std::fs::read_dir(&backups_root) {
+            Ok(entries) => {
+                for entry in entries.flatten() {
+                    let stamp_dir = entry.path();
+                    if stamp_dir.is_dir() {
+                        tightened += restrict_db_artifacts_in_dir(&stamp_dir, file_name, None);
+                    }
+                }
+            }
+            Err(e) => log::warn!(
+                "[lumen] could not scan {} for stale DB copies: {e}",
+                backups_root.display()
+            ),
+        }
+    }
+
+    if tightened > 0 {
+        log::info!("[lumen] restricted {tightened} local DB file(s) to 0600");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            let mode = meta.permissions().mode() & 0o777;
+            if mode != 0o600 {
+                log::error!(
+                    "[lumen] {} is still {mode:04o} after the 0600 sweep — local transcript \
+                     content is readable by other accounts on this machine",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+/// `chmod 0600` every local-DB artifact directly inside `dir`, skipping
+/// `skip_name` (the live DB, already handled by the caller). Returns how many
+/// files it actually narrowed. Non-recursive on purpose.
+fn restrict_db_artifacts_in_dir(
+    dir: &std::path::Path,
+    base: &str,
+    skip_name: Option<&str>,
+) -> usize {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            log::warn!(
+                "[lumen] could not scan {} for stale DB copies: {e}",
+                dir.display()
+            );
+            return 0;
+        }
+    };
+    let mut tightened = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if skip_name == Some(name) || !is_local_db_artifact(name, base) {
+            continue;
+        }
+        if entry.path().is_file() {
+            tightened += usize::from(restrict_file_permissions(&entry.path()));
+        }
+    }
+    tightened
+}
+
+#[cfg(all(test, unix))]
+mod local_db_permission_tests {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+
+    use super::{is_local_db_artifact, restrict_local_db_permissions};
+
+    fn mode_of(path: &Path) -> u32 {
+        std::fs::metadata(path)
+            .unwrap_or_else(|e| panic!("stat {}: {e}", path.display()))
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    fn seed_0644(path: &Path, body: &[u8]) -> PathBuf {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(path, body).expect("write");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).expect("chmod 644");
+        assert_eq!(
+            mode_of(path),
+            0o644,
+            "seeded file must start world-readable"
+        );
+        path.to_path_buf()
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "lumen-db-perm-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir scratch");
+        dir
+    }
+
+    #[test]
+    fn artifact_predicate_matches_every_plaintext_family_and_nothing_else() {
+        for name in [
+            "lumen.db",
+            "lumen.db-wal",
+            "lumen.db-shm",
+            "lumen.db-journal",
+            "lumen.db.bak-20260518-010059",
+            "lumen.db.bak-20260518-010400-before-transcript-doc-wipe",
+            "lumen.db.legacy-1779310709.sqlite.bak",
+        ] {
+            assert!(
+                is_local_db_artifact(name, "lumen.db"),
+                "should match {name}"
+            );
+        }
+        for name in [
+            "config.json",
+            "dev.key",
+            "profile_avatar.png",
+            // Prefix collision that is NOT a DB artifact: no `-` sidecar suffix
+            // and no `.bak`. Must not be touched.
+            "lumen.dbnotes.txt",
+            "backups",
+        ] {
+            assert!(
+                !is_local_db_artifact(name, "lumen.db"),
+                "should not match {name}"
+            );
+        }
+    }
+
+    /// The whole point of the control: it must repair files that ALREADY exist
+    /// at 0644, not merely govern files it creates. Every path in the owner's
+    /// measured `~/.lumen` layout is represented here.
+    #[test]
+    fn tightens_preexisting_0644_files_across_the_whole_family() {
+        let dir = scratch("family");
+        let db = seed_0644(&dir.join("lumen.db"), b"main");
+        let wal = seed_0644(&dir.join("lumen.db-wal"), b"wal");
+        let shm = seed_0644(&dir.join("lumen.db-shm"), b"shm");
+        let journal = seed_0644(&dir.join("lumen.db-journal"), b"journal");
+        let bak_a = seed_0644(&dir.join("lumen.db.bak-20260518-010059"), b"bak-a");
+        let bak_b = seed_0644(
+            &dir.join("lumen.db.bak-20260518-010400-before-transcript-doc-wipe"),
+            b"bak-b",
+        );
+        let legacy = seed_0644(
+            &dir.join("lumen.db.legacy-1779310709.sqlite.bak"),
+            b"legacy",
+        );
+        // Regression guard for the gap this test was written for: the staged
+        // backup scheme removed in 265403f left full DB copies one level down
+        // that keep the ORIGINAL name, so neither of the old filters (no
+        // recursion, `.bak` required) could ever reach them.
+        let staged_db = seed_0644(
+            &dir.join("backups/local-20260520T180145Z/lumen.db"),
+            b"staged",
+        );
+        let staged_wal = seed_0644(
+            &dir.join("backups/local-20260520T180145Z/lumen.db-wal"),
+            b"staged-wal",
+        );
+        let staged_shm = seed_0644(
+            &dir.join("backups/local-20260520T180958Z/lumen.db-shm"),
+            b"staged-shm",
+        );
+        // Bystanders that must keep their mode.
+        let unrelated = seed_0644(&dir.join("config.json"), b"{}");
+        let unrelated_nested =
+            seed_0644(&dir.join("backups/local-20260520T180145Z/notes.txt"), b"n");
+
+        restrict_local_db_permissions(&db);
+
+        for p in [
+            &db,
+            &wal,
+            &shm,
+            &journal,
+            &bak_a,
+            &bak_b,
+            &legacy,
+            &staged_db,
+            &staged_wal,
+            &staged_shm,
+        ] {
+            assert_eq!(mode_of(p), 0o600, "must be sealed: {}", p.display());
+        }
+        assert_eq!(
+            mode_of(&unrelated),
+            0o644,
+            "unrelated file must be untouched"
+        );
+        assert_eq!(
+            mode_of(&unrelated_nested),
+            0o644,
+            "unrelated nested file must be untouched"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Idempotent, and it must not churn ctime on a startup where nothing is
+    /// wrong — that is the difference between a repair and a write amplifier.
+    #[test]
+    fn second_pass_is_a_no_op_and_does_not_rewrite_modes() {
+        let dir = scratch("idempotent");
+        let db = seed_0644(&dir.join("lumen.db"), b"main");
+        let wal = seed_0644(&dir.join("lumen.db-wal"), b"wal");
+        restrict_local_db_permissions(&db);
+        assert_eq!(mode_of(&db), 0o600);
+        let ctime_before = std::fs::metadata(&db).unwrap().ctime();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        restrict_local_db_permissions(&db);
+        assert_eq!(mode_of(&db), 0o600);
+        assert_eq!(mode_of(&wal), 0o600);
+        assert_eq!(
+            std::fs::metadata(&db).unwrap().ctime(),
+            ctime_before,
+            "an already-correct mode must not be rewritten"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Missing sidecars, a missing `backups/`, and a `backups/` that is a plain
+    /// file rather than a directory must all be survivable. This control runs
+    /// on the startup path; it may never panic.
+    #[test]
+    fn absent_and_malformed_neighbours_are_survivable() {
+        let dir = scratch("sparse");
+        let db = seed_0644(&dir.join("lumen.db"), b"main");
+        restrict_local_db_permissions(&db);
+        assert_eq!(mode_of(&db), 0o600);
+
+        seed_0644(&dir.join("backups"), b"not a directory");
+        restrict_local_db_permissions(&db);
+        assert_eq!(mode_of(&db), 0o600);
+
+        // A DB path that does not exist at all.
+        restrict_local_db_permissions(&dir.join("nope/lumen.db"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Native replay of the real thing: an existing install whose files were
+    /// minted at a 0644 umask by an older build, opened by the current startup
+    /// sequence. Not a call to the helper — this drives `DbHandle::open_at`,
+    /// which is `DbHandle::open` with the path substituted, so it exercises the
+    /// same `Connection::open` → `RUNTIME_PRAGMAS` → sweep ordering that runs on
+    /// the owner's machine.
+    ///
+    /// This is the check that the code "governs new writes only" would fail.
+    #[test]
+    fn real_startup_open_repairs_an_existing_0644_install() {
+        let dir = scratch("startup");
+        let db_path = dir.join("lumen.db");
+
+        // 1. Mint a real, current-schema install.
+        drop(super::DbHandle::open_at(db_path.clone()).expect("first open"));
+        assert!(db_path.is_file(), "first open must create the DB");
+
+        // 2. Reproduce the owner's measured on-disk state: everything 0644,
+        //    including a staged full copy under `backups/`.
+        let mut seeded = vec![db_path.clone()];
+        for ext in ["-wal", "-shm"] {
+            let p = dir.join(format!("lumen.db{ext}"));
+            if p.exists() {
+                seeded.push(p);
+            }
+        }
+        for p in &seeded {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o644)).expect("chmod 644");
+            assert_eq!(mode_of(p), 0o644);
+        }
+        let staged = seed_0644(
+            &dir.join("backups/local-20260520T180145Z/lumen.db"),
+            b"staged full copy",
+        );
+        let legacy = seed_0644(
+            &dir.join("lumen.db.legacy-1779310709.sqlite.bak"),
+            b"legacy",
+        );
+
+        // 3. Relaunch on the fixed binary.
+        let handle = super::DbHandle::open_at(db_path.clone()).expect("second open");
+
+        for p in seeded.iter().chain([&staged, &legacy]) {
+            assert_eq!(
+                mode_of(p),
+                0o600,
+                "startup must repair the pre-existing file {}",
+                p.display()
+            );
+        }
+
+        // 4. Sidecars SQLite creates after the sweep must not reintroduce 0644.
+        //    SQLite derives journal/WAL mode from the database file, so this is
+        //    the property that makes a once-per-start sweep sufficient.
+        handle.insert_meeting("perm-probe").expect("write");
+        drop(handle);
+        for ext in ["-wal", "-shm", "-journal"] {
+            let p = dir.join(format!("lumen.db{ext}"));
+            if p.exists() {
+                assert_eq!(
+                    mode_of(&p),
+                    0o600,
+                    "sidecar minted after the sweep must inherit 0600: {}",
+                    p.display()
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Whether `voice_profile_identifier.identifier` has an encryption envelope on
+/// the wire yet (LUM-0155). **It does not** — `sync::turso::upsert_voice_profile_identifier_remote`
+/// binds `row.identifier` as plain `TEXT` on both the OCC and non-OCC paths, so
+/// the value is server-readable.
+///
+/// This is the second half of the identifier egress gate. The first half is the
+/// consent scope; this half is the promise the consent copy actually makes:
+///
+/// > "Lumen's servers store only the encrypted version and **can never read it**
+/// > — we don't hold the key."  (`VOICEPRINT_CONSENT_TEXT_V1`)
+///
+/// That sentence is true of the sealed acoustic embedding and false of a
+/// plaintext vendor speaker print. Consent obtained under a false description is
+/// not consent, so the choice was: widen the copy (new `consent_version` + fresh
+/// consent from every user), or narrow the code. **Narrowing the code is the
+/// resolution taken** — it keeps the stronger promise intact and owes nobody a
+/// re-ask.
+///
+/// To re-arm identifier egress: seal the value the way
+/// `voice_profile.encrypted_acoustic_embedding` is sealed (device DEK, escrowed
+/// under the recovery passphrase, decrypted on the pulling device), then flip
+/// this to `true`. Re-arming it *without* sealing REQUIRES bumping
+/// [`VOICEPRINT_CONSENT_VERSION`], re-pinning the copy hash, and re-asking every
+/// consented user — do not do it silently.
+const fn identifier_egress_is_sealed() -> bool {
+    false
+}
+
+/// Whether one `voice_profile_identifier` row may leave this device.
+///
+/// Three-way on purpose — see
+/// [`DbHandle::voice_profile_identifier_row_for_cloud_push`]. Collapsing
+/// `Suppressed` into `Missing` would make the push queue retry a row that the
+/// consent gate can never release.
+#[derive(Debug, Clone)]
+pub enum IdentifierPushDecision {
+    /// Row is gone locally — revert to pending so the queue can settle.
+    Missing,
+    /// Row exists but is outside the consented biometric egress scope.
+    /// Nothing may be sent; ACK so the queue stops retrying.
+    Suppressed,
+    /// Row is the consented self profile's own print and may be pushed.
+    Allowed(Box<crate::sync::VoiceProfileIdentifierPushRow>),
+}
+
+/// Assertion helpers. **`#[cfg(test)]` on purpose (LUM-0155).** These are used
+/// only by tests — the production deny path enforces by matching the variant
+/// directly in `sync::push_tick`, which is stronger. Compiling them into the
+/// binary produced a permanent `never used` warning that had already been
+/// misread once as "the consent gate is advisory, not enforcing". On this
+/// codebase dead-code warnings are load-bearing evidence; a helper that is
+/// genuinely test-only should not be spending one.
+#[cfg(test)]
+impl IdentifierPushDecision {
+    /// True when the consent gate withheld this row. Assertions should prefer
+    /// this over pattern matching so a future variant cannot silently satisfy
+    /// a "nothing was sent" test.
+    pub fn is_suppressed(&self) -> bool {
+        matches!(self, Self::Suppressed)
+    }
+
+    pub fn is_missing(&self) -> bool {
+        matches!(self, Self::Missing)
+    }
+
+    /// True only when the row is cleared to leave the device.
+    pub fn is_allowed(&self) -> bool {
+        matches!(self, Self::Allowed(_))
+    }
+}
+
+/// Whether one `voice_profile` row may be pushed, and with what (LUM-0155).
+///
+/// `voice_profile.name` is a **display name**. For a third-party profile that
+/// is another person's name, attached to a voice model — the same class of
+/// datum the shadow plane's `NamedSpeakerEgressScope` was built to gate. The
+/// primary Turso path pushed it unconditionally for every profile, five lines
+/// away from the scoped shadow-plane call, so the two planes disagreed about
+/// the same field in the same function.
+///
+/// Why not simply redact the name on the wire: the pull is not filtered by
+/// origin device (`turso::fetch_voice_profiles_changed_since_remote`), and
+/// `apply_voice_profile_from_remote_pull_conn_inner` applies
+/// `name = excluded.name`. A redaction sentinel would therefore round-trip and
+/// **overwrite the user's real local name** — destroying the voice library it
+/// was meant to protect. Withholding the push has no such failure mode.
+#[derive(Debug, Clone)]
+pub enum VoiceProfilePushDecision {
+    /// Row is gone locally — revert to pending so the queue can settle.
+    Missing,
+    /// Live row outside the consented egress scope. Its display name is the
+    /// disclosure, so nothing is sent; ACK so the queue stops retrying.
+    Suppressed,
+    /// Out-of-scope row that has been deleted locally. The deletion still
+    /// propagates — but as an UPDATE that never touches `name` and never
+    /// INSERTs, so a profile the server has not already seen is not created by
+    /// its own tombstone. Without this, suppressing out-of-scope pushes would
+    /// introduce an Art. 17 gap: delete locally, keep forever remotely.
+    TombstoneOnly(Box<crate::sync::VoiceProfilePushRow>),
+    /// Row is the consented self profile and may be pushed in full.
+    Allowed(Box<crate::sync::VoiceProfilePushRow>),
+}
+
+// No `is_*` convenience predicates on this enum on purpose: an unused one is a
+// dead-code warning, and on this codebase those are load-bearing evidence that a
+// fix was written but never wired. Tests match the variants exhaustively instead,
+// which also means a future variant cannot silently satisfy a "nothing was sent"
+// assertion.
 
 /// Trash older than this is permanently removed on startup (30 days).
 pub const TRASH_RETENTION_MS: i64 = 30_i64 * 24 * 60 * 60 * 1000;
@@ -775,6 +1307,28 @@ fn meeting_audio_device_select_sql(meeting_id_col: &str) -> String {
               THEN 1 ELSE 0 END) AS audio_on_this_install",
         c = meeting_id_col,
         key_esc = key_esc,
+    )
+}
+
+/// Count the same terminal-visible people that `speakers_list` exposes:
+/// speakers must own transcript content, and provisional acoustic hypotheses
+/// stay internal. A dangling segment reference remains countable because the
+/// detail path renders it as an honest unknown speaker rather than dropping it.
+fn meeting_visible_speaker_count_sql(meeting_id_col: &str) -> String {
+    debug_assert!(meeting_id_col == "m.id" || meeting_id_col == "f.id");
+    format!(
+        r"(SELECT COUNT(DISTINCT TRIM(visible_ts.speaker_id))
+            FROM transcript_segment visible_ts
+            LEFT JOIN speaker visible_s
+              ON visible_s.id = TRIM(visible_ts.speaker_id)
+             AND visible_s.meeting_id = {c}
+           WHERE visible_ts.meeting_id = {c}
+             AND NULLIF(TRIM(visible_ts.speaker_id), '') IS NOT NULL
+             AND (
+               visible_s.id IS NULL
+               OR LOWER(COALESCE(visible_s.match_source, '')) <> 'provisional'
+             ))",
+        c = meeting_id_col,
     )
 }
 
@@ -1309,7 +1863,17 @@ pub struct DbHandle {
 
 impl DbHandle {
     pub fn open() -> Result<Self, DbError> {
-        let path = db_path()?;
+        Self::open_at(db_path()?)
+    }
+
+    /// The real startup open sequence, parameterised by path.
+    ///
+    /// `open()` is the only production caller and passes `db_path()`. Split out
+    /// so the startup sequence — including the 0600 sweep at its head — can be
+    /// driven against a seeded directory in a test without mutating `HOME` or
+    /// `LUMEN_TEST_DATA_DIR`, which are process-global and would race the rest
+    /// of the parallel suite (LUM-0166).
+    fn open_at(path: PathBuf) -> Result<Self, DbError> {
         if let Some(p) = path.parent() {
             std::fs::create_dir_all(p)?;
         }
@@ -1348,6 +1912,16 @@ impl DbHandle {
 
         let conn = Connection::open(&path)?;
         conn.execute_batch(RUNTIME_PRAGMAS)?;
+
+        // LUM-0145: the DB holds transcripts, summaries, notes, chat and the raw
+        // `voice_profile.acoustic_embedding` blobs entirely in plaintext (no
+        // SQLCipher — see LUM-0150). Until it is encrypted at rest, file mode is
+        // the only thing standing between that content and every other local
+        // account. rusqlite creates the DB and its `-wal`/`-shm` sidecars at the
+        // process umask (0644 on the owner's machine), so tighten them here.
+        // Deliberately best-effort and non-fatal: a DB that opens with loose
+        // permissions is bad, but refusing to open at all would be worse.
+        restrict_local_db_permissions(&path);
 
         // Defensive column migration: add columns that were introduced after a schema
         // was already stamped at the current version. Errors for "no such table" (fresh
@@ -1476,6 +2050,20 @@ impl DbHandle {
             ),
             Ok(_) => {}
             Err(e) => log::warn!("cloud sync: transcript_document heal failed: {e}"),
+        }
+        // LUM-0166. Runs on every open, not behind an `app_meta` once-flag: the invariant is
+        // "no biometric template is ever in a synced document", and a once-flag would let a
+        // regression (or a document pulled from an older device) reinstate one silently. It is
+        // a no-op scan when clean, and it is deliberately LOUD when it is not — a non-zero
+        // count here means biometric material was sitting in the cloud sync payload.
+        match handle.scrub_vendor_speaker_prints_from_documents() {
+            Ok((0, _)) => {}
+            Ok((docs, prints)) => log::warn!(
+                "[privacy] LUM-0166: relocated {prints} vendor speaker print(s) out of {docs} \
+                 transcript_document(s) into local-only speaker rows; re-queued for push so the \
+                 server copy is overwritten"
+            ),
+            Err(e) => log::error!("[privacy] LUM-0166: speaker-print scrub failed: {e}"),
         }
         Ok(handle)
     }
@@ -3283,6 +3871,94 @@ impl DbHandle {
         Ok(legacy + clean)
     }
 
+    /// **LUM-0166.** Relocates Speechmatics speaker prints out of already-written
+    /// `transcript_document` blobs and back into the local, never-synced `speaker` column.
+    ///
+    /// New documents cannot carry a print — `transcript_document::upsert_transcript_document_row`
+    /// strips at serialisation. This handles blobs written *before* that guard existed, which
+    /// otherwise keep a ~1.1 KB biometric template (GDPR Art. 9) in the cloud sync payload
+    /// forever, and keep it there after every local erasure path has run: clearing
+    /// `speaker.pending_speechmatics_identifiers` never reached the frozen gzip snapshot.
+    ///
+    /// **This only ever destroys.** An earlier draft wrote each print back into the live
+    /// `speaker` row when that row's column was empty, to make the change a lossless
+    /// relocation. That was wrong and strictly worse than the bug it fixed:
+    /// `pending_speechmatics_identifiers` is `TEXT NOT NULL DEFAULT '[]'`, so `'[]'` means
+    /// *both* "never had one" *and* "the user removed it" — it is what
+    /// `take_pending_speechmatics_identifiers_for_speaker`, the speaker-merge, and the
+    /// voice-library wipe each leave behind (the wipe's own comment says the stashes must be
+    /// cleared or they "would otherwise re-seed the library on the next `speaker_rename`
+    /// call"). A write-back cannot distinguish those cases, so on the owner's corpus it would
+    /// have resurrected **6 of 7** Art. 9 templates that local storage had already discarded —
+    /// turning "erasure never reached the snapshot" into "erasure is undone from the snapshot,
+    /// every launch". Distinguishing them would need a nullable column or a real provenance
+    /// flag; guessing is not acceptable for biometric data, and the document-side strip already
+    /// achieves the egress goal without it.
+    ///
+    /// A print that is still live in the `speaker` column is untouched here — the scrub reads
+    /// and rewrites only `transcript_document`.
+    ///
+    /// `row_version` is bumped and the row re-enqueued so the scrubbed document wins the OCC
+    /// push and **overwrites the polluted copy already on the server**. Local-only scrubbing
+    /// would leave the template sitting in Turso indefinitely.
+    ///
+    /// Returns `(documents_scrubbed, prints_removed)`. Idempotent — a second run finds nothing.
+    pub fn scrub_vendor_speaker_prints_from_documents(&self) -> Result<(usize, usize), DbError> {
+        use crate::db::transcript_document::{
+            doc_carries_vendor_speaker_prints, strip_vendor_speaker_prints, TranscriptJson,
+        };
+
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+
+        let pending: Vec<(String, Vec<u8>)> = {
+            let mut stmt = tx.prepare("SELECT meeting_id, content FROM transcript_document")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut documents_scrubbed = 0usize;
+        let mut prints_removed = 0usize;
+
+        for (meeting_id, blob) in pending {
+            let Ok(json) = document_codec::gunzip_json_bytes(&blob) else {
+                // Unreadable blob is a pre-existing corruption problem, not ours to fix here.
+                continue;
+            };
+            let Ok(mut doc) = serde_json::from_slice::<TranscriptJson>(&json) else {
+                continue;
+            };
+            if !doc_carries_vendor_speaker_prints(&doc) {
+                continue;
+            }
+
+            let removed = strip_vendor_speaker_prints(&mut doc);
+            let re_json = serde_json::to_vec(&doc)?;
+            let content_size = re_json.len() as i64;
+            let gz = document_codec::gzip_json_bytes(&re_json).map_err(DbError::Io)?;
+
+            tx.execute(
+                "UPDATE transcript_document
+                 SET content = ?1, content_size = ?2, row_version = row_version + 1, updated_at = ?3
+                 WHERE meeting_id = ?4",
+                params![gz, content_size, now_ms(), meeting_id],
+            )?;
+            Self::sync_enqueue_row_push_conn(
+                &tx,
+                crate::sync::SyncPushTable::TranscriptDocument,
+                &meeting_id,
+            )?;
+
+            documents_scrubbed += 1;
+            prints_removed += removed;
+        }
+
+        tx.commit()?;
+        Ok((documents_scrubbed, prints_removed))
+    }
+
     /// Meetings with relational transcript rows but no `transcript_document` snapshot
     /// (pre–brief-0015 data) never reach Turso. Materialise and enqueue once.
     pub fn heal_transcript_documents_for_cloud_sync(&self) -> Result<usize, DbError> {
@@ -3744,11 +4420,61 @@ impl DbHandle {
         Ok(row)
     }
 
-    /// Reads one `voice_profile_identifier` row for upsert into a Turso / libSQL remote that mirrors local DDL.
+    /// LUM-0155: the consent decision for one `voice_profile` row on the
+    /// PRIMARY (Turso) push path — the plane that is always on.
+    ///
+    /// [`Self::voice_profile_row_for_cloud_push`] gates only the three
+    /// ciphertext columns; `name` is read unconditionally at the `r.get(1)?`
+    /// below it, so a third party's display name reached Turso on the default
+    /// configuration. `push_named_speakers_lww` had been scoped for exactly
+    /// this datum — but only on the `LUMEN_SYNC_PLANE=postgres` shadow plane,
+    /// which is off by default. The fix landed on the quieter path.
+    ///
+    /// This wraps the reader rather than replacing it so no existing call site
+    /// changes shape: the reader stays a pure snapshot, the *decision* is what
+    /// the push tick consumes.
+    ///
+    /// **Honest scope of this gate.** It closes the `voice_profile` channel
+    /// only. It does NOT make "other people's names never leave this device"
+    /// true, because `transcript_document.content` is gzipped-but-unencrypted
+    /// JSON that carries `TranscriptSpeakerJson.name` for every named speaker
+    /// and pushes on the same primary plane with no consent scoping at all
+    /// (`db/transcript_document.rs`). Do not write user-facing copy claiming
+    /// the stronger promise. Tracked in LUM-0155.
+    pub fn voice_profile_push_decision(
+        &self,
+        profile_id: &str,
+        egress_profile_id: Option<&str>,
+    ) -> Result<VoiceProfilePushDecision, DbError> {
+        let Some(row) = self.voice_profile_row_for_cloud_push(profile_id, egress_profile_id)?
+        else {
+            return Ok(VoiceProfilePushDecision::Missing);
+        };
+        if egress_profile_id == Some(profile_id) {
+            return Ok(VoiceProfilePushDecision::Allowed(Box::new(row)));
+        }
+        if row.deleted_at.is_some() {
+            return Ok(VoiceProfilePushDecision::TombstoneOnly(Box::new(row)));
+        }
+        Ok(VoiceProfilePushDecision::Suppressed)
+    }
+
+    /// Outcome of asking whether one `voice_profile_identifier` row may be pushed.
+    ///
+    /// `Suppressed` is deliberately distinct from `Missing`: a row withheld by
+    /// the consent gate still exists locally and must be ACKed (pending cleared)
+    /// rather than retried, or the push queue spins forever on a row that can
+    /// never legally leave.
+    ///
+    /// Now the *only* way to read this table for network purposes (LUM-0145).
+    ///
+    /// LUM-0155: additionally gated on [`identifier_egress_is_sealed`] — see
+    /// that constant for why a consented scope alone is NOT sufficient today.
     pub fn voice_profile_identifier_row_for_cloud_push(
         &self,
         identifier_id: &str,
-    ) -> Result<Option<crate::sync::VoiceProfileIdentifierPushRow>, DbError> {
+        egress_profile_id: Option<&str>,
+    ) -> Result<IdentifierPushDecision, DbError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, voice_profile_id, vendor, identifier, created_at, user_id, updated_at, deleted_at, row_version
@@ -3769,7 +4495,39 @@ impl DbHandle {
                 })
             })
             .optional()?;
-        Ok(row)
+        let Some(row) = row else {
+            return Ok(IdentifierPushDecision::Missing);
+        };
+
+        // FAIL CLOSED (LUM-0145, D1 C1/C3). `identifier` holds a vendor speaker
+        // print harvested from Speechmatics `SpeakersResult` — voice-derived,
+        // stored as plaintext TEXT, and covering third parties in the meeting,
+        // not only the account holder. It previously pushed to Turso with no
+        // scope at all, which routed around the entire LUM-0078/0079 consent
+        // machinery that guards the *sealed* embedding on the sibling column.
+        //
+        // The pinned consent copy promises "Voices of other people in your
+        // meetings are never synced to the cloud". Scoping this to the single
+        // consented self profile is what makes that sentence true. No consent
+        // (or no self-profile marker) collapses the scope to `None` and nothing
+        // ships — including tombstones, which would otherwise leak the existence
+        // and vendor of a third party's print.
+        //
+        // LUM-0155 adds the second condition. Scope alone is not enough: the
+        // SAME consent copy also promises the servers "can never read it — we
+        // don't hold the key", and `sync::turso::upsert_voice_profile_identifier_remote`
+        // binds `identifier` as PLAIN TEXT. A consented self print would
+        // therefore ship server-readable under a promise that it cannot be.
+        // Until an envelope exists for this column, the honest resolution is to
+        // narrow the CODE to the copy rather than widen the copy to the code —
+        // which is what keeps `VOICEPRINT_CONSENT_TEXT_V1` byte-identical and
+        // means no re-consent is owed.
+        match egress_profile_id {
+            Some(scope) if scope == row.voice_profile_id && identifier_egress_is_sealed() => {
+                Ok(IdentifierPushDecision::Allowed(Box::new(row)))
+            }
+            _ => Ok(IdentifierPushDecision::Suppressed),
+        }
     }
 
     pub fn insert_meeting(&self, meeting_id: &str) -> Result<(), DbError> {
@@ -4509,12 +5267,18 @@ impl DbHandle {
     /// `stop_recording` / `finish_meeting` never ran. On a fresh process there is no
     /// active recorder, so every such row is stale — mark **`interrupted`** (not `done`)
     /// and best-effort duration from transcript tail (or 0).
+    ///
+    /// LUM-0144: this deliberately does **not** filter on `deleted_at IS NULL`.
+    /// A soft-deleted meeting stuck in `recording` used to be skipped forever,
+    /// which made it unrecoverable by design: Trash restore returns a row whose
+    /// status is still `recording`, no recorder exists to finish it, and the one
+    /// repair path that could have fixed it excluded the row on the way past.
+    /// Repairing a trashed row is safe — `deleted_at` is untouched, so it stays
+    /// in Trash; it simply stops being permanently stuck if it is ever restored.
     pub fn recover_orphaned_meetings_after_unclean_shutdown(&self) -> Result<usize, DbError> {
         let conn = self.conn.lock().unwrap();
         let ids: Vec<String> = {
-            let mut stmt = conn.prepare(
-                "SELECT id FROM meeting WHERE status = 'recording' AND deleted_at IS NULL",
-            )?;
+            let mut stmt = conn.prepare("SELECT id FROM meeting WHERE status = 'recording'")?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
@@ -4557,6 +5321,42 @@ impl DbHandle {
             for rid in rec_ids {
                 Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Recording, &rid)?;
             }
+            count += 1;
+        }
+
+        // LUM-0144 pass 2: a `recording` row can outlive its meeting's transition
+        // to a terminal state — the meeting finished (or was repaired by pass 1 in
+        // an earlier run) while the recording row stayed `status = 'recording'`.
+        // Pass 1 never reaches these because it is driven by the MEETING status,
+        // which is already terminal. Left alone the row advertises an active
+        // capture forever, so orphan sweeps and "is anything recording?" checks
+        // keep seeing a recorder that does not exist.
+        let dangling: Vec<(String, String)> = {
+            let mut stmt = conn.prepare(
+                "SELECT r.id, r.meeting_id FROM recording r
+                 JOIN meeting m ON m.id = r.meeting_id
+                 WHERE r.status = 'recording'
+                   AND m.status IN ('done', 'interrupted', 'failed')",
+            )?;
+            let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get(1)?)))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for (rec_id, meeting_id) in dangling {
+            let tail_ms: i64 = conn.query_row(
+                "SELECT COALESCE(MAX(end_ms), 0) FROM transcript_segment WHERE meeting_id = ?1",
+                params![&meeting_id],
+                |row| row.get(0),
+            )?;
+            conn.execute(
+                "UPDATE recording SET status = 'interrupted',
+                 duration_ms = CASE
+                   WHEN COALESCE(duration_ms, 0) > 0 THEN duration_ms
+                   ELSE ?1
+                 END
+                 WHERE id = ?2",
+                params![tail_ms, &rec_id],
+            )?;
+            Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Recording, &rec_id)?;
             count += 1;
         }
 
@@ -4697,6 +5497,7 @@ impl DbHandle {
         let scope_uid = meeting_list_scope_user_id();
         let conn = self.conn.lock().unwrap();
         let audio = meeting_audio_device_select_sql("m.id");
+        let visible_speaker_count = meeting_visible_speaker_count_sql("m.id");
         let sql = format!(
             "SELECT m.id, m.title, m.status, m.created_at,
                     m.started_at, m.ended_at, m.duration_ms,
@@ -4704,7 +5505,7 @@ impl DbHandle {
                     m.deleted_at,
                     {audio},
                     m.declared_language, m.detected_language,
-                    (SELECT COUNT(*) FROM speaker s WHERE s.meeting_id = m.id) as speaker_count
+                    {visible_speaker_count} as speaker_count
              FROM meeting m
              LEFT JOIN transcript_segment ts ON ts.meeting_id = m.id
              WHERE m.deleted_at IS NULL{MEETING_USER_SCOPE_SQL}
@@ -4751,6 +5552,7 @@ impl DbHandle {
         let fts_phrase = q_norm.as_ref().map(|q| format!("\"{}\"", fts_escape(q)));
         let fts_broad = q_norm.as_ref().map(|q| build_broad_fts_query(q));
         let audio_f = meeting_audio_device_select_sql("f.id");
+        let visible_speaker_count = meeting_visible_speaker_count_sql("f.id");
         let sql = format!(
             "WITH filtered AS (
                 SELECT m.id, m.title, m.status, m.created_at,
@@ -4793,7 +5595,7 @@ impl DbHandle {
                     f.started_at, f.ended_at, f.duration_ms, f.segment_count, f.deleted_at,
                     {audio_f},
                     f.declared_language, f.detected_language,
-                    (SELECT COUNT(*) FROM speaker s WHERE s.meeting_id = f.id) as speaker_count
+                    {visible_speaker_count} as speaker_count
              FROM filtered f
              LEFT JOIN ranked r ON r.meeting_id = f.id
              WHERE (?3 IS NULL OR r.best_score IS NOT NULL)
@@ -4830,6 +5632,7 @@ impl DbHandle {
         let scope_uid = meeting_list_scope_user_id();
         let conn = self.conn.lock().unwrap();
         let audio = meeting_audio_device_select_sql("m.id");
+        let visible_speaker_count = meeting_visible_speaker_count_sql("m.id");
         let sql = format!(
             "SELECT m.id, m.title, m.status, m.created_at,
                     m.started_at, m.ended_at, m.duration_ms,
@@ -4837,7 +5640,7 @@ impl DbHandle {
                     m.deleted_at,
                     {audio},
                     m.declared_language, m.detected_language,
-                    (SELECT COUNT(*) FROM speaker s WHERE s.meeting_id = m.id) as speaker_count
+                    {visible_speaker_count} as speaker_count
              FROM meeting m
              LEFT JOIN transcript_segment ts ON ts.meeting_id = m.id
              WHERE m.id = ?1
@@ -4912,6 +5715,7 @@ impl DbHandle {
         let scope_uid = meeting_list_scope_user_id();
         let conn = self.conn.lock().unwrap();
         let audio = meeting_audio_device_select_sql("m.id");
+        let visible_speaker_count = meeting_visible_speaker_count_sql("m.id");
         let sql = format!(
             "SELECT m.id, m.title, m.status, m.created_at,
                     m.started_at, m.ended_at, m.duration_ms,
@@ -4919,7 +5723,7 @@ impl DbHandle {
                     m.deleted_at,
                     {audio},
                     m.declared_language, m.detected_language,
-                    (SELECT COUNT(*) FROM speaker s WHERE s.meeting_id = m.id) as speaker_count
+                    {visible_speaker_count} as speaker_count
              FROM meeting m
              LEFT JOIN transcript_segment ts ON ts.meeting_id = m.id
              WHERE m.deleted_at IS NOT NULL{MEETING_USER_SCOPE_SQL}
@@ -5561,6 +6365,18 @@ impl DbHandle {
         meeting_id: &str,
         buffer: &crate::live_transcript_buffer::LiveTranscriptBuffer,
     ) -> Result<(), DbError> {
+        self.flush_live_transcript_buffer_with_source(meeting_id, buffer, "live_only")
+    }
+
+    /// Finalize a live transcript while retaining the serving vendor as
+    /// transcript provenance. Provider-native confidence is meaningless
+    /// without this cohort key and must never be interpreted cross-vendor.
+    pub fn flush_live_transcript_buffer_with_source(
+        &self,
+        meeting_id: &str,
+        buffer: &crate::live_transcript_buffer::LiveTranscriptBuffer,
+        metadata_source: &str,
+    ) -> Result<(), DbError> {
         if buffer.meeting_id() != meeting_id {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -5568,13 +6384,20 @@ impl DbHandle {
             )
             .into());
         }
+        let provider_correlated = buffer.finalize_provider_correlated_fragments();
+        if provider_correlated > 0 {
+            log::info!(
+                "[live-finalize] resolved {provider_correlated} provider-correlated fragment(s) for {meeting_id}"
+            );
+        }
         let healed = buffer.finalize_adjacent_unattributed_fragments();
         if healed > 0 {
             log::info!(
                 "[live-finalize] resolved {healed} adjacent unattributed fragment(s) for {meeting_id}"
             );
         }
-        let Some(doc) = transcript_document::transcript_json_from_live_buffer(buffer, "live_only")?
+        let Some(doc) =
+            transcript_document::transcript_json_from_live_buffer(buffer, metadata_source)?
         else {
             return Ok(());
         };
@@ -6058,13 +6881,31 @@ impl DbHandle {
     ) -> Result<std::collections::HashSet<String>, DbError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT DISTINCT speaker_id FROM transcript_segment \
-             WHERE meeting_id = ?1 AND speaker_id IS NOT NULL",
+            "SELECT DISTINCT TRIM(speaker_id) FROM transcript_segment \
+             WHERE meeting_id = ?1 \
+               AND NULLIF(TRIM(speaker_id), '') IS NOT NULL",
         )?;
         let ids = stmt
             .query_map(params![meeting_id], |r| r.get::<_, String>(0))?
             .collect::<Result<std::collections::HashSet<_>, _>>()?;
         Ok(ids)
+    }
+
+    /// The durable speaker projection exposed after a meeting ends. It mirrors
+    /// meeting-level `speaker_count`: only transcript-owning, non-provisional
+    /// people are visible. `get_speakers` synthesizes an honest unknown row for
+    /// dangling segment references, so corrupt/legacy ownership is not hidden.
+    pub fn get_terminal_visible_speakers(
+        &self,
+        meeting_id: &str,
+    ) -> Result<Vec<SpeakerRow>, DbError> {
+        let active_ids = self.get_segment_speaker_id_set(meeting_id)?;
+        let mut speakers = self.get_speakers(meeting_id)?;
+        speakers.retain(|speaker| {
+            active_ids.contains(&speaker.id)
+                && !speaker.match_source.eq_ignore_ascii_case("provisional")
+        });
+        Ok(speakers)
     }
 
     pub fn update_speaker_name(&self, speaker_id: &str, name: &str) -> Result<(), DbError> {
@@ -6920,6 +7761,43 @@ impl DbHandle {
 
     /// True when the user has established this profile in a prior session — renamed
     /// a linked speaker, or assigned a display name to a diarization cluster.
+    /// LABELLING signal — **not** a legal basis (LUM-0149).
+    ///
+    /// True when the account holder has identified this cluster: typed a name,
+    /// or corrected a match. That is an act by the *owner* about *someone
+    /// else*, and it is a perfectly good confidence signal for local matching
+    /// quality, which is all it should ever be used for.
+    ///
+    /// It is NOT consent. The person whose voice this models has not agreed to
+    /// anything by being named. Do not use this predicate to decide whether
+    /// voice-derived data may leave the device.
+    ///
+    /// **CLOUD egress IS gated** — [`Self::voiceprint_push_scope`], which
+    /// requires a real consent record, and this predicate is not in that path.
+    ///
+    /// **VENDOR egress is NOT gated. There is no gate to point you at.**
+    /// LUM-0155 corrected this comment: it used to name
+    /// `Self::voice_profile_vendor_enrollment_allowed`, a function that has
+    /// never existed anywhere in this tree (`grep` returned only the comment
+    /// itself). A comment naming a non-existent gate is worse than no comment —
+    /// it tells the next reader vendor egress is safe when it is not.
+    ///
+    /// What is actually true today: naming a colleague makes their prints MORE
+    /// likely to be shipped to Speechmatics.
+    /// `transcription::build_speechmatics_enrollments` sorts user-confirmed
+    /// profiles first and then applies
+    /// `if !user_confirmed && identifiers.len() < gates::MIN_STORED_PRINTS_FOR_WIRE_ONLY
+    /// { continue; }` — so a rename drops the enrolment threshold from
+    /// `MIN_STORED_PRINTS_FOR_WIRE_ONLY` prints to one. It takes no consent
+    /// argument at all.
+    ///
+    /// Why that is not shipping harm *today*, and exactly when it starts:
+    /// identifiers are only harvested on the vendor diarization path, which
+    /// early-returns under `local_first()` (the compiled default), so the source
+    /// table stays empty — measured 0 rows on the owner's DB. Flipping
+    /// `speaker_identity_source` to `"vendor"` re-arms the chain AND this trap
+    /// together. Do not flip it before gating this call site. Tracked as
+    /// LUM-0145 / LUM-0155 with the proposed patch.
     pub fn voice_profile_has_user_confirmation(
         &self,
         voice_profile_id: &str,
@@ -9456,7 +10334,23 @@ impl DbHandle {
         if exists.is_none() {
             return Err(DbError::NotFound);
         }
-        self.set_app_meta_text(APP_META_SELF_VOICE_PROFILE, profile_id)
+        self.set_app_meta_text(APP_META_SELF_VOICE_PROFILE, profile_id)?;
+        // LUM-0155: rows withheld by the consent gate are ACKed, not retried —
+        // otherwise the push queue spins forever on a row that can never
+        // legally leave. The cost of that (correct) choice is that granting
+        // consent does not replay history: without this enqueue the newly
+        // permitted profile would sit unsynced until some unrelated local edit
+        // touched it, and the user would have opted in to a feature that
+        // silently does nothing. Marking the self profile is the one moment we
+        // know a previously-suppressed row just became pushable.
+        //
+        // Separate lock scope: `set_app_meta_text` takes the same non-reentrant
+        // mutex above.
+        {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::VoiceProfile, profile_id)?;
+        }
+        Ok(())
     }
 
     /// Test-only raw connection access for cross-module test seeding.
@@ -9769,6 +10663,132 @@ mod overlapping_schema_migration_tests {
         let row = listed.iter().find(|m| m.id == "m-lang").unwrap();
         assert_eq!(row.declared_language.as_deref(), Some("auto"));
         assert_eq!(row.detected_language.as_deref(), Some("hi"));
+    }
+
+    #[test]
+    fn meeting_read_models_count_only_terminal_visible_speakers() {
+        // LUM-0118: meeting cards must agree with `speakers_list`/detail views.
+        // Internal provisional clusters and speaker rows that never own a
+        // transcript segment are not visible people and must not inflate the
+        // meeting-level voice count.
+        let db = DbHandle::open_in_memory().unwrap();
+        let mid = "m-terminal-visible-count";
+        db.insert_meeting(mid).unwrap();
+        let durable = db.insert_speaker(mid, "S1").unwrap();
+        let provisional = db.insert_speaker(mid, "A2").unwrap();
+        let _unused = db.insert_speaker(mid, "S3").unwrap();
+
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE speaker SET match_source = 'provisional' WHERE id = ?1",
+                params![provisional.id],
+            )
+            .unwrap();
+            for (id, start_ms, speaker_id) in [
+                ("seg-durable", 0_i64, durable.id.as_str()),
+                ("seg-provisional", 1_000_i64, provisional.id.as_str()),
+            ] {
+                conn.execute(
+                    "INSERT INTO transcript_segment
+                     (id, meeting_id, start_ms, end_ms, text, language,
+                      confidence, speaker_id, created_at)
+                     VALUES (?1, ?2, ?3, ?4, 'hello', 'en', 1.0, ?5, ?6)",
+                    params![id, mid, start_ms, start_ms + 900, speaker_id, start_ms],
+                )
+                .unwrap();
+            }
+        }
+
+        let listed = db
+            .list_meetings()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id == mid)
+            .unwrap();
+        let searched = db
+            .search_meetings(None, None, None)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id == mid)
+            .unwrap();
+        let fetched = db.get_meeting(mid).unwrap().unwrap();
+        let visible = db.get_terminal_visible_speakers(mid).unwrap();
+
+        assert_eq!(listed.speaker_count, 1);
+        assert_eq!(searched.speaker_count, 1);
+        assert_eq!(fetched.speaker_count, 1);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, durable.id);
+
+        db.delete_meeting(mid).unwrap();
+        let trashed = db
+            .list_trashed_meetings()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id == mid)
+            .unwrap();
+        assert_eq!(trashed.speaker_count, 1);
+    }
+
+    #[test]
+    fn terminal_speaker_projection_matches_count_for_empty_and_dangling_ownership() {
+        let db = DbHandle::open_in_memory().unwrap();
+
+        let empty_mid = "m-terminal-empty-count";
+        db.insert_meeting(empty_mid).unwrap();
+        db.insert_speaker(empty_mid, "unused").unwrap();
+        assert_eq!(db.get_meeting(empty_mid).unwrap().unwrap().speaker_count, 0);
+        assert!(db
+            .get_terminal_visible_speakers(empty_mid)
+            .unwrap()
+            .is_empty());
+
+        let dangling_mid = "m-terminal-dangling-count";
+        db.insert_meeting(dangling_mid).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO transcript_segment
+                 (id, meeting_id, start_ms, end_ms, text, language,
+                  confidence, speaker_id, created_at)
+                 VALUES ('seg-dangling', ?1, 0, 900, 'hello', 'en', 1.0,
+                         'missing-speaker-row', 0)",
+                params![dangling_mid],
+            )
+            .unwrap();
+        }
+        let count = db.get_meeting(dangling_mid).unwrap().unwrap().speaker_count;
+        let visible = db.get_terminal_visible_speakers(dangling_mid).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, "missing-speaker-row");
+        assert_eq!(visible[0].match_source, "unknown");
+
+        let padded_mid = "m-terminal-padded-count";
+        db.insert_meeting(padded_mid).unwrap();
+        let speaker = db.insert_speaker(padded_mid, "S1").unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            for (id, speaker_id, start_ms) in [
+                ("seg-canonical", speaker.id.clone(), 0_i64),
+                ("seg-padded", format!(" {} ", speaker.id), 1_000_i64),
+            ] {
+                conn.execute(
+                    "INSERT INTO transcript_segment
+                     (id, meeting_id, start_ms, end_ms, text, language,
+                      confidence, speaker_id, created_at)
+                     VALUES (?1, ?2, ?3, ?4, 'hello', 'en', 1.0, ?5, ?3)",
+                    params![id, padded_mid, start_ms, start_ms + 900, speaker_id],
+                )
+                .unwrap();
+            }
+        }
+        let count = db.get_meeting(padded_mid).unwrap().unwrap().speaker_count;
+        let visible = db.get_terminal_visible_speakers(padded_mid).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, speaker.id);
     }
 
     #[test]
@@ -10813,12 +11833,28 @@ mod overlapping_schema_migration_tests {
             )
             .unwrap()
         };
-        let idn = db
-            .voice_profile_identifier_row_for_cloud_push(&iid)
+        // LUM-0145: the reader is consent-scoped. LUM-0155: and additionally
+        // sealed-gated, so even an in-scope read is `Suppressed` while the
+        // column ships as plaintext TEXT. The row-shape assertion moves to the
+        // local table, which is what this test is actually about.
+        let decision = db
+            .voice_profile_identifier_row_for_cloud_push(&iid, Some(pid.as_str()))
+            .unwrap();
+        assert!(
+            decision.is_suppressed(),
+            "identifier egress stays closed until the column is sealed, got {decision:?}"
+        );
+        let (vendor, identifier): (String, String) = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT vendor, identifier FROM voice_profile_identifier WHERE id = ?1",
+                params![iid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .unwrap()
-            .expect("idn");
-        assert_eq!(idn.vendor, "speechmatics");
-        assert_eq!(idn.identifier, "id-1");
+        };
+        assert_eq!(vendor, "speechmatics");
+        assert_eq!(identifier, "id-1");
         assert!(db
             .voice_profile_row_for_cloud_push("nope", None)
             .unwrap()
@@ -12705,6 +13741,7 @@ mod streaming_insert_tests {
                 text: "hi".into(),
                 language: Some("en".into()),
                 confidence: None,
+                lexical_evidence: Vec::new(),
                 speaker_id: Some(speaker_id.into()),
                 speaker_update_reason: None,
                 created_at: Some(1),
@@ -12714,6 +13751,9 @@ mod streaming_insert_tests {
                 source: "speechmatics_batch".into(),
                 asr_duration_ms: None,
                 language: None,
+                confidence_kind: None,
+                lexical_evidence_score_kind: None,
+                stream_evidence: None,
             },
         };
         db.apply_transcript_document_with_rebuild(&mid, &doc)
@@ -13392,10 +14432,107 @@ mod streaming_insert_tests {
     }
 
     #[test]
-    fn flush_document_v2_carries_engine_aliases_and_prints() {
-        // Brief 0024 phase 3: the flush document is schema v2 and each
-        // speaker carries the engine's alias set + print stash; both
-        // round-trip through the relational rebuild.
+    fn live_vendor_confidence_provenance_survives_document_rebuild() {
+        let (db, mid) = fresh_db_with_meeting();
+        let buf = crate::live_transcript_buffer::LiveTranscriptBuffer::new(mid.clone());
+        buf.push_final_segment(
+            0,
+            500,
+            "provider evidence".into(),
+            Some("en".into()),
+            Some(0.83),
+            Some("S1"),
+        );
+        buf.record_provider_audio_progress(480, 500);
+        buf.mark_stream_complete("speechmatics_end_of_transcript");
+        db.flush_live_transcript_buffer_with_source(&mid, &buf, "live_speechmatics")
+            .expect("vendor-aware flush");
+
+        let source = db
+            .transcript_document_source(&mid)
+            .expect("read source")
+            .expect("source");
+        db.sync_transcript_document_snapshot(&mid, &source)
+            .expect("post-meeting-style rebuild");
+
+        let doc = db
+            .test_read_transcript_document_json(&mid)
+            .expect("read")
+            .expect("present");
+        assert_eq!(doc.metadata.source, "live_speechmatics");
+        assert_eq!(
+            doc.metadata.confidence_kind.as_deref(),
+            Some("speechmatics_final_alternative_confidence_mean")
+        );
+        assert_eq!(doc.segments[0].confidence, Some(0.83));
+        let stream = doc
+            .metadata
+            .stream_evidence
+            .expect("stream evidence survives rebuild");
+        assert_eq!(stream.provider_final_audio_ms, Some(480));
+        assert_eq!(stream.provider_total_audio_ms, Some(500));
+        assert_eq!(stream.completion_state, "complete");
+        assert_eq!(
+            stream.completion_barrier.as_deref(),
+            Some("speechmatics_end_of_transcript")
+        );
+    }
+
+    #[test]
+    fn live_vendor_lexical_evidence_survives_document_rebuild() {
+        let (db, mid) = fresh_db_with_meeting();
+        let buf = crate::live_transcript_buffer::LiveTranscriptBuffer::new(mid.clone());
+        let evidence = vec![
+            transcript_document::TranscriptLexicalEvidenceJson {
+                text: "Alice".into(),
+                start_ms: 100,
+                end_ms: 320,
+                score: Some(0.91),
+            },
+            transcript_document::TranscriptLexicalEvidenceJson {
+                text: "ships".into(),
+                start_ms: 320,
+                end_ms: 600,
+                score: None,
+            },
+        ];
+        buf.push_final_segment_with_lexical_evidence(
+            100,
+            600,
+            "Alice ships".into(),
+            Some("en".into()),
+            Some(0.91),
+            Some("S1"),
+            evidence.clone(),
+        );
+        db.flush_live_transcript_buffer_with_source(&mid, &buf, "live_speechmatics")
+            .expect("vendor-aware flush");
+
+        let first = db
+            .test_read_transcript_document_json(&mid)
+            .expect("read")
+            .expect("present");
+        assert_eq!(first.schema, 3);
+        assert_eq!(
+            first.metadata.lexical_evidence_score_kind.as_deref(),
+            Some("speechmatics_final_alternative_confidence")
+        );
+        assert_eq!(first.segments[0].lexical_evidence, evidence);
+
+        db.sync_transcript_document_snapshot(&mid, "live_speechmatics")
+            .expect("metadata-only rebuild");
+        let rebuilt = db
+            .test_read_transcript_document_json(&mid)
+            .expect("read")
+            .expect("present");
+        assert_eq!(rebuilt.segments[0].lexical_evidence, evidence);
+    }
+
+    #[test]
+    fn flush_document_v3_keeps_v2_engine_aliases_and_prints() {
+        // Brief 0024 phase 3 introduced aliases in schema v2. Schema v3 keeps
+        // that contract while adding optional lexical evidence; aliases and
+        // print stashes still round-trip through the relational rebuild.
         let (db, mid) = fresh_db_with_meeting();
         let buf = crate::live_transcript_buffer::LiveTranscriptBuffer::new(mid.clone());
         let (row, _) = buf.push_final_segment(0, 500, "hi".into(), None, None, Some("S1"));
@@ -13424,9 +14561,18 @@ mod streaming_insert_tests {
             doc.speakers[0].aliases,
             vec!["S1".to_string(), "lumen-vp-x".to_string()]
         );
+        // LUM-0166: aliases round-trip through the document, speaker prints deliberately do
+        // NOT — the document is the unencrypted cloud sync payload and a print is biometric
+        // data. The print stays on the local speaker row instead (asserted just below).
+        assert!(
+            doc.speakers[0].pending_speechmatics_identifiers.is_empty(),
+            "biometric template must never reach the synced transcript_document blob"
+        );
         assert_eq!(
-            doc.speakers[0].pending_speechmatics_identifiers,
-            vec!["print-a".to_string(), "print-b".to_string()]
+            db.get_pending_speechmatics_identifiers_for_speaker(&sid)
+                .expect("pending"),
+            vec!["print-a".to_string(), "print-b".to_string()],
+            "the print must survive locally — only the synced copy is withheld"
         );
 
         // Materialised speaker row carries the aliases column.
@@ -13495,6 +14641,209 @@ mod streaming_insert_tests {
         assert_eq!(segs[0].text, "hello v1");
     }
 
+    /// LUM-0166. The document is the verbatim cloud sync payload and it is gzip, not encrypted.
+    /// A Speechmatics speaker print is a voice-derived biometric template (GDPR Art. 9), so it
+    /// must never reach the serialised blob — while staying available locally.
+    #[test]
+    fn synced_document_never_carries_vendor_speaker_prints() {
+        let (db, mid) = fresh_db_with_meeting();
+        let buf = crate::live_transcript_buffer::LiveTranscriptBuffer::new(mid.clone());
+        buf.push_final_segment(0, 500, "hello".into(), Some("en".into()), None, Some("S1"));
+        db.flush_live_transcript_buffer(&mid, &buf).expect("flush");
+
+        let speaker = db.get_speakers(&mid).expect("speakers").remove(0);
+        db.merge_pending_speechmatics_identifiers_for_speaker(
+            &speaker.id,
+            &["vendor-print".into()],
+        )
+        .expect("stash print");
+
+        db.sync_transcript_document_snapshot(&mid, "live_only")
+            .expect("snapshot");
+
+        let doc = db
+            .test_read_transcript_document_json(&mid)
+            .expect("read")
+            .expect("present");
+        assert!(
+            doc.speakers
+                .iter()
+                .all(|s| s.pending_speechmatics_identifiers.is_empty()),
+            "biometric template leaked into the synced transcript_document blob"
+        );
+        // ...and the local, never-synced column still has it, so same-device re-enrolment works.
+        assert_eq!(
+            db.get_pending_speechmatics_identifiers_for_speaker(&speaker.id)
+                .expect("pending"),
+            vec!["vendor-print".to_string()],
+            "strip must not destroy the local copy"
+        );
+    }
+
+    /// The rebuild DELETEs every speaker row before re-inserting from the document. Since the
+    /// document no longer carries prints, the local column has to survive that on its own.
+    #[test]
+    fn rebuild_preserves_local_vendor_print_when_document_omits_it() {
+        let (db, mid) = fresh_db_with_meeting();
+        let buf = crate::live_transcript_buffer::LiveTranscriptBuffer::new(mid.clone());
+        buf.push_final_segment(0, 500, "hello".into(), Some("en".into()), None, Some("S1"));
+        db.flush_live_transcript_buffer(&mid, &buf).expect("flush");
+        let speaker = db.get_speakers(&mid).expect("speakers").remove(0);
+        db.merge_pending_speechmatics_identifiers_for_speaker(&speaker.id, &["keep-me".into()])
+            .expect("stash");
+
+        // A document with no print at all — exactly what a pull from a scrubbed peer looks like.
+        let mut doc = db
+            .test_read_transcript_document_json(&mid)
+            .expect("read")
+            .expect("present");
+        for s in &mut doc.speakers {
+            s.pending_speechmatics_identifiers.clear();
+        }
+        db.apply_transcript_document_with_rebuild(&mid, &doc)
+            .expect("apply");
+
+        assert_eq!(
+            db.get_pending_speechmatics_identifiers_for_speaker(&speaker.id)
+                .expect("pending"),
+            vec!["keep-me".to_string()],
+            "rebuild destroyed local next-session enrolment state"
+        );
+    }
+
+    /// Blobs written before the strip existed keep the template forever — local erasure clears
+    /// the relational column but never reaches the frozen gzip snapshot. The scrub destroys it
+    /// there and re-queues the row so the polluted server copy is overwritten.
+    #[test]
+    fn scrub_strips_legacy_document_prints_and_requeues_push() {
+        let (db, mid) = fresh_db_with_meeting();
+        let buf = crate::live_transcript_buffer::LiveTranscriptBuffer::new(mid.clone());
+        buf.push_final_segment(0, 500, "hello".into(), Some("en".into()), None, Some("S1"));
+        db.flush_live_transcript_buffer(&mid, &buf).expect("flush");
+        let speaker = db.get_speakers(&mid).expect("speakers").remove(0);
+
+        // Reproduce a pre-LUM-0166 blob: print in the document, column already cleared locally
+        // (this is the 6-of-7 shape measured on the owner's real database).
+        let mut legacy = db
+            .test_read_transcript_document_json(&mid)
+            .expect("read")
+            .expect("present");
+        for s in &mut legacy.speakers {
+            s.pending_speechmatics_identifiers = vec!["legacy-print".to_string()];
+        }
+        db.test_write_unscrubbed_transcript_document(&mid, &legacy)
+            .expect("write legacy");
+        let version_before = db
+            .transcript_document_row_for_cloud_push(&mid)
+            .expect("read row")
+            .expect("row")
+            .row_version;
+
+        let (docs, prints) = db
+            .scrub_vendor_speaker_prints_from_documents()
+            .expect("scrub");
+        assert_eq!((docs, prints), (1, 1));
+
+        let after = db
+            .test_read_transcript_document_json(&mid)
+            .expect("read")
+            .expect("present");
+        assert!(
+            after
+                .speakers
+                .iter()
+                .all(|s| s.pending_speechmatics_identifiers.is_empty()),
+            "scrub left a biometric template in the synced blob"
+        );
+        assert!(
+            db.get_pending_speechmatics_identifiers_for_speaker(&speaker.id)
+                .expect("pending")
+                .is_empty(),
+            "scrub must not write a print into a live column that does not have one — '[]' is \
+             indistinguishable from 'the user erased it'"
+        );
+
+        let row = db
+            .transcript_document_row_for_cloud_push(&mid)
+            .expect("read row")
+            .expect("row");
+        assert!(
+            row.row_version > version_before,
+            "row_version must advance or OCC will not overwrite the server copy"
+        );
+        assert!(
+            db.sync_pending_count().expect("count") > 0,
+            "scrubbed document must be re-queued so the server copy is replaced"
+        );
+
+        // Idempotent: a second pass finds nothing and does not re-dirty the row.
+        assert_eq!(
+            db.scrub_vendor_speaker_prints_from_documents()
+                .expect("scrub again"),
+            (0, 0)
+        );
+    }
+
+    /// LUM-0166 regression. `pending_speechmatics_identifiers` is `TEXT NOT NULL DEFAULT '[]'`,
+    /// so `'[]'` means BOTH "never had one" and "the user removed it" — consumption at
+    /// `speaker_rename`, speaker-merge, and the voice-library wipe all write exactly that.
+    /// The scrub therefore must never write a print back into the live table on the strength of
+    /// an empty column: it cannot tell those cases apart, and guessing resurrects Art. 9
+    /// biometric data the user already erased. The document-side strip alone achieves the
+    /// egress goal, so the scrub only ever DESTROYS.
+    #[test]
+    fn scrub_never_resurrects_a_print_the_user_already_removed() {
+        let (db, mid) = fresh_db_with_meeting();
+        let buf = crate::live_transcript_buffer::LiveTranscriptBuffer::new(mid.clone());
+        buf.push_final_segment(0, 500, "hello".into(), Some("en".into()), None, Some("S1"));
+        db.flush_live_transcript_buffer(&mid, &buf).expect("flush");
+        let speaker = db.get_speakers(&mid).expect("speakers").remove(0);
+        db.merge_pending_speechmatics_identifiers_for_speaker(&speaker.id, &["erased".into()])
+            .expect("stash");
+
+        // A pre-LUM-0166 blob that froze the print...
+        let mut legacy = db
+            .test_read_transcript_document_json(&mid)
+            .expect("read")
+            .expect("present");
+        for s in &mut legacy.speakers {
+            s.pending_speechmatics_identifiers = vec!["erased".to_string()];
+        }
+        db.test_write_unscrubbed_transcript_document(&mid, &legacy)
+            .expect("write legacy");
+
+        // ...and a real removal through the production consumption path, which leaves '[]'.
+        let taken = db
+            .take_pending_speechmatics_identifiers_for_speaker(&speaker.id)
+            .expect("take");
+        assert_eq!(taken, vec!["erased".to_string()]);
+        assert!(db
+            .get_pending_speechmatics_identifiers_for_speaker(&speaker.id)
+            .expect("pending")
+            .is_empty());
+
+        db.scrub_vendor_speaker_prints_from_documents()
+            .expect("scrub");
+
+        assert!(
+            db.get_pending_speechmatics_identifiers_for_speaker(&speaker.id)
+                .expect("pending")
+                .is_empty(),
+            "scrub resurrected a biometric template the user had already erased"
+        );
+        let after = db
+            .test_read_transcript_document_json(&mid)
+            .expect("read")
+            .expect("present");
+        assert!(
+            after
+                .speakers
+                .iter()
+                .all(|s| s.pending_speechmatics_identifiers.is_empty()),
+            "scrub must still remove the print from the synced blob"
+        );
+    }
+
     #[test]
     fn backfill_pending_identifiers_refuses_cross_cluster_profile_claim() {
         // Two distinct voices sharing the display name "Alice" in one
@@ -13554,6 +14903,9 @@ mod streaming_insert_tests {
                 source: "speechmatics_batch".into(),
                 asr_duration_ms: None,
                 language: None,
+                confidence_kind: None,
+                lexical_evidence_score_kind: None,
+                stream_evidence: None,
             },
         };
         db.apply_transcript_document_with_rebuild(&mid, &empty)
@@ -13593,6 +14945,9 @@ mod streaming_insert_tests {
                 source: "speechmatics_batch".into(),
                 asr_duration_ms: None,
                 language: None,
+                confidence_kind: None,
+                lexical_evidence_score_kind: None,
+                stream_evidence: None,
             },
         };
         db.apply_transcript_document_with_rebuild(&mid, &empty)
@@ -13695,6 +15050,43 @@ mod speaker_pending_speechmatics_identifiers_tests {
     //! therefore no auto-recognition on subsequent sessions.
 
     use super::*;
+
+    struct CloudSyncActorTestGuard {
+        _session: std::sync::MutexGuard<'static, ()>,
+        previous_env: Option<std::ffi::OsString>,
+    }
+
+    impl CloudSyncActorTestGuard {
+        fn new(user_id: Option<&str>) -> Self {
+            // `cloud_sync_actor_user_id` reads both the process-global auth
+            // session and environment. Serialize both inputs with the shared
+            // auth-test guard so parallel speaker tests cannot impersonate one
+            // another or enqueue an unexpected account scope.
+            let session = crate::sync::supabase_auth::test_session_guard();
+            crate::sync::supabase_auth::test_reset_session_and_disk();
+            let previous_env = std::env::var_os("LUMEN_CLOUD_SYNC_USER_ID");
+            if let Some(user_id) = user_id {
+                std::env::set_var("LUMEN_CLOUD_SYNC_USER_ID", user_id);
+            } else {
+                std::env::remove_var("LUMEN_CLOUD_SYNC_USER_ID");
+            }
+            Self {
+                _session: session,
+                previous_env,
+            }
+        }
+    }
+
+    impl Drop for CloudSyncActorTestGuard {
+        fn drop(&mut self) {
+            crate::sync::supabase_auth::test_reset_session_and_disk();
+            if let Some(previous) = self.previous_env.take() {
+                std::env::set_var("LUMEN_CLOUD_SYNC_USER_ID", previous);
+            } else {
+                std::env::remove_var("LUMEN_CLOUD_SYNC_USER_ID");
+            }
+        }
+    }
 
     fn db_with_speaker() -> (DbHandle, String) {
         let db = DbHandle::open_in_memory().expect("open in-memory DB");
@@ -13810,11 +15202,22 @@ mod speaker_pending_speechmatics_identifiers_tests {
     }
 
     #[test]
-    fn merge_then_get_survives_round_trip_through_document() {
-        // End-to-end shape check: the new field on TranscriptSpeakerJson must
-        // serialise alongside the stash and the materialised-view writer must put
-        // it back on the row. This is the path that carries the data across
-        // devices via transcript_document push/pull.
+    fn document_round_trip_withholds_stash_and_keeps_it_local() {
+        // LUM-0166 INVERTED THIS TEST. It previously asserted the opposite —
+        // "transcript_document must carry the stash for cross-device propagation".
+        //
+        // That propagation was the bug. `transcript_document.content` is gzip, not
+        // encrypted, and is pushed verbatim to Turso; a Speechmatics speaker print is a
+        // ~1.1 KB voice-derived biometric template (GDPR Art. 9) covering third parties in
+        // the meeting. Carrying it in the document routed around the LUM-0145/0155 consent
+        // gate that fails closed on the byte-identical value in `voice_profile_identifier`,
+        // and falsified the pinned consent sentence "Voices of other people in your meetings
+        // are never synced to the cloud".
+        //
+        // The contract now: the stash stays on the local, never-synced `speaker` row and is
+        // absent from the document. Cross-device propagation of the template is gone on
+        // purpose — its destination table was already consent-suppressed, so nothing that
+        // previously worked stops working.
         let (db, spk_id) = db_with_speaker();
         db.merge_pending_speechmatics_identifiers_for_speaker(
             &spk_id,
@@ -13843,28 +15246,33 @@ mod speaker_pending_speechmatics_identifiers_tests {
             .iter()
             .find(|s| s.id == spk_id)
             .expect("speaker in doc");
-        assert_eq!(
-            speaker.pending_speechmatics_identifiers,
-            vec!["device-A", "device-A-2"],
-            "transcript_document must carry the stash for cross-device propagation"
+        assert!(
+            speaker.pending_speechmatics_identifiers.is_empty(),
+            "biometric template must never reach the synced transcript_document blob"
         );
 
-        // Simulate a remote pull on a *different* device by clearing the local stash
-        // and then re-applying the same doc. The materialised-view writer should put
-        // the identifiers back exactly as they were before the clear.
+        // The snapshot must not have cost us the local copy — same-device re-enrolment
+        // reads this column, and it is never itself pushed.
+        assert_eq!(
+            db.get_pending_speechmatics_identifiers_for_speaker(&spk_id)
+                .unwrap(),
+            vec!["device-A", "device-A-2"],
+            "withholding from the document must not clear the local stash"
+        );
+
+        // Consume the stash, then re-apply the document. The document cannot resurrect a
+        // consumed biometric template, because it never carried one.
         let _ = db
             .take_pending_speechmatics_identifiers_for_speaker(&spk_id)
             .unwrap();
-        let cleared = db
-            .get_pending_speechmatics_identifiers_for_speaker(&spk_id)
-            .unwrap();
-        assert!(cleared.is_empty());
         db.apply_transcript_document_with_rebuild("m1", &doc)
             .unwrap();
-        let restored = db
-            .get_pending_speechmatics_identifiers_for_speaker(&spk_id)
-            .unwrap();
-        assert_eq!(restored, vec!["device-A", "device-A-2"]);
+        assert!(
+            db.get_pending_speechmatics_identifiers_for_speaker(&spk_id)
+                .unwrap()
+                .is_empty(),
+            "document must not be able to reinstate a consumed speaker print"
+        );
     }
 
     #[test]
@@ -13901,6 +15309,7 @@ mod speaker_pending_speechmatics_identifiers_tests {
                 text: "local version".into(),
                 language: Some("en".into()),
                 confidence: None,
+                lexical_evidence: Vec::new(),
                 speaker_id: Some(speaker_id.into()),
                 speaker_update_reason: None,
                 created_at: Some(1),
@@ -13910,6 +15319,9 @@ mod speaker_pending_speechmatics_identifiers_tests {
                 source: "speechmatics_batch".into(),
                 asr_duration_ms: None,
                 language: None,
+                confidence_kind: None,
+                lexical_evidence_score_kind: None,
+                stream_evidence: None,
             },
         };
         let remote_doc = TranscriptJson {
@@ -14026,6 +15438,7 @@ mod speaker_pending_speechmatics_identifiers_tests {
                 text: "local".into(),
                 language: Some("en".into()),
                 confidence: None,
+                lexical_evidence: Vec::new(),
                 speaker_id: Some("spk".into()),
                 speaker_update_reason: None,
                 created_at: Some(1),
@@ -14035,6 +15448,9 @@ mod speaker_pending_speechmatics_identifiers_tests {
                 source: "speechmatics_batch".into(),
                 asr_duration_ms: None,
                 language: None,
+                confidence_kind: None,
+                lexical_evidence_score_kind: None,
+                stream_evidence: None,
             },
         };
         db.apply_transcript_document_with_rebuild(&mid, &doc)
@@ -14104,6 +15520,7 @@ mod speaker_pending_speechmatics_identifiers_tests {
                 text: "local".into(),
                 language: Some("en".into()),
                 confidence: None,
+                lexical_evidence: Vec::new(),
                 speaker_id: Some("spk".into()),
                 speaker_update_reason: None,
                 created_at: Some(1),
@@ -14113,6 +15530,9 @@ mod speaker_pending_speechmatics_identifiers_tests {
                 source: "speechmatics_batch".into(),
                 asr_duration_ms: None,
                 language: None,
+                confidence_kind: None,
+                lexical_evidence_score_kind: None,
+                stream_evidence: None,
             },
         };
         db.apply_transcript_document_with_rebuild(&mid, &doc)
@@ -14189,6 +15609,7 @@ mod speaker_pending_speechmatics_identifiers_tests {
                 text: "local".into(),
                 language: Some("en".into()),
                 confidence: None,
+                lexical_evidence: Vec::new(),
                 speaker_id: Some("spk".into()),
                 speaker_update_reason: None,
                 created_at: Some(1),
@@ -14198,6 +15619,9 @@ mod speaker_pending_speechmatics_identifiers_tests {
                 source: "speechmatics_batch".into(),
                 asr_duration_ms: None,
                 language: None,
+                confidence_kind: None,
+                lexical_evidence_score_kind: None,
+                stream_evidence: None,
             },
         };
         db.apply_transcript_document_with_rebuild(&mid, &doc)
@@ -14261,6 +15685,7 @@ mod speaker_pending_speechmatics_identifiers_tests {
     fn reconcile_local_library_cloud_push_enqueues_all_active_meetings() {
         use super::DbHandle;
 
+        let _actor = CloudSyncActorTestGuard::new(None);
         let db = DbHandle::open_in_memory().expect("open in-memory DB");
         db.insert_meeting("m-a").expect("meeting a");
         db.insert_meeting("m-b").expect("meeting b");
@@ -14290,8 +15715,8 @@ mod speaker_pending_speechmatics_identifiers_tests {
         use super::DbHandle;
         use crate::ipc::settings::{SummaryCustomTemplate, SummaryCustomTemplateSection};
 
+        let _actor = CloudSyncActorTestGuard::new(Some("test-cloud-user"));
         let db = DbHandle::open_in_memory().expect("open in-memory DB");
-        std::env::set_var("LUMEN_CLOUD_SYNC_USER_ID", "test-cloud-user");
 
         db.upsert_voice_profile_by_name("Alice")
             .expect("voice profile");
@@ -14334,8 +15759,6 @@ mod speaker_pending_speechmatics_identifiers_tests {
             pending >= 2,
             "expected voice profile and recap template rows in push queue"
         );
-
-        std::env::remove_var("LUMEN_CLOUD_SYNC_USER_ID");
     }
 
     // ---------------------------------------------------------------------
@@ -14485,8 +15908,8 @@ mod speaker_pending_speechmatics_identifiers_tests {
 
     #[test]
     fn reassign_restamps_moved_print_to_active_cloud_user() {
+        let _actor = CloudSyncActorTestGuard::new(Some("user-a"));
         let db = DbHandle::open_in_memory().expect("open in-memory DB");
-        std::env::set_var("LUMEN_CLOUD_SYNC_USER_ID", "user-a");
         let wrong = db.upsert_voice_profile_by_name("Wrong").expect("wrong");
         db.insert_voice_profile_identifier(&wrong, "speechmatics", "print-cloud")
             .expect("insert wrong");
@@ -14508,7 +15931,6 @@ mod speaker_pending_speechmatics_identifiers_tests {
         };
         assert_eq!(profile, right);
         assert_eq!(owner.as_deref(), Some("user-b"));
-        std::env::remove_var("LUMEN_CLOUD_SYNC_USER_ID");
     }
 }
 
@@ -14597,6 +16019,397 @@ mod voiceprint_consent_tests {
         // Withdrawal stops egress immediately (Art. 7(3)).
         db.withdraw_voiceprint_consent("u1").unwrap();
         assert_eq!(db.voiceprint_push_scope("u1").unwrap(), None);
+    }
+
+    fn identifier_id_for(db: &DbHandle, profile_id: &str) -> String {
+        let conn = db.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id FROM voice_profile_identifier WHERE voice_profile_id = ?1",
+            params![profile_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// THE fail-closed test (LUM-0145).
+    ///
+    /// With no consent record on file, NOTHING voice-derived may be readable
+    /// for a network push — not the sealed embedding, and not the vendor
+    /// speaker print that used to bypass the gate entirely. This asserts the
+    /// absence of egress, which is the only assertion that can catch a
+    /// regression that silently re-opens the bypass.
+    #[test]
+    fn no_consent_means_no_identifier_egress_at_all() {
+        let db = DbHandle::open_in_memory().unwrap();
+        seed_profile(&db, "vp-me", "Me");
+        seed_profile(&db, "vp-colleague", "Rahim");
+        db.insert_voice_profile_identifier("vp-me", "speechmatics", "print-me")
+            .unwrap();
+        db.insert_voice_profile_identifier("vp-colleague", "speechmatics", "print-colleague")
+            .unwrap();
+        let mine = identifier_id_for(&db, "vp-me");
+        let theirs = identifier_id_for(&db, "vp-colleague");
+
+        // The scope the push tick would resolve with no consent on file.
+        let scope = db.voiceprint_push_scope("u1").unwrap();
+        assert_eq!(scope, None, "no consent must yield no scope");
+
+        for id in [&mine, &theirs] {
+            assert!(
+                db.voice_profile_identifier_row_for_cloud_push(id, scope.as_deref())
+                    .unwrap()
+                    .is_suppressed(),
+                "no consent must suppress every identifier"
+            );
+        }
+
+        // Marker without consent is still nothing: labelling is not consent.
+        db.set_self_voice_profile("vp-me").unwrap();
+        let scope = db.voiceprint_push_scope("u1").unwrap();
+        assert_eq!(scope, None);
+        assert!(
+            db.voice_profile_identifier_row_for_cloud_push(&mine, scope.as_deref())
+                .unwrap()
+                .is_suppressed(),
+            "a self marker alone must not release biometric-derived data"
+        );
+    }
+
+    /// LUM-0155 — THE BLOCKER-1 REGRESSION TEST. Fails on the pre-fix tree
+    /// (`Allowed`), passes after.
+    ///
+    /// The pinned consent copy says Lumen's servers "can never read it — we
+    /// don't hold the key". `sync::turso::upsert_voice_profile_identifier_remote`
+    /// binds `identifier` as plain TEXT. So a *consented, in-scope, self* print
+    /// must STILL be withheld: the consent that would authorise it was obtained
+    /// under a description the code does not honour. Scope is necessary and not
+    /// sufficient.
+    #[test]
+    fn a_consented_self_print_is_withheld_while_the_column_ships_as_plaintext() {
+        let db = DbHandle::open_in_memory().unwrap();
+        seed_profile(&db, "vp-me", "Me");
+        db.insert_voice_profile_identifier("vp-me", "speechmatics", "print-me")
+            .unwrap();
+        let mine = identifier_id_for(&db, "vp-me");
+
+        db.set_self_voice_profile("vp-me").unwrap();
+        db.record_voiceprint_consent("u1", "0.9.0").unwrap();
+        let scope = db.voiceprint_push_scope("u1").unwrap();
+        // Precondition: the consent gate itself IS open. This test is not
+        // passing because consent is missing.
+        assert_eq!(scope.as_deref(), Some("vp-me"));
+
+        let decision = db
+            .voice_profile_identifier_row_for_cloud_push(&mine, scope.as_deref())
+            .unwrap();
+        assert!(
+            decision.is_suppressed(),
+            "an in-scope self print must not ship as server-readable plaintext under a \
+             consent that promises the server cannot read it; got {decision:?}"
+        );
+        assert!(
+            !decision.is_allowed(),
+            "no variant may satisfy 'cleared to leave the device' here"
+        );
+    }
+
+    /// Consent scopes identifier egress to the self profile — a colleague's
+    /// print stays home even though the owner named them. Since LUM-0155 the
+    /// self print is withheld too (see the test above); this one proves the
+    /// SCOPE half of the gate is still doing its job underneath.
+    #[test]
+    fn consent_releases_only_the_self_profiles_own_identifier() {
+        let db = DbHandle::open_in_memory().unwrap();
+        seed_profile(&db, "vp-me", "Me");
+        seed_profile(&db, "vp-colleague", "Rahim");
+        db.insert_voice_profile_identifier("vp-me", "speechmatics", "print-me")
+            .unwrap();
+        db.insert_voice_profile_identifier("vp-colleague", "speechmatics", "print-colleague")
+            .unwrap();
+        let mine = identifier_id_for(&db, "vp-me");
+        let theirs = identifier_id_for(&db, "vp-colleague");
+
+        db.set_self_voice_profile("vp-me").unwrap();
+        db.record_voiceprint_consent("u1", "0.9.0").unwrap();
+        let scope = db.voiceprint_push_scope("u1").unwrap();
+        assert_eq!(scope.as_deref(), Some("vp-me"));
+
+        // In scope, and still suppressed by the seal gate (LUM-0155). The point
+        // preserved here is that scope and seal are INDEPENDENT conditions: the
+        // row is found, not `Missing`, so the scope lookup did resolve it.
+        assert!(
+            db.voice_profile_identifier_row_for_cloud_push(&mine, scope.as_deref())
+                .unwrap()
+                .is_suppressed(),
+            "in-scope self print is withheld by the seal gate, not by a missing row"
+        );
+
+        assert!(
+            db.voice_profile_identifier_row_for_cloud_push(&theirs, scope.as_deref())
+                .unwrap()
+                .is_suppressed(),
+            "a third party's print must never be released, consent or not"
+        );
+
+        // Withdrawal re-closes it immediately.
+        db.withdraw_voiceprint_consent("u1").unwrap();
+        let scope = db.voiceprint_push_scope("u1").unwrap();
+        assert!(
+            db.voice_profile_identifier_row_for_cloud_push(&mine, scope.as_deref())
+                .unwrap()
+                .is_suppressed(),
+            "withdrawal must stop identifier egress"
+        );
+    }
+
+    /// LUM-0155 — THE BLOCKER-3 REGRESSION TEST (decision half). Fails on the
+    /// pre-fix tree, which had no decision at all: every profile's `name` went
+    /// to Turso via `upsert_voice_profile_remote` regardless of consent, while
+    /// the identical datum was scoped on the postgres shadow plane.
+    ///
+    /// Matches variants exhaustively rather than through a predicate, so a
+    /// future variant cannot silently satisfy "nothing was sent".
+    #[test]
+    fn third_party_display_names_do_not_push_on_the_primary_plane() {
+        use super::VoiceProfilePushDecision as D;
+        let db = DbHandle::open_in_memory().unwrap();
+        seed_profile(&db, "vp-me", "Me");
+        seed_profile(&db, "vp-colleague", "Rahim");
+        db.set_self_voice_profile("vp-me").unwrap();
+        db.record_voiceprint_consent("u1", "0.9.0").unwrap();
+        let scope = db.voiceprint_push_scope("u1").unwrap();
+        assert_eq!(scope.as_deref(), Some("vp-me"));
+
+        // The consented self profile pushes in full — the feature still works.
+        match db
+            .voice_profile_push_decision("vp-me", scope.as_deref())
+            .unwrap()
+        {
+            D::Allowed(row) => assert_eq!(row.name, "Me"),
+            other => panic!("self profile should push, got {other:?}"),
+        }
+
+        // BEFORE: the push tick read the raw snapshot, which hands back the
+        // colleague's name in full even with the scope set to someone else.
+        // That reader is unchanged — executed here as the defect it was.
+        let leaky = db
+            .voice_profile_row_for_cloud_push("vp-colleague", scope.as_deref())
+            .unwrap()
+            .expect("row");
+        assert_eq!(
+            leaky.name, "Rahim",
+            "pre-fix: the snapshot the push tick used carried a third party's name unscoped"
+        );
+
+        // AFTER: a colleague's name is withheld even though the OWNER named
+        // them. Naming a third party is the owner labelling someone else; it is
+        // not that person consenting.
+        match db
+            .voice_profile_push_decision("vp-colleague", scope.as_deref())
+            .unwrap()
+        {
+            D::Suppressed => {}
+            other => panic!("third-party name must not push, got {other:?}"),
+        }
+
+        // With no consent at all, nothing pushes — including the self profile.
+        db.withdraw_voiceprint_consent("u1").unwrap();
+        let scope = db.voiceprint_push_scope("u1").unwrap();
+        assert!(scope.is_none());
+        for pid in ["vp-me", "vp-colleague"] {
+            match db
+                .voice_profile_push_decision(pid, scope.as_deref())
+                .unwrap()
+            {
+                D::Suppressed => {}
+                other => panic!("withdrawal must close the name gate for {pid}, got {other:?}"),
+            }
+        }
+
+        // A row that does not exist stays distinguishable from a withheld one,
+        // or the queue cannot tell "settle this" from "never send this".
+        match db.voice_profile_push_decision("nope", None).unwrap() {
+            D::Missing => {}
+            other => panic!("expected Missing, got {other:?}"),
+        }
+    }
+
+    /// LUM-0155: withheld rows are ACKed rather than retried, so granting
+    /// consent must re-enqueue the profile it just made pushable — otherwise
+    /// the user opts in and nothing ever syncs until an unrelated edit happens
+    /// to touch the row.
+    #[test]
+    fn marking_the_self_profile_re_enqueues_it_for_push() {
+        let db = DbHandle::open_in_memory().unwrap();
+        seed_profile(&db, "vp-me", "Me");
+        // Start from a clean queue so the assertion is about this call.
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute("DELETE FROM sync_state", []).unwrap();
+        }
+        db.set_self_voice_profile("vp-me").unwrap();
+        let queued: i64 = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM sync_state WHERE table_name = 'voice_profile' \
+                 AND row_id = 'vp-me'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(queued, 1, "the newly-consented profile must be re-queued");
+        // A profile that does not exist is still rejected, and queues nothing.
+        assert!(db.set_self_voice_profile("nope").is_err());
+    }
+
+    /// LUM-0155: suppressing out-of-scope pushes must not create an Art. 17
+    /// gap — "deleted locally, kept forever remotely". A deleted out-of-scope
+    /// profile still propagates its deletion, via the tombstone-only statement
+    /// that never writes `name` (see `sync::turso`).
+    #[test]
+    fn deleting_a_third_party_profile_still_propagates_the_deletion() {
+        use super::VoiceProfilePushDecision as D;
+        let db = DbHandle::open_in_memory().unwrap();
+        seed_profile(&db, "vp-colleague", "Rahim");
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE voice_profile SET deleted_at = 999 WHERE id = 'vp-colleague'",
+                [],
+            )
+            .unwrap();
+        }
+        match db
+            .voice_profile_push_decision("vp-colleague", None)
+            .unwrap()
+        {
+            D::TombstoneOnly(row) => {
+                assert_eq!(row.deleted_at, Some(999));
+                // The row still carries the name in memory; it is the SQL that
+                // must not write it. That property is asserted in
+                // `sync::turso::occ_guard_tests`.
+                assert!(row.encrypted_acoustic_embedding.is_none());
+            }
+            other => panic!("a deleted out-of-scope profile must still tombstone, got {other:?}"),
+        }
+    }
+
+    /// A missing row must stay distinguishable from a suppressed one, or the
+    /// push queue cannot tell "settle this" from "never send this".
+    #[test]
+    fn missing_identifier_is_not_reported_as_suppressed() {
+        let db = DbHandle::open_in_memory().unwrap();
+        assert!(db
+            .voice_profile_identifier_row_for_cloud_push("nope", Some("vp-me"))
+            .unwrap()
+            .is_missing());
+    }
+
+    fn meeting(db: &DbHandle, id: &str, status: &str, deleted_at: Option<i64>) {
+        let conn = db.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO meeting (id, title, status, created_at, deleted_at)
+             VALUES (?1, 'T', ?2, 1, ?3)",
+            params![id, status, deleted_at],
+        )
+        .unwrap();
+    }
+
+    fn recording(db: &DbHandle, id: &str, meeting_id: &str, status: &str) {
+        let conn = db.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO recording (id, meeting_id, status, created_at)
+             VALUES (?1, ?2, ?3, 1)",
+            params![id, meeting_id, status],
+        )
+        .unwrap();
+    }
+
+    fn status_of(db: &DbHandle, table: &str, id: &str) -> String {
+        let conn = db.conn.lock().unwrap();
+        conn.query_row(
+            &format!("SELECT status FROM {table} WHERE id = ?1"),
+            params![id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// LUM-0144 regression: the old `deleted_at IS NULL` filter made a
+    /// soft-deleted meeting stuck in `recording` unrepairable forever. This
+    /// reproduces the owner's session `548df061-…`, which sat trashed and
+    /// stuck in `recording` across every subsequent app launch.
+    #[test]
+    fn repairs_a_soft_deleted_meeting_stuck_in_recording() {
+        let db = DbHandle::open_in_memory().unwrap();
+        meeting(&db, "m-trashed", "recording", Some(1_700_000_000_000));
+        recording(&db, "r-trashed", "m-trashed", "recording");
+
+        let n = db
+            .recover_orphaned_meetings_after_unclean_shutdown()
+            .unwrap();
+        assert!(n >= 1, "the trashed orphan must be repaired, not skipped");
+        assert_eq!(status_of(&db, "meeting", "m-trashed"), "interrupted");
+        assert_eq!(status_of(&db, "recording", "r-trashed"), "interrupted");
+
+        // Still in Trash — repair must not resurrect a deleted meeting.
+        let conn = db.conn.lock().unwrap();
+        let deleted: Option<i64> = conn
+            .query_row(
+                "SELECT deleted_at FROM meeting WHERE id = 'm-trashed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(deleted, Some(1_700_000_000_000), "deleted_at is preserved");
+    }
+
+    /// Pass 2: a recording row left `recording` after its meeting already
+    /// reached a terminal state is invisible to the meeting-driven pass.
+    #[test]
+    fn repairs_a_recording_dangling_after_a_terminal_meeting() {
+        let db = DbHandle::open_in_memory().unwrap();
+        meeting(&db, "m-done", "done", None);
+        recording(&db, "r-dangling", "m-done", "recording");
+
+        let n = db
+            .recover_orphaned_meetings_after_unclean_shutdown()
+            .unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(status_of(&db, "recording", "r-dangling"), "interrupted");
+        assert_eq!(
+            status_of(&db, "meeting", "m-done"),
+            "done",
+            "a terminal meeting is not rewritten"
+        );
+    }
+
+    /// Healthy rows are untouched, and the sweep is idempotent.
+    #[test]
+    fn leaves_settled_rows_alone_and_is_idempotent() {
+        let db = DbHandle::open_in_memory().unwrap();
+        meeting(&db, "m-done", "done", None);
+        recording(&db, "r-done", "m-done", "done");
+
+        assert_eq!(
+            db.recover_orphaned_meetings_after_unclean_shutdown()
+                .unwrap(),
+            0
+        );
+
+        meeting(&db, "m-live", "recording", None);
+        assert_eq!(
+            db.recover_orphaned_meetings_after_unclean_shutdown()
+                .unwrap(),
+            1
+        );
+        // Second run finds nothing left to repair.
+        assert_eq!(
+            db.recover_orphaned_meetings_after_unclean_shutdown()
+                .unwrap(),
+            0
+        );
     }
 
     #[test]

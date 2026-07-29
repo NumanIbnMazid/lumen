@@ -13,6 +13,7 @@ use crate::{
     db::{DbHandle, SpeakerRow, SummaryRow, SummaryVersionRow},
     ipc::settings::{load_settings_from_disk, merge_settings_from_db},
     meeting_abort::POST_PROCESSING_ABORTED_MSG,
+    post_meeting::capture_failure,
 };
 
 static SUMMARY_IN_FLIGHT: LazyLock<Mutex<HashSet<String>>> =
@@ -1459,21 +1460,29 @@ pub fn generate_summary(
         let enc = match db_c.get_meeting_recording_path(&meeting_id) {
             Ok(Some(p)) => playback_encrypted_path_from_db(&p, Some(&meeting_id)),
             Ok(None) => {
+                let message = "No encrypted recording file for this session — batch transcription and recap need the recording on disk.";
+                let failure = capture_failure::record_post_meeting_error(&meeting_id, message);
                 let _ = app_c.emit(
                     "summary-error",
                     serde_json::json!({
                         "meetingId": meeting_id,
-                        "message": "No encrypted recording file for this session — batch transcription and recap need the recording on disk.",
+                        "message": message,
+                        "code": failure.code,
+                        "reason": failure.reason,
                     }),
                 );
                 return;
             }
             Err(e) => {
+                let message = e.to_string();
+                let failure = capture_failure::record_post_meeting_error(&meeting_id, &message);
                 let _ = app_c.emit(
                     "summary-error",
                     serde_json::json!({
                         "meetingId": meeting_id,
-                        "message": e.to_string(),
+                        "message": message,
+                        "code": failure.code,
+                        "reason": failure.reason,
                     }),
                 );
                 return;
@@ -1531,9 +1540,18 @@ pub fn generate_summary(
                 return;
             }
             eprintln!("[lumen] summary error: {e}");
+            // LUM-0152: classify and persist before telling the UI, so the same
+            // explanation survives a restart instead of degrading to
+            // "An unexpected problem occurred."
+            let failure = capture_failure::record_post_meeting_error(&meeting_id, &e);
             let _ = app_c.emit(
                 "summary-error",
-                serde_json::json!({ "meetingId": meeting_id, "message": e }),
+                serde_json::json!({
+                    "meetingId": meeting_id,
+                    "message": e,
+                    "code": failure.code,
+                    "reason": failure.reason,
+                }),
             );
         }
     });
@@ -1640,21 +1658,26 @@ pub fn run_meeting_followup(
                 );
                 return;
             }
-            if crate::cloud::quota::is_quota_blocked_err(&e) {
-                let reason = crate::cloud::quota::parse_quota_blocked(&e);
+            // LUM-0152: this is the exact path that produced the owner's
+            // "An unexpected problem occurred." The backend already knew the
+            // cause — it logged it twice — and then threw it away. Classify it
+            // once, persist it, and put it on the event.
+            let failure = capture_failure::record_post_meeting_error(&mid, &e);
+            if failure.code == capture_failure::CODE_PLAN_BLOCKED {
                 log::warn!(
                     "[lumen] meeting follow-up skipped (plan): {}",
-                    reason.as_deref().unwrap_or("plan_limit")
+                    failure.reason.as_deref().unwrap_or("plan_limit")
                 );
             } else {
-                log::warn!("[lumen] meeting follow-up error: {e}");
+                log::warn!("[lumen] meeting follow-up error ({}): {e}", failure.code);
             }
             let _ = app_c.emit(
                 "summary-error",
                 serde_json::json!({
                     "meetingId": mid,
                     "message": e,
-                    "reason": crate::cloud::quota::parse_quota_blocked(&e),
+                    "code": failure.code,
+                    "reason": failure.reason,
                 }),
             );
         }
@@ -1778,14 +1801,8 @@ pub async fn speakers_list(
     let disk = tokio::task::spawn_blocking(move || {
         // Persist any speaker rows linked to a voice profile but still showing S1/S2.
         let _ = db_handle.backfill_speaker_names_from_voice_profiles();
-        let mut speakers = db_handle.get_speakers(&mid_for_db)?;
+        let mut speakers = db_handle.get_terminal_visible_speakers(&mid_for_db)?;
         db_handle.enrich_speaker_names_from_voice_profiles(&mut speakers)?;
-        // Filter out ghost speakers: voice-library profiles that were enrolled for recognition
-        // but never actually spoke in this session (i.e. have no transcript segments).
-        let active_ids = db_handle.get_segment_speaker_id_set(&mid_for_db)?;
-        if !active_ids.is_empty() {
-            speakers.retain(|s| active_ids.contains(&s.id));
-        }
         Ok(speakers)
     })
     .await

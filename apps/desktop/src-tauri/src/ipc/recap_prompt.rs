@@ -151,4 +151,20 @@ mod recap_prompt_tests {
         let s = language_instruction("bn");
         assert!(s.contains("`bn`"));
     }
+
+    #[test]
+    fn recap_contract_rejects_decorative_citations_and_preserves_late_topics() {
+        let role = system_role_block();
+        let json = json_schema_instructions();
+        let meeting = builtin_template_notes("meeting");
+
+        assert!(role.contains("A timestamp citation is necessary but never sufficient"));
+        assert!(role.contains("A first-person conditional statement can be"));
+        assert!(role.contains("A participant reporting"));
+        assert!(role.contains("Do not invent a possible downstream impact"));
+        assert!(role.contains("a late topic that remains unresolved"));
+        assert!(json.contains("a valid timestamp attached to an invented consequence"));
+        assert!(json.contains("beginning, middle, and final source spans"));
+        assert!(meeting.contains("substantive topic near the end"));
+    }
 }

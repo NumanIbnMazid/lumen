@@ -583,6 +583,23 @@ const VOICE_PROFILE_CIPHERTEXT_UPDATE_SQL: &str =
     "UPDATE voice_profile SET encrypted_acoustic_embedding = ?1, dek_key_id = ?2, \
      acoustic_embedding_model = ?3 \
      WHERE id = ?4";
+/// LUM-0155: tombstone propagation for a voice profile OUTSIDE the consented
+/// egress scope.
+///
+/// Two properties carry the whole design and neither is incidental:
+/// 1. **`name` is absent from the SET list.** A third party's display name is
+///    the disclosure this gate exists to prevent, and a tombstone must not
+///    become a back door for it.
+/// 2. **UPDATE only — there is no INSERT counterpart.** A profile the server
+///    has never seen must not be created by its own deletion. `WHERE id = ?`
+///    with no row simply affects 0 rows, which is the correct outcome: there is
+///    nothing remote to erase.
+///
+/// `row_version < ?` keeps the same OCC discipline as the full upsert so a
+/// stale device cannot roll a newer remote row backwards.
+const VOICE_PROFILE_TOMBSTONE_ONLY_SQL: &str =
+    "UPDATE voice_profile SET updated_at = ?1, deleted_at = ?2, row_version = ?3 \
+     WHERE id = ?4 AND row_version < ?5 AND deleted_at IS NULL";
 const VOICE_PROFILE_IDENT_OCC_UPDATE_SQL: &str =
     "UPDATE voice_profile_identifier SET voice_profile_id = ?1, vendor = ?2, identifier = ?3, \
      created_at = ?4, user_id = ?5, updated_at = ?6, deleted_at = ?7, row_version = ?8 \
@@ -601,6 +618,32 @@ pub async fn upsert_voice_profile_remote(
 ) -> Result<super::UpsertOutcome, String> {
     let occ = occ_enabled() && occ_guard_enabled("voice_profile");
     upsert_voice_profile_remote_inner(conn, row, occ).await
+}
+
+/// LUM-0155: propagates the deletion of an out-of-scope voice profile without
+/// disclosing its display name — see [`VOICE_PROFILE_TOMBSTONE_ONLY_SQL`].
+///
+/// Returns `Applied` whether or not a remote row matched: 0 rows affected means
+/// the server never held this profile, which is already the desired end state,
+/// so the queue must settle rather than retry forever.
+pub async fn tombstone_voice_profile_remote(
+    conn: &libsql::Connection,
+    row: &super::VoiceProfilePushRow,
+) -> Result<super::UpsertOutcome, String> {
+    remote_execute(
+        "voice_profile tombstone-only",
+        conn,
+        VOICE_PROFILE_TOMBSTONE_ONLY_SQL,
+        (
+            row.updated_at,
+            row.deleted_at,
+            row.row_version,
+            row.id.clone(),
+            row.row_version,
+        ),
+    )
+    .await?;
+    Ok(super::UpsertOutcome::Applied)
 }
 
 /// Testable core of [`upsert_voice_profile_remote`]. `occ` is resolved by the public
@@ -691,26 +734,93 @@ const VOICE_PROFILE_WIPE_CIPHERTEXT_SQL: &str =
      WHERE user_id = ?1 AND (encrypted_acoustic_embedding IS NOT NULL OR dek_key_id IS NOT NULL)";
 const VOICEPRINT_ESCROW_DELETE_SQL: &str = "DELETE FROM voiceprint_key_escrow WHERE user_id = ?1";
 
-/// Executes both halves of the Art. 17 wipe (ciphertext columns + escrow row)
-/// for `user_id`. Caller marks the outbox row complete only on Ok.
+/// LUM-0155: the third leg of the wipe. `voice_profile_identifier.identifier`
+/// is a **plaintext** vendor speaker print — voice-derived data the server can
+/// read. Before this existed, grant-then-withdraw left those rows on the server
+/// permanently, which makes the consent an irrevocable disclosure rather than a
+/// revocable one (Art. 7(3) / Art. 17).
+///
+/// Hard `DELETE`, not a tombstone: a tombstone would retain the identifier
+/// value in the row, which is precisely the thing being erased.
+///
+/// The `voice_profile_id IN (...)` leg catches rows written before the user
+/// stamp existed (`user_id` nullable, see the local DDL) — a wipe that erases
+/// only the stamped rows is not an erasure.
+const VOICE_PROFILE_IDENTIFIER_WIPE_SQL: &str = "DELETE FROM voice_profile_identifier \
+     WHERE user_id = ?1 \
+        OR voice_profile_id IN (SELECT id FROM voice_profile WHERE user_id = ?1)";
+
+/// Executes all three legs of the Art. 17 wipe (ciphertext columns, escrow row,
+/// plaintext vendor prints) for `user_id`. Caller marks the outbox row complete
+/// only on `Ok`.
+///
+/// **Every leg is attempted even when an earlier one fails** (LUM-0155). The
+/// previous version short-circuited on the first `?`, so a failing ciphertext
+/// UPDATE meant the escrow row was never even attempted — one transport error
+/// silently reduced the erasure to nothing. Now each leg runs, the first error
+/// is returned so the outbox stays pending and the tick retries, and the
+/// failure is logged at **error** level naming the leg that failed. A
+/// withdrawal that cannot delete must say so.
 pub async fn wipe_voiceprint_remote(
     conn: &libsql::Connection,
     user_id: &str,
 ) -> Result<(), String> {
-    remote_execute(
-        "voiceprint wipe ciphertext",
-        conn,
-        VOICE_PROFILE_WIPE_CIPHERTEXT_SQL,
-        libsql::params![user_id.to_string()],
-    )
-    .await?;
-    remote_execute(
-        "voiceprint wipe escrow",
-        conn,
-        VOICEPRINT_ESCROW_DELETE_SQL,
-        libsql::params![user_id.to_string()],
-    )
-    .await?;
+    let legs: [(&'static str, &'static str, &'static str); 3] = [
+        (
+            "ciphertext",
+            "voiceprint wipe ciphertext",
+            VOICE_PROFILE_WIPE_CIPHERTEXT_SQL,
+        ),
+        (
+            "escrow",
+            "voiceprint wipe escrow",
+            VOICEPRINT_ESCROW_DELETE_SQL,
+        ),
+        (
+            "vendor prints",
+            "voiceprint wipe vendor prints",
+            VOICE_PROFILE_IDENTIFIER_WIPE_SQL,
+        ),
+    ];
+    let mut erased: [u64; 3] = [0; 3];
+    let mut first_error: Option<String> = None;
+    let mut failed_legs: Vec<&str> = Vec::new();
+
+    for (idx, (leg, label, sql)) in legs.iter().enumerate() {
+        match remote_execute(label, conn, sql, libsql::params![user_id.to_string()]).await {
+            Ok(n) => erased[idx] = n,
+            Err(e) => {
+                failed_legs.push(leg);
+                if first_error.is_none() {
+                    first_error = Some(e);
+                }
+            }
+        }
+    }
+
+    if let Some(err) = first_error {
+        // LOUD on purpose. A withdrawal that silently fails to delete is worse
+        // than one that reports it could not: the user has already been told
+        // the cloud copy is gone.
+        log::error!(
+            "[voiceprint] REMOTE ERASURE INCOMPLETE after consent withdrawal — leg(s) [{}] failed \
+             ({err}). Data may remain on the server; the wipe stays queued and will retry. \
+             Erased so far: {} ciphertext row(s), {} escrow row(s), {} vendor print(s).",
+            failed_legs.join(", "),
+            erased[0],
+            erased[1],
+            erased[2],
+        );
+        return Err(err);
+    }
+
+    log::info!(
+        "[voiceprint] remote erasure complete: {} ciphertext row(s), {} escrow row(s), \
+         {} vendor print(s)",
+        erased[0],
+        erased[1],
+        erased[2],
+    );
     Ok(())
 }
 
@@ -3492,9 +3602,10 @@ mod occ_guard_tests {
     use super::{
         occ_guard_table_in_allowlist, SUMMARY_CUSTOM_TEMPLATE_OCC_INSERT_SQL,
         SUMMARY_CUSTOM_TEMPLATE_OCC_UPDATE_SQL, VOICEPRINT_ESCROW_DELETE_SQL,
-        VOICE_PROFILE_CIPHERTEXT_UPDATE_SQL, VOICE_PROFILE_IDENT_OCC_INSERT_SQL,
-        VOICE_PROFILE_IDENT_OCC_UPDATE_SQL, VOICE_PROFILE_OCC_INSERT_SQL,
-        VOICE_PROFILE_OCC_UPDATE_SQL, VOICE_PROFILE_WIPE_CIPHERTEXT_SQL,
+        VOICE_PROFILE_CIPHERTEXT_UPDATE_SQL, VOICE_PROFILE_IDENTIFIER_WIPE_SQL,
+        VOICE_PROFILE_IDENT_OCC_INSERT_SQL, VOICE_PROFILE_IDENT_OCC_UPDATE_SQL,
+        VOICE_PROFILE_OCC_INSERT_SQL, VOICE_PROFILE_OCC_UPDATE_SQL,
+        VOICE_PROFILE_TOMBSTONE_ONLY_SQL, VOICE_PROFILE_WIPE_CIPHERTEXT_SQL,
     };
     use crate::sync::UpsertOutcome;
     use rusqlite::{params, Connection};
@@ -3673,6 +3784,196 @@ mod occ_guard_tests {
             })
             .unwrap();
         assert_eq!(escrows, 1, "only u1's escrow deleted");
+    }
+
+    /// LUM-0155 — THE BLOCKER-2 REGRESSION TEST. Fails on the pre-fix tree:
+    /// `wipe_voiceprint_remote` ran exactly two statements, neither of which
+    /// touched `voice_profile_identifier`, so grant-then-withdraw left the
+    /// plaintext vendor speaker prints on the server permanently. A consent you
+    /// cannot take the data back from is a disclosure, not a consent.
+    ///
+    /// Exercises the production SQL constant itself (same no-drift discipline
+    /// as the sibling wipe test) — not a mock of the statement.
+    #[test]
+    fn withdrawal_wipe_deletes_the_users_plaintext_vendor_prints() {
+        let conn = profile_conn();
+        conn.execute_batch(
+            "CREATE TABLE voice_profile_identifier (id TEXT PRIMARY KEY, voice_profile_id TEXT NOT NULL, \
+               vendor TEXT NOT NULL, identifier TEXT NOT NULL, created_at INTEGER NOT NULL, \
+               user_id TEXT, updated_at INTEGER, deleted_at INTEGER, row_version INTEGER NOT NULL DEFAULT 1); \
+             INSERT INTO voice_profile (id, name, created_at, user_id, row_version) VALUES \
+               ('p1', 'Me', 1, 'u1', 1), ('p2', 'Other', 1, 'u2', 1), ('p3', 'Legacy', 1, 'u1', 1); \
+             INSERT INTO voice_profile_identifier (id, voice_profile_id, vendor, identifier, created_at, user_id) VALUES \
+               ('i1', 'p1', 'speechmatics', 'print-stamped', 1, 'u1'), \
+               ('i3', 'p3', 'speechmatics', 'print-unstamped', 1, NULL), \
+               ('i2', 'p2', 'speechmatics', 'print-other-user', 1, 'u2');",
+        )
+        .unwrap();
+
+        // BEFORE: the wipe was exactly these two statements. Run them and show
+        // the plaintext prints are still there — this is the defect, executed.
+        conn.execute_batch(
+            "CREATE TABLE voiceprint_key_escrow (user_id TEXT PRIMARY KEY, escrow_blob BLOB NOT NULL, \
+               dek_key_id TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER, \
+               deleted_at INTEGER, row_version INTEGER NOT NULL DEFAULT 1); \
+             ALTER TABLE voice_profile ADD COLUMN encrypted_acoustic_embedding BLOB; \
+             ALTER TABLE voice_profile ADD COLUMN dek_key_id TEXT; \
+             ALTER TABLE voice_profile ADD COLUMN acoustic_embedding_model TEXT;",
+        )
+        .unwrap();
+        conn.execute(VOICE_PROFILE_WIPE_CIPHERTEXT_SQL, params!["u1"])
+            .unwrap();
+        conn.execute(VOICEPRINT_ESCROW_DELETE_SQL, params!["u1"])
+            .unwrap();
+        let survived_the_old_wipe: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM voice_profile_identifier WHERE user_id = 'u1' \
+                 OR voice_profile_id IN (SELECT id FROM voice_profile WHERE user_id = 'u1')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            survived_the_old_wipe, 2,
+            "pre-fix: withdrawal left both of the user's plaintext prints on the server"
+        );
+
+        // AFTER: the third leg erases them.
+        let deleted = conn
+            .execute(VOICE_PROFILE_IDENTIFIER_WIPE_SQL, params!["u1"])
+            .unwrap();
+
+        // Both of u1's prints go: the stamped one AND the one written before
+        // the user stamp existed (reached via its parent profile).
+        assert_eq!(deleted, 2, "stamped and unstamped rows both erased");
+        let survivors: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT id FROM voice_profile_identifier ORDER BY id")
+                .unwrap();
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            rows
+        };
+        assert_eq!(
+            survivors,
+            vec!["i2".to_string()],
+            "another user's prints must not be collateral damage"
+        );
+        // Hard delete, not a tombstone: a tombstoned row would retain the
+        // `identifier` value, which is the whole thing being erased.
+        let remaining_values: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM voice_profile_identifier WHERE identifier LIKE 'print-stamped%' \
+                 OR identifier LIKE 'print-unstamped%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_values, 0, "no print value survives the wipe");
+    }
+
+    /// LUM-0155 — THE BLOCKER-3 REGRESSION TEST. Fails on the pre-fix tree,
+    /// where an out-of-scope tombstone went through `VOICE_PROFILE_OCC_UPDATE_SQL`
+    /// (which SETs `name`) and `VOICE_PROFILE_OCC_INSERT_SQL` (which CREATES the
+    /// row, name and all).
+    ///
+    /// The tombstone-only statement must (a) never write `name`, and (b) never
+    /// insert — a profile the server has never seen must not be created by its
+    /// own deletion.
+    #[test]
+    fn out_of_scope_tombstone_propagates_without_disclosing_the_name() {
+        let conn = profile_conn();
+        conn.execute(
+            "INSERT INTO voice_profile (id, name, created_at, user_id, updated_at, row_version) \
+             VALUES ('p1', 'Alice', 1, 'u1', 10, 1)",
+            [],
+        )
+        .unwrap();
+
+        // BEFORE: an out-of-scope tombstone went through the ordinary OCC
+        // update, which SETs `name` — so deleting a colleague's profile
+        // disclosed (or re-disclosed) their name. Executed here as the defect.
+        conn.execute(
+            VOICE_PROFILE_OCC_UPDATE_SQL,
+            params![
+                "Alice Renamed",
+                1_i64,
+                "u1",
+                15_i64,
+                999_i64,
+                2_i64,
+                "p1",
+                2_i64
+            ],
+        )
+        .unwrap();
+        let leaked: String = conn
+            .query_row("SELECT name FROM voice_profile WHERE id='p1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            leaked, "Alice Renamed",
+            "pre-fix: the tombstone path wrote the display name to the server"
+        );
+        // Reset for the AFTER half.
+        conn.execute(
+            "UPDATE voice_profile SET name='Alice', deleted_at=NULL, row_version=1, updated_at=10 \
+             WHERE id='p1'",
+            [],
+        )
+        .unwrap();
+
+        // AFTER (a): deletion propagates; the remote name is left exactly as it
+        // was, even though the local row was renamed before deletion.
+        let n = conn
+            .execute(
+                VOICE_PROFILE_TOMBSTONE_ONLY_SQL,
+                params![20_i64, 999_i64, 2_i64, "p1", 2_i64],
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+        let (name, deleted_at): (String, Option<i64>) = conn
+            .query_row(
+                "SELECT name, deleted_at FROM voice_profile WHERE id='p1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(deleted_at, Some(999), "deletion propagated");
+        assert_eq!(
+            name, "Alice",
+            "the tombstone statement must not write the name column at all"
+        );
+
+        // (b) A profile the server never held is NOT created by its tombstone.
+        let n = conn
+            .execute(
+                VOICE_PROFILE_TOMBSTONE_ONLY_SQL,
+                params![20_i64, 999_i64, 2_i64, "never-pushed", 2_i64],
+            )
+            .unwrap();
+        assert_eq!(n, 0, "no row matched");
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM voice_profile WHERE id='never-pushed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0, "a tombstone must never INSERT a new remote row");
+
+        // (c) OCC still holds: a stale device cannot roll the row backwards.
+        let n = conn
+            .execute(
+                VOICE_PROFILE_TOMBSTONE_ONLY_SQL,
+                params![5_i64, 111_i64, 1_i64, "p1", 1_i64],
+            )
+            .unwrap();
+        assert_eq!(n, 0, "stale row_version rejected");
     }
 
     fn template_conn() -> Connection {

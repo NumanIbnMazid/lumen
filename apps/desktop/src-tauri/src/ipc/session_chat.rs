@@ -80,6 +80,7 @@ pub fn send_chat_message(
             segments,
             speakers,
             elapsed_ms,
+            stream_evidence: buf.stream_evidence_snapshot(),
         }
     });
 
@@ -104,10 +105,40 @@ pub fn send_chat_message(
         .name("lumen-chat-ai".into())
         .spawn(move || {
             // All rows except the one just inserted become prior context.
-            let history: Vec<crate::session_chat_ai::ChatTurn> = history_rows
+            //
+            // LUM-0143: a verification failure is this app's own text, not the
+            // model's answer, and it says nothing about the meeting. Replaying it
+            // as assistant context taught the model that declining was the
+            // expected shape — the owner re-asked one question three times and
+            // got three identical refusals. Drop each failure together with the
+            // question that produced it, so a retry is a genuinely fresh attempt
+            // and never leaves two user turns adjacent. True source-silence
+            // answers ("Not found in this meeting.") are kept: those are real,
+            // grounded outcomes.
+            let prior: Vec<&ChatMessageRow> = history_rows
                 .iter()
                 .filter(|r| r.id != user_msg_id_clone)
-                .map(|r| crate::session_chat_ai::ChatTurn {
+                .collect();
+            let poisoned: HashSet<usize> = prior
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| {
+                    r.role == "assistant"
+                        && crate::session_chat_ai::classify_assistant_reply(&r.content)
+                            == "verification_failed"
+                })
+                .flat_map(|(index, _)| {
+                    let question = index
+                        .checked_sub(1)
+                        .filter(|prev| prior[*prev].role == "user");
+                    std::iter::once(index).chain(question)
+                })
+                .collect();
+            let history: Vec<crate::session_chat_ai::ChatTurn> = prior
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| !poisoned.contains(index))
+                .map(|(_, r)| crate::session_chat_ai::ChatTurn {
                     role: r.role.clone(),
                     content: r.content.clone(),
                 })

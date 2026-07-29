@@ -1,14 +1,16 @@
 //! Local `transcript_document` row — compressed JSON snapshot of a meeting transcript
 //! (brief 0015 phase 2 dual-write; phase 3 rebuilds relational tables from this document).
 //!
-//! Document schema v2 (brief 0024): speakers carry `aliases` — every vendor /
-//! engine label that resolved to the cluster during the session. v1 documents
-//! (older devices, pre-rewrite snapshots) parse through the same structs via
-//! serde defaults; `aliases` is simply empty for them.
+//! Document schema v3 (LUM-0130): final segments may carry bounded
+//! provider-native lexical evidence for labelled-data calibration. v2 added
+//! speaker aliases; v1/v2 documents parse through the same structs via serde
+//! defaults.
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use std::ops::Deref;
+
+use crate::live_transcript_buffer::TranscriptStreamEvidence;
 
 use super::{
     document_codec, materialised_view, meeting_locally_purged_conn, meeting_row_exists_conn,
@@ -55,7 +57,7 @@ pub struct TranscriptSpeakerJson {
 
 /// Current transcript document schema written by this build. Readers accept
 /// any version ≥ 1 (fields degrade through serde defaults).
-pub const TRANSCRIPT_DOC_SCHEMA: i32 = 2;
+pub const TRANSCRIPT_DOC_SCHEMA: i32 = 3;
 
 fn normalized_live_speaker_budget(configured_max_speakers: u32) -> usize {
     configured_max_speakers.clamp(2, 20) as usize
@@ -197,6 +199,16 @@ fn document_manual_alias_redirects(
         .collect()
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct TranscriptLexicalEvidenceJson {
+    pub text: String,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub score: Option<f64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct TranscriptSegmentJson {
@@ -208,6 +220,10 @@ pub struct TranscriptSegmentJson {
     pub language: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub confidence: Option<f64>,
+    /// Provider-rendered lexical units retained only for local calibration and
+    /// claim-span verification. Empty on legacy and batch documents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lexical_evidence: Vec<TranscriptLexicalEvidenceJson>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speaker_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -227,6 +243,38 @@ pub struct TranscriptMetadataJson {
     pub asr_duration_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
+    /// Unit carried by `segments[].confidence`. Scores are provider-native and
+    /// uncalibrated; this discriminator prevents a Speechmatics/Soniox 0–1
+    /// score from being pooled with an ElevenLabs log probability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence_kind: Option<String>,
+    /// Unit carried by `segments[].lexical_evidence[].score`. Kept separate
+    /// from `confidence_kind`, whose values explicitly describe segment means.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lexical_evidence_score_kind: Option<String>,
+    /// Session-level evidence for whether the live provider processed all
+    /// audio sent to it. Kept distinct from lexical confidence: a transcript
+    /// may contain highly confident words while still missing its tail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_evidence: Option<TranscriptStreamEvidence>,
+}
+
+fn confidence_kind_for_source(source: &str) -> Option<String> {
+    match source.trim().to_ascii_lowercase().as_str() {
+        "live_speechmatics" => Some("speechmatics_final_alternative_confidence_mean".to_string()),
+        "live_soniox" => Some("soniox_final_token_confidence_mean".to_string()),
+        "live_elevenlabs" => Some("elevenlabs_final_word_logprob_mean".to_string()),
+        _ => None,
+    }
+}
+
+fn lexical_evidence_score_kind_for_source(source: &str) -> Option<String> {
+    match source.trim().to_ascii_lowercase().as_str() {
+        "live_speechmatics" => Some("speechmatics_final_alternative_confidence".to_string()),
+        "live_soniox" => Some("soniox_final_token_confidence".to_string()),
+        "live_elevenlabs" => Some("elevenlabs_final_word_logprob".to_string()),
+        _ => None,
+    }
 }
 
 // `embedding_to_b64` removed (Phase 4b): speaker embeddings are no longer
@@ -375,6 +423,7 @@ fn build_json_from_db(
             text: t.text.clone(),
             language: t.language.clone(),
             confidence: t.confidence,
+            lexical_evidence: Vec::new(),
             speaker_id: t
                 .speaker_id
                 .as_ref()
@@ -393,6 +442,9 @@ fn build_json_from_db(
             source: source.to_string(),
             asr_duration_ms: Some(max_end_ms),
             language: first_lang,
+            confidence_kind: confidence_kind_for_source(source),
+            lexical_evidence_score_kind: lexical_evidence_score_kind_for_source(source),
+            stream_evidence: None,
         },
     }))
 }
@@ -402,11 +454,68 @@ pub(crate) fn transcript_json_from_live_buffer(
     buffer: &crate::live_transcript_buffer::LiveTranscriptBuffer,
     metadata_source: &str,
 ) -> Result<Option<TranscriptJson>, DbError> {
+    transcript_json_from_live_buffer_with_budget(
+        buffer,
+        metadata_source,
+        effective_live_speaker_budget(),
+    )
+}
+
+/// LUM-0146. The speaker budget is a **display** policy, so it may decide what
+/// the rail shows — it may never decide whether a line keeps the speaker the
+/// engine gave it.
+///
+/// This used to drop every cluster past the budget from the document and then
+/// null the `speaker_id` of every segment those clusters owned, re-creating
+/// exactly the permanent-`Unknown` failure the comment below warns about. On
+/// the owner's two real 2026-07-28 meetings the engine kept 74 and 61 live
+/// clusters against a budget of 20, and 33/1002 and 36/459 rows that had been
+/// attributed live (`speaker_update_reason = 'local_first_window'`, 32.0 s and
+/// 24.9 s of speech) were written to disk with no speaker at all.
+///
+/// Every evidence-bearing cluster is now persisted. The budget is recorded
+/// rather than applied destructively: a cluster outside it is written as
+/// `provisional`, which `meeting_visible_speaker_count_sql`,
+/// `get_terminal_visible_speakers`, `useSpeakers` and `recap_safe_speaker_labels`
+/// already exclude — so the rail, the session-list voice count and the summary
+/// prompt are byte-for-byte unchanged, while the transcript row keeps a real,
+/// groupable, correctable speaker id instead of a NULL. Post-meeting the rail
+/// has no budget of its own, so persisting the decision is what keeps the saved
+/// view identical to the live one.
+pub(crate) fn transcript_json_from_live_buffer_with_budget(
+    buffer: &crate::live_transcript_buffer::LiveTranscriptBuffer,
+    metadata_source: &str,
+    live_speaker_budget: usize,
+) -> Result<Option<TranscriptJson>, DbError> {
     let segments = buffer.snapshot_segments();
+    let lexical_evidence = buffer.snapshot_lexical_evidence();
     // Filtered snapshot: anonymous zero-segment ghost rows (proactive
     // partial/SpeakersResult creations, abandoned forks) must not be
     // persisted into SQLite or the synced transcript document.
-    let mut speakers = buffer.snapshot_speakers_for_ui_limited(effective_live_speaker_budget());
+    let rail_visible_ids: std::collections::HashSet<String> = buffer
+        .snapshot_speakers_for_ui_limited(live_speaker_budget)
+        .into_iter()
+        .map(|speaker| speaker.id)
+        .collect();
+    let mut speakers = buffer.snapshot_speakers_for_ui();
+    for speaker in &mut speakers {
+        if rail_visible_ids.contains(&speaker.id) {
+            continue;
+        }
+        // Defensive: the budget already protects these, so this branch should
+        // be unreachable. A named or profile-linked identity must never be
+        // demoted by a display cap.
+        let has_identity = speaker.name.as_ref().is_some_and(|n| !n.trim().is_empty())
+            || speaker
+                .voice_profile_id
+                .as_ref()
+                .is_some_and(|p| !p.trim().is_empty())
+            || speaker.match_source == "manual";
+        if has_identity {
+            continue;
+        }
+        speaker.match_source = "provisional".to_string();
+    }
     // A weak local cluster stays hidden from the speaker rail via its
     // `provisional` source, but its turn boundary remains valuable evidence.
     // Persist both together: discarding the speaker while retaining its words
@@ -417,7 +526,11 @@ pub(crate) fn transcript_json_from_live_buffer(
         .collect();
     let redirects = manual_alias_redirects(&speakers, &aliases_by_speaker);
     speakers.retain(|speaker| !redirects.contains_key(&speaker.id));
-    let visible_speaker_ids: std::collections::HashSet<String> =
+    // Referential integrity only: `speaker_id` must resolve to a row we are
+    // about to write. After LUM-0146 the only way to miss this set is a
+    // genuinely dangling cluster id (a merge that failed to rewrite its
+    // segments), which is a defect worth seeing rather than a routine drop.
+    let persisted_speaker_ids: std::collections::HashSet<String> =
         speakers.iter().map(|s| s.id.clone()).collect();
     if speakers.is_empty() && segments.is_empty() {
         return Ok(None);
@@ -451,28 +564,41 @@ pub(crate) fn transcript_json_from_live_buffer(
     let mut seg_json: Vec<TranscriptSegmentJson> = Vec::with_capacity(segments.len());
     let mut max_end_ms: i64 = 0;
     let mut first_lang: Option<String> = None;
+    let mut dangling_attributions = 0usize;
     for t in segments {
         max_end_ms = max_end_ms.max(t.end_ms);
         if first_lang.is_none() {
             first_lang = t.language.clone();
         }
         seg_json.push(TranscriptSegmentJson {
-            id: t.id,
+            id: t.id.clone(),
             start_ms: t.start_ms,
             end_ms: t.end_ms,
             text: t.text,
             language: t.language,
             confidence: t.confidence,
+            lexical_evidence: lexical_evidence.get(&t.id).cloned().unwrap_or_default(),
             speaker_id: t.speaker_id.and_then(|id| {
                 let canonical = redirects.get(&id).cloned().unwrap_or(id);
-                visible_speaker_ids
-                    .contains(&canonical)
-                    .then_some(canonical)
+                if persisted_speaker_ids.contains(&canonical) {
+                    Some(canonical)
+                } else {
+                    dangling_attributions += 1;
+                    None
+                }
             }),
             speaker_update_reason: t.speaker_update_reason,
             created_at: Some(t.created_at),
             speaker_updated_at: t.speaker_updated_at,
         });
+    }
+    if dangling_attributions > 0 {
+        log::warn!(
+            "[transcript-document] {} attributed segment(s) for {} referenced a speaker that no \
+             longer exists in the engine and were persisted unattributed",
+            dangling_attributions,
+            buffer.meeting_id(),
+        );
     }
 
     Ok(Some(TranscriptJson {
@@ -483,6 +609,9 @@ pub(crate) fn transcript_json_from_live_buffer(
             source: metadata_source.to_string(),
             asr_duration_ms: Some(max_end_ms),
             language: first_lang,
+            confidence_kind: confidence_kind_for_source(metadata_source),
+            lexical_evidence_score_kind: lexical_evidence_score_kind_for_source(metadata_source),
+            stream_evidence: Some(buffer.stream_evidence_snapshot()),
         },
     }))
 }
@@ -678,12 +807,69 @@ pub(crate) fn align_transcript_document_bytes_conn(
     Ok(())
 }
 
+/// True when any speaker in `doc` still carries a Speechmatics speaker print.
+///
+/// Cheap pre-check so the common (clean) case never pays for a clone.
+pub(crate) fn doc_carries_vendor_speaker_prints(doc: &TranscriptJson) -> bool {
+    doc.speakers
+        .iter()
+        .any(|s| !s.pending_speechmatics_identifiers.is_empty())
+}
+
+/// Drops every Speechmatics speaker print from `doc`, returning how many were removed.
+///
+/// `pending_speechmatics_identifiers` is `skip_serializing_if = "Vec::is_empty"`, so clearing
+/// the vector removes the key from the JSON entirely rather than emitting `[]`.
+pub(crate) fn strip_vendor_speaker_prints(doc: &mut TranscriptJson) -> usize {
+    let mut removed = 0usize;
+    for speaker in &mut doc.speakers {
+        removed += speaker.pending_speechmatics_identifiers.len();
+        speaker.pending_speechmatics_identifiers.clear();
+    }
+    removed
+}
+
 /// Upserts the gzip JSON blob for `meeting_id` from `doc` (no relational writes).
+///
+/// **LUM-0159 — biometric egress choke point.** Every write path that persists a transcript
+/// document funnels through here, and this row is *also* the verbatim cloud sync payload:
+/// `sync::push_tick` reads `content` and `sync::turso::upsert_transcript_document_remote` binds
+/// those exact bytes as a BLOB. The blob is gzip, **not** encrypted, so anything serialised here
+/// is readable by whoever holds the Turso replica.
+///
+/// A Speechmatics `speaker_identifier` is a ~1.1 KB per-speaker voice-derived template that
+/// re-identifies that person when replayed into a later job — i.e. biometric data under GDPR
+/// Art. 4(14)/Art. 9, and the same class of value that `db::voice_profile_identifier_row_for_cloud_push`
+/// already fails closed on (LUM-0145/0155). Carrying it in the document routed straight around
+/// that gate and made the pinned consent sentence *"Voices of other people in your meetings are
+/// never synced to the cloud"* (`VOICEPRINT_CONSENT_TEXT_V1`) false.
+///
+/// So the template is stripped at serialisation. It stays in the **local, unsynced**
+/// `speaker.pending_speechmatics_identifiers` column, which is what the same-device
+/// next-session enrolment path actually reads — the relational rebuild in
+/// `super::materialised_view` preserves that column when the document omits it. Nothing local
+/// is lost; nothing biometric leaves.
+///
+/// Consistent with `db::identifier_egress_is_sealed`: narrow the code to the copy rather than
+/// widen the copy to the code, so no user is owed a re-ask.
 pub(crate) fn upsert_transcript_document_row(
     conn: &Connection,
     meeting_id: &str,
     doc: &TranscriptJson,
 ) -> Result<(), DbError> {
+    let scrubbed;
+    let doc = if doc_carries_vendor_speaker_prints(doc) {
+        let mut copy = doc.clone();
+        let removed = strip_vendor_speaker_prints(&mut copy);
+        log::debug!(
+            "[privacy] transcript_document {meeting_id}: withheld {removed} vendor speaker print(s) from the synced document"
+        );
+        scrubbed = copy;
+        &scrubbed
+    } else {
+        doc
+    };
+
     let json = serde_json::to_vec(doc)?;
     let content_size = json.len() as i64;
     let segment_count = doc.segments.len() as i64;
@@ -833,7 +1019,9 @@ impl DbHandle {
         meeting_id: &str,
         metadata_source: &str,
     ) -> Result<(), DbError> {
-        let Some(doc) = build_json_from_db(self, meeting_id, metadata_source)? else {
+        let stream_evidence = self.transcript_document_stream_evidence(meeting_id)?;
+        let lexical_evidence = self.transcript_document_lexical_evidence(meeting_id)?;
+        let Some(mut doc) = build_json_from_db(self, meeting_id, metadata_source)? else {
             // Relational transcript is empty but a stale `transcript_document` row can remain
             // (e.g. early-returned empty applies before brief 0015 hygiene). Drop it so cloud
             // snapshot / diagnostics never show a non-empty blob over an empty meeting.
@@ -848,7 +1036,119 @@ impl DbHandle {
             )?;
             return Ok(());
         };
+        doc.metadata.stream_evidence = stream_evidence;
+        for segment in &mut doc.segments {
+            let Some((start_ms, end_ms, text, evidence)) = lexical_evidence.get(&segment.id) else {
+                continue;
+            };
+            if *start_ms == segment.start_ms && *end_ms == segment.end_ms && text == &segment.text {
+                segment.lexical_evidence = evidence.clone();
+            }
+        }
         self.apply_transcript_document_with_rebuild_inner(meeting_id, &doc, true)
+    }
+
+    pub(crate) fn transcript_document_stream_evidence(
+        &self,
+        meeting_id: &str,
+    ) -> Result<Option<TranscriptStreamEvidence>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let blob: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT content FROM transcript_document WHERE meeting_id = ?1",
+                params![meeting_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(gz) = blob else {
+            return Ok(None);
+        };
+        let json = match document_codec::gunzip_json_bytes(&gz) {
+            Ok(json) => json,
+            Err(error) => {
+                log::warn!(
+                    "could not preserve transcript stream evidence for {meeting_id}: {error}"
+                );
+                return Ok(None);
+            }
+        };
+        let doc: TranscriptJson = match serde_json::from_slice(&json) {
+            Ok(doc) => doc,
+            Err(error) => {
+                log::warn!("could not parse transcript stream evidence for {meeting_id}: {error}");
+                return Ok(None);
+            }
+        };
+        Ok(doc.metadata.stream_evidence)
+    }
+
+    fn transcript_document_lexical_evidence(
+        &self,
+        meeting_id: &str,
+    ) -> Result<
+        std::collections::HashMap<String, (i64, i64, String, Vec<TranscriptLexicalEvidenceJson>)>,
+        DbError,
+    > {
+        let conn = self.conn.lock().unwrap();
+        let blob: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT content FROM transcript_document WHERE meeting_id = ?1",
+                params![meeting_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(gz) = blob else {
+            return Ok(std::collections::HashMap::new());
+        };
+        let json = match document_codec::gunzip_json_bytes(&gz) {
+            Ok(json) => json,
+            Err(error) => {
+                log::warn!(
+                    "could not preserve transcript lexical evidence for {meeting_id}: {error}"
+                );
+                return Ok(std::collections::HashMap::new());
+            }
+        };
+        let doc: TranscriptJson = match serde_json::from_slice(&json) {
+            Ok(doc) => doc,
+            Err(error) => {
+                log::warn!("could not parse transcript lexical evidence for {meeting_id}: {error}");
+                return Ok(std::collections::HashMap::new());
+            }
+        };
+        Ok(doc
+            .segments
+            .into_iter()
+            .filter(|segment| !segment.lexical_evidence.is_empty())
+            .map(|segment| {
+                (
+                    segment.id,
+                    (
+                        segment.start_ms,
+                        segment.end_ms,
+                        segment.text,
+                        segment.lexical_evidence,
+                    ),
+                )
+            })
+            .collect())
+    }
+
+    /// Current transcript provenance, used when a later metadata-only rebuild
+    /// must not erase the live vendor cohort needed to interpret confidence.
+    pub(crate) fn transcript_document_source(
+        &self,
+        meeting_id: &str,
+    ) -> Result<Option<String>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let source: Option<Option<String>> = conn
+            .query_row(
+                "SELECT model FROM transcript_document WHERE meeting_id = ?1",
+                params![meeting_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(source.flatten())
     }
 
     /// Read + decompress + parse (for tests and future IPC); returns `None` when no row.
@@ -871,17 +1171,102 @@ impl DbHandle {
         let json = document_codec::gunzip_json_bytes(&gz).map_err(DbError::Io)?;
         Ok(Some(serde_json::from_slice(&json)?))
     }
+
+    /// Writes `doc` verbatim, **bypassing the LUM-0159 speaker-print strip**, to reproduce a
+    /// blob written by a build that predates that guard. Only a pre-existing row is updated —
+    /// this never invents a document.
+    #[cfg(test)]
+    pub(crate) fn test_write_unscrubbed_transcript_document(
+        &self,
+        meeting_id: &str,
+        doc: &TranscriptJson,
+    ) -> Result<(), DbError> {
+        let json = serde_json::to_vec(doc)?;
+        let gz = document_codec::gzip_json_bytes(&json).map_err(DbError::Io)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE transcript_document SET content = ?1, content_size = ?2 WHERE meeting_id = ?3",
+            params![gz, json.len() as i64, meeting_id],
+        )?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        document_manual_alias_redirects, manual_alias_redirects, normalized_live_speaker_budget,
-        transcript_json_from_live_buffer,
+        confidence_kind_for_source, document_manual_alias_redirects,
+        lexical_evidence_score_kind_for_source, manual_alias_redirects,
+        normalized_live_speaker_budget, transcript_json_from_live_buffer,
+        transcript_json_from_live_buffer_with_budget,
     };
     use crate::db::SpeakerRow;
     use crate::live_transcript_buffer::LiveTranscriptBuffer;
     use std::collections::HashMap;
+
+    /// Builds `clusters` distinct local acoustic clusters, cluster `i` owning
+    /// `i + 1` short finals — the long weak tail the owner's real meetings
+    /// produced (74 and 61 live clusters against a budget of 20, most of them
+    /// owning one to seven sub-second rows).
+    fn buffer_with_weak_cluster_tail(meeting: &str, clusters: usize) -> LiveTranscriptBuffer {
+        let buffer = LiveTranscriptBuffer::new(meeting.into());
+        buffer.set_local_first(true);
+        let mut clock = 0i64;
+        for index in 0..clusters {
+            let mut embedding = vec![0.0f32; clusters];
+            embedding[index] = 1.0;
+            let speaker_id = buffer
+                .assign_turn_acoustically(&embedding)
+                .expect("distinct local cluster");
+            for _ in 0..=index {
+                let (segment, _) = buffer.push_final_segment(
+                    clock,
+                    clock + 300,
+                    format!("cluster {index} turn"),
+                    None,
+                    None,
+                    None,
+                );
+                assert!(buffer.assign_segment_speaker(
+                    &segment.id,
+                    &speaker_id,
+                    "local_first_window"
+                ));
+                clock += 1_000;
+            }
+        }
+        buffer
+    }
+
+    #[test]
+    fn confidence_kind_is_namespaced_by_live_vendor() {
+        assert_eq!(
+            confidence_kind_for_source("live_speechmatics").as_deref(),
+            Some("speechmatics_final_alternative_confidence_mean")
+        );
+        assert_eq!(
+            confidence_kind_for_source("live_soniox").as_deref(),
+            Some("soniox_final_token_confidence_mean")
+        );
+        assert_eq!(
+            confidence_kind_for_source("live_elevenlabs").as_deref(),
+            Some("elevenlabs_final_word_logprob_mean")
+        );
+        assert_eq!(confidence_kind_for_source("live_only"), None);
+        assert_eq!(
+            lexical_evidence_score_kind_for_source("live_speechmatics").as_deref(),
+            Some("speechmatics_final_alternative_confidence")
+        );
+        assert_eq!(
+            lexical_evidence_score_kind_for_source("live_soniox").as_deref(),
+            Some("soniox_final_token_confidence")
+        );
+        assert_eq!(
+            lexical_evidence_score_kind_for_source("live_elevenlabs").as_deref(),
+            Some("elevenlabs_final_word_logprob")
+        );
+        assert_eq!(lexical_evidence_score_kind_for_source("live_only"), None);
+    }
 
     #[test]
     fn live_document_budget_preserves_the_configured_high_cardinality_limit() {
@@ -912,6 +1297,175 @@ mod tests {
         assert_eq!(
             document.segments[0].speaker_id.as_deref(),
             Some(speaker_id.as_str())
+        );
+    }
+
+    // LUM-0146 — the display budget must never null an attributed row.
+    //
+    // Measured on the owner's real 2026-07-28 meetings: 33/1002 (32.0 s) and
+    // 36/459 (24.9 s) rows carried `speaker_update_reason = 'local_first_window'`
+    // with `speaker_id IS NULL`, i.e. the engine attributed them and the write
+    // path threw the answer away. Both meetings persisted exactly 20 speakers —
+    // the `2..=20` clamp — while the engine held 74 and 61 live clusters.
+    #[test]
+    fn live_document_never_nulls_a_row_the_engine_attributed() {
+        let buffer = buffer_with_weak_cluster_tail("m-budget-strip", 6);
+        let document = transcript_json_from_live_buffer_with_budget(&buffer, "live_soniox", 2)
+            .expect("snapshot")
+            .expect("document");
+
+        let attributed_live = buffer
+            .snapshot_segments()
+            .iter()
+            .filter(|segment| segment.speaker_id.is_some())
+            .count();
+        assert_eq!(attributed_live, 21, "6 clusters owning 1..=6 finals");
+
+        let stripped: Vec<_> = document
+            .segments
+            .iter()
+            .filter(|segment| {
+                segment.speaker_id.is_none() && segment.speaker_update_reason.is_some()
+            })
+            .collect();
+        assert!(
+            stripped.is_empty(),
+            "a budget of 2 nulled {} row(s) that were attributed live",
+            stripped.len(),
+        );
+        assert_eq!(
+            document
+                .segments
+                .iter()
+                .filter(|segment| segment.speaker_id.is_some())
+                .count(),
+            attributed_live,
+        );
+
+        // Every attributed row still resolves to a speaker row we wrote.
+        let persisted: std::collections::HashSet<&str> = document
+            .speakers
+            .iter()
+            .map(|speaker| speaker.id.as_str())
+            .collect();
+        for segment in &document.segments {
+            if let Some(ref id) = segment.speaker_id {
+                assert!(persisted.contains(id.as_str()), "dangling speaker {id}");
+            }
+        }
+    }
+
+    #[test]
+    fn live_speaker_budget_hides_the_tail_instead_of_deleting_it() {
+        let buffer = buffer_with_weak_cluster_tail("m-budget-visibility", 6);
+        let document = transcript_json_from_live_buffer_with_budget(&buffer, "live_soniox", 2)
+            .expect("snapshot")
+            .expect("document");
+
+        assert_eq!(
+            document.speakers.len(),
+            6,
+            "every evidence-bearing cluster is persisted"
+        );
+        // `meeting_visible_speaker_count_sql`, `get_terminal_visible_speakers`,
+        // `useSpeakers` and `recap_safe_speaker_labels` all exclude
+        // `provisional`, so this is what the user actually counts.
+        let visible = document
+            .speakers
+            .iter()
+            .filter(|speaker| speaker.match_source != "provisional")
+            .count();
+        assert!(
+            visible <= 2,
+            "the rail budget must still bound what the user sees, got {visible}"
+        );
+
+        // Raising the budget must not change attribution, only visibility.
+        let unbudgeted =
+            transcript_json_from_live_buffer_with_budget(&buffer, "live_soniox", usize::MAX)
+                .expect("snapshot")
+                .expect("document");
+        let ids = |doc: &super::TranscriptJson| -> Vec<Option<String>> {
+            doc.segments
+                .iter()
+                .map(|segment| segment.speaker_id.clone())
+                .collect()
+        };
+        assert_eq!(
+            ids(&document),
+            ids(&unbudgeted),
+            "the budget must not decide which speaker a row belongs to"
+        );
+    }
+
+    #[test]
+    fn live_speaker_budget_never_demotes_a_named_identity() {
+        let buffer = buffer_with_weak_cluster_tail("m-budget-named", 5);
+        let weakest = buffer
+            .snapshot_speakers_for_ui()
+            .into_iter()
+            .min_by_key(|speaker| speaker.created_at)
+            .expect("a cluster");
+        assert_eq!(
+            buffer.apply_speaker_name_if_in_buffer(&weakest.id, "Imran"),
+            Some("m-budget-named".into())
+        );
+
+        let document = transcript_json_from_live_buffer_with_budget(&buffer, "live_soniox", 2)
+            .expect("snapshot")
+            .expect("document");
+        let named = document
+            .speakers
+            .iter()
+            .find(|speaker| speaker.id == weakest.id)
+            .expect("named speaker survives the budget");
+        assert_eq!(named.name.as_deref(), Some("Imran"));
+        assert_ne!(named.match_source, "provisional");
+    }
+
+    #[test]
+    fn live_document_bounds_and_sanitizes_lexical_evidence() {
+        let buffer = LiveTranscriptBuffer::new("m-bounded-lexical-evidence".into());
+        let mut evidence = vec![
+            super::TranscriptLexicalEvidenceJson {
+                text: "   ".into(),
+                start_ms: 0,
+                end_ms: 10,
+                score: Some(0.5),
+            },
+            super::TranscriptLexicalEvidenceJson {
+                text: "uncertain".into(),
+                start_ms: 10,
+                end_ms: 20,
+                score: Some(f64::NAN),
+            },
+        ];
+        evidence.extend((0..600).map(|index| super::TranscriptLexicalEvidenceJson {
+            text: format!("word{index}"),
+            start_ms: 20 + index,
+            end_ms: 21 + index,
+            score: Some(0.8),
+        }));
+        buffer.push_final_segment_with_lexical_evidence(
+            0,
+            1_000,
+            "bounded evidence".into(),
+            Some("en".into()),
+            None,
+            None,
+            evidence,
+        );
+
+        let document = transcript_json_from_live_buffer(&buffer, "live_speechmatics")
+            .expect("snapshot")
+            .expect("document");
+        let retained = &document.segments[0].lexical_evidence;
+        assert_eq!(retained.len(), 512);
+        assert_eq!(retained[0].text, "uncertain");
+        assert_eq!(retained[0].score, None);
+        assert_eq!(
+            retained.last().map(|unit| unit.text.as_str()),
+            Some("word510")
         );
     }
 
