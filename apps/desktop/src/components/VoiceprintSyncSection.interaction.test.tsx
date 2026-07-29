@@ -172,7 +172,28 @@ describe('VoiceprintSyncSection', () => {
     });
     expect(invokeCalls.map((c) => c.cmd)).toContain('disable_voiceprint_sync');
     expect(document.body.textContent).toContain('Off — your voiceprint never leaves this device.');
-    expect(document.body.textContent).toContain('deletion is queued');
+    expect(document.body.textContent).toContain('queued and retried');
+  });
+
+  /**
+   * LUM-0155. A queued wipe means the cloud copy is STILL THERE. The panel used
+   * to describe that in muted grey as "deletion is queued", which reads as a
+   * routine progress note. The user has just been told the cloud copy is
+   * deleted; until the server confirms, that is not yet true and the surface
+   * must say so in the same words the log does.
+   */
+  it('says plainly that a queued wipe means the cloud copy is not erased yet', async () => {
+    mockState = baseState({ consented: true, selfProfileId: 'vp-me', pendingWipes: 1 });
+    await render();
+    const text = document.body.textContent ?? '';
+    expect(text).toContain('Deletion not confirmed yet');
+    expect(text).toContain('has not been erased');
+    const notice = [...document.querySelectorAll('output')].find((o) =>
+      o.textContent?.includes('Deletion not confirmed yet')
+    );
+    expect(notice).toBeDefined();
+    // Warn styling, not the muted informational grey it used to carry.
+    expect((notice as HTMLElement).style.color).toContain('lumen-status-warn-text');
   });
 
   it('states plainly when cloud upload is not armed', async () => {
@@ -184,5 +205,61 @@ describe('VoiceprintSyncSection', () => {
     });
     await render();
     expect(document.body.textContent).toContain('not armed yet');
+  });
+
+  /**
+   * LUM-0149 rule 3. `withdraw_voiceprint_sync` does not clear
+   * `app_meta.self_voice_profile_id`, so a withdrawn user still reports a
+   * `selfProfileId`. A re-grant must still be a full deliberate act: empty
+   * picker, Enable gated until the user picks again.
+   */
+  it('never pre-selects a profile when consent is not active', async () => {
+    mockState = baseState({ consented: false, selfProfileId: 'vp-me' });
+    await render();
+    click(
+      [...document.querySelectorAll('button')].find((b) =>
+        b.textContent?.includes('Set up voice sync')
+      ) ?? null
+    );
+    expect(document.querySelector<HTMLSelectElement>('select')?.value).toBe('');
+
+    const byText = (t: string) =>
+      [...document.querySelectorAll('button')].find((b) =>
+        b.textContent?.includes(t)
+      ) as HTMLButtonElement;
+    act(() => {
+      document.querySelector<HTMLInputElement>('input[type="checkbox"]')?.click();
+    });
+    // Checkbox alone must not be enough — the profile answer was not inherited.
+    expect(byText('Continue').disabled).toBe(true);
+  });
+
+  /**
+   * The not-armed fact must be disclosed BEFORE the affirmative act, not only
+   * on the post-consent panel: consenting today records consent and uploads
+   * nothing, and an Art. 9(2)(a) disclosure that omits that is incomplete.
+   */
+  it('warns before consent that nothing will upload yet', async () => {
+    mockState = baseState({ egressArmed: false });
+    await render();
+    click(
+      [...document.querySelectorAll('button')].find((b) =>
+        b.textContent?.includes('Set up voice sync')
+      ) ?? null
+    );
+    const text = document.body.textContent ?? '';
+    expect(text).toContain('Nothing will upload yet.');
+    expect(text).toContain('not armed in this build');
+  });
+
+  it('omits the not-armed warning once egress is armed', async () => {
+    mockState = baseState({ egressArmed: true });
+    await render();
+    click(
+      [...document.querySelectorAll('button')].find((b) =>
+        b.textContent?.includes('Set up voice sync')
+      ) ?? null
+    );
+    expect(document.body.textContent).not.toContain('Nothing will upload yet.');
   });
 });

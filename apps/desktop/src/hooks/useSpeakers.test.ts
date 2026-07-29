@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
+import { UNKNOWN_SPEAKER_LABEL, isUnknownSpeakerLabel } from '../lib/speakerDisplay.js';
 import {
   type Speaker,
+  buildSpeakerNameMap,
   speakerIsProvisional,
   speakerListsEqual,
   speakerRecognitionStatus,
@@ -117,5 +119,43 @@ describe('speakerIsProvisional', () => {
     expect(speakerIsProvisional(mk('a', { match: 'unknown' }))).toBe(false);
     expect(speakerIsProvisional(mk('b', { match: 'voice_library' }))).toBe(false);
     expect(speakerIsProvisional(mk('c', { match: 'manual' }))).toBe(false);
+  });
+});
+
+describe('buildSpeakerNameMap (the label policy `useSpeakers` actually applies)', () => {
+  it('prints assigned names and leaves unnamed non-provisional rows to "Speaker N"', () => {
+    const map = buildSpeakerNameMap([
+      mk('a', { name: 'Rashid', match: 'voice_library' }),
+      mk('b', { match: 'unknown' }),
+      mk('c', { name: '   ', match: 'manual' }),
+    ]);
+    expect(map.get('a')).toBe('Rashid');
+    // Absent, so `speakerCaptionName` falls through to positional numbering.
+    expect(map.has('b')).toBe(false);
+    expect(map.has('c')).toBe(false);
+  });
+
+  it('collapses every provisional cluster onto the shared sentinel (LUM-0128/0129)', () => {
+    const map = buildSpeakerNameMap([
+      mk('p1', { match: 'provisional' }),
+      mk('p2', { match: 'PROVISIONAL' }),
+    ]);
+    expect(map.get('p1')).toBe(UNKNOWN_SPEAKER_LABEL);
+    expect(map.get('p2')).toBe(UNKNOWN_SPEAKER_LABEL);
+  });
+
+  it('keeps the sentinel EXACTLY equal to the constant the voice tag gates on', () => {
+    // `TranscriptSentenceRow` shows the LUM-0134 marker only when
+    // `isUnknownSpeakerLabel(speakerName)`. A drifting copy here would
+    // silently drop the marker from every unpromoted row.
+    const value = buildSpeakerNameMap([mk('p', { match: 'provisional' })]).get('p') ?? '';
+    expect(isUnknownSpeakerLabel(value)).toBe(true);
+  });
+
+  it('LUM-0154: a provisional cluster is never promoted, however much speech it holds', () => {
+    // Rejected on the owner's real meetings: every real speaker is already
+    // visible, so numbering a provisional cluster can only split one of them.
+    const map = buildSpeakerNameMap([mk('loud', { match: 'provisional', name: null })]);
+    expect(map.get('loud')).toBe(UNKNOWN_SPEAKER_LABEL);
   });
 });

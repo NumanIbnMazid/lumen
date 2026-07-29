@@ -7,11 +7,14 @@ import {
   useRef,
   useState,
 } from 'react';
+import { useCloudEntitlements } from '../hooks/useCloudEntitlements.js';
 import type { HtmlMediaClockMs } from '../hooks/useHtmlMediaClock.js';
+import { useSettings } from '../hooks/useSettings.js';
 import { useSpeakers } from '../hooks/useSpeakers.js';
 import { useStickySpeakerNumbering } from '../hooks/useStickySpeakerNumbering.js';
 import { useTranscriptFinals, useTranscriptPartial } from '../hooks/useTranscript.js';
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
+import { useVoiceTagResolver, voiceTagBudgetForSurface } from '../hooks/useVoiceTags.js';
 import {
   SMOOTH_JUMP_SUPPRESS_MS,
   distanceFromBottom,
@@ -44,6 +47,7 @@ import {
   scrollTopToCenterRowIndex,
 } from '../lib/transcriptVirtualizer.js';
 import { LiveTranscriptPartialLayer } from './LiveTranscriptPartialLayer.js';
+import { SessionRecoveryAction } from './SessionRecoveryAction.js';
 import { TranscriptSentenceRow, TranscriptStreamingTailRow } from './TranscriptSentenceRow.js';
 import {
   type SpeakerCorrectionAnchor,
@@ -217,6 +221,8 @@ export function LiveTranscript({
     isActive: Boolean(isActive && isLiveCaptionMode),
   });
   const { speakers, provisionalSpeakerIds, speakerMap, speakerStatusMap } = useSpeakers(meetingId);
+  const { settings } = useSettings();
+  const { status: cloudStatus } = useCloudEntitlements();
   const [speakerCorrectionTarget, setSpeakerCorrectionTarget] =
     useState<SpeakerCorrectionAnchor | null>(null);
   const closeSpeakerCorrection = useCallback(() => setSpeakerCorrectionTarget(null), []);
@@ -1001,6 +1007,30 @@ export function LiveTranscript({
     const speakerStatus = sid ? speakerStatusMapRef.current.get(sid) || 'unknown' : 'unknown';
     return buildSpeakerMetaTitle(speakerStatus, null, null);
   }, []);
+  // The non-colour marker that survives the unnamed phase (LUM-0134).
+  //
+  // Fed the RAW grouped finals, not `visibleFinalSentences`: the coalesced view
+  // hides a short unresolved run by folding it into an adjacent confirmed turn,
+  // and Pulse's caption core (a separate webview, so a separate copy of the tag
+  // order) folds the uncoalesced list. Deriving the alphabet from two different
+  // lists made the same person `C` in Pulse and `B` here at the same moment.
+  const voiceTagEligibleSpeakerIds = useMemo(() => {
+    const ids = new Set(speakers.map((speaker) => speaker.id));
+    for (const id of provisionalSpeakerIds) ids.add(id);
+    return ids;
+  }, [speakers, provisionalSpeakerIds]);
+  const voiceTagBudget = voiceTagBudgetForSurface({
+    isLiveCapture: isLiveCaptionMode,
+    configuredMaxSpeakers: cloudStatus.managedMode
+      ? cloudStatus.config?.maxSpeakers
+      : settings?.maxSpeakers,
+  });
+  const transcriptVoiceTag = useVoiceTagResolver(
+    meetingId,
+    baseFinalSentences,
+    voiceTagEligibleSpeakerIds,
+    voiceTagBudget
+  );
 
   const renderLiveCaptionRow = useCallback(
     (s: Sentence, _idx: number) => {
@@ -1023,6 +1053,7 @@ export function LiveTranscript({
           sentence={s}
           speakerName={speakerName}
           color={liveCaptionColor(s.speakerId)}
+          voiceTag={transcriptVoiceTag(s.speakerId)}
           displayMs={s.startMs}
           formatTime={formatTime}
           isLatest={false}
@@ -1033,7 +1064,13 @@ export function LiveTranscript({
         />
       );
     },
-    [speakerChromeRevision, liveCaptionSpeakerName, liveCaptionColor, speakerCorrection]
+    [
+      speakerChromeRevision,
+      liveCaptionSpeakerName,
+      liveCaptionColor,
+      transcriptVoiceTag,
+      speakerCorrection,
+    ]
   );
 
   const listIsEmpty = isLiveCaptionMode
@@ -1135,6 +1172,14 @@ export function LiveTranscript({
                 <p className="text-xs font-medium" style={{ color: 'var(--lumen-text-secondary)' }}>
                   No transcript available
                 </p>
+                {/*
+                  LUM-0151: this used to be the whole empty state — no reason and
+                  no next action, on sessions whose audio was still on disk and
+                  recoverable. The recovery command existed with no caller.
+                */}
+                {meetingId ? (
+                  <SessionRecoveryAction meetingId={meetingId} hasTranscript={false} />
+                ) : null}
               </div>
             )
           ) : isLiveCaptionMode && meetingId ? (
@@ -1154,6 +1199,7 @@ export function LiveTranscript({
               color={liveCaptionColor}
               formatTime={formatTime}
               speakerMetaTitle={liveCaptionSpeakerMetaTitle}
+              voiceTag={transcriptVoiceTag}
               {...(speakerCorrection ? { speakerCorrection } : {})}
             />
           ) : (
@@ -1222,6 +1268,15 @@ export function LiveTranscript({
                     speakerName,
                     color,
                     order,
+                    // LUM-0154: the saved transcript used to omit this, so every
+                    // `Unknown speaker` line lost the only thing separating one
+                    // unpromoted voice from another the moment the meeting
+                    // ended. `TranscriptSentenceRow` shows the marker only when
+                    // the name is the shared sentinel, so named rows are
+                    // untouched. It distinguishes without naming: a letter can
+                    // never be mistaken for the `Speaker N` numbering that
+                    // LUM-0128/0129 reserve for promoted identities.
+                    voiceTag: transcriptVoiceTag(s.speakerId),
                     displayMs,
                     formatTime,
                     isLatest,

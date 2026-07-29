@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import type { Speaker } from '../hooks/useSpeakers.js';
 import {
+  UNKNOWN_SPEAKER_LABEL,
+  isUnknownSpeakerLabel,
   speakerCaptionName,
   speakerChipLabel,
   speakerDisplayName,
@@ -160,5 +162,26 @@ describe('stickyNumberingOrder (LUM-0055 label-churn fix)', () => {
   it('passes incoming through on first call and ignores empty ids', () => {
     expect(stickyNumberingOrder([], ['sp-1'])).toEqual(['sp-1']);
     expect(stickyNumberingOrder(['sp-1'], ['', 'sp-1', 'sp-2'])).toEqual(['sp-1', 'sp-2']);
+  });
+});
+
+describe('isUnknownSpeakerLabel (LUM-0134 coalescing guard)', () => {
+  it('matches exactly what the caption/chip resolvers emit for a provisional speaker', () => {
+    // `LiveTranscriptPartialLayer` coalesces trailing provisional turns by
+    // testing the RESOLVED NAME against this label. If the two ever drift, the
+    // trailing turns stop merging and the live tail duplicates rows.
+    expect(isUnknownSpeakerLabel(speakerCaptionName(null, new Map(), []))).toBe(true);
+    expect(isUnknownSpeakerLabel(speakerCaptionName('sp-x', new Map(), []))).toBe(true);
+    expect(
+      isUnknownSpeakerLabel(speakerChipLabel(speaker({ match_source: 'provisional' }), []))
+    ).toBe(true);
+  });
+
+  it('is false for anything that does distinguish a speaker', () => {
+    expect(isUnknownSpeakerLabel(speakerCaptionName('sp-1', new Map(), ['sp-1']))).toBe(false);
+    expect(
+      isUnknownSpeakerLabel(speakerCaptionName('sp-1', new Map([['sp-1', 'Rashid']]), []))
+    ).toBe(false);
+    expect(isUnknownSpeakerLabel(UNKNOWN_SPEAKER_LABEL.toLowerCase())).toBe(false);
   });
 });

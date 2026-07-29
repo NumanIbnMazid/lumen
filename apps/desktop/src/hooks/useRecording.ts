@@ -143,6 +143,7 @@ let explicitPauseResumeUntil = 0;
 let unlistenHeartbeat: UnlistenFn | null = null;
 let unlistenTranscriptError: UnlistenFn | null = null;
 let unlistenLiveCaptionsBlocked: UnlistenFn | null = null;
+let unlistenLiveCaptionsKickoff: UnlistenFn | null = null;
 let unlistenRecordingStopped: UnlistenFn | null = null;
 let unlistenRecordingFinalized: UnlistenFn | null = null;
 let unlistenRecordingFinalizeFailed: UnlistenFn | null = null;
@@ -253,6 +254,23 @@ function setLiveCaptionsBlocked(payload: {
   setState((cur) => ({
     ...cur,
     liveCaptionsWarning: quotaWarningMessage(payload.reason, payload.message),
+  }));
+}
+
+/// LUM-0144/kickoff-retry: the backend now announces that a kick-off is waiting on a
+/// previous session's drain instead of returning silently. `waiting` shows the banner;
+/// every terminal status clears it. A terminal event only follows a `waiting`, so the
+/// normal fast path never touches this slot.
+function setLiveCaptionsKickoffState(payload: {
+  meetingId?: string;
+  status?: string;
+  message?: string;
+}): void {
+  const s = currentState;
+  if (payload.meetingId && s.meetingId && payload.meetingId !== s.meetingId) return;
+  setState((cur) => ({
+    ...cur,
+    liveCaptionsWarning: payload.status === 'waiting' ? (payload.message ?? null) : null,
   }));
 }
 
@@ -382,6 +400,19 @@ function startGlobalListeners(): void {
       return;
     }
     unlistenLiveCaptionsBlocked = fn;
+  });
+
+  void listen<{ meetingId?: string; status?: string; message?: string }>(
+    'live-captions-kickoff-state',
+    ({ payload }) => {
+      setLiveCaptionsKickoffState(payload);
+    }
+  ).then((fn) => {
+    if (generation !== listenersGeneration) {
+      fn();
+      return;
+    }
+    unlistenLiveCaptionsKickoff = fn;
   });
 
   void listen<string>('recording-stopped', ({ payload }) => {
@@ -542,6 +573,8 @@ function stopGlobalListeners(): void {
   unlistenTranscriptError = null;
   unlistenLiveCaptionsBlocked?.();
   unlistenLiveCaptionsBlocked = null;
+  unlistenLiveCaptionsKickoff?.();
+  unlistenLiveCaptionsKickoff = null;
   unlistenRecordingStopped?.();
   unlistenRecordingStopped = null;
   unlistenRecordingFinalized?.();

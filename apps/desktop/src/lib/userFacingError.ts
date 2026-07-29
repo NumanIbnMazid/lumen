@@ -210,6 +210,25 @@ export function describeUnknownError(reason: unknown): UserFacingError {
   }
 
   if (
+    lower.includes('llm_upstream_failed') ||
+    lower.includes('recap http 502') ||
+    lower.includes('recap http 504') ||
+    lower.includes('chat http 502') ||
+    lower.includes('chat http 504')
+  ) {
+    return {
+      title: 'Cloud AI did not finish',
+      userMessage:
+        'Cloud AI could not return a usable result. Your recording and existing recap are safe; try again.',
+      code: C_NETWORK,
+      copyReportText: buildCopyBlock(
+        C_NETWORK,
+        'Cloud AI failed upstream. The recording and existing recap were preserved.'
+      ),
+    };
+  }
+
+  if (
     lower.includes('invalid login') ||
     lower.includes('invalid email or password') ||
     lower.includes('invalid credentials')
