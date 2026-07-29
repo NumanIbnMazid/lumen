@@ -578,6 +578,7 @@ export function VoicesLibraryPage() {
                     <input
                       value={draftName}
                       onChange={(e) => setDraftName(e.target.value)}
+                      aria-label={`Rename ${selected.name}`}
                       className="min-w-[200px] flex-1 rounded-lg border border-[var(--lumen-glass-border-strong)] bg-transparent px-3 py-2 text-sm outline-none"
                       style={{ color: 'var(--lumen-text-primary)' }}
                     />

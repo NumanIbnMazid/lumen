@@ -102,6 +102,40 @@ fn pad_to_floor(a: usize, b: usize, total: usize) -> Option<(usize, usize)> {
     Some((start, end))
 }
 
+/// Context schedule to replay.
+///
+/// By default this is the *designed* cadence grid `[k·cad, (k+1)·cad)`, which is
+/// what the live path produces once LUM-0163 is fixed. `LUMEN_W8_CONTEXTS` points
+/// at a `start_ms,end_ms` per line file so the harness can instead replay the
+/// schedule production *actually* ran — the grid plus one off-grid `[end−cad,
+/// end]` context per vendor final ≥ `MIN_EMBED_TURN_MS`. Comparing the two is the
+/// only way to price the LUM-0163 fix rather than assume it is free.
+fn load_contexts(total: usize, cadence_ms: i64) -> Vec<(usize, usize)> {
+    let ms_to_sample = |ms: i64| -> usize { ((ms.max(0) as usize) * 16_000) / 1000 };
+    if let Ok(path) = std::env::var("LUMEN_W8_CONTEXTS") {
+        let text = std::fs::read_to_string(&path).expect("read LUMEN_W8_CONTEXTS");
+        let mut v = Vec::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (a, b) = line.split_once(',').expect("expected `start_ms,end_ms`");
+            let cs = ms_to_sample(a.trim().parse::<i64>().expect("start_ms"));
+            let ce = ms_to_sample(b.trim().parse::<i64>().expect("end_ms")).min(total);
+            if ce > cs {
+                v.push((cs, ce));
+            }
+        }
+        eprintln!("[w8] replaying {} explicit contexts from {path}", v.len());
+        return v;
+    }
+    let ctx_samples = ((cadence_ms as usize) * 16_000) / 1000;
+    (0..total.div_ceil(ctx_samples))
+        .map(|k| (k * ctx_samples, ((k + 1) * ctx_samples).min(total)))
+        .collect()
+}
+
 #[test]
 #[ignore = "W8 acoustic-timeline dump — needs the on-disk ONNX models and a real 16 kHz WAV; run with --ignored"]
 fn dump_subfloor_turn_timeline() {
@@ -133,8 +167,8 @@ fn dump_subfloor_turn_timeline() {
     let segmenter = PyannoteSegmenter::load(&seg_path).expect("load segmenter");
     let embedder = SpeakerEmbedder::load(&emb_path).expect("load embedder");
 
-    let ctx_samples = ((cadence_ms as usize) * 16_000) / 1000;
-    let n_contexts = total.div_ceil(ctx_samples);
+    let contexts = load_contexts(total, cadence_ms);
+    let n_contexts = contexts.len();
 
     let mut f = std::fs::File::create(&out).expect("create dump");
     writeln!(
@@ -150,9 +184,7 @@ fn dump_subfloor_turn_timeline() {
     let mut first = true;
     let t0 = std::time::Instant::now();
 
-    for k in 0..n_contexts {
-        let cs = k * ctx_samples;
-        let ce = (cs + ctx_samples).min(total);
+    for (k, &(cs, ce)) in contexts.iter().enumerate() {
         if ce <= cs {
             continue;
         }

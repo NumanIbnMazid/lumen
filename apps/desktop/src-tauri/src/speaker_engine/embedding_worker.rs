@@ -402,6 +402,59 @@ impl EmbeddingJobSender {
     }
 }
 
+/// Holds the receiving end of a test job channel and reports what the live
+/// buffer actually enqueued.
+#[cfg(test)]
+pub(crate) struct CapturedJobs {
+    rx: Receiver<EmbeddingWorkerMessage>,
+    // Kept alive so `EmbeddingJobSender::prioritize_tail` sees a connected
+    // channel rather than a disconnect that reads as "worker gone".
+    _priority_rx: Receiver<PriorityEmbeddingWorkerMessage>,
+}
+
+#[cfg(test)]
+impl CapturedJobs {
+    /// Every `TurnJob` accepted so far, oldest first. Drain barriers are
+    /// ignored — they are bookkeeping, not scheduled acoustic work.
+    pub(crate) fn drain(&self) -> Vec<TurnJob> {
+        let mut jobs = Vec::new();
+        while let Ok(message) = self.rx.try_recv() {
+            if let EmbeddingWorkerMessage::Job(job) = message {
+                jobs.push(job);
+            }
+        }
+        jobs
+    }
+}
+
+/// A job sender with no worker behind it, for tests that need to count the
+/// acoustic work a session schedules rather than perform it.
+///
+/// The queue is deliberately far deeper than `JOB_QUEUE_CAP` (64), because
+/// `enqueue` is `try_send` and drops **silently** when full: a saturated queue
+/// makes an over-scheduling regression read as exactly the expected count, so
+/// the test would go green on the bug (LUM-0163).
+///
+/// **That hazard is real but does not bind the only current caller, and an
+/// earlier version of this comment implied it did.** Measured: the 60 s fixture
+/// in `one_minute_of_audio_schedules_exactly_the_cadence_grid_of_contexts`
+/// schedules 15 contexts, and 42 pre-fix — both under 64, and even a doubling of
+/// the fixed count is only 30. Shrinking this channel to `JOB_QUEUE_CAP` and
+/// re-running that test leaves it **green**, so the extra depth buys nothing
+/// today. Saturation starts at 64 contexts = **256 s** of audio at the 4 s
+/// cadence, so the depth is here for fixtures longer than that, which is the
+/// realistic direction for this test to grow.
+#[cfg(test)]
+pub(crate) fn test_job_channel() -> (EmbeddingJobSender, CapturedJobs) {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<EmbeddingWorkerMessage>(JOB_QUEUE_CAP * 64);
+    let (priority_tx, _priority_rx) =
+        std::sync::mpsc::sync_channel::<PriorityEmbeddingWorkerMessage>(1);
+    (
+        EmbeddingJobSender { tx, priority_tx },
+        CapturedJobs { rx, _priority_rx },
+    )
+}
+
 /// Spawn the embedding worker for one recording session. Returns the job
 /// sender to attach to the live buffer. The worker exits when the sender
 /// side disconnects or the live buffer is dropped.

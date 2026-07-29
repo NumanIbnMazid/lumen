@@ -97,9 +97,14 @@ describe('TranscriptSentenceRow voice tag (LUM-0134)', () => {
   });
 
   it('does not paint the letter itself in the speaker palette colour', () => {
-    // Several `--lumen-speaker-label-*` slots sit near 3.5:1 on the dark glass
-    // surface — acceptable for the 13 px bold name, not for the 9 px glyph the
-    // whole affordance depends on. Only the ring takes the accent.
+    // Only the ring takes the accent; the glyph stays neutral.
+    //
+    // The earlier note here claimed these slots "sit near 3.5:1" and that this is
+    // "acceptable for the 13 px bold name". Both halves were wrong: the worst slot
+    // measured 2.10:1, and WCAG large text starts at 18.66 px bold, so 13 px bold
+    // gets no exemption and is held to 4.5:1 like any body string. The palette has
+    // since been re-derived so every slot clears 4.5:1 (LUM-0164). The glyph stays
+    // neutral regardless — it is 9 px, the smallest ink in the row.
     const markers = renderTwoUnnamedTurns();
     for (const el of markers) {
       expect(el.style.color).toBe('');
