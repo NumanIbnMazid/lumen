@@ -14,7 +14,7 @@
  */
 
 import { createDecipheriv } from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir, platform } from 'node:os';
 import { extname, resolve } from 'node:path';
 
@@ -73,11 +73,25 @@ function main() {
   let outPath = encPath;
   if (extname(outPath) === '.enc') outPath = outPath.slice(0, -4);
   if (extname(outPath) !== '.wav') outPath = `${outPath}.wav`;
-  writeFileSync(outPath, plaintext);
+
+  // LUM-0148. This writes a full plaintext copy of somebody's meeting to disk
+  // and leaves it there forever. `writeFileSync` without `mode` uses the
+  // process umask — 0644 on a stock macOS account — so the copy was
+  // world-readable while every other artifact in the directory is 0600.
+  //
+  // `mode` is passed to open(2), so a newly created file is never briefly
+  // readable; the explicit chmod only covers re-running over an existing file,
+  // whose mode open(2) leaves alone.
+  writeFileSync(outPath, plaintext, { mode: 0o600 });
+  chmodSync(outPath, 0o600);
+
   process.stdout.write(`decrypted → ${outPath}\n`);
   process.stdout.write(`  size: ${plaintext.length.toLocaleString()} bytes\n`);
   const opener = platform() === 'darwin' ? 'open' : 'xdg-open';
   process.stdout.write(`  open: ${opener} '${outPath}'\n`);
+  process.stderr.write(
+    `\nnote: that is an unencrypted copy of the meeting, written at 0600 and\n      NOT cleaned up automatically. Delete it when you are done:\n      rm '${outPath}'\n`
+  );
 }
 
 main();

@@ -1,11 +1,11 @@
 # LUM-0028 — API call observability & vendor channel breakdown
 
-**Status:** Done  
+**Status:** In Progress
 **Track:** dashboard-landing  
 **Priority:** P0  
 **Owner:** Unassigned  
 **Created:** 2026-07-02  
-**Updated:** 2026-07-02  
+**Updated:** 2026-07-28
 **Related:** LUM-0022, LUM-0027, `docs/guides/10-OBSERVABILITY_GRAFANA.md`
 
 ## Problem
@@ -70,14 +70,63 @@ Operators cannot see desktop → API → vendor proxy calls in the dashboard. Ve
 - [x] Vendor ops breakdown shows RT/Batch channel rows when portal snapshot or internal metadata exists.
 - [x] Automated tests for recorder, metrics, and query parsing.
 - [x] `docs/project/status-board.md` updated.
+- [x] Provider filtering accepts every routed `VendorId`; Soniox/ElevenLabs
+      filters are neither hidden nor silently discarded.
+- [x] Unknown or malformed provider values return HTTP 400 `invalid_query`
+      instead of degrading to an unfiltered result.
+- [x] The dashboard provider control follows the open vendor registry, includes
+      current Soniox/ElevenLabs traffic, and does not describe observability as
+      a Speechmatics/AssemblyAI-only feature.
+- [x] API and dashboard regression tests cover Soniox, ElevenLabs, malformed
+      provider input, and the generated request query.
+- [ ] Live-grant operation naming is vendor-neutral (or explicitly documents
+      legacy compatibility) so an ElevenLabs/Soniox row is not presented as a
+      `speechmatics.session_token` call.
 
 ## Verification
 
 - [x] `pnpm --filter @lumen/api test`
 - [x] `pnpm --filter @lumen/dashboard test`
-- [ ] Manual: record meeting → see rows on API logs page
+- [x] Manual: record meeting → see rows on API logs page
 - [ ] Manual: `curl /metrics` returns Prometheus text
 
 ## Notes / updates
 
 - 2026-07-02 — Initial implementation shipped (API logs, metrics, channel breakdown, migration 0010).
+- 2026-07-28 — Reopened during the exact managed ElevenLabs TS3004a run. The
+  log row is correctly stored with `provider: elevenlabs`, but
+  `parseApiCallLogQuery` only passes through `speechmatics` or `assemblyai`;
+  `fetchApiCallLogs` and `ApiLogsPage` repeat the same legacy two-vendor
+  whitelist. A live `GET /admin/api-logs?provider=elevenlabs&limit=50`
+  therefore returned 50 mixed-provider rows and total 885 instead of the two
+  ElevenLabs rows, with HTTP 200 and no warning. This defeats all-vendor incident
+  isolation and is especially deceptive because the query looks successful.
+  Add Soniox/ElevenLabs filter options from the shared `VendorId`, make unknown
+  provider values fail 400 instead of becoming unfiltered, and cover API +
+  dashboard behavior. Do not edit API source until the active managed recording
+  finishes, because the dev watcher would restart its control plane.
+- 2026-07-28 — Live dashboard evidence:
+  `/tmp/lumen-dashboard-api-logs-before-lum0028.png`. The page visibly lists the
+  ElevenLabs token call while the Provider dropdown contains only Speechmatics
+  and AssemblyAI; the page description also names only those two legacy
+  providers. The same row is labelled operation
+  `speechmatics.session_token`, because `/session/token` records that closed
+  legacy operation for every routed live vendor. Treat the provider-filter
+  correctness fix as the first bounded patch; preserve the operation-name debt
+  here rather than silently widening that patch into a data migration.
+- 2026-07-28 — Provider-filter patch implemented and verified while keeping
+  this ticket In Progress for the remaining operation-name debt. The API now
+  passes every non-empty provider through the canonical open `VendorId` schema,
+  so malformed values fail 400 rather than disappearing. The dashboard query
+  type/serializer accepts `VendorId`, the provider control is a free-form
+  datalist backed by `KNOWN_VENDOR_IDS`, and the page copy is vendor-neutral.
+  A fetch error also clears prior rows, preventing stale ElevenLabs results from
+  being shown as if they matched an invalid provider. Verification:
+  `api-call-logs.test.ts` 10/10, `app.test.ts` 116/116,
+  `admin-api-api-logs.test.ts` 3/3, API/dashboard typechecks and targeted Biome
+  checks pass. Live API proof returned exactly 22 ElevenLabs rows with no mixed
+  provider; malformed `Speechmatics` returned 400 `invalid_query`. Live
+  dashboard proof showed provider `elevenlabs`, 22 matching rows, 22 visible
+  ElevenLabs rows and no alert; the invalid filter then showed the 400 with
+  zero stale matching rows. Redacted visual evidence:
+  `/tmp/lumen-dashboard-api-logs-after-lum0028.png`.

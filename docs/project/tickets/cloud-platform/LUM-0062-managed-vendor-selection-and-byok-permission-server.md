@@ -97,3 +97,23 @@ The desktop + contract halves of (2) are DONE (see LUM-0061 / below). What remai
   Speechmatics, Soniox, or ElevenLabs host; redirect/mismatched-host tests fail
   closed. Credentialed paced probes completed successfully for all three
   providers.
+- 2026-07-28 — A real v61 Speechmatics → v62 ElevenLabs live-route preview
+  returned HTTP 200 but falsely required the replaced vendor's
+  `batch_enhanced` and `batch_standard` SKUs for the `stt.live` change. It
+  consequently reported `rateCardsResolved: false`, put the test plan below
+  target and required pricing verification even though both vendors have
+  seeded `rt_standard` / `rt_enhanced` cards. Source inspection confirms the
+  preview defaults to **all** SKUs owned by `fromVendorId`, without filtering
+  them by the changed capability. The API correctly accepted and persisted the
+  otherwise valid route, but the operator preview is not decision-grade. Add a
+  failing `stt.live` regression, map capabilities to their canonical SKU
+  families, and preserve explicit `requiredSkusByCapability` overrides before
+  trusting routing-cost comparisons.
+- 2026-07-28 — The active isolated managed ElevenLabs desktop leg retains the
+  security boundary. `config.json` contains the legacy provider-key field names
+  for compatibility, but Speechmatics, Soniox, ElevenLabs, AssemblyAI and
+  Hugging Face values are all empty. A content-free marker scan of
+  `config.json`, `cloud_platform_cache.json` and the live SQLite database found
+  zero bearer/test-token, key-header, single-use-token or common secret-prefix
+  markers. Re-run after terminal persistence, but no managed vendor master key
+  has reached disk so far.
