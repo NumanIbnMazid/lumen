@@ -5,6 +5,7 @@ import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
+import { CaptureAnnouncer } from '../components/CaptureAnnouncer.js';
 import { PulseCaptureProgress } from '../components/PulseCaptureProgress.js';
 import { vendorLabel } from '../components/VendorIndicator.js';
 import { useCloudEntitlements } from '../hooks/useCloudEntitlements.js';
@@ -92,6 +93,7 @@ export function Pulse() {
     stop,
     error,
     liveCaptionsWarning,
+    liveCaptionsWarningDismissed,
     dismissError,
     dismissLiveCaptionsWarning,
     transcriptionBackend,
@@ -111,7 +113,7 @@ export function Pulse() {
    */
   const [heardAudio, setHeardAudio] = useState(false);
   const hasSeenActiveRef = useRef(false);
-  const shellRef = useRef<HTMLDivElement>(null);
+  const shellRef = useRef<HTMLElement>(null);
   // Latest disclosure reset, held in a ref because the `pulse-set-meeting-id`
   // listener is registered once and must not close over a stale callback.
   const resetDisclosureRef = useRef<(() => void) | null>(null);
@@ -224,6 +226,40 @@ export function Pulse() {
     void invoke<boolean>('is_recording_muted')
       .then((m) => setMuted(m))
       .catch(() => setMuted(false));
+  }, [status]);
+
+  /*
+   * LUM-0164 — give the window a starting focus position.
+   *
+   * Measured on the running app (`session7/W32-voiceover-pass.md` §4.3): before
+   * anything was forced, NO element in this webview carried `AXFocused` — the
+   * accessibility-tree signature of `document.activeElement === <body>`. A
+   * keyboard or screen-reader user therefore had to Tab blind into an
+   * unfamiliar window with no announced position.
+   *
+   * Keyed on the session going live rather than on mount, because Pulse is
+   * PRELOADED HIDDEN at app startup (`ipc/recording.rs:566-567` builds it with
+   * `visible=false`): a mount-time focus would fire into an invisible window
+   * and then be lost. Guarded three ways so it can never steal focus:
+   *   - only when this webview actually has OS focus,
+   *   - only when nothing in this document is focused yet, and
+   *   - once per live session (the ref latch), so a re-render mid-recording
+   *     never yanks focus back off a control the user has Tabbed to.
+   *
+   * `preventScroll` matches the in-repo convention (`SpeakerQuickPicker`).
+   */
+  const focusedForSessionRef = useRef(false);
+  useEffect(() => {
+    if (status !== 'recording' && status !== 'paused') {
+      focusedForSessionRef.current = false;
+      return;
+    }
+    if (focusedForSessionRef.current) return;
+    if (typeof document === 'undefined' || !document.hasFocus()) return;
+    const active = document.activeElement;
+    if (active && active !== document.body && active !== document.documentElement) return;
+    focusedForSessionRef.current = true;
+    shellRef.current?.focus({ preventScroll: true });
   }, [status]);
 
   const expandedWindowHeight = useMemo(
@@ -464,12 +500,53 @@ export function Pulse() {
   };
 
   return (
-    <div
+    /*
+     * LUM-0164 — Pulse is a separate Tauri webview, so it is a separate DOCUMENT
+     * with, until now, no landmark, no heading, and nothing focused: a
+     * screen-reader user arriving here was at `<body>` with no announced
+     * position and no way to know which window they were in.
+     *
+     * `<main>` rather than `role="main"` per biome `useSemanticElements`.
+     * `tabIndex={-1}` makes it programmatically focusable WITHOUT adding a tab
+     * stop, and the global focus baseline (`index.css:341+`) is scoped to
+     * `:focus-visible`, which a programmatic focus on a container does not
+     * match — so this orients a screen reader without painting a ring around
+     * the whole HUD.
+     *
+     * The label states what the window is. It deliberately does NOT report
+     * capture state: this component has no capture-health input, and the
+     * status region that does is owned elsewhere.
+     */
+    <main
       ref={shellRef}
+      tabIndex={-1}
+      aria-label="Lumen recording controls"
       className={`pulse-shell-bg flex min-h-0 w-full flex-col overflow-hidden select-none self-start ${showTranscript ? 'h-full' : 'h-fit'}`}
       style={{ color: 'var(--lumen-text-primary)' }}
     >
       <>
+        {/*
+          LUM-0164 / WCAG 4.1.3. Mounted unconditionally — before any recording,
+          and kept mounted across every disclosure state — so the region exists
+          in the accessibility tree before content lands in it. A live region
+          created in the same tick as its first message announces nothing, which
+          is why a whole real recording measured zero live regions on this
+          surface even though the strip below carried `aria-live`.
+
+          Renders no visible output and stays silent unless a genuine capture
+          state transition happens. It is `sr-only`, i.e. 1 px of out-of-flow
+          box: `collapsedShellContentHeight` sums direct children, so this takes
+          the collapsed-compact budget from 132 px to 133 px, still under the
+          140 px `PULSE_COLLAPSED_FLOOR_COMPACT_H` floor — no window resize.
+        */}
+        <CaptureAnnouncer
+          status={status}
+          elapsedMs={Math.floor(elapsedMs / 1000) * 1000}
+          captionCount={finalSegments.length}
+          heardAudio={heardAudio}
+          blockedMessage={transcriptPlanNotice}
+        />
+
         {/* The transport HUD is invariant: expanding Details/Captions never replaces it. */}
         <div className="pulse-hud shrink-0">
           <div className="flex h-[68px] min-w-0 items-center gap-2 px-3">
@@ -544,23 +621,32 @@ export function Pulse() {
         </div>
 
         {/*
-          LUM-0134 — capture progress without expanding anything. Collapsed only:
-          the expanded panel already renders the same `Listening…` placeholder, and
-          the 28px strip has to stay inside `PULSE_COLLAPSED_FLOOR_COMPACT_H`
-          (71px HUD + 28px + 33px disclosure = 132px). Suppressed while a plan
-          notice is up — that banner already explains why captions will not
-          arrive, and promising them alongside it would contradict it.
+          LUM-0134 — capture progress without expanding anything. The 28px strip
+          has to stay inside `PULSE_COLLAPSED_FLOOR_COMPACT_H` (71px HUD + 28px +
+          33px disclosure = 132px); expanded, it costs the transcript the same
+          28px out of a 500–620px window.
           `elapsedMs` is quantised to whole seconds so the memoised leaf renders
           ~1 Hz instead of tracking the heartbeat.
+
+          LUM-0174 removed the two conditions that used to gate this: collapsed
+          only, and only when no plan notice was up. Both hid the honest capture
+          state exactly when the news mattered, and the second one also let the
+          surface fall back to "Listening…" the moment the banner was dismissed.
+          It now renders whenever capture is live, and `blockedMessage` gives it
+          the refusal to report instead of a promise.
+
+          LUM-0164: this row is the *queryable* half only — `aria-live="off"`.
+          Announcements come from `CaptureAnnouncer` above, which is always
+          mounted and can therefore announce the first transition too. Two live
+          regions in one realm would speak the same fact twice.
         */}
-        {!showTranscript && !transcriptPlanNotice ? (
-          <PulseCaptureProgress
-            status={status}
-            elapsedMs={Math.floor(elapsedMs / 1000) * 1000}
-            captionCount={finalSegments.length}
-            heardAudio={heardAudio}
-          />
-        ) : null}
+        <PulseCaptureProgress
+          status={status}
+          elapsedMs={Math.floor(elapsedMs / 1000) * 1000}
+          captionCount={finalSegments.length}
+          heardAudio={heardAudio}
+          blockedMessage={transcriptPlanNotice}
+        />
 
         {showRecordingChrome ? (
           <div className="shrink-0">
@@ -593,29 +679,6 @@ export function Pulse() {
                 ))}
               </div>
             </div>
-
-            {error && (
-              <div className="px-5 pb-3">
-                <div
-                  className="flex items-start gap-2 rounded-lg px-3 py-2 text-xs"
-                  style={{
-                    background: 'var(--lumen-status-live-bg)',
-                    border: '1px solid var(--lumen-status-live-border)',
-                    color: 'var(--lumen-status-live-text)',
-                  }}
-                >
-                  <span className="flex-1 leading-relaxed">{error}</span>
-                  <button
-                    type="button"
-                    onClick={dismissError}
-                    className="shrink-0 opacity-70 hover:opacity-100 transition-opacity lumen-interactive-hover rounded-md"
-                    aria-label="Dismiss error"
-                  >
-                    ✕
-                  </button>
-                </div>
-              </div>
-            )}
 
             {/* Saved prefs from the sidebar (system audio may change mid-session) */}
             <div
@@ -704,7 +767,37 @@ export function Pulse() {
           </div>
         ) : null}
 
-        {liveCaptionsWarning ? (
+        {/* LUM-0174: this used to live inside the `Details` disclosure, which is
+            collapsed by default — so "Sign in under Settings → Cloud & sync…",
+            a failed session-token mint, and a stuck-streamer give-up were all
+            shown to nobody. Errors during a recording are never a detail. */}
+        {error ? (
+          <div className="px-5 pt-3">
+            <div
+              className="flex items-start gap-2 rounded-lg px-3 py-2 text-xs"
+              style={{
+                background: 'var(--lumen-status-live-bg)',
+                border: '1px solid var(--lumen-status-live-border)',
+                color: 'var(--lumen-status-live-text)',
+              }}
+            >
+              <span className="flex-1 leading-relaxed">{error}</span>
+              <button
+                type="button"
+                onClick={dismissError}
+                className="shrink-0 opacity-70 hover:opacity-100 transition-opacity lumen-interactive-hover rounded-md"
+                aria-label="Dismiss error"
+              >
+                ✕
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        {/* Dismissing this hides the verbose block only. The capture-status strip
+            above and the caption panel below keep reporting the refusal — the
+            reason is the backend's, not the user's to delete (LUM-0174). */}
+        {liveCaptionsWarning && !liveCaptionsWarningDismissed ? (
           <PulsePlanNotice message={liveCaptionsWarning} onDismiss={dismissLiveCaptionsWarning} />
         ) : null}
 
@@ -771,7 +864,7 @@ export function Pulse() {
           {...(!showRecordingChrome ? { onMinimize: minimizeAndFocusMain } : {})}
         />
       ) : null}
-    </div>
+    </main>
   );
 }
 

@@ -28,6 +28,7 @@ export type CaptureProgressStatus = 'idle' | 'recording' | 'paused' | 'stopping'
 
 export type CaptureProgressKind =
   | 'inactive'
+  | 'blocked'
   | 'paused'
   | 'silent'
   | 'listening'
@@ -48,6 +49,8 @@ export const CAPTURE_SLOW_CAPTION_MS = 20_000;
  */
 export const CAPTURE_LISTENING_LABEL = 'Listening…';
 export const CAPTURE_FIRST_CAPTION_HINT = 'Captions appear after a few seconds of speech.';
+/** Lead-in for a refused stream. Deliberately not "Listening" — nothing is listening. */
+export const CAPTURE_BLOCKED_LABEL = 'Captions off';
 
 export interface CaptureProgressInput {
   status: CaptureProgressStatus;
@@ -59,6 +62,16 @@ export interface CaptureProgressInput {
   finalCount: number;
   /** Sticky: audio crossed {@link CAPTURE_AUDIBLE_LEVEL} at least once this session. */
   heardAudio?: boolean;
+  /**
+   * Why live captions were refused, already in the user's words (LUM-0174).
+   *
+   * Highest precedence of every input, above `captioning` as well as the early
+   * states: a refusal can arrive mid-session (`maybe_stop_live_for_quota`) after
+   * captions have already landed, and "captions are coming through" would then be
+   * false about the rest of the meeting. Nothing else in this table may describe a
+   * refused stream as listening, waiting, or on the way.
+   */
+  blockedMessage?: string | null | undefined;
 }
 
 export interface CaptureProgress {
@@ -88,14 +101,23 @@ function finiteOrZero(value: number | undefined): number {
 }
 
 /**
- * Decide what the collapsed Pulse header should report about capture progress.
+ * Decide what the Pulse capture-status region should report.
  *
- * Precedence: not live → paused → captions landed → nothing heard → slow
- * finalizer → the ordinary early wait.
+ * Precedence: not live → **refused** → paused → captions landed → nothing heard
+ * → slow finalizer → the ordinary early wait.
  */
 export function captureProgressState(input: CaptureProgressInput): CaptureProgress {
   const { status, finalCount } = input;
   if (status !== 'recording' && status !== 'paused') return INACTIVE;
+
+  const blockedMessage = input.blockedMessage?.trim();
+  if (blockedMessage) {
+    // The reason and the remedy come from `userMessageForQuotaReason`, which is
+    // also what the banner and the post-meeting recap show — one sentence, one
+    // source, so the three surfaces cannot drift apart.
+    return present('blocked', CAPTURE_BLOCKED_LABEL, blockedMessage);
+  }
+
   if (status === 'paused') {
     // The HUD already reads "Paused"; this says what that means for capture.
     return present('paused', 'Paused', 'Audio capture is on hold.');
