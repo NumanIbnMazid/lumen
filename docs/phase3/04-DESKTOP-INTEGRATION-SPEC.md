@@ -113,4 +113,4 @@ New module `src-tauri/src/cloud/entitlements.rs`:
 
 All new desktop UI (plan/usage panel, managed-config panel, quota banners,
 sign-in) must use `--lumen-*` tokens and work on midnight/eclipse/daybreak
-(`.cursor/rules/lumen-theming.mdc`).
+(`.rules/lumen-theming.mdc`).

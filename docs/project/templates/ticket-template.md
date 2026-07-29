@@ -6,8 +6,17 @@
 **Owner:** Unassigned  
 **Created:** YYYY-MM-DD  
 **Updated:** YYYY-MM-DD  
+**Issue:** #<GitHub issue number — file it NOW, with this ticket, not in a later batch>
 **Landed:** <commit SHA(s), or leave empty until the work is merged>  
 **Related:** <brief/audit/plan links>
+
+<!-- **Issue** is required (.rules/PROCESS.md §2) and `pnpm tickets:issues` enforces it. Create
+     the GitHub issue in the same step as this file, add it to the Lumen Redesign board
+     with Status, Lumen Status, Priority, Track, Ticket ID, and Type set, read the
+     item back to verify it, and label it with one P#, one track:*, one type:*. Batching
+     the sync is what left 16 tickets with no issue at all for weeks.
+     Scrub BEFORE publishing: no meeting UUIDs, participant/speaker names, meeting
+     titles, verbatim transcript excerpts, or absolute /Users/... paths. -->
 
 <!-- **Landed** is required (LUM-0147) before this ticket may be set to In Review or
      Done, and `pnpm tickets:check` enforces it: the SHA must exist and be an ancestor
@@ -63,6 +72,18 @@
 
 - <Risk and mitigation>
 
+## Owner review / decision
+
+<!-- Write "None needed" when no owner action is required. Otherwise explain in
+     plain language: the decision, why it matters, your recommendation, the
+     meaningful alternatives/tradeoffs, and the exact answer or action needed.
+     Define difficult technical terms and add a small example when useful. -->
+
+<None needed, or a clear owner-friendly decision request.>
+
 ## Notes / updates
 
-- YYYY-MM-DD — <progress note>
+- YYYY-MM-DD — Skills selected: <skill(s)> — <why they apply>. Reassess when
+  scope or phase changes.
+- YYYY-MM-DD — <plain-language progress note: what changed, what it means, what
+  remains, and who acts next>

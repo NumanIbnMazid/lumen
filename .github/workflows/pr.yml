@@ -37,6 +37,32 @@ jobs:
       - run: node --test scripts/check-ticket-status.test.mjs
       - run: node scripts/check-ticket-status.mjs
 
+  # ── Every ticket names its GitHub issue (.rules/PROCESS.md §2) ─
+  ticket-issues:
+    name: Ticket has a GitHub issue
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: node --test scripts/check-ticket-issues.test.mjs
+      - run: node --test scripts/render-issue-body.test.mjs
+      # Reads files only — no `gh`, no network, no git history, so a shallow
+      # checkout is fine. `--verify-remote` is a local-only convenience.
+      - run: node scripts/check-ticket-issues.mjs
+
+  # ── Canonical rules remain discoverable by supported agents ──
+  repository-rules:
+    name: Repository rules discoverable
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: node scripts/check-repository-rules.mjs
+
   # ── TypeScript ────────────────────────────────────────────────
   lint-ts:
     name: Lint (TS)
@@ -199,6 +225,8 @@ jobs:
       [
         check-version,
         ticket-status,
+        ticket-issues,
+        repository-rules,
         lint-ts,
         typecheck,
         test-ts,

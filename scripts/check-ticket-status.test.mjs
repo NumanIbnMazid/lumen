@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import {
   EXEMPT_STATUSES,
   STATUSES_REQUIRING_LANDED,
+  TICKETS_DIR,
   evaluate,
   extractShas,
+  idFromFilename,
+  listTicketFiles,
   normalizeStatus,
   parseStatusBoard,
   parseTicketFile,
@@ -213,6 +217,63 @@ test('parseTicketFile reads Status and Landed with trailing whitespace', () => {
 
 test('a ticket file with no id is skipped rather than crashing', () => {
   assert.deepEqual(run([ticket({ id: null })]), []);
+});
+
+// --- W48: the guard was blind to every ticket whose H1 omits the number -------------
+// The 24 oldest tickets are titled `# LUM — Title`. `parseTicketFile` read the id from
+// the H1 alone, so they parsed as `id: null`, `evaluate()` dropped them at the
+// `!ticket.id` guard, and the run still reported success. 153 of 177 tickets were
+// checked and the output said 177.
+
+test('a ticket id is recovered from the filename when the H1 omits the number', () => {
+  // Verbatim shape of docs/project/tickets/cloud-platform/LUM-0001-*.md.
+  const parsed = parseTicketFile(
+    '# LUM — Production auth must fail closed\n\n**Status:** Done\n',
+    'docs/project/tickets/cloud-platform/LUM-0001-production-auth-fail-closed.md'
+  );
+  assert.equal(parsed.id, 'LUM-0001');
+  assert.equal(parsed.status, 'Done');
+});
+
+test('a numberless-H1 ticket is evaluated, not silently skipped', () => {
+  // The consequence, not just the cause: without the fallback this ticket yields zero
+  // violations and the guard prints OK over a `Done` claim naming no commit.
+  const parsed = parseTicketFile(
+    '# LUM — Speaker identification quality\n\n**Status:** Done\n',
+    'docs/project/tickets/desktop-quality/LUM-0017-speaker-identification-quality.md'
+  );
+  const v = run([parsed]);
+  assert.equal(v.length, 1);
+  assert.equal(v[0].key, 'LUM-0017:missing-landed');
+});
+
+test('the H1 id wins when the filename disagrees', () => {
+  // The filename is a fallback, not an override — widening which tickets are evaluated
+  // must not relabel one that already identified itself. (No file in the repo currently
+  // disagrees; this pins the precedence so a copy-pasted ticket cannot quietly shift.)
+  const parsed = parseTicketFile(
+    '# LUM-0101 — thing\n\n**Status:** Done\n',
+    '/t/LUM-0100-thing.md'
+  );
+  assert.equal(parsed.id, 'LUM-0101');
+});
+
+test('idFromFilename reads the basename only', () => {
+  assert.equal(idFromFilename('docs/project/tickets/ops/LUM-0024-pm-enforcement.md'), 'LUM-0024');
+  assert.equal(idFromFilename('docs/project/tickets/README.md'), null);
+  assert.equal(idFromFilename(null), null);
+  // A directory carrying an id must not lend it to the files beneath it.
+  assert.equal(idFromFilename('docs/project/tickets/LUM-0001-epic/notes.md'), null);
+});
+
+test('every ticket file the guard selects resolves an id — no silent skips', () => {
+  // The corpus check, and the one that would have caught this defect: unit tests over
+  // synthetic strings never fail while 24 real files go unevaluated. This asserts over
+  // the same walk `main()` performs, so it cannot pass by testing a re-implementation.
+  const files = listTicketFiles(TICKETS_DIR);
+  assert.ok(files.length > 0, 'expected to find ticket files');
+  const unidentified = files.filter((f) => !parseTicketFile(readFileSync(f, 'utf8'), f).id);
+  assert.deepEqual(unidentified, [], 'these ticket files would be skipped by evaluate()');
 });
 
 test('violation keys are stable so the baseline ratchet can match them', () => {

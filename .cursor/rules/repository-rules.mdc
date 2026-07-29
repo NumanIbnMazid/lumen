@@ -1,0 +1,16 @@
+---
+description: Discover Lumen's canonical repository rules
+alwaysApply: true
+---
+
+# Canonical repository rules
+
+Read and follow these files before non-trivial work:
+
+1. `.rules/PROCESS.md`
+2. `.rules/git-and-authorship.mdc`
+3. `.rules/shipping-and-tests.mdc`
+4. `.rules/lumen-theming.mdc` for desktop UI work
+
+The `.rules/` directory is canonical. Keep this file as a short discovery
+bridge; do not duplicate the policies here.
