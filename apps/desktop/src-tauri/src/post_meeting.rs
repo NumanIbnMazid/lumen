@@ -422,7 +422,11 @@ fn run_recap_and_persist(
             Some(m)
         }
     };
-    let fallback = None::<String>;
+    // LUM-0171 / LUM-0172: the recap's own degradation signal. `summary.fallback_notice` was
+    // already plumbed through the schema, both sync directions and the recap tab
+    // (`SessionRecapTab.tsx:1572-1583` renders it as a warning banner) but was written exactly
+    // once, as `None` — so every degraded recap shipped looking clean.
+    let fallback = out.degradation_notice;
     let action_rows = out.action_items;
     let time_rows = out.key_timestamps;
 
@@ -1052,5 +1056,233 @@ mod tests {
             speaker_update_reason: None,
             created_at: 0,
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// W20 real-meeting recap harness
+// ---------------------------------------------------------------------------
+//
+// The unit tests above pin the SHAPE of the speaker projection. They cannot
+// answer the question this workstream is about: on the owner's own meetings,
+// how much of a generated recap is actually supported by the transcript?
+//
+// This harness runs the real production entry point
+// (`assemblyai_gateway_recap::summarize_transcript_via_assembly_gateway`) over
+// the real production transcript projection (`transcript_lines_from_rows`)
+// against the live gateway, so the thing measured is the product and not a
+// reimplementation of it. It is `#[ignore]`d because it needs a database copy
+// and a live provider key; it is never part of the default test run.
+//
+//   W20_DB        read-only COPY of lumen.db (never the live database)
+//   W20_MEETING   meeting id or unique id prefix
+//   W20_KEY       LLM gateway key
+//   W20_OUT       results JSON to write
+//   W20_MODEL     defaults to the shipped default gateway model
+//   W20_TEMPLATE  recap template id, defaults to `smart_recap`
+//   W20_LANG      `summary_output_language`, defaults to `en`
+//   W20_DETAIL    detail level, defaults to `concise`
+//   W20_N         generations to run, defaults to 3
+//   W20_CUSTOM    optional SummaryCustomTemplate JSON installed into settings
+//   W20_COVERAGE  `known_incomplete` to exercise the degraded-capture prompt
+#[cfg(test)]
+mod w20_real_meeting_recap {
+    use super::transcript_lines_from_rows;
+    use crate::db::{SpeakerRow, TranscriptSegmentRow};
+    use crate::ipc::settings::{Settings, SummaryCustomTemplate};
+    use crate::transcript_reliability::TranscriptCoverage;
+    use serde_json::{json, Value};
+
+    fn env(key: &str) -> Option<String> {
+        std::env::var(key).ok().filter(|v| !v.trim().is_empty())
+    }
+
+    /// The harness reads a pre-decoded copy. `long_text_codec` is private to
+    /// `db`, so rather than duplicate it here (and risk the copy drifting from
+    /// production), refuse to measure compressed text at all — a silently
+    /// mis-decoded transcript would corrupt every rate this harness reports.
+    fn require_plain_text(text: String) -> String {
+        assert!(
+            !text.starts_with("LZ1:"),
+            "harness refuses compressed transcript text; export a decoded copy"
+        );
+        text
+    }
+
+    fn load_segments(conn: &rusqlite::Connection, meeting_id: &str) -> Vec<TranscriptSegmentRow> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, meeting_id, start_ms, end_ms, text, language, confidence, speaker_id,
+                        speaker_updated_at, speaker_update_reason, created_at
+                 FROM transcript_segment
+                 WHERE meeting_id = ?1 AND deleted_at IS NULL
+                 ORDER BY start_ms, created_at",
+            )
+            .expect("segment query");
+        stmt.query_map([meeting_id], |row| {
+            Ok(TranscriptSegmentRow {
+                id: row.get(0)?,
+                meeting_id: row.get(1)?,
+                start_ms: row.get(2)?,
+                end_ms: row.get(3)?,
+                text: require_plain_text(row.get(4)?),
+                language: row.get(5)?,
+                confidence: row.get(6)?,
+                speaker_id: row.get(7)?,
+                speaker_updated_at: row.get(8)?,
+                speaker_update_reason: row.get(9)?,
+                created_at: row.get(10)?,
+            })
+        })
+        .expect("segment rows")
+        .map(|r| r.expect("segment row"))
+        .collect()
+    }
+
+    fn load_speakers(conn: &rusqlite::Connection, meeting_id: &str) -> Vec<SpeakerRow> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, meeting_id, label, name, voice_profile_id, match_source,
+                        created_at, updated_at
+                 FROM speaker WHERE meeting_id = ?1 AND deleted_at IS NULL ORDER BY label",
+            )
+            .expect("speaker query");
+        stmt.query_map([meeting_id], |row| {
+            Ok(SpeakerRow {
+                id: row.get(0)?,
+                meeting_id: row.get(1)?,
+                label: row.get(2)?,
+                name: row.get(3)?,
+                voice_profile_id: row.get(4)?,
+                match_source: row.get(5)?,
+                created_at: row.get(6)?,
+                updated_at: row.get(7)?,
+            })
+        })
+        .expect("speaker rows")
+        .map(|r| r.expect("speaker row"))
+        .collect()
+    }
+
+    #[test]
+    #[ignore = "needs a lumen.db copy and a live LLM gateway key"]
+    fn w20_generate_real_meeting_recaps() {
+        let db_path = env("W20_DB").expect("W20_DB");
+        let want = env("W20_MEETING").expect("W20_MEETING");
+        let key = env("W20_KEY").expect("W20_KEY");
+        let out_path = env("W20_OUT").expect("W20_OUT");
+        let template = env("W20_TEMPLATE").unwrap_or_else(|| "smart_recap".to_string());
+        let language = env("W20_LANG").unwrap_or_else(|| "en".to_string());
+        let detail = env("W20_DETAIL").unwrap_or_else(|| "concise".to_string());
+        let runs: usize = env("W20_N")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3usize)
+            .max(1);
+        let coverage = match env("W20_COVERAGE").as_deref() {
+            Some("known_incomplete") => TranscriptCoverage::KnownIncomplete,
+            _ => TranscriptCoverage::NotKnownIncomplete,
+        };
+
+        let conn = rusqlite::Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("open db copy read-only");
+
+        let meeting_id: String = conn
+            .query_row(
+                "SELECT id FROM meeting WHERE id = ?1 OR id LIKE ?1 || '%' LIMIT 1",
+                [&want],
+                |r| r.get(0),
+            )
+            .expect("resolve meeting id");
+
+        let segments = load_segments(&conn, &meeting_id);
+        let speakers = load_speakers(&conn, &meeting_id);
+        assert!(!segments.is_empty(), "no transcript rows for {meeting_id}");
+
+        // Production projection: coalescer + certainty-aware speaker labels.
+        let lines = transcript_lines_from_rows(&segments, &speakers);
+
+        let mut settings = Settings::default();
+        settings.assembly_ai_api_key = Some(key);
+        if let Some(model) = env("W20_MODEL") {
+            settings.assembly_ai_llm_gateway_model = model;
+        }
+        settings.summary_output_language = language.clone();
+        settings.summary_template = template.clone();
+        if let Some(raw) = env("W20_CUSTOM") {
+            let tpl: SummaryCustomTemplate =
+                serde_json::from_str(&raw).expect("W20_CUSTOM parses as SummaryCustomTemplate");
+            settings.summary_custom_templates = vec![tpl];
+        }
+
+        let mut results: Vec<Value> = Vec::with_capacity(runs);
+        for index in 0..runs {
+            let started = std::time::Instant::now();
+            let outcome =
+                crate::assemblyai_gateway_recap::summarize_transcript_via_assembly_gateway(
+                    &meeting_id,
+                    &settings,
+                    &template,
+                    &language,
+                    &detail,
+                    &lines,
+                    coverage,
+                    &mut || false,
+                );
+            let elapsed_ms = started.elapsed().as_millis();
+            results.push(match outcome {
+                Ok(out) => json!({
+                    "run": index,
+                    "ok": true,
+                    "elapsed_ms": elapsed_ms,
+                    "title": out.title,
+                    "session_list_title": out.session_list_title,
+                    "sections": out.sections.iter().map(|s| json!({
+                        "title": s.title,
+                        "content": s.content,
+                        "speakers": s.speakers,
+                        "start_time_s": s.anchor_time_s,
+                        "end_time_s": s.end_time_s,
+                        "transcript_evidence": s.transcript_context,
+                    })).collect::<Vec<_>>(),
+                    "action_items": out.action_items,
+                    "key_timestamps": out.key_timestamps.iter()
+                        .map(|(label, t)| json!({"label": label, "time_s": t}))
+                        .collect::<Vec<_>>(),
+                }),
+                Err(error) => json!({
+                    "run": index,
+                    "ok": false,
+                    "elapsed_ms": elapsed_ms,
+                    "error": error,
+                }),
+            });
+            eprintln!(
+                "[w20] run {} / {} finished in {} ms",
+                index + 1,
+                runs,
+                elapsed_ms
+            );
+        }
+
+        let doc = json!({
+            "meeting_id": meeting_id,
+            "template": template,
+            "language": language,
+            "detail": detail,
+            "coverage": format!("{coverage:?}"),
+            "model": settings.assembly_ai_llm_gateway_model,
+            "segments": segments.len(),
+            "speakers": speakers.len(),
+            "transcript_lines": lines.len(),
+            "transcript_words": lines.iter()
+                .map(|l| l.text.split_whitespace().count()).sum::<usize>(),
+            "source_max_s": lines.iter().fold(0.0f64, |a, l| a.max(l.end_s)),
+            "runs": results,
+        });
+        std::fs::write(&out_path, serde_json::to_vec_pretty(&doc).expect("encode"))
+            .expect("write W20_OUT");
     }
 }

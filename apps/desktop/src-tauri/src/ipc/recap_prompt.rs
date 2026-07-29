@@ -167,4 +167,31 @@ mod recap_prompt_tests {
         assert!(json.contains("beginning, middle, and final source spans"));
         assert!(meeting.contains("substantive topic near the end"));
     }
+
+    /// LUM-0173. The contract promised "verbatim quotes" for `transcript_evidence` while nothing
+    /// in the codebase could compare an excerpt to the transcript — no validator input carries
+    /// transcript text. Between 23.4 % and 37.9 % of shipped excerpts were not literal transcript
+    /// text, the spread being entirely elision handling. Enforcement was measured and rejected
+    /// (a substring check rejects 37.8 % of shipping excerpts, 94.0 % of elided ones), so the
+    /// contract was corrected to match the behaviour instead.
+    ///
+    /// This pins the wording so the unenforceable promise cannot silently regrow, and pins the
+    /// elision convention so no future measurement can pick a favourable one after the fact.
+    #[test]
+    fn evidence_contract_promises_only_what_is_checked() {
+        let json = json_schema_instructions();
+        let role = system_role_block();
+
+        assert!(
+            !json.to_lowercase().contains("verbatim"),
+            "transcript_evidence must not be contracted as verbatim while nothing verifies it"
+        );
+        // Both prompt blocks must describe the field the same way; they disagreed before.
+        assert!(json.contains("supporting excerpts"));
+        assert!(role.contains("supporting excerpts"));
+        // The excerpt claim has to stay decidable.
+        assert!(json.contains("mark the removed span with `…`"));
+        assert!(json.contains("keep every run of text between elision markers exact"));
+        assert!(json.contains("Never use `…` to join text from separate moments"));
+    }
 }

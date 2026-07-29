@@ -635,6 +635,30 @@ mod proxy_completion_tests {
         );
     }
 
+    /// LUM-0166. The same hop for `/recap`, which `app.ts:1101` serves through
+    /// the very same `proxyAi` handler as `/chat` — so the stop reason was on
+    /// the wire for recap all along and `proxy_recap` discarded it with a
+    /// `.map(|c| c.content)`. This is the byte-exact body that handler emits,
+    /// `usage` block included, against a real socket.
+    #[test]
+    fn a_length_cutoff_survives_the_recap_hop_too() {
+        let base = serve_once(
+            r#"{"content":"{\"title\":\"Q3 planning\",\"sections\":[{\"title\":\"Decisions\",\"content\":\"We agreed to ship on Tues","usage":{"inTokens":9000,"outTokens":16384},"finishReason":"length"}"#,
+        );
+        let completion = proxy_llm_at(&base, "test-token", "recap", "m-1", &[("user", "hi")])
+            .expect("proxy call");
+        assert_eq!(
+            completion.finish_reason.as_deref(),
+            Some("length"),
+            "a recap cut off at the output ceiling must be reported as truncated, not as \
+             invalid JSON"
+        );
+        assert!(
+            completion.content.ends_with("ship on Tues"),
+            "the partial body must reach the caller intact so the cause is unambiguous"
+        );
+    }
+
     #[test]
     fn a_normal_finish_survives_too() {
         let base = serve_once(r#"{"content":"Done. [01:10]","finishReason":"stop"}"#);
@@ -672,8 +696,17 @@ mod proxy_completion_tests {
     }
 }
 
-pub fn proxy_recap(meeting_id: &str, messages: &[(&str, &str)]) -> Result<String, String> {
-    proxy_llm("recap", meeting_id, messages).map(|completion| completion.content)
+/// LUM-0166. Returns the whole completion, like `proxy_chat` already does.
+///
+/// This used to be `.map(|completion| completion.content)` — the provider's stop
+/// reason arrived on the wire (`app.ts` serves `/recap` through the same
+/// `proxyAi` handler as `/chat`), was parsed into `ProxyCompletion`, and was
+/// thrown away one `.map` from its only caller. A recap cut off at the model's
+/// output ceiling then reached the user as "the model returned invalid JSON,
+/// try again" — a misattributed, unactionable error that costs a second paid
+/// repair call against the same ceiling.
+pub fn proxy_recap(meeting_id: &str, messages: &[(&str, &str)]) -> Result<ProxyCompletion, String> {
+    proxy_llm("recap", meeting_id, messages)
 }
 
 pub fn proxy_chat(meeting_id: &str, messages: &[(&str, &str)]) -> Result<ProxyCompletion, String> {
