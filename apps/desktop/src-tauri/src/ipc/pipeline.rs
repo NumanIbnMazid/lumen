@@ -86,8 +86,12 @@ pub(crate) fn validated_playback_plaintext_path(path: &str) -> Result<PathBuf, S
     if trimmed.is_empty() {
         return Err("playback path is empty".into());
     }
-    let home = dirs::home_dir().ok_or_else(|| "home directory not found".to_string())?;
-    let tmp_root = home.join(".lumen").join("tmp");
+    // `lumen_data_dir()`, not `dirs::home_dir().join(".lumen")`. `decrypt_to_temp`
+    // writes into the former, so under an isolated replay root the hard-coded form
+    // validated against a directory the file had never been written to and rejected
+    // every playback. Two code paths disagreeing about where "the data root" is, is
+    // how LUM-0148 leaked plaintext audio in the first place.
+    let tmp_root = crate::runtime_paths::lumen_data_dir().join("tmp");
     std::fs::create_dir_all(&tmp_root).map_err(|e| e.to_string())?;
     let tmp_canon = tmp_root
         .canonicalize()
@@ -2382,8 +2386,12 @@ mod playback_availability_tests {
 
     #[test]
     fn validated_playback_plaintext_path_accepts_tmp_wav() {
-        let home = dirs::home_dir().expect("home");
-        let tmp = home.join(".lumen").join("tmp");
+        // Not `dirs::home_dir().join(".lumen")`. On a bare `cargo test` this test
+        // created and then deleted a real file inside the owner's live
+        // `~/.lumen/tmp`; the only trace it left was the directory mtime, which is
+        // why LUM-0162 was read as "the hazard has not fired". It had. The removal
+        // is also best-effort — a panic between write and remove orphans the file.
+        let tmp = crate::runtime_paths::lumen_data_dir().join("tmp");
         std::fs::create_dir_all(&tmp).expect("tmp");
         let wav = tmp.join(format!(
             "lumen_playback_validate_test_{}.wav",
@@ -2398,8 +2406,9 @@ mod playback_availability_tests {
 
     #[test]
     fn validated_playback_plaintext_path_rejects_outside_tmp() {
-        let home = dirs::home_dir().expect("home");
-        let outside_dir = home.join(".lumen").join("recordings");
+        // As above — except this one wrote its throwaway file into the directory
+        // that holds the encrypted meetings themselves.
+        let outside_dir = crate::runtime_paths::lumen_data_dir().join("recordings");
         std::fs::create_dir_all(&outside_dir).expect("dir");
         let outside = outside_dir.join(format!(
             "lumen_playback_validate_reject_{}.wav",
