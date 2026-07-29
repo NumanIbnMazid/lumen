@@ -18,6 +18,8 @@
     "verify": "bash scripts/verify.sh",
     "sync-version": "node scripts/sync-app-version.mjs",
     "check-version": "node scripts/sync-app-version.mjs --check",
+    "tickets:check": "node scripts/check-ticket-status.mjs",
+    "tickets:check:test": "node --test scripts/check-ticket-status.test.mjs",
     "generate-installer-assets": "node scripts/generate-nsis-bitmaps.mjs",
     "tauri:setup": "cd apps/desktop && pnpm tauri info",
     "gen:bindings": "cd apps/desktop && cargo test",

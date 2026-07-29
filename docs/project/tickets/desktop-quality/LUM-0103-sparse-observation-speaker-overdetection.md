@@ -5,7 +5,7 @@
 **Priority:** P0  
 **Owner:** Unassigned  
 **Created:** 2026-07-14  
-**Updated:** 2026-07-22
+**Updated:** 2026-07-28
 **Related:** LUM-0089, LUM-0090, LUM-0091, LUM-0095, `speaker_engine/gates.rs`, `speaker_engine/mod.rs`, `live_transcript_buffer.rs`
 
 ## Problem
@@ -517,6 +517,25 @@ This closes the clean sequential high-cardinality regression only. The
 expert-labelled overlapping/brief-speaker `cqfmj` gate and an owner noisy-meeting
 run still decide whether the general no-phantom claim can be closed.
 
+## Update 2026-07-26 — severe one-reader all-vendor native evidence
+
+The registered severe low-SNR/echo/dropout fixture was replayed through the
+fresh isolated native product path under all three managed live vendors.
+Speechmatics' first pre-fix session persisted two durable anonymous owners plus
+one provisional fragment for the single truth reader; those two durable owners
+each had substantial time, so the exactly-one-substantial-owner convergence
+gate correctly refused an unsafe merge. This remains a real acoustic
+over-detection miss under this ticket, not a reason to weaken the merge veto.
+
+After terminal projection/correlation work, the final Speechmatics session and
+both Soniox/ElevenLabs sessions rendered one end-user-visible speaker, but
+storage retained honest provisional fragments where evidence was insufficient.
+ElevenLabs, which supplies no provider labels, formed `A1`–`A4` (three
+provisional, one durable) while the header counted only the one durable speaker.
+This is preferable to presenting four people, but it does not close sparse/noisy
+acoustic fragmentation. Exact meetings and WER/CER are recorded in
+`docs/project/audits/core-feature-all-vendor-hardening-run-2026-07-26.md`.
+
 ## Update 2026-07-25 — honest DER and bad-data audit
 
 The full-pipeline harness was giving a false perfect result: B3-F1 scored only
@@ -546,3 +565,703 @@ and authority gates. This shifts the open defect from “known names accepted
 for arbitrary outsiders” to short-turn/overlap coverage and noisy
 within-meeting confusion. Results:
 `docs/project/audits/2026-07-25-speaker-identification-live-transcription-labelled-audit.md`.
+
+- 2026-07-26 — **[SUPERSEDED — see the CORRECTION section below.]** ~~Vendor-independence proven.~~ The offline
+  reproduction below is still valid; the counts in this note are not. The registered natural-meeting fixture (AMI `ES2002a`, 21.2
+  min, four speakers — see the fixture registry) was replayed through both Soniox
+  and Speechmatics. ~~Both produced exactly 20 durable clusters for four real
+  speakers~~, with 198/631 (31%) and 273/1,869 (14.6%) segments left unattributed
+  respectively. Soniox supplies no usable diarization and Speechmatics' labels are
+  ignored in local-first mode, so an identical cluster count isolates the defect
+  to Lumen's own acoustic engine. ~~This is a five-fold over-detection~~ on ordinary
+  four-person meeting audio, far worse than anything the read-speech fixtures
+  showed, and it needs no vendor credential or quota to reproduce. Evidence:
+  `/tmp/lumen-natural-meeting-evidence/`, tracked alongside LUM-0137.
+
+## CORRECTION (2026-07-26) — the natural-meeting over-detection figure was overstated
+
+Earlier notes in this ticket reported "exactly 20 clusters for four speakers" and
+called it a vendor-independent five-fold over-detection. **That was wrong on both
+counts** and is corrected here.
+
+- **20 is `maxSpeakers`, the configured cap**, not an observation. The engine
+  created 41–44 clusters during a run and pruned to the cap, so every run landing
+  on 20 was the ceiling, not a coincidence.
+- **Raw `speaker` rows are not the user-facing count.** 14–16 of the 20 carry
+  `match_source = 'provisional'`, which `meeting_visible_speaker_count_sql`
+  deliberately excludes — the behaviour LUM-0128/LUM-0129 established on purpose.
+
+Actual **product-visible** speaker counts against a truth of four:
+
+| Meeting | Soniox | Speechmatics | ElevenLabs |
+| --- | ---: | ---: | ---: |
+| ES2002a | 6 | 6 | 8 |
+| ES2004a | **4** | 9 | 6 |
+
+The real defect is mild-to-moderate over-detection (4–9 visible against 4 true
+speakers, one run exactly correct) — not five-fold. It is also **not**
+vendor-independent: visible counts vary by both vendor and meeting, even though
+the capped raw count did not. The earlier "identical across all vendors"
+conclusion was an artifact of reading a clamped number.
+
+The useful remaining signals: durable clusters carrying ≥30 s of speech numbered
+2–4 per run, close to the true speaker count, so speech-duration is a promising
+durability discriminator; and the provisional tail is large but correctly hidden.
+
+## Offline durability sweep (2026-07-26) — a duration threshold is the WRONG fix
+
+A model-free sweep was run over all six natural-meeting runs, asking: if a
+durable-anonymous speaker additionally had to carry at least T seconds of
+transcript speech to become visible, how would the count track the known truth of
+four? Harness and dataset: `speaker-durability-sweep.mjs` and
+`lum0103-runs.json` in `/tmp/lumen-natural-meeting-evidence/`.
+
+| Min speech | ES2002a sx / sm / el | ES2004a sx / sm / el | Σ abs error | exact | undercount |
+| ---: | --- | --- | ---: | ---: | ---: |
+| 0 s (today) | 6 / 6 / 8 | 4 / 9 / 6 | 15 | 1 | 0 |
+| 10 s | 5 / 6 / 8 | 4 / 4 / 5 | 8 | 2 | 0 |
+| 15 s | 3 / 6 / 8 | 4 / 4 / 5 | 8 | 2 | **1** |
+| 30 s | 2 / 3 / 3 | 4 / 4 / 4 | 4 | 3 | **3** |
+
+10 s looks attractive — it nearly halves the count error with no undercount. **It
+should not be shipped**, because the speech distribution shows why the count is
+wrong, and it is not a noise-tail problem:
+
+| Run | Visible | Per-cluster speech seconds |
+| --- | ---: | --- |
+| ES2002a / soniox | 6 | **266, 217**, 19, 15, 11, 7 |
+| ES2002a / speechmatics | 6 | **446, 289**, 43, 26, 22, 18 |
+| ES2002a / elevenlabs | 8 | **332, 236**, 53, 29, 22, 21, 20, 19 |
+| ES2004a / soniox | 4 | 223, 121, 78, 39 |
+| ES2004a / speechmatics | 9 | 334, 178, 127, 59, 9, 9, 9, 8, 6 |
+| ES2004a / elevenlabs | 6 | 317, 174, 98, 48, 23, 9 |
+
+On **ES2002a every vendor produces only TWO large clusters** carrying 89–97% of
+all attributed speech — against four real participants. The remaining visible
+clusters are 7–53 second fragments. So on that meeting the engine is
+simultaneously making two opposite errors:
+
+- **false merge** — four real speakers collapsed into two dominant clusters;
+- **over-split** — a tail of short fragments inflating the count.
+
+The visible count of six is those two errors partially cancelling. A duration
+threshold prunes the tail and leaves the merge untouched, which is why the sweep
+undercounts from 15 s: it converges on two clusters for four people. It would
+make the number look better and the product worse.
+
+ES2004a behaves much better (Soniox lands exactly 4/4), so this is
+content-dependent, not a constant.
+
+**Consequence for this ticket:** the title "over-detection" is incomplete for
+natural multi-party audio. There are two failure modes and the dominant one on
+overlapping speech is under-merging. Do not tune a durability threshold.
+
+**Correct next step:** AMI publishes word-level speaker annotations separately
+from QMSum. Fetching those gives per-speaker timing truth, which is what is
+needed to measure attribution and DER rather than count — and to tell a genuine
+merge from a lucky count. Until then, no diarization change should be attempted;
+count alone cannot distinguish "right number of speakers" from "right speakers".
+
+## End-user UI inspection of a real meeting (2026-07-26)
+
+The first seven natural-meeting ticks verified via SQLite only and never opened
+the result in the product. Doing so surfaces a user-facing problem the row counts
+did not.
+
+Opening AMI `ES2002a` (21.2 min, four real participants, Soniox route):
+
+- **Home lists it as "6 voices"** — the over-detection reaches the user directly
+  on the session list, before they open anything.
+- **The Transcript header shows chips `Speaker 1` … `Speaker 6`** and
+  "6 speakers · 0 interruptions".
+- **The opening stretch of the transcript is entirely `Unknown speaker`.** First
+  transcript row is at 3.1 s; the first row with any durable speaker is at 7.3 s;
+  and of the first ten rows, four have `speaker_id NULL` and the rest belong to
+  **provisional** clusters (A3, A4), which correctly render as `Unknown speaker`
+  per LUM-0128/0129.
+- **204 lines** for 21 minutes, heavily fragmented into single-word utterances
+  ("Um.", "Uh.", "Hmm.").
+
+Attribution coverage across the meeting, by three-minute bucket — share of rows
+with no speaker at all:
+
+| 0–3 | 3–6 | 6–9 | 9–12 | 12–15 | 15–18 | 18–21 | 21+ |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 27% | 30% | 14% | 26% | 14% | 30% | **69%** | **100%** |
+
+So a user opening a real meeting sees a legend promising six distinguishable
+speakers above a transcript where roughly a fifth to a third of lines carry no
+speaker, degrading sharply to 69% and then 100% unattributed in the final
+minutes. The tail collapse is the most visible part and is where a reader looks
+for conclusions and next steps.
+
+**Precision note:** an earlier reading of the screenshot as "every row says
+Unknown speaker while the chips claim six" was too strong. The visible rows
+genuinely had no durable speaker, so the renderer was behaving correctly. The
+defect is **sparse and end-loaded attribution coverage**, not mislabelling.
+
+### Tail attribution collapse — real, reproducible, cause unresolved
+
+Speaker attribution degrades sharply at the end of one meeting but not the
+other. Share of transcript rows with **no speaker**, by decile of elapsed
+meeting time:
+
+| Run | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| ES2002a / soniox | 40% | 15% | 30% | 13% | 25% | 21% | 15% | 28% | 35% | **95%** |
+| ES2002a / speechmatics | 10% | 15% | 7% | 7% | 10% | 8% | 8% | 9% | 15% | **91%** |
+| ES2002a / elevenlabs | 32% | 55% | 28% | 14% | 20% | 19% | 11% | 14% | 4% | **63%** |
+| ES2004a / soniox | 14% | 4% | 45% | 42% | 19% | 42% | 5% | 24% | 16% | 28% |
+| ES2004a / speechmatics | 12% | 1% | 10% | 13% | 17% | 18% | 3% | 13% | 6% | 7% |
+| ES2004a / elevenlabs | 33% | 36% | 28% | 34% | 11% | 15% | 13% | 24% | 15% | 9% |
+
+All three vendors collapse on ES2002a; none does on ES2004a. So it is
+vendor-independent (consistent with the engine being local) but
+**content-dependent**. It matters disproportionately because the end of a
+meeting is where decisions, owners and next steps are agreed.
+
+Three hypotheses tested, two eliminated:
+
+1. **Post-audio silence inflating the last decile** — ruled out. Only 0–4 rows
+   in any run start after the audio ends; transcript segments stop with the
+   audio. The final decile is real speech.
+2. **Rapid short closing backchannels defeating the engine** — ruled out as a
+   sufficient explanation. Both meetings end in the same way ("Okay." /
+   "Mm-hmm." / "Yeah.") and both shorten similarly in the last decile
+   (ES2002a 1053→655 ms, ES2004a 878→624 ms), yet only one collapses.
+3. **The local acoustic embedder stops producing windows near the end** —
+   **unresolved, and the current best lead.** On ES2002a the last logged
+   embedder activity is at tap ≈1,064 s against 1,272.6 s of audio — roughly
+   209 s of silence in the log covering exactly the collapsed region. On
+   ES2004a logged activity continues to ≈1,035 s against 1,049.4 s of audio.
+   **This is suggestive, not conclusive:** those log lines are caption-lag
+   *warnings*, so their absence is equally consistent with the embedder simply
+   catching up and having nothing to warn about.
+
+**Blocked on instrumentation.** Distinguishing "the embedder stopped" from "the
+embedder was healthy and quiet" requires a debug log of every
+`record_local_speaker_segment` span with its time range. The LUM-0133
+investigation independently asked for the same thing. Two separate lines of
+enquiry now converge on it, which makes local-speaker-timeline instrumentation
+the highest-leverage next change in this area — and it is a pure logging
+addition, so it carries none of the regression risk that sank the earlier
+attribution fix.
+
+### SUPERSEDED — the tail collapse was drain time, not content
+
+The "content-dependent tail collapse" analysis above is **superseded by
+LUM-0139**. New instrumentation showed the local acoustic timeline simply trails
+the transcript, and the variable separating the runs was the replay's post-audio
+drain before Stop (129–155 s → 63–95% tail loss; 282–314 s → 7–28%), not the
+meeting. Hypothesis 3 (the embedder not keeping up) was correct; hypotheses 1 and
+2 remain correctly ruled out. The product defect is real — Stop waits for vendor
+finalization but not for the local acoustic engine — and is now tracked in
+LUM-0139.
+
+### The "SUPERSEDED" note above is itself withdrawn (2026-07-26)
+
+LUM-0139's drain-time explanation was refuted by a controlled test that held
+meeting and vendor fixed and varied only drain (46.5 s vs 281.5 s): last-decile
+attribution was 32% vs 28% — no collapse — and the acoustic timeline reached
+within 1.4 s of the end of audio, so the engine was not behind.
+
+The earlier six-run correlation was a **confound**: drain time and meeting
+identity were perfectly collinear across those runs. The tail collapse is
+therefore meeting-specific after all, exactly as first recorded, and its cause is
+**still unknown**. Hypotheses eliminated so far: post-audio silence, closing
+backchannel shortening, embedder lag, and missing stop-time drain.
+
+Three successive hypotheses in this area have now been wrong. The lesson is to
+stop hypothesising from aggregate counts and get **per-speaker timing truth**
+(AMI word-level annotations) so attribution can be measured directly instead of
+inferred.
+
+### RESOLVED (2026-07-26) — the tail collapse was an unannotated-region artifact
+
+Cause found, using AMI per-speaker timing truth rather than another inference.
+**ES2002a's annotated speech ends at 1,109.5 s but its recording runs to
+1,272.6 s.** My decile analysis therefore placed 163 seconds of unannotated
+post-meeting chatter into the final decile. The vendors transcribed it correctly
+(it is real speech), and the acoustic engine largely declined to attribute it —
+off-mic, overlapping, people packing up.
+
+Recomputed over the **annotated** meeting only, the last decile of actual speech
+is 35% / 12% / 5% unattributed for Soniox / Speechmatics / ElevenLabs — in line
+with each run's mid-meeting rate. **There is no tail collapse and no defect
+here.** ES2004a never showed one because its recording has no post-meeting tail
+(0.7 s).
+
+That closes a thread which produced four wrong explanations (post-audio silence,
+closing-backchannel shortening, embedder lag, missing stop-time drain) and one
+retracted P1 ticket (LUM-0139). All four were inferred from aggregate counts; the
+answer came in one step from ground truth. The AMI annotations are now registered
+and should be the first tool reached for in this area, not the last.
+
+## First real speaker-attribution measurement (2026-07-26)
+
+With AMI per-speaker timing truth registered, attribution can finally be measured
+instead of inferred from cluster counts. Harness:
+`attribution-score.mjs` in `/tmp/lumen-natural-meeting-evidence/`.
+
+Share of scored speech time, restricted to each meeting's annotated span:
+
+| Meeting / vendor | Correct | Confused | Unattributed | Clusters mapped to a real speaker | Unmapped clusters |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ES2002a / soniox | **82.4%** | 11.8% | 5.8% | 4 | 13 |
+| ES2002a / speechmatics | 71.2% | 19.1% | 9.8% | 4 | 12 |
+| ES2002a / elevenlabs | 69.1% | 23.8% | 7.1% | 4 | 15 |
+| ES2004a / soniox | **84.9%** | 9.4% | 5.7% | 4 | 16 |
+| ES2004a / speechmatics | 72.9% | 16.5% | 10.6% | 4 | 16 |
+| ES2004a / elevenlabs | 75.0% | 18.5% | 6.5% | 4 | 15 |
+
+Three results, in order of how much they change the picture:
+
+1. **Roughly one line in five is attributed to the wrong person** (confused
+   9.4–23.8%), with a further 5.7–10.6% unattributed. Correct attribution is
+   **69–85%**. This is the first hard number for the speaker feature and it is
+   well below what the clean read-speech fixtures implied.
+2. **The engine does find the right four people.** In all six runs exactly four
+   clusters map onto the four annotated speakers. Over-detection is real — 12–16
+   further clusters exist — but the dominant clusters are correct, so the fix
+   direction is absorbing fragments into the right owner, not finding speakers.
+3. **Attribution accuracy inverts the transcription ranking.** Soniox is the
+   *least* accurate transcriber (0.208/0.211 WER) but the *best* attributor
+   (82.4%/84.9%); ElevenLabs is the best transcriber (0.162/0.161) and among the
+   worst attributors (69.1%/75.0%). Identity is local-first and vendor-agnostic,
+   so the vendor is influencing attribution only through how it segments rows —
+   **the mechanism is not established and is deliberately not asserted here.**
+   Row counts alone do not explain it: on ES2002a Soniox emitted 631 rows,
+   Speechmatics 1,869 and ElevenLabs 261, which is not monotonic with accuracy.
+
+**Method boundary.** This is not DER. AMI annotates overlapping speech; this
+scores each transcript row once against the truth speaker holding the most time
+in its span, which is what a user sees but penalises a system that correctly
+picks the quieter of two simultaneous talkers. Rows outside the annotated span
+are excluded, since there is no truth there.
+
+**Consequence for routing.** The vendor trade is now two-dimensional: ElevenLabs
+buys ~22% relative transcription accuracy for +225% cost but appears to *lose*
+10–15 points of attribution accuracy against the cheapest option. Any routing
+decision should weigh both, and the mechanism behind the inversion should be
+understood first.
+
+### How much is a fragment-absorption fix actually worth?
+
+The measurement above says the engine finds the right four speakers and the
+excess clusters are fragments, so the obvious fix is absorbing fragments into
+their true owner. Before building that, an oracle bound: let **every** cluster
+join whichever truth speaker it shares most time with — something no runtime
+system can do, since it peeks at the answer. That is the ceiling.
+
+| Meeting / vendor | Measured | Oracle ceiling | Headroom | Residual confusion | Unattributed floor |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ES2002a / soniox | 82.4% | 87.6% | 5.2 pt | 6.6% | 5.8% |
+| ES2002a / speechmatics | 71.2% | 77.6% | 6.4 pt | 12.6% | 9.8% |
+| ES2002a / elevenlabs | 69.1% | 82.6% | **13.5 pt** | 10.3% | 7.1% |
+| ES2004a / soniox | 84.9% | 87.5% | 2.6 pt | 6.8% | 5.7% |
+| ES2004a / speechmatics | 72.9% | 79.8% | 6.9 pt | 9.6% | 10.6% |
+| ES2004a / elevenlabs | 75.0% | 82.7% | 7.7 pt | 10.8% | 6.5% |
+
+Three conclusions, all decision-relevant:
+
+1. **Fragment absorption is worth 2.6–13.5 points, averaging about 7.** Real, but
+   not transformative. A perfect implementation moves attribution from 69–85% to
+   78–88%.
+2. **The ceiling is ~88% and remarkably flat across vendors and meetings.** Even
+   with a perfect merge, 6.6–12.6% stays confused and 5.7–10.6% stays
+   unattributed. **About one line in eight would still be wrong.** Anyone
+   planning this work should not expect it to make speaker attribution feel
+   solved; that needs a change to segmentation or embedding, not merging.
+3. **ElevenLabs has by far the most to gain** (13.5 pt and 7.7 pt versus 2.6–6.9
+   elsewhere). Its weak attribution is disproportionately fragmentation rather
+   than genuine confusion — which is a concrete, testable lead on the still-open
+   question of why the transcription and attribution rankings invert.
+
+Harness: `oracle-merge.mjs` in `/tmp/lumen-natural-meeting-evidence/`. The oracle
+is deliberately unachievable; treat it strictly as an upper bound, not a target.
+
+### Mechanism found — row granularity caps attainable attribution
+
+The open question was why transcription and attribution rankings invert. Answer:
+a transcript row receives exactly one speaker, so any row spanning a real speaker
+change is **structurally unattributable**, and vendors differ enormously in how
+often that happens.
+
+| Meeting / vendor | Avg row | Rows spanning 2+ real speakers | Speech time in those rows | Attribution |
+| --- | ---: | ---: | ---: | ---: |
+| ES2002a / soniox | 1.09 s | 20% | 50% | 82.4% |
+| ES2002a / speechmatics | 0.55 s | 17% | 19% | 71.2% |
+| ES2002a / elevenlabs | 3.48 s | **52%** | **73%** | 69.1% |
+| ES2004a / soniox | 0.84 s | 19% | 51% | 84.9% |
+| ES2004a / speechmatics | 0.54 s | 22% | 25% | 72.9% |
+| ES2004a / elevenlabs | 2.87 s | **48%** | **64%** | 75.0% |
+
+**More than half of every ElevenLabs row contains two or more people**, covering
+64–73% of its speech time. That is not a clustering failure and no amount of
+better embedding or fragment merging can repair it: the row is the wrong unit.
+
+This reframes three tickets at once:
+
+- **LUM-0133** (turn-boundary word leakage) is not an occasional boundary slip.
+  On ElevenLabs it affects roughly half of all rows. The earlier attempt to fix it
+  by sub-splitting Speechmatics finals was aimed at the smaller instance of the
+  problem, and its regression is less surprising in this light.
+- **LUM-0103** cannot reach good attribution on ElevenLabs-class segmentation by
+  improving clustering, which is what the ~88% oracle ceiling was already hinting
+  at. Row-level attribution has a hard limit set by the vendor's segmentation.
+- **LUM-0130's schema-v3 lexical evidence is the enabler for the real fix.** Every
+  final now persists bounded per-word timings, so attribution can be resolved
+  **below** the row — assigning each word to the acoustic owner at its own
+  timestamp and splitting the row where ownership changes. That capability was
+  built for reliability calibration; it turns out to also be the prerequisite for
+  fixing attribution properly.
+
+Caveat: Soniox spends ~50% of its speech time in multi-speaker rows yet still
+attributes best, so row-spanning is clearly not the only factor — it bounds
+accuracy without fully determining it. Do not treat this as a complete model.
+
+## TS3004a live UX reproduction (2026-07-28)
+
+The third natural-meeting baseline reproduces a more severe **live user-facing**
+form of the defect before terminal convergence:
+
+- fixture: official AMI `TS3004a`, four true speakers, Twente cohort;
+- route/root: managed Soniox /
+  `/tmp/lumen-ts3004a-soniox-PRCv6u`;
+- at Pulse 20:30, expanded Captions exposed at least **55 distinct voice
+  labels, `Voice A` through `Voice BC`**, alongside promoted `Speaker N` rows
+  (the earlier checkpoints reached `Voice V` at 05:01, `Voice Z` at 07:22 and
+  `Voice AJ` at 10:01 and `Voice AV` at 14:52);
+- most rows were explicitly rendered `Unknown speaker`; this count comes from
+  the real accessibility tree and visible Captions, not the `maxSpeakers`
+  setting or a raw `speaker` table count;
+- examples include one-utterance identities for `I do`, `Yeah`, `Come on`,
+  `Help, help, help`, `Test, test`, and punctuation/fragment rows;
+- the raw acoustic log had already created A1–A23 by roughly 03:00, while the
+  product UI surfaced the corresponding provisional voice churn instead of
+  coalescing it into four stable session people.
+
+The first code-path audit isolates why the existing visibility budget does not
+protect Captions:
+
+- the signed managed configuration correctly says `maxSpeakers: 20`;
+- `speakers_list` and transcript-document persistence already call
+  `snapshot_speakers_for_ui_limited(max_visible)`;
+- `useVoiceTagResolver`, however, derives an unlimited append-only order from
+  every raw final-sentence `speakerId`, including ids the authoritative limited
+  speaker projection has rejected;
+- `voiceTagLabel` intentionally continues past Z (`AA`, `AB`, …), so the
+  accessibility layer faithfully exposes the unbounded internal churn.
+- the same live tree retroactively healed some early rows to `Speaker 3` and
+  `Speaker 4` by 14:34, proving the authoritative projection is converging even
+  while the append-only raw-id tag history continues spending new identities.
+
+Any repair must preserve simultaneous unnamed-speaker differentiation and
+stable tags for accepted clusters. The likely seam is to make the authoritative
+evidence-ranked live speaker projection gate tag eligibility while retaining
+append-only letters for ids that were actually admitted; do not merely hide
+all unnamed speakers or silently recycle a letter onto a different person.
+
+This does not supersede terminal attribution scoring: the full 22-minute run is
+being preserved to measure how much Stop-time convergence repairs. It does show
+that a user following the meeting live faces an identity list at least 13.75
+times the truth, even if the saved session later prunes it. Release acceptance
+therefore needs a separate **maximum live visible voices** gate, not only a
+terminal speaker-count gate.
+
+Terminal Stop did prune aggressively but did not reach truth:
+
+- 64 raw acoustic clusters originated during the run;
+- the signed 20-speaker persistence budget retained 20 used ids;
+- five non-provisional speakers remained product-visible and the native session
+  header reported **5 speakers for truth 4**;
+- 243/638 transcript rows were null-speaker and another 62/638 were
+  provisional; user-visible scored speech was 71.78% correctly attributed,
+  17.25% confused and 10.97% unattributed.
+
+Thus Stop-time convergence reduces 55+ live voice labels to five displayed
+speakers, but it neither repairs cardinality nor makes the interim experience
+acceptable. Both the live-label ceiling and terminal attribution gate fail.
+
+The next unchanged-bundle vendor leg proves the live churn is not Soniox-only.
+On the isolated Speechmatics route for the same four-speaker TS3004a truth,
+expanded native Captions had spent Voice A–D by 00:24 and reached **Voice N by
+01:27**, Voice X by 02:28, and **Voice AJ by 08:57** (with rows simultaneously
+promoted to `Speaker 1`–`4`). Short fragments such as `I do`, `Yeah`,
+`Help, help, help`, `Wow`, and `Okay` again consumed separate provisional
+identities. Continue counting the maximum through terminal Stop, but this
+36-label/four-truth checkpoint already reproduces and outpaces the equivalent
+Soniox churn through a second live vendor.
+
+At 10:46 the same uninterrupted Speechmatics run had reached **Voice AU** (47
+spent voice tags) and had already promoted **Speaker 5** for the four-person
+truth. The production log had created acoustic fallback clusters through
+`A51` by 11:29. The saved native screenshot is
+`/tmp/lumen-ts3004a-speechmatics-live-1046.jpeg`.
+
+Every fallback creation log says `acoustic-first cluster ... created
+(label-less vendor)`, but source audit shows this wording is **not evidence
+that Speechmatics omitted diarization**. In local-first mode,
+`push_final_segment_with_lexical_evidence` retains the provider label for
+correlation while the embedding job deliberately passes `String::new()` so
+vendor labels cannot seed local acoustic identity. The log therefore proves
+the local-first clustering branch ran, not what arrived on the wire. The
+shipped handshake/parser still match Speechmatics' documented
+`results[*].alternatives[0].speaker` contract, but no provider-payload claim may
+be made without separate bounded/redacted instrumentation.
+
+### In-progress live-tag containment (not yet rebuilt/replayed)
+
+The unchanged baseline bundle must finish first, but the source now contains a
+test-first containment for the independently proven UI amplification:
+
+- `mergeVoiceTagOrder` admits only ids present in the authoritative
+  evidence-ranked `speakers_list` projection and never spends beyond the
+  effective managed/local `maxSpeakers` budget;
+- both live surfaces pass the same raw grouped finals, authoritative eligible
+  id set and effective budget;
+- an internal hypothesis rejected by that projection renders `?`, exposed to
+  assistive technology as `Unresolved voice`, rather than manufacturing a new
+  Voice AA/AB identity;
+- admitted ids remain append-only and are never recycled when the ranked
+  projection rotates; an id can progress from unresolved to a stable letter
+  after backend admission.
+
+Verification on the working tree: focused voice-tag suites **43/43**, complete
+desktop Vitest **899 passed / 1 skipped**, desktop TypeScript check clean, and
+Biome clean on the six touched files. This is deliberately still **In
+Progress**: rebuild the desktop, replay a churn-heavy labelled fixture, assert
+`max_distinct_stable_voice_tags <= effective maxSpeakers`, verify both Pulse
+and main-window agreement across a Captions remount, and confirm that `?` is
+understandable in all three themes before treating the containment as shipped.
+
+### Speechmatics TS3004a terminal result
+
+The unchanged baseline was stopped through the real Pulse control 18 seconds
+after source exhaustion. It reached `A80` in the acoustic log and persisted a
+far worse result than the earlier checkpoint suggested:
+
+- `complete / speechmatics_end_of_transcript`, 1,365,280 ms sent, zero dropped
+  audio and no degradation signal;
+- 1,935 transcript rows, 20 used speaker ids, 411 null-speaker rows and 51
+  provisional rows;
+- **13 terminal-visible speakers for four truth speakers** (native header and
+  extracted document agree), nine visible clusters beyond the four optimally
+  mapped truth owners;
+- user-visible attribution: **57.00% correct, 20.83% confused and 22.17%
+  unattributed** across 808.19 s of scored speech;
+- transcript coverage 14,080–1,331,640 ms; the source is 1,345,322.625 ms, so
+  the terminal transcript ends about 13.68 s before source end even though the
+  completion barrier is `complete`;
+- reports:
+  `/tmp/lumen-ts3004a-speechmatics-native.json`,
+  `/tmp/lumen-ts3004a-speechmatics-score.json`,
+  `/tmp/lumen-ts3004a-speechmatics-attribution.json`, and
+  `/tmp/lumen-ts3004a-speechmatics-fragile.json`.
+
+For comparison, the same fixture under Soniox ended with five visible speakers,
+71.78% correct attribution and 10.97% unattributed. Speechmatics therefore adds
+eight visible phantom identities, loses 14.78 points of correct attribution
+and doubles unattributed speech on this run. The segmentation/local-attribution
+interaction is release-blocking until explained and rerun; the local-first log
+alone does not locate the fault upstream.
+
+### ElevenLabs TS3004a live checkpoint
+
+The unchanged baseline's third-vendor leg reproduced the frontend identity
+amplification immediately. At 01:15, the expanded native Captions panel had
+already spent **Voice A through Voice I** for four-person truth, interleaved
+with `Speaker 1` and plain `Unknown speaker`. ElevenLabs realtime does not
+supply diarization, so this lane depends entirely on the local acoustic
+projection; the raw hypothesis stream is still being mistaken for nine
+user-facing identities before authority converges. Screenshot:
+`/tmp/lumen-ts3004a-elevenlabs-live-0115.jpeg`.
+
+This is pre-terminal evidence only. Do not compare terminal speaker count or
+attribution until the full fixture drains and the extracted database is scored.
+It nevertheless independently validates the source-side tag containment's
+vendor-agnostic requirement: a stable tag must be admitted by the
+evidence-ranked speaker projection, not by merely appearing in raw finals.
+
+## 2026-07-28 — Recurrence on two real owner meetings: turn structure is the driver
+
+The owner reported many "Unknown Speaker" lines after two real meetings. Both had
+four speakers, the same build, the same vendor (`live_soniox`), the same day, and
+both seeded the same 23 enrolled voices with one engine init each. One meeting
+named 4/4 speakers; the other named only 2/4 and had 2.1× the null rate.
+
+**The discriminating variable is conversational turn structure, not the voice
+library.** Convention stated per row; all figures from the persisted documents.
+
+| metric | AI Demo Review (good) | Sentrana (bad) |
+| --- | ---: | ---: |
+| median persisted final span | 1800 ms | **1200 ms** |
+| rows ≤3 whitespace words | 25.6% | **46.8%** |
+| speech density (Σ seg dur ÷ wall) | 80.6% | **60.7%** |
+| speaker changes per wall-minute | 2.4 | **4.4** |
+| single-observation match verdicts (0.60 tier) | 24% | **53%** |
+| median best-cosine of unnamed clusters | 0.416 | **0.352** |
+| recognition events / retro-label heals | 23 / 19 | 4 / 1 |
+
+The chain is mechanical and self-reinforcing: short turns → fewer spans clear
+`MIN_TURN_SAMPLES` (`segmentation.rs:311` **discards** rather than pads) →
+clusters stay at one observation → they face the **higher 0.60 single-observation
+floor** with a noisier centroid → fail → a fresh cluster forms on the next turn.
+
+**The unnamed clusters are mostly fragments of people already named in the same
+meeting**, not unenrolled strangers: 57/92 (62%) of "no confident library match"
+verdicts had their nearest library voice be one of the three profiles already
+named in that meeting. Seven distinct clusters pointed at one profile at
+0.568 / 0.556 / 0.519 / 0.496 / 0.493 / 0.492 / 0.491 — all just under the floor.
+The Demo meeting's *successful* matches include 0.551, 0.553, 0.575, 0.577,
+0.581, so **the true-match distribution sits right on the floor**. Any change to
+`gates.rs:217` (0.45 compiled, 0.55 managed) or `gates.rs:234` (0.60 single-obs)
+needs a DER/precision measurement first — do not simply lower it.
+
+Counter-evidence not dismissed: a prior instance of the same meeting series
+(`441b3c9a`, 07/21) carries 12 `unknown` rows never named, so at least one
+recurring participant has never been enrolled. Cluster→human mapping is not
+resolvable offline, so the answer is **both** — floor-adjacent fragmentation
+*and* a genuinely unenrolled voice — and the fix is not either/or.
+
+**Ruled out with evidence:** meeting length (the worse meeting is *half* as long —
+anti-correlated); enrollment (both seeded 23); vendor/language/build; and caption
+lag (Demo median 56.5 s vs Sentrana 4.9 s — strongly anti-correlated, so the
+LUM-0090 latency defect is **not** the driver of null attribution).
+
+**Also found, and split out as LUM-0146** because it is a different defect: 33 and
+36 rows per meeting were attributed live and then **stripped to NULL at
+persistence** by a UI display budget, accounting for 80–82% of all null audio.
+
+**Retracted mid-investigation, recorded so it is not repeated:** a first pass
+filtered the rotated log by time-of-day only and concluded "Sentrana restarted 3×
+mid-meeting, library shrank 23→16". Those lines belong to Sentrana **07/21**.
+
+**Gap worth its own work:** retro-labelling exists and works
+(`apply_acoustic_recognition` → `merge_inner(..., "acoustic_relabel_heal", ...)`,
+`mod.rs:1032`) but **only ever fires live**. There is no post-meeting recognition
+sweep, so a cluster that never independently clears the floor stays anonymous
+forever even though its pooled embeddings might match.
+
+## 2026-07-29 — the acoustic timeline is now observable; the floor is a MINORITY cause
+
+The recurring block in this area ("sub-row acoustic decisions are not
+observable offline") is closed. `speaker_engine/subfloor_probe.rs` (new,
+`#![cfg(test)]`, `#[ignore]`d, RTF ≈ 0.05) replays a 16 kHz WAV through the
+exact production seam — the live worker's non-overlapping `[k·4s, (k+1)·4s)`
+local-context schedule, the same `PyannoteSegmenter`, the same
+`SpeakerEmbedder` — and dumps **every** run pyannote produces: single-speaker
+(kept vs floor-discarded), overlap (`popcount ≥ 2`) and silence (`mask == 0`),
+plus a padded-to-floor embedding for each discarded run. Supporting:
+`segmentation.rs::mask_runs_unfiltered()` (`#[cfg(test)]`), verified
+behaviour-preserving (identical single-speaker run counts).
+
+**Harness validated before any conclusion:** the decrypted recording shares a
+clock with the persisted transcript (best offset **0 ms** over a ±3 s sweep;
+attributed-row coverage 90.9% / 89.8%), and the offline replay at the compiled
+0.45 floor reproduces the persisted cluster-size distribution
+(881.7/727.6/102.0/79.4 vs persisted 786.1/691.9/104.6/71.0; and
+432.6/313.3/6.9/4.7 vs 403.9/250.8/6.7/1.9).
+
+### What the floor actually costs
+
+| meeting | pyannote single-speaker runs | kept | **discarded (<1.2 s)** | kept speech | **discarded speech** |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `a6ee2513` (2215.24 s) | 817 | 564 | **253 (31.0%)** | 1 860.30 s | **118.39 s (5.98%)** |
+| `0e2e0bee` (1189.96 s) | 496 | 268 | **228 (46.0%)** | 795.07 s | **103.98 s (11.57%)** |
+
+40% of discarded runs are under 300 ms. The meeting the owner complained about
+more discards 2× the fraction — independent corroboration of the turn-structure
+finding recorded above.
+
+### Cause of every unattributed line (the four causes partition the audio)
+
+| cause | `a6ee2513` (53 NULL lines) | `0e2e0bee` (64 NULL lines) |
+| --- | ---: | ---: |
+| a **kept** run existed — engine had an owner, row still NULL (**LUM-0146**) | **21 (40%)** | 16 (25%) |
+| **sub-floor** discard (this ticket) | 8 (15%) | 17 (27%) |
+| **overlap**, popcount ≥ 2 (LUM-0068) | 9 (17%) | 4 (6%) |
+| pyannote **silence** | 15 (28%) | **27 (42%)** |
+
+By NULL-row *time*: kept-covered 60.1% / 65.1%, sub-floor-only 15.1% / 21.0%.
+All conventions agree: **the floor is a minority cause.**
+
+### The dominant population is degenerate vendor timestamps — measured
+
+Reading the PCM under the silence-bucket line spans: median span **60 ms**,
+median RMS **≈0.0005 (−66 dBFS)**, **11/15 and 22/27 below the embedder's own
+0.0018 RMS gate**, text 3–13 characters. Sized across all NULL rows:
+**70/97 (72%) and 74/94 (79%) are ≤250 ms finals**, and **37/73 and 57/88**
+rendered "Unknown speaker" lines are made *entirely* of such rows.
+
+At the timestamp these rows carry, the recording is silent. The words are real;
+the timestamps are degenerate. **No acoustic change can attribute them**, and
+"Unknown speaker" is the correct rendering. The safe remedy is timestamp repair
+upstream (LUM-0130 already persists per-word timings — widen a degenerate
+final's span to its own words' extent before attributing), in
+`transcription/**` / `live_transcript_buffer.rs`.
+
+### Three candidate fixes, all measured. Tier 2 = AMI truth (control: 87.5–93.8%)
+
+**(a) Pad the sub-floor run to the floor with real adjacent audio, embed,
+attach.** Correct at the honest 0.60 single-observation gate: **94.8% / 89.2% /
+86.8%** (max-overlap) and 98.1% / 97.2% / 95.5% (exclusive) on ES2002a /
+ES2004a / TS3004a. Contamination is *not* dominant — median padded-window
+overlap with the nearest kept run is 10.6% / 4.9% and median cosine to it is
+0.394 / 0.331, below the same-voice p10 (≈0.52). **But tier-1 payoff is 1 and 2
+lines of 73 and 88** at 0.60 (−7 / −9 even at the loosest 0.45/any setting).
+And a padded turn that misses the gate would go on to *create a cluster*, so any
+implementation needs a new **attribution-only** embedding mode (may join an
+identity, may never originate one) or it re-opens this ticket's own
+over-detection defect. **Not shipped.**
+
+**(b) Attribute without embedding — same cluster owns the kept run before AND
+after.** 100% / 100% / 63.6% correct at a ≤750 ms bracket, but fires on **2 and
+1 rows** of the owner's meetings. Unbounded bracketing collapses to 57–89%.
+Not worth building.
+
+**(c) Widen the acoustic query around a degenerate final — CATEGORICALLY
+REJECTED.** It is the biggest lever found (`a6ee2513` 73→54, `0e2e0bee` 88→54
+at ±1000 ms, i.e. −26% / −39%) and it is **0–16% correct** against AMI truth at
+every window (500/1000/1500/2500 ms) and every duration cut-off, while the
+control scores 87.5–93.8%. Mechanism: a short utterance is a backchannel, and a
+backchannel comes from a *listener*, not from the speaker holding the floor.
+**This would have shipped on a line count and put the wrong name on ~9 of every
+10 recovered lines**, propagating into the recap and the assistant. Any future
+"infer a short row's speaker from its neighbours" proposal is refuted by this.
+
+### W2 §7's fragment-merge idea is unavailable on this data
+
+Fragment-cluster → dominant-centroid cosine (0.45 clustering): best values
+0.679 … 0.104 (`a6ee2513`, 20 fragments) and 0.491 … 0.063 (`0e2e0bee`, 19).
+**Only 2/20 and 0/19 clear the same-voice p10 (≈0.52); only 2/20 and 1/19 clear
+0.45.** Reference distributions from the same data: same-voice p10/p50/p90
+0.522/0.659/0.772 and 0.535/0.676/0.774; different-voice p10/p50/p90
+0.024/0.194/0.356 and 0.031/0.157/0.297 — **the 0.45 compiled floor sits in the
+valley**, an independent re-validation. Merging fragments would need ~0.35,
+below the different-voice p90.
+
+**Lead, flagged not asserted:** at the managed **0.55** the replica splits
+`a6ee2513` into top-4 clusters with **two at cosine 0.796** with each other
+(above the same-voice p50), where 0.45 keeps all four mutually ≤0.339. This is a
+simplified greedy replica without the production consolidation/heal gates, so it
+is a candidate for a controlled native A/B, not a claim about shipped behaviour.
+
+### Gates
+
+No product code path changed — the entire diff is `#[cfg(test)]`, so WER is
+unchanged by construction rather than by measurement. `cargo check
+--all-targets` clean with **no new dead-code warnings**; `cargo test -p lumen
+speaker_engine` → `test result: ok. 144 passed; 0 failed; 10 ignored`;
+`cargo test -p lumen` → `test result: ok. 900 passed; 0 failed; 13 ignored`;
+`cargo fmt --check` clean. Owner `~/.lumen/lumen.db` mtime `1785256387` /
+66 162 688 bytes unchanged. Full evidence, including what could NOT be measured:
+`docs/project/handoffs/session5/W8-subfloor-turns.md`.
+
+### Acceptance criteria touched
+
+- The `cqfmj` 4-speaker recall gate is **unchanged** (still 2/4) — nothing here
+  alters segmentation or thresholds.
+- No criterion is newly ticked. The sub-floor line of enquiry is **measured and
+  closed as not-worth-fixing-yet**; the ticket's remaining owner-visible defect
+  is in LUM-0146 and in the degenerate-timestamp path, not in this floor.

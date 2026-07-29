@@ -1,0 +1,223 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import {
+  EXEMPT_STATUSES,
+  STATUSES_REQUIRING_LANDED,
+  evaluate,
+  extractShas,
+  normalizeStatus,
+  parseStatusBoard,
+  parseTicketFile,
+} from './check-ticket-status.mjs';
+
+const ticket = (over = {}) => ({
+  id: 'LUM-0001',
+  status: 'In Review',
+  statusRaw: 'In Review',
+  landedRaw: null,
+  landedShas: [],
+  ...over,
+});
+
+const run = (tickets, board = new Map(), over = {}) =>
+  evaluate({
+    tickets,
+    board,
+    commitExists: () => true,
+    isAncestor: () => true,
+    ...over,
+  });
+
+test('normalizeStatus canonicalises the shapes the board actually uses', () => {
+  assert.equal(normalizeStatus('In Review'), 'In Review');
+  assert.equal(normalizeStatus('**In Review** (2026-07-26)'), 'In Review');
+  assert.equal(normalizeStatus('in progress'), 'In Progress');
+  assert.equal(normalizeStatus('Done 2026-07-01'), 'Done');
+  assert.equal(normalizeStatus(null), '');
+});
+
+test('normalizeStatus tolerates the HTML comment used to justify a status', () => {
+  assert.equal(normalizeStatus('In Progress\n<!-- deliberately not In Review -->'), 'In Progress');
+});
+
+test('extractShas accepts commit-shaped tokens and rejects unfalsifiable claims', () => {
+  assert.deepEqual(extractShas('28e5da4'), ['28e5da4']);
+  assert.deepEqual(extractShas('28e5da4, 8008560 (main)'), ['28e5da4', '8008560']);
+  // The whole point of LUM-0147: a claim with no artifact must not pass.
+  assert.deepEqual(extractShas('yes'), []);
+  assert.deepEqual(extractShas('merged'), []);
+  assert.deepEqual(extractShas('none'), []);
+  assert.deepEqual(extractShas('n/a'), []);
+  assert.deepEqual(extractShas(null), []);
+  assert.deepEqual(extractShas('PR #412'), []);
+  // An all-digit run CAN be a real SHA — `8008560` is a commit in this repository — so
+  // extraction must not filter on "looks hexy". Git arbitrates: a date like `20260728`
+  // is extracted and then reported as `unknown-commit`, which is the useful outcome.
+  assert.deepEqual(extractShas('8008560'), ['8008560']);
+  assert.deepEqual(extractShas('20260728'), ['20260728']);
+  // Too short to be a SHA at all, so never extracted.
+  assert.deepEqual(extractShas('1624 passed'), []);
+  // A parenthesised branch name must not be mined for hex.
+  assert.deepEqual(extractShas('(feature/decaf)'), []);
+});
+
+test('a ticket at In Review with no Landed field is a violation', () => {
+  const v = run([ticket()]);
+  assert.equal(v.length, 1);
+  assert.equal(v[0].kind, 'missing-landed');
+  assert.equal(v[0].key, 'LUM-0001:missing-landed');
+});
+
+test('reproduces the LUM-0138 case — In Review, all criteria checked, zero commits', () => {
+  // The known-true fixture named in the ticket's acceptance criteria.
+  const file = `# LUM-0138 — 429 vs 402 on live session grant
+
+**Status:** In Review
+**Track:** cloud
+**Priority:** P0
+
+## Acceptance criteria
+- [x] api 115/115
+- [x] typecheck 14/14
+`;
+  const parsed = parseTicketFile(file);
+  assert.equal(parsed.id, 'LUM-0138');
+  assert.equal(parsed.status, 'In Review');
+  assert.deepEqual(parsed.landedShas, []);
+
+  const v = run([{ ...parsed }]);
+  assert.equal(v.length, 1);
+  assert.equal(v[0].kind, 'missing-landed');
+  assert.match(v[0].detail, /requires a \*\*Landed:\*\* commit reference/);
+});
+
+test('a checked-off acceptance list does not substitute for a commit', () => {
+  // Guards against a future "if all criteria are checked, trust it" shortcut.
+  const v = run([ticket({ landedRaw: 'all acceptance criteria checked' })]);
+  assert.equal(v[0].kind, 'missing-landed');
+  assert.match(v[0].detail, /names no commit/);
+});
+
+test('a Landed commit that is merged passes', () => {
+  const v = run([ticket({ landedRaw: '28e5da4 (main)', landedShas: ['28e5da4'] })]);
+  assert.deepEqual(v, []);
+});
+
+test('a Landed commit that does not exist is reported', () => {
+  const v = run([ticket({ landedShas: ['deadbee'] })], new Map(), {
+    commitExists: () => false,
+  });
+  assert.equal(v[0].kind, 'unknown-commit');
+});
+
+test('a Landed commit that exists but is not merged is reported', () => {
+  const v = run([ticket({ landedShas: ['28e5da4'] })], new Map(), {
+    isAncestor: () => false,
+  });
+  assert.equal(v[0].kind, 'not-merged');
+  assert.match(v[0].detail, /not an ancestor of main/);
+});
+
+test('every commit in a multi-commit Landed field is checked', () => {
+  const v = run([ticket({ landedShas: ['aaaaaaa', 'bbbbbbb'] })], new Map(), {
+    isAncestor: (sha) => sha === 'aaaaaaa',
+  });
+  assert.equal(v.length, 1);
+  assert.equal(v[0].kind, 'not-merged');
+  assert.match(v[0].detail, /bbbbbbb/);
+});
+
+test('the base ref is configurable and is reported in the message', () => {
+  const v = run([ticket({ landedShas: ['28e5da4'] })], new Map(), {
+    isAncestor: () => false,
+    baseRef: 'release/1.2',
+  });
+  assert.match(v[0].detail, /not an ancestor of release\/1\.2/);
+});
+
+for (const status of EXEMPT_STATUSES) {
+  test(`status "${status}" does not require a commit`, () => {
+    assert.deepEqual(run([ticket({ status })]), []);
+  });
+}
+
+for (const status of STATUSES_REQUIRING_LANDED) {
+  test(`status "${status}" requires a commit`, () => {
+    assert.equal(run([ticket({ status })]).length, 1);
+  });
+}
+
+test('a Done board row promotes an In Progress ticket file into scope', () => {
+  // Either claim being the strong one is enough; neither surface may launder the other.
+  const board = new Map([['LUM-0001', 'Done']]);
+  const v = run([ticket({ status: 'In Progress' })], board);
+  const kinds = v.map((x) => x.kind).sort();
+  assert.deepEqual(kinds, ['missing-landed', 'status-mismatch']);
+});
+
+test('board and ticket disagreeing on status is itself a violation', () => {
+  const board = new Map([['LUM-0001', 'In Progress']]);
+  const v = run([ticket({ status: 'In Review', landedShas: ['28e5da4'] })], board);
+  assert.equal(v.length, 1);
+  assert.equal(v[0].kind, 'status-mismatch');
+  assert.match(v[0].detail, /ticket file says "In Review", board section says "In Progress"/);
+});
+
+test('agreeing statuses produce no mismatch', () => {
+  const board = new Map([['LUM-0001', 'In Progress']]);
+  assert.deepEqual(run([ticket({ status: 'In Progress' })], board), []);
+});
+
+test('a ticket absent from the board is still checked on its own status', () => {
+  assert.equal(run([ticket({ status: 'Done' })], new Map()).length, 1);
+});
+
+test('parseStatusBoard maps each ticket to the section it sits under', () => {
+  const board = parseStatusBoard(`# Board
+
+## Done
+
+| Ticket | Title |
+| --- | --- |
+| [LUM-0010](./tickets/cloud/LUM-0010-x.md) | X |
+
+## In Progress
+
+| [LUM-0011](./tickets/cloud/LUM-0011-y.md) | Y |
+`);
+  assert.equal(board.get('LUM-0010'), 'Done');
+  assert.equal(board.get('LUM-0011'), 'In Progress');
+});
+
+test('a ticket cited in another row’s notes does not get moved', () => {
+  // Notes routinely say "supersedes LUM-0011"; that must not relocate LUM-0011.
+  const board = parseStatusBoard(`## In Progress
+
+| [LUM-0011](./t/a.md) | Y |
+
+## Done
+
+| [LUM-0012](./t/b.md) | Z | supersedes [LUM-0011](./t/a.md) |
+`);
+  assert.equal(board.get('LUM-0011'), 'In Progress');
+  assert.equal(board.get('LUM-0012'), 'Done');
+});
+
+test('parseTicketFile reads Status and Landed with trailing whitespace', () => {
+  const parsed = parseTicketFile(
+    '# LUM-0042 — thing\n\n**Status:** Done   \n**Landed:** 8008560 (main)  \n'
+  );
+  assert.equal(parsed.status, 'Done');
+  assert.deepEqual(parsed.landedShas, ['8008560']);
+});
+
+test('a ticket file with no id is skipped rather than crashing', () => {
+  assert.deepEqual(run([ticket({ id: null })]), []);
+});
+
+test('violation keys are stable so the baseline ratchet can match them', () => {
+  const a = run([ticket()])[0].key;
+  const b = run([ticket()])[0].key;
+  assert.equal(a, b);
+  assert.equal(a, 'LUM-0001:missing-landed');
+});

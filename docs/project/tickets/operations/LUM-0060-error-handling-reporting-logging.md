@@ -1,6 +1,7 @@
 # LUM-0060 — Error handling, safe error reporting, and structured logging (app + dashboard + landing)
 
 **Status:** In Review
+**Landed:** 436175c, c50d4b8, cc2e78a (main)
 **Track:** operations
 **Priority:** P0
 **Owner:** Unassigned

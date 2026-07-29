@@ -61,24 +61,52 @@ code with another, decide/verify with another. Pick proactively and silently; on
 surface the choice if it changes cost/scope or is owner-gated. This is a standing rule,
 not a per-request instruction.
 
-Phase → skill (reach for these automatically):
-- **Product / scope / strategy** → /office-hours, /plan-ceo-review, product-skills:product-strategist.
-- **Architecture / system design** → /plan-eng-review, engineering-skills:senior-architect,
-  engineering-advanced-skills:{database-schema-designer, migration-architect, rag-architect}.
+Phase → skill (reach for these automatically). **Every name below is verified to
+resolve** — the previous list carried five stale namespaced names
+(`product-skills:`, `ra-qm-skills:`, `pm-skills:`, `marketing-skills:`) that do not
+exist and silently no-op'd:
+- **Product / scope / strategy** → /office-hours, /plan-ceo-review, `cpo-advisor`,
+  `ceo-advisor`, product-management:product-brainstorming.
+- **Architecture / system design** → /plan-eng-review, `senior-architect`,
+  `database-schema-designer`, `migration-architect`, `rag-architect`.
 - **Design / UI / UX** → ui-ux-pro-max (auto-triggered), /design-consultation, /design-review.
-- **Security / crypto / biometric / auth** → /cso, engineering-skills:senior-security,
-  ra-qm-skills:{gdpr-dsgvo-expert, soc2-compliance} BEFORE committing the design.
-- **ML / speech / eval** (vendor bakeoff, embeddings, DER) → engineering-skills:senior-ml-engineer,
-  senior-data-engineer.
-- **Economics / pricing / margin** → finance-skills:{financial-analyst, saas-metrics-coach},
-  marketing-skills:pricing-strategy; run margin side-effects through packages/billing-core.
-- **Backend / API / vendor integration** → engineering-skills:senior-backend, stripe-integration-expert.
-- **Observability / logging / error handling** → engineering-advanced-skills:observability-designer + senior-security.
-- **PM / tickets / board** → pm-skills:{senior-pm, jira-expert}; keep issues self-contained + labeled.
-- **Coding** → apply tdd-guide + code-reviewer discipline; **verify** with /review + /qa before /ship.
+- **Security / crypto / biometric / auth** → /cso, `senior-security`, `ciso-advisor`,
+  `gdpr-audit-prep`, `soc2-audit-prep` BEFORE committing the design.
+- **ML / speech / eval** (vendor bakeoff, embeddings, DER) → `senior-ml-engineer`,
+  `senior-data-engineer`.
+- **Economics / pricing / margin** → `financial-analyst`, `saas-metrics-coach`,
+  `pricing-strategist`; run margin side-effects through packages/billing-core.
+- **Backend / API / vendor integration** → `senior-backend`, `stripe-integration-expert`.
+- **Observability / logging / error handling** → `observability-designer` + `senior-security`.
+- **PM / tickets / board** → product-management:write-spec, `ecc:jira`; keep issues
+  self-contained + labeled.
+- **Coding** → apply `tdd-guide` + `code-reviewer` discipline; **verify** with /review + /qa before /ship.
 - **Decisions** → log durable ones with `gstack-decision-log`; reverse with `--supersede`.
 - **Research first** → WebFetch/WebSearch or a research agent before building anything unfamiliar
   (vendor APIs, best practices) — never guess an external contract.
+
+## Project agents (`.claude/agents/`)
+
+For multi-discipline work, enter through the orchestrator rather than fanning out
+by hand — it owns the decision and the done-gate:
+
+- **`product-owner-orchestrator`** — CEO/product owner. Entry point for any request
+  spanning engineering + security + UX + QA, or any "keep working until perfect" round.
+  Decides, delegates, gates. Escalates only cost/billing/credentials/legal/destructive.
+- **`staff-engineer`** — cross-layer root cause; also the adversarial verifier that
+  tries to refute other agents' findings.
+- **`realtime-audio-engineer`** — capture to committed line. Latency, stalls, dead
+  sessions, grant resolution.
+- **`speaker-identity-engineer`** — clustering, voiceprint matching, Unknown Speaker,
+  attribution measurement.
+- **`security-privacy-auditor`** — vendor retention, biometric/voice data, auth
+  boundaries, and whether a privacy claim is actually true.
+- **`qa-live-tester`** — runs the real app, reproduces defects as a user, screenshots.
+- **`ux-reviewer`** — live-transcript readability, error/empty states, WCAG contrast.
+
+Standing constraint for every delegated worker: **no git state-changing commands**
+(`stash`/`checkout`/`reset`/`commit`/`clean`). The worktree carries in-progress work
+across many files; a subagent once popped the owner's stash and caused a conflict.
 
 Standard loop stays: /office-hours → /autoplan → implement (specialist skills inform the build)
 → /review → /qa → /ship → /retro; /investigate for bugs. If a skill fits and isn't used, that's a miss.

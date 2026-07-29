@@ -561,3 +561,243 @@ Measured evidence:
 The pass closes the concrete tail-loss and unbounded-stop defects. The ticket
 remains In Progress because stable Soniox finals are still slower than
 Speechmatics and the required long noisy/overlap soak has not run.
+
+## Update 2026-07-26 — 180-second completion timeout reproduced
+
+A fresh sample-clock probe replayed the exact 270.24-second natural meeting
+source for a bounded 180-second speaker-correlation lane. Soniox returned the
+complete target transcript region, four session-local speaker labels, and
+usable progress evidence, but never produced a successful terminal completion;
+the runner ended with `request_timeout` rather than `finished:true`. This is a
+recurrence of this ticket's existing completion/finality defect, not a new
+speaker-quality ticket.
+
+The rebuilt native direct path on the same source continued to deliver stable
+finals, but commit-side arrival lag was typically 2–5.5 seconds while local
+caption lag matched it. That again localizes the steady deficit upstream of
+the acoustic worker. Retain the current manual-finalization/stop barrier and
+do not weaken the separate speaker-convergence gate to compensate.
+
+## Update 2026-07-26 — exact-control EOS recurrence separated from lexical evidence
+
+The LUM-0130 reliability probe reproduced the terminal split on the exact
+20.055-second / 49-word control. Ordinary EOS processed 20.04 seconds and
+emitted 83 final token-confidence values, then returned `request_timeout`;
+terminal text available before the error scored WER 0.0816 / CER 0.0644.
+
+The manual-finalize → `<fin>` acknowledgement lane passed at 20.358 seconds
+with full 20.16/20.16-second final/total processed coverage, 90 final scores,
+and 0 WER/CER. GitHub #129 was updated; no duplicate ticket was created. This
+is direct evidence that lexical score, audio coverage, and completion health
+must remain separate dimensions.
+
+## Update 2026-07-26 — relay completion aligned with verified `<fin>` barrier
+
+A fresh exact-control probe received `<fin>` plus full 20.16/20.16-second
+provider cursors, then reproduced `request_timeout` only after sending an
+additional empty EOS. The same fresh fixture using finalize → `<fin>` → close
+passed at 20.347 seconds (WER 0.0408, CER 0.0086).
+
+The fallback API relay previously used the failing empty-EOS behavior. It now
+sends the documented manual-finalize control, treats either `<fin>` or
+`finished:true` as the terminal barrier, emits one normalized `complete` frame
+with the last progress snapshot, and closes without a redundant EOS. The
+desktop retains provider cursors, dropped-audio duration, terminal error codes,
+and incomplete timeout/close states in transcript stream evidence. Direct
+Soniox was already using the verified barrier.
+
+## 2026-07-28 — Same defect, still live, and worse. Measured on a real meeting.
+
+Owner report after a real meeting: *"Live transcription still got a lot delay —
+more than 1 minute delay."* He understated it.
+
+**Measured end-to-end (speech-end → committed), all segments, real user data:**
+
+| Meeting | median | p90 | max |
+| --- | ---: | ---: | ---: |
+| AI Assistant Demo Review (37.2 min, 1002 segs) | **74.6 s** | 145.1 s | **167.2 s** |
+| Sentrana 07/28 (19.8 min, 459 segs) | 0.87 s | 4.96 s | 5.61 s |
+
+The title of this ticket ("spikes to 8-9s") is now an order of magnitude out of
+date. The 2026-07-14 entry recorded 53.3–64.3 s behind; today's median is 74.6 s.
+
+**Verdict: genuine end-to-end latency (a).** Not stall-then-flood, not a render
+artifact. Ruled out with evidence: not silence (consecutive committed segments
+are audio-*adjacent*, median gap 0.18–0.36 s, yet wall-separated by 11–58 s; the
+worst pair is audio 959.5→959.5 s delivered 57.9 s apart); not a flood (segments
+kept arriving at 1.85 s median spacing, and the best sustained recovery drains
+only **1.16× realtime**, so the 167 s peak needs 17.3 minutes of continuous
+speech to clear — which is why it never recovered); not the UI (all 7 components
+audited, no debounce, virtualizer force-includes the newest row during live
+capture, worst case ~32 ms); not reconnect (0 out-of-order arrivals across 1002
+segments, 0 reconnect lines); not the mixer or mute (WAV writer and uplink ring
+are fed independently).
+
+### Root cause — the ring is unbounded, and the gauge cannot see it
+
+1. **Unbounded lossless uplink ring.** `AudioRingBuffer.samples: Mutex<Vec<i16>>`
+   (`audio/buffer.rs:10`); `push` extends with **no cap and no eviction**
+   (`buffer.rs:49-54`). The only shed path is `skip_to_live`
+   (`buffer.rs:98-106`), called at `soniox.rs:446-462` **only when the flag is
+   on**. Default is `false` (`settings.rs:789-791`). `max_ring_seconds = 2.0`
+   **caps nothing** — it is only a log threshold inside the disabled branch
+   (`soniox.rs:463-468`), which is why the logs read "backlog: 35.00s retained"
+   with no bound. Peak retained measured: **149.92 s**.
+2. **The `arrival lag` gauge is structurally blind to cause 1 — and this is why
+   this ticket kept concluding "vendor finalization".** The tap is fed at *drain*
+   (`buffer.rs:19-24, 43-47, 66-79`), so `tap − final.end_ms`
+   (`live_transcript_buffer.rs:691-694`) cannot see the ring at all. At +1080 s it
+   logged 4.8–9.0 s while the true delay was ~155 s. The instrument only ever saw
+   link 2. Every prior diagnosis on this ticket was made with a blind gauge.
+3. **Soniox finalization backlog** — 63.3% of total delay. `soniox.rs:661-673`
+   already captures `final_audio_proc_ms`/`total_audio_proc_ms`, but only as a
+   running max, never used to trigger recovery — which this ticket explicitly
+   asked for.
+4. **The send loop blocks in `ws_tx.send().await`.** The warning at
+   `soniox.rs:463-468` is not rate-limited, yet only 58 fired in 37 min while the
+   backlog was routinely >2 s — the loop was not iterating. Speechmatics caps
+   per-wake sends (`UPLINK_FLUSH_BATCHES = 2`, `speechmatics.rs:85, 775`); Soniox
+   has no equivalent (`soniox.rs:470-479`).
+5. **Stop-path ordering race.** `receive_loop` arms its 15 s `FINAL_DRAIN_MS`
+   deadline the instant stop flips (`soniox.rs:606-613`) while `flush_and_finalize`
+   (`soniox.rs:501-522`, no timeout) is still pushing the ring. With a large
+   backlog the receiver gives up before `{"type":"finalize"}` is sent. Cost here:
+   **56.5 s of tail audio permanently lost.**
+6. `should_flush_final_run` gates on audio duration, not wall time
+   (`soniox.rs:556-558`).
+
+### Proposed fixes
+
+- **Bound the ring regardless of the flag** — shed oldest past a cap via the
+  existing `record_dropped_audio` so the loss is typed and honest. **This
+  ticket's stated blocker does not apply:** the WAV writer (`mixer.rs:427-434`)
+  is fed independently of `output_ring` (`mixer.rs:436`), so shedding uplink
+  backlog **cannot gap the recording**. The speaker-identity objection was
+  already engineered away by LUM-0063 (tap fed on drain).
+- **Fix the gauge** (`live_transcript_buffer.rs:691-703`) to report true E2E. Cheap,
+  and it unblocks every future diagnosis on this ticket.
+- Use the progress fields already captured to send the mid-session `finalize`
+  control — `finalize_control_text()` already exists at `soniox.rs:330-332`.
+- Scale `FINAL_DRAIN_MS` (`soniox.rs:68`) to the outstanding deficit and start the
+  deadline *after* the flush completes.
+
+### Conventions and limits
+
+t0 = `meeting.started_at` vs self-calibrating `min(created_at − end_ms)` differ by
++0.79 s / +0.77 s across two independent sessions, so convention choice moves
+every number by <0.8 s. Keying on speech *start* rather than *end* adds ~1.9 s.
+The log source is censored at 2.0 s (`ARRIVAL_LAG_WARN_MS`,
+`live_transcript_buffer.rs:35`), which is why Sentrana's log median (4.90 s)
+differs from its document median (0.87 s) — only 23.5% of its segments cleared the
+threshold. For the Demo meeting 96.7% cleared it and the two independent sources
+agree to 0.07 s (75.8 vs 74.6 median; 167.30 vs 167.23 max).
+
+**Not measurable offline:** send→partial and partial→final are not recorded
+anywhere — no partial timestamps are persisted or logged. Settling them needs a
+wall-clock stamp at socket-receive per Soniox message paired with the token's
+audio `end_ms`. Also unmeasurable: why Soniox stopped consuming.
+
+**Board correction:** `status-board.md:240` lists this as In Progress, not In
+Review.
+
+---
+
+## 2026-07-29 (session 5) — the two missing instruments now exist
+
+### 1. The byte counter at the socket write — B3, previously "root cause remains unmeasured"
+
+`live_common.rs::UplinkDrainMeter` no longer has a single `record_send`. It has
+`record_feed(bytes, audio_ms, blocked)` and `record_flush(blocked)`, and the
+**wire clock advances only after `Sink::flush` returns Ok** — i.e. once the bytes
+really are in the kernel socket buffer. A pended write therefore leaves the wire
+clock stationary instead of optimistically advanced.
+
+Two new persisted fields on `TranscriptStreamEvidence`:
+`uplink_wire_audio_ms`, `uplink_wire_bytes`.
+
+`sent_audio_ms` (the tap clock, advanced when a chunk leaves the ring) minus
+`uplink_wire_audio_ms` is **exactly** the audio the uplink took from the ring and
+never delivered. That is the discrimination this ticket has needed since
+2026-07-28: "the send loop never read from the ring" vs "the send loop read from
+the ring and the socket refused the bytes". It is now in the durable transcript
+document, so the next real failure is attributable without the rotated desktop
+log.
+
+`live_common.rs:269 audio_ms_sent is never used` — the abandoned instrument
+session 4 flagged as a load-bearing dead-code warning — is now read by
+production. The warning is gone because the instrument is wired, not because it
+was deleted.
+
+Verified at native-replay tier under a real wedged socket
+(`transcription/stop_wedge_injector.rs`): tap clock 26,000 ms vs wire clock
+25,000 ms / 800,000 bytes — 1.00 s taken from the ring and never accepted.
+
+Applied to `soniox.rs` and `relay.rs`. **Not** applied to `speechmatics.rs`,
+which predates `live_common` and keeps its own copy of the send loop.
+
+### 2. An uncensored latency distribution — the log gauge could never produce a median
+
+`ARRIVAL_LAG_WARN_MS = 2_000` gates the `[live-final]` log, so a session whose
+true median is 0.4 s and one whose true median is 1.9 s emit **byte-identical**
+logs. `LiveTranscriptBuffer` now records every commit-latency observation
+(bounded reservoir, `MAX_LATENCY_SAMPLES = 20_000`) and
+`commit_latency_distribution()` reports nearest-rank p50/p90/p99/max plus the
+uplink share, with `n` always beside them. The percentiles are folded into
+`stream_evidence_snapshot()`, so they persist per meeting:
+`final_arrival_p50_ms`, `final_arrival_p90_ms`, `final_arrival_p99_ms`,
+`final_arrival_samples`, `uplink_backlog_p50_ms`.
+
+First measurement, native replay of the owner's **real 37-minute meeting audio**
+at its native 48 kHz through the real ring / resampler / socket / commit path
+(`transcription/latency_replay.rs`, mock vendor consuming at 1.00× realtime —
+so link 3 is a control, not a Soniox measurement):
+
+```
+first 60 s:  n=60  p50=820ms  p90=1380ms  p99=1560ms  max=1560ms
+             uplink p50=40ms | peak backlog 100ms
+             tap 60,000ms vs wire 59,900ms | dropped 0.00s | state complete
+```
+
+**Every one of those 60 samples is below the 2 s log floor**, so the shipped
+instrumentation would have emitted *zero* `[live-final]` lines for this run and
+reported nothing at all. That is the concrete demonstration that the previous
+"n=6, median 5.0 s" figure is a property of the gate, not of the system.
+
+### Conventions and limits (unchanged rules, applied)
+
+- The mock vendor is a control. Nothing here measures Soniox's own finalization.
+- `transcript_segment` rows are bulk-written at Stop, so `created_at` still
+  cannot be used for live latency. The distribution is read from the live buffer
+  in-process.
+- Percentiles are nearest-rank, never interpolated, so every reported value is a
+  delay some line actually experienced.
+
+### Full 15-minute distribution (added after the first 60 s sample above)
+
+Same replay, mock vendor given headroom (`consume_rate = 1.50×`) so the vendor is
+never the bottleneck:
+
+```
+source                 a6ee2513-demo-review.wav (48000 Hz, 900.0s fed)
+committed lines        900
+end-to-end latency     n=900  p50=60ms  p90=60ms  p99=60ms  max=60ms
+uplink share           p50=60ms | peak backlog 100ms
+tap clock              900,000ms | wire clock 900,000ms / 28,800,000 bytes
+dropped                0.00s   signals []   state complete
+```
+
+Tap and wire agree **exactly**, and 28,800,000 B = 900 s × 16 kHz × 2 B to the
+byte. Over 15 minutes of sustained real 48 kHz audio the local uplink neither
+fell behind the ring nor left anything unwritten, and every one of the 900
+samples is below the 2 s log gate — so the shipped instrumentation would have
+printed nothing for this run.
+
+**Do not quote 60 ms as user-visible caption latency.** It is Lumen's own
+contribution; the vendor term sits on top and is not measured here.
+
+**Retracted before it could be quoted:** a companion run at `consume_rate = 1.00`
+showed latency growing linearly (p50 820 → 2480 ms over four minutes). That is
+the mock vendor's own ≈2%-under-realtime pacing deficit, not a Lumen behaviour —
+`tap == wire == wall clock` throughout, so the number is by definition the mock's
+lag. It is a harness constant read as a measurement, the same class of error as
+the retracted "20 clusters for 4 speakers".

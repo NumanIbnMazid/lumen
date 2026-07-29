@@ -6,7 +6,15 @@
 **Owner:** Unassigned  
 **Created:** YYYY-MM-DD  
 **Updated:** YYYY-MM-DD  
+**Landed:** <commit SHA(s), or leave empty until the work is merged>  
 **Related:** <brief/audit/plan links>
+
+<!-- **Landed** is required (LUM-0147) before this ticket may be set to In Review or
+     Done, and `pnpm tickets:check` enforces it: the SHA must exist and be an ancestor
+     of `main`. A test count with no commit is unfalsifiable — LUM-0138 sat at In Review
+     with every criterion checked and its code never committed, and the owner then hit
+     that exact bug in a real meeting. If the work is not merged, the honest status is
+     In Progress. -->
 
 ## Problem
 
