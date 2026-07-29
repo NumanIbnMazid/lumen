@@ -660,7 +660,8 @@ function LiveRow({ onClick }: { onClick: () => void }) {
   );
 }
 
-function SessionCard({
+// Exported for LUM-0152's status-pill regression test; not used outside this module.
+export function SessionCard({
   session,
   isActive,
   hasSyncConflict,
@@ -718,6 +719,18 @@ function SessionCard({
     <span className="lumen-pill lumen-pill-live px-2 py-0.5 text-[10px]">Live</span>
   ) : session.status === 'interrupted' ? (
     <span className="lumen-pill lumen-pill-warn px-2 py-0.5 text-[10px]">Interrupted</span>
+  ) : session.status === 'done' && session.segmentCount === 0 ? (
+    // LUM-0152: `Done` on a session that captured nothing is the list lying by
+    // omission — the user cannot tell which recordings failed without opening
+    // every one. The audio is usually still recoverable, so this is "needs a
+    // transcript", not "broken". `segmentCount` is `COUNT(transcript_segment.id)`,
+    // so a successful recovery moves the row back to `Done` on its own.
+    <span
+      className="lumen-pill lumen-pill-warn px-2 py-0.5 text-[10px]"
+      title="This session has no transcript. Open it to transcribe from the saved audio."
+    >
+      No transcript
+    </span>
   ) : session.status === 'done' ? (
     <span className="lumen-pill lumen-pill-success px-2 py-0.5 text-[10px]">Done</span>
   ) : (

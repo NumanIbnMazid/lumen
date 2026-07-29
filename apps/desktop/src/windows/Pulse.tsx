@@ -5,13 +5,15 @@ import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
+import { PulseCaptureProgress } from '../components/PulseCaptureProgress.js';
 import { vendorLabel } from '../components/VendorIndicator.js';
 import { useCloudEntitlements } from '../hooks/useCloudEntitlements.js';
 import { useRecording, useRecordingStable } from '../hooks/useRecording.js';
 import { useSettings } from '../hooks/useSettings.js';
 import { useTranscriptFinals } from '../hooks/useTranscript.js';
+import { CAPTURE_AUDIBLE_LEVEL } from '../lib/captureProgress.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
-import { resolvePulseMeetingId } from '../lib/pulseMeetingIdentity.js';
+import { resolvePulseMeetingId, shouldResetPulseDisclosure } from '../lib/pulseMeetingIdentity.js';
 import {
   TRANSCRIPTION_LANGUAGE_AUTO_HINT,
   TRANSCRIPTION_LANGUAGE_OPTIONS,
@@ -102,8 +104,17 @@ export function Pulse() {
   const [showTranscript, setShowTranscript] = useState(false);
   /** Full header / waveform / capture summary vs compact (transport + system-audio only). */
   const [showRecordingChrome, setShowRecordingChrome] = useState(false);
+  /**
+   * Sticky "we have picked up audio at least once this session" latch (LUM-0134).
+   * `audioLevel` is instantaneous and falls to ~0 between words, so the collapsed
+   * capture strip must not key its copy on it directly or it flaps per syllable.
+   */
+  const [heardAudio, setHeardAudio] = useState(false);
   const hasSeenActiveRef = useRef(false);
   const shellRef = useRef<HTMLDivElement>(null);
+  // Latest disclosure reset, held in a ref because the `pulse-set-meeting-id`
+  // listener is registered once and must not close over a stale callback.
+  const resetDisclosureRef = useRef<(() => void) | null>(null);
 
   // Pulse is preloaded hidden at app startup with no meetingId, then the main
   // process emits `pulse-set-meeting-id` when a recording actually starts so
@@ -114,6 +125,8 @@ export function Pulse() {
     []
   );
   const [eventMeetingId, setEventMeetingId] = useState<string | null>(initialMeetingId);
+  /** Session this shell was last bound to, so a rebind is detectable outside render. */
+  const boundMeetingIdRef = useRef<string | null>(initialMeetingId);
   /** The event is a fast hint; the recording singleton is authoritative once populated. */
   const meetingId = resolvePulseMeetingId(recordingMeetingId, eventMeetingId);
 
@@ -128,7 +141,9 @@ export function Pulse() {
 
   // Keep the shared transcript store subscribed while the panel is collapsed so
   // finals accumulate and event listeners stay attached (finals-only — no partial re-renders).
-  useTranscriptFinals(meetingId, { isActive: Boolean(meetingId) });
+  // The count also feeds the collapsed capture strip; partials stay out of this
+  // shell on purpose (they re-render at 3–10 Hz on the audio-capture thread).
+  const finalSegments = useTranscriptFinals(meetingId, { isActive: Boolean(meetingId) });
 
   // Recover if `pulse-set-meeting-id` was emitted before this webview subscribed.
   useEffect(() => {
@@ -159,12 +174,25 @@ export function Pulse() {
     listen<string>('pulse-set-meeting-id', ({ payload }) => {
       if (cancelled) return;
       const next = (payload ?? '').trim() || null;
+      // LUM-0134: this shell is built once and only hidden, so the disclosure
+      // state would otherwise be scoped to the app launch rather than the
+      // recording — one native run opened with the transcript panel expanded
+      // while the next two opened collapsed. Return both disclosures to their
+      // documented defaults, and let `resizeThen` take the OS window height back
+      // with them, whenever a genuinely different session binds. The comparison
+      // uses a ref rather than the state updater: updaters must stay pure, and
+      // React may invoke them more than once.
+      if (shouldResetPulseDisclosure(boundMeetingIdRef.current, next)) {
+        resetDisclosureRef.current?.();
+      }
+      boundMeetingIdRef.current = next;
       setEventMeetingId((prev) => (prev === next ? prev : next));
       // A new session starting on the preloaded shell: clear the "we have
       // seen an active recording" latch so the stop-cleanup effect does not
       // immediately hide this window.
       hasSeenActiveRef.current = false;
       setMuted(false);
+      setHeardAudio(false);
     }).then((fn) => {
       if (cancelled) fn();
       else unlisten = fn;
@@ -330,6 +358,23 @@ export function Pulse() {
     [applyPulseSize]
   );
 
+  // Keep the session-rebind reset pointing at the current `resizeThen` closure.
+  useEffect(() => {
+    resetDisclosureRef.current = () => {
+      void resizeThen({ showRecordingChrome: false, showTranscript: false }, () => {
+        setShowRecordingChrome(false);
+        setShowTranscript(false);
+      });
+    };
+  }, [resizeThen]);
+
+  // Latch the first audible frame of the session. One state flip, then the
+  // effect is inert — the guard keeps the ~10 Hz heartbeat from re-rendering.
+  useEffect(() => {
+    if (heardAudio || status !== 'recording') return;
+    if (audioLevel >= CAPTURE_AUDIBLE_LEVEL) setHeardAudio(true);
+  }, [heardAudio, status, audioLevel]);
+
   // Accumulate waveform history
   useEffect(() => {
     setBars((prev) => {
@@ -350,6 +395,7 @@ export function Pulse() {
       // This webview is reused. Never let the next recording briefly bind to
       // the previous meeting and inherit its sticky Speaker N order.
       setEventMeetingId(null);
+      setHeardAudio(false);
       void invoke<void>('hide_pulse_window').catch(() => {});
     }
   }, [status]);
@@ -496,6 +542,25 @@ export function Pulse() {
             />
           </div>
         </div>
+
+        {/*
+          LUM-0134 — capture progress without expanding anything. Collapsed only:
+          the expanded panel already renders the same `Listening…` placeholder, and
+          the 28px strip has to stay inside `PULSE_COLLAPSED_FLOOR_COMPACT_H`
+          (71px HUD + 28px + 33px disclosure = 132px). Suppressed while a plan
+          notice is up — that banner already explains why captions will not
+          arrive, and promising them alongside it would contradict it.
+          `elapsedMs` is quantised to whole seconds so the memoised leaf renders
+          ~1 Hz instead of tracking the heartbeat.
+        */}
+        {!showTranscript && !transcriptPlanNotice ? (
+          <PulseCaptureProgress
+            status={status}
+            elapsedMs={Math.floor(elapsedMs / 1000) * 1000}
+            captionCount={finalSegments.length}
+            heardAudio={heardAudio}
+          />
+        ) : null}
 
         {showRecordingChrome ? (
           <div className="shrink-0">

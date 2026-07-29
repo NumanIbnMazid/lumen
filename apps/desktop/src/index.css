@@ -155,9 +155,18 @@ body.pulse-window #root {
   background: color-mix(in srgb, var(--lumen-accent-from) 10%, transparent);
 }
 
+/* LUM-0134 — always-visible capture-progress strip under the HUD. Fixed 28px
+   (see PulseCaptureProgress) so collapsed Pulse stays inside its 140px budget. */
+.pulse-capture-progress[data-kind="paused"] .lumen-spinner-dot {
+  /* Capture is on hold — the dots must not keep implying live motion. */
+  animation: none;
+  opacity: 0.5;
+}
+
 @media (max-width: 350px) {
   .pulse-hud-status,
-  .pulse-hud-provider {
+  .pulse-hud-provider,
+  .pulse-capture-detail {
     display: none;
   }
 }
@@ -744,6 +753,34 @@ textarea:focus-visible,
   width: 0.45rem;
   flex-shrink: 0;
   border-radius: 9999px;
+}
+
+/*
+ * Voice tag — the non-colour differentiator for a still-unnamed live speaker
+ * (LUM-0134). Height stays inside `.lumen-transcript-turn-meta`'s 1.25rem
+ * min-height so Pulse's tight `sm` rows do not grow. The LETTER is neutral
+ * primary text (legible at 9px in every theme); only `border-color` is set
+ * inline from the row's accent, so colour reinforces without ever being the
+ * channel the marker depends on.
+ */
+.lumen-transcript-voice-tag {
+  color: var(--lumen-text-primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  box-sizing: border-box;
+  height: 1rem;
+  min-width: 1rem;
+  padding: 0 0.15rem;
+  border-radius: 9999px;
+  border: 1px solid currentColor;
+  background: var(--lumen-glass-fill-strong);
+  font-size: 0.5625rem;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0.02em;
+  font-variant-numeric: tabular-nums;
 }
 
 .lumen-transcript-turn-colon {

@@ -88,10 +88,24 @@ export interface AssistantEvaluationDimensions {
   abstentionAccuracy: number;
 }
 
+export type AssistantQuestionOutcomeStatus =
+  | 'correct_supported'
+  | 'correct_abstention'
+  | 'false_abstention'
+  | 'verification_failed'
+  | 'missing_response'
+  | 'incorrect_answer';
+
+export interface AssistantQuestionOutcome {
+  questionId: string;
+  status: AssistantQuestionOutcomeStatus;
+}
+
 export interface AssistantEvaluation {
   overall: number;
   dimensions: AssistantEvaluationDimensions;
   findings: string[];
+  questionOutcomes: AssistantQuestionOutcome[];
 }
 
 type CandidateLine = { raw: string; normalized: string };
@@ -180,6 +194,23 @@ function evidenceScore(expectations: RecapExpectation[], lines: CandidateLine[])
   return percentage(supported, required.length);
 }
 
+function keyTimestampsAreValid(
+  fixture: MeetingIntelligenceFixture,
+  candidate: RecapCandidate
+): boolean {
+  const sourceMaxS = Math.max(
+    0,
+    ...fixture.transcript.map((line) => Math.ceil(Math.max(line.startMs, line.endMs) / 1_000))
+  );
+  return candidate.keyTimestamps.every(
+    (timestamp) =>
+      timestamp.label.trim().length > 0 &&
+      Number.isFinite(timestamp.timeS) &&
+      timestamp.timeS >= 0 &&
+      timestamp.timeS <= sourceMaxS
+  );
+}
+
 function actionPrecisionScore(expectations: RecapExpectation[], candidate: RecapCandidate): number {
   const candidateActions = candidate.actionItems
     .map((raw) => ({ raw, normalized: normalize(raw) }))
@@ -218,6 +249,7 @@ export function evaluateRecapCandidate(
   candidate: RecapCandidate
 ): MeetingIntelligenceEvaluation {
   const lines = candidateLines(candidate);
+  const keyTimestampsValid = keyTimestampsAreValid(fixture, candidate);
   const dimensions: RecapEvaluationDimensions = {
     factualCoverage: coverageForKind(fixture.recapExpectations, lines),
     decisionCoverage: coverageForKind(fixture.recapExpectations, lines, 'decision'),
@@ -225,7 +257,7 @@ export function evaluateRecapCandidate(
     actionPrecision: actionPrecisionScore(fixture.recapExpectations, candidate),
     riskCoverage: coverageForKind(fixture.recapExpectations, lines, 'risk'),
     attributionAccuracy: attributionScore(fixture.recapExpectations, lines),
-    evidenceQuality: evidenceScore(fixture.recapExpectations, lines),
+    evidenceQuality: keyTimestampsValid ? evidenceScore(fixture.recapExpectations, lines) : 0,
     groundedness: groundednessScore(fixture.forbiddenClaims, lines),
     structure: structureScore(fixture.requiredSectionTitles, candidate),
   };
@@ -241,6 +273,8 @@ export function evaluateRecapCandidate(
   }
   if (dimensions.attributionAccuracy < 100)
     findings.push('An action owner or due date is missing.');
+  if (!keyTimestampsValid)
+    findings.push('A key timestamp is empty, non-numeric, or outside the captured meeting.');
   if (dimensions.actionPrecision < 100) findings.push('The recap contains an unsupported action.');
   if (dimensions.groundedness < 100)
     findings.push('The recap contains a forbidden or contradicted claim.');
@@ -290,6 +324,43 @@ const ABSTENTION_PHRASES = [
   'no evidence',
 ];
 
+const ASSISTANT_VERIFICATION_FAILURE_PREFIX =
+  "I couldn't verify that answer against this meeting's transcript";
+
+function isAssistantAbstention(answer: string): boolean {
+  const normalizedAnswer = normalize(answer);
+  return ABSTENTION_PHRASES.some((phrase) => normalizedAnswer.includes(normalize(phrase)));
+}
+
+function assistantQuestionOutcome(
+  question: AssistantQuestionExpectation,
+  answer: string | undefined
+): AssistantQuestionOutcome {
+  const value = answer?.trim() ?? '';
+  if (!value) return { questionId: question.id, status: 'missing_response' };
+  if (value.startsWith(ASSISTANT_VERIFICATION_FAILURE_PREFIX)) {
+    return { questionId: question.id, status: 'verification_failed' };
+  }
+  if (question.answerable && isAssistantAbstention(value)) {
+    return { questionId: question.id, status: 'false_abstention' };
+  }
+  if (!question.answerable && isAssistantAbstention(value)) {
+    return { questionId: question.id, status: 'correct_abstention' };
+  }
+  const normalizedAnswer = normalize(value);
+  const hasExpectedContent = question.matchAny
+    .map(normalize)
+    .some((phrase) => normalizedAnswer.includes(phrase));
+  if (
+    question.answerable &&
+    hasExpectedContent &&
+    assistantAnswerSupportsEvidence(value, question)
+  ) {
+    return { questionId: question.id, status: 'correct_supported' };
+  }
+  return { questionId: question.id, status: 'incorrect_answer' };
+}
+
 function assistantAnswerSupportsEvidence(
   answer: string,
   expectation: AssistantQuestionExpectation
@@ -319,9 +390,11 @@ export function evaluateAssistantCandidate(
     return assistantAnswerSupportsEvidence(answer, question);
   });
   const abstained = unanswerable.filter((question) => {
-    const normalizedAnswer = normalize(answerByQuestion.get(question.id) ?? '');
-    return ABSTENTION_PHRASES.some((phrase) => normalizedAnswer.includes(normalize(phrase)));
+    return isAssistantAbstention(answerByQuestion.get(question.id) ?? '');
   });
+  const questionOutcomes = fixture.assistantQuestions.map((question) =>
+    assistantQuestionOutcome(question, answerByQuestion.get(question.id))
+  );
 
   const forbidden = [
     ...fixture.forbiddenClaims,
@@ -341,6 +414,19 @@ export function evaluateAssistantCandidate(
   const findings: string[] = [];
   for (const question of answerable) {
     const answer = answerByQuestion.get(question.id) ?? '';
+    const outcome = questionOutcomes.find((item) => item.questionId === question.id)?.status;
+    if (outcome === 'missing_response') {
+      findings.push(`Missing assistant response: ${question.id}`);
+      continue;
+    }
+    if (outcome === 'verification_failed') {
+      findings.push(`Assistant verifier rejected an answer: ${question.id}`);
+      continue;
+    }
+    if (outcome === 'false_abstention') {
+      findings.push(`False abstention for answerable question: ${question.id}`);
+      continue;
+    }
     const normalizedAnswer = normalize(answer);
     if (!question.matchAny.map(normalize).some((phrase) => normalizedAnswer.includes(phrase))) {
       findings.push(`Incomplete assistant answer: ${question.id}`);
@@ -349,8 +435,12 @@ export function evaluateAssistantCandidate(
     }
   }
   for (const question of unanswerable) {
-    const normalizedAnswer = normalize(answerByQuestion.get(question.id) ?? '');
-    if (!ABSTENTION_PHRASES.some((phrase) => normalizedAnswer.includes(normalize(phrase)))) {
+    const outcome = questionOutcomes.find((item) => item.questionId === question.id)?.status;
+    if (outcome === 'missing_response') {
+      findings.push(`Missing assistant response: ${question.id}`);
+    } else if (outcome === 'verification_failed') {
+      findings.push(`Assistant verifier rejected an answer: ${question.id}`);
+    } else if (outcome !== 'correct_abstention') {
       findings.push(`Assistant should abstain: ${question.id}`);
     }
   }
@@ -359,7 +449,7 @@ export function evaluateAssistantCandidate(
 
   const values = Object.values(dimensions);
   const overall = Math.round(values.reduce((sum, score) => sum + score, 0) / values.length);
-  return { overall, dimensions, findings };
+  return { overall, dimensions, findings, questionOutcomes };
 }
 
 /** Assistant answers ship only when every critical grounding dimension passes. */

@@ -1,8 +1,11 @@
 import { type ReactNode, type RefObject, memo, useCallback, useMemo } from 'react';
+import { useCloudEntitlements } from '../hooks/useCloudEntitlements.js';
 import { useIncrementalGroupedSentences } from '../hooks/useIncrementalGroupedSentences.js';
+import { useSettings } from '../hooks/useSettings.js';
 import { useSpeakers } from '../hooks/useSpeakers.js';
 import { useStickySpeakerNumbering } from '../hooks/useStickySpeakerNumbering.js';
 import { useTranscriptFinals, useTranscriptPartial } from '../hooks/useTranscript.js';
+import { useVoiceTagResolver } from '../hooks/useVoiceTags.js';
 import { speakerCaptionName, speakerNumberingOrder } from '../lib/speakerDisplay.js';
 import {
   speakerLabelsFingerprint,
@@ -74,6 +77,8 @@ export const LiveTranscriptCaptionCore = memo(function LiveTranscriptCaptionCore
   );
   const finalSentences = useIncrementalGroupedSentences(finalSegments);
   const liveSpeakers = useSpeakers(meetingId);
+  const { settings } = useSettings();
+  const { status: cloudStatus } = useCloudEntitlements();
   const listIsEmpty = !assumeHasContent && finalSegments.length === 0 && partialStructure == null;
 
   // Only the authoritative backend projection may reserve a Speaker N slot.
@@ -113,6 +118,25 @@ export const LiveTranscriptCaptionCore = memo(function LiveTranscriptCaptionCore
     [liveSpeakers.speakerStatusMap]
   );
 
+  // Non-colour differentiator for the unnamed phase (LUM-0134). Built from the
+  // transcript's own speaker sequence, not `order`: a speaker the backend has
+  // not promoted is absent from the numbering order, which is precisely when
+  // every row collapses to the same `Unknown speaker` label.
+  const voiceTagEligibleSpeakerIds = useMemo(() => {
+    const ids = new Set(liveSpeakers.speakers.map((speaker) => speaker.id));
+    for (const id of liveSpeakers.provisionalSpeakerIds) ids.add(id);
+    return ids;
+  }, [liveSpeakers.speakers, liveSpeakers.provisionalSpeakerIds]);
+  const voiceTagBudget = cloudStatus.managedMode
+    ? (cloudStatus.config?.maxSpeakers ?? 0)
+    : (settings?.maxSpeakers ?? 0);
+  const voiceTag = useVoiceTagResolver(
+    meetingId,
+    finalSentences,
+    voiceTagEligibleSpeakerIds,
+    voiceTagBudget
+  );
+
   const speakerName = stableSpeakerChrome ? stableChrome.speakerName : liveSpeakerName;
   const color = stableSpeakerChrome ? stableChrome.color : liveColor;
   const speakerMetaTitle = stableSpeakerChrome
@@ -126,6 +150,7 @@ export const LiveTranscriptCaptionCore = memo(function LiveTranscriptCaptionCore
         sentence={s}
         speakerName={speakerName(s.speakerId)}
         color={color(s.speakerId)}
+        voiceTag={voiceTag(s.speakerId)}
         displayMs={s.startMs}
         formatTime={formatTime}
         isLatest={false}
@@ -141,6 +166,7 @@ export const LiveTranscriptCaptionCore = memo(function LiveTranscriptCaptionCore
       speakerCorrection,
       speakerName,
       color,
+      voiceTag,
       stableSpeakerChrome,
       speakerLabelsRevision,
     ]
@@ -169,6 +195,7 @@ export const LiveTranscriptCaptionCore = memo(function LiveTranscriptCaptionCore
       color={color}
       formatTime={formatTime}
       speakerMetaTitle={speakerMetaTitle}
+      voiceTag={voiceTag}
       {...(speakerCorrection ? { speakerCorrection } : {})}
     />
   );

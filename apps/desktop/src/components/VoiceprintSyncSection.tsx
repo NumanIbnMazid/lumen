@@ -216,7 +216,14 @@ export function VoiceprintSyncSection() {
     try {
       const next = await invoke<VoiceprintSyncState>('get_voiceprint_sync_state');
       setState(next);
-      if (next?.selfProfileId) setSelectedProfile(next.selfProfileId);
+      // Never pre-select a profile in the opt-in flow (LUM-0149 rule 3).
+      // `withdraw_voiceprint_sync` (sync/voiceprint_wipe.rs:35-53) does NOT
+      // clear `app_meta.self_voice_profile_id`, so the marker outlives a
+      // withdrawal. Adopting it unconditionally would hand a RE-grant a
+      // pre-filled answer to "which voice is you?" — one less deliberate act
+      // in an Art. 9(2)(a) explicit-consent flow. Only an ACTIVE consent may
+      // seed the picker, where it is displaying a live choice, not defaulting.
+      setSelectedProfile(next?.consented && next.selfProfileId ? next.selfProfileId : '');
     } catch {
       setState(null); // section hides when the backend predates the feature
     }
@@ -412,6 +419,19 @@ export function VoiceprintSyncSection() {
               </p>
             )}
           </div>
+          {!state.egressArmed && (
+            // Told BEFORE the affirmative act, not only after. `egressArmed`
+            // is `crypto::voiceprint_key::voiceprint_sync_enabled()` verbatim
+            // (ipc/voiceprint_sync.rs:85) — a build flag, not a server state —
+            // so consenting today records the consent and uploads nothing.
+            // Asking for explicit biometric consent without saying that would
+            // make the disclosure incomplete.
+            <p className="text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
+              <strong>Nothing will upload yet.</strong> Cloud upload is not armed in this build, so
+              turning this on records your consent but sends nothing off this device until the
+              upload path ships. You can turn it off again at any time.
+            </p>
+          )}
           {step === 'copy' ? (
             <div className="flex items-center gap-2">
               <button
@@ -516,9 +536,16 @@ export function VoiceprintSyncSection() {
         </div>
       ) : null}
       {state.pendingWipes > 0 && (
-        <output className="block text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
-          Your cloud-copy deletion is queued and will complete next time this device is online — it
-          is retried until the server confirms.
+        // LUM-0155: a queued erasure means the cloud copy is STILL THERE. This
+        // was muted grey, which read as a routine progress note; an incomplete
+        // erasure after the user asked for deletion is the one state in this
+        // panel that must not be quiet about itself.
+        <output
+          className="block text-xs font-medium"
+          style={{ color: 'var(--lumen-status-warn-text)' }}
+        >
+          Deletion not confirmed yet — your cloud copy has not been erased. It is queued and retried
+          every sync until the server confirms; this device must be online.
         </output>
       )}
     </section>
