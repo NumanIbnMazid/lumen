@@ -6,6 +6,7 @@
 **Owner:** Desktop & AI
 **Created:** 2026-07-26
 **Updated:** 2026-07-26
+**Issue:** #167
 **Related:** LUM-0115; `docs/project/audits/core-feature-all-vendor-hardening-run-2026-07-26.md`
 
 ## Problem

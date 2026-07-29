@@ -5,6 +5,7 @@
 **Priority:** P2
 **Owner:** Unassigned
 **Created:** 2026-07-12
+**Issue:** #214
 **Related:** loopdriver iter 28 live-recording bug-hunt. The two most severe findings (dropped
 `recording-stopped` → stuck "Stopping…", and `start()` re-entrancy → double `start_recording`) were fixed
 in commit `26af841` with tests. These are the residual, lower-severity findings.

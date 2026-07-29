@@ -6,6 +6,7 @@
 **Owner:** Unassigned  
 **Created:** 2026-07-28  
 **Updated:** 2026-07-28  
+**Issue:** #186
 **Related:** LUM-0057, LUM-0073, LUM-0076, LUM-0079, LUM-0089, LUM-0148, LUM-0149, LUM-0150, decision 0002
 
 ## Problem

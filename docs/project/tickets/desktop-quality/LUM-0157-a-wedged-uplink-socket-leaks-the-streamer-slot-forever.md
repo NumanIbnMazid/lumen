@@ -6,6 +6,7 @@
 **Owner:** realtime-audio-engineer
 **Created:** 2026-07-29
 **Updated:** 2026-07-29
+**Issue:** #198
 **Related:** LUM-0090, LUM-0144, LUM-0151
 
 ## Problem

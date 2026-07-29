@@ -1511,3 +1511,246 @@ fields now persist, so the next real occurrence self-diagnoses from the DB alone
 - Never let a subagent run git state-changing commands.
 - Persist findings to disk after EVERY subagent returns — session limits have killed
   agents six times in this effort.
+
+---
+
+# ⏸ CHECKPOINT 2026-07-29 (session 8) — SUPERSEDES the session-7 checkpoint above
+
+## Live state at session start
+`main` = `95b44b8`. HEAD = `cb3637d` on `feat/lum-0119-speaker-harness`, **24 ahead / 0
+behind**. Nothing in this arc has merged, so LUM-0147's ancestor-of-`main` condition is
+still unsatisfied for every ticket in it — **they all stay In Progress.**
+Gate baseline measured at start: `node scripts/check-ticket-status.mjs` →
+*"101 known violations baselined … OK — 168 tickets checked, no new unbacked status claims."*
+
+## ✅ TWO OWNER-GATED ITEMS HAVE SELF-RESOLVED — re-measured, do not keep reporting them as open
+
+The record through session 7 says ~100 MiB of plaintext database is world-readable on the
+owner's machine and that `~/.lumen/tmp` holds 123 world-readable decrypted meeting copies.
+**Both are now false.** Re-measured 2026-07-29 (read-only `find` + `stat`, nothing modified):
+
+| artifact | recorded through session 7 | measured now |
+|---|---|---|
+| `lumen.db` + `-wal` + `-shm` | 0644 | **0600** |
+| `backups/local-…/lumen.db` + `-wal` + `-shm` | 0644 | **0600** |
+| 2 legacy `.sqlite.bak` | 0644 | **0600** |
+| `~/.lumen/tmp` decrypt cache | 126 files, 123 world-readable | **127 files, 0 world-readable** |
+
+All 8 DB artifacts and all 127 cache files are now owner-only. The LUM-0166 permission
+repair and the LUM-0148 sealing half **shipped and took effect** — the owner has launched a
+rebuilt binary (`lumen.db` mtime `Jul 29 10:55:02`). The one-time `chmod 600` that was
+owner-gated is **no longer needed**; it already happened through the fixed code path.
+
+**What remains of that item is disk space, not exposure:** `~/.lumen/tmp` is **8.1 GB**.
+The deletion half is still `Reclaim::ReportOnly` and still owner-gated behind
+`LUMEN_RECLAIM_DECRYPT_CACHE=1`. Do not arm it.
+
+⚠ Note for the record: session 7 flagged that its 98.7 MiB / 8-file figure and the earlier
+121.7 MiB / 10-file figure came from different filters and neither was canonical. The
+name-pattern filter (`*.db`, `*.db-wal`, `*.db-shm`, `*.bak`, `*.sqlite*`, maxdepth 3) yields
+**8 files** and is the one used above. The mode question is now moot either way.
+
+## Stale a11y justification swept (orchestrator's own work, docs only)
+The false *"several `--lumen-speaker-label-*` slots measure ≈3.5:1 … tolerable for the 13 px
+bold name"* justification existed in two places and both halves were wrong: the worst slot
+measured **2.10:1** (aurora slot 20; 2.10–2.62:1 band, 13/30 failing), and **13 px bold is not
+WCAG large text** (that is 18.66 px bold / 24 px regular), so the applicable floor was 4.5:1
+and the 3:1 allowance never applied. Corrected in place with the original text preserved at
+`docs/project/tickets/desktop-quality/LUM-0134-…md` (two spots).
+
+**The second relayed pointer was wrong and the file carried a different falsehood.**
+`apps/desktop/DESIGN.md` did not contain the 3.5:1 claim at all. It claimed
+*"`muted` text is the faintest allowed and still clears ~3:1"* — also false:
+`--lumen-text-muted` measures **3.27 / 3.51 / 3.00 / 2.90:1** across the four themes, failing
+4.5:1 everywhere and 3:1 in one theme. Corrected, and the WCAG large-text definition written
+in so the 13 px-bold error cannot be re-derived.
+
+---
+
+# ⏸ CHECKPOINT 2026-07-29 (session 10) — SUPERSEDES the session-8/9 checkpoints above
+
+Orchestrator #7. HEAD `cb3637d` on `feat/lum-0119-speaker-harness`. **Nothing committed this
+session.** 3 stashes intact. Read-only git only, still binding.
+
+## ✅ THE BLOCKING GATE IS CLEARED — `cargo fmt --check` is clean
+
+The record said "six files". It is **six locations across FOUR files** — a miscount worth
+correcting because it was used to scope the fix:
+`assemblyai_gateway_recap.rs:377/:2211/:2632`, `ipc/transcription.rs:90`,
+`live_transcript_buffer.rs:3126`, `post_meeting.rs:1220`.
+
+Fixed with **targeted `rustfmt` on those four files only**, deliberately NOT a crate-wide
+`cargo fmt`, so no unrelated file could be rewritten. `cargo fmt --check` now returns **0 diffs**.
+
+## ✅ ALL FOUR GATES GREEN — read from summary lines, never exit codes
+
+| gate | result |
+|---|---|
+| `cargo test --bin lumen` | **`test result: ok. 947 passed; 0 failed; 14 ignored`** (was 916) |
+| `npx vitest run` | **1755 passed / 1 skipped / 0 failed**, 210 files (was 1721) |
+| `pnpm typecheck` | **14 successful, 14 total** |
+| `node scripts/check-ticket-status.mjs` | **101 known violations baselined; 177 tickets; no new unbacked status claims** |
+| `cargo fmt --check` | **clean** |
+| dead-code set | **exactly the 4 known pre-existing**: `build_system_prompt`, `complete_chat_raw`, `flush_live_transcript_buffer`, variant `Session`. **No fix this session is half-wired.** |
+
+Per-feature groups: `session_chat_ai` 34 passed / 0 failed; `recap` 64 passed / 0 failed;
+`assemblyai_gateway_recap` 32 passed / 0 failed.
+
+## 🔴 THE TICKET GATE IS WEAKER THAN ITS OWN OUTPUT CLAIMS (LUM-0177, verified independently)
+
+`check-ticket-status.mjs` is **byte-unmodified since HEAD** — LUM-0177 is filed, NOT fixed.
+Re-measured from scratch, not taken from the ticket: **177 ticket files on disk, 24 whose H1
+lacks `LUM-####`.** `:73` parses the id from the H1 only and `:139` drops any ticket with a null
+id, so those 24 (`LUM-0001`…`LUM-0024`) are **never evaluated** while the script prints
+"177 tickets checked". The "101 baselined / 0 new" result is real but **blind to the 24 oldest
+tickets**, 22 of which claim a status the guard exists to challenge.
+
+This is the exact failure class that produced LUM-0138 — marked "In Review, all criteria
+checked", zero commits anywhere, and the owner then hit that bug in a real meeting.
+**Do not quote the ticket gate as clean without this caveat until the fix lands.**
+
+## 🔴 LUM-0179 IS LIVE, NOT HISTORICAL — an agent's Rust write restarts the owner's app
+
+Confirmed empirically this session, on myself: the owner's `tauri dev` watcher (PID 62306) was
+running, and my `rustfmt` on four files under `src-tauri/src/` triggered a rebuild that
+relaunched his live desktop app (PID 64621) at **18:45:33**, against his real `~/.lumen`, with
+no isolation variables. **A write that only changes mtime is enough.**
+
+**No data was damaged** — `lumen.db` stayed byte-identical (mode `0600`, size `66985984`,
+mtime `Jul 29 18:45:43`), `~/.lumen/tmp` stayed at 128 files, and `find ~/.lumen -newermt
+'-10 minutes'` returned empty. Every agent this session was sent a mid-flight correction to
+batch Rust edits, prefer `#[cfg(test)]`, and re-verify the baseline after. A session-length
+tripwire on `~/.lumen` ran throughout.
+
+**This is the fifth collision with the owner's live environment.** The durable fix is his, not
+ours: the watcher must be stopped during agent rounds, or `src-tauri` excluded from it.
+
+## Verified by direct inspection this session (not relayed — the relay has been wrong 4x)
+
+- **LUM-0174 Pulse honesty is genuinely fixed and photographed.** I opened
+  `w40/shots/04-collapsed-after-dismiss.png` myself: the collapsed strip after dismissal reads
+  amber **`Captions off — Live captions need an active Lumen plan…`** where it previously
+  claimed *"Listening… Captions appear after a few seconds of speech."* Tier: live-app
+  observation. **Still uncommitted.**
+- **`finish_reason` reaches the assistant guard on BOTH paths — the last hop is closed.**
+  Parsed at `cloud/api_client.rs:580-588` from flat camelCase `finishReason` (deliberately not
+  also accepting `finish_reason`), carried at `session_chat_ai.rs:175`, threaded at `:411` and
+  `:493`, consumed by `guard_assistant_reply_with_stop` at `:432/:451/:522/:545/:1095`.
+- **LUM-0157 and the derived kickoff retry budget ARE in HEAD**, not just on disk:
+  `WORST_CASE_STOP_HOLD_MS` appears 4x in `HEAD:transcription/soniox.rs`, and
+  `HEAD:ipc/transcription.rs:156-166` derives `KICKOFF_RETRY_BUDGET_MS` from it with a
+  compile-time assert.
+- **The four deleted components are correctly deleted.** `ActiveSpeakerIndicator` /
+  `LiveActiveSpeaker` were verified dead code (`agent-findings` §12341): the pair's only
+  consumers were each other and their own tests. Not a product regression, no owner work swept.
+
+## Working-tree provenance — the owner's unrelated work is NOT at risk
+
+The session-5/6 warning "the tree carries ~40 files of the owner's unrelated work" is
+**historical**: that work was swept into the owner's own four commits on 2026-07-29 and is now
+in HEAD. The current **77 uncommitted paths were checked one by one and every one traces to
+this hardening arc.** The commit plan below therefore cannot sweep his work in — but it still
+never broad-stages, because that is how his work got mixed in last time.
+
+## 📋 ORDERED COMMIT PLAN (session 10) — NOTHING IS COMMITTED; this is the plan only
+
+Principles, in force from prior rounds: **never broad-stage** (that is how the owner's unrelated
+work got mixed into hardening commits last time); each commit independently revertible; risky
+last; between every commit run `cargo fmt --check`, `cargo test --bin lumen`, `npx vitest run`,
+`pnpm typecheck`, `node scripts/check-ticket-status.mjs` — reading the `test result:` / summary
+LINE, never an exit code.
+
+**Ticket statuses stay `In Progress` for the whole plan.** This branch is 24+ commits ahead of
+`main` and nothing has merged, so LUM-0147's ancestor-of-`main` condition is unsatisfied for
+every ticket in this arc. A landed commit on a side branch is not a merged commit. Update each
+`**Landed:**` only when the branch merges.
+
+### Group A — tooling and process. Safe, independent, land FIRST.
+
+**A1. `fix(qa): the ticket-status guard must evaluate every ticket (lum-0177)`**
+`scripts/check-ticket-status.mjs`, its test, `docs/project/ticket-status-baseline.json`.
+First on purpose: it is the guard every later commit is measured against, and today it is blind
+to `LUM-0001`…`LUM-0024`. **The baseline moves from 101 upward; that delta is newly-VISIBLE
+pre-existing violations, not newly-introduced ones, and the commit message must say so.**
+
+**A2. `feat(qa): ticket/issue parity guard (lum-0024 follow-up)`**
+`scripts/check-ticket-issues.mjs`, `scripts/check-ticket-issues.test.mjs`,
+`docs/project/ticket-issue-baseline.json`, `package.json`, `.github/workflows/pr.yml`,
+`docs/project/templates/ticket-template.md`. Pure tooling, no runtime surface.
+
+### Group B — formatting. Land BEFORE the functional commits that touch the same files.
+
+The four rustfmt-normalised files (`assemblyai_gateway_recap.rs`, `ipc/transcription.rs`,
+`live_transcript_buffer.rs`, `post_meeting.rs`) **also carry functional changes**, so the
+formatting cannot be split into its own commit without splitting hunks. **Do not attempt to
+isolate it** — let the whitespace ride with the functional commit that owns each file (C1, C2,
+D1). Note it in those commit messages so a reviewer is not surprised by unrelated reflow.
+
+### Group C — core feature commits, ranked by user-visible harm.
+
+**C1. `fix(desktop): pulse tells the truth when captions are refused (lum-0174)`** — P0.
+`src/windows/Pulse.tsx`, `src/windows/PulseTranscriptPanel.tsx`,
+`src/components/PulseCaptureProgress.tsx` + test, `src/lib/captureProgress.ts` + test,
+`src/hooks/useRecording.ts`, `src-tauri/src/ipc/transcription.rs`, `src/index.css`.
+**Gate that proves it: the four `w40/shots/*.png` window-id screenshots** (live-app tier), plus
+the vitest files. This is the strongest-evidenced fix in the round.
+⚠ Couples with E1 on `index.css` and with the a11y work on `useRecording.ts` /
+`captureProgress.ts` — land C1 first, rebase the others onto it.
+
+**C2. `fix(desktop): recap evidence guards (lum-0171/0172/0173)`**
+`src-tauri/src/assemblyai_gateway_recap.rs`, `src-tauri/src/ipc/recap_prompt.rs`,
+`src-tauri/prompts/summarize/json_contract.md`, `src-tauri/src/ipc/pipeline.rs`.
+Gate: `cargo test --bin lumen recap` (64 passed) + `assemblyai_gateway_recap` (32 passed).
+**HOLD until W47's adversarial verdict lands** — unit-green is explicitly not the bar for the
+one core feature that has never been measured on real meetings.
+
+**C3. `fix(desktop): assistant truncation reaches the guard (lum-0156 follow-up)`**
+`src-tauri/src/cloud/api_client.rs`. Small, self-contained, code-trace verified.
+
+### Group D — reliability and isolation.
+
+**D1. `fix(desktop): uplink evidence + ring drain (lum-0165)`**
+`src-tauri/src/audio/buffer.rs`, `src-tauri/src/transcription/soniox.rs`,
+`src-tauri/src/live_transcript_buffer.rs`.
+**Do NOT describe this commit as closing the uplink root cause.** See the W43/W49 verdict below.
+
+**D2. `fix(qa): cargo test must never resolve the real data root (lum-0162)`**
+`src-tauri/src/runtime_paths.rs`. Verified this session: a debug test process redirects to a
+per-process temp root and **fails closed**. Independently valuable — land it even if D1 slips.
+
+**D3. `feat(desktop): real application menu (lum-0176)`**
+`src-tauri/src/app_menu.rs` (new), `src-tauri/src/main.rs`, `src/hooks/useKeyboardShortcuts.ts`.
+⚠ `main.rs` is also touched by D2 — serialise these two.
+
+### Group E — presentation and accessibility. (Pending workstream reports; see below.)
+
+**E1.** contrast/focus-ring token work — `src/themes.css`, `src/index.css`,
+`src/themes.tokens.test.ts`, `apps/desktop/DESIGN.md`.
+**E2.** live-capture `aria-live` — `src/components/LiveTranscriptAnnouncer.tsx`,
+`src/lib/liveTranscriptAnnouncer.ts` + test, `src/hooks/useRecording.captionBlock.test.tsx`,
+`src/components/LiveTranscript.tsx`.
+**E3.** speaker presentation — `src/components/SpeakerVoiceTag.tsx`,
+`src/components/SpeakerQuickPicker.tsx` + interaction test,
+`src/components/TranscriptSentenceRow.voiceTag.test.tsx`, `src/pages/VoicesLibrary.tsx`,
+`src-tauri/src/speaker_engine/*`, `src-tauri/src/ipc/settings.rs`,
+`src-tauri/src/ipc/recording.rs`, `src-tauri/src/main.rs`, `src-tauri/src/post_meeting.rs`.
+
+**E4. `chore(desktop): remove the dead active-speaker pair`**
+Deletes `ActiveSpeakerIndicator.tsx`/`.test.tsx`, `LiveActiveSpeaker.tsx`/`.test.tsx`.
+Verified dead (only consumers were each other and their own tests). Safe alone; one stale
+comment reference in `PulseCaptureProgress.tsx:43` should be cleaned in the same commit.
+
+### Group F — docs LAST, in one commit, so code diffs stay reviewable.
+`docs/project/tickets/**`, `docs/project/status-board.md`, `docs/project/handoffs/**`,
+`docs/project/PROCESS.md`.
+
+### ⛔ WHAT MUST NOT LAND
+- **No ticket may move to In Review or Done.** Nothing has merged to `main`.
+- **Do not arm `Reclaim::Delete`.** `Reclaim::ReportOnly` stays the default; the 8.1 GB
+  decrypt-cache deletion is owner-gated and irreversible.
+- **Do not touch `SignInPage.tsx:34`** ("Never trained on your data") — frozen pending the
+  owner's answer on Speechmatics ToS §10.3.
+- **Do not edit `docs/legal/*.md`** to fix the two false transcript claims. The wording change
+  is trivial; the decision that the product is allowed to make the claim is the owner's.
+- **Do not commit anything under `x/`** and do not rewrite pushed history to remove it.
+- **Never `git add -A` / `git commit -a`.** Stage explicit paths only.

@@ -6,6 +6,7 @@
 **Owner:** Unassigned  
 **Created:** 2026-07-05  
 **Updated:** 2026-07-05  
+**Issue:** #81
 **Related:** `docs/project/redesign/2026-lumen-ai-meeting-platform-redesign.md`
 
 ## Problem

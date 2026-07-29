@@ -76,6 +76,13 @@ ending a session, read the Project item back and compare it with the local
 ticket. If GitHub is unavailable, record the failed command and keep the work
 `Blocked`; do not claim the states are synchronized.
 
+Project read-back must include both active and archived items. GitHub's normal
+item list may hide archived records, which can make a completed ticket look
+missing. A `Done` or `Deferred` archived item is still synchronized Project
+history; do not recreate it. A nonterminal `Todo`, `Ready`, `In Progress`,
+`Blocked`, or `In Review` item must not remain archived because the owner cannot
+see or manage active work there.
+
 Do not use an issue comment or PR state as a substitute for Project fields.
 Both `Status` and `Lumen Status` are required because current automation and
 views consume both.

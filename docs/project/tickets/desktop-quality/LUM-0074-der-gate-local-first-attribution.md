@@ -5,6 +5,7 @@
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-11
+**Issue:** #113
 **Related:** LUM-0073 (parent), LUM-0056 (DER harness), LUM-0068 (segmentation), LUM-0075 (default flip this gates)
 
 ## Summary

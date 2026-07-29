@@ -6,6 +6,7 @@
 **Owner:** Unassigned  
 **Created:** 2026-07-26  
 **Updated:** 2026-07-28  
+**Issue:** #175
 **Related:** LUM-0115, LUM-0118, LUM-0123, LUM-0130,
 `docs/project/audits/core-feature-all-vendor-hardening-run-2026-07-26.md`
 
@@ -232,11 +233,18 @@ None.
     letters mid-meeting. An id not yet in finals (only ever the partial tail)
     takes the next free slot — which is the slot its first final claims, so a
     new voice does not flicker from one letter to another.
-  - **Contrast.** The letter is `--lumen-text-primary`, not the speaker accent:
-    several `--lumen-speaker-label-*` slots measure ≈3.5:1 on the dark glass
-    surface, tolerable for the 13 px bold name but not for a 9 px glyph that is
-    the entire affordance. Only the 1 px ring takes the accent, so colour stays
-    reinforcement.
+  - **Contrast.** The letter is `--lumen-text-primary`, not the speaker accent.
+    Only the 1 px ring takes the accent, so colour stays reinforcement.
+    > **CORRECTED 2026-07-29 (LUM-0164 / W28).** This bullet originally read
+    > *"several `--lumen-speaker-label-*` slots measure ≈3.5:1 on the dark glass
+    > surface, tolerable for the 13 px bold name"*. **Both halves were false.**
+    > (a) The palette was never "near 3.5:1" — the worst slot measured
+    > **2.10:1** (aurora slot 20, `--lumen-speaker-label-20`), with a 2.10–2.62:1
+    > worst-case band and **13 of 30 slots failing**. (b) 13 px bold is **not**
+    > WCAG large text; large text is 18.66 px bold (14 pt) or 24 px regular
+    > (18 pt), so the 3:1 allowance never applied and the real floor was 4.5:1.
+    > The palette itself was repaired in W29 (aurora now 0/30 failing, worst
+    > 4.62:1). The reasoning above is preserved only so nobody re-derives it.
   - **Screen readers.** The dot it replaces was `aria-hidden`, so two
     consecutive provisional rows were also indistinguishable in audio. The chip
     is `role="img"` with the name `Voice A` — distinguishing without claiming an
@@ -278,11 +286,17 @@ None.
   `isUnknownSpeakerLabel` helper, so the drift risk that helper was introduced to
   remove still exists on that path. Behaviour is correct today.
 - 2026-07-27 — Pre-existing contrast issue surfaced but deliberately **not**
-  fixed here: several `--lumen-speaker-label-*` slots measure near 3.5:1 on the
-  dark glass surface. Tolerable for 13 px bold text, not for a small glyph — which
-  is why the voice-tag letter uses `--lumen-text-primary` and only the 1 px ring
-  takes the accent. `SpeakerAvatar` and `.lumen-transcript-speaker-name` still
-  carry the underlying problem and warrant their own ticket.
+  fixed here: several `--lumen-speaker-label-*` slots fail on the dark glass
+  surface, which is why the voice-tag letter uses `--lumen-text-primary` and only
+  the 1 px ring takes the accent. `SpeakerAvatar` and
+  `.lumen-transcript-speaker-name` still carry the underlying problem and warrant
+  their own ticket.
+  > **CORRECTED 2026-07-29 (LUM-0164 / W28, W29).** This entry originally said the
+  > slots measure *"near 3.5:1"* and that this is *"tolerable for 13 px bold
+  > text"*. **Both are false.** Worst slot measured **2.10:1** (2.10–2.62:1 band,
+  > 13/30 slots failing), and 13 px bold is not WCAG large text (that threshold is
+  > 18.66 px bold / 24 px regular), so the applicable floor was 4.5:1, not 3:1.
+  > The ticket that followed is **LUM-0164**; the palette was repaired in W29.
 - 2026-07-27 — **All four follow-ups closed.** F1 fixed by mirroring
   `useStickySpeakerNumbering`: `useVoiceTagResolver` now holds tag order in
   module-level state keyed by meeting, with a `resetVoiceTagOrderForTests`

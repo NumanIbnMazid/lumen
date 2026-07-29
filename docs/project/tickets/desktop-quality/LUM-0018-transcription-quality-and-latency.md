@@ -6,6 +6,7 @@
 **Owner:** Unassigned  
 **Created:** 2026-06-27  
 **Updated:** 2026-07-05
+**Issue:** #58
 **Related:** briefs/0016-live-transcription-latency.md; docs/audits/cloud-monetization-platform-branch-audit-2026-06-27.md
 
 ## Problem

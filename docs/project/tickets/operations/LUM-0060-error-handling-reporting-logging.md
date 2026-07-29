@@ -6,6 +6,7 @@
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-08
+**Issue:** #100
 **Related:** LUM-0022 (observability), LUM-0041 (privacy/compliance); `apps/desktop`, `apps/dashboard`, `apps/landing`, `apps/api`
 
 ## Problem

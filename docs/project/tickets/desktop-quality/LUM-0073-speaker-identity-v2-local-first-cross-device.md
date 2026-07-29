@@ -4,6 +4,7 @@
 **Track:** desktop-quality
 **Priority:** P0
 **Created:** 2026-07-11
+**Issue:** #212
 **Design doc:** `docs/project/redesign/speaker-identity-v2-design-2026-07-11.md`
 **Related:** LUM-0067/0068/0069/0070/0071/0072 (the acoustic engine this re-owns), LUM-0033 (data plane)
 

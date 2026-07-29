@@ -5,6 +5,7 @@
 **Priority:** P1
 **Owner:** Unassigned
 **Created:** 2026-07-11
+**Issue:** #115
 **Related:** LUM-0073b (parent), crypto core commit 17650c6, LUM-0077 (server schema), LUM-0079 (opt-in UI + D1)
 
 ## Summary

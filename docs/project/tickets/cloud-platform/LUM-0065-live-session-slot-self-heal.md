@@ -6,6 +6,7 @@
 **Owner:** Unassigned
 **Created:** 2026-07-09
 **Updated:** 2026-07-09
+**Issue:** #105
 **Related:** LUM-0062 (managed vendor selection / session token minting)
 
 ## Problem

@@ -6,6 +6,7 @@
 **Owner:** Unassigned  
 **Created:** 2026-06-27  
 **Updated:** 2026-07-05
+**Issue:** #61
 **Related:** docs/phase3/03-LAUNCH-CHECKLIST-AND-PLAN-NUMBERS.md
 
 ## Problem

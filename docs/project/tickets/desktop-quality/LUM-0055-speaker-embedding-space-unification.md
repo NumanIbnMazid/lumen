@@ -6,6 +6,7 @@
 **Owner:** Unassigned
 **Created:** 2026-07-08
 **Updated:** 2026-07-08
+**Issue:** #95
 **Related:** `docs/project/redesign/2026-lumen-ai-meeting-platform-redesign.md` (WS-A0); design doc `numanibnmazid-redesign-phase-2-design-20260708-104500.md`; supersedes framing in LUM-0017 / LUM-0025
 
 ## Problem

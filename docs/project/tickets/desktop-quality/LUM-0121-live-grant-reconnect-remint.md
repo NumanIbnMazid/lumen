@@ -5,6 +5,7 @@
 **Priority:** P2
 **Owner:** Unassigned
 **Created:** 2026-07-26
+**Issue:** #159
 **Related:** LUM-0062 (managed vendor selection), LUM-0088 (live harness — reconnect injector), LUM-0090 (Soniox latency)
 
 ## Problem

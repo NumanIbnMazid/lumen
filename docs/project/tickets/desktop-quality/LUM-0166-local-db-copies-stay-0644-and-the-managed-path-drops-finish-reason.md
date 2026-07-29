@@ -6,6 +6,7 @@
 **Owner:** Unassigned  
 **Created:** 2026-07-29  
 **Updated:** 2026-07-29  
+**Issue:** #207
 **Landed:**  
 **Related:** LUM-0145 (local DB file modes), LUM-0143 (evidence guard + token ceiling), LUM-0090 (latency chain), LUM-0157 (wedged uplink socket), `docs/project/handoffs/session6/W14-mandate-sweep.md`
 
@@ -167,3 +168,87 @@ record this as "root cause found".
   `dropped_audio_ms` with a typed signal, and needs a cap value — a product decision. P2.
 - **`drain_then_finalize` is unmetered**, so the persisted wire clock understates delivered
   audio by the whole stop-flush volume. P3.
+
+## 2026-07-29 (W24, session 7) — residual assessment against landed HEAD `46ae469`
+
+### Half 1 — local DB permissions: **DONE in HEAD. Nothing left to write.**
+
+Verified against the owner's actual files rather than against the handoff. Real exposure
+measured read-only: **10 files, 127 624 344 bytes = 121.71 MiB, all `-rw-r--r--` (0644)**,
+across **2** directories, not the 3 the record carried:
+
+```
+~/.lumen/lumen.db                                                66 162 688
+~/.lumen/lumen.db-wal                                             1 149 512
+~/.lumen/lumen.db-shm                                                32 768
+~/.lumen/lumen.db.bak-20260518-010059                            15 749 120
+~/.lumen/lumen.db.bak-20260518-010400-before-transcript-doc-wipe  8 355 840
+~/.lumen/lumen.db.legacy-1779310709.sqlite.bak                      765 952
+~/.lumen/lumen.db.legacy-1779483568.sqlite.bak                    8 032 256
+~/.lumen/backups/local-20260520T180145Z/lumen.db                 19 161 088
+~/.lumen/backups/local-20260520T180145Z/lumen.db-wal              8 182 352
+~/.lumen/backups/local-20260520T180145Z/lumen.db-shm                 32 768
+```
+
+I walked all ten against `is_local_db_artifact` / `restrict_local_db_permissions` /
+`restrict_db_artifacts_in_dir` (`db/mod.rs:777-885`) as landed: **all ten match.** The
+`backups/<stamp>/` set is reached by the explicit one-level descent at `:825-840` with
+`skip_name = None`, and `is_local_db_artifact` returns true on `name == base`, which is
+what the earlier sibling-only, `.bak`-filtered scan could not do. `restrict_local_db_permissions`
+runs from `open_at` (`:1924`), i.e. every `DbHandle::open`, so it repairs on app start.
+**No further code change is needed for this half.**
+
+**Owner-gated, NOT run:** the ten files are still 0644 *right now* because the repair only
+executes on the next app start with a build containing it. A one-time
+`chmod 600` would fix them immediately. **Reported, deliberately not executed.**
+
+### Half 2 — `finish_reason` on the managed path: **STILL BROKEN for recap. High severity.**
+
+The record says the last hop was fixed in `cloud/api_client.rs`. It was fixed for **chat**
+only. Traced the whole wire, both ends:
+
+| hop | carries the stop reason? |
+|---|---|
+| provider → gateway, `apps/api/src/providers/llm.ts:167-175` | yes, `finishReason` |
+| gateway → desktop, `apps/api/src/app.ts:2812-2820` (`proxyAi`) | yes — and `app.post('/recap', …)` at `:1101` uses the **same** `proxyAi` handler, so `/recap` already returns it |
+| wire parse, `cloud/api_client.rs:580-588` | yes, into `ProxyCompletion.finish_reason` |
+| `proxy_chat` / `proxy_chat_cross` (`:679`, `:685`) | yes — returns `ProxyCompletion` |
+| **`proxy_recap` (`:675-677`)** | **NO — discarded** |
+
+```rust
+pub fn proxy_recap(meeting_id: &str, messages: &[(&str, &str)]) -> Result<String, String> {
+    proxy_llm("recap", meeting_id, messages).map(|completion| completion.content)
+}
+```
+
+The value is present, parsed, and one `.map` away from the caller, and is thrown out.
+`session_chat_ai.rs:1151` uses `finish_reason == Some("length")` to withhold or annotate a
+truncated assistant reply; **the recap path has no equivalent because the value never
+arrives.** A recap cut off at the token ceiling is therefore returned and rendered as
+though it were complete — a truncated summary that looks whole, which this project ranks
+as fabrication-adjacent, not cosmetic.
+
+**Not fixed here, on purpose.** Fixing it means changing `proxy_recap`'s return type, which
+forces edits in `assemblyai_gateway_recap.rs` (`finish_chat` at `:465`, `:506-511`) — a file
+owned by the W20/W21 recap workstream this session. Adding a parallel
+`proxy_recap_with_finish` instead would be a function nothing calls, i.e. a new dead-code
+warning, which is the failure shape this project explicitly rejects. So: **reported with the
+exact shape, not applied.** Recommended change, for whoever owns the recap path:
+
+```rust
+// api_client.rs — return the whole completion, like proxy_chat already does.
+pub fn proxy_recap(meeting_id: &str, messages: &[(&str, &str)]) -> Result<ProxyCompletion, String> {
+    proxy_llm("recap", meeting_id, messages)
+}
+```
+
+then in `assemblyai_gateway_recap.rs::finish_chat`, treat `Some("length")` the way
+`guard_assistant_reply_with_stop` does: surface the cut-off to the user rather than
+returning a silently short recap. W21's LUM-0167 audit of the recap evidence guards is the
+natural home for the consumer half.
+
+### Verification run
+
+Bare `cargo test` (no isolation quartet — unnecessary after LUM-0162):
+`test result: ok. 920 passed; 0 failed; 14 ignored`. `~/.lumen` mtimes and file count
+unchanged. Dead-code set unchanged. Nothing committed; status stays In Progress.

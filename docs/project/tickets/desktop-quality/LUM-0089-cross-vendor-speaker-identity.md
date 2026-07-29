@@ -5,6 +5,7 @@
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-12
+**Issue:** #128
 **Related:** LUM-0055 (acoustic engine), LUM-0064 (vendor-agnostic acoustic recognition),
 LUM-0071 (threshold recalibration), LUM-0088 (live-session test harness — REQUIRED to verify),
 `live_transcript_buffer.rs`, `speaker_engine/embedding_worker.rs`, `ipc/pipeline.rs`

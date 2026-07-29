@@ -6,6 +6,7 @@
 **Owner:** Unassigned  
 **Created:** 2026-07-14  
 **Updated:** 2026-07-28
+**Issue:** #138
 **Related:** LUM-0089, LUM-0090, LUM-0091, LUM-0095, `speaker_engine/gates.rs`, `speaker_engine/mod.rs`, `live_transcript_buffer.rs`
 
 ## Problem

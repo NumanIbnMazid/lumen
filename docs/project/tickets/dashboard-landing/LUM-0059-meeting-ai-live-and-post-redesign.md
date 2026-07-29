@@ -4,6 +4,7 @@
 **Track:** dashboard-landing
 **Priority:** P1
 **Owner:** Unassigned
+**Issue:** #99
 **Related:** LUM-0020 (session AI assistant), LUM-0045 (multi-meeting AI chat + semantic search), `apps/api` recap/chat proxy, `session_chat_ai.rs`
 
 ## Problem

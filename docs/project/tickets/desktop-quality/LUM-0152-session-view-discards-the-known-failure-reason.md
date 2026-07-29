@@ -6,6 +6,7 @@
 **Owner:** ux-reviewer (session 5)
 **Created:** 2026-07-29
 **Updated:** 2026-07-29
+**Issue:** #193
 **Related:** LUM-0151, LUM-0132, LUM-0090
 
 ## Problem

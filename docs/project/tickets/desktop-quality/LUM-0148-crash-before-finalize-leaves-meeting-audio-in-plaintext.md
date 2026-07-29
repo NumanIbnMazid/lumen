@@ -6,6 +6,7 @@
 **Owner:** Unassigned
 **Created:** 2026-07-28
 **Updated:** 2026-07-29
+**Issue:** #189
 **Related:** LUM-0144, LUM-0145, LUM-0150
 
 > ## ⚠ 2026-07-29 — the headline number in this ticket is 0.2% of the exposure

@@ -6,6 +6,7 @@
 **Owner:** Unassigned  
 **Created:** 2026-07-05  
 **Updated:** 2026-07-05  
+**Issue:** #92
 **Related:** `LUM-0031` (competitive synthesis), `LUM-0034` (desktop surfaces), `LUM-0045` (multi-meeting chat)
 
 ## Problem

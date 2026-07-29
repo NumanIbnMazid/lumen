@@ -6,6 +6,7 @@
 **Owner:** Unassigned  
 **Created:** 2026-07-05  
 **Updated:** 2026-07-05  
+**Issue:** #83
 **Related:** `docs/project/redesign/vendor-routing-architecture.md`, `LUM-0032`, `LUM-0026`, `LUM-0027`, `LUM-0028`, `LUM-0037`, `LUM-0033`
 
 ## Problem

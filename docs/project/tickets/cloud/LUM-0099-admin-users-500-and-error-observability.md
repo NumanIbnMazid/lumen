@@ -5,6 +5,7 @@
 **Priority:** P1
 **Owner:** Unassigned
 **Created:** 2026-07-13
+**Issue:** #216
 **Related:** LUM-0060 (safe-error envelope + report flow), LUM-0022 (access log), LUM-0013 (admin users
 list), `apps/api/src/app.ts`, `apps/api/src/observability/error-log.ts`
 

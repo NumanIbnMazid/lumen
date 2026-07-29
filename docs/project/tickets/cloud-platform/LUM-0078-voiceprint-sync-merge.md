@@ -5,6 +5,7 @@
 **Priority:** P1
 **Owner:** Unassigned
 **Created:** 2026-07-11
+**Issue:** #117
 **Related:** LUM-0073b (parent), LUM-0076, LUM-0077, LUM-0033 (sync framework)
 
 ## Summary

@@ -6,6 +6,7 @@
 **Owner:** Unassigned
 **Created:** 2026-07-29
 **Updated:** 2026-07-29
+**Issue:** #203
 **Landed:**
 **Related:** LUM-0148 (`crypto::decrypt_to_temp` — the same hazard class, already fired once); `docs/project/handoffs/session6/W11-live-e2e.md`
 
@@ -124,3 +125,52 @@ None.
   `Jul 28 22:33:07` / size `66162688` unchanged, `~/.lumen/tmp` 126 files unchanged,
   `find ~/.lumen -newermt '2026-07-29 08:00:00' -type f` → zero files. Nothing committed;
   status stays In Progress per LUM-0147.
+- 2026-07-29 (W24, session 7) — **The "Problem" section above is wrong on one point, and
+  wrong in the dangerous direction: the hazard had already fired, and was still firing.**
+  Three tests wrote real files into the live `~/.lumen` on every bare `cargo test` —
+  `ipc::pipeline::playback_availability_tests::validated_playback_plaintext_path_accepts_tmp_wav`
+  (into `~/.lumen/tmp`), `…_rejects_outside_tmp` (into `~/.lumen/recordings`), and
+  `playback_http::tests::register_media_returns_loopback_playback_url` (into `~/.lumen/tmp`
+  via `lumen_data_dir()`, which with no env set *is* the real root). Each writes, asserts,
+  then removes with `let _ = std::fs::remove_file(...)` — best-effort, result discarded.
+  Create-then-delete is precisely what bumps a **directory** mtime and leaves no file
+  behind, which is why session 6 saw the moved mtimes and inferred nothing was created.
+  Discriminator: `tmp` and `recordings` moved together to the same second while `backups`,
+  `models` and `eval-cache` never moved.
+- Fix — `runtime_paths.rs`: debug-only `is_test_process()` (`cfg!(test)` **or**
+  `current_exe()`'s parent directory named `deps`) and `test_data_root()`
+  (`temp_dir()/lumen-test-root-<pid>`, per-process, not via `HOME`/`LUMEN_TEST_DATA_DIR`
+  which would race the parallel harness). `lumen_data_dir()` resolves replay quartet →
+  test scratch root → real root, so the app-driving harness keeps its four-variable
+  contract. `cfg!(test)` alone is insufficient and that was measured: a probe crate showed
+  an integration-test binary reports `cfg!(test) == false` because it links the library
+  compiled without it, while both harness shapes sit under `target/*/deps/`;
+  `CARGO_TARGET_TMPDIR` is absent from the runtime environment and is not a usable signal.
+- Fix — `ipc/pipeline.rs`: `validated_playback_plaintext_path` resolves its tmp root via
+  `lumen_data_dir()`. This is **also a live functional bug fix**: LUM-0148 moved
+  `crypto::decrypt_to_temp` to `lumen_data_dir()`, so under an isolated replay root the
+  validator was checking a directory the decrypted file had never been written to and
+  rejected every playback. The two tests above were converted to the same pattern
+  `playback_http.rs` already used.
+- Verification — red before / green after, run against a redirected `HOME` so the
+  measurement never touched the owner's store: pre-fix
+  `test_process_never_resolves_the_real_lumen_data_root` **FAILED** and the run created
+  `<FAKEHOME>/.lumen/tmp` and `<FAKEHOME>/.lumen/recordings`; post-fix all green with
+  **zero** files under the fake home. Then a full **bare** `cargo test` (no quartet):
+  `test result: ok. 920 passed; 0 failed; 14 ignored` in 66.23s, with `~/.lumen/tmp` and
+  `~/.lumen/recordings` mtimes unchanged at `2026-07-29 10:33:02`, `lumen.db` unchanged
+  (`22:33:07`, 66162688), 199 files before and after, and
+  `find ~/.lumen -newermt '2026-07-29 09:00:00' -type f` empty. **The isolation quartet is
+  now provably unnecessary for `cargo test`.** `cargo check --release` clean; every new
+  item is `#[cfg(debug_assertions)]` so release `lumen_data_dir()` compiles to exactly
+  `normal_lumen_data_dir()` and `LUMEN_TEST_DATA_DIR` stays ignored there.
+- Residual, **not** fixed. (a) `cargo test --release` is not covered — `debug_assertions`
+  is off in that profile so the guard is off. Left deliberately: making the guard
+  unconditional is a release-behaviour change, which this ticket lists as a non-goal, so
+  it needs an owner call. (b) Several `dirs::home_dir().join(".lumen")` sites bypass
+  `lumen_data_dir()` entirely and remain unguarded — no current test reaches the writing
+  ones, but the highest-damage one is `ipc/account_profile.rs::lumen_home()`, whose
+  `remove_profile_avatar_files()` does `read_dir` + `remove_file` over `profile_avatar.*`
+  in the real `~/.lumen` where the owner has `profile_avatar.png`.
+  `crypto/mod.rs::dev_key_path()` must stay on the real home (machine-bound key) and needs
+  a guarded accessor rather than a redirect. Recommend **LUM-0168** for both.

@@ -6,6 +6,7 @@
 **Owner:** Unassigned  
 **Created:** 2026-07-01  
 **Updated:** 2026-07-05
+**Issue:** #65
 **Related:** briefs/0024-speaker-engine-rewrite.md; briefs/0019-speaker-misidentification-analysis.md; docs/audits/speaker-identification-feature-audit-2026-06-11.md; docs/project/tickets/desktop-quality/LUM-0017-speaker-identification-quality.md
 
 ## Problem

@@ -6,6 +6,7 @@
 **Owner:** Unassigned
 **Created:** 2026-07-09
 **Updated:** 2026-07-09
+**Issue:** #104
 **Related:** LUM-0055 (acoustic engine — built the matcher), LUM-0025 (negative learning), LUM-0056 (DER validation gate)
 
 ## Problem

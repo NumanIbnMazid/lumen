@@ -6,6 +6,7 @@
 **Owner:** Unassigned  
 **Created:** 2026-06-27  
 **Updated:** 2026-07-05
+**Issue:** #57
 **Related:** briefs/0010-speaker-identification.md; briefs/0019-speaker-misidentification-analysis.md
 
 ## Problem

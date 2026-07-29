@@ -6,7 +6,7 @@
 **Owner:** Unassigned
 **Created:** 2026-07-10
 **Updated:** 2026-07-10
-
+**Issue:** #108
 > **2026-07-10 — segmentation built + offline-validated (7857715).** `segmentation.rs`: pyannote-seg-3.0
 > ONNX (token-free sherpa export) via `ort`, powerset decode → single-speaker turns; wired into der_eval
 > (`LUMEN_EVAL_SEG=pyannote`) + a full-pipeline DER evaluator. **Our shippable pipeline (seg → ResNet34 →

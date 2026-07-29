@@ -5,6 +5,7 @@
 **Priority:** P2
 **Owner:** Unassigned
 **Created:** 2026-07-12
+**Issue:** #215
 **Related:** LUM-0042 (design-QA harness / dev browser mock), LUM-0088 (live vendor harness — owner-blocked
 on auth), LUM-0097 (live-recording bug-hunt), `lib/devBrowserMock.ts`, `pages/SessionDetail.tsx`
 

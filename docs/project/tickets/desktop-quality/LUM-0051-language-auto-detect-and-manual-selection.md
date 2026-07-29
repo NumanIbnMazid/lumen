@@ -6,6 +6,7 @@
 **Owner:** Unassigned  
 **Created:** 2026-07-05  
 **Updated:** 2026-07-05  
+**Issue:** #91
 **Related:** `LUM-0032` (vendor benchmark), `LUM-0043` (vendor routing), owner positioning correction 2026-07-05
 
 ## Problem

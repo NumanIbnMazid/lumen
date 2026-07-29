@@ -6,6 +6,7 @@
 **Owner:** Unassigned
 **Created:** 2026-07-28
 **Updated:** 2026-07-29
+**Issue:** #190
 **Related:** LUM-0078, LUM-0079, LUM-0122, LUM-0145, **LUM-0155**, decision 0002
 
 > **2026-07-29 — the three blockers that made this unshippable are now fixed in

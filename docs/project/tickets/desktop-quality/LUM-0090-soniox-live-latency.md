@@ -5,6 +5,7 @@
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-12
+**Issue:** #129
 **Related:** LUM-0062 (Soniox audio relay), LUM-0063 (tap↔vendor clock alignment), LUM-0088 (live
 harness — REQUIRED to reproduce/measure), `transcription/relay.rs`, `transcription/soniox.rs`,
 `relay/live-relay.ts` (api)

@@ -5,6 +5,7 @@
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-08
+**Issue:** #101
 **Related:** LUM-0043 (vendor abstraction/routing — this extends it), LUM-0056 (bakeoff feeds routing defaults), `packages/ai-providers/src/routing.ts`, `packages/billing-core/src/{drift,margin,grandfather,vendor-change,utilization-margin,plan-studio}.ts`, `packages/shared-contracts/src/{vendor-routing,subscription}.ts`
 
 ## Problem

@@ -6,6 +6,7 @@
 **Owner:** Unassigned
 **Created:** 2026-07-29
 **Updated:** 2026-07-29
+**Issue:** #204
 **Landed:**
 **Related:** LUM-0161 (this is its confound), LUM-0103, LUM-0146; `docs/project/handoffs/session6/W12-REFUTE.md` Attempt 14
 
@@ -113,3 +114,77 @@ result is an **off-grid, overlapping 4 s context in addition to the cadence grid
 - 2026-07-29 — Found by the adversarial verifier while checking a *different* claim, which is
   the third time this session that the verifier rather than the author found the more
   consequential defect. Nothing committed; status stays In Progress per LUM-0147.
+
+---
+
+## Resolution (W22, session 7) — intent established, verdict (b): it is a bug. Fix applied, NOT committed.
+
+### Intent
+
+`git log -L` on the hunk gives three commits. At **`6d018c7`** (2026-07-17) the site read
+`if local_first { enqueue_local_context_at(end_ms) } else if …`, so the vendor `TurnJob` arm was
+**unreachable whenever `local_first == true`** and the "exclusively" comment was **true as written**.
+**`21347f4`** (2026-07-19) added `&& !audio_clock_contexts_active` to the **`if`**. Its own new doc
+comment on that field states the intent: *"Vendor finals must not also claim a context end … Headless
+legacy callers without the scheduler retain the final-trigger fallback below."*
+
+Putting that guard on the first arm of an `if / else if` chain does not suppress the wake-up — it
+**falls through into the vendor arm**. `21347f4` therefore did the opposite of what it documented:
+it opened a branch that had been unreachable, for every final ≥ `MIN_EMBED_TURN_MS`, bypassing
+`claim_local_context_end`. **Not deliberate belt-and-braces — a guard on the wrong branch.** The two
+comments are not stale; they describe the design this commit accidentally broke. `e307fdb` did not
+touch it.
+
+**Why it survived:** the regression test `audio_clock_contexts_are_not_phase_shifted_by_late_vendor_finals`
+pushes a **40 ms** final. That is below `MIN_EMBED_TURN_MS`, so it never reaches the vendor arm and
+cannot observe the fall-through. It passes on the broken code.
+
+### Fix
+
+The chain is replaced by a pure, directly testable rule `final_acoustic_wakeup(local_first,
+audio_clock_contexts_active, duration_ms) -> FinalAcousticWakeup{None, LocalContextAtFinalEnd,
+VendorTurnJob}`. This restores the `6d018c7` topology plus `21347f4`'s intended exclusivity, so both
+comments become true again and are kept. A now-dead `label: if local_first {…}` branch inside the
+vendor arm is removed. New test
+`audio_clock_ownership_suppresses_off_grid_contexts_from_long_vendor_finals` asserts the case the old
+test could not express, and pins the headless fallback and vendor mode so the fix is not over-applied.
+
+### Measured on the owner's real audio (native replay, production seam)
+
+Magnitude reconfirmed from the owner's persisted rows: **749/554 = +135%** and **230/298 = +77%**.
+
+Both worlds replayed through `speaker_engine::subfloor_probe` (extended additively with
+`LUMEN_W8_CONTEXTS`; still `#[cfg(test)]`/`#[ignore]`). `record_local_speaker_segment` is a plain
+`push_back` with no dedupe, so these are the live timeline's real shape:
+
+| | `a6ee2513` grid | `a6ee2513` prod | `0e2e0bee` grid | `0e2e0bee` prod |
+| --- | ---: | ---: | ---: | ---: |
+| timeline entries / embeddings | 564 | **1339** | 268 | **514** |
+| embedded speech | 1860.3 s | 4520.7 s | 795.1 s | 1572.5 s |
+| **merged** (unique) coverage | 1860.3 s | **1962.5 s** | 795.1 s | **847.4 s** |
+| entries overlapping another | **0 (0.0%)** | **1115 (83.3%)** | **0 (0.0%)** | **344 (66.9%)** |
+
+- The designed grid is **0.0%** self-overlapping — *"deliberately non-overlapping"* is exactly right.
+  Production is **83.3% / 66.9%**. The tie-break is load-bearing in production and effectively never
+  fires in the replay.
+- The extra ~2× work buys **+5.5% / +6.6%** unique coverage. **56.6% / 46.1% of all embedded audio is
+  duplicate.** Marginal efficiency 0.13 s of new coverage per embedding vs the grid's 3.30 s — **25×
+  worse** (`0e2e0bee` 0.21 vs 2.97, 14× worse).
+- **The fix loses no row:** "rows only the grid can name" = **0** in both meetings. Its entire cost is
+  the **18** / **14** rows (1.8% / 3.0%) only production can name, of which **13** / **9** are short
+  (<1.2 s) rows.
+
+### Consequence for LUM-0161
+
+Consequence 4 of this ticket is discharged: **after this fix, production collapses onto the grid, so
+the existing replay harness IS production-faithful.** The confound is removed rather than modelled.
+The attributed-row population differs between the two worlds by only 2.0% / 3.0%, so LUM-0161's
+exposure counts were the right order of magnitude; but *which* cluster wins a contested row may still
+differ, and that was **not** measured (it needs online clustering, which this probe does not do).
+
+### Status
+
+Fix + test applied to the working tree and **not committed** (read-only-git session). Gates on the
+landed tree (HEAD `46ae469`): Rust **920 passed / 0 failed / 14 ignored**; vitest **1721 passed |
+1 skipped**; dead-code set exactly the four known warnings; `cargo fmt --check` clean in every file
+touched here. Stays **In Progress** — nothing is committed, so it cannot claim a shipped status.
