@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod ai_latency;
+mod app_menu;
 mod assemblyai_gateway_recap;
 mod audio;
 mod batch_transcript_persist;
@@ -87,9 +88,9 @@ use ipc::{
         supabase_sign_in_with_oauth, supabase_sign_in_with_password, supabase_sign_out,
     },
     transcription::{
-        close_overlay_window, get_active_transcription_backend, get_transcript_segments,
-        get_transcript_segments_since, open_overlay_window, show_overlay_window,
-        start_transcription, stop_transcription,
+        close_overlay_window, get_active_transcription_backend, get_live_captions_block,
+        get_transcript_segments, get_transcript_segments_since, open_overlay_window,
+        show_overlay_window, start_transcription, stop_transcription,
     },
 };
 use tauri::{Manager, WindowEvent};
@@ -457,6 +458,26 @@ fn main() {
                 );
             }
             app.manage(db.clone());
+
+            // LUM-0176 — install the real application menu. Until this line the
+            // app shipped Tauri's stock default, which carries no application
+            // command at all: there was no discoverable keyboard route to Stop
+            // Recording, and `useKeyboardShortcuts` is mounted only in the main
+            // webview so it was dead in the Pulse window the user actually looks
+            // at while recording. A menu bar is also a first-class VoiceOver
+            // surface. Failure is logged and non-fatal: an app with no menu is
+            // degraded, but an app that refuses to boot is worse.
+            match crate::app_menu::build(app.handle()) {
+                Ok(menu) => {
+                    if let Err(e) = app.set_menu(menu) {
+                        log::error!("failed to install application menu: {e}");
+                    } else {
+                        app.on_menu_event(crate::app_menu::handle_event);
+                    }
+                }
+                Err(e) => log::error!("failed to build application menu: {e}"),
+            }
+
             crate::ipc::settings::register_settings_sync_emitter(app.handle().clone());
             crate::sync::register_cloud_sync_emitter(app.handle().clone());
             crate::cloud::usage::register_usage_emitter(app.handle().clone());
@@ -623,6 +644,7 @@ fn main() {
             start_transcription,
             stop_transcription,
             get_active_transcription_backend,
+            get_live_captions_block,
             get_transcript_segments,
             get_transcript_segments_since,
             open_overlay_window,
