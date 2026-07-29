@@ -1,10 +1,9 @@
 # Lumen repository rules
 
 This directory is the canonical source for repository-wide working rules.
-Tool-specific entrypoints must link here rather than become competing copies of
-the policy. The current Cursor bridge is
-`.cursor/rules/repository-rules.mdc`; root `AGENTS.md` and `CLAUDE.md`
-entrypoints are intentionally owner-managed and may be absent.
+Tool-specific entrypoints may link here but must not become competing copies of
+the policy. Root and tool-specific entrypoints, including Cursor rules,
+`AGENTS.md`, and `CLAUDE.md`, are intentionally owner-managed and may be absent.
 
 ## Required reading order
 
