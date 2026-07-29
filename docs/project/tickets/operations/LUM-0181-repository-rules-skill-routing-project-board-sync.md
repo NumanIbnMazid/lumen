@@ -100,7 +100,7 @@ None.
 - [x] Every local ticket names its existing GitHub issue and has a readable
       Project item, including correctly handled archived history.
 - [x] Ticket guards and repository reference checks pass.
-- [ ] Worktree and pushed commit are verified without discarding owner changes.
+- [x] Worktree and pushed commit are verified without discarding owner changes.
 
 ## Verification
 
@@ -154,8 +154,7 @@ writing standards.
   with one intentional skip; Rust passed 947 tests with 14 intentional skips.
   Typechecking, linting, Rust formatting, both ticket guards, the issue-renderer
   test, the rule-integrity check, and whitespace validation also passed. The
-  remaining step is to commit, push, and read the remote branch and Project item
-  back.
+  later push and remote/Project read-back are recorded below.
 - 2026-07-30 — Reconciled the complete ticket inventory. All 179 local tickets
   now name their existing GitHub issue. Two issues that were genuinely absent
   from the Project (`LUM-0072` and `LUM-0095`) were restored. A fresh read of
@@ -163,3 +162,8 @@ writing standards.
   issue-state drift, zero label-category drift, and no nonterminal work hidden
   in the archive. Thirty-three terminal items remain archived as completed
   history; they were not duplicated.
+- 2026-07-30 — Pushed the complete verified implementation series to
+  `feat/lum-0119-speaker-harness` through `e70c910`. The remote branch matched
+  local `HEAD`, and the worktree was clean after the push. This ticket remains
+  `In Progress`, not `In Review` or `Done`, because the branch has not merged
+  into `main`; PR #161 carries the review.
