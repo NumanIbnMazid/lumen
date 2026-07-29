@@ -33,6 +33,12 @@ const REQUIRED = [
     ['alwaysApply: true', 'Structured prompt form', 'ASSUMPTIONS'],
   ],
   ['.agent-mode', ['mode:', 'watchdog:']],
+  [
+    'scripts/agents/session-context.sh',
+    ['LUMEN SESSION GOVERNANCE', 'AGENTIC-WORKFLOW.md', 'Ticket-first'],
+  ],
+  ['.claude/settings.json', ['SessionStart', 'scripts/agents/session-context.sh']],
+  ['.gemini/settings.json', ['AGENTS.md']],
   ['AGENTIC-WORKFLOW.md', ['.agent-mode', 'Prompt Refinement Protocol', 'checkpoint.md']],
   ['docs/project/PROCESS.md', ['../../.rules/PROCESS.md', 'compatibility entrypoint']],
   [

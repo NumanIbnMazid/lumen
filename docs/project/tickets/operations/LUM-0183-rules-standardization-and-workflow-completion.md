@@ -113,6 +113,26 @@ Three loose ends after the LUM-0181/LUM-0182 rules-and-agents work:
 
 ## Notes
 
+- **2026-07-30 — Default-on enforcement made mechanical (owner asked
+  whether the manual is actually read by default):** audit found the
+  entrypoints were auto-loaded by Claude Code, Cursor, and Codex/Kimi, but
+  the manual body was one pointer hop away — compliance, not mechanism —
+  and Gemini CLI read nothing at all (no `.gemini/settings.json`, no
+  `GEMINI.md`). Closed both gaps:
+  - `scripts/agents/session-context.sh` emits a short governance digest
+    (mode, watchdog, the non-negotiables, the reading chain) that reads
+    `.agent-mode` live and degrades to `agentic` when the file is missing.
+    Both mode branches and the fallback were tested against an isolated
+    copy.
+  - `.claude/settings.json` runs it as a `SessionStart` hook, so it fires
+    on startup, resume, and after compaction — the exact moments rules get
+    forgotten. Unverified until the next fresh session starts; the script
+    itself runs clean from the repo root today.
+  - `.gemini/settings.json` points Gemini CLI at `AGENTS.md` and the manual
+    (both the flat `contextFileName` and nested `context.fileName` spellings
+    for version tolerance).
+  - `pnpm rules:check` now guards all three new files (15 entrypoints).
+
 - **2026-07-30 — Owner review round 2 (in session):**
   - Prompt refinement moved from `AGENTIC-WORKFLOW.md` §4 into
     `.rules/prompt-refinement.mdc` (always-apply, guard-enforced); the

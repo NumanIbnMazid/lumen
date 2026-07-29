@@ -52,13 +52,20 @@ missing or unreadable file means `agentic`.
 
 ## 2. Discovery: how any tool finds the rules
 
-| Tool | Native entrypoint | What it must reach |
+| Tool | Native entrypoint (auto-loaded by the tool) | Mechanical reinforcement |
 |---|---|---|
-| Claude Code | `CLAUDE.md` (root) | `.rules/` reading order + this manual |
-| Codex CLI | `AGENTS.md` (root, open standard) | same |
-| Cursor | `.cursor/rules/repository-rules.mdc` (also reads `AGENTS.md`) | same |
+| Claude Code | `CLAUDE.md` (root) | `.claude/settings.json` runs a `SessionStart` hook — including on resume and after compaction — that injects the governance digest (`scripts/agents/session-context.sh`) |
+| Codex CLI | `AGENTS.md` (root, open standard) | run `bash scripts/agents/session-context.sh` from the tool's own session hook when it has one |
+| Cursor | `.cursor/rules/repository-rules.mdc` (`alwaysApply: true`, so it is injected every request) + `AGENTS.md` | same |
 | Kimi / other AGENTS.md-aware CLIs | `AGENTS.md` | same |
-| Gemini CLI | `AGENTS.md` via `.gemini/settings.json`, else `GEMINI.md` | same |
+| Gemini CLI | `AGENTS.md` + this manual via `.gemini/settings.json` context files | same |
+
+Two layers on purpose. The entrypoint files are what each tool loads by
+itself; the digest is what removes the "the agent did not follow the
+pointer" failure. A bridge file that merely *asks* to be followed is a
+request — an injected digest is a mechanism. Any tool without a session
+hook still gets the entrypoint, and its first action must be to read the
+chain below.
 
 `AGENTS.md` and `CLAUDE.md` are **bridges only**: project quick facts plus
 the required reading chain. Policy lives in `.rules/` (process, git, shipping,

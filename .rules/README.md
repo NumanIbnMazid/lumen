@@ -13,6 +13,12 @@ usage-limit resume, owner-attention escalation) is governed by the canonical
 root manual `AGENTIC-WORKFLOW.md`, which layers on top of these rules and
 never overrides them.
 
+That manual is followed **by default**, not on request: root `.agent-mode`
+ships `mode: agentic`, and `scripts/agents/session-context.sh` injects the
+governance digest at session start (wired for Claude Code in
+`.claude/settings.json`; other tools call it from their own session hook).
+The owner switches the behavior in `.agent-mode`; agents never edit it.
+
 ## Required reading order
 
 Before non-trivial work:
