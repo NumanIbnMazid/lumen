@@ -1293,3 +1293,221 @@ Speechmatics key programmatically into a child process and reported only
 session (no Rust source had changed since that build when the live run started, verified by
 `find -newermt`), so the warning stands unchanged: **rebuild without that env var to restore
 normal entitlement behaviour.**
+
+---
+
+# ⏸ CHECKPOINT 2026-07-29 (session 7) — SUPERSEDES the session-6 checkpoint above
+
+## 🔴 THE STATE CHANGE THAT INVALIDATES SIX SESSIONS OF "NOTHING IS COMMITTED"
+
+**The owner landed the entire backlog himself**, at **10:20:19–10:20:59 +0600 on 2026-07-29**,
+while this session's orchestrator was reading the handoff. Verified read-only from the reflog
+and commit authorship — **no agent did this**; author and committer are
+`Numan Ibn Mazid <numanibnmazid@gmail.com>` on all four.
+
+| SHA | subject |
+|---|---|
+| `510e286` | `fix(desktop): live capture reliability, recovery, and plaintext hardening` |
+| `7b0920c` | `fix(desktop): assistant false refusals, recovery UI, honest empty states` |
+| `4855cc0` | `fix(api): batch submit multipart, language auto, truncation reporting` |
+| `46ae469` | `feat(qa): word-level truth generator and ticket-status guard` |
+
+**HEAD is `46ae469`, not `28e5da4`.** `git status --porcelain` is now **one file**
+(`docs/project/handoffs/agent-findings-2026-07-28.md`, which running agents append to).
+The ~207 modified paths are gone — they all landed. **3 stashes still intact.**
+
+Every "nothing is committed / read-only git only because the tree carries six sessions of
+uncommitted work" sentence above this line is **historical**. The read-only-git and
+never-commit constraints on agents are **unchanged and still binding** — the owner committing
+does not delegate that authority.
+
+## Verified immediately, so nobody re-derives it
+
+- **No credential leaked.** `.env` is untracked and `.gitignore:56`-ignored. All 10 long
+  secret-shaped values in `.env` were scanned against the full `28e5da4..HEAD` patch:
+  **NONE present.**
+- **`x/dev.key` is a TEST FIXTURE, not the owner's key** — 32 bytes of `0x07`; sha256 differs
+  from `~/.lumen/dev.key`. It and `x/1234.wav.enc` were swept in by broad staging. Junk in
+  history, **not** a security incident. Remedy is a follow-up `git rm`, not a history rewrite.
+- **`Reclaim::ReportOnly` is the committed default** (`crypto/mod.rs:370`; `Delete` requires
+  `LUMEN_RECLAIM_DECRYPT_CACHE=1`, gate text `:687`). **The owner-gated destructive half did
+  NOT land armed.** The 7.5 GiB decrypt-cache deletion remains opt-in and owner-gated.
+- **`runtime_paths.rs` is byte-unchanged by the four commits** — `LUM-0162 is still open`. A
+  bare `cargo test` still resolves to the owner's real `~/.lumen`. Every agent brief this
+  session carries the four-variable isolation quartet as a hard requirement.
+
+## What the landing did NOT do
+
+- **Broad-staged.** One commit is **122 files / 47,384 insertions**. The session-5/6 plan's
+  central warning — *"do not broad-stage, the tree carries the owner's unrelated work across
+  ~40 files"* — was not honoured. Whether his own in-progress work is now inside commits
+  labelled as hardening fixes is under audit (W23) and is the thing he most needs to know,
+  because it determines what he can safely revert.
+- **Follow the planned order.** The LUM-0147 ticket-status guard was supposed to land **first
+  and alone**, as the guard every later commit is measured against. It landed in commit 4 of 4.
+- **Satisfy that guard.** The branch is `feat/lum-0119-speaker-harness`, **not `main`**, so the
+  guard's ancestor-of-`main` condition is probably still unsatisfied. **Until this branch
+  merges, every ticket stays In Progress** — a landed commit on a side branch is not a merged
+  commit.
+
+## Consequence for severity, and it cuts both ways
+
+Everything measured in sessions 3–6 was a working-tree draft. It is now **shipped code on the
+owner's branch**. Two consequences:
+
+1. Defects still open in that code are now live product defects, not proposals. In particular
+   the shipped short-row attribution rule (LUM-0161, 13–23% correct, contaminating **55.6% and
+   45.5% of every named line**) and anything in the recap path that can pressure a model into
+   inventing content.
+2. The old risk — *"the owner hits a bug that is already fixed on disk"*, which is exactly what
+   happened with LUM-0138 — is **retired**.
+
+## Session 7 workstreams dispatched
+
+- **W20** — summaries measured on the owner's real meetings (default + custom template +
+  Bengali/mixed language), fabrication-first scoring, latency and cost per recap. **P1: this is
+  the untested core feature.**
+- **W21** — read-only static audit of the recap path for fabrication-enabling and
+  silent-degradation seams (chunking, repair/retry pressure, custom-template injection,
+  cross-language quote grounding).
+- **W22** — LUM-0163 first (the confound), then LUM-0161 abstention+demotion validated by
+  **native replay**, not static simulation.
+- **W23** — repurposed mid-flight from "produce the commit plan" to **post-landing audit**:
+  what landed that should not have, whose files got swept in, per-ticket `**Landed:**` table.
+- **W24** — LUM-0162 (first, it gates the other agents' Rust runs), LUM-0165, LUM-0166, LUM-0164.
+
+Per-workstream files land in `docs/project/handoffs/session7/`; every agent also appends
+verbatim to `agent-findings-2026-07-28.md` as it works, because subagent return values are
+lost when a session is killed — which has happened six times.
+
+## Push state — the commits are already on the remote
+
+`git rev-list --left-right --count @{u}...HEAD` → **`0  0`**: the four commits are **pushed to
+`origin/feat/lum-0119-speaker-harness`**. `git cat-file -e origin/…:x/dev.key` succeeds, so the
+two swept-in fixture files are on the remote too. **Still not a breach** — `x/dev.key` is 32
+bytes of `0x07` and its sha256 differs from `~/.lumen/dev.key`; no real credential is involved.
+Recommended remedy is a follow-up commit removing `x/` and adding it to `.gitignore` (it is
+currently **not** ignored), **not** a history rewrite of a pushed branch.
+
+`git rev-list --left-right --count main...HEAD` → **`0  23`**: this branch is **23 commits ahead
+of `main` and 0 behind**. Nothing has merged. **LUM-0147's guard condition (a commit that is an
+ancestor of `main`) is therefore still unsatisfied for every ticket in this arc** — they stay
+**In Progress** until the branch merges, regardless of the code being landed and pushed.
+
+## Owner-gated inventory, re-measured 2026-07-29 (session 7) — report, never act
+
+Measured read-only from the live `~/.lumen`; **no file was modified**
+(`find ~/.lumen -newermt '2026-07-29 09:00:00' -type f` → empty, checked at measurement time).
+
+| item | measured now | status |
+|---|---|---|
+| decrypt cache `~/.lumen/tmp` | **126 files, 7.9 GB, 123 of them world-readable (0644)** | `Reclaim::ReportOnly` is the committed default — **deletion did NOT land armed**; needs `LUMEN_RECLAIM_DECRYPT_CACHE=1` |
+| world-readable plaintext DB artifacts | **98.7 MiB across 8 files** — `lumen.db` 66,162,688; `backups/local-20260520T180145Z/lumen.db` 19,161,088 + `-wal` 8,182,352 + `-shm` 32,768; two legacy `.sqlite.bak` 8,032,256 + 765,952; `lumen.db-wal` 1,149,512; `lumen.db-shm` 32,768 | the LUM-0166 permission repair **is committed**, but the files stay 0644 until a rebuilt binary launches. The one-time `chmod 600` is owner-gated. |
+
+⚠ My filter was name-pattern based (`*.db`, `*.db-wal`, `*.db-shm`, `*.bak`, `*.sqlite`) and
+gives **98.7 MiB / 8 files**, against the record's **121.7 MiB / 10 files**. The two numbers were
+produced by different filters and **neither should be quoted as canonical** until one method is
+pinned. The direction is unchanged and that is what matters: ~100 MiB of plaintext transcript
+database is world-readable on the owner's machine right now.
+
+### Two FALSE claims are shipped on public legal pages — verified again post-landing
+
+`docs/legal/sub-processors.md:16` — *"Meeting transcripts and audio stay on the user's device"*;
+`:22-24` — Turso is described as syncing the label graph *"**not** transcripts or audio"*.
+`docs/legal/data-retention-and-dsar.md:7-11` — *"meeting audio and transcripts live on the user's
+device… the cloud control plane holds account, billing, usage, and label-graph data — **not**
+audio or transcripts."*
+
+**The audio half is TRUE. The transcript half is FALSE**, and LUM-0160 proves it by bytes: 239
+`transcript_document.content` rows are gzip (`1F8B08`, all 239 decompress with no key material),
+carrying 1,435,435 characters of verbatim transcript and 183 speaker names resolving to **23
+identifiable natural persons who are not Lumen users**, pushed on the primary Turso plane with no
+consent check — and a ~1 MB document of the owner's own meeting is **verified to have been on the
+remote on 2026-07-28**.
+
+**The product's own UI already has the correct wording.**
+`apps/desktop/src/components/settings/CloudSyncSettingsPanel.tsx:216-218` says: *"Audio files
+always stay on the device that recorded them — only transcripts, notes, and recaps travel to the
+cloud."* The in-app copy is honest and the public legal copy contradicts it.
+
+Also still frozen and still shipped: `apps/desktop/src/pages/SignInPage.tsx:34` renders the
+privacy assurance **"Never trained on your data"**, byte-unchanged by the four commits. That claim
+is in direct tension with Speechmatics ToS **§10.3** (perpetual, irrevocable ML licence on
+Transcripts, verified from primary source) unless an enterprise Order Form / DPA overrides it.
+**Owner decision required; do not edit this copy.**
+
+---
+
+# ⏸ CHECKPOINT 2026-07-29 — SESSION END. READ FIRST.
+
+## SHIPPED — pushed to origin/feat/lum-0119-speaker-harness (28e5da4..46ae469)
+- `510e286` desktop live capture: retry trap (LUM-0157), unbounded `stop_and_join`,
+  ring bound, recovery path, 0600 write paths, biometric scrub (LUM-0159)
+- `7b0920c` desktop frontend: assistant false refusals (LUM-0143/0156), recovery UI
+  (LUM-0151), honest empty states (LUM-0152)
+- `4855cc0` api: batch multipart 422 (LUM-0153), silent language collapse (LUM-0158),
+  truncation misreported as grounding failure, concurrency self-deadlock (LUM-0138)
+- `46ae469` QA tooling + full record (122 files — message understates contents; the
+  docs/tickets/decisions/.claude got swept in when an earlier attempt failed
+  mid-sequence. Amend the message if history tidiness matters.)
+
+**This commit set also contains ~40 files of the owner's own unrelated in-progress
+work** — he said "commit all". Recoverable from these commits if they need splitting.
+
+Gated on `cargo check` + typecheck (clean, 4 known pre-existing warnings), NOT the
+full suites, because an agent was mid-edit. **Next session: run the full suites first**
+(`cargo test --bin lumen`, `pnpm test`, `pnpm typecheck`, `node scripts/check-ticket-status.mjs`)
+and read results from the `test result:` line, never a shell exit code.
+
+## IN FLIGHT WHEN THE SESSION ENDED — assume incomplete, re-spawn
+An orchestrator was working PRIORITY 1 (summaries) and PRIORITY 2 (ship LUM-0161).
+Its findings should be in `agent-findings-2026-07-28.md` if it persisted before dying.
+**Check there first; do not re-derive.**
+
+## THE TWO REAL GAPS
+1. **SUMMARIES ARE UNMEASURED.** Core feature 3. Across every round it got one ticket
+   (LUM-0140) and almost no work. Nobody has checked whether recaps on the owner's real
+   meetings fabricate decisions, misattribute action items, or mangle timestamps. The
+   custom-template path is untested. **This is the biggest hole and it is not a bug
+   list — it is an absence of evidence.** Do it first, on his real audio (authorized),
+   copied into an isolated root.
+2. **LUM-0161 decided but NOT shipped.** Decision 0003: abstention + demotion, measured
+   better on both axes (Unknown 73→58 and 88→49, vs abstention alone at +67/+56).
+   Must be validated by NATIVE REPLAY, not static simulation — this path is adjacent to
+   the change that once regressed WER 0.0253→0.0823. Blocked on LUM-0163.
+   Scale: shipped rule is 13–23% correct on short rows vs 86–91% long; 55.6% and 45.5%
+   of every NAMED line contains a mis-attributed row.
+
+## OWNER-GATED — never act without him
+- **LUM-0160 (P0):** `transcript_document.content` is gzip, not encrypted. 1.43 M chars,
+  183 names → 23 identifiable NON-USERS, ungated on the primary sync plane. A ~1 MB
+  transcript was verifiably on the Turso remote 2026-07-28 (receipt: `sync_pull_cursor`).
+  **Not strippable — it IS the cross-device feature as designed.** Needs a product
+  decision and a lawful-basis story for people who never agreed to anything.
+- **Two FALSE claims on shipped legal pages:** `docs/legal/sub-processors.md:16,22-24`
+  and `data-retention-and-dsar.md:7-11` say transcripts stay on device / are not
+  persisted in the cloud. The AUDIO half is true; the transcript half is not.
+  `CloudSyncSettingsPanel.tsx:216-218` has the correct wording to copy.
+- Speechmatics ToS §10.3 (perpetual irrevocable ML licence on Transcripts) vs any
+  enterprise Order Form/DPA — `SignInPage.tsx:34` stays FROZEN until he answers.
+- 7.5 GiB plaintext-cache deletion (behind `LUMEN_RECLAIM_DECRYPT_CACHE=1`); one-time
+  `chmod 600` on the 10 files (121.7 MiB across 3 dirs); remote Turso inspection.
+- Session cost reached ~$1,184.
+
+## STILL OPEN
+LUM-0162 (cargo test runs against the owner's REAL `~/.lumen` — fix before any QA run),
+LUM-0163, LUM-0164 (a11y), LUM-0165 (O(n) ring drain), LUM-0166.
+Uplink root cause: head-of-line blocking is a *reproduced sufficient* cause only
+(0.52x tap, `current_thread` topology — every prior harness used `multi_thread`, which
+is why nobody could reproduce it). Not established as what hit the owner. All chain
+fields now persist, so the next real occurrence self-diagnoses from the DB alone.
+
+## PROCESS RULES EARNED THE HARD WAY
+- This project's own fixes produced THREE P0 regressions, including a privacy fix that
+  would have resurrected six erased biometric templates on every launch. **Every
+  non-trivial finding must survive adversarial refutation by a second agent.**
+- Twelve confident claims have been retracted. The list is in the CURRENT TRUTH block.
+- Never trust a shell exit code for test results (`cargo test | tail` returns tail's).
+- Never let a subagent run git state-changing commands.
+- Persist findings to disk after EVERY subagent returns — session limits have killed
+  agents six times in this effort.
