@@ -20,7 +20,7 @@ Schema:
       "speakers": string[] — display names that materially contributed in this section (subset of transcript speakers),
       "start_time_s": number | null — approximate start time in seconds from transcript timestamps,
       "end_time_s": number | null — when the topic shifts or winds down; omit both when uncertain,
-      "transcript_evidence": string | null — 1–3 short verbatim quotes supporting the section (helps calibration and traceability)
+      "transcript_evidence": string | null — 1–3 short supporting excerpts from the transcript, backing the section (helps calibration and traceability)
     }
   ],
   "action_items": string[],
@@ -32,7 +32,7 @@ Quality requirements:
 - When the system message includes **TEMPLATE SECTION CONTRACT** or **Additional structuring instructions** with a numbered list of exact `title` strings, those titles are mandatory: use them character-for-character in order. Do not rename sections, merge them, skip them, or invent alternate headings.
 - If no such contract is present, still preserve template intent from "Meeting template emphasis" and keep section titles concise and human-readable.
 - Do not repeat the section `title` as a top-level heading inside `content` (the UI already shows the title).
-- `transcript_evidence` should be short quotes, not a full reprint of the transcript.
+- `transcript_evidence` should be short excerpts, not a full reprint of the transcript. Copy the transcript's own words rather than restating them. If you shorten an excerpt, mark the removed span with `…`, and keep every run of text between elision markers exact — an excerpt is read as: each `…`-separated fragment appears in the transcript, in order. Never use `…` to join text from separate moments; use a second excerpt instead.
 - `key_timestamps` should reflect moments a reader would jump to (decisions, pivot points, demos, conflicts). If few timestamps exist, return a small set or an empty array rather than padding with guesses.
 
 Inline timestamp citations (REQUIRED inside `content` Markdown):
