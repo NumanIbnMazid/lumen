@@ -164,6 +164,29 @@ function makeDeps(): AppDeps {
   };
 }
 
+async function openBoundSession(
+  store: AppDeps['store'],
+  userId: string,
+  sessionId: string,
+  vendor: string,
+  concurrencyLimit = 10
+): Promise<string> {
+  const reservation = await store.tryOpenSession(userId, sessionId, concurrencyLimit);
+  if (!reservation || reservation.state !== 'opened') {
+    throw new Error(`expected a new reservation for ${sessionId}`);
+  }
+  const durableVendor = await store.finalizeSessionGrant(
+    userId,
+    sessionId,
+    reservation.generation,
+    vendor
+  );
+  if (durableVendor !== vendor) {
+    throw new Error(`could not bind ${vendor} to ${sessionId}`);
+  }
+  return reservation.generation;
+}
+
 const json = (body: unknown, token?: string, method = 'POST'): RequestInit => ({
   method,
   headers: {
@@ -218,6 +241,31 @@ describe('health + auth', () => {
     const downRes = await createApp({ ...deps, store: badStore }).request('/health');
     expect(downRes.status).toBe(503);
     expect(((await downRes.json()) as { status: string }).status).toBe('degraded');
+  });
+
+  it('reports only the safe store-backend enum to authenticated admins', async () => {
+    const postgres = await createApp({ ...makeDeps(), backend: 'postgres' }).request(
+      '/admin/overview',
+      auth('tok-admin')
+    );
+    expect(postgres.status).toBe(200);
+    const raw = await postgres.text();
+    expect(JSON.parse(raw)).toMatchObject({ storeBackend: 'postgres' });
+    expect(raw).not.toContain('postgres://');
+    expect(raw).not.toContain('postgresql://');
+    expect(raw).not.toContain('databaseUrl');
+
+    const memory = await createApp({ ...makeDeps(), backend: 'memory' }).request(
+      '/admin/overview',
+      auth('tok-admin')
+    );
+    expect((await memory.json()) as object).toMatchObject({ storeBackend: 'memory' });
+
+    const denied = await createApp({ ...makeDeps(), backend: 'postgres' }).request(
+      '/admin/overview',
+      auth('tok-pro')
+    );
+    expect(denied.status).toBe(403);
   });
 
   it('emits a structured access-log line per request keyed on the request id (LUM-0022)', async () => {
@@ -570,14 +618,19 @@ describe('/session/token', () => {
     // session. Counting the slot that session already holds against it deadlocks
     // the reconnect — on a concurrency-1 plan that can silently kill the rest
     // of a recording.
-    const deps = makeDeps();
-    await deps.store.openSession('pro_user', 'a');
+    const events: EventLogEntry[] = [];
+    const deps: AppDeps = {
+      ...makeDeps(),
+      eventLog: (event) => events.push(event),
+    };
+    await openBoundSession(deps.store, 'pro_user', 'a', 'speechmatics');
     await deps.store.openSession('pro_user', 'b'); // pro concurrency = 2, now full
     const res = await createApp(deps).request(
       '/session/token',
-      json({ sessionId: 'a' }, 'tok-pro')
+      json({ sessionId: 'a', expectedVendor: 'speechmatics' }, 'tok-pro')
     );
     expect(res.status).toBe(200);
+    expect(events.some((event) => event.event === 'session.open')).toBe(false);
   });
 
   it('still blocks a NEW session once the concurrency limit is full (LUM-0138)', async () => {
@@ -649,7 +702,7 @@ describe('/session/token', () => {
     expect(entry?.provider).toBe('speechmatics');
   });
 
-  it('attributes the routed stt.live vendor and still grants access via fallback', async () => {
+  it('fails closed when persisted live routing names an unknown vendor', async () => {
     const calls: { provider: string; operation: string }[] = [];
     const recorder = {
       record: async (input: { provider: string; operation: string }) => {
@@ -672,12 +725,583 @@ describe('/session/token', () => {
       '/session/token',
       json({ sessionId: 's-phantom' }, 'tok-pro')
     );
-    // No live provisioner for the phantom vendor → direct-minter fallback still works.
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as { token: string };
-    expect(body.token).toContain('fake-rt-token');
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ error: 'invalid_routing_policy' });
+    expect(await deps.store.getActiveSessionCount('pro_user')).toBe(0);
     const entry = calls.find((e) => e.operation === 'stt.live_session');
-    expect(entry?.provider).toBe('phantom-live');
+    expect(entry?.provider).toBe('routing-policy');
+  });
+
+  it('fails closed when persisted live routing contains an unknown canary vendor', async () => {
+    const policy = defaultRoutingPolicy(NOW);
+    const live = policy.routes.find((route) => route.capability === 'stt.live');
+    if (!live) throw new Error('default policy must contain stt.live');
+    live.canary = { vendorId: 'phantom-live', percent: 100 };
+    const deps: AppDeps = { ...makeDeps(), routingPolicy: policy };
+
+    const res = await createApp(deps).request(
+      '/session/token',
+      json({ sessionId: 's-phantom-canary', allowPrestreamFallback: true }, 'tok-pro')
+    );
+
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ error: 'invalid_routing_policy' });
+    expect(await deps.store.getActiveSessionCount('pro_user')).toBe(0);
+  });
+
+  it('fails closed instead of throwing when persisted routing is schema-invalid', async () => {
+    const deps = makeDeps();
+    deps.store.getRoutingPolicy = async () =>
+      ({ version: 9, updatedAt: NOW, routes: null }) as never;
+    const res = await createApp(deps).request(
+      '/session/token',
+      json({ sessionId: 's-malformed-policy' }, 'tok-pro')
+    );
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ error: 'invalid_routing_policy' });
+    expect(await deps.store.getActiveSessionCount('pro_user')).toBe(0);
+  });
+
+  it('does not silently restore Speechmatics when the explicit live route is disabled', async () => {
+    const deps = makeDeps();
+    const policy = defaultRoutingPolicy(NOW);
+    policy.routes = policy.routes.map((route) =>
+      route.capability === 'stt.live' ? { ...route, enabled: false } : route
+    );
+    deps.routingPolicy = policy;
+    const mintSpy = vi.spyOn(deps.speechmatics, 'mintRealtimeToken');
+
+    const res = await createApp(deps).request(
+      '/session/token',
+      json({ sessionId: 's-disabled-live-route' }, 'tok-pro')
+    );
+
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ error: 'invalid_routing_policy' });
+    expect(mintSpy).not.toHaveBeenCalled();
+    expect(await deps.store.getActiveSessionCount('pro_user')).toBe(0);
+  });
+
+  it('provisions the next configured vendor before streaming and attributes the actual grant', async () => {
+    const events: EventLogEntry[] = [];
+    const calls: { provider: string; operation: string }[] = [];
+    const recorder = {
+      record: async (input: { provider: string; operation: string }) => {
+        calls.push({ provider: input.provider, operation: input.operation });
+        return null;
+      },
+    } as unknown as NonNullable<AppDeps['apiCalls']>;
+    const failingSpeechmatics = new FakeSpeechmaticsMinter();
+    vi.spyOn(failingSpeechmatics, 'mintRealtimeToken').mockRejectedValue(
+      new Error('speechmatics unavailable')
+    );
+    const base = defaultRoutingPolicy(NOW);
+    const deps: AppDeps = {
+      ...makeDeps(),
+      speechmatics: failingSpeechmatics,
+      apiCalls: recorder,
+      eventLog: (event) => events.push(event),
+      env: {
+        ...env(),
+        speechmaticsApiKey: 'speechmatics-master',
+        sonioxApiKey: 'soniox-master',
+      },
+      routingPolicy: {
+        ...base,
+        routes: base.routes.map((route) =>
+          route.capability === 'stt.live'
+            ? { ...route, fallbackVendorIds: ['soniox'], selectors: [] }
+            : route
+        ),
+      },
+    };
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          api_key: 'temp:soniox-fallback',
+          expires_at: '2026-07-25T15:00:00.000Z',
+        }),
+        { status: 201, headers: { 'content-type': 'application/json' } }
+      )
+    );
+    const originalVitest = process.env.VITEST;
+    process.env.VITEST = 'false';
+    try {
+      const res = await createApp(deps).request(
+        '/session/token',
+        json({ sessionId: 's-prestream-fallback', allowPrestreamFallback: true }, 'tok-pro')
+      );
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({
+        grant: { mode: 'direct', vendor: 'soniox', token: 'temp:soniox-fallback' },
+      });
+      expect(calls.find((entry) => entry.operation === 'stt.live_session')?.provider).toBe(
+        'soniox'
+      );
+      expect(events.find((event) => event.event === 'session.open')).toMatchObject({
+        fields: { sessionId: 's-prestream-fallback', vendor: 'soniox' },
+      });
+    } finally {
+      fetchSpy.mockRestore();
+      if (originalVitest === undefined) Reflect.deleteProperty(process.env, 'VITEST');
+      else process.env.VITEST = originalVitest;
+    }
+  });
+
+  it('pins reconnects to the current vendor and preserves their active slot on failure', async () => {
+    const events: EventLogEntry[] = [];
+    const failingSpeechmatics = new FakeSpeechmaticsMinter();
+    vi.spyOn(failingSpeechmatics, 'mintRealtimeToken').mockRejectedValue(
+      new Error('speechmatics unavailable')
+    );
+    const policy = defaultRoutingPolicy(NOW);
+    const live = policy.routes.find((route) => route.capability === 'stt.live');
+    if (!live) throw new Error('default policy must contain stt.live');
+    live.fallbackVendorIds = ['soniox'];
+    const deps: AppDeps = {
+      ...makeDeps(),
+      speechmatics: failingSpeechmatics,
+      eventLog: (event) => events.push(event),
+      env: {
+        ...env(),
+        speechmaticsApiKey: 'speechmatics-master',
+        sonioxApiKey: 'soniox-master',
+      },
+      routingPolicy: policy,
+    };
+    await openBoundSession(deps.store, 'pro_user', 's-reconnect-pinned', 'speechmatics');
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          api_key: 'must-not-be-used',
+          expires_at: '2026-07-25T15:00:00.000Z',
+        }),
+        { status: 201, headers: { 'content-type': 'application/json' } }
+      )
+    );
+    const originalVitest = process.env.VITEST;
+    process.env.VITEST = 'false';
+    try {
+      const res = await createApp(deps).request(
+        '/session/token',
+        json(
+          {
+            sessionId: 's-reconnect-pinned',
+            expectedVendor: 'speechmatics',
+            allowPrestreamFallback: true,
+          },
+          'tok-pro'
+        )
+      );
+
+      expect(res.status).toBe(503);
+      expect(await res.json()).toMatchObject({ error: 'live_provisioning_failed' });
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(await deps.store.getActiveSessionCount('pro_user')).toBe(1);
+      expect(events.some((event) => event.event === 'session.open')).toBe(false);
+    } finally {
+      fetchSpy.mockRestore();
+      if (originalVitest === undefined) Reflect.deleteProperty(process.env, 'VITEST');
+      else process.env.VITEST = originalVitest;
+    }
+  });
+
+  it('re-grants the active fallback vendor without retrying the policy primary', async () => {
+    const events: EventLogEntry[] = [];
+    const speechmatics = new FakeSpeechmaticsMinter();
+    const mintSpy = vi.spyOn(speechmatics, 'mintRealtimeToken');
+    const policy = defaultRoutingPolicy(NOW);
+    const live = policy.routes.find((route) => route.capability === 'stt.live');
+    if (!live) throw new Error('default policy must contain stt.live');
+    live.fallbackVendorIds = ['soniox'];
+    const deps: AppDeps = {
+      ...makeDeps(),
+      speechmatics,
+      eventLog: (event) => events.push(event),
+      env: {
+        ...env(),
+        speechmaticsApiKey: 'speechmatics-master',
+        sonioxApiKey: 'soniox-master',
+      },
+      routingPolicy: policy,
+    };
+    await openBoundSession(deps.store, 'pro_user', 's-reconnect-soniox', 'soniox');
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          api_key: 'temp:soniox-regrant',
+          expires_at: '2026-07-25T15:00:00.000Z',
+        }),
+        { status: 201, headers: { 'content-type': 'application/json' } }
+      )
+    );
+    const originalVitest = process.env.VITEST;
+    process.env.VITEST = 'false';
+    try {
+      const res = await createApp(deps).request(
+        '/session/token',
+        json(
+          {
+            sessionId: 's-reconnect-soniox',
+            expectedVendor: 'soniox',
+          },
+          'tok-pro'
+        )
+      );
+
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({
+        grant: { mode: 'direct', vendor: 'soniox', token: 'temp:soniox-regrant' },
+      });
+      expect(mintSpy).not.toHaveBeenCalled();
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(await deps.store.getActiveSessionCount('pro_user')).toBe(1);
+      expect(events.some((event) => event.event === 'session.open')).toBe(false);
+    } finally {
+      fetchSpy.mockRestore();
+      if (originalVitest === undefined) Reflect.deleteProperty(process.env, 'VITEST');
+      else process.env.VITEST = originalVitest;
+    }
+  });
+
+  it('rejects a vendor-specific re-grant claim for a fresh session', async () => {
+    const policy = defaultRoutingPolicy(NOW);
+    const live = policy.routes.find((route) => route.capability === 'stt.live');
+    if (!live) throw new Error('default policy must contain stt.live');
+    live.fallbackVendorIds = ['soniox'];
+    const deps: AppDeps = { ...makeDeps(), routingPolicy: policy };
+    const res = await createApp(deps).request(
+      '/session/token',
+      json({ sessionId: 's-fresh-vendor-claim', expectedVendor: 'soniox' }, 'tok-pro')
+    );
+
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ error: 'live_regrant_requires_active_session' });
+    expect(await deps.store.getActiveSessionCount('pro_user')).toBe(0);
+  });
+
+  it('rejects an in-policy processor switch asserted by a reconnecting client', async () => {
+    const policy = defaultRoutingPolicy(NOW);
+    const live = policy.routes.find((route) => route.capability === 'stt.live');
+    if (!live) throw new Error('default policy must contain stt.live');
+    live.fallbackVendorIds = ['soniox'];
+    const deps: AppDeps = { ...makeDeps(), routingPolicy: policy };
+    await openBoundSession(deps.store, 'pro_user', 's-no-processor-switch', 'speechmatics');
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+    try {
+      const res = await createApp(deps).request(
+        '/session/token',
+        json({ sessionId: 's-no-processor-switch', expectedVendor: 'soniox' }, 'tok-pro')
+      );
+
+      expect(res.status).toBe(409);
+      expect(await res.json()).toMatchObject({ error: 'live_regrant_vendor_mismatch' });
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(await deps.store.getActiveSessionCount('pro_user')).toBe(1);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('allows only one concurrent initial mint while the vendor binding is pending', async () => {
+    const speechmatics = new FakeSpeechmaticsMinter();
+    let releaseMint: (() => void) | undefined;
+    const mintGate = new Promise<void>((resolve) => {
+      releaseMint = resolve;
+    });
+    const mintSpy = vi.spyOn(speechmatics, 'mintRealtimeToken').mockImplementation(async (opts) => {
+      await mintGate;
+      return {
+        token: 'first-concurrent-grant',
+        expiresAtMs: Date.now() + opts.ttlSeconds * 1000,
+        wssUrl: 'wss://eu.rt.speechmatics.com/v2',
+      };
+    });
+    const deps: AppDeps = { ...makeDeps(), speechmatics };
+    const app = createApp(deps);
+    const first = app.request(
+      '/session/token',
+      json({ sessionId: 's-concurrent-initial' }, 'tok-pro')
+    );
+    await vi.waitFor(() => expect(mintSpy).toHaveBeenCalledTimes(1));
+
+    const second = await app.request(
+      '/session/token',
+      json({ sessionId: 's-concurrent-initial' }, 'tok-pro')
+    );
+    expect(second.status).toBe(409);
+    expect(await second.json()).toMatchObject({ error: 'live_session_initializing' });
+    expect(mintSpy).toHaveBeenCalledTimes(1);
+
+    releaseMint?.();
+    const firstResponse = await first;
+    expect(firstResponse.status).toBe(200);
+    expect(await deps.store.tryOpenSession('pro_user', 's-concurrent-initial', 2)).toEqual({
+      state: 'refreshed',
+      generation: expect.any(String),
+      vendor: 'speechmatics',
+    });
+  });
+
+  it('rejects an old initial mint after close and reuse without binding the new lifecycle', async () => {
+    const events: EventLogEntry[] = [];
+    const speechmatics = new FakeSpeechmaticsMinter();
+    let releaseFirstMint: (() => void) | undefined;
+    const firstMintGate = new Promise<void>((resolve) => {
+      releaseFirstMint = resolve;
+    });
+    let callCount = 0;
+    const mintSpy = vi.spyOn(speechmatics, 'mintRealtimeToken').mockImplementation(async (opts) => {
+      callCount += 1;
+      const currentCall = callCount;
+      if (currentCall === 1) await firstMintGate;
+      return {
+        token: `generation-grant-${currentCall}`,
+        expiresAtMs: Date.now() + opts.ttlSeconds * 1000,
+        wssUrl: 'wss://eu.rt.speechmatics.com/v2',
+      };
+    });
+    const deps: AppDeps = {
+      ...makeDeps(),
+      speechmatics,
+      eventLog: (event) => events.push(event),
+    };
+    const app = createApp(deps);
+
+    const oldMint = app.request(
+      '/session/token',
+      json({ sessionId: 's-reused-during-initial-mint' }, 'tok-pro')
+    );
+    await vi.waitFor(() => expect(mintSpy).toHaveBeenCalledTimes(1));
+    expect(
+      (
+        await app.request(
+          '/session/close',
+          json({ sessionId: 's-reused-during-initial-mint' }, 'tok-pro')
+        )
+      ).status
+    ).toBe(200);
+
+    const newMint = await app.request(
+      '/session/token',
+      json({ sessionId: 's-reused-during-initial-mint' }, 'tok-pro')
+    );
+    expect(newMint.status).toBe(200);
+    expect(((await newMint.json()) as { token: string }).token).toBe('generation-grant-2');
+
+    releaseFirstMint?.();
+    const staleResponse = await oldMint;
+    expect(staleResponse.status).toBe(409);
+    expect(await staleResponse.json()).toMatchObject({ error: 'live_session_stale' });
+    expect(await deps.store.getActiveSessionCount('pro_user')).toBe(1);
+    expect(await deps.store.tryOpenSession('pro_user', 's-reused-during-initial-mint', 2)).toEqual({
+      state: 'refreshed',
+      generation: expect.any(String),
+      vendor: 'speechmatics',
+    });
+    expect(events.filter((event) => event.event === 'session.open')).toHaveLength(1);
+  });
+
+  it('rejects a refreshed mint that finishes after its lifecycle closes', async () => {
+    const events: EventLogEntry[] = [];
+    const speechmatics = new FakeSpeechmaticsMinter();
+    let releaseMint: (() => void) | undefined;
+    const mintGate = new Promise<void>((resolve) => {
+      releaseMint = resolve;
+    });
+    const mintSpy = vi.spyOn(speechmatics, 'mintRealtimeToken').mockImplementation(async (opts) => {
+      await mintGate;
+      return {
+        token: 'closed-reconnect-grant',
+        expiresAtMs: Date.now() + opts.ttlSeconds * 1000,
+        wssUrl: 'wss://eu.rt.speechmatics.com/v2',
+      };
+    });
+    const deps: AppDeps = {
+      ...makeDeps(),
+      speechmatics,
+      eventLog: (event) => events.push(event),
+    };
+    await openBoundSession(deps.store, 'pro_user', 's-close-during-reconnect', 'speechmatics');
+    const app = createApp(deps);
+
+    const reconnect = app.request(
+      '/session/token',
+      json({ sessionId: 's-close-during-reconnect', expectedVendor: 'speechmatics' }, 'tok-pro')
+    );
+    await vi.waitFor(() => expect(mintSpy).toHaveBeenCalledTimes(1));
+    expect(
+      (
+        await app.request(
+          '/session/close',
+          json({ sessionId: 's-close-during-reconnect' }, 'tok-pro')
+        )
+      ).status
+    ).toBe(200);
+
+    releaseMint?.();
+    const staleResponse = await reconnect;
+    expect(staleResponse.status).toBe(409);
+    expect(await staleResponse.json()).toMatchObject({ error: 'live_session_stale' });
+    expect(await deps.store.getActiveSessionCount('pro_user')).toBe(0);
+    expect(events.some((event) => event.event === 'session.open')).toBe(false);
+  });
+
+  it('rejects a refreshed mint after close and reuse without closing the new lifecycle', async () => {
+    const events: EventLogEntry[] = [];
+    const speechmatics = new FakeSpeechmaticsMinter();
+    let releaseFirstMint: (() => void) | undefined;
+    const firstMintGate = new Promise<void>((resolve) => {
+      releaseFirstMint = resolve;
+    });
+    let callCount = 0;
+    const mintSpy = vi.spyOn(speechmatics, 'mintRealtimeToken').mockImplementation(async (opts) => {
+      callCount += 1;
+      const currentCall = callCount;
+      if (currentCall === 1) await firstMintGate;
+      return {
+        token: `reconnect-generation-grant-${currentCall}`,
+        expiresAtMs: Date.now() + opts.ttlSeconds * 1000,
+        wssUrl: 'wss://eu.rt.speechmatics.com/v2',
+      };
+    });
+    const deps: AppDeps = {
+      ...makeDeps(),
+      speechmatics,
+      eventLog: (event) => events.push(event),
+    };
+    await openBoundSession(deps.store, 'pro_user', 's-reuse-during-reconnect', 'speechmatics');
+    const app = createApp(deps);
+
+    const oldReconnect = app.request(
+      '/session/token',
+      json({ sessionId: 's-reuse-during-reconnect', expectedVendor: 'speechmatics' }, 'tok-pro')
+    );
+    await vi.waitFor(() => expect(mintSpy).toHaveBeenCalledTimes(1));
+    expect(
+      (
+        await app.request(
+          '/session/close',
+          json({ sessionId: 's-reuse-during-reconnect' }, 'tok-pro')
+        )
+      ).status
+    ).toBe(200);
+
+    const newMint = await app.request(
+      '/session/token',
+      json({ sessionId: 's-reuse-during-reconnect' }, 'tok-pro')
+    );
+    expect(newMint.status).toBe(200);
+    expect(((await newMint.json()) as { token: string }).token).toBe(
+      'reconnect-generation-grant-2'
+    );
+
+    releaseFirstMint?.();
+    const staleResponse = await oldReconnect;
+    expect(staleResponse.status).toBe(409);
+    expect(await staleResponse.json()).toMatchObject({ error: 'live_session_stale' });
+    expect(await deps.store.getActiveSessionCount('pro_user')).toBe(1);
+    expect(await deps.store.tryOpenSession('pro_user', 's-reuse-during-reconnect', 2)).toEqual({
+      state: 'refreshed',
+      generation: expect.any(String),
+      vendor: 'speechmatics',
+    });
+    expect(events.filter((event) => event.event === 'session.open')).toHaveLength(1);
+  });
+
+  it('returns a stable error and releases the slot when every pre-stream attempt fails', async () => {
+    const events: EventLogEntry[] = [];
+    const failingSpeechmatics = new FakeSpeechmaticsMinter();
+    vi.spyOn(failingSpeechmatics, 'mintRealtimeToken').mockRejectedValue(
+      new Error('provider response must stay private')
+    );
+    const deps: AppDeps = {
+      ...makeDeps(),
+      speechmatics: failingSpeechmatics,
+      eventLog: (event) => events.push(event),
+      routingPolicy: defaultRoutingPolicy(NOW),
+    };
+    const res = await createApp(deps).request(
+      '/session/token',
+      json({ sessionId: 's-all-provisioning-failed' }, 'tok-pro')
+    );
+    expect(res.status).toBe(503);
+    const raw = await res.text();
+    expect(JSON.parse(raw)).toMatchObject({ error: 'live_provisioning_failed' });
+    expect(raw).not.toContain('provider response must stay private');
+    expect(await deps.store.getActiveSessionCount('pro_user')).toBe(0);
+    expect(events.some((event) => event.event === 'session.open')).toBe(false);
+  });
+
+  it('skips every unconfigured production vendor and rolls back the new slot', async () => {
+    const speechmatics = new FakeSpeechmaticsMinter();
+    const mintSpy = vi.spyOn(speechmatics, 'mintRealtimeToken');
+    const policy = defaultRoutingPolicy(NOW);
+    const live = policy.routes.find((route) => route.capability === 'stt.live');
+    if (!live) throw new Error('default policy must contain stt.live');
+    live.fallbackVendorIds = ['soniox'];
+    const deps: AppDeps = {
+      ...makeDeps(),
+      speechmatics,
+      env: { ...env(), speechmaticsApiKey: null, sonioxApiKey: null },
+      routingPolicy: policy,
+    };
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    const originalVitest = process.env.VITEST;
+    process.env.VITEST = 'false';
+    try {
+      const res = await createApp(deps).request(
+        '/session/token',
+        json({ sessionId: 's-all-unconfigured', allowPrestreamFallback: true }, 'tok-pro')
+      );
+
+      expect(res.status).toBe(503);
+      expect(await res.json()).toMatchObject({ error: 'live_provisioning_failed' });
+      expect(mintSpy).not.toHaveBeenCalled();
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(await deps.store.getActiveSessionCount('pro_user')).toBe(0);
+    } finally {
+      fetchSpy.mockRestore();
+      if (originalVitest === undefined) Reflect.deleteProperty(process.env, 'VITEST');
+      else process.env.VITEST = originalVitest;
+    }
+  });
+
+  it('rolls back a newly reserved slot when managed configuration cannot be built', async () => {
+    const deps = makeDeps();
+    deps.store.getGlobalConfigDefaults = async () => {
+      throw new Error('private configuration failure');
+    };
+
+    const res = await createApp(deps).request(
+      '/session/token',
+      json({ sessionId: 's-config-failed' }, 'tok-pro')
+    );
+
+    expect(res.status).toBe(503);
+    const raw = await res.text();
+    expect(JSON.parse(raw)).toMatchObject({ error: 'live_configuration_failed' });
+    expect(raw).not.toContain('private configuration failure');
+    expect(await deps.store.getActiveSessionCount('pro_user')).toBe(0);
+  });
+
+  it('does not return a grant when the server-side vendor binding cannot be persisted', async () => {
+    const deps = makeDeps();
+    deps.store.finalizeSessionGrant = async () => {
+      throw new Error('private persistence failure');
+    };
+
+    const res = await createApp(deps).request(
+      '/session/token',
+      json({ sessionId: 's-binding-failed' }, 'tok-pro')
+    );
+
+    expect(res.status).toBe(503);
+    const raw = await res.text();
+    expect(JSON.parse(raw)).toMatchObject({ error: 'live_session_binding_failed' });
+    expect(raw).not.toContain('private persistence failure');
+    expect(await deps.store.getActiveSessionCount('pro_user')).toBe(0);
   });
 
   it('does not require a Speechmatics key when the live route is Soniox', async () => {
@@ -1304,6 +1928,47 @@ describe('PUT /admin/routing-policy', () => {
     expect(body.problems.some((p) => /not active/.test(p))).toBe(true);
   });
 
+  it('rejects a primary duplicated in fallbacks without mutating the stored policy', async () => {
+    const deps = makeDeps();
+    const baseline = defaultRoutingPolicy(NOW);
+    await deps.store.setRoutingPolicy(baseline);
+    const invalid = structuredClone(baseline);
+    invalid.version += 1;
+    const route = invalid.routes[0];
+    if (!route) throw new Error('default policy must contain stt.batch');
+    route.fallbackVendorIds = ['speechmatics'];
+    const res = await createApp(deps).request(
+      '/admin/routing-policy',
+      json(invalid, 'tok-admin', 'PUT')
+    );
+    expect(res.status).toBe(422);
+    expect(((await res.json()) as { problems: string[] }).problems).toContain(
+      "stt.batch fallback: primary vendor 'speechmatics' cannot also be a fallback"
+    );
+    expect(await deps.store.getRoutingPolicy()).toEqual(baseline);
+  });
+
+  it('rejects an unknown canary vendor without mutating the stored policy', async () => {
+    const deps = makeDeps();
+    const baseline = defaultRoutingPolicy(NOW);
+    await deps.store.setRoutingPolicy(baseline);
+    const invalid = structuredClone(baseline);
+    const live = invalid.routes.find((route) => route.capability === 'stt.live');
+    if (!live) throw new Error('default policy must contain stt.live');
+    live.canary = { vendorId: 'phantom-live', percent: 100 };
+
+    const res = await createApp(deps).request(
+      '/admin/routing-policy',
+      json(invalid, 'tok-admin', 'PUT')
+    );
+
+    expect(res.status).toBe(422);
+    expect(((await res.json()) as { problems: string[] }).problems).toContain(
+      "stt.live canary: unknown vendor 'phantom-live'"
+    );
+    expect(await deps.store.getRoutingPolicy()).toEqual(baseline);
+  });
+
   it('forbids non-admin', async () => {
     const res = await createApp(makeDeps()).request(
       '/admin/routing-policy',
@@ -1323,7 +1988,9 @@ describe('PUT /admin/routing-policy', () => {
       ...base,
       version: base.version + 1,
       routes: base.routes.map((r) =>
-        r.capability === 'stt.batch' ? { ...r, primaryVendorId: 'assemblyai' } : r
+        r.capability === 'stt.batch'
+          ? { ...r, primaryVendorId: 'assemblyai', fallbackVendorIds: ['speechmatics'] }
+          : r
       ),
     };
     const res = await app.request('/admin/routing-policy', json(next, 'tok-admin', 'PUT'));
@@ -1339,13 +2006,47 @@ describe('PUT /admin/routing-policy', () => {
 });
 
 describe('POST /admin/routing-policy/preview', () => {
+  it('rejects repeated fallbacks with descriptive problems', async () => {
+    const invalid = defaultRoutingPolicy(NOW);
+    const route = invalid.routes[0];
+    if (!route) throw new Error('default policy must contain stt.batch');
+    route.fallbackVendorIds = ['assemblyai', 'assemblyai'];
+    const res = await createApp(makeDeps()).request(
+      '/admin/routing-policy/preview',
+      json({ policy: invalid }, 'tok-admin')
+    );
+    expect(res.status).toBe(422);
+    expect(((await res.json()) as { problems: string[] }).problems).toContain(
+      "stt.batch fallback: vendor 'assemblyai' is duplicated"
+    );
+  });
+
+  it('rejects a canary that does not implement the routed capability', async () => {
+    const invalid = defaultRoutingPolicy(NOW);
+    const live = invalid.routes.find((route) => route.capability === 'stt.live');
+    if (!live) throw new Error('default policy must contain stt.live');
+    live.canary = { vendorId: 'assemblyai', percent: 100 };
+
+    const res = await createApp(makeDeps()).request(
+      '/admin/routing-policy/preview',
+      json({ policy: invalid }, 'tok-admin')
+    );
+
+    expect(res.status).toBe(422);
+    expect(((await res.json()) as { problems: string[] }).problems).toContain(
+      "stt.live canary: vendor 'assemblyai' does not advertise 'stt.live'"
+    );
+  });
+
   const moveBatchToAssemblyAi = () => {
     const base = defaultRoutingPolicy(NOW);
     return {
       ...base,
       version: base.version + 1,
       routes: base.routes.map((r) =>
-        r.capability === 'stt.batch' ? { ...r, primaryVendorId: 'assemblyai' } : r
+        r.capability === 'stt.batch'
+          ? { ...r, primaryVendorId: 'assemblyai', fallbackVendorIds: ['speechmatics'] }
+          : r
       ),
     };
   };

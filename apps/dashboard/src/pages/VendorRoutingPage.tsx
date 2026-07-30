@@ -28,6 +28,7 @@ import {
   pendingPrimarySwaps,
   preparePolicyForSave,
   previewSummaryLine,
+  routingChainProblems,
 } from '../lib/vendor-routing-edit.js';
 import {
   capabilityLabel,
@@ -35,6 +36,67 @@ import {
   vendorName,
   vendorStatusTone,
 } from '../lib/vendor-routing-view.js';
+
+export function visibleRoutingProblems(
+  chainProblems: readonly string[],
+  serverProblems: readonly string[] | null
+): string[] {
+  return [...new Set([...chainProblems, ...(serverProblems ?? [])])];
+}
+
+export function RoutingProblemsAlert({ problems }: { problems: readonly string[] }) {
+  if (problems.length === 0) return null;
+  return (
+    <div
+      id="routing-errors"
+      className="mb-3 rounded-lg border border-rose-200 bg-rose-50 p-3"
+      role="alert"
+    >
+      <p className="text-sm font-medium text-rose-700">Could not apply routing change:</p>
+      <ul className="mt-1 list-disc pl-5 text-xs text-rose-700">
+        {problems.map((problem) => (
+          <li key={problem}>{problem}</li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+export function RoutingPrimaryVendorSelect({
+  capability,
+  current,
+  options,
+  problems,
+  onChange,
+}: {
+  capability: Capability;
+  current: string;
+  options: ReadonlyArray<Pick<Vendor, 'id' | 'displayName'>>;
+  problems: readonly string[];
+  onChange: (vendorId: string) => void;
+}) {
+  const hasCapabilityProblem = problems.some((problem) => problem.startsWith(capability));
+  return (
+    <Select
+      aria-label={`Primary vendor for ${capabilityLabel(capability)}`}
+      aria-describedby={[
+        `routing-help-${capability}`,
+        hasCapabilityProblem ? 'routing-errors' : null,
+      ]
+        .filter(Boolean)
+        .join(' ')}
+      aria-invalid={hasCapabilityProblem}
+      value={current}
+      onChange={(event) => onChange(event.target.value)}
+    >
+      {options.map((vendor) => (
+        <option key={vendor.id} value={vendor.id}>
+          {vendor.displayName}
+        </option>
+      ))}
+    </Select>
+  );
+}
 
 export function VendorRoutingPage() {
   const [data, setData] = useState<AdminVendorsResponse | null>(null);
@@ -99,9 +161,18 @@ export function VendorRoutingPage() {
   };
 
   const swaps = base && draft ? pendingPrimarySwaps(base, draft) : [];
+  const chainProblems = useMemo(() => (draft ? routingChainProblems(draft) : []), [draft]);
+  const visibleProblems = useMemo(
+    () => visibleRoutingProblems(chainProblems, problems),
+    [chainProblems, problems]
+  );
 
   const runPreview = async () => {
     if (!draft) return;
+    if (chainProblems.length > 0) {
+      setProblems(chainProblems);
+      return;
+    }
     setBusy('previewing');
     setProblems(null);
     try {
@@ -116,6 +187,10 @@ export function VendorRoutingPage() {
 
   const save = async () => {
     if (!draft || !base) return;
+    if (chainProblems.length > 0) {
+      setProblems(chainProblems);
+      return;
+    }
     setBusy('saving');
     setProblems(null);
     try {
@@ -153,21 +228,18 @@ export function VendorRoutingPage() {
               draft.routes.find((r) => r.capability === capability)?.primaryVendorId ??
               row.original.primaryVendorId;
             return (
-              <Select
-                value={current}
-                onChange={(e) => {
+              <RoutingPrimaryVendorSelect
+                capability={capability}
+                current={current}
+                options={options}
+                problems={visibleProblems}
+                onChange={(vendorId) => {
                   // Any edit invalidates a prior preview (preview-before-save).
-                  setDraft(applyPrimarySwap(draft, capability, e.target.value));
+                  setDraft(applyPrimarySwap(draft, capability, vendorId));
                   setPreview(null);
                   setProblems(null);
                 }}
-              >
-                {options.map((v) => (
-                  <option key={v.id} value={v.id}>
-                    {v.displayName}
-                  </option>
-                ))}
-              </Select>
+              />
             );
           }
           return (
@@ -183,14 +255,20 @@ export function VendorRoutingPage() {
       {
         id: 'fallbacks',
         header: 'Fallbacks',
-        cell: ({ row }) =>
-          row.original.fallbackVendorIds.length === 0 ? (
+        cell: ({ row }) => {
+          const fallbackVendorIds =
+            editing && draft
+              ? (draft.routes.find((route) => route.capability === row.original.capability)
+                  ?.fallbackVendorIds ?? row.original.fallbackVendorIds)
+              : row.original.fallbackVendorIds;
+          return fallbackVendorIds.length === 0 ? (
             <span className="text-slate-400">—</span>
           ) : (
             <span className="text-sm">
-              {row.original.fallbackVendorIds.map((id) => vendorName(vendors, id)).join(' → ')}
+              {fallbackVendorIds.map((id) => vendorName(vendors, id)).join(' → ')}
             </span>
-          ),
+          );
+        },
       },
       {
         id: 'bengali',
@@ -226,7 +304,7 @@ export function VendorRoutingPage() {
         ),
       },
     ],
-    [vendors, editing, draft]
+    [vendors, editing, draft, visibleProblems]
   );
 
   const vendorColumns = useMemo<ColumnDef<Vendor>[]>(
@@ -293,7 +371,12 @@ export function VendorRoutingPage() {
   const activeVendors = vendors.filter((v) => v.status === 'active').length;
   const bengaliRoutes = data.routing.filter((r) => r.hasBengaliSelector).length;
   const inactivePrimaries = data.routing.filter((r) => !r.primaryActive).length;
-  const canSave = editing && preview !== null && swaps.length > 0 && busy === 'idle';
+  const canSave =
+    editing &&
+    preview !== null &&
+    swaps.length > 0 &&
+    chainProblems.length === 0 &&
+    busy === 'idle';
 
   return (
     <>
@@ -350,19 +433,13 @@ export function VendorRoutingPage() {
           </p>
         ) : null}
 
-        {problems && problems.length > 0 ? (
-          <div className="mb-3 rounded-lg border border-rose-200 bg-rose-50 p-3">
-            <p className="text-sm font-medium text-rose-700">Could not apply routing change:</p>
-            <ul className="mt-1 list-disc pl-5 text-xs text-rose-700">
-              {problems.map((p) => (
-                <li key={p}>{p}</li>
-              ))}
-            </ul>
-          </div>
-        ) : null}
+        <RoutingProblemsAlert problems={visibleProblems} />
 
         {editing && preview ? (
-          <div className="mb-3 rounded-lg border border-slate-200 bg-slate-50 p-3">
+          <output
+            className="mb-3 rounded-lg border border-slate-200 bg-slate-50 p-3"
+            aria-live="polite"
+          >
             <p className="text-sm font-medium text-slate-700">
               Preview ({preview.length} change{preview.length === 1 ? '' : 's'})
             </p>
@@ -375,7 +452,7 @@ export function VendorRoutingPage() {
                 ))}
               </ul>
             )}
-          </div>
+          </output>
         ) : null}
 
         <AdminTable
@@ -385,6 +462,19 @@ export function VendorRoutingPage() {
           pageSize={20}
           emptyTitle="No routes configured"
         />
+        {editing
+          ? data.routing.map((route) => (
+              <span
+                key={route.capability}
+                id={`routing-help-${route.capability}`}
+                className="sr-only"
+              >
+                Select the primary vendor for {capabilityLabel(route.capability)}. Choosing an
+                existing fallback promotes it and moves the former primary into that fallback
+                position.
+              </span>
+            ))
+          : null}
       </Card>
 
       <Card title="Vendor registry">

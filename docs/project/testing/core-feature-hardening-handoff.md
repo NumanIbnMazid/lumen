@@ -41,6 +41,95 @@ worktree path. The older
 legacy recovery context. Both runtime directories are ignored; copy only
 scrubbed durable conclusions into tracked tickets and this handoff.
 
+### Current LUM-0188/LUM-0189 successor
+
+The current publication unit is the dashboard storage/accessibility and
+fail-closed live-routing slice:
+
+- LUM-0188 / issue #249: truthful authenticated `postgres`, `memory`, or
+  `unknown` storage status; capability-specific primary-vendor control names;
+  visible, associated routing errors; polite preview status.
+- LUM-0189 / issue #250: structural route validation, atomic fallback
+  promotion, persisted-policy validation, exact grant/vendor attribution,
+  ordered pre-stream provisioning, reconnect vendor pinning, stable errors,
+  and safe slot rollback.
+- LUM-0190 / issue #251: the separately scoped responsive/form-system debt
+  discovered at 375 px. It remains Todo.
+
+The first frozen-tree review correctly rejected the successor. A later privacy
+review also proved that merely trusting a reconnect's client-asserted vendor
+was insufficient. The repaired tree now distinguishes a newly opened session
+from a refreshed one and binds the first successful processor server-side
+before returning its grant. A subsequent quality review found a close/reopen
+ABA race in that binding boundary, so the current successor gives every
+session lifecycle an opaque generation. Initial and reconnect grants are
+returned only after an atomic active-generation finalization; rollback is
+generation-scoped as well. A stale request therefore cannot bind, close, or
+return a grant for a newer reuse of the same session identifier. Only a new
+desktop request opts into fallback before streaming. Reconnect requests may
+echo their current vendor, but the server uses its stored binding, rejects any
+mismatch or fresh-session claim, preserves the existing slot on failure, and
+does not emit a duplicate open event.
+Unknown, inactive, capability-mismatched, or mismatched-grant vendors,
+including canaries, fail closed. A malformed dashboard draft always renders the
+error referenced by its invalid control.
+
+Focused post-generation-repair evidence:
+
+- API session/provisioning/store: 4 files, 157 tests;
+- real PostgreSQL lifecycle integration: 4 tests against a random disposable
+  schema, including concurrent stale/current finalization and refreshed
+  close/reopen races, heartbeat-expiry rejection, and finalization-based lease
+  renewal; the schema is dropped after the run;
+- AI-provider routing validation: 5 files, 71 tests;
+- dashboard: 20 files, 72 tests;
+- API and dashboard typechecks;
+- Rust cloud-client tests 6/6 plus all-target/all-feature Clippy;
+- live PostgreSQL policy readback: v61, Speechmatics primary, Soniox fallback,
+  no canary, no duplicate route;
+- the live dashboard identified `PostgreSQL store`, exposed four uniquely
+  named primary selects, and atomically previewed Soniox promotion with
+  Speechmatics as fallback; the edit was cancelled and never saved.
+- the earlier server-binding successor passed a complete gate at 30/30 agent
+  contracts, Biome over 710 files, 14/14 typechecks, 1,816 Vitest tests plus
+  one intentional skip, Rust format/Clippy, and the complete native suite.
+  Those counts predate the generation repair.
+- the first complete generation-repair gate now passes: 30/30 agent contracts,
+  Biome over 711 files, 14/14 typechecks, 1,820 Vitest tests plus three
+  intentional skips (the provider evaluation and the two environment-gated
+  PostgreSQL cases that passed separately), Rust format/Clippy, and the
+  complete native suite. Because documenting it changes the tracked tree, run
+  one final documentation-inclusive gate before freezing the diff.
+
+Migration `supabase/migrations/0018_live_session_vendor_binding.sql` adds the
+nullable server-owned vendor binding and lifecycle generation. An active null
+generation or binding means the row is initializing or predates the migration
+and fails closed. Closing and reopening the same session identifier creates a
+new generation and resets the binding. Every initial and reconnect grant is
+finalized only against the still-active matching generation. Successful
+finalization resets the heartbeat lease so slow provisioning cannot return a
+grant that becomes inactive before the desktop's first heartbeat.
+
+Before publication, run the final complete repository gate and repository
+guards, obtain fresh privacy/security, core-quality, and process verdicts on
+the exact tree, commit with sole owner authorship, run immutable privacy and
+detached parity, and push normally to `feat/phase1-app-hardening`. Refresh
+issues #249/#250 and PR #242 with the exact commit. Do not merge PR #242 while
+required hosted jobs remain zero-step blocked unless the repository's complete
+recorded exception protocol is satisfied.
+
+To rerun the real PostgreSQL lifecycle proof, provision a dedicated,
+non-production test database and expose it only as
+`LUMEN_TEST_DATABASE_URL`. Set `LUMEN_RUN_POSTGRES_INTEGRATION=1` for the
+single test command and run only
+`apps/api/src/db/postgres-live-session.integration.test.ts`. Do not load or
+reuse the ordinary application `DATABASE_URL`/`LUMEN_DATABASE_URL`; the suite
+refuses to run if the dedicated URL matches either. The test creates a
+randomly named schema containing only an isolated `live_session` table, points
+the production store at that schema, exercises the races and expiry boundary,
+and drops the schema in teardown. Do not paste environment values or database
+errors containing a host into public evidence.
+
 ## Work completed in the current checkpoint
 
 ### Privacy, security, and process containment
@@ -216,13 +305,34 @@ terminal/process state and reuse it when safe.
 
 Dashboard navigation:
 
-1. Sign in normally if the dashboard requests authentication.
+1. Start the isolated development cloud stack and use its printed URLs. The
+   2026-07-30 live leg used the repository's seeded local admin bearer through
+   the normal local-dev dashboard session; no credential was added to source
+   or this handoff. If that seed is unavailable, sign in through the normal
+   product flow.
 2. Open **Vendor routing**.
-3. Verify Speechmatics, Soniox, and ElevenLabs are active and advertise the
-   live-STT capability.
-4. For each test leg, select one vendor, save, and read the policy back.
-5. Record vendor slug and policy version only.
-6. Open **API logs** and **Vendor ops** after the run to confirm the expected
+3. First verify the sidebar storage line matches the authenticated overview:
+   `PostgreSQL store`, `Temporary in-memory store`, or an explicit unavailable
+   state. Authentication identity must be shown separately.
+4. Verify the four primary controls have distinct accessible names for Batch
+   transcription, Live transcription, Recap, and Chat. Inspect the accessible
+   tree, not only visible text.
+5. Verify Speechmatics, Soniox, and ElevenLabs are active and advertise the
+   capability being tested.
+6. For an edit rehearsal, select an existing live fallback as primary. Confirm
+   the former primary moves into that exact fallback position, preview the
+   draft, then cancel. Read the policy back and prove cancellation made no
+   write.
+7. For a real test leg, select one vendor, preview, save, reload, and read the
+   policy back. Record only vendor slug and policy version.
+8. Craft negative requests through the local API test seam: duplicate
+   capability, primary duplicated in fallback, repeated fallback, unknown
+   canary, inactive vendor, capability mismatch, and stale version. Confirm
+   409/422 behavior and byte-for-byte preservation of the prior policy.
+9. At 375 px and 200% zoom, record the known LUM-0190 sidebar/content-width
+   defect rather than treating the focused LUM-0188 control repair as a full
+   responsive pass.
+10. Open **API logs** and **Vendor ops** after the run to confirm the expected
    route and typed usage/degradation events without copying credentials or user
    identifiers.
 
@@ -442,7 +552,35 @@ fallback protocol is used.
 
 ## Remaining ordered work
 
-1. Finish the clean replacement review and publication:
+1. Publish the current LUM-0188/LUM-0189 successor:
+   - run the final documentation-inclusive `pnpm verify`;
+   - run privacy, ticket issue/status, rule, build, and diff guards;
+   - obtain fresh frozen-tree privacy/security, core-quality, and process
+     verdicts;
+   - commit and run commit-scoped privacy plus detached CI parity;
+   - push normally to `feat/phase1-app-hardening`, synchronize the retained
+     recovery branch, and update PR #242 plus issues #249/#250;
+   - do not claim hosted zero-step workflows passed and do not merge without
+     the complete exception protocol.
+2. Finish LUM-0189's deliberately open second slice:
+   - include fallback order, selector, canary, enabled, and threshold changes
+     in preview and audit;
+   - add optimistic policy versions, stale-write 409, reload/reapply UX, and
+     concurrent PostgreSQL coverage;
+   - provide explicit malformed persisted-policy repair without activating it;
+   - implement and test the advertised error threshold/circuit behavior;
+   - complete positive, configuration-missing, provider-failure, returned-grant
+     mismatch, Stop, reconnect, and attribution coverage for Speechmatics,
+     Soniox, ElevenLabs, and relay, including real loopback order/no-egress
+     evidence.
+3. Implement LUM-0190:
+   - replace the fixed narrow sidebar with a collapsible/overlay navigation
+     model;
+   - associate every shared label/help/error with its native control;
+   - verify keyboard order, focus visibility, VoiceOver, reduced motion, 200%
+     zoom, 320/375/768 px widths, long localized labels, loading/error states,
+     and PostgreSQL/memory truth.
+4. Finish the clean replacement review and publication:
    - commit each successor repair conventionally with sole owner authorship;
    - rerun `pnpm privacy:check`, ticket/rule guards, and `git diff --check`;
    - run independent privacy/security, core-quality, and process reviews
@@ -450,53 +588,53 @@ fallback protocol is used.
    - run `bash scripts/speaker-harness.sh`;
    - run `node scripts/ci-parity.mjs --commit <immutable-candidate-sha>`;
    - fast-forward both clean branches and update existing draft PR #242.
-2. Confirm the final ticket and Project readback after publication. Issues
+5. Confirm the final ticket and Project readback after publication. Issues
    #151, #186, #201, #246, and #247 must render their canonical branch tickets
    and Project statuses. #151 currently reads authoritative AMI / In Progress;
    re-render every ticket changed by the successor.
-3. Keep unsafe and obsolete PRs #161, #240, and #248 closed without merge.
+6. Keep unsafe and obsolete PRs #161, #240, and #248 closed without merge.
    Retain their supersession links to canonical PR #242 and LUM-0186.
-4. Treat the exposed Git history as a separate incident:
+7. Treat the exposed Git history as a separate incident:
    - do not assume branch deletion or force-push purges cached commits and PR
      refs;
    - prepare the exact affected refs and request GitHub Support sensitive-data
      removal using GitHub's documented process;
    - do not copy private strings into the support request or public issue.
-5. Restore hosted Actions billing/spending capacity and rerun the replacement
+8. Restore hosted Actions billing/spending capacity and rerun the replacement
    PR. If hosted CI still cannot start, follow every condition in
    `.rules/blocked-verification.mdc`: immutable local parity, independent
    review, explicit owner authorization in the PR/ticket discussion, declared
    coverage gaps, and a hosted-rerun follow-up ticket. Chat authorization by
    itself is not the recorded merge authorization that rule requires.
-6. Land the clean baseline only after the preceding merge gates are satisfied.
-7. Complete LUM-0160 before re-enabling transcript-body sync: versioned sealed
+9. Land the clean baseline only after the preceding merge gates are satisfied.
+10. Complete LUM-0160 before re-enabling transcript-body sync: versioned sealed
    envelope, cross-device key distribution and recovery, migration/conflict
    rules, remote erasure, honest Settings copy, and isolated canary tests.
-8. Resume LUM-0140 and run the deterministic recap decision/action ledger
+11. Resume LUM-0140 and run the deterministic recap decision/action ledger
    against the eligible AMI/QMSum fixtures and every supported template.
-9. Run the same-version live vendor matrix in this exact order:
+12. Run the same-version live vendor matrix in this exact order:
    Speechmatics managed, Speechmatics direct, Soniox managed, Soniox direct,
    ElevenLabs managed, ElevenLabs direct. For every leg record fixture ID and
    hash, route/policy version, app build SHA, latency, WER/CER where labelled,
    speaker metrics where labelled, stop/reconnect outcome, recap result, and
    Assistant result. Store no credential, user identifier, or transcript text
    from non-public data.
-10. For every vendor, repeat clean, mild-noise, severe-noise/dropout, Bengali,
+13. For every vendor, repeat clean, mild-noise, severe-noise/dropout, Bengali,
    long-meeting, silence, reconnect, and stop-under-backlog cases. Compare
    direct and relay separately and open one ticket per independently shippable
    defect.
-11. Complete speaker acceptance across one-, three-, and high-cardinality
+14. Complete speaker acceptance across one-, three-, and high-cardinality
     speakers; overlap; short backchannels; correction/rename/merge; reload;
     recognised-identity preservation; and cross-session privacy constraints.
-12. Expand Assistant evaluation with supported-answer precision, false refusal,
+15. Expand Assistant evaluation with supported-answer precision, false refusal,
     missing-evidence abstention, decision/proposal distinction, action
     owner/deadline, entity fidelity, prompt injection, long-context retrieval,
     truncation, and citation validity.
-13. Run the desktop and dashboard as each documented persona: nontechnical
+16. Run the desktop and dashboard as each documented persona: nontechnical
     first-time user, executive, recruiter, sales lead, engineer, accessibility
     user, multilingual user, privacy-sensitive user, and administrator. Record
     time-to-success, confusion, trust breaks, keyboard/VoiceOver/zoom behavior,
     recovery discoverability, and whether system state is honestly explained.
-14. Keep every finding in its ticket, issue, Project item, and this scrubbed
+17. Keep every finding in its ticket, issue, Project item, and this scrubbed
     handoff. Never restore raw agent dumps or private application data to the
     repository.

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   DEFAULT_PLAN_REVISIONS,
   type GlobalConfigDefaults,
@@ -35,7 +36,11 @@ import type {
 import pg from 'pg';
 import { emptyRollup, resolveUsagePeriod, usageDeltasFromEvent } from '../services/usage-rollup.js';
 import { parsePostgresPoolConfig } from './connection-url.js';
-import { type ControlPlaneStore, STALE_LIVE_SESSION_TTL_MS } from './port.js';
+import {
+  type ControlPlaneStore,
+  type LiveSessionReservation,
+  STALE_LIVE_SESSION_TTL_MS,
+} from './port.js';
 import { isPersistableUserId } from './user-id.js';
 
 const { Pool } = pg;
@@ -280,6 +285,11 @@ export class PostgresStore implements ControlPlaneStore {
     await this.pool.query(`
       alter table public.live_session
         add column if not exists last_seen_at timestamptz
+    `);
+    await this.pool.query(`
+      alter table public.live_session
+        add column if not exists vendor_id text,
+        add column if not exists generation_id uuid
     `);
     await this.pool.query(`
       update public.live_session
@@ -1102,14 +1112,18 @@ export class PostgresStore implements ControlPlaneStore {
 
   async openSession(userId: string, sessionId: string): Promise<void> {
     if (!isPersistableUserId(userId)) return;
+    const generation = randomUUID();
     await this.pool.query(
-      `insert into live_session (user_id, session_id, opened_at, last_seen_at, closed_at)
-       values ($1, $2, now(), now(), null)
+      `insert into live_session
+         (user_id, session_id, opened_at, last_seen_at, closed_at, vendor_id, generation_id)
+       values ($1, $2, now(), now(), null, null, $3)
        on conflict (user_id, session_id) do update set
          opened_at = excluded.opened_at,
          last_seen_at = now(),
-         closed_at = null`,
-      [userId, sessionId]
+         closed_at = null,
+         vendor_id = null,
+         generation_id = excluded.generation_id`,
+      [userId, sessionId, generation]
     );
   }
 
@@ -1117,10 +1131,11 @@ export class PostgresStore implements ControlPlaneStore {
     userId: string,
     sessionId: string,
     concurrencyLimit: number
-  ): Promise<boolean> {
-    if (!isPersistableUserId(userId)) return false;
+  ): Promise<LiveSessionReservation | null> {
+    if (!isPersistableUserId(userId)) return null;
     const limit = Math.max(0, Math.floor(concurrencyLimit));
-    if (limit <= 0) return false;
+    if (limit <= 0) return null;
+    const generation = randomUUID();
     const client = await this.pool.connect();
     try {
       await client.query('begin');
@@ -1141,7 +1156,7 @@ export class PostgresStore implements ControlPlaneStore {
         [userId, sessionId, staleSecs]
       );
       const existing = await client.query(
-        `select 1 from live_session
+        `select vendor_id, generation_id from live_session
          where user_id = $1 and session_id = $2 and closed_at is null`,
         [userId, sessionId]
       );
@@ -1153,7 +1168,11 @@ export class PostgresStore implements ControlPlaneStore {
           [userId, sessionId]
         );
         await client.query('commit');
-        return true;
+        return {
+          state: 'refreshed',
+          generation: (existing.rows[0]?.generation_id as string | null | undefined) ?? null,
+          vendor: (existing.rows[0]?.vendor_id as string | null | undefined) ?? null,
+        };
       }
       const { rows } = await client.query(
         `select count(*)::int as n
@@ -1164,25 +1183,49 @@ export class PostgresStore implements ControlPlaneStore {
       );
       if (Number(rows[0]?.n ?? 0) >= limit) {
         await client.query('rollback');
-        return false;
+        return null;
       }
       await client.query(
-        `insert into live_session (user_id, session_id, opened_at, last_seen_at, closed_at)
-         values ($1, $2, now(), now(), null)
+        `insert into live_session
+           (user_id, session_id, opened_at, last_seen_at, closed_at, vendor_id, generation_id)
+         values ($1, $2, now(), now(), null, null, $3)
          on conflict (user_id, session_id) do update set
            opened_at = excluded.opened_at,
            last_seen_at = now(),
-           closed_at = null`,
-        [userId, sessionId]
+           closed_at = null,
+           vendor_id = null,
+           generation_id = excluded.generation_id`,
+        [userId, sessionId, generation]
       );
       await client.query('commit');
-      return true;
+      return { state: 'opened', generation };
     } catch (err) {
       await client.query('rollback').catch(() => {});
       throw err;
     } finally {
       client.release();
     }
+  }
+
+  async finalizeSessionGrant(
+    userId: string,
+    sessionId: string,
+    generation: string,
+    vendor: string
+  ): Promise<string | null> {
+    if (!isPersistableUserId(userId)) return null;
+    const { rows } = await this.pool.query(
+      `update live_session
+       set vendor_id = coalesce(vendor_id, $4),
+           last_seen_at = now()
+       where user_id = $1 and session_id = $2 and generation_id = $3::uuid
+         and closed_at is null
+         and coalesce(last_seen_at, opened_at) >=
+           now() - make_interval(secs => $5::double precision)
+       returning vendor_id`,
+      [userId, sessionId, generation, vendor, STALE_LIVE_SESSION_TTL_MS / 1000]
+    );
+    return (rows[0]?.vendor_id as string | null | undefined) ?? null;
   }
 
   async closeSession(userId: string, sessionId: string): Promise<void> {
@@ -1192,6 +1235,21 @@ export class PostgresStore implements ControlPlaneStore {
        set closed_at = coalesce(closed_at, now())
        where user_id = $1 and session_id = $2`,
       [userId, sessionId]
+    );
+  }
+
+  async closeSessionGeneration(
+    userId: string,
+    sessionId: string,
+    generation: string
+  ): Promise<void> {
+    if (!isPersistableUserId(userId)) return;
+    await this.pool.query(
+      `update live_session
+       set closed_at = coalesce(closed_at, now())
+       where user_id = $1 and session_id = $2 and generation_id = $3::uuid
+         and closed_at is null`,
+      [userId, sessionId, generation]
     );
   }
 
