@@ -142,6 +142,28 @@ test('rejects private run screenshots and local backup fingerprints', () => {
   );
 });
 
+test('rejects explicit ephemeral machine-local worktree paths', () => {
+  assert.deepEqual(
+    scanRepositoryText(
+      'docs/project/testing/handoff.md',
+      'Resume in /tmp/lumen-core-hardening-clean-a1B2c3.'
+    ),
+    [
+      {
+        path: 'docs/project/testing/handoff.md',
+        rule: 'ephemeral-machine-local-worktree',
+      },
+    ]
+  );
+  assert.deepEqual(
+    scanRepositoryText(
+      'docs/project/testing/handoff.md',
+      'Create an isolated replay root with /tmp/lumen-live-replay.XXXXXX.'
+    ),
+    []
+  );
+});
+
 test('rejects private owner and real-runtime statements', () => {
   assert.deepEqual(
     scanRepositoryText(

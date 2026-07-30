@@ -29,8 +29,9 @@ identity, or owner-machine path.
 
 The primary resumable checkpoint is the Plumbline run:
 `.plumbline/runs/20260730-core-feature-perfection/checkpoint.md` in the original
-workspace. The isolated implementation worktree is
-`/tmp/lumen-core-hardening-clean-4tQkJq`. The older
+workspace. Resume implementation by fetching and switching to
+`feat/core-hardening-clean`; never depend on an ephemeral machine-local
+worktree path. The older
 `reports/agent-runs/20260730-privacy-recovery/checkpoint.md` is retained only as
 legacy recovery context. Both runtime directories are ignored; copy only
 scrubbed durable conclusions into tracked tickets and this handoff.
@@ -52,7 +53,8 @@ scrubbed durable conclusions into tracked tickets and this handoff.
   application identifiers, private runtime provenance and measurements,
   local-database harnesses, known private fixture/title/participant markers,
   raw handoffs, and prohibited attribution. It can scan the working tree or an
-  immutable `--commit <sha>` and its focused suite is 18 tests.
+  immutable `--commit <sha>` and its focused suite is 19 tests, including an
+  explicit rejection for ephemeral machine-local worktree paths.
 - Added LUM-0187 / issue #247 so hosted verification is rerun after the current
   billing/spending block is restored.
 
@@ -114,9 +116,9 @@ contaminated feature branch.
   - Vitest: 211 files passed, one evaluation file explicitly skipped;
     1,782 tests passed and one skipped;
   - Rust format and Clippy with `-D warnings`: passed;
-  - Rust nextest: 957/957 executed tests passed, 9 tests intentionally skipped;
+  - Rust nextest: 958/958 executed tests passed, 9 tests intentionally skipped;
     the longest adverse-uplink replay completed in about 25 seconds.
-- `pnpm privacy:check && pnpm privacy:check:test`: guard clean, 18/18 tests.
+- `pnpm privacy:check && pnpm privacy:check:test`: guard clean, 19/19 tests.
 - `pnpm tickets:issues`: all 185 tickets have issue linkage.
 - `pnpm tickets:check`: no new unbacked status claims; 81 historical
   violations remain baselined.
@@ -160,6 +162,14 @@ Failures found and fixed during verification:
    simplified, vendor send state was grouped into explicit context structs,
    and stricter all-target/all-feature Clippy plus the complete repository gate
    passed.
+7. Exact-SHA privacy review found that this handoff still named its ephemeral
+   implementation worktree. The path was replaced with branch-relative resume
+   instructions and the privacy guard now rejects that path class.
+8. Exact-SHA core review found that ElevenLabs could send all tail audio and
+   then fail its final commit/flush without durably marking the transcript
+   incomplete. Both failure points and the Stop error seam now emit stable
+   incomplete-stream signals; a synthetic sink regression proves tail audio
+   succeeds before final commit rejection.
 
 No real-vendor desktop/dashboard run was performed after constructing the
 clean branch. Automated direct/relay/vendor-contract and fault-injection tests

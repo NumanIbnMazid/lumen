@@ -387,6 +387,11 @@ async fn stream_once<R: tauri::Runtime>(
 
     tokio::select! {
         send_res = &mut send => {
+            if send_res.is_err() && *stop_signal.borrow() {
+                if let Some(buffer) = live_buffer.as_ref() {
+                    buffer.mark_stream_incomplete("elevenlabs_stop_completion_failed");
+                }
+            }
             if send_res.is_ok()
                 && *stop_signal.borrow()
                 && tokio::time::timeout(Duration::from_millis(FINAL_DRAIN_MS + 250), &mut recv)
@@ -578,14 +583,18 @@ async fn send_audio_loop(
 
 /// Drain remaining audio, then send a final chunk with `commit: true` so the
 /// server flushes its last committed transcript before we close.
-async fn flush_and_commit(
-    ws_tx: &mut WsSink,
+async fn flush_and_commit<S>(
+    ws_tx: &mut S,
     ring: &Arc<AudioRingBuffer>,
     native_rate: u32,
     frame_samples: usize,
     live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
     pending_audio: &std::sync::atomic::AtomicUsize,
-) -> Result<(), String> {
+) -> Result<(), String>
+where
+    S: futures_util::Sink<Message> + Unpin,
+    S::Error: std::fmt::Display,
+{
     if frame_samples > 0 {
         while let Some(samples) = ring.try_drain_chunk(frame_samples) {
             note_pending_audio(pending_audio, samples.len());
@@ -636,14 +645,28 @@ async fn flush_and_commit(
         "commit": true,
     })
     .to_string();
-    tokio::time::timeout(UPLINK_WRITE_TIMEOUT, ws_tx.send(Message::Text(commit)))
+    let commit_result =
+        tokio::time::timeout(UPLINK_WRITE_TIMEOUT, ws_tx.send(Message::Text(commit)))
+            .await
+            .map_err(|_| "elevenlabs final commit write timed out".to_string())
+            .and_then(|result| result.map_err(|e| e.to_string()));
+    if let Err(error) = commit_result {
+        if let Some(buffer) = live_buffer {
+            buffer.mark_stream_incomplete("elevenlabs_final_commit_failed");
+        }
+        return Err(error);
+    }
+
+    let flush_result = tokio::time::timeout(UPLINK_WRITE_TIMEOUT, ws_tx.flush())
         .await
-        .map_err(|_| "elevenlabs final commit write timed out".to_string())?
-        .map_err(|e| e.to_string())?;
-    tokio::time::timeout(UPLINK_WRITE_TIMEOUT, ws_tx.flush())
-        .await
-        .map_err(|_| "elevenlabs final flush timed out".to_string())?
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| "elevenlabs final flush timed out".to_string())
+        .and_then(|result| result.map_err(|e| e.to_string()));
+    if let Err(error) = flush_result {
+        if let Some(buffer) = live_buffer {
+            buffer.mark_stream_incomplete("elevenlabs_final_flush_failed");
+        }
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -1148,6 +1171,67 @@ fn commit_segment<R: tauri::Runtime>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize as TestAtomicUsize;
+
+    #[tokio::test]
+    async fn successful_tail_audio_then_failed_final_commit_marks_stream_incomplete() {
+        let accepted_audio = Arc::new(TestAtomicUsize::new(0));
+        let accepted_for_sink = Arc::clone(&accepted_audio);
+        let sink = futures_util::sink::unfold((), move |(), message: Message| {
+            let accepted = Arc::clone(&accepted_for_sink);
+            async move {
+                let is_final_commit = match &message {
+                    Message::Text(text) => serde_json::from_str::<Value>(text.as_str())
+                        .ok()
+                        .and_then(|payload| payload.get("commit").and_then(Value::as_bool))
+                        .unwrap_or(false),
+                    _ => false,
+                };
+                if is_final_commit {
+                    return Err("synthetic final commit rejection".to_string());
+                }
+                accepted.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        });
+        futures_util::pin_mut!(sink);
+
+        let rate = 16_000_u32;
+        let ring = Arc::new(AudioRingBuffer::new());
+        ring.push(&vec![1_i16; 800]);
+        let buffer = Arc::new(LiveTranscriptBuffer::new(
+            "elevenlabs-final-commit-regression".into(),
+        ));
+        let pending = new_pending_audio();
+
+        let result = flush_and_commit(
+            &mut sink,
+            &ring,
+            rate,
+            1_600,
+            Some(&buffer),
+            pending.as_ref(),
+        )
+        .await;
+
+        assert!(result.is_err(), "the synthetic final commit must fail");
+        assert_eq!(
+            accepted_audio.load(Ordering::Relaxed),
+            1,
+            "tail audio must reach the sink before the final commit fails"
+        );
+        assert_eq!(ring.len(), 0);
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+        let evidence = buffer.stream_evidence_snapshot();
+        assert_eq!(evidence.completion_state, "incomplete", "{evidence:?}");
+        assert!(
+            evidence
+                .degradation_signals
+                .iter()
+                .any(|signal| signal == "elevenlabs_final_commit_failed"),
+            "{evidence:?}"
+        );
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stalled_real_socket_is_bounded_and_records_drained_audio_loss() {

@@ -61,6 +61,8 @@ guaranteed. A hold longer than the constant was reachable, and unbounded.
   the receiver gets a bounded window for `EndOfTranscript`.
 - Sender failures abort silent receivers immediately. Provider-final waits run
   only after a successful user Stop.
+- ElevenLabs final-commit and final-flush failures after a successful tail send
+  mark the transcript incomplete before the receiver is aborted.
 - Relay post-connect errors are terminal and never retry the consumed ticket.
 - Managed Soniox and ElevenLabs re-grant waits can release the streamer as soon
   as Stop is observed, even though the detached HTTP task may finish later.
@@ -84,6 +86,9 @@ guaranteed. A hold longer than the constant was reachable, and unbounded.
       its backend slot, and accounts both producer-shed and retained PCM.
 - [x] Relay Stop before `ready` is prompt and typed; a post-connect relay error
       produces exactly one server accept for the single-use ticket.
+- [x] ElevenLabs tail audio can succeed and then have its final commit rejected
+      without presenting a complete transcript; a synthetic sink regression
+      isolates that exact ordering.
 - [x] `cargo check --all-targets` clean; no new dead-code warnings.
 - [ ] Verified in the running app against a real wedged vendor. **Not done** —
       inducing a real vendor-side zero-window stall from the desktop is not

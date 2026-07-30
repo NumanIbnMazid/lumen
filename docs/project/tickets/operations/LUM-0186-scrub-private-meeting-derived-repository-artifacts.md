@@ -168,7 +168,7 @@ recovery protects privacy and improves the quality of the regression harness.
 - **2026-07-30 — Clean replacement verification:** the fresh
   `feat/core-hardening-clean` worktree passed `pnpm verify` (30 agent-harness
   tests, 706-file Biome check, 14/14 TypeScript tasks, 1,782 Vitest tests,
-  Rust format/Clippy, and 957/957 executed Rust tests), the privacy guard and its 18
+  Rust format/Clippy, and 958/958 executed Rust tests), the privacy guard and its 19
   tests, all ticket/rule guards, and `git diff --check`. The public speaker
   first harness run used generated 20-speaker LibriSpeech at 15.95% DER /
   0.980 pipeline B3-F1. Independent review rejected the unofficial VoxConverse
@@ -191,6 +191,14 @@ recovery protects privacy and improves the quality of the regression harness.
   focused Rust evidence passed 52/52 Speechmatics, 17/17 ElevenLabs, 12/12
   Soniox, 6/6 relay, four shared real-loopback zero-window regressions, and 9/9
   end-to-end stop-wedge injector cases. The successor then passed the complete
-  repository gate, including all 957 executed Rust tests. Immutable privacy
+  repository gate, including all 958 executed Rust tests. Immutable privacy
   scan, exact-commit parity, speaker gates, and three independent reviews
   remain required on the successor SHA before publication.
+- **2026-07-30 — Exact-SHA review blockers repaired:** independent privacy
+  review found an ephemeral local worktree path in the tracked handoff; the
+  path is gone and a nineteenth guard regression rejects that artifact class.
+  Independent core review found an ElevenLabs Stop seam where successful tail
+  audio followed by final-commit failure did not mark the transcript
+  incomplete. Stable final-commit/final-flush/Stop-completion signals and a
+  synthetic sink regression now cover it. All immutable gates and reviews must
+  be repeated on the successor commit.

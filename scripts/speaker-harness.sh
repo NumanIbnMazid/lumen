@@ -132,11 +132,21 @@ if [ "$LEG" = "all" ] || [ "$LEG" = "ami" ]; then
   if [ ! -f "$AMI_WAV" ]; then
     echo "== fetching AMI ES2004a audio from the corpus owner"
     curl -fL --retry 3 -o "$AMI_WAV.part" "$AMI_WAV_URL"
+    [ "$(sha256 "$AMI_WAV.part")" = "$AMI_WAV_SHA256" ] || {
+      echo "AMI ES2004a audio checksum mismatch — refusing to cache"
+      rm -f "$AMI_WAV.part"
+      exit 1
+    }
     mv "$AMI_WAV.part" "$AMI_WAV"
   fi
   if [ ! -f "$AMI_ZIP" ]; then
     echo "== fetching AMI manual annotations 1.6.2 from the corpus owner"
     curl -fL --retry 3 -o "$AMI_ZIP.part" "$AMI_ZIP_URL"
+    [ "$(sha256 "$AMI_ZIP.part")" = "$AMI_ZIP_SHA256" ] || {
+      echo "AMI manual annotation checksum mismatch — refusing to cache"
+      rm -f "$AMI_ZIP.part"
+      exit 1
+    }
     mv "$AMI_ZIP.part" "$AMI_ZIP"
   fi
   [ "$(sha256 "$AMI_WAV")" = "$AMI_WAV_SHA256" ] || {
