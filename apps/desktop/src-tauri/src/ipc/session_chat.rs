@@ -16,6 +16,45 @@ use crate::db::{ChatMessageRow, DbHandle};
 static CANCELLED_CHAT_MEETINGS: LazyLock<std::sync::Mutex<HashSet<String>>> =
     LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
 
+fn provider_chat_history(
+    rows: &[ChatMessageRow],
+    current_user_message_id: &str,
+) -> Vec<crate::session_chat_ai::ChatTurn> {
+    let prior: Vec<&ChatMessageRow> = rows
+        .iter()
+        .filter(|row| row.id != current_user_message_id)
+        .collect();
+    let excluded: HashSet<usize> = prior
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| {
+            if row.role != "assistant" {
+                return false;
+            }
+            matches!(
+                crate::session_chat_ai::classify_assistant_reply(&row.content),
+                "verification_failed" | "not_in_capture"
+            )
+        })
+        .flat_map(|(index, _)| {
+            let question = index
+                .checked_sub(1)
+                .filter(|previous| prior[*previous].role == "user");
+            std::iter::once(index).chain(question)
+        })
+        .collect();
+
+    prior
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !excluded.contains(index))
+        .map(|(_, row)| crate::session_chat_ai::ChatTurn {
+            role: row.role.clone(),
+            content: row.content.clone(),
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Commands
 // ---------------------------------------------------------------------------
@@ -106,42 +145,13 @@ pub fn send_chat_message(
         .spawn(move || {
             // All rows except the one just inserted become prior context.
             //
-            // LUM-0143: a verification failure is this app's own text, not the
-            // model's answer, and it says nothing about the meeting. Replaying it
-            // as assistant context teaches the model that declining is the
-            // expected shape. Drop each failure together with the
-            // question that produced it, so a retry is a genuinely fresh attempt
-            // and never leaves two user turns adjacent. True source-silence
-            // answers ("Not found in this meeting.") are kept: those are real,
-            // grounded outcomes.
-            let prior: Vec<&ChatMessageRow> = history_rows
-                .iter()
-                .filter(|r| r.id != user_msg_id_clone)
-                .collect();
-            let poisoned: HashSet<usize> = prior
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| {
-                    r.role == "assistant"
-                        && crate::session_chat_ai::classify_assistant_reply(&r.content)
-                            == "verification_failed"
-                })
-                .flat_map(|(index, _)| {
-                    let question = index
-                        .checked_sub(1)
-                        .filter(|prev| prior[*prev].role == "user");
-                    std::iter::once(index).chain(question)
-                })
-                .collect();
-            let history: Vec<crate::session_chat_ai::ChatTurn> = prior
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| !poisoned.contains(index))
-                .map(|(_, r)| crate::session_chat_ai::ChatTurn {
-                    role: r.role.clone(),
-                    content: r.content.clone(),
-                })
-                .collect();
+            // LUM-0143: refusals are outcomes, not transcript evidence. Replaying
+            // one teaches the provider that declining is the expected shape and
+            // can anchor a later answer. Drop every verification failure or
+            // audited absence together with its question; the complete
+            // transcript is supplied again on every turn, so no source evidence
+            // is lost and a retry remains a fresh attempt.
+            let history = provider_chat_history(&history_rows, &user_msg_id_clone);
 
             let ask_started = std::time::Instant::now();
             let result = crate::session_chat_ai::send_chat(
@@ -208,6 +218,62 @@ pub fn send_chat_message(
         .map_err(|e| format!("Failed to spawn chat thread: {e}"))?;
 
     Ok(user_msg_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::provider_chat_history;
+    use crate::db::ChatMessageRow;
+
+    fn row(id: &str, role: &str, content: &str, created_at: i64) -> ChatMessageRow {
+        ChatMessageRow {
+            id: id.into(),
+            meeting_id: "meeting-1".into(),
+            role: role.into(),
+            content: content.into(),
+            model: None,
+            outcome: None,
+            created_at,
+        }
+    }
+
+    #[test]
+    fn negative_outcomes_cannot_anchor_the_next_question() {
+        let rows = vec![
+            row("u1", "user", "Where did it happen?", 1),
+            row("a1", "assistant", "Not found in this meeting.", 2),
+            row("u2", "user", "Who owned it?", 3),
+            row(
+                "a2",
+                "assistant",
+                "I couldn't verify that answer against this meeting's transcript, so I didn't show it. This does not necessarily mean the topic was absent. Retry with evidence or ask a more specific question.",
+                4,
+            ),
+            row("u3", "user", "What was the water like?", 5),
+        ];
+
+        let history = provider_chat_history(&rows, "u3");
+
+        assert!(
+            history.is_empty(),
+            "absence and verification-failure pairs must not enter provider history"
+        );
+    }
+
+    #[test]
+    fn supported_turns_remain_in_history_without_the_current_question() {
+        let rows = vec![
+            row("u1", "user", "What changed?", 1),
+            row("a1", "assistant", "The date moved. [00:12]", 2),
+            row("u2", "user", "What is next?", 3),
+        ];
+
+        let history = provider_chat_history(&rows, "u2");
+
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].content, "What changed?");
+        assert_eq!(history[1].content, "The date moved. [00:12]");
+    }
 }
 
 // ---------------------------------------------------------------------------
