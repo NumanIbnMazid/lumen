@@ -62,7 +62,7 @@ test('rejects broader private runtime provenance', () => {
   );
 });
 
-test('allows general owner policy in managed governance while retaining path checks', () => {
+test('allows one exact managed policy sentence without creating a provenance bypass', () => {
   assert.deepEqual(
     scanRepositoryText(
       '.plumbline/WORKFLOW.md',
@@ -81,6 +81,34 @@ test('allows general owner policy in managed governance while retaining path che
         rule: 'ephemeral-machine-local-worktree',
       },
     ]
+  );
+  assert.deepEqual(
+    scanRepositoryText(
+      '.plumbline/WORKFLOW.md',
+      "The owner's private meeting is the source of this fixture."
+    ),
+    [{ path: '.plumbline/WORKFLOW.md', rule: 'private-meeting-provenance' }]
+  );
+  assert.deepEqual(
+    scanRepositoryText(
+      '.plumbline/core/example.md',
+      "The owner's private meeting is the source of this fixture."
+    ),
+    [{ path: '.plumbline/core/example.md', rule: 'private-meeting-provenance' }]
+  );
+  assert.deepEqual(
+    scanRepositoryText(
+      '.plumbline/commands/example.md',
+      "The owner's private meeting is the source of this fixture."
+    ),
+    [{ path: '.plumbline/commands/example.md', rule: 'private-meeting-provenance' }]
+  );
+  assert.deepEqual(
+    scanRepositoryText(
+      '.cursor/commands/example.md',
+      "The owner's private meeting is the source of this fixture."
+    ),
+    [{ path: '.cursor/commands/example.md', rule: 'private-meeting-provenance' }]
   );
 });
 

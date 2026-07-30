@@ -8,7 +8,7 @@
 **Updated:** 2026-07-30
 **Issue:** #247
 **Landed:**
-**Related:** LUM-0186, replacement core-hardening PR (pending)
+**Related:** LUM-0186, canonical draft PR #242
 
 ## Problem
 
@@ -144,3 +144,7 @@ reviews, coverage gaps, and public speaker-gate result.
   Blocked / P0 / operations / Chore.
 - 2026-07-30 — Local parity is diagnostic evidence only. Hosted rerun remains
   blocked on owner-controlled GitHub billing/spending capacity.
+- 2026-07-30 — Canonical draft PR #242 replaced the earlier candidate and its
+  exact-head hosted PR Checks and Speaker Harness again failed with empty step
+  arrays. Exact URLs and SHA are recorded on issue #247 and the PR; no merge
+  exception or hosted pass is claimed.
