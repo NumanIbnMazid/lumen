@@ -397,14 +397,78 @@ function validateCompletion(directory, manifest) {
     completion.projectSync.issue !== manifest.issue.number ||
     typeof completion.projectSync.status !== 'string' ||
     completion.projectSync.status === '' ||
+    typeof completion.projectSync.itemId !== 'string' ||
+    completion.projectSync.itemId === '' ||
+    !/^[0-9a-f]{64}$/.test(completion.projectSync.issueBodySha256 ?? '') ||
     !Array.isArray(completion.deliveryArtifacts) ||
     completion.deliveryArtifacts.length === 0 ||
     Number.isNaN(Date.parse(completion.projectSync.checkedAt)) ||
-    Number.isNaN(Date.parse(completion.completedAt))
+    Number.isNaN(Date.parse(completion.completedAt)) ||
+    Date.parse(completion.projectSync.checkedAt) > Date.parse(completion.completedAt)
   ) {
     throw new ContractError('completion.json does not satisfy the completion contract');
   }
   return completion;
+}
+
+function validateHistoricalCompletion(directory, manifest, completion) {
+  const completedAt = Date.parse(completion.completedAt);
+  const ledger = verificationEntries(directory);
+  const latestByCommand = new Map();
+  for (const [index, entry] of ledger.entries()) {
+    if (
+      entry.schemaVersion !== 1 ||
+      entry.runId !== manifest.runId ||
+      !Number.isInteger(entry.exitCode) ||
+      Number.isNaN(Date.parse(entry.finishedAt)) ||
+      Date.parse(entry.finishedAt) < Date.parse(manifest.startedAt) ||
+      Date.parse(entry.finishedAt) > completedAt ||
+      !Array.isArray(entry.command) ||
+      entry.command.length === 0 ||
+      entry.command.some((part) => typeof part !== 'string' || part === '') ||
+      !existsSync(resolve(REPO_ROOT, entry.log ?? '')) ||
+      !/^[0-9a-f]{40}$/.test(entry.repository?.head ?? '') ||
+      !/^[0-9a-f]{64}$/.test(entry.repository?.worktreeSha256 ?? '')
+    ) {
+      throw new ContractError(
+        `verification.jsonl line ${index + 1} does not satisfy historical evidence`
+      );
+    }
+    latestByCommand.set(JSON.stringify(entry.command), entry);
+  }
+  const recorded = manifest.requiredVerification.map((command) => {
+    const entry = latestByCommand.get(JSON.stringify(command));
+    if (!entry) {
+      throw new ContractError(
+        `historical completion is missing verification: ${command
+          .map((part) => JSON.stringify(part))
+          .join(' ')}`
+      );
+    }
+    if (entry.exitCode !== 0) {
+      throw new ContractError('historical completion records a failed required verification');
+    }
+    return entry;
+  });
+  if (JSON.stringify(completion.verification) !== JSON.stringify(recorded)) {
+    throw new ContractError('completion verification no longer matches its immutable ledger');
+  }
+  for (const artifact of completion.deliveryArtifacts) {
+    const commit =
+      artifact?.type === 'commit'
+        ? artifact.value
+        : ['branch', 'pull-request'].includes(artifact?.type)
+          ? artifact.head
+          : null;
+    if (!/^[0-9a-f]{40}$/.test(commit ?? '')) {
+      throw new ContractError('historical completion contains malformed delivery evidence');
+    }
+    repositoryHead(commit);
+    assertCommitRange(manifest.startedHead, commit, `historical ${artifact.type} artifact`);
+    if (artifact.type === 'branch' && artifact.value !== manifest.sourceBranch) {
+      throw new ContractError('historical completion names the wrong source branch');
+    }
+  }
 }
 
 function parseCheckpoint(checkpoint) {
@@ -479,18 +543,7 @@ function validateRun(directory) {
     );
   }
   if (completion) {
-    const verification = requiredVerificationEvidence(directory, manifest);
-    const deliveryArtifacts = validateDoneArtifacts(sections.Done, manifest);
-    const projectSync = checkProjectSync(manifest);
-    if (
-      JSON.stringify(completion.verification) !== JSON.stringify(verification) ||
-      JSON.stringify(completion.deliveryArtifacts) !== JSON.stringify(deliveryArtifacts) ||
-      completion.projectSync.itemId !== projectSync.itemId ||
-      completion.projectSync.status !== projectSync.status ||
-      completion.projectSync.issueBodySha256 !== projectSync.issueBodySha256
-    ) {
-      throw new ContractError('completion.json evidence no longer matches live run state');
-    }
+    validateHistoricalCompletion(directory, manifest, completion);
   }
   return {
     manifest,
@@ -1587,13 +1640,14 @@ function main() {
     }
     if (command === 'sync-check') {
       const { manifest } = validateRun(directory);
+      const ticket = findTicket(manifest.ticket);
       const projectSync = checkProjectSync(manifest);
       emit(
         observation(
           'success',
           `Visibility records are synchronized for ${manifest.ticket}`,
           [],
-          [manifest.ticketPath, 'docs/project/status-board.md'],
+          [artifactPath(ticket.path), 'docs/project/status-board.md'],
           { projectSync }
         )
       );

@@ -246,6 +246,20 @@ preserve hidden integration gaps.
   failure, require a cold resume prompt over stdin, run `/usr/bin/true`
   through the verification ledger, and create completion evidence against a
   genuine post-start commit.
+- **2026-07-30 — Live test observed:** the real watchdog launched exactly two
+  attempts. Attempt 1 emitted a provider-limit stderr signature; the watchdog
+  classified it and took the zero-duration reset path. Attempt 2 received the
+  cold-resume brief over stdin, recorded `/usr/bin/true` at commit `1b2c033`,
+  and created completion evidence. A separate cold `validate` accepted the
+  result with no attention or status-sync debt; the run consumed two of four
+  iterations and $0.
+- **2026-07-30 — Historical evidence gap:** the live readback exposed a null
+  sync artifact path and confirmed the independent audit's warning that a
+  completed run was revalidated against mutable current branch/Project state.
+  The sync observation now resolves the canonical ticket path. Historical
+  completion validation now checks the frozen completion-time ledger,
+  delivery commits, and visibility snapshot without requiring the branch,
+  issue, or Project to remain frozen forever; regressions cover both fixes.
 
 ### Primary references
 

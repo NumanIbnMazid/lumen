@@ -215,6 +215,19 @@ test('new-run safely escapes quoted goals and produces a valid contract', () => 
   assert.equal(JSON.parse(validation.stdout).run.complete, false);
 });
 
+test('visibility sync observations contain concrete artifact paths', () => {
+  const { directory } = createRun('visibility-artifacts', 'Return usable sync evidence');
+  const result = run(process.execPath, [RUN_STATE, 'sync-check', directory], {
+    env: fakeProjectEnvironment(),
+  });
+  assert.equal(result.status, 0, result.stdout || result.stderr);
+  const observation = JSON.parse(result.stdout);
+  assert.deepEqual(observation.artifacts, [
+    'docs/project/tickets/operations/LUM-0183-rules-standardization-and-workflow-completion.md',
+    'docs/project/status-board.md',
+  ]);
+});
+
 test('new-run rejects an invalid ceiling without leaving a partial run', () => {
   const runsRoot = mkdtempSync(resolve(tmpdir(), 'lumen-agent-runs-invalid-'));
   const result = run(NEW_RUN, ['invalid-ceiling', 'LUM-0183', 'Reject invalid ceiling'], {
@@ -303,6 +316,29 @@ test('completion requires an empty checkpoint and records verification evidence'
   const evidence = JSON.parse(readFileSync(resolve(directory, 'completion.json'), 'utf8'));
   assert.deepEqual(evidence.verification[0].command, ['/usr/bin/true']);
   assert.equal(evidence.projectSync.issue, 241);
+});
+
+test('historical completion survives later branch and visibility evolution', () => {
+  const { directory } = createRun('historical-completion', 'Preserve terminal evidence');
+  emptyCheckpointWork(directory);
+  verifyFixture(directory);
+  const completed = run(
+    process.execPath,
+    [RUN_STATE, 'complete', directory, '--summary', 'Historical evidence recorded'],
+    { env: fakeProjectEnvironment() }
+  );
+  assert.equal(completed.status, 0, completed.stdout || completed.stderr);
+  const laterCommit = run('git', [
+    'commit',
+    '--allow-empty',
+    '-m',
+    'test: evolve repository after durable completion',
+  ]);
+  assert.equal(laterCommit.status, 0, laterCommit.stderr || laterCommit.stdout);
+
+  const validation = run(process.execPath, [RUN_STATE, 'validate', directory]);
+  assert.equal(validation.status, 0, validation.stdout || validation.stderr);
+  assert.equal(JSON.parse(validation.stdout).run.complete, true);
 });
 
 test('checkpoint parser rejects duplicate, reordered, and substring headings', () => {
@@ -645,7 +681,7 @@ test('watchdog rejects a structurally plausible but forged completion marker', (
   );
   const result = run(WATCHDOG, [directory, '--', '/usr/bin/true']);
   assert.equal(result.status, 4, result.stderr || result.stdout);
-  assert.match(result.stderr, /manifest-required command|verification/);
+  assert.match(result.stderr, /completion contract|verification/);
 });
 
 test('watchdog stops its own child at the manifest wall-clock ceiling', () => {
