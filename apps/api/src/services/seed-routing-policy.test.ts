@@ -7,14 +7,16 @@ const NOW = 1_760_000_000_000;
 describe('ensureDefaultRoutingPolicy', () => {
   it('persists the default policy when the store has none', async () => {
     const store = new InMemoryStore();
-    expect(await store.getRoutingPolicy()).toBeNull();
+    expect((await store.getRoutingPolicySnapshot()).policy).toBeNull();
 
     const seeded = await ensureDefaultRoutingPolicy(store, NOW);
 
     expect(seeded).toBe(true);
-    const stored = await store.getRoutingPolicy();
-    expect(stored?.routes.length).toBeGreaterThan(0);
-    expect(stored?.routes.some((r) => r.capability === 'stt.batch')).toBe(true);
+    const stored = await store.getRoutingPolicySnapshot();
+    expect(stored.policy).toMatchObject({ version: 0 });
+    const policy = stored.policy as { routes: Array<{ capability: string }> };
+    expect(policy.routes.length).toBeGreaterThan(0);
+    expect(policy.routes.some((r) => r.capability === 'stt.batch')).toBe(true);
   });
 
   it('is idempotent and never overwrites an existing policy', async () => {
@@ -33,12 +35,12 @@ describe('ensureDefaultRoutingPolicy', () => {
         },
       ],
     };
-    await store.setRoutingPolicy(custom);
+    await store.initializeRoutingPolicy(custom);
 
     const seeded = await ensureDefaultRoutingPolicy(store, NOW);
 
     expect(seeded).toBe(false);
-    const stored = await store.getRoutingPolicy();
-    expect(stored?.version).toBe(99);
+    const stored = await store.getRoutingPolicySnapshot();
+    expect(stored.policy).toMatchObject({ version: 99 });
   });
 });

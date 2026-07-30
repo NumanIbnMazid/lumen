@@ -1,6 +1,6 @@
 {
   "plumbline": "0.1.0",
-  "installedAt": "2026-07-30T09:35:32.211Z",
+  "installedAt": "2026-07-30T16:09:12.683Z",
   "core": [
     "00-golden-rules.md",
     "10-process.md",
@@ -18,8 +18,7 @@
     "00-README.md",
     "10-stack-and-commands.md",
     "20-git-and-authorship.md",
-    "30-tracker.md",
-    "40-lumen-theming.mdc"
+    "30-tracker.md"
   ],
   "tools": {
     "claude": true,

@@ -2,7 +2,7 @@ import { defaultRoutingPolicy } from '@lumen/ai-providers';
 import type { ControlPlaneStore } from '../db/port.js';
 
 /** Store surface this seeder needs — a subset of {@link ControlPlaneStore}. */
-type RoutingPolicyStore = Pick<ControlPlaneStore, 'getRoutingPolicy' | 'setRoutingPolicy'>;
+type RoutingPolicyStore = Pick<ControlPlaneStore, 'initializeRoutingPolicy'>;
 
 /**
  * Persist the default vendor routing policy on boot when the store has none yet
@@ -18,8 +18,5 @@ export async function ensureDefaultRoutingPolicy(
   store: RoutingPolicyStore,
   at: number
 ): Promise<boolean> {
-  const existing = await store.getRoutingPolicy();
-  if (existing) return false;
-  await store.setRoutingPolicy(defaultRoutingPolicy(at));
-  return true;
+  return store.initializeRoutingPolicy(defaultRoutingPolicy(at));
 }

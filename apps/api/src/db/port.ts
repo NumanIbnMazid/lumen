@@ -27,6 +27,23 @@ export type LiveSessionReservation =
        */
       vendor: string | null;
     };
+
+/** Raw routing JSON plus the server-owned storage revision used for CAS. */
+export interface RoutingPolicySnapshot {
+  revision: number;
+  policy: unknown | null;
+}
+
+export interface RoutingPolicyAuditInput {
+  actorUserId: string | null;
+  action: 'routing_policy.update' | 'routing_policy.repair';
+  target: string;
+  detail: Record<string, unknown>;
+}
+
+export type RoutingPolicyApplyResult =
+  | { status: 'applied'; revision: number }
+  | { status: 'conflict'; currentRevision: number };
 import type {
   AnnotationKind,
   ApiCallLogEntry,
@@ -182,10 +199,17 @@ export interface ControlPlaneStore {
   // Managed config
   getGlobalConfigDefaults(): Promise<GlobalConfigDefaults>;
   setGlobalConfigDefaults(defaults: GlobalConfigDefaults): Promise<void>;
-  // Dashboard-owned vendor routing policy (LUM-0043). null when never set (callers
-  // fall back to the default policy).
-  getRoutingPolicy(): Promise<VendorRoutingPolicy | null>;
-  setRoutingPolicy(policy: VendorRoutingPolicy): Promise<void>;
+  // Dashboard-owned vendor routing policy (LUM-0043/LUM-0189). Stored JSON is
+  // deliberately unknown until the routing-policy service validates it.
+  getRoutingPolicySnapshot(): Promise<RoutingPolicySnapshot>;
+  /** Install the boot default only while no policy exists. */
+  initializeRoutingPolicy(policy: VendorRoutingPolicy): Promise<boolean>;
+  /** Atomically compare version, persist policy, and append its audit row. */
+  applyRoutingPolicy(args: {
+    expectedRevision: number;
+    policy: VendorRoutingPolicy;
+    audit: RoutingPolicyAuditInput;
+  }): Promise<RoutingPolicyApplyResult>;
   getUserConfigOverride(userId: string): Promise<UserConfigOverride | null>;
   setUserConfigOverride(userId: string, override: UserConfigOverride): Promise<void>;
   clearUserConfigOverride(userId: string): Promise<void>;

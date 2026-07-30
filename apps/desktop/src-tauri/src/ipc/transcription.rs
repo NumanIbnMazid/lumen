@@ -701,7 +701,11 @@ pub(crate) fn kick_off_speechmatics(
         if let Some(reason) = crate::cloud::quota::live_block_reason(now_ms) {
             return Err(crate::cloud::quota::quota_blocked_err(&reason));
         }
-        let token_resp = crate::cloud::api_client::mint_session_token(&meeting_id)?;
+        let routing_language = settings.transcription_language.trim();
+        let routing_language = (!routing_language.is_empty() && routing_language != "auto")
+            .then_some(routing_language);
+        let token_resp =
+            crate::cloud::api_client::mint_session_token(&meeting_id, routing_language)?;
         // Slot reserved server-side: keep it alive with heartbeats so a long
         // meeting is never reaped, and so an ungraceful exit self-heals.
         spawn_session_heartbeat(Arc::clone(audio), meeting_id.clone());

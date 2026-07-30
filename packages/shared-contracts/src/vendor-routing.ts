@@ -142,12 +142,64 @@ export type CapabilityRoute = z.infer<typeof CapabilityRoute>;
  * no user-flow breakage. `version` bumps on every applied change for auditing.
  */
 export const VendorRoutingPolicy = z.object({
-  version: z.number().int().nonnegative(),
+  version: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
   routes: z.array(CapabilityRoute),
   updatedAt: EpochMs,
   updatedBy: z.string().min(1).optional(),
 });
 export type VendorRoutingPolicy = z.infer<typeof VendorRoutingPolicy>;
+
+/**
+ * Complete operational change recorded by preview and audit. Metadata fields
+ * (`version`, `updatedAt`, `updatedBy`) are intentionally excluded: the server
+ * owns them and they do not change routing behavior.
+ *
+ * Added/removed routes use one `route` change. Existing routes emit one entry
+ * per changed field, preserving list order for fallbacks and selectors.
+ */
+export type RoutingPolicyChange =
+  | {
+      kind: 'route';
+      capability: Capability;
+      before: CapabilityRoute | null;
+      after: CapabilityRoute | null;
+    }
+  | {
+      kind: 'primary';
+      capability: Capability;
+      before: VendorId;
+      after: VendorId;
+    }
+  | {
+      kind: 'fallbacks';
+      capability: Capability;
+      before: VendorId[];
+      after: VendorId[];
+    }
+  | {
+      kind: 'selectors';
+      capability: Capability;
+      before: VendorRouteSelector[];
+      after: VendorRouteSelector[];
+    }
+  | {
+      kind: 'canary';
+      capability: Capability;
+      before: NonNullable<CapabilityRoute['canary']> | null;
+      after: NonNullable<CapabilityRoute['canary']> | null;
+    }
+  | {
+      kind: 'enabled';
+      capability: Capability;
+      before: boolean;
+      after: boolean;
+    }
+  | {
+      kind: 'failoverThreshold';
+      capability: Capability;
+      before: number;
+      after: number;
+    };
 
 /**
  * Preview of the side effects of a proposed vendor/routing change. Produced by

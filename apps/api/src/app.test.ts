@@ -1,5 +1,5 @@
 import { createHmac } from 'node:crypto';
-import { defaultRoutingPolicy } from '@lumen/ai-providers';
+import { canaryBucket, defaultRoutingPolicy } from '@lumen/ai-providers';
 import type { Subscription, UsageEvent } from '@lumen/shared-contracts';
 import { SignedConfig, SignedEntitlement } from '@lumen/shared-contracts';
 import { describe, expect, it, vi } from 'vitest';
@@ -235,7 +235,7 @@ describe('health + auth', () => {
     // Store down → degraded + 503 (uptime monitors key on the status code).
     const deps = makeDeps();
     const badStore = Object.create(deps.store);
-    badStore.getRoutingPolicy = async () => {
+    badStore.getRoutingPolicySnapshot = async () => {
       throw new Error('control-plane down');
     };
     const downRes = await createApp({ ...deps, store: badStore }).request('/health');
@@ -751,8 +751,10 @@ describe('/session/token', () => {
 
   it('fails closed instead of throwing when persisted routing is schema-invalid', async () => {
     const deps = makeDeps();
-    deps.store.getRoutingPolicy = async () =>
-      ({ version: 9, updatedAt: NOW, routes: null }) as never;
+    deps.store.getRoutingPolicySnapshot = async () => ({
+      revision: 9,
+      policy: { version: 9, updatedAt: NOW, routes: null },
+    });
     const res = await createApp(deps).request(
       '/session/token',
       json({ sessionId: 's-malformed-policy' }, 'tok-pro')
@@ -780,6 +782,119 @@ describe('/session/token', () => {
     expect(await res.json()).toMatchObject({ error: 'invalid_routing_policy' });
     expect(mintSpy).not.toHaveBeenCalled();
     expect(await deps.store.getActiveSessionCount('pro_user')).toBe(0);
+  });
+
+  it('applies plan selectors using the authenticated user entitlement', async () => {
+    const policy = defaultRoutingPolicy(NOW);
+    const live = policy.routes.find((route) => route.capability === 'stt.live');
+    if (!live) throw new Error('default policy must contain stt.live');
+    live.selectors = [{ kind: 'planSlug', match: 'pro', vendorId: 'soniox' }];
+    const deps: AppDeps = {
+      ...makeDeps(),
+      routingPolicy: policy,
+      env: { ...env(), sonioxApiKey: 'soniox-master' },
+    };
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          api_key: 'temp:soniox-plan',
+          expires_at: '2026-07-25T15:00:00.000Z',
+        }),
+        { status: 201, headers: { 'content-type': 'application/json' } }
+      )
+    );
+
+    try {
+      const res = await createApp(deps).request(
+        '/session/token',
+        json({ sessionId: 's-plan-selector' }, 'tok-pro')
+      );
+
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ grant: { vendor: 'soniox' } });
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('applies live language selectors using the desktop-supplied language', async () => {
+    const policy = defaultRoutingPolicy(NOW);
+    const live = policy.routes.find((route) => route.capability === 'stt.live');
+    if (!live) throw new Error('default policy must contain stt.live');
+    live.selectors = [{ kind: 'language', match: 'bn', vendorId: 'soniox' }];
+    const deps: AppDeps = {
+      ...makeDeps(),
+      routingPolicy: policy,
+      env: { ...env(), sonioxApiKey: 'soniox-master' },
+    };
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          api_key: 'temp:soniox-language',
+          expires_at: '2026-07-25T15:00:00.000Z',
+        }),
+        { status: 201, headers: { 'content-type': 'application/json' } }
+      )
+    );
+
+    try {
+      const res = await createApp(deps).request(
+        '/session/token',
+        json({ sessionId: 's-language-selector', language: 'bn-BD' }, 'tok-pro')
+      );
+
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ grant: { vendor: 'soniox' } });
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('buckets live canaries by authenticated user instead of one global empty key', async () => {
+    const canaryUser = Array.from({ length: 500 }, (_, index) => `canary_user_${index}`).find(
+      (userId) => canaryBucket(userId) < 50
+    );
+    const primaryUser = Array.from({ length: 500 }, (_, index) => `primary_user_${index}`).find(
+      (userId) => canaryBucket(userId) >= 50
+    );
+    if (!canaryUser || !primaryUser) throw new Error('expected both deterministic canary buckets');
+    const deps = makeDeps();
+    deps.verifier = new StaticAuthVerifier(
+      new Map([
+        ['tok-canary', { userId: canaryUser, isAdmin: false }],
+        ['tok-primary', { userId: primaryUser, isAdmin: false }],
+      ])
+    );
+    (deps.store as InMemoryStore).seedSubscription(proSubscription(canaryUser));
+    (deps.store as InMemoryStore).seedSubscription(proSubscription(primaryUser));
+    deps.env = { ...env(), sonioxApiKey: 'soniox-master' };
+    const policy = defaultRoutingPolicy(NOW);
+    const live = policy.routes.find((route) => route.capability === 'stt.live');
+    if (!live) throw new Error('default policy must contain stt.live');
+    live.canary = { vendorId: 'soniox', percent: 50 };
+    deps.routingPolicy = policy;
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          api_key: 'temp:soniox-canary',
+          expires_at: '2026-07-25T15:00:00.000Z',
+        }),
+        { status: 201, headers: { 'content-type': 'application/json' } }
+      )
+    );
+    const app = createApp(deps);
+
+    try {
+      const [canaryResponse, primaryResponse] = await Promise.all([
+        app.request('/session/token', json({ sessionId: 's-canary' }, 'tok-canary')),
+        app.request('/session/token', json({ sessionId: 's-primary' }, 'tok-primary')),
+      ]);
+
+      expect(await canaryResponse.json()).toMatchObject({ grant: { vendor: 'soniox' } });
+      expect(await primaryResponse.json()).toMatchObject({ grant: { vendor: 'speechmatics' } });
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 
   it('provisions the next configured vendor before streaming and attributes the actual grant', async () => {
@@ -1699,6 +1814,53 @@ describe('/session/batch-token', () => {
     const res = await createApp(deps).request('/session/batch-token', json({}, 'tok-pro'));
     expect(res.status).toBe(402);
   });
+
+  it('does not mint when the authoritative batch route is disabled', async () => {
+    const policy = defaultRoutingPolicy(NOW);
+    const route = policy.routes.find((candidate) => candidate.capability === 'stt.batch');
+    if (!route) throw new Error('default policy must contain stt.batch');
+    route.enabled = false;
+    const speechmatics = new FakeSpeechmaticsMinter();
+    const deps: AppDeps = { ...makeDeps(), routingPolicy: policy, speechmatics };
+
+    const res = await createApp(deps).request('/session/batch-token', json({}, 'tok-pro'));
+
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ error: 'invalid_routing_policy' });
+    expect(speechmatics.calls).toBe(0);
+  });
+
+  it('does not mint a Speechmatics token for a routed vendor without an exact adapter', async () => {
+    const policy = defaultRoutingPolicy(NOW);
+    const route = policy.routes.find((candidate) => candidate.capability === 'stt.batch');
+    if (!route) throw new Error('default policy must contain stt.batch');
+    route.primaryVendorId = 'assemblyai';
+    route.fallbackVendorIds = ['speechmatics'];
+    const speechmatics = new FakeSpeechmaticsMinter();
+    const deps: AppDeps = { ...makeDeps(), routingPolicy: policy, speechmatics };
+
+    const res = await createApp(deps).request('/session/batch-token', json({}, 'tok-pro'));
+
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ error: 'invalid_routing_policy' });
+    expect(speechmatics.calls).toBe(0);
+  });
+
+  it('does not mint when stored routing JSON is invalid', async () => {
+    const speechmatics = new FakeSpeechmaticsMinter();
+    const deps = makeDeps();
+    deps.speechmatics = speechmatics;
+    deps.store.getRoutingPolicySnapshot = async () => ({
+      revision: 8,
+      policy: { version: 8, routes: null },
+    });
+
+    const res = await createApp(deps).request('/session/batch-token', json({}, 'tok-pro'));
+
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ error: 'invalid_routing_policy' });
+    expect(speechmatics.calls).toBe(0);
+  });
 });
 
 describe('/transcribe/batch', () => {
@@ -1747,6 +1909,122 @@ describe('/transcribe/batch', () => {
     const body = (await res.json()) as { jobId: string; transcript: { results: unknown[] } };
     expect(body.jobId).toContain('fake-batch'); // still the same underlying transcriber
     expect(body.transcript.results.length).toBeGreaterThan(0);
+  });
+
+  it('fails closed when the authoritative batch route is disabled', async () => {
+    const policy = defaultRoutingPolicy(NOW);
+    const batch = policy.routes.find((route) => route.capability === 'stt.batch');
+    if (!batch) throw new Error('default policy must contain stt.batch');
+    batch.enabled = false;
+    const deps: AppDeps = { ...makeDeps(), routingPolicy: policy };
+    const form = new FormData();
+    form.set('meetingId', 'm-disabled-batch');
+    form.set('durationSeconds', '20');
+    form.set('language', 'en');
+    form.set('reprocess', 'false');
+    form.set('audio', new Blob([new Uint8Array([9, 8, 7])], { type: 'audio/wav' }), 'a.wav');
+
+    const res = await createApp(deps).request('/transcribe/batch', {
+      method: 'POST',
+      headers: { authorization: 'Bearer tok-pro' },
+      body: form,
+    });
+
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ error: 'invalid_routing_policy' });
+  });
+
+  it('does not send audio to language detection when the batch route is disabled', async () => {
+    const policy = defaultRoutingPolicy(NOW);
+    const route = policy.routes.find((candidate) => candidate.capability === 'stt.batch');
+    if (!route) throw new Error('default policy must contain stt.batch');
+    route.enabled = false;
+    let detectorCalls = 0;
+    const deps: AppDeps = {
+      ...makeDeps(),
+      routingPolicy: policy,
+      languageDetector: {
+        async detectLanguage() {
+          detectorCalls += 1;
+          return { primaryLanguage: 'en', languages: [{ language: 'en', confidence: 1 }] };
+        },
+      },
+    };
+    const form = new FormData();
+    form.set('meetingId', 'm-disabled-auto-batch');
+    form.set('durationSeconds', '20');
+    form.set('language', 'auto');
+    form.set('reprocess', 'false');
+    form.set('audio', new Blob([new Uint8Array([9, 8, 7])], { type: 'audio/wav' }), 'a.wav');
+
+    const res = await createApp(deps).request('/transcribe/batch', {
+      method: 'POST',
+      headers: { authorization: 'Bearer tok-pro' },
+      body: form,
+    });
+
+    expect(res.status).toBe(503);
+    expect(detectorCalls).toBe(0);
+  });
+
+  it('never executes the Speechmatics adapter for a different active batch vendor', async () => {
+    const policy = defaultRoutingPolicy(NOW);
+    const route = policy.routes.find((candidate) => candidate.capability === 'stt.batch');
+    if (!route) throw new Error('default policy must contain stt.batch');
+    route.primaryVendorId = 'assemblyai';
+    route.fallbackVendorIds = ['speechmatics'];
+    const batch = new FakeBatchTranscriber();
+    const deps: AppDeps = { ...makeDeps(), routingPolicy: policy, batch };
+    const form = new FormData();
+    form.set('meetingId', 'm-assemblyai-batch');
+    form.set('durationSeconds', '20');
+    form.set('language', 'en');
+    form.set('reprocess', 'false');
+    form.set('audio', new Blob([new Uint8Array([9, 8, 7])], { type: 'audio/wav' }), 'a.wav');
+
+    const res = await createApp(deps).request('/transcribe/batch', {
+      method: 'POST',
+      headers: { authorization: 'Bearer tok-pro' },
+      body: form,
+    });
+
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ error: 'invalid_routing_policy' });
+    expect(batch.calls).toBe(0);
+  });
+
+  it('does not send auto-language audio to a detector for an unsupported batch vendor', async () => {
+    const policy = defaultRoutingPolicy(NOW);
+    const route = policy.routes.find((candidate) => candidate.capability === 'stt.batch');
+    if (!route) throw new Error('default policy must contain stt.batch');
+    route.primaryVendorId = 'assemblyai';
+    route.fallbackVendorIds = ['speechmatics'];
+    let detectorCalls = 0;
+    const deps: AppDeps = {
+      ...makeDeps(),
+      routingPolicy: policy,
+      languageDetector: {
+        async detectLanguage() {
+          detectorCalls += 1;
+          return { primaryLanguage: 'en', languages: [{ language: 'en', confidence: 1 }] };
+        },
+      },
+    };
+    const form = new FormData();
+    form.set('meetingId', 'm-assemblyai-auto-batch');
+    form.set('durationSeconds', '20');
+    form.set('language', 'auto');
+    form.set('reprocess', 'false');
+    form.set('audio', new Blob([new Uint8Array([9, 8, 7])], { type: 'audio/wav' }), 'a.wav');
+
+    const res = await createApp(deps).request('/transcribe/batch', {
+      method: 'POST',
+      headers: { authorization: 'Bearer tok-pro' },
+      body: form,
+    });
+
+    expect(res.status).toBe(503);
+    expect(detectorCalls).toBe(0);
   });
 
   const batchForm = (language: string) => {
@@ -1870,10 +2148,14 @@ describe('GET /admin/routing-policy', () => {
     expect(before.policy.routes.length).toBeGreaterThan(0);
 
     const custom = { ...defaultRoutingPolicy(NOW), version: 7 };
-    await app.request('/admin/routing-policy', json(custom, 'tok-admin', 'PUT'));
+    const saved = await app.request(
+      '/admin/routing-policy',
+      json({ expectedVersion: 0, mode: 'update', policy: custom }, 'tok-admin', 'PUT')
+    );
+    expect(saved.status).toBe(200);
     const after = await app.request('/admin/routing-policy', auth('tok-admin'));
     const body = (await after.json()) as { policy: { version: number } };
-    expect(body.policy.version).toBe(7);
+    expect(body.policy.version).toBe(1);
   });
 
   it('forbids non-admin', async () => {
@@ -1887,12 +2169,15 @@ describe('PUT /admin/routing-policy', () => {
     const deps = makeDeps();
     const app = createApp(deps);
     const policy = defaultRoutingPolicy(NOW);
-    const put = await app.request('/admin/routing-policy', json(policy, 'tok-admin', 'PUT'));
+    const put = await app.request(
+      '/admin/routing-policy',
+      json({ expectedVersion: 0, mode: 'update', policy }, 'tok-admin', 'PUT')
+    );
     expect(put.status).toBe(200);
     // The stored policy is now what /admin/vendors summarizes.
     const view = await app.request('/admin/vendors', auth('tok-admin'));
     const body = (await view.json()) as { policyVersion: number };
-    expect(body.policyVersion).toBe(policy.version);
+    expect(body.policyVersion).toBe(1);
   });
 
   it('rejects a schema-invalid body with 400', async () => {
@@ -1921,7 +2206,7 @@ describe('PUT /admin/routing-policy', () => {
     };
     const res = await createApp(makeDeps()).request(
       '/admin/routing-policy',
-      json(bad, 'tok-admin', 'PUT')
+      json({ expectedVersion: 0, mode: 'update', policy: bad }, 'tok-admin', 'PUT')
     );
     expect(res.status).toBe(422);
     const body = (await res.json()) as { problems: string[] };
@@ -1931,7 +2216,7 @@ describe('PUT /admin/routing-policy', () => {
   it('rejects a primary duplicated in fallbacks without mutating the stored policy', async () => {
     const deps = makeDeps();
     const baseline = defaultRoutingPolicy(NOW);
-    await deps.store.setRoutingPolicy(baseline);
+    await deps.store.initializeRoutingPolicy(baseline);
     const invalid = structuredClone(baseline);
     invalid.version += 1;
     const route = invalid.routes[0];
@@ -1939,19 +2224,23 @@ describe('PUT /admin/routing-policy', () => {
     route.fallbackVendorIds = ['speechmatics'];
     const res = await createApp(deps).request(
       '/admin/routing-policy',
-      json(invalid, 'tok-admin', 'PUT')
+      json(
+        { expectedVersion: baseline.version, mode: 'update', policy: invalid },
+        'tok-admin',
+        'PUT'
+      )
     );
     expect(res.status).toBe(422);
     expect(((await res.json()) as { problems: string[] }).problems).toContain(
       "stt.batch fallback: primary vendor 'speechmatics' cannot also be a fallback"
     );
-    expect(await deps.store.getRoutingPolicy()).toEqual(baseline);
+    expect((await deps.store.getRoutingPolicySnapshot()).policy).toEqual(baseline);
   });
 
   it('rejects an unknown canary vendor without mutating the stored policy', async () => {
     const deps = makeDeps();
     const baseline = defaultRoutingPolicy(NOW);
-    await deps.store.setRoutingPolicy(baseline);
+    await deps.store.initializeRoutingPolicy(baseline);
     const invalid = structuredClone(baseline);
     const live = invalid.routes.find((route) => route.capability === 'stt.live');
     if (!live) throw new Error('default policy must contain stt.live');
@@ -1959,14 +2248,18 @@ describe('PUT /admin/routing-policy', () => {
 
     const res = await createApp(deps).request(
       '/admin/routing-policy',
-      json(invalid, 'tok-admin', 'PUT')
+      json(
+        { expectedVersion: baseline.version, mode: 'update', policy: invalid },
+        'tok-admin',
+        'PUT'
+      )
     );
 
     expect(res.status).toBe(422);
     expect(((await res.json()) as { problems: string[] }).problems).toContain(
       "stt.live canary: unknown vendor 'phantom-live'"
     );
-    expect(await deps.store.getRoutingPolicy()).toEqual(baseline);
+    expect((await deps.store.getRoutingPolicySnapshot()).policy).toEqual(baseline);
   });
 
   it('forbids non-admin', async () => {
@@ -1981,27 +2274,140 @@ describe('PUT /admin/routing-policy', () => {
     const deps = makeDeps();
     const app = createApp(deps);
     // First write establishes the baseline (all routes are additions from null).
-    await app.request('/admin/routing-policy', json(defaultRoutingPolicy(NOW), 'tok-admin', 'PUT'));
-    // Second write moves stt.batch to a different (active) vendor → one change.
+    await app.request(
+      '/admin/routing-policy',
+      json(
+        { expectedVersion: 0, mode: 'update', policy: defaultRoutingPolicy(NOW) },
+        'tok-admin',
+        'PUT'
+      )
+    );
+    // Second write moves live STT to another deployed adapter → one change.
     const base = defaultRoutingPolicy(NOW);
     const next = {
       ...base,
       version: base.version + 1,
       routes: base.routes.map((r) =>
-        r.capability === 'stt.batch'
-          ? { ...r, primaryVendorId: 'assemblyai', fallbackVendorIds: ['speechmatics'] }
+        r.capability === 'stt.live'
+          ? { ...r, primaryVendorId: 'soniox', fallbackVendorIds: ['speechmatics'] }
           : r
       ),
     };
-    const res = await app.request('/admin/routing-policy', json(next, 'tok-admin', 'PUT'));
-    const body = (await res.json()) as { changes: { capability: string; toVendorId: string }[] };
+    const res = await app.request(
+      '/admin/routing-policy',
+      json({ expectedVersion: 1, mode: 'update', policy: next }, 'tok-admin', 'PUT')
+    );
+    const body = (await res.json()) as {
+      changes: { kind: string; capability: string; before: string; after: string }[];
+    };
     expect(body.changes).toContainEqual({
-      capability: 'stt.batch',
-      fromVendorId: 'speechmatics',
-      toVendorId: 'assemblyai',
+      kind: 'primary',
+      capability: 'stt.live',
+      before: 'speechmatics',
+      after: 'soniox',
     });
     const audit = await deps.store.listAuditLog(10);
     expect(audit.some((e) => e.action === 'routing_policy.update')).toBe(true);
+  });
+
+  it('rejects a stale save with a safe 409 and leaves policy plus audit unchanged', async () => {
+    const deps = makeDeps();
+    const base = defaultRoutingPolicy(NOW);
+    await deps.store.initializeRoutingPolicy(base);
+    const firstDraft = structuredClone(base);
+    const live = firstDraft.routes.find((route) => route.capability === 'stt.live');
+    if (!live) throw new Error('default policy must contain stt.live');
+    live.primaryVendorId = 'soniox';
+    live.fallbackVendorIds = ['speechmatics'];
+    live.selectors = [];
+    const app = createApp(deps);
+
+    const first = await app.request(
+      '/admin/routing-policy',
+      json({ expectedVersion: 0, mode: 'update', policy: firstDraft }, 'tok-admin', 'PUT')
+    );
+    expect(first.status).toBe(200);
+    const stale = await app.request(
+      '/admin/routing-policy',
+      json({ expectedVersion: 0, mode: 'update', policy: base }, 'tok-admin', 'PUT')
+    );
+
+    expect(stale.status).toBe(409);
+    expect(stale.headers.get('content-type')).toContain('application/problem+json');
+    expect(await stale.json()).toMatchObject({
+      code: 'routing_policy_version_conflict',
+      expectedVersion: 0,
+      currentVersion: 1,
+    });
+    expect((await deps.store.getRoutingPolicySnapshot()).policy).toMatchObject({
+      version: 1,
+      routes: expect.arrayContaining([
+        expect.objectContaining({
+          capability: 'stt.live',
+          primaryVendorId: 'soniox',
+        }),
+      ]),
+    });
+    expect(
+      (await deps.store.listAuditLog(10)).filter((entry) =>
+        entry.action.startsWith('routing_policy.')
+      )
+    ).toHaveLength(1);
+  });
+
+  it('requires an explicit version-bound repair for an invalid stored policy', async () => {
+    const deps = makeDeps();
+    const invalid = defaultRoutingPolicy(NOW);
+    invalid.version = 4;
+    const batch = invalid.routes.find((route) => route.capability === 'stt.batch');
+    if (!batch) throw new Error('default policy must contain stt.batch');
+    batch.primaryVendorId = 'deepgram';
+    await deps.store.initializeRoutingPolicy(invalid);
+    const app = createApp(deps);
+
+    const read = await app.request('/admin/routing-policy', auth('tok-admin'));
+    expect(await read.json()).toMatchObject({
+      state: 'invalid',
+      revision: 4,
+      policy: null,
+      suggestedReplacement: { version: 4 },
+    });
+    const replacement = defaultRoutingPolicy(NOW);
+    const normal = await app.request(
+      '/admin/routing-policy',
+      json({ expectedVersion: 4, mode: 'update', policy: replacement }, 'tok-admin', 'PUT')
+    );
+    expect(normal.status).toBe(409);
+    const repaired = await app.request(
+      '/admin/routing-policy',
+      json({ expectedVersion: 4, mode: 'repair', policy: replacement }, 'tok-admin', 'PUT')
+    );
+    expect(repaired.status).toBe(200);
+    expect((await deps.store.getRoutingPolicySnapshot()).policy).toMatchObject({ version: 5 });
+    expect((await deps.store.listAuditLog(10))[0]).toMatchObject({
+      action: 'routing_policy.repair',
+      target: 'v5',
+    });
+  });
+
+  it('stamps version, time, and actor on the server instead of trusting the draft', async () => {
+    const deps = makeDeps();
+    const candidate = {
+      ...defaultRoutingPolicy(1),
+      version: 99,
+      updatedAt: 1,
+      updatedBy: 'forged-client',
+    };
+    const res = await createApp(deps).request(
+      '/admin/routing-policy',
+      json({ expectedVersion: 0, mode: 'update', policy: candidate }, 'tok-admin', 'PUT')
+    );
+    expect(res.status).toBe(200);
+    expect((await deps.store.getRoutingPolicySnapshot()).policy).toMatchObject({
+      version: 1,
+      updatedAt: NOW,
+      updatedBy: 'admin_user',
+    });
   });
 });
 
@@ -2013,7 +2419,7 @@ describe('POST /admin/routing-policy/preview', () => {
     route.fallbackVendorIds = ['assemblyai', 'assemblyai'];
     const res = await createApp(makeDeps()).request(
       '/admin/routing-policy/preview',
-      json({ policy: invalid }, 'tok-admin')
+      json({ expectedVersion: 0, mode: 'update', policy: invalid }, 'tok-admin')
     );
     expect(res.status).toBe(422);
     expect(((await res.json()) as { problems: string[] }).problems).toContain(
@@ -2029,7 +2435,7 @@ describe('POST /admin/routing-policy/preview', () => {
 
     const res = await createApp(makeDeps()).request(
       '/admin/routing-policy/preview',
-      json({ policy: invalid }, 'tok-admin')
+      json({ expectedVersion: 0, mode: 'update', policy: invalid }, 'tok-admin')
     );
 
     expect(res.status).toBe(422);
@@ -2038,14 +2444,32 @@ describe('POST /admin/routing-policy/preview', () => {
     );
   });
 
-  const moveBatchToAssemblyAi = () => {
+  it('rejects a first-choice vendor whose product capability has no deployed adapter', async () => {
+    const invalid = defaultRoutingPolicy(NOW);
+    const batch = invalid.routes.find((route) => route.capability === 'stt.batch');
+    if (!batch) throw new Error('default policy must contain stt.batch');
+    batch.primaryVendorId = 'assemblyai';
+    batch.fallbackVendorIds = ['speechmatics'];
+
+    const res = await createApp(makeDeps()).request(
+      '/admin/routing-policy/preview',
+      json({ expectedVersion: 0, mode: 'update', policy: invalid }, 'tok-admin')
+    );
+
+    expect(res.status).toBe(422);
+    expect(((await res.json()) as { problems: string[] }).problems).toContain(
+      "stt.batch primary: vendor 'assemblyai' has no deployed stt.batch adapter"
+    );
+  });
+
+  const moveLiveToSoniox = () => {
     const base = defaultRoutingPolicy(NOW);
     return {
       ...base,
       version: base.version + 1,
       routes: base.routes.map((r) =>
-        r.capability === 'stt.batch'
-          ? { ...r, primaryVendorId: 'assemblyai', fallbackVendorIds: ['speechmatics'] }
+        r.capability === 'stt.live'
+          ? { ...r, primaryVendorId: 'soniox', fallbackVendorIds: ['speechmatics'] }
           : r
       ),
     };
@@ -2054,7 +2478,7 @@ describe('POST /admin/routing-policy/preview', () => {
   it('returns no previews when the candidate changes no primary route', async () => {
     const res = await createApp(makeDeps()).request(
       '/admin/routing-policy/preview',
-      json({ policy: defaultRoutingPolicy(NOW) }, 'tok-admin')
+      json({ expectedVersion: 0, mode: 'update', policy: defaultRoutingPolicy(NOW) }, 'tok-admin')
     );
     expect(res.status).toBe(200);
     const body = (await res.json()) as { changes: unknown[]; previews: unknown[] };
@@ -2065,7 +2489,7 @@ describe('POST /admin/routing-policy/preview', () => {
   it('flags missing rate cards when a route moves to a vendor without matching SKUs', async () => {
     const res = await createApp(makeDeps()).request(
       '/admin/routing-policy/preview',
-      json({ policy: moveBatchToAssemblyAi() }, 'tok-admin')
+      json({ expectedVersion: 0, mode: 'update', policy: moveLiveToSoniox() }, 'tok-admin')
     );
     expect(res.status).toBe(200);
     const body = (await res.json()) as {
@@ -2079,21 +2503,35 @@ describe('POST /admin/routing-policy/preview', () => {
     };
     expect(body.previews).toHaveLength(1);
     const p = body.previews[0];
-    expect(p?.capability).toBe('stt.batch');
-    expect(p?.toVendorId).toBe('assemblyai');
-    // assemblyai prices only llm:* SKUs, so speechmatics's batch SKUs are unpriced.
+    expect(p?.capability).toBe('stt.live');
+    expect(p?.toVendorId).toBe('soniox');
+    // Soniox has no seeded rate cards matching Speechmatics live SKUs.
     expect(p?.rateCardsResolved).toBe(false);
     expect(p?.missingRateCardSkus).toContain('batch_standard');
     expect(p?.requiresPricingVerification).toBe(true);
   });
 
   it('honors requiredSkusByCapability overrides', async () => {
-    const res = await createApp(makeDeps()).request(
+    const deps = makeDeps();
+    const existingRateCard = (await deps.store.listRateCards())[0];
+    if (!existingRateCard) throw new Error('expected a seeded rate card');
+    await deps.store.updateRateCard({
+      ...existingRateCard,
+      provider: 'soniox',
+      sku: 'soniox:stt-live:test',
+      unit: 'hour',
+      unitCostUsd: 0.25,
+      source: 'test',
+      verifiedAt: NOW,
+    });
+    const res = await createApp(deps).request(
       '/admin/routing-policy/preview',
       json(
         {
-          policy: moveBatchToAssemblyAi(),
-          requiredSkusByCapability: { 'stt.batch': ['llm:gpt-5-nano'] },
+          policy: moveLiveToSoniox(),
+          expectedVersion: 0,
+          mode: 'update',
+          requiredSkusByCapability: { 'stt.live': ['soniox:stt-live:test'] },
         },
         'tok-admin'
       )
@@ -2109,7 +2547,7 @@ describe('POST /admin/routing-policy/preview', () => {
   it('rejects a schema-invalid body with 400', async () => {
     const res = await createApp(makeDeps()).request(
       '/admin/routing-policy/preview',
-      json({ policy: { not: 'valid' } }, 'tok-admin')
+      json({ expectedVersion: 0, mode: 'update', policy: { not: 'valid' } }, 'tok-admin')
     );
     expect(res.status).toBe(400);
   });
@@ -2293,9 +2731,9 @@ describe('/chat + /recap proxy', () => {
       '/chat',
       json({ meetingId: 'm1', messages: [{ role: 'user', content: 'hi' }] }, 'tok-pro')
     );
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(503);
     const entry = calls.find((e) => e.operation === 'assemblyai.chat');
-    expect(entry?.provider).toBe('phantom-llm');
+    expect(entry?.provider).toBe('routing-policy');
   });
 });
 

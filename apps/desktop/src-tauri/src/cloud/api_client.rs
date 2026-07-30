@@ -270,14 +270,12 @@ pub fn claim_trial(device_fingerprint: &str) -> Result<TrialClaimPayload, String
 fn request_session_token(
     session_id: &str,
     expected_vendor: Option<&str>,
+    language: Option<&str>,
 ) -> Result<SessionTokenResponse, String> {
     let base = api_base_url().ok_or_else(|| "LUMEN_API_URL not configured".to_string())?;
     let token = bearer_token()?;
     let url = format!("{}/session/token", base.trim_end_matches('/'));
-    let payload = match expected_vendor {
-        Some(vendor) => json!({ "sessionId": session_id, "expectedVendor": vendor }),
-        None => json!({ "sessionId": session_id, "allowPrestreamFallback": true }),
-    };
+    let payload = session_token_payload(session_id, expected_vendor, language);
     let resp = client(DEFAULT_TIMEOUT_SECS)?
         .post(&url)
         .header("Authorization", format!("Bearer {token}"))
@@ -295,10 +293,28 @@ fn request_session_token(
     resp.json().map_err(|e| format!("session token json: {e}"))
 }
 
+fn session_token_payload(
+    session_id: &str,
+    expected_vendor: Option<&str>,
+    language: Option<&str>,
+) -> serde_json::Value {
+    let mut payload = match expected_vendor {
+        Some(vendor) => json!({ "sessionId": session_id, "expectedVendor": vendor }),
+        None => json!({ "sessionId": session_id, "allowPrestreamFallback": true }),
+    };
+    if let Some(language) = language {
+        payload["language"] = json!(language);
+    }
+    payload
+}
+
 /// First credential for a meeting: the server may try its configured vendor
 /// chain because no audio has left the device yet.
-pub fn mint_session_token(session_id: &str) -> Result<SessionTokenResponse, String> {
-    request_session_token(session_id, None)
+pub fn mint_session_token(
+    session_id: &str,
+    language: Option<&str>,
+) -> Result<SessionTokenResponse, String> {
+    request_session_token(session_id, None, language)
 }
 
 /// Credential refresh for an active direct stream. Pin the already-selected
@@ -308,7 +324,7 @@ pub fn remint_session_token(
     session_id: &str,
     expected_vendor: &str,
 ) -> Result<SessionTokenResponse, String> {
-    request_session_token(session_id, Some(expected_vendor))
+    request_session_token(session_id, Some(expected_vendor), None)
 }
 
 pub fn close_session(session_id: &str) {
@@ -395,7 +411,7 @@ pub fn gate_and_mint_batch_token(
         .post(&batch_url)
         .header("Authorization", format!("Bearer {token}"))
         .header("Content-Type", "application/json")
-        .json(&json!({ "reprocess": reprocess }))
+        .json(&json!({ "reprocess": reprocess, "language": language }))
         .send()
         .map_err(|e| format!("batch token request failed: {e}"))?;
     if batch_resp.status() == 402 {
@@ -684,7 +700,23 @@ mod proxy_completion_tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
-    use super::{parse_proxy_completion, proxy_llm_at};
+    use super::{parse_proxy_completion, proxy_llm_at, session_token_payload};
+
+    #[test]
+    fn session_token_payload_omits_absent_language_and_preserves_manual_language() {
+        assert_eq!(
+            session_token_payload("meeting-auto", None, None).to_string(),
+            r#"{"allowPrestreamFallback":true,"sessionId":"meeting-auto"}"#
+        );
+        assert_eq!(
+            session_token_payload("meeting-bn", None, Some("bn-BD")).to_string(),
+            r#"{"allowPrestreamFallback":true,"language":"bn-BD","sessionId":"meeting-bn"}"#
+        );
+        assert_eq!(
+            session_token_payload("meeting-refresh", Some("soniox"), None).to_string(),
+            r#"{"expectedVendor":"soniox","sessionId":"meeting-refresh"}"#
+        );
+    }
 
     /// Serve exactly one HTTP request with `body`, then close. Returns the
     /// bound address.

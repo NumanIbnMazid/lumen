@@ -1,4 +1,5 @@
 import type {
+  RoutingPolicyChange,
   Vendor,
   VendorChangeSideEffectPreview,
   VendorRoutingPolicy,
@@ -7,10 +8,14 @@ import { describe, expect, it } from 'vitest';
 import {
   applyPrimarySwap,
   eligiblePrimaryVendors,
+  hasOperationalRoutingChanges,
+  operationalRoutingFingerprint,
   pendingPrimarySwaps,
   preparePolicyForSave,
   previewSummaryLine,
+  reapplyPrimarySwapIntents,
   routingChainProblems,
+  routingPolicyChangeSummaryLine,
 } from './vendor-routing-edit.js';
 
 function vendor(id: string, status: Vendor['status'], caps: Vendor['capabilities']): Vendor {
@@ -119,6 +124,26 @@ describe('vendor-routing-edit', () => {
     ]);
   });
 
+  it('reports duplicate selector keys after case normalization without merging selector kinds', () => {
+    const malformed: VendorRoutingPolicy = {
+      ...policy,
+      routes: [
+        {
+          ...batchRoute,
+          selectors: [
+            { kind: 'language', match: 'bn', vendorId: 'speechmatics' },
+            { kind: 'language', match: 'BN', vendorId: 'assemblyai' },
+            { kind: 'region', match: 'BN', vendorId: 'assemblyai' },
+          ],
+        },
+      ],
+    };
+
+    expect(routingChainProblems(malformed)).toEqual([
+      'stt.batch selector language=BN: selector is duplicated',
+    ]);
+  });
+
   it('leaves the policy unchanged for an unknown capability', () => {
     const edited = applyPrimarySwap(policy, 'translation', 'x');
     expect(edited.routes[0]?.primaryVendorId).toBe('speechmatics');
@@ -130,6 +155,134 @@ describe('vendor-routing-edit', () => {
       { capability: 'stt.batch', from: 'speechmatics', to: 'assemblyai' },
     ]);
     expect(pendingPrimarySwaps(policy, policy)).toEqual([]);
+  });
+
+  it('detects every operational change while ignoring server-owned metadata', () => {
+    const metadataOnly = { ...policy, version: 99, updatedAt: 9_999, updatedBy: 'server' };
+    expect(hasOperationalRoutingChanges(policy, metadataOnly)).toBe(false);
+    expect(operationalRoutingFingerprint(policy)).toBe(operationalRoutingFingerprint(metadataOnly));
+
+    const thresholdChanged = structuredClone(policy);
+    const route = thresholdChanged.routes[0];
+    if (!route) throw new Error('test policy must contain stt.batch');
+    route.failoverAfterConsecutiveErrors = 7;
+    expect(hasOperationalRoutingChanges(policy, thresholdChanged)).toBe(true);
+    expect(operationalRoutingFingerprint(policy)).not.toBe(
+      operationalRoutingFingerprint(thresholdChanged)
+    );
+  });
+
+  it('reapplies only pending primary intent onto a fresh base', () => {
+    const original: VendorRoutingPolicy = {
+      ...policy,
+      routes: [
+        {
+          ...batchRoute,
+          fallbackVendorIds: ['assemblyai', 'soniox'],
+          failoverAfterConsecutiveErrors: 3,
+        },
+      ],
+    };
+    const edited = applyPrimarySwap(original, 'stt.batch', 'assemblyai');
+    const originalRoute = original.routes[0];
+    if (!originalRoute) throw new Error('original policy must contain stt.batch');
+    const fresh: VendorRoutingPolicy = {
+      ...original,
+      version: 4,
+      updatedAt: 4_000,
+      routes: [
+        {
+          ...originalRoute,
+          fallbackVendorIds: ['soniox', 'assemblyai'],
+          failoverAfterConsecutiveErrors: 7,
+        },
+      ],
+    };
+    const freshRoute = fresh.routes[0];
+    if (!freshRoute) throw new Error('fresh policy must contain stt.batch');
+
+    const reapplied = reapplyPrimarySwapIntents(fresh, pendingPrimarySwaps(original, edited));
+
+    expect(reapplied).toEqual({
+      ...fresh,
+      routes: [
+        {
+          ...freshRoute,
+          primaryVendorId: 'assemblyai',
+          fallbackVendorIds: ['soniox', 'speechmatics'],
+        },
+      ],
+    });
+    expect(reapplied.version).toBe(4);
+    expect(reapplied.updatedAt).toBe(4_000);
+    expect(reapplied.routes[0]?.failoverAfterConsecutiveErrors).toBe(7);
+  });
+
+  it('does not recreate a route removed from the fresh base while reapplying intent', () => {
+    const edited = applyPrimarySwap(policy, 'stt.batch', 'assemblyai');
+    const fresh = { ...policy, version: 4, routes: [] };
+
+    expect(reapplyPrimarySwapIntents(fresh, pendingPrimarySwaps(policy, edited))).toEqual(fresh);
+  });
+
+  it('formats every operational routing-policy change in human-readable order', () => {
+    const beforeRoute = {
+      ...batchRoute,
+      fallbackVendorIds: ['assemblyai'],
+      selectors: [{ kind: 'language' as const, match: 'bn', vendorId: 'speechmatics' }],
+    };
+    const afterRoute = {
+      ...beforeRoute,
+      primaryVendorId: 'assemblyai',
+      fallbackVendorIds: ['speechmatics', 'soniox'],
+      selectors: [{ kind: 'region' as const, match: 'eu', vendorId: 'soniox' }],
+      canary: { vendorId: 'soniox', percent: 25 },
+      enabled: false,
+      failoverAfterConsecutiveErrors: 5,
+    };
+    const changes: RoutingPolicyChange[] = [
+      { kind: 'route', capability: 'stt.batch', before: null, after: afterRoute },
+      { kind: 'route', capability: 'stt.batch', before: beforeRoute, after: null },
+      { kind: 'route', capability: 'stt.batch', before: beforeRoute, after: afterRoute },
+      {
+        kind: 'primary',
+        capability: 'stt.batch',
+        before: 'speechmatics',
+        after: 'assemblyai',
+      },
+      {
+        kind: 'fallbacks',
+        capability: 'stt.batch',
+        before: [],
+        after: ['speechmatics', 'soniox'],
+      },
+      {
+        kind: 'selectors',
+        capability: 'stt.batch',
+        before: [],
+        after: afterRoute.selectors,
+      },
+      {
+        kind: 'canary',
+        capability: 'stt.batch',
+        before: null,
+        after: { vendorId: 'soniox', percent: 25 },
+      },
+      { kind: 'enabled', capability: 'stt.batch', before: true, after: false },
+      { kind: 'failoverThreshold', capability: 'stt.batch', before: 1, after: 5 },
+    ];
+
+    expect(changes.map(routingPolicyChangeSummaryLine)).toEqual([
+      'stt.batch route added: primary assemblyai; fallbacks speechmatics → soniox; selectors region=eu → soniox; canary 25% → soniox; disabled; fail over after 5 consecutive errors',
+      'stt.batch route removed: primary speechmatics; fallbacks assemblyai; selectors language=bn → speechmatics; no canary; enabled; fail over after 3 consecutive errors',
+      'stt.batch route replaced: [primary speechmatics; fallbacks assemblyai; selectors language=bn → speechmatics; no canary; enabled; fail over after 3 consecutive errors] → [primary assemblyai; fallbacks speechmatics → soniox; selectors region=eu → soniox; canary 25% → soniox; disabled; fail over after 5 consecutive errors]',
+      'stt.batch primary: speechmatics → assemblyai',
+      'stt.batch fallbacks: none → speechmatics → soniox',
+      'stt.batch selectors: none → region=eu → soniox',
+      'stt.batch canary: none → 25% → soniox',
+      'stt.batch: enabled → disabled',
+      'stt.batch failover threshold: 1 consecutive error → 5 consecutive errors',
+    ]);
   });
 
   it('summarises preview side effects, and flags a clean change', () => {

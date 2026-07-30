@@ -1,8 +1,11 @@
 import type {
   Capability,
+  CapabilityRoute,
+  RoutingPolicyChange,
   Vendor,
   VendorChangeSideEffectPreview,
   VendorId,
+  VendorRouteSelector,
   VendorRoutingPolicy,
 } from '@lumen/shared-contracts';
 
@@ -77,6 +80,17 @@ export function routingChainProblems(policy: VendorRoutingPolicy): string[] {
       }
       seenFallbacks.add(fallback);
     }
+
+    const seenSelectors = new Set<string>();
+    for (const selector of route.selectors) {
+      const key = `${selector.kind}\u0000${selector.match.toLowerCase()}`;
+      if (seenSelectors.has(key)) {
+        problems.push(
+          `${route.capability} selector ${selector.kind}=${selector.match}: selector is duplicated`
+        );
+      }
+      seenSelectors.add(key);
+    }
   }
   return problems;
 }
@@ -96,6 +110,42 @@ export function pendingPrimarySwaps(
     }
   }
   return swaps;
+}
+
+/**
+ * Whether two policy snapshots differ in any operator-controlled operational
+ * field. Server-owned metadata is intentionally ignored.
+ */
+export function hasOperationalRoutingChanges(
+  base: VendorRoutingPolicy,
+  edited: VendorRoutingPolicy
+): boolean {
+  return JSON.stringify(base.routes) !== JSON.stringify(edited.routes);
+}
+
+/** Stable identity for the exact operational draft approved by Preview. */
+export function operationalRoutingFingerprint(policy: VendorRoutingPolicy): string {
+  return JSON.stringify(policy.routes);
+}
+
+/**
+ * Reapply only the operator's desired primary destinations onto a freshly read
+ * valid policy. Remote changes to every other route field remain authoritative;
+ * a route removed remotely is never recreated from the stale draft.
+ */
+export function reapplyPrimarySwapIntents(
+  freshBase: VendorRoutingPolicy,
+  intents: readonly PrimarySwap[]
+): VendorRoutingPolicy {
+  const desiredPrimary = new Map(intents.map((intent) => [intent.capability, intent.to]));
+  let reapplied = freshBase;
+  for (const route of freshBase.routes) {
+    const desired = desiredPrimary.get(route.capability);
+    if (desired !== undefined && desired !== route.primaryVendorId) {
+      reapplied = applyPrimarySwap(reapplied, route.capability, desired);
+    }
+  }
+  return reapplied;
 }
 
 /** Stamp the draft as a new revision for PUT: version = base + 1, updatedAt = now. */
@@ -119,4 +169,62 @@ export function previewSummaryLine(p: VendorChangeSideEffectPreview): string {
   }
   if (parts.length === 1) parts.push('no blocking side effects');
   return parts.join(' · ');
+}
+
+const vendorChain = (vendorIds: readonly VendorId[]) =>
+  vendorIds.length > 0 ? vendorIds.join(' → ') : 'none';
+
+const selectorChain = (selectors: readonly VendorRouteSelector[]) =>
+  selectors.length > 0
+    ? selectors
+        .map((selector) => `${selector.kind}=${selector.match} → ${selector.vendorId}`)
+        .join(', ')
+    : 'none';
+
+const canaryLabel = (canary: NonNullable<CapabilityRoute['canary']> | null) =>
+  canary ? `${canary.percent}% → ${canary.vendorId}` : 'none';
+
+const consecutiveErrors = (count: number) =>
+  `${count} consecutive ${count === 1 ? 'error' : 'errors'}`;
+
+function routeSummary(route: CapabilityRoute): string {
+  return [
+    `primary ${route.primaryVendorId}`,
+    route.fallbackVendorIds.length > 0
+      ? `fallbacks ${vendorChain(route.fallbackVendorIds)}`
+      : 'no fallbacks',
+    route.selectors.length > 0 ? `selectors ${selectorChain(route.selectors)}` : 'no selectors',
+    route.canary ? `canary ${canaryLabel(route.canary)}` : 'no canary',
+    route.enabled ? 'enabled' : 'disabled',
+    `fail over after ${consecutiveErrors(route.failoverAfterConsecutiveErrors)}`,
+  ].join('; ');
+}
+
+/** One complete, human-readable line for an operational routing-policy change. */
+export function routingPolicyChangeSummaryLine(change: RoutingPolicyChange): string {
+  switch (change.kind) {
+    case 'route':
+      if (change.before === null && change.after !== null) {
+        return `${change.capability} route added: ${routeSummary(change.after)}`;
+      }
+      if (change.before !== null && change.after === null) {
+        return `${change.capability} route removed: ${routeSummary(change.before)}`;
+      }
+      if (change.before !== null && change.after !== null) {
+        return `${change.capability} route replaced: [${routeSummary(change.before)}] → [${routeSummary(change.after)}]`;
+      }
+      return `${change.capability} route: none → none`;
+    case 'primary':
+      return `${change.capability} primary: ${change.before} → ${change.after}`;
+    case 'fallbacks':
+      return `${change.capability} fallbacks: ${vendorChain(change.before)} → ${vendorChain(change.after)}`;
+    case 'selectors':
+      return `${change.capability} selectors: ${selectorChain(change.before)} → ${selectorChain(change.after)}`;
+    case 'canary':
+      return `${change.capability} canary: ${canaryLabel(change.before)} → ${canaryLabel(change.after)}`;
+    case 'enabled':
+      return `${change.capability}: ${change.before ? 'enabled' : 'disabled'} → ${change.after ? 'enabled' : 'disabled'}`;
+    case 'failoverThreshold':
+      return `${change.capability} failover threshold: ${consecutiveErrors(change.before)} → ${consecutiveErrors(change.after)}`;
+  }
 }

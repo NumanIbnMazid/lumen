@@ -550,6 +550,198 @@ speaker-harness result, independent review, owner authorization link, and the
 hosted-rerun follow-up ticket into the PR if the repository's six-condition
 fallback protocol is used.
 
+## 2026-07-30 policy-integrity continuation (LUM-0189)
+
+This continuation began from published commit
+`a20c6dcedfed746f6365736739fc9dab9da3e3ea` on
+`feat/phase1-app-hardening`. It implements the second routing-policy integrity
+boundary without claiming the still-open circuit-breaker or all-vendor live
+matrix.
+
+### What changed
+
+- Routing policy storage now has a server-owned scalar revision beside the raw
+  JSON. Migration `0019_routing_policy_cas.sql` safely backfills integral legacy
+  versions, bounds them to JavaScript's safe integer range, and adds the range
+  constraint.
+- Memory and PostgreSQL stores expose snapshot, initialize-if-absent, and
+  atomic apply operations. PostgreSQL locks the singleton row, compares the
+  expected revision, writes the policy and exact audit row in one transaction,
+  and rolls both back if either write fails.
+- The API validates every stored policy through one service. A malformed,
+  registry-invalid, or revision-mismatched stored policy is authoritative but
+  inactive: live transcription, batch transcription, recap, and Assistant
+  execution fail closed instead of silently activating a fallback.
+- Admin reads return a safe `valid`/`invalid` union. Invalid raw JSON is never
+  echoed; the response contains bounded problems and a validated default
+  replacement tied to the current revision.
+- Preview and PUT require `{expectedVersion, mode, policy}`. The server owns the
+  next version, timestamp, and actor. Stale writes return RFC 9457-style
+  `application/problem+json` with stable code
+  `routing_policy_version_conflict` and safe expected/current revisions.
+- Normal updates cannot replace an invalid policy. Repair is an explicit,
+  validated, version-bound, separately audited operation. Repair cannot be
+  used when the current policy is valid.
+- Preview, response, and audit now share the same complete semantic diff:
+  route add/remove, primary, ordered fallbacks, ordered selectors, canary,
+  enabled state, and failure threshold. Pricing side effects remain a separate
+  vendor-move projection.
+- Duplicate selectors are rejected after case-normalizing their match.
+- The dashboard preserves the exact stale draft, clears stale preview, disables
+  every editor control while a request is in flight, deliberately moves focus
+  to the first conflict-recovery action, and exposes explicit `Reapply draft`
+  and `Reload current—discard draft` actions. Reapply carries only intended
+  primary destinations onto a fresh valid policy; a repair reapply preserves
+  the full candidate and remains previewable when its difference is not a
+  primary swap.
+- Invalid policy is visibly labelled “invalid and inactive”; the operator must
+  review, preview, and save the safe repair. Action groups wrap and a mounted
+  polite live region reports editing, preview, conflict, reapply, reload, and
+  save state.
+
+### Automated verification for this unit
+
+Focused checks passed before the repository-wide gate. A later independent
+review found additional runtime and operator gaps; after repairing them, the
+latest focused evidence is:
+
+- API app, memory CAS, fake PostgreSQL, seeder, and guarded PostgreSQL
+  integration files: 171 passed; four dedicated real-PostgreSQL cases skipped
+  because this shell had neither `LUMEN_RUN_POSTGRES_INTEGRATION=1` nor a
+  dedicated `LUMEN_TEST_DATABASE_URL`.
+- Dashboard routing helper, SSR accessibility, and mounted interaction tests:
+  24 passed. They cover request-time locking, exact-draft preview identity,
+  real-browser-compatible conflict focus, update-draft reapply, both directions
+  of valid/invalid state races, editable safe-repair rows, non-primary full
+  repair-draft preservation, and focus restoration.
+- AI-provider routing/registry tests: 47 passed.
+- Shared-contracts, AI-provider, API, and dashboard typechecks passed.
+- Touched-file Biome and `git diff --check` passed.
+
+The post-review repairs also:
+
+- make `/session/batch-token` obey the authoritative batch route and mint only
+  for Speechmatics;
+- reject disabled, invalid, or adapter-unavailable batch routes before either
+  the batch adapter or language detector receives audio;
+- reject every primary, fallback, selector, and canary vendor at preview/PUT
+  when this API has no exact deployed adapter, even if the vendor product
+  advertises the capability;
+- remove AssemblyAI from the default Batch fallback until an exact Batch
+  adapter exists, so every displayed failover is executable;
+- reject selector kinds an execution path cannot evaluate, pass the selected
+  desktop language to live token minting, and supply authenticated plan,
+  language, region, and stable canary context wherever each accepted selector
+  is resolved;
+- omit the optional language field instead of serializing JSON `null` for
+  auto-language initial grants and reconnects; byte-exact Rust tests cover
+  auto, manual Bengali, and reconnect request bodies;
+- resolve live and AI selectors/canaries with the authenticated user, plan,
+  configured region, and stable user canary key;
+- fail closed instead of invoking the AssemblyAI gateway for an alternate LLM
+  vendor;
+- pre-clone the entire in-memory CAS write before mutation and regression-test
+  clone failure;
+- stamp configured/default policy metadata with the server-owned empty-store
+  revision;
+- serialize first-install revision-column and range-constraint DDL across API
+  replicas with transaction-scoped advisory locks, backfill legacy PostgreSQL
+  revisions only when the scalar column is first installed, and retain a
+  startup SQL-shape regression; and
+- render invalid policy reasons and an honest “Inactive / repair required”
+  status instead of “all healthy.”
+
+The final documentation-inclusive repository gate passes: 30/30
+agent-contract tests, Biome over 715 files, all 14 typecheck tasks, 1,869
+Vitest tests with nine intentional skips, Rust format/Clippy, and 966/966
+executed native tests with nine intentional skips. Dashboard production build
+passes over 273 modules. Privacy and its 20 guard tests, 188-ticket issue/status
+checks, all 25 rule entrypoints, and diff check pass. Plumbline reports zero
+errors and one owner-config warning: `plumbline.config.json` does not declare
+mechanical gates, so the repository-native gates above remain authoritative.
+
+The guarded real-PostgreSQL file must be run only with a disposable database:
+
+```bash
+LUMEN_RUN_POSTGRES_INTEGRATION=1 \
+LUMEN_TEST_DATABASE_URL='<dedicated-test-database>' \
+pnpm --filter @lumen/api test -- --run \
+  src/db/postgres-routing-policy.integration.test.ts
+```
+
+It refuses to run when the test URL equals `DATABASE_URL` or
+`LUMEN_DATABASE_URL`, creates a random schema, verifies concurrent one-winner
+CAS, stale JSON/audit preservation, audit-failure rollback, and initialization
+races, then drops the schema.
+
+### Live dashboard procedure and result
+
+The owner's existing `pnpm dev:cloud` processes were reused and never killed or
+reconfigured:
+
+- dashboard: `http://127.0.0.1:1440/vendor-routing`;
+- API: `http://127.0.0.1:8787`;
+- local admin session: the dashboard's existing `tok-admin` development
+  account;
+- backing store: PostgreSQL, read from the visible dashboard status and API
+  response.
+
+Procedure:
+
+1. Open two independent Chromium pages at `/vendor-routing`.
+2. In both, activate `Edit routing`; both loaded policy v61.
+3. In editor A, change Batch transcription from Speechmatics to AssemblyAI.
+   In editor B, change it from Speechmatics to Soniox.
+4. Preview A. The rendered preview reported two operational changes (primary
+   and ordered fallback) plus the separate pricing warning.
+5. Save A. The server committed v62.
+6. Preview B. It received v61→v62 conflict, preserved the Soniox draft, removed
+   any stale preview, and rendered both explicit recovery actions.
+7. Activate `Reapply draft`. The select remained Soniox while the editor moved
+   to the fresh base; the polite status required another preview.
+8. Preview and save. The server committed v63.
+9. Restore the original historical policy. The primary-only UI first returned
+   Batch to Speechmatics; a version-bound API preview/save then restored the
+   former AssemblyAI fallback. This non-primary-only change previewed as an
+   ordered-fallback semantic diff and committed as v65.
+10. The later exact-adapter review correctly made v65 inactive because its
+    displayed AssemblyAI Batch fallback was not executable. Using the explicit
+    repair contract, preview the safe adapter-ready replacement and save v66.
+11. Headless real Chrome reloaded the live dashboard with no page errors:
+    policy v66 was valid, `Edit routing` was available, Batch primary was
+    Speechmatics with no displayed fallback, and Cancel restored focus to the
+    edit-entry action. API readback matched: valid v66, no problems.
+
+No malformed policy was written to the live development database. Invalid-policy
+repair was exercised in isolated in-memory API tests; its real-PostgreSQL test
+remains guarded pending a dedicated database. At 375 px, the pre-existing fixed
+240 px dashboard navigation still leaves only about 135 px for main content;
+LUM-0190 remains the responsive-shell owner and this slice does not claim that
+defect is fixed.
+
+The AssemblyAI/Soniox batch-primary saves above were diagnostic live exercises
+performed before deployed-adapter readiness validation was added. The current
+preview/PUT path rejects any unsupported Batch primary, fallback, selector, or
+canary with a descriptive 422. The v66 repair removed the non-executable
+AssemblyAI fallback rather than presenting a failover the runtime cannot honor.
+Runtime still fails closed if an older or out-of-band policy names an
+unsupported vendor anywhere in an enabled route.
+
+### Exact runtime/data navigation for the next agent
+
+- Start/reuse cloud runtime: `pnpm dev:cloud`; do not kill owner processes.
+- Dashboard login in local development is already the `tok-admin` session.
+  Confirm “PostgreSQL store” before any persistence exercise.
+- Open Vendor ops → Vendor routing, or navigate directly to the URL above.
+- The primary controls are labelled “Primary vendor for Batch transcription”,
+  “Primary vendor for Live transcription”, “Primary vendor for Recap (LLM)”,
+  and “Primary vendor for Chat (LLM)”.
+- Public labelled audio remains under `fixtures/audio/`, `.qa-fixtures/`, and
+  `${XDG_CACHE_HOME:-~/.cache}/lumen/eval/` as documented earlier in this file.
+  This policy unit used no audio and no private meeting data.
+- The next live-audio run must use the same fixture hashes across every vendor
+  and distinguish managed relay from direct/BYOK evidence.
+
 ## Remaining ordered work
 
 1. Publish the current LUM-0188/LUM-0189 successor:
@@ -562,12 +754,9 @@ fallback protocol is used.
      recovery branch, and update PR #242 plus issues #249/#250;
    - do not claim hosted zero-step workflows passed and do not merge without
      the complete exception protocol.
-2. Finish LUM-0189's deliberately open second slice:
-   - include fallback order, selector, canary, enabled, and threshold changes
-     in preview and audit;
-   - add optimistic policy versions, stale-write 409, reload/reapply UX, and
-     concurrent PostgreSQL coverage;
-   - provide explicit malformed persisted-policy repair without activating it;
+2. Finish LUM-0189 after the now-implemented policy-integrity slice:
+   - run the guarded CAS integration suite against a dedicated real PostgreSQL
+     database and retain its disposable-schema evidence;
    - implement and test the advertised error threshold/circuit behavior;
    - complete positive, configuration-missing, provider-failure, returned-grant
      mismatch, Stop, reconnect, and attribution coverage for Speechmatics,

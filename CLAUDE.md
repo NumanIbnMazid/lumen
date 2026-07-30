@@ -30,16 +30,36 @@ resume or compaction; never act from memory.
 <!-- plumbline:begin — managed block, edits here are overwritten -->
 ## Governance (Plumbline)
 
-Read every file in `.plumbline/core/` and `.plumbline/project/`, then
-`.plumbline/WORKFLOW.md` and `plumbline.config.json`, at session start and after
-resume or compaction. Never edit managed `.plumbline/core/` files or
-owner-controlled `plumbline.config.json` during ordinary task work.
+Claude Code entry point. This block is a bridge: the rules live in the files below.
+Read them from disk at the start of every session and after every resume or
+compaction. Never act on a remembered version of a rule.
 
-Use `plumb context` for the session digest. Workflow prompts live in
-`.plumbline/commands/`: `plumb-run` starts governed work, `plumb-resume`
-continues it, `plumb-check` verifies, `plumb-attention` escalates,
-`plumb-done` closes it, and `plumb-status` reports it. If a tool does not
-support slash commands, read and follow the matching command file.
+1. `.plumbline/core/` — the managed rule surface. Read every file; they apply together.
+2. `.plumbline/project/` — this project's own rules (stack, domain, conventions).
+3. `.plumbline/WORKFLOW.md` — how autonomous and long-running work is governed.
+4. `plumbline.config.json` — current mode, watchdog state, budgets, gates. Read it; never edit it.
+
+Print the current session digest at any time:
+
+```bash
+plumb context
+```
+
+Workflow prompts live in `.plumbline/commands/`. If this tool has slash
+commands they are already installed for it; if not, read the matching file
+and follow it. `plumb-run` starts governed work, `plumb-resume` continues an
+unfinished run, `plumb-check` verifies, `plumb-attention` escalates,
+`plumb-done` closes a run out, `plumb-status` reports.
+
+Specialised agents live in `.plumbline/agents/` — reviewer, security-reviewer,
+verifier, explorer, planner, debugger. If this tool supports subagents they
+are already installed for it; if not, read the role file and adopt it. The
+reviewer must never review its own work.
+
+Non-negotiable regardless of task: no unauthorized bypassing of hooks,
+branch protection, or permission checks; no secrets or private data in
+git; report a check as passing only when its command ran here and
+succeeded; escalate owner-gated decisions instead of guessing.
 <!-- plumbline:end -->
 
 ## Claude-specific notes
