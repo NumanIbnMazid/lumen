@@ -1802,3 +1802,61 @@ fn acoustic_enrollment_claim_is_once_per_pair_per_session() {
     assert!(!e.claim_acoustic_enrollment("", "vp-alice"));
     assert!(!e.claim_acoustic_enrollment(&r.cluster_id, "  "));
 }
+
+// ---------------------------------------------------------------------
+// LUM-0193 — a brief participant must be discoverable from padded evidence
+// ---------------------------------------------------------------------
+
+/// A unit vector pointing mostly along `axis`, so two different axes give
+/// embeddings with near-zero cosine — "clearly a different voice".
+fn voice(axis: usize, jitter: f32) -> Vec<f32> {
+    let mut v = vec![0.0f32; 8];
+    v[axis] = 1.0;
+    v[(axis + 1) % 8] = jitter;
+    v
+}
+
+#[test]
+fn padded_evidence_needs_a_second_sighting_before_it_becomes_a_person() {
+    let e = engine();
+    // An established voice, so the newcomer has something to be distinct from.
+    assert!(e.assign_turn_acoustically(&voice(0, 0.05)).is_some());
+
+    // First distinct padded turn is refused: one odd window is not a person.
+    assert!(
+        e.attribute_turn_to_known_voice(&voice(4, 0.05)).is_none(),
+        "a single unmatched padded window must not invent a participant"
+    );
+
+    // The same voice again is corroboration no single window can fake.
+    let created = e.attribute_turn_to_known_voice(&voice(4, 0.06));
+    assert!(
+        created.is_some(),
+        "a distinct voice heard twice is a person, however briefly it spoke"
+    );
+    assert_eq!(e.snapshot_rows().len(), 2);
+}
+
+#[test]
+fn padded_evidence_that_resembles_a_known_voice_never_originates() {
+    let e = engine();
+    let known = e
+        .assign_turn_acoustically(&voice(0, 0.05))
+        .expect("first voice");
+
+    // Close to the established voice: ambiguous, not distinct. Repetition must
+    // not launder it into a new participant.
+    for _ in 0..4 {
+        let assigned = e.attribute_turn_to_known_voice(&voice(0, 0.08));
+        assert_eq!(
+            assigned.as_deref(),
+            Some(known.as_str()),
+            "padded evidence resembling a known voice belongs to that voice"
+        );
+    }
+    assert_eq!(
+        e.snapshot_rows().len(),
+        1,
+        "no phantom participant appeared"
+    );
+}

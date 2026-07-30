@@ -1668,7 +1668,39 @@ impl LiveTranscriptBuffer {
                     _ => None,
                 };
 
-                if let Some(speaker_id) = inherited {
+                // Textual adjacency is a guess, and acoustic evidence outranks
+                // it (LUM-0193). Inheriting a short unattributed run from the
+                // identical speaker on both sides is right for that person's own
+                // filler — "yeah", "mm hmm" — and catastrophic for somebody
+                // else's interjection, which has exactly the same shape. A
+                // participant who only ever says short things is nothing but
+                // runs of this shape, so this rule silently dissolved them into
+                // whoever they interrupted, under that person's name.
+                //
+                // The guard only ever REFUSES an inheritance; it can never
+                // create or rename a speaker. When the acoustic timeline covers
+                // any row of the run and names a different voice, the honest
+                // outcome is to leave the run unattributed — an unknown row is
+                // visibly uncertain and a user can fix it, whereas a confident
+                // wrong name is a quote put in somebody's mouth.
+                // The refusal uses the STRICT lookup, not the max-overlap one.
+                // Overruling a textual inheritance needs evidence good enough to
+                // stand on its own: every overlapping observation agreeing, and
+                // covering at least half the row. A max-overlap guess would veto
+                // inheritances that were right, trading a wrong name for an
+                // unknown one and losing on both fixtures.
+                let acoustically_contradicted = inherited.as_ref().is_some_and(|candidate| {
+                    (run_start..=run_end).any(|index| {
+                        Self::unambiguous_local_speaker_at(
+                            timeline.iter(),
+                            segments[index].start_ms,
+                            segments[index].end_ms,
+                        )
+                        .is_some_and(|observed| observed != *candidate)
+                    })
+                });
+
+                if let Some(speaker_id) = inherited.filter(|_| !acoustically_contradicted) {
                     for index in run_start..=run_end {
                         segments[index].speaker_id = Some(speaker_id.clone());
                         segments[index].speaker_updated_at = Some(now);
@@ -1933,6 +1965,7 @@ impl LiveTranscriptBuffer {
         // one clean sustained span is already long enough. The words and
         // embeddings remain available for recognition/heal, but no durable
         // person is created from one acknowledgement or boundary run.
+        let row_ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
         for row in &mut rows {
             let stat = stats.get(&row.id).copied().unwrap_or_default();
             let anonymous = row.name.as_ref().is_none_or(|n| n.trim().is_empty())
@@ -1961,7 +1994,17 @@ impl LiveTranscriptBuffer {
             let insufficient_evidence = !confirmed_by_repeated_finals
                 && !confirmed_by_repeated_substantial_finals
                 && !confirmed_by_sustained_speech;
-            if local_hypothesis && insufficient_evidence {
+            // Duration is a proxy for "is this a real person", and it is the
+            // wrong proxy for somebody who only ever says short things
+            // (LUM-0193). Acoustic distinctness answers the question directly:
+            // a cluster whose voice is nothing like any other voice in the
+            // meeting is a different person, however little they said. A
+            // marginal one still needs the duration evidence, because that is
+            // where a spurious cluster would hide.
+            let acoustically_distinct = insufficient_evidence
+                && local_hypothesis
+                && self.cluster_is_acoustically_distinct(&row.id, &row_ids);
+            if local_hypothesis && insufficient_evidence && !acoustically_distinct {
                 row.match_source = "provisional".to_string();
             }
         }
@@ -2007,6 +2050,52 @@ impl LiveTranscriptBuffer {
                 .then_with(|| a.label.cmp(&b.label))
         });
         protected
+    }
+
+    /// True when this cluster's voice is unlike every other cluster's voice —
+    /// below [`crate::speaker_engine::gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT`]
+    /// against all of them (LUM-0193).
+    ///
+    /// This is deliberately a different question from "has this voice spoken
+    /// enough". A brief participant fails every duration bar by definition, so
+    /// asking only about duration guarantees they are never shown as a person.
+    /// Asking about distinctness instead is what the evidence actually supports:
+    /// on the brief-speaker fixture their turns sit at cosine 0.294, 0.174,
+    /// 0.226 and 0.266 to the nearest other voice, while turns that genuinely
+    /// belong to an existing speaker match at around 0.808.
+    fn cluster_is_acoustically_distinct(&self, cluster_id: &str, all_ids: &[String]) -> bool {
+        let Some((centroid, observations)) = self.engine.embedding_for_cluster(cluster_id) else {
+            return false;
+        };
+        if centroid.is_empty() {
+            return false;
+        }
+        // Distinct once is a curiosity; distinct repeatedly is a person. This is
+        // the same authority bar the engine uses elsewhere, and it is what keeps
+        // a single odd window from being promoted into a participant.
+        if observations < crate::speaker_engine::gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY {
+            return false;
+        }
+        let mut compared = 0usize;
+        for other in all_ids {
+            if other == cluster_id {
+                continue;
+            }
+            let Some((other_centroid, _)) = self.engine.embedding_for_cluster(other) else {
+                continue;
+            };
+            if other_centroid.len() != centroid.len() || other_centroid.is_empty() {
+                continue;
+            }
+            compared += 1;
+            let cosine =
+                crate::speaker_engine::gates::cosine_similarity(&centroid, &other_centroid);
+            if cosine >= crate::speaker_engine::gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT {
+                return false;
+            }
+        }
+        // A lone cluster has nothing to be distinct from; duration still decides.
+        compared > 0
     }
 
     pub fn contains_speaker_id(&self, speaker_id: &str) -> bool {
@@ -2559,6 +2648,32 @@ mod tests {
 
         assert_eq!(b.finalize_adjacent_unattributed_fragments(), 0);
         assert!(b.snapshot_segments()[0].speaker_id.is_none());
+    }
+
+    /// The same rule must keep working for its original purpose: one speaker's
+    /// own filler between two of their own turns, with no acoustic evidence to
+    /// the contrary, is still theirs.
+    #[test]
+    fn finalize_still_inherits_a_run_no_acoustic_evidence_contradicts() {
+        let b = LiveTranscriptBuffer::new("m-final-own-filler".into());
+        b.set_local_first(true);
+
+        let (before, _) =
+            b.push_final_segment(0, 4_000, "the host talking".into(), None, None, None);
+        let (filler, _) = b.push_final_segment(4_200, 5_200, "mm hmm".into(), None, None, None);
+        let (after, _) =
+            b.push_final_segment(5_400, 9_000, "the host continuing".into(), None, None, None);
+
+        assert!(b.assign_segment_speaker(&before.id, "host", "local_first_window"));
+        assert!(b.assign_segment_speaker(&after.id, "host", "local_first_window"));
+
+        assert_eq!(b.finalize_adjacent_unattributed_fragments(), 1);
+        let rows = b.snapshot_segments();
+        let repaired = rows
+            .iter()
+            .find(|row| row.id == filler.id)
+            .expect("filler row");
+        assert_eq!(repaired.speaker_id.as_deref(), Some("host"));
     }
 
     #[test]
