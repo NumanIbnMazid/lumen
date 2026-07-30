@@ -85,6 +85,8 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 | [LUM-0184](./tickets/operations/LUM-0184-productize-agentic-workflow-toolkit.md) | Productize the agentic workflow as a reusable public toolkit | operations | P1 | #243 |
 | [LUM-0185](./tickets/operations/LUM-0185-ci-unavailable-verification-contingency.md) | The blocked-CI protocol is unreachable for most tools and looser than the workflow it replaces | operations | P0 | #245 |
 | [LUM-0186](./tickets/operations/LUM-0186-scrub-private-meeting-derived-repository-artifacts.md) | Scrub private meeting-derived repository artifacts before merge | operations | P0 | #246 |
+| [LUM-0188](./tickets/dashboard-landing/LUM-0188-dashboard-storage-truth-and-vendor-control-accessibility.md) | Dashboard storage truth and vendor-control accessibility | dashboard-landing | P1 | #249 |
+| [LUM-0189](./tickets/cloud-platform/LUM-0189-vendor-routing-must-be-distinct-operational-and-fail-closed.md) | Vendor routing must be distinct, operational, and fail closed | cloud-platform | P0 | #250 |
 
 ## In Review
 
@@ -140,6 +142,7 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
+| [LUM-0190](./tickets/dashboard-landing/LUM-0190-dashboard-narrow-width-navigation-and-form-accessibility.md) | Dashboard narrow-width navigation and form accessibility | dashboard-landing | P1 | #251 |
 | [LUM-0039](./tickets/cloud-platform/LUM-0039-payment-gateway-and-global-subscription-review.md) | Payment gateway and global subscription review | cloud-platform | P0 | #79 |
 | [LUM-0057](./tickets/desktop-quality/LUM-0057-cross-device-voiceprint-sync-e2e.md) | Cross-device voiceprint sync (end-to-end encrypted, zero-knowledge) | desktop-quality | P1 (after LUM-0055 device-local matching lands) | #97 |
 | [LUM-0087](./tickets/cloud-platform/LUM-0087-sync-contract-cleanup.md) | Cloud sync: contract phase — remove dormant pre-redesign cursor/upsert code | cloud-platform | P2 | #126 |

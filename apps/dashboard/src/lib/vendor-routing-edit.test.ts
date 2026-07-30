@@ -10,6 +10,7 @@ import {
   pendingPrimarySwaps,
   preparePolicyForSave,
   previewSummaryLine,
+  routingChainProblems,
 } from './vendor-routing-edit.js';
 
 function vendor(id: string, status: Vendor['status'], caps: Vendor['capabilities']): Vendor {
@@ -42,6 +43,8 @@ const policy: VendorRoutingPolicy = {
     },
   ],
 };
+const batchRoute = policy.routes[0];
+if (!batchRoute) throw new Error('test policy must contain stt.batch');
 
 describe('vendor-routing-edit', () => {
   it('offers only active vendors that advertise the capability as primaries', () => {
@@ -62,6 +65,58 @@ describe('vendor-routing-edit', () => {
     const forSave = preparePolicyForSave(edited, policy, 2_000);
     expect(forSave.version).toBe(4); // bumped once
     expect(forSave.updatedAt).toBe(2_000);
+  });
+
+  it('atomically promotes a fallback and preserves failover at the same position', () => {
+    const withFallbacks: VendorRoutingPolicy = {
+      ...policy,
+      routes: [
+        {
+          ...batchRoute,
+          fallbackVendorIds: ['assemblyai', 'soniox'],
+        },
+      ],
+    };
+    const edited = applyPrimarySwap(withFallbacks, 'stt.batch', 'assemblyai');
+    expect(edited.routes[0]).toMatchObject({
+      primaryVendorId: 'assemblyai',
+      fallbackVendorIds: ['speechmatics', 'soniox'],
+    });
+  });
+
+  it('stable-deduplicates a malformed legacy chain while promoting it', () => {
+    const malformed: VendorRoutingPolicy = {
+      ...policy,
+      routes: [
+        {
+          ...batchRoute,
+          fallbackVendorIds: ['speechmatics', 'speechmatics', 'soniox'],
+        },
+      ],
+    };
+    const edited = applyPrimarySwap(malformed, 'stt.batch', 'soniox');
+    expect(edited.routes[0]).toMatchObject({
+      primaryVendorId: 'soniox',
+      fallbackVendorIds: ['speechmatics'],
+    });
+  });
+
+  it('reports primary collisions, duplicate fallbacks, and duplicate capabilities', () => {
+    const malformed: VendorRoutingPolicy = {
+      ...policy,
+      routes: [
+        {
+          ...batchRoute,
+          fallbackVendorIds: ['speechmatics', 'assemblyai', 'assemblyai'],
+        },
+        { ...batchRoute, fallbackVendorIds: [] },
+      ],
+    };
+    expect(routingChainProblems(malformed)).toEqual([
+      "stt.batch fallback: primary vendor 'speechmatics' cannot also be a fallback",
+      "stt.batch fallback: vendor 'assemblyai' is duplicated",
+      'stt.batch: capability route is duplicated',
+    ]);
   });
 
   it('leaves the policy unchanged for an unknown capability', () => {

@@ -42,6 +42,7 @@ function DashboardShell() {
   return (
     <DashboardLayout
       pendingAlerts={pendingAlerts}
+      storeBackend={data?.overview.storeBackend ?? 'unknown'}
       lastRefresh={lastRefresh}
       onRefresh={handleRefresh}
       refreshing={refreshing}

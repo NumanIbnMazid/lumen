@@ -146,6 +146,7 @@ export function defaultVendorSeed(now: number): Vendor[] {
 export function validateRoutingPolicy(policy: VendorRoutingPolicy, vendors: Vendor[]): string[] {
   const byId = new Map(vendors.map((v) => [v.id, v]));
   const problems: string[] = [];
+  const seenCapabilities = new Set<Capability>();
   const check = (vendorId: string, capability: Capability, where: string) => {
     const v = byId.get(vendorId);
     if (!v) {
@@ -160,6 +161,24 @@ export function validateRoutingPolicy(policy: VendorRoutingPolicy, vendors: Vend
     }
   };
   for (const route of policy.routes) {
+    if (seenCapabilities.has(route.capability)) {
+      problems.push(`${route.capability}: capability route is duplicated`);
+    }
+    seenCapabilities.add(route.capability);
+
+    const seenFallbacks = new Set<string>();
+    for (const fallback of route.fallbackVendorIds) {
+      if (fallback === route.primaryVendorId) {
+        problems.push(
+          `${route.capability} fallback: primary vendor '${fallback}' cannot also be a fallback`
+        );
+      }
+      if (seenFallbacks.has(fallback)) {
+        problems.push(`${route.capability} fallback: vendor '${fallback}' is duplicated`);
+      }
+      seenFallbacks.add(fallback);
+    }
+
     if (!route.enabled) continue;
     check(route.primaryVendorId, route.capability, `${route.capability} primary`);
     for (const f of route.fallbackVendorIds) {
@@ -167,6 +186,9 @@ export function validateRoutingPolicy(policy: VendorRoutingPolicy, vendors: Vend
     }
     for (const s of route.selectors) {
       check(s.vendorId, route.capability, `${route.capability} selector ${s.kind}=${s.match}`);
+    }
+    if (route.canary) {
+      check(route.canary.vendorId, route.capability, `${route.capability} canary`);
     }
   }
   return problems;

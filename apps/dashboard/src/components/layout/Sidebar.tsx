@@ -11,7 +11,26 @@ function navLinkClass(isActive: boolean): string {
   }`;
 }
 
-export function Sidebar({ pendingAlerts }: { pendingAlerts: number }) {
+export type StoreBackend = 'postgres' | 'memory' | 'unknown';
+
+export function storeBackendLabel(backend: StoreBackend): string {
+  switch (backend) {
+    case 'postgres':
+      return 'PostgreSQL store';
+    case 'memory':
+      return 'Temporary in-memory store';
+    default:
+      return 'Storage status unavailable';
+  }
+}
+
+export function Sidebar({
+  pendingAlerts,
+  storeBackend,
+}: {
+  pendingAlerts: number;
+  storeBackend: StoreBackend;
+}) {
   const auth = useAuth();
   const signedInEmail = auth.mode === 'supabase' ? auth.session?.user.email : null;
 
@@ -67,8 +86,9 @@ export function Sidebar({ pendingAlerts }: { pendingAlerts: number }) {
             </Button>
           </div>
         ) : (
-          <span>Local dev · in-memory store</span>
+          <p className="text-slate-400">Local admin session</p>
         )}
+        <p className={signedInEmail ? 'mt-2' : 'mt-1'}>{storeBackendLabel(storeBackend)}</p>
       </div>
     </aside>
   );

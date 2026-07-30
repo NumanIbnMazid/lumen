@@ -36,10 +36,49 @@ export function applyPrimarySwap(
 ): VendorRoutingPolicy {
   return {
     ...policy,
-    routes: policy.routes.map((r) =>
-      r.capability === capability ? { ...r, primaryVendorId: toVendorId } : r
-    ),
+    routes: policy.routes.map((r) => {
+      if (r.capability !== capability) return r;
+
+      const promotedIndex = r.fallbackVendorIds.indexOf(toVendorId);
+      const candidateFallbacks = r.fallbackVendorIds.map((vendorId, index) =>
+        index === promotedIndex ? r.primaryVendorId : vendorId
+      );
+      const seen = new Set<VendorId>();
+      const fallbackVendorIds = candidateFallbacks.filter((vendorId) => {
+        if (vendorId === toVendorId || seen.has(vendorId)) return false;
+        seen.add(vendorId);
+        return true;
+      });
+
+      return { ...r, primaryVendorId: toVendorId, fallbackVendorIds };
+    }),
   };
+}
+
+/** Structural chain problems mirrored from the authoritative server validator. */
+export function routingChainProblems(policy: VendorRoutingPolicy): string[] {
+  const problems: string[] = [];
+  const seenCapabilities = new Set<Capability>();
+  for (const route of policy.routes) {
+    if (seenCapabilities.has(route.capability)) {
+      problems.push(`${route.capability}: capability route is duplicated`);
+    }
+    seenCapabilities.add(route.capability);
+
+    const seenFallbacks = new Set<VendorId>();
+    for (const fallback of route.fallbackVendorIds) {
+      if (fallback === route.primaryVendorId) {
+        problems.push(
+          `${route.capability} fallback: primary vendor '${fallback}' cannot also be a fallback`
+        );
+      }
+      if (seenFallbacks.has(fallback)) {
+        problems.push(`${route.capability} fallback: vendor '${fallback}' is duplicated`);
+      }
+      seenFallbacks.add(fallback);
+    }
+  }
+  return problems;
 }
 
 /** Primary-vendor changes between a base policy and an edited draft. */

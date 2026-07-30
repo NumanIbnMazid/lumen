@@ -111,6 +111,25 @@ describe('provisionLive — authMode dispatch', () => {
       })
     );
   });
+
+  it('rejects an unknown temp-token vendor instead of silently granting Speechmatics', async () => {
+    await expect(
+      provisionLive(deps(), { ...baseCtx, vendor: 'phantom-live', authMode: 'temp-token' })
+    ).rejects.toThrow('unsupported_live_vendor:phantom-live');
+  });
+
+  it('issues relay tickets only for the relay protocol actually implemented', async () => {
+    const grant = await provisionLive(deps(), {
+      ...baseCtx,
+      vendor: 'soniox',
+      authMode: 'server-proxy',
+    });
+    expect(grant).toMatchObject({ mode: 'relay', vendor: 'soniox' });
+
+    await expect(
+      provisionLive(deps(), { ...baseCtx, vendor: 'phantom-relay', authMode: 'server-proxy' })
+    ).rejects.toThrow('unsupported_live_vendor:phantom-relay');
+  });
 });
 
 describe('relay ticket', () => {

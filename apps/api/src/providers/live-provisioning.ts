@@ -92,6 +92,12 @@ export async function provisionLive(
   ctx: LiveProvisionContext
 ): Promise<LiveGrant> {
   if (ctx.authMode === 'server-proxy') {
+    // The current relay speaks Soniox's protocol. A generic ticket for an
+    // unknown proxy vendor would claim one processor while the relay uses
+    // another, so unsupported mappings must fail before any audio can leave.
+    if (ctx.vendor !== 'soniox') {
+      throw new Error(`unsupported_live_vendor:${ctx.vendor}`);
+    }
     const exp = Date.now() + RELAY_TICKET_TTL_MS;
     const ticket = signRelayTicket(
       {
@@ -142,19 +148,22 @@ export async function provisionLive(
     };
   }
 
-  // Default temp-token vendor: Speechmatics (preserves the existing working path).
-  const grant = await new SpeechmaticsLiveProvisioner(deps.speechmatics).provisionLiveAccess({
-    region: ctx.region,
-    ttlSeconds: TEMP_TOKEN_TTL_SECONDS,
-    context: { userId: ctx.userId },
-  });
-  return {
-    mode: 'direct',
-    vendor: 'speechmatics',
-    token: grant.token,
-    wssUrl: grant.wssUrl ?? '',
-    expiresAtMs: grant.expiresAtMs,
-  };
+  if (ctx.vendor === 'speechmatics') {
+    const grant = await new SpeechmaticsLiveProvisioner(deps.speechmatics).provisionLiveAccess({
+      region: ctx.region,
+      ttlSeconds: TEMP_TOKEN_TTL_SECONDS,
+      context: { userId: ctx.userId },
+    });
+    return {
+      mode: 'direct',
+      vendor: 'speechmatics',
+      token: grant.token,
+      wssUrl: grant.wssUrl ?? '',
+      expiresAtMs: grant.expiresAtMs,
+    };
+  }
+
+  throw new Error(`unsupported_live_vendor:${ctx.vendor}`);
 }
 
 async function mintSonioxTemporaryKey(

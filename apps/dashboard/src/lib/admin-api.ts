@@ -202,6 +202,8 @@ async function adminPost<T>(path: string, body?: unknown): Promise<T> {
 }
 
 export interface AdminOverview {
+  /** Admin-only storage identity. It deliberately carries no topology details. */
+  storeBackend: 'postgres' | 'memory' | 'unknown';
   plans: { total: number; public: number };
   subscribers: { total: number; active: number; trialing: number };
   /**
@@ -455,10 +457,21 @@ export function fetchRetentionStatus(signal?: AbortSignal) {
 }
 
 export function previewRoutingPolicy(policy: VendorRoutingPolicy) {
-  return adminPost<{ changes: RouteChange[]; previews: VendorChangeSideEffectPreview[] }>(
-    '/admin/routing-policy/preview',
-    { policy }
-  );
+  return fetch(`${API_BASE}/admin/routing-policy/preview`, {
+    method: 'POST',
+    headers: adminHeaders(),
+    body: JSON.stringify({ policy }),
+  }).then(async (res) => {
+    if (res.status === 422) {
+      const body = (await res.json()) as { problems?: string[] };
+      throw new Error((body.problems ?? ['invalid routing policy']).join('; '));
+    }
+    if (!res.ok) throw new Error(`/admin/routing-policy/preview HTTP ${res.status}`);
+    return res.json() as Promise<{
+      changes: RouteChange[];
+      previews: VendorChangeSideEffectPreview[];
+    }>;
+  });
 }
 
 export type PutRoutingPolicyResult =

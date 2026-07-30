@@ -285,7 +285,9 @@ pub(crate) async fn stream_with_reconnect<R: tauri::Runtime>(
                     crate::cloud::types::fresh_direct_credential(
                         &renewal_for_mint,
                         "soniox",
-                        &|meeting_id| crate::cloud::api_client::mint_session_token(meeting_id),
+                        &|meeting_id| {
+                            crate::cloud::api_client::remint_session_token(meeting_id, "soniox")
+                        },
                     )
                 });
                 let minted = tokio::select! {

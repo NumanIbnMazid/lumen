@@ -143,6 +143,11 @@ import { buildVendorUsageSummary } from './services/vendor-usage.js';
 export interface AppDeps {
   env: ApiEnv;
   store: ControlPlaneStore;
+  /**
+   * Resolved control-plane backend. Admin-only runtime metadata: never include
+   * a connection string, host, driver error, or other topology detail.
+   */
+  backend?: import('./db/factory.js').StoreBackend;
   verifier: AuthVerifier;
   signer: SignerKeys;
   speechmatics: SpeechmaticsTokenMinter;
@@ -203,37 +208,18 @@ const ASSEMBLYAI_UNCONFIGURED_BODY = {
     'LUMEN_ASSEMBLYAI_API_KEY is not set on this API host. Recap and chat cannot run until the operator configures it.',
 } as const;
 
-function liveVendorUnconfiguredResponse(
-  c: { json: (body: unknown, status: number) => Response },
-  env: ApiEnv,
-  vendor: string
-): Response | null {
+function liveVendorConfigurationError(env: ApiEnv, vendor: string): string | null {
   if (process.env.VITEST === 'true') return null;
   if (vendor === 'soniox') {
-    return env.sonioxApiKey
-      ? null
-      : c.json(
-          {
-            error: 'soniox_unconfigured',
-            message:
-              'LUMEN_SONIOX_API_KEY is not set on this API host. Soniox live STT cannot run until the operator configures it.',
-          },
-          503
-        );
+    return env.sonioxApiKey ? null : 'soniox_unconfigured';
   }
   if (vendor === 'elevenlabs') {
-    return env.elevenLabsApiKey
-      ? null
-      : c.json(
-          {
-            error: 'elevenlabs_unconfigured',
-            message:
-              'LUMEN_ELEVENLABS_API_KEY is not set on this API host. ElevenLabs live STT cannot run until the operator configures it.',
-          },
-          503
-        );
+    return env.elevenLabsApiKey ? null : 'elevenlabs_unconfigured';
   }
-  return env.speechmaticsApiKey ? null : c.json(SPEECHMATICS_UNCONFIGURED_BODY, 503);
+  if (vendor === 'speechmatics') {
+    return env.speechmaticsApiKey ? null : 'speechmatics_unconfigured';
+  }
+  return `unsupported_live_vendor:${vendor}`;
 }
 
 /** Block token mint when the operator has not configured Speechmatics (except Vitest). */
@@ -268,7 +254,19 @@ const AiProxyRequest = z.object({
     .min(1),
 });
 
-const SessionTokenRequest = z.object({ sessionId: z.string().min(1) });
+const SessionTokenRequest = z.object({
+  sessionId: z.string().min(1),
+  /**
+   * Reconnects pin the processor already streaming this meeting. The server
+   * must never turn a credential refresh into a mid-meeting vendor switch.
+   */
+  expectedVendor: z.string().min(1).optional(),
+  /**
+   * New clients explicitly opt into trying the configured chain before audio
+   * starts. Legacy clients omit this and retain primary-only behavior.
+   */
+  allowPrestreamFallback: z.boolean().optional(),
+});
 const SessionCloseRequest = z.object({ sessionId: z.string().min(1) });
 const BatchRequest = z.object({
   meetingId: z.string().min(1),
@@ -684,14 +682,34 @@ export function createApp(deps: AppDeps): Hono {
   // --- live session token mint -----------------------------------------
   app.post('/session/token', async (c) => {
     const apiCtx = beginApiCall(c.get('requestId'));
-    // Vendor routing (LUM-0043): stt.live is token PROVISIONING (the client
-    // connects to the vendor socket directly), so the policy decides which
-    // vendor's access we grant + attribute. Only speechmatics has a live
-    // provisioner today; other routed vendors fall back to the direct minter.
+    // Vendor routing (LUM-0043/LUM-0189): resolve the complete pre-stream
+    // provisioning chain. Invalid persisted policy is never activated, and an
+    // actual grant must identify the exact vendor we attempted.
     const livePolicy = (await deps.store.getRoutingPolicy()) ?? deps.routingPolicy;
-    const liveVendor = livePolicy
-      ? (resolveVendorChain(livePolicy, 'stt.live', {})[0] ?? 'speechmatics')
-      : 'speechmatics';
+    const routeSeed = defaultVendorSeed(deps.now?.() ?? Date.now());
+    const parsedLivePolicy = livePolicy ? VendorRoutingPolicy.safeParse(livePolicy) : null;
+    const validLivePolicy = parsedLivePolicy?.success ? parsedLivePolicy.data : null;
+    const livePolicyProblems = livePolicy
+      ? validLivePolicy
+        ? validateRoutingPolicy(validLivePolicy, routeSeed)
+        : ['routing policy: schema is invalid']
+      : [];
+    const resolvedLiveVendors =
+      validLivePolicy && livePolicyProblems.length === 0
+        ? resolveVendorChain(validLivePolicy, 'stt.live', {})
+        : [];
+    if (livePolicy && livePolicyProblems.length === 0 && resolvedLiveVendors.length === 0) {
+      livePolicyProblems.push('stt.live: no enabled route');
+    }
+    // Legacy callers without any policy retain the original Speechmatics route.
+    // An explicit policy is authoritative, including when its live route is
+    // absent or disabled; never silently replace that operator choice.
+    const liveVendors = livePolicy
+      ? livePolicyProblems.length === 0
+        ? resolvedLiveVendors
+        : []
+      : ['speechmatics'];
+    const liveVendor = liveVendors[0] ?? 'routing-policy';
     const user = await authed(c.req.header('authorization'), deps);
     if (!user) {
       await finishApiCall(apiCalls, apiCtx, {
@@ -715,6 +733,26 @@ export function createApp(deps: AppDeps): Hono {
         errorCode: 'bad_request',
       });
       return c.json({ error: 'bad_request' }, 400);
+    }
+
+    if (livePolicyProblems.length > 0) {
+      await finishApiCall(apiCalls, apiCtx, {
+        provider: 'routing-policy',
+        operation: 'stt.live_session',
+        userId: user.userId,
+        sessionId: body.data.sessionId,
+        status: 'error',
+        httpStatus: 503,
+        errorCode: 'invalid_routing_policy',
+      });
+      return c.json(
+        {
+          error: 'invalid_routing_policy',
+          message:
+            'Live transcription routing is invalid. Ask an administrator to repair the policy.',
+        },
+        503
+      );
     }
 
     const entitlement = await buildEntitlement(
@@ -749,12 +787,12 @@ export function createApp(deps: AppDeps): Hono {
       return c.json({ error: 'blocked', reason: decision.reason }, code);
     }
 
-    const reserved = await deps.store.tryOpenSession(
+    const reservation = await deps.store.tryOpenSession(
       user.userId,
       body.data.sessionId,
       entitlement.concurrencyLimit
     );
-    if (!reserved) {
+    if (!reservation) {
       await finishApiCall(apiCalls, apiCtx, {
         provider: liveVendor,
         operation: 'stt.live_session',
@@ -768,71 +806,235 @@ export function createApp(deps: AppDeps): Hono {
       return c.json({ error: 'blocked', reason: 'concurrency_limit' }, 429);
     }
 
-    const liveVendorBlocked = liveVendorUnconfiguredResponse(c, deps.env, liveVendor);
-    if (liveVendorBlocked) {
-      await deps.store.closeSession(user.userId, body.data.sessionId);
+    const isNewSession = reservation.state === 'opened';
+    const generation = reservation.generation;
+    const recordLiveFailure = async (
+      errorCode: string,
+      httpStatus: number,
+      provider = 'routing-policy'
+    ) => {
       await finishApiCall(apiCalls, apiCtx, {
-        provider: liveVendor,
+        provider,
         operation: 'stt.live_session',
         userId: user.userId,
-        userEmail: await resolveUserEmail(deps.store, user.userId),
+        sessionId: body.data.sessionId,
+        status: 'error',
+        httpStatus,
+        errorCode,
+      });
+    };
+    const closeReservedLifecycle = async () => {
+      if (generation) {
+        await deps.store.closeSessionGeneration(user.userId, body.data.sessionId, generation);
+      }
+    };
+    if (!generation) {
+      await recordLiveFailure('live_session_lifecycle_invalid', 409);
+      return c.json(
+        {
+          error: 'live_session_lifecycle_invalid',
+          message: 'The live transcription session must be restarted.',
+        },
+        409
+      );
+    }
+    if (isNewSession && body.data.expectedVendor) {
+      await closeReservedLifecycle();
+      await recordLiveFailure('live_regrant_requires_active_session', 409);
+      return c.json(
+        {
+          error: 'live_regrant_requires_active_session',
+          message: 'A vendor-specific re-grant requires an active live session.',
+        },
+        409
+      );
+    }
+    if (reservation.state === 'refreshed' && !reservation.vendor) {
+      await recordLiveFailure('live_session_initializing', 409);
+      return c.json(
+        {
+          error: 'live_session_initializing',
+          message: 'The first live transcription grant is still being prepared.',
+        },
+        409
+      );
+    }
+    const boundVendor = reservation.state === 'refreshed' ? reservation.vendor : null;
+    if (boundVendor && body.data.expectedVendor && body.data.expectedVendor !== boundVendor) {
+      await recordLiveFailure('live_regrant_vendor_mismatch', 409, boundVendor);
+      return c.json(
+        {
+          error: 'live_regrant_vendor_mismatch',
+          message: 'The requested vendor does not match this live session.',
+        },
+        409
+      );
+    }
+    if (boundVendor && !liveVendors.includes(boundVendor)) {
+      await recordLiveFailure('live_regrant_vendor_unavailable', 409, boundVendor);
+      return c.json(
+        {
+          error: 'live_regrant_vendor_unavailable',
+          message: 'The current live transcription vendor is no longer available in policy.',
+        },
+        409
+      );
+    }
+
+    let config: Awaited<ReturnType<typeof buildEffectiveConfig>>;
+    try {
+      config = await buildEffectiveConfig(deps.store, user.userId);
+    } catch {
+      if (isNewSession) {
+        await closeReservedLifecycle();
+      }
+      await finishApiCall(apiCalls, apiCtx, {
+        provider: 'routing-policy',
+        operation: 'stt.live_session',
+        userId: user.userId,
         sessionId: body.data.sessionId,
         status: 'error',
         httpStatus: 503,
-        errorCode: `${liveVendor}_unconfigured`,
+        errorCode: 'live_configuration_failed',
       });
-      return liveVendorBlocked;
-    }
-
-    const config = await buildEffectiveConfig(deps.store, user.userId);
-    const channel =
-      liveVendor === 'speechmatics'
-        ? speechmaticsChannel('live', config.liveAccuracy.value)
-        : `stt.live.${liveVendor}`;
-    // Provision via the authMode-driven seam (LUM-0062): temp-token vendors mint a
-    // short-lived token for a direct client connection; server-proxy vendors get a
-    // relay ticket and the desktop streams through Lumen. The vendor master key
-    // never reaches the client.
-    const at = deps.now?.() ?? Date.now();
-    const authMode =
-      defaultVendorSeed(at).find((v) => v.id === liveVendor)?.authMode ?? 'temp-token';
-    let grant: LiveGrant;
-    try {
-      grant = await provisionLive(
+      return c.json(
         {
-          speechmatics: deps.speechmatics,
-          elevenLabsApiKey: deps.env.elevenLabsApiKey,
-          sonioxApiKey: deps.env.sonioxApiKey,
-          relayWssBaseUrl: deps.env.relayWssBaseUrl,
-          signingPrivateKey: deps.signer.privateKey,
+          error: 'live_configuration_failed',
+          message: 'Live transcription configuration could not be prepared.',
         },
-        {
-          vendor: liveVendor,
-          authMode,
-          region: config.region.value,
-          userId: user.userId,
-          sessionId: body.data.sessionId,
-          sonioxEndpointing: config.sonioxEndpointing,
-        }
+        503
       );
-    } catch (err) {
-      await deps.store.closeSession(user.userId, body.data.sessionId);
+    }
+    const provisioningVendors = boundVendor
+      ? [boundVendor]
+      : isNewSession && body.data.allowPrestreamFallback === true
+        ? liveVendors
+        : liveVendors.slice(0, 1);
+    let grant: LiveGrant | null = null;
+    let selectedLiveVendor = provisioningVendors[0] ?? liveVendor;
+    let channel =
+      selectedLiveVendor === 'speechmatics'
+        ? speechmaticsChannel('live', config.liveAccuracy.value)
+        : `stt.live.${selectedLiveVendor}`;
+    let attemptedVendorCount = 0;
+    for (const candidateVendor of provisioningVendors) {
+      if (liveVendorConfigurationError(deps.env, candidateVendor)) continue;
+      const candidate = routeSeed.find((vendor) => vendor.id === candidateVendor);
+      if (!candidate) continue;
+      attemptedVendorCount += 1;
+      try {
+        const candidateGrant = await provisionLive(
+          {
+            speechmatics: deps.speechmatics,
+            elevenLabsApiKey: deps.env.elevenLabsApiKey,
+            sonioxApiKey: deps.env.sonioxApiKey,
+            relayWssBaseUrl: deps.env.relayWssBaseUrl,
+            signingPrivateKey: deps.signer.privateKey,
+          },
+          {
+            vendor: candidateVendor,
+            authMode: candidate.authMode,
+            region: config.region.value,
+            userId: user.userId,
+            sessionId: body.data.sessionId,
+            sonioxEndpointing: config.sonioxEndpointing,
+          }
+        );
+        if (candidateGrant.vendor !== candidateVendor) {
+          throw new Error('live_grant_vendor_mismatch');
+        }
+        grant = candidateGrant;
+        selectedLiveVendor = candidateVendor;
+        channel =
+          candidateVendor === 'speechmatics'
+            ? speechmaticsChannel('live', config.liveAccuracy.value)
+            : `stt.live.${candidateVendor}`;
+        break;
+      } catch {
+        // Pre-stream provisioning failure: try only the next explicitly
+        // configured vendor. No session event or audio egress has occurred yet.
+      }
+    }
+    if (!grant) {
+      if (isNewSession) {
+        await closeReservedLifecycle();
+      }
       await finishApiCall(apiCalls, apiCtx, {
-        provider: liveVendor,
+        provider: 'routing-policy',
         operation: 'stt.live_session',
         userId: user.userId,
         userEmail: await resolveUserEmail(deps.store, user.userId),
         sessionId: body.data.sessionId,
         channel,
         status: 'error',
-        httpStatus: 502,
-        errorCode: err instanceof Error ? err.message : 'mint_failed',
-        metadata: { region: config.region.value, accuracy: config.liveAccuracy.value },
+        httpStatus: 503,
+        errorCode: 'live_provisioning_failed',
+        metadata: {
+          region: config.region.value,
+          accuracy: config.liveAccuracy.value,
+          routeVendorCount: liveVendors.length,
+          candidateVendorCount: provisioningVendors.length,
+          attemptedVendorCount,
+          reconnect: !isNewSession,
+        },
       });
-      throw err;
+      return c.json(
+        {
+          error: 'live_provisioning_failed',
+          message: 'No configured live transcription vendor could be provisioned.',
+        },
+        503
+      );
+    }
+    let durableVendor: string | null;
+    try {
+      durableVendor = await deps.store.finalizeSessionGrant(
+        user.userId,
+        body.data.sessionId,
+        generation,
+        selectedLiveVendor
+      );
+    } catch {
+      if (isNewSession) {
+        await closeReservedLifecycle().catch(() => {});
+      }
+      await recordLiveFailure('live_session_binding_failed', 503);
+      return c.json(
+        {
+          error: 'live_session_binding_failed',
+          message: 'The live transcription session could not be finalized.',
+        },
+        503
+      );
+    }
+    if (!durableVendor) {
+      if (isNewSession) {
+        await closeReservedLifecycle();
+      }
+      await recordLiveFailure('live_session_stale', 409);
+      return c.json(
+        {
+          error: 'live_session_stale',
+          message: 'The live transcription session changed while the grant was prepared.',
+        },
+        409
+      );
+    }
+    if (durableVendor !== selectedLiveVendor) {
+      if (isNewSession) {
+        await closeReservedLifecycle();
+      }
+      await recordLiveFailure('live_session_binding_failed', 409);
+      return c.json(
+        {
+          error: 'live_session_binding_failed',
+          message: 'The live transcription session could not be finalized.',
+        },
+        409
+      );
     }
     await finishApiCall(apiCalls, apiCtx, {
-      provider: liveVendor,
+      provider: selectedLiveVendor,
       operation: 'stt.live_session',
       userId: user.userId,
       userEmail: await resolveUserEmail(deps.store, user.userId),
@@ -845,12 +1047,14 @@ export function createApp(deps: AppDeps): Hono {
     // Emitted only once the grant is issued, so every session.open reflects a live
     // session that actually started (error/rollback paths above close the slot and
     // never emit a dangling open).
-    eventLog({
-      event: 'session.open',
-      requestId: c.get('requestId'),
-      userId: user.userId,
-      fields: { sessionId: body.data.sessionId, vendor: liveVendor },
-    });
+    if (isNewSession) {
+      eventLog({
+        event: 'session.open',
+        requestId: c.get('requestId'),
+        userId: user.userId,
+        fields: { sessionId: body.data.sessionId, vendor: selectedLiveVendor },
+      });
+    }
     // `grant` is the source of truth. Flat token/wssUrl are kept for older desktop
     // builds and only populated for the direct (temp-token) arm.
     return c.json({
@@ -1682,6 +1886,7 @@ export function createApp(deps: AppDeps): Hono {
       planDistribution[s.planRevisionId] = (planDistribution[s.planRevisionId] ?? 0) + 1;
     }
     return c.json({
+      storeBackend: deps.backend ?? 'unknown',
       plans: { total: plans.length, public: plans.filter((p) => p.isPublic).length },
       subscribers: { total: subs.length, active, trialing },
       planDistribution,

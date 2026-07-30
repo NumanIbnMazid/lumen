@@ -5,12 +5,14 @@ import { TopBar } from './TopBar.js';
 
 export function DashboardLayout({
   pendingAlerts,
+  storeBackend,
   lastRefresh,
   onRefresh,
   refreshing,
   children,
 }: {
   pendingAlerts: number;
+  storeBackend: 'postgres' | 'memory' | 'unknown';
   lastRefresh: number | null;
   onRefresh: () => void;
   refreshing: boolean;
@@ -26,7 +28,7 @@ export function DashboardLayout({
       >
         Skip to content
       </a>
-      <Sidebar pendingAlerts={pendingAlerts} />
+      <Sidebar pendingAlerts={pendingAlerts} storeBackend={storeBackend} />
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <TopBar lastRefresh={lastRefresh} onRefresh={onRefresh} refreshing={refreshing} />
         <main

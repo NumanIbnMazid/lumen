@@ -107,6 +107,41 @@ describe('validateRoutingPolicy', () => {
     const problems = validateRoutingPolicy(bad, seed);
     expect(problems.some((p) => /is benchmark-only, not active/.test(p))).toBe(true);
   });
+
+  it('rejects a primary repeated as a fallback and duplicate fallback ids', () => {
+    const bad = defaultRoutingPolicy(1);
+    const route = bad.routes[0];
+    if (!route) throw new Error('default policy must contain stt.batch');
+    route.fallbackVendorIds = ['speechmatics', 'assemblyai', 'assemblyai'];
+    expect(validateRoutingPolicy(bad, seed)).toEqual(
+      expect.arrayContaining([
+        "stt.batch fallback: primary vendor 'speechmatics' cannot also be a fallback",
+        "stt.batch fallback: vendor 'assemblyai' is duplicated",
+      ])
+    );
+  });
+
+  it('rejects duplicate capability routes even when one route is disabled', () => {
+    const bad = defaultRoutingPolicy(1);
+    const route = bad.routes[0];
+    if (!route) throw new Error('default policy must contain stt.batch');
+    bad.routes.push({ ...route, enabled: false });
+    expect(validateRoutingPolicy(bad, seed)).toContain('stt.batch: capability route is duplicated');
+  });
+
+  it.each([
+    ['phantom-live', "unknown vendor 'phantom-live'"],
+    ['deepgram', "vendor 'deepgram' is benchmark-only, not active"],
+    ['assemblyai', "vendor 'assemblyai' does not advertise 'stt.live'"],
+  ])('rejects an unsafe %s live canary', (vendorId, expectedProblem) => {
+    const bad = defaultRoutingPolicy(1);
+    const route = bad.routes.find((candidate) => candidate.capability === 'stt.live');
+    if (!route) throw new Error('default policy must contain stt.live');
+    route.canary = { vendorId, percent: 100 };
+    expect(validateRoutingPolicy(bad, seed)).toEqual(
+      expect.arrayContaining([expect.stringContaining(expectedProblem)])
+    );
+  });
 });
 
 describe('language coverage', () => {

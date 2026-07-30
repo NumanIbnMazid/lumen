@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   DEFAULT_PLAN_REVISIONS,
   type GlobalConfigDefaults,
@@ -34,7 +35,11 @@ import type {
 } from '@lumen/shared-contracts';
 import { billingTransactionFromSubscription } from '../billing/transaction-map.js';
 import { usageDeltasFromEvent } from '../services/usage-rollup.js';
-import { type ControlPlaneStore, STALE_LIVE_SESSION_TTL_MS } from './port.js';
+import {
+  type ControlPlaneStore,
+  type LiveSessionReservation,
+  STALE_LIVE_SESSION_TTL_MS,
+} from './port.js';
 
 interface UserUsage {
   minutesUsed: number;
@@ -53,8 +58,11 @@ export class InMemoryStore implements ControlPlaneStore {
   private subscriptions = new Map<string, Subscription>();
   private trials = new Map<string, TrialGrant>();
   private usage = new Map<string, UserUsage>();
-  /** userId → (sessionId → last-heartbeat epoch ms). */
-  private sessions = new Map<string, Map<string, number>>();
+  /** userId → active lifecycle; generation prevents stale close/reopen finalization. */
+  private sessions = new Map<
+    string,
+    Map<string, { lastSeenAt: number; vendor: string | null; generation: string }>
+  >();
   private overrides = new Map<string, UserConfigOverride>();
   private rateCards: ProviderRateCard[] = [...SEED_RATE_CARDS];
   private pricingAlerts = new Map<string, PricingAlert>();
@@ -314,11 +322,15 @@ export class InMemoryStore implements ControlPlaneStore {
 
   // --- concurrency -------------------------------------------------------
   /** Drop sessions with no heartbeat within the TTL; return the live map. */
-  private liveSessions(userId: string): Map<string, number> {
-    const map = this.sessions.get(userId) ?? new Map<string, number>();
+  private liveSessions(
+    userId: string
+  ): Map<string, { lastSeenAt: number; vendor: string | null; generation: string }> {
+    const map =
+      this.sessions.get(userId) ??
+      new Map<string, { lastSeenAt: number; vendor: string | null; generation: string }>();
     const cutoff = Date.now() - STALE_LIVE_SESSION_TTL_MS;
-    for (const [sid, lastSeen] of map) {
-      if (lastSeen < cutoff) map.delete(sid);
+    for (const [sid, session] of map) {
+      if (session.lastSeenAt < cutoff) map.delete(sid);
     }
     this.sessions.set(userId, map);
     return map;
@@ -335,31 +347,66 @@ export class InMemoryStore implements ControlPlaneStore {
     return out;
   }
   async openSession(userId: string, sessionId: string): Promise<void> {
-    this.liveSessions(userId).set(sessionId, Date.now());
+    this.liveSessions(userId).set(sessionId, {
+      lastSeenAt: Date.now(),
+      vendor: null,
+      generation: randomUUID(),
+    });
   }
   async bumpSession(userId: string, sessionId: string): Promise<void> {
     const map = this.sessions.get(userId);
-    if (map?.has(sessionId)) map.set(sessionId, Date.now());
+    const session = map?.get(sessionId);
+    if (session) session.lastSeenAt = Date.now();
   }
   async tryOpenSession(
     userId: string,
     sessionId: string,
     concurrencyLimit: number
-  ): Promise<boolean> {
+  ): Promise<LiveSessionReservation | null> {
     const limit = Math.max(0, Math.floor(concurrencyLimit));
-    if (limit <= 0) return false;
+    if (limit <= 0) return null;
     // Reap dead sessions first so an orphaned slot can't block the account.
     const map = this.liveSessions(userId);
-    if (map.has(sessionId)) {
-      map.set(sessionId, Date.now()); // reconnect: refresh liveness
-      return true;
+    const existing = map.get(sessionId);
+    if (existing) {
+      existing.lastSeenAt = Date.now(); // reconnect: refresh liveness
+      return {
+        state: 'refreshed',
+        generation: existing.generation,
+        vendor: existing.vendor,
+      };
     }
-    if (map.size >= limit) return false;
-    map.set(sessionId, Date.now());
-    return true;
+    if (map.size >= limit) return null;
+    const generation = randomUUID();
+    map.set(sessionId, { lastSeenAt: Date.now(), vendor: null, generation });
+    return { state: 'opened', generation };
+  }
+  async finalizeSessionGrant(
+    userId: string,
+    sessionId: string,
+    generation: string,
+    vendor: string
+  ): Promise<string | null> {
+    const session = this.liveSessions(userId).get(sessionId);
+    if (!session || session.generation !== generation) return null;
+    session.vendor ??= vendor;
+    // Provisioning can consume most of the reservation TTL. A usable grant
+    // starts a fresh heartbeat lease at the successful finalization boundary.
+    session.lastSeenAt = Date.now();
+    return session.vendor;
   }
   async closeSession(userId: string, sessionId: string): Promise<void> {
     this.sessions.get(userId)?.delete(sessionId);
+  }
+  async closeSessionGeneration(
+    userId: string,
+    sessionId: string,
+    generation: string
+  ): Promise<void> {
+    const session = this.sessions.get(userId)?.get(sessionId);
+    if (session?.generation === generation) {
+      this.sessions.get(userId)?.delete(sessionId);
+    }
   }
 
   // --- config ------------------------------------------------------------

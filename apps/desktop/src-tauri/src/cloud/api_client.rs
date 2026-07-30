@@ -267,15 +267,22 @@ pub fn claim_trial(device_fingerprint: &str) -> Result<TrialClaimPayload, String
     Err(format!("trial claim http {status}: {body}"))
 }
 
-pub fn mint_session_token(session_id: &str) -> Result<SessionTokenResponse, String> {
+fn request_session_token(
+    session_id: &str,
+    expected_vendor: Option<&str>,
+) -> Result<SessionTokenResponse, String> {
     let base = api_base_url().ok_or_else(|| "LUMEN_API_URL not configured".to_string())?;
     let token = bearer_token()?;
     let url = format!("{}/session/token", base.trim_end_matches('/'));
+    let payload = match expected_vendor {
+        Some(vendor) => json!({ "sessionId": session_id, "expectedVendor": vendor }),
+        None => json!({ "sessionId": session_id, "allowPrestreamFallback": true }),
+    };
     let resp = client(DEFAULT_TIMEOUT_SECS)?
         .post(&url)
         .header("Authorization", format!("Bearer {token}"))
         .header("Content-Type", "application/json")
-        .json(&json!({ "sessionId": session_id }))
+        .json(&payload)
         .send()
         .map_err(|e| format!("session token request failed: {e}"))?;
     if resp.status() == 402 || resp.status() == 429 {
@@ -286,6 +293,22 @@ pub fn mint_session_token(session_id: &str) -> Result<SessionTokenResponse, Stri
         return Err(format!("session token http {}", resp.status()));
     }
     resp.json().map_err(|e| format!("session token json: {e}"))
+}
+
+/// First credential for a meeting: the server may try its configured vendor
+/// chain because no audio has left the device yet.
+pub fn mint_session_token(session_id: &str) -> Result<SessionTokenResponse, String> {
+    request_session_token(session_id, None)
+}
+
+/// Credential refresh for an active direct stream. Pin the already-selected
+/// vendor so a reconnect can never become an implicit mid-meeting processor
+/// switch.
+pub fn remint_session_token(
+    session_id: &str,
+    expected_vendor: &str,
+) -> Result<SessionTokenResponse, String> {
+    request_session_token(session_id, Some(expected_vendor))
 }
 
 pub fn close_session(session_id: &str) {
