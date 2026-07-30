@@ -66,11 +66,10 @@ function finding(path, rule) {
 export function scanRepositoryText(path, text) {
   const findings = [];
   const normalized = path.replaceAll('\\', '/');
-  const isManagedGovernancePolicy =
-    normalized === '.plumbline/WORKFLOW.md' ||
-    normalized.startsWith('.plumbline/core/') ||
-    normalized.startsWith('.plumbline/commands/') ||
-    normalized.startsWith('.cursor/commands/');
+  const provenanceText =
+    normalized === '.plumbline/WORKFLOW.md'
+      ? text.replace(/installing a background service changes the owner['’]s machine\./gi, '')
+      : text;
 
   const containsSyntheticPathOnly =
     /\/Users\/(?:alice|someone|me|example|private)\//i.test(text) &&
@@ -86,7 +85,7 @@ export function scanRepositoryText(path, text) {
     findings.push(finding(path, 'private-meeting-fixture-marker'));
   }
 
-  if (PRIVATE_EVIDENCE_LANGUAGE.test(text) && !isManagedGovernancePolicy) {
+  if (PRIVATE_EVIDENCE_LANGUAGE.test(provenanceText)) {
     findings.push(finding(path, 'private-meeting-provenance'));
   }
   if (PRIVATE_MEASUREMENT_LANGUAGE.test(text)) {

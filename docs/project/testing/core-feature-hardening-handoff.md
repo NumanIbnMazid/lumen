@@ -8,12 +8,17 @@ identity, or owner-machine path.
 
 - Active containment ticket: LUM-0186 / issue #246.
 - Hosted-verification follow-up: LUM-0187 / issue #247.
-- Active product ticket after containment: LUM-0140.
-- Clean replacement branch: `feat/core-hardening-clean`, based on
-  `origin/main`. Its immutable candidate SHA must be copied from Git into the
-  PR and issue after the final amend; do not hard-code a commit containing
-  this file inside itself.
-- Open PRs #161, #240, and #242 are not merge-ready.
+- Active product tickets after containment: LUM-0157 for all-vendor live
+  liveness, LUM-0119 for labelled speaker-harness runnability, and LUM-0140 for
+  recap/Assistant quality.
+- Canonical clean replacement branch: `feat/phase1-app-hardening`, based on
+  `origin/main`; `feat/core-hardening-clean` is a synchronized recovery branch.
+  Draft PR #242 is the only canonical replacement PR. Its exact head SHA is
+  recorded in the PR and issue evidence rather than self-referenced in this
+  file, because editing this file necessarily changes that SHA.
+- PRs #161, #240, and #248 are closed without merge as unsafe or superseded.
+  PR #242 remains draft and is not merge-ready while fresh successor reviews
+  and hosted verification are open.
 - No PR was merged during the 2026-07-30 audit.
 - Hosted GitHub Actions is blocked before job execution by an account billing
   or spending-limit condition. Treat this as infrastructure evidence, not a
@@ -30,7 +35,7 @@ identity, or owner-machine path.
 The primary resumable checkpoint is the Plumbline run:
 `.plumbline/runs/20260730-core-feature-perfection/checkpoint.md` in the original
 workspace. Resume implementation by fetching and switching to
-`feat/core-hardening-clean`; never depend on an ephemeral machine-local
+`feat/phase1-app-hardening`; never depend on an ephemeral machine-local
 worktree path. The older
 `reports/agent-runs/20260730-privacy-recovery/checkpoint.md` is retained only as
 legacy recovery context. Both runtime directories are ignored; copy only
@@ -171,6 +176,11 @@ Failures found and fixed during verification:
    incomplete. Both failure points and the Stop error seam now emit stable
    incomplete-stream signals; a synthetic sink regression proves tail audio
    succeeds before final commit rejection.
+9. Exact-SHA privacy review found that the first Plumbline compatibility fix
+   exempted whole managed-governance directories from one provenance rule.
+   The scanner now removes only the exact benign background-service sentence;
+   negative assertions prove private-meeting provenance still fails in the
+   workflow, Plumbline core and command files, and Cursor commands.
 
 No real-vendor desktop/dashboard run was performed after constructing the
 clean branch. Automated direct/relay/vendor-contract and fault-injection tests
@@ -433,24 +443,19 @@ fallback protocol is used.
 ## Remaining ordered work
 
 1. Finish the clean replacement review and publication:
-   - amend the current clean-branch changes into its single owner-authored
-     conventional commit;
+   - commit each successor repair conventionally with sole owner authorship;
    - rerun `pnpm privacy:check`, ticket/rule guards, and `git diff --check`;
-   - run independent privacy/security and core-quality reviews against
-     `origin/main...HEAD`;
+   - run independent privacy/security, core-quality, and process reviews
+     against the exact immutable successor;
    - run `bash scripts/speaker-harness.sh`;
-   - run `pnpm ci:parity --commit <immutable-candidate-sha>`;
-   - push only `feat/core-hardening-clean` and open a replacement PR.
+   - run `node scripts/ci-parity.mjs --commit <immutable-candidate-sha>`;
+   - fast-forward both clean branches and update existing draft PR #242.
 2. Confirm the final ticket and Project readback after publication. Issues
-   #186 and #201 already contain the current rendered mitigation notes and both
-   Project items read back In Progress / P0 / desktop-quality / Bug. Re-render
-   and resync any ticket changed after the final commit.
-3. Resolve unsafe and obsolete PRs:
-   - close #161 and #242 as superseded by the clean replacement; never merge
-     their histories;
-   - close #240 if its useful scope is present in the replacement, otherwise
-     open a small clean follow-up;
-   - retain links among all superseded PRs, LUM-0186, and the replacement PR.
+   #151, #186, #201, #246, and #247 must render their canonical branch tickets
+   and Project statuses. #151 currently reads authoritative AMI / In Progress;
+   re-render every ticket changed by the successor.
+3. Keep unsafe and obsolete PRs #161, #240, and #248 closed without merge.
+   Retain their supersession links to canonical PR #242 and LUM-0186.
 4. Treat the exposed Git history as a separate incident:
    - do not assume branch deletion or force-push purges cached commits and PR
      refs;

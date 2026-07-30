@@ -176,9 +176,8 @@ recovery protects privacy and improves the quality of the regression harness.
   720–840 s at 32.78% DER / 0.934 pipeline B3-F1. Exact-commit local parity
   passed on the first final candidate, and
   issues #186, #201, and #247 plus their Project fields were synchronized.
-  Ticket-contract corrections made during independent review require parity
-  and all three independent reviews to be repeated on the successor immutable
-  SHA before publication. The replacement PR remains outstanding.
+  That pre-publication checkpoint is superseded by canonical draft PR #242;
+  current successor evidence is recorded in later updates below.
 - **2026-07-30 — Verification fixes:** full verification caught and repaired
   one semantic regression introduced by a mechanical Clippy rewrite in recap
   action validation, plus a scheduler race in the plaintext-permission test
@@ -203,9 +202,11 @@ recovery protects privacy and improves the quality of the regression harness.
   synthetic sink regression now cover it. All immutable gates and reviews must
   be repeated on the successor commit.
 - **2026-07-30 — Managed-governance boundary:** Plumbline's managed workflow
-  uses general owner-safety policy wording that is not private evidence. A
-  twentieth privacy regression permits that policy context while proving that
-  absolute and ephemeral worktree paths in the same managed files still fail.
+  uses one owner-safety sentence that is not private evidence. The scanner
+  removes only that exact sentence for the provenance check; no directory is
+  exempt. A twentieth privacy regression permits the sentence while proving
+  that private-meeting provenance in the workflow, Plumbline core/commands,
+  Cursor commands, and ephemeral paths still fails closed.
 - **2026-07-30 — Plumbline-integrated verification:** after reconciling the
   owner-installed governance framework additively with Lumen's canonical rules,
   `pnpm verify` passed again (30 agent-harness tests, 708-file Biome check,
@@ -213,3 +214,16 @@ recovery protects privacy and improves the quality of the regression harness.
   executed Rust tests with 9 intentional skips). The earlier 706-file result
   remains the pre-integration checkpoint rather than being retroactively
   rewritten.
+- **2026-07-30 — Canonical publication and fresh review:** the safe history is
+  published on `feat/phase1-app-hardening` through draft PR #242. PRs #161,
+  #240, and #248 are closed without merge. Immutable privacy, both labelled
+  speaker legs, and detached local parity passed on the Plumbline-integrated
+  candidate; hosted jobs remained zero-step infrastructure failures. Fresh
+  review then found the managed-policy provenance exemption was directory-wide
+  and this handoff still described the obsolete PR topology. Both are repaired
+  in the successor; every immutable gate and review must repeat on its new SHA.
+- **2026-07-30 — Ownership boundary:** this containment ticket records the
+  privacy-safe publication evidence but does not own unrelated product
+  behavior. All-vendor liveness acceptance remains with LUM-0157, labelled
+  speaker-harness runnability with LUM-0119, and recap/Assistant quality with
+  LUM-0140.
