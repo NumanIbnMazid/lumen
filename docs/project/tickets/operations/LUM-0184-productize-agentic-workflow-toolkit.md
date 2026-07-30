@@ -8,7 +8,10 @@
 **Updated:** 2026-07-30
 **Issue:** #243
 **Landed:**
-**Related:** LUM-0182, LUM-0183, PR #242, `AGENTIC-WORKFLOW.md`
+**Related:** LUM-0182, LUM-0183, PR #242, PR #244,
+`AGENTIC-WORKFLOW.md`,
+[WorkCairn](https://github.com/NumanIbnMazid/workcairn),
+[WorkCairn Roadmap](https://github.com/users/NumanIbnMazid/projects/8)
 
 ## Problem
 
@@ -260,6 +263,35 @@ preserve hidden integration gaps.
   completion validation now checks the frozen completion-time ledger,
   delivery commits, and visibility snapshot without requiring the branch,
   issue, or Project to remain frozen forever; regressions cover both fixes.
+- **2026-07-30 — Public foundation shipped:** created the public
+  [WorkCairn repository](https://github.com/NumanIbnMazid/workcairn) and
+  populated the public
+  [WorkCairn Roadmap](https://github.com/users/NumanIbnMazid/projects/8) with
+  12 read-back issues plus Priority, Area, Type, Release, and Risk fields.
+  The release foundation includes deterministic plan/apply/update/remove and
+  crash recovery, a trusted SQLite run ledger outside project paths, strict
+  agentic/regular activation boundaries, provider capability declarations,
+  separate project policy, installable package artifacts, and a loopback-only
+  redacted owner console.
+- **2026-07-30 — Live release audit:** clean and existing-project lifecycle,
+  idempotence, owner-modification preservation, activation blocking, durable
+  verification, real CLI-to-console projection, authenticated browser smoke,
+  and packed-consumer tests passed. Hosted Ubuntu, macOS, and Windows
+  verification passes with 102 tests. Local dependency audit, Dependabot, and
+  CodeQL have zero open findings after fixing Windows command/canonical-path
+  assumptions, request-derived asset resolution, and polynomial PEM
+  redaction. The independent final audit reports no remaining P0, P1, or P2
+  finding.
+- **2026-07-30 — Honest boundary:** WorkCairn `0.1` is a release-ready public
+  source foundation, not a claim of universal unattended operation. Durable
+  quota-window resume, hard token/cost wind-down, proven provider sandboxes,
+  process-tree cancellation, owner notifications, Windows lifecycle mutation,
+  and signed/TUF-backed releases remain explicit public roadmap items.
+- **2026-07-30 — Lumen delivery:** opened stacked draft PR
+  [#244](https://github.com/NumanIbnMazid/lumen/pull/244) against
+  `feat/phase1-app-hardening`. Lumen keeps its checked-in proving harness until
+  a later previewed adoption migration; this ticket stays in progress until
+  the Lumen PR is reviewed and merged.
 
 ### Primary references
 
