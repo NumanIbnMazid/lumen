@@ -6,6 +6,7 @@
 **Owner:** Unassigned
 **Created:** 2026-07-11
 **Updated:** 2026-07-11
+**Issue:** #109
 **Related:** LUM-0068 (live segmentation wiring — introduced the regression surface), LUM-0067 (ResNet34 embedder), LUM-0066 (acoustic clustering), LUM-0055 (speaker identity core)
 
 ## Problem

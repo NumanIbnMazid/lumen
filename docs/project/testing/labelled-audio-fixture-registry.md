@@ -1,78 +1,238 @@
 # Labelled audio fixture registry
 
-This registry records replay material used for Lumen's live transcription and
-speaker-identification verification. Audio is deliberately local-only under
-`.qa-fixtures/` (ignored by Git); this document retains reproducibility,
-licensing, and ground-truth provenance without committing third-party media.
+This registry is the provenance and safety boundary for Lumen's transcription,
+speaker, recap, and Assistant evaluation data. Only public, licensed corpora or
+fully synthetic fixtures belong here. Meeting audio, transcripts, titles,
+participant identities, session IDs, and structural projections from a user's
+private data never belong in the repository or a test artifact that leaves the
+machine.
 
-## Fixture: LibriSpeech test-clean, 20 sequential speakers
+## Storage boundary
 
-- **Source:** [OpenSLR SLR12](https://www.openslr.org/12), `test-clean.tar.gz`
+- Small redistributable excerpts and labels may live under `fixtures/audio/`
+  when their license and checksum are committed beside them.
+- Larger corpus material lives under `.qa-fixtures/`, which is ignored by Git.
+- Download caches live under `${XDG_CACHE_HOME:-~/.cache}/lumen/eval/`.
+- Public model artifacts may cache under `~/.lumen/models/`.
+- Evaluation data never lives beside private application data under
+  `~/.lumen/`.
+- Run artifacts use opaque local run labels, not application meeting IDs.
+
+## Live transcription vendors
+
+The implemented live-vendor matrix is:
+
+1. Speechmatics
+2. Soniox
+3. ElevenLabs
+
+Every release-relevant live-STT claim must identify the vendor, fixture,
+language, direct or managed route, completion semantics, and number of repeated
+runs. A single vendor or single run is diagnostic evidence, not a routing
+decision.
+
+## LibriSpeech test-clean: 20 sequential speakers
+
+- **Source:** [OpenSLR SLR12](https://www.openslr.org/12)
 - **License:** CC BY 4.0
-- **Downloaded:** 2026-07-14
-- **Local corpus path:** `.qa-fixtures/corpora/librispeech/LibriSpeech/test-clean/`
-- **Generated replay:** `${TMPDIR}/lumen-der-nspk/nspk.wav` (16 kHz mono WAV)
-- **Ground truth:** `${TMPDIR}/lumen-der-nspk/segments.json` and the generated RTTM
-- **Shape:** 20 distinct LibriSpeech reader IDs, each contributing an 8 s sequential
-  turn; total duration 160 s; English read speech; no intended overlap.
-- **Retained manifest:** `.qa-fixtures/generated/librispeech-20-speaker.manifest`
-  (ignored local test material; each source file, reader ID, start, and duration is explicit).
-- **Generator:** `scripts/der-nspeaker-benchmark.sh .qa-fixtures/generated/librispeech-20-speaker.manifest`
-- **Offline local-acoustic gate:** 20 reference speakers / 20 exact-acoustic clusters,
-  B3-F1 1.000 at the production 0.45 cosine threshold. The full production-like
-  pipeline produced 34 turns for 20 reference speakers, best B3-F1 0.980 at
-  its fixed 0.45 threshold.
+- **Committed excerpts:** `fixtures/audio/librispeech/*.wav`
+- **Attribution/checksums:** `fixtures/audio/librispeech/ATTRIBUTION.md` and
+  `fixtures/audio/librispeech/manifest.tsv`
+- **Shape:** 20 distinct readers, one sequential turn per reader, no intended
+  overlap.
+- **Use:** high-cardinality clustering, speaker-count, and deterministic DER /
+  B3-F1 regression.
+- **Do not use for:** identity enrollment, voice-library matching, demographic
+  inference, or natural-conversation routing claims.
 
-The generated manifest lists these source reader IDs: 1089, 1188, 121, 1221,
-1284, 1320, 1580, 1995, 2094, 2300, 237, 260, 2830, 2961, 3570, 3575, 3729,
-4077, 4446, and 4507. The manifest retains the exact source file and selected
-start/duration for every turn; only the derived WAV/RTTM under `${TMPDIR}` is
-temporary.
+Run:
 
-## Live replay handling
+```bash
+bash scripts/speaker-harness.sh nspk
+```
 
-- Start the debug desktop bundle with `LUMEN_TEST_AUDIO_FILE` set to the generated
-  WAV. The dev-only file-as-mic path feeds Lumen's mixer at real-time pace and
-  does **not** play the fixture through the system output device.
-- Keep “Capture system audio” disabled during the replay. This prevents a
-  concurrent meeting from entering the test session.
-- Treat the 20-speaker fixture as a high-cardinality stress case. Soniox documents
-  a 15-speaker live limit, so Soniox's supported acceptance fixture is the first
-  15 turns (120 s); the 20-turn run is a graceful-degradation observation only.
-- Record vendor, managed routing version, session ID, truth count, persisted
-  acoustic count, maximum count while live, caption arrival/commit lag, any
-  library-match decisions, and visual/UI observations in the verification runbook.
+The script concatenates the committed excerpts, generates exact timing truth,
+and runs the production speaker pipeline with machine thresholds.
 
-## Results recorded so far
+## AMI ES2004a 720–840 s: natural meeting diarization
 
-| Date | Vendor | Fixture | Result | Decision |
-|---|---|---|---|---|
-| 2026-07-14 | Speechmatics | LibriSpeech 20 | 8 persisted acoustic clusters; one existing `QA Speaker Y` library profile matched during the first run | **Fail** — live rolling-context speaker recall and library-match precision need investigation before treating this as a release pass. |
-| 2026-07-14 | Speechmatics | LibriSpeech 20 (cadence build) | Pulse reached 19 live labels without the prior library-name match, but final persistence still retained only 8 acoustic clusters | **Fail** — rolling-context overlap attribution is still collapsing the saved transcript. |
-| 2026-07-17 | Speechmatics | LibriSpeech 20 | Correct 160 s fixture; source completed. Only 8 persisted local speakers remained for 20 labelled readers; several complete eight-second spans had no local owner and an unrelated enrolled profile (`Gitlab Smart Boy`) matched one source speaker. | **Fail** — reproduced as local-worker coverage loss plus false-positive voice-library recognition. The coverage-preserving scheduler is now under verification; no threshold was lowered. |
-| 2026-07-17 | Speechmatics | LibriSpeech 20 (post speaker-budget repair) | 17 durable local speakers persisted from 20 sequential labelled readers; no false voice-library name was attached and no temporary phantom identity was observed in Pulse. Eight short tail fragments were still unassigned and the session did not reach 20/20 recall. Signed configuration was `standard` accuracy, `speed` latency, local identity, maximum 20 speakers, acoustic threshold 0.45, and a 4 s local-context advance. | **Fail, improved** — proves the hidden 8-speaker persistence cap was fixed, but high-card speaker recall remains below release target. |
-| 2026-07-17 | Soniox | LibriSpeech 15 (supported live limit) | 13 durable local speakers persisted from 15 sequential labelled readers. Two final fragments (3.66 s total) remained explicitly unassigned; no excess identity was created. Relay telemetry measured 0.6–0.7 s ingress queue, 0.2–0.6 s vendor processing, about 4.1 s finality, and 5.4–7.7 s stable final-arrival lag. | **Fail** — no phantom-speaker regression, but speaker recall and final-caption latency both miss the release target. |
-| 2026-07-17 | Speechmatics | LibriSpeech 20 (2 s cadence A/B) | 16 durable local speakers persisted. Pulse formed only the sequential 1–16 labels with no extra identity, but the final four source turns never arrived before a bounded 30 s drain. This is lower recall than the 17/20 4 s run and adds acoustic work. | **Fail / rejected default** — retain 4,000 ms as the measured dashboard recommendation; do not tune the cadence further without a new labelled hypothesis. |
-| 2026-07-17 | Speechmatics | LibriSpeech 20 (0.60 acoustic-floor A/B) | 16 durable speakers, 4 unresolved rows, no excess identity. The prior 0.45 run retained 17 readers. | **Fail / rejected default** — reset the temporary override; offline count does not justify a live regression. |
-| 2026-07-17 | Soniox | LibriSpeech 15 (explicit upstream-ready + paced startup) | 13 durable speakers, one unresolved fragment, 60 rows through 120.18 s, and no excess identity. Cold relay drop improved from 0.6–0.8 s to 0.0 s. | **Transport pass; speaker-recall fail** — keep 0.45; vendor finality remains ~4.1 s. |
-| 2026-07-17 | Speechmatics | LibriSpeech 20 (fresh isolated replay) | 16 durable local speakers, one 560 ms unattributed gap, 336 transcript segments through 157.88 s, no imported library profile, and no phantom extra identity. The first provider final covered 0–13.2 s, crossing the intended 8 s reader handoff. | **Fail, diagnostic accepted** — confirms late-final-driven context loss; a regression-covered audio-clock scheduler now queues 4/8/12 s contexts independently and needs a repeat score. |
-| 2026-07-19 | Speechmatics | LibriSpeech first 15 readers / 120 s | **15/15** persisted speakers, 248 final segments through 120.44 s. Pulse rendered sequential rows without a phantom speaker or permanent identifying row. | **Pass for this controlled high-card sequential acceptance fixture.** Desktop consumed the current signed dashboard controls before speaker-engine start. |
-| 2026-07-19 | Soniox | LibriSpeech first 15 readers / 120 s | **15/15** persisted speakers, 32 final segments through 119.88 s, zero unattributed final segments. Full desktop Pulse and saved Transcript each rendered 15 stable rows/chips. A five-second relay probe had first partial at 2.17 s and first stable final at 6.31 s. | **Pass for this controlled high-card sequential acceptance fixture.** A relay config bug that rejected disabled endpoint tuning was fixed; normal routing was restored after the test. |
+- **Source:** AMI Meeting Corpus, ES2004a Mix-Headset.
+- **License/provenance:** authoritative AMI corpus and download pages; signals
+  and manual annotations are CC BY 4.0.
+- **Pinned inputs:** the authoritative WAV and manual annotation v1.6.2 ZIP
+  URLs and SHA-256 values are in `scripts/speaker-harness.sh`.
+- **Truth:** generated deterministically from
+  `words/ES2004a.[A-D].words.xml` by
+  `scripts/transcription-qa/build-ami-speaker-truth.mjs`, then clipped and
+  shifted by `window-speaker-truth.mjs`.
+- **Window:** 720–840 seconds; four reference speakers and natural overlap.
+- **Baseline/gate:** 32.78% zero-collar overlap-aware DER (maximum 38%);
+  pipeline B3-F1 0.934 (minimum 0.90).
+- **Use:** zero-collar DER on natural multi-speaker conversation.
 
-Related tickets: LUM-0088, LUM-0103.
-## Product Marketing Meeting YouTube UI regression (local-only working labels)
+Run:
 
-- **Source:** `https://www.youtube.com/watch?v=lBVtvOpU80Q` — *Product Marketing
-  Meeting (weekly) 2021-06-28*.
-- **Local path:** `.loopdriver/fixtures/youtube/lBVtvOpU80Q/` (ignored; never
-  redistributed).
-- **Excerpt:** 00:00–02:15, 16 kHz mono WAV; four sequential voices in the
-  excerpt, with the second voice entering at 01:10 and voices three/four after
-  01:52.
-- **Labels:** local `reference.rttm` working annotation derived from visible
-  speaker/transcript handoffs. It is a UI/cardinality regression fixture, not
-  expert DER truth and does not annotate overlap.
-- **Reproduction:** launch the debug bundle with
-  `LUMEN_TEST_AUDIO_FILE="$PWD/.loopdriver/fixtures/youtube/lBVtvOpU80Q/replay-16k-mono.wav"`,
-  disable system-audio capture, open Pulse → Transcript, and verify sequential
-  `Speaker 1`/`2`/`3`/`4` labels with no permanent `Identifying…` rows.
+```bash
+bash scripts/speaker-harness.sh ami
+```
+
+Run both speaker gates with:
+
+```bash
+bash scripts/speaker-harness.sh
+```
+
+## LibriSpeech 1089: exact transcript and adverse mutations
+
+- **Source:** OpenSLR SLR12 `test-clean`, reader 1089.
+- **License:** CC BY 4.0.
+- **Local generated control:**
+  `.qa-fixtures/generated/live-probe-exact-1089.wav`
+- **Reference:**
+  `.qa-fixtures/generated/live-probe-exact-1089.reference.txt`
+- **Mild adverse slice:**
+  `.qa-fixtures/generated/live-probe-exact-1089-adverse-pink-echo.wav`
+- **Severe adverse slice:**
+  `.qa-fixtures/generated/live-probe-exact-1089-adverse-severe.wav`
+- **Use:** final WER/CER, partial stability, first-partial and first-stable-final
+  latency, completion behavior, reconnect, and graceful degradation.
+- **Boundary:** the mutations are deterministic band-limit, echo, noise, gain,
+  and dropout transforms. They are regression slices, not a representative
+  natural-noise distribution.
+
+## LibriSpeech: three alternating readers
+
+- **Source:** OpenSLR SLR12 `test-clean`.
+- **Local generated audio:**
+  `.qa-fixtures/generated/librispeech-3speaker-live.wav`
+- **Shape:** three anonymous readers in alternating turns.
+- **Use:** cross-vendor terminal speaker cardinality, turn consistency,
+  provisional-to-durable convergence, and transcript/rail parity.
+- **Acceptance:** compare anonymous reader slots only. Public corpus voices are
+  not consent for enrollment or cross-session matching.
+
+The reference must be generated from the selected LibriSpeech transcript files
+in the same turn order as the WAV. Record source utterance IDs in the local
+manifest rather than copying application session identifiers into docs.
+
+## FLEURS Bengali `bn_in`
+
+- **Source:** [Google FLEURS](https://huggingface.co/datasets/google/fleurs)
+- **License:** CC BY 4.0
+- **Local generated PCM16 WAV:**
+  `.qa-fixtures/generated/fleurs-bn-in-dev-pcm16.wav`
+- **Local reference:**
+  `.qa-fixtures/generated/fleurs-bn-in-dev.reference.txt`
+- **Use:** Unicode-safe Bengali WER/CER, explicit-language and auto-language
+  behavior, partial rewrite stability, and terminal persistence.
+- **Boundary:** transcription quality only. Corpus metadata and voices are not
+  identity-evaluation consent.
+
+## AMI Meeting Corpus: natural multi-party meetings
+
+- **Audio source:** [AMI Meeting Corpus](https://groups.inf.ed.ac.uk/ami/corpus/)
+- **License:** CC BY 4.0.
+- **Manual annotation source:** AMI public manual annotations.
+- **Summary/QA source:** [QMSum](https://github.com/Yale-LILY/QMSum), MIT.
+- **Local corpus root:** `.qa-fixtures/corpora/ami/`
+- **Generated truth root:** `.qa-fixtures/generated/`
+- **Registered meetings:** `ES2002a`, `ES2004a`, and `TS3004a`.
+
+Uses:
+
+- annotated-window and whole-recording WER/CER;
+- word-level speaker attribution and overlap-aware scoring;
+- natural decision/action/owner recall;
+- summary omission, contradiction, evidence, and hallucination checks;
+- meeting-scoped Assistant answerability and abstention.
+
+Important scoring rules:
+
+- Keep annotated-window and whole-recording scores separate.
+- Use AMI word-level timings for DER/attribution; QMSum turns alone do not
+  provide diarization timing truth.
+- Preserve QMSum's distinction between whole-meeting and query-focused
+  summaries.
+- Do not copy generated application meeting IDs, model response IDs, local
+  temporary directories, or credentials into tickets or this registry.
+- Treat named roles in the licensed annotations as corpus labels, not voice
+  enrollment permission.
+
+Generators and scorers:
+
+```bash
+node scripts/transcription-qa/build-ami-speaker-truth.mjs
+node scripts/transcription-qa/build-qmsum-fixture.mjs
+pnpm transcription:qa:test
+```
+
+Consult each script's argument validation before running it; keep generated
+corpus outputs under `.qa-fixtures/`.
+
+## Native desktop replay procedure
+
+1. Start from a clean isolated data root. Never point a replay at private
+   application data.
+2. Set `LUMEN_TEST_AUDIO_FILE` to a registered local WAV before launching the
+   debug desktop bundle.
+3. Keep **Capture system audio** off so no live conversation enters the test.
+4. Select exactly one live vendor for the run. Test Speechmatics, Soniox, and
+   ElevenLabs separately.
+5. Confirm the recording window shows the intended vendor before pressing
+   record.
+6. Let the file-as-mic path feed at real-time pace. Do not play the fixture
+   through speakers.
+7. Observe first audio acknowledgement, first partial, first stable final,
+   visible speaker count, identifying/provisional transitions, corrections,
+   reconnect behavior, and Stop/finalization.
+8. After Stop, inspect only the isolated test database. Score chronological
+   persisted text against the registered reference and speaker output against
+   the registered truth.
+9. Generate recap and Assistant probes only when the fixture has suitable
+   human-labelled truth.
+10. Record opaque run labels, vendor, route, fixture version/checksum, commands,
+    metrics, and UI observations. Never record application session UUIDs or
+    owner-local paths.
+
+## Dashboard routing procedure
+
+The dashboard controls managed routing; it is not the source of audio truth.
+
+1. Start the local cloud stack with `pnpm dev:cloud`. It prints the actual API
+   and dashboard URLs; do not assume ports from memory.
+2. Use the normal authenticated test account already provisioned for Lumen.
+   Credentials stay in the approved local secret store and never enter docs.
+3. Open **Vendor routing** and select the live-STT vendor for the next run.
+4. Verify the corresponding vendor is active and advertises `stt.live`.
+5. Save the policy, read it back, and record only the policy version plus vendor
+   slug.
+6. Restart or refresh the desktop configuration as required, then confirm the
+   recording window displays the selected vendor.
+7. Restore the prior routing policy after the matrix only when that reversible
+   cleanup is part of the current test authorization.
+
+For BYOK testing, use **Desktop → Settings → Transcription** and supply the key
+through the normal secret field. Never paste a key into a shell command, issue,
+ticket, screenshot, or test report.
+
+## Minimum result record
+
+For each vendor/fixture/run, retain:
+
+- source license and fixture checksum/version;
+- language and route (`managed-direct`, `managed-relay`, or `BYOK-direct`);
+- repeated-run index;
+- WER/CER and scorer boundary;
+- first partial, first stable final, finalization time, and completion reason;
+- partial rewrite/retraction counts;
+- expected versus visible versus persisted speaker count;
+- unattributed and confused duration/word share;
+- correction result and whether learning was permitted;
+- recap decision/action/owner recall and evidence validity;
+- Assistant answerability, citation validity, false-answer, and false-refusal
+  outcomes;
+- reconnect/Stop stability and any typed degradation code;
+- declared coverage gaps.
+
+No result may be labelled “all-vendor” unless all three implemented live
+vendors ran on the same fixture version and scoring boundary.

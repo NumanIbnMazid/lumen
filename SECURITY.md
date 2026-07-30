@@ -1,30 +1,23 @@
-# Security Policy
+# Security policy
 
 ## Supported versions
 
-| Version | Supported |
-|---------|-----------|
-| latest  | Yes       |
+Security fixes are made on the current release line and `main`. Older releases
+may require an upgrade before a fix can be applied.
 
 ## Reporting a vulnerability
 
-**Do not open a public GitHub issue for security vulnerabilities.**
+Do not open a public issue for a suspected vulnerability. Email
+`security@lumen.app` with:
 
-Email: security@lumen.app (or the maintainer directly).
+- the affected version or commit;
+- a concise description of the impact;
+- safe reproduction steps using synthetic or public-labelled data; and
+- any suggested mitigation.
 
-Include:
-- Description of the vulnerability
-- Steps to reproduce
-- Affected versions
-- Suggested fix if you have one
+Never include credentials, private meeting content, biometric templates,
+personal data, or a copy of a user database. If sensitive material is required
+to understand the report, first ask for a secure transfer method.
 
-You will receive a response within 72 hours. Critical issues are patched and released within 7 days.
-
-## Security model
-
-See `docs/03-ARCHITECTURE.md` §12 for the full security model. Key points:
-
-- All recordings are AES-256 encrypted at rest (SQLCipher + file encryption).
-- API keys live exclusively in the OS keychain — never in source, config files, or environment variables.
-- The Python sidecar binds to 127.0.0.1 only, with a per-launch auth token.
-- Zero telemetry by default; opt-in only.
+We will acknowledge the report, assess severity and scope, and coordinate
+disclosure and remediation with the reporter.

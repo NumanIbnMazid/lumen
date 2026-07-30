@@ -5,7 +5,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const handlers = new Map<string, (event: { payload: unknown }) => void>();
+/**
+ * One event, several listeners: `SessionRecapTab`, `useMeetingRecoveryStatus`
+ * (LUM-0152) and `SessionRecoveryAction` all subscribe to the same pipeline
+ * events. A single-slot map silently keeps only the last registration, so a
+ * dispatch would reach one component and quietly skip the one under test.
+ */
+const handlers = new Map<string, Set<(event: { payload: unknown }) => void>>();
+
+function emit(event: string, payload: unknown): void {
+  for (const handler of handlers.get(event) ?? []) handler({ payload });
+}
 let currentSummary = summary('old', 'Previous outcome. [00:10]', 100);
 let loadFailure = false;
 
@@ -64,8 +74,10 @@ vi.mock('@tauri-apps/api/core', () => ({
 
 vi.mock('@tauri-apps/api/event', () => ({
   listen: vi.fn((event: string, handler: (event: { payload: unknown }) => void) => {
-    handlers.set(event, handler);
-    return Promise.resolve(() => handlers.delete(event));
+    const set = handlers.get(event) ?? new Set();
+    set.add(handler);
+    handlers.set(event, set);
+    return Promise.resolve(() => set.delete(handler));
   }),
 }));
 
@@ -175,6 +187,32 @@ describe('SessionRecapTab regeneration review', () => {
     expect(container.textContent).toContain('Previous outcome');
   });
 
+  it('explains a saved recap that carries no content instead of showing bare headings', async () => {
+    // LUM-0132: a native run persisted a recap whose every section body was
+    // blank. The tab rendered five empty headings with no explanation and no
+    // retry, which reads as a broken product.
+    currentSummary = summary('empty', '   ', 100);
+    await act(async () => {
+      root.render(<SessionRecapTab meetingId="m1" isLive={false} onReloadSession={vi.fn()} />);
+    });
+    await flush();
+
+    expect(container.textContent).toContain('No recap content was produced');
+    const regenerate = [...container.querySelectorAll('button')].find((button) =>
+      button.textContent?.includes('Generate new version')
+    );
+    expect(regenerate).toBeInstanceOf(HTMLButtonElement);
+  });
+
+  it('does not show the empty-content notice when the recap has content', async () => {
+    await act(async () => {
+      root.render(<SessionRecapTab meetingId="m1" isLive={false} onReloadSession={vi.fn()} />);
+    });
+    await flush();
+
+    expect(container.textContent).not.toContain('No recap content was produced');
+  });
+
   it('shows a side-by-side decision before the user keeps a generated version', async () => {
     await act(async () => {
       root.render(<SessionRecapTab meetingId="m1" isLive={false} onReloadSession={vi.fn()} />);
@@ -189,7 +227,7 @@ describe('SessionRecapTab regeneration review', () => {
     await flush();
     currentSummary = summary('new', 'Generated outcome. [00:12]', 200);
     await act(async () => {
-      handlers.get('summary-complete')?.({ payload: { meetingId: 'm1' } });
+      emit('summary-complete', { meetingId: 'm1' });
     });
     await flush();
 

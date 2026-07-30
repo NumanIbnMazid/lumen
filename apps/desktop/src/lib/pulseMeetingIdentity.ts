@@ -12,3 +12,22 @@ export function resolvePulseMeetingId(
 ): string | null {
   return recordingMeetingId ?? eventMeetingId;
 }
+
+/**
+ * Whether rebinding the preloaded Pulse shell to `nextMeetingId` should return
+ * the Details/Captions disclosures to their documented collapsed defaults
+ * (LUM-0134).
+ *
+ * The Pulse webview is built once and only ever hidden, so React state survives
+ * every stop/start cycle. Without this reset the disclosure state is scoped to
+ * the app launch rather than the recording, which is why one native run opened
+ * with the transcript panel expanded and the next two opened collapsed. Only a
+ * genuinely different session resets: re-emitting the same id must not collapse
+ * a panel the user just opened.
+ */
+export function shouldResetPulseDisclosure(
+  previousMeetingId: string | null,
+  nextMeetingId: string | null
+): boolean {
+  return nextMeetingId !== null && nextMeetingId !== previousMeetingId;
+}

@@ -5,6 +5,7 @@
 **Priority:** P1
 **Owner:** Unassigned
 **Created:** 2026-07-11
+**Issue:** #116
 **Related:** LUM-0073b (parent), LUM-0076 (desktop ciphertext), LUM-0078 (sync), LUM-0033 (data plane)
 
 ## Summary

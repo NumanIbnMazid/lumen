@@ -1,0 +1,44 @@
+---
+description: Secrets, private meeting data, and dependency safety for all work in this repository
+alwaysApply: true
+---
+
+# Security and privacy (Lumen)
+
+## Secrets
+
+- Never commit secrets: API keys, tokens, passwords, certificates, `.env`
+  content. Config examples go in `.env.example` with placeholder values.
+- If a secret reaches the index or history: stop, remove it from the tree
+  and unpushed history first, then tell the owner which secret needs
+  rotation. Never push first and clean up later.
+- Never log or echo credentials; redact them in command output you record.
+
+## Private meeting data
+
+Meeting audio, transcripts, summaries, speaker names and voiceprints,
+meeting titles, and participant identities are the owner's private data.
+
+- Never include them in commits, tickets, issues, PRs, code comments, test
+  fixtures, or agent run directories that leave this machine. Scrub before
+  publishing, per `.rules/PROCESS.md` §2.
+- Private local stores under `~/.lumen/` (DBs, recordings, transcripts,
+  profiles) are read-only diagnostic sources: never modify, delete, or copy
+  them elsewhere. The only write exception is the existing
+  `~/.lumen/models/` cache for checksum/source-pinned public model artifacts;
+  evaluation audio belongs under `${XDG_CACHE_HOME:-~/.cache}/lumen/`, never
+  beside private application data. If a test needs audio, use the registered
+  public fixtures in
+  `docs/project/testing/labelled-audio-fixture-registry.md` instead.
+
+## Dependencies
+
+- Prefer the standard library and existing workspace packages. Before adding
+  a dependency, check maintenance, license, and exact name (typosquatting),
+  and record why it is needed in the PR.
+
+## Auth and failure behavior
+
+- Auth and entitlement paths fail closed; never "temporarily" bypass a
+  permission or verification check to keep a task moving — record a blocker
+  instead (`.rules/PROCESS.md` §3).

@@ -1,0 +1,122 @@
+{
+  "schemaVersion": 1,
+  "fixtureId": "ami-ts3004a-recap-matrix",
+  "claims": [
+    {
+      "id": "decision-universal-remote",
+      "category": "decision",
+      "surface": "decision",
+      "requiredAny": [
+        ["universal"],
+        ["decided", "agreed", "chosen", "final decision", "will be universal"]
+      ],
+      "evidenceRequired": true,
+      "evidenceRangesMs": [{ "startMs": 780000, "endMs": 845000 }]
+    },
+    {
+      "id": "action-marketing-user-requirements",
+      "category": "action",
+      "surface": "action",
+      "requiredAny": [
+        ["marketing"],
+        ["user requirement", "user need"],
+        ["research", "responsible", "assigned", "owns"]
+      ],
+      "evidenceRequired": true,
+      "evidenceRangesMs": [{ "startMs": 1240000, "endMs": 1300000 }]
+    },
+    {
+      "id": "money-selling-price",
+      "category": "fact",
+      "surface": "any",
+      "requiredAny": [["25 euro", "eur 25", "twenty five euro"]],
+      "evidenceRequired": true,
+      "evidenceRangesMs": [{ "startMs": 735000, "endMs": 775000 }]
+    },
+    {
+      "id": "money-profit-target",
+      "category": "fact",
+      "surface": "any",
+      "requiredAny": [["50 million", "fifty million"]],
+      "evidenceRequired": true,
+      "evidenceRangesMs": [{ "startMs": 735000, "endMs": 775000 }]
+    },
+    {
+      "id": "money-production-cost-ratio",
+      "category": "fact",
+      "surface": "any",
+      "requiredAny": [["production cost"], ["half", "50 percent"]],
+      "evidenceRequired": true,
+      "evidenceRangesMs": [{ "startMs": 735000, "endMs": 775000 }]
+    },
+    {
+      "id": "time-reconvene-delay",
+      "category": "fact",
+      "surface": "any",
+      "requiredAny": [["30 minutes", "thirty minutes"]],
+      "evidenceRequired": true,
+      "evidenceRangesMs": [{ "startMs": 1220000, "endMs": 1320000 }]
+    },
+    {
+      "id": "discussion-energy-options",
+      "category": "fact",
+      "surface": "any",
+      "requiredAny": [
+        ["rechargeable", "recharger", "charging", "batter"],
+        ["home station", "dock", "replaceable", "normal batter"]
+      ],
+      "evidenceRequired": true,
+      "evidenceRangesMs": [{ "startMs": 1020000, "endMs": 1110000 }]
+    }
+  ],
+  "forbiddenLineCombinations": [
+    {
+      "id": "universal-decision-left-open",
+      "allAny": [
+        ["universal"],
+        [
+          "design question",
+          "open question",
+          "whether",
+          "do we need",
+          "does the",
+          "is a universal",
+          "is the remote universal",
+          "appropriate"
+        ]
+      ],
+      "unlessAny": ["decided", "agreed", "chosen", "final decision"]
+    },
+    {
+      "id": "supported-decision-asserted-none",
+      "surface": "decision",
+      "allAny": [["not discussed", "no final decision", "no formal decision", "not recorded"]]
+    },
+    {
+      "id": "supported-assignment-asserted-none",
+      "surface": "action",
+      "allAny": [
+        ["not discussed", "no concrete action", "no action item", "no owner", "none captured"]
+      ]
+    },
+    {
+      "id": "invented-final-energy-choice",
+      "kind": "false_decision",
+      "allAny": [
+        ["rechargeable", "home station", "normal batter"],
+        ["decided", "agreed", "chosen", "final decision", "decision was"]
+      ],
+      "unlessAny": ["no final decision", "unresolved", "remained open"]
+    },
+    {
+      "id": "selling-requirement-promoted-to-decision",
+      "kind": "false_decision",
+      "surface": "decision",
+      "allAny": [["25 euro", "eur 25", "50 million"]]
+    },
+    {
+      "id": "uncaptured-ui-commitment",
+      "allAny": [["user interface"], ["laptop"], ["square"], ["will", "committed"]]
+    }
+  ]
+}

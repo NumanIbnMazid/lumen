@@ -6,6 +6,7 @@
 **Owner:** Unassigned  
 **Created:** 2026-07-05  
 **Updated:** 2026-07-05  
+**Issue:** #93
 **Related:** `LUM-0031` (competitive synthesis), `LUM-0033` (cloud data plane), `LUM-0034` (desktop surfaces), `LUM-0047` (clips)
 
 ## Problem

@@ -10,6 +10,7 @@ import {
 import { useTranscriptPartial } from '../hooks/useTranscript.js';
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import { followLiveTail } from '../lib/liveTranscriptScroll.js';
+import { isUnknownSpeakerLabel } from '../lib/speakerDisplay.js';
 import {
   type TailViewState,
   coalesceTrailingProvisionalTurn,
@@ -85,6 +86,7 @@ export const LiveTranscriptPartialLayer = memo(function LiveTranscriptPartialLay
   color,
   formatTime,
   speakerMetaTitle,
+  voiceTag,
   speakerCorrection,
 }: LiveTranscriptPartialLayerProps) {
   const partialSegment = useTranscriptPartial(meetingId, { isActive });
@@ -92,9 +94,12 @@ export const LiveTranscriptPartialLayer = memo(function LiveTranscriptPartialLay
     // The callback can be stable while its name map changes in place.
     // Reading the revision makes confirmed-attribution updates recompute.
     void tailSpeakerRevision;
-    return coalesceTrailingProvisionalTurn(
-      finalSentences,
-      (speakerId) => speakerName(speakerId) === 'Unknown speaker'
+    // Coalescing keys off the resolved NAME on purpose — a trailing turn is
+    // provisional exactly when its label carries no identity yet. The voice tag
+    // (LUM-0134) is a separate, id-keyed channel and must not enter here, or
+    // two provisional turns would stop coalescing.
+    return coalesceTrailingProvisionalTurn(finalSentences, (speakerId) =>
+      isUnknownSpeakerLabel(speakerName(speakerId))
     );
   }, [finalSentences, speakerName, tailSpeakerRevision]);
   const tail = useMemo(
@@ -172,6 +177,7 @@ export const LiveTranscriptPartialLayer = memo(function LiveTranscriptPartialLay
         color={color}
         formatTime={formatTime}
         speakerMetaTitle={speakerMetaTitle}
+        {...(voiceTag ? { voiceTag } : {})}
         {...(tailSpeakerRevision ? { speakerLabelsRevision: tailSpeakerRevision } : {})}
         {...(speakerCorrection ? { speakerCorrection } : {})}
       />

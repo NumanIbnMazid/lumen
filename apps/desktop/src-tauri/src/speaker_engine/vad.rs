@@ -39,7 +39,7 @@ const FRAME_SAMPLES: usize = 512;
 /// … prepended with a rolling 64-sample context → the model input is 576 wide.
 const CONTEXT_SAMPLES: usize = 64;
 /// Combined LSTM state shape is `[2, 1, 128]`.
-const STATE_LEN: usize = 2 * 1 * 128;
+const STATE_LEN: usize = 2 * 128;
 const SAMPLE_RATE: i64 = 16_000;
 
 /// `~/.lumen/models/<SILERO_VAD_MODEL_FILE>`

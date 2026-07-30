@@ -16,6 +16,32 @@ describe('parseApiCallLogQuery', () => {
     expect(q.provider).toBe('speechmatics');
   });
 
+  it.each(['soniox', 'elevenlabs'])('parses routed provider filter %s', (provider) => {
+    const q = parseApiCallLogQuery({
+      provider,
+      fromMs: null,
+      toMs: null,
+      limit: null,
+      offset: null,
+    });
+    expect(q.provider).toBe(provider);
+  });
+
+  it.each(['Speechmatics', 'x', 'not a vendor'])(
+    'rejects malformed provider filter %s instead of silently removing it',
+    (provider) => {
+      expect(() =>
+        parseApiCallLogQuery({
+          provider,
+          fromMs: null,
+          toMs: null,
+          limit: null,
+          offset: null,
+        })
+      ).toThrow('invalid_query');
+    }
+  );
+
   it('rejects a negative limit (Count is nonnegative) rather than passing it through', () => {
     // A negative limit reaching SQLite would mean LIMIT -1 == unbounded; the
     // schema must reject it at the door.

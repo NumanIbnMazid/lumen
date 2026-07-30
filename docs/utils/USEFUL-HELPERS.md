@@ -29,7 +29,7 @@ Optional `LUMEN_TURSO_DB` only for `turso db shell` fallback when platform login
 
 ### Regenerate remote schema manually (same DB name / URL)
 
-cd /Users/numanibnmazid/Workspace/Personal/Projects/lumen
+cd <owner-home>/Workspace/Personal/Projects/lumen
 
 # Replace with your database name from `turso db list`
 export LUMEN_TURSO_DB=lumenai

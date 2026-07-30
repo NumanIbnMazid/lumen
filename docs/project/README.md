@@ -12,10 +12,20 @@ This folder is the canonical project-management system for Lumen. It complements
 Every feature, bug fix, refactor, audit finding, or product gap must have a ticket before implementation unless it is a trivial one-line cleanup. Every PR or branch should reference the ticket id(s) it closes or advances.
 
 1. Create or update a ticket under `docs/project/tickets/<track>/LUM-####-slug.md`.
-2. Keep `docs/project/status-board.md` in sync with ticket status.
-3. If scope changes, update the ticket first, then code.
-4. When implementation lands, update the ticket status, implementation notes, verification, and follow-ups.
-5. If a ticket changes a cross-app contract, update `packages/shared-contracts` and cite that in the ticket.
+2. Create/update its GitHub issue and Lumen Redesign Project item in the same
+   work boundary; populate both status fields and every required metadata field.
+3. Keep `docs/project/status-board.md`, the issue, and the Project item in sync
+   whenever status changes.
+4. Discover the current skill catalog at task start/resume, select and read the
+   relevant skills, and reassess at meaningful phase changes.
+5. Write every ticket, Project update, review request, document, handoff, and
+   summary in plain, natural language. Lead with the result, explain technical
+   ideas simply, and make any owner decision and next action explicit.
+6. If scope changes, update the ticket and GitHub mirror before continuing code.
+7. When implementation lands, update status, notes, verification, Project
+   fields, and follow-ups.
+8. If a ticket changes a cross-app contract, update
+   `packages/shared-contracts` and cite that in the ticket.
 
 ## Status values
 
@@ -40,5 +50,6 @@ Every feature, bug fix, refactor, audit finding, or product gap must have a tick
 
 - [ROADMAP.md](./ROADMAP.md) — whole-project delivery roadmap.
 - [status-board.md](./status-board.md) — ticket board grouped by status/track.
-- [PROCESS.md](./PROCESS.md) — mandatory development process.
+- [`.rules/PROCESS.md`](../../.rules/PROCESS.md) — canonical mandatory
+  development process (`PROCESS.md` remains a compatibility link).
 - [templates/ticket-template.md](./templates/ticket-template.md) — copy this for new tickets.

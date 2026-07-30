@@ -171,9 +171,7 @@ pub fn cached_entitlement_payload() -> Option<EntitlementSnapshot> {
 
 pub fn trusted_config() -> Option<EffectiveManagedConfig> {
     let cache = load_cache();
-    let Some(signed) = cache.config else {
-        return None;
-    };
+    let signed = cache.config?;
     if !verify_config(&signed) {
         return None;
     }

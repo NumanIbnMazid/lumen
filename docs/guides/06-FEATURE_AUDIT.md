@@ -106,7 +106,8 @@ For each dimension, walk the in-scope files (and adjacent code they touch) and s
 - Naming: does the name match what the thing actually does? Misleading names are bugs.
 
 **Standards & conventions**
-- Project conventions (`CLAUDE.md`, `docs/01-NAMING.md`, `docs/guides/02-ENGINEERING_BEST_PRACTICES.md`, `.cursor/rules/lumen-theming.mdc`, lint configs).
+- Project conventions (`AGENTS.md`, `.rules/README.md`,
+  `.rules/PROCESS.md`, `.rules/lumen-theming.mdc`, lint configs).
 - Language idioms: Rust (`?` over `unwrap`, `#[must_use]`, lifetimes); TS (`unknown` over `any`, discriminated unions, exhaustive `switch`); SQL (explicit column lists, parameterized queries).
 - Formatting/lint warnings.
 

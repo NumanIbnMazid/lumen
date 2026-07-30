@@ -4,7 +4,7 @@
 **Priority:** P0
 **Area:** Cloud control plane / local developer stack
 **Owner:** Desktop + API
-
+**Issue:** #142
 ## Problem
 
 `pnpm dev:cloud` loads the root environment and starts the managed API, but it

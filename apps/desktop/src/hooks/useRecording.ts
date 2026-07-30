@@ -20,7 +20,22 @@ interface RecordingState {
   error: string | null;
   systemAudioActive: boolean;
   systemAudioWarning: string | null;
+  /**
+   * Why live captions are not running, in the user's words. Set by the backend
+   * (`live-captions-blocked`, terminal `live-captions-kickoff-state`, or the
+   * `get_live_captions_block` reconcile) and cleared only by the backend.
+   *
+   * LUM-0174: this used to be cleared by `dismissLiveCaptionsWarning`, which was
+   * wired to a `✕` labelled "Dismiss plan notice". Because it is the *only*
+   * in-session record that captures were refused, that press did not hide a
+   * banner — it deleted the fact, and Pulse went straight back to promising
+   * "Captions appear after a few seconds of speech" for the rest of the meeting.
+   * Hiding the banner is now `liveCaptionsWarningDismissed`; the reason itself
+   * is not the user's to delete.
+   */
   liveCaptionsWarning: string | null;
+  /** The user hid the verbose banner. Never hides the capture-status region. */
+  liveCaptionsWarningDismissed: boolean;
   transcriptionBackend: string | null;
 }
 
@@ -74,6 +89,7 @@ const INITIAL_STATE: RecordingState = {
   systemAudioActive: false,
   systemAudioWarning: null,
   liveCaptionsWarning: null,
+  liveCaptionsWarningDismissed: false,
   transcriptionBackend: null,
 };
 
@@ -95,6 +111,7 @@ function projectStable(s: RecordingState): StableState {
     systemAudioActive: s.systemAudioActive,
     systemAudioWarning: s.systemAudioWarning,
     liveCaptionsWarning: s.liveCaptionsWarning,
+    liveCaptionsWarningDismissed: s.liveCaptionsWarningDismissed,
     transcriptionBackend: s.transcriptionBackend,
   };
 }
@@ -108,6 +125,7 @@ function stableEquals(a: StableState, b: StableState): boolean {
     a.systemAudioActive === b.systemAudioActive &&
     a.systemAudioWarning === b.systemAudioWarning &&
     a.liveCaptionsWarning === b.liveCaptionsWarning &&
+    a.liveCaptionsWarningDismissed === b.liveCaptionsWarningDismissed &&
     a.transcriptionBackend === b.transcriptionBackend
   );
 }
@@ -143,6 +161,7 @@ let explicitPauseResumeUntil = 0;
 let unlistenHeartbeat: UnlistenFn | null = null;
 let unlistenTranscriptError: UnlistenFn | null = null;
 let unlistenLiveCaptionsBlocked: UnlistenFn | null = null;
+let unlistenLiveCaptionsKickoff: UnlistenFn | null = null;
 let unlistenRecordingStopped: UnlistenFn | null = null;
 let unlistenRecordingFinalized: UnlistenFn | null = null;
 let unlistenRecordingFinalizeFailed: UnlistenFn | null = null;
@@ -226,6 +245,7 @@ function armStopWatchdog(): void {
                 systemAudioActive: false,
                 systemAudioWarning: null,
                 liveCaptionsWarning: null,
+                liveCaptionsWarningDismissed: false,
                 transcriptionBackend: null,
               }
             : s
@@ -240,19 +260,78 @@ function quotaWarningMessage(reason: unknown, fallback?: string): string {
   }
   const described = describeQuotaBlockedError(fallback ?? reason);
   if (described) return described.userMessage;
+  // Not a plan block at all. Rust also uses `live-captions-blocked` to report a
+  // kick-off that failed for other reasons (LUM-0174), and its sentence is
+  // already written for the user — falling through to the plan copy here would
+  // blame billing for a network fault.
+  if (typeof fallback === 'string' && fallback.trim().length > 0) return fallback.trim();
   return userMessageForQuotaReason(null);
 }
 
+/**
+ * A backend sentence that is already user-ready, unless it is a raw
+ * `quota_blocked:{…}` envelope — in which case it becomes the plan copy.
+ *
+ * Deliberately *not* `quotaWarningMessage`: that one falls back to the generic
+ * plan sentence for anything it cannot parse, which would replace an accurate
+ * message ("another recording is still active") with a false one about billing.
+ */
+function backendMessageForUser(message: string): string {
+  return describeQuotaBlockedError(message)?.userMessage ?? message;
+}
+
 function setLiveCaptionsBlocked(payload: {
-  meetingId?: string;
-  reason?: string;
-  message?: string;
+  meetingId?: string | undefined;
+  reason?: string | null | undefined;
+  message?: string | undefined;
 }): void {
   const s = currentState;
   if (payload.meetingId && s.meetingId && payload.meetingId !== s.meetingId) return;
   setState((cur) => ({
     ...cur,
     liveCaptionsWarning: quotaWarningMessage(payload.reason, payload.message),
+    // A fresh refusal is a new fact — re-raise the banner even if an earlier one
+    // was hidden.
+    liveCaptionsWarningDismissed: false,
+  }));
+}
+
+/// LUM-0144/kickoff-retry: the backend announces that a kick-off is waiting on a
+/// previous session's drain instead of returning silently.
+///
+/// LUM-0174 changed what happens to the *terminal* statuses. This used to be
+/// `status === 'waiting' ? message : null`, i.e. every non-waiting status wiped the
+/// warning. Rust emits four terminal messages here — `another_session_active`,
+/// `recording_no_longer_active`, `previous_session_never_released`, `kickoff_error`
+/// (`ipc/transcription.rs`) — each already written for a user to read, and
+/// `PendingDecision::Refuse` emits its one unconditionally rather than only after a
+/// `waiting`. The frontend received every one of them and threw it away. Only
+/// `started` means captions are genuinely coming; that is the single status that
+/// clears the notice.
+function setLiveCaptionsKickoffState(payload: {
+  meetingId?: string;
+  status?: string;
+  message?: string;
+}): void {
+  const s = currentState;
+  if (payload.meetingId && s.meetingId && payload.meetingId !== s.meetingId) return;
+  if (payload.status === 'started') {
+    setState((cur) => ({
+      ...cur,
+      liveCaptionsWarning: null,
+      liveCaptionsWarningDismissed: false,
+    }));
+    return;
+  }
+  const message = payload.message?.trim();
+  if (!message) return;
+  setState((cur) => ({
+    ...cur,
+    // `failed` carries the raw kick-off error, which may be a `quota_blocked:{…}`
+    // envelope. Route it through the same humaniser the banner uses so a JSON
+    // blob can never reach the surface.
+    liveCaptionsWarning: backendMessageForUser(message),
+    liveCaptionsWarningDismissed: false,
   }));
 }
 
@@ -280,9 +359,37 @@ async function startLiveCaptions(
   }
 }
 
+/** Meeting whose refusal state has already been pulled from Rust, so the
+ *  reconcile below runs once per session rather than once per poll tick. */
+let reconciledBlockMeetingId: string | null = null;
+
+/**
+ * Ask Rust why live captions are not running (LUM-0174).
+ *
+ * Tauri does not replay events to a listener that registers later, and this
+ * store lives per-webview. A Pulse window that reloaded, or one built by
+ * `open_pulse_window`'s cold-start fallback *after* `start_recording` already
+ * spawned and failed the kick-off, would never see `live-captions-blocked` and
+ * would sit on "Captions appear after a few seconds of speech" for the whole
+ * meeting. The event stays the fast path; this is the one that cannot be missed.
+ */
+function reconcileLiveCaptionsBlock(meetingId: string): void {
+  if (reconciledBlockMeetingId === meetingId) return;
+  reconciledBlockMeetingId = meetingId;
+  void invoke<{ meetingId: string; reason: string | null; message: string } | null>(
+    'get_live_captions_block'
+  )
+    .then((block) => {
+      if (!block || block.meetingId !== currentState.meetingId) return;
+      setLiveCaptionsBlocked(block);
+    })
+    .catch(() => {});
+}
+
 function startGlobalListeners(): void {
   const generation = ++listenersGeneration;
   clearStopTransitionTimer();
+  reconciledBlockMeetingId = null;
   // Snapshot the active meeting on every (re)start so that page reloads /
   // hot-reload of the JS bundle re-attach to an in-flight Rust recording.
   void invoke<boolean>('is_recording_active')
@@ -294,6 +401,7 @@ function startGlobalListeners(): void {
       if (!id) return;
       lastHeartbeatMs = Date.now();
       setState((s) => (s.status === 'idle' ? { ...s, status: 'recording', meetingId: id } : s));
+      reconcileLiveCaptionsBlock(id);
     })
     .catch(() => {});
 
@@ -384,6 +492,19 @@ function startGlobalListeners(): void {
     unlistenLiveCaptionsBlocked = fn;
   });
 
+  void listen<{ meetingId?: string; status?: string; message?: string }>(
+    'live-captions-kickoff-state',
+    ({ payload }) => {
+      setLiveCaptionsKickoffState(payload);
+    }
+  ).then((fn) => {
+    if (generation !== listenersGeneration) {
+      fn();
+      return;
+    }
+    unlistenLiveCaptionsKickoff = fn;
+  });
+
   void listen<string>('recording-stopped', ({ payload }) => {
     const s = currentState;
     if (s.meetingId && payload && s.meetingId !== payload) return;
@@ -401,6 +522,7 @@ function startGlobalListeners(): void {
       systemAudioActive: false,
       systemAudioWarning: null,
       liveCaptionsWarning: null,
+      liveCaptionsWarningDismissed: false,
       transcriptionBackend: null,
     }));
   }).then((fn) => {
@@ -499,6 +621,7 @@ function startGlobalListeners(): void {
               ? { ...cur, status: 'recording', meetingId: id }
               : cur
           );
+          reconcileLiveCaptionsBlock(id);
         })
         .catch(() => {});
       return;
@@ -517,6 +640,7 @@ function startGlobalListeners(): void {
               systemAudioActive: false,
               systemAudioWarning: null,
               liveCaptionsWarning: null,
+              liveCaptionsWarningDismissed: false,
               transcriptionBackend: null,
             };
           });
@@ -527,6 +651,7 @@ function startGlobalListeners(): void {
       .then((id) => {
         if (!id) return;
         setState((cur) => (cur.meetingId === id ? cur : { ...cur, meetingId: id }));
+        reconcileLiveCaptionsBlock(id);
       })
       .catch(() => {});
   }, 1200);
@@ -542,6 +667,8 @@ function stopGlobalListeners(): void {
   unlistenTranscriptError = null;
   unlistenLiveCaptionsBlocked?.();
   unlistenLiveCaptionsBlocked = null;
+  unlistenLiveCaptionsKickoff?.();
+  unlistenLiveCaptionsKickoff = null;
   unlistenRecordingStopped?.();
   unlistenRecordingStopped = null;
   unlistenRecordingFinalized?.();
@@ -709,8 +836,15 @@ const dismissSystemAudioWarning = (): void => {
   setState((s) => ({ ...s, systemAudioWarning: null }));
 };
 
+/**
+ * Hide the verbose plan banner. It does **not** clear `liveCaptionsWarning`:
+ * the capture-status region and the Pulse caption panel keep reporting the
+ * refusal for the rest of the session (LUM-0174).
+ */
 const dismissLiveCaptionsWarning = (): void => {
-  setState((s) => ({ ...s, liveCaptionsWarning: null }));
+  setState((s) =>
+    s.liveCaptionsWarningDismissed ? s : { ...s, liveCaptionsWarningDismissed: true }
+  );
 };
 
 const dismissError = (): void => {

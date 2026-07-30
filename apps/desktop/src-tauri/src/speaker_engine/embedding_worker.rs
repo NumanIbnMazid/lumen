@@ -39,8 +39,8 @@ pub struct AcousticEngineStatus {
     pub extract_misses: AtomicU64,
     /// Lag (ms) between the tap's stream position and the vendor's most recent
     /// finalized segment end — i.e. how far behind the live captions are
-    /// (LUM-0090). Small + stable on the direct path (Speechmatics); a spike
-    /// toward multi-second is the 8-9s Soniox latency the owner reported.
+    /// (LUM-0090). Small + stable on a healthy direct path; multi-second spikes
+    /// indicate that captions have fallen materially behind capture.
     pub last_stream_lag_ms: AtomicI64,
     /// Worst lag seen this session. When this climbs and STAYS high (rather
     /// than a transient spike that recovers), it is the relay-hop clock desync
@@ -94,8 +94,8 @@ pub struct AcousticDiagnostics {
     /// attached. Compare to `last_stream_lag_ms` to localize the hop (upstream
     /// vendor/relay vs on-device backlog).
     pub last_arrival_lag_ms: i64,
-    /// Worst arrival lag this session (ms). A climbing-then-plateaued max is the
-    /// vendor-finalization deficit the owner reported. `-1` until first final.
+    /// Worst arrival lag this session (ms). A climbing-then-plateaued max is a
+    /// vendor-finalization deficit. `-1` until first final.
     pub max_arrival_lag_ms: i64,
     /// Enrolled voice-library profiles loaded into the engine at session start.
     pub voices_loaded: usize,
@@ -400,6 +400,59 @@ impl EmbeddingJobSender {
             }
         }
     }
+}
+
+/// Holds the receiving end of a test job channel and reports what the live
+/// buffer actually enqueued.
+#[cfg(test)]
+pub(crate) struct CapturedJobs {
+    rx: Receiver<EmbeddingWorkerMessage>,
+    // Kept alive so `EmbeddingJobSender::prioritize_tail` sees a connected
+    // channel rather than a disconnect that reads as "worker gone".
+    _priority_rx: Receiver<PriorityEmbeddingWorkerMessage>,
+}
+
+#[cfg(test)]
+impl CapturedJobs {
+    /// Every `TurnJob` accepted so far, oldest first. Drain barriers are
+    /// ignored — they are bookkeeping, not scheduled acoustic work.
+    pub(crate) fn drain(&self) -> Vec<TurnJob> {
+        let mut jobs = Vec::new();
+        while let Ok(message) = self.rx.try_recv() {
+            if let EmbeddingWorkerMessage::Job(job) = message {
+                jobs.push(job);
+            }
+        }
+        jobs
+    }
+}
+
+/// A job sender with no worker behind it, for tests that need to count the
+/// acoustic work a session schedules rather than perform it.
+///
+/// The queue is deliberately far deeper than `JOB_QUEUE_CAP` (64), because
+/// `enqueue` is `try_send` and drops **silently** when full: a saturated queue
+/// makes an over-scheduling regression read as exactly the expected count, so
+/// the test would go green on the bug (LUM-0163).
+///
+/// **That hazard is real but does not bind the only current caller, and an
+/// earlier version of this comment implied it did.** Measured: the 60 s fixture
+/// in `one_minute_of_audio_schedules_exactly_the_cadence_grid_of_contexts`
+/// schedules 15 contexts, and 42 pre-fix — both under 64, and even a doubling of
+/// the fixed count is only 30. Shrinking this channel to `JOB_QUEUE_CAP` and
+/// re-running that test leaves it **green**, so the extra depth buys nothing
+/// today. Saturation starts at 64 contexts = **256 s** of audio at the 4 s
+/// cadence, so the depth is here for fixtures longer than that, which is the
+/// realistic direction for this test to grow.
+#[cfg(test)]
+pub(crate) fn test_job_channel() -> (EmbeddingJobSender, CapturedJobs) {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<EmbeddingWorkerMessage>(JOB_QUEUE_CAP * 64);
+    let (priority_tx, _priority_rx) =
+        std::sync::mpsc::sync_channel::<PriorityEmbeddingWorkerMessage>(1);
+    (
+        EmbeddingJobSender { tx, priority_tx },
+        CapturedJobs { rx, _priority_rx },
+    )
 }
 
 /// Spawn the embedding worker for one recording session. Returns the job
@@ -990,9 +1043,8 @@ mod worker_tests {
 
     #[test]
     fn arrival_lag_tracks_a_growing_vendor_finalization_deficit() {
-        // Reconstructs the owner's log: the audio tap stream clock advances
-        // ~1.0x real time while vendor-final end timestamps advance only a
-        // fraction, so the deficit climbs then plateaus (~42s).
+        // Reconstruct a synthetic lag trace: the audio clock advances faster
+        // than vendor-final timestamps, so the deficit climbs then plateaus.
         let st = AcousticEngineStatus::default();
         assert_eq!(st.record_arrival_lag(1_000, 800), 200);
         assert_eq!(st.record_arrival_lag(20_000, 16_000), 4_000);

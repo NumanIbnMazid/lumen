@@ -19,6 +19,8 @@ export interface LiveTranscriptPartialTailProps {
   color: (speakerId: string | null) => SpeakerChrome;
   formatTime: (ms: number) => string;
   speakerMetaTitle: (speakerId: string | null) => string;
+  /** Non-colour marker for a still-unnamed live speaker (LUM-0134). */
+  voiceTag?: (speakerId: string | null) => string | null;
   /** Busts row memo when assigned speaker names change (stable-callback Pulse path). */
   speakerLabelsRevision?: string;
   speakerCorrection?: TranscriptSpeakerCorrectionUi;
@@ -41,6 +43,7 @@ function LiveTranscriptPartialTailInner({
   color,
   formatTime,
   speakerMetaTitle,
+  voiceTag,
   speakerLabelsRevision,
   speakerCorrection,
 }: LiveTranscriptPartialTailProps) {
@@ -120,6 +123,7 @@ function LiveTranscriptPartialTailInner({
         sentence={sentence}
         speakerName={speakerName(speakerId)}
         color={color(speakerId)}
+        voiceTag={voiceTag?.(speakerId) ?? null}
         displayMs={displayMs}
         formatTime={formatTime}
         isLatest

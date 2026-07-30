@@ -6,6 +6,7 @@
 **Owner:** Unassigned
 **Created:** 2026-07-09
 **Updated:** 2026-07-09
+**Issue:** #103
 **Related:** LUM-0055 (acoustic speaker engine), LUM-0056 (quality scorer + DER bakeoff — validation gate)
 
 ## Problem

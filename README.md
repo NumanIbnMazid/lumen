@@ -50,7 +50,7 @@ Standard UI terms:
 
 | Tool | Version | Purpose |
 |------|---------|---------|
-| [Rust](https://rustup.rs) | stable (≥ 1.78) | Tauri / native backend |
+| [Rust](https://rustup.rs) | stable (≥ 1.82) | Tauri / native backend |
 | [Node.js](https://nodejs.org) | ≥ 20 | Frontend build |
 | [pnpm](https://pnpm.io) | ≥ 9 | Monorepo package manager |
 

@@ -6,6 +6,7 @@
 **Owner:** Unassigned  
 **Created:** 2026-07-05  
 **Updated:** 2026-07-05  
+**Issue:** #87
 **Related:** docs/project/redesign/competitive-feature-matrix.md; LUM-0031; LUM-0034
 
 ## Problem

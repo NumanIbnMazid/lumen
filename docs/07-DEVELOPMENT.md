@@ -12,7 +12,7 @@
 |---|---|---|
 | Node.js | ≥ 20 LTS | Frontend build |
 | pnpm | ≥ 9 | Monorepo package manager |
-| Rust | ≥ 1.78 stable | Tauri backend |
+| Rust | ≥ 1.82 stable | Tauri backend |
 | Python | 3.11.x exactly | Sidecar (3.12 has torch ABI quirks at writing) |
 | uv | latest | Fast Python resolver |
 | Tauri CLI | 2.x | `cargo install tauri-cli --version "^2.0.0"` |

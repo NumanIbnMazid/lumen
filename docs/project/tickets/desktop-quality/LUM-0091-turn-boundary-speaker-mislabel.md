@@ -5,6 +5,7 @@
 **Priority:** P1
 **Owner:** Unassigned
 **Created:** 2026-07-12
+**Issue:** #130
 **Related:** LUM-0068 (pyannote segmentation), LUM-0069 (fork over-split hysteresis), LUM-0070
 (consolidation/heal), LUM-0088 (live harness), `speaker_engine/segmentation.rs`,
 `speaker_engine/embedding_worker.rs`, `live_transcript_buffer.rs`
@@ -17,7 +18,7 @@ lag/latency in the turn-boundary detection, and the transcript is briefly wrong 
 
 ## Fresh owner-session reproduction — 2026-07-14
 
-The 11m42s Speechmatics session `cf5d3938-61da-4351-9c04-d47823f1cfed` confirms a second,
+The 11m42s Speechmatics session `<isolated-run-id>` confirms a second,
 independent boundary defect in local-first mode. `attribute_segments_to_local_speakers_in_range`
 accepted the first overlapping acoustic window and then skipped every already-attributed row.
 Consequently, later rolling windows with stronger boundary evidence could not correct the first

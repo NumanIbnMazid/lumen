@@ -15,21 +15,216 @@ use std::{
     time::Duration,
 };
 
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::db::{now_ms, SpeakerRow, TranscriptSegmentRow};
+use crate::db::{now_ms, SpeakerRow, TranscriptLexicalEvidenceJson, TranscriptSegmentRow};
 use crate::speaker_engine::turn_audio::TurnAudioTap;
 use crate::speaker_engine::{
     MergeEffect, PrintsOutcome, RecognitionOutcome, RecognitionSource, SpeakerEngine,
 };
 
 const MAX_SEGMENTS_IN_MEMORY: usize = 50_000;
+const MAX_LEXICAL_EVIDENCE_UNITS_PER_SEGMENT: usize = 512;
+const MAX_LEXICAL_EVIDENCE_TEXT_CHARS: usize = 128;
 
 /// Warn threshold for the commit-time arrival-lag gauge (LUM-0090). Matches the
 /// embedding worker's 2 s caption-lag warn floor so both hops report on the same
 /// scale: if arrival-lag warns but the worker stays quiet, the delay is upstream
 /// (vendor/relay/uplink); if both warn together, the engine adds backlog on top.
 const ARRIVAL_LAG_WARN_MS: i64 = 2_000;
+const MAX_STREAM_DEGRADATION_SIGNALS: usize = 16;
+
+/// Provider-neutral stream coverage evidence. These fields describe whether
+/// audio reached a terminal transcript boundary; they are not ASR accuracy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct TranscriptStreamEvidence {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_audio_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_final_audio_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_total_audio_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub dropped_audio_ms: i64,
+    pub completion_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_barrier: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degradation_signals: Vec<String>,
+    /// LUM-0090 link 2 — deepest captured-but-not-yet-sent uplink backlog seen
+    /// this session. `sent_audio_ms` is the *drain* clock, so this is the only
+    /// field that reveals audio the user spoke which never reached the vendor
+    /// in time. Absent means no uplink reported one (older client, batch path,
+    /// or a route with no ring) — which is not the same as zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uplink_backlog_peak_ms: Option<i64>,
+    /// LUM-0090 links 2+3 — worst true speech-end → committed-line delay
+    /// observed this session, measured on the capture clock rather than the
+    /// drain clock. This is the number the user experiences.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_arrival_peak_ms: Option<i64>,
+    /// Wall time the uplink spent blocked inside the socket send. A large value
+    /// beside a small backlog means the vendor is applying backpressure; a small
+    /// value beside a large backlog means the consumer is not iterating.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uplink_send_blocked_ms: Option<i64>,
+    /// LUM-0090 link 2, **wire side**. Audio the vendor socket actually
+    /// accepted, counted after the flush that carried it returned Ok.
+    ///
+    /// `sent_audio_ms` above is the *tap* clock: it advances when a chunk leaves
+    /// the ring, before it is written. On its own it cannot separate the two
+    /// stall signatures — "the send loop never read from the ring" and "the send
+    /// loop read from the ring and the socket refused the bytes" — which is why
+    /// the 2026-07-28 root cause stayed unmeasured. `sent_audio_ms −
+    /// uplink_wire_audio_ms` is exactly the audio taken from the ring and not
+    /// delivered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uplink_wire_audio_ms: Option<i64>,
+    /// Raw PCM bytes accepted by the vendor socket, same accounting point.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uplink_wire_bytes: Option<i64>,
+    /// Uncensored commit-latency distribution for this session, in ms, over
+    /// **every** committed final — not only those above the 2 s warn floor.
+    ///
+    /// The log gauge is gated at `ARRIVAL_LAG_WARN_MS`, so no median could ever
+    /// be computed from it: a run whose true median is 400 ms and a run whose
+    /// true median is 1,900 ms produce byte-identical logs. These fields are the
+    /// distribution itself, persisted, so "how late were captions" stops being a
+    /// screen-sampling exercise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_arrival_p50_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_arrival_p90_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_arrival_p99_ms: Option<i64>,
+    /// Sample count behind the percentiles above. Percentiles from a handful of
+    /// finals are not a distribution; publishing `n` beside them is what stops
+    /// the next reader repeating this project's thin-sample mistakes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_arrival_samples: Option<i64>,
+    /// Median uplink share of the same samples. Beside `final_arrival_p50_ms`
+    /// this says which link owned the typical delay, not just the worst one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uplink_backlog_p50_ms: Option<i64>,
+    /// **The socket-vs-runtime discriminator** (LUM-0166). Cumulative wall time,
+    /// over send-loop iterations that had audio waiting, spent *inside* the
+    /// socket write versus runnable-but-not-scheduled.
+    ///
+    /// The two surviving candidate causes of the ~1/5-realtime uplink tap are
+    /// socket backpressure and head-of-line blocking on the shared
+    /// **current-thread** tokio runtime (`soniox.rs:158-164` builds it;
+    /// `receive_loop` is spawned onto the same one at `:416` and commits finals
+    /// synchronously). They are indistinguishable in every field above —
+    /// including the tap-vs-wire pair, which separates "never read from the
+    /// ring" from "read but not transmitted" but says nothing about *why* the
+    /// loop was not running. This pair is what separates them:
+    ///
+    /// * `stall_blocked_ms` ≫ `stall_starved_ms` ⇒ **SOCKET** backpressure;
+    /// * `stall_starved_ms` ≫ `stall_blocked_ms` ⇒ **RUNTIME** head-of-line.
+    ///
+    /// The same verdict already exists as a log line (`soniox.rs:698-714`), but
+    /// it is gated at a 2 s per-iteration threshold behind a 5 s rate limiter
+    /// and lands in a 7-file rotating log. This project has already been burned
+    /// once by reading a distribution off a log gate — the retracted
+    /// "median 5.0 s, n=6" was a property of a 2 s gate, not of the system — so
+    /// these accumulate on **every** iteration that had a backlog, ungated, and
+    /// are excluded only when the ring was empty (an idle wait is neither
+    /// blocked nor starved).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uplink_stall_blocked_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uplink_stall_starved_ms: Option<i64>,
+    /// Worst single backlogged iteration, wall ms. Peak beside the totals so one
+    /// long freeze cannot hide inside a large denominator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uplink_stall_peak_ms: Option<i64>,
+    /// Number of backlogged iterations behind the two totals. Published for the
+    /// same reason as `final_arrival_samples`: a ratio without its `n` is how
+    /// this project's thin-sample mistakes have repeatedly happened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uplink_stall_iterations: Option<i64>,
+}
+
+/// Upper bound on retained latency samples. A 37-minute meeting commits ~1,000
+/// finals, so this holds several meetings' worth; beyond it the reservoir keeps
+/// the most recent samples rather than growing without limit.
+const MAX_LATENCY_SAMPLES: usize = 20_000;
+
+/// One commit-latency observation, uncensored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommitLatencySample {
+    /// capture → committed line, i.e. uplink backlog + vendor finalization.
+    pub end_to_end_ms: i64,
+    /// The uplink share of the above, or `None` when no uplink reported one.
+    pub uplink_backlog_ms: Option<i64>,
+}
+
+/// Percentiles over the retained samples. Reported with `samples` so a thin
+/// sample can never be mistaken for a distribution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommitLatencyDistribution {
+    pub samples: usize,
+    pub p50_ms: i64,
+    pub p90_ms: i64,
+    pub p99_ms: i64,
+    pub max_ms: i64,
+    pub uplink_p50_ms: i64,
+}
+
+/// Nearest-rank percentile on an already-sorted slice. Deliberately not
+/// interpolated: these are latencies the user actually experienced, so every
+/// reported value is an observed one.
+fn nearest_rank(sorted: &[i64], percentile: f64) -> i64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let rank = (percentile * sorted.len() as f64).ceil() as usize;
+    sorted[rank.clamp(1, sorted.len()) - 1]
+}
+
+fn is_zero(value: &i64) -> bool {
+    *value == 0
+}
+
+fn push_stream_signal(signals: &mut Vec<String>, signal: &str) {
+    let signal = signal.trim();
+    if signal.is_empty() || signals.iter().any(|existing| existing == signal) {
+        return;
+    }
+    signals.push(signal.to_string());
+    signals.sort_unstable();
+    signals.truncate(MAX_STREAM_DEGRADATION_SIGNALS);
+}
+
+impl Default for TranscriptStreamEvidence {
+    fn default() -> Self {
+        Self {
+            sent_audio_ms: None,
+            provider_final_audio_ms: None,
+            provider_total_audio_ms: None,
+            dropped_audio_ms: 0,
+            completion_state: "unknown".to_string(),
+            completion_barrier: None,
+            degradation_signals: Vec::new(),
+            uplink_backlog_peak_ms: None,
+            final_arrival_peak_ms: None,
+            uplink_send_blocked_ms: None,
+            uplink_wire_audio_ms: None,
+            uplink_wire_bytes: None,
+            final_arrival_p50_ms: None,
+            final_arrival_p90_ms: None,
+            final_arrival_p99_ms: None,
+            final_arrival_samples: None,
+            uplink_backlog_p50_ms: None,
+            uplink_stall_blocked_ms: None,
+            uplink_stall_starved_ms: None,
+            uplink_stall_peak_ms: None,
+            uplink_stall_iterations: None,
+        }
+    }
+}
 
 #[derive(Clone)]
 struct LiveTranscriptSegment {
@@ -39,6 +234,8 @@ struct LiveTranscriptSegment {
     text: Arc<str>,
     language: Option<Arc<str>>,
     confidence: Option<f64>,
+    lexical_evidence: Vec<TranscriptLexicalEvidenceJson>,
+    provider_speaker_label: Option<Arc<str>>,
     speaker_id: Option<String>,
     speaker_updated_at: Option<i64>,
     speaker_update_reason: Option<String>,
@@ -48,6 +245,52 @@ struct LiveTranscriptSegment {
 /// Shortest final worth embedding acoustically — 1.2 s, matching the embedder's
 /// `MIN_EMBED_SAMPLES` (sub-second turns carry too little speaker signal).
 const MIN_EMBED_TURN_MS: i64 = 1_200;
+
+/// What acoustic work (if any) a newly committed final should trigger.
+///
+/// LUM-0163: this was previously an inline `if local_first && !audio_clock … {}
+/// else if duration >= MIN_EMBED_TURN_MS {}` chain. Putting the audio-clock
+/// guard on the *first* arm of an if/else-if chain does not suppress the final's
+/// wake-up — it falls through into the vendor arm — so every final ≥ 1.2 s was
+/// still enqueuing an off-grid context while the clock was running, which is the
+/// exact opposite of what that guard was added (in `21347f4`) to do. The rule is
+/// extracted here so it is stated once and can be asserted directly; the old
+/// regression test used a 40 ms final, which never reached the vendor arm and so
+/// could not observe the fall-through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FinalAcousticWakeup {
+    /// Nothing: the audio-clock scheduler owns context scheduling for this
+    /// session, or the turn is too short for the vendor path to embed.
+    None,
+    /// Local-first *without* the audio-clock scheduler attached (headless and
+    /// legacy callers): the final itself is the only wake-up available.
+    LocalContextAtFinalEnd,
+    /// Vendor mode: hand this specific turn to the embedder for late binding.
+    VendorTurnJob,
+}
+
+/// Decide the wake-up for one committed final. Pure so the exclusivity rule is
+/// testable without an embedding worker, an audio tap, or a live recording.
+fn final_acoustic_wakeup(
+    local_first: bool,
+    audio_clock_contexts_active: bool,
+    duration_ms: i64,
+) -> FinalAcousticWakeup {
+    if local_first {
+        // The audio clock exclusively owns local contexts once attached. A
+        // vendor final must not add an off-grid, overlapping context on top of
+        // the cadence grid, and must not phase-shift the grid either.
+        if audio_clock_contexts_active {
+            FinalAcousticWakeup::None
+        } else {
+            FinalAcousticWakeup::LocalContextAtFinalEnd
+        }
+    } else if duration_ms >= MIN_EMBED_TURN_MS {
+        FinalAcousticWakeup::VendorTurnJob
+    } else {
+        FinalAcousticWakeup::None
+    }
+}
 
 /// Recommended cadence and span between local-first acoustic contexts. The
 /// worker derives each context's trailing span from this session-frozen value,
@@ -76,13 +319,19 @@ const FINALIZE_ADJACENCY_GAP_MS: i64 = 750;
 /// turn simply because every adjacent token has zero gap.
 const FINALIZE_MAX_UNATTRIBUTED_RUN_MS: i64 = 1_200;
 
+/// A provider label may help split short local acoustic fragments only after
+/// it has independently overlapped one durable local speaker for a meaningful
+/// amount of finalized speech. A single token/acknowledgement is not an anchor.
+const MIN_PROVIDER_CORRELATION_ANCHOR_MS: i64 = 2_000;
+const MIN_PROVIDER_CORRELATION_ANCHOR_FINALS: usize = 3;
+
 /// Minimum unique attributed speech before an anonymous acoustic hypothesis
 /// with several transcript observations becomes durable.
 const MIN_CONFIRMED_LOCAL_SPEECH_MS: i64 = 5_000;
 /// Wide provider finals can give a mixed-boundary hypothesis 5–7 s of text in
-/// one or two rows. Three finals distinguish the short real Sentrana speaker
-/// from those sparse phantoms without treating word-level fragmentation alone
-/// as sufficient evidence.
+/// one or two rows. Three finals distinguish a short genuine public-fixture
+/// speaker from sparse phantoms without treating word-level fragmentation
+/// alone as sufficient evidence.
 const MIN_CONFIRMED_LOCAL_FINALS: usize = 3;
 /// A clean sustained turn can establish a participant without waiting for a
 /// provider to split it. This preserves the 15-reader × 8 s acceptance gate.
@@ -114,6 +363,7 @@ pub struct LiveTranscriptBuffer {
     meeting_id: String,
     engine: SpeakerEngine,
     segments: RwLock<VecDeque<LiveTranscriptSegment>>,
+    stream_evidence: RwLock<TranscriptStreamEvidence>,
     /// Optional handle to the acoustic embedding worker (LUM-0055). When
     /// attached, every sufficiently long final is enqueued for embedding.
     embedding_jobs: RwLock<Option<crate::speaker_engine::embedding_worker::EmbeddingJobSender>>,
@@ -149,6 +399,16 @@ pub struct LiveTranscriptBuffer {
     /// signed managed config at recording start. Freezing it avoids a dashboard
     /// edit changing evidence scheduling in the middle of a meeting.
     local_context_advance_ms: i64,
+    /// Live depth of the STT uplink ring — audio that has been captured but not
+    /// yet handed to the vendor socket (LUM-0090 link 2). Reported by whichever
+    /// send loop owns the ring. `-1` means "no uplink has reported", which must
+    /// stay distinguishable from a genuine zero backlog.
+    uplink_backlog_ms: AtomicI64,
+    /// Every commit-latency observation this session, **uncensored**. The log
+    /// gauge only fires above `ARRIVAL_LAG_WARN_MS`, so it can report a peak but
+    /// never a median; this reservoir is what makes a real distribution possible
+    /// (LUM-0090 / LUM-0157). Bounded by `MAX_LATENCY_SAMPLES`.
+    latency_samples: RwLock<VecDeque<CommitLatencySample>>,
 }
 
 impl LiveTranscriptBuffer {
@@ -175,6 +435,7 @@ impl LiveTranscriptBuffer {
             engine: SpeakerEngine::with_threshold(meeting_id.clone(), match_threshold),
             meeting_id,
             segments: RwLock::new(VecDeque::new()),
+            stream_evidence: RwLock::new(TranscriptStreamEvidence::default()),
             embedding_jobs: RwLock::new(None),
             acoustic_status: Arc::new(
                 crate::speaker_engine::embedding_worker::AcousticEngineStatus::default(),
@@ -187,6 +448,8 @@ impl LiveTranscriptBuffer {
             acoustic_finalized: AtomicBool::new(false),
             local_context_advance_ms: local_context_advance_ms
                 .clamp(MIN_LOCAL_CONTEXT_ADVANCE_MS, MAX_LOCAL_CONTEXT_ADVANCE_MS),
+            uplink_backlog_ms: AtomicI64::new(-1),
+            latency_samples: RwLock::new(VecDeque::new()),
         }
     }
 
@@ -196,6 +459,324 @@ impl LiveTranscriptBuffer {
     /// final-arrival lag (LUM-0090).
     pub fn attach_turn_tap(&self, tap: Arc<TurnAudioTap>) {
         *self.turn_tap.write().unwrap_or_else(|e| e.into_inner()) = Some(tap);
+    }
+
+    pub fn record_provider_audio_progress(&self, final_audio_ms: i64, total_audio_ms: i64) {
+        let mut evidence = self
+            .stream_evidence
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        if final_audio_ms >= 0 {
+            evidence.provider_final_audio_ms = Some(
+                evidence
+                    .provider_final_audio_ms
+                    .unwrap_or(0)
+                    .max(final_audio_ms),
+            );
+        }
+        if total_audio_ms >= 0 {
+            evidence.provider_total_audio_ms = Some(
+                evidence
+                    .provider_total_audio_ms
+                    .unwrap_or(0)
+                    .max(total_audio_ms),
+            );
+        }
+    }
+
+    /// Report the current uplink ring depth (LUM-0090 link 2). The STT send
+    /// loops call this every iteration; it is the *only* observer of the audio
+    /// that has been captured but not yet handed to the vendor.
+    ///
+    /// Why this exists: the acoustic tap is fed at drain (LUM-0063), so
+    /// `tap.stream_end_ms()` is the *sent* clock, not the capture clock. Every
+    /// gauge derived from the tap alone is therefore structurally blind to a
+    /// backlogged uplink — which is how a 155 s real delay kept reading as
+    /// "4.8–9.0 s of vendor finalization" for weeks.
+    pub fn record_uplink_backlog_ms(&self, backlog_ms: i64) {
+        let backlog_ms = backlog_ms.max(0);
+        self.uplink_backlog_ms.store(backlog_ms, Ordering::Relaxed);
+        let mut evidence = self
+            .stream_evidence
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        if evidence.uplink_backlog_peak_ms.unwrap_or(0) < backlog_ms {
+            evidence.uplink_backlog_peak_ms = Some(backlog_ms);
+        }
+    }
+
+    /// Wall time the uplink has spent blocked awaiting the vendor socket.
+    /// Monotonic; the send loop reports a running total.
+    pub fn record_uplink_send_blocked_ms(&self, blocked_ms: i64) {
+        if blocked_ms <= 0 {
+            return;
+        }
+        let mut evidence = self
+            .stream_evidence
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        if evidence.uplink_send_blocked_ms.unwrap_or(0) < blocked_ms {
+            evidence.uplink_send_blocked_ms = Some(blocked_ms);
+        }
+    }
+
+    /// Wire clock from the uplink send loop: audio (and bytes) the vendor socket
+    /// has **accepted**, as opposed to `sent_audio_ms`, which advances when a
+    /// chunk leaves the ring. Monotonic; the send loop reports running totals.
+    ///
+    /// Persisting both is the LUM-0090 B3 instrument: after a failure the pair
+    /// says whether the send loop stopped reading the ring or the socket stopped
+    /// taking bytes, without needing the (rotated) desktop log.
+    pub fn record_uplink_wire(&self, wire_audio_ms: i64, wire_bytes: i64) {
+        let mut evidence = self
+            .stream_evidence
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        if evidence.uplink_wire_audio_ms.unwrap_or(-1) < wire_audio_ms {
+            evidence.uplink_wire_audio_ms = Some(wire_audio_ms.max(0));
+        }
+        if evidence.uplink_wire_bytes.unwrap_or(-1) < wire_bytes {
+            evidence.uplink_wire_bytes = Some(wire_bytes.max(0));
+        }
+    }
+
+    /// One send-loop iteration that had audio waiting, split by cause
+    /// (LUM-0166). See `TranscriptStreamEvidence::uplink_stall_blocked_ms` for
+    /// what the pair discriminates and why it is not gated on a threshold.
+    ///
+    /// Call sites must NOT call this for an idle iteration: with an empty ring
+    /// the whole gap is a legitimate wait and would be scored as starvation,
+    /// which would bury the signal under the session's idle time.
+    pub fn record_uplink_iteration(&self, total_ms: i64, blocked_ms: i64) {
+        let total_ms = total_ms.max(0);
+        let blocked_ms = blocked_ms.clamp(0, total_ms);
+        let starved_ms = total_ms - blocked_ms;
+        let mut evidence = self
+            .stream_evidence
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        evidence.uplink_stall_blocked_ms =
+            Some(evidence.uplink_stall_blocked_ms.unwrap_or(0) + blocked_ms);
+        evidence.uplink_stall_starved_ms =
+            Some(evidence.uplink_stall_starved_ms.unwrap_or(0) + starved_ms);
+        if evidence.uplink_stall_peak_ms.unwrap_or(0) < total_ms {
+            evidence.uplink_stall_peak_ms = Some(total_ms);
+        }
+        evidence.uplink_stall_iterations = Some(evidence.uplink_stall_iterations.unwrap_or(0) + 1);
+    }
+
+    /// Uncensored percentiles over every committed final this session, or `None`
+    /// before the first commit. Nearest-rank, so every value is one a user
+    /// actually waited through.
+    pub fn commit_latency_distribution(&self) -> Option<CommitLatencyDistribution> {
+        let samples = self
+            .latency_samples
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        if samples.is_empty() {
+            return None;
+        }
+        let mut end_to_end: Vec<i64> = samples.iter().map(|s| s.end_to_end_ms).collect();
+        let mut uplink: Vec<i64> = samples.iter().filter_map(|s| s.uplink_backlog_ms).collect();
+        drop(samples);
+        end_to_end.sort_unstable();
+        uplink.sort_unstable();
+        Some(CommitLatencyDistribution {
+            samples: end_to_end.len(),
+            p50_ms: nearest_rank(&end_to_end, 0.50),
+            p90_ms: nearest_rank(&end_to_end, 0.90),
+            p99_ms: nearest_rank(&end_to_end, 0.99),
+            max_ms: *end_to_end.last().unwrap_or(&0),
+            uplink_p50_ms: nearest_rank(&uplink, 0.50),
+        })
+    }
+
+    /// Current uplink backlog in ms, or `None` when no uplink has reported one
+    /// (test buffers, batch paths). Never guessed.
+    pub fn uplink_backlog_ms(&self) -> Option<i64> {
+        match self.uplink_backlog_ms.load(Ordering::Relaxed) {
+            value if value < 0 => None,
+            value => Some(value),
+        }
+    }
+
+    /// Number of finalized transcript lines committed so far. A session that
+    /// stops with zero here is *dead*, not merely delayed, and must say so.
+    pub fn committed_line_count(&self) -> usize {
+        self.segments
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    pub fn record_dropped_audio(&self, dropped_audio_ms: i64, signal: &str) {
+        if dropped_audio_ms <= 0 {
+            return;
+        }
+        let mut evidence = self
+            .stream_evidence
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        // ACCUMULATE, do not `max`. This is "how much audio was lost", not "the
+        // largest single loss" — a meeting that sheds 2 s twenty times lost 40 s,
+        // and `max` reported 2 s. Decision 0001 deliberately trades losslessness
+        // for liveness and names this number as the thing that must stay
+        // observable, so under-reporting it hollows out the decision. Every
+        // historical `dropped_audio_ms` in a persisted transcript document is a
+        // lower bound of unknown tightness for this reason.
+        evidence.dropped_audio_ms = evidence.dropped_audio_ms.saturating_add(dropped_audio_ms);
+        evidence.completion_state = "incomplete".to_string();
+        push_stream_signal(&mut evidence.degradation_signals, signal);
+    }
+
+    pub fn note_stream_degradation(&self, signal: &str) {
+        let mut evidence = self
+            .stream_evidence
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        push_stream_signal(&mut evidence.degradation_signals, signal);
+    }
+
+    pub fn mark_stream_incomplete(&self, signal: &str) {
+        let mut evidence = self
+            .stream_evidence
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        if evidence.completion_state != "complete" {
+            evidence.completion_state = "incomplete".to_string();
+        }
+        push_stream_signal(&mut evidence.degradation_signals, signal);
+    }
+
+    pub fn mark_stream_complete(&self, barrier: &str) {
+        let mut evidence = self
+            .stream_evidence
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        evidence.completion_barrier = Some(barrier.to_string());
+        if evidence.dropped_audio_ms == 0 {
+            evidence.completion_state = "complete".to_string();
+        }
+    }
+
+    /// Decompose the speech-end → committed-line delay at the commit seam and
+    /// record the peak (LUM-0090). This is the vendor-agnostic seam — direct
+    /// Speechmatics, direct Soniox, ElevenLabs and the managed relay all land
+    /// here — so one implementation instruments every route.
+    ///
+    /// Two links are separable here, on one shared audio clock:
+    ///
+    /// * **link 2, capture → wire** = the uplink ring depth. Audio the user has
+    ///   already spoken that has not reached the vendor at all.
+    /// * **link 3, wire → vendor final** = `sent_clock − final.end_ms`. The
+    ///   vendor's own finalization window plus any relay round trip.
+    ///
+    /// Their sum is what the user actually waits for. Reporting only link 3 —
+    /// which is all this buffer could see before — makes a starved uplink
+    /// indistinguishable from a slow vendor, and reads far too low.
+    fn record_commit_latency_chain(&self, end_ms: i64) {
+        let Some(tap) = self
+            .turn_tap
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .cloned()
+        else {
+            return;
+        };
+        let sent_ms = tap.stream_end_ms();
+        // Preserved verbatim so the diagnostics pill and the embedding worker's
+        // caption-lag gauge stay on the same scale as before.
+        let vendor_lag_ms = self.acoustic_status.record_arrival_lag(sent_ms, end_ms);
+        let uplink_backlog_ms = self.uplink_backlog_ms();
+        let end_to_end_ms = vendor_lag_ms.saturating_add(uplink_backlog_ms.unwrap_or(0));
+
+        if end_to_end_ms > 0 {
+            let mut evidence = self
+                .stream_evidence
+                .write()
+                .unwrap_or_else(|error| error.into_inner());
+            if evidence.final_arrival_peak_ms.unwrap_or(0) < end_to_end_ms {
+                evidence.final_arrival_peak_ms = Some(end_to_end_ms);
+            }
+        }
+
+        // Record EVERY observation, not only the ones loud enough to log. The
+        // warn gate below censors the record at 2 s, which is why no median has
+        // ever been computable for this ticket from shipped instrumentation.
+        {
+            let mut samples = self
+                .latency_samples
+                .write()
+                .unwrap_or_else(|error| error.into_inner());
+            samples.push_back(CommitLatencySample {
+                end_to_end_ms,
+                uplink_backlog_ms,
+            });
+            while samples.len() > MAX_LATENCY_SAMPLES {
+                samples.pop_front();
+            }
+        }
+
+        if end_to_end_ms < ARRIVAL_LAG_WARN_MS {
+            return;
+        }
+        match uplink_backlog_ms {
+            // Only the sum is attributable to one link or the other, so name the
+            // dominant one explicitly rather than leaving the reader to guess.
+            Some(backlog_ms) => {
+                let dominant = if backlog_ms > vendor_lag_ms {
+                    "UPLINK (captured audio has not reached the vendor)"
+                } else {
+                    "VENDOR (audio delivered; finalization is behind)"
+                };
+                log::warn!(
+                    "[live-final] end-to-end {:.1}s = uplink {:.1}s + vendor {:.1}s \
+                     (capture {}ms / sent {}ms / final {}ms) — dominant link: {dominant}",
+                    end_to_end_ms as f64 / 1000.0,
+                    backlog_ms as f64 / 1000.0,
+                    vendor_lag_ms as f64 / 1000.0,
+                    sent_ms.saturating_add(backlog_ms),
+                    sent_ms,
+                    end_ms,
+                );
+            }
+            // No uplink reported a backlog: say so instead of implying zero.
+            None => log::warn!(
+                "[live-final] vendor lag {:.1}s (sent {}ms vs final {}ms); \
+                 uplink backlog unreported, so this is a LOWER BOUND on the delay the user saw",
+                vendor_lag_ms as f64 / 1000.0,
+                sent_ms,
+                end_ms,
+            ),
+        }
+    }
+
+    pub fn stream_evidence_snapshot(&self) -> TranscriptStreamEvidence {
+        let mut evidence = self
+            .stream_evidence
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if let Some(tap) = self
+            .turn_tap
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+        {
+            evidence.sent_audio_ms = Some(tap.stream_end_ms().max(0));
+        }
+        // Fold the uncensored distribution into the durable evidence. Without
+        // this the samples die with the process and "what was the median caption
+        // lag" stays answerable only by screen-sampling a live run.
+        if let Some(distribution) = self.commit_latency_distribution() {
+            evidence.final_arrival_p50_ms = Some(distribution.p50_ms);
+            evidence.final_arrival_p90_ms = Some(distribution.p90_ms);
+            evidence.final_arrival_p99_ms = Some(distribution.p99_ms);
+            evidence.final_arrival_samples = Some(distribution.samples as i64);
+            evidence.uplink_backlog_p50_ms = Some(distribution.uplink_p50_ms);
+        }
+        evidence
     }
 
     /// Enable/disable local-first attribution (LUM-0073a2), resolved once at
@@ -247,11 +828,35 @@ impl LiveTranscriptBuffer {
         Some(cluster_id)
     }
 
+    /// LUM-0103/LUM-0133 diagnostic gate. Attribution failures are invisible after
+    /// the fact: a transcript row with no speaker looks identical whether the
+    /// embedder produced no acoustic window for that time, or produced one owned
+    /// by someone else. Logging every recorded span and every lookup miss makes
+    /// the local timeline reconstructable from a replay log.
+    ///
+    /// Debug builds only, opt-in via `LUMEN_DEBUG_SPEAKER_TIMELINE=1`, and read
+    /// once — this sits on the per-word attribution path, so it must not do an
+    /// env lookup per call. Emits at `info` because the desktop log plugin pins
+    /// its global filter to `Info`, so `debug!` never reaches a sink.
+    fn speaker_timeline_debug() -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            cfg!(debug_assertions)
+                && std::env::var("LUMEN_DEBUG_SPEAKER_TIMELINE").as_deref() == Ok("1")
+        })
+    }
+
     /// Record one locally-derived single-speaker segment (LUM-0073a1). Called by
     /// the embedding worker for each embedded sub-turn; no-op for empty spans.
     pub fn record_local_speaker_segment(&self, start_ms: i64, end_ms: i64, cluster_id: String) {
         if end_ms <= start_ms || cluster_id.is_empty() {
             return;
+        }
+        if Self::speaker_timeline_debug() {
+            log::info!(
+                "[speaker-timeline] record span={start_ms}..{end_ms} ({}ms) cluster={cluster_id}",
+                end_ms - start_ms
+            );
         }
         let mut t = self
             .local_timeline
@@ -279,7 +884,21 @@ impl LiveTranscriptBuffer {
             .local_timeline
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        Self::local_speaker_evidence(t.iter(), start_ms, end_ms).map(|(id, _)| id)
+        let resolved = Self::local_speaker_evidence(t.iter(), start_ms, end_ms).map(|(id, _)| id);
+        // A miss is the interesting case: it is the difference between "the
+        // embedder produced nothing here" and "it produced a window owned by
+        // someone else". Report the timeline's own extent so a replay log shows
+        // which it was.
+        if resolved.is_none() && Self::speaker_timeline_debug() {
+            log::info!(
+                "[speaker-timeline] miss query={start_ms}..{end_ms} timeline_len={} extent={:?}",
+                t.len(),
+                t.front()
+                    .zip(t.back())
+                    .map(|(first, last)| (first.start_ms, last.end_ms))
+            );
+        }
+        resolved
     }
 
     /// Find the strongest single overlapping observation, preferring recency
@@ -287,6 +906,23 @@ impl LiveTranscriptBuffer {
     /// Counting observations is used only as rewrite hysteresis; summing their
     /// overlap would let a long-running speaker's many old windows drown out a
     /// brief real speaker (caught by the labelled `fuzfh` native replay).
+    ///
+    /// **On the tie-break (LUM-0163).** `overlap >= *amount` means the *latest
+    /// recorded* entry wins an equal-coverage tie. That is only defensible when
+    /// contexts are scheduled in time order and do not overlap, which the audio
+    /// clock guarantees: consecutive ends are exactly one cadence apart and each
+    /// context spans `[end − cadence, end]`. Before LUM-0163 every vendor final
+    /// ≥ `MIN_EMBED_TURN_MS` also added an off-grid context, so ties were common
+    /// and "latest recorded" meant *whichever async embedding
+    /// job happened to finish last*, which is not a choice at all.
+    ///
+    /// One deliberate overlap survives: the stop-time tail
+    /// (`drain_embedding_pipeline`) enqueues a context at the audio end without
+    /// going through `claim_local_context_end`, so it can overlap the last grid
+    /// context. It is applied through the priority queue during stop, after the
+    /// FIFO grid work, so it is the newest entry and wins the tie — the freshest
+    /// acoustic evidence for the final turn, which is the point of scheduling
+    /// it. That is one context per session, at a known position, not a race.
     fn local_speaker_evidence<'a>(
         timeline: impl Iterator<Item = &'a LocalSpeakerSegment>,
         start_ms: i64,
@@ -304,6 +940,38 @@ impl LiveTranscriptBuffer {
             }
         }
         best.map(|(_, id)| (id.to_string(), observations.get(id).copied().unwrap_or(0)))
+    }
+
+    /// Stop-time repair is stricter than the live max-overlap lookup: every
+    /// overlapping acoustic observation must agree on one cluster, and that
+    /// cluster must cover at least half of the text-final span. Otherwise the
+    /// row is a real turn boundary and remains explicitly unknown.
+    fn unambiguous_local_speaker_at<'a>(
+        timeline: impl Iterator<Item = &'a LocalSpeakerSegment>,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Option<String> {
+        let duration_ms = end_ms.saturating_sub(start_ms);
+        if duration_ms <= 0 {
+            return None;
+        }
+        let mut candidate: Option<&str> = None;
+        let mut max_overlap_ms = 0i64;
+        for segment in timeline {
+            let overlap_ms = (end_ms.min(segment.end_ms) - start_ms.max(segment.start_ms)).max(0);
+            if overlap_ms == 0 {
+                continue;
+            }
+            if candidate.is_some_and(|speaker| speaker != segment.cluster_id) {
+                return None;
+            }
+            candidate = Some(segment.cluster_id.as_str());
+            max_overlap_ms = max_overlap_ms.max(overlap_ms);
+        }
+        if max_overlap_ms.saturating_mul(2) < duration_ms {
+            return None;
+        }
+        candidate.map(ToString::to_string)
     }
 
     /// Shared acoustic-engine status handle for the embedding worker (LUM-0073c).
@@ -428,6 +1096,7 @@ impl LiveTranscriptBuffer {
     /// diarization label (native or enrollment wire label) through the
     /// engine; returns the snapshot row plus whether a new speaker cluster
     /// was created.
+    #[allow(dead_code)]
     pub fn push_final_segment(
         &self,
         start_ms: i64,
@@ -437,34 +1106,50 @@ impl LiveTranscriptBuffer {
         confidence: Option<f64>,
         speaker_label: Option<&str>,
     ) -> (TranscriptSegmentRow, bool) {
+        self.push_final_segment_with_lexical_evidence(
+            start_ms,
+            end_ms,
+            text,
+            language,
+            confidence,
+            speaker_label,
+            Vec::new(),
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the buffer boundary mirrors the complete final transcript-segment schema"
+    )]
+    pub fn push_final_segment_with_lexical_evidence(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        text: String,
+        language: Option<String>,
+        confidence: Option<f64>,
+        speaker_label: Option<&str>,
+        lexical_evidence: Vec<TranscriptLexicalEvidenceJson>,
+    ) -> (TranscriptSegmentRow, bool) {
         let id = Uuid::new_v4().to_string();
         let now = now_ms();
-        // Per-hop ARRIVAL lag (LUM-0090): measure how far behind live this final
-        // is at COMMIT time, before the embedding worker ever sees it. The tap
-        // stream clock is fed when audio drains to the STT uplink, so it shares
-        // the vendor segment timestamp clock exactly. This isolates
-        // vendor/relay/uplink finalization lag from on-device embedding backlog
-        // (which only the worker's `record_stream_lag` adds on top).
-        if let Some(tap) = self
-            .turn_tap
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-        {
-            let stream_end_ms = tap.stream_end_ms();
-            let arrival_lag = self
-                .acoustic_status
-                .record_arrival_lag(stream_end_ms, end_ms);
-            if arrival_lag >= ARRIVAL_LAG_WARN_MS {
-                log::warn!(
-                    "[live-final] arrival lag {:.1}s (tap {}ms vs vendor final {}ms) — \
-                     vendor/relay finalization is behind live, independent of the on-device engine",
-                    arrival_lag as f64 / 1000.0,
-                    stream_end_ms,
-                    end_ms,
-                );
-            }
-        }
+        self.record_commit_latency_chain(end_ms);
+        let lexical_evidence = lexical_evidence
+            .into_iter()
+            .filter(|unit| {
+                !unit.text.trim().is_empty()
+                    && unit.text.chars().count() <= MAX_LEXICAL_EVIDENCE_TEXT_CHARS
+                    && unit.start_ms >= 0
+                    && unit.end_ms >= unit.start_ms
+            })
+            .map(|mut unit| {
+                if unit.score.is_some_and(|score| !score.is_finite()) {
+                    unit.score = None;
+                }
+                unit
+            })
+            .take(MAX_LEXICAL_EVIDENCE_UNITS_PER_SEGMENT)
+            .collect();
         let mut row = LiveTranscriptSegment {
             id,
             start_ms,
@@ -472,6 +1157,11 @@ impl LiveTranscriptBuffer {
             text: Arc::from(text),
             language: language.map(Arc::from),
             confidence,
+            lexical_evidence,
+            provider_speaker_label: speaker_label
+                .map(str::trim)
+                .filter(|label| !label.is_empty())
+                .map(Arc::from),
             speaker_id: None,
             speaker_updated_at: None,
             speaker_update_reason: None,
@@ -524,27 +1214,33 @@ impl LiveTranscriptBuffer {
         // otherwise finish its rolling window before this row exists, leaving
         // an isolated first/last speaker span unassigned until another provider
         // final happens to arrive.
-        if local_first && !self.audio_clock_contexts_active.load(Ordering::Relaxed) {
-            let _ = self.enqueue_local_context_at(end_ms);
-        } else if end_ms.saturating_sub(start_ms) >= MIN_EMBED_TURN_MS {
-            if let Some(sender) = self
-                .embedding_jobs
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-            {
-                sender.enqueue(crate::speaker_engine::embedding_worker::TurnJob {
-                    label: if local_first {
-                        String::new()
-                    } else {
-                        speaker_label
+        match final_acoustic_wakeup(
+            local_first,
+            self.audio_clock_contexts_active.load(Ordering::Relaxed),
+            end_ms.saturating_sub(start_ms),
+        ) {
+            FinalAcousticWakeup::None => {}
+            FinalAcousticWakeup::LocalContextAtFinalEnd => {
+                let _ = self.enqueue_local_context_at(end_ms);
+            }
+            FinalAcousticWakeup::VendorTurnJob => {
+                if let Some(sender) = self
+                    .embedding_jobs
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                {
+                    // Reached only when `local_first` is false, so the label is
+                    // always the vendor's own diarization label.
+                    sender.enqueue(crate::speaker_engine::embedding_worker::TurnJob {
+                        label: speaker_label
                             .map(|l| l.trim().to_string())
-                            .unwrap_or_default()
-                    },
-                    segment_id: row.id.clone(),
-                    start_ms,
-                    end_ms,
-                });
+                            .unwrap_or_default(),
+                        segment_id: row.id.clone(),
+                        start_ms,
+                        end_ms,
+                    });
+                }
             }
         }
 
@@ -577,6 +1273,18 @@ impl LiveTranscriptBuffer {
     pub fn snapshot_segments(&self) -> Vec<TranscriptSegmentRow> {
         let g = self.segments.read().unwrap_or_else(|e| e.into_inner());
         g.iter().map(|row| self.snapshot_row(row)).collect()
+    }
+
+    pub(crate) fn snapshot_lexical_evidence(
+        &self,
+    ) -> HashMap<String, Vec<TranscriptLexicalEvidenceJson>> {
+        self.segments
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|segment| !segment.lexical_evidence.is_empty())
+            .map(|segment| (segment.id.clone(), segment.lexical_evidence.clone()))
+            .collect()
     }
 
     pub fn snapshot_segments_since(&self, cursor_ms: i64) -> Vec<TranscriptSegmentRow> {
@@ -716,21 +1424,214 @@ impl LiveTranscriptBuffer {
     /// though it is contiguous with an already-resolved utterance. Inherit only
     /// when close neighbours on both sides agree; one-sided adjacency may be a
     /// new speaker's first words and must remain explicitly unknown.
+    pub fn finalize_provider_correlated_fragments(&self) -> usize {
+        if !self.local_first() {
+            return 0;
+        }
+
+        let projected = self.snapshot_speakers_for_ui();
+        let provisional_ids: HashSet<String> = projected
+            .iter()
+            .filter(|speaker| speaker.match_source == "provisional")
+            .map(|speaker| speaker.id.clone())
+            .collect();
+        let durable_ids: HashSet<String> = projected
+            .iter()
+            .filter(|speaker| speaker.match_source != "provisional")
+            .map(|speaker| speaker.id.clone())
+            .collect();
+        if provisional_ids.is_empty() && durable_ids.is_empty() {
+            return 0;
+        }
+
+        #[derive(Default)]
+        struct AnchorEvidence {
+            duration_ms: i64,
+            finals: usize,
+        }
+
+        let snapshot: Vec<LiveTranscriptSegment> = self
+            .segments
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .cloned()
+            .collect();
+        let mut anchors: HashMap<String, HashMap<String, AnchorEvidence>> = HashMap::new();
+        let mut provider_labels_by_provisional: HashMap<String, HashSet<String>> = HashMap::new();
+        for row in &snapshot {
+            let Some(provider_label) = row.provider_speaker_label.as_deref() else {
+                continue;
+            };
+            let Some(speaker_id) = row.speaker_id.as_ref() else {
+                continue;
+            };
+            if durable_ids.contains(speaker_id) {
+                let evidence = anchors
+                    .entry(provider_label.to_string())
+                    .or_default()
+                    .entry(speaker_id.clone())
+                    .or_default();
+                evidence.duration_ms = evidence
+                    .duration_ms
+                    .saturating_add(row.end_ms.saturating_sub(row.start_ms).max(0));
+                evidence.finals = evidence.finals.saturating_add(1);
+            } else if provisional_ids.contains(speaker_id) {
+                provider_labels_by_provisional
+                    .entry(speaker_id.clone())
+                    .or_default()
+                    .insert(provider_label.to_string());
+            }
+        }
+
+        // A provider label is usable only when exactly one local speaker has a
+        // substantial durable anchor. Ignore isolated sub-threshold durable
+        // fragments: real providers can flip a 60 ms acknowledgment at a turn
+        // boundary, and letting that veto seconds of otherwise consistent
+        // evidence leaves every brief turn for that person permanently
+        // unknown. Two substantial local owners still conflict and fail
+        // closed.
+        let provider_to_durable: HashMap<String, String> = anchors
+            .into_iter()
+            .filter_map(|(provider_label, candidates)| {
+                let mut substantial = candidates.into_iter().filter(|(_, evidence)| {
+                    evidence.duration_ms >= MIN_PROVIDER_CORRELATION_ANCHOR_MS
+                        || evidence.finals >= MIN_PROVIDER_CORRELATION_ANCHOR_FINALS
+                });
+                let (speaker_id, _) = substantial.next()?;
+                substantial
+                    .next()
+                    .is_none()
+                    .then_some((provider_label, speaker_id))
+            })
+            .collect();
+        if provider_to_durable.is_empty() {
+            return 0;
+        }
+
+        let mut repairs = Vec::new();
+        for row in &snapshot {
+            let Some(provider_label) = row.provider_speaker_label.as_deref() else {
+                continue;
+            };
+            let Some(target_id) = provider_to_durable.get(provider_label) else {
+                continue;
+            };
+            if row.speaker_id.as_deref() == Some(target_id.as_str()) {
+                continue;
+            }
+            let repairable = row
+                .speaker_id
+                .as_ref()
+                .is_none_or(|speaker_id| provisional_ids.contains(speaker_id));
+            if !repairable {
+                continue;
+            }
+
+            if let Some(current_id) = row.speaker_id.as_ref() {
+                let single_provider_cluster = provider_labels_by_provisional
+                    .get(current_id)
+                    .is_some_and(|labels| labels.len() == 1);
+                if single_provider_cluster {
+                    let contradiction = match (
+                        self.engine.embedding_for_cluster(current_id),
+                        self.engine.embedding_for_cluster(target_id),
+                    ) {
+                        (Some((current, current_count)), Some((target, target_count)))
+                            if current_count
+                                >= crate::speaker_engine::gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY
+                                && target_count
+                                    >= crate::speaker_engine::gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY
+                                && current.len() == target.len() =>
+                        {
+                            crate::speaker_engine::gates::cosine_similarity(&current, &target)
+                                < crate::speaker_engine::gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT
+                        }
+                        _ => false,
+                    };
+                    if contradiction {
+                        continue;
+                    }
+                }
+            }
+
+            repairs.push((row.id.clone(), row.speaker_id.clone(), target_id.clone()));
+        }
+
+        let now = now_ms();
+        let mut resolved = 0usize;
+        let mut segments = self.segments.write().expect("segments lock poisoned");
+        for (segment_id, expected_current, target_id) in repairs {
+            let Some(row) = segments.iter_mut().find(|row| row.id == segment_id) else {
+                continue;
+            };
+            if row.speaker_id != expected_current {
+                continue;
+            }
+            row.speaker_id = Some(target_id);
+            row.speaker_updated_at = Some(now);
+            row.speaker_update_reason = Some("finalize_provider_correlation".to_string());
+            resolved += 1;
+        }
+        resolved
+    }
+
     pub fn finalize_adjacent_unattributed_fragments(&self) -> usize {
         let now = now_ms();
+        // A local cluster backed only by a tiny boundary fragment is rendered
+        // as provisional/Unknown. Treat that row like a null attribution for
+        // the conservative two-sided adjacency repair below. This does not
+        // promote the weak cluster or guess across a real speaker boundary.
+        let provisional_ids: HashSet<String> = self
+            .snapshot_speakers_for_ui()
+            .into_iter()
+            .filter(|speaker| speaker.match_source == "provisional")
+            .map(|speaker| speaker.id)
+            .collect();
+        // The worker drain completes before this method runs. A short vendor
+        // final may have committed before its covering acoustic context, so
+        // replay the now-complete local timeline before falling back to textual
+        // adjacency. Snapshot first to preserve the timeline -> segments lock
+        // order used throughout this buffer.
+        let timeline: Vec<LocalSpeakerSegment> = self
+            .local_timeline
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect();
         let mut segments = self.segments.write().expect("segments lock poisoned");
         let mut resolved = 0usize;
 
+        if self.local_first() && !timeline.is_empty() {
+            for row in segments.iter_mut().filter(|row| row.speaker_id.is_none()) {
+                let Some(speaker_id) =
+                    Self::unambiguous_local_speaker_at(timeline.iter(), row.start_ms, row.end_ms)
+                else {
+                    continue;
+                };
+                row.speaker_id = Some(speaker_id);
+                row.speaker_updated_at = Some(now);
+                row.speaker_update_reason = Some("finalize_local_timeline".to_string());
+                resolved += 1;
+            }
+        }
+
         let mut run_start = 0usize;
         while run_start < segments.len() {
-            if segments[run_start].speaker_id.is_some() {
+            let repairable = |row: &LiveTranscriptSegment| {
+                row.speaker_id
+                    .as_ref()
+                    .is_none_or(|speaker_id| provisional_ids.contains(speaker_id))
+            };
+            if !repairable(&segments[run_start]) {
                 run_start += 1;
                 continue;
             }
 
             let mut run_end = run_start;
             while run_end + 1 < segments.len()
-                && segments[run_end + 1].speaker_id.is_none()
+                && repairable(&segments[run_end + 1])
                 && segments[run_end + 1]
                     .start_ms
                     .saturating_sub(segments[run_end].end_ms)
@@ -931,6 +1832,7 @@ impl LiveTranscriptBuffer {
         #[derive(Default, Clone, Copy)]
         struct Stat {
             count: usize,
+            substantial_count: usize,
             duration_ms: i64,
             max_contiguous_ms: i64,
             first_start_ms: i64,
@@ -990,6 +1892,9 @@ impl LiveTranscriptBuffer {
                     // observations; overlapping revisions of the same span are
                     // not allowed to multiply this count.
                     stat.count += 1;
+                    if added_ms >= MIN_CONFIRMED_LOCAL_SPEECH_MS {
+                        stat.substantial_count += 1;
+                    }
                 }
                 stat.duration_ms = stat.duration_ms.saturating_add(added_ms);
                 covered_until = Some(covered_until.map_or(end_ms, |last_end| last_end.max(end_ms)));
@@ -1038,10 +1943,18 @@ impl LiveTranscriptBuffer {
                 && embedding_count > 0;
             let confirmed_by_repeated_finals = stat.duration_ms > MIN_CONFIRMED_LOCAL_SPEECH_MS
                 && stat.count >= MIN_CONFIRMED_LOCAL_FINALS;
+            // Vendor final fragmentation must not decide whether the same local
+            // acoustic owner exists. ElevenLabs can emit one long final for
+            // each turn, while Speechmatics emits several shorter finals.
+            // Two non-overlapping finals that each independently clear the
+            // existing 5 s evidence floor are stronger than three tiny
+            // fragments and remain distinct from overlapping revisions.
+            let confirmed_by_repeated_substantial_finals = stat.substantial_count >= 2;
             let confirmed_by_sustained_speech =
                 stat.max_contiguous_ms >= MIN_SUSTAINED_LOCAL_SPEECH_MS;
-            let insufficient_evidence =
-                !confirmed_by_repeated_finals && !confirmed_by_sustained_speech;
+            let insufficient_evidence = !confirmed_by_repeated_finals
+                && !confirmed_by_repeated_substantial_finals
+                && !confirmed_by_sustained_speech;
             if local_hypothesis && insufficient_evidence {
                 row.match_source = "provisional".to_string();
             }
@@ -1421,6 +2334,100 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stream_evidence_tracks_progress_recovery_and_irrecoverable_drop() {
+        let buffer = LiveTranscriptBuffer::new("m-stream-evidence".into());
+        assert_eq!(
+            buffer.stream_evidence_snapshot(),
+            TranscriptStreamEvidence::default()
+        );
+
+        buffer.record_provider_audio_progress(1_000, 1_200);
+        buffer.record_provider_audio_progress(900, 1_100);
+        buffer.mark_stream_incomplete("socket_closed");
+        buffer.mark_stream_complete("provider_finished");
+
+        let recovered = buffer.stream_evidence_snapshot();
+        assert_eq!(recovered.provider_final_audio_ms, Some(1_000));
+        assert_eq!(recovered.provider_total_audio_ms, Some(1_200));
+        assert_eq!(recovered.completion_state, "complete");
+        assert_eq!(
+            recovered.completion_barrier.as_deref(),
+            Some("provider_finished")
+        );
+        assert_eq!(recovered.degradation_signals, vec!["socket_closed"]);
+
+        buffer.record_dropped_audio(250, "relay_dropped_audio");
+        buffer.mark_stream_complete("provider_finished_after_drop");
+        let dropped = buffer.stream_evidence_snapshot();
+        assert_eq!(dropped.dropped_audio_ms, 250);
+        assert_eq!(dropped.completion_state, "incomplete");
+        assert_eq!(
+            dropped.completion_barrier.as_deref(),
+            Some("provider_finished_after_drop")
+        );
+    }
+
+    #[test]
+    fn stream_degradation_signals_are_sanitized_deduplicated_and_bounded() {
+        let buffer = LiveTranscriptBuffer::new("m-stream-signals".into());
+        buffer.note_stream_degradation("");
+        buffer.note_stream_degradation(" duplicate ");
+        buffer.note_stream_degradation("duplicate");
+        for index in 0..(MAX_STREAM_DEGRADATION_SIGNALS + 4) {
+            buffer.note_stream_degradation(&format!("signal_{index:02}"));
+        }
+
+        let signals = buffer.stream_evidence_snapshot().degradation_signals;
+        assert_eq!(signals.len(), MAX_STREAM_DEGRADATION_SIGNALS);
+        assert_eq!(
+            signals
+                .iter()
+                .filter(|signal| signal.as_str() == "duplicate")
+                .count(),
+            1
+        );
+        assert!(signals.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    fn add_durable_provider_anchor(
+        buffer: &LiveTranscriptBuffer,
+        embedding: &[f32],
+        provider_label: &str,
+        start_ms: i64,
+    ) -> String {
+        let speaker_id = buffer
+            .assign_turn_acoustically(embedding)
+            .expect("durable local cluster");
+        assert_eq!(
+            buffer.assign_turn_acoustically(embedding),
+            Some(speaker_id.clone()),
+            "durable provider anchor must also carry authority-grade acoustics"
+        );
+        for index in 0..3 {
+            let start = start_ms + index * 2_200;
+            let (segment, _) = buffer.push_final_segment(
+                start,
+                start + 2_100,
+                format!("anchor {provider_label} {index}"),
+                None,
+                None,
+                Some(provider_label),
+            );
+            assert!(buffer.assign_segment_speaker(&segment.id, &speaker_id, "local_first_window"));
+        }
+        assert_ne!(
+            buffer
+                .snapshot_speakers_for_ui()
+                .into_iter()
+                .find(|speaker| speaker.id == speaker_id)
+                .expect("durable speaker projection")
+                .match_source,
+            "provisional"
+        );
+        speaker_id
+    }
+
+    #[test]
     fn push_segment_without_speaker() {
         let b = LiveTranscriptBuffer::new("m1".into());
         let (row, new_spk) =
@@ -1502,6 +2509,278 @@ mod tests {
         let rows = b.snapshot_segments();
         assert!(rows[1].speaker_id.is_none());
         assert!(rows[2].speaker_id.is_none());
+    }
+
+    #[test]
+    fn finalize_uses_acoustic_evidence_that_landed_after_the_vendor_final() {
+        // Soniox/ElevenLabs can commit a short final before the rolling local
+        // context that covers it has finished embedding. Stop-time drain makes
+        // that acoustic timeline authoritative, but the old finalizer looked
+        // only at neighbouring transcript rows and left the segment unknown.
+        let b = LiveTranscriptBuffer::new("m-final-late-acoustic".into());
+        b.set_local_first(true);
+        let (late_final, _) =
+            b.push_final_segment(10_000, 11_140, "late short final".into(), None, None, None);
+        assert!(late_final.speaker_id.is_none());
+
+        let speaker_id = b
+            .assign_turn_acoustically(&[1.0, 0.0, 0.0, 0.0])
+            .expect("local cluster");
+        b.record_local_speaker_segment(9_500, 11_500, speaker_id.clone());
+
+        assert_eq!(b.finalize_adjacent_unattributed_fragments(), 1);
+        let finalized = b.snapshot_segments();
+        assert_eq!(
+            finalized[0].speaker_id.as_deref(),
+            Some(speaker_id.as_str())
+        );
+        assert_eq!(
+            finalized[0].speaker_update_reason.as_deref(),
+            Some("finalize_local_timeline")
+        );
+    }
+
+    #[test]
+    fn finalize_keeps_conflicting_acoustic_boundary_evidence_unknown() {
+        let b = LiveTranscriptBuffer::new("m-final-acoustic-boundary".into());
+        b.set_local_first(true);
+        let (boundary, _) =
+            b.push_final_segment(1_000, 1_200, "brief overlap".into(), None, None, None);
+        assert!(boundary.speaker_id.is_none());
+
+        b.record_local_speaker_segment(0, 1_200, "speaker-a".into());
+        b.record_local_speaker_segment(1_000, 2_000, "speaker-b".into());
+
+        assert_eq!(b.finalize_adjacent_unattributed_fragments(), 0);
+        assert!(b.snapshot_segments()[0].speaker_id.is_none());
+    }
+
+    #[test]
+    fn finalize_splits_a_mixed_provisional_cluster_by_unique_provider_anchors() {
+        let b = LiveTranscriptBuffer::new("m-final-provider-correlation".into());
+        b.set_local_first(true);
+        let speaker_a = add_durable_provider_anchor(&b, &[1.0, 0.0, 0.0, 0.0], "provider-1", 0);
+        let speaker_b =
+            add_durable_provider_anchor(&b, &[0.0, 1.0, 0.0, 0.0], "provider-2", 10_000);
+
+        let mixed_cluster = b
+            .assign_turn_acoustically(&[0.0, 0.0, 1.0, 0.0])
+            .expect("weak mixed-boundary cluster");
+        let (fragment_a, _) = b.push_final_segment(
+            20_000,
+            20_500,
+            "short provider one fragment".into(),
+            None,
+            None,
+            Some("provider-1"),
+        );
+        let (fragment_b, _) = b.push_final_segment(
+            21_000,
+            21_500,
+            "short provider two fragment".into(),
+            None,
+            None,
+            Some("provider-2"),
+        );
+        assert!(b.assign_segment_speaker(&fragment_a.id, &mixed_cluster, "local_first_window"));
+        assert!(b.assign_segment_speaker(&fragment_b.id, &mixed_cluster, "local_first_window"));
+        assert_eq!(
+            b.snapshot_speakers_for_ui()
+                .into_iter()
+                .find(|speaker| speaker.id == mixed_cluster)
+                .expect("provisional projection")
+                .match_source,
+            "provisional"
+        );
+
+        assert_eq!(b.finalize_provider_correlated_fragments(), 2);
+        let rows = b.snapshot_segments();
+        assert_eq!(
+            rows.iter()
+                .find(|row| row.id == fragment_a.id)
+                .and_then(|row| row.speaker_id.as_deref()),
+            Some(speaker_a.as_str())
+        );
+        assert_eq!(
+            rows.iter()
+                .find(|row| row.id == fragment_b.id)
+                .and_then(|row| row.speaker_id.as_deref()),
+            Some(speaker_b.as_str())
+        );
+    }
+
+    #[test]
+    fn finalize_provider_correlation_refuses_conflicting_durable_anchors() {
+        let b = LiveTranscriptBuffer::new("m-final-provider-conflict".into());
+        b.set_local_first(true);
+        let _ = add_durable_provider_anchor(&b, &[1.0, 0.0, 0.0, 0.0], "shared-provider", 0);
+        let _ = add_durable_provider_anchor(&b, &[0.0, 1.0, 0.0, 0.0], "shared-provider", 10_000);
+        let provisional = b
+            .assign_turn_acoustically(&[0.0, 0.0, 1.0, 0.0])
+            .expect("provisional cluster");
+        let (fragment, _) = b.push_final_segment(
+            20_000,
+            20_500,
+            "ambiguous provider fragment".into(),
+            None,
+            None,
+            Some("shared-provider"),
+        );
+        assert!(b.assign_segment_speaker(&fragment.id, &provisional, "local_first_window"));
+
+        assert_eq!(b.finalize_provider_correlated_fragments(), 0);
+        assert_eq!(
+            b.snapshot_segments()
+                .into_iter()
+                .find(|row| row.id == fragment.id)
+                .and_then(|row| row.speaker_id),
+            Some(provisional)
+        );
+    }
+
+    #[test]
+    fn finalize_provider_correlation_ignores_one_tiny_durable_boundary_outlier() {
+        let b = LiveTranscriptBuffer::new("m-final-provider-boundary-outlier".into());
+        b.set_local_first(true);
+        let durable = add_durable_provider_anchor(&b, &[1.0, 0.0, 0.0, 0.0], "shared-provider", 0);
+        let outlier_speaker =
+            add_durable_provider_anchor(&b, &[0.0, 1.0, 0.0, 0.0], "other-provider", 10_000);
+        let (outlier, _) = b.push_final_segment(
+            18_000,
+            18_060,
+            "no".into(),
+            None,
+            None,
+            Some("shared-provider"),
+        );
+        assert!(b.assign_segment_speaker(&outlier.id, &outlier_speaker, "local_first_window"));
+        let provisional = b
+            .assign_turn_acoustically(&[0.0, 0.0, 1.0, 0.0])
+            .expect("provisional cluster");
+        let (fragment, _) = b.push_final_segment(
+            20_000,
+            20_500,
+            "brief correlated fragment".into(),
+            None,
+            None,
+            Some("shared-provider"),
+        );
+        assert!(b.assign_segment_speaker(&fragment.id, &provisional, "local_first_window"));
+
+        assert_eq!(b.finalize_provider_correlated_fragments(), 1);
+        assert_eq!(
+            b.snapshot_segments()
+                .into_iter()
+                .find(|row| row.id == fragment.id)
+                .and_then(|row| row.speaker_id),
+            Some(durable)
+        );
+        assert_eq!(
+            b.snapshot_segments()
+                .into_iter()
+                .find(|row| row.id == outlier.id)
+                .and_then(|row| row.speaker_id),
+            Some(outlier_speaker),
+            "terminal correlation must never rewrite an already-durable row"
+        );
+    }
+
+    #[test]
+    fn finalize_provider_correlation_requires_a_substantial_anchor() {
+        let b = LiveTranscriptBuffer::new("m-final-provider-weak-anchor".into());
+        b.set_local_first(true);
+        let durable = add_durable_provider_anchor(&b, &[1.0, 0.0, 0.0, 0.0], "strong-provider", 0);
+        let (weak_anchor, _) = b.push_final_segment(
+            8_000,
+            8_600,
+            "one weak label sample".into(),
+            None,
+            None,
+            Some("weak-provider"),
+        );
+        assert!(b.assign_segment_speaker(&weak_anchor.id, &durable, "local_first_window"));
+        let provisional = b
+            .assign_turn_acoustically(&[0.0, 1.0, 0.0, 0.0])
+            .expect("provisional cluster");
+        let (fragment, _) = b.push_final_segment(
+            10_000,
+            10_500,
+            "same weak label".into(),
+            None,
+            None,
+            Some("weak-provider"),
+        );
+        assert!(b.assign_segment_speaker(&fragment.id, &provisional, "local_first_window"));
+
+        assert_eq!(b.finalize_provider_correlated_fragments(), 0);
+        assert_eq!(
+            b.snapshot_segments()
+                .into_iter()
+                .find(|row| row.id == fragment.id)
+                .and_then(|row| row.speaker_id),
+            Some(provisional)
+        );
+    }
+
+    #[test]
+    fn finalize_provider_correlation_honors_authority_grade_acoustic_contradiction() {
+        let b = LiveTranscriptBuffer::new("m-final-provider-acoustic-veto".into());
+        b.set_local_first(true);
+        let _ = add_durable_provider_anchor(&b, &[1.0, 0.0, 0.0, 0.0], "provider-anchor", 0);
+        let provisional = b
+            .assign_turn_acoustically(&[0.0, 1.0, 0.0, 0.0])
+            .expect("provisional cluster");
+        assert_eq!(
+            b.assign_turn_acoustically(&[0.0, 1.0, 0.0, 0.0]),
+            Some(provisional.clone())
+        );
+        let (fragment, _) = b.push_final_segment(
+            10_000,
+            10_500,
+            "acoustically contradictory fragment".into(),
+            None,
+            None,
+            Some("provider-anchor"),
+        );
+        assert!(b.assign_segment_speaker(&fragment.id, &provisional, "local_first_window"));
+
+        assert_eq!(b.finalize_provider_correlated_fragments(), 0);
+        assert_eq!(
+            b.snapshot_segments()
+                .into_iter()
+                .find(|row| row.id == fragment.id)
+                .and_then(|row| row.speaker_id),
+            Some(provisional)
+        );
+    }
+
+    #[test]
+    fn finalize_collapses_a_brief_provisional_fragment_between_the_same_speaker() {
+        let b = LiveTranscriptBuffer::new("m-final-provisional-fragment".into());
+        let (left, _) = b.push_final_segment(0, 1_000, "left".into(), None, None, Some("S1"));
+        let (fragment, _) = b.push_final_segment(1_000, 1_120, "uh".into(), None, None, None);
+        let local_fragment = b
+            .assign_turn_acoustically(&[1.0, 0.0, 0.0, 0.0])
+            .expect("brief local hypothesis");
+        assert!(b.assign_segment_speaker(&fragment.id, &local_fragment, "local_first_window"));
+        let (right, _) = b.push_final_segment(1_120, 2_000, "right".into(), None, None, Some("S1"));
+        assert_eq!(left.speaker_id, right.speaker_id);
+        assert_eq!(
+            b.snapshot_speakers_for_ui()
+                .into_iter()
+                .find(|speaker| speaker.id == local_fragment)
+                .expect("provisional row")
+                .match_source,
+            "provisional"
+        );
+
+        assert_eq!(b.finalize_adjacent_unattributed_fragments(), 1);
+        let finalized = b.snapshot_segments();
+        assert_eq!(finalized[1].speaker_id, finalized[0].speaker_id);
+        assert_eq!(
+            finalized[1].speaker_update_reason.as_deref(),
+            Some("finalize_adjacent")
+        );
     }
 
     #[test]
@@ -1744,6 +3023,135 @@ mod tests {
             "provider finals must not claim the audio-clock frontier"
         );
         assert!(buffer.claim_local_context_end(2_000));
+    }
+
+    #[test]
+    fn audio_clock_ownership_suppresses_off_grid_contexts_from_long_vendor_finals() {
+        // LUM-0163. The sibling test above uses a 40 ms final. That is below
+        // MIN_EMBED_TURN_MS, so it never reached the vendor arm and could not
+        // observe the actual defect: the audio-clock guard sat on the *first*
+        // arm of an if/else-if chain, so every final ≥ 1.2 s fell THROUGH it
+        // and enqueued an off-grid 4 s context on top of the cadence grid.
+        // Synthetic long-final replays previously produced redundant contexts.
+        assert_eq!(
+            final_acoustic_wakeup(true, true, 2_680),
+            FinalAcousticWakeup::None,
+            "a long vendor final must schedule no acoustic work while the audio clock owns contexts"
+        );
+        assert_eq!(
+            final_acoustic_wakeup(true, true, 40),
+            FinalAcousticWakeup::None
+        );
+
+        // Headless/legacy local-first callers (no scheduler attached) keep the
+        // final-trigger fallback that guard's own comment promised them.
+        assert_eq!(
+            final_acoustic_wakeup(true, false, 2_680),
+            FinalAcousticWakeup::LocalContextAtFinalEnd
+        );
+        assert_eq!(
+            final_acoustic_wakeup(true, false, 40),
+            FinalAcousticWakeup::LocalContextAtFinalEnd,
+            "the local-context claim is duration-independent; the cadence claim dedupes it"
+        );
+
+        // Vendor mode is untouched: the duration floor still gates embedding.
+        assert_eq!(
+            final_acoustic_wakeup(false, false, 2_680),
+            FinalAcousticWakeup::VendorTurnJob
+        );
+        assert_eq!(
+            final_acoustic_wakeup(false, false, 1_199),
+            FinalAcousticWakeup::None
+        );
+    }
+
+    #[test]
+    fn one_minute_of_audio_schedules_exactly_the_cadence_grid_of_contexts() {
+        // LUM-0163 acceptance: pin contexts-per-minute at the REAL call site,
+        // not on the pure rule, so a future change cannot silently double the
+        // live embedding budget again.
+        //
+        // The sibling test above asserts the decision. This one asserts the
+        // consequence: one minute of audio at the shipping 4 s cadence must
+        // schedule 15 contexts, on the grid, whatever the vendor's finals do.
+        // Before the fix this same fixture scheduled 15 + 27 = 42 (+180%),
+        // because every final ≥ MIN_EMBED_TURN_MS fell through the audio-clock
+        // guard and added an off-grid [end−4000, end] context of its own.
+        const CADENCE_MS: i64 = DEFAULT_LOCAL_CONTEXT_ADVANCE_MS;
+        const SESSION_MS: i64 = 60_000;
+        // A deterministic 2_200 ms final cadence exercises qualifying turns;
+        // every generated final clears MIN_EMBED_TURN_MS.
+        const FINAL_MS: i64 = 1_920;
+        const FINAL_PERIOD_MS: i64 = 2_200;
+
+        let buffer = LiveTranscriptBuffer::new("m-context-budget".into());
+        buffer.set_local_first(true);
+        let (sender, scheduled) = crate::speaker_engine::embedding_worker::test_job_channel();
+        buffer.attach_embedding_pipeline(sender);
+        // What `spawn_local_context_scheduler` does before its thread starts.
+        buffer.activate_audio_clock_contexts();
+
+        // Interleave the audio clock's grid wake-ups with the vendor's finals in
+        // real time order, because the defect was an interaction between them.
+        let mut next_grid_ms = CADENCE_MS;
+        let mut finals = 0usize;
+        let mut final_start_ms = 0i64;
+        while final_start_ms + FINAL_MS <= SESSION_MS {
+            let final_end_ms = final_start_ms + FINAL_MS;
+            while next_grid_ms <= final_end_ms {
+                assert!(
+                    buffer.enqueue_local_context_at(next_grid_ms),
+                    "the audio clock must be able to claim its own grid point {next_grid_ms}"
+                );
+                next_grid_ms += CADENCE_MS;
+            }
+            buffer.push_final_segment(
+                final_start_ms,
+                final_end_ms,
+                format!("turn {finals}"),
+                None,
+                None,
+                None,
+            );
+            finals += 1;
+            final_start_ms += FINAL_PERIOD_MS;
+        }
+        while next_grid_ms <= SESSION_MS {
+            assert!(buffer.enqueue_local_context_at(next_grid_ms));
+            next_grid_ms += CADENCE_MS;
+        }
+
+        assert!(
+            finals >= 25,
+            "fixture must actually exercise a dense vendor-final stream, got {finals}"
+        );
+
+        let ends: Vec<i64> = scheduled.drain().iter().map(|job| job.end_ms).collect();
+        let grid: Vec<i64> = (1..=SESSION_MS / CADENCE_MS)
+            .map(|k| k * CADENCE_MS)
+            .collect();
+        assert_eq!(
+            ends,
+            grid,
+            "one minute of audio must schedule exactly the cadence grid — {} contexts, on the \
+             grid, in order — and nothing off it; {finals} vendor finals contributed none",
+            grid.len()
+        );
+        assert_eq!(
+            ends.len() as i64 * CADENCE_MS,
+            SESSION_MS,
+            "contexts per minute must equal 60_000/cadence ({} at the shipping {CADENCE_MS} ms)",
+            SESSION_MS / CADENCE_MS
+        );
+        // Non-overlap follows from the grid: the worker spans each context
+        // [end − cadence, end] (see embedding_worker::local_context_start_ms),
+        // and consecutive ends are exactly one cadence apart. That is what makes
+        // the `local_speaker_evidence` tie-break unreachable on the live path
+        // rather than merely unlikely.
+        for pair in ends.windows(2) {
+            assert_eq!(pair[1] - pair[0], CADENCE_MS);
+        }
     }
 
     #[test]
@@ -2164,6 +3572,38 @@ mod tests {
             "provisional",
             "8.2 seconds across two disconnected fragments is not one sustained turn"
         );
+    }
+
+    #[test]
+    fn two_separate_substantial_turns_confirm_a_local_speaker() {
+        let b = LiveTranscriptBuffer::new("m-two-substantial-turns".into());
+        let embedding = [1.0, 0.0, 0.0, 0.0];
+        let sid = b
+            .assign_turn_acoustically(&embedding)
+            .expect("acoustic hypothesis");
+
+        // Exact shape from the clean ElevenLabs three-reader replay: this
+        // physical speaker has two independent 7+ second turns, but the vendor
+        // emits only one final per turn.
+        for (start_ms, end_ms) in [(699, 7_879), (26_319, 34_040)] {
+            let (segment, _) = b.push_final_segment(
+                start_ms,
+                end_ms,
+                "substantial turn".into(),
+                None,
+                None,
+                None,
+            );
+            assert!(b.assign_segment_speaker(&segment.id, &sid, "local_first"));
+            assert_eq!(b.assign_turn_acoustically(&embedding), Some(sid.clone()));
+        }
+
+        let speaker = b
+            .snapshot_speakers_for_ui()
+            .into_iter()
+            .find(|speaker| speaker.id == sid)
+            .expect("speaker projection");
+        assert_eq!(speaker.match_source, "unknown");
     }
 
     #[test]

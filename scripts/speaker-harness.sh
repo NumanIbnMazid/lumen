@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+# LUM-0119 — speaker-diarization regression harness, runnable from a clean clone.
+#
+# One command: clean clone → models → fixtures → machine-asserted DER gate.
+#
+#   scripts/speaker-harness.sh            # both legs (LibriSpeech + AMI)
+#   scripts/speaker-harness.sh nspk       # committed-fixture N-speaker leg only
+#   scripts/speaker-harness.sh ami        # owner-hosted natural-meeting leg only
+#
+# Legs:
+#   nspk        — concatenates the 20 committed CC BY 4.0 LibriSpeech excerpts
+#                 (fixtures/audio/librispeech/, exact synthetic ground truth) and
+#                 asserts the sweep-best zero-collar DER / B3-F1 bounds.
+#   ami         — the deterministic 720–840 s window of AMI ES2004a scored
+#                 against truth derived from the official manual words layer.
+#                 Audio and annotations come only from AMI owner endpoints.
+#
+# Models: token-free sherpa-onnx GitHub releases. The embedder is fetched here
+# if absent; the pyannote segmentation model is fetched by the test itself
+# (`ensure_segmentation_model_available`). Everything caches under
+# ~/.lumen/models and ${XDG_CACHE_HOME:-~/.cache}/lumen/eval — safe to re-run.
+#
+# Bounds (env-overridable) — recorded baselines + tolerance, see LUM-0119:
+#   NSPK_DER_MAX / NSPK_B3F1_MIN    — committed-fixture leg
+#     (baseline 2026-07-26: best zero-collar DER 15.95% @ thresh 0.60, miss-
+#      dominated 10.62%; best B3-F1 0.980 @ 0.45 — bounds = baseline + margin)
+#   AMI_DER_MAX / AMI_B3F1_MIN      — AMI ES2004a natural-meeting leg
+#     (baseline: DER 32.78%, pipeline B3-F1 0.934; bounds include margin)
+#
+# This script is both the CI entry (.github/workflows/speaker-harness.yml) and
+# the release-checklist gate. Exit 0 = no regression.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TAURI="$ROOT/apps/desktop/src-tauri"
+OUT="${TMPDIR:-/tmp}/lumen-speaker-harness"
+MODELS="$HOME/.lumen/models"
+EMB_FILE="$MODELS/speaker-embedding-wespeaker-resnet34-lm.onnx"
+EMB_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx"
+EMB_SHA256="e9848563da86f263117134dfd7ad63c92355b37de492b55e325400c9d9c39012"
+LEG="${1:-all}"
+
+NSPK_DER_MAX="${NSPK_DER_MAX:-0.20}"
+NSPK_B3F1_MIN="${NSPK_B3F1_MIN:-0.93}"
+AMI_DER_MAX="${AMI_DER_MAX:-0.38}"
+AMI_B3F1_MIN="${AMI_B3F1_MIN:-0.90}"
+
+command -v ffmpeg >/dev/null || { echo "ffmpeg required (brew install ffmpeg / apt-get install ffmpeg)"; exit 1; }
+command -v unzip >/dev/null || { echo "unzip required"; exit 1; }
+command -v node >/dev/null || { echo "node required"; exit 1; }
+mkdir -p "$OUT" "$MODELS"
+
+sha256() { if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
+
+# ---------------------------------------------------------------------------
+# 1. Embedding model (the segmentation model downloads inside the test).
+# ---------------------------------------------------------------------------
+if [ ! -f "$EMB_FILE" ]; then
+  echo "== fetching embedding model (token-free sherpa-onnx release)"
+  curl -fL --retry 3 -o "$EMB_FILE.part" "$EMB_URL"
+  [ "$(sha256 "$EMB_FILE.part")" = "$EMB_SHA256" ] || {
+    echo "embedding model checksum mismatch — refusing to install"
+    rm -f "$EMB_FILE.part"
+    exit 1
+  }
+  mv "$EMB_FILE.part" "$EMB_FILE"
+fi
+[ "$(sha256 "$EMB_FILE")" = "$EMB_SHA256" ] || {
+  echo "cached embedding model checksum mismatch — remove it and retry"
+  exit 1
+}
+
+run_gate() { # wav rttm der_max b3f1_min label
+  local wav="$1" rttm="$2" der_max="$3" b3f1_min="$4" label="$5"
+  local log="$OUT/gate-$label.log"
+  echo "== DER gate [$label]: max_der=$der_max min_b3f1=${b3f1_min:-none}"
+  if ( cd "$TAURI" && \
+    env LUMEN_EVAL_WAV="$wav" LUMEN_EVAL_RTTM="$rttm" LUMEN_EVAL_SEG=pyannote \
+    LUMEN_EVAL_ASSERT_DER_MAX="$der_max" \
+    ${b3f1_min:+LUMEN_EVAL_ASSERT_MIN_B3F1="$b3f1_min"} \
+    cargo test --bin lumen speaker_engine::der_eval::threshold_eval -- --ignored --nocapture ) \
+    > "$log" 2>&1; then
+    grep -E "###|ref speakers|=> best|DER gate" "$log" || true
+  else
+    tail -40 "$log"
+    echo "!! DER gate FAILED [$label] — full log: $log"
+    exit 1
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# 2. Leg: committed-fixture N-speaker gate (exact synthetic ground truth).
+# ---------------------------------------------------------------------------
+if [ "$LEG" = "all" ] || [ "$LEG" = "nspk" ]; then
+  FIX="$ROOT/fixtures/audio/librispeech"
+  echo "== building N-speaker fixture from committed excerpts ($FIX)"
+  : > "$OUT/concat.txt"
+  RTTM="["; cursor=0; n=0
+  while IFS=$'\t' read -r label _rel _start _dur sha; do
+    [ -z "$label" ] || [ "${label:0:1}" = "#" ] && continue
+    wav="$FIX/$label.wav"
+    [ -f "$wav" ] || { echo "missing committed fixture: $wav"; exit 1; }
+    actual_sha="$(sha256 "$wav")"
+    [ "$actual_sha" = "$sha" ] || { echo "checksum mismatch for $label.wav"; exit 1; }
+    dur="$(ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 "$wav")"
+    printf "file '%s'\n" "$wav" >> "$OUT/concat.txt"
+    end=$(awk -v c="$cursor" -v d="$dur" 'BEGIN{printf "%.3f", c+d}')
+    [ "$n" -gt 0 ] && RTTM+=","
+    RTTM+=$(printf '{"start":%.3f,"end":%s,"speaker":"reader-%s"}' "$cursor" "$end" "$label")
+    cursor="$end"; n=$((n+1))
+  done < "$FIX/manifest.tsv"
+  [ "$n" -ge 10 ] || { echo "only $n committed excerpts found; expected 20"; exit 1; }
+  printf '%s]' "$RTTM" > "$OUT/nspk.segments.json"
+  ffmpeg -y -f concat -safe 0 -i "$OUT/concat.txt" -c copy "$OUT/nspk.wav" 2>/dev/null
+  echo "== $n-speaker fixture: ${cursor}s total"
+  run_gate "$OUT/nspk.wav" "$OUT/nspk.segments.json" "$NSPK_DER_MAX" "$NSPK_B3F1_MIN" "librispeech-${n}spk"
+fi
+
+# ---------------------------------------------------------------------------
+# 3. Leg: AMI ES2004a — owner-hosted natural meeting vs manual word truth.
+# ---------------------------------------------------------------------------
+if [ "$LEG" = "all" ] || [ "$LEG" = "ami" ]; then
+  CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/lumen/eval/ami"
+  mkdir -p "$CACHE"
+  AMI_WAV="$CACHE/ES2004a.Mix-Headset.wav"
+  AMI_ZIP="$CACHE/ami_public_manual_1.6.2.zip"
+  AMI_WAV_URL="https://groups.inf.ed.ac.uk/ami/AMICorpusMirror/amicorpus/ES2004a/audio/ES2004a.Mix-Headset.wav"
+  AMI_ZIP_URL="https://groups.inf.ed.ac.uk/ami/AMICorpusAnnotations/ami_public_manual_1.6.2.zip"
+  AMI_WAV_SHA256="3e2560b19bee6952c7c7ce041b0f1ea8a7ea9468044c4eea79d2a2c67e24ab0f"
+  AMI_ZIP_SHA256="b56e5babb2496b8795deeeda7e71178d7fbc9963f94276cf2a3f4b56ebbc9f9d"
+
+  if [ ! -f "$AMI_WAV" ]; then
+    echo "== fetching AMI ES2004a audio from the corpus owner"
+    curl -fL --retry 3 -o "$AMI_WAV.part" "$AMI_WAV_URL"
+    mv "$AMI_WAV.part" "$AMI_WAV"
+  fi
+  if [ ! -f "$AMI_ZIP" ]; then
+    echo "== fetching AMI manual annotations 1.6.2 from the corpus owner"
+    curl -fL --retry 3 -o "$AMI_ZIP.part" "$AMI_ZIP_URL"
+    mv "$AMI_ZIP.part" "$AMI_ZIP"
+  fi
+  [ "$(sha256 "$AMI_WAV")" = "$AMI_WAV_SHA256" ] || {
+    echo "AMI ES2004a audio checksum mismatch — refusing to score"
+    exit 1
+  }
+  [ "$(sha256 "$AMI_ZIP")" = "$AMI_ZIP_SHA256" ] || {
+    echo "AMI manual annotation checksum mismatch — refusing to score"
+    exit 1
+  }
+
+  AMI_WORDS="$OUT/ami-manual/words"
+  mkdir -p "$AMI_WORDS"
+  unzip -oq "$AMI_ZIP" 'words/ES2004a.*.words.xml' -d "$OUT/ami-manual"
+  node "$ROOT/scripts/transcription-qa/build-ami-speaker-truth.mjs" \
+    --words "$AMI_WORDS" --out "$OUT/ami-truth" --meeting ES2004a
+  ffmpeg -y -ss 720 -t 120 -i "$AMI_WAV" -ac 1 -ar 16000 -c:a pcm_s16le \
+    "$OUT/ami-es2004a-720-840.wav" 2>/dev/null
+  node "$ROOT/scripts/transcription-qa/window-speaker-truth.mjs" \
+    "$OUT/ami-truth/ami-es2004a.turn-truth.json" \
+    "$OUT/ami-es2004a-720-840.segments.json" 720 120
+  run_gate "$OUT/ami-es2004a-720-840.wav" \
+    "$OUT/ami-es2004a-720-840.segments.json" "$AMI_DER_MAX" "$AMI_B3F1_MIN" \
+    "ami-es2004a-720-840"
+fi
+
+echo "== speaker harness PASS"

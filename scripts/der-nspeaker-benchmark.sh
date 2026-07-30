@@ -29,7 +29,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TAURI="$ROOT/apps/desktop/src-tauri"
 MANIFEST="${1:-$ROOT/scripts/der-manifest.txt}"
 OUT="${TMPDIR:-/tmp}/lumen-der-nspk"
-CACHE="$HOME/.lumen/eval-cache"
+CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/lumen/eval"
 mkdir -p "$OUT" "$CACHE"
 command -v ffmpeg >/dev/null || { echo "ffmpeg required (brew install ffmpeg)"; exit 1; }
 [ -f "$MANIFEST" ] || { echo "missing manifest: $MANIFEST"; exit 1; }

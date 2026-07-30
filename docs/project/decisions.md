@@ -115,16 +115,18 @@ and low-risk). The setting is cost-adjacent (batch transcription can incur Speec
 card preserves the existing cost caveat and the loop does NOT flip it — it's a user-operated control,
 default off. Templates/Integrations remain sign-posted for their own tickets. Commit 653976b.
 
-- 2026-07-26 **LUM-0119 fixtures/CI** (delegated decision, CEO+eng review): commit derived
-  LibriSpeech excerpts (~5 MB, CC BY 4.0 + ATTRIBUTION) under `fixtures/audio/librispeech/`;
-  VoxConverse stays manifest+fetch (RTTM committed, audio never). Harness runs in a scheduled +
-  dispatch CI lane with cached token-free sherpa-onnx model downloads; the same
+- 2026-07-26 **LUM-0119 fixtures/CI** (superseded 2026-07-30): commit derived
+  LibriSpeech excerpts (~5 MB, CC BY 4.0 + ATTRIBUTION) under
+  `fixtures/audio/librispeech/`. The natural-meeting leg now uses authoritative
+  AMI ES2004a audio and annotations; the unofficial Vox mirror was removed.
+  Harness runs in a scheduled + dispatch CI lane with cached token-free
+  sherpa-onnx model downloads; the same
   `scripts/speaker-harness.sh` doubles as the release-checklist gate. Supersedes the local-only
   `--ignored` status quo.
 - 2026-07-26 **LUM-0087 sync-flag defaults** (delegated decision, eng+CEO review): flip default-ON
   pre-launch — composite cursor for all tables, OCC guard for the loop-safe `voice_profile` pair
   (remaining LUM-0083 tables default-ON as they land). Env vars become kill-switches/scoping
-  overrides. The 30-day soak clock starts at the flip on the owner install. Supersedes
+  overrides. The 30-day soak clock starts at the flip on the designated canary install. Supersedes
   wait-for-prod-soak, which structurally could never start while defaults were OFF.
 - 2026-07-26 **Voiceprint cloud sync LUM-0057/0078/0079** (delegated decision, CSO/GDPR+CEO review):
   PROCEED-BEHIND-CONSENT per the existing D1 GO-WITH-CONDITIONS

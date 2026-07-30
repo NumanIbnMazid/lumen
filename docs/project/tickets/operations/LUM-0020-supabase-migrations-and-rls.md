@@ -6,6 +6,7 @@
 **Owner:** Unassigned  
 **Created:** 2026-06-27  
 **Updated:** 2026-06-27  
+**Issue:** #60
 **Related:** docs/guides/04-DATABASE_MIGRATIONS.md; docs/audits/cloud-monetization-platform-branch-audit-2026-06-27.md#low-1; docs/audits/cloud-monetization-platform-branch-audit-2026-06-27.md#med-7
 
 ## Problem

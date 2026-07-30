@@ -21,7 +21,7 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::BufWriter;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -77,10 +77,19 @@ const MAX_DEECHO_DELAY_SAMPLES: usize =
 const MAX_BUFFER_SAMPLES: usize = (MIXED_RATE * 4) as usize;
 
 /// Drop oldest backlog when over capacity so the mixer drains recent audio first.
-fn enforce_queue_cap(buf: &mut VecDeque<f32>) {
+///
+/// Returns how many samples were discarded. This used to return `()` and the
+/// loss was invisible: capture audio vanished before it ever reached the WAV
+/// writer or the uplink ring, with no counter and no log. That is a second
+/// silent-loss path alongside the uplink ring (LUM-0090), and a silent loss is
+/// the one failure mode this pipeline must never have.
+fn enforce_queue_cap(buf: &mut VecDeque<f32>) -> usize {
+    let mut dropped = 0usize;
     while buf.len() > MAX_BUFFER_SAMPLES {
         buf.pop_front();
+        dropped += 1;
     }
+    dropped
 }
 
 /// Mixer tick duration in ms, exposed so the Speechmatics send loop can assert
@@ -120,6 +129,9 @@ struct MixerState {
     mic_history: Mutex<VecDeque<f32>>,
     mic_rms_out: Mutex<f32>,
     sys_rms_out: Mutex<f32>,
+    /// Capture samples discarded by the per-source queue cap. Counted so the
+    /// loss is reportable instead of silent (LUM-0090).
+    capture_dropped_samples: AtomicU64,
 }
 
 impl Mixer {
@@ -145,6 +157,7 @@ impl Mixer {
             mic_history: Mutex::new(VecDeque::with_capacity(MAX_DEECHO_DELAY_SAMPLES)),
             mic_rms_out: Mutex::new(0.0),
             sys_rms_out: Mutex::new(0.0),
+            capture_dropped_samples: AtomicU64::new(0),
         });
         let join_state = Arc::clone(&state);
         let join = std::thread::Builder::new()
@@ -169,11 +182,16 @@ impl Mixer {
         }
         let mut buf = self.state.mic_buf.lock().unwrap();
         if self.state.mic_muted.load(Ordering::Relaxed) {
-            buf.extend(std::iter::repeat(0.0_f32).take(samples.len()));
+            buf.extend(std::iter::repeat_n(0.0_f32, samples.len()));
         } else {
             buf.extend(samples);
         }
-        enforce_queue_cap(&mut buf);
+        let dropped = enforce_queue_cap(&mut buf);
+        if dropped > 0 {
+            self.state
+                .capture_dropped_samples
+                .fetch_add(dropped as u64, Ordering::Relaxed);
+        }
     }
 
     pub fn set_mic_muted(&self, muted: bool) {
@@ -201,7 +219,12 @@ impl Mixer {
         }
         let mut buf = self.state.sys_buf.lock().unwrap();
         buf.extend(samples);
-        enforce_queue_cap(&mut buf);
+        let dropped = enforce_queue_cap(&mut buf);
+        if dropped > 0 {
+            self.state
+                .capture_dropped_samples
+                .fetch_add(dropped as u64, Ordering::Relaxed);
+        }
     }
 
     pub fn set_paused(&self, paused: bool) {
@@ -319,6 +342,18 @@ fn mixer_loop(state: Arc<MixerState>) {
             };
             let backlog_secs = backlog_samples as f64 / MIXED_RATE as f64;
             let saturated = ticks_this_spin >= MAX_TICKS_PER_SPIN;
+            // Capture loss at the per-source cap is a *pre-mixer* hole: it never
+            // reaches the WAV either, so unlike uplink shedding it is not
+            // recoverable by re-transcription. It must never pass unreported.
+            let dropped = state.capture_dropped_samples.swap(0, Ordering::Relaxed);
+            if dropped > 0 {
+                log::warn!(
+                    "[mixer] capture loss: dropped {:.2}s at the per-source queue cap \
+                     (mixer could not keep up with capture; this audio never reaches the \
+                     recording and is NOT recoverable by re-transcription)",
+                    dropped as f64 / MIXED_RATE as f64,
+                );
+            }
             if backlog_secs >= 0.4 || saturated {
                 log::warn!(
                     "[mixer] latency: source backlog {backlog_secs:.2}s draining at 1x \
@@ -799,7 +834,7 @@ mod resampler_tests {
 mod timeline_tests {
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use hound::{SampleFormat, WavSpec, WavWriter};
 
@@ -842,7 +877,7 @@ mod timeline_tests {
         let sample_count = reader.len() as usize;
         // ~120 ms → ~6 ticks × 960 samples; allow scheduler jitter.
         assert!(
-            sample_count >= TICK_SAMPLES * 4 && sample_count <= TICK_SAMPLES * 8,
+            (TICK_SAMPLES * 4..=TICK_SAMPLES * 8).contains(&sample_count),
             "expected ~5–6 silence ticks (~4800–5760 samples), got {sample_count}"
         );
         let _ = std::fs::remove_file(&wav_path);
@@ -862,6 +897,7 @@ mod timeline_tests {
         )));
         let ring = Arc::new(AudioRingBuffer::new());
         let rms = Arc::new(Mutex::new(0.0_f32));
+        let started = Instant::now();
         let mixer = Arc::new(Mixer::new(
             Arc::clone(&writer),
             Arc::clone(&ring),
@@ -881,13 +917,18 @@ mod timeline_tests {
         feeder_join.join().expect("feeder join");
         std::thread::sleep(Duration::from_millis(40));
         mixer.stop_and_finalize().expect("finalize");
+        let elapsed = started.elapsed();
 
         let reader = hound::WavReader::open(&wav_path).expect("open wav");
         let sample_count = reader.len() as usize;
-        let expected = feed_ticks as usize * TICK_SAMPLES;
+        let elapsed_ticks = (elapsed.as_millis() / u128::from(TICK_MS)) as usize;
+        let expected = elapsed_ticks * TICK_SAMPLES;
+        let tolerance = TICK_SAMPLES * 2;
         assert!(
-            sample_count >= expected && sample_count <= expected + TICK_SAMPLES * 3,
-            "expected ~{expected} samples for {feed_ticks} realtime ticks, got {sample_count}"
+            sample_count >= expected.saturating_sub(tolerance)
+                && sample_count <= expected + tolerance,
+            "expected ~{expected} samples for {:.1} ms wall time ({feed_ticks} feed ticks), got {sample_count}",
+            elapsed.as_secs_f64() * 1_000.0
         );
         let _ = std::fs::remove_file(&wav_path);
     }

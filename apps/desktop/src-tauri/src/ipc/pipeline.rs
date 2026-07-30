@@ -13,6 +13,7 @@ use crate::{
     db::{DbHandle, SpeakerRow, SummaryRow, SummaryVersionRow},
     ipc::settings::{load_settings_from_disk, merge_settings_from_db},
     meeting_abort::POST_PROCESSING_ABORTED_MSG,
+    post_meeting::capture_failure,
 };
 
 static SUMMARY_IN_FLIGHT: LazyLock<Mutex<HashSet<String>>> =
@@ -85,8 +86,12 @@ pub(crate) fn validated_playback_plaintext_path(path: &str) -> Result<PathBuf, S
     if trimmed.is_empty() {
         return Err("playback path is empty".into());
     }
-    let home = dirs::home_dir().ok_or_else(|| "home directory not found".to_string())?;
-    let tmp_root = home.join(".lumen").join("tmp");
+    // `lumen_data_dir()`, not `dirs::home_dir().join(".lumen")`. `decrypt_to_temp`
+    // writes into the former, so under an isolated replay root the hard-coded form
+    // validated against a directory the file had never been written to and rejected
+    // every playback. Two code paths disagreeing about where "the data root" is, is
+    // how LUM-0148 leaked plaintext audio in the first place.
+    let tmp_root = crate::runtime_paths::lumen_data_dir().join("tmp");
     std::fs::create_dir_all(&tmp_root).map_err(|e| e.to_string())?;
     let tmp_canon = tmp_root
         .canonicalize()
@@ -239,7 +244,7 @@ pub(crate) fn classify_playback_origin_disk_failure(
 /// Resolves a DB-stored recording path for local filesystem checks.
 ///
 /// Handles three storage formats:
-/// - Absolute path (`/Users/…/foo.enc`) — stored by the local recorder on first write.
+/// - Absolute path (`<user-home>/foo.enc`) — stored by the local recorder on first write.
 /// - Tilde-prefixed (`~/…`) — same, but with home-dir shorthand.
 /// - Bare filename (`foo.enc`) — written by cloud pull: `recording_encrypted_path_for_cloud`
 ///   strips the directory before pushing so the path isn't device-specific in Turso. After a
@@ -1064,10 +1069,10 @@ fn promote_speechmatics_identifiers_after_line_correction(
         }
     }
     let mut identifiers = db
-        .take_pending_speechmatics_identifiers_for_speaker(&source_id)
+        .take_pending_speechmatics_identifiers_for_speaker(source_id)
         .unwrap_or_default();
     if let Some(buf) = audio.live_transcript_if_matches(meeting_id) {
-        identifiers.extend(buf.take_pending_identifiers_for_speaker(&source_id));
+        identifiers.extend(buf.take_pending_identifiers_for_speaker(source_id));
     }
     identifiers.sort();
     identifiers.dedup();
@@ -1401,6 +1406,10 @@ fn recap_run_guidance(
 }
 
 #[tauri::command]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the Tauri command signature is the stable desktop IPC contract"
+)]
 pub fn generate_summary(
     meeting_id: String,
     template: String,
@@ -1459,21 +1468,29 @@ pub fn generate_summary(
         let enc = match db_c.get_meeting_recording_path(&meeting_id) {
             Ok(Some(p)) => playback_encrypted_path_from_db(&p, Some(&meeting_id)),
             Ok(None) => {
+                let message = "No encrypted recording file for this session — batch transcription and recap need the recording on disk.";
+                let failure = capture_failure::record_post_meeting_error(&meeting_id, message);
                 let _ = app_c.emit(
                     "summary-error",
                     serde_json::json!({
                         "meetingId": meeting_id,
-                        "message": "No encrypted recording file for this session — batch transcription and recap need the recording on disk.",
+                        "message": message,
+                        "code": failure.code,
+                        "reason": failure.reason,
                     }),
                 );
                 return;
             }
             Err(e) => {
+                let message = e.to_string();
+                let failure = capture_failure::record_post_meeting_error(&meeting_id, &message);
                 let _ = app_c.emit(
                     "summary-error",
                     serde_json::json!({
                         "meetingId": meeting_id,
-                        "message": e.to_string(),
+                        "message": message,
+                        "code": failure.code,
+                        "reason": failure.reason,
                     }),
                 );
                 return;
@@ -1489,7 +1506,7 @@ pub fn generate_summary(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| settings.summary_detail_level.as_str());
+            .unwrap_or(settings.summary_detail_level.as_str());
 
         let recap_lang = output_language
             .as_ref()
@@ -1531,9 +1548,18 @@ pub fn generate_summary(
                 return;
             }
             eprintln!("[lumen] summary error: {e}");
+            // LUM-0152: classify and persist before telling the UI, so the same
+            // explanation survives a restart instead of degrading to
+            // "An unexpected problem occurred."
+            let failure = capture_failure::record_post_meeting_error(&meeting_id, &e);
             let _ = app_c.emit(
                 "summary-error",
-                serde_json::json!({ "meetingId": meeting_id, "message": e }),
+                serde_json::json!({
+                    "meetingId": meeting_id,
+                    "message": e,
+                    "code": failure.code,
+                    "reason": failure.reason,
+                }),
             );
         }
     });
@@ -1640,21 +1666,26 @@ pub fn run_meeting_followup(
                 );
                 return;
             }
-            if crate::cloud::quota::is_quota_blocked_err(&e) {
-                let reason = crate::cloud::quota::parse_quota_blocked(&e);
+            // LUM-0152: persist the known post-processing classification
+            // instead of replacing it with a generic fallback. The backend knew the
+            // cause — it logged it twice — and then threw it away. Classify it
+            // once, persist it, and put it on the event.
+            let failure = capture_failure::record_post_meeting_error(&mid, &e);
+            if failure.code == capture_failure::CODE_PLAN_BLOCKED {
                 log::warn!(
                     "[lumen] meeting follow-up skipped (plan): {}",
-                    reason.as_deref().unwrap_or("plan_limit")
+                    failure.reason.as_deref().unwrap_or("plan_limit")
                 );
             } else {
-                log::warn!("[lumen] meeting follow-up error: {e}");
+                log::warn!("[lumen] meeting follow-up error ({}): {e}", failure.code);
             }
             let _ = app_c.emit(
                 "summary-error",
                 serde_json::json!({
                     "meetingId": mid,
                     "message": e,
-                    "reason": crate::cloud::quota::parse_quota_blocked(&e),
+                    "code": failure.code,
+                    "reason": failure.reason,
                 }),
             );
         }
@@ -1778,14 +1809,8 @@ pub async fn speakers_list(
     let disk = tokio::task::spawn_blocking(move || {
         // Persist any speaker rows linked to a voice profile but still showing S1/S2.
         let _ = db_handle.backfill_speaker_names_from_voice_profiles();
-        let mut speakers = db_handle.get_speakers(&mid_for_db)?;
+        let mut speakers = db_handle.get_terminal_visible_speakers(&mid_for_db)?;
         db_handle.enrich_speaker_names_from_voice_profiles(&mut speakers)?;
-        // Filter out ghost speakers: voice-library profiles that were enrolled for recognition
-        // but never actually spoke in this session (i.e. have no transcript segments).
-        let active_ids = db_handle.get_segment_speaker_id_set(&mid_for_db)?;
-        if !active_ids.is_empty() {
-            speakers.retain(|s| active_ids.contains(&s.id));
-        }
         Ok(speakers)
     })
     .await
@@ -2365,8 +2390,10 @@ mod playback_availability_tests {
 
     #[test]
     fn validated_playback_plaintext_path_accepts_tmp_wav() {
-        let home = dirs::home_dir().expect("home");
-        let tmp = home.join(".lumen").join("tmp");
+        // Not `dirs::home_dir().join(".lumen")`. A bare test must never create
+        // and delete a file in the default application data root. Cleanup is
+        // best-effort, so a panic between write and remove could orphan it.
+        let tmp = crate::runtime_paths::lumen_data_dir().join("tmp");
         std::fs::create_dir_all(&tmp).expect("tmp");
         let wav = tmp.join(format!(
             "lumen_playback_validate_test_{}.wav",
@@ -2381,8 +2408,9 @@ mod playback_availability_tests {
 
     #[test]
     fn validated_playback_plaintext_path_rejects_outside_tmp() {
-        let home = dirs::home_dir().expect("home");
-        let outside_dir = home.join(".lumen").join("recordings");
+        // As above — except this one wrote its throwaway file into the directory
+        // that holds the encrypted meetings themselves.
+        let outside_dir = crate::runtime_paths::lumen_data_dir().join("recordings");
         std::fs::create_dir_all(&outside_dir).expect("dir");
         let outside = outside_dir.join(format!(
             "lumen_playback_validate_reject_{}.wav",
@@ -2720,10 +2748,9 @@ mod merge_live_speakers_tests {
 
 #[cfg(test)]
 mod reembed_past_session_tests {
-    //! LUM-0089 slice B — proves the past-session re-embed stamps a vendor-neutral
-    //! voiceprint end-to-end (real DB + real recording + real embedder), which the
-    //! live-only stamp path never did for an already-stopped session. `#[ignore]`d:
-    //! needs the on-disk ONNX embedding model + the committed `jfk.wav` fixture.
+    //! LUM-0089 slice B — proves the past-session re-embed stamps a
+    //! vendor-neutral voiceprint end-to-end using an in-memory DB and a
+    //! checksum-pinned LibriSpeech fixture.
     //!   cargo test -p lumen --bin lumen ipc::pipeline::reembed_past_session_tests -- --ignored --nocapture
     use super::spawn_past_session_reembed;
     use crate::db::DbHandle;
@@ -2731,20 +2758,27 @@ mod reembed_past_session_tests {
     use std::sync::Arc;
 
     #[test]
-    #[ignore = "needs the on-disk ONNX embedding model + jfk.wav; run with --ignored"]
+    #[ignore = "needs the on-disk ONNX embedding model; run with --ignored"]
     fn past_session_rename_stamps_vendor_neutral_voiceprint() {
+        use sha2::{Digest, Sha256};
+
         let model = crate::speaker_engine::embedder::embedding_model_path();
         if !model.as_ref().map(|p| p.is_file()).unwrap_or(false) {
             eprintln!("skip: embedding model not present");
             return;
         }
-        let jfk = Path::new(env!("CARGO_MANIFEST_DIR"))
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../..")
-            .join("spikes/whisper_rs_metal/jfk.wav");
+            .join("fixtures/audio/librispeech/1089.wav");
         assert!(
-            jfk.is_file(),
-            "jfk.wav fixture missing at {}",
-            jfk.display()
+            fixture.is_file(),
+            "registered fixture missing at {}",
+            fixture.display()
+        );
+        let fixture_bytes = std::fs::read(&fixture).expect("read registered fixture");
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&fixture_bytes)),
+            "91f6e52902fd6448a5ff1516e24c076847a445e041d1a4301f7dbec092b425c5"
         );
 
         let db = Arc::new(DbHandle::open_in_memory().expect("open db"));
@@ -2759,15 +2793,15 @@ mod reembed_past_session_tests {
         // A finished recording pointing at the plaintext fixture (reembed reads a
         // non-`.enc` path directly).
         db.insert_recording("rec1", "m1").expect("recording");
-        db.finish_recording("rec1", jfk.to_str().unwrap(), 11_000)
+        db.finish_recording("rec1", fixture.to_str().unwrap(), 8_000)
             .expect("finish recording");
 
         // Two turns of this speaker, attributed to the speaker row.
-        db.insert_transcript_segment("m1", 500, 5000, "hello there", Some("en"), None)
+        db.insert_transcript_segment("m1", 500, 3500, "synthetic segment one", Some("en"), None)
             .expect("seg1");
-        db.insert_transcript_segment("m1", 5500, 10500, "general kenobi", Some("en"), None)
+        db.insert_transcript_segment("m1", 4000, 7500, "synthetic segment two", Some("en"), None)
             .expect("seg2");
-        db.assign_speaker_for_range("m1", 0, 11_000, Some(&speaker.id), "test")
+        db.assign_speaker_for_range("m1", 0, 8_000, Some(&speaker.id), "test")
             .expect("assign");
 
         // Sanity: the segment-range query resolves the speaker's turns.

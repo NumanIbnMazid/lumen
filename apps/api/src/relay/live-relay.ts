@@ -18,6 +18,14 @@ import { type RelayTicketClaims, verifyRelayTicket } from '../providers/live-pro
  */
 
 const RELAY_PATH = '/live-relay';
+const MAX_LEXICAL_EVIDENCE_UNITS_PER_SEGMENT = 512;
+
+export interface RelayLexicalEvidence {
+  text: string;
+  startMs: number;
+  endMs: number;
+  score?: number;
+}
 
 /** Normalized frame sent down to the desktop relay client. */
 export type RelayDownFrame =
@@ -37,9 +45,12 @@ export type RelayDownFrame =
       language?: string;
       startMs: number;
       endMs: number;
+      confidence?: number;
+      lexicalEvidence?: RelayLexicalEvidence[];
       progress?: SonioxRelayProgress;
     }
-  | { t: 'error'; message: string };
+  | { t: 'complete'; progress: SonioxRelayProgress }
+  | { t: 'error'; message: string; code?: string };
 
 /** A vendor upstream: holds the key, ingests PCM, emits normalized frames. */
 export interface RelayUpstream {
@@ -57,7 +68,7 @@ export interface RelayUpstreamHooks {
 export interface SonioxRelayProgress {
   /** Audio accepted from the desktop relay, derived from 16 kHz mono PCM bytes. */
   relayAudioReceivedMs: number;
-  /** Audio whose WebSocket send callback completed toward Soniox. */
+  /** Audio handed to the Soniox WebSocket for transport. */
   upstreamAudioSentMs: number;
   /** Application-owned audio waiting for the serialized upstream pump. */
   upstreamQueueMs: number;
@@ -69,6 +80,69 @@ export interface SonioxRelayProgress {
   totalAudioProcMs: number;
   /** Relay wall clock immediately before the normalized final is sent. */
   relayEmittedAtMs: number;
+}
+
+export function stableRelayErrorCode(provider: string, rawKind: unknown): string {
+  const raw = typeof rawKind === 'string' || typeof rawKind === 'number' ? `${rawKind}` : 'error';
+  const candidate = raw.trim().toLowerCase();
+  const kind = /^[a-z0-9_-]{1,64}$/.test(candidate) ? candidate : 'error';
+  return `${provider}:${kind}`;
+}
+
+/** Segment-scoped provider-native confidence; malformed/missing is not zero. */
+export class ProviderConfidenceAccumulator {
+  private sum = 0;
+  private count = 0;
+
+  observe(value: unknown): void {
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1) {
+      this.sum += value;
+      this.count += 1;
+    }
+  }
+
+  value(): number | undefined {
+    return this.count > 0 ? this.sum / this.count : undefined;
+  }
+
+  reset(): void {
+    this.sum = 0;
+    this.count = 0;
+  }
+}
+
+export function sonioxLexicalEvidenceFromFinalToken(token: {
+  text?: string;
+  start_ms?: number;
+  end_ms?: number;
+  confidence?: number;
+}): RelayLexicalEvidence | undefined {
+  if (
+    typeof token.text !== 'string' ||
+    token.text.trim().length === 0 ||
+    [...token.text].length > 128 ||
+    typeof token.start_ms !== 'number' ||
+    !Number.isFinite(token.start_ms) ||
+    token.start_ms < 0 ||
+    typeof token.end_ms !== 'number' ||
+    !Number.isFinite(token.end_ms) ||
+    token.end_ms < token.start_ms
+  ) {
+    return undefined;
+  }
+  const score =
+    typeof token.confidence === 'number' &&
+    Number.isFinite(token.confidence) &&
+    token.confidence >= 0 &&
+    token.confidence <= 1
+      ? token.confidence
+      : undefined;
+  return {
+    text: token.text,
+    startMs: token.start_ms,
+    endMs: token.end_ms,
+    ...(score !== undefined ? { score } : {}),
+  };
 }
 
 export interface LiveRelayDeps {
@@ -132,7 +206,11 @@ function handleConnection(ws: WebSocket, claims: RelayTicketClaims, deps: LiveRe
     onClose: () => ws.close(),
   });
   if (!upstream) {
-    send({ t: 'error', message: `no relay upstream for vendor ${claims.vendor}` });
+    send({
+      t: 'error',
+      message: `no relay upstream for vendor ${claims.vendor}`,
+      code: 'relay:no_upstream',
+    });
     ws.close();
     return;
   }
@@ -167,6 +245,7 @@ function normalizeForDedup(s: string): string {
 const SONIOX_WS_URL = 'wss://stt-rt.soniox.com/transcribe-websocket';
 const SONIOX_MODEL = 'stt-rt-v5';
 const ENDPOINT_TOKEN = '<end>';
+const FINALIZE_TOKEN = '<fin>';
 // Soniox can stream already-final tokens for a long utterance before emitting
 // an endpoint sentinel. Relay clients need stable final frames during that run
 // so live captions + speaker jobs stay near-live instead of waiting for VAD.
@@ -177,25 +256,38 @@ const PCM_BYTES_PER_MS = (16_000 * 2) / 1000;
 // The desktop emits 20ms frames, so coalescing six frames cuts upstream WS
 // message pressure 6x without adding more than 100ms of packetization delay.
 const SONIOX_AUDIO_CHUNK_BYTES = 120 * PCM_BYTES_PER_MS;
-const MAX_UPSTREAM_QUEUE_BYTES = 2_000 * PCM_BYTES_PER_MS;
+// The managed primary route uses Soniox's temporary-key direct stream. Keep the
+// relay fallback lossless within a finite recovery window: deleting PCM shifts
+// later vendor timestamps away from the desktop capture clock and corrupts
+// local speaker-attribution windows even after transport heals.
+// Sixty seconds of mono PCM is 1.92 MB per authenticated connection.
+const MAX_UPSTREAM_QUEUE_BYTES = 60_000 * PCM_BYTES_PER_MS;
 const MAX_CONNECTING_QUEUE_BYTES = MAX_UPSTREAM_QUEUE_BYTES;
-// Node's TLS socket can legitimately retain several seconds while the remote
-// stream is healthy. A one-second threshold created a self-inflicted deadband:
-// bufferedAmount sat around 1.08s, the pump refused every subsequent packet,
-// and the application queue began deleting audio. Keep a bounded 30-second
-// network-jitter allowance; the deadline pace remains 1.2x live and overdue
-// recovery stays capped at six packets per pump turn.
-const MAX_UPSTREAM_SOCKET_BUFFER_BYTES = 30_000 * PCM_BYTES_PER_MS;
+// A one-second allowance previously created a deadband around a healthy
+// typical TLS buffer, but a large hidden allowance masks failures from the
+// application queue. Three seconds leaves healthy margin
+// while keeping backpressure observable and recoverable in the app queue.
+const MAX_UPSTREAM_SOCKET_BUFFER_BYTES = 3_000 * PCM_BYTES_PER_MS;
 const SOCKET_DRAIN_POLL_MS = 10;
 const SONIOX_SEND_INTERVAL_MS = 100;
 const MAX_PUMP_BURST_PACKETS = 3;
 
+/** Observable policy seam for regression tests and relay health diagnostics. */
+export function sonioxRelayBufferLimits(): {
+  applicationQueueMs: number;
+  socketBufferMs: number;
+} {
+  return {
+    applicationQueueMs: MAX_UPSTREAM_QUEUE_BYTES / PCM_BYTES_PER_MS,
+    socketBufferMs: MAX_UPSTREAM_SOCKET_BUFFER_BYTES / PCM_BYTES_PER_MS,
+  };
+}
+
 /**
- * Keep traffic at a near-realtime cadence. Queue pressure may increase the
- * number of overdue packets handled by one pump turn, but never accelerates
- * the wire cadence itself: Soniox warns that large bursts can destabilize a
- * realtime session. A 100ms deadline for each 120ms packet provides 1.2x
- * bounded recovery headroom without switching into a 2x burst mode.
+ * Keep fallback-relay traffic at a near-realtime cadence. Soniox explicitly
+ * warns that large bursts of queued audio may close a realtime connection, so
+ * queue pressure may increase only the bounded per-turn catch-up after an
+ * event-loop delay; it must not turn into a sustained 2–3x upload rate.
  */
 export function sonioxPumpPolicy(queueBytes: number): {
   intervalMs: number;
@@ -205,7 +297,7 @@ export function sonioxPumpPolicy(queueBytes: number): {
   if (queueMs >= 1_200) {
     return { intervalMs: SONIOX_SEND_INTERVAL_MS, maxBurstPackets: 6 };
   }
-  if (queueMs >= 500) {
+  if (queueMs >= 480) {
     return { intervalMs: SONIOX_SEND_INTERVAL_MS, maxBurstPackets: 4 };
   }
   return { intervalMs: SONIOX_SEND_INTERVAL_MS, maxBurstPackets: MAX_PUMP_BURST_PACKETS };
@@ -301,6 +393,10 @@ export function sonioxPartialTiming(
   return { startMs, endMs: provisionalEndMs ?? finalEndMs ?? startMs };
 }
 
+export function sonioxFinalizeControlText(): string {
+  return JSON.stringify({ type: 'finalize' });
+}
+
 /**
  * A vendor can have finalized words for one speaker and provisional words for
  * the next in the same response. Treat that as a turn boundary immediately;
@@ -330,6 +426,7 @@ function openSonioxUpstream(
   let closed = false;
   let closing = false;
   let endSent = false;
+  let completionSent = false;
   let pumpTimer: ReturnType<typeof setTimeout> | null = null;
   let nextPumpAtMs: number | null = null;
   let phase = 'connecting';
@@ -350,6 +447,8 @@ function openSonioxUpstream(
   let endMs: number | null = null;
   let speaker: string | undefined;
   let language: string | undefined;
+  const confidence = new ProviderConfidenceAccumulator();
+  let lexicalEvidence: RelayLexicalEvidence[] = [];
   const progressTracker = new SonioxProgressTracker();
   // Last committed final — guards against a duplicate flush (two endpoint signals
   // for one utterance) emitting the same segment twice.
@@ -361,6 +460,7 @@ function openSonioxUpstream(
     if (trimmed.length === 0) {
       text = '';
       startMs = endMs = null;
+      lexicalEvidence = [];
       return;
     }
     const start = startMs ?? 0;
@@ -374,10 +474,13 @@ function openSonioxUpstream(
       startMs = endMs = null;
       speaker = undefined;
       language = undefined;
+      confidence.reset();
+      lexicalEvidence = [];
       return;
     }
     lastFinalText = norm;
     lastFinalStart = start;
+    const nativeConfidence = confidence.value();
     hooks.onFrame({
       t: 'final',
       text: trimmed,
@@ -386,18 +489,33 @@ function openSonioxUpstream(
       progress: progressTracker.progress(Date.now(), audioQueue.queuedBytes),
       ...(speaker ? { speaker } : {}),
       ...(language ? { language } : {}),
+      ...(nativeConfidence !== undefined ? { confidence: nativeConfidence } : {}),
+      ...(lexicalEvidence.length > 0 ? { lexicalEvidence } : {}),
     });
     text = '';
     startMs = endMs = null;
     speaker = undefined;
     language = undefined;
+    confidence.reset();
+    lexicalEvidence = [];
   };
 
-  const fail = (message: string) => {
+  const fail = (message: string, code?: string) => {
     if (closed) return;
-    hooks.onFrame({ t: 'error', message });
+    hooks.onFrame({ t: 'error', message, ...(code ? { code } : {}) });
     closed = true;
     hooks.onClose();
+  };
+
+  const complete = () => {
+    if (completionSent || closed) return;
+    flush();
+    completionSent = true;
+    hooks.onFrame({
+      t: 'complete',
+      progress: progressTracker.progress(Date.now(), audioQueue.queuedBytes),
+    });
+    up.close();
   };
 
   const schedulePump = (delayMs: number) => {
@@ -433,7 +551,7 @@ function openSonioxUpstream(
       if (!chunk) {
         if (closing && !endSent) {
           endSent = true;
-          up.send('', (err) => {
+          up.send(sonioxFinalizeControlText(), (err) => {
             if (err) fail(`soniox end send: ${err.message}`);
           });
         }
@@ -458,12 +576,15 @@ function openSonioxUpstream(
         }
         audioSampleCount += chunk.length / 2;
       }
+      // `ws.send` accepts the chunk into the transport synchronously. Count it
+      // here rather than in the callback: callback delivery is also delayed by
+      // the same event-loop stalls we are diagnosing and made the progress
+      // clock falsely appear tens of seconds behind.
+      progressTracker.noteAudioSent(chunk.length);
       up.send(chunk, (err) => {
         if (err) {
           fail(`soniox audio send: ${err.message}`);
-          return;
         }
-        progressTracker.noteAudioSent(chunk.length);
       });
       if (progressTracker.progress(Date.now(), audioQueue.queuedBytes).upstreamAudioSentMs === 0) {
         console.info(`[relay:soniox] first ${chunk.length}-byte audio packet sent`);
@@ -506,6 +627,7 @@ function openSonioxUpstream(
         language?: string;
         start_ms?: number;
         end_ms?: number;
+        confidence?: number;
       }>;
       finished?: boolean;
       final_audio_proc_ms?: number;
@@ -530,6 +652,7 @@ function openSonioxUpstream(
       hooks.onFrame({
         t: 'error',
         message: `soniox ${msg.error_type ?? msg.error_code}: ${detail}`,
+        code: stableRelayErrorCode('soniox', msg.error_type ?? msg.error_code),
       });
       up.close();
       return;
@@ -571,6 +694,10 @@ function openSonioxUpstream(
         flush();
         continue;
       }
+      if (tokText === FINALIZE_TOKEN) {
+        complete();
+        return;
+      }
       const sp = tok.speaker != null && `${tok.speaker}` !== '' ? `${tok.speaker}` : undefined;
       if (tok.is_final) {
         sawFinalToken = true;
@@ -586,6 +713,11 @@ function openSonioxUpstream(
         if (typeof tok.end_ms === 'number') endMs = tok.end_ms;
         if (sp) speaker = sp;
         if (tok.language) language = tok.language;
+        confidence.observe(tok.confidence);
+        const evidence = sonioxLexicalEvidenceFromFinalToken(tok);
+        if (evidence && lexicalEvidence.length < MAX_LEXICAL_EVIDENCE_UNITS_PER_SEGMENT) {
+          lexicalEvidence.push(evidence);
+        }
       } else {
         partialTail += tokText;
         if (partialTailStartMs === null && typeof tok.start_ms === 'number') {
@@ -620,8 +752,7 @@ function openSonioxUpstream(
       });
     }
     if (msg.finished) {
-      flush();
-      up.close();
+      complete();
     }
   });
 
@@ -636,7 +767,11 @@ function openSonioxUpstream(
   up.on('error', (err: Error) => {
     if (pumpTimer) clearTimeout(pumpTimer);
     if (!closed) {
-      hooks.onFrame({ t: 'error', message: `soniox upstream: ${err.message}` });
+      hooks.onFrame({
+        t: 'error',
+        message: `soniox upstream: ${err.message}`,
+        code: 'soniox:upstream_socket_error',
+      });
       closed = true;
       hooks.onClose();
     }

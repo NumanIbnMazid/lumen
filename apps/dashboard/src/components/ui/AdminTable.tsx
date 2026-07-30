@@ -57,7 +57,7 @@ export function AdminTable<T>({
   emptyDescription,
   toolbar,
   onRowClick,
-  hint = 'Click a row to view details',
+  hint,
 }: {
   data: T[];
   columns: ColumnDef<T, unknown>[];
@@ -95,6 +95,8 @@ export function AdminTable<T>({
   const size = table.getState().pagination.pageSize;
   const from = filtered === 0 ? 0 : pageIndex * size + 1;
   const to = Math.min(filtered, (pageIndex + 1) * size);
+  const resolvedHint =
+    hint === undefined ? (onRowClick ? 'Click a row to view details' : null) : hint;
 
   return (
     <div className="space-y-4">
@@ -119,7 +121,7 @@ export function AdminTable<T>({
         </div>
         {toolbar}
       </div>
-      {hint ? <p className="text-xs text-slate-500">{hint}</p> : null}
+      {resolvedHint ? <p className="text-xs text-slate-500">{resolvedHint}</p> : null}
 
       <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
         <div className="overflow-x-auto">

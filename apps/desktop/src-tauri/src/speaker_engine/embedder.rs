@@ -27,6 +27,7 @@ use std::sync::Mutex;
 
 use ort::session::Session;
 use ort::value::Tensor;
+use sha2::{Digest, Sha256};
 
 use super::fbank::{apply_cmn, FbankComputer, NUM_BINS};
 
@@ -34,6 +35,8 @@ use super::fbank::{apply_cmn, FbankComputer, NUM_BINS};
 pub const EMBEDDING_MODEL_FILE: &str = "speaker-embedding-wespeaker-resnet34-lm.onnx";
 /// Public, token-free download source (sherpa-onnx model zoo release).
 pub const EMBEDDING_MODEL_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx";
+pub const EMBEDDING_MODEL_SHA256: &str =
+    "e9848563da86f263117134dfd7ad63c92355b37de492b55e325400c9d9c39012";
 /// Persisted next to every stored embedding; embeddings with a different tag
 /// are never cosine-compared (one canonical space — LUM-0055 acceptance).
 /// Bumped from `campplus-zh-en-advanced-v1` (LUM-0067) — old 192-d centroids
@@ -63,6 +66,8 @@ pub fn embedding_model_path() -> Option<PathBuf> {
 pub fn ensure_embedding_model_available() -> Result<PathBuf, String> {
     let path = embedding_model_path().ok_or_else(|| "no home directory".to_string())?;
     if path.is_file() {
+        let bytes = std::fs::read(&path).map_err(|e| format!("read cached model: {e}"))?;
+        verify_embedding_model(&bytes)?;
         return Ok(path);
     }
     let dir = path
@@ -82,12 +87,7 @@ pub fn ensure_embedding_model_available() -> Result<PathBuf, String> {
     let bytes = resp
         .bytes()
         .map_err(|e| format!("model download read: {e}"))?;
-    if bytes.len() < 1_000_000 {
-        return Err(format!(
-            "model download suspiciously small ({} bytes) — refusing to install",
-            bytes.len()
-        ));
-    }
+    verify_embedding_model(&bytes)?;
     let part = path.with_extension("onnx.part");
     std::fs::write(&part, &bytes).map_err(|e| format!("write model: {e}"))?;
     std::fs::rename(&part, &path).map_err(|e| format!("install model: {e}"))?;
@@ -96,6 +96,14 @@ pub fn ensure_embedding_model_available() -> Result<PathBuf, String> {
         bytes.len() / (1024 * 1024)
     );
     Ok(path)
+}
+
+fn verify_embedding_model(bytes: &[u8]) -> Result<(), String> {
+    let actual = format!("{:x}", Sha256::digest(bytes));
+    if actual != EMBEDDING_MODEL_SHA256 {
+        return Err("embedding model checksum mismatch — refusing to load".to_string());
+    }
+    Ok(())
 }
 
 /// ONNX speaker-embedding model + fbank front end. `Session::run` needs

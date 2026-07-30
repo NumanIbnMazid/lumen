@@ -20,6 +20,52 @@ jobs:
           node-version: 20
       - run: node scripts/sync-app-version.mjs --check
 
+  # ── Ticket status is a claim about the repo (LUM-0147) ────────
+  ticket-status:
+    name: Ticket status backed by merged code
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The guard resolves commit SHAs and asks whether they are ancestors of
+          # `main`, so it needs real history — a shallow clone would report every
+          # legitimately-landed ticket as unknown-commit.
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: node --test scripts/check-ticket-status.test.mjs
+      - run: node scripts/check-ticket-status.mjs
+
+  # ── Every ticket names its GitHub issue (.rules/PROCESS.md §2) ─
+  ticket-issues:
+    name: Ticket has a GitHub issue
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: node --test scripts/check-ticket-issues.test.mjs
+      - run: node --test scripts/render-issue-body.test.mjs
+      # Reads files only — no `gh`, no network, no git history, so a shallow
+      # checkout is fine. `--verify-remote` is a local-only convenience.
+      - run: node scripts/check-ticket-issues.mjs
+
+  # ── Canonical rules remain discoverable by supported agents ──
+  repository-rules:
+    name: Repository rules discoverable
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: node scripts/check-repository-rules.mjs
+      - run: node --test scripts/agents/agent-harness.test.mjs
+      - run: node --test scripts/check-repository-privacy.test.mjs
+      - run: node scripts/check-repository-privacy.mjs
+
   # ── TypeScript ────────────────────────────────────────────────
   lint-ts:
     name: Lint (TS)
@@ -181,6 +227,9 @@ jobs:
     needs:
       [
         check-version,
+        ticket-status,
+        ticket-issues,
+        repository-rules,
         lint-ts,
         typecheck,
         test-ts,

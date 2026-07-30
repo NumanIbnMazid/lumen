@@ -5,6 +5,7 @@
 **Priority:** P2
 **Owner:** Unassigned
 **Created:** 2026-07-13
+**Issue:** #217
 **Related:** the recurring "missing-timeout / re-entrancy / stale-event flicker" class (LUM-0097),
 `AccountProfilePage.tsx`, `CloudSyncSettingsPanel.tsx`, `CloudSyncConflictsSection.tsx`,
 `SyncConflictResolveDialog.tsx`, `useSyncConflictResolution.ts`

@@ -5,6 +5,7 @@
 **Priority:** P0
 **Created:** 2026-07-11
 **Updated:** 2026-07-11
+**Issue:** #111
 **Related:** LUM-0067 (ResNet34 embedder — the swap that invalidated the old threshold), LUM-0069/0070 (engine-fork + vendor-relabel-heal fixes that this gate was silently blocking), LUM-0056 (DER bakeoff that measured 0.45), LUM-0055 (speaker identity core)
 
 ## Problem

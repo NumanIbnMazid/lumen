@@ -85,7 +85,7 @@ async function main() {
   const now = () => Date.now();
   const stopMonitor = startPricingMonitorScheduler(deps.store, now);
   const server = serve({ fetch: app.fetch, port: deps.env.port }) as unknown as HttpServer;
-  // Audio relay for server-proxy vendors (Soniox): holds the vendor key, forwards
+  // Audio relay fallback for server-proxy vendors: holds the vendor key, forwards
   // desktop PCM, streams normalized transcript frames back (LUM-0062).
   attachLiveRelay(server, {
     sonioxApiKey: deps.env.sonioxApiKey,

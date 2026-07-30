@@ -28,7 +28,7 @@ pub fn redact_pii(s: &str) -> String {
         out.push(ch);
         i += ch.len_utf8();
         if out.len() > 200 {
-            out.push_str("…");
+            out.push('…');
             break;
         }
     }

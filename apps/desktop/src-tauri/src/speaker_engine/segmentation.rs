@@ -25,6 +25,7 @@ use std::sync::Mutex;
 
 use ort::session::Session;
 use ort::value::Tensor;
+use sha2::{Digest, Sha256};
 
 pub const SEG_MODEL_FILE: &str = "pyannote-segmentation-3.0.onnx";
 /// Token-free source: a `.tar.bz2` containing `model.onnx` (5.7 MB) — the live
@@ -32,6 +33,8 @@ pub const SEG_MODEL_FILE: &str = "pyannote-segmentation-3.0.onnx";
 /// extracted file. MIT-licensed.
 pub const SEG_MODEL_URL: &str =
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2";
+pub const SEG_MODEL_SHA256: &str =
+    "220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079";
 /// Model version tag (parallels the embedder's — for future cache invalidation).
 #[allow(dead_code)]
 pub const SEG_MODEL_TAG: &str = "pyannote-segmentation-3.0";
@@ -63,6 +66,8 @@ pub fn ensure_segmentation_model_available() -> Result<PathBuf, String> {
 
     let path = segmentation_model_path().ok_or_else(|| "no home directory".to_string())?;
     if path.is_file() {
+        let bytes = std::fs::read(&path).map_err(|e| format!("read cached seg model: {e}"))?;
+        verify_segmentation_model(&bytes)?;
         return Ok(path);
     }
     let dir = path
@@ -105,12 +110,7 @@ pub fn ensure_segmentation_model_available() -> Result<PathBuf, String> {
         }
     }
     let model = model.ok_or("model.onnx not found in segmentation tarball")?;
-    if model.len() < 1_000_000 {
-        return Err(format!(
-            "extracted segmentation model suspiciously small ({} bytes)",
-            model.len()
-        ));
-    }
+    verify_segmentation_model(&model)?;
     let part = path.with_extension("onnx.part");
     std::fs::write(&part, &model).map_err(|e| format!("write seg model: {e}"))?;
     std::fs::rename(&part, &path).map_err(|e| format!("install seg model: {e}"))?;
@@ -119,6 +119,14 @@ pub fn ensure_segmentation_model_available() -> Result<PathBuf, String> {
         model.len() / (1024 * 1024)
     );
     Ok(path)
+}
+
+fn verify_segmentation_model(bytes: &[u8]) -> Result<(), String> {
+    let actual = format!("{:x}", Sha256::digest(bytes));
+    if actual != SEG_MODEL_SHA256 {
+        return Err("segmentation model checksum mismatch — refusing to load".to_string());
+    }
+    Ok(())
 }
 
 /// pyannote segmentation session (behind a `Mutex`; `Session::run` needs `&mut`).
@@ -193,8 +201,7 @@ impl PyannoteSegmenter {
             let mut run_mask = 0u8;
             let mut run_start_frame = 0usize;
             let is_single = |m: u8| m.count_ones() == 1;
-            for f in 0..valid_frames {
-                let m = masks[f];
+            for (f, &m) in masks.iter().enumerate().take(valid_frames) {
                 if is_single(m) && m == run_mask {
                     continue; // extend current run
                 }
@@ -240,8 +247,7 @@ impl PyannoteSegmenter {
             let mut run_mask = 0u8;
             let mut run_start_frame = 0usize;
             let is_single = |m: u8| m.count_ones() == 1;
-            for f in 0..valid_frames {
-                let m = masks[f];
+            for (f, &m) in masks.iter().enumerate().take(valid_frames) {
                 if is_single(m) && m == run_mask {
                     continue;
                 }

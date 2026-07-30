@@ -2,6 +2,21 @@ import { type Speaker, speakerIsProvisional } from '../hooks/useSpeakers.js';
 
 export type SpeakerMatchStatus = 'auto' | 'manual' | 'unknown';
 
+/**
+ * The single label every not-yet-promoted speaker shares.
+ *
+ * It is deliberately identical for all of them — a provisional cluster must not
+ * be presented as an identity (LUM-0128/0129). That also means the label alone
+ * cannot tell two live speakers apart, which is why rows carry a voice tag
+ * keyed on the diarization id instead (LUM-0134).
+ */
+export const UNKNOWN_SPEAKER_LABEL = 'Unknown speaker';
+
+/** True when a resolved row label carries no distinguishing information. */
+export function isUnknownSpeakerLabel(name: string): boolean {
+  return name === UNKNOWN_SPEAKER_LABEL;
+}
+
 function speakerCreatedAtMs(speaker: Speaker): number {
   return speaker.created_at ?? speaker.createdAt ?? 0;
 }
@@ -87,7 +102,7 @@ export function speakerIsUnidentified(speaker: Speaker): boolean {
 
 /** Chip / caption label — "Speaker 1" for unnamed, display name otherwise. */
 export function speakerChipLabel(speaker: Speaker, order: string[]): string {
-  if (speakerIsProvisional(speaker)) return 'Unknown speaker';
+  if (speakerIsProvisional(speaker)) return UNKNOWN_SPEAKER_LABEL;
   if (!speakerIsUnidentified(speaker)) return speakerDisplayName(speaker);
   const idx = order.indexOf(speaker.id);
   return idx >= 0 ? `Speaker ${idx + 1}` : speaker.label;
@@ -102,11 +117,11 @@ export function speakerCaptionName(
   speakerMap: Map<string, string>,
   order: string[]
 ): string {
-  if (!speakerId) return 'Unknown speaker';
+  if (!speakerId) return UNKNOWN_SPEAKER_LABEL;
   const name = speakerMap.get(speakerId)?.trim();
   if (name) return name;
   const idx = order.indexOf(speakerId);
-  return idx >= 0 ? `Speaker ${idx + 1}` : 'Unknown speaker';
+  return idx >= 0 ? `Speaker ${idx + 1}` : UNKNOWN_SPEAKER_LABEL;
 }
 
 export function matchStatusLabel(status: SpeakerMatchStatus): string {

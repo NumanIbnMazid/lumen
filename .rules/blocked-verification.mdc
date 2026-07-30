@@ -1,0 +1,126 @@
+---
+description: What to do when hosted CI cannot run at all (billing, quota, or provider outage)
+alwaysApply: true
+---
+
+# Blocked verification (Lumen)
+
+Hosted CI stops for reasons unrelated to the code. On this repository the
+observed signature is a `PR Checks` run whose jobs complete as **failed within
+seconds with zero steps executed**, annotated:
+
+> The job was not started because recent account payments have failed or your
+> spending limit needs to be increased. Please check the 'Billing & plans'
+> section in your settings
+
+That is an infrastructure block, not a test failure. Do not report it as a code
+problem, and do not treat it as permission to skip verification.
+
+## The principle
+
+**The provider is not the gate; the evidence is.** A green check stands in for
+"the gates ran and passed". When the provider is unavailable, the obligation
+moves rather than disappears: produce the evidence another way and record it
+where a reviewer can check it.
+
+## Never acceptable
+
+- Merging with no verification.
+- Reporting or implying that CI passed when no job ran.
+- Deleting or permanently weakening branch protection, required checks, or hooks.
+- Force-pushing `main`.
+- Weakening a gate so it passes.
+- Skipping review. A billing problem is not a review exemption.
+
+## Order of preference
+
+1. **Restore the provider.** Owner fixes Billing & plans, then re-run the
+   checks. Always try this first — it is a settings change, not an engineering
+   problem. Only the owner can do it; an agent asks and waits.
+2. **Run the same workflows on free infrastructure.**
+   - A **self-hosted runner** consumes no GitHub-metered compute, so a
+     spending limit has nothing to act on. Two conditions: the jobs must
+     target the self-hosted labels, because anything pinned to
+     `ubuntu-latest` stays blocked; and the exemption rests on current
+     billing policy, so confirm a queued job actually starts rather than
+     assuming it will. Never attach one to a public repository — a
+     stranger's pull request would execute on your machine.
+   - **`act`** runs the workflow locally in Docker (`act -j <job>`,
+     `act pull_request`). Useful and honestly partial: no real macOS or
+     Windows images, no OIDC, and `timeout-minutes`, `continue-on-error`,
+     `concurrency`, environment-scoped secrets, and step summaries are
+     ignored. Record what it could not cover.
+3. **Recorded local verification.** The protocol below.
+
+## Recorded local verification protocol
+
+Permitted only when all six hold:
+
+1. **The owner authorized this specific merge in writing** (PR or ticket
+   comment). Not standing permission, not inferred from a previous merge.
+2. **The block is documented** — quote the provider message and state that zero
+   steps ran.
+3. **Every gate the blocked workflow would have run was executed locally**, at
+   the merge commit, in a clean worktree:
+
+   ```bash
+   pnpm ci:parity --commit <merge-sha>
+   ```
+
+   Run the gate, not a hand-assembled list. `scripts/ci-parity.mjs` derives its
+   job set from `.github/workflows/pr.yml` and refuses to run if the two have
+   drifted, so a substitute can never verify less than the check it replaces —
+   and it runs in a detached worktree at that commit, so a file that exists on
+   disk and was never committed cannot produce a pass. A `pnpm verify` in your
+   own working tree satisfies neither property and does not meet this step.
+
+   The report at `reports/ci-parity/<sha>.json` is the evidence. Its verdict
+   must be `local-parity-pass`; anything else, including a partial `--only`
+   run, fails this precondition.
+4. **Exact commands and results are recorded in the PR**, including the
+   decisive output lines and the commit sha. The parity report already contains
+   all three per job; paste it rather than retyping it.
+5. **The coverage gap is stated.** Local runs do not prove the Linux/Windows
+   legs of the matrix, service containers, or secret-dependent jobs. The
+   report's `coverageGaps` array is that statement — copy it, and add anything
+   machine-specific it could not know.
+6. **A follow-up ticket exists** to re-run the full suite once billing is
+   restored.
+
+Branch protection stays configured. Prefer satisfying the required check with
+real evidence over removing the requirement: the **Commit Status API**
+(`POST /repos/NumanIbnMazid/lumen/statuses/<sha>`) needs only push access, so
+the parity report can be posted under the required context name. The Checks
+API is not an alternative — it requires a GitHub App rather than a personal
+token. Where no status can be posted, use GitHub's audited administrator
+override for that single merge; the bypass is recorded in the audit log.
+Never delete or relax the rule itself.
+
+## Recording template
+
+```markdown
+## Verification (hosted CI unavailable)
+
+Provider block: "The job was not started because recent account payments have
+failed or your spending limit needs to be increased." All jobs completed as
+failed with zero steps; no test ran. Not a code failure.
+Owner authorization: <link>
+Commit verified: <sha>, clean worktree
+
+Parity gate: `pnpm ci:parity --commit <sha>` → verdict `local-parity-pass`
+Report: `reports/ci-parity/<sha>.json` (pasted below)
+
+| Job | Result |
+|---|---|
+| <workflow job id> | <status> — <decisive summary line> |
+
+Not covered locally: <the report's coverageGaps, verbatim>
+Follow-up: <ticket> re-run the required workflows on this commit once CI is available.
+```
+
+If that re-run ever disagrees with the parity report, the gate is lying, which
+is worse than the outage — file a P0 against `scripts/ci-parity.mjs` before
+trusting it again.
+
+Deciding this in advance, while nobody is blocked, is what keeps the answer
+honest at the moment someone is.

@@ -6,6 +6,7 @@
 **Owner:** Unassigned  
 **Created:** 2026-07-05  
 **Updated:** 2026-07-05  
+**Issue:** #84
 **Related:** `docs/project/redesign/project-board-automation.md`, `LUM-0040`
 
 ## Problem

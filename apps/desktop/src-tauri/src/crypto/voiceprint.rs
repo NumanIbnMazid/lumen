@@ -47,6 +47,8 @@ pub enum VoiceprintCryptoError {
     Kdf,
     #[error("malformed escrow blob")]
     Escrow,
+    #[error("malformed voiceprint envelope")]
+    Malformed,
 }
 
 /// A 256-bit symmetric key (DEK or a passphrase-derived KEK). Wiped from memory
@@ -205,6 +207,44 @@ pub fn recover_dek(escrow: &EscrowBlob, passphrase: &str) -> Result<Dek, Voicepr
     Ok(Dek(k))
 }
 
+/// Envelope version for [`seal_voiceprint_envelope`] payloads.
+const VOICEPRINT_ENVELOPE_V1: u8 = 1;
+
+/// Serializes `count` + centroid into the plaintext the AEAD seals (LUM-0078,
+/// /cso condition: the count-weighted merge weight must be AUTHENTICATED, so
+/// it lives INSIDE the sealed payload — no plaintext biometric metadata column
+/// exists remotely, and an attacker cannot pair a valid old ciphertext with an
+/// inflated count to dominate a merge).
+pub fn encode_voiceprint_envelope(count: u32, embedding: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + 4 + embedding.len() * 4);
+    out.push(VOICEPRINT_ENVELOPE_V1);
+    out.extend_from_slice(&count.to_le_bytes());
+    for value in embedding {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    out
+}
+
+/// Inverse of [`encode_voiceprint_envelope`]. Rejects unknown versions and
+/// ragged payloads.
+pub fn decode_voiceprint_envelope(
+    payload: &[u8],
+) -> Result<(u32, Vec<f32>), VoiceprintCryptoError> {
+    if payload.len() < 5 || payload[0] != VOICEPRINT_ENVELOPE_V1 {
+        return Err(VoiceprintCryptoError::Malformed);
+    }
+    let body = &payload[5..];
+    if body.len() % 4 != 0 {
+        return Err(VoiceprintCryptoError::Malformed);
+    }
+    let count = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
+    let embedding = body
+        .chunks_exact(4)
+        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect();
+    Ok((count, embedding))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,5 +387,49 @@ mod tests {
             open_voiceprint(&recovered, "p", MODEL, &sealed).unwrap(),
             sample_voiceprint()
         );
+    }
+}
+
+#[cfg(test)]
+mod envelope_tests {
+    use super::*;
+
+    #[test]
+    fn envelope_roundtrips_count_and_embedding() {
+        let embedding = vec![0.25_f32, -1.5, 3.0];
+        let payload = encode_voiceprint_envelope(42, &embedding);
+        let (count, decoded) = decode_voiceprint_envelope(&payload).unwrap();
+        assert_eq!(count, 42);
+        assert_eq!(decoded, embedding);
+    }
+
+    #[test]
+    fn envelope_rejects_unknown_version_and_ragged_payloads() {
+        let mut payload = encode_voiceprint_envelope(1, &[1.0]);
+        payload[0] = 9;
+        assert_eq!(
+            decode_voiceprint_envelope(&payload),
+            Err(VoiceprintCryptoError::Malformed)
+        );
+        assert_eq!(
+            decode_voiceprint_envelope(&[1, 0, 0]),
+            Err(VoiceprintCryptoError::Malformed)
+        );
+        let mut ragged = encode_voiceprint_envelope(1, &[1.0]);
+        ragged.push(0xFF);
+        assert_eq!(
+            decode_voiceprint_envelope(&ragged),
+            Err(VoiceprintCryptoError::Malformed)
+        );
+    }
+
+    #[test]
+    fn sealed_envelope_roundtrips_through_the_aead() {
+        let dek = Dek::generate();
+        let payload = encode_voiceprint_envelope(7, &[0.5, 0.5]);
+        let sealed = seal_voiceprint(&dek, "profile-1", "resnet34-lm", &payload).unwrap();
+        let opened = open_voiceprint(&dek, "profile-1", "resnet34-lm", &sealed).unwrap();
+        let (count, embedding) = decode_voiceprint_envelope(&opened).unwrap();
+        assert_eq!((count, embedding), (7, vec![0.5, 0.5]));
     }
 }

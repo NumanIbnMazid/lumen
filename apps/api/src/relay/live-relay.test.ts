@@ -1,13 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import {
   JtiGuard,
+  ProviderConfidenceAccumulator,
   SonioxPcmQueue,
   SonioxProgressTracker,
   partialCrossesSpeakerBoundary,
   shouldFlushFinalRun,
+  sonioxFinalizeControlText,
+  sonioxLexicalEvidenceFromFinalToken,
   sonioxMeetingConfig,
   sonioxPartialTiming,
   sonioxPumpPolicy,
+  sonioxRelayBufferLimits,
+  stableRelayErrorCode,
 } from './live-relay.js';
 
 describe('JtiGuard — relay ticket single-use / replay defense', () => {
@@ -32,6 +37,40 @@ describe('JtiGuard — relay ticket single-use / replay defense', () => {
 });
 
 describe('Soniox relay final-run flushing', () => {
+  it('keeps missing confidence distinct from a genuine zero', () => {
+    const confidence = new ProviderConfidenceAccumulator();
+    confidence.observe(undefined);
+    confidence.observe(Number.NaN);
+    expect(confidence.value()).toBeUndefined();
+    confidence.observe(0);
+    confidence.observe(0.8);
+    expect(confidence.value()).toBe(0.4);
+    confidence.reset();
+    expect(confidence.value()).toBeUndefined();
+  });
+
+  it('normalizes final tokens into timestamped lexical evidence', () => {
+    expect(
+      sonioxLexicalEvidenceFromFinalToken({
+        text: ' Alice',
+        start_ms: 120,
+        end_ms: 360,
+        confidence: 0.92,
+      })
+    ).toEqual({ text: ' Alice', startMs: 120, endMs: 360, score: 0.92 });
+    expect(
+      sonioxLexicalEvidenceFromFinalToken({ text: 'ships', start_ms: 360, end_ms: 700 })
+    ).toEqual({ text: 'ships', startMs: 360, endMs: 700 });
+    expect(
+      sonioxLexicalEvidenceFromFinalToken({
+        text: '   ',
+        start_ms: 700,
+        end_ms: 710,
+        confidence: 0.8,
+      })
+    ).toBeUndefined();
+  });
+
   it('sends endpoint tuning only when endpoint detection is enabled', () => {
     expect(sonioxMeetingConfig('secret').enable_endpoint_detection).toBe(true);
 
@@ -85,8 +124,16 @@ describe('Soniox relay final-run flushing', () => {
 });
 
 describe('Soniox serialized upstream audio queue', () => {
-  it('uses bounded adaptive catch-up only when the relay queue is falling behind', () => {
+  it('keeps hidden wire backlog below the live-lag budget', () => {
+    expect(sonioxRelayBufferLimits()).toEqual({
+      applicationQueueMs: 60_000,
+      socketBufferMs: 3_000,
+    });
+  });
+
+  it('keeps fallback-relay delivery near realtime even under backlog', () => {
     expect(sonioxPumpPolicy(120 * 32)).toEqual({ intervalMs: 100, maxBurstPackets: 3 });
+    expect(sonioxPumpPolicy(300 * 32)).toEqual({ intervalMs: 100, maxBurstPackets: 3 });
     expect(sonioxPumpPolicy(600 * 32)).toEqual({ intervalMs: 100, maxBurstPackets: 4 });
     expect(sonioxPumpPolicy(1_500 * 32)).toEqual({ intervalMs: 100, maxBurstPackets: 6 });
   });
@@ -100,10 +147,12 @@ describe('Soniox serialized upstream audio queue', () => {
     expect(queue.queuedBytes).toBe(0);
   });
 
-  it('bounds hidden websocket backlog at two seconds and drops oldest audio', () => {
+  it('absorbs the observed 44-second stall without deleting speaker evidence', () => {
     const queue = new SonioxPcmQueue();
-    expect(queue.push(Buffer.alloc(70_000, 1))).toBe(6_000);
-    expect(queue.queuedBytes).toBe(64_000);
+    expect(queue.push(Buffer.alloc(45_000 * 32, 1))).toBe(0);
+    expect(queue.queuedBytes).toBe(45_000 * 32);
+    expect(queue.push(Buffer.alloc(20_000 * 32, 2))).toBe(5_000 * 32);
+    expect(queue.queuedBytes).toBe(60_000 * 32);
     expect(queue.take()).toHaveLength(3_840);
   });
 
@@ -133,5 +182,20 @@ describe('Soniox relay progress clocks', () => {
       totalAudioProcMs: 63_800,
       relayEmittedAtMs: 10_000,
     });
+  });
+});
+
+describe('Soniox relay completion barrier', () => {
+  it('uses the documented finalize control frame', () => {
+    expect(JSON.parse(sonioxFinalizeControlText())).toEqual({ type: 'finalize' });
+  });
+});
+
+describe('Relay error telemetry', () => {
+  it('persists only a stable bounded discriminator', () => {
+    expect(stableRelayErrorCode('soniox', 'request_timeout')).toBe('soniox:request_timeout');
+    expect(stableRelayErrorCode('soniox', ' key=secret/a ')).toBe('soniox:error');
+    expect(stableRelayErrorCode('relay', undefined)).toBe('relay:error');
+    expect(stableRelayErrorCode('vendor', 'x'.repeat(100))).toBe('vendor:error');
   });
 });

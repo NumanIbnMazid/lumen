@@ -28,10 +28,9 @@ describe('defaultVendorSeed', () => {
     // temp-token → direct client connect (a client-safe short-lived token exists).
     expect(byId.get('speechmatics')?.authMode).toBe('temp-token');
     expect(byId.get('elevenlabs')?.authMode).toBe('temp-token');
-    // server-proxy → Lumen audio relay (no client-safe token; key stays server-side).
-    // Mismatch here routes a vendor down the wrong path (e.g. elevenlabs → relay
-    // with no upstream) — the LUM-0062 live-test regression.
-    expect(byId.get('soniox')?.authMode).toBe('server-proxy');
+    // Soniox also provides scoped temporary keys, so live audio can use the
+    // vendor's documented lowest-latency direct-stream path.
+    expect(byId.get('soniox')?.authMode).toBe('temp-token');
   });
 
   it('encodes the Bengali wedge only where verified (Speechmatics)', () => {

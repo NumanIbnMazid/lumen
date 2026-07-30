@@ -5,6 +5,7 @@
 **Priority:** P2
 **Owner:** Claude (loopdriver)
 **Created:** 2026-07-26
+**Issue:** #157
 **Related:** LUM-0047 (requirements: `docs/project/research/meeting-clips-requirements-2026-07-25.md`),
 LUM-0053 (highlights are the eventual clip source), `apps/desktop/src-tauri/src/audio/wav_slice.rs`
 
@@ -23,7 +24,7 @@ LUM-0053 (highlights are the eventual clip source), `apps/desktop/src-tauri/src/
 - [x] `export_log` accepts `'clip'`/`'wav'` on fresh DBs AND via migration preserving legacy rows.
 - [x] Rust suite + fmt green.
 - [x] UI affordance + browser-verified flow (per-row export icon on completed review-transcript rows; verified in mock mode: 10 rows rendered the control, click exercises the dialog flow, zero console errors).
-- [ ] Manual smoke: export a clip from a real session, play the WAV (owner machine).
+- [ ] Manual smoke: export and play a clip from a registered public-labelled QA session.
 
 ## Notes / updates
 - 2026-07-26 — Backend leg landed on `feat/lum-0120-clip-export`; UI leg queued next.

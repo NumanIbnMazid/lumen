@@ -8,12 +8,12 @@ const REQ: LlmChatRequest = {
   temperature: 0.3,
 };
 
-function okResponse(content: string) {
+function okResponse(content: string, finishReason?: string) {
   return {
     ok: true,
     status: 200,
     json: async () => ({
-      choices: [{ message: { content } }],
+      choices: [{ message: { content }, ...(finishReason ? { finish_reason: finishReason } : {}) }],
       usage: { prompt_tokens: 11, completion_tokens: 22 },
     }),
     text: async () => '',
@@ -67,6 +67,58 @@ describe('HttpLlmGateway resilience', () => {
 
     await expect(new HttpLlmGateway('key').chat(REQ)).rejects.toThrow(/400/);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('retries once without response_format when the selected model explicitly rejects it', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        errResponse(
+          400,
+          '{"metadata":{"errors":["model gpt-4.1 does not support response_format"]}}'
+        )
+      )
+      .mockResolvedValueOnce(okResponse('valid json'));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const out = await new HttpLlmGateway('key').chat({
+      ...REQ,
+      model: 'gpt-4.1',
+      responseFormat: { type: 'json_object' },
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const firstBody = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body));
+    const secondBody = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body));
+    expect(firstBody.response_format).toEqual({ type: 'json_object' });
+    expect(secondBody).not.toHaveProperty('response_format');
+    expect(out.content).toBe('valid json');
+  });
+
+  it('does not remove response_format for an unrelated 400 response', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(errResponse(400, 'invalid model'));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(
+      new HttpLlmGateway('key').chat({
+        ...REQ,
+        responseFormat: { type: 'json_object' },
+      })
+    ).rejects.toThrow(/400/);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('passes the provider stop reason through, and reports none when absent', async () => {
+    // Without this the desktop cannot tell a length cut-off from a grounding
+    // failure, so a truncated answer is shown to the user as "I couldn't verify
+    // that answer against this meeting's transcript" (LUM-0143).
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(okResponse('cut off here', 'length')));
+    expect((await new HttpLlmGateway('key').chat(REQ)).finishReason).toBe('length');
+
+    // Never substitute a default: an assumed 'stop' would silently assert the
+    // answer was complete.
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(okResponse('no reason field')));
+    expect((await new HttpLlmGateway('key').chat(REQ)).finishReason).toBeUndefined();
   });
 
   it('surfaces a clean timeout message when the upstream stalls', async () => {

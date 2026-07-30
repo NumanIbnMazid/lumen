@@ -13,4 +13,12 @@ describe('model-catalogue', () => {
     expect(modelHasRateCard('gpt-5-nano', SEED_RATE_CARDS)).toBe(true);
     expect(modelHasRateCard('unknown-model', SEED_RATE_CARDS)).toBe(false);
   });
+
+  it('requires both input and output token cards before cataloguing a model', () => {
+    const inputOnly = SEED_RATE_CARDS.filter(
+      (card) => card.sku !== 'llm:gpt-5-nano' || card.unit === 'mtok_in'
+    );
+    expect(modelHasRateCard('gpt-5-nano', inputOnly)).toBe(false);
+    expect(llmModelsFromRateCards(inputOnly)).not.toContain('gpt-5-nano');
+  });
 });

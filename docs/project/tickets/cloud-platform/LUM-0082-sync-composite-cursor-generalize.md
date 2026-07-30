@@ -100,6 +100,7 @@ verification against a real Turso replica (manual verification step, needs a liv
 
 **Owner:** Unassigned
 **Created:** 2026-07-12
+**Issue:** #121
 **Related:** LUM-0058 (parent design), `docs/project/redesign/cloud-sync-redesign-2026-07-12.md` (phase 2),
 `docs/audits/cloud-sync-feature-audit-2026-05-17.md` F2, `apps/desktop/src-tauri/src/sync/turso.rs`
 
