@@ -757,6 +757,14 @@ impl SpeakerEngine {
     /// The asymmetry is the point: a wrong match mislabels one row, while a
     /// wrong new cluster invents a participant that then attracts more rows and
     /// shows up in the speaker strip as somebody who was never in the meeting.
+    ///
+    /// **Letting clearly-distinct padded evidence originate was tried and
+    /// rejected** (LUM-0193). On the brief-speaker fixture that evidence sits at
+    /// cosine 0.294, 0.174, 0.226 and 0.266 to the nearest known voice — below
+    /// [`gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT`] — so it looked safe to admit.
+    /// Measured, it recovered nobody on that fixture and cost two unattributed
+    /// rows and a phantom hypothesis on the balanced one. The brief speaker is
+    /// lost further downstream, not here.
     pub fn attribute_turn_to_known_voice(&self, embedding: &[f32]) -> Option<String> {
         self.assign_turn_acoustically_inner(embedding, false)
     }
@@ -788,7 +796,7 @@ impl SpeakerEngine {
             }
         }
 
-        if let Some((cos, id)) = best {
+        if let Some((cos, id)) = best.clone() {
             if cos >= self.match_threshold {
                 if let Some(c) = st.clusters.get_mut(&id) {
                     match c.embedding.as_mut() {
@@ -807,11 +815,23 @@ impl SpeakerEngine {
                     }
                     c.updated_at = Some(now_ms());
                 }
+                #[cfg(test)]
+                record_assignment(AssignmentTrace {
+                    best_cosine: cos,
+                    matched: true,
+                    refused: false,
+                });
                 return Some(id);
             }
         }
 
         if !may_originate {
+            #[cfg(test)]
+            record_assignment(AssignmentTrace {
+                best_cosine: best.as_ref().map(|(cosine, _)| *cosine).unwrap_or(-1.0),
+                matched: false,
+                refused: true,
+            });
             return None;
         }
 
@@ -824,6 +844,12 @@ impl SpeakerEngine {
             c.embedding_count = 1;
         }
         log::info!("[speaker-engine] acoustic-first cluster '{label}' created (label-less vendor)");
+        #[cfg(test)]
+        record_assignment(AssignmentTrace {
+            best_cosine: best.as_ref().map(|(c, _)| *c).unwrap_or(-1.0),
+            matched: false,
+            refused: false,
+        });
         Some(id)
     }
 
@@ -1943,3 +1969,37 @@ mod tests;
 
 #[cfg(test)]
 mod der_eval;
+
+/// Test-only record of what the online clustering actually decided, turn by turn.
+///
+/// The live path and the offline DER harness can disagree by a whole speaker on
+/// the same audio (LUM-0193), and nothing existed to say why: the engine folds a
+/// turn into a centroid and the decision leaves no trace. This captures the
+/// number the argument turns on — how close the incoming turn was to the
+/// centroid that claimed it — without changing a single product code path.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AssignmentTrace {
+    /// Cosine to the nearest existing centroid, or -1 when there were none.
+    pub best_cosine: f32,
+    /// True when the turn joined an existing cluster rather than starting one.
+    pub matched: bool,
+    /// True when the turn was refused entirely — no match, no origination.
+    pub refused: bool,
+}
+
+#[cfg(test)]
+static ASSIGNMENT_TRACE: std::sync::Mutex<Vec<AssignmentTrace>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn take_assignment_trace() -> Vec<AssignmentTrace> {
+    std::mem::take(&mut *ASSIGNMENT_TRACE.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+#[cfg(test)]
+fn record_assignment(trace: AssignmentTrace) {
+    ASSIGNMENT_TRACE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(trace);
+}
