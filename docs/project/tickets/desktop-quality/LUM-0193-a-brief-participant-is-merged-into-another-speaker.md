@@ -220,12 +220,58 @@ None expected.
   talking around them. That is consistent with everything measured: the identity exists, the rows
   go elsewhere, and no threshold or origination rule touches it.
 
-  **The next step is a rule change in row attribution, not in clustering.** Candidates, in the
-  order they should be measured: prefer the observation covering the greatest *fraction* of the
-  row rather than the greatest absolute overlap; and prefer an observation *contained* within the
-  row over one that merely straddles it. Both must be measured against `balanced`,
-  `brief-speaker`, and both harness legs — LUM-0163 chose the current tie-break deliberately, and
-  the AMI leg has only 0.005 of B³-F1 margin.
+  **That next step was taken too, and it also failed.**
+
+  `local_speaker_evidence`'s tie-break was changed from recency to containment: on equal overlap,
+  prefer the observation the row consumes the most of, so a one-second span entirely about this
+  row beats a four-second rolling context that merely passes through it. Measured alone, nothing
+  moved — with the shipping rule the brief speaker's turns are refused, so no cluster of theirs
+  exists to win any tie. Measured together with distinct-origination, so that the clusters do
+  exist:
+
+  | fixture | shipping | distinct-origination + containment tie-break |
+  | --- | --- | --- |
+  | brief-speaker: owners / durable | 3 / 3 | 3 / 3 (**unchanged**) |
+  | balanced: owners / durable | 4 / 4 | **5** / 4 |
+  | balanced: unknown rows | 0/30 | **2/30** |
+
+  Both changes reverted. The tree is back to what is committed, verified by re-running the
+  balanced replay (4 / 4 / 4, zero unknown rows).
+
+## Where this stands
+
+**Four hypotheses have now been falsified by measurement**, and each one is recorded above with
+its numbers so nobody repeats them:
+
+1. The acoustic match threshold is too low — no; raising it splits a real speaker (cosine 0.672)
+   before it finds the missing one.
+2. The 4 s local acoustic context is too short to isolate a one-second remark — no; longer
+   contexts embed fewer turns and find no more speakers.
+3. Padded evidence is refused when it should originate a voice — no; admitting clearly distinct
+   padded evidence creates the clusters and still yields three owners, while costing a phantom
+   hypothesis and two unattributed rows on the balanced fixture.
+4. Row attribution's recency tie-break gives a brief speaker's row to a neighbour — no; the
+   containment tie-break changes nothing, alone or combined with (3).
+
+The evidence is consistent and narrow: **the acoustic evidence for the fourth person exists and is
+unambiguous** (four turns, all below the distinctness bar, against matches clustering at 0.808),
+**a cluster can be created for them**, and **their rows still end up elsewhere**. Something between
+cluster creation and the speaker projection is consolidating or discarding them.
+
+The two places left to look, neither yet examined:
+
+- the consolidation paths that merge clusters after creation — `print_overlap_consolidation`,
+  `acoustic_relabel_heal`, and the local-first re-attribution sweep that rewrites already-committed
+  rows when a newer window disagrees;
+- `snapshot_speakers_for_ui`, which marks low-evidence clusters `provisional` and applies a
+  visible-speaker cap. Five clusters existed and three survived into the projection under the
+  origination experiment, so the loss may be entirely in this projection rather than in the engine.
+
+The next session should instrument **cluster lifetime** the way this one instrumented assignment:
+record every merge and every projection drop with its reason, run the brief-speaker replay, and
+read which of the two above removes the fourth person. Do not change a threshold before that trace
+exists — four attempts have now shown that guessing which knob is responsible costs a full
+measurement cycle each time.
 
 - 2026-07-31 — Opened from the reproduction above. The `brief-speaker` fixture profile was added
   to `scripts/der-meeting-turn-benchmark.sh` in the same change so the defect is reproducible from
