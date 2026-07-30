@@ -198,14 +198,25 @@ None.
   land behind the incremental cursor — and `applySnapshot` now returns the *same objects* for rows
   the snapshot did not change.
 
-  **That is less than it first appears, and the first version of this note overstated it.**
-  Independent review showed the rendered rows still all reconcile: `useIncrementalGroupedSentences`
-  only takes its incremental path when the unchanged prefix covers the *whole* previous array, and
-  a heal by definition changes a row in the middle, so it still falls through to a full
-  `groupIntoSentences`. What the identity work does buy is that every consumer memoising on a
-  `TranscriptSegment` reference stops invalidating, and it is the precondition for fixing the
-  grouping cache. Making the grouping itself incremental from the first changed row is separate,
-  still-open work under this ticket.
+  **The first version of this note overstated it, and the gap is now closed.** Independent review
+  showed the rendered rows still all reconciled: the grouping cache only had a fast path when the
+  unchanged prefix covered the *whole* previous array, and a heal by definition changes a row in
+  the middle, so it fell through to a full `groupIntoSentences` and rebuilt every `Sentence` in the
+  meeting.
+
+  The grouping rule now lives in `apps/desktop/src/lib/incrementalGrouping.ts` as a pure function,
+  and keeps every sentence that started before the change. It reuses one path for every update
+  rather than special-casing appends — appending is just "the change is at the end", and an earlier
+  version that special-cased it got the bookkeeping wrong and duplicated the prefix. The only
+  sentence rebuilt on an append is the one the new segments join, which is what the previous code
+  did anyway.
+
+  Two properties are tested, because either alone would be misleading. **Equivalence**: the
+  incremental result is compared against a full `groupIntoSentences` for a middle-row relabel, a
+  heal that *merges* two rows into one, a plain append, an append followed by a heal inside it, and
+  a heal of the very first row. A cache that quietly disagreed would show one transcript live and a
+  different one after a reload. **Identity**: sentences before the change are the same objects,
+  verified to fail when the function is forced back to a full regroup.
 
   **Guards.** `apps/desktop/src/lib/transcriptTailView.reflow.test.ts` renders each scenario
   through the live path and through the committed-final path and asserts the words land on the

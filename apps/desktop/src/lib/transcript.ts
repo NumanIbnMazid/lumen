@@ -132,6 +132,68 @@ export function appendSegmentsToSentences(
 }
 
 /**
+ * Where each grouped sentence starts in the segment array it came from.
+ *
+ * Regrouping a whole meeting because one row healed is what made a corrected
+ * speaker re-render every caption on screen (LUM-0191). Knowing which segment
+ * opened each sentence lets a caller keep every sentence before the change and
+ * regroup only from the one that contains it — and that is safe precisely
+ * because a sentence *starts* a turn, so grouping from its first segment with
+ * no prior context reproduces exactly what a full pass would have built.
+ */
+export interface GroupedSentences {
+  sentences: Sentence[];
+  /** `firstSegmentIndex[i]` is where `sentences[i]` began. Same length. */
+  firstSegmentIndex: number[];
+}
+
+/** {@link groupIntoSentences}, also reporting where each sentence began. */
+export function groupIntoSentencesWithSpans(segments: TranscriptSegment[]): GroupedSentences {
+  const sentences: Sentence[] = [];
+  const firstSegmentIndex: number[] = [];
+  let current: Sentence | null = null;
+
+  for (let index = 0; index < segments.length; index++) {
+    const seg = segments[index];
+    if (!seg) continue;
+    const text = seg.text.trim();
+    if (!text) continue;
+    const speakerId = seg.speaker_id ?? seg.speakerId ?? null;
+    const startMs = Number(seg.start_ms ?? seg.startMs ?? 0);
+    const endMs = Number(seg.end_ms ?? seg.endMs ?? startMs);
+    const startMsSafe = Number.isFinite(startMs) ? startMs : 0;
+    const endMsSafe = Number.isFinite(endMs) ? endMs : startMsSafe;
+
+    if (opensNewTurn(current, speakerId, startMsSafe)) {
+      current = {
+        id: seg.id,
+        speakerId,
+        startMs: startMsSafe,
+        endMs: endMsSafe,
+        text,
+        speakerUpdatedAt: seg.speaker_updated_at ?? null,
+        speakerUpdateReason: seg.speaker_update_reason ?? null,
+        isComplete: SENTENCE_END.test(text),
+      };
+      sentences.push(current);
+      firstSegmentIndex.push(index);
+    } else {
+      const c = current as Sentence;
+      c.text = `${c.text} ${text}`;
+      c.endMs = endMsSafe;
+      const segUpdatedAt = seg.speaker_updated_at ?? null;
+      if (segUpdatedAt && (!c.speakerUpdatedAt || segUpdatedAt >= c.speakerUpdatedAt)) {
+        c.speakerUpdatedAt = segUpdatedAt;
+        c.speakerUpdateReason = seg.speaker_update_reason ?? c.speakerUpdateReason;
+      }
+      c.isComplete = SENTENCE_END.test(text);
+    }
+  }
+
+  return { sentences, firstSegmentIndex };
+}
+
+/**
  * Group raw vendor finals into bounded speaker turns.
  *
  * A new sentence starts when:
