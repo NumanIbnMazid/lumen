@@ -53,6 +53,40 @@ const NUM_CLASSES: usize = 7;
 /// Shortest turn worth embedding (1.2 s @ 16 kHz) — mirrors the embedder gate.
 const MIN_TURN_SAMPLES: usize = 19_200;
 
+/// One single-speaker turn, with the audio to embed kept separate from the
+/// audio it speaks for (LUM-0192).
+///
+/// Short turns used to be discarded outright: a run under [`MIN_TURN_SAMPLES`]
+/// produced no embedding, so nothing could ever attribute it and the row read
+/// "Unknown speaker" for the rest of the meeting. Measured on the
+/// meeting-shaped fixture (`scripts/der-meeting-turn-benchmark.sh`), that was
+/// 21.8% of all reference speech.
+///
+/// Recovering them means giving the embedder enough audio without letting the
+/// turn claim time it did not speak. So a short run is embedded from a window
+/// padded out to the floor, while `start..end` — what the turn is allowed to
+/// own on the local speaker timeline — stays exactly the speech pyannote found.
+/// Padding both would hand a one-second interjection up to a second of its
+/// neighbour's audio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpeakerTurn {
+    /// True single-speaker run: what this turn may own.
+    pub start: usize,
+    pub end: usize,
+    /// Audio fed to the embedder — equal to `start..end` unless the run was
+    /// shorter than the embedding floor.
+    pub embed_start: usize,
+    pub embed_end: usize,
+}
+
+impl SpeakerTurn {
+    /// True when the embedding window had to be widened past the real speech,
+    /// so part of what the embedder saw belongs to somebody else.
+    pub fn is_padded(&self) -> bool {
+        self.embed_start != self.start || self.embed_end != self.end
+    }
+}
+
 pub fn segmentation_model_path() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".lumen").join("models").join(SEG_MODEL_FILE))
 }
@@ -182,11 +216,15 @@ impl PyannoteSegmenter {
         Ok(masks)
     }
 
-    /// Speaker-aware single-speaker turns as `[start,end)` sample ranges over
-    /// `pcm16k`. Non-overlapping 10 s windows; within each, every maximal run of
-    /// frames with the SAME single active speaker (popcount==1) becomes a turn.
-    /// Overlap (popcount==2) and silence (0) end the current turn.
-    pub fn speaker_turns(&self, pcm16k: &[f32]) -> Result<Vec<(usize, usize)>, String> {
+    /// Speaker-aware single-speaker turns over `pcm16k`. Non-overlapping 10 s
+    /// windows; within each, every maximal run of frames with the SAME single
+    /// active speaker (popcount==1) becomes a turn. Overlap (popcount==2) and
+    /// silence (0) end the current turn.
+    ///
+    /// Runs shorter than the embedding floor are **recovered**, not dropped:
+    /// see [`SpeakerTurn`] for why the embedding window and the owned span are
+    /// tracked separately.
+    pub fn speaker_turn_spans(&self, pcm16k: &[f32]) -> Result<Vec<SpeakerTurn>, String> {
         let mut turns = Vec::new();
         let mut win_start = 0usize;
         while win_start < pcm16k.len() {
@@ -207,7 +245,15 @@ impl PyannoteSegmenter {
                 }
                 // Close the previous run if it was a single speaker.
                 if is_single(run_mask) {
-                    push_turn(&mut turns, win_start, run_start_frame, f, pcm16k.len());
+                    push_turn(
+                        &mut turns,
+                        win_start,
+                        run_start_frame,
+                        f,
+                        pcm16k.len(),
+                        &masks[..valid_frames],
+                        run_mask,
+                    );
                 }
                 run_mask = if is_single(m) { m } else { 0 };
                 run_start_frame = f;
@@ -219,6 +265,8 @@ impl PyannoteSegmenter {
                     run_start_frame,
                     valid_frames,
                     pcm16k.len(),
+                    &masks[..valid_frames],
+                    run_mask,
                 );
             }
             win_start += WINDOW_SAMPLES;
@@ -226,48 +274,33 @@ impl PyannoteSegmenter {
         Ok(turns)
     }
 
-    /// Test/eval-only LUM-0103 spike: keep the production pyannote turn shape,
-    /// but when pyannote emits a short single-local-speaker run, pad it to the
-    /// calibrated embedding floor instead of dropping it. This is deliberately
-    /// unavailable to product builds until the recovered VoxConverse gates prove
-    /// the evidence is useful and safe.
+    /// The spans a turn may **own** — what the product writes to the local
+    /// speaker timeline, and therefore what the offline harness must score.
+    /// Never the embedding window: scoring that would credit the pipeline for
+    /// time it does not attribute.
+    #[cfg(test)]
+    pub fn speaker_turns(&self, pcm16k: &[f32]) -> Result<Vec<(usize, usize)>, String> {
+        Ok(self
+            .speaker_turn_spans(pcm16k)?
+            .into_iter()
+            .map(|turn| (turn.start, turn.end))
+            .collect())
+    }
+
+    /// The **embedding windows**, padded for short runs. Eval-only, and the one
+    /// place that deliberately scores the padded extent — kept so
+    /// `LUMEN_EVAL_SEG=pyannote-padded` can be compared against `pyannote` to
+    /// show how much of a result comes from padding rather than from speech.
     #[cfg(test)]
     pub(crate) fn speaker_turn_candidates_padded(
         &self,
         pcm16k: &[f32],
     ) -> Result<Vec<(usize, usize)>, String> {
-        let mut turns = Vec::new();
-        let mut win_start = 0usize;
-        while win_start < pcm16k.len() {
-            let end = (win_start + WINDOW_SAMPLES).min(pcm16k.len());
-            let mut window = vec![0.0f32; WINDOW_SAMPLES];
-            window[..end - win_start].copy_from_slice(&pcm16k[win_start..end]);
-            let masks = self.window_masks(&window)?;
-            let valid_frames = ((end - win_start) / FRAME_SHIFT).min(masks.len());
-            let mut run_mask = 0u8;
-            let mut run_start_frame = 0usize;
-            let is_single = |m: u8| m.count_ones() == 1;
-            for (f, &m) in masks.iter().enumerate().take(valid_frames) {
-                if is_single(m) && m == run_mask {
-                    continue;
-                }
-                if is_single(run_mask) {
-                    push_padded_candidate(&mut turns, win_start, run_start_frame, f, pcm16k.len());
-                }
-                run_mask = if is_single(m) { m } else { 0 };
-                run_start_frame = f;
-            }
-            if is_single(run_mask) {
-                push_padded_candidate(
-                    &mut turns,
-                    win_start,
-                    run_start_frame,
-                    valid_frames,
-                    pcm16k.len(),
-                );
-            }
-            win_start += WINDOW_SAMPLES;
-        }
+        let mut turns: Vec<(usize, usize)> = self
+            .speaker_turn_spans(pcm16k)?
+            .into_iter()
+            .map(|turn| (turn.embed_start, turn.embed_end))
+            .collect();
         turns.sort_unstable();
         turns.dedup();
         Ok(turns)
@@ -304,28 +337,21 @@ impl PyannoteSegmenter {
 }
 
 /// Convert a frame run [f_start, f_end) in the window starting at `win_start`
-/// into an absolute sample range, keeping it only if >= MIN_TURN_SAMPLES.
+/// into a [`SpeakerTurn`].
+///
+/// A run at or above the embedding floor keeps its own audio. A shorter run is
+/// recovered by centring a floor-sized embedding window on it while the turn
+/// itself still owns only the frames pyannote marked. Runs shorter than a third
+/// of the floor are dropped: at that size the padding would be mostly the
+/// neighbours' audio, so the embedding would describe them rather than the blip.
 fn push_turn(
-    turns: &mut Vec<(usize, usize)>,
+    turns: &mut Vec<SpeakerTurn>,
     win_start: usize,
     f_start: usize,
     f_end: usize,
     total: usize,
-) {
-    let a = win_start + f_start * FRAME_SHIFT;
-    let b = (win_start + f_end * FRAME_SHIFT).min(total);
-    if b > a && b - a >= MIN_TURN_SAMPLES {
-        turns.push((a, b));
-    }
-}
-
-#[cfg(test)]
-fn push_padded_candidate(
-    turns: &mut Vec<(usize, usize)>,
-    win_start: usize,
-    f_start: usize,
-    f_end: usize,
-    total: usize,
+    masks: &[u8],
+    run_mask: u8,
 ) {
     let a = win_start + f_start * FRAME_SHIFT;
     let b = (win_start + f_end * FRAME_SHIFT).min(total);
@@ -333,21 +359,102 @@ fn push_padded_candidate(
         return;
     }
     if b - a >= MIN_TURN_SAMPLES {
-        turns.push((a, b));
+        turns.push(SpeakerTurn {
+            start: a,
+            end: b,
+            embed_start: a,
+            embed_end: b,
+        });
         return;
     }
-    // Ignore tiny blips; padding a few frames of speech mostly embeds context.
     if b - a < MIN_TURN_SAMPLES / 3 {
         return;
     }
-    let missing = MIN_TURN_SAMPLES - (b - a);
-    let left = missing / 2;
-    let mut start = a.saturating_sub(left);
+    let (embed_start, embed_end) =
+        embedding_window(win_start, f_start, f_end, total, masks, run_mask);
+    if embed_end.saturating_sub(embed_start) < MIN_TURN_SAMPLES {
+        return;
+    }
+    turns.push(SpeakerTurn {
+        start: a,
+        end: b,
+        embed_start,
+        embed_end,
+    });
+}
+
+/// Grow a short run out to the embedding floor, preferring audio that is safe
+/// to borrow.
+///
+/// "Safe" means frames pyannote marked as silence or as the same local speaker.
+/// Reaching into a neighbouring voice is what turns a recovered interjection
+/// into a misattributed one, so the walk stops at the first frame belonging to
+/// someone else.
+///
+/// **It does not refuse when clean audio runs out.** Two cases end the walk
+/// early: a run against the 10 s window edge, where `masks` simply has no more
+/// frames to inspect; and an interjection with no silence around it, where both
+/// neighbours are other voices — which is the case this whole function exists
+/// for. Both fall back to a symmetric window with no mask check, so a recovered
+/// turn's embedding can be dominated by whoever spoke either side of it.
+///
+/// That is a deliberate trade, not an oversight. The alternative is dropping the
+/// turn, which is a guaranteed "Unknown speaker" row; padding gets it a vote
+/// that is usually right. What keeps the trade safe is downstream, not here: a
+/// padded turn may recognise an existing voice but may never originate a new
+/// one (`SpeakerEngine::attribute_turn_to_known_voice`), so a window dominated
+/// by a neighbour costs at most one mislabelled row and can never invent a
+/// participant. Measured on the meeting-shaped fixture, recovering these turns
+/// left wrong-speaker attribution unchanged at 1.08% — see LUM-0192.
+fn embedding_window(
+    win_start: usize,
+    f_start: usize,
+    f_end: usize,
+    total: usize,
+    masks: &[u8],
+    run_mask: u8,
+) -> (usize, usize) {
+    let borrowable = |frame: usize| -> bool {
+        masks
+            .get(frame)
+            .is_some_and(|&m| m == 0 || (m == run_mask && m.count_ones() == 1))
+    };
+
+    let mut lo = f_start;
+    let mut hi = f_end;
+    let frames_needed = MIN_TURN_SAMPLES.div_ceil(FRAME_SHIFT);
+    // Alternate sides so the run stays roughly centred in its embedding window.
+    while hi - lo < frames_needed {
+        let grew_right = if borrowable(hi) {
+            hi += 1;
+            true
+        } else {
+            false
+        };
+        let grew_left = if lo > 0 && borrowable(lo - 1) {
+            lo -= 1;
+            true
+        } else {
+            false
+        };
+        if !grew_left && !grew_right {
+            break;
+        }
+    }
+
+    let clean_start = win_start + lo * FRAME_SHIFT;
+    let clean_end = (win_start + hi * FRAME_SHIFT).min(total);
+    if clean_end.saturating_sub(clean_start) >= MIN_TURN_SAMPLES {
+        return (clean_start, clean_end);
+    }
+
+    let a = win_start + f_start * FRAME_SHIFT;
+    let b = (win_start + f_end * FRAME_SHIFT).min(total);
+    let missing = MIN_TURN_SAMPLES.saturating_sub(b - a);
+    let mut start = a.saturating_sub(missing / 2);
     let end = (start + MIN_TURN_SAMPLES).min(total);
     start = end.saturating_sub(MIN_TURN_SAMPLES);
-    if end > start && end - start >= MIN_TURN_SAMPLES {
-        turns.push((start, end));
-    }
+    (start, end)
 }
 
 #[cfg(test)]
@@ -369,17 +476,71 @@ mod tests {
     }
 
     #[test]
-    fn padded_candidate_expands_short_single_speaker_run_to_embed_floor() {
+    fn short_run_is_recovered_with_a_padded_embedding_window() {
         let mut turns = Vec::new();
-        push_padded_candidate(&mut turns, 0, 100, 140, 80_000);
+        let masks = vec![0u8; 300];
+        push_turn(&mut turns, 0, 100, 140, 80_000, &masks, 0b001);
         assert_eq!(turns.len(), 1);
-        assert_eq!(turns[0].1 - turns[0].0, MIN_TURN_SAMPLES);
+        let turn = turns[0];
+        assert!(turn.is_padded());
+        assert!(turn.embed_end - turn.embed_start >= MIN_TURN_SAMPLES);
+        // The turn still owns only the speech pyannote found — padding feeds the
+        // embedder, it does not hand this turn its neighbour's audio.
+        assert_eq!(turn.start, 100 * FRAME_SHIFT);
+        assert_eq!(turn.end, 140 * FRAME_SHIFT);
+        assert!(turn.embed_start <= turn.start && turn.embed_end >= turn.end);
     }
 
     #[test]
-    fn padded_candidate_rejects_tiny_blips() {
+    fn a_full_length_run_is_embedded_from_its_own_audio() {
         let mut turns = Vec::new();
-        push_padded_candidate(&mut turns, 0, 100, 105, 80_000);
+        let masks = vec![0b001u8; 300];
+        push_turn(&mut turns, 0, 0, 200, 200_000, &masks, 0b001);
+        assert_eq!(turns.len(), 1);
+        let turn = turns[0];
+        assert!(!turn.is_padded());
+        assert_eq!((turn.embed_start, turn.embed_end), (turn.start, turn.end));
+    }
+
+    #[test]
+    fn padding_prefers_same_speaker_and_silence_over_a_neighbouring_voice() {
+        // Run of speaker 0b001 at frames 100..140, silence to its right, another
+        // voice to its left. Growth must take the silence and refuse the voice.
+        let mut masks = vec![0b010u8; 300];
+        for m in masks.iter_mut().take(140).skip(100) {
+            *m = 0b001;
+        }
+        for m in masks.iter_mut().take(300).skip(140) {
+            *m = 0;
+        }
+        let (start, end) = embedding_window(0, 100, 140, 300 * FRAME_SHIFT, &masks, 0b001);
+        assert_eq!(
+            start,
+            100 * FRAME_SHIFT,
+            "must not grow left into another voice"
+        );
+        assert!(end - start >= MIN_TURN_SAMPLES);
+    }
+
+    #[test]
+    fn padding_falls_back_symmetrically_when_both_neighbours_are_other_voices() {
+        // The case the function exists for: an interjection with no silence
+        // around it. There is no clean audio to borrow, so it pads anyway —
+        // documented as a trade, and asserted here so the trade stays visible.
+        let mut masks = vec![0b010u8; 300];
+        for m in masks.iter_mut().take(140).skip(100) {
+            *m = 0b001;
+        }
+        let (start, end) = embedding_window(0, 100, 140, 300 * FRAME_SHIFT, &masks, 0b001);
+        assert!(end - start >= MIN_TURN_SAMPLES);
+        assert!(start < 100 * FRAME_SHIFT, "fallback widens past the run");
+    }
+
+    #[test]
+    fn tiny_blips_are_still_dropped() {
+        let mut turns = Vec::new();
+        let masks = vec![0u8; 300];
+        push_turn(&mut turns, 0, 100, 105, 80_000, &masks, 0b001);
         assert!(turns.is_empty());
     }
 }

@@ -1603,19 +1603,46 @@ fn evaluate_pipeline_der(
     pcm: &[f32],
     ref_segs: &[RefSeg],
 ) -> Option<PipelineSweepBest> {
-    let turns = match segmenter.speaker_turns(pcm) {
+    let turns = match segmenter.speaker_turn_spans(pcm) {
         Ok(t) => t,
         Err(e) => {
             println!("  [{label}] SKIP — segmentation failed: {e}");
             return None;
         }
     };
-    evaluate_pipeline_der_with_turns(label, turns, embed, pcm, ref_segs)
+    evaluate_pipeline_der_with_spans(label, turns, embed, pcm, ref_segs)
 }
 
 fn evaluate_pipeline_der_with_turns(
     label: &str,
     turns: Vec<(usize, usize)>,
+    embed: &dyn Fn(&[f32]) -> Option<Vec<f32>>,
+    pcm: &[f32],
+    ref_segs: &[RefSeg],
+) -> Option<PipelineSweepBest> {
+    let spans = turns
+        .into_iter()
+        .map(|(start, end)| segmentation::SpeakerTurn {
+            start,
+            end,
+            embed_start: start,
+            embed_end: end,
+        })
+        .collect();
+    evaluate_pipeline_der_with_spans(label, spans, embed, pcm, ref_segs)
+}
+
+/// Score what the product **attributes**, embed what the product **embeds**.
+///
+/// These are not the same range once a short turn is recovered: the embedder
+/// gets a window padded up to its floor, but only `start..end` is written to the
+/// local speaker timeline. Scoring the padded window would credit this pipeline
+/// for time it never claims, and would label a padded interjection by whichever
+/// neighbour dominates its window — marking as correct exactly the turns that
+/// are wrong on screen.
+fn evaluate_pipeline_der_with_spans(
+    label: &str,
+    turns: Vec<segmentation::SpeakerTurn>,
     embed: &dyn Fn(&[f32]) -> Option<Vec<f32>>,
     pcm: &[f32],
     ref_segs: &[RefSeg],
@@ -1632,9 +1659,10 @@ fn evaluate_pipeline_der_with_turns(
     let mut embedded_refs: Vec<Option<usize>> = Vec::new();
     let mut unlabelled = 0usize;
     let trace_turns = std::env::var("LUMEN_EVAL_TRACE_TURNS").is_ok();
-    for &(a, b) in &turns {
-        let b = b.min(pcm.len());
-        if b <= a {
+    for turn in &turns {
+        let (a, b) = (turn.start, turn.end.min(pcm.len()));
+        let embed_end = turn.embed_end.min(pcm.len());
+        if b <= a || embed_end <= turn.embed_start {
             continue;
         }
         let start_sec = a as f64 / 16_000.0;
@@ -1661,7 +1689,7 @@ fn evaluate_pipeline_der_with_turns(
         if ref_label.is_none() {
             unlabelled += 1;
         }
-        if let Some(e) = embed(&pcm[a..b]) {
+        if let Some(e) = embed(&pcm[turn.embed_start..embed_end]) {
             embeddings.push(e);
             embedded_turns.push((start_sec, end_sec));
             embedded_refs.push(ref_label.and_then(|speaker| ref_ids.get(speaker).copied()));

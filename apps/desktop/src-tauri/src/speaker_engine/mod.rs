@@ -746,6 +746,26 @@ impl SpeakerEngine {
     /// quiet turns are already filtered upstream (the embedder returns `None`),
     /// so this only ever sees turns that carry a real voice signature.
     pub fn assign_turn_acoustically(&self, embedding: &[f32]) -> Option<String> {
+        self.assign_turn_acoustically_inner(embedding, true)
+    }
+
+    /// Attribute a turn to an existing voice, but never originate a new one.
+    ///
+    /// This is for evidence that is good enough to recognise someone with and
+    /// not good enough to assert that a new person exists — a short turn whose
+    /// embedding window had to be padded with its neighbours' audio (LUM-0192).
+    /// The asymmetry is the point: a wrong match mislabels one row, while a
+    /// wrong new cluster invents a participant that then attracts more rows and
+    /// shows up in the speaker strip as somebody who was never in the meeting.
+    pub fn attribute_turn_to_known_voice(&self, embedding: &[f32]) -> Option<String> {
+        self.assign_turn_acoustically_inner(embedding, false)
+    }
+
+    fn assign_turn_acoustically_inner(
+        &self,
+        embedding: &[f32],
+        may_originate: bool,
+    ) -> Option<String> {
         if embedding.is_empty() || embedding.iter().all(|x| *x == 0.0) {
             return None;
         }
@@ -789,6 +809,10 @@ impl SpeakerEngine {
                 }
                 return Some(id);
             }
+        }
+
+        if !may_originate {
+            return None;
         }
 
         // No same-voice cluster — originate a new acoustic identity.

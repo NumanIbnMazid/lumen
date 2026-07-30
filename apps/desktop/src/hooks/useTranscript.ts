@@ -346,13 +346,24 @@ function applySnapshot(store: TranscriptStore, rows: TranscriptSegment[]): void 
   store.cursorMs = Math.max(store.cursorMs, highestCursorMs(normalized));
   // Snapshots come from disk/cloud — they never include the live partial.
   setFinals(store, (prev) => {
-    if (prev.length !== normalized.length) return normalized;
-    for (let i = 0; i < normalized.length; i++) {
-      const next = normalized[i];
-      const cur = prev[i];
-      if (!next || !cur || !segmentsEqual(cur, next)) return normalized;
-    }
-    return prev;
+    // A `speaker-heal` mid-recording refetches the whole transcript to pick up
+    // a repair that landed behind the incremental cursor. Handing every row
+    // back as a fresh object made the entire caption list reconcile for a
+    // change to one row (LUM-0191). Keep the previous object for every row the
+    // snapshot did not actually change, so downstream memos and rows that are
+    // unaffected stay put.
+    const byId = new Map(prev.map((row) => [row.id, row]));
+    let changed = prev.length !== normalized.length;
+    const merged = normalized.map((next, index) => {
+      const previous = byId.get(next.id);
+      if (previous && segmentsEqual(previous, next)) {
+        if (prev[index] !== previous) changed = true;
+        return previous;
+      }
+      changed = true;
+      return next;
+    });
+    return changed ? merged : prev;
   });
 }
 

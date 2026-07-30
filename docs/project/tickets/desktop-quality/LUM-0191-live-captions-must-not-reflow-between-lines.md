@@ -1,0 +1,220 @@
+# LUM-0191 — Live captions must not reflow between lines
+
+**Status:** In Progress
+**Track:** desktop-quality
+**Priority:** P0
+**Owner:** Unassigned
+**Created:** 2026-07-31
+**Updated:** 2026-07-31
+**Issue:** #252
+**Landed:**
+**Related:** LUM-0134 (voice tags on unnamed live speakers), LUM-0164 (live-transcript
+accessibility), LUM-0175 (live-transcript waiting copy), LUM-0192 (speaker identification
+for short turns)
+
+## Problem
+
+While a meeting is being transcribed, words do not stay on the line they first appear on.
+A phrase shows up at the end of the line that is already on screen, then a moment later
+the same phrase moves down onto a new line of its own — and sometimes moves back up again.
+The reading position keeps shifting, so it is hard to follow the live transcript at all.
+
+The cause is that the app re-decides, on **every** partial update from the provider, whether
+the in-flight words belong to the line above or to a new line of their own. Nothing carries
+that decision forward. Two independent pieces of code make the same judgement from slightly
+different rules, and provider jitter flips the answer several times a second.
+
+**Where the two decisions live.**
+
+1. `apps/desktop/src/lib/transcriptTailView.ts` — `resolveLiveTurnViewState` decides, per
+   partial event, whether the streaming words render *inside* the last committed row
+   (`hideTrailingFinal: true`, so that row is pulled out of the stable prefix and re-rendered
+   as the mutable tail) or as a brand-new row appended below it.
+2. `apps/desktop/src/lib/transcript.ts` — `shouldStartNewTurn` decides, when the provider's
+   **final** for those same words arrives, whether they extend the previous turn or open a
+   new one.
+
+When those two disagree, the words visibly move. Three concrete ways they disagree today:
+
+- **Different speaker, adjacent in time.** `resolveLiveTurnViewState` keeps the partial in the
+  previous speaker's row whenever `forwardAdjacentSuffix` holds (`startMs >= last.endMs − 1500`),
+  *even when the provider reported a different speaker*. `shouldStartNewTurn` always opens a new
+  turn on a speaker change. So the words render on person A's line and then jump to a new line
+  for person B.
+- **Completed, long previous turn.** `shouldStartNewTurn` opens a new row once the previous turn
+  is `isComplete` and has reached `LIVE_TURN_MAX_CHARS` (360). `resolveLiveTurnViewState` has no
+  equivalent rule, so the words render appended to the long finished paragraph and then jump down.
+- **Row identity flips.** In the merged case the tail row's React key is the *last final's* id;
+  in the appended case it is the partial sentinel id (`partial:<meeting>`). Alternating between
+  those two shapes unmounts and remounts the bottom row, which discards the imperatively patched
+  text and re-runs the mount effect. That is the "flash then re-appear" half of the symptom.
+
+Two further re-render sources make the whole list churn rather than just the bottom line:
+
+- `partialStructureKey` in `apps/desktop/src/hooks/useTranscript.ts` includes the partial's
+  speaker id, so a provider that revises its provisional speaker mid-utterance forces a
+  structural React pass at partial cadence.
+- `speaker-heal` triggers a full `fetchSnapshot`. `applySnapshot` replaces the whole
+  `finalSegments` array, which makes `useIncrementalGroupedSentences` fall back to a complete
+  `groupIntoSentences` rebuild, so every row object is new and every row reconciles — during
+  live capture.
+
+**Latency.** The same page also reports lag that is worse on Soniox than on the other vendors.
+The uplink batches 100 ms of PCM (`SONIOX_UPLINK_BATCH_MS`) on top of a ring bounded at 4 s
+(`LIVE_UPLINK_RING_CAP_SECONDS`), and the Soniox session config in
+`apps/desktop/src-tauri/src/transcription/soniox.rs` sets no latency-related option beyond
+endpoint detection. There is no measurement in the repository of first-word latency per vendor,
+so "Soniox is laggier" is currently an observation with no number attached. This ticket must
+produce that number before it changes any vendor knob.
+
+## Goals
+
+- A word, once painted on a line, stays on that line. It may be corrected in place; it must not
+  migrate to a different line.
+- One decision, made once per turn, shared by the live view and the final grouping — not two
+  rules that can disagree.
+- The bottom line keeps its DOM identity for the whole turn.
+- Live capture does not rebuild the whole transcript list when a speaker label changes or heals.
+- Measured first-word and steady-state caption latency for Soniox, Speechmatics and ElevenLabs,
+  recorded in this ticket, with a regression guard on the reflow behaviour.
+
+## Non-goals
+
+- Changing which words the provider returns, or their accuracy.
+- Speaker naming quality and the "Unknown speaker" rate — that is LUM-0192.
+- Post-meeting transcript rendering and playback highlighting.
+- Any change to the stop/flush/finalize path.
+
+## Scope
+
+In scope:
+
+- `apps/desktop/src/lib/transcriptTailView.ts`
+- `apps/desktop/src/lib/transcript.ts`
+- `apps/desktop/src/hooks/useTranscript.ts`
+- `apps/desktop/src/components/LiveTranscriptPartialLayer.tsx`
+- `apps/desktop/src/components/LiveTranscriptPartialTail.tsx`
+- `apps/desktop/src-tauri/src/transcription/soniox.rs` (latency measurement, and only the
+  vendor options the measurement justifies)
+
+Out of scope: the speaker engine, the stop path, cloud routing, the dashboard.
+
+## Implementation plan
+
+1. **One turn boundary rule.** Extract the "does this speech open a new turn?" predicate into a
+   single exported function used by both `shouldStartNewTurn` (finals) and the live tail resolver
+   (partials), so a partial and its own final can never land in different rows.
+2. **Sticky active turn.** Give the live tail a small state machine keyed on a turn identity
+   (speaker + turn start). Once an in-flight turn is bound to a lane, keep it there until either
+   a final commits it or the turn boundary rule fires on evidence that survives hysteresis —
+   not on a single jittery partial.
+3. **Stable row identity.** Give the active-turn row one id for the whole turn, independent of
+   whether its text currently comes from a committed final, a partial, or both.
+4. **Quiet the structural channel.** Stop keying `partialStructureKey` on a provisional speaker
+   id that the sticky lane is going to ignore anyway; let confirmed speaker changes through.
+5. **Heal without a rebuild.** Make the `speaker-heal` path apply a targeted row update instead
+   of replacing the whole finals array, so the incremental grouping cache survives.
+6. **Latency measurement.** Add a repeatable measurement of provider-partial → painted-caption
+   latency per vendor using the existing replay fixtures, record the numbers here, and only then
+   decide whether a Soniox transport or session-config change is warranted.
+
+## Data model / migrations
+
+None.
+
+## Acceptance criteria
+
+1. Replaying a labelled fixture through the live caption view produces **zero** line-migration
+   events: no rendered word ever changes which row index it belongs to after first paint.
+2. A provider partial whose speaker differs from the previous turn never renders inside the
+   previous speaker's row.
+3. The active-turn row keeps one React key from the first partial of a turn to the final that
+   closes it.
+4. A `speaker-heal` during live capture updates the affected rows without changing the object
+   identity of unaffected rows.
+5. First-word latency for each of Soniox, Speechmatics and ElevenLabs is measured and recorded
+   in this ticket, with the measurement command written down so it can be repeated.
+6. Regression tests cover each of criteria 1–4 and fail against the current implementation.
+
+## Verification
+
+- `pnpm --filter @lumen/desktop test` — focused live-transcript and tail-view suites.
+- `pnpm verify` — full repository gate before publication.
+- The reflow guard added under criterion 6, run against committed fixtures.
+- Live desktop replay of a committed labelled fixture per configured vendor.
+
+## Risks / edge cases
+
+- Making the lane sticky can hold a wrong speaker on screen slightly longer. The hysteresis must
+  be short enough that a real speaker change still opens a new row promptly; the guard fixture
+  must contain fast speaker alternation.
+- Providers that send only the newest suffix rather than a cumulative snapshot must keep working
+  — `livePartialDisplayText` already handles both and must keep doing so.
+- Removing the full-snapshot heal path must not lose a repair that arrives out of cursor order.
+
+## Notes / updates
+
+- 2026-07-31 — Opened from a live audit of the caption path. Capabilities selected: no skill or
+  delegated agent was loaded for the audit itself; the repository's own measurement scripts
+  (`scripts/der-shortturn-benchmark.sh`) supplied the evidence, and independent review is
+  delegated to a separate reviewer context at the publication boundary, per
+  `.plumbline/core/70-verification.md`.
+
+- 2026-07-31 — **One turn-boundary rule, and a heal that no longer redraws the meeting.**
+
+  The rule that decides whether speech opens a new row now lives in one place,
+  `apps/desktop/src/lib/transcriptTurns.ts` (`opensNewTurn`), and both sides use it: the final
+  grouping in `transcript.ts` and the live tail in `transcriptTailView.ts`. The live path no
+  longer carries its own version. Two behaviours changed as a direct result:
+
+  - A partial with real timing whose speaker differs from the active turn now opens its own row.
+    It used to be glued into the previous person's line by the `forwardAdjacentSuffix` rule and
+    then jump down when its final landed.
+  - A long finished paragraph splits in the live view at the same point the grouping splits it,
+    instead of growing and then splitting after the fact.
+
+  - A partial the engine has not yet attributed — which is the first few seconds of *every* new
+    speaker, per LUM-0192 — now opens its own row instead of being painted inside whoever spoke
+    last. This is the most common reflow of the three, and the first version of this change did
+    not fix it: it inherited the previous row's speaker whenever the partial had none, so those
+    words appeared under the wrong name and then dropped to their own line. It is also wrong on
+    its own terms. Unattributed words must not be shown as somebody's.
+
+  One case deliberately keeps the old behaviour: a hypothesis the vendor sent with no timing
+  (`start_ms: 0`) still inherits the active turn's speaker. There is no position to place a new
+  row at, and Speechmatics is known to attach a throwaway provisional cluster to exactly those and
+  fold it into the preceding speaker on finalization. Opening a row for it would create the jump
+  rather than prevent it. It is the one scenario the guard does not compare against the committed
+  final, and it says so explicitly rather than skipping silently.
+
+  A stale-echo guard also had to be restored. Speechmatics re-emits a previous speaker's already
+  finalized hypothesis, with its original timing, after the next speaker's final has landed. The
+  old live path dropped that; the first version of this change appended it as a fresh bottom row,
+  so the same words appeared twice. A hypothesis starting inside a *finished* row's audio is now
+  dropped, while one starting inside an *unfinished* row is kept — that is a real interruption,
+  and it belongs on its own row.
+
+  Separately, `speaker-heal` still refetches the whole transcript — it has to, because a repair can
+  land behind the incremental cursor — and `applySnapshot` now returns the *same objects* for rows
+  the snapshot did not change.
+
+  **That is less than it first appears, and the first version of this note overstated it.**
+  Independent review showed the rendered rows still all reconcile: `useIncrementalGroupedSentences`
+  only takes its incremental path when the unchanged prefix covers the *whole* previous array, and
+  a heal by definition changes a row in the middle, so it still falls through to a full
+  `groupIntoSentences`. What the identity work does buy is that every consumer memoising on a
+  `TranscriptSegment` reference stops invalidating, and it is the precondition for fixing the
+  grouping cache. Making the grouping itself incremental from the first changed row is separate,
+  still-open work under this ticket.
+
+  **Guards.** `apps/desktop/src/lib/transcriptTailView.reflow.test.ts` renders each scenario
+  through the live path and through the committed-final path and asserts the words land on the
+  same row index either way — the defect expressed as a comparison rather than a snapshot. 8 tests;
+  4 of them fail against the previous implementation, verified by restoring the old file and
+  re-running. `apps/desktop/src/hooks/useTranscript.snapshotIdentity.test.tsx` covers the heal
+  path; 1 of its 2 tests fails against the previous implementation.
+
+  **Not done yet.** Per-vendor first-word latency (criterion 5) is unmeasured. The instrument
+  already exists — `AcousticDiagnostics.last_arrival_lag_ms` / `max_arrival_lag_ms` measure the gap
+  between captured audio and the vendor's most recent final, per session — but reading it needs a
+  live run against each configured vendor. No vendor knob should change before that.
