@@ -370,15 +370,19 @@ terminality above is the hypothesis it should test first.
   guards the original purpose of `finalize_adjacent`, so the new veto cannot quietly disable
   inheritance for a speaker's own filler.
 
-  **The veto itself has no unit test, and the first attempt at one was wrong.** It asserted that an
-  unattributed row with contradicting acoustic evidence is not inherited — but when strict evidence
-  exists for an unattributed row, the earlier `finalize_local_timeline` step in the same function
-  already assigns it, so the inheritance path is never reached and the assertion was measuring
-  nothing. The veto only fires for a row already assigned to a *provisional* cluster, which needs
-  the speaker projection's provisional marking to be set up first. The test was removed rather than
-  left passing for the wrong reason. Until it is written, the veto's guard is the brief-speaker
-  replay: removing the veto changes that fixture's outcome, which is how its effect was measured in
-  the first place.
+  The veto now has its own test too —
+  `finalize_does_not_inherit_a_provisional_run_the_acoustics_assign_elsewhere` — verified to pass
+  with the veto and fail without it.
+
+  **Getting there took two wrong tests, and both were wrong in the same instructive way: they
+  passed for reasons that had nothing to do with the veto.** The first asserted that an
+  *unattributed* row with contradicting acoustic evidence is not inherited, but strict evidence on
+  an unattributed row is consumed by the earlier `finalize_local_timeline` step, so the inheritance
+  path is unreachable and the assertion measured nothing. The second fixed that by putting the row
+  on a provisional cluster, but pushed the segments out of time order — the run walk reads the
+  segment array in order, so the interjection had no following neighbour and there was nothing to
+  inherit from either way. Both were caught only by removing the veto and checking the test still
+  failed. A regression test that has not been watched to fail is not yet a regression test.
 
   **What is still not proven.** These fixtures build a brief participant from a LibriSpeech reader
   who sounds nothing like the others. A real brief participant who genuinely resembles someone else

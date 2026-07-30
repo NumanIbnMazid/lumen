@@ -2650,6 +2650,77 @@ mod tests {
         assert!(b.snapshot_segments()[0].speaker_id.is_none());
     }
 
+    /// LUM-0193: a brief participant's interjection has exactly the shape this
+    /// rule was built for — a short run between two turns by the same person —
+    /// so without an acoustic veto their words are published under whoever they
+    /// interrupted.
+    ///
+    /// The veto only fires for a row already held by a *provisional* cluster.
+    /// An unattributed row with strict acoustic evidence is claimed earlier in
+    /// the same function by `finalize_local_timeline`, so setting up the
+    /// provisional state is the whole point of this fixture: the interjection's
+    /// own cluster is deliberately close enough to the host's voice (cosine
+    /// ~0.35) to be neither a match nor "clearly distinct", which is exactly the
+    /// low-evidence state the projection marks provisional.
+    #[test]
+    fn finalize_does_not_inherit_a_provisional_run_the_acoustics_assign_elsewhere() {
+        let b = LiveTranscriptBuffer::new("m-final-brief-interjection".into());
+        b.set_local_first(true);
+
+        // The host: plenty of speech, so their cluster is durable and their rows
+        // are not themselves repairable.
+        let host = b
+            .assign_turn_acoustically(&[1.0, 0.0, 0.0, 0.0])
+            .expect("host cluster");
+        // Pushed in time order: the run walk reads the segment array in order,
+        // so an out-of-order fixture would leave the interjection with no
+        // following neighbour and nothing to inherit from.
+        let (before, _) = b.push_final_segment(
+            0,
+            6_000,
+            "the host talking at length".into(),
+            None,
+            None,
+            None,
+        );
+
+        // The interjection, on its own low-evidence cluster.
+        let guest = b
+            .assign_turn_acoustically(&[0.35, 0.937, 0.0, 0.0])
+            .expect("guest cluster");
+        assert_ne!(guest, host, "0.35 is neither a match nor clearly distinct");
+        let (remark, _) =
+            b.push_final_segment(6_200, 7_000, "yeah agreed".into(), None, None, None);
+
+        let (after, _) = b.push_final_segment(
+            7_200,
+            14_000,
+            "the host continuing at length".into(),
+            None,
+            None,
+            None,
+        );
+        assert!(b.assign_segment_speaker(&before.id, &host, "local_first_window"));
+        assert!(b.assign_segment_speaker(&after.id, &host, "local_first_window"));
+        assert!(b.assign_segment_speaker(&remark.id, &guest, "local_first_window"));
+        b.record_local_speaker_segment(0, 6_000, host.clone());
+        b.record_local_speaker_segment(6_200, 7_000, guest.clone());
+        b.record_local_speaker_segment(7_200, 14_000, host.clone());
+
+        b.finalize_adjacent_unattributed_fragments();
+
+        let rows = b.snapshot_segments();
+        let repaired = rows
+            .iter()
+            .find(|row| row.id == remark.id)
+            .expect("remark row");
+        assert_ne!(
+            repaired.speaker_id.as_deref(),
+            Some(host.as_str()),
+            "a brief participant's words must never be published under another person's name"
+        );
+    }
+
     /// The same rule must keep working for its original purpose: one speaker's
     /// own filler between two of their own turns, with no acoustic evidence to
     /// the contrary, is still theirs.
