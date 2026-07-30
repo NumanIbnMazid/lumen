@@ -8,7 +8,7 @@
 **Updated:** 2026-07-30
 **Issue:** #241
 **Landed:**
-**Related:** LUM-0181, LUM-0182, `.rules/`, `AGENTIC-WORKFLOW.md`
+**Related:** LUM-0181, LUM-0182, PR #242, `.rules/`, `AGENTIC-WORKFLOW.md`
 
 ## Problem
 
@@ -321,3 +321,12 @@ The LUM-0181/LUM-0182 rules-and-agents work left several rollout gaps:
   manual, bridges, and injected digest now consistently say prompt refinement
   remains mandatory in regular mode. The owner may update that comment to
   remove the last textual ambiguity; runtime behavior is not blocked.
+
+- **2026-07-30 — Draft handoff:** implementation commit `ac38a70` was pushed
+  to `feat/phase1-app-hardening` and draft PR #242 was opened against `main`.
+  GitHub Actions did not execute repository code: all jobs ended with zero
+  steps and the check annotation says recent account payments failed or the
+  spending limit must be increased in **Settings → Billing & plans**. Keep the
+  PR draft and this ticket `In Progress` until that owner-controlled billing
+  blocker, the branch-wide Clippy debt above, and the owner-only `.agent-mode`
+  comment decision are resolved.
