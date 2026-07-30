@@ -294,7 +294,10 @@ much further than the measurements did.
    landed, no later evidence can ever move them — which fits every measurement taken, including
    why relaxing the veto had no effect.
 
-**This investigation is being stopped here rather than continued, deliberately.** Six candidate
+**Resolved — see the entry below. The stop recorded here was lifted when the owner raised the
+cost ceiling, and the seventh attempt succeeded.**
+
+**This investigation was stopped here rather than continued, deliberately.** Six candidate
 fixes have now been implemented, measured and reverted. Plumbline's rule for repeated unexplained
 failure is to stop rather than keep cycling, and the pattern is clear: each attempt costs a full
 measurement pass and the last four have all failed for the same underlying reason — the defect is
@@ -311,3 +314,73 @@ terminality above is the hypothesis it should test first.
   a clean clone with no private data. Capabilities selected: the repository's own DER and live
   replay harnesses supplied the evidence; independent review is delegated to a separate reviewer
   context at the publication boundary.
+
+- 2026-07-31 — **Fixed. Both fixtures now report four speakers and zero unknown rows.**
+
+  The chain, end to end, is what made this hard: every earlier attempt was upstream or downstream
+  of a different link, so each one changed nothing.
+
+  1. A brief participant's remarks are about a second long, so every embedding window is padded.
+  2. Padded turns could match a known voice but never create one, so no cluster was ever made.
+  3. With no cluster their rows stayed unattributed.
+  4. `finalize_adjacent` then took the short unattributed run and, because the rows on both sides
+     shared a speaker, assigned the whole run to that speaker. It consulted text adjacency and
+     duration only, never the acoustic timeline. A brief participant's interjection has exactly
+     that shape.
+  5. Even with a cluster, the speaker projection marks it `provisional` — 3 s of speech fails every
+     duration bar — so it would have rendered as `Unknown speaker` anyway.
+
+  Four changes, which only work together:
+
+  - **Padded evidence may create a voice when it is clearly distinct *and* corroborated.** Distinct
+    means below `MAX_ACOUSTIC_COSINE_FOR_DISTINCT` from every known voice; corroborated means a
+    second unmatched window resembling the first. One odd window is noise — a bad boundary, a
+    cough, music — and admitting it invents a participant. A person who is really in the room
+    speaks more than once. The pending set is bounded at `MAX_PENDING_VOICES`.
+  - **`finalize_adjacent` refuses to inherit** a run when the acoustic timeline names a different
+    voice for any row in it. The refusal uses the strict `unambiguous_local_speaker_at` lookup, not
+    max-overlap: overruling a textual inheritance needs evidence that stands on its own, and a
+    max-overlap guess vetoed inheritances that were right. The guard only ever refuses — it can
+    never create or rename a speaker.
+  - **A cluster unlike every other voice is promoted regardless of duration**, provided it has been
+    observed at least `MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY` times. Duration is the wrong proxy
+    for "is this a real person" when the person only ever says short things; distinctness answers
+    the question directly, and the observation bar is what stops one odd window being promoted.
+  - The tie-break and repair-veto experiments from the previous entry stayed reverted. They were
+    not part of the fix.
+
+  **Measured on the live replay through the production worker:**
+
+  | | before | after |
+  | --- | --- | --- |
+  | brief-speaker: durable speakers / truth | 3 / 4 | **4 / 4** |
+  | brief-speaker: unknown rows | 0/30 (given away) | **0/30 (correctly named)** |
+  | balanced: durable speakers / truth | 4 / 4 | **4 / 4** |
+  | balanced: unknown rows | 0/30 | **0/30** |
+
+  **Everything else is unchanged, which is the point.** Both offline DER profiles are identical to
+  before (balanced 14.87% DER / 11.71% miss / 1.08% conf; brief-speaker 18.10% / 14.27% / 1.12%;
+  B³-F1 1.000 on both), and `scripts/speaker-harness.sh` passes both legs with identical numbers
+  (LibriSpeech DER 14.37% / B³-F1 0.967; AMI DER 27.65% / B³-F1 0.905). The changes are confined to
+  the live path.
+
+  **Regression tests.** `padded_evidence_needs_a_second_sighting_before_it_becomes_a_person` and
+  `padded_evidence_that_resembles_a_known_voice_never_originates` cover the origination rule, and
+  both were verified to fail without it. `finalize_still_inherits_a_run_no_acoustic_evidence_contradicts`
+  guards the original purpose of `finalize_adjacent`, so the new veto cannot quietly disable
+  inheritance for a speaker's own filler.
+
+  **The veto itself has no unit test, and the first attempt at one was wrong.** It asserted that an
+  unattributed row with contradicting acoustic evidence is not inherited — but when strict evidence
+  exists for an unattributed row, the earlier `finalize_local_timeline` step in the same function
+  already assigns it, so the inheritance path is never reached and the assertion was measuring
+  nothing. The veto only fires for a row already assigned to a *provisional* cluster, which needs
+  the speaker projection's provisional marking to be set up first. The test was removed rather than
+  left passing for the wrong reason. Until it is written, the veto's guard is the brief-speaker
+  replay: removing the veto changes that fixture's outcome, which is how its effect was measured in
+  the first place.
+
+  **What is still not proven.** These fixtures build a brief participant from a LibriSpeech reader
+  who sounds nothing like the others. A real brief participant who genuinely resembles someone else
+  in the room may still be unrecoverable from acoustic evidence alone; the honest outcome there is
+  an unknown row, which the veto now guarantees, rather than a confident wrong name.

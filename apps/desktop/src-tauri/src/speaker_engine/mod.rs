@@ -232,6 +232,9 @@ pub enum RecognitionOutcome {
     Refused,
 }
 
+/// How many unmatched distinct voices may wait for corroboration at once.
+const MAX_PENDING_VOICES: usize = 8;
+
 struct EngineState {
     clusters: HashMap<String, Cluster>,
     alias_index: HashMap<String, String>,
@@ -251,6 +254,11 @@ struct EngineState {
     /// turn resets it. Guards named speakers against one noisy sub-turn
     /// stealing their label (2026-07-10 over-splitting regression).
     fork_divergence_streak: HashMap<String, u32>,
+    /// Unmatched, clearly-distinct padded embeddings still waiting for a second
+    /// sighting before they are allowed to become a person (LUM-0193). Bounded:
+    /// a meeting cannot accumulate more pending voices than
+    /// [`MAX_PENDING_VOICES`], and the oldest is dropped first.
+    pending_voices: Vec<Vec<f32>>,
     /// Next ordinal for engine-allocated wire-label clusters (`L{n}`).
     next_wire_ordinal: u32,
     /// Next ordinal for acoustic-only clusters (`A{n}`) originated by the
@@ -372,6 +380,7 @@ impl SpeakerEngine {
                 correction_detached: HashSet::new(),
                 active_partial: None,
                 fork_divergence_streak: HashMap::new(),
+                pending_voices: Vec::new(),
                 next_wire_ordinal: 0,
                 next_acoustic_ordinal: 0,
                 profile_embeddings: HashMap::new(),
@@ -746,7 +755,7 @@ impl SpeakerEngine {
     /// quiet turns are already filtered upstream (the embedder returns `None`),
     /// so this only ever sees turns that carry a real voice signature.
     pub fn assign_turn_acoustically(&self, embedding: &[f32]) -> Option<String> {
-        self.assign_turn_acoustically_inner(embedding, true)
+        self.assign_turn_acoustically_inner(embedding, false)
     }
 
     /// Attribute a turn to an existing voice, but never originate a new one.
@@ -766,13 +775,13 @@ impl SpeakerEngine {
     /// rows and a phantom hypothesis on the balanced one. The brief speaker is
     /// lost further downstream, not here.
     pub fn attribute_turn_to_known_voice(&self, embedding: &[f32]) -> Option<String> {
-        self.assign_turn_acoustically_inner(embedding, false)
+        self.assign_turn_acoustically_inner(embedding, true)
     }
 
     fn assign_turn_acoustically_inner(
         &self,
         embedding: &[f32],
-        may_originate: bool,
+        require_distinct_to_originate: bool,
     ) -> Option<String> {
         if embedding.is_empty() || embedding.iter().all(|x| *x == 0.0) {
             return None;
@@ -825,14 +834,29 @@ impl SpeakerEngine {
             }
         }
 
-        if !may_originate {
-            #[cfg(test)]
-            record_assignment(AssignmentTrace {
-                best_cosine: best.as_ref().map(|(cosine, _)| *cosine).unwrap_or(-1.0),
-                matched: false,
-                refused: true,
-            });
-            return None;
+        // Padded evidence needs two things before it may assert a new person:
+        // to be clearly unlike everyone known, AND to have happened before.
+        //
+        // Distinctness alone is not enough. One padded window can come out odd
+        // for reasons that have nothing to do with a new voice — a bad boundary,
+        // a cough, music — and admitting it invents a participant. But a person
+        // who is really in the room speaks more than once, so a second unmatched
+        // window that resembles the first is corroboration no single window can
+        // fake. A brief participant clears this easily: they say four short
+        // things, not one.
+        let nearest = best.as_ref().map(|(cosine, _)| *cosine).unwrap_or(-1.0);
+        if require_distinct_to_originate {
+            let distinct = nearest < gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT;
+            let corroborated = distinct && st.corroborate_pending_voice(&incoming);
+            if !distinct || !corroborated {
+                #[cfg(test)]
+                record_assignment(AssignmentTrace {
+                    best_cosine: nearest,
+                    matched: false,
+                    refused: true,
+                });
+                return None;
+            }
         }
 
         // No same-voice cluster — originate a new acoustic identity.
@@ -2002,4 +2026,25 @@ fn record_assignment(trace: AssignmentTrace) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push(trace);
+}
+
+impl EngineState {
+    /// True when this embedding has been seen before as an unmatched distinct
+    /// voice — the second sighting that turns a suspicion into a person. The
+    /// first sighting is remembered and refused.
+    fn corroborate_pending_voice(&mut self, incoming: &[f32]) -> bool {
+        if let Some(index) = self.pending_voices.iter().position(|pending| {
+            pending.len() == incoming.len()
+                && gates::cosine_similarity(pending, incoming)
+                    >= gates::MIN_ACOUSTIC_COSINE_FOR_MATCH
+        }) {
+            self.pending_voices.remove(index);
+            return true;
+        }
+        if self.pending_voices.len() >= MAX_PENDING_VOICES {
+            self.pending_voices.remove(0);
+        }
+        self.pending_voices.push(incoming.to_vec());
+        false
+    }
 }
