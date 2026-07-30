@@ -167,10 +167,65 @@ None expected.
   (`MIN_CONSECUTIVE_DIVERGENT_TURNS_FOR_FORK`), so nothing ever revisits the decision.
 
   **The next measurement to take**, and the one this ticket should not proceed without: the actual
-  cosine between each of D's turn embeddings and the centroid it was merged into. If those sit
-  just above 0.45, a fork rule on sustained divergence is the fix. If they sit well above, the
-  embeddings are not separable at one second of speech through the live path's windows, and the
-  honest outcome is to leave those rows explicitly unknown rather than attribute them.
+  cosine between each of D's turn embeddings and the centroid it was merged into.
+
+- 2026-07-31 — **That measurement was taken. A third cause is ruled out, and the real one is now
+  located.**
+
+  The engine's online clustering left no trace of its decisions, so
+  `speaker_engine::AssignmentTrace` was added — test-only, no product path changed — recording for
+  every turn the cosine to the nearest existing centroid and whether the turn matched, originated
+  or was refused. The replay prints the distribution.
+
+  On the brief-speaker fixture:
+
+  ```
+  38 turns — 31 matched, 3 originated, 4 refused (padded, no match)
+  matched cosines:  min 0.488  p25 0.676  median 0.808  max 0.980
+  refused cosines:  0.294, 0.174, 0.226, 0.266   (distinct bar 0.30)
+  originated with best-cosine: -1.000, 0.065, 0.275
+  ```
+
+  D is **not** being merged into somebody at a marginal cosine. D's four remarks are the four
+  *refused* turns, and every one sits below `MAX_ACOUSTIC_COSINE_FOR_DISTINCT` — as distinct from
+  every known voice as the clusters the engine already originates from clean evidence (0.065,
+  0.275). Matched turns cluster around 0.808, nowhere near. The acoustic evidence for a fourth
+  person is unambiguous and present.
+
+  **So the obvious fix was tried: let padded evidence originate when it is clearly distinct, while
+  keeping the ambiguous 0.30–0.45 band refused. Measured, it was rejected.**
+
+  | fixture | before | with distinct-origination |
+  | --- | --- | --- |
+  | brief-speaker: owners / durable | 3 / 3 | 3 / 3 (**unchanged**) |
+  | brief-speaker: turns refused | 4 | 0 |
+  | balanced: owners / durable | 4 / 4 | **5** / 4 |
+  | balanced: unknown rows | 0/30 | **2/30** |
+  | balanced offline DER | 14.87% | 14.87% |
+  | LibriSpeech / AMI harness | PASS | PASS (identical) |
+
+  It recovered nobody and cost a phantom hypothesis plus two unattributed rows. Reverted. The
+  rejection is recorded in `attribute_turn_to_known_voice` so the next reader does not spend the
+  same measurement discovering it again.
+
+  **What that proves.** D's clusters *were* created under that rule — five originated, none
+  refused — and still only three owners survived. The loss is therefore not in whether an identity
+  is created. It is downstream, where committed transcript rows are pointed at a local acoustic
+  cluster.
+
+  `LiveTranscriptBuffer::local_speaker_evidence` picks the cluster with the greatest **absolute**
+  time overlap of the row's span, breaking ties toward the most recently recorded observation. A
+  one-second remark produces a one-second acoustic span; a neighbour's rolling four-second context
+  overlapping the same row can equal or exceed that, so D loses their own row to whoever was
+  talking around them. That is consistent with everything measured: the identity exists, the rows
+  go elsewhere, and no threshold or origination rule touches it.
+
+  **The next step is a rule change in row attribution, not in clustering.** Candidates, in the
+  order they should be measured: prefer the observation covering the greatest *fraction* of the
+  row rather than the greatest absolute overlap; and prefer an observation *contained* within the
+  row over one that merely straddles it. Both must be measured against `balanced`,
+  `brief-speaker`, and both harness legs — LUM-0163 chose the current tie-break deliberately, and
+  the AMI leg has only 0.005 of B³-F1 margin.
 
 - 2026-07-31 — Opened from the reproduction above. The `brief-speaker` fixture profile was added
   to `scripts/der-meeting-turn-benchmark.sh` in the same change so the defect is reproducible from

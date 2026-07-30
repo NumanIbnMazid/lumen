@@ -2672,6 +2672,73 @@ fn captured_live_local_first_replay() {
         diagnostics.extract_misses,
         cadence_ms,
     );
+    // LUM-0193: the number the whole argument turns on — how close each turn was
+    // to the centroid that claimed it. A live path that finds fewer speakers than
+    // the offline pipeline is either merging things it should not (matches barely
+    // over the line) or seeing genuinely inseparable embeddings (matches well
+    // over it), and only this distinguishes them.
+    let trace = super::take_assignment_trace();
+    if !trace.is_empty() {
+        let matched: Vec<f32> = trace
+            .iter()
+            .filter(|t| t.matched)
+            .map(|t| t.best_cosine)
+            .collect();
+        let created: Vec<f32> = trace
+            .iter()
+            .filter(|t| !t.matched && !t.refused)
+            .map(|t| t.best_cosine)
+            .collect();
+        let refused = trace.iter().filter(|t| t.refused).count();
+        let mut sorted = matched.clone();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        println!(
+            "assignment trace: {} turns — {} matched, {} originated, {} refused (padded, no match)",
+            trace.len(),
+            matched.len(),
+            created.len(),
+            refused,
+        );
+        if !sorted.is_empty() {
+            let barely = sorted
+                .iter()
+                .filter(|c| **c < gates::MIN_ACOUSTIC_COSINE_FOR_MATCH + 0.10)
+                .count();
+            println!(
+                "  matched cosines: min {:.3} p25 {:.3} median {:.3} max {:.3} — {barely} within 0.10 of the threshold",
+                sorted[0],
+                sorted[sorted.len() / 4],
+                sorted[sorted.len() / 2],
+                sorted[sorted.len() - 1],
+            );
+        }
+        let refused_cos: Vec<f32> = trace
+            .iter()
+            .filter(|t| t.refused)
+            .map(|t| t.best_cosine)
+            .collect();
+        if !refused_cos.is_empty() {
+            println!(
+                "  refused with best-cosine: {}  (distinct bar {:.2})",
+                refused_cos
+                    .iter()
+                    .map(|c| format!("{c:.3}"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT,
+            );
+        }
+        if !created.is_empty() {
+            println!(
+                "  originated with best-cosine: {}",
+                created
+                    .iter()
+                    .map(|c| format!("{c:.3}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+    }
     println!(
         "distinct transcript owners={} local hypotheses={} durable speakers={} truth={truth} provider-correlated={} visible-unidentified={}/{} ({:.1}%)",
         distinct.len(),
