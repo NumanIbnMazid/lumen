@@ -12,6 +12,7 @@ but must **NOT** be made the default, and this is deprioritized to P3 (a future 
 devices / bigger models, not a live-latency lever).
 **Owner:** Unassigned
 **Created:** 2026-07-12
+**Issue:** #132
 **Related:** LUM-0090 (live latency root cause), `speaker_engine/embedder.rs`,
 `speaker_engine/segmentation.rs`, `Cargo.toml`
 

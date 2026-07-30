@@ -6,6 +6,7 @@
 **Owner:** Unassigned  
 **Created:** 2026-07-06  
 **Updated:** 2026-07-06  
+**Issue:** #94
 **Related:** `LUM-0051` (auto-detect), `LUM-0034` (LanguageChip placement), `LUM-0033` (sync plane)
 
 ## Problem

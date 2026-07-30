@@ -6,6 +6,7 @@
 **Owner:** Unassigned  
 **Created:** 2026-07-02  
 **Updated:** 2026-07-02  
+**Issue:** #67
 **Related:** [LUM-0026](./LUM-0026-managed-config-studio-and-vendor-ops.md), `briefs/0025-cloud-monetization-platform.md`
 
 ## Problem

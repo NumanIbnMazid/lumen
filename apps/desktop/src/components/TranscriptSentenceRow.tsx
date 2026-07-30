@@ -1,19 +1,10 @@
 import { type Ref, memo, useLayoutEffect, useRef } from 'react';
-import type { TranscriptSegment } from '../hooks/useTranscript.js';
-import { speakerCaptionName } from '../lib/speakerDisplay.js';
-import {
-  type Sentence,
-  type SpeakerChrome,
-  isAutoHealedSentence,
-  speakerColor,
-} from '../lib/transcript.js';
+import { isUnknownSpeakerLabel } from '../lib/speakerDisplay.js';
+import { type Sentence, type SpeakerChrome, isAutoHealedSentence } from '../lib/transcript.js';
 import { patchTailTextContent, transcriptSentenceTextClass } from '../lib/transcriptRowUi.js';
-import {
-  type TailViewState,
-  resolveTailViewState,
-  tailPrefixCount,
-} from '../lib/transcriptTailView.js';
+import type { TailViewState } from '../lib/transcriptTailView.js';
 import { SpeakerAvatar } from './SpeakerAvatar.js';
+import { SpeakerVoiceTag } from './SpeakerVoiceTag.js';
 import {
   TranscriptSpeakerCorrectionBadge,
   type TranscriptSpeakerCorrectionUi,
@@ -25,6 +16,12 @@ export interface TranscriptSentenceRowProps {
   color: SpeakerChrome;
   /** Stable speaker ordering — drives the avatar's palette slot. */
   order?: string[];
+  /**
+   * Non-colour differentiator for a still-unnamed live speaker (LUM-0134).
+   * Keyed on the diarization id, so two concurrent `Unknown speaker` rows get
+   * different letters. Ignored once the row has a distinguishing name.
+   */
+  voiceTag?: string | null;
   displayMs: number;
   formatTime: (ms: number) => string;
   isLatest: boolean;
@@ -50,6 +47,7 @@ function TranscriptSentenceRowInner({
   speakerName,
   color,
   order,
+  voiceTag,
   displayMs,
   formatTime,
   isLatest,
@@ -79,6 +77,10 @@ function TranscriptSentenceRowInner({
       ? color.labelStyle.color
       : 'var(--lumen-text-secondary)';
   const wasAutoHealed = isAutoHealedSentence(sentence);
+  // The name is the same literal string for every unpromoted speaker, so it
+  // cannot separate two of them. Only then does the voice tag take the marker
+  // slot — a named row already distinguishes itself and stays untouched.
+  const markerVoiceTag = voiceTag && isUnknownSpeakerLabel(speakerName) ? voiceTag : null;
 
   const speakerControl = speakerCorrection ? (
     <TranscriptSpeakerCorrectionBadge
@@ -164,7 +166,9 @@ function TranscriptSentenceRowInner({
             </svg>
           </button>
         ) : null}
-        {sentence.speakerId && order ? (
+        {markerVoiceTag ? (
+          <SpeakerVoiceTag tag={markerVoiceTag} color={accentColor} />
+        ) : sentence.speakerId && order ? (
           <SpeakerAvatar
             name={speakerName}
             speakerId={sentence.speakerId}
@@ -228,6 +232,7 @@ export const TranscriptSentenceRow = memo(TranscriptSentenceRowInner, (prev, nex
     prev.sentence.speakerUpdateReason === next.sentence.speakerUpdateReason &&
     prev.speakerName === next.speakerName &&
     prev.order === next.order &&
+    prev.voiceTag === next.voiceTag &&
     prev.isLatest === next.isLatest &&
     prev.isSpeakingNow === next.isSpeakingNow &&
     prev.isPlaybackHighlight === next.isPlaybackHighlight &&
@@ -250,83 +255,6 @@ export function TranscriptStreamingTailRow(props: Omit<TranscriptSentenceRowProp
   }, [props.sentence.text]);
 
   return <TranscriptSentenceRow {...props} liveTextRef={textRef} />;
-}
-
-interface LiveTranscriptRowListProps {
-  finalSentences: Sentence[];
-  partialSegment: TranscriptSegment | null;
-  speakerMap: Map<string, string>;
-  order?: string[];
-  formatTime: (ms: number) => string;
-  speakerMetaTitle?: (speakerId: string | null) => string;
-  speakerCorrection?: TranscriptSpeakerCorrectionUi;
-  size?: 'sm' | 'md';
-  classNameForRow?: (isLatest: boolean) => string;
-}
-
-export function LiveTranscriptRowList({
-  finalSentences,
-  partialSegment,
-  speakerMap,
-  order: orderProp,
-  formatTime,
-  speakerMetaTitle,
-  speakerCorrection,
-  size = 'md',
-  classNameForRow,
-}: LiveTranscriptRowListProps) {
-  const order = orderProp ?? speakerOrder(finalSentences);
-  const tail = resolveTailViewState(finalSentences, partialSegment);
-  const prefixSentences = finalSentences.slice(0, tailPrefixCount(finalSentences, tail));
-
-  return (
-    <>
-      {prefixSentences.map((s) => (
-        <TranscriptSentenceRow
-          key={s.id}
-          sentence={s}
-          speakerName={speakerCaptionName(s.speakerId, speakerMap, order)}
-          color={speakerColor(s.speakerId, order)}
-          order={order}
-          displayMs={s.startMs}
-          formatTime={formatTime}
-          isLatest={false}
-          isSpeakingNow={false}
-          {...(speakerMetaTitle ? { speakerMetaTitle: speakerMetaTitle(s.speakerId) } : {})}
-          size={size}
-          className={classNameForRow?.(false) ?? ''}
-          {...(speakerCorrection ? { speakerCorrection } : {})}
-        />
-      ))}
-      {tail.kind === 'append' ? (
-        <TranscriptStreamingTailRow
-          sentence={tail.sentence}
-          speakerName={speakerCaptionName(tail.sentence.speakerId, speakerMap, order)}
-          color={speakerColor(tail.sentence.speakerId, order)}
-          order={order}
-          displayMs={tail.sentence.startMs}
-          formatTime={formatTime}
-          isLatest
-          isSpeakingNow
-          size={size}
-          className={classNameForRow?.(true) ?? ''}
-          {...(speakerCorrection ? { speakerCorrection } : {})}
-        />
-      ) : null}
-    </>
-  );
-}
-
-function speakerOrder(sentences: Sentence[]): string[] {
-  const seen = new Set<string>();
-  const order: string[] = [];
-  for (const s of sentences) {
-    const sid = s.speakerId;
-    if (!sid || seen.has(sid)) continue;
-    seen.add(sid);
-    order.push(sid);
-  }
-  return order;
 }
 
 export type { TailViewState };

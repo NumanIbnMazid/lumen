@@ -5,6 +5,7 @@
 **Priority:** P1
 **Owner:** Unassigned
 **Created:** 2026-07-12
+**Issue:** #123
 **Related:** LUM-0058 (parent design), `docs/project/redesign/cloud-sync-redesign-2026-07-12.md`
 (phase 4), depends on LUM-0083, `apps/desktop/src-tauri/src/sync/conflict.rs`
 

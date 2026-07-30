@@ -38,7 +38,7 @@ vi.mock('../lib/speakerAssignActions.js', async (importOriginal) => {
 });
 
 import type { Speaker } from '../hooks/useSpeakers.js';
-import { SpeakerQuickPicker } from './SpeakerQuickPicker.js';
+import { SPEAKER_PICKER_ANNOUNCER_ID, SpeakerQuickPicker } from './SpeakerQuickPicker.js';
 
 function speaker(id: string, over: Partial<Speaker> = {}): Speaker {
   return {
@@ -266,5 +266,111 @@ describe('SpeakerQuickPicker dispatch', () => {
     // vp2 is linked to s2 → deduplicated out of the library section.
     expect(labels.some((l) => l.includes('Linked Voice'))).toBe(false);
     expect(labels.some((l) => l.includes('Mina'))).toBe(true);
+  });
+});
+
+/**
+ * W28 F7 (session 7 → W30 fix pass) — three compounding a11y defects in the
+ * moat feature's correction popover: Escape was swallowed, focus was never
+ * restored, and success was never announced. All three regression-guarded here.
+ */
+describe('SpeakerQuickPicker accessibility (LUM-0164 / W28 F7)', () => {
+  it('Escape closes the picker instead of being trapped (WCAG 2.1.2)', async () => {
+    renderCluster();
+    const input = document.querySelector('input');
+    if (!input) throw new Error('input not found');
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(closed).toBe(1);
+    // Dismissing must not itself dispatch a correction.
+    expect(calls).toEqual([]);
+  });
+
+  it('restores focus to the invoking trigger once the picker unmounts after a successful pick (WCAG 2.4.3)', async () => {
+    const trigger = document.createElement('button');
+    trigger.textContent = 'reassign';
+    document.body.appendChild(trigger);
+    trigger.focus();
+    expect(document.activeElement).toBe(trigger);
+
+    renderCluster();
+    // Mount steals focus into the picker's own input — the pre-fix baseline
+    // ("every correction dumps the user at <body>") starts from here.
+    expect(document.activeElement).not.toBe(trigger);
+
+    await click(itemByLabel('Rahim'));
+    expect(closed).toBe(1);
+    // `onClose` only asks the parent to stop rendering us — a real consumer
+    // (e.g. SpeakerInlineChip) responds by unmounting; mirror that here.
+    act(() => root?.unmount());
+    root = null;
+
+    expect(document.activeElement).toBe(trigger);
+    trigger.remove();
+  });
+
+  it('restores focus to the invoking trigger when dismissed via Escape without picking anything', async () => {
+    const trigger = document.createElement('button');
+    trigger.textContent = 'reassign';
+    document.body.appendChild(trigger);
+    trigger.focus();
+
+    renderCluster();
+    const input = document.querySelector('input');
+    if (!input) throw new Error('input not found');
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(closed).toBe(1);
+    act(() => root?.unmount());
+    root = null;
+
+    expect(document.activeElement).toBe(trigger);
+    trigger.remove();
+  });
+
+  it('does not attempt to focus a trigger that has since been removed (e.g. a virtualized row)', async () => {
+    const trigger = document.createElement('button');
+    document.body.appendChild(trigger);
+    trigger.focus();
+    const focusSpy = vi.spyOn(trigger, 'focus');
+
+    renderCluster();
+    await click(itemByLabel('Rahim'));
+    trigger.remove(); // simulate the transcript virtualizing the row away
+    focusSpy.mockClear();
+    act(() => root?.unmount());
+    root = null;
+
+    expect(focusSpy).not.toHaveBeenCalled();
+  });
+
+  it('announces a successful correction to screen readers (WCAG 4.1.3)', async () => {
+    renderCluster();
+    await click(itemByLabel('Rahim'));
+    const region = document.getElementById(SPEAKER_PICKER_ANNOUNCER_ID);
+    expect(region).not.toBeNull();
+    expect(region?.tagName.toLowerCase()).toBe('output');
+    expect(region?.getAttribute('aria-live')).toBe('polite');
+    expect(region?.textContent).toBe('Speaker corrected.');
+  });
+
+  it('does NOT announce anything when dismissed without a correction (no flooding — W28 P4)', async () => {
+    renderCluster();
+    const input = document.querySelector('input');
+    if (!input) throw new Error('input not found');
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(document.getElementById(SPEAKER_PICKER_ANNOUNCER_ID)).toBeNull();
+  });
+
+  it('does NOT announce anything on a failed dispatch (picker stays open for retry)', async () => {
+    nextResult = false;
+    renderCluster();
+    await click(itemByLabel('Rahim'));
+    expect(closed).toBe(0);
+    expect(document.getElementById(SPEAKER_PICKER_ANNOUNCER_ID)).toBeNull();
   });
 });

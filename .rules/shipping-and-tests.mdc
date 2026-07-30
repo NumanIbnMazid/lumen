@@ -1,0 +1,51 @@
+---
+description: Worktree safety, test gates, PR workflow, and shipping requirements
+alwaysApply: true
+---
+
+# Shipping and verification (Lumen)
+
+## Before implementation
+
+- Read `.rules/PROCESS.md` and move the active local ticket and both GitHub
+  Project status fields together before changing implementation files.
+- Inspect `git status --short --branch`. Existing modifications belong to the
+  owner unless proven otherwise; preserve them and do not reset, discard, or
+  overwrite unrelated work.
+- For Rust/Tauri edits, check the active ticket and current handoff for runtime
+  isolation requirements before touching `apps/desktop/src-tauri/src/`. Never
+  kill, signal, or reconfigure an owner's running process without explicit
+  authorization.
+
+## Verification
+
+- New behavior includes automated tests at the narrowest useful layer.
+- Run focused tests first, then the relevant package/app gate. Use repo-wide
+  tests when the blast radius or requested scope justifies them.
+- Always run `pnpm tickets:issues` and `pnpm tickets:check` when ticket or
+  project-management files change.
+- Run `pnpm rules:check` whenever repository instructions or their discovery
+  entrypoints change.
+- For desktop UI work, verify all changed states in `daybreak` and at least one
+  dark theme, including hover, focus, disabled, loading, empty, and error
+  states.
+- Never report a check as passing unless its command completed successfully in
+  the current worktree. Record known unrelated failures with the exact command
+  and failure.
+
+## Before commit and push
+
+1. Re-read the selected shipping/review skill if one applies to this phase.
+2. Inspect `git diff --check`, `git diff --stat`, `git status --short`, and the
+   staged diff.
+3. Confirm no secrets, private meeting data, absolute owner paths, generated
+   artifacts, or tool-attribution signatures are included.
+4. Reconcile the active local ticket, status board, GitHub issue, and both
+   GitHub Project status fields. A push is not a substitute for board sync.
+5. Use Conventional Commits and do not bypass hooks.
+6. Push the current feature branch without force. Feature work integrates into
+   `main` through a PR with green CI.
+
+If branch work is pushed but not yet merged, follow the landed-state gate in
+`.rules/PROCESS.md`: keep the ticket at the honest pre-merge status and record
+the PR/handoff instead of claiming completion.

@@ -41,6 +41,19 @@ describe('describeUnknownError', () => {
     expect(described.userMessage).toContain('LUMEN_ASSEMBLYAI_API_KEY');
   });
 
+  it('hides raw cloud AI upstream bodies behind stable recovery copy', () => {
+    const raw =
+      'recap http 502 Bad Gateway: {"error":"llm_upstream_failed","reason":"model gpt-4.1 does not support response_format","request_id":"private"}';
+    const described = describeUnknownError(raw);
+    const visible = `${described.title} ${described.userMessage} ${described.copyReportText}`;
+
+    expect(described.code).toBe('NETWORK');
+    expect(described.userMessage).toContain('existing recap are safe');
+    expect(visible).not.toContain('gpt-4.1');
+    expect(visible).not.toContain('response_format');
+    expect(visible).not.toContain('request_id');
+  });
+
   // Each error signature must resolve to its stable support code. These codes go
   // into bug reports, so a mis-route sends users (and us) down the wrong path.
   it.each([

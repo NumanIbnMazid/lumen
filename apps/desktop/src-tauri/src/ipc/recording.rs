@@ -81,6 +81,14 @@ fn maybe_stop_live_for_quota(
     transcription.stop();
     crate::cloud::quota::end_live_session();
     let message = crate::cloud::quota::quota_blocked_err(&reason);
+    // Mid-session stop: the same durable carrier the kick-off refusal uses, so a
+    // window that opens (or reloads) after this point still learns that captions
+    // ended rather than showing them as running.
+    crate::ipc::transcription::set_live_caption_block(
+        meeting_id,
+        Some(reason.clone()),
+        message.clone(),
+    );
     let _ = app.emit(
         "live-captions-blocked",
         serde_json::json!({
@@ -220,6 +228,8 @@ pub async fn start_recording(
     }
 
     crate::cloud::usage::reset_live_stt_session();
+    // A new capture starts with no refusal on record (LUM-0174).
+    crate::ipc::transcription::clear_live_caption_block();
 
     // Lengthen the cloud-sync debounce before any live transcript rows enqueue so the
     // worker does not run a full Turso tick on the IPC thread pool during capture.
@@ -258,7 +268,7 @@ pub async fn start_recording(
                 );
                 ticks += 1;
                 if ticks % 100 == 0 {
-                    let recording_billable = ((duration_ms + 999) / 1000) as i64;
+                    let recording_billable = duration_ms.div_ceil(1000) as i64;
                     let billable_seconds = crate::cloud::usage::effective_live_stt_billable_seconds(
                         recording_billable,
                     );
@@ -336,9 +346,8 @@ pub fn stop_recording(
     let meeting_id = pending.meeting_id().to_string();
     let duration_ms = pending.duration_ms();
     let finalize_meeting_id = meeting_id.clone();
-    let billable_seconds = crate::cloud::usage::effective_live_stt_billable_seconds(
-        ((duration_ms + 999) / 1000) as i64,
-    );
+    let billable_seconds =
+        crate::cloud::usage::effective_live_stt_billable_seconds(duration_ms.div_ceil(1000) as i64);
 
     // Queue billable minutes immediately so a fast app close after stop still
     // persists usage and the UI overlay updates without waiting for finalize.
@@ -349,7 +358,7 @@ pub fn stop_recording(
     crate::cloud::usage::record_stt_stream_tick_deferred(
         &meeting_id,
         billable_seconds,
-        served_vendor,
+        served_vendor.clone(),
     );
     crate::cloud::quota::end_live_session();
     crate::cloud::usage::reset_live_stt_session();
@@ -401,6 +410,7 @@ pub fn stop_recording(
 
             const ASR_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
             if asr_done_rx.recv_timeout(ASR_DRAIN_TIMEOUT).is_err() {
+                live_transcript.mark_stream_incomplete("asr_drain_timeout");
                 log::warn!(
                     "Speechmatics stop join timed out after {:?} for meeting {meeting_id}",
                     ASR_DRAIN_TIMEOUT
@@ -419,7 +429,15 @@ pub fn stop_recording(
                 );
             }
 
-            if let Err(e) = db_clone.flush_live_transcript_buffer(&meeting_id, &live_transcript) {
+            let transcript_source = served_vendor
+                .as_deref()
+                .map(|vendor| format!("live_{}", vendor.trim().to_ascii_lowercase()))
+                .unwrap_or_else(|| "live_only".to_string());
+            if let Err(e) = db_clone.flush_live_transcript_buffer_with_source(
+                &meeting_id,
+                &live_transcript,
+                &transcript_source,
+            ) {
                 log::warn!("[lumen] flush_live_transcript_buffer failed: {e}");
             }
             let speakers_changed =
@@ -427,7 +445,9 @@ pub fn stop_recording(
                     &db_clone,
                 );
 
-            if let Err(e) = db_clone.sync_transcript_document_snapshot(&meeting_id, "live_only") {
+            if let Err(e) =
+                db_clone.sync_transcript_document_snapshot(&meeting_id, &transcript_source)
+            {
                 log::warn!("[lumen] sync_transcript_document_snapshot failed: {e}");
             }
             if speakers_changed {

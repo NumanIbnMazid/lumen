@@ -32,8 +32,12 @@ use tokio_tungstenite::{
 };
 
 use super::live_common::{
-    duration_ms_to_frames, emit_nonblocking, is_auth_error, pcm16le_bytes, reconnect_backoff_ms,
-    seconds_to_frames, wall_clock_ms, PartialEvent, SegmentEvent, FRAME_MS, SAFETY_WAKE_MS,
+    acknowledge_pending_audio, duration_ms_to_frames, emit_nonblocking, is_auth_error,
+    new_pending_audio, note_pending_audio, pcm16le_bytes, reconnect_backoff_ms,
+    record_cancelled_pending_audio, report_hard_limit_drops, report_terminal_audio_loss,
+    samples_to_ms, seconds_to_frames, should_shed_uplink, uplink_ring_cap_seconds,
+    uplink_ring_ceiling_seconds, wall_clock_ms, BacklogWarningGate, PartialEvent, SegmentEvent,
+    UplinkDrainMeter, FRAME_MS, SAFETY_WAKE_MS, UPLINK_SHED_KEEP_FRACTION,
 };
 use crate::{
     audio::AudioRingBuffer, db::DbHandle, ipc::settings::LiveTranscriptUplinkSettings,
@@ -44,6 +48,8 @@ type WsSink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
 type WsSource = SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>;
 
 const RECONNECT_MAX_ATTEMPTS: u32 = 6;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const UPLINK_WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 /// The relay socket being open only means Lumen's API accepted the ticket; the
 /// Soniox configuration still has to complete. Keep enough capture history for
 /// that normal upstream handshake, then release it with the paced sender below.
@@ -55,34 +61,52 @@ const RELAY_READY_TIMEOUT: Duration = Duration::from_secs(12);
 /// receiving the multi-second burst that Soniox rejects or turns into stale
 /// captions. At normal live cadence (one frame every 20 ms) this adds no delay.
 const RELAY_RECOVERY_SPEED: f64 = 1.2;
-const LOSSLESS_BACKLOG_WARN_INTERVAL: Duration = Duration::from_secs(5);
-
-#[derive(Default)]
-struct BacklogWarningGate {
-    last_warn: Option<tokio::time::Instant>,
-}
-
-impl BacklogWarningGate {
-    fn should_warn(&mut self, now: tokio::time::Instant) -> bool {
-        let due = match self.last_warn {
-            None => true,
-            Some(last_warn) => {
-                now.saturating_duration_since(last_warn) >= LOSSLESS_BACKLOG_WARN_INTERVAL
-            }
-        };
-        if due {
-            self.last_warn = Some(now);
-        }
-        due
-    }
-
-    fn mark_recovered(&mut self) {
-        self.last_warn = None;
-    }
-}
+/// Coalesce the wire into ~100 ms batches, matching Soniox's own first-party
+/// examples and the direct adapter. One 20 ms frame per `Sink::send` meant one
+/// flush — and therefore one socket write — every 20 ms, which is five times
+/// the syscall and TLS-record overhead for the same audio.
+const RELAY_WIRE_BATCH_MS: u64 = 100;
+/// Bound on how much pacing credit the sender may accumulate. The pacer must be
+/// allowed to catch up after an event-loop stall, or its effective throughput
+/// collapses to "20 ms of audio per iteration of wall time"; but it must not be
+/// allowed to bank minutes of credit and then burst, which Soniox rejects.
+const RELAY_MAX_CATCHUP: Duration = Duration::from_secs(2);
+/// Emit the uplink throughput reading at most this often.
+const DRAIN_REPORT_INTERVAL: Duration = Duration::from_secs(10);
+const STARVED_DRAIN_RATE: f64 = 0.95;
 
 fn relay_recovery_ring_frames(uplink: LiveTranscriptUplinkSettings) -> usize {
     seconds_to_frames(uplink.max_ring_seconds.max(RELAY_READY_MIN_RING_SECONDS))
+}
+
+/// Advance a deadline-anchored pacer by `frames` sent, preserving accumulated
+/// credit instead of resetting to now.
+///
+/// This is the LUM-0090 uplink-starvation defect. The old line was
+/// `next_send_at = max(next_send_at + frame_interval, now)`, which discards all
+/// credit whenever an iteration overruns its slot — and an iteration that does
+/// a TLS flush and awaits a tokio wake routinely overruns a 16.7 ms slot. The
+/// sender then delivers exactly one 20 ms frame per iteration of *wall* time,
+/// so a 100 ms iteration yields 0.2× realtime and the ring grows forever. The
+/// identical bug was found and fixed server-side on 2026-07-14 ("reset its
+/// schedule from wall time after every send"); this client copy was missed.
+///
+/// Re-anchoring is still needed after a genuinely long stall (app suspend), or
+/// the pacer would bank unbounded credit and burst. `RELAY_MAX_CATCHUP` bounds
+/// that window.
+fn advance_pacer(
+    next_send_at: tokio::time::Instant,
+    now: tokio::time::Instant,
+    frame_interval: Duration,
+    frames: u32,
+) -> tokio::time::Instant {
+    let advanced = next_send_at + frame_interval.saturating_mul(frames.max(1));
+    let floor = now.checked_sub(RELAY_MAX_CATCHUP).unwrap_or(now);
+    if advanced < floor {
+        floor
+    } else {
+        advanced
+    }
 }
 
 pub struct RelayStreamer {
@@ -108,9 +132,9 @@ impl RelayStreamer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn run(
+    pub fn run<R: tauri::Runtime>(
         self,
-        app: tauri::AppHandle,
+        app: tauri::AppHandle<R>,
         meeting_id: String,
         ring: Arc<AudioRingBuffer>,
         native_rate: u32,
@@ -142,9 +166,9 @@ impl RelayStreamer {
 /// A relay ticket is single-use: if the socket drops we must NOT reconnect with
 /// the same ticket (the server burns its jti). Only reconnect on a pre-connect
 /// transient; once connected, a drop ends the session.
-async fn stream_with_reconnect(
+async fn stream_with_reconnect<R: tauri::Runtime>(
     streamer: RelayStreamer,
-    app: tauri::AppHandle,
+    app: tauri::AppHandle<R>,
     meeting_id: String,
     ring: Arc<AudioRingBuffer>,
     native_rate: u32,
@@ -184,6 +208,7 @@ async fn stream_with_reconnect(
         {
             Ok(StreamExit::Stopped) => break Ok(()),
             Ok(StreamExit::ConnectedThenClosed) => break Ok(()),
+            Ok(StreamExit::ConnectedError(err)) => break Err(err),
             Err(err) => {
                 if *stop_signal.borrow() {
                     break Ok(());
@@ -211,6 +236,13 @@ async fn stream_with_reconnect(
         }
     };
 
+    report_terminal_audio_loss(
+        &ring,
+        live_buffer.as_ref(),
+        native_rate,
+        "relay_uplink_hard_limit_terminal",
+        "relay_terminal_undelivered_audio",
+    );
     stop_thread_exit.store(true, Ordering::Relaxed);
     let _ = stop_thread.join();
     result
@@ -219,11 +251,12 @@ async fn stream_with_reconnect(
 enum StreamExit {
     Stopped,
     ConnectedThenClosed,
+    ConnectedError(String),
 }
 
-async fn stream_once(
+async fn stream_once<R: tauri::Runtime>(
     streamer: &RelayStreamer,
-    app: tauri::AppHandle,
+    app: tauri::AppHandle<R>,
     meeting_id: String,
     ring: Arc<AudioRingBuffer>,
     native_rate: u32,
@@ -242,10 +275,26 @@ async fn stream_once(
     let request = url
         .into_client_request()
         .map_err(|e| format!("relay url: {e}"))?;
-    let (ws, _resp) = connect_async_with_config(request, None, true)
-        .await
-        .map_err(|e| format!("relay connect: {e}"))?;
+    let connect = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        connect_async_with_config(request, None, true),
+    );
+    tokio::pin!(connect);
+    let (ws, _resp) = tokio::select! {
+        connected = &mut connect => {
+            connected
+                .map_err(|_| format!("relay connect timed out after {CONNECT_TIMEOUT:?}"))?
+                .map_err(|e| format!("relay connect: {e}"))?
+        }
+        changed = stop_signal.changed() => {
+            if changed.is_err() || *stop_signal.borrow() {
+                return Ok(StreamExit::Stopped);
+            }
+            return Ok(StreamExit::ConnectedThenClosed);
+        }
+    };
     let (ws_tx, ws_rx) = ws.split();
+    let pending_audio = new_pending_audio();
 
     let (relay_ready_tx, relay_ready_rx) = tokio::sync::watch::channel(false);
     let mut recv = tokio::spawn(receive_loop(
@@ -259,26 +308,58 @@ async fn stream_once(
         ws_tx,
         ring,
         native_rate,
-        streamer.uplink,
-        relay_ready_rx,
-        stop_signal.clone(),
+        RelaySendContext {
+            uplink: streamer.uplink,
+            live_buffer: live_buffer.clone(),
+            relay_ready: relay_ready_rx,
+            stop_signal: stop_signal.clone(),
+            pending_audio: Arc::clone(&pending_audio),
+            recovery_speed: RELAY_RECOVERY_SPEED,
+        },
     );
     tokio::pin!(send);
 
     tokio::select! {
-        _ = &mut send => {
+        send_result = &mut send => {
             // The zero-length PCM frame asks the API relay to drain its bounded
             // upstream queue and wait for Soniox `finished`. A 1.5s cutoff lost
             // valid tail finals whenever the vendor was a few seconds behind.
-            let _ = tokio::time::timeout(Duration::from_millis(8_000), &mut recv).await;
-            if *stop_signal.borrow() { Ok(StreamExit::Stopped) } else { Ok(StreamExit::ConnectedThenClosed) }
+            if matches!(send_result, Ok(true))
+                && *stop_signal.borrow()
+                && tokio::time::timeout(Duration::from_millis(8_000), &mut recv)
+                    .await
+                    .is_err()
+            {
+                if let Some(buffer) = live_buffer.as_ref() {
+                    buffer.mark_stream_incomplete("relay_completion_timeout");
+                }
+            }
+            if !recv.is_finished() {
+                recv.abort();
+            }
+            match send_result {
+                Ok(_) if *stop_signal.borrow() => Ok(StreamExit::Stopped),
+                Ok(_) => Ok(StreamExit::ConnectedThenClosed),
+                Err(error) => {
+                    if let Some(buffer) = live_buffer.as_ref() {
+                        buffer.mark_stream_incomplete("relay_uplink_write_failed");
+                    }
+                    Ok(StreamExit::ConnectedError(error))
+                }
+            }
         }
         recv_res = &mut recv => {
+            record_cancelled_pending_audio(
+                &pending_audio,
+                live_buffer.as_ref(),
+                native_rate,
+                "relay_receive_cancelled_pending_audio",
+            );
             match recv_res {
                 Ok(Ok(())) if *stop_signal.borrow() => Ok(StreamExit::Stopped),
                 Ok(Ok(())) => Ok(StreamExit::ConnectedThenClosed),
-                Ok(Err(e)) => Err(e),
-                Err(e) => Err(format!("relay recv join: {e}")),
+                Ok(Err(e)) => Ok(StreamExit::ConnectedError(e)),
+                Err(e) => Ok(StreamExit::ConnectedError(format!("relay recv join: {e}"))),
             }
         }
     }
@@ -286,21 +367,36 @@ async fn stream_once(
 
 /// Same notify-driven ring drain as the direct streamers; frames go to the relay
 /// as raw 16 kHz PCM binary (the relay forwards them to the vendor).
+struct RelaySendContext {
+    uplink: LiveTranscriptUplinkSettings,
+    live_buffer: Option<Arc<LiveTranscriptBuffer>>,
+    relay_ready: tokio::sync::watch::Receiver<bool>,
+    stop_signal: tokio::sync::watch::Receiver<bool>,
+    pending_audio: Arc<std::sync::atomic::AtomicUsize>,
+    recovery_speed: f64,
+}
+
 async fn send_audio_loop(
     mut ws_tx: WsSink,
     ring: Arc<AudioRingBuffer>,
     native_rate: u32,
-    uplink: LiveTranscriptUplinkSettings,
-    mut relay_ready: tokio::sync::watch::Receiver<bool>,
-    mut stop_signal: tokio::sync::watch::Receiver<bool>,
-) -> Result<(), String> {
+    context: RelaySendContext,
+) -> Result<bool, String> {
+    let RelaySendContext {
+        uplink,
+        live_buffer,
+        mut relay_ready,
+        mut stop_signal,
+        pending_audio,
+        recovery_speed,
+    } = context;
     let frame_samples = (FRAME_MS as f64 / 1000.0 * native_rate as f64) as usize;
     let max_ring_frames = relay_recovery_ring_frames(uplink);
     let skip_threshold_frames = seconds_to_frames(uplink.skip_after_seconds);
     let skip_keep_frames = duration_ms_to_frames(uplink.skip_keep_ms as f64);
     let safety_wake = Duration::from_millis(SAFETY_WAKE_MS);
     let frame_interval =
-        Duration::from_secs_f64((FRAME_MS as f64 / 1_000.0) / RELAY_RECOVERY_SPEED);
+        Duration::from_secs_f64((FRAME_MS as f64 / 1_000.0) / recovery_speed.max(1.0));
     let ready_deadline = tokio::time::Instant::now() + RELAY_READY_TIMEOUT;
     let mut stopping = *stop_signal.borrow();
     let mut backlog_warning_gate = BacklogWarningGate::default();
@@ -312,14 +408,41 @@ async fn send_audio_loop(
     // Do not trim it unless the user explicitly enabled skip-to-live: a slow
     // upstream must make latency visible, not silently erase the meeting.
     while !*relay_ready.borrow() {
+        report_hard_limit_drops(
+            &ring,
+            live_buffer.as_ref(),
+            native_rate,
+            "relay_uplink_hard_limit",
+        );
+        if stopping || *stop_signal.borrow() {
+            let abandoned = ring.drain_all().len();
+            if abandoned > 0 {
+                if let Some(buffer) = live_buffer.as_ref() {
+                    buffer.record_dropped_audio(
+                        samples_to_ms(abandoned, native_rate),
+                        "relay_stop_before_ready_dropped_audio",
+                    );
+                }
+            }
+            return Ok(false);
+        }
         if uplink.skip_to_live_enabled {
             let cap = frame_samples.saturating_mul(max_ring_frames);
             if ring.len() > cap {
                 let keep = frame_samples.saturating_mul(skip_keep_frames);
-                ring.skip_to_live(keep);
+                let skipped = ring.skip_to_live(keep);
+                if let Some(buffer) = live_buffer.as_ref() {
+                    buffer.record_dropped_audio(
+                        skipped.saturating_mul(1_000) as i64 / native_rate.max(1) as i64,
+                        "relay_client_dropped_audio",
+                    );
+                }
             }
         }
         if tokio::time::Instant::now() >= ready_deadline {
+            if let Some(buffer) = live_buffer.as_ref() {
+                buffer.mark_stream_incomplete("relay_readiness_timeout");
+            }
             return Err("relay upstream readiness timed out".to_string());
         }
         let wake = tokio::time::sleep_until(std::cmp::min(
@@ -343,15 +466,40 @@ async fn send_audio_loop(
     }
 
     let mut next_send_at = tokio::time::Instant::now();
+    let mut meter = UplinkDrainMeter::new();
+    // Unconditional transport bound (decision 0001), independent of the
+    // skip-to-live setting. `max_ring_frames` remains the *readiness* buffer.
+    let cap_samples =
+        ((uplink_ring_cap_seconds(uplink.max_ring_seconds)) * native_rate as f64).round() as usize;
+    let ceiling_samples = ((uplink_ring_ceiling_seconds(uplink.max_ring_seconds))
+        * native_rate as f64)
+        .round() as usize;
+    let cap_keep_samples = (cap_samples as f64 * UPLINK_SHED_KEEP_FRACTION).round() as usize;
+    let wire_batch_frames = (RELAY_WIRE_BATCH_MS / FRAME_MS).max(1) as usize;
 
     loop {
+        report_hard_limit_drops(
+            &ring,
+            live_buffer.as_ref(),
+            native_rate,
+            "relay_uplink_hard_limit",
+        );
         if *stop_signal.borrow() {
             stopping = true;
         }
         if stopping && ring.len() < frame_samples {
-            let _ = ws_tx.send(Message::Binary(Vec::new())).await;
-            let _ = ws_tx.flush().await;
-            return Ok(());
+            tokio::time::timeout(
+                UPLINK_WRITE_TIMEOUT,
+                ws_tx.send(Message::Binary(Vec::new())),
+            )
+            .await
+            .map_err(|_| "relay stop-frame write timed out".to_string())?
+            .map_err(|e| e.to_string())?;
+            tokio::time::timeout(UPLINK_WRITE_TIMEOUT, ws_tx.flush())
+                .await
+                .map_err(|_| "relay stop flush timed out".to_string())?
+                .map_err(|e| e.to_string())?;
+            return Ok(true);
         }
         if frame_samples > 0 {
             let max_ring_samples = frame_samples.saturating_mul(max_ring_frames);
@@ -363,6 +511,12 @@ async fn send_audio_loop(
                 let keep_samples = frame_samples.saturating_mul(skip_keep_frames);
                 let skipped = ring.skip_to_live(keep_samples);
                 if skipped > 0 {
+                    if let Some(buffer) = live_buffer.as_ref() {
+                        buffer.record_dropped_audio(
+                            samples_to_ms(skipped, native_rate),
+                            "relay_client_dropped_audio",
+                        );
+                    }
                     log::warn!(
                         "[relay] explicit skip-to-live: dropped {:.2}s backlog",
                         skipped as f64 / native_rate as f64
@@ -370,17 +524,49 @@ async fn send_audio_loop(
                 }
                 backlog_frames = ring.len() / frame_samples;
             }
-            let lossless_backlogged =
-                !stopping && !uplink.skip_to_live_enabled && ring.len() > max_ring_samples;
-            if lossless_backlogged {
-                if backlog_warning_gate.should_warn(tokio::time::Instant::now()) {
-                    log::warn!(
-                        "[relay] lossless uplink backlog: {:.2}s retained; skip-to-live is disabled",
-                        ring.len() as f64 / native_rate as f64
-                    );
+            // Bound the ring even with skip-to-live off. Strict losslessness on
+            // this path ends in a stop-time barrier that expires before the
+            // backlog drains, i.e. total loss rather than partial loss.
+            if !stopping
+                && should_shed_uplink(
+                    ring.len(),
+                    cap_samples,
+                    ceiling_samples,
+                    native_rate,
+                    meter.recent_rate(),
+                )
+            {
+                let skipped = ring.skip_to_live(cap_keep_samples.min(cap_samples));
+                if skipped > 0 {
+                    if let Some(buffer) = live_buffer.as_ref() {
+                        buffer.record_dropped_audio(
+                            samples_to_ms(skipped, native_rate),
+                            "relay_uplink_ring_overflow",
+                        );
+                    }
+                    if backlog_warning_gate.should_warn(tokio::time::Instant::now()) {
+                        log::warn!(
+                            "[relay] uplink ring over cap: shed {:.2}s of captured audio to keep \
+                             captions live (decision 0001; recorded as dropped_audio_ms)",
+                            skipped as f64 / native_rate as f64
+                        );
+                    }
                 }
-            } else {
+                backlog_frames = ring.len() / frame_samples;
+            } else if ring.len() <= max_ring_samples {
                 backlog_warning_gate.mark_recovered();
+            } else if !stopping
+                && !uplink.skip_to_live_enabled
+                && backlog_warning_gate.should_warn(tokio::time::Instant::now())
+            {
+                log::warn!(
+                    "[relay] uplink backlog: {:.2}s retained (cap {:.2}s)",
+                    ring.len() as f64 / native_rate as f64,
+                    cap_samples as f64 / native_rate as f64,
+                );
+            }
+            if let Some(buffer) = live_buffer.as_ref() {
+                buffer.record_uplink_backlog_ms(samples_to_ms(ring.len(), native_rate));
             }
             if backlog_frames > 0 {
                 let now = tokio::time::Instant::now();
@@ -397,15 +583,95 @@ async fn send_audio_loop(
                         _ = &mut wait => {}
                     }
                 }
-                let Some(samples) = ring.try_drain_chunk(frame_samples) else {
-                    continue;
-                };
-                ws_tx
-                    .send(Message::Binary(pcm16le_bytes(&samples, native_rate)))
+                // Coalesce into one ~100 ms wire batch: one flush per batch
+                // instead of one per 20 ms frame.
+                let batch = backlog_frames.min(wire_batch_frames);
+                let mut sent_frames = 0u32;
+                let mut wire_bytes = 0usize;
+                let mut drained_samples = 0usize;
+                let started = tokio::time::Instant::now();
+                for _ in 0..batch {
+                    let Some(samples) = ring.try_drain_chunk(frame_samples) else {
+                        break;
+                    };
+                    note_pending_audio(&pending_audio, samples.len());
+                    let payload = pcm16le_bytes(&samples, native_rate);
+                    wire_bytes += payload.len();
+                    drained_samples = drained_samples.saturating_add(samples.len());
+                    if let Err(error) = tokio::time::timeout(
+                        UPLINK_WRITE_TIMEOUT,
+                        ws_tx.feed(Message::Binary(payload)),
+                    )
                     .await
-                    .map_err(|e| e.to_string())?;
-                next_send_at =
-                    std::cmp::max(next_send_at + frame_interval, tokio::time::Instant::now());
+                    .map_err(|_| "relay uplink write timed out".to_string())
+                    .and_then(|result| result.map_err(|e| e.to_string()))
+                    {
+                        record_cancelled_pending_audio(
+                            &pending_audio,
+                            live_buffer.as_ref(),
+                            native_rate,
+                            "relay_uplink_write_dropped_audio",
+                        );
+                        return Err(error);
+                    }
+                    sent_frames += 1;
+                }
+                if sent_frames == 0 {
+                    continue;
+                }
+                meter.record_feed(
+                    wire_bytes,
+                    FRAME_MS.saturating_mul(u64::from(sent_frames)),
+                    Duration::ZERO,
+                );
+                if let Err(error) = tokio::time::timeout(UPLINK_WRITE_TIMEOUT, ws_tx.flush())
+                    .await
+                    .map_err(|_| "relay uplink flush timed out".to_string())
+                    .and_then(|result| result.map_err(|e| e.to_string()))
+                {
+                    record_cancelled_pending_audio(
+                        &pending_audio,
+                        live_buffer.as_ref(),
+                        native_rate,
+                        "relay_uplink_flush_dropped_audio",
+                    );
+                    return Err(error);
+                }
+                acknowledge_pending_audio(&pending_audio, drained_samples);
+                // Wire clock advances only here — after the socket accepted it.
+                meter.record_flush(started.elapsed());
+                next_send_at = advance_pacer(
+                    next_send_at,
+                    tokio::time::Instant::now(),
+                    frame_interval,
+                    sent_frames,
+                );
+                if let Some(buffer) = live_buffer.as_ref() {
+                    buffer.record_uplink_send_blocked_ms(meter.blocked_ms());
+                    // LUM-0166: the relay path had a meter but never persisted
+                    // its wire clock, so `sent_audio_ms − uplink_wire_audio_ms`
+                    // — the pair that separates "never read from the ring" from
+                    // "read but not transmitted" — was blank for every managed
+                    // session. Soniox-direct has had it since LUM-0090 B3; this
+                    // is the same two lines on the path most users are on.
+                    buffer.record_uplink_wire(
+                        meter.audio_ms_sent() as i64,
+                        meter.bytes_written() as i64,
+                    );
+                    buffer.record_uplink_backlog_ms(samples_to_ms(ring.len(), native_rate));
+                }
+                if let Some(reading) = meter.poll_report(DRAIN_REPORT_INTERVAL) {
+                    let backlog_s = ring.len() as f64 / native_rate.max(1) as f64;
+                    if reading.interval_rate < STARVED_DRAIN_RATE || backlog_s >= 1.0 {
+                        log::warn!(
+                            "[relay] uplink drain {:.2}x realtime (session {:.2}x, {:.0}% of wall \
+                             time blocked on the socket); backlog {backlog_s:.2}s",
+                            reading.interval_rate,
+                            reading.session_rate,
+                            reading.blocked_fraction * 100.0,
+                        );
+                    }
+                }
                 continue;
             }
         }
@@ -424,9 +690,9 @@ async fn send_audio_loop(
     }
 }
 
-async fn receive_loop(
+async fn receive_loop<R: tauri::Runtime>(
     mut ws_rx: WsSource,
-    app: tauri::AppHandle,
+    app: tauri::AppHandle<R>,
     meeting_id: String,
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     relay_ready: tokio::sync::watch::Sender<bool>,
@@ -436,11 +702,29 @@ async fn receive_loop(
         // length close frame, Soniox may still return final tokens for several
         // seconds. `stream_once` owns the bounded post-stop wait.
         let msg = ws_rx.next().await;
-        let Some(msg) = msg else { return Ok(()) };
-        let msg = msg.map_err(|e| format!("relay recv: {e}"))?;
+        let Some(msg) = msg else {
+            if let Some(buffer) = live_buffer.as_ref() {
+                buffer.mark_stream_incomplete("relay_closed_without_completion");
+            }
+            return Ok(());
+        };
+        let msg = match msg {
+            Ok(message) => message,
+            Err(error) => {
+                if let Some(buffer) = live_buffer.as_ref() {
+                    buffer.mark_stream_incomplete("relay_receive_error");
+                }
+                return Err(format!("relay recv: {error}"));
+            }
+        };
         let text = match msg {
             Message::Text(t) => t,
-            Message::Close(_) => return Ok(()),
+            Message::Close(_) => {
+                if let Some(buffer) = live_buffer.as_ref() {
+                    buffer.mark_stream_incomplete("relay_closed_without_completion");
+                }
+                return Ok(());
+            }
             _ => continue,
         };
         let v: Value = match serde_json::from_str(&text) {
@@ -453,11 +737,30 @@ async fn receive_loop(
             }
             "partial" => emit_partial(&app, &meeting_id, live_buffer.as_ref(), &v),
             "final" => commit_final(&app, &meeting_id, live_buffer.as_ref(), &v),
+            "complete" => {
+                record_relay_progress(live_buffer.as_ref(), v.get("progress"));
+                if let Some(buffer) = live_buffer.as_ref() {
+                    buffer.mark_stream_complete("relay_finished");
+                }
+                return Ok(());
+            }
             "error" => {
                 let m = v
                     .get("message")
                     .and_then(|m| m.as_str())
                     .unwrap_or("relay error");
+                let code = v
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .map(|kind| {
+                        let discriminator =
+                            kind.rsplit_once(':').map_or(kind, |(_, suffix)| suffix);
+                        super::live_common::stable_stream_signal("relay", Some(discriminator))
+                    })
+                    .unwrap_or_else(|| "relay:error".to_string());
+                if let Some(buffer) = live_buffer.as_ref() {
+                    buffer.mark_stream_incomplete(&code);
+                }
                 return Err(format!("relay: {m}"));
             }
             _ => {}
@@ -465,13 +768,16 @@ async fn receive_loop(
     }
 }
 
-fn emit_partial(
-    app: &tauri::AppHandle,
+fn emit_partial<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
     meeting_id: &str,
     live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
     v: &Value,
 ) {
-    let txt = v.get("text").and_then(|t| t.as_str()).unwrap_or("").trim();
+    let sanitized = super::live_common::sanitize_provider_transcript_text(
+        v.get("text").and_then(|t| t.as_str()).unwrap_or(""),
+    );
+    let txt = sanitized.trim();
     if txt.is_empty() {
         return;
     }
@@ -503,13 +809,17 @@ fn emit_partial(
     );
 }
 
-fn commit_final(
-    app: &tauri::AppHandle,
+fn commit_final<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
     meeting_id: &str,
     live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
     v: &Value,
 ) {
-    let text = v.get("text").and_then(|t| t.as_str()).unwrap_or("").trim();
+    record_relay_progress(live_buffer, v.get("progress"));
+    let text = super::live_common::sanitize_provider_transcript_text(
+        v.get("text").and_then(|t| t.as_str()).unwrap_or(""),
+    );
+    let text = text.trim();
     if text.is_empty() {
         return;
     }
@@ -520,8 +830,82 @@ fn commit_final(
         .and_then(|l| l.as_str())
         .map(str::to_string);
     let speaker = v.get("speaker").and_then(|s| s.as_str());
+    let confidence =
+        super::live_common::provider_confidence(v.get("confidence").and_then(Value::as_f64));
+    let lexical_evidence = lexical_evidence_from_relay_final(v);
 
-    if let Some(progress) = v.get("progress") {
+    let Some(buf) = live_buffer else {
+        return;
+    };
+    let (row, is_new) = buf.push_final_segment_with_lexical_evidence(
+        start_ms,
+        end_ms,
+        text.to_string(),
+        language.clone(),
+        confidence,
+        speaker,
+        lexical_evidence,
+    );
+    if is_new {
+        emit_nonblocking(app, "speaker-updated", meeting_id.to_string());
+    }
+    emit_nonblocking(
+        app,
+        "transcript-segment",
+        SegmentEvent {
+            id: row.id,
+            meeting_id: meeting_id.to_string(),
+            start_ms,
+            end_ms,
+            text: text.to_string(),
+            language: language.unwrap_or_else(|| "en".to_string()),
+            speaker_id: row.speaker_id,
+            server_emitted_at_ms: wall_clock_ms(),
+        },
+    );
+}
+
+fn lexical_evidence_from_relay_final(
+    value: &Value,
+) -> Vec<crate::db::TranscriptLexicalEvidenceJson> {
+    value
+        .get("lexicalEvidence")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|unit| {
+            let text = unit.get("text").and_then(Value::as_str)?;
+            // LUM-0131: a relayed vendor must not be able to smuggle a decoder
+            // control token into transcript evidence either.
+            if text.trim().is_empty()
+                || text.chars().count() > 128
+                || super::live_common::is_provider_control_token(text)
+            {
+                return None;
+            }
+            let start_ms = unit.get("startMs").and_then(Value::as_i64)?;
+            let end_ms = unit.get("endMs").and_then(Value::as_i64)?;
+            if start_ms < 0 || end_ms < start_ms {
+                return None;
+            }
+            Some(crate::db::TranscriptLexicalEvidenceJson {
+                text: text.to_string(),
+                start_ms,
+                end_ms,
+                score: super::live_common::provider_confidence(
+                    unit.get("score").and_then(Value::as_f64),
+                ),
+            })
+        })
+        .take(512)
+        .collect()
+}
+
+fn record_relay_progress(
+    live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
+    progress: Option<&Value>,
+) {
+    if let Some(progress) = progress {
         let relay_audio_ms = progress
             .get("relayAudioReceivedMs")
             .and_then(|n| n.as_i64())
@@ -549,6 +933,10 @@ fn commit_final(
         let ingress_lag_ms = relay_audio_ms.saturating_sub(upstream_audio_ms);
         let processing_lag_ms = upstream_audio_ms.saturating_sub(total_audio_ms);
         let finalization_lag_ms = total_audio_ms.saturating_sub(final_audio_ms);
+        if let Some(buffer) = live_buffer {
+            buffer.record_provider_audio_progress(final_audio_ms, total_audio_ms);
+            buffer.record_dropped_audio(dropped_audio_ms, "relay_dropped_audio");
+        }
         if ingress_lag_ms >= 500
             || processing_lag_ms >= 2_000
             || finalization_lag_ms >= 2_000
@@ -568,41 +956,67 @@ fn commit_final(
             );
         }
     }
-
-    let Some(buf) = live_buffer else {
-        return;
-    };
-    let (row, is_new) = buf.push_final_segment(
-        start_ms,
-        end_ms,
-        text.to_string(),
-        language.clone(),
-        None,
-        speaker,
-    );
-    if is_new {
-        emit_nonblocking(app, "speaker-updated", meeting_id.to_string());
-    }
-    emit_nonblocking(
-        app,
-        "transcript-segment",
-        SegmentEvent {
-            id: row.id,
-            meeting_id: meeting_id.to_string(),
-            start_ms,
-            end_ms,
-            text: text.to_string(),
-            language: language.unwrap_or_else(|| "en".to_string()),
-            speaker_id: row.speaker_id,
-            server_emitted_at_ms: wall_clock_ms(),
-        },
-    );
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{relay_recovery_ring_frames, BacklogWarningGate, LiveTranscriptUplinkSettings};
+    use super::*;
+    use crate::audio::AudioRingBuffer;
+    use crate::live_transcript_buffer::LiveTranscriptBuffer;
+    use futures_util::StreamExt;
+    use serde_json::json;
+    use std::sync::Arc;
     use std::time::Duration;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stalled_real_socket_is_bounded_and_records_drained_audio_loss() {
+        let (websocket, vendor) = super::super::socket_test_support::stalling_websocket().await;
+        let (ws_tx, _) = websocket.split();
+        let rate = 16_000_u32;
+        let ring = Arc::new(AudioRingBuffer::new());
+        super::super::configure_ring_hard_limit(&ring, rate);
+        ring.push(&super::super::socket_test_support::adverse_pcm(30, rate));
+        assert_eq!(ring.len(), rate as usize * 10);
+        let producer = super::super::socket_test_support::saturate_ring(Arc::clone(&ring), rate);
+
+        let buffer = Arc::new(LiveTranscriptBuffer::new("relay-stall-regression".into()));
+        let (_ready_tx, ready_rx) = tokio::sync::watch::channel(true);
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let result = tokio::time::timeout(
+            UPLINK_WRITE_TIMEOUT + Duration::from_secs(12),
+            send_audio_loop(
+                ws_tx,
+                Arc::clone(&ring),
+                rate,
+                RelaySendContext {
+                    uplink: LiveTranscriptUplinkSettings::from_settings(
+                        &crate::ipc::settings::Settings::default(),
+                    ),
+                    live_buffer: Some(Arc::clone(&buffer)),
+                    relay_ready: ready_rx,
+                    stop_signal: stop_rx,
+                    pending_audio: new_pending_audio(),
+                    recovery_speed: 100.0,
+                },
+            ),
+        )
+        .await
+        .expect("relay sender exceeded its write bound");
+        producer.abort();
+        vendor.abort();
+
+        assert!(result.is_err(), "the stalling peer must fail the sender");
+        assert!(ring.len() <= rate as usize * 10);
+        let evidence = buffer.stream_evidence_snapshot();
+        assert!(evidence.dropped_audio_ms > 0, "{evidence:?}");
+        assert!(
+            evidence
+                .degradation_signals
+                .iter()
+                .any(|signal| signal.starts_with("relay_uplink_")),
+            "{evidence:?}"
+        );
+    }
 
     #[test]
     fn relay_ready_retention_preserves_a_bounded_handshake_window() {
@@ -626,6 +1040,23 @@ mod tests {
     }
 
     #[test]
+    fn normalized_relay_final_rejects_model_control_tokens_as_lexical_evidence() {
+        // LUM-0131: the relay carries provider-rendered text, so the same
+        // control-token rule the direct adapters apply must hold here.
+        let units = lexical_evidence_from_relay_final(&json!({
+            "lexicalEvidence": [
+                {"text": "<|en|>", "startMs": 0, "endMs": 20, "score": 0.9},
+                {"text": "Alice", "startMs": 100, "endMs": 400, "score": 0.9},
+                {"text": "a < b", "startMs": 400, "endMs": 800}
+            ]
+        }));
+        assert_eq!(
+            units.into_iter().map(|unit| unit.text).collect::<Vec<_>>(),
+            vec!["Alice".to_string(), "a < b".to_string()]
+        );
+    }
+
+    #[test]
     fn lossless_backlog_warning_is_rate_limited() {
         let started = tokio::time::Instant::now();
         let mut gate = BacklogWarningGate::default();
@@ -639,6 +1070,61 @@ mod tests {
         assert!(
             gate.should_warn(started + Duration::from_secs(6)),
             "a separate backlog episode warns immediately"
+        );
+    }
+
+    #[test]
+    fn relay_progress_records_provider_coverage_and_irrecoverable_drop() {
+        let buffer = Arc::new(LiveTranscriptBuffer::new("m-relay-progress".into()));
+        let progress = json!({
+            "relayAudioReceivedMs": 10_000,
+            "upstreamAudioSentMs": 9_800,
+            "upstreamQueueMs": 200,
+            "droppedAudioMs": 400,
+            "finalAudioProcMs": 9_200,
+            "totalAudioProcMs": 9_600
+        });
+
+        record_relay_progress(Some(&buffer), Some(&progress));
+        buffer.mark_stream_complete("relay_finished");
+        let evidence = buffer.stream_evidence_snapshot();
+        assert_eq!(evidence.provider_final_audio_ms, Some(9_200));
+        assert_eq!(evidence.provider_total_audio_ms, Some(9_600));
+        assert_eq!(evidence.dropped_audio_ms, 400);
+        assert_eq!(evidence.completion_state, "incomplete");
+        assert!(evidence
+            .degradation_signals
+            .contains(&"relay_dropped_audio".to_string()));
+    }
+
+    #[test]
+    fn normalized_relay_final_preserves_optional_lexical_scores() {
+        let frame = json!({
+            "t": "final",
+            "text": "Alice ships",
+            "lexicalEvidence": [
+                {"text": "Alice", "startMs": 120, "endMs": 360, "score": 0.92},
+                {"text": " ships", "startMs": 360, "endMs": 700},
+                {"text": "bad", "startMs": 800, "endMs": 700, "score": 0.5}
+            ]
+        });
+
+        assert_eq!(
+            lexical_evidence_from_relay_final(&frame),
+            vec![
+                crate::db::TranscriptLexicalEvidenceJson {
+                    text: "Alice".into(),
+                    start_ms: 120,
+                    end_ms: 360,
+                    score: Some(0.92),
+                },
+                crate::db::TranscriptLexicalEvidenceJson {
+                    text: " ships".into(),
+                    start_ms: 360,
+                    end_ms: 700,
+                    score: None,
+                },
+            ]
         );
     }
 }

@@ -79,7 +79,15 @@ reports/
 test-data/
 .gstack/
 
-# Local agentic-loop automation (loopdriver / codex hooks) — machine-local, never committed
+# Local scratch recordings, encryption fixtures, and development keys.
+/x/
+
+# Retired loopdriver safety backstop. Obsolete local jobs may recreate
+# private fixture state here; never use this as current tooling/runtime input.
 .loopdriver/
+
+# Local agent automation state (codex hooks and agent registries) —
+# machine-local, never committed. Agent run state lives under
+# reports/agent-runs/ (covered by the reports/ ignore above).
 .codex/
 .agents/

@@ -6,6 +6,7 @@
 **Owner:** Unassigned  
 **Created:** 2026-06-27  
 **Updated:** 2026-06-27  
+**Issue:** #59
 **Related:** briefs/0009-app-redesign.md; docs/audits/cloud-monetization-platform-branch-audit-2026-06-27.md
 
 ## Problem

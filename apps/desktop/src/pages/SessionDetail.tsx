@@ -807,7 +807,14 @@ function EchoTab({
     () => new Map(speakers.map((s) => [s.id, s.name ?? ''] as const)),
     [speakers]
   );
-  const analytics = useMemo(() => deriveConversationAnalytics(finalSegments), [finalSegments]);
+  const terminalVisibleSpeakerIds = useMemo(
+    () => new Set(speakers.map((speaker) => speaker.id)),
+    [speakers]
+  );
+  const analytics = useMemo(
+    () => deriveConversationAnalytics(finalSegments, terminalVisibleSpeakerIds),
+    [finalSegments, terminalVisibleSpeakerIds]
+  );
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden">

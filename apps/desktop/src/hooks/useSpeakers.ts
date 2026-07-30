@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useEffect, useMemo, useState } from 'react';
+import { UNKNOWN_SPEAKER_LABEL } from '../lib/speakerDisplay.js';
 
 export interface Speaker {
   id: string;
@@ -57,6 +58,37 @@ export function speakerRecognitionStatus(raw: string | null | undefined): Speake
   if (value === 'auto' || value === 'voice_library') return 'auto';
   if (value === 'manual') return 'manual';
   return 'unknown';
+}
+
+/**
+ * Speaker id → the name {@link speakerCaptionName} should print, or the shared
+ * unknown sentinel for a cluster the backend has not promoted.
+ *
+ * Extracted from {@link useSpeakers} so the label policy can be exercised
+ * without a React renderer. The LUM-0154 synthetic harness calls THIS function,
+ * not a copy, so production and regression policy cannot drift.
+ */
+export function buildSpeakerNameMap(rawSpeakers: Speaker[]): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const s of rawSpeakers) {
+    if (speakerIsProvisional(s)) {
+      // Shared constant, not a literal: `isUnknownSpeakerLabel` (LUM-0134)
+      // decides whether a row shows its voice tag by comparing against this
+      // exact string, so a drifting copy here would silently drop the tag.
+      //
+      // Provisional stays on the sentinel after the meeting ends (LUM-0154).
+      // A cluster is acoustic evidence, not proof of a new person. Numbering it
+      // would invent a participant and can split one real person across two
+      // visible labels.
+      map.set(s.id, UNKNOWN_SPEAKER_LABEL);
+      continue;
+    }
+    const name = s.name?.trim();
+    // Only assigned names — raw diarization labels (S1, S2) belong in
+    // `speaker.label` and are rendered as "Speaker N" via speakerCaptionName.
+    if (name) map.set(s.id, name);
+  }
+  return map;
 }
 
 export function speakerListsEqual(a: Speaker[], b: Speaker[]): boolean {
@@ -135,20 +167,7 @@ export function useSpeakers(meetingId: string | null) {
     [rawSpeakers]
   );
 
-  const speakerMap = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const s of rawSpeakers) {
-      if (speakerIsProvisional(s)) {
-        map.set(s.id, 'Unknown speaker');
-        continue;
-      }
-      const name = s.name?.trim();
-      // Only assigned names — raw diarization labels (S1, S2) belong in
-      // `speaker.label` and are rendered as "Speaker N" via speakerCaptionName.
-      if (name) map.set(s.id, name);
-    }
-    return map;
-  }, [rawSpeakers]);
+  const speakerMap = useMemo(() => buildSpeakerNameMap(rawSpeakers), [rawSpeakers]);
 
   const speakerStatusMap = useMemo(() => {
     const map = new Map<string, SpeakerRecognitionStatus>();

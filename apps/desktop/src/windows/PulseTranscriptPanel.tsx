@@ -40,11 +40,19 @@ function PulsePlanBlockedPlaceholder({ message }: { message: string }) {
   );
 }
 
+/**
+ * `blocked` is not decoration. The dot and the pill were unconditional until
+ * LUM-0174, so this header showed a green dot and a `Live` badge over a stream
+ * the backend had already refused — the single most reassuring pair of pixels in
+ * the product, sitting on top of a session that was capturing nothing.
+ */
 function PulseTranscriptHeader({
   showRecordingChrome,
+  blocked,
   onMinimize,
 }: {
   showRecordingChrome: boolean;
+  blocked: boolean;
   onMinimize?: () => void;
 }) {
   return (
@@ -54,13 +62,21 @@ function PulseTranscriptHeader({
     >
       <span
         className="h-2 w-2 shrink-0 rounded-full"
-        style={{ backgroundColor: 'var(--lumen-status-success-text)' }}
+        style={{
+          backgroundColor: blocked
+            ? 'var(--lumen-status-warn-text)'
+            : 'var(--lumen-status-success-text)',
+        }}
         aria-hidden
       />
       <span className="text-xs font-semibold" style={{ color: 'var(--lumen-text-secondary)' }}>
         Live captions
       </span>
-      <span className="lumen-pill lumen-pill-live text-[9px]">Live</span>
+      {blocked ? (
+        <span className="lumen-pill lumen-pill-warn text-[9px]">Off</span>
+      ) : (
+        <span className="lumen-pill lumen-pill-live text-[9px]">Live</span>
+      )}
       <span className="flex-1" />
       {!showRecordingChrome && onMinimize ? (
         <button
@@ -304,6 +320,7 @@ export const PulseTranscriptPanel = memo(function PulseTranscriptPanel({
     >
       <PulseTranscriptHeader
         showRecordingChrome={showRecordingChrome}
+        blocked={Boolean(planNotice)}
         {...(onMinimize ? { onMinimize } : {})}
       />
 

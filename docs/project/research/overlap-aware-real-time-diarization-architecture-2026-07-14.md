@@ -15,19 +15,13 @@ Use a **streaming end-to-end diarizer as the live speaker-activity authority**, 
 
 This is a **prototype recommendation**, not a production decision. Sortformer v2.1 is capped at four speakers and uses the NVIDIA Open Model License; both the cap and license need explicit product acceptance. Keep the current path as fallback for sessions that exceed four speakers.
 
-## Local labelled-audio decision gate (2026-07-14)
+## Labelled-audio decision gate
 
-The exact public VoxConverse fixtures were run on an Apple M5 Pro (24 GB) using the official checkpoints and an isolated NeMo 2.7.3 / PyTorch 2.13 environment:
-
-| Candidate | `fuzfh` (truth 3) | `cqfmj` (truth 4) | Runtime | Decision |
-|---|---:|---:|---:|---|
-| Streaming Sortformer v2.1, documented 1.04 s configuration | 3 | 3, including a 240 ms tail phantom | RTF 0.015–0.019 CPU | Reject: raw probability for the hidden `spk02` stayed near zero around 103–108 s, so threshold/post-processing changes cannot recover it. |
-| Offline Sortformer v1 accuracy oracle | not needed after stress failure | 2 | RTF 0.012 CPU | Reject: the model family does not solve this fixture; checkpoint is also CC-BY-NC-4.0. |
-| SpeechBrain SepFormer WHAMR 16 kHz on the 99–112 s unresolved region | n/a | two separated sources | RTF 0.352 CPU / 0.336 MPS | Keep as an asynchronous accuracy oracle, not a live label path. |
-
-The separated outputs were then passed through Lumen's production WeSpeaker ResNet34-LM embedder. Over the overlap region their cosine was **0.215**, below the locked 0.45 match floor. When a clean pre-overlap `spk01` span was added, one separated source matched it at **0.592** while the other remained distinct; production clustering returned exactly two identities with cluster sizes `[2, 1]`. This proves the missing voice is recoverable from the mono audio after separation, while also showing why arbitrary mixed-window embeddings fail.
-
-MPS did not materially accelerate this SepFormer checkpoint. A 13-second correction completes in about 4.4–4.6 seconds, so the next product-safe prototype must show a provisional overlap/new-speaker state immediately and run separation asynchronously only for persistent unresolved overlap. No desktop integration is justified yet.
+The earlier local VoxConverse measurements are withdrawn because the audio
+source was not an authoritative, reproducible download. The replacement
+natural-meeting gate is the SHA-pinned AMI ES2004a 720–840 s window described in
+the fixture registry. Any Sortformer or source-separation prototype must be
+rerun on that registered input before it informs a product decision.
 
 ## Why the current mixed-window embedding approach misses a secondary speaker
 
@@ -98,7 +92,7 @@ Model and code licenses are separate. Before distribution, legal/product review 
 
 Do not replace the current product path until an isolated adapter prototype passes all of these on labelled mono audio:
 
-1. **Count:** exact speaker count on the current 3-speaker and 4-speaker VoxConverse fixtures, plus a deliberate 5+ speaker fallback test.
+1. **Count:** exact speaker count on registered AMI and synthetic fixtures, plus a deliberate 5+ speaker fallback test.
 2. **Overlap:** overlap-aware DER and per-speaker recall, including the brief speakers currently missed; score overlap rather than ignoring it.
 3. **False speakers:** zero unsupported durable profiles; provisional slots must expire or merge deterministically.
 4. **Latency:** p50/p95 first-label delay and revision-settle delay on target macOS hardware, measured separately from STT commit delay.

@@ -52,9 +52,9 @@ export function ModelSelectField({
         />
       ) : null}
       {value && !inCatalogue ? (
-        <p className="mt-1 text-xs text-amber-700">
-          No matching <code className="text-[11px]">llm:{value}</code> rate card — margin estimates
-          may be incomplete until you add one.
+        <p className="mt-1 text-xs text-rose-700">
+          Both input and output <code className="text-[11px]">llm:{value}</code> rate cards are
+          required. The API will reject this model until pricing is complete.
         </p>
       ) : null}
     </FormField>

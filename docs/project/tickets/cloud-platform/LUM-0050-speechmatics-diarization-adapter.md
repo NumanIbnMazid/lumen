@@ -6,6 +6,7 @@
 **Owner:** Unassigned
 **Type:** Feature
 **Created:** 2026-07-05
+**Issue:** #90
 **Related:** `LUM-0043`, `packages/ai-providers/src/index.ts`, `apps/api/src/providers/registry.ts`, `apps/api/src/providers/batch.ts`
 
 ## Problem

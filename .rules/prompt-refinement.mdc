@@ -1,0 +1,56 @@
+---
+description: Refine every underspecified prompt into a scoped, budgeted brief before spending tokens on it
+alwaysApply: true
+---
+
+# Prompt refinement (Lumen)
+
+The owner may hand any tool a one-line, novice, or ambiguous prompt. Never
+feed a raw underspecified prompt into expensive work — refinement costs a
+few hundred tokens and routinely saves the cost of a misdirected
+implementation.
+
+## Classify first
+
+- **Trivial** (single file, obvious intent, reversible): just do it.
+- **Conversational** (question, thinking out loud): answer; do not build.
+- **Everything else**: refine before implementation.
+
+## Refinement pipeline
+
+1. **Detect intent** — feature / bug fix / refactor / research / testing /
+   review / docs / infra / design.
+2. **Detect context from the repo, not the owner** — tech stack, existing
+   patterns, related tickets, prior briefs in `briefs/`. Only ask the owner
+   what the repository genuinely cannot answer.
+3. **Find the gaps** — scope boundaries, acceptance criteria, verification
+   method, security/privacy impact, performance constraints.
+4. **Rewrite the prompt** into the structured form below.
+5. **Confirm or proceed** — owner present: show the rewrite, one
+   confirmation, execute. Owner away (unattended modes in
+   `AGENTIC-WORKFLOW.md` §3): choose the most conservative reading, record
+   the rewrite and every assumption in the ticket and run journal, then
+   execute. A wrong-but-recorded assumption is recoverable; an invisible
+   one is not.
+
+## Structured prompt form
+
+```
+GOAL: <one sentence, user-visible outcome>
+CONTEXT: <repo facts: stack, files, patterns, related tickets/briefs>
+SCOPE: <what will change; explicit out-of-scope list>
+ACCEPTANCE: <observable criteria; how "done" is measured>
+VERIFICATION: <exact commands / manual checks that must pass>
+BUDGET: <mode, model routing, token/cost ceiling, time ceiling>
+ASSUMPTIONS: <anything decided without the owner, flagged for review>
+```
+
+## Worked example
+
+Owner prompt: *"make the transcript export better"* → GOAL: exported
+transcripts open cleanly in Word and preserve speaker labels. CONTEXT:
+export code in `apps/desktop/src/lib/export/`, formats in brief 0021.
+SCOPE: DOCX + SRT label fidelity; out of scope: new formats, styling
+redesign. ACCEPTANCE: existing export tests pass plus a new 3-speaker
+fixture round-trips. VERIFICATION: `pnpm test -- export`. BUDGET: mode
+defaults. ASSUMPTIONS: "better" = correctness, not aesthetics — flagged.

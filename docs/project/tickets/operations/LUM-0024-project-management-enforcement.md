@@ -6,6 +6,7 @@
 **Owner:** Unassigned  
 **Created:** 2026-06-27  
 **Updated:** 2026-06-27  
+**Issue:** #64
 **Related:** docs/project/PROCESS.md
 
 ## Problem

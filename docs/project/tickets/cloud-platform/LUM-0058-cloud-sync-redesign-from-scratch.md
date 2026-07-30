@@ -5,6 +5,7 @@
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-08
+**Issue:** #98
 **Related:** LUM-0033 (cloud-sync data-platform reset — this supersedes/absorbs it), LUM-0057 (E2E voiceprint sync rides this), `sync/turso.rs`, `apps/api`
 
 ## Problem

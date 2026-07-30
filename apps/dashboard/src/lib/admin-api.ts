@@ -105,13 +105,44 @@ export async function fetchHealth(signal?: AbortSignal): Promise<ApiHealth> {
   return res.json() as Promise<ApiHealth>;
 }
 
+export function describeAdminApiError(
+  path: string,
+  status: number,
+  body: {
+    error?: string;
+    message?: string;
+    provider?: string;
+    sku?: string;
+    missingUnits?: string[];
+  } | null
+): string {
+  if (body?.error === 'llm_rate_card_missing') {
+    const units = (body.missingUnits ?? [])
+      .map((unit) =>
+        unit === 'mtok_in' ? 'input-token' : unit === 'mtok_out' ? 'output-token' : unit
+      )
+      .join(' and ');
+    const target = [body.provider, body.sku].filter(Boolean).join(' / ');
+    return `Cannot activate this model: add the missing ${units || 'token'} rate card${units.includes(' and ') ? 's' : ''} for ${target || 'the routed provider'}.`;
+  }
+  return body?.message ?? body?.error ?? `${path} HTTP ${status}`;
+}
+
 async function adminPut<T>(path: string, body: unknown): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
     method: 'PUT',
     headers: adminHeaders(),
     body: JSON.stringify(body),
   });
-  if (!res.ok) throw new Error(`${path} HTTP ${res.status}`);
+  if (!res.ok) {
+    let detail: Parameters<typeof describeAdminApiError>[2] = null;
+    try {
+      detail = (await res.json()) as NonNullable<typeof detail>;
+    } catch {
+      // Preserve the stable HTTP fallback for non-JSON upstreams.
+    }
+    throw new Error(describeAdminApiError(path, res.status, detail));
+  }
   return res.json() as Promise<T>;
 }
 
@@ -483,20 +514,20 @@ export function recordSpeechmaticsPortalSnapshot(
   );
 }
 
-export function fetchApiLogs(
-  params: {
-    userId?: string;
-    userEmail?: string;
-    provider?: 'speechmatics' | 'assemblyai';
-    operation?: string;
-    status?: 'ok' | 'error' | 'blocked';
-    meetingId?: string;
-    fromMs?: number;
-    toMs?: number;
-    limit?: number;
-    offset?: number;
-  } = {}
-) {
+export interface ApiLogsQueryParams {
+  userId?: string;
+  userEmail?: string;
+  provider?: VendorId;
+  operation?: string;
+  status?: 'ok' | 'error' | 'blocked';
+  meetingId?: string;
+  fromMs?: number;
+  toMs?: number;
+  limit?: number;
+  offset?: number;
+}
+
+export function apiLogsQueryString(params: ApiLogsQueryParams = {}): string {
   const q = new URLSearchParams();
   if (params.userId) q.set('userId', params.userId);
   if (params.userEmail) q.set('userEmail', params.userEmail);
@@ -508,7 +539,11 @@ export function fetchApiLogs(
   if (params.toMs !== undefined) q.set('to', String(params.toMs));
   if (params.limit !== undefined) q.set('limit', String(params.limit));
   if (params.offset !== undefined) q.set('offset', String(params.offset));
-  const qs = q.toString();
+  return q.toString();
+}
+
+export function fetchApiLogs(params: ApiLogsQueryParams = {}) {
+  const qs = apiLogsQueryString(params);
   return adminGet<{
     entries: ApiCallLogEntry[];
     total: number;

@@ -381,7 +381,7 @@ mod tests {
             None,
             None,
             &drafts,
-            &[plain.clone()],
+            std::slice::from_ref(&plain),
             &[],
         )
         .unwrap();

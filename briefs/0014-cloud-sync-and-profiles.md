@@ -682,7 +682,7 @@ Playback tab. Original machine still plays audio normally.
    as inaccessible. The user can move audio with the future
    `.lumen-pack` export.
 6. **`recording.encrypted_path` privacy.** The local filesystem path
-   leaks the user's home directory layout (e.g. `/Users/Numan/.lumen/...`)
+   leaks the user's home directory layout (e.g. `<user-home>/.lumen/...`)
    to the cloud DB. Mitigation: store only the basename
    (`<recording_id>.wav.enc`) in the cloud copy of the row; the local
    row keeps the full path.

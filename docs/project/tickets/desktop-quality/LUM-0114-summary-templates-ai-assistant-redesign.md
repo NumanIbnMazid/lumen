@@ -6,6 +6,7 @@
 **Owner:** Product & Desktop
 **Created:** 2026-07-19
 **Updated:** 2026-07-22
+**Issue:** #226
 **Related:** LUM-0008, LUM-0029, LUM-0031, LUM-0034, LUM-0045, LUM-0052,
 LUM-0092, LUM-0115; `docs/project/redesign/competitive-feature-deep-dive.md`;
 `docs/project/audits/summary-template-assistant-live-qa-2026-07-19.md`
@@ -71,7 +72,7 @@ on.
 - Labelled and synthetic evaluation fixtures spanning meeting types, lengths,
   languages, ambiguity, interruptions, missing data, and adversarial transcript text.
 - Automated deterministic checks plus human-judgment rubrics and scored model-output
-  comparisons on the owner machine.
+  comparisons in an isolated desktop QA environment.
 - Live desktop testing and visual/a11y QA at relevant viewport sizes and themes.
 
 ### Out of scope
@@ -128,7 +129,7 @@ summary rows remain intact; regeneration and restore create recoverable new vers
 - [x] Keyboard navigation, screen-reader naming, focus visibility, reduced motion,
       zoom, narrow desktop windows, and all four themes pass design QA.
 - [x] Focused and affected Vitest/Rust/typecheck/Biome suites pass; native desktop
-      flows are exercised on the owner machine with before/after evidence.
+      flows are exercised in an isolated desktop QA environment with before/after evidence.
 
 ## Verification
 

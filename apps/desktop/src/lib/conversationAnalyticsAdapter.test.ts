@@ -35,6 +35,40 @@ describe('deriveConversationAnalytics', () => {
     expect(a.speakers[0]?.speakerId).toBe('s1');
   });
 
+  it('does not promote provisional internal IDs into terminal-visible people', () => {
+    const segments = [
+      ...['visible-1', 'visible-2', 'visible-3'].map((speaker_id, index) =>
+        seg({
+          id: `visible-${index}`,
+          speaker_id,
+          start_ms: index * 1000,
+          end_ms: index * 1000 + 800,
+        })
+      ),
+      ...Array.from({ length: 7 }, (_, index) =>
+        seg({
+          id: `provisional-${index}`,
+          speaker_id: `provisional-${index}`,
+          start_ms: 4000 + index * 1000,
+          end_ms: 4500 + index * 1000,
+        })
+      ),
+    ];
+
+    const a = deriveConversationAnalytics(
+      segments,
+      new Set(['visible-1', 'visible-2', 'visible-3'])
+    );
+
+    expect(a.speakerCount).toBe(3);
+    expect(a.totalTalkTimeMs).toBe(2400);
+    expect(a.speakers.map((speaker) => speaker.speakerId)).toEqual([
+      'visible-1',
+      'visible-2',
+      'visible-3',
+    ]);
+  });
+
   it('returns zero metrics for an empty transcript', () => {
     expect(deriveConversationAnalytics([])).toEqual({
       totalTalkTimeMs: 0,

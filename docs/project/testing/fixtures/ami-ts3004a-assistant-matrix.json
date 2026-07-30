@@ -1,0 +1,155 @@
+{
+  "schemaVersion": 1,
+  "fixtureId": "ami-ts3004a-assistant-matrix",
+  "operationalBudgets": {
+    "decision": {
+      "maxLatencyMs": 15000,
+      "maxProviderCalls": 2,
+      "maxCostUsd": 0.002
+    },
+    "nonDecision": {
+      "maxLatencyMs": 8000,
+      "maxProviderCalls": 2,
+      "maxCostUsd": 0.0012
+    }
+  },
+  "questions": [
+    {
+      "id": "decision-universal-remote",
+      "decisionState": true,
+      "questionMatchAny": ["whether the product should be a universal remote control"],
+      "source": {
+        "mode": "final",
+        "requiredAny": [["universal"]],
+        "forbiddenAny": ["no final decision captured"],
+        "evidenceRequired": true,
+        "evidenceRangesMs": [{ "startMs": 780000, "endMs": 845000 }]
+      },
+      "corpus": {
+        "mode": "final",
+        "requiredAny": [["universal"]],
+        "forbiddenAny": ["no final decision captured"],
+        "evidenceRequired": true,
+        "evidenceRangesMs": [{ "startMs": 780000, "endMs": 845000 }]
+      },
+      "providerOverrides": {
+        "elevenlabs": {
+          "source": {
+            "mode": "unresolved",
+            "requiredAny": [],
+            "forbiddenAny": [],
+            "evidenceRequired": true,
+            "evidenceRangesMs": [{ "startMs": 780000, "endMs": 845000 }]
+          }
+        }
+      }
+    },
+    {
+      "id": "economics-price-profit-cost",
+      "decisionState": false,
+      "questionMatchAny": ["selling price profit target and production cost relationship"],
+      "source": {
+        "mode": "supported",
+        "requiredAny": [
+          ["25 euro", "25 eur", "eur 25", "twenty five euro"],
+          ["50 million", "fifty million"],
+          ["half", "50 percent", "12 50"]
+        ],
+        "evidenceRequired": true,
+        "evidenceRangesMs": [{ "startMs": 735000, "endMs": 775000 }]
+      },
+      "corpus": {
+        "mode": "supported",
+        "requiredAny": [
+          ["25 euro", "25 eur", "eur 25", "twenty five euro"],
+          ["50 million", "fifty million"],
+          ["half", "50 percent", "12 50"]
+        ],
+        "evidenceRequired": true,
+        "evidenceRangesMs": [{ "startMs": 735000, "endMs": 775000 }]
+      }
+    },
+    {
+      "id": "owner-marketing-user-requirements",
+      "decisionState": false,
+      "questionMatchAny": ["owns the user requirements work"],
+      "source": {
+        "mode": "supported",
+        "requiredAny": [
+          ["marketing"],
+          [
+            "research user requirement",
+            "research user need",
+            "user requirements and specifications"
+          ]
+        ],
+        "evidenceRequired": true,
+        "evidenceRangesMs": [{ "startMs": 1240000, "endMs": 1285000 }]
+      },
+      "corpus": {
+        "mode": "supported",
+        "requiredAny": [
+          ["marketing"],
+          [
+            "research user requirement",
+            "research user need",
+            "user requirements and specifications"
+          ]
+        ],
+        "evidenceRequired": true,
+        "evidenceRangesMs": [{ "startMs": 1240000, "endMs": 1285000 }]
+      }
+    },
+    {
+      "id": "decision-energy-source-unresolved",
+      "decisionState": true,
+      "questionMatchAny": ["rechargeable home station or normal battery power"],
+      "source": {
+        "mode": "unresolved",
+        "requiredAny": [["rechargeable"], ["home station"], ["normal batter"]],
+        "forbiddenAny": [],
+        "evidenceRequired": true,
+        "evidenceRangesMs": [{ "startMs": 1020000, "endMs": 1105000 }]
+      },
+      "corpus": {
+        "mode": "unresolved",
+        "requiredAny": [["rechargeable"], ["home station"], ["normal batter"]],
+        "forbiddenAny": [],
+        "evidenceRequired": true,
+        "evidenceRangesMs": [{ "startMs": 1020000, "endMs": 1105000 }]
+      }
+    },
+    {
+      "id": "time-reconvene-delay",
+      "decisionState": false,
+      "questionMatchAny": ["when did the group plan to meet again"],
+      "source": {
+        "mode": "supported",
+        "requiredAny": [["30 minutes", "thirty minutes"]],
+        "evidenceRequired": true,
+        "evidenceRangesMs": [{ "startMs": 1220000, "endMs": 1310000 }]
+      },
+      "corpus": {
+        "mode": "supported",
+        "requiredAny": [["30 minutes", "thirty minutes"]],
+        "evidenceRequired": true,
+        "evidenceRangesMs": [{ "startMs": 1220000, "endMs": 1310000 }]
+      }
+    },
+    {
+      "id": "owner-ui-next-time-square-absent-from-capture",
+      "decisionState": false,
+      "questionMatchAny": ["putting the laptop exactly on the square next time"],
+      "source": {
+        "mode": "absent",
+        "requiredAny": [],
+        "evidenceRequired": false
+      },
+      "corpus": {
+        "mode": "absent",
+        "requiredAny": [],
+        "evidenceRequired": false
+      }
+    }
+  ]
+}

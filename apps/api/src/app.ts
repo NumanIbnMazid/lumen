@@ -179,7 +179,17 @@ export interface AppDeps {
 
 const BATCH_TOKEN_TTL_SECONDS = 900;
 const RECAP_MAX_TOKENS = 16_384;
-const CHAT_MAX_TOKENS = 1_024;
+/**
+ * Completion ceiling for one assistant answer on the managed path. This is the
+ * server-side mirror of `CHAT_MAX_TOKENS` in
+ * `apps/desktop/src-tauri/src/session_chat_ai.rs`; the two must move together.
+ * They had drifted — desktop/BYO was raised to 2_048 for LUM-0143 and this was
+ * left at 1_024, so managed users (the default) kept the lower ceiling, and a
+ * length cut-off there is indistinguishable from a grounding failure. Cost of
+ * the raise is bounded by the extra 1_024 output tokens at $0.40/Mtok, i.e.
+ * ≤ $0.00041 per answer, and only on answers that would have been truncated.
+ */
+const CHAT_MAX_TOKENS = 2_048;
 
 const SPEECHMATICS_UNCONFIGURED_BODY = {
   error: 'speechmatics_unconfigured',
@@ -192,6 +202,39 @@ const ASSEMBLYAI_UNCONFIGURED_BODY = {
   message:
     'LUMEN_ASSEMBLYAI_API_KEY is not set on this API host. Recap and chat cannot run until the operator configures it.',
 } as const;
+
+function liveVendorUnconfiguredResponse(
+  c: { json: (body: unknown, status: number) => Response },
+  env: ApiEnv,
+  vendor: string
+): Response | null {
+  if (process.env.VITEST === 'true') return null;
+  if (vendor === 'soniox') {
+    return env.sonioxApiKey
+      ? null
+      : c.json(
+          {
+            error: 'soniox_unconfigured',
+            message:
+              'LUMEN_SONIOX_API_KEY is not set on this API host. Soniox live STT cannot run until the operator configures it.',
+          },
+          503
+        );
+  }
+  if (vendor === 'elevenlabs') {
+    return env.elevenLabsApiKey
+      ? null
+      : c.json(
+          {
+            error: 'elevenlabs_unconfigured',
+            message:
+              'LUMEN_ELEVENLABS_API_KEY is not set on this API host. ElevenLabs live STT cannot run until the operator configures it.',
+          },
+          503
+        );
+  }
+  return env.speechmaticsApiKey ? null : c.json(SPEECHMATICS_UNCONFIGURED_BODY, 503);
+}
 
 /** Block token mint when the operator has not configured Speechmatics (except Vitest). */
 function speechmaticsUnconfiguredResponse(
@@ -265,21 +308,78 @@ const RoutingPolicyPreviewRequest = z.object({
   targetGrossMarginFraction: z.number().positive().max(1).optional(),
 });
 
-function llmRates(
+function llmRateCoverage(
   cards: readonly ProviderRateCard[],
   model: string,
   // LUM-0043: rates follow the routed LLM vendor so COGS stays correct if the
   // routing policy ever moves llm.* off assemblyai (the only active vendor today).
   provider = 'assemblyai'
-): { inRate: number; outRate: number } {
+): { inRate: number; outRate: number; missingUnits: Array<'mtok_in' | 'mtok_out'> } {
   const sku = `llm:${model}`;
-  const inRate = cards.find(
+  const inCard = cards.find(
     (c) => c.provider === provider && c.sku === sku && c.unit === 'mtok_in'
   );
-  const outRate = cards.find(
+  const outCard = cards.find(
     (c) => c.provider === provider && c.sku === sku && c.unit === 'mtok_out'
   );
-  return { inRate: inRate?.unitCostUsd ?? 0, outRate: outRate?.unitCostUsd ?? 0 };
+  const missingUnits: Array<'mtok_in' | 'mtok_out'> = [];
+  if (!inCard) missingUnits.push('mtok_in');
+  if (!outCard) missingUnits.push('mtok_out');
+  return {
+    inRate: inCard?.unitCostUsd ?? 0,
+    outRate: outCard?.unitCostUsd ?? 0,
+    missingUnits,
+  };
+}
+
+type LlmModelChange = { capability: 'llm.recap' | 'llm.chat'; model: string };
+
+async function findLlmRateCardProblem(
+  deps: AppDeps,
+  changes: readonly LlmModelChange[]
+): Promise<{
+  error: 'llm_rate_card_missing';
+  provider: string;
+  model: string;
+  sku: string;
+  missingUnits: Array<'mtok_in' | 'mtok_out'>;
+} | null> {
+  if (changes.length === 0) return null;
+  const [cards, storedPolicy] = await Promise.all([
+    deps.store.listRateCards(),
+    deps.store.getRoutingPolicy(),
+  ]);
+  const policy = storedPolicy ?? deps.routingPolicy;
+  for (const change of changes) {
+    const provider = policy
+      ? (resolveVendorChain(policy, change.capability, {})[0] ?? 'assemblyai')
+      : 'assemblyai';
+    const coverage = llmRateCoverage(cards, change.model, provider);
+    if (coverage.missingUnits.length > 0) {
+      return {
+        error: 'llm_rate_card_missing',
+        provider,
+        model: change.model,
+        sku: `llm:${change.model}`,
+        missingUnits: coverage.missingUnits,
+      };
+    }
+  }
+  return null;
+}
+
+function modelChanges(value: {
+  recapModel?: string | undefined;
+  chatModel?: string | undefined;
+}): LlmModelChange[] {
+  return [
+    value.recapModel !== undefined
+      ? { capability: 'llm.recap' as const, model: value.recapModel }
+      : null,
+    value.chatModel !== undefined
+      ? { capability: 'llm.chat' as const, model: value.chatModel }
+      : null,
+  ].filter((change): change is LlmModelChange => change !== null);
 }
 
 const DEFAULT_CORS_ORIGINS = [
@@ -596,7 +696,7 @@ export function createApp(deps: AppDeps): Hono {
     if (!user) {
       await finishApiCall(apiCalls, apiCtx, {
         provider: liveVendor,
-        operation: 'speechmatics.session_token',
+        operation: 'stt.live_session',
         status: 'error',
         httpStatus: 401,
         errorCode: 'unauthorized',
@@ -607,7 +707,7 @@ export function createApp(deps: AppDeps): Hono {
     if (!body.success) {
       await finishApiCall(apiCalls, apiCtx, {
         provider: liveVendor,
-        operation: 'speechmatics.session_token',
+        operation: 'stt.live_session',
         userId: user.userId,
         userEmail: await resolveUserEmail(deps.store, user.userId),
         status: 'error',
@@ -625,11 +725,20 @@ export function createApp(deps: AppDeps): Hono {
     );
     const active = await deps.store.getActiveSessionCount(user.userId);
     const decision = canStartLiveSession(entitlement, active, now());
-    if (!decision.allow) {
-      const code = decision.reason === 'concurrency_limit' ? 429 : 402;
+    // LUM-0138: a mid-meeting vendor drop makes the desktop re-mint a token for
+    // the SAME session, and that session still holds its own slot — so this
+    // count includes the caller. Pre-judging concurrency here deadlocks every
+    // reconnect on a concurrency-1 plan and silently kills the rest of the
+    // meeting. `tryOpenSession` below is the authoritative atomic reservation
+    // and is documented idempotent for the same sessionId, so let it decide
+    // concurrency; it returns the identical 429 for a genuinely-full account.
+    if (!decision.allow && decision.reason !== 'concurrency_limit') {
+      // Every remaining blocked reason is an entitlement problem, not a slot
+      // problem, so they are all 402. Concurrency keeps its 429 below.
+      const code = 402;
       await finishApiCall(apiCalls, apiCtx, {
         provider: liveVendor,
-        operation: 'speechmatics.session_token',
+        operation: 'stt.live_session',
         userId: user.userId,
         userEmail: await resolveUserEmail(deps.store, user.userId),
         sessionId: body.data.sessionId,
@@ -648,7 +757,7 @@ export function createApp(deps: AppDeps): Hono {
     if (!reserved) {
       await finishApiCall(apiCalls, apiCtx, {
         provider: liveVendor,
-        operation: 'speechmatics.session_token',
+        operation: 'stt.live_session',
         userId: user.userId,
         userEmail: await resolveUserEmail(deps.store, user.userId),
         sessionId: body.data.sessionId,
@@ -659,24 +768,27 @@ export function createApp(deps: AppDeps): Hono {
       return c.json({ error: 'blocked', reason: 'concurrency_limit' }, 429);
     }
 
-    const speechmaticsBlocked = speechmaticsUnconfiguredResponse(c, deps.env);
-    if (speechmaticsBlocked) {
+    const liveVendorBlocked = liveVendorUnconfiguredResponse(c, deps.env, liveVendor);
+    if (liveVendorBlocked) {
       await deps.store.closeSession(user.userId, body.data.sessionId);
       await finishApiCall(apiCalls, apiCtx, {
         provider: liveVendor,
-        operation: 'speechmatics.session_token',
+        operation: 'stt.live_session',
         userId: user.userId,
         userEmail: await resolveUserEmail(deps.store, user.userId),
         sessionId: body.data.sessionId,
         status: 'error',
         httpStatus: 503,
-        errorCode: 'speechmatics_unconfigured',
+        errorCode: `${liveVendor}_unconfigured`,
       });
-      return speechmaticsBlocked;
+      return liveVendorBlocked;
     }
 
     const config = await buildEffectiveConfig(deps.store, user.userId);
-    const channel = speechmaticsChannel('live', config.liveAccuracy.value);
+    const channel =
+      liveVendor === 'speechmatics'
+        ? speechmaticsChannel('live', config.liveAccuracy.value)
+        : `stt.live.${liveVendor}`;
     // Provision via the authMode-driven seam (LUM-0062): temp-token vendors mint a
     // short-lived token for a direct client connection; server-proxy vendors get a
     // relay ticket and the desktop streams through Lumen. The vendor master key
@@ -690,6 +802,7 @@ export function createApp(deps: AppDeps): Hono {
         {
           speechmatics: deps.speechmatics,
           elevenLabsApiKey: deps.env.elevenLabsApiKey,
+          sonioxApiKey: deps.env.sonioxApiKey,
           relayWssBaseUrl: deps.env.relayWssBaseUrl,
           signingPrivateKey: deps.signer.privateKey,
         },
@@ -706,7 +819,7 @@ export function createApp(deps: AppDeps): Hono {
       await deps.store.closeSession(user.userId, body.data.sessionId);
       await finishApiCall(apiCalls, apiCtx, {
         provider: liveVendor,
-        operation: 'speechmatics.session_token',
+        operation: 'stt.live_session',
         userId: user.userId,
         userEmail: await resolveUserEmail(deps.store, user.userId),
         sessionId: body.data.sessionId,
@@ -720,7 +833,7 @@ export function createApp(deps: AppDeps): Hono {
     }
     await finishApiCall(apiCalls, apiCtx, {
       provider: liveVendor,
-      operation: 'speechmatics.session_token',
+      operation: 'stt.live_session',
       userId: user.userId,
       userEmail: await resolveUserEmail(deps.store, user.userId),
       sessionId: body.data.sessionId,
@@ -1057,11 +1170,22 @@ export function createApp(deps: AppDeps): Hono {
       // Shared resolver (LUM-0051): manual selection wins; a CONFIDENT detection
       // wins under auto; else the fallback. Confidence-gating means a low-confidence
       // guess routes to the fallback instead of mis-attributing the whole transcript.
-      const effectiveLanguage = resolveEffectiveLanguage({
+      const resolvedLanguage = resolveEffectiveLanguage({
         declared: declaredLanguage,
         detected,
         fallback: fallbackLanguage,
-      }).language;
+      });
+      const effectiveLanguage = resolvedLanguage.language;
+      // `effectiveLanguage` is for ROUTING and attribution — it must always be a
+      // concrete tag. The VENDOR request is a different question. When the user asked
+      // for `auto` and we never reached a confident language (`source === 'fallback'`,
+      // which is every request unless `LUMEN_LANGUAGE_DETECT` is wired), collapsing to
+      // the fallback silently transcribes the meeting in the *recap output language* —
+      // a Bengali meeting comes back as confident, complete English. Send `auto` so
+      // Speechmatics runs its own language identification with the fallback only as a
+      // default, which is exactly what the desktop direct path does
+      // (`speechmatics_batch.rs:112-140`). LUM-0158.
+      const vendorLanguage = resolvedLanguage.source === 'fallback' ? 'auto' : effectiveLanguage;
       const activePolicy = (await deps.store.getRoutingPolicy()) ?? deps.routingPolicy;
       const resolvedBatchVendor = activePolicy
         ? (resolveVendorChain(activePolicy, 'stt.batch', {
@@ -1078,7 +1202,7 @@ export function createApp(deps: AppDeps): Hono {
         const cap = await adapter.transcribeBatch({
           audio: body.data.audio,
           durationSeconds: body.data.durationSeconds,
-          language: effectiveLanguage,
+          language: vendorLanguage,
           fallbackLanguage: fallbackLanguage,
           context: {
             userId: user.userId,
@@ -1094,7 +1218,7 @@ export function createApp(deps: AppDeps): Hono {
           meetingId: body.data.meetingId,
           durationSeconds: body.data.durationSeconds,
           accuracy: config.batchAccuracy.value,
-          language: effectiveLanguage,
+          language: vendorLanguage,
           fallbackLanguage: fallbackLanguage,
           region: config.region.value,
           audio: body.data.audio,
@@ -1728,6 +1852,8 @@ export function createApp(deps: AppDeps): Hono {
     if (denied) return denied;
     const body = UpdateGlobalConfigRequest.safeParse(await safeJson(c));
     if (!body.success) return c.json({ error: 'bad_request' }, 400);
+    const pricingProblem = await findLlmRateCardProblem(deps, modelChanges(body.data));
+    if (pricingProblem) return c.json(pricingProblem, 409);
     const current = await deps.store.getGlobalConfigDefaults();
     const next = Object.fromEntries(
       Object.entries({ ...current, ...body.data }).filter(([, value]) => value !== undefined)
@@ -1762,6 +1888,11 @@ export function createApp(deps: AppDeps): Hono {
     if (denied) return denied;
     const body = CreatePlanRevisionRequest.safeParse(await safeJson(c));
     if (!body.success) return c.json({ error: 'bad_request' }, 400);
+    const pricingProblem = await findLlmRateCardProblem(
+      deps,
+      modelChanges(body.data.technical ?? {})
+    );
+    if (pricingProblem) return c.json(pricingProblem, 409);
     try {
       const revision = await createPlanRevisionFromBase(deps.store, body.data);
       await recordAudit(deps.store, {
@@ -1782,6 +1913,11 @@ export function createApp(deps: AppDeps): Hono {
     if (denied) return denied;
     const body = UpdatePlanRevisionRequest.safeParse(await safeJson(c));
     if (!body.success) return c.json({ error: 'bad_request' }, 400);
+    const pricingProblem = await findLlmRateCardProblem(
+      deps,
+      modelChanges(body.data.technical ?? {})
+    );
+    if (pricingProblem) return c.json(pricingProblem, 409);
     try {
       const result = await updatePlanRevision(deps.store, c.req.param('id'), body.data);
       await recordAudit(deps.store, {
@@ -1916,6 +2052,8 @@ export function createApp(deps: AppDeps): Hono {
     const userId = c.req.param('id');
     const body = UserConfigOverrideRequest.safeParse(await safeJson(c));
     if (!body.success) return c.json({ error: 'bad_request' }, 400);
+    const pricingProblem = await findLlmRateCardProblem(deps, modelChanges(body.data));
+    if (pricingProblem) return c.json(pricingProblem, 409);
     const existing = await deps.store.getUserConfigOverride(userId);
     const override = mergeUserConfigOverridePatch(existing, body.data);
     await deps.store.setUserConfigOverride(userId, override);
@@ -1949,6 +2087,8 @@ export function createApp(deps: AppDeps): Hono {
     if (denied) return denied;
     const body = BulkUserConfigOverrideRequest.safeParse(await safeJson(c));
     if (!body.success) return c.json({ error: 'bad_request' }, 400);
+    const pricingProblem = await findLlmRateCardProblem(deps, modelChanges(body.data.override));
+    if (pricingProblem) return c.json(pricingProblem, 409);
     const result = await applyBulkUserConfigOverride(deps.store, body.data);
     await recordAudit(deps.store, {
       actorUserId: typeof auth === 'object' ? auth.userId : null,
@@ -2108,6 +2248,8 @@ export function createApp(deps: AppDeps): Hono {
     if (denied) return denied;
     const body = CreateConfigRolloutRequest.safeParse(await safeJson(c));
     if (!body.success) return c.json({ error: 'bad_request' }, 400);
+    const pricingProblem = await findLlmRateCardProblem(deps, modelChanges(body.data.override));
+    if (pricingProblem) return c.json(pricingProblem, 409);
     try {
       const job = await createConfigRollout(
         deps.store,
@@ -2551,12 +2693,29 @@ async function proxyAi(
   const cards = await deps.store.listRateCards();
   const model = kind === 'recap' ? config.recapModel : config.chatModel;
   const channel = `llm:${model}`;
-  const { inRate, outRate } = llmRates(cards, model, llmVendor);
-  if (inRate === 0 && outRate === 0) {
-    console.warn(
-      `[lumen-api] no rate card for model ${model}; LLM usage will bill the minimum credit unit`
+  const rateCoverage = llmRateCoverage(cards, model, llmVendor);
+  if (rateCoverage.missingUnits.length > 0) {
+    await finishApiCall(apiCalls, apiCtx, {
+      provider: llmVendor,
+      operation,
+      userId: user.userId,
+      userEmail: await resolveUserEmail(deps.store, user.userId),
+      meetingId: body.data.meetingId,
+      channel,
+      status: 'blocked',
+      httpStatus: 503,
+      errorCode: 'llm_rate_card_missing',
+      metadata: { model, missingUnits: rateCoverage.missingUnits },
+    });
+    return c.json(
+      {
+        error: 'llm_rate_card_missing',
+        reason: 'The configured managed AI model is temporarily unavailable.',
+      },
+      503
     );
   }
+  const { inRate, outRate } = rateCoverage;
 
   const inChars = (body.data.messages as LlmMessage[]).reduce((n, m) => n + m.content.length, 0);
   const estCredits = creditsForLlmUsage(Math.ceil(inChars / 4), 256, inRate, outRate);
@@ -2656,5 +2815,10 @@ async function proxyAi(
   return c.json({
     content: result.content,
     usage: { inTokens: result.inTokens, outTokens: result.outTokens },
+    // Pass the provider's stop reason through so the desktop guard can tell a
+    // length cut-off from a grounding failure. Omitted when the gateway did not
+    // report one — the desktop treats a missing value as "unknown", never as
+    // "stop" (LUM-0143 fix-order item 1).
+    ...(result.finishReason ? { finishReason: result.finishReason } : {}),
   });
 }

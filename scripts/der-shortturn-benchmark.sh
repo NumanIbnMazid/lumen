@@ -7,8 +7,8 @@
 # turns, because pyannote segmentation + short-window embedding lose sub-second
 # runs (and `segmentation.rs` drops any turn < MIN_TURN_SAMPLES = 1.2s). This
 # builds a controlled file of N alternating TURN_S-second turns from two genuinely
-# single-speaker public-domain speeches (A = the committed jfk.wav, B = a cached
-# archive.org inaugural — same sources as der-real-benchmark.sh) so the RTTM is
+# checksum-pinned LibriSpeech readers (the same sources as
+# der-real-benchmark.sh) so the RTTM is
 # EXACT, and scores it through the shippable pyannote-seg + ResNet34-LM pipeline.
 #
 # It is the MEASUREMENT that must move before/after any segmentation change: run it
@@ -17,8 +17,7 @@
 # re-running scripts/der-real-benchmark.sh + scripts/diarization-benchmark.sh to
 # confirm the change did NOT regress normal-turn / clean-cluster accuracy.
 #
-# Requires: ffmpeg, curl, and the ONNX models (~/.lumen/models, present once the
-# desktop app has run). No vendor keys / no billing. Network needed once (cached).
+# Requires: ffmpeg and the ONNX models. No network, vendor keys, or billing.
 #
 # Usage:  scripts/der-shortturn-benchmark.sh [TURN_S] [N_TURNS]
 #   TURN_S  : per-turn length in seconds (default 2.0 — the LUM-0091 regime)
@@ -34,42 +33,27 @@ command -v ffmpeg >/dev/null || { echo "ffmpeg required (brew install ffmpeg)"; 
 TURN_S="${1:-2.0}"
 N_TURNS="${2:-10}"
 
-JFK="$ROOT/spikes/whisper_rs_metal/jfk.wav"
-[ -f "$JFK" ] || { echo "missing $JFK"; exit 1; }
-
-# Speaker B: same cached public-domain single-speaker inaugural as der-real-benchmark.sh.
-B_SRC="${LUMEN_DER_SPEAKER_B:-$HOME/.lumen/eval-cache/speakerB_inaugural.mp3}"
-mkdir -p "$(dirname "$B_SRC")"
-b_valid() { ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 "$1" 2>/dev/null | awk '{exit !($1>60)}'; }
-if ! b_valid "$B_SRC"; then
-  URL="https://archive.org/download/WyomingGovernorMattMeadInauguralAddress/MeadInauguralPodcast.mp3"
-  echo "fetching speaker B (public-domain inaugural) → $B_SRC"
-  ok=""
-  for attempt in 1 2 3; do
-    if curl -fsSL --retry 2 --max-time 180 "$URL" -o "$B_SRC.tmp" && b_valid "$B_SRC.tmp"; then
-      mv "$B_SRC.tmp" "$B_SRC"; ok=1; break
-    fi
-    echo "  attempt $attempt failed (network/throttle); retrying…"; sleep 5
-  done
-  rm -f "$B_SRC.tmp"
-  [ -n "$ok" ] || { echo "ERROR: could not fetch speaker B. Provide one via LUMEN_DER_SPEAKER_B=<single-speaker audio>."; exit 1; }
-fi
+A_SRC="$ROOT/fixtures/audio/librispeech/1089.wav"
+B_SRC="$ROOT/fixtures/audio/librispeech/1188.wav"
+sha256() { if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
+[ "$(sha256 "$A_SRC")" = "91f6e52902fd6448a5ff1516e24c076847a445e041d1a4301f7dbec092b425c5" ] || { echo "speaker A checksum mismatch"; exit 1; }
+[ "$(sha256 "$B_SRC")" = "f515999c50c7681a38ff592cb2378c1450b23ce44a3eb1e8fdfc05f49029f8d8" ] || { echo "speaker B checksum mismatch"; exit 1; }
 
 # Cut N alternating TURN_S-second turns. Each slice is pulled from a DIFFERENT
 # offset of the same single-speaker source, so within a turn there is exactly one
 # speaker (the RTTM is exact) but the acoustic content varies turn to turn (a fair
-# test of re-recognising the same voice across short turns). A-offsets walk jfk
-# (~11s); B-offsets walk the long inaugural.
+# test of re-recognising the same voice across short turns). Offsets wrap
+# within each registered eight-second excerpt.
 : > "$OUT/concat.txt"
 seg_json="["
 t=0.0
-a_off=0.5
-b_off=60
+a_off=0
+b_off=0
 for ((i=0; i<N_TURNS; i++)); do
   if (( i % 2 == 0 )); then
-    spk="A"; src="$JFK"; off="$a_off"; a_off=$(awk -v o="$a_off" -v d="$TURN_S" 'BEGIN{printf "%.2f", o+d}')
+    spk="A"; src="$A_SRC"; off="$a_off"; a_off=$(awk -v o="$a_off" -v d="$TURN_S" 'BEGIN{n=o+d; printf "%.2f", (n+d<=8 ? n : 0)}')
   else
-    spk="B"; src="$B_SRC"; off="$b_off"; b_off=$(awk -v o="$b_off" -v d="$TURN_S" 'BEGIN{printf "%.2f", o+d}')
+    spk="B"; src="$B_SRC"; off="$b_off"; b_off=$(awk -v o="$b_off" -v d="$TURN_S" 'BEGIN{n=o+d; printf "%.2f", (n+d<=8 ? n : 0)}')
   fi
   seg="$OUT/turn_${i}_${spk}.wav"
   ffmpeg -y -ss "$off" -i "$src" -t "$TURN_S" -ac 1 -ar 16000 -c:a pcm_s16le "$seg" 2>/dev/null

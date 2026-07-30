@@ -51,7 +51,7 @@ describe('redactMetadata — value-based redaction (default-deny)', () => {
   });
 
   it('redacts a filesystem path that could embed a username', () => {
-    const out = redactMetadata({ file: '/Users/numan/Workspace/lumen/rec.wav' });
+    const out = redactMetadata({ file: '/Users/alice/Workspace/lumen/rec.wav' });
     expect(out.file).toBe('[redacted]');
   });
 

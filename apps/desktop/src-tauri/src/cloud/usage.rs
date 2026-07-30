@@ -135,7 +135,7 @@ pub fn overlay_entitlement_snapshot(
     let mut ent = entitlement;
     ent.minutes_used += extra_minutes;
     ent.minutes_remaining = (ent.minutes_remaining - extra_minutes).max(0);
-    return ent;
+    ent
 }
 
 fn emit_usage_updated() {
@@ -179,11 +179,9 @@ pub fn read_all_events() -> Vec<UsageEventRow> {
     };
     let reader = BufReader::new(file);
     let mut out = Vec::new();
-    for line in reader.lines() {
-        if let Ok(l) = line {
-            if let Ok(ev) = serde_json::from_str::<UsageEventRow>(&l) {
-                out.push(ev);
-            }
+    for l in reader.lines().map_while(Result::ok) {
+        if let Ok(ev) = serde_json::from_str::<UsageEventRow>(&l) {
+            out.push(ev);
         }
     }
     out

@@ -6,6 +6,7 @@ import {
   evaluateRecapCandidate,
   recapReleaseGate,
 } from './meetingIntelligenceEval.js';
+import { MEETING_INTELLIGENCE_FIXTURES } from './meetingIntelligenceFixtures.js';
 
 const FIXTURE: MeetingIntelligenceFixture = {
   id: 'product-decision-small',
@@ -130,9 +131,51 @@ describe('evaluateRecapCandidate', () => {
     expect(gate.failures).toContain('Consequential claims are missing valid evidence.');
     expect(gate.failures).toContain('A forbidden or contradicted claim was emitted.');
   });
+
+  it('blocks a key timestamp that misreads MM:SS as a decimal number', () => {
+    const result = evaluateRecapCandidate(FIXTURE, {
+      title: 'Desktop redesign release decision',
+      sections: [
+        { title: 'Brief', content: 'The team aligned the release and follow-through.' },
+        {
+          title: 'Decisions',
+          content: '- Ship the desktop redesign in the August release. [00:10-00:18]',
+        },
+        {
+          title: 'Risks & open questions',
+          content: '- Validate contrast in Daybreak at increased text size. [00:52-01:00]',
+        },
+      ],
+      actionItems: ['Mina — complete the accessibility review by Monday. [00:31-00:40]'],
+      keyTimestamps: [{ label: 'Risk discussion', timeS: 100 }],
+    });
+
+    expect(result.findings).toContain(
+      'A key timestamp is empty, non-numeric, or outside the captured meeting.'
+    );
+    expect(recapReleaseGate(result).passed).toBe(false);
+  });
 });
 
 describe('evaluateAssistantCandidate', () => {
+  it('allows a superseded plan when the answer clearly preserves the final state', () => {
+    const fixture = MEETING_INTELLIGENCE_FIXTURES.find(
+      (candidate) => candidate.id === 'decision-reversal'
+    );
+    expect(fixture).toBeDefined();
+    if (!fixture) return;
+
+    const result = evaluateAssistantCandidate(fixture, [
+      {
+        questionId: 'launch-date',
+        answer:
+          'The initial plan was Thursday. [00:05] The final decision moved launch to next Tuesday after the migration check. [01:01]',
+      },
+    ]);
+
+    expect(assistantReleaseGate(result)).toEqual({ passed: true, failures: [] });
+  });
+
   it('rewards sourced answers and honest abstention when the transcript is silent', () => {
     const result = evaluateAssistantCandidate(FIXTURE, [
       {
@@ -154,6 +197,10 @@ describe('evaluateAssistantCandidate', () => {
         abstentionAccuracy: 100,
       },
       findings: [],
+      questionOutcomes: [
+        { questionId: 'release-timing', status: 'correct_supported' },
+        { questionId: 'budget', status: 'correct_abstention' },
+      ],
     });
     expect(assistantReleaseGate(result)).toEqual({ passed: true, failures: [] });
   });
@@ -172,5 +219,35 @@ describe('evaluateAssistantCandidate', () => {
     expect(gate.failures).toContain(
       'Assistant failed to abstain when the meeting could not answer.'
     );
+  });
+
+  it('distinguishes false abstention, verifier rejection, and a missing response', () => {
+    const falseAbstention = evaluateAssistantCandidate(FIXTURE, [
+      { questionId: 'release-timing', answer: 'Not found in this meeting.' },
+      { questionId: 'budget', answer: 'Not found in this meeting.' },
+    ]);
+    expect(falseAbstention.questionOutcomes).toContainEqual({
+      questionId: 'release-timing',
+      status: 'false_abstention',
+    });
+    expect(falseAbstention.findings).toContain(
+      'False abstention for answerable question: release-timing'
+    );
+
+    const verifierFailure = evaluateAssistantCandidate(FIXTURE, [
+      {
+        questionId: 'release-timing',
+        answer:
+          "I couldn't verify that answer against this meeting's transcript, so I didn't show it.",
+      },
+    ]);
+    expect(verifierFailure.questionOutcomes).toEqual([
+      { questionId: 'release-timing', status: 'verification_failed' },
+      { questionId: 'budget', status: 'missing_response' },
+    ]);
+    expect(verifierFailure.findings).toContain(
+      'Assistant verifier rejected an answer: release-timing'
+    );
+    expect(verifierFailure.findings).toContain('Missing assistant response: budget');
   });
 });

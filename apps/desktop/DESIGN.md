@@ -103,10 +103,39 @@ Supporting CSS utilities: `.glass` / `.glass-strong` (Liquid Glass material),
 
 ## 6. Accessibility floor
 
-- Body text ≥ 4.5:1, large/UI/meta text ≥ 3:1, in **all four themes**. `muted`
-  text is the faintest allowed and still clears ~3:1 (see the theme comments).
-- Focus-visible rings on every interactive element (accent color-mix); never
-  `outline: none` without a replacement.
+- Body text ≥ 4.5:1, large text ≥ 3:1, in **all four themes**. "Large" is the
+  WCAG definition and nothing looser: **18.66 px bold (14 pt) or 24 px regular
+  (18 pt)**. 13 px bold is *not* large text — it needs 4.5:1. Do not grant the
+  3:1 allowance to a bold small label; that error shipped once already
+  (LUM-0134, corrected under LUM-0164).
+- **Every ratio in this repo must name its backdrop.** A number without a surface
+  is unfalsifiable, and this section has already shipped one wrong claim for want
+  of that. The four surfaces that matter (see `index.css`):
+  **P** `pulse-shell-bg` = `bg-deep` + auras, *no canvas, no glass* (Pulse
+  window; invariant to `data-glass`); **M** `.app-bg` + `.app-canvas`;
+  **Mg** M + `.glass`; **Ms** M + `.glass-strong`. Also state whether the aura
+  layers are modelled as *all three overlapping* (a pessimistic upper bound — the
+  three gradient centres cannot coincide) or as the *reachable* maximum from the
+  real gradient geometry, and which `--lumen-glass-alpha-mult` (0.35–1.8,
+  default 1.0) was used.
+- `--lumen-text-muted` is **not** an accessible text colour, on any surface, in
+  any theme. Re-measured 2026-07-29 (W42) at `mult=1` against the *reachable*
+  worst backdrop of each surface — midnight / eclipse / daybreak / aurora:
+  P **3.70 / 3.77 / 2.90 / 3.32**, M **3.78 / 3.83 / 3.01 / 3.37**,
+  Mg **3.47 / 3.56 / 3.02 / 3.05**, Ms **3.25 / 3.27 / 3.03 / 2.85**.
+  It never reaches 4.5:1 anywhere — not even over bare `--lumen-bg-deep` with no
+  auras at all (3.74 / 3.66 / 2.98 / 3.44) — and it drops below even 3:1 in
+  **two** themes (daybreak on P, aurora on Ms). Two earlier versions of this line
+  were wrong in opposite directions: the first claimed muted "still clears ~3:1",
+  and its correction said it fails 3:1 "in one theme". Use
+  `--lumen-text-secondary` for anything a user reads.
+- Focus-visible rings on every interactive element; never `outline: none` without
+  a replacement. The ring is `--lumen-accent-from` at full opacity with
+  `outline-offset: 2px`, so it is measured against the *backdrop*, not the
+  control. It clears WCAG 1.4.11 (3:1) on M/Mg/Ms for all 4 themes × 5 accent
+  presets, but **not on P**: daybreak + `ember` measures **2.91:1** and
+  daybreak + `meadow` **3.08:1** in the Pulse window, which has no canvas-fill to
+  lift the backdrop. See `index.css` §focus ring.
 - Glass degrades: `data-glass="off"` and OS reduce-transparency / increase-
   contrast make panels opaque; reduced-motion neutralizes transforms.
 - Touch/click targets and `cursor: pointer` on everything clickable.

@@ -1,8 +1,15 @@
 # LUM-0088 — Live-session + vendor-switching test harness
 
 **Status:** In Progress
-**Area:** desktop-quality
+**Track:** desktop-quality
 **Priority:** P1
+**Owner:** Unassigned
+**Created:** 2026-07-12
+**Updated:** 2026-07-28
+**Issue:** #127
+**Related:** LUM-0089, LUM-0090, LUM-0091;
+`docs/project/design/live-session-test-harness-2026-07-12.md`;
+`docs/project/audits/core-feature-all-vendor-hardening-run-2026-07-26.md`
 
 ## Problem
 
@@ -13,6 +20,40 @@ live needs sign-in + a paid entitlement. So the vendor half of the owner's
 a mic on a subscribed account. The **local** diarization half already runs headless
 (`scripts/diarization-benchmark.sh`); this ticket is the **vendor-STT** half.
 
+## Goals
+
+- Replay exact labelled audio through every implemented compatible live route.
+- Retain comparable transcript accuracy, diarization, finality, latency, and
+  completion evidence.
+- Reproduce relay stalls/reconnects without using a human profile.
+
+## Non-goals
+
+- Bypassing signed entitlements or shipping test-only audio/auth seams.
+- Treating one clean English control as an all-condition quality claim.
+- Adding a realtime adapter for a vendor that the product does not implement.
+
+## User stories
+
+- As a QA engineer, I want deterministic vendor replay so regressions are
+  reproducible rather than microphone-dependent.
+- As a product owner, I want per-vendor evidence before routing or accuracy
+  claims change.
+
+## Scope
+
+### In scope
+
+- Debug-only file-as-microphone and isolated test-profile plumbing.
+- Direct live-protocol probes for Speechmatics, Soniox, and ElevenLabs.
+- Offline WER/finality/latency comparison and relay fault injection.
+
+### Out of scope
+
+- Production entitlement overrides, customer recordings, and vendor master
+  credentials in the desktop.
+- Recap/chat evaluation, which is owned by LUM-0115.
+
 ## Design
 
 Full grounded design (seams, options, cost discipline):
@@ -22,7 +63,7 @@ Full grounded design (seams, options, cost discipline):
    producer for the transcription ring + WAV writer) at real-time pace instead of
    `cpal`. Gate on `cfg!(debug_assertions)` + `LUMEN_TEST_AUDIO_FILE` so it never
    ships. Exercises the real pipeline with the mic swapped for a file. *(Touches
-   `audio/mic.rs`/`mod.rs` — owner's audio lane; land behind the gate, tests green.)*
+   `audio/mic.rs`/`mod.rs` — the capture lane; land behind the gate, tests green.)*
 2. **Run against the local managed API without borrowing a human session** — a
    debug-build-only, process-local `LUMEN_TEST_API_TOKEN` plus
    `LUMEN_TEST_API_USER_ID` may seed a local-dev session. The API maps the
@@ -40,13 +81,31 @@ Full grounded design (seams, options, cost discipline):
    → switch vendor → re-run → compare WER/DER/latency/cost. Add a vendor-STT stage to
    the benchmark. Short clips only (billing).
 
+## Implementation plan
+
+- `apps/desktop/src-tauri/src/audio/{mic.rs,mod.rs}` — debug-only file replay.
+- `apps/api/scripts/live-stt-probe.mjs` — scoped-credential, sample-clock live
+  protocol probes for every implemented adapter.
+- `apps/api/scripts/live-stt-score.mjs` and its test — offline comparable score
+  table, including package-manager wrapper compatibility.
+- `vitest.workspace.ts` — keep API script regressions in the root gate.
+- `scripts/diarization-benchmark.sh` or sibling — native vendor A/B and relay
+  fault lanes.
+- `docs/project/audits/` and fixture registry — retained evidence and exact
+  corpus/provenance boundaries.
+
+## Data model / migrations
+
+None. Test data stays in isolated local directories and report files contain no
+credentials.
+
 ## 🔒 Owner-gated decision
 
 The debug **entitlement override** (design Enabler 2, option 2) bypasses the signed
 `SignedEntitlement` verify — a security-boundary change. Needs owner approval, and
 must be impossible in release. BYOK (option 1) avoids this and is preferred.
 
-## Acceptance
+## Acceptance criteria
 
 - [x] **Enabler 1 — dev-gated file-as-mic source** (commit pending, iter 27). `mic::start_file_stream`
       reads a WAV → mono f32 → `StreamResampler` → `Mixer::push_mic` at real-time pace (10 ms ticks,
@@ -63,12 +122,40 @@ must be impossible in release. BYOK (option 1) avoids this and is preferred.
       The API regression claims a normal trial and verifies a usable
       entitlement; the hook never persists/logs credentials and does not
       compile into release.
-- [x] Both supported vendors exercised live via the managed local API. The
-      labelled desktop replay rendered and persisted transcript + diarization
-      through Speechmatics and the Soniox relay.
+- [x] All implemented live vendors exercised with real credentials on the
+      sample-clock probe. Prior labelled native desktop replays rendered and
+      persisted transcript + diarization through Speechmatics and Soniox; the
+      new Speechmatics/Soniox/ElevenLabs protocol lane verifies partials,
+      stable finals, tail completion, and each vendor's real speaker contract.
+- [x] The documented `pnpm --filter @lumen/api live:score -- ...` wrapper accepts
+      pnpm's separator token and renders the offline comparison report.
+- [x] A licensed exact Bengali control reports both WER and CER with Unicode
+      combining marks preserved, across all three implemented live adapters.
 - [ ] `scripts/diarization-benchmark.sh` (or a sibling) can A/B two vendors on a clip.
 - [ ] **Tier-2 (relay)** repro for LUM-0089/0090: file-as-mic → BYOK Soniox via the relay + a
       reconnect/stall injector (see Scope correction above).
+
+## Verification
+
+- [x] Root API script tests cover probe/scorer parsing and wrapper behavior.
+- [x] Fresh credentialed identical-audio probe completes on all three live
+      adapters without persisting master credentials.
+- [x] Offline score report renders WER/CER and finality/latency values.
+- [ ] Native adverse/multilingual/reconnect/long-session matrix is retained.
+- [ ] Windows/Linux native smoke passes.
+
+## Rollout / migration
+
+No production rollout. All replay/auth seams remain debug-only; normal vendor
+routing is restored after each credentialed run.
+
+## Risks / edge cases
+
+- A clean short source can conceal overlap, accent, tail, reconnect, and
+  long-session failures; release evidence stays slice-specific.
+- ElevenLabs has no vendor realtime diarization, so its speaker result is not
+  directly equivalent to Speechmatics/Soniox.
+- Provider cost and rate limits require short, explicitly selected clips.
 
 ## Scope correction (2026-07-12 iteration 26) — file-as-mic alone does NOT repro LUM-0089
 
@@ -86,6 +173,63 @@ relay reconnect / uplink stall. Split the harness accordingly:
   the measurement surface.
 
 ## Notes / updates
+
+- 2026-07-26 — Registered FLEURS `bn_in` dev row 1530 with owner metadata,
+  CC BY 4.0 provenance, exact selected-row reference, transformation details,
+  and SHA-256 checksums. The all-vendor direct run completed 3/3:
+  Speechmatics WER/CER 0.133/0.030, Soniox 0.067/0.015, and ElevenLabs
+  0.067/0.015. The latter's raw partials invented unsupported content before
+  converging, so final-only scoring is explicitly insufficient; LUM-0123 owns
+  the product-facing stability guard. Native Bengali desktop replay remains
+  open.
+- 2026-07-26 — Fixed multilingual scorer normalization to retain Unicode mark
+  characters (`\p{M}`) and added CER over normalized Unicode code points.
+  Without this, Bengali vowel signs and virama could disappear and distinct
+  words could collapse to a false match.
+- 2026-07-26 — The full Rust gate surfaced two independent harness flakes.
+  Speaker ownership tests mutated the process-global cloud actor while running
+  in parallel; a shared auth/environment guard now restores the prior actor
+  safely. The realtime mixer test compared output only with requested feed
+  ticks even when a loaded scheduler lengthened wall time; it now asserts WAV
+  samples against measured elapsed time. The speaker slice passed five
+  high-parallelism repetitions before the full rerun.
+- 2026-07-26 — Retained all-vendor values and capability boundaries in
+  `docs/project/audits/core-feature-all-vendor-hardening-run-2026-07-26.md`.
+  “All live vendors” means every implemented live adapter: Speechmatics,
+  Soniox, and ElevenLabs. AssemblyAI is exercised separately as the recap/chat
+  gateway; it is not currently a Lumen realtime adapter.
+- 2026-07-26 — Fresh exact-audio all-vendor probe passed Speechmatics,
+  Soniox, and ElevenLabs on the same 20.055 s / 49-word utterance. The follow-up
+  package-script scorer failed before reading the report because pnpm forwards
+  `--` and `parseScoreArgs` did not ignore it; a focused CLI regression and
+  separator handling now keep the advertised wrapper runnable.
+
+- 2026-07-25 — Owner requested an explicit all-vendor re-verification after
+  the Soniox-specific latency audit. The acceptance matrix now covers every
+  implemented live adapter (Speechmatics, Soniox, ElevenLabs) through the
+  normalized event seam and a credentialed labelled file-as-mic run where a
+  usable key/token is present. AssemblyAI is tracked explicitly as recap/batch
+  infrastructure rather than falsely counted as a live-caption adapter.
+
+- 2026-07-25 — Added `apps/api/scripts/live-stt-probe.mjs`
+  (`pnpm --filter @lumen/api live:probe`). It mints scoped credentials, validates
+  PCM16 mono 16 kHz WAVs, replays on an absolute sample clock, records raw
+  partial/final/completion timing, and supports explicit chunk/stop lanes. WER
+  is accepted only from a caller-asserted exact selected-waveform reference;
+  the clipped reader fixture is deliberately not scored against full source
+  sentences. Credentialed same-audio results passed all three live adapters:
+  the complete 20.055 s LibriSpeech utterance scored Speechmatics 0.00% WER,
+  Soniox 4.08%, and ElevenLabs 0.00%; the separate 24 s three-reader lane
+  returned exactly three vendor labels from Speechmatics and Soniox and none
+  from ElevenLabs, matching its no-realtime-diarization contract. Remaining
+  work is the native scripted A/B wrapper, repetitions/fault injection, and the
+  frozen multi-meeting acceptance suite.
+
+- 2026-07-25 — Hardened the ElevenLabs normalization seam for the no-vendor-
+  diarization case. A timestamped commit spanning several people is split at
+  local acoustic-speaker changes before persistence; otherwise a single
+  max-overlap lookup could assign the full commit to one person. Focused tests
+  cover a two-speaker commit and exact word/timestamp boundaries.
 
 - 2026-07-17 — A debug-harness teardown regression left the complete
   `LUMEN_TEST_*` replay tuple in `~/.lumen/.env`. The normal desktop then
@@ -167,3 +311,80 @@ relay reconnect / uplink stall. Split the harness accordingly:
   are recorded in `docs/project/testing/live-transcription-verification-2026-07-17.md`.
   Remaining harness work is a scripted A/B scorer, long-stall/reconnect injector,
   multilingual native rerun, and Windows/Linux native smoke.
+
+- 2026-07-26 — **Reconnect injector landed** (`transcription/reconnect_injector.rs`): in-process
+  loopback mock Soniox WSS (abrupt mid-stream socket kill, then a second serving connection that
+  acks the `<fin>` finalize) + loopback mock `/session/token`, driving the REAL
+  `stream_with_reconnect` under a Tauri mock runtime (soniox chain genericized over `Runtime`;
+  a `cfg(test)`-only loopback allowance in the WSS pin — absent from shipping builds). Asserts:
+  one drop ⇒ exactly one re-grant ⇒ second connection authenticates with the re-minted token ⇒
+  captions resume ⇒ clean stop. Runs in 0.7 s in the normal suite — the long-stall/reconnect
+  class is no longer invisible to CI. Closes LUM-0121's socket-drop AC. Remaining here:
+  scripted A/B scorer, multilingual native rerun, Windows/Linux native smoke.
+- 2026-07-26 — **Scripted A/B scorer landed** (`apps/api/scripts/live-stt-score.mjs`,
+  `npm run live:score -- <report.json>…`): purely offline — consumes `live:probe --out` report
+  JSONs (any mix of vendors/runs) and emits a side-by-side WER + first-partial/first-final/
+  completion + lag-p50/p90 table with independent accuracy/latency verdict lines; failed runs
+  never win a verdict. 5 tests; exercised end-to-end on sample reports. Credentialed probe runs
+  remain owner-triggered. Remaining here (machine/owner-gated): multilingual native rerun,
+  Windows/Linux native smoke.
+- 2026-07-26 — The probe ledger now retains Speechmatics and Soniox speaker
+  labels on final events. This is diagnostic evidence only: labels remain
+  session-local and are never treated as a cross-session person identity.
+  The 180-second Soniox speaker-correlation run captured the complete target
+  region and four provider labels, then reproduced the already-tracked
+  `request_timeout` completion failure under LUM-0090.
+- 2026-07-26 — Fresh Postgres-backed native replay also found a harness
+  preflight gap. The legacy `tok-pro` static principal reaches
+  `/trial/claim` as non-UUID `pro_user` and fails with a Postgres UUID error;
+  a syntactically valid but nonexistent configured replay UUID fails the
+  `auth.users` foreign key. The dedicated `tok-live-test` succeeds when mapped
+  to the existing UUID-backed test user documented by this ticket. Add an API
+  readiness preflight that validates user existence and entitlement before
+  opening the desktop so these setup defects fail explicitly rather than as
+  an internal 500.
+- 2026-07-26 — Added two reproducible adverse mutations of the exact 49-word
+  LibriSpeech control and ran both through every implemented live adapter. The
+  mild band-limit/echo/pink-noise slice remained 0.000 WER/CER on all three.
+  The severe low-SNR/echo/two-dropout slice completed on all three but failed
+  accuracy: Speechmatics 0.469/0.373 WER/CER, Soniox 0.286/0.219, and
+  ElevenLabs 0.408/0.288. Soniox was least inaccurate but rewrote partials 13
+  times, retracted up to 36 normalized characters, and retained about 6.6 s
+  p95 final lag. It also emitted two provider speaker labels for this
+  one-reader truth; Speechmatics emitted one and ElevenLabs provides none.
+  Provider labels remain ephemeral diagnostic/session evidence, so this is not
+  a claim that the local-first product persisted two people. This is
+  direct-protocol evidence only; native product-path adverse UI/persistence,
+  overlap, natural-noise, and long-session lanes remain.
+  Exact transforms, hashes, and result boundaries are registered in
+  `docs/project/testing/labelled-audio-fixture-registry.md`.
+- 2026-07-26 — Completed the same severe fixture through the native macOS
+  product path for every implemented live adapter, each with managed routing
+  and a fresh isolated data root. Terminal transcript WER/CER was Soniox
+  0.327/0.197, Speechmatics 0.592/0.464, and ElevenLabs 0.347/0.313. All three
+  end-user session headers converged to one speaker for the one-reader truth.
+  Soniox safely produced empty recap sections/actions and Assistant abstained
+  on a missing decision/owner. Speechmatics exposed the raw-cluster recap-title
+  defect fixed under LUM-0129. ElevenLabs exposed the remaining multi-party
+  title framing, also fixed and re-run under LUM-0129; its final recap was
+  structurally grounded but repeated labelled ASR errors, now tracked by
+  LUM-0130. Native adverse UI/persistence is therefore no longer an untested
+  lane. Remaining here: natural noise/RIR, overlap, code-switch, long-session,
+  and Windows/Linux native coverage.
+- 2026-07-28 — The 22:25 native TS3004a Soniox leg exposed a harness
+  observability gap: after the debug file source exhausts, its thread silently
+  parks while the mixer continues writing silence to the session WAV. The WAV
+  duration therefore keeps growing and cannot prove source exhaustion. For this
+  run, Stop was scheduled from the timestamp of the
+  `DEV file-as-mic: streaming` line plus the source duration, then delayed 15 s
+  for provider/acoustic drain. Add an explicit debug-only
+  `file-source-exhausted` event/log (with source frames and mixer clock) so
+  future native gates do not depend on wall-clock arithmetic.
+- 2026-07-28 — Tightened the macOS launch preflight after a Speechmatics setup
+  attempt backgrounded the bundle in a short-lived shell. That process exited
+  silently; the accessibility controller then opened an unisolated instance
+  through Launch Services. No score from that run was accepted. Native replay instructions
+  now require a persistent foreground PTY/session plus `lsof` proof that the
+  running PID has the intended fresh temporary `lumen.db` open before onboarding
+  or Start. Startup logs must explicitly confirm debug replay isolation and
+  cloud-library sync disabled.

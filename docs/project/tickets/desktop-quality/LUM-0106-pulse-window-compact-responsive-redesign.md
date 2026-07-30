@@ -6,6 +6,7 @@
 **Owner:** Unassigned
 **Created:** 2026-07-14
 **Updated:** 2026-07-14
+**Issue:** #139
 **Related:** LUM-0034, LUM-0042, LUM-0098
 
 ## Problem

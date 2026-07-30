@@ -108,6 +108,41 @@ function OptionSection({
   );
 }
 
+/**
+ * Single, persistent, coarse live region for correction OUTCOMES only (WCAG
+ * 4.1.3) — never per-row/streaming content (W28 P4). `SpeakerQuickPicker`
+ * unmounts itself in the same tick a correction succeeds, so this node is
+ * deliberately NOT rendered inside the popover's own JSX: if the live region
+ * left the DOM together with the content change, assistive tech would have no
+ * chance to observe the mutation before it left the accessibility tree.
+ * Appended once, directly to `document.body` (the popover's own portal
+ * target), and reused across opens rather than recreated each time.
+ */
+export const SPEAKER_PICKER_ANNOUNCER_ID = 'lumen-speaker-picker-live-region';
+
+/**
+ * Exported for direct unit testing. Call ONLY on a completed state
+ * transition (a landed correction) — never from render, and never wired to
+ * per-row or partial-transcript content.
+ */
+export function announceSpeakerCorrectionOutcome(message: string): void {
+  if (typeof document === 'undefined') return;
+  let node = document.getElementById(SPEAKER_PICKER_ANNOUNCER_ID);
+  if (!(node instanceof HTMLElement)) {
+    node = document.createElement('output');
+    node.id = SPEAKER_PICKER_ANNOUNCER_ID;
+    node.setAttribute('aria-live', 'polite');
+    node.setAttribute('aria-atomic', 'true');
+    node.className = 'sr-only';
+    document.body.appendChild(node);
+  }
+  // Clear-then-set: two corrections in a row can land the identical message,
+  // and a single write of an unchanged string does not reliably re-announce
+  // on every screen reader. Clearing first forces a genuine mutation both times.
+  node.textContent = '';
+  node.textContent = message;
+}
+
 /** Compact picker — type a name or pick from a scrollable list. */
 export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
   const { scope, meetingId, anchorRect, speakers, voiceLibraryProfiles, onClose } = props;
@@ -125,6 +160,16 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
   // merges the two voice identities server-side. Hold the colliding name here to
   // show a confirm ("merge with existing X?") instead of doing it silently.
   const [mergeConfirm, setMergeConfirm] = useState<string | null>(null);
+  // WCAG 2.4.3 — closing previously dumped focus at <body> every time, so a
+  // keyboard/screen-reader user lost their place in a long transcript on
+  // every correction. Capture whatever had focus at the moment we were
+  // triggered — during THIS component's first render, before the layout
+  // effect below moves focus into our own input — and hand it back on unmount.
+  const triggerRef = useRef<HTMLElement | null>(
+    typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null
+  );
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -133,6 +178,26 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
   }, [onClose]);
+
+  // Restore focus on unmount — the ONLY way this popover ever leaves the
+  // screen (no internal open/close toggle: the parent stops rendering us on
+  // `onClose`). Guarded the same way as `SummaryTemplateManagerModal`'s
+  // equivalent restore effect: skip a trigger that's been removed from under
+  // us (e.g. a virtualized transcript row scrolled out) rather than focusing
+  // a detached node or guessing at a fallback we have no cross-consumer
+  // contract for.
+  useEffect(() => {
+    return () => {
+      const trigger = triggerRef.current;
+      if (
+        trigger?.isConnected &&
+        trigger !== document.body &&
+        trigger !== document.documentElement
+      ) {
+        trigger.focus({ preventScroll: true });
+      }
+    };
+  }, []);
 
   useLayoutEffect(() => {
     inputRef.current?.focus();
@@ -202,6 +267,13 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
       if (ok) {
         setDraft('');
         if (props.scope === 'cluster') props.onAssigned?.();
+        // WCAG 4.1.3 — errors already surface (the SC2 merge-confirm banner
+        // below is `role="alert"`; thrown/IPC failures reach
+        // `globalErrorHandlers`'s alertdialog). Success had no signal at all,
+        // so a screen-reader user could not tell a landed correction from a
+        // no-op. One coarse, state-transition announcement — never per-row
+        // (W28 P4).
+        announceSpeakerCorrectionOutcome('Speaker corrected.');
         onClose();
       }
     },
@@ -298,7 +370,15 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
         aria-label={menuLabel}
         className="lumen-popover-panel lumen-speaker-quick-picker fixed z-[201] w-[min(16rem,calc(100vw-1rem))] overflow-hidden rounded-xl"
         onClick={(e) => e.stopPropagation()}
-        onKeyDown={(e) => e.stopPropagation()}
+        onKeyDown={(e) => {
+          // Escape must keep bubbling to the document-level listener above
+          // (WCAG 2.1.2 — No Keyboard Trap): the panel is portaled but focus
+          // lives inside it the whole time (mount-time focus above), so
+          // Escape always originates here. Every OTHER key stays scoped to
+          // the panel exactly as before.
+          if (e.key === 'Escape') return;
+          e.stopPropagation();
+        }}
       >
         <p className="lumen-speaker-quick-picker-label">{menuLabel}</p>
         <div className="px-2.5 pb-2">

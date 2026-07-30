@@ -1,0 +1,97 @@
+{
+  "_provenance": "Fully synthetic fixture authored for deterministic display-path coverage. It is not derived from any recording, transcript, user, or meeting.",
+  "meetings": [
+    {
+      "key": "synthetic-two-speaker",
+      "expectedSpeakerCount": 2,
+      "speakers": [
+        {
+          "id": "synthetic-known-a",
+          "label": "A1",
+          "name": "Avery",
+          "match_source": "manual",
+          "created_at": 1000
+        },
+        {
+          "id": "synthetic-known-b",
+          "label": "A2",
+          "name": null,
+          "match_source": "unknown",
+          "created_at": 2000
+        },
+        {
+          "id": "synthetic-provisional-c",
+          "label": "A3",
+          "name": null,
+          "match_source": "provisional",
+          "created_at": 3000
+        },
+        {
+          "id": "synthetic-provisional-d",
+          "label": "A4",
+          "name": null,
+          "match_source": "provisional",
+          "created_at": 4000
+        }
+      ],
+      "segments": [
+        {
+          "id": "synthetic-segment-1",
+          "start_ms": 0,
+          "end_ms": 400,
+          "text": "Opening context",
+          "speaker_id": "synthetic-known-a"
+        },
+        {
+          "id": "synthetic-segment-2",
+          "start_ms": 400,
+          "end_ms": 800,
+          "text": "continues.",
+          "speaker_id": "synthetic-known-a"
+        },
+        {
+          "id": "synthetic-segment-3",
+          "start_ms": 900,
+          "end_ms": 1200,
+          "text": "Okay.",
+          "speaker_id": null
+        },
+        {
+          "id": "synthetic-segment-4",
+          "start_ms": 1300,
+          "end_ms": 1600,
+          "text": "Maybe.",
+          "speaker_id": "synthetic-provisional-c"
+        },
+        {
+          "id": "synthetic-segment-5",
+          "start_ms": 1700,
+          "end_ms": 2100,
+          "text": "A response.",
+          "speaker_id": "synthetic-known-b"
+        },
+        {
+          "id": "synthetic-segment-6",
+          "start_ms": 2200,
+          "end_ms": 2500,
+          "text": "Right.",
+          "speaker_id": null
+        },
+        {
+          "id": "synthetic-segment-7",
+          "start_ms": 2600,
+          "end_ms": 2900,
+          "text": "Noted.",
+          "speaker_id": "synthetic-provisional-d"
+        },
+        {
+          "id": "synthetic-segment-8",
+          "start_ms": 3000,
+          "end_ms": 3400,
+          "text": "Closing.",
+          "speaker_id": "synthetic-known-a"
+        }
+      ]
+    }
+  ]
+}

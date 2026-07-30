@@ -5,6 +5,7 @@
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-09
+**Issue:** #102
 **Related:** LUM-0061 (vendor routing + live backends — this completes its managed/server half), LUM-0043 (vendor abstraction). Touches `apps/api`, `apps/dashboard`, `packages/shared-contracts`, `apps/desktop/src-tauri/src/cloud` + `src/ipc/transcription.rs`.
 
 ## Problem
@@ -79,3 +80,41 @@ The desktop + contract halves of (2) are DONE (see LUM-0061 / below). What remai
   `rt_standard` channel in the active Postgres catalog. Treat per-vendor attribution as incomplete:
   align the canonical SKU/channel, seed it idempotently, and add an ingest integration test using the
   exact desktop usage event before closing this ticket.
+- 2026-07-25 — Soniox provisioning moved from `server-proxy` to `temp-token`.
+  The provider now documents a scoped temporary-key API and identifies direct
+  streaming as its lowest-latency architecture. `/session/token` mints a
+  single-use, 60-second `transcribe_websocket` key with the Lumen session id
+  bound for usage attribution; the native desktop Soniox streamer consumes the
+  direct grant and signed endpoint policy. The master key stays server-only.
+  The existing relay remains a tested fallback with a 3-second hidden-wire cap
+  and 60-second lossless PCM queue. This amends, rather than deletes, the
+  original relay threat model and rollback path. Owner live verification of the
+  direct managed grant remains open under LUM-0090.
+- 2026-07-25 — Corrected the direct-grant contract across all three live
+  vendors. `/session/token` now checks the selected vendor's own configured key
+  instead of unconditionally requiring Speechmatics, ElevenLabs provisioning
+  includes timestamp events, and the desktop consumes the grant's `wssUrl`.
+  Before a temporary token is attached, the URL is pinned to the selected
+  Speechmatics, Soniox, or ElevenLabs host; redirect/mismatched-host tests fail
+  closed. Credentialed paced probes completed successfully for all three
+  providers.
+- 2026-07-28 — A real v61 Speechmatics → v62 ElevenLabs live-route preview
+  returned HTTP 200 but falsely required the replaced vendor's
+  `batch_enhanced` and `batch_standard` SKUs for the `stt.live` change. It
+  consequently reported `rateCardsResolved: false`, put the test plan below
+  target and required pricing verification even though both vendors have
+  seeded `rt_standard` / `rt_enhanced` cards. Source inspection confirms the
+  preview defaults to **all** SKUs owned by `fromVendorId`, without filtering
+  them by the changed capability. The API correctly accepted and persisted the
+  otherwise valid route, but the operator preview is not decision-grade. Add a
+  failing `stt.live` regression, map capabilities to their canonical SKU
+  families, and preserve explicit `requiredSkusByCapability` overrides before
+  trusting routing-cost comparisons.
+- 2026-07-28 — The active isolated managed ElevenLabs desktop leg retains the
+  security boundary. `config.json` contains the legacy provider-key field names
+  for compatibility, but Speechmatics, Soniox, ElevenLabs, AssemblyAI and
+  Hugging Face values are all empty. A content-free marker scan of
+  `config.json`, `cloud_platform_cache.json` and the live SQLite database found
+  zero bearer/test-token, key-header, single-use-token or common secret-prefix
+  markers. Re-run after terminal persistence, but no managed vendor master key
+  has reached disk so far.

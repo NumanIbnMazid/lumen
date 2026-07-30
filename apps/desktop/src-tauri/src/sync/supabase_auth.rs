@@ -123,6 +123,7 @@ impl OauthLoopbackFileLock {
             }
             let f = OpenOptions::new()
                 .create(true)
+                .truncate(false)
                 .read(true)
                 .write(true)
                 .open(&path)
@@ -156,7 +157,7 @@ impl OauthLoopbackFileLock {
 
 impl Drop for OauthLoopbackFileLock {
     fn drop(&mut self) {
-        let _ = self.0.unlock();
+        let _ = fs4::fs_std::FileExt::unlock(&self.0);
     }
 }
 
@@ -310,7 +311,7 @@ fn debug_replay_requested() -> bool {
 pub fn isolated_debug_replay_active() -> bool {
     #[cfg(debug_assertions)]
     {
-        return debug_replay_requested();
+        debug_replay_requested()
     }
     #[cfg(not(debug_assertions))]
     {

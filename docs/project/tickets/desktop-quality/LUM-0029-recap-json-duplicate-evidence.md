@@ -6,6 +6,7 @@
 **Owner:** Unassigned  
 **Created:** 2026-07-04  
 **Updated:** 2026-07-04  
+**Issue:** #69
 **Related:** [LUM-0018](./LUM-0018-transcription-quality-and-latency.md), [summary template audit](../../../audits/summary-template-feature-audit-2026-05-17.md)
 
 ## Problem

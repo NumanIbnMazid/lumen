@@ -5,6 +5,7 @@
 **Priority:** P1
 **Owner:** Unassigned
 **Created:** 2026-07-13
+**Issue:** #218
 **Related:** LUM-0091 (turn-boundary latency), LUM-0056/0068 (DER + segmentation), LUM-0098 (`__lumenLiveSim`),
 LUM-0088/0090 (live vendor harness — owner-gated), `NEEDS_OWNER.md`
 
@@ -14,18 +15,12 @@ LUM-0088/0090 (live vendor harness — owner-gated), `NEEDS_OWNER.md`
 > configs from the dashboard and re-run; find flaws / gaps / improvements / optimizations; document + update
 > tickets; continue until PERFECT. Tool changes allowed.
 
-## Native dashboard → desktop A/B (2026-07-14)
+## Native dashboard → desktop A/B
 
-The real Record/Stop flow was exercised with public, expert-labelled VoxConverse audio streamed as
-the desktop microphone at realtime pace. Dashboard vendor routing was changed from Soniox v16 to
-Speechmatics v17 and the identical 4-speaker `cqfmj.wav` was replayed, then the original Soniox
-route was restored as v18 because one stress clip is not enough evidence for a production switch.
-Soniox committed 40 coarse
-rows (mean/max commit delay 4.15/5.39 s); Speechmatics committed 225 word rows (2.73/4.17 s). Both
-settled at **2/4 speakers**, missing two brief interjection identities. The smaller `fuzfh.wav`
-(English + Spanish, 3 speakers) initially reproduced 5/3 phantom speakers and now settles at the
-correct **3/3** after rolling local acoustic backfill. Full evidence and remaining count-recall work
-are tracked in LUM-0090 and LUM-0103. This is meaningful progress, not a perfection claim.
+The earlier A/B measurements are withdrawn because their audio provenance was
+not authoritative and reproducible. Dashboard routing behavior remains covered
+by deterministic configuration tests; live provider A/B acceptance must be
+rerun with registered AMI and multilingual fixtures.
 
 The dashboard-to-desktop Speechmatics mode path was also re-audited after the owner observed
 “enhanced” jobs despite a signed `standard` setting. The local cache and runtime selection are
@@ -43,7 +38,7 @@ now attaches only a temporally contiguous orphan to its resolved neighbour and
 preserves ambiguity between different speakers. The dashboard route was restored
 to Speechmatics primary / Soniox fallback at policy v35.
 
-Final rebuilt acceptance session `5bac26fa-9239-4f65-b5f2-1391b8f6e2c7`
+Final rebuilt acceptance session `<isolated-run-id>`
 repeated the Speechmatics path after the stop-tail review fix: the live Pulse
 showed exactly three stable Speaker 1/2/3 turns, and persistence contained 42
 word finals, **3/3 speakers, zero unresolved**, with 2.67/4.11 s mean/max final
@@ -190,7 +185,7 @@ arrival. No `invalid_model` or `invalid_config` response was logged.
 ## BLOCKED — needs the owner (mirror in NEEDS_OWNER.md)
 - **B1 — real live session:** clicking the actual desktop record button with real mic/system audio + real
   Soniox/Speechmatics streaming, and switching vendors via a live dashboard round-trip, cannot run headless
-  here — needs the owner's machine + vendor credentials in the dev stack (LUM-0088/0090). This gates the
+  here — needs the isolated desktop QA stack plus vendor credentials (LUM-0088/0090). This gates the
   bulk of "live testing + latency + vendor-switch + correction-learning end-to-end."
 - **B2 — concurrent session on the shared tree:** another lane is actively editing this working tree
   (`turso.rs`, `status-board.md`, `LUM-0100.md` seen uncommitted; a `reviveIntervalMinutes:30` watchdog is
@@ -198,9 +193,9 @@ arrival. No `invalid_model` or `invalid_config` response was logged.
   safe, but the owner should confirm intended parallel-lane setup (ideally isolated git worktrees) to avoid
   the past interleaved-commit incident.
 
-## Real-DER audio sources (research, iter 40+)
-- **English:** VoxConverse (CC BY, RTTM, no login, curl-able zips) — real conversational DER. AMI via HF
-  `diarizers-community/ami`. CALLHOME CH109 (free RTTM refs; LDC audio).
+## Real-DER audio sources
+- **English:** AMI from the authoritative corpus endpoints (CC BY 4.0);
+  CALLHOME only when licensed audio is available.
 - **Bengali:** Kaggle *DL-Sprint-4.0 Bengali Speaker Diarization* (free login; manual speaker-turn CSVs — the
   only real Bangla diarization ground truth). Fully-open fallback: concatenate distinct-speaker clips from
   **OpenSLR SLR53** or **Common Voice Bengali** into exact-boundary files (same method as the English
@@ -210,8 +205,8 @@ arrival. No `invalid_model` or `invalid_config` response was logged.
 1. Live-UI QA sweep via `__lumenLiveSim` (Pulse/record/transcript/recap + rename/assign/learn) → catalogue
    gaps here; fix the clearest per iteration (own-lane files only). Extend the mock to support the
    rename/assign/correction IPC first (stateful, like the settings mock).
-2. Build VoxConverse + Bengali-concatenation DER harnesses when an env with the bandwidth/login is available
-   (or the owner runs them); measure per-language latency + accuracy.
+2. Build Bengali-concatenation DER harnesses from registered sources; measure
+   per-language latency and accuracy.
 3. G2 finalized-row heal UX (verify surface first).
 4. Vendor/config-switch logic review (dashboard→entitlement→engine) — logic paths are testable; the live
    round-trip is B1.

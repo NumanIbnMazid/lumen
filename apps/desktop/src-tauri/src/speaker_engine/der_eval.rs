@@ -362,8 +362,8 @@ fn segments_vad(pcm16k: &[f32]) -> Vec<(usize, usize)> {
     let mut in_speech = false;
     let mut seg_start = 0usize;
     let mut sil_run = 0usize;
-    for f in 0..nframes {
-        let voiced = rms[f] >= floor;
+    for (f, &frame_rms) in rms.iter().enumerate().take(nframes) {
+        let voiced = frame_rms >= floor;
         if voiced {
             if !in_speech {
                 in_speech = true;
@@ -574,9 +574,8 @@ fn cluster_assign_then_merge(
 // (μ,σ) are the top-N cohort-cosine mean/std of x and of the centroid c.
 // ---------------------------------------------------------------------------
 
-/// Build an imposter cohort: pooled VAD-turn embeddings sampled across several
-/// recordings (diverse real speakers). Production would bundle a fixed cohort;
-/// here we sample the owner's own corpus.
+/// Build an impostor cohort from registered public-labelled recordings.
+/// Production would bundle a fixed, versioned cohort.
 fn build_cohort(
     embedder: &SpeakerEmbedder,
     dir: &Path,
@@ -751,6 +750,10 @@ fn unsure_band_fraction(pairwise: &[f32]) -> f32 {
 // Per-file evaluation
 // ---------------------------------------------------------------------------
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the offline evaluator keeps its independent model and scoring knobs explicit"
+)]
 fn evaluate_file(
     embedder: &SpeakerEmbedder,
     path: &Path,
@@ -1205,6 +1208,227 @@ struct RefSeg {
     speaker: String,
 }
 
+/// Zero-collar, overlap-aware diarization error components. Durations are
+/// speaker-seconds, so simultaneous reference speakers contribute separately
+/// to the denominator and missed-speech term.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TimeWeightedDer {
+    der: f64,
+    reference_speaker_seconds: f64,
+    missed_speech_seconds: f64,
+    false_alarm_seconds: f64,
+    confusion_seconds: f64,
+}
+
+/// Optimal one-to-one row→column assignment for a non-negative overlap matrix.
+/// This is the square-padded Hungarian algorithm; rows/columns that exist only
+/// for padding are discarded from the returned mapping.
+fn max_weight_assignment(weights: &[Vec<f64>], column_count: usize) -> Vec<Option<usize>> {
+    let row_count = weights.len();
+    let n = row_count.max(column_count);
+    if n == 0 {
+        return Vec::new();
+    }
+    let max_weight = weights
+        .iter()
+        .flat_map(|row| row.iter())
+        .copied()
+        .fold(0.0_f64, f64::max);
+    let cost = |row: usize, col: usize| -> f64 {
+        max_weight
+            - weights
+                .get(row)
+                .and_then(|values| values.get(col))
+                .copied()
+                .unwrap_or(0.0)
+    };
+
+    // 1-indexed implementation of the shortest augmenting-path form.
+    let mut u = vec![0.0_f64; n + 1];
+    let mut v = vec![0.0_f64; n + 1];
+    let mut p = vec![0_usize; n + 1];
+    let mut way = vec![0_usize; n + 1];
+    for row in 1..=n {
+        p[0] = row;
+        let mut column = 0_usize;
+        let mut minv = vec![f64::INFINITY; n + 1];
+        let mut used = vec![false; n + 1];
+        loop {
+            used[column] = true;
+            let current_row = p[column];
+            let mut delta = f64::INFINITY;
+            let mut next_column = 0_usize;
+            for candidate in 1..=n {
+                if used[candidate] {
+                    continue;
+                }
+                let reduced = cost(current_row - 1, candidate - 1) - u[current_row] - v[candidate];
+                if reduced < minv[candidate] {
+                    minv[candidate] = reduced;
+                    way[candidate] = column;
+                }
+                if minv[candidate] < delta {
+                    delta = minv[candidate];
+                    next_column = candidate;
+                }
+            }
+            for candidate in 0..=n {
+                if used[candidate] {
+                    u[p[candidate]] += delta;
+                    v[candidate] -= delta;
+                } else {
+                    minv[candidate] -= delta;
+                }
+            }
+            column = next_column;
+            if p[column] == 0 {
+                break;
+            }
+        }
+        loop {
+            let previous = way[column];
+            p[column] = p[previous];
+            column = previous;
+            if column == 0 {
+                break;
+            }
+        }
+    }
+
+    let mut assignment = vec![None; row_count];
+    for (column, &row) in p.iter().enumerate().take(n + 1).skip(1) {
+        if row > 0 && row <= row_count && column <= column_count {
+            assignment[row - 1] = Some(column - 1);
+        }
+    }
+    assignment
+}
+
+/// Standard time-weighted DER:
+///
+/// `(missed speaker time + false-alarm speaker time + confusion) /
+///  reference speaker time`.
+///
+/// It scores every reference/hypothesis boundary, includes overlap, applies no
+/// collar, and chooses the global one-to-one speaker mapping that maximizes
+/// co-active duration. Unlike the historical B-cubed turn score below, a
+/// reference speaker omitted by segmentation remains in the denominator.
+fn time_weighted_der(reference: &[RefSeg], hypothesis: &[RefSeg]) -> TimeWeightedDer {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let valid = |seg: &&RefSeg| {
+        seg.start.is_finite()
+            && seg.end.is_finite()
+            && seg.end > seg.start
+            && !seg.speaker.is_empty()
+    };
+    let reference: Vec<&RefSeg> = reference.iter().filter(valid).collect();
+    let hypothesis: Vec<&RefSeg> = hypothesis.iter().filter(valid).collect();
+    let reference_speakers: Vec<&str> = reference
+        .iter()
+        .map(|seg| seg.speaker.as_str())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let hypothesis_speakers: Vec<&str> = hypothesis
+        .iter()
+        .map(|seg| seg.speaker.as_str())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let reference_ids: BTreeMap<&str, usize> = reference_speakers
+        .iter()
+        .enumerate()
+        .map(|(index, speaker)| (*speaker, index))
+        .collect();
+    let hypothesis_ids: BTreeMap<&str, usize> = hypothesis_speakers
+        .iter()
+        .enumerate()
+        .map(|(index, speaker)| (*speaker, index))
+        .collect();
+
+    let mut boundaries: Vec<f64> = reference
+        .iter()
+        .chain(hypothesis.iter())
+        .flat_map(|seg| [seg.start, seg.end])
+        .collect();
+    boundaries.sort_by(f64::total_cmp);
+    boundaries.dedup();
+
+    let active_ids = |segments: &[&RefSeg], time: f64, ids: &BTreeMap<&str, usize>| {
+        segments
+            .iter()
+            .filter(|seg| time >= seg.start && time < seg.end)
+            .filter_map(|seg| ids.get(seg.speaker.as_str()).copied())
+            .collect::<BTreeSet<_>>()
+    };
+
+    let mut overlap = vec![vec![0.0_f64; hypothesis_speakers.len()]; reference_speakers.len()];
+    for window in boundaries.windows(2) {
+        let start = window[0];
+        let end = window[1];
+        let duration = end - start;
+        if duration <= 0.0 {
+            continue;
+        }
+        let midpoint = start + duration / 2.0;
+        let active_ref = active_ids(&reference, midpoint, &reference_ids);
+        let active_hyp = active_ids(&hypothesis, midpoint, &hypothesis_ids);
+        for &reference_id in &active_ref {
+            for &hypothesis_id in &active_hyp {
+                overlap[reference_id][hypothesis_id] += duration;
+            }
+        }
+    }
+    let mapping = max_weight_assignment(&overlap, hypothesis_speakers.len());
+
+    let (mut reference_time, mut missed, mut false_alarm, mut confusion) =
+        (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    for window in boundaries.windows(2) {
+        let start = window[0];
+        let end = window[1];
+        let duration = end - start;
+        if duration <= 0.0 {
+            continue;
+        }
+        let midpoint = start + duration / 2.0;
+        let active_ref = active_ids(&reference, midpoint, &reference_ids);
+        let active_hyp = active_ids(&hypothesis, midpoint, &hypothesis_ids);
+        let reference_count = active_ref.len();
+        let hypothesis_count = active_hyp.len();
+        let correct = active_ref
+            .iter()
+            .filter(|&&reference_id| {
+                mapping[reference_id]
+                    .is_some_and(|hypothesis_id| active_hyp.contains(&hypothesis_id))
+            })
+            .count();
+        reference_time += reference_count as f64 * duration;
+        missed += reference_count.saturating_sub(hypothesis_count) as f64 * duration;
+        false_alarm += hypothesis_count.saturating_sub(reference_count) as f64 * duration;
+        confusion += reference_count
+            .min(hypothesis_count)
+            .saturating_sub(correct) as f64
+            * duration;
+    }
+
+    let errors = missed + false_alarm + confusion;
+    let der = if reference_time > 0.0 {
+        errors / reference_time
+    } else if errors == 0.0 {
+        0.0
+    } else {
+        f64::INFINITY
+    };
+    TimeWeightedDer {
+        der,
+        reference_speaker_seconds: reference_time,
+        missed_speech_seconds: missed,
+        false_alarm_seconds: false_alarm,
+        confusion_seconds: confusion,
+    }
+}
+
 /// B-cubed precision/recall/F1 between our cluster ids `ours` and reference
 /// labels `refs` (same length, element-aligned). The standard diarization-
 /// friendly clustering metric: F1 near 1 = same-speaker segments share a
@@ -1378,15 +1602,15 @@ fn evaluate_pipeline_der(
     embed: &dyn Fn(&[f32]) -> Option<Vec<f32>>,
     pcm: &[f32],
     ref_segs: &[RefSeg],
-) {
+) -> Option<PipelineSweepBest> {
     let turns = match segmenter.speaker_turns(pcm) {
         Ok(t) => t,
         Err(e) => {
             println!("  [{label}] SKIP — segmentation failed: {e}");
-            return;
+            return None;
         }
     };
-    evaluate_pipeline_der_with_turns(label, turns, embed, pcm, ref_segs);
+    evaluate_pipeline_der_with_turns(label, turns, embed, pcm, ref_segs)
 }
 
 fn evaluate_pipeline_der_with_turns(
@@ -1395,11 +1619,17 @@ fn evaluate_pipeline_der_with_turns(
     embed: &dyn Fn(&[f32]) -> Option<Vec<f32>>,
     pcm: &[f32],
     ref_segs: &[RefSeg],
-) {
-    use std::collections::HashMap;
-    let mut ref_ids: HashMap<String, usize> = HashMap::new();
+) -> Option<PipelineSweepBest> {
+    use std::collections::{BTreeSet, HashMap};
+    let ref_speakers: BTreeSet<&str> = ref_segs.iter().map(|seg| seg.speaker.as_str()).collect();
+    let ref_ids: HashMap<&str, usize> = ref_speakers
+        .iter()
+        .enumerate()
+        .map(|(index, speaker)| (*speaker, index))
+        .collect();
     let mut embeddings: Vec<Vec<f32>> = Vec::new();
-    let mut refs: Vec<usize> = Vec::new();
+    let mut embedded_turns: Vec<(f64, f64)> = Vec::new();
+    let mut embedded_refs: Vec<Option<usize>> = Vec::new();
     let mut unlabelled = 0usize;
     let trace_turns = std::env::var("LUMEN_EVAL_TRACE_TURNS").is_ok();
     for &(a, b) in &turns {
@@ -1428,37 +1658,55 @@ fn evaluate_pipeline_der_with_turns(
                 detail
             );
         }
-        let Some(spk) = ref_label else {
+        if ref_label.is_none() {
             unlabelled += 1;
-            continue;
-        };
+        }
         if let Some(e) = embed(&pcm[a..b]) {
-            let next = ref_ids.len();
-            let id = *ref_ids.entry(spk.to_string()).or_insert(next);
             embeddings.push(e);
-            refs.push(id);
+            embedded_turns.push((start_sec, end_sec));
+            embedded_refs.push(ref_label.and_then(|speaker| ref_ids.get(speaker).copied()));
         }
     }
     println!(
         "\n  [{label}] full pipeline: {} turns → {} embedded, {} ref speakers ({} turns in ref gaps)",
         turns.len(),
         embeddings.len(),
-        ref_ids.len(),
+        ref_speakers.len(),
         unlabelled
     );
     if embeddings.len() < 2 {
         println!("  too few — skip");
-        return;
+        return None;
     }
     println!(
-        "  {:>6}  {:>8}  {:>6}  {:>7}",
-        "thresh", "clusters", "B3-F1", "purity"
+        "  {:>6}  {:>8}  {:>6}  {:>7}  {:>7}  {:>7}  {:>7}  {:>7}",
+        "thresh", "clusters", "B3-F1", "purity", "DER%", "miss%", "FA%", "conf%"
     );
     let mut best: Option<(f32, f32)> = None;
+    let mut best_der: Option<(f64, f32)> = None;
     for &t in SWEEP {
         let (_c, labels) = cluster(&embeddings, t);
-        let (_p, _r, f1) = bcubed(&labels, &refs);
-        let pur = purity(&labels, &refs);
+        let (paired_hyp, paired_ref): (Vec<usize>, Vec<usize>) = labels
+            .iter()
+            .copied()
+            .zip(embedded_refs.iter().copied())
+            .filter_map(|(hypothesis, reference)| {
+                reference.map(|reference| (hypothesis, reference))
+            })
+            .unzip();
+        let (_p, _r, f1) = bcubed(&paired_hyp, &paired_ref);
+        let pur = purity(&paired_hyp, &paired_ref);
+        let hypothesis: Vec<RefSeg> = embedded_turns
+            .iter()
+            .zip(labels.iter())
+            .map(|(&(start, end), cluster)| RefSeg {
+                start,
+                end,
+                speaker: format!("cluster-{cluster}"),
+            })
+            .collect();
+        let der = time_weighted_der(ref_segs, &hypothesis);
+        let denominator = der.reference_speaker_seconds.max(f64::EPSILON);
         let ncl = labels
             .iter()
             .collect::<std::collections::BTreeSet<_>>()
@@ -1466,11 +1714,82 @@ fn evaluate_pipeline_der_with_turns(
         if best.is_none_or(|(b, _)| f1 > b) {
             best = Some((f1, t));
         }
-        println!("  {:>6.2}  {:>8}  {:>6.3}  {:>7.3}", t, ncl, f1, pur);
+        if best_der.is_none_or(|(value, _)| der.der < value) {
+            best_der = Some((der.der, t));
+        }
+        println!(
+            "  {:>6.2}  {:>8}  {:>6.3}  {:>7.3}  {:>7.2}  {:>7.2}  {:>7.2}  {:>7.2}",
+            t,
+            ncl,
+            f1,
+            pur,
+            der.der * 100.0,
+            der.missed_speech_seconds / denominator * 100.0,
+            der.false_alarm_seconds / denominator * 100.0,
+            der.confusion_seconds / denominator * 100.0
+        );
     }
     if let Some((f1, t)) = best {
         println!("  => best pipeline B3-F1 {:.3} @ thresh {:.2}", f1, t);
     }
+    if let Some((der, t)) = best_der {
+        println!(
+            "  => best zero-collar overlap-aware DER {:.2}% @ thresh {:.2}",
+            der * 100.0,
+            t
+        );
+    }
+    match (best_der, best) {
+        (Some((der, _)), Some((f1, _))) => Some(PipelineSweepBest { der, b3_f1: f1 }),
+        _ => None,
+    }
+}
+
+/// Sweep-best pipeline scores, used by the LUM-0119 machine regression gate.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PipelineSweepBest {
+    /// Best (lowest) zero-collar overlap-aware DER across the threshold sweep.
+    der: f64,
+    /// Best (highest) B-cubed F1 across the threshold sweep.
+    b3_f1: f32,
+}
+
+/// LUM-0119: the machine-asserted regression gate. Bounds come from the
+/// harness (recorded baseline + tolerance), not hand-recorded ledger rows.
+/// `None` bounds are not asserted, so exploratory sweeps keep working.
+fn der_gate_verdict(
+    best: Option<PipelineSweepBest>,
+    max_der: Option<f64>,
+    min_b3_f1: Option<f32>,
+) -> Result<(), String> {
+    if max_der.is_none() && min_b3_f1.is_none() {
+        return Ok(());
+    }
+    let Some(best) = best else {
+        return Err(
+            "DER gate: the pipeline sweep produced no scores (segmentation or embedding failed) \
+             but LUMEN_EVAL_ASSERT_* bounds were requested"
+                .to_string(),
+        );
+    };
+    if let Some(max_der) = max_der {
+        if best.der > max_der {
+            return Err(format!(
+                "DER gate REGRESSION: best zero-collar DER {:.2}% exceeds the bound {:.2}%",
+                best.der * 100.0,
+                max_der * 100.0
+            ));
+        }
+    }
+    if let Some(min_f1) = min_b3_f1 {
+        if best.b3_f1 < min_f1 {
+            return Err(format!(
+                "DER gate REGRESSION: best B3-F1 {:.3} is below the bound {:.3}",
+                best.b3_f1, min_f1
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// LUM-0074 live-path gate: score the shippable LOCAL pipeline (pyannote-seg →
@@ -1660,7 +1979,7 @@ fn discover_recordings(dir: &Path, max: usize) -> Vec<PathBuf> {
             }
         }
     }
-    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.sort_by_key(|item| std::cmp::Reverse(item.0));
     found.into_iter().take(max).map(|(_, p)| p).collect()
 }
 
@@ -2012,6 +2331,8 @@ struct LiveReplayFinal {
     text: String,
     #[serde(default = "default_replay_language")]
     language: String,
+    #[serde(default)]
+    speaker_label: Option<String>,
 }
 
 fn default_replay_language() -> String {
@@ -2092,6 +2413,7 @@ fn captured_live_local_first_replay() {
                         end_ms: row.get(1)?,
                         text: row.get(2)?,
                         language: row.get(3)?,
+                        speaker_label: None,
                     })
                 })
                 .expect("iterate captured transcript finals")
@@ -2214,13 +2536,17 @@ fn captured_live_local_first_replay() {
             .is_some_and(|final_row| final_row.end_ms <= context_end_ms)
         {
             let final_row = &finals[final_cursor];
+            let provider_label = final_row
+                .speaker_label
+                .clone()
+                .unwrap_or_else(|| format!("provider-{final_cursor}"));
             buffer.push_final_segment(
                 final_row.start_ms,
                 final_row.end_ms,
                 final_row.text.clone(),
                 Some(final_row.language.clone()),
                 None,
-                Some(&format!("provider-{final_cursor}")),
+                Some(&provider_label),
             );
             final_cursor += 1;
         }
@@ -2252,13 +2578,17 @@ fn captured_live_local_first_replay() {
         audio_cursor = next_cursor;
     }
     while let Some(final_row) = finals.get(final_cursor) {
+        let provider_label = final_row
+            .speaker_label
+            .clone()
+            .unwrap_or_else(|| format!("provider-{final_cursor}"));
         buffer.push_final_segment(
             final_row.start_ms,
             final_row.end_ms,
             final_row.text.clone(),
             Some(final_row.language.clone()),
             None,
-            Some(&format!("provider-{final_cursor}")),
+            Some(&provider_label),
         );
         final_cursor += 1;
     }
@@ -2267,6 +2597,7 @@ fn captured_live_local_first_replay() {
         "captured audio-clock replay must drain every accepted context"
     );
     std::thread::sleep(Duration::from_millis(300));
+    let provider_correlated = buffer.finalize_provider_correlated_fragments();
     let _ = buffer.finalize_adjacent_unattributed_fragments();
 
     let segments = buffer.snapshot_segments();
@@ -2279,6 +2610,24 @@ fn captured_live_local_first_replay() {
         .iter()
         .filter(|speaker| speaker.match_source != "provisional")
         .collect();
+    let durable_ids: HashSet<_> = durable_speakers
+        .iter()
+        .map(|speaker| speaker.id.as_str())
+        .collect();
+    let visible_unidentified = segments
+        .iter()
+        .filter(|segment| {
+            segment
+                .speaker_id
+                .as_deref()
+                .is_none_or(|speaker_id| !durable_ids.contains(speaker_id))
+        })
+        .count();
+    let visible_unidentified_rate = if segments.is_empty() {
+        0.0
+    } else {
+        visible_unidentified as f64 / segments.len() as f64
+    };
     let durable_document = crate::db::transcript_document::transcript_json_from_live_buffer(
         &buffer,
         "captured_live_replay",
@@ -2296,10 +2645,14 @@ fn captured_live_local_first_replay() {
         cadence_ms,
     );
     println!(
-        "distinct transcript owners={} local hypotheses={} durable speakers={} truth={truth}",
+        "distinct transcript owners={} local hypotheses={} durable speakers={} truth={truth} provider-correlated={} visible-unidentified={}/{} ({:.1}%)",
         distinct.len(),
         ui_speakers.len(),
         durable_speakers.len(),
+        provider_correlated,
+        visible_unidentified,
+        segments.len(),
+        visible_unidentified_rate * 100.0,
     );
     for speaker in &ui_speakers {
         let owned: Vec<_> = segments
@@ -2371,6 +2724,18 @@ fn captured_live_local_first_replay() {
         }),
         "every durable speaker reference must retain its speaker projection"
     );
+    if let Some(max_rate) = std::env::var("LUMEN_LIVE_REPLAY_MAX_VISIBLE_UNKNOWN_RATE")
+        .ok()
+        .and_then(|value| value.parse::<f64>().ok())
+    {
+        assert!(
+            visible_unidentified_rate <= max_rate,
+            "visible-unidentified rate {:.1}% exceeds the {:.1}% gate ({visible_unidentified}/{})",
+            visible_unidentified_rate * 100.0,
+            max_rate * 100.0,
+            segments.len(),
+        );
+    }
 }
 
 /// Cross-vendor identity heal (LUM-0089, the owner's #1 bug) on the headless
@@ -2633,6 +2998,7 @@ fn threshold_eval() {
         // Full-pipeline DER: score the selected local segmentation (not the
         // reference's segments) for modes that represent a candidate local
         // evidence source.
+        let mut pipeline_best: Option<PipelineSweepBest> = None;
         if seg_mode == "pyannote"
             || seg_mode == "pyannote-padded"
             || seg_mode == "pyannote-padded-dense"
@@ -2640,7 +3006,7 @@ fn threshold_eval() {
             let mp = segmentation::ensure_segmentation_model_available().expect("ensure seg model");
             let sg = PyannoteSegmenter::load(&mp).expect("load pyannote segmentation");
             if seg_mode == "pyannote-padded" || seg_mode == "pyannote-padded-dense" {
-                evaluate_pipeline_der_with_turns(
+                pipeline_best = evaluate_pipeline_der_with_turns(
                     &format!(
                         "PIPELINE seg={} emb={}",
                         seg_mode,
@@ -2657,7 +3023,7 @@ fn threshold_eval() {
                     &segs,
                 );
             } else {
-                evaluate_pipeline_der(
+                pipeline_best = evaluate_pipeline_der(
                     &format!(
                         "PIPELINE seg=pyannote emb={}",
                         embedder::EMBEDDING_MODEL_TAG
@@ -2689,7 +3055,7 @@ fn threshold_eval() {
                 );
             }
         } else if seg_mode == "change-candidates" {
-            evaluate_pipeline_der_with_turns(
+            pipeline_best = evaluate_pipeline_der_with_turns(
                 &format!(
                     "PIPELINE seg=change-candidates emb={}",
                     embedder::EMBEDDING_MODEL_TAG
@@ -2699,6 +3065,20 @@ fn threshold_eval() {
                 &pcm,
                 &segs,
             );
+        }
+        // LUM-0119 machine gate: the harness records a baseline and sets these
+        // bounds; a regression fails the test instead of a hand-read ledger.
+        let max_der = std::env::var("LUMEN_EVAL_ASSERT_DER_MAX")
+            .ok()
+            .and_then(|value| value.parse::<f64>().ok());
+        let min_b3_f1 = std::env::var("LUMEN_EVAL_ASSERT_MIN_B3F1")
+            .ok()
+            .and_then(|value| value.parse::<f32>().ok());
+        if let Err(message) = der_gate_verdict(pipeline_best, max_der, min_b3_f1) {
+            panic!("{message}");
+        }
+        if max_der.is_some() || min_b3_f1.is_some() {
+            println!("  DER gate PASS (bounds: max_der={max_der:?} min_b3_f1={min_b3_f1:?})");
         }
         println!("\n### done — DER/purity ###");
         return;
@@ -2798,7 +3178,10 @@ fn threshold_eval() {
 /// gate's arithmetic is regression-guarded even before a fixture exists.
 #[cfg(test)]
 mod gate_tests {
-    use super::{bcubed, label_turns_by_segments, local_first_gate, purity, RefSeg};
+    use super::{
+        bcubed, der_gate_verdict, label_turns_by_segments, local_first_gate, purity,
+        time_weighted_der, PipelineSweepBest, RefSeg,
+    };
 
     fn approx(a: f32, b: f32) {
         assert!((a - b).abs() < 1e-3, "expected {b}, got {a}");
@@ -2901,5 +3284,130 @@ mod gate_tests {
         // Now a genuine purity regression at equal-or-better F1 is surfaced.
         let regressed = local_first_gate(&[0, 0, 0, 1], &[0, 0, 1, 1], &refs);
         assert!(regressed.purity_regressed);
+    }
+
+    #[test]
+    fn der_gate_passes_within_bounds_and_without_bounds() {
+        let best = Some(PipelineSweepBest {
+            der: 0.12,
+            b3_f1: 0.91,
+        });
+        assert!(der_gate_verdict(best, Some(0.16), Some(0.85)).is_ok());
+        assert!(der_gate_verdict(best, None, None).is_ok());
+        assert!(der_gate_verdict(None, None, None).is_ok());
+    }
+
+    #[test]
+    fn der_gate_fails_on_der_regression() {
+        let best = Some(PipelineSweepBest {
+            der: 0.19,
+            b3_f1: 0.95,
+        });
+        let err = der_gate_verdict(best, Some(0.16), None).unwrap_err();
+        assert!(err.contains("19.00%"), "actual DER in message: {err}");
+        assert!(err.contains("16.00%"), "bound in message: {err}");
+    }
+
+    #[test]
+    fn der_gate_fails_on_b3_f1_regression_and_on_missing_scores() {
+        let best = Some(PipelineSweepBest {
+            der: 0.10,
+            b3_f1: 0.70,
+        });
+        assert!(der_gate_verdict(best, None, Some(0.85)).is_err());
+        // Bounds requested but the sweep produced nothing → loud failure, not
+        // a silent pass.
+        assert!(der_gate_verdict(None, Some(0.16), None).is_err());
+    }
+
+    #[test]
+    fn time_weighted_der_is_label_permutation_invariant() {
+        let reference = vec![
+            RefSeg {
+                start: 0.0,
+                end: 1.0,
+                speaker: "A".into(),
+            },
+            RefSeg {
+                start: 1.0,
+                end: 2.0,
+                speaker: "B".into(),
+            },
+        ];
+        let hypothesis = vec![
+            RefSeg {
+                start: 0.0,
+                end: 1.0,
+                speaker: "cluster-9".into(),
+            },
+            RefSeg {
+                start: 1.0,
+                end: 2.0,
+                speaker: "cluster-4".into(),
+            },
+        ];
+        let score = time_weighted_der(&reference, &hypothesis);
+        approx(score.der as f32, 0.0);
+        approx(score.missed_speech_seconds as f32, 0.0);
+        approx(score.false_alarm_seconds as f32, 0.0);
+        approx(score.confusion_seconds as f32, 0.0);
+    }
+
+    #[test]
+    fn time_weighted_der_counts_a_missed_brief_overlapping_speaker() {
+        let reference = vec![
+            RefSeg {
+                start: 0.0,
+                end: 2.0,
+                speaker: "A".into(),
+            },
+            RefSeg {
+                start: 0.5,
+                end: 0.75,
+                speaker: "brief-B".into(),
+            },
+        ];
+        let hypothesis = vec![RefSeg {
+            start: 0.0,
+            end: 2.0,
+            speaker: "only-A".into(),
+        }];
+        let score = time_weighted_der(&reference, &hypothesis);
+        approx(score.reference_speaker_seconds as f32, 2.25);
+        approx(score.missed_speech_seconds as f32, 0.25);
+        approx(score.der as f32, 0.25 / 2.25);
+    }
+
+    #[test]
+    fn time_weighted_der_separates_false_alarm_and_confusion() {
+        let reference = vec![
+            RefSeg {
+                start: 0.0,
+                end: 1.0,
+                speaker: "A".into(),
+            },
+            RefSeg {
+                start: 1.0,
+                end: 2.0,
+                speaker: "B".into(),
+            },
+        ];
+        let hypothesis = vec![
+            RefSeg {
+                start: 0.0,
+                end: 2.0,
+                speaker: "merged".into(),
+            },
+            RefSeg {
+                start: 2.0,
+                end: 3.0,
+                speaker: "noise".into(),
+            },
+        ];
+        let score = time_weighted_der(&reference, &hypothesis);
+        approx(score.confusion_seconds as f32, 1.0);
+        approx(score.false_alarm_seconds as f32, 1.0);
+        approx(score.missed_speech_seconds as f32, 0.0);
+        approx(score.der as f32, 1.0);
     }
 }

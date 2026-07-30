@@ -1,0 +1,27 @@
+---
+description: Discover Lumen's canonical repository rules
+alwaysApply: true
+---
+
+# Canonical repository rules
+
+First read `.agent-mode` (repo root): `mode: agentic` (default) means
+`AGENTIC-WORKFLOW.md` governs the whole session; `mode: regular` means the
+base rules below still fully apply but the agentic machinery is opt-in.
+Never edit `.agent-mode` yourself.
+
+Read and follow these files before non-trivial work:
+
+1. `.rules/PROCESS.md`
+2. `.rules/git-and-authorship.mdc`
+3. `.rules/security-and-privacy.mdc`
+4. `.rules/prompt-refinement.mdc`
+5. `.rules/shipping-and-tests.mdc`
+6. `.rules/blocked-verification.mdc` when hosted CI cannot run at all
+7. `.rules/lumen-theming.mdc` for desktop UI work
+8. `AGENTIC-WORKFLOW.md` (repo root) for the whole session when mode is
+   `agentic`; in `regular` mode, read it when the owner explicitly requests
+   autonomous, long-running, or multi-agent work
+
+The `.rules/` directory is canonical. Keep this file as a short discovery
+bridge; do not duplicate the policies here. Owner-approved in LUM-0182.

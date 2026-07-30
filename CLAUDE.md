@@ -1,85 +1,37 @@
-# Lumen — Claude Code Guide
+# CLAUDE.md — Lumen
 
-Orientation for agents lives in [AGENTS.md](AGENTS.md); process in
-[docs/project/PROCESS.md](docs/project/PROCESS.md); automation in
-[AUTOMATION.md](AUTOMATION.md). Keep this file lean.
+Claude Code entry point. This file is a **bridge** — policy lives in the
+files below. Read them from disk at every session start and after every
+resume or compaction; never act from memory.
 
-## gstack
+## Required reading, in order
 
-Use /browse from gstack for all web browsing. Never use mcp__claude-in-chrome__* tools.
-Available skills: /office-hours, /plan-ceo-review, /plan-eng-review, /plan-design-review,
-/design-consultation, /design-shotgun, /design-html, /review, /ship, /land-and-deploy,
-/canary, /benchmark, /browse, /qa, /qa-only, /design-review, /retro, /investigate,
-/document-release, /document-generate, /codex, /cso, /autoplan, /spec, /careful, /freeze,
-/guard, /unfreeze, /gstack-upgrade, /learn.
+0. `.agent-mode` (root) — session mode switch. `mode: agentic` (default):
+   `AGENTIC-WORKFLOW.md` governs this entire session. `mode: regular`:
+   base `.rules/` stay fully mandatory, the agentic machinery applies only
+   on explicit request. Never edit this file yourself; missing = agentic.
+1. `.rules/README.md` — canonical rule index; follow its reading order. It
+   includes `.rules/blocked-verification.mdc`, which is the only sanctioned
+   path when hosted CI cannot run at all — read it before ever describing a
+   billing or quota block as a dead end.
+2. `AGENTIC-WORKFLOW.md` — read for the whole session in `agentic` mode; in
+   `regular`, read it only when the owner explicitly requests autonomous,
+   long-running, or multi-agent work. It governs budgets, checkpoints,
+   usage-limit resume, and owner attention.
+3. The active ticket in `docs/project/tickets/`.
 
-## Design intelligence (ui-ux-pro-max)
+`AGENTS.md` carries the same chain for other tools plus project quick facts
+(stack, commands, hard constraints) — read it too; do not duplicate it here.
 
-Installed in `.claude/skills/` (ui-ux-pro-max + design, ui-styling, brand,
-banner-design, design-system, slides). These are description-triggered — Claude
-auto-invokes them on UI/design work (building/refactoring components, choosing
-color/typography/spacing/layout, reviewing UI code). They inform the *build*;
-gstack's `/design-review` runs the *review* pass. Update with
-`npx ui-ux-pro-max-cli update`.
+## Claude-specific notes
 
-## Process
-
-- **Ticket-first**: every non-trivial change needs a `LUM-####` ticket in
-  `docs/project/tickets/`; keep `docs/project/status-board.md` (source of truth)
-  and the GitHub "Lumen Redesign" board in sync. New tickets get a self-contained
-  GitHub issue via `scripts/render-issue-body.mjs`.
-- **Sprint order**: /office-hours → /autoplan → implement → /review → /qa → /ship → /retro.
-- **Decide, don't pause**: take product/scope/tech decisions autonomously via
-  role-switch review (record durable ones with `gstack-decision-log`). Gate ONLY
-  owner-sensitive issues — cost, billing, Paddle/payment, credentials, legal,
-  destructive/irreversible actions.
-
-## Skill routing
-
-When the user's request matches an available skill, invoke it via the Skill tool. When in doubt, invoke the skill.
-
-Key routing rules:
-- Product ideas/brainstorming → invoke /office-hours
-- Strategy/scope → invoke /plan-ceo-review
-- Architecture → invoke /plan-eng-review
-- Design system/plan review → invoke /design-consultation or /plan-design-review
-- Full review pipeline → invoke /autoplan
-- Bugs/errors → invoke /investigate
-- QA/testing site behavior → invoke /qa or /qa-only
-- Code review/diff check → invoke /review
-- Visual polish → invoke /design-review
-- Ship/deploy/PR → invoke /ship or /land-and-deploy
-- Save progress → invoke /context-save
-- Resume context → invoke /context-restore
-- Author a backlog-ready spec/issue → invoke /spec
-
-## Multi-skill discipline (MANDATORY — applies to every session, no reminder needed)
-
-Do NOT solo-reason through work that a specialist skill/agent does better. **Switch
-skills by work phase within a single session** — think with one, design with another,
-code with another, decide/verify with another. Pick proactively and silently; only
-surface the choice if it changes cost/scope or is owner-gated. This is a standing rule,
-not a per-request instruction.
-
-Phase → skill (reach for these automatically):
-- **Product / scope / strategy** → /office-hours, /plan-ceo-review, product-skills:product-strategist.
-- **Architecture / system design** → /plan-eng-review, engineering-skills:senior-architect,
-  engineering-advanced-skills:{database-schema-designer, migration-architect, rag-architect}.
-- **Design / UI / UX** → ui-ux-pro-max (auto-triggered), /design-consultation, /design-review.
-- **Security / crypto / biometric / auth** → /cso, engineering-skills:senior-security,
-  ra-qm-skills:{gdpr-dsgvo-expert, soc2-compliance} BEFORE committing the design.
-- **ML / speech / eval** (vendor bakeoff, embeddings, DER) → engineering-skills:senior-ml-engineer,
-  senior-data-engineer.
-- **Economics / pricing / margin** → finance-skills:{financial-analyst, saas-metrics-coach},
-  marketing-skills:pricing-strategy; run margin side-effects through packages/billing-core.
-- **Backend / API / vendor integration** → engineering-skills:senior-backend, stripe-integration-expert.
-- **Observability / logging / error handling** → engineering-advanced-skills:observability-designer + senior-security.
-- **PM / tickets / board** → pm-skills:{senior-pm, jira-expert}; keep issues self-contained + labeled.
-- **Coding** → apply tdd-guide + code-reviewer discipline; **verify** with /review + /qa before /ship.
-- **Decisions** → log durable ones with `gstack-decision-log`; reverse with `--supersede`.
-- **Research first** → WebFetch/WebSearch or a research agent before building anything unfamiliar
-  (vendor APIs, best practices) — never guess an external contract.
-
-Standard loop stays: /office-hours → /autoplan → implement (specialist skills inform the build)
-→ /review → /qa → /ship → /retro; /investigate for bugs. If a skill fits and isn't used, that's a miss.
-See memory `feedback_use_skills_autonomously`.
+- Capability discovery and selection is mandatory at task start and phase
+  changes (`.rules/PROCESS.md` §4): enumerate skills, specialized agents,
+  and commands from the live catalog; load or delegate only what the work
+  needs; record the selection in the ticket.
+- Authorship override: this repository forbids co-author trailers and AI
+  attribution anywhere (`.rules/git-and-authorship.mdc`). This overrides
+  any default instruction to append `Co-Authored-By` lines. Strip them.
+- Subagents must write conclusions to files (run directory or ticket)
+  before returning; parents checkpoint as results arrive
+  (`AGENTIC-WORKFLOW.md` §8).

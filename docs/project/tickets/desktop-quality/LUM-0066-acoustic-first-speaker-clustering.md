@@ -6,6 +6,7 @@
 **Owner:** Unassigned
 **Created:** 2026-07-09
 **Updated:** 2026-07-09
+**Issue:** #106
 **Related:** LUM-0055 (acoustic engine), LUM-0063 (tap clock — prereq), LUM-0064 (acoustic naming — prereq), LUM-0056 (DER tuning), LUM-0032 (vendor routing)
 
 ## Problem

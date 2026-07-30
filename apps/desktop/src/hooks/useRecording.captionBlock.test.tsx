@@ -1,0 +1,210 @@
+// @vitest-environment happy-dom
+/**
+ * LUM-0174 — the in-session record of a refused capture must survive.
+ *
+ * Before this fix, a `subscription_inactive` refusal could show the honest plan
+ * banner, then one press of `✕` ("Dismiss plan notice") returned the surface to
+ * a green dot, a `Live` badge, and *"Captions appear after a few seconds of
+ * speech"* even though no text could arrive. The dismiss handler was
+ * `liveCaptionsWarning: null`, and that string was the only place the app
+ * remembered the refusal.
+ *
+ * These pin the store contract the Pulse surfaces read from. They are the
+ * weakest tier of evidence for this defect on purpose; a live product replay
+ * is still required for final acceptance.
+ */
+import React, { act } from 'react';
+import { type Root, createRoot } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+type EventHandler = (event: { payload: unknown }) => void;
+const handlers = new Map<string, EventHandler>();
+const invokeCalls: string[] = [];
+let activeMeetingId: string | null = null;
+let liveBlock: { meetingId: string; reason: string | null; message: string } | null = null;
+
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: vi.fn((cmd: string) => {
+    invokeCalls.push(cmd);
+    switch (cmd) {
+      case 'is_recording_active':
+        return Promise.resolve(activeMeetingId != null);
+      case 'get_active_meeting_id':
+        return Promise.resolve(activeMeetingId);
+      case 'get_live_captions_block':
+        return Promise.resolve(liveBlock);
+      default:
+        return Promise.resolve(null);
+    }
+  }),
+}));
+
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn((name: string, handler: EventHandler) => {
+    handlers.set(name, handler);
+    return Promise.resolve(() => handlers.delete(name));
+  }),
+}));
+
+vi.mock('../lib/globalErrorHandlers.js', () => ({ presentAppError: vi.fn() }));
+vi.mock('../lib/invokeWithFeedback.js', () => ({
+  invokeWithFeedback: vi.fn(async () => ({ ok: true as const, data: undefined })),
+}));
+
+import { userMessageForQuotaReason } from '../lib/userFacingError.js';
+import { useRecording } from './useRecording.js';
+
+type Snapshot = ReturnType<typeof useRecording>;
+let latest: Snapshot | null = null;
+
+function Probe() {
+  const recording = useRecording();
+  React.useEffect(() => {
+    latest = recording;
+  });
+  latest = recording;
+  return null;
+}
+
+async function flush() {
+  await new Promise<void>((r) => setTimeout(r, 0));
+}
+
+describe('useRecording — a refusal is the backend’s to clear (LUM-0174)', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(async () => {
+    handlers.clear();
+    invokeCalls.length = 0;
+    latest = null;
+    activeMeetingId = null;
+    liveBlock = null;
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root.render(<Probe />);
+      await flush();
+    });
+  });
+
+  afterEach(async () => {
+    await act(async () => {
+      root.unmount();
+      await flush();
+    });
+    container.remove();
+  });
+
+  async function emit(name: string, payload: unknown) {
+    await act(async () => {
+      handlers.get(name)?.({ payload });
+      await flush();
+    });
+  }
+
+  it('turns a plan refusal into the copy the user reads, with its remedy', async () => {
+    await emit('live-captions-blocked', {
+      meetingId: 'm-1',
+      reason: 'subscription_inactive',
+      message: 'quota_blocked: {"error":"blocked","reason":"subscription_inactive"}',
+    });
+    expect(latest?.liveCaptionsWarning).toBe(userMessageForQuotaReason('subscription_inactive'));
+    expect(latest?.liveCaptionsWarning).toContain('lumen.app');
+    expect(latest?.liveCaptionsWarningDismissed).toBe(false);
+  });
+
+  it('hides the banner on dismiss but keeps the reason', async () => {
+    await emit('live-captions-blocked', { meetingId: 'm-1', reason: 'subscription_inactive' });
+    const before = latest?.liveCaptionsWarning;
+    await act(async () => {
+      latest?.dismissLiveCaptionsWarning();
+      await flush();
+    });
+    expect(latest?.liveCaptionsWarningDismissed).toBe(true);
+    // The regression this whole ticket exists for: the reason must still be here,
+    // so the caption panel and the capture strip keep telling the truth.
+    expect(latest?.liveCaptionsWarning).toBe(before);
+  });
+
+  it('re-raises the banner when a fresh refusal arrives after a dismissal', async () => {
+    await emit('live-captions-blocked', { meetingId: 'm-1', reason: 'subscription_inactive' });
+    await act(async () => {
+      latest?.dismissLiveCaptionsWarning();
+      await flush();
+    });
+    await emit('live-captions-blocked', { meetingId: 'm-1', reason: 'minutes_exhausted' });
+    expect(latest?.liveCaptionsWarningDismissed).toBe(false);
+    expect(latest?.liveCaptionsWarning).toBe(userMessageForQuotaReason('minutes_exhausted'));
+  });
+
+  it('keeps every terminal kick-off message instead of deleting it', async () => {
+    // Rust writes these sentences for a user to read; the old handler nulled the
+    // warning for every status that was not `waiting`, so none of them arrived.
+    const terminal = [
+      ['abandoned', 'Live captions did not start: another recording is still active.'],
+      ['abandoned', 'Live captions were not started — the recording had already stopped.'],
+      ['not_configured', 'Live captions are not configured.'],
+    ] as const;
+    for (const [status, message] of terminal) {
+      await emit('live-captions-kickoff-state', { meetingId: 'm-1', status, message });
+      expect(latest?.liveCaptionsWarning).toBe(message);
+    }
+  });
+
+  it('humanises a raw quota envelope arriving on the kick-off channel', async () => {
+    await emit('live-captions-kickoff-state', {
+      meetingId: 'm-1',
+      status: 'failed',
+      message: 'quota_blocked: {"error":"blocked","reason":"concurrency_limit"}',
+    });
+    expect(latest?.liveCaptionsWarning).toBe(userMessageForQuotaReason('concurrency_limit'));
+    expect(latest?.liveCaptionsWarning).not.toContain('quota_blocked');
+  });
+
+  it('does not blame the plan for a non-plan failure', async () => {
+    await emit('live-captions-blocked', {
+      meetingId: 'm-1',
+      reason: null,
+      message: 'Live captions could not start, so this session is recording audio only.',
+    });
+    expect(latest?.liveCaptionsWarning).toBe(
+      'Live captions could not start, so this session is recording audio only.'
+    );
+  });
+
+  it('clears only when captions actually start', async () => {
+    await emit('live-captions-blocked', { meetingId: 'm-1', reason: 'subscription_inactive' });
+    await emit('live-captions-kickoff-state', {
+      meetingId: 'm-1',
+      status: 'started',
+      message: 'Live captions started.',
+    });
+    expect(latest?.liveCaptionsWarning).toBeNull();
+  });
+
+  it('recovers a refusal it never saw the event for', async () => {
+    // A Pulse webview that reloaded, or one cold-started after the kick-off had
+    // already failed, gets no replay of `live-captions-blocked`. It asks instead.
+    activeMeetingId = 'm-2';
+    liveBlock = {
+      meetingId: 'm-2',
+      reason: 'snapshot_expired',
+      message: 'quota_blocked: {"error":"blocked","reason":"snapshot_expired"}',
+    };
+    await act(async () => {
+      root.unmount();
+      await flush();
+    });
+    root = createRoot(container);
+    await act(async () => {
+      root.render(<Probe />);
+      await flush();
+    });
+    expect(invokeCalls).toContain('get_live_captions_block');
+    expect(latest?.liveCaptionsWarning).toBe(userMessageForQuotaReason('snapshot_expired'));
+  });
+});

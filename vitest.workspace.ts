@@ -25,7 +25,7 @@ export default defineWorkspace([
   {
     test: {
       name: 'api',
-      include: ['apps/api/src/**/*.{test,spec}.ts'],
+      include: ['apps/api/src/**/*.{test,spec}.ts', 'apps/api/scripts/**/*.{test,spec}.mjs'],
       environment: 'node',
       reporters: ['default', 'junit'],
       outputFile: { junit: 'reports/junit/api.xml' },

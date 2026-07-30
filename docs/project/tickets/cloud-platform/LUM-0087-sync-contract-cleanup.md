@@ -5,6 +5,7 @@
 **Priority:** P2
 **Owner:** Unassigned
 **Created:** 2026-07-12
+**Issue:** #126
 **Related:** LUM-0058 (parent design), `docs/project/redesign/cloud-sync-redesign-2026-07-12.md`
 (phase 8), depends on LUM-0082 + LUM-0083 (all 12 tables cut over and soaked ≥30 days)
 
@@ -42,6 +43,6 @@ marked as needing a deliberate go/no-go rather than a silent auto-cutover.
   defaults flipped ON pre-launch — composite cursor for ALL tables, OCC guard for the loop-safe
   `voice_profile` pair (remaining LUM-0083 tables default-ON as their guarded push lands). Env vars
   are now kill-switches/scoping overrides (empty value = all off = rollback). **Soak clock started
-  2026-07-26** on the owner install. Gate re-worded: 30 days default-ON, no kill-switch activation,
+  2026-07-26** on the designated canary install. Gate re-worded: 30 days default-ON, no kill-switch activation,
   no pathological conflict-ledger rows → then this cleanup proceeds. Note: LUM-0083 still owes the
   guarded push for 8 tables; the removal diff waits for that regardless.
