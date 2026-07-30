@@ -91,3 +91,7 @@ test-data/
 # reports/agent-runs/ (covered by the reports/ ignore above).
 .codex/
 .agents/
+
+# Plumbline run ledgers are local resumable runtime state. Track the governed
+# framework/configuration, but never publish run journals or machine paths.
+.plumbline/runs/

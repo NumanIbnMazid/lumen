@@ -1,0 +1,28 @@
+{
+  "plumbline": "0.1.0",
+  "projectName": "lumen",
+  "mode": "agentic",
+  "watchdog": "on",
+  "budgets": {
+    "maxCostUsd": 25,
+    "maxHours": 8,
+    "maxIterations": 40,
+    "windDownPct": 80
+  },
+  "gates": [],
+  "autonomy": {
+    "maxDays": 3,
+    "maxConsecutiveFailures": 5,
+    "heartbeatSeconds": 60
+  },
+  "tools": {
+    "claude": true,
+    "cursor": true,
+    "codex": true,
+    "gemini": false
+  },
+  "tracker": "github",
+  "dashboard": {
+    "port": 7317
+  }
+}

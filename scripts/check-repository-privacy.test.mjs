@@ -62,6 +62,28 @@ test('rejects broader private runtime provenance', () => {
   );
 });
 
+test('allows general owner policy in managed governance while retaining path checks', () => {
+  assert.deepEqual(
+    scanRepositoryText(
+      '.plumbline/WORKFLOW.md',
+      "Installing a background service changes the owner's machine."
+    ),
+    []
+  );
+  assert.deepEqual(
+    scanRepositoryText(
+      '.plumbline/WORKFLOW.md',
+      'Never resume from /tmp/lumen-core-hardening-clean-a1B2c3.'
+    ),
+    [
+      {
+        path: '.plumbline/WORKFLOW.md',
+        rule: 'ephemeral-machine-local-worktree',
+      },
+    ]
+  );
+});
+
 test('rejects private provenance in source comments, not only project docs', () => {
   assert.deepEqual(
     scanRepositoryText('apps/desktop/src/example.ts', "// Measured on the owner's corpus."),
