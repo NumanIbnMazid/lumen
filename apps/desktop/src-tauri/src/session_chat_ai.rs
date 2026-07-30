@@ -30,6 +30,8 @@ const CHAT_MAX_TOKENS: u32 = 2_048;
 
 const UNVERIFIED_ASSISTANT_REPLY: &str =
     "I couldn't verify that answer against this meeting's transcript, so I didn't show it. This does not necessarily mean the topic was absent. Retry with evidence or ask a more specific question.";
+const ASSISTANT_SERVICE_ERROR: &str =
+    "The AI provider could not complete this answer. Retry once; if it continues, switch the Assistant model in Settings.";
 const NOT_FOUND_IN_MEETING_REPLY: &str = "Not found in this meeting.";
 const LEGACY_UNVERIFIED_NOT_FOUND_PREFIX: &str =
     "not found in this meeting. the generated answer did not include transcript evidence";
@@ -102,6 +104,14 @@ const EVIDENCE_REPAIR_INSTRUCTION: &str = r#"Your previous answer was withheld b
 
 Return concise Markdown. Every factual paragraph or list item must end with one or more citations in exactly this form: [MM:SS] or [MM:SS-MM:SS]. Put the citation at the very end of the paragraph or bullet; do not put words after it. For unresolved decisions and blockers, include only choices, blockers, dependencies, or missing information explicitly present in the transcript. A suggestion, possibility, or capability is not a decision. If the transcript does not support any item, return exactly: Not found in this meeting."#;
 
+const ABSTENTION_AUDIT_INSTRUCTION: &str = r#"Audit your previous claim that the meeting capture does not answer the user's question. Re-read the original question and the transcript before deciding.
+
+Use exactly one of these outcomes:
+- If any passage directly or semantically answers the question, return the concise answer. Use extractive wording in the source's word order for every factual claim; add only minimal scaffolding. Explicit adjectives or properties answer what something was like; explicit spatial phrases or setting descriptions answer where something occurred. Do not abstain merely because the capture provides no additional detail beyond the direct answer.
+- Only if no passage answers the question, return exactly: Not found in this meeting.
+
+Every factual paragraph or list item in a supported answer must end with the narrowest transcript citation in exactly this form: [MM:SS] or [MM:SS-MM:SS]. Do not guess or add general knowledge."#;
+
 const DECISION_AUDIT_INSTRUCTION: &str = r#"Audit your previous answer specifically for decision state, then return a complete replacement answer using only the meeting transcript.
 
 Use exactly one of these outcomes:
@@ -128,6 +138,57 @@ fn recent_history(history: &[ChatTurn]) -> &[ChatTurn] {
 struct ChatMessageBody {
     role: String,
     content: String,
+}
+
+fn chat_messages(
+    system_content: &str,
+    history: &[ChatTurn],
+    user_message: &str,
+) -> Vec<ChatMessageBody> {
+    let mut messages = Vec::with_capacity(history.len() + 2);
+    messages.push(ChatMessageBody {
+        role: "system".into(),
+        content: system_content.into(),
+    });
+    messages.extend(history.iter().map(|turn| ChatMessageBody {
+        role: turn.role.clone(),
+        content: turn.content.clone(),
+    }));
+    messages.push(ChatMessageBody {
+        role: "user".into(),
+        content: user_message.into(),
+    });
+    messages
+}
+
+fn second_pass_messages(
+    first_messages: &[ChatMessageBody],
+    first: &RawCompletion,
+    second_pass: AssistantSecondPass,
+) -> Vec<ChatMessageBody> {
+    let mut messages = if second_pass.includes_prior_history() {
+        first_messages.to_vec()
+    } else {
+        let system = first_messages.first().cloned();
+        let current_question = first_messages.last().cloned();
+        system.into_iter().chain(current_question).collect()
+    };
+    messages.push(ChatMessageBody {
+        role: "assistant".into(),
+        content: first.content.clone(),
+    });
+    messages.push(ChatMessageBody {
+        role: "user".into(),
+        content: second_pass.instruction().into(),
+    });
+    messages
+}
+
+fn proxy_message_refs(messages: &[ChatMessageBody]) -> Vec<(&str, &str)> {
+    messages
+        .iter()
+        .map(|message| (message.role.as_str(), message.content.as_str()))
+        .collect()
 }
 
 #[derive(Debug, Serialize)]
@@ -173,6 +234,32 @@ fn request_local_chat(
 pub(crate) struct RawCompletion {
     pub(crate) content: String,
     pub(crate) finish_reason: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AssistantSecondPass {
+    AbstentionAudit,
+    EvidenceRepair,
+}
+
+impl AssistantSecondPass {
+    fn instruction(self) -> &'static str {
+        match self {
+            Self::AbstentionAudit => ABSTENTION_AUDIT_INSTRUCTION,
+            Self::EvidenceRepair => EVIDENCE_REPAIR_INSTRUCTION,
+        }
+    }
+
+    fn diagnostic_label(self) -> &'static str {
+        match self {
+            Self::AbstentionAudit => "abstention_audit",
+            Self::EvidenceRepair => "evidence_repair",
+        }
+    }
+
+    fn includes_prior_history(self) -> bool {
+        matches!(self, Self::EvidenceRepair)
+    }
 }
 
 fn request_local_chat_detailed(
@@ -397,21 +484,17 @@ pub fn send_chat(
     let source_max_s = source_max_s.or_else(|| transcript_max_timestamp_s(&transcript));
     let system_content =
         build_system_prompt_with_coverage(app_name, &transcript, is_live, elapsed_s, coverage);
+    let messages = chat_messages(&system_content, history, user_message);
 
     if crate::cloud::api_client::is_managed_mode() {
-        let mut proxy_msgs: Vec<(&str, &str)> = vec![("system", &system_content)];
-        for turn in history {
-            proxy_msgs.push((turn.role.as_str(), turn.content.as_str()));
-        }
-        proxy_msgs.push(("user", user_message));
-        // LUM-0166: keep the provider's stop reason alive across the managed
-        // hop. It used to die in `api_client::proxy_llm`, which returned a bare
-        // String, so `truncated` below was unconditionally false for every
-        // managed user — i.e. for the default configuration.
-        let completion = crate::cloud::api_client::proxy_chat(meeting_id, &proxy_msgs)?;
-        let first_stop = completion.finish_reason;
-        let reply = completion.content;
         if asks_about_decision_state(user_message) {
+            let proxy_msgs = proxy_message_refs(&messages);
+            // LUM-0166: keep the provider's stop reason alive across the
+            // managed hop so token-ceiling truncation is never mislabeled as a
+            // grounding failure.
+            let completion = crate::cloud::api_client::proxy_chat(meeting_id, &proxy_msgs)
+                .map_err(|_| ASSISTANT_SERVICE_ERROR.to_string())?;
+            let reply = completion.content;
             // The audit intentionally excludes prior chat history. Otherwise a
             // preceding decision question can anchor the verifier on the wrong
             // topic even though the current user question is present.
@@ -425,33 +508,21 @@ pub fn send_chat(
                 .map(|completion| (completion.content, completion.finish_reason));
             return Ok(finish_decision_audit(audited, source_max_s, coverage));
         }
-        // Spend the repair round trip only when nothing at all was supported.
-        // A partly cited answer is now shown minus its uncited units, which is
-        // both more useful and one provider call cheaper (LUM-0143).
-        if assistant_reply_has_any_evidence(&reply, source_max_s) || source_max_s.is_none() {
-            return Ok(with_capture_notice(
-                guard_assistant_reply_with_stop(reply, source_max_s, first_stop.as_deref()),
-                coverage,
-            ));
-        }
-
-        proxy_msgs.push(("assistant", reply.as_str()));
-        proxy_msgs.push(("user", EVIDENCE_REPAIR_INSTRUCTION));
-        let (repaired, repaired_stop) =
-            match crate::cloud::api_client::proxy_chat(meeting_id, &proxy_msgs) {
-                Ok(value) => (value.content, value.finish_reason),
-                Err(error) => {
-                    log::warn!("AI Assistant evidence-repair request failed: {error}");
-                    return Ok(with_capture_notice(
-                        UNVERIFIED_ASSISTANT_REPLY.to_string(),
-                        coverage,
-                    ));
-                }
-            };
-        return Ok(with_capture_notice(
-            guard_assistant_reply_with_stop(repaired, source_max_s, repaired_stop.as_deref()),
+        return finish_managed_ordinary_reply(
+            &messages,
+            user_message,
+            &transcript,
+            source_max_s,
             coverage,
-        ));
+            |request_messages| {
+                crate::cloud::api_client::proxy_chat(meeting_id, request_messages).map(
+                    |completion| RawCompletion {
+                        content: completion.content,
+                        finish_reason: completion.finish_reason,
+                    },
+                )
+            },
+        );
     }
     if crate::cloud::api_client::cloud_platform_configured() {
         return Err(crate::cloud::api_client::managed_sign_in_required_message());
@@ -474,26 +545,11 @@ pub fn send_chat(
         return Err("Chat model is not configured. Check Settings → Recap → AI Assistant.".into());
     }
 
-    let mut messages: Vec<ChatMessageBody> = vec![ChatMessageBody {
-        role: "system".into(),
-        content: system_content.clone(),
-    }];
-    for turn in history {
-        messages.push(ChatMessageBody {
-            role: turn.role.clone(),
-            content: turn.content.clone(),
-        });
-    }
-    messages.push(ChatMessageBody {
-        role: "user".into(),
-        content: user_message.to_string(),
-    });
-
     let region = settings.assembly_ai_llm_gateway_region.as_str();
-    let completion = request_local_chat_detailed(api_key, region, &model, &messages)?;
-    let first_stop = completion.finish_reason.clone();
-    let reply = completion.content;
     if asks_about_decision_state(user_message) {
+        let completion = request_local_chat_detailed(api_key, region, &model, &messages)
+            .map_err(|_| ASSISTANT_SERVICE_ERROR.to_string())?;
+        let reply = completion.content;
         let audit_messages = vec![
             ChatMessageBody {
                 role: "system".into(),
@@ -516,36 +572,14 @@ pub fn send_chat(
             .map(|completion| (completion.content, completion.finish_reason));
         return Ok(finish_decision_audit(audited, source_max_s, coverage));
     }
-    // Spend the repair round trip only when nothing at all was supported
-    // (LUM-0143); a partly cited answer is shown minus its uncited units.
-    if assistant_reply_has_any_evidence(&reply, source_max_s) || source_max_s.is_none() {
-        return Ok(with_capture_notice(
-            guard_assistant_reply_with_stop(reply, source_max_s, first_stop.as_deref()),
-            coverage,
-        ));
-    }
-
-    let original_reply = reply.clone();
-    messages.push(ChatMessageBody {
-        role: "assistant".into(),
-        content: reply,
-    });
-    messages.push(ChatMessageBody {
-        role: "user".into(),
-        content: EVIDENCE_REPAIR_INSTRUCTION.into(),
-    });
-    let (repaired, repaired_stop) =
-        match request_local_chat_detailed(api_key, region, &model, &messages) {
-            Ok(value) => (value.content, value.finish_reason),
-            Err(error) => {
-                log::warn!("AI Assistant evidence-repair request failed: {error}");
-                (original_reply, first_stop)
-            }
-        };
-    Ok(with_capture_notice(
-        guard_assistant_reply_with_stop(repaired, source_max_s, repaired_stop.as_deref()),
+    finish_byok_ordinary_reply(
+        &messages,
+        user_message,
+        &transcript,
+        source_max_s,
         coverage,
-    ))
+        |request_messages| request_local_chat_detailed(api_key, region, &model, request_messages),
+    )
 }
 
 /// One grounded provider round-trip (managed proxy → metered as `chat`, or the
@@ -606,20 +640,7 @@ pub(crate) fn complete_chat_raw_with_op(
         return Err("Chat model is not configured. Check Settings → Recap → AI Assistant.".into());
     }
 
-    let mut messages: Vec<ChatMessageBody> = vec![ChatMessageBody {
-        role: "system".into(),
-        content: system_content.to_string(),
-    }];
-    for turn in history {
-        messages.push(ChatMessageBody {
-            role: turn.role.clone(),
-            content: turn.content.clone(),
-        });
-    }
-    messages.push(ChatMessageBody {
-        role: "user".into(),
-        content: user_message.to_string(),
-    });
+    let messages = chat_messages(system_content, history, user_message);
     let region = settings.assembly_ai_llm_gateway_region.as_str();
     request_local_chat(api_key, region, &model, &messages)
 }
@@ -668,6 +689,603 @@ fn valid_citation(candidate: &str, source_max_s: Option<u64>) -> bool {
         saw_stamp = true;
     }
     saw_stamp
+}
+
+fn citation_ranges(value: &str, source_max_s: Option<u64>) -> Vec<(u64, u64)> {
+    let mut ranges = Vec::new();
+    let mut rest = value;
+    while let Some(open) = rest.find('[') {
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find(']') else {
+            break;
+        };
+        let candidate = &after_open[..close];
+        if valid_citation(candidate, source_max_s) {
+            for range in candidate.split(',') {
+                let mut stamps = range.trim().split('-').filter_map(parse_timestamp_s);
+                if let Some(start) = stamps.next() {
+                    let end = stamps.next().unwrap_or(start);
+                    ranges.push((start, end));
+                }
+            }
+        }
+        rest = &after_open[close + 1..];
+    }
+    ranges
+}
+
+fn cited_transcript_evidence(
+    transcript: &str,
+    ranges: &[(u64, u64)],
+    source_max_s: Option<u64>,
+) -> String {
+    let lines = transcript
+        .lines()
+        .filter_map(|line| {
+            let stamp = line.strip_prefix('[')?.split(']').next()?;
+            Some((parse_timestamp_s(stamp)?, line))
+        })
+        .collect::<Vec<_>>();
+    let mut evidence = Vec::new();
+    for (index, (start, line)) in lines.iter().enumerate() {
+        let end = lines
+            .get(index + 1)
+            .map(|(next, _)| next.saturating_sub(1).max(*start))
+            .or(source_max_s)
+            .unwrap_or(*start)
+            .max(*start);
+        if ranges
+            .iter()
+            .any(|(range_start, range_end)| *range_start <= end && *range_end >= *start)
+        {
+            evidence.push(*line);
+        }
+    }
+    evidence.join("\n")
+}
+
+fn without_bracketed_text(value: &str) -> String {
+    let mut output = String::with_capacity(value.len());
+    let mut bracket_depth = 0usize;
+    for ch in value.chars() {
+        match ch {
+            '[' => bracket_depth += 1,
+            ']' if bracket_depth > 0 => bracket_depth -= 1,
+            _ if bracket_depth == 0 => output.push(ch),
+            _ => {}
+        }
+    }
+    output
+}
+
+fn normalized_lowercase(value: &str) -> String {
+    let mut normalized = value.to_lowercase().replace('’', "'");
+    for (contraction, expanded) in [
+        ("ain't", "is not"),
+        ("aren't", "are not"),
+        ("can't", "can not"),
+        ("cannot", "can not"),
+        ("couldn't", "could not"),
+        ("didn't", "did not"),
+        ("doesn't", "does not"),
+        ("don't", "do not"),
+        ("hadn't", "had not"),
+        ("hasn't", "has not"),
+        ("haven't", "have not"),
+        ("isn't", "is not"),
+        ("mightn't", "might not"),
+        ("mustn't", "must not"),
+        ("needn't", "need not"),
+        ("shan't", "shall not"),
+        ("shouldn't", "should not"),
+        ("wasn't", "was not"),
+        ("weren't", "were not"),
+        ("won't", "will not"),
+        ("wouldn't", "would not"),
+    ] {
+        normalized = normalized.replace(contraction, expanded);
+    }
+    normalized
+}
+
+fn semantic_term_sequence(value: &str) -> Vec<String> {
+    const STOP_WORDS: &[&str] = &[
+        "about",
+        "after",
+        "also",
+        "and",
+        "answer",
+        "are",
+        "been",
+        "before",
+        "but",
+        "could",
+        "did",
+        "does",
+        "for",
+        "from",
+        "had",
+        "has",
+        "have",
+        "into",
+        "meeting",
+        "please",
+        "said",
+        "says",
+        "speaker",
+        "that",
+        "the",
+        "their",
+        "there",
+        "they",
+        "this",
+        "transcript",
+        "unidentified",
+        "was",
+        "were",
+        "what",
+        "when",
+        "where",
+        "which",
+        "who",
+        "with",
+        "would",
+    ];
+    normalized_lowercase(&without_bracketed_text(value))
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| {
+            (word.chars().count() >= 3 || word.chars().any(|ch| ch.is_ascii_digit()))
+                && !STOP_WORDS.contains(word)
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+fn semantic_terms(value: &str) -> HashSet<String> {
+    semantic_term_sequence(value).into_iter().collect()
+}
+
+fn material_term_sequence(value: &str) -> Vec<String> {
+    const NON_MATERIAL_SCAFFOLDING: &[&str] = &["a", "an", "speaker", "the", "unidentified"];
+    normalized_lowercase(&without_bracketed_text(value))
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| {
+            (word.chars().count() >= 2 || word.chars().any(|ch| ch.is_ascii_digit()))
+                && !NON_MATERIAL_SCAFFOLDING.contains(word)
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+fn raw_words(value: &str) -> HashSet<String> {
+    normalized_lowercase(value)
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn terms_overlap(left: &HashSet<String>, right: &HashSet<String>) -> bool {
+    left.iter().any(|term| right.contains(term))
+}
+
+fn contains_negation(value: &str) -> bool {
+    const NEGATIONS: &[&str] = &[
+        "cannot",
+        "cant",
+        "didn",
+        "doesn",
+        "don",
+        "hasn",
+        "isn",
+        "neither",
+        "never",
+        "no",
+        "nor",
+        "not",
+        "unapproved",
+        "wasn",
+        "weren",
+        "without",
+        "won",
+        "wouldn",
+    ];
+    let words = raw_words(value);
+    NEGATIONS.iter().any(|word| words.contains(*word))
+}
+
+fn claim_values_are_preserved(
+    question: &str,
+    answer_terms: &HashSet<String>,
+    evidence_terms: &HashSet<String>,
+) -> bool {
+    const LOCATION_GENERIC_TERMS: &[&str] = &[
+        "location", "place", "scene", "setting", "happen", "happened", "occur", "occurred", "take",
+        "takes", "taking",
+    ];
+    let mut claim_terms = answer_terms.clone();
+    if is_location_question(question) {
+        claim_terms.retain(|term| !LOCATION_GENERIC_TERMS.contains(&term.as_str()));
+    }
+    !claim_terms.is_empty() && claim_terms.is_subset(evidence_terms)
+}
+
+fn assertive_spatial_prefix(prefix: &[String]) -> bool {
+    const SAFE_SUBJECTS: &[&str] = &[
+        "call",
+        "conversation",
+        "discussion",
+        "event",
+        "group",
+        "he",
+        "i",
+        "interview",
+        "it",
+        "meeting",
+        "people",
+        "scene",
+        "session",
+        "she",
+        "team",
+        "they",
+        "we",
+        "workshop",
+        "you",
+    ];
+    const ASSERTIVE_LOCATION_VERBS: &[&str] = &[
+        "are", "gathered", "gathers", "happened", "happens", "is", "met", "meets", "occurred",
+        "occurs", "remained", "remains", "sat", "sits", "sitting", "standing", "stands", "stayed",
+        "stays", "stood", "was", "were",
+    ];
+
+    match prefix {
+        [] => true,
+        [verb] => ASSERTIVE_LOCATION_VERBS.contains(&verb.as_str()),
+        [subject, verb] => {
+            SAFE_SUBJECTS.contains(&subject.as_str())
+                && ASSERTIVE_LOCATION_VERBS.contains(&verb.as_str())
+        }
+        [subject, takes, place] => {
+            SAFE_SUBJECTS.contains(&subject.as_str()) && takes == "takes" && place == "place"
+        }
+        _ => false,
+    }
+}
+
+fn trailing_spatial_continuation(suffix: &[String]) -> bool {
+    const SPATIAL_WORDS: &[&str] = &[
+        "above", "across", "along", "around", "at", "behind", "below", "beneath", "beside",
+        "between", "by", "in", "inside", "near", "on", "outside", "under", "within",
+    ];
+    suffix.is_empty()
+        || suffix
+            .first()
+            .is_some_and(|word| SPATIAL_WORDS.contains(&word.as_str()))
+}
+
+fn assertive_spatial_subsequence(claim: &[String], evidence: &[String]) -> bool {
+    if claim.len() > evidence.len() {
+        return false;
+    }
+    evidence
+        .windows(claim.len())
+        .enumerate()
+        .any(|(start, window)| {
+            window == claim
+                && assertive_spatial_prefix(&evidence[..start])
+                && trailing_spatial_continuation(&evidence[start + claim.len()..])
+        })
+}
+
+fn extractive_claim_binding_is_preserved(
+    question: &str,
+    answer: &str,
+    cited_evidence: &str,
+) -> bool {
+    const LOCATION_GENERIC_TERMS: &[&str] = &[
+        "location", "place", "scene", "setting", "happen", "happened", "occur", "occurred", "take",
+        "takes", "taking",
+    ];
+    let mut claim = material_term_sequence(answer);
+    if is_location_question(question) {
+        claim.retain(|term| !LOCATION_GENERIC_TERMS.contains(&term.as_str()));
+    }
+    if claim.is_empty() {
+        return false;
+    }
+
+    let mut evidence_clauses = cited_evidence.lines().flat_map(|line| {
+        let payload = line
+            .split_once(']')
+            .map(|(_, remainder)| remainder)
+            .unwrap_or(line)
+            .trim();
+        let spoken = payload
+            .split_once(':')
+            .map(|(_, remainder)| remainder)
+            .unwrap_or(payload);
+        spoken
+            .split(['.', '!', '?', ';'])
+            .map(material_term_sequence)
+            .filter(|clause| !clause.is_empty())
+            .collect::<Vec<_>>()
+    });
+
+    if is_location_question(question) {
+        // A concise spatial answer may omit only an explicitly assertive,
+        // low-ambiguity subject/predicate prefix ("he stood") and an optional
+        // trailing spatial continuation ("beside shallow water"). Governing
+        // material such as "might", "can", "probably", "when", or reporting
+        // language cannot fit that allowlist and therefore cannot be silently
+        // dropped from an asserted location.
+        return evidence_clauses
+            .into_iter()
+            .any(|evidence| assertive_spatial_subsequence(&claim, &evidence));
+    }
+
+    // Outside that bounded spatial case, the recovered claim must reproduce a
+    // complete cited clause. An arbitrary sub-window can silently discard
+    // assertion scope: "Once the budget is approved" is not evidence that
+    // "the budget is approved." Recovery is deliberately fail-closed; the
+    // provider can quote the complete clause or abstain.
+    evidence_clauses.any(|evidence| evidence == claim)
+}
+
+fn cited_evidence_has_ambiguous_bindings(value: &str, answer: &str) -> bool {
+    const CAPITALIZED_NON_VALUES: &[&str] = &[
+        "a",
+        "an",
+        "he",
+        "i",
+        "it",
+        "she",
+        "speaker",
+        "that",
+        "the",
+        "these",
+        "they",
+        "this",
+        "those",
+        "unidentified",
+        "we",
+        "you",
+    ];
+    const ROLE_WORDS: &[&str] = &[
+        "client",
+        "customer",
+        "designer",
+        "director",
+        "engineer",
+        "lead",
+        "manager",
+        "owner",
+        "reviewer",
+        "stakeholder",
+    ];
+    const AMBIGUOUS_RELATION_WORDS: &[&str] = &[
+        "alternative",
+        "alternatives",
+        "allegedly",
+        "appear",
+        "appeared",
+        "appears",
+        "apparently",
+        "arguably",
+        "as",
+        "asked",
+        "assuming",
+        "believed",
+        "can",
+        "case",
+        "claimed",
+        "considered",
+        "conditionally",
+        "contingent",
+        "could",
+        "depending",
+        "due",
+        "either",
+        "expected",
+        "hoped",
+        "hypothetically",
+        "if",
+        "intended",
+        "likely",
+        "may",
+        "mentioned",
+        "maybe",
+        "might",
+        "must",
+        "need",
+        "once",
+        "ought",
+        "option",
+        "options",
+        "or",
+        "ostensibly",
+        "pending",
+        "perhaps",
+        "planned",
+        "possible",
+        "possibly",
+        "potentially",
+        "predicted",
+        "proposed",
+        "provided",
+        "purportedly",
+        "questioned",
+        "recommended",
+        "reported",
+        "reportedly",
+        "said",
+        "scheduled",
+        "seems",
+        "seemingly",
+        "shall",
+        "should",
+        "slated",
+        "stated",
+        "suggested",
+        "supposed",
+        "supposedly",
+        "thought",
+        "unless",
+        "unlikely",
+        "versus",
+        "wanted",
+        "when",
+        "whenever",
+        "whether",
+        "will",
+        "wondered",
+        "would",
+    ];
+
+    if value.contains('?') {
+        return true;
+    }
+
+    let mut candidates = HashSet::new();
+    for line in value.lines() {
+        let payload = line
+            .split_once(']')
+            .map(|(_, remainder)| remainder)
+            .unwrap_or(line);
+        for token in payload.split(|c: char| !c.is_alphanumeric()) {
+            if token.is_empty() {
+                continue;
+            }
+            let lower = token.to_lowercase();
+            if token.chars().any(|ch| ch.is_ascii_digit())
+                || (token.chars().next().is_some_and(char::is_uppercase)
+                    && !CAPITALIZED_NON_VALUES.contains(&lower.as_str()))
+            {
+                candidates.insert(lower);
+            }
+        }
+    }
+    if candidates.len() > 1 {
+        return true;
+    }
+
+    let words = raw_words(value);
+    let answer_words = raw_words(answer);
+    let role_count = ROLE_WORDS
+        .iter()
+        .filter(|word| words.contains(**word))
+        .count();
+    role_count > 1
+        || AMBIGUOUS_RELATION_WORDS
+            .iter()
+            .any(|word| words.contains(*word) && !answer_words.contains(*word))
+}
+
+fn is_location_question(question: &str) -> bool {
+    const LOCATION_QUESTION_WORDS: &[&str] = &[
+        "where", "location", "place", "scene", "setting", "happen", "happened", "occur",
+        "occurred", "taking",
+    ];
+    let question_words = raw_words(question);
+    LOCATION_QUESTION_WORDS
+        .iter()
+        .any(|word| question_words.contains(*word))
+}
+
+fn location_relationship_is_supported(
+    question: &str,
+    answer: &str,
+    cited_evidence: &str,
+    answer_terms: &HashSet<String>,
+    evidence_terms: &HashSet<String>,
+) -> bool {
+    const LOCATION_GENERIC_TERMS: &[&str] = &[
+        "location", "place", "scene", "setting", "happen", "happened", "occur", "occurred", "take",
+        "takes", "taking",
+    ];
+    const SPATIAL_WORDS: &[&str] = &[
+        "above", "across", "along", "around", "at", "behind", "below", "beneath", "beside",
+        "between", "by", "in", "inside", "near", "on", "outside", "under", "within",
+    ];
+
+    let question_words = raw_words(question);
+    if !is_location_question(question) {
+        return false;
+    }
+    let answer_words = raw_words(answer);
+    let evidence_words = raw_words(cited_evidence);
+    if !SPATIAL_WORDS
+        .iter()
+        .any(|word| answer_words.contains(*word))
+        || !SPATIAL_WORDS
+            .iter()
+            .any(|word| evidence_words.contains(*word))
+        || !terms_overlap(answer_terms, evidence_terms)
+    {
+        return false;
+    }
+
+    let mut subject_terms = semantic_terms(question);
+    subject_terms.retain(|term| !LOCATION_GENERIC_TERMS.contains(&term.as_str()));
+    if subject_terms.is_empty() {
+        return ["location", "place", "scene", "setting"]
+            .iter()
+            .any(|word| question_words.contains(*word));
+    }
+    terms_overlap(&subject_terms, answer_terms) && terms_overlap(&subject_terms, evidence_terms)
+}
+
+/// A citation proves only that a timestamp exists. For a second-pass recovery
+/// after an initial abstention, additionally require each retained claim to
+/// connect the current question to the exact transcript lines covered by its
+/// citations. This intentionally fails closed when lexical evidence cannot
+/// establish the relationship; a normal first-pass supported answer is not
+/// subjected to this recovery-only precision gate.
+fn abstention_audit_answer_is_supported(
+    answer: &str,
+    question: &str,
+    transcript: &str,
+    source_max_s: Option<u64>,
+) -> bool {
+    let question_terms = semantic_terms(question);
+    let mut checked_claim = false;
+    for unit in factual_units(answer) {
+        if is_scaffolding_unit(&unit) || is_lead_in_unit(&unit) {
+            continue;
+        }
+        let ranges = citation_ranges(&unit, source_max_s);
+        if ranges.is_empty() {
+            return false;
+        }
+        let cited_evidence = cited_transcript_evidence(transcript, &ranges, source_max_s);
+        if cited_evidence.is_empty() {
+            return false;
+        }
+        let answer_terms = semantic_terms(&unit);
+        let evidence_terms = semantic_terms(&cited_evidence);
+        if cited_evidence_has_ambiguous_bindings(&cited_evidence, &unit)
+            || contains_negation(&unit) != contains_negation(&cited_evidence)
+            || !claim_values_are_preserved(question, &answer_terms, &evidence_terms)
+        {
+            return false;
+        }
+        let direct_relationship = terms_overlap(&question_terms, &answer_terms)
+            && terms_overlap(&question_terms, &evidence_terms)
+            && terms_overlap(&answer_terms, &evidence_terms);
+        let location_relationship = location_relationship_is_supported(
+            question,
+            &unit,
+            &cited_evidence,
+            &answer_terms,
+            &evidence_terms,
+        );
+        if !extractive_claim_binding_is_preserved(question, &unit, &cited_evidence)
+            || (!direct_relationship && !location_relationship)
+        {
+            return false;
+        }
+        checked_claim = true;
+    }
+    checked_claim
 }
 
 fn unit_ends_with_valid_citation(value: &str, source_max_s: Option<u64>) -> bool {
@@ -979,10 +1597,133 @@ fn join_units(units: &[String]) -> String {
 /// units) rather than sent back for a second provider round trip.
 fn assistant_reply_has_any_evidence(answer: &str, source_max_s: Option<u64>) -> bool {
     let trimmed = answer.trim();
-    is_not_in_capture_reply(trimmed)
-        || !filter_units_to_evidence(trimmed, source_max_s)
+    !is_not_in_capture_reply(trimmed)
+        && !filter_units_to_evidence(trimmed, source_max_s)
             .kept
             .is_empty()
+}
+
+fn ordinary_second_pass(answer: &str, source_max_s: Option<u64>) -> Option<AssistantSecondPass> {
+    source_max_s?;
+    if assistant_reply_has_any_evidence(answer, source_max_s) {
+        return None;
+    }
+    Some(if is_not_in_capture_reply(answer.trim()) {
+        AssistantSecondPass::AbstentionAudit
+    } else {
+        AssistantSecondPass::EvidenceRepair
+    })
+}
+
+/// Apply the same first-pass, audit/repair, and failure contract to managed and
+/// BYO-key providers. The adapters differ only in how they perform the second
+/// network call; neither is allowed to certify its own first abstention.
+fn finish_ordinary_reply<F>(
+    first: RawCompletion,
+    question: &str,
+    transcript: &str,
+    source_max_s: Option<u64>,
+    coverage: crate::transcript_reliability::TranscriptCoverage,
+    second_completion: F,
+) -> String
+where
+    F: FnOnce(AssistantSecondPass, &RawCompletion) -> Result<RawCompletion, String>,
+{
+    let Some(second_pass) = ordinary_second_pass(&first.content, source_max_s) else {
+        return with_capture_notice(
+            guard_assistant_reply_with_stop(
+                first.content,
+                source_max_s,
+                first.finish_reason.as_deref(),
+            ),
+            coverage,
+        );
+    };
+
+    let second = match second_completion(second_pass, &first) {
+        Ok(completion) => completion,
+        Err(_) => {
+            // The error body is intentionally discarded: upstream responses can
+            // contain arbitrary text. A failed audit proves neither presence nor
+            // absence, so surface a typed verification failure.
+            log::warn!(
+                "AI Assistant second pass failed: kind={}",
+                second_pass.diagnostic_label()
+            );
+            return with_capture_notice(UNVERIFIED_ASSISTANT_REPLY.to_string(), coverage);
+        }
+    };
+    if second_pass == AssistantSecondPass::AbstentionAudit
+        && !is_not_in_capture_reply(&second.content)
+    {
+        let retained = filter_units_to_evidence(&second.content, source_max_s).kept;
+        if !abstention_audit_answer_is_supported(&retained, question, transcript, source_max_s) {
+            log::warn!("AI Assistant abstention audit failed question-to-evidence validation");
+            return with_capture_notice(UNVERIFIED_ASSISTANT_REPLY.to_string(), coverage);
+        }
+    }
+    with_capture_notice(
+        guard_assistant_reply_with_stop(
+            second.content,
+            source_max_s,
+            second.finish_reason.as_deref(),
+        ),
+        coverage,
+    )
+}
+
+fn finish_managed_ordinary_reply<F>(
+    messages: &[ChatMessageBody],
+    question: &str,
+    transcript: &str,
+    source_max_s: Option<u64>,
+    coverage: crate::transcript_reliability::TranscriptCoverage,
+    mut request: F,
+) -> Result<String, String>
+where
+    F: FnMut(&[(&str, &str)]) -> Result<RawCompletion, String>,
+{
+    let first = {
+        let request_messages = proxy_message_refs(messages);
+        request(&request_messages).map_err(|_| ASSISTANT_SERVICE_ERROR.to_string())?
+    };
+    Ok(finish_ordinary_reply(
+        first,
+        question,
+        transcript,
+        source_max_s,
+        coverage,
+        |second_pass, first| {
+            let messages = second_pass_messages(messages, first, second_pass);
+            let request_messages = proxy_message_refs(&messages);
+            request(&request_messages)
+        },
+    ))
+}
+
+fn finish_byok_ordinary_reply<F>(
+    messages: &[ChatMessageBody],
+    question: &str,
+    transcript: &str,
+    source_max_s: Option<u64>,
+    coverage: crate::transcript_reliability::TranscriptCoverage,
+    mut request: F,
+) -> Result<String, String>
+where
+    F: FnMut(&[ChatMessageBody]) -> Result<RawCompletion, String>,
+{
+    let first = request(messages).map_err(|_| ASSISTANT_SERVICE_ERROR.to_string())?;
+    Ok(finish_ordinary_reply(
+        first,
+        question,
+        transcript,
+        source_max_s,
+        coverage,
+        |second_pass, first| {
+            let messages = second_pass_messages(messages, first, second_pass);
+            request(&messages)
+        },
+    ))
 }
 
 fn asks_about_decision_state(query: &str) -> bool {
@@ -1394,16 +2135,21 @@ mod tests {
     use super::{
         asks_about_decision_state, assistant_reply_has_any_evidence, assistant_reply_has_evidence,
         assistant_speaker_labels, build_system_prompt, build_system_prompt_with_coverage,
-        build_transcript_from_snapshot, captured_segment_end_timestamp_s, classify_assistant_reply,
-        decision_audit_rejection, decision_reply_has_contract, every_factual_unit_has_evidence,
-        filter_units_to_evidence, finish_decision_audit, fit_transcript_lines,
-        guard_assistant_reply, guard_assistant_reply_with_stop, guard_decision_reply,
-        recent_history, transcript_max_timestamp_s, with_capture_notice, ChatTurn,
-        DecisionAuditRejection, DECISION_AUDIT_INSTRUCTION, IDENTITY_REPLY_HEAD,
-        IDENTITY_REPLY_TAIL, INCOMPLETE_CAPTURE_NOTICE, MAX_HISTORY_TURNS, PARTIAL_EVIDENCE_NOTICE,
-        REDIRECT_REPLY, TRANSCRIPT_CLOSE, TRUNCATED_ANSWER_NOTICE, UNVERIFIED_ASSISTANT_REPLY,
+        build_transcript_from_snapshot, captured_segment_end_timestamp_s, chat_messages,
+        classify_assistant_reply, decision_audit_rejection, decision_reply_has_contract,
+        every_factual_unit_has_evidence, filter_units_to_evidence, finish_byok_ordinary_reply,
+        finish_decision_audit, finish_managed_ordinary_reply, finish_ordinary_reply,
+        fit_transcript_lines, guard_assistant_reply, guard_assistant_reply_with_stop,
+        guard_decision_reply, ordinary_second_pass, recent_history, transcript_max_timestamp_s,
+        with_capture_notice, AssistantSecondPass, ChatTurn, DecisionAuditRejection, RawCompletion,
+        ABSTENTION_AUDIT_INSTRUCTION, ASSISTANT_SERVICE_ERROR, DECISION_AUDIT_INSTRUCTION,
+        IDENTITY_REPLY_HEAD, IDENTITY_REPLY_TAIL, INCOMPLETE_CAPTURE_NOTICE, MAX_HISTORY_TURNS,
+        PARTIAL_EVIDENCE_NOTICE, REDIRECT_REPLY, TRANSCRIPT_CLOSE, TRUNCATED_ANSWER_NOTICE,
+        UNVERIFIED_ASSISTANT_REPLY,
     };
     use crate::transcript_reliability::TranscriptCoverage;
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
 
     fn turns(n: usize) -> Vec<ChatTurn> {
         (0..n)
@@ -1731,6 +2477,550 @@ mod tests {
         assert_eq!(
             classify_assistant_reply("The owner is Imran. [00:42]"),
             "supported"
+        );
+    }
+
+    #[test]
+    fn first_pass_abstention_is_audited_before_it_can_claim_source_silence() {
+        let calls = Cell::new(0);
+        let answer = finish_ordinary_reply(
+            RawCompletion {
+                content: "Not found in this meeting.".into(),
+                finish_reason: Some("stop".into()),
+            },
+            "What was the water like?",
+            "[00:00] Unidentified speaker: The water was shallow and swirling.",
+            Some(8),
+            TranscriptCoverage::NotKnownIncomplete,
+            |kind, first| {
+                calls.set(calls.get() + 1);
+                assert_eq!(kind, AssistantSecondPass::AbstentionAudit);
+                assert_eq!(first.content, "Not found in this meeting.");
+                Ok(RawCompletion {
+                    content: "The water was shallow and swirling. [00:00]".into(),
+                    finish_reason: Some("stop".into()),
+                })
+            },
+        );
+
+        assert_eq!(calls.get(), 1);
+        assert_eq!(
+            answer, "The water was shallow and swirling. [00:00]",
+            "an answerable public-fixture question must survive the abstention audit"
+        );
+        assert_eq!(classify_assistant_reply(&answer), "supported");
+    }
+
+    #[test]
+    fn abstention_audit_accepts_a_supported_location_paraphrase() {
+        let answer = finish_ordinary_reply(
+            RawCompletion {
+                content: "Not found in this meeting.".into(),
+                finish_reason: Some("stop".into()),
+            },
+            "Where is the scene taking place?",
+            "[00:00] Unidentified speaker: He stood under a bridge beside shallow water.",
+            Some(8),
+            TranscriptCoverage::NotKnownIncomplete,
+            |kind, _| {
+                assert_eq!(kind, AssistantSecondPass::AbstentionAudit);
+                completion("The scene takes place under a bridge. [00:00]")
+            },
+        );
+
+        assert_eq!(
+            answer, "The scene takes place under a bridge. [00:00]",
+            "the deterministic audit gate must preserve the observed supported location recovery"
+        );
+    }
+
+    #[test]
+    fn audited_absence_remains_distinct_from_a_failed_audit() {
+        let absent = finish_ordinary_reply(
+            RawCompletion {
+                content: "Not found in this meeting. No budget was mentioned.".into(),
+                finish_reason: Some("stop".into()),
+            },
+            "What budget was approved?",
+            "[00:00] Unidentified speaker: The water was shallow and swirling.",
+            Some(8),
+            TranscriptCoverage::NotKnownIncomplete,
+            |kind, _| {
+                assert_eq!(kind, AssistantSecondPass::AbstentionAudit);
+                Ok(RawCompletion {
+                    content: "Not found in this meeting.".into(),
+                    finish_reason: Some("stop".into()),
+                })
+            },
+        );
+        assert_eq!(absent, "Not found in this meeting.");
+        assert_eq!(classify_assistant_reply(&absent), "not_in_capture");
+
+        let failed = finish_ordinary_reply(
+            RawCompletion {
+                content: "Not found in this meeting.".into(),
+                finish_reason: Some("stop".into()),
+            },
+            "What budget was approved?",
+            "[00:00] Unidentified speaker: The water was shallow and swirling.",
+            Some(8),
+            TranscriptCoverage::NotKnownIncomplete,
+            |kind, _| {
+                assert_eq!(kind, AssistantSecondPass::AbstentionAudit);
+                Err("arbitrary upstream body that must not reach the user".into())
+            },
+        );
+        assert_eq!(failed, UNVERIFIED_ASSISTANT_REPLY);
+        assert_eq!(classify_assistant_reply(&failed), "verification_failed");
+        assert!(!failed.contains("upstream"));
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum FakeAdapter {
+        Managed,
+        Byok,
+    }
+
+    type CapturedProviderCalls = Vec<Vec<(String, String)>>;
+    type FakeAdapterResult = (Result<String, String>, CapturedProviderCalls);
+
+    fn completion(content: &str) -> Result<RawCompletion, String> {
+        Ok(RawCompletion {
+            content: content.into(),
+            finish_reason: Some("stop".into()),
+        })
+    }
+
+    fn run_fake_adapter(
+        adapter: FakeAdapter,
+        history: &[ChatTurn],
+        question: &str,
+        transcript: &str,
+        responses: Vec<Result<RawCompletion, String>>,
+    ) -> FakeAdapterResult {
+        let messages = chat_messages("SYSTEM WITH FENCED TRANSCRIPT", history, question);
+        let responses = RefCell::new(VecDeque::from(responses));
+        let calls = RefCell::new(Vec::new());
+        let result = match adapter {
+            FakeAdapter::Managed => finish_managed_ordinary_reply(
+                &messages,
+                question,
+                transcript,
+                Some(8),
+                TranscriptCoverage::NotKnownIncomplete,
+                |request| {
+                    calls.borrow_mut().push(
+                        request
+                            .iter()
+                            .map(|(role, content)| (role.to_string(), content.to_string()))
+                            .collect(),
+                    );
+                    responses
+                        .borrow_mut()
+                        .pop_front()
+                        .expect("fake managed response")
+                },
+            ),
+            FakeAdapter::Byok => finish_byok_ordinary_reply(
+                &messages,
+                question,
+                transcript,
+                Some(8),
+                TranscriptCoverage::NotKnownIncomplete,
+                |request| {
+                    calls.borrow_mut().push(
+                        request
+                            .iter()
+                            .map(|message| (message.role.clone(), message.content.clone()))
+                            .collect(),
+                    );
+                    responses
+                        .borrow_mut()
+                        .pop_front()
+                        .expect("fake BYO-key response")
+                },
+            ),
+        };
+        assert!(
+            responses.borrow().is_empty(),
+            "{adapter:?} did not consume the expected provider calls"
+        );
+        (result, calls.into_inner())
+    }
+
+    #[test]
+    fn managed_and_byok_adapters_enforce_the_same_abstention_audit_contract() {
+        let transcript = "[00:00] Unidentified speaker: The water was shallow and swirling.";
+        let history = vec![
+            ChatTurn {
+                role: "user".into(),
+                content: "What was approved?".into(),
+            },
+            ChatTurn {
+                role: "assistant".into(),
+                content: "An old answer that must not enter the audit. [00:00]".into(),
+            },
+        ];
+
+        for adapter in [FakeAdapter::Managed, FakeAdapter::Byok] {
+            let (supported, calls) = run_fake_adapter(
+                adapter,
+                &history,
+                "What was the water like?",
+                transcript,
+                vec![
+                    completion("Not found in this meeting."),
+                    completion("The water was shallow and swirling. [00:00]"),
+                ],
+            );
+            let supported = supported.expect("adapter call");
+            assert_eq!(classify_assistant_reply(&supported), "supported");
+            assert_eq!(calls.len(), 2);
+            assert_eq!(
+                calls[1]
+                    .iter()
+                    .map(|(role, _)| role.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["system", "user", "assistant", "user"]
+            );
+            assert_eq!(calls[1][1].1, "What was the water like?");
+            assert_eq!(calls[1][2].1, "Not found in this meeting.");
+            assert_eq!(calls[1][3].1, ABSTENTION_AUDIT_INSTRUCTION);
+            assert!(
+                calls[1]
+                    .iter()
+                    .all(|(_, content)| !content.contains("old answer")),
+                "{adapter:?} leaked prior history into the abstention audit"
+            );
+
+            let (absent, _) = run_fake_adapter(
+                adapter,
+                &[],
+                "What budget was approved?",
+                transcript,
+                vec![
+                    completion("Not found in this meeting."),
+                    completion("Not found in this meeting."),
+                ],
+            );
+            assert_eq!(
+                classify_assistant_reply(&absent.expect("adapter call")),
+                "not_in_capture"
+            );
+
+            let (failed, _) = run_fake_adapter(
+                adapter,
+                &[],
+                "What budget was approved?",
+                transcript,
+                vec![
+                    completion("Not found in this meeting."),
+                    Err("sensitive fake upstream body".into()),
+                ],
+            );
+            let failed = failed.expect("adapter call");
+            assert_eq!(classify_assistant_reply(&failed), "verification_failed");
+            assert!(!failed.contains("sensitive"));
+
+            let (first_call_failed, calls) = run_fake_adapter(
+                adapter,
+                &[],
+                "What budget was approved?",
+                transcript,
+                vec![Err(
+                    "sensitive provider body with request and account markers".into(),
+                )],
+            );
+            let first_call_failed = first_call_failed.expect_err("first call must fail");
+            assert_eq!(first_call_failed, ASSISTANT_SERVICE_ERROR);
+            assert!(!first_call_failed.contains("sensitive"));
+            assert_eq!(
+                calls.len(),
+                1,
+                "{adapter:?} unexpectedly retried a failed first call"
+            );
+
+            let (mismatch, _) = run_fake_adapter(
+                adapter,
+                &[],
+                "What budget was approved?",
+                transcript,
+                vec![
+                    completion("Not found in this meeting."),
+                    completion("The water was shallow and swirling. [00:00]"),
+                ],
+            );
+            assert_eq!(
+                classify_assistant_reply(&mismatch.expect("adapter call")),
+                "verification_failed",
+                "{adapter:?} accepted water evidence for a budget question"
+            );
+
+            let adversarial_claims = [
+                (
+                    "contradicted polarity",
+                    "Was the budget approved?",
+                    "[00:00] Unidentified speaker: The budget was not approved.",
+                    "The budget was approved. [00:00]",
+                ),
+                (
+                    "wrong amount",
+                    "What budget was approved?",
+                    "[00:00] Unidentified speaker: A budget of 3000 dollars was approved.",
+                    "A budget of 5000 dollars was approved. [00:00]",
+                ),
+                (
+                    "wrong date",
+                    "When will the launch happen?",
+                    "[00:00] Unidentified speaker: The launch will happen on Wednesday.",
+                    "The launch will happen on Tuesday. [00:00]",
+                ),
+                (
+                    "wrong name",
+                    "Who approved the budget?",
+                    "[00:00] Unidentified speaker: Omar approved the budget.",
+                    "Mina approved the budget. [00:00]",
+                ),
+                (
+                    "role inversion",
+                    "Who approved the budget?",
+                    "[00:00] Unidentified speaker: Mina asked Omar whether he approved the budget.",
+                    "Mina approved the budget. [00:00]",
+                ),
+                (
+                    "predicate substitution",
+                    "Who approved the budget?",
+                    "[00:00] Unidentified speaker: Mina reviewed the approved budget.",
+                    "Mina approved the budget. [00:00]",
+                ),
+                (
+                    "location predicate substitution",
+                    "Where did Mina approve the budget?",
+                    "[00:00] Unidentified speaker: Mina reviewed the approved budget under the bridge.",
+                    "Mina approved the budget under the bridge. [00:00]",
+                ),
+                (
+                    "descriptor predicate substitution",
+                    "What was Mina's budget review like?",
+                    "[00:00] Unidentified speaker: Mina reviewed the approved budget carefully.",
+                    "Mina approved the budget carefully. [00:00]",
+                ),
+                (
+                    "competing value selection",
+                    "Which launch day was approved?",
+                    "[00:00] Unidentified speaker: Tuesday was proposed, and Wednesday was approved for launch.",
+                    "Tuesday was approved for launch. [00:00]",
+                ),
+                (
+                    "inverted chronology",
+                    "Did the team approve launch before review?",
+                    "[00:00] Unidentified speaker: The team approved launch after review.",
+                    "The team approved launch before review. [00:00]",
+                ),
+                (
+                    "inverted modality",
+                    "What did the team say about launch?",
+                    "[00:00] Unidentified speaker: The team could launch on Friday.",
+                    "The team would launch on Friday. [00:00]",
+                ),
+                (
+                    "ASCII negative contraction erased",
+                    "Can the team launch on Friday?",
+                    "[00:00] Unidentified speaker: The team can't launch on Friday.",
+                    "The team can launch on Friday. [00:00]",
+                ),
+                (
+                    "curly-apostrophe negative contraction erased",
+                    "Can the team launch on Friday?",
+                    "[00:00] Unidentified speaker: The team can’t launch on Friday.",
+                    "The team can launch on Friday. [00:00]",
+                ),
+                (
+                    "conditional promoted to fact",
+                    "Who approved the budget?",
+                    "[00:00] Unidentified speaker: If Mina approved the budget, Omar can publish it.",
+                    "Mina approved the budget. [00:00]",
+                ),
+                (
+                    "possibility promoted to fact",
+                    "Who approved the budget?",
+                    "[00:00] Unidentified speaker: It is possible Mina approved the budget.",
+                    "Mina approved the budget. [00:00]",
+                ),
+                (
+                    "conditional clause prefix dropped",
+                    "Was the budget approved?",
+                    "[00:00] Unidentified speaker: Once the budget is approved, publication can begin.",
+                    "The budget is approved. [00:00]",
+                ),
+                (
+                    "interrogative evidence promoted to fact",
+                    "The team can launch on Friday?",
+                    "[00:00] Unidentified speaker: The team can launch on Friday?",
+                    "The team can launch on Friday. [00:00]",
+                ),
+                (
+                    "location possibility promoted to fact",
+                    "What is the location?",
+                    "[00:00] Unidentified speaker: He might be under a bridge.",
+                    "Under a bridge. [00:00]",
+                ),
+                (
+                    "location capability promoted to fact",
+                    "What is the location?",
+                    "[00:00] Unidentified speaker: He could be under a bridge.",
+                    "Under a bridge. [00:00]",
+                ),
+                (
+                    "location ability promoted to fact",
+                    "What is the location?",
+                    "[00:00] Unidentified speaker: He can be under a bridge.",
+                    "Under a bridge. [00:00]",
+                ),
+                (
+                    "location probability promoted to fact",
+                    "What is the location?",
+                    "[00:00] Unidentified speaker: He is probably under a bridge.",
+                    "Under a bridge. [00:00]",
+                ),
+                (
+                    "presumed location promoted to fact",
+                    "What is the location?",
+                    "[00:00] Unidentified speaker: He is presumably under a bridge.",
+                    "Under a bridge. [00:00]",
+                ),
+                (
+                    "conditional future location promoted to fact",
+                    "What is the location?",
+                    "[00:00] Unidentified speaker: When Mina arrives, she will be under a bridge.",
+                    "Under a bridge. [00:00]",
+                ),
+            ];
+            for (label, question, evidence, audited_answer) in adversarial_claims {
+                let (result, _) = run_fake_adapter(
+                    adapter,
+                    &[],
+                    question,
+                    evidence,
+                    vec![
+                        completion("Not found in this meeting."),
+                        completion(audited_answer),
+                    ],
+                );
+                assert_eq!(
+                    classify_assistant_reply(&result.expect("adapter call")),
+                    "verification_failed",
+                    "{adapter:?} accepted {label}"
+                );
+            }
+
+            let (supported_negative, _) = run_fake_adapter(
+                adapter,
+                &[],
+                "Was the budget approved?",
+                "[00:00] Unidentified speaker: The budget was not approved.",
+                vec![
+                    completion("Not found in this meeting."),
+                    completion("The budget was not approved. [00:00]"),
+                ],
+            );
+            assert_eq!(
+                classify_assistant_reply(&supported_negative.expect("adapter call")),
+                "supported",
+                "{adapter:?} lost a citation-preserving negative answer"
+            );
+
+            for (question, evidence, audited_answer) in [
+                (
+                    "Did the team approve launch before review?",
+                    "[00:00] Unidentified speaker: The team approved launch before review.",
+                    "The team approved launch before review. [00:00]",
+                ),
+                (
+                    "What did the team say about launch?",
+                    "[00:00] Unidentified speaker: The team could launch on Friday.",
+                    "The team could launch on Friday. [00:00]",
+                ),
+                (
+                    "Can the team launch on Friday?",
+                    "[00:00] Unidentified speaker: The team can't launch on Friday.",
+                    "The team can't launch on Friday. [00:00]",
+                ),
+                (
+                    "Can the team launch on Friday?",
+                    "[00:00] Unidentified speaker: The team can’t launch on Friday.",
+                    "The team can’t launch on Friday. [00:00]",
+                ),
+                (
+                    "Was the budget approved?",
+                    "[00:00] Unidentified speaker: The budget is approved.",
+                    "The budget is approved. [00:00]",
+                ),
+                (
+                    "What condition governs publication?",
+                    "[00:00] Unidentified speaker: Once the budget is approved, publication can begin.",
+                    "Once the budget is approved, publication can begin. [00:00]",
+                ),
+                (
+                    "What was possible?",
+                    "[00:00] Unidentified speaker: It is possible Mina approved the budget.",
+                    "It is possible Mina approved the budget. [00:00]",
+                ),
+                (
+                    "What is the location?",
+                    "[00:00] Unidentified speaker: He might be under a bridge.",
+                    "He might be under a bridge. [00:00]",
+                ),
+                (
+                    "What is the location?",
+                    "[00:00] Unidentified speaker: He is probably under a bridge.",
+                    "He is probably under a bridge. [00:00]",
+                ),
+                (
+                    "What is the location?",
+                    "[00:00] Unidentified speaker: He stood under a bridge beside shallow water.",
+                    "Under a bridge. [00:00]",
+                ),
+            ] {
+                let (supported, _) = run_fake_adapter(
+                    adapter,
+                    &[],
+                    question,
+                    evidence,
+                    vec![
+                        completion("Not found in this meeting."),
+                        completion(audited_answer),
+                    ],
+                );
+                assert_eq!(
+                    classify_assistant_reply(&supported.expect("adapter call")),
+                    "supported",
+                    "{adapter:?} lost an exact temporal/modal claim"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn abstention_audit_explicitly_checks_direct_and_semantic_answers() {
+        assert_eq!(
+            ordinary_second_pass("Not found in this meeting.", Some(8)),
+            Some(AssistantSecondPass::AbstentionAudit)
+        );
+        assert!(!assistant_reply_has_any_evidence(
+            "Not found in this meeting.",
+            Some(8)
+        ));
+        assert!(ABSTENTION_AUDIT_INSTRUCTION.contains("directly or semantically answers"));
+        assert!(ABSTENTION_AUDIT_INSTRUCTION.contains("Explicit adjectives or properties"));
+        assert!(ABSTENTION_AUDIT_INSTRUCTION.contains("spatial phrases"));
+        assert!(
+            !AssistantSecondPass::AbstentionAudit.includes_prior_history(),
+            "an old cited answer can poison an unrelated absence audit"
+        );
+        assert!(
+            AssistantSecondPass::EvidenceRepair.includes_prior_history(),
+            "ordinary evidence repair should preserve the conversational question"
         );
     }
 
