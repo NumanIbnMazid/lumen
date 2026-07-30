@@ -425,12 +425,15 @@ it.
    owner window.
 2. Check the ledger/ceilings, require an explicit CLI command and
    owner-approved scoped permission-policy description, then launch the CLI
-   in its own supervised process group.
+   in its own supervised process group. The prompt is sent over standard
+   input, not exposed in the child process argument list.
 3. On exit, scan only that attempt's stderr for a provider limit message;
    model prose on stdout never triggers a retry.
 4. Sleep until reset + safety margin (default 5 min); jitter a few minutes
    to avoid the on-the-hour stampede. Re-read `.agent-mode` and the remaining
-   wall budget during the wait and immediately before relaunch.
+   wall budget during the wait. Re-run the complete contract, ownership,
+   attention, ticket, issue, status-board, and Project launch gate immediately
+   before every attempt.
 5. Relaunch headless with the resume prompt: *"Resume run
    `reports/agent-runs/<id>`: read `checkpoint.md`, verify repo state
    matches it (`git status`, branches), then continue from 'Resume here'."*

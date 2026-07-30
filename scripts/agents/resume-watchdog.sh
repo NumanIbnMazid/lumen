@@ -13,8 +13,9 @@
 #   scripts/agents/resume-watchdog.sh <run-dir> -- <agent command...>
 #
 #   run-dir  must be a valid directory created by new-run.sh
-#   command  receives the prompt as its final argument. Its unattended
-#            permission policy must be configured explicitly by the owner.
+#   command  receives the prompt on standard input so it is not exposed in
+#            process arguments. Its unattended permission policy must be
+#            configured explicitly by the owner.
 #
 # Environment overrides:
 #   MAX_RESTARTS   limit-triggered relaunches before giving up (default 5)
@@ -66,6 +67,10 @@ fi
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 STATE_TOOL="$ROOT/scripts/agents/run-state.mjs"
 ATTEMPT_TOOL="$ROOT/scripts/agents/run-attempt.mjs"
+cd "$ROOT" || {
+  echo "cannot enter repository root: $ROOT" >&2
+  exit 4
+}
 case "$RUN_DIR" in
   /*) ;;
   *) RUN_DIR="$ROOT/$RUN_DIR" ;;
@@ -286,10 +291,15 @@ release_lock() {
   fi
 }
 ATTEMPT_SUPERVISOR_PID=""
+CURRENT_ATTEMPT_PROMPT=""
 stop_supervisor() {
   if [[ "$ATTEMPT_SUPERVISOR_PID" =~ ^[0-9]+$ ]]; then
     kill -TERM "$ATTEMPT_SUPERVISOR_PID" 2>/dev/null || true
     wait "$ATTEMPT_SUPERVISOR_PID" 2>/dev/null || true
+  fi
+  if [ -n "$CURRENT_ATTEMPT_PROMPT" ]; then
+    rm -f "$CURRENT_ATTEMPT_PROMPT"
+    CURRENT_ATTEMPT_PROMPT=""
   fi
 }
 trap release_lock EXIT
@@ -298,6 +308,43 @@ trap 'stop_supervisor; release_lock; exit 130' INT TERM
 auto_resume_enabled() {
   AGENT_MODE_WATCHDOG="$(grep -E '^watchdog:' "$ROOT/.agent-mode" 2>/dev/null | awk '{print $2}')"
   [ "${AGENT_MODE_WATCHDOG:-on}" != "off" ]
+}
+
+prelaunch_gate() {
+  if ! GATE_VALIDATION="$(node "$STATE_TOOL" validate "$RUN_DIR")"; then
+    log "run contract became invalid before launch"
+    emergency_attention
+    return 4
+  fi
+  GATE_COMPLETE="$(
+    printf '%s' "$GATE_VALIDATION" |
+      node -e 'let s=""; process.stdin.on("data",d=>s+=d); process.stdin.on("end",()=>process.stdout.write(String(JSON.parse(s).run.complete)))'
+  )"
+  if [ "$GATE_COMPLETE" = "true" ]; then
+    log "durable completion evidence appeared before launch"
+    return 20
+  fi
+  GATE_PARKED="$(
+    printf '%s' "$GATE_VALIDATION" |
+      node -e 'let s=""; process.stdin.on("data",d=>s+=d); process.stdin.on("end",()=>{const r=JSON.parse(s).run;process.stdout.write(String(r.attention||r.pendingStatusSync))})'
+  )"
+  if [ "$GATE_PARKED" = "true" ]; then
+    log "run was parked before launch; refusing to start another attempt"
+    return 4
+  fi
+  GATE_TICKET_STATUS="$(
+    printf '%s' "$GATE_VALIDATION" |
+      node -e 'let s=""; process.stdin.on("data",d=>s+=d); process.stdin.on("end",()=>process.stdout.write(String(JSON.parse(s).run.ticketStatus)))'
+  )"
+  if [ "$GATE_TICKET_STATUS" != "In Progress" ]; then
+    log "launch gate requires ticket status In Progress (found $GATE_TICKET_STATUS)"
+    return 4
+  fi
+  if ! node "$STATE_TOOL" sync-check "$RUN_DIR" >>"$LOG" 2>&1; then
+    log "ticket, issue, status-board, or Project state drifted before launch"
+    return 4
+  fi
+  return 0
 }
 
 refresh_budget() {
@@ -340,19 +387,25 @@ run_attempt() {
   ATTEMPT_STDOUT="$RUN_DIR/attempts/attempt-$(printf '%04d' "$ATTEMPT_NUMBER").stdout.log"
   ATTEMPT_STDERR="$RUN_DIR/attempts/attempt-$(printf '%04d' "$ATTEMPT_NUMBER").stderr.log"
   ATTEMPT_STATUS="$RUN_DIR/attempts/attempt-$(printf '%04d' "$ATTEMPT_NUMBER").status.json"
+  ATTEMPT_PROMPT="$RUN_DIR/attempts/attempt-$(printf '%04d' "$ATTEMPT_NUMBER").prompt"
+  CURRENT_ATTEMPT_PROMPT="$ATTEMPT_PROMPT"
   : >"$ATTEMPT_LOG"
+  (umask 077; printf '%s' "$PROMPT" >"$ATTEMPT_PROMPT")
   printf -v COMMAND_LABEL '%q ' "${AGENT_COMMAND[@]}"
-  log "launching attempt $ATTEMPT_NUMBER: ${COMMAND_LABEL}<prompt>"
+  log "launching attempt $ATTEMPT_NUMBER: ${COMMAND_LABEL}<prompt via stdin>"
   node "$ATTEMPT_TOOL" \
     --timeout-seconds "$REMAINING_WALL_SECONDS" \
+    --stdin "$ATTEMPT_PROMPT" \
     --stdout "$ATTEMPT_STDOUT" \
     --stderr "$ATTEMPT_STDERR" \
     --status "$ATTEMPT_STATUS" \
-    -- "${AGENT_COMMAND[@]}" "$PROMPT" &
+    -- "${AGENT_COMMAND[@]}" &
   ATTEMPT_SUPERVISOR_PID=$!
   wait "$ATTEMPT_SUPERVISOR_PID"
   AGENT_STATUS=$?
   ATTEMPT_SUPERVISOR_PID=""
+  rm -f "$ATTEMPT_PROMPT"
+  CURRENT_ATTEMPT_PROMPT=""
   TIMED_OUT="$(
     node -e 'const s=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); process.stdout.write(s.timedOut ? "1" : "0")' "$ATTEMPT_STATUS" 2>/dev/null ||
       printf '0'
@@ -412,6 +465,14 @@ fi
 
 while :; do
   budget_before_launch || exit 2
+  prelaunch_gate
+  PRELAUNCH_STATUS=$?
+  if [ "$PRELAUNCH_STATUS" -eq 20 ]; then
+    exit 0
+  fi
+  if [ "$PRELAUNCH_STATUS" -ne 0 ]; then
+    exit 4
+  fi
   run_attempt
 
   if ! VALIDATION="$(node "$STATE_TOOL" validate "$RUN_DIR")"; then

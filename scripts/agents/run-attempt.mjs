@@ -13,7 +13,7 @@ const args = process.argv.slice(2);
 const separator = args.indexOf('--');
 if (separator < 0 || separator === args.length - 1) {
   fail(
-    'usage: run-attempt.mjs --timeout-seconds N --stdout PATH --stderr PATH --status PATH -- COMMAND [ARG...]'
+    'usage: run-attempt.mjs --timeout-seconds N --stdin PATH --stdout PATH --stderr PATH --status PATH -- COMMAND [ARG...]'
   );
 }
 
@@ -33,10 +33,11 @@ const timeoutSeconds = Number(options['--timeout-seconds']);
 if (!Number.isInteger(timeoutSeconds) || timeoutSeconds <= 0) {
   fail('--timeout-seconds must be a positive integer');
 }
-if (!options['--stdout'] || !options['--stderr'] || !options['--status']) {
-  fail('--stdout, --stderr, and --status are required');
+if (!options['--stdin'] || !options['--stdout'] || !options['--stderr'] || !options['--status']) {
+  fail('--stdin, --stdout, --stderr, and --status are required');
 }
 
+const stdin = openSync(options['--stdin'], 'r');
 const stdout = openSync(options['--stdout'], 'w', 0o600);
 const stderr = openSync(options['--stderr'], 'w', 0o600);
 let child;
@@ -70,6 +71,7 @@ function finish(code) {
   stopGroup();
   setTimeout(() => {
     signalGroup('SIGKILL');
+    closeSync(stdin);
     closeSync(stdout);
     closeSync(stderr);
     writeFileSync(
@@ -100,9 +102,10 @@ try {
     cwd: process.cwd(),
     detached: true,
     env: process.env,
-    stdio: ['ignore', stdout, stderr],
+    stdio: [stdin, stdout, stderr],
   });
 } catch (error) {
+  closeSync(stdin);
   closeSync(stdout);
   closeSync(stderr);
   fail(`cannot launch agent command: ${error.message}`);

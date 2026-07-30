@@ -190,10 +190,73 @@ preserve hidden integration gaps.
   `agent-architecture-audit` to trace the workflow through instruction,
   execution, transport, persistence, and live recovery layers; selected
   `agent-harness-construction` to keep actions narrow, observations typed,
-  recovery explicit, and success measurable. An independent reviewer/research
-  context will be used for author-bias-free findings before release.
+  recovery explicit, and success measurable. Independent work products were
+  assigned to `standards_research` (primary-source durable execution,
+  security, interoperability, installer, and observability research),
+  `product_architecture` (package architecture, lifecycle, dashboard, roadmap,
+  and naming), and `agentic_harness_review` (author-bias-free adversarial
+  review). All three were read-only.
 - **2026-07-30 — Prompt refinement:** interpreted “perfect” as no known
   critical/high defect within a documented threat model plus fixture-proven
   lifecycle behavior. Absolute perfection across every provider is not a
   falsifiable claim; unsupported capabilities must degrade explicitly rather
   than be hidden.
+- **2026-07-30 — Product identity:** selected **WorkCairn**, “Durable trails
+  for autonomous software work,” with the maxim “Leave proof, not promises.”
+  A cairn is a durable waypoint left for the next traveler, matching the
+  workflow's cold-resume philosophy. Exact GitHub repository/account and npm
+  name searches returned no collision. This is a knockout screen, not legal
+  trademark clearance; formal USPTO/WIPO review remains a commercial-release
+  gate.
+- **2026-07-30 — Research decisions:** adopt a small local control plane,
+  transactional SQLite event state, monotonic revisions, immutable attempts,
+  idempotency keys, effect intents plus reconciliation, a transactional
+  outbox, version-pinned adapters, and Markdown/JSON projections. Borrow
+  durable-execution invariants without adding Temporal or a hosted runtime.
+  Authorization remains deterministic and outside prompts. Treat repository
+  content, web/issue text, tool results, logs, and agent handoffs as untrusted.
+  Initial adapters are bundled and explicit; third-party adapters are
+  full-trust code, never auto-discovered.
+- **2026-07-30 — Standards boundary:** use `AGENTS.md` as a small discovery
+  bridge; keep MCP, A2A, and ACP as optional negotiated adapters rather than
+  the internal state model. Use one versioned internal action/observation
+  contract. OpenTelemetry export is optional and metadata-only by default
+  because current GenAI agent conventions remain in development.
+- **2026-07-30 — Independent audit:** the Lumen prototype's same-user,
+  same-worktree evidence is not an enforceable trust boundary; ledgers,
+  receipts, and owner-approval prose can be forged by a broadly privileged
+  child. Other release blockers include copied-run/concurrent-worktree leases,
+  orphan recovery after supervisor `SIGKILL`, full launch-gate revalidation,
+  atomic checkpoint recovery, provider-owned usage evidence, historical
+  completion verification, raw-log privacy, lifecycle transactions, and
+  cross-platform/provider live smokes. WorkCairn must keep trusted control
+  state and operator capabilities outside the agent-writable workspace,
+  require a proven provider sandbox for unattended mode, and label weaker
+  modes honestly.
+- **2026-07-30 — First Lumen hardening:** changed the watchdog/attempt
+  supervisor to deliver prompts through standard input rather than child
+  process arguments, with a regression proving zero prompt arguments and
+  cleanup of the transient prompt file. The watchdog now launches from the
+  canonical repository root and re-runs the complete local/remote launch gate
+  before every attempt, including provider-limit resumes; focused regressions
+  cover both behaviors.
+
+### Primary references
+
+- SQLite, [Atomic Commit In SQLite](https://sqlite.org/atomiccommit.html)
+- AWS, [Idempotency in durable
+  executions](https://docs.aws.amazon.com/durable-execution/patterns/best-practices/idempotency/)
+  and [Transactional outbox
+  pattern](https://docs.aws.amazon.com/prescriptive-guidance/latest/cloud-design-patterns/transactional-outbox.html)
+- NIST, [Adversarial Machine Learning taxonomy and
+  mitigations](https://nvlpubs.nist.gov/nistpubs/ai/NIST.AI.100-2e2025.pdf)
+- OWASP, [Prompt Injection
+  defenses](https://genai.owasp.org/llmrisk/llm01-prompt-injection/)
+- MCP, [Security best
+  practices](https://modelcontextprotocol.io/docs/tutorials/security/security_best_practices)
+- SLSA, [Artifact verification
+  guidance](https://slsa.dev/spec/v1.2/verifying-artifacts)
+- OpenTelemetry, [GenAI agent
+  spans](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-agent-spans.md)
+- A2A, [Task
+  lifecycle](https://a2a-protocol.org/v1.0.0/topics/life-of-a-task/)

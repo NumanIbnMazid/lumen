@@ -91,7 +91,12 @@ function createRun(slug, goal, environment = {}) {
     `test: deliver ${slug} after run initialization`,
   ]);
   assert.equal(delivery.status, 0, delivery.stderr || delivery.stdout);
-  return { directory: resolve(runsRoot, children[0]), result, runsRoot, startedHead };
+  return {
+    directory: resolve(runsRoot, children[0]),
+    result,
+    runsRoot,
+    startedHead,
+  };
 }
 
 function emptyCheckpointWork(directory) {
@@ -137,7 +142,10 @@ function fakeProjectEnvironment(ticket = 'LUM-0183', issue = 241, status = 'In P
                 },
                 fieldValues: {
                   nodes: [
-                    { name: status === 'Ready' ? 'Todo' : status, field: { name: 'Status' } },
+                    {
+                      name: status === 'Ready' ? 'Todo' : status,
+                      field: { name: 'Status' },
+                    },
                     { name: status, field: { name: 'Lumen Status' } },
                     { text: ticket, field: { name: 'Ticket ID' } },
                   ],
@@ -328,7 +336,10 @@ test('manifest validation re-resolves canonical issue and model routing', () => 
   const original = JSON.parse(readFileSync(path, 'utf8'));
   writeFileSync(
     path,
-    `${JSON.stringify({ ...original, issue: { ...original.issue, number: 999 } })}\n`
+    `${JSON.stringify({
+      ...original,
+      issue: { ...original.issue, number: 999 },
+    })}\n`
   );
   let validation = run(process.execPath, [RUN_STATE, 'validate', directory]);
   assert.equal(validation.status, 1);
@@ -338,7 +349,10 @@ test('manifest validation re-resolves canonical issue and model routing', () => 
     path,
     `${JSON.stringify({
       ...original,
-      modelRouting: { ...original.modelRouting, implementation: 'unbounded-frontier' },
+      modelRouting: {
+        ...original.modelRouting,
+        implementation: 'unbounded-frontier',
+      },
     })}\n`
   );
   validation = run(process.execPath, [RUN_STATE, 'validate', directory]);
@@ -526,7 +540,11 @@ const checkpointPath = resolve(directory, 'checkpoint.md');
 const checkpoint = readFileSync(checkpointPath, 'utf8')
   .replace(
     '## Done\\n(nothing yet)',
-    '## Done\\n- Commit ${run('git', ['rev-parse', '--short=12', 'HEAD']).stdout.trim()}: fake bounded fixture',
+    '## Done\\n- Commit ${run('git', [
+      'rev-parse',
+      '--short=12',
+      'HEAD',
+    ]).stdout.trim()}: fake bounded fixture',
   )
   .replace(
     /## In flight\\n[\\s\\S]*?\\n## Not started\\n[\\s\\S]*?\\n## Assumptions/,
@@ -723,6 +741,57 @@ exit 1
   );
 });
 
+test('watchdog transports the prompt on stdin instead of process arguments', () => {
+  const { directory } = createRun('stdin-prompt', 'Keep the durable brief out of argv');
+  const fixtureRoot = mkdtempSync(resolve(tmpdir(), 'lumen-stdin-prompt-'));
+  const fakeAgent = resolve(fixtureRoot, 'inspect-prompt.sh');
+  const capture = resolve(fixtureRoot, 'capture');
+  writeFileSync(
+    fakeAgent,
+    `#!/usr/bin/env bash
+set -u
+printf 'argc=%s\\n' "$#" >>"$TEST_PROMPT_CAPTURE"
+cat >>"$TEST_PROMPT_CAPTURE"
+printf '\\n' >>"$TEST_PROMPT_CAPTURE"
+exit 1
+`
+  );
+  chmodSync(fakeAgent, 0o755);
+  const result = run(WATCHDOG, [directory, '--', fakeAgent], {
+    env: { TEST_PROMPT_CAPTURE: capture },
+  });
+  assert.equal(result.status, 3, result.stderr || result.stdout);
+  const received = readFileSync(capture, 'utf8');
+  assert.match(received, /^argc=0$/m);
+  assert.match(received, /GOAL: Keep the durable brief out of argv/);
+  assert.equal(
+    readdirSync(resolve(directory, 'attempts')).some((name) => name.endsWith('.prompt')),
+    false
+  );
+});
+
+test('watchdog launches the agent from the repository root', () => {
+  const { directory } = createRun('repository-cwd', 'Use the canonical repository root');
+  const fixtureRoot = mkdtempSync(resolve(tmpdir(), 'lumen-repository-cwd-'));
+  const fakeAgent = resolve(fixtureRoot, 'capture-cwd.sh');
+  const capture = resolve(fixtureRoot, 'capture');
+  writeFileSync(fakeAgent, '#!/usr/bin/env bash\npwd >"$TEST_CWD_CAPTURE"\nexit 1\n');
+  chmodSync(fakeAgent, 0o755);
+  const result = spawnSync(WATCHDOG, [directory, '--', fakeAgent], {
+    cwd: fixtureRoot,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      AGENT_ATTENTION_NOTIFY: 'off',
+      AGENT_PERMISSION_POLICY: 'test fixture with no repository writes',
+      ...fakeProjectEnvironment(),
+      TEST_CWD_CAPTURE: capture,
+    },
+  });
+  assert.equal(result.status, 3, result.stderr || result.stdout);
+  assert.equal(realpathSync(readFileSync(capture, 'utf8').trim()), REPO_ROOT);
+});
+
 test('provider-limit classification ignores model text on stdout', () => {
   const { directory } = createRun('stderr-limit-only', 'Classify provider errors safely');
   const fixtureRoot = mkdtempSync(resolve(tmpdir(), 'lumen-stdout-limit-'));
@@ -778,6 +847,49 @@ exit 1
   assert.equal(result.status, 2, result.stderr || result.stdout);
   assert.equal(readFileSync(counter, 'utf8').trim(), '1');
   assert.match(result.stderr, /wall-clock ceiling|budget/);
+});
+
+test('watchdog re-runs the full launch gate before a provider-limit resume', () => {
+  const { directory } = createRun('status-drift', 'Stop when ownership status changes');
+  const fixtureRoot = mkdtempSync(resolve(tmpdir(), 'lumen-status-drift-'));
+  const fakeAgent = resolve(fixtureRoot, 'drift-status.sh');
+  const counter = resolve(fixtureRoot, 'counter');
+  const ticket = resolve(
+    REPO_ROOT,
+    'docs/project/tickets/operations/LUM-0183-rules-standardization-and-workflow-completion.md'
+  );
+  const originalTicket = readFileSync(ticket, 'utf8');
+  writeFileSync(
+    fakeAgent,
+    `#!/usr/bin/env bash
+set -u
+value=0
+if [ -f "$TEST_COUNTER" ]; then value="$(sed -n '1p' "$TEST_COUNTER")"; fi
+value=$((value + 1))
+printf '%s\\n' "$value" >"$TEST_COUNTER"
+sed -i.bak 's/^\\*\\*Status:\\*\\* In Progress$/\\*\\*Status:\\*\\* Deferred/' "$TEST_TICKET"
+echo "usage limit reached; resets in 0 minutes" >&2
+exit 1
+`
+  );
+  chmodSync(fakeAgent, 0o755);
+  try {
+    const result = run(WATCHDOG, [directory, '--', fakeAgent], {
+      env: {
+        DEFAULT_BACKOFF: '0',
+        RESET_JITTER_MAX: '0',
+        RESET_MARGIN: '0',
+        TEST_COUNTER: counter,
+        TEST_TICKET: ticket,
+      },
+    });
+    assert.equal(result.status, 4, result.stderr || result.stdout);
+    assert.equal(readFileSync(counter, 'utf8').trim(), '1');
+    assert.match(result.stderr, /requires ticket status In Progress/);
+  } finally {
+    writeFileSync(ticket, originalTicket);
+    rmSync(`${ticket}.bak`, { force: true });
+  }
 });
 
 test('80 percent budget wind-down prevents another watchdog launch', () => {
