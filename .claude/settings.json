@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash scripts/agents/session-context.sh"
+            "command": "bash \"$CLAUDE_PROJECT_DIR/scripts/agents/session-context.sh\""
           }
         ]
       }

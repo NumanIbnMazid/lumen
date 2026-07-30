@@ -38,7 +38,7 @@ JFK="$ROOT/spikes/whisper_rs_metal/jfk.wav"
 [ -f "$JFK" ] || { echo "missing $JFK"; exit 1; }
 
 # Speaker B: same cached public-domain single-speaker inaugural as der-real-benchmark.sh.
-B_SRC="${LUMEN_DER_SPEAKER_B:-$HOME/.lumen/eval-cache/speakerB_inaugural.mp3}"
+B_SRC="${LUMEN_DER_SPEAKER_B:-${XDG_CACHE_HOME:-$HOME/.cache}/lumen/eval/speakerB_inaugural.mp3}"
 mkdir -p "$(dirname "$B_SRC")"
 b_valid() { ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 "$1" 2>/dev/null | awk '{exit !($1>60)}'; }
 if ! b_valid "$B_SRC"; then

@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # session-context.sh — emit the mandatory session digest for AI tools.
 #
-# Purpose: make governance a mechanism instead of a request. A bridge file
-# that says "read AGENTIC-WORKFLOW.md" only works if the agent follows the
-# pointer; this script injects the non-negotiable facts directly into the
-# session at start, so no session can begin unaware of them.
+# Purpose: inject a concise governance digest at lifecycle points supported by
+# the tool, while the canonical detail remains in the linked files.
 #
-# Wired into Claude Code via .claude/settings.json (SessionStart hook).
-# Any other tool can call it manually or from its own session hook:
+# Wired into Claude Code and Gemini CLI SessionStart hooks. Any other tool can
+# call it manually or from its own session hook:
 #   bash scripts/agents/session-context.sh
+# Gemini's hook protocol requires structured stdout:
+#   bash scripts/agents/session-context.sh --json
 #
 # Keep the output SHORT — it is paid for at every session start. Facts and
 # pointers only; the detail stays in the linked files.
@@ -27,24 +27,41 @@ if [ -r "$MODE_FILE" ]; then
   [ -n "$w" ] && watchdog="$w"
 fi
 
-echo "LUMEN SESSION GOVERNANCE — mode: $mode | watchdog: $watchdog"
-echo
+case "$mode" in
+  agentic|regular) ;;
+  *)
+    printf 'invalid .agent-mode mode %s; falling back to agentic\n' "$mode" >&2
+    mode=agentic
+    ;;
+esac
+case "$watchdog" in
+  on|off) ;;
+  *)
+    printf 'invalid .agent-mode watchdog %s; falling back to on\n' "$watchdog" >&2
+    watchdog=on
+    ;;
+esac
 
-if [ "$mode" = "regular" ]; then
-  cat <<'EOF'
+render_digest() {
+  echo "LUMEN SESSION GOVERNANCE — mode: $mode | watchdog: $watchdog"
+  echo
+
+  if [ "$mode" = "regular" ]; then
+    cat <<'EOF'
 Regular mode. The rules below are still fully mandatory; only the agentic
-operations machinery (formal prompt refinement, run directories, budget
-manifests) is opt-in until the owner asks for an autonomous run.
+operations machinery (run directories, autonomous budgets, watchdogs) is
+opt-in until the owner asks for an autonomous run. Prompt refinement remains
+an always-apply base rule.
 EOF
-else
-  cat <<'EOF'
+  else
+    cat <<'EOF'
 Agentic mode is ACTIVE and governs this entire session. Read
 AGENTIC-WORKFLOW.md (repo root) now, before non-trivial work — not later,
 and not from memory of a previous session.
 EOF
-fi
+  fi
 
-cat <<'EOF'
+  cat <<'EOF'
 
 MANDATORY, EVERY SESSION (read from disk, never from memory):
 - .rules/README.md and its reading order: PROCESS, git-and-authorship,
@@ -59,21 +76,46 @@ MANDATORY, EVERY SESSION (read from disk, never from memory):
   succeeded.
 - Capability discovery: enumerate skills, specialized agents, and commands
   from the LIVE catalog; record what you selected in the ticket.
-EOF
-
-if [ "$mode" != "regular" ]; then
-  cat <<'EOF'
 - Underspecified prompt: refine it per .rules/prompt-refinement.mdc before
   spending tokens on implementation.
 EOF
-  if [ "$watchdog" != "off" ]; then
-    cat <<'EOF'
+
+  if [ "$mode" != "regular" ] && [ "$watchdog" != "off" ]; then
+      cat <<'EOF'
 - Unattended (M2) runs MUST launch through
   scripts/agents/resume-watchdog.sh (bootstrap with
   scripts/agents/new-run.sh) so a usage-limit cut auto-resumes.
 EOF
   fi
-fi
 
-echo
-echo "The owner controls .agent-mode. Never edit it yourself."
+  echo
+  echo "The owner controls .agent-mode. Never edit it yourself."
+}
+
+case "${1:-}" in
+  '')
+    render_digest
+    ;;
+  --json)
+    render_digest |
+      node -e '
+        let digest = "";
+        process.stdin.on("data", (chunk) => (digest += chunk));
+        process.stdin.on("end", () => {
+          process.stdout.write(
+            JSON.stringify({
+              suppressOutput: true,
+              hookSpecificOutput: {
+                hookEventName: "SessionStart",
+                additionalContext: digest.trimEnd(),
+              },
+            }),
+          );
+        });
+      '
+    ;;
+  *)
+    echo "usage: session-context.sh [--json]" >&2
+    exit 2
+    ;;
+esac

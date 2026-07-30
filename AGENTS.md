@@ -13,11 +13,12 @@ any rule — read the files below at the start of every session.
    on explicit request. Never edit this file yourself; missing = agentic.
 1. `.rules/README.md` — canonical rule index; follow its reading order
    (`.rules/PROCESS.md`, `.rules/git-and-authorship.mdc`,
-   `.rules/security-and-privacy.mdc`, `.rules/shipping-and-tests.mdc`,
-   `.rules/lumen-theming.mdc` for UI work).
-2. `AGENTIC-WORKFLOW.md` — the agentic operations manual: prompt
-   refinement, autonomous/overnight runs, budgets, checkpoints, usage-limit
-   resume, owner-attention escalation, multi-tool parity.
+   `.rules/security-and-privacy.mdc`, `.rules/prompt-refinement.mdc`,
+   `.rules/shipping-and-tests.mdc`, `.rules/lumen-theming.mdc` for UI work).
+2. `AGENTIC-WORKFLOW.md` — read for the whole session in `agentic` mode; in
+   `regular`, read it only when the owner explicitly requests autonomous,
+   long-running, or multi-agent work. It governs budgets, checkpoints,
+   usage-limit resume, owner attention, and multi-tool parity.
 3. The active ticket in `docs/project/tickets/` (ticket-first development
    is mandatory for non-trivial work).
 

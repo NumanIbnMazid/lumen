@@ -24,6 +24,7 @@
     "tickets:issues:test": "node --test scripts/check-ticket-issues.test.mjs",
     "tickets:render:test": "node --test scripts/render-issue-body.test.mjs",
     "rules:check": "node scripts/check-repository-rules.mjs",
+    "agents:check": "node --test scripts/agents/agent-harness.test.mjs",
     "generate-installer-assets": "node scripts/generate-nsis-bitmaps.mjs",
     "tauri:setup": "cd apps/desktop && pnpm tauri info",
     "gen:bindings": "cd apps/desktop && cargo test",

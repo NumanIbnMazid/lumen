@@ -28,7 +28,7 @@ JFK="$ROOT/spikes/whisper_rs_metal/jfk.wav"
 # Speaker B: a public-domain single-speaker speech (archive.org). Cached in a stable
 # per-user dir so repeat runs don't re-hit the network (archive.org throttles rapid
 # repeats). Override with LUMEN_DER_SPEAKER_B=/path/to/single-speaker.(mp3|wav).
-B_SRC="${LUMEN_DER_SPEAKER_B:-$HOME/.lumen/eval-cache/speakerB_inaugural.mp3}"
+B_SRC="${LUMEN_DER_SPEAKER_B:-${XDG_CACHE_HOME:-$HOME/.cache}/lumen/eval/speakerB_inaugural.mp3}"
 mkdir -p "$(dirname "$B_SRC")"
 b_valid() { ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 "$1" 2>/dev/null | awk '{exit !($1>60)}'; }
 if ! b_valid "$B_SRC"; then

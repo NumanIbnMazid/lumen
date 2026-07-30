@@ -19,8 +19,12 @@ practice:
 
 - All 8 are `#[ignore]`d and **no runner passes `--ignored`**: not `pr.yml`, not `audit.yml`, not
   `scripts/verify.sh`, not `scripts/audit.sh`. Zero automated executions.
-- Their inputs are all gitignored (`.qa-fixtures/`, `.loopdriver/fixtures/voxconverse/`,
-  `test-data/`) — a clean clone cannot run them even manually.
+- Their original inputs were all machine-local (`.qa-fixtures/`,
+  `test-data/`, and retired loopdriver fixture state), so a clean clone could
+  not run them even manually. The delivered harness now fetches the
+  checksum-pinned public VoxConverse audio into
+  `${XDG_CACHE_HOME:-~/.cache}/lumen/eval`; retired automation data is never
+  a runtime input.
 - The one deterministic generator (`scripts/der-nspeaker-benchmark.sh`) writes to `${TMPDIR}` and is
   wired to nothing.
 - VoxConverse is cited across LUM-0089/0090/0103 as the diarization regression set but no test loads

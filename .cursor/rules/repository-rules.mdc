@@ -18,8 +18,9 @@ Read and follow these files before non-trivial work:
 4. `.rules/prompt-refinement.mdc`
 5. `.rules/shipping-and-tests.mdc`
 6. `.rules/lumen-theming.mdc` for desktop UI work
-7. `AGENTIC-WORKFLOW.md` (repo root) for autonomous, long-running,
-   multi-agent, or underspecified-prompt work
+7. `AGENTIC-WORKFLOW.md` (repo root) for the whole session when mode is
+   `agentic`; in `regular` mode, read it when the owner explicitly requests
+   autonomous, long-running, or multi-agent work
 
 The `.rules/` directory is canonical. Keep this file as a short discovery
 bridge; do not duplicate the policies here. Owner-approved in LUM-0182.

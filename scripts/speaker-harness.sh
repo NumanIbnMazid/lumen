@@ -18,7 +18,7 @@
 # Models: token-free sherpa-onnx GitHub releases. The embedder is fetched here
 # if absent; the pyannote segmentation model is fetched by the test itself
 # (`ensure_segmentation_model_available`). Everything caches under
-# ~/.lumen/models and ~/.lumen/eval-cache — safe to re-run.
+# ~/.lumen/models and ${XDG_CACHE_HOME:-~/.cache}/lumen/eval — safe to re-run.
 #
 # Bounds (env-overridable) — recorded baselines + tolerance, see LUM-0119:
 #   NSPK_DER_MAX / NSPK_B3F1_MIN    — committed-fixture leg
@@ -108,13 +108,10 @@ fi
 # ---------------------------------------------------------------------------
 if [ "$LEG" = "all" ] || [ "$LEG" = "voxconverse" ]; then
   VOXFIX="$ROOT/fixtures/audio/voxconverse"
-  CACHE="$HOME/.lumen/eval-cache"
+  CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/lumen/eval"
   mkdir -p "$CACHE"
   IFS=$'\t' read -r _f url sha _notes < <(grep -v '^#' "$VOXFIX/manifest.tsv" | head -1)
   WAV="$CACHE/voxconverse-cqfmj.wav"
-  # Prefer the developer-local official copy when present.
-  LOCAL_COPY="$ROOT/.loopdriver/fixtures/voxconverse/cqfmj.wav"
-  if [ ! -f "$WAV" ] && [ -f "$LOCAL_COPY" ]; then cp "$LOCAL_COPY" "$WAV"; fi
   if [ ! -f "$WAV" ]; then
     echo "== fetching VoxConverse cqfmj audio (never committed; see $VOXFIX/ATTRIBUTION.md)"
     if ! curl -fL --retry 3 -o "$WAV.part" "$url"; then

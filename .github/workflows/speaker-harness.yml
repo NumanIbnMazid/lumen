@@ -47,7 +47,7 @@ jobs:
         with:
           path: |
             ~/.lumen/models
-            ~/.lumen/eval-cache
+            ~/.cache/lumen/eval
           key: speaker-harness-assets-v1
       - name: Run the speaker harness
         run: bash scripts/speaker-harness.sh

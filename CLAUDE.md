@@ -11,9 +11,10 @@ resume or compaction; never act from memory.
    base `.rules/` stay fully mandatory, the agentic machinery applies only
    on explicit request. Never edit this file yourself; missing = agentic.
 1. `.rules/README.md` — canonical rule index; follow its reading order.
-2. `AGENTIC-WORKFLOW.md` — agentic operations manual (prompt refinement,
-   long/unattended runs, budgets, checkpoints, usage-limit resume,
-   owner-attention protocol).
+2. `AGENTIC-WORKFLOW.md` — read for the whole session in `agentic` mode; in
+   `regular`, read it only when the owner explicitly requests autonomous,
+   long-running, or multi-agent work. It governs budgets, checkpoints,
+   usage-limit resume, and owner attention.
 3. The active ticket in `docs/project/tickets/`.
 
 `AGENTS.md` carries the same chain for other tools plus project quick facts

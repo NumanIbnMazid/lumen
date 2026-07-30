@@ -15,8 +15,8 @@ never overrides them.
 
 That manual is followed **by default**, not on request: root `.agent-mode`
 ships `mode: agentic`, and `scripts/agents/session-context.sh` injects the
-governance digest at session start (wired for Claude Code in
-`.claude/settings.json`; other tools call it from their own session hook).
+governance digest at session start (wired for Claude Code and Gemini CLI;
+other tools call it from their own session hook when supported).
 The owner switches the behavior in `.agent-mode`; agents never edit it.
 
 ## Required reading order
@@ -35,8 +35,8 @@ Before non-trivial work:
 6. For desktop UI work, also read `.rules/lumen-theming.mdc`.
 7. Read root `AGENTIC-WORKFLOW.md` whenever root `.agent-mode` says
    `mode: agentic` (the default — it then governs the whole session), and in
-   `mode: regular` whenever work is autonomous, long-running, multi-agent,
-   or the prompt is underspecified. Agents never edit `.agent-mode`; the
+   `mode: regular` whenever the owner explicitly requests autonomous,
+   long-running, or multi-agent work. Agents never edit `.agent-mode`; the
    switch is the owner's.
 
 All rules marked mandatory or `alwaysApply: true` apply together. If two rules

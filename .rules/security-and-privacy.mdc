@@ -22,9 +22,13 @@ meeting titles, and participant identities are the owner's private data.
 - Never include them in commits, tickets, issues, PRs, code comments, test
   fixtures, or agent run directories that leave this machine. Scrub before
   publishing, per `.rules/PROCESS.md` §2.
-- Local stores (`~/.lumen/`, local DBs, recordings) are read-only diagnostic
-  sources: never modify, delete, or copy them elsewhere. If a test needs
-  audio, use the registered public fixtures in
+- Private local stores under `~/.lumen/` (DBs, recordings, transcripts,
+  profiles) are read-only diagnostic sources: never modify, delete, or copy
+  them elsewhere. The only write exception is the existing
+  `~/.lumen/models/` cache for checksum/source-pinned public model artifacts;
+  evaluation audio belongs under `${XDG_CACHE_HOME:-~/.cache}/lumen/`, never
+  beside private application data. If a test needs audio, use the registered
+  public fixtures in
   `docs/project/testing/labelled-audio-fixture-registry.md` instead.
 
 ## Dependencies

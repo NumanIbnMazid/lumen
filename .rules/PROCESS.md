@@ -76,6 +76,17 @@ ending a session, read the Project item back and compare it with the local
 ticket. If GitHub is unavailable, record the failed command and keep the work
 `Blocked`; do not claim the states are synchronized.
 
+An external watchdog that observes an agent die is the narrow recovery
+exception: it must not rewrite a possibly dirty working-tree ticket or status
+board. It writes machine-readable `status-sync-pending.json`, preserves local
+attention evidence, and may post only a scrubbed issue summary. It must say
+that synchronization is pending and refuse another launch. The next agent or
+owner updates every record above, reads the Project item back, and clears the
+visibility debt through `reconcile-attention` in `AGENTIC-WORKFLOW.md` §10.
+The owner question stays open and the launch gate stays closed until an
+explicit decision is recorded, every surface is synchronized to
+`In Progress` or `Deferred`, and `resolve-attention` succeeds.
+
 Project read-back must include both active and archived items. GitHub's normal
 item list may hide archived records, which can make a completed ticket look
 missing. A `Done` or `Deferred` archived item is still synchronized Project

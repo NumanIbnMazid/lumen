@@ -18,10 +18,10 @@ discoverable file, never in a past conversation.
 session: the root `.agent-mode` file says `mode: agentic`, and every
 entrypoint routes agents through it. The owner can switch to `mode: regular`
 by editing that file — normal assistant behavior, where the base `.rules/`
-remain fully mandatory but the machinery here (formal prompt refinement, run
-directories, manifests and ceilings) applies only when the owner explicitly
-starts an autonomous run. Agents never change `.agent-mode` themselves; a
-missing or unreadable file means `agentic`.
+remain fully mandatory (including prompt refinement) but the autonomous-run
+machinery here (run directories, manifests, ceilings, watchdog) applies only
+when the owner explicitly starts an autonomous run. Agents never change
+`.agent-mode` themselves; a missing or unreadable file means `agentic`.
 
 ---
 
@@ -58,7 +58,7 @@ missing or unreadable file means `agentic`.
 | Codex CLI | `AGENTS.md` (root, open standard) | run `bash scripts/agents/session-context.sh` from the tool's own session hook when it has one |
 | Cursor | `.cursor/rules/repository-rules.mdc` (`alwaysApply: true`, so it is injected every request) + `AGENTS.md` | same |
 | Kimi / other AGENTS.md-aware CLIs | `AGENTS.md` | same |
-| Gemini CLI | `AGENTS.md` + this manual via `.gemini/settings.json` context files | same |
+| Gemini CLI | `AGENTS.md` via current `context.fileName` | `.gemini/settings.json` runs the digest as a structured `SessionStart` hook |
 
 Two layers on purpose. The entrypoint files are what each tool loads by
 itself; the digest is what removes the "the agent did not follow the
@@ -76,9 +76,10 @@ Required reading chain for every session:
 
 1. `.rules/README.md` → its listed reading order (`PROCESS.md`,
    `git-and-authorship.mdc`, `security-and-privacy.mdc`,
-   `shipping-and-tests.mdc`, theming when UI).
-2. This manual, when the session is autonomous, long-running, multi-agent,
-   or the prompt is underspecified.
+   `prompt-refinement.mdc`, `shipping-and-tests.mdc`, theming when UI).
+2. This manual for the whole session when `.agent-mode` says `agentic`; in
+   `regular` mode, when the owner explicitly requests autonomous,
+   long-running, or multi-agent work.
 3. The active ticket in `docs/project/tickets/` and, when resuming, the run
    directory (Section 8).
 
@@ -218,9 +219,10 @@ Rules that keep the org honest:
 - **Report up the same chain.** Workers report to the orchestrator via
   files; the orchestrator reports to the owner via ticket/journal/PR — the
   only "executive summary" that exists.
-- **Hierarchy stays flat: depth ≤ 2** (orchestrator → workers). Middle
-  management multiplies cost and context loss without adding a work
-  product.
+- **Hierarchy stays flat: two levels total.** The root/orchestrator is level
+  one and its direct workers are level two. Workers do not create management
+  layers; middle management multiplies cost and context loss without adding
+  a work product.
 - **No department without a deliverable.** Roles like finance and
   operations exist here as machinery (ledger, guards), not as staffed
   agents; never spawn an agent whose only output is commentary.
@@ -228,11 +230,10 @@ Rules that keep the org honest:
 ### 6.5 What we deliberately do not use
 
 Swarm frameworks with consensus protocols, trust scoring, and hundred-agent
-topologies (e.g., ruflo/claude-flow). An independent audit found most of
-that tool surface non-functional, and the debugging surface it adds is
-exactly what an unattended run cannot afford. We keep the useful ideas —
-file-based memory, cost ledgers, role separation — as plain files and plain
-scripts any tool can read.
+topologies (e.g., ruflo/claude-flow). The LUM-0182 audit rejected that extra
+runtime surface because it adds more recovery and debugging paths than this
+repository needs. We keep the useful ideas — file-based memory, cost ledgers,
+role separation — as plain files and plain scripts any tool can read.
 
 ---
 
@@ -266,12 +267,24 @@ architectural decisions. Route both directions.
 
 ### 7.3 Ceilings and the ledger
 
-Every M2 run declares in its manifest (Section 8): max cost (or token
-count), max wall-clock, max iterations. The run appends one JSON line per
-completed unit/iteration to `budget.jsonl` (timestamp, unit, model,
-approximate tokens/cost). Local usage meters (e.g., `npx ccusage`, usage
-statusbars) are read-only helpers for humans and watchdogs; the ledger is
-what the run itself maintains.
+Every M2 run declares in its manifest (Section 8): max cost and/or token
+count, max wall-clock, and max iterations. The run appends one JSON line per
+completed unit/iteration to `budget.jsonl`:
+
+```json
+{"timestamp":"<ISO-8601>","unit":"<id>","model":"<model>","approxTokens":0,"costUsd":0}
+```
+
+`scripts/agents/run-state.mjs budget <run-dir>` validates and totals that
+ledger. The watchdog calls it before every launch or relaunch, enforces the
+wall-clock ceiling against its own active child, and refuses a new attempt at
+the 80% threshold. Local usage meters (e.g., `npx ccusage`, provider
+statusbars) help populate the ledger.
+
+The cross-tool ledger is operational evidence, not a billing-system hard cap:
+an agent reports its own approximate usage, and providers expose different
+meters. When a provider offers a real spend cap, configure it too. Never claim
+the manifest alone can prevent provider-side overage.
 
 At **80% of any ceiling**: stop spawning new subagents, stop starting new
 units, finish or checkpoint in-flight work, write a wind-down entry to the
@@ -285,17 +298,29 @@ safe to kill (Section 9).
 ### 8.1 Layout
 
 Each autonomous run (M1 optional, M2 mandatory) owns one directory —
-bootstrap it with `scripts/agents/new-run.sh <slug> [ticket] [goal]` rather
+bootstrap it with `scripts/agents/new-run.sh <slug> <ticket> <goal...>` rather
 than hand-writing the layout:
 
 ```
 reports/agent-runs/<YYYYMMDD-slug>/
-  manifest.json    # mode, goal, ticket id, ceilings, model routing, started
+  manifest.json    # goal/ticket/start head/branch, ceilings, routing, required checks
+  initial-prompt.md # durable first prompt, generated from the ticket + goal
   checkpoint.md    # THE resume file — always current (see 8.2)
   journal.md       # append-only narrative: decisions, assumptions, wind-downs
   budget.jsonl     # one line per unit/iteration (Section 7.3)
+  verification.jsonl # checks executed by run-state.mjs verify
+  verification/    # stdout/stderr logs for those checks
   ATTENTION.md     # owner-attention queue (Section 10); absent = nothing pending
+  status-sync-pending.json # terminal attention not yet reconciled to ticket/Project
+  completion.json  # durable success evidence; absent until Section 8.4 passes
+  attempts/        # watchdog stdout/stderr, isolated per attempt
 ```
+
+The bootstrap also writes a read-only receipt under the repository's Git
+common metadata (`lumen-agent-run-receipts/<run-id>.json`). It seals the
+initial manifest hash, start commit, and source branch outside the mutable run
+directory. Every validation checks that receipt, so rewriting `startedHead` or
+another manifest field cannot turn old work into post-run delivery evidence.
 
 Plain files, deliberately: any tool — or the owner with a text editor — can
 read and resume a run started by any other tool. Run directories are
@@ -326,6 +351,34 @@ alone.** Write it for that stranger.
   in an agent's context or unstaged tree across unit boundaries.
 - Subagents write conclusions to files in the run directory before
   returning, so a parent's death does not orphan their findings.
+
+### 8.4 Completion is a durable state, not an exit code
+
+Exit code 0 means the wrapped CLI stopped; it does not prove the ticket is
+done. Before a successful exit, the orchestrator:
+
+1. empties `In flight` and `Not started` in `checkpoint.md`;
+2. records concrete commit, branch, or PR evidence under `Done`;
+3. resolves `ATTENTION.md` and any `status-sync-pending.json`;
+4. synchronizes the local ticket, status-board section, rendered remote issue
+   body/state, and both fields on the active-or-archived Project item;
+5. runs every exact command array declared in
+   `manifest.requiredVerification` through the non-shell verification ledger;
+6. records the owner-facing outcome with
+   `node scripts/agents/run-state.mjs complete <run-dir> --summary "..."`.
+
+The verification helper executes the argument array directly (never through
+a shell), captures stdout/stderr, and fingerprints the repository state. The
+completion command first verifies the external sealed receipt, then resolves
+each Done commit/branch/PR against git or GitHub and binds it to the captured
+starting commit and source branch. It rejects manifest tampering, pre-run or
+unrelated artifacts, malformed/duplicate checkpoint headings,
+undeclared/missing/stale verification, unsynchronized visibility records,
+pending attention, and exhausted ceilings before atomically creating
+`completion.json`. The watchdog requires the same visibility sync before every
+incomplete launch and recomputes all live proofs before accepting an existing
+marker; JSON shape alone is never completion. A clean exit without it becomes
+A1 owner attention.
 
 ---
 
@@ -367,15 +420,40 @@ it.
 
 `scripts/agents/resume-watchdog.sh` implements the standard pattern:
 
-1. Launch or wrap the run; capture output to the run directory.
-2. On exit, scan the tail for a limit message; parse the reset time.
-3. Sleep until reset + safety margin (default 5 min); jitter a few minutes
-   to avoid the on-the-hour stampede.
-4. Relaunch headless with the resume prompt: *"Resume run
+1. Validate the run contract and atomically acquire a per-run owner lock, so
+   two watchdogs cannot supervise the same work and there is no unpublished
+   owner window.
+2. Check the ledger/ceilings, require an explicit CLI command and
+   owner-approved scoped permission-policy description, then launch the CLI
+   in its own supervised process group.
+3. On exit, scan only that attempt's stderr for a provider limit message;
+   model prose on stdout never triggers a retry.
+4. Sleep until reset + safety margin (default 5 min); jitter a few minutes
+   to avoid the on-the-hour stampede. Re-read `.agent-mode` and the remaining
+   wall budget during the wait and immediately before relaunch.
+5. Relaunch headless with the resume prompt: *"Resume run
    `reports/agent-runs/<id>`: read `checkpoint.md`, verify repo state
    matches it (`git status`, branches), then continue from 'Resume here'."*
-5. Give up after `MAX_RESTARTS` (default 5) or on any non-limit failure,
-   and leave an ATTENTION entry either way.
+6. Accept success only with valid `completion.json`. A plain exit 0, a
+   ceiling, `MAX_RESTARTS` exhaustion, or repeated non-limit failure writes
+   attention plus explicit status-reconciliation debt. Timeout and interrupt
+   terminate the entire owned process group, not just its direct child.
+
+There is deliberately no default agent command or implicit permission mode.
+Describe the reviewed, least-privilege policy and pass a CLI as an argument
+array, without shell templates:
+
+```bash
+AGENT_PERMISSION_POLICY="Codex workspace-write sandbox; network/auth unchanged" \
+  scripts/agents/resume-watchdog.sh reports/agent-runs/<id> -- codex exec
+```
+
+Known permission-bypass flags/modes are rejected, including Claude
+`bypassPermissions` and Codex `danger-full-access`. Shell interpreters and
+`env` wrappers (including `bash -lc` and `env bash -c`) are rejected: pass the
+agent executable and arguments directly. The watchdog does not grant or
+broaden CLI permissions; configure the named tool's scoped unattended policy
+before launch.
 
 The resume prompt never assumes the previous context. It re-reads rules
 (Section 2), the ticket, and the checkpoint — the same cold-start path a
@@ -409,13 +487,41 @@ ceiling, credential/auth expiry, scope changes). The protocol:
 
 ### 10.2 Where attention requests go
 
-An A1/A2 writes, in the same work boundary:
+An agent-originated A1/A2 writes, in the same work boundary:
 
 1. `ATTENTION.md` in the run directory — the machine-checkable queue;
 2. the ticket — status `Blocked` when the ticket cannot proceed, with the
    blocker named per PROCESS §3;
 3. a GitHub issue comment when the owner needs the context away from the
    repo (M2 default for A2, judgment for A1).
+
+Terminal watchdog A1/A2 entries are the recovery exception: after a child
+dies, the supervisor must not edit the working-tree ticket or status board.
+It atomically writes `status-sync-pending.json` with the requested `Blocked`
+state and attempts a deliberately scrubbed issue comment from the issue
+identity captured in `manifest.json`. It never claims ticket/Project
+synchronization at that point. The next agent or owner must:
+
+1. update the canonical ticket, status board, issue body, and both Project
+   status fields to `Blocked`;
+2. read the Project item back;
+3. run
+   `node scripts/agents/run-state.mjs reconcile-attention <run-dir>`.
+   This records that visibility debt is paid but deliberately keeps
+   `ATTENTION.md` and the launch gate open;
+4. obtain the owner's actual decision;
+5. synchronize every record to `In Progress` when resume is approved, or
+   `Deferred` when it is not; then run
+   `node scripts/agents/run-state.mjs resolve-attention <run-dir>
+   --owner-approved yes --decision "<recorded decision>"`.
+
+Both commands verify the status-board section, rendered issue body/state, and
+active-or-archived Project item. Resolution archives the attention files only
+after an explicit decision and non-Blocked synchronized status. The watchdog
+also requires `In Progress`, so `Blocked` or `Deferred` work cannot relaunch.
+If GitHub auth or the network is unavailable, the local entries remain
+authoritative and the notification failure is written to `watchdog.log`; it
+never erases the blocker.
 
 ### 10.3 Attention entry format (PROCESS §5 applies)
 
@@ -439,6 +545,8 @@ stall the whole run when independent units remain.
 |---|---|---|
 | Usage limit mid-run | CLI limit message | Section 9: checkpoint already current; watchdog waits for reset and resumes |
 | Agent/process crash | watchdog sees non-limit exit | one relaunch with resume prompt; second crash → A2 |
+| Clean exit without completion evidence | exit 0, no valid `completion.json` | A1; inspect checkpoint, then complete or resume honestly |
+| Duplicate watchdog | per-run lock already held | refuse the second supervisor; never launch another agent |
 | Repo state ≠ checkpoint on resume | `git status`/branch check | reconcile if provably an agent's own leftovers; anything possibly the owner's → A1, never reset |
 | CI red on PR | `gh pr checks` | fetch failing logs, fix in a focused pass; ≥3 failed fix attempts → A1 with log excerpt |
 | Flaky test | pass/fail alternation on identical tree | quarantine per repo convention, file follow-up ticket; never delete the test to go green |
@@ -468,8 +576,9 @@ Per-tool duties:
   each agent definition's prompt.
 - **Codex CLI / Kimi / others** — read `AGENTS.md`. Same reading chain, same
   run-state conventions.
-- **Gemini CLI** — point `.gemini/settings.json` at `AGENTS.md`; do not
-  create a divergent `GEMINI.md`.
+- **Gemini CLI** — `.gemini/settings.json` loads `AGENTS.md` using current
+  `context.fileName` and injects the structured governance digest through
+  `SessionStart`; do not create a divergent `GEMINI.md`.
 
 When a tool lacks a feature (subagents, hooks), it degrades to a lower
 orchestration tier — never to skipping gates. A tool that cannot run the
@@ -479,12 +588,15 @@ verification commands reports that fact; it does not claim green.
 
 ## 13. Sources and adopted/rejected patterns (appendix)
 
-Research base (2026-07): Cursor subagents documentation; ruvnet/ruflo
-(formerly claude-flow) plus its independent audit; hesreallyhim/
-awesome-claude-code catalog; the AGENTS.md open standard (agents.md, Linux
-Foundation / Agentic AI Foundation); Ralph-loop autonomous patterns and
-Anthropic's Ralph Wiggum plugin; usage tooling (ccusage, usage statusbars);
-auto-resume community tooling; model-routing/caching cost playbooks.
+Research base (reviewed 2026-07-30): [Cursor subagents](https://cursor.com/docs/subagents);
+[Claude Code hooks](https://code.claude.com/docs/en/hooks);
+[Gemini CLI hooks](https://geminicli.com/docs/hooks/reference/) and
+[context files](https://geminicli.com/docs/cli/gemini-md/);
+[ruvnet/ruflo](https://github.com/ruvnet/ruflo);
+[awesome-claude-code](https://github.com/hesreallyhim/awesome-claude-code);
+and the [AGENTS.md open standard](https://agents.md/) stewarded by the Linux
+Foundation's Agentic AI Foundation. LUM-0182 also reviewed Ralph-loop,
+usage-meter, auto-resume, model-routing, and caching patterns.
 
 Adopted: AGENTS.md as the cross-tool bridge; markdown agent definitions
 with capped nesting; checkpoint-by-file; SHARED_TASK_NOTES-style resume
