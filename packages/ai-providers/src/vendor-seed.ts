@@ -179,6 +179,17 @@ export function validateRoutingPolicy(policy: VendorRoutingPolicy, vendors: Vend
       seenFallbacks.add(fallback);
     }
 
+    const seenSelectors = new Set<string>();
+    for (const selector of route.selectors) {
+      const key = `${selector.kind}\u0000${selector.match.toLowerCase()}`;
+      if (seenSelectors.has(key)) {
+        problems.push(
+          `${route.capability} selector ${selector.kind}=${selector.match}: selector is duplicated`
+        );
+      }
+      seenSelectors.add(key);
+    }
+
     if (!route.enabled) continue;
     check(route.primaryVendorId, route.capability, `${route.capability} primary`);
     for (const f of route.fallbackVendorIds) {

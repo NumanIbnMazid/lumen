@@ -129,6 +129,19 @@ describe('validateRoutingPolicy', () => {
     expect(validateRoutingPolicy(bad, seed)).toContain('stt.batch: capability route is duplicated');
   });
 
+  it('rejects duplicate normalized selector keys', () => {
+    const bad = defaultRoutingPolicy(1);
+    const route = bad.routes[0];
+    if (!route) throw new Error('default policy must contain stt.batch');
+    route.selectors = [
+      { kind: 'language', match: 'BN', vendorId: 'speechmatics' },
+      { kind: 'language', match: 'bn', vendorId: 'soniox' },
+    ];
+    expect(validateRoutingPolicy(bad, seed)).toContain(
+      'stt.batch selector language=bn: selector is duplicated'
+    );
+  });
+
   it.each([
     ['phantom-live', "unknown vendor 'phantom-live'"],
     ['deepgram', "vendor 'deepgram' is benchmark-only, not active"],

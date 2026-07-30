@@ -78,6 +78,7 @@ export {
   VendorRoutingPolicy,
   VendorStatus,
 } from './vendor-routing.js';
+export type { RoutingPolicyChange } from './vendor-routing.js';
 
 export {
   EntitlementSnapshot,

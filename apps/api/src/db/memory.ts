@@ -38,6 +38,8 @@ import { usageDeltasFromEvent } from '../services/usage-rollup.js';
 import {
   type ControlPlaneStore,
   type LiveSessionReservation,
+  type RoutingPolicyApplyResult,
+  type RoutingPolicySnapshot,
   STALE_LIVE_SESSION_TTL_MS,
 } from './port.js';
 
@@ -75,7 +77,8 @@ export class InMemoryStore implements ControlPlaneStore {
   private pricingMonitorIntervalMs = 86_400_000;
   private webhookIds = new Set<string>();
   private globalDefaults: GlobalConfigDefaults = {};
-  private routingPolicy: VendorRoutingPolicy | null = null;
+  private routingPolicy: unknown | null = null;
+  private routingPolicyRevision = 0;
   private appUsers = new Map<string, AppUser>();
   private auditLog: AuditLogEntry[] = [];
   private auditSeq = 1;
@@ -416,11 +419,49 @@ export class InMemoryStore implements ControlPlaneStore {
   async setGlobalConfigDefaults(defaults: GlobalConfigDefaults): Promise<void> {
     this.globalDefaults = defaults;
   }
-  async getRoutingPolicy(): Promise<VendorRoutingPolicy | null> {
-    return this.routingPolicy;
+  async getRoutingPolicySnapshot(): Promise<RoutingPolicySnapshot> {
+    return {
+      revision: this.routingPolicyRevision,
+      policy: this.routingPolicy === null ? null : structuredClone(this.routingPolicy),
+    };
   }
-  async setRoutingPolicy(policy: VendorRoutingPolicy): Promise<void> {
-    this.routingPolicy = policy;
+
+  async initializeRoutingPolicy(policy: VendorRoutingPolicy): Promise<boolean> {
+    if (this.routingPolicy !== null) return false;
+    this.routingPolicy = structuredClone(policy);
+    this.routingPolicyRevision = policy.version;
+    return true;
+  }
+
+  async applyRoutingPolicy(args: {
+    expectedRevision: number;
+    policy: VendorRoutingPolicy;
+    audit: {
+      actorUserId: string | null;
+      action: 'routing_policy.update' | 'routing_policy.repair';
+      target: string;
+      detail: Record<string, unknown>;
+    };
+  }): Promise<RoutingPolicyApplyResult> {
+    if (this.routingPolicyRevision !== args.expectedRevision) {
+      return { status: 'conflict', currentRevision: this.routingPolicyRevision };
+    }
+    if (args.policy.version !== args.expectedRevision + 1) {
+      throw new Error('routing policy version must advance exactly once');
+    }
+    const nextPolicy = structuredClone(args.policy);
+    const auditDetail = structuredClone(args.audit.detail);
+    this.routingPolicy = nextPolicy;
+    this.routingPolicyRevision = nextPolicy.version;
+    this.auditLog.unshift({
+      id: this.auditSeq++,
+      actorUserId: args.audit.actorUserId,
+      action: args.audit.action,
+      target: args.audit.target,
+      detail: auditDetail,
+      createdAt: Date.now(),
+    });
+    return { status: 'applied', revision: this.routingPolicyRevision };
   }
   async getUserConfigOverride(userId: string): Promise<UserConfigOverride | null> {
     return this.overrides.get(userId) ?? null;

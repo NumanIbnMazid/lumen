@@ -25,6 +25,7 @@ import type {
   PricingAlert,
   PricingMonitorStatus,
   ProviderRateCard,
+  RoutingPolicyChange,
   Subscription,
   TrialGrant,
   UsageAdjustmentTotals,
@@ -420,24 +421,33 @@ export interface AdminVendorsResponse {
   vendors: Vendor[];
   routing: RoutingSummaryRow[];
   policyVersion: number;
+  policyState: 'valid' | 'invalid';
+  policyProblems: string[];
 }
 
 export function fetchVendors(signal?: AbortSignal) {
   return adminGet<AdminVendorsResponse>('/admin/vendors', signal);
 }
 
-export interface RouteChange {
-  capability: Capability;
-  fromVendorId: VendorId | null;
-  toVendorId: VendorId;
-  /** Present when the change is scoped to a routing selector (e.g. a per-language
-   * override like Bengali `bn`) rather than the capability's primary vendor. */
-  selector?: { kind: string; match: string };
+export function fetchRoutingPolicy(signal?: AbortSignal) {
+  return adminGet<RoutingPolicyReadResponse>('/admin/routing-policy', signal);
 }
 
-export function fetchRoutingPolicy(signal?: AbortSignal) {
-  return adminGet<{ policy: VendorRoutingPolicy }>('/admin/routing-policy', signal);
-}
+export type RoutingPolicyReadResponse =
+  | {
+      state: 'valid';
+      revision: number;
+      policy: VendorRoutingPolicy;
+      problems: [];
+      suggestedReplacement: null;
+    }
+  | {
+      state: 'invalid';
+      revision: number;
+      policy: null;
+      problems: string[];
+      suggestedReplacement: VendorRoutingPolicy;
+    };
 
 export interface RetentionCategoryStatus {
   key: string;
@@ -456,47 +466,123 @@ export function fetchRetentionStatus(signal?: AbortSignal) {
   return adminGet<RetentionStatusResponse>('/admin/retention-status', signal);
 }
 
-export function previewRoutingPolicy(policy: VendorRoutingPolicy) {
+export type RoutingPolicyConflict = {
+  ok: false;
+  kind: 'conflict';
+  expectedVersion: number;
+  currentVersion: number;
+  message: string;
+};
+
+export type RoutingPolicyValidationFailure = {
+  ok: false;
+  kind: 'validation';
+  problems: string[];
+};
+
+export async function previewRoutingPolicy(
+  expectedVersion: number,
+  mode: 'update' | 'repair',
+  policy: VendorRoutingPolicy
+) {
   return fetch(`${API_BASE}/admin/routing-policy/preview`, {
     method: 'POST',
     headers: adminHeaders(),
-    body: JSON.stringify({ policy }),
-  }).then(async (res) => {
-    if (res.status === 422) {
-      const body = (await res.json()) as { problems?: string[] };
-      throw new Error((body.problems ?? ['invalid routing policy']).join('; '));
+    body: JSON.stringify({ expectedVersion, mode, policy }),
+  }).then(
+    async (
+      res
+    ): Promise<
+      | {
+          ok: true;
+          policy: VendorRoutingPolicy;
+          changes: RoutingPolicyChange[];
+          previews: VendorChangeSideEffectPreview[];
+        }
+      | RoutingPolicyConflict
+      | RoutingPolicyValidationFailure
+    > => {
+      if (res.status === 409) {
+        const body = (await res.json()) as {
+          currentVersion?: number;
+          message?: string;
+          detail?: string;
+        };
+        return {
+          ok: false,
+          kind: 'conflict',
+          expectedVersion,
+          currentVersion: body.currentVersion ?? expectedVersion,
+          message: body.detail ?? body.message ?? 'The routing policy changed.',
+        };
+      }
+      if (res.status === 422) {
+        const body = (await res.json()) as { problems?: string[] };
+        return {
+          ok: false,
+          kind: 'validation',
+          problems: body.problems ?? ['invalid routing policy'],
+        };
+      }
+      if (!res.ok) throw new Error(`/admin/routing-policy/preview HTTP ${res.status}`);
+      const body = (await res.json()) as {
+        policy: VendorRoutingPolicy;
+        changes: RoutingPolicyChange[];
+        previews: VendorChangeSideEffectPreview[];
+      };
+      return { ok: true, ...body };
     }
-    if (!res.ok) throw new Error(`/admin/routing-policy/preview HTTP ${res.status}`);
-    return res.json() as Promise<{
-      changes: RouteChange[];
-      previews: VendorChangeSideEffectPreview[];
-    }>;
-  });
+  );
 }
 
 export type PutRoutingPolicyResult =
-  | { ok: true; policyVersion: number; changes: RouteChange[] }
-  | { ok: false; problems: string[] };
+  | {
+      ok: true;
+      policyVersion: number;
+      policy: VendorRoutingPolicy;
+      changes: RoutingPolicyChange[];
+    }
+  | RoutingPolicyConflict
+  | RoutingPolicyValidationFailure;
 
 /**
  * PUT the routing policy. Returns a discriminated result so the editor can show
  * the 422 validation problems inline instead of a generic thrown error.
  */
 export async function putRoutingPolicy(
+  expectedVersion: number,
+  mode: 'update' | 'repair',
   policy: VendorRoutingPolicy
 ): Promise<PutRoutingPolicyResult> {
   const res = await fetch(`${API_BASE}/admin/routing-policy`, {
     method: 'PUT',
     headers: adminHeaders(),
-    body: JSON.stringify(policy),
+    body: JSON.stringify({ expectedVersion, mode, policy }),
   });
+  if (res.status === 409) {
+    const body = (await res.json()) as {
+      currentVersion?: number;
+      message?: string;
+      detail?: string;
+    };
+    return {
+      ok: false,
+      kind: 'conflict',
+      expectedVersion,
+      currentVersion: body.currentVersion ?? expectedVersion,
+      message: body.detail ?? body.message ?? 'The routing policy changed.',
+    };
+  }
   if (res.status === 422) {
     const body = (await res.json()) as { problems?: string[] };
-    return { ok: false, problems: body.problems ?? ['invalid routing policy'] };
+    return {
+      ok: false,
+      kind: 'validation',
+      problems: body.problems ?? ['invalid routing policy'],
+    };
   }
   if (!res.ok) throw new Error(`/admin/routing-policy HTTP ${res.status}`);
-  const body = (await res.json()) as { policyVersion: number; changes: RouteChange[] };
-  return { ok: true, policyVersion: body.policyVersion, changes: body.changes };
+  return res.json() as Promise<Extract<PutRoutingPolicyResult, { ok: true }>>;
 }
 
 export function syncSpeechmaticsVendorUsage(params: VendorUsageQueryParams = {}) {

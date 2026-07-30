@@ -39,6 +39,8 @@ import { parsePostgresPoolConfig } from './connection-url.js';
 import {
   type ControlPlaneStore,
   type LiveSessionReservation,
+  type RoutingPolicyApplyResult,
+  type RoutingPolicySnapshot,
   STALE_LIVE_SESSION_TTL_MS,
 } from './port.js';
 import { isPersistableUserId } from './user-id.js';
@@ -317,6 +319,63 @@ export class PostgresStore implements ControlPlaneStore {
     await this.pool.query(`
       alter table public.app_config
         add column if not exists routing_policy jsonb
+    `);
+    // Backfill the embedded legacy version only when the revision column is
+    // genuinely introduced. Re-running startup patches must never reconcile a
+    // later out-of-band JSON edit into the server-owned CAS revision.
+    await this.pool.query(`
+      do $$
+      begin
+        perform pg_advisory_xact_lock(hashtext('lumen.app_config.routing_policy_version')::bigint);
+        if not exists (
+          select 1
+          from information_schema.columns
+          where table_schema = 'public'
+            and table_name = 'app_config'
+            and column_name = 'routing_policy_version'
+        ) then
+          alter table public.app_config
+            add column routing_policy_version bigint not null default 0;
+
+          update public.app_config
+            set routing_policy_version = case
+              when jsonb_typeof(routing_policy -> 'version') = 'number'
+                and (routing_policy ->> 'version')::numeric
+                  = trunc((routing_policy ->> 'version')::numeric)
+                and (routing_policy ->> 'version')::numeric
+                  between 0 and 9007199254740991
+              then (routing_policy ->> 'version')::bigint
+              else 0
+            end
+            where routing_policy is not null;
+        end if;
+      end
+      $$;
+    `);
+    await this.pool.query(`
+      update public.app_config
+        set routing_policy_version = 0
+        where routing_policy_version < 0
+           or routing_policy_version > 9007199254740991
+    `);
+    await this.pool.query(`
+      do $$
+      begin
+        perform pg_advisory_xact_lock(
+          hashtext('lumen.app_config.routing_policy_version_range')::bigint
+        );
+        if not exists (
+          select 1
+          from pg_constraint
+          where conname = 'app_config_routing_policy_version_range'
+            and conrelid = 'public.app_config'::regclass
+        ) then
+          alter table public.app_config
+            add constraint app_config_routing_policy_version_range
+            check (routing_policy_version between 0 and 9007199254740991);
+        end if;
+      end
+      $$;
     `);
     await this.pool.query(`
       alter table public.app_config
@@ -1318,18 +1377,85 @@ export class PostgresStore implements ControlPlaneStore {
     );
   }
 
-  async getRoutingPolicy(): Promise<VendorRoutingPolicy | null> {
-    const { rows } = await this.pool.query('select routing_policy from app_config where id = 1');
-    const raw = rows[0]?.routing_policy;
-    return raw ? (raw as VendorRoutingPolicy) : null;
+  async getRoutingPolicySnapshot(): Promise<RoutingPolicySnapshot> {
+    const { rows } = await this.pool.query(
+      'select routing_policy, routing_policy_version from app_config where id = 1'
+    );
+    return {
+      policy: rows[0]?.routing_policy ?? null,
+      revision: Number(rows[0]?.routing_policy_version ?? 0),
+    };
   }
 
-  async setRoutingPolicy(policy: VendorRoutingPolicy): Promise<void> {
-    await this.pool.query(
-      `insert into app_config (id, routing_policy) values (1, $1::jsonb)
-       on conflict (id) do update set routing_policy = excluded.routing_policy, updated_at = now()`,
-      [JSON.stringify(policy)]
+  async initializeRoutingPolicy(policy: VendorRoutingPolicy): Promise<boolean> {
+    const result = await this.pool.query(
+      `insert into app_config (id, routing_policy, routing_policy_version)
+       values (1, $1::jsonb, $2)
+       on conflict (id) do update
+         set routing_policy = excluded.routing_policy,
+             routing_policy_version = excluded.routing_policy_version,
+             updated_at = now()
+         where app_config.routing_policy is null
+       returning routing_policy_version`,
+      [JSON.stringify(policy), policy.version]
     );
+    return (result.rowCount ?? 0) === 1;
+  }
+
+  async applyRoutingPolicy(args: {
+    expectedRevision: number;
+    policy: VendorRoutingPolicy;
+    audit: {
+      actorUserId: string | null;
+      action: 'routing_policy.update' | 'routing_policy.repair';
+      target: string;
+      detail: Record<string, unknown>;
+    };
+  }): Promise<RoutingPolicyApplyResult> {
+    if (args.policy.version !== args.expectedRevision + 1) {
+      throw new Error('routing policy version must advance exactly once');
+    }
+    const client = await this.pool.connect();
+    try {
+      await client.query('begin');
+      const locked = await client.query(
+        'select routing_policy_version from app_config where id = 1 for update'
+      );
+      const currentRevision = Number(locked.rows[0]?.routing_policy_version ?? 0);
+      if (currentRevision !== args.expectedRevision) {
+        await client.query('rollback');
+        return { status: 'conflict', currentRevision };
+      }
+      const updated = await client.query(
+        `update app_config
+           set routing_policy = $1::jsonb,
+               routing_policy_version = $2,
+               updated_at = now()
+         where id = 1 and routing_policy_version = $3
+         returning routing_policy_version`,
+        [JSON.stringify(args.policy), args.policy.version, args.expectedRevision]
+      );
+      if ((updated.rowCount ?? 0) !== 1) {
+        throw new Error('routing policy compare-and-set invariant failed');
+      }
+      await client.query(
+        `insert into audit_log (actor_user_id, action, target, detail)
+         values ($1,$2,$3,$4::jsonb)`,
+        [
+          args.audit.actorUserId,
+          args.audit.action,
+          args.audit.target,
+          JSON.stringify(args.audit.detail),
+        ]
+      );
+      await client.query('commit');
+      return { status: 'applied', revision: args.policy.version };
+    } catch (error) {
+      await client.query('rollback');
+      throw error;
+    } finally {
+      client.release();
+    }
   }
 
   async getUserConfigOverride(userId: string): Promise<UserConfigOverride | null> {
