@@ -240,6 +240,12 @@ preserve hidden integration gaps.
   canonical repository root and re-runs the complete local/remote launch gate
   before every attempt, including provider-limit resumes; focused regressions
   cover both behaviors.
+- **2026-07-30 — Live test started:** created the bounded M2 run
+  `20260730-watchdog-resume-smoke` after hardening commit `c8a0e06`. Its
+  deterministic fixture is bound to that run and will emit one provider-limit
+  failure, require a cold resume prompt over stdin, run `/usr/bin/true`
+  through the verification ledger, and create completion evidence against a
+  genuine post-start commit.
 
 ### Primary references
 
