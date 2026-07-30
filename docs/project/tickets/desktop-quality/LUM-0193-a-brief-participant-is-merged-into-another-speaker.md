@@ -267,11 +267,44 @@ The two places left to look, neither yet examined:
   visible-speaker cap. Five clusters existed and three survived into the projection under the
   origination experiment, so the loss may be entirely in this projection rather than in the engine.
 
-The next session should instrument **cluster lifetime** the way this one instrumented assignment:
-record every merge and every projection drop with its reason, run the brief-speaker replay, and
-read which of the two above removes the fourth person. Do not change a threshold before that trace
-exists — four attempts have now shown that guessing which knob is responsible costs a full
-measurement cycle each time.
+Two more attempts were made and both failed, but reading the code they touched narrowed the search
+much further than the measurements did.
+
+5. **The repair veto is too strict.** `reattribute_rows_for_local_window` will only revise an
+   already-assigned row on a single observation when the winning acoustic span *fully covers* the
+   row and no other cluster's span does. A recovered one-second remark can never satisfy that: its
+   own span is slightly narrower than the vendor's text row, while a neighbour's four-second
+   rolling context always covers the row completely. Limiting the competitor test to observations
+   no more than twice the row's length — a long context is describing the conversation around a
+   row, not the row — changed nothing on its own, and nothing when combined with
+   distinct-origination either.
+
+6. **What the failure of (5) exposed.** With origination enabled, five clusters exist and only
+   three reach the speaker projection, and the two that vanish own **zero rows**.
+   `snapshot_speakers_for_ui_limited` builds its projection from
+   `snapshot_rows_with_evidence(&evidence)`, where `evidence` is the set of speaker ids actually
+   present on committed segments — so a cluster that never wins a row is not merged away, it is
+   simply invisible. The question is therefore entirely "why does the brief speaker never win
+   their own row", and the answer is not in clustering, thresholds, tie-breaks or the repair veto.
+
+   The strongest remaining lead, from the same reading: the sweep **skips any row whose assignment
+   reason is not `local_first_window`**, treating every other reason as terminal ownership. The
+   surviving clusters on this fixture carry `finalize_adjacent` as well as `local_first_window`.
+   If the brief speaker's rows were claimed by `finalize_adjacent` before their acoustic evidence
+   landed, no later evidence can ever move them — which fits every measurement taken, including
+   why relaxing the veto had no effect.
+
+**This investigation is being stopped here rather than continued, deliberately.** Six candidate
+fixes have now been implemented, measured and reverted. Plumbline's rule for repeated unexplained
+failure is to stop rather than keep cycling, and the pattern is clear: each attempt costs a full
+measurement pass and the last four have all failed for the same underlying reason — the defect is
+not where the knob is.
+
+**What the next session should do first, before touching any code:** instrument row *ownership*,
+not clustering. Record, for every committed row on the brief-speaker fixture, which cluster
+claimed it, under which reason, at what time, and every later attempt to revise it together with
+the branch that refused. That trace will name the mechanism outright. The `finalize_adjacent`
+terminality above is the hypothesis it should test first.
 
 - 2026-07-31 — Opened from the reproduction above. The `brief-speaker` fixture profile was added
   to `scripts/der-meeting-turn-benchmark.sh` in the same change so the defect is reproducible from
