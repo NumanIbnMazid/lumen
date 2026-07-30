@@ -47,6 +47,8 @@ const PRIVATE_OWNER_RUNTIME =
 const PRIVATE_REAL_RUNTIME =
   /\breal[ \t]+decrypted[ \t]+meetings?\b[^\n]{0,120}\bon[ \t]+record\b/i;
 const PRIVATE_RUN_SCREENSHOT = /(?:^|[`\s])w\d+\/shots\/[^`\s)]+/im;
+const EPHEMERAL_LOCAL_WORKTREE_PATH =
+  /\/(?:private\/)?tmp\/[^\s`"')]*?(?:worktree|core-hardening-clean)[^\s`"')]*/i;
 const PRIVATE_LOCAL_BACKUP_FINGERPRINT =
   /\b(?:lumen\.db\.bak-\d{8}-\d{6}(?:-[^`\s"]+)?|backups\/local-\d{8}T\d{6}Z)\b/i;
 const PRIVATE_INCIDENT_FINGERPRINT =
@@ -99,6 +101,9 @@ export function scanRepositoryText(path, text) {
   }
   if (PRIVATE_RUN_SCREENSHOT.test(text)) {
     findings.push(finding(path, 'private-run-screenshot'));
+  }
+  if (EPHEMERAL_LOCAL_WORKTREE_PATH.test(text)) {
+    findings.push(finding(path, 'ephemeral-machine-local-worktree'));
   }
   if (PRIVATE_LOCAL_BACKUP_FINGERPRINT.test(text)) {
     findings.push(finding(path, 'private-local-backup-fingerprint'));
