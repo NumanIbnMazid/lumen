@@ -1,6 +1,6 @@
 # Lumen ticket status board
 
-**Updated:** 2026-07-30
+**Updated:** 2026-07-31
 
 This board is a compact status index. Detailed scope, acceptance criteria, and verification evidence live in each ticket. Repository evidence must use registered public-labelled or fully synthetic fixtures; private runtime data and raw agent handoffs are prohibited.
 
@@ -87,6 +87,8 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 | [LUM-0186](./tickets/operations/LUM-0186-scrub-private-meeting-derived-repository-artifacts.md) | Scrub private meeting-derived repository artifacts before merge | operations | P0 | #246 |
 | [LUM-0188](./tickets/dashboard-landing/LUM-0188-dashboard-storage-truth-and-vendor-control-accessibility.md) | Dashboard storage truth and vendor-control accessibility | dashboard-landing | P1 | #249 |
 | [LUM-0189](./tickets/cloud-platform/LUM-0189-vendor-routing-must-be-distinct-operational-and-fail-closed.md) | Vendor routing must be distinct, operational, and fail closed | cloud-platform | P0 | #250 |
+| [LUM-0191](./tickets/desktop-quality/LUM-0191-live-captions-must-not-reflow-between-lines.md) | Live captions must not reflow between lines | desktop-quality | P0 | #252 |
+| [LUM-0192](./tickets/desktop-quality/LUM-0192-short-turns-never-get-a-speaker.md) | Short turns never get a speaker | desktop-quality | P0 | #253 |
 
 ## In Review
 

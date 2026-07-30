@@ -1304,6 +1304,12 @@ impl LiveTranscriptBuffer {
         self.engine.assign_turn_acoustically(embedding)
     }
 
+    /// Match-only attribution for evidence that must not create a person —
+    /// see [`crate::speaker_engine::SpeakerEngine::attribute_turn_to_known_voice`].
+    pub fn attribute_turn_to_known_voice(&self, embedding: &[f32]) -> Option<String> {
+        self.engine.attribute_turn_to_known_voice(embedding)
+    }
+
     /// Point one committed segment at `speaker_id` (LUM-0066 late binding: a
     /// label-less segment commits with no speaker, then its embedding lands and
     /// names the acoustic cluster it belongs to). Returns true when it applied.

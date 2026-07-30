@@ -1,5 +1,6 @@
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import type { Sentence } from './transcript.js';
+import { SENTENCE_END, opensNewTurn } from './transcriptTurns.js';
 
 export type TailViewState =
   | { kind: 'none' }
@@ -17,7 +18,6 @@ export type TailViewState =
       committedPrefixText?: string;
     };
 
-const SENTENCE_END = /[.!?](?:["'”’])?\s*$/;
 const MAX_PROVISIONAL_RUN_MS = 4_000;
 
 function partialExplicitSpeaker(partial: TranscriptSegment): string | null {
@@ -255,10 +255,34 @@ export function resolveTailViewState(
   };
 }
 
+/** The active-turn row rendered unchanged — no in-flight text to add yet. */
+function activeTurnOnly(last: Sentence): TailViewState {
+  return {
+    kind: 'append',
+    hideTrailingFinal: true,
+    committedPrefixText: last.text,
+    sentence: last,
+  };
+}
+
 /**
  * During recording, keep the newest committed speaker turn in the same tail
  * lane between partial and final events. Speechmatics finalizes word-by-word;
  * moving each suffix from a temporary row into a row above makes captions jump.
+ *
+ * **The lane decision is not made here (LUM-0191).** It is delegated to
+ * `opensNewTurn`, the same predicate the final grouping uses in
+ * `appendSegmentsToSentences`. That is the whole point: a phrase must land in
+ * the same row while it is in flight as it will once the provider commits it,
+ * or the user watches their words move between lines. The rules this function
+ * used to carry — a forward-adjacent suffix keeping a *different* speaker in
+ * the previous person's row, and no equivalent of the long-paragraph split —
+ * were exactly where the two answers diverged.
+ *
+ * A partial with no resolved speaker is not evidence of a speaker change: it
+ * inherits the active turn's speaker for the lane decision, so unattributed
+ * in-flight words stay where they are instead of opening a row that the final
+ * would then take away.
  */
 export function resolveLiveTurnViewState(
   finalSentences: Sentence[],
@@ -268,12 +292,7 @@ export function resolveLiveTurnViewState(
   if (!last) return resolveTailViewState(finalSentences, partial);
 
   if (!partial || !partial.text.trim()) {
-    return {
-      kind: 'append',
-      hideTrailingFinal: true,
-      committedPrefixText: last.text,
-      sentence: last,
-    };
+    return activeTurnOnly(last);
   }
 
   const explicitSpeaker = partialExplicitSpeaker(partial);
@@ -281,47 +300,45 @@ export function resolveLiveTurnViewState(
   const endMsRaw = Number(partial.end_ms ?? partial.endMs ?? startMsRaw);
   const startMs = Number.isFinite(startMsRaw) ? startMsRaw : 0;
   const endMs = Number.isFinite(endMsRaw) ? endMsRaw : startMs;
-  const closeEnough = startMs <= 0 || startMs - last.endMs <= 1_500;
-  // Speechmatics may attach a provisional acoustic cluster to a short
-  // hypothesis, then fold it into the preceding speaker when the word becomes
-  // final. A forward, adjacent suffix stays in the current visual lane even
-  // when that provisional id differs; only finalized turns create rows.
-  const forwardAdjacentSuffix = startMs > 0 && last.endMs > 0 && startMs >= last.endMs - 1_500;
-  const untimedNewHypothesis =
+
+  // A vendor that keeps re-emitting an old speaker's hypothesis with no timing,
+  // after other speakers have already finalized past them, would otherwise glue
+  // a stale line to the bottom of the transcript forever.
+  if (
     startMs <= 0 &&
     !!explicitSpeaker &&
-    !finalsAdvancedPastSpeaker(finalSentences, explicitSpeaker);
-  const untimedStaleEcho =
-    startMs <= 0 && !!explicitSpeaker && finalsAdvancedPastSpeaker(finalSentences, explicitSpeaker);
-  const staysInActiveLane =
-    !explicitSpeaker ||
-    explicitSpeaker === last.speakerId ||
-    forwardAdjacentSuffix ||
-    untimedNewHypothesis;
-
-  if (untimedStaleEcho) {
-    return {
-      kind: 'append',
-      hideTrailingFinal: true,
-      committedPrefixText: last.text,
-      sentence: last,
-    };
+    finalsAdvancedPastSpeaker(finalSentences, explicitSpeaker)
+  ) {
+    return activeTurnOnly(last);
   }
 
-  if (!staysInActiveLane || !closeEnough) {
-    return resolveTailViewState(finalSentences, partial);
+  // `startMs <= 0` means the vendor gave no timing for this hypothesis, not
+  // that the speech began at the start of the meeting. Without a position there
+  // is nothing to place a new row against, and Speechmatics is known to attach
+  // a throwaway provisional cluster to such a hypothesis and then fold it into
+  // the preceding speaker on finalization. An untimed hypothesis therefore
+  // stays in the active turn.
+  //
+  // A *timed* hypothesis uses whatever speaker the backend resolved — including
+  // none. Inheriting the active turn's speaker for an unattributed partial was
+  // the single most common reflow left: the engine resolves no speaker for the
+  // first seconds of a new voice (LUM-0192), so that person's opening words
+  // painted inside the previous speaker's line and dropped to their own line the
+  // moment the final landed. It is also wrong on its own terms — unattributed
+  // words must not be shown as somebody's.
+  const hasTiming = startMs > 0;
+  const laneSpeakerId = hasTiming ? explicitSpeaker : last.speakerId;
+  const laneStartMs = hasTiming ? startMs : last.endMs;
+
+  if (opensNewTurn(last, laneSpeakerId, laneStartMs)) {
+    return appendedTailRow(finalSentences, partial, laneSpeakerId, startMs, endMs);
   }
 
   // Final and partial events can cross in transit. Once the committed turn
   // covers the partial's entire time range, rendering that old hypothesis
   // again would briefly duplicate the final word.
   if (endMs > 0 && last.endMs > 0 && endMs <= last.endMs) {
-    return {
-      kind: 'append',
-      hideTrailingFinal: true,
-      committedPrefixText: last.text,
-      sentence: last,
-    };
+    return activeTurnOnly(last);
   }
 
   return {
@@ -334,6 +351,52 @@ export function resolveLiveTurnViewState(
       endMs: Math.max(last.endMs, endMs),
       text: liveTurnDisplayText(last.text, partial.text),
       isComplete: false,
+    },
+  };
+}
+
+/**
+ * The in-flight turn as its own row below the committed transcript.
+ *
+ * Reached only when {@link opensNewTurn} says these words will become their own
+ * row, so nothing above moves and the final that follows lands in the same
+ * place. The stale-echo guard stays: a hypothesis that only covers audio the
+ * current speaker has already committed is a duplicate, not new speech.
+ */
+function appendedTailRow(
+  finalSentences: Sentence[],
+  partial: TranscriptSegment,
+  speakerId: string | null,
+  startMs: number,
+  endMs: number
+): TailViewState {
+  const last = finalSentences[finalSentences.length - 1];
+  const text = partial.text.trim();
+  if (!text) return { kind: 'none' };
+  // A hypothesis that starts inside audio a *finished* row already committed is
+  // a re-emission, not new speech. Speechmatics does this: after the next
+  // speaker's final lands it repeats the previous speaker's finalized
+  // hypothesis with its original timing, and rendering it puts a second copy of
+  // those words at the bottom of the screen.
+  //
+  // The completeness test is what separates that from a real interruption. If
+  // the last row is still mid-utterance, someone talking over it is exactly
+  // what an overlapping partial means, and it belongs on its own row.
+  const overlapsCommittedAudio = startMs > 0 && !!last && last.endMs > 0 && startMs < last.endMs;
+  if (overlapsCommittedAudio && (last.isComplete || speakerId === last.speakerId)) {
+    return { kind: 'none' };
+  }
+  return {
+    kind: 'append',
+    sentence: {
+      id: partial.id,
+      speakerId,
+      startMs,
+      endMs,
+      text,
+      speakerUpdatedAt: partial.speaker_updated_at ?? null,
+      speakerUpdateReason: partial.speaker_update_reason ?? null,
+      isComplete: SENTENCE_END.test(text),
     },
   };
 }

@@ -684,12 +684,18 @@ fn worker_loop(
 
         // Split the vendor turn into single-speaker sub-turns (LUM-0068). When
         // segmentation is off/empty, fall back to the whole turn = prior behavior.
-        let ranges: Vec<(usize, usize)> = match &segmenter {
-            Some(seg) => match seg.speaker_turns(&pcm_16k) {
+        let whole_turn = crate::speaker_engine::segmentation::SpeakerTurn {
+            start: 0,
+            end: pcm_16k.len(),
+            embed_start: 0,
+            embed_end: pcm_16k.len(),
+        };
+        let ranges: Vec<crate::speaker_engine::segmentation::SpeakerTurn> = match &segmenter {
+            Some(seg) => match seg.speaker_turn_spans(&pcm_16k) {
                 Ok(t) if !t.is_empty() => t,
-                _ => vec![(0, pcm_16k.len())],
+                _ => vec![whole_turn],
             },
-            None => vec![(0, pcm_16k.len())],
+            None => vec![whole_turn],
         };
         // For a LABELLED vendor turn, only the dominant sub-turn may speak for
         // the label. When the segmenter finds several sub-turns it has, by
@@ -699,11 +705,12 @@ fn worker_loop(
         // (2026-07-10 field regression: a named speaker was re-pointed to
         // "Speaker N" mid-meeting). Label-less turns keep all sub-turns —
         // each is clustered acoustically on its own.
-        let ranges: Vec<(usize, usize)> = if !job.label.is_empty() && ranges.len() > 1 {
-            dominant_range(&ranges).into_iter().collect()
-        } else {
-            ranges
-        };
+        let ranges: Vec<crate::speaker_engine::segmentation::SpeakerTurn> =
+            if !job.label.is_empty() && ranges.len() > 1 {
+                dominant_turn(&ranges).into_iter().collect()
+            } else {
+                ranges
+            };
 
         // Embed each sub-turn and feed the engine. For a label-less vendor we
         // track the dominant (longest) sub-turn's cluster to bind onto the
@@ -712,17 +719,25 @@ fn worker_loop(
         let mut dominant: Option<(usize, String)> = None; // (samples, cluster_id)
         let mut label_forked = false;
         let mut had_embedding = false;
-        for &(a, b) in &ranges {
-            let b = b.min(pcm_16k.len());
-            if b <= a {
+        for turn in &ranges {
+            let (a, b) = (turn.start, turn.end.min(pcm_16k.len()));
+            let embed_end = turn.embed_end.min(pcm_16k.len());
+            if b <= a || embed_end <= turn.embed_start {
                 continue;
             }
-            match embedder.embed_turn_16k(&pcm_16k[a..b]) {
+            match embedder.embed_turn_16k(&pcm_16k[turn.embed_start..embed_end]) {
                 Ok(Some(embedding)) => {
                     consecutive_errors = 0;
                     had_embedding = true;
                     let sub_cluster = if job.label.is_empty() {
-                        buf.assign_turn_acoustically(&embedding)
+                        // A padded window is partly the neighbours' voices, so it
+                        // may recognise someone but must not declare a new person
+                        // (LUM-0192).
+                        if turn.is_padded() {
+                            buf.attribute_turn_to_known_voice(&embedding)
+                        } else {
+                            buf.assign_turn_acoustically(&embedding)
+                        }
                     } else {
                         buf.observe_turn_embedding_for_label(&job.label, &embedding)
                             .map(|o| {
@@ -866,14 +881,20 @@ fn worker_loop(
 
 /// Longest sub-turn — the segment that carries the labelled talker's voice.
 /// Ties break toward the earlier range (stable, deterministic).
-pub(crate) fn dominant_range(ranges: &[(usize, usize)]) -> Option<(usize, usize)> {
-    // `max_by` keeps the LAST maximum on ties; reverse first so an equal-length
-    // tie resolves to the EARLIER range.
-    ranges
+/// Ranked by the speech a turn actually owns, never by its embedding window:
+/// a padded one-second interjection must not tie with a real 1.2 s turn and
+/// end up speaking for the vendor's label.
+///
+/// `max_by` keeps the LAST maximum on ties; reversing first resolves an
+/// equal-length tie to the EARLIER turn.
+pub(crate) fn dominant_turn(
+    turns: &[crate::speaker_engine::segmentation::SpeakerTurn],
+) -> Option<crate::speaker_engine::segmentation::SpeakerTurn> {
+    turns
         .iter()
         .copied()
         .rev()
-        .max_by(|a, b| (a.1.saturating_sub(a.0)).cmp(&(b.1.saturating_sub(b.0))))
+        .max_by(|a, b| (a.end.saturating_sub(a.start)).cmp(&(b.end.saturating_sub(b.start))))
 }
 
 #[cfg(test)]
@@ -884,10 +905,11 @@ mod worker_tests {
     };
 
     use super::{
-        dominant_range, local_context_start_ms, receive_next_work, AcousticEngineStatus,
+        dominant_turn, local_context_start_ms, receive_next_work, AcousticEngineStatus,
         EmbeddingJobSender, EmbeddingWorkerMessage, LocalContextClock,
         PriorityEmbeddingWorkerMessage, TurnJob, WorkerInput,
     };
+    use crate::speaker_engine::segmentation::SpeakerTurn;
 
     #[test]
     fn audio_clock_schedules_contexts_before_a_late_cross_speaker_final() {
@@ -1071,22 +1093,51 @@ mod worker_tests {
     }
 
     #[test]
-    fn dominant_range_picks_longest_sub_turn() {
+    fn dominant_turn_picks_longest_sub_turn() {
         // Host speaks 5 s, an interjection covers 1 s: the label must be
         // represented by the 5 s range only.
-        let ranges = [(0usize, 80_000usize), (80_000, 96_000)];
-        assert_eq!(dominant_range(&ranges), Some((0, 80_000)));
-        let ranges = [(0usize, 16_000usize), (16_000, 96_000)];
-        assert_eq!(dominant_range(&ranges), Some((16_000, 96_000)));
+        assert_eq!(
+            dominant_turn(&[turn(0, 80_000), turn(80_000, 96_000)]),
+            Some(turn(0, 80_000))
+        );
+        assert_eq!(
+            dominant_turn(&[turn(0, 16_000), turn(16_000, 96_000)]),
+            Some(turn(16_000, 96_000))
+        );
     }
 
     #[test]
-    fn dominant_range_tie_breaks_to_earlier_and_handles_empty() {
+    fn dominant_turn_ranks_by_owned_speech_not_the_padded_window() {
+        // A 0.5 s interjection padded to the 1.2 s embedding floor must not
+        // outrank — or tie with — a turn that really spoke for 1.2 s.
+        let padded = SpeakerTurn {
+            start: 40_000,
+            end: 48_000,
+            embed_start: 34_400,
+            embed_end: 53_600,
+        };
         assert_eq!(
-            dominant_range(&[(0, 100), (200, 300)]),
-            Some((0, 100)),
-            "equal lengths keep the earlier range"
+            dominant_turn(&[padded, turn(60_000, 79_200)]),
+            Some(turn(60_000, 79_200))
         );
-        assert_eq!(dominant_range(&[]), None);
+    }
+
+    #[test]
+    fn dominant_turn_tie_breaks_to_earlier_and_handles_empty() {
+        assert_eq!(
+            dominant_turn(&[turn(0, 100), turn(200, 300)]),
+            Some(turn(0, 100)),
+            "equal lengths keep the earlier turn"
+        );
+        assert_eq!(dominant_turn(&[]), None);
+    }
+
+    fn turn(start: usize, end: usize) -> SpeakerTurn {
+        SpeakerTurn {
+            start,
+            end,
+            embed_start: start,
+            embed_end: end,
+        }
     }
 }
