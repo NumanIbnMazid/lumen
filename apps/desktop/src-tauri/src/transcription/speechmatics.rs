@@ -4052,3 +4052,140 @@ mod tests {
         assert!(should_skip_to_live(explicit, 16_000, 16_000));
     }
 }
+
+/// Real-vendor latency probe (LUM-0191 criterion 5). Sibling of the Soniox one;
+/// the point is the comparison, since "Soniox feels laggier" is only meaningful
+/// against another vendor measured the same way.
+#[cfg(test)]
+mod latency_probe {
+    use std::time::{Duration, Instant};
+
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::{json, Value};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::Message;
+
+    use super::{realtime_ws_endpoint, start_recognition_message};
+
+    const RATE: u32 = 16_000;
+    const PROBE_SECONDS: usize = 30;
+    const FRAME_MS: usize = 100;
+
+    fn fixture_pcm() -> Vec<i16> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../fixtures/audio/librispeech");
+        let mut pcm: Vec<i16> = Vec::new();
+        for name in ["1089.wav", "1188.wav", "121.wav", "1221.wav"] {
+            let mut reader = hound::WavReader::open(root.join(name)).expect("open fixture");
+            pcm.extend(reader.samples::<i16>().map(|s| s.expect("pcm")));
+        }
+        pcm.truncate(PROBE_SECONDS * RATE as usize);
+        pcm
+    }
+
+    #[tokio::test]
+    #[ignore = "real Speechmatics call — set LUMEN_SPEECHMATICS_API_KEY and run with --ignored"]
+    async fn speechmatics_first_word_latency() {
+        let Ok(api_key) = std::env::var("LUMEN_SPEECHMATICS_API_KEY") else {
+            eprintln!("skip: LUMEN_SPEECHMATICS_API_KEY not set");
+            return;
+        };
+        let mut request = realtime_ws_endpoint("eu1")
+            .into_client_request()
+            .expect("request");
+        request.headers_mut().insert(
+            "Authorization",
+            format!("Bearer {api_key}").parse().expect("auth header"),
+        );
+        let (socket, _) = tokio_tungstenite::connect_async(request)
+            .await
+            .expect("connect speechmatics");
+        let (mut tx, mut rx) = socket.split();
+        let start = start_recognition_message(
+            "en",
+            "enhanced",
+            json!({"type": "speaker"}),
+            1.0,
+            "flexible",
+        );
+        tx.send(Message::Text(start.to_string()))
+            .await
+            .expect("send StartRecognition");
+
+        // Read the handshake reply before streaming: a rejected StartRecognition
+        // closes the socket, and "AlreadyClosed" on the first audio frame says
+        // nothing about why.
+        match tokio::time::timeout(Duration::from_secs(10), rx.next()).await {
+            Ok(Some(Ok(Message::Text(text)))) => {
+                // A rejected key is the owner's to fix, and it must not read as a
+                // latency result or as a code defect. Say so plainly and stop.
+                if text.contains("\"Error\"") {
+                    eprintln!("skip: Speechmatics refused the session - {text}");
+                    return;
+                }
+                println!("[speechmatics handshake] {text}");
+            }
+            Ok(Some(Ok(other))) => println!("[speechmatics handshake] non-text: {other:?}"),
+            Ok(Some(Err(error))) => {
+                eprintln!("skip: Speechmatics handshake error: {error}");
+                return;
+            }
+            Ok(None) => {
+                eprintln!("skip: Speechmatics closed before replying to StartRecognition");
+                return;
+            }
+            Err(_) => println!("[speechmatics handshake] no reply within 10s"),
+        }
+
+        let pcm = fixture_pcm();
+        let frame = FRAME_MS * RATE as usize / 1_000;
+        let started = Instant::now();
+        let mut first_partial: Option<Duration> = None;
+        let mut first_final: Option<Duration> = None;
+
+        for (index, chunk) in pcm.chunks(frame).enumerate() {
+            let mut bytes = Vec::with_capacity(chunk.len() * 2);
+            for sample in chunk {
+                bytes.extend_from_slice(&sample.to_le_bytes());
+            }
+            tx.send(Message::Binary(bytes)).await.expect("send audio");
+            let target = Duration::from_millis(((index + 1) * FRAME_MS) as u64);
+            if let Some(wait) = target.checked_sub(started.elapsed()) {
+                tokio::time::sleep(wait).await;
+            }
+            while let Ok(Some(Ok(message))) =
+                tokio::time::timeout(Duration::from_millis(1), rx.next()).await
+            {
+                let Message::Text(text) = message else {
+                    continue;
+                };
+                let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                let kind = value.get("message").and_then(Value::as_str).unwrap_or("");
+                let has_words = value
+                    .get("results")
+                    .and_then(Value::as_array)
+                    .is_some_and(|results| !results.is_empty());
+                if !has_words {
+                    continue;
+                }
+                let elapsed = started.elapsed();
+                if kind == "AddPartialTranscript" {
+                    first_partial.get_or_insert(elapsed);
+                } else if kind == "AddTranscript" {
+                    first_partial.get_or_insert(elapsed);
+                    first_final.get_or_insert(elapsed);
+                }
+            }
+        }
+
+        println!(
+            "[latency speechmatics] first partial {first_partial:?} | first final {first_final:?}"
+        );
+        assert!(
+            first_partial.is_some(),
+            "Speechmatics produced no words for {PROBE_SECONDS}s of speech"
+        );
+    }
+}

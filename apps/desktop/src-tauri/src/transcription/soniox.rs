@@ -2413,3 +2413,138 @@ mod tests {
         );
     }
 }
+
+/// Real-vendor latency probe (LUM-0191 criterion 5).
+///
+/// The owner reports live captions lagging, worst on Soniox, and the repository
+/// had no number for it — only the observation. This measures the one thing a
+/// user actually feels: how long after speech is sent do words appear.
+///
+/// It is `#[ignore]`d and needs `LUMEN_SONIOX_API_KEY`, because it makes a real
+/// paid call. It streams committed CC BY 4.0 fixture audio at true realtime
+/// pace, since a burst would measure the vendor's batch throughput rather than
+/// its streaming latency, and those are not the same number.
+#[cfg(test)]
+mod latency_probe {
+    use std::time::{Duration, Instant};
+
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::Value;
+    use tokio_tungstenite::tungstenite::Message;
+
+    use super::{connect_soniox_ws, soniox_meeting_config, SONIOX_WS_URL};
+    use crate::transcription::live_common::pcm16le_bytes;
+
+    const RATE: u32 = 16_000;
+    /// Short on purpose: this spends the owner's money every run.
+    const PROBE_SECONDS: usize = 30;
+    const FRAME_MS: usize = 100;
+
+    fn fixture_pcm() -> Vec<i16> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../fixtures/audio/librispeech");
+        let mut pcm: Vec<i16> = Vec::new();
+        for name in ["1089.wav", "1188.wav", "121.wav", "1221.wav"] {
+            let mut reader = hound::WavReader::open(root.join(name)).expect("open fixture");
+            assert_eq!(reader.spec().sample_rate, RATE);
+            pcm.extend(reader.samples::<i16>().map(|s| s.expect("pcm")));
+        }
+        pcm.truncate(PROBE_SECONDS * RATE as usize);
+        pcm
+    }
+
+    #[tokio::test]
+    #[ignore = "real Soniox call — set LUMEN_SONIOX_API_KEY and run with --ignored"]
+    async fn soniox_first_word_latency() {
+        let Ok(api_key) = std::env::var("LUMEN_SONIOX_API_KEY") else {
+            eprintln!("skip: LUMEN_SONIOX_API_KEY not set");
+            return;
+        };
+        let pcm = fixture_pcm();
+        let socket = connect_soniox_ws(SONIOX_WS_URL)
+            .await
+            .expect("connect soniox");
+        let (mut tx, mut rx) = socket.split();
+        tx.send(Message::Text(
+            soniox_meeting_config(&api_key, None).to_string(),
+        ))
+        .await
+        .expect("send config");
+
+        let frame = FRAME_MS * RATE as usize / 1_000;
+        let started = Instant::now();
+        let mut first_partial: Option<Duration> = None;
+        let mut first_final: Option<Duration> = None;
+        // Lag of each partial against the audio position already sent — the
+        // steady-state number, and the one that grows when a vendor falls behind.
+        let mut lags_ms: Vec<i64> = Vec::new();
+        let mut sent_ms: i64 = 0;
+
+        for (index, chunk) in pcm.chunks(frame).enumerate() {
+            tx.send(Message::Binary(pcm16le_bytes(chunk, RATE)))
+                .await
+                .expect("send audio");
+            sent_ms += FRAME_MS as i64;
+            // Realtime pacing, measured from the start so per-frame work cannot drift.
+            let target = Duration::from_millis(((index + 1) * FRAME_MS) as u64);
+            if let Some(wait) = target.checked_sub(started.elapsed()) {
+                tokio::time::sleep(wait).await;
+            }
+            while let Ok(Some(Ok(message))) =
+                tokio::time::timeout(Duration::from_millis(1), rx.next()).await
+            {
+                let Message::Text(text) = message else {
+                    continue;
+                };
+                let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                let Some(tokens) = value.get("tokens").and_then(Value::as_array) else {
+                    continue;
+                };
+                let mut saw_text = false;
+                let mut saw_final = false;
+                for token in tokens {
+                    let body = token.get("text").and_then(Value::as_str).unwrap_or("");
+                    if body.trim().is_empty()
+                        || super::super::live_common::is_provider_control_token(body)
+                    {
+                        continue;
+                    }
+                    saw_text = true;
+                    if token
+                        .get("is_final")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        saw_final = true;
+                    }
+                }
+                if !saw_text {
+                    continue;
+                }
+                let elapsed = started.elapsed();
+                first_partial.get_or_insert(elapsed);
+                if saw_final {
+                    first_final.get_or_insert(elapsed);
+                }
+                if let Some(processed) = value.get("total_audio_proc_ms").and_then(Value::as_i64) {
+                    lags_ms.push(sent_ms - processed);
+                }
+            }
+        }
+
+        lags_ms.sort_unstable();
+        let median = lags_ms.get(lags_ms.len() / 2).copied().unwrap_or(-1);
+        println!(
+            "[latency soniox] first partial {:?} | first final {:?} | median behind-audio {median} ms over {} samples",
+            first_partial,
+            first_final,
+            lags_ms.len()
+        );
+        assert!(
+            first_partial.is_some(),
+            "Soniox produced no words for {PROBE_SECONDS}s of speech"
+        );
+    }
+}
