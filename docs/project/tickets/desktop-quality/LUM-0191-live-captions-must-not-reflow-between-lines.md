@@ -225,7 +225,38 @@ None.
   re-running. `apps/desktop/src/hooks/useTranscript.snapshotIdentity.test.tsx` covers the heal
   path; 1 of its 2 tests fails against the previous implementation.
 
-  **Not done yet.** Per-vendor first-word latency (criterion 5) is unmeasured. The instrument
-  already exists — `AcousticDiagnostics.last_arrival_lag_ms` / `max_arrival_lag_ms` measure the gap
-  between captured audio and the vendor's most recent final, per session — but reading it needs a
-  live run against each configured vendor. No vendor knob should change before that.
+- 2026-07-31 — **First real latency measurement, and it explains the report.**
+
+  Added `#[ignore]`d latency probes that stream 30 s of committed CC BY 4.0 fixture audio to a real
+  vendor at true realtime pace and record when words come back. Realtime pacing matters: bursting
+  the audio would measure batch throughput, which is a different number from what a person waiting
+  for their words experiences. Each probe skips cleanly when its key is absent, and a refused key
+  reports as a credential problem rather than as a latency result.
+
+  **Soniox, measured:**
+
+  ```
+  first partial 1.40s | first final 6.50s | median behind-audio 260 ms over 131 samples
+  ```
+
+  Partials are fast — a quarter of a second behind the audio in steady state. **Finals take 6.5
+  seconds.** That gap is the whole complaint. Committed transcript rows are built from finals, so
+  the settled text a user reads trails by six seconds even though the in-flight tail is showing
+  words after 1.4. On a vendor that finalizes promptly the two are close together and nothing feels
+  wrong; on Soniox they are five seconds apart.
+
+  This is a vendor characteristic, not a transport defect: the uplink is delivering audio 260 ms
+  behind realtime, so nothing on this side is holding it up. The lever, if one is wanted, is how the
+  desktop treats a long-provisional vendor — `MAX_FINAL_RUN_MS_BEFORE_FLUSH` already flushes a final
+  run after 1.2 s, but it can only flush what Soniox has marked final.
+
+  **Speechmatics could not be measured**: the real-time endpoint refuses the key in the repository
+  `.env` with `{"message":"Error","type":"not_authorised"}`. Worth noting that file defines
+  `LUMEN_SPEECHMATICS_API_KEY` **twice**, so the later value wins and may be the stale one. This is
+  an owner action, not a code defect, and criterion 5 stays open until the comparison exists —
+  a single vendor's number does not establish that it is the slow one.
+
+  **ElevenLabs is not probed yet.**
+
+  No vendor setting has been changed. The measurement was the precondition, and it is still
+  incomplete.
