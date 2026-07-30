@@ -67,10 +67,20 @@ probe_duration() { ffprobe -v error -show_entries format=duration -of csv=p=0 "$
 # whose fixture changes between runs cannot show whether a change helped.
 # Columns: speaker index, turn seconds, silence seconds that FOLLOW the turn.
 #
-# The distribution is roughly what a four-person working call looks like — a
-# few long explanations, a lot of medium turns, and a third of all turns under
-# two seconds. Those short ones are the point of the fixture.
-TURNS=(
+# PROFILE=balanced (default) — roughly a four-person working call: a few long
+# explanations, a lot of medium turns, and a third of all turns under two
+# seconds. Those short ones are the point of the fixture.
+#
+# PROFILE=brief-speaker — the same call, except speaker D contributes only four
+# short remarks totalling about four seconds. That is the person who says
+# "yeah", "agreed", "wait, which one?" and nothing else, and who reads
+# "Unknown speaker" for the entire meeting. Everything about them clears the
+# acoustic bar and fails the promotion bar (5 s of speech and 3 finals, or 8 s
+# contiguous), so no amount of segmentation work can name them. This profile is
+# the only fixture that puts that person in the room.
+PROFILE="${PROFILE:-balanced}"
+
+TURNS_BALANCED=(
   "0 7.0 0.4"  "1 1.2 0.3"  "0 4.5 0.5"  "2 6.0 0.4"  "1 0.9 0.2"
   "2 2.5 0.6"  "3 5.5 0.4"  "0 1.4 0.3"  "3 3.0 0.5"  "1 6.5 0.4"
   "2 1.1 0.2"  "1 2.0 0.7"  "0 5.0 0.4"  "3 1.6 0.3"  "0 2.8 0.5"
@@ -78,6 +88,21 @@ TURNS=(
   "3 2.2 0.5"  "1 4.5 0.4"  "0 0.8 0.2"  "1 3.0 0.6"  "2 5.5 0.4"
   "3 1.5 0.3"  "2 2.0 0.5"  "0 6.0 0.4"  "3 1.0 0.2"  "0 3.5 0.0"
 )
+
+TURNS_BRIEF_SPEAKER=(
+  "0 7.0 0.4"  "1 1.2 0.3"  "0 4.5 0.5"  "2 6.0 0.4"  "1 0.9 0.2"
+  "2 2.5 0.6"  "1 5.5 0.4"  "0 1.4 0.3"  "3 1.1 0.5"  "1 6.5 0.4"
+  "2 1.1 0.2"  "1 2.0 0.7"  "0 5.0 0.4"  "3 0.9 0.3"  "0 2.8 0.5"
+  "2 4.0 0.4"  "1 1.0 0.2"  "2 3.5 0.6"  "0 6.0 0.4"  "0 1.3 0.3"
+  "2 2.2 0.5"  "1 4.5 0.4"  "0 0.8 0.2"  "1 3.0 0.6"  "2 5.5 0.4"
+  "3 1.0 0.3"  "2 2.0 0.5"  "0 6.0 0.4"  "3 1.0 0.2"  "0 3.5 0.0"
+)
+
+case "$PROFILE" in
+  balanced)      TURNS=("${TURNS_BALANCED[@]}") ;;
+  brief-speaker) TURNS=("${TURNS_BRIEF_SPEAKER[@]}") ;;
+  *) echo "unknown PROFILE '$PROFILE' (balanced | brief-speaker)"; exit 1 ;;
+esac
 
 : > "$OUT/concat.txt"
 declare -a OFFSET=(0 0 0 0)
@@ -146,7 +171,7 @@ awk -v a="$built" -v b="$t" 'BEGIN{exit !((a-b>0.05)||(b-a>0.05))}' && {
 
 total=$(awk -v t="$t" 'BEGIN{printf "%.1f", t}')
 short=$(printf '%s\n' "${TURNS[@]}" | awk '{ if ($2 < 2.0) n++ } END { print n+0 }')
-echo "=== meeting-shaped DER (seg=$SEG_MODE, ${#TURNS[@]} turns, 4 speakers, ${total}s) ==="
+echo "=== meeting-shaped DER (profile=$PROFILE, seg=$SEG_MODE, ${#TURNS[@]} turns, 4 speakers, ${total}s) ==="
 echo "    $short of ${#TURNS[@]} turns are under 2 s — these are the rows that read"
 echo "    \"Unknown speaker\" in the app. miss% is that rate; conf% is wrong-speaker."
 cd "$TAURI"

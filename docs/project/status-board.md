@@ -89,6 +89,7 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 | [LUM-0189](./tickets/cloud-platform/LUM-0189-vendor-routing-must-be-distinct-operational-and-fail-closed.md) | Vendor routing must be distinct, operational, and fail closed | cloud-platform | P0 | #250 |
 | [LUM-0191](./tickets/desktop-quality/LUM-0191-live-captions-must-not-reflow-between-lines.md) | Live captions must not reflow between lines | desktop-quality | P0 | #252 |
 | [LUM-0192](./tickets/desktop-quality/LUM-0192-short-turns-never-get-a-speaker.md) | Short turns never get a speaker | desktop-quality | P0 | #253 |
+| [LUM-0193](./tickets/desktop-quality/LUM-0193-a-brief-participant-is-merged-into-another-speaker.md) | A brief participant is merged into another speaker | desktop-quality | P0 | #254 |
 
 ## In Review
 
