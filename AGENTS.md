@@ -20,8 +20,27 @@ any rule — read the files below at the start of every session.
    `regular`, read it only when the owner explicitly requests autonomous,
    long-running, or multi-agent work. It governs budgets, checkpoints,
    usage-limit resume, owner attention, and multi-tool parity.
-3. The active ticket in `docs/project/tickets/` (ticket-first development
+3. `.plumbline/core/`, then `.plumbline/project/`,
+   `.plumbline/WORKFLOW.md`, and `plumbline.config.json` — the installed
+   cross-tool governance and resumable-run layer. It is additive: when two
+   rules overlap, follow the stricter requirement.
+4. The active ticket in `docs/project/tickets/` (ticket-first development
    is mandatory for non-trivial work).
+
+<!-- plumbline:begin — managed block, edits here are overwritten -->
+## Governance (Plumbline)
+
+Read every file in `.plumbline/core/` and `.plumbline/project/`, then
+`.plumbline/WORKFLOW.md` and `plumbline.config.json`, at session start and after
+resume or compaction. Never edit managed `.plumbline/core/` files or
+owner-controlled `plumbline.config.json` during ordinary task work.
+
+Use `plumb context` for the session digest. Workflow prompts live in
+`.plumbline/commands/`: `plumb-run` starts governed work, `plumb-resume`
+continues it, `plumb-check` verifies, `plumb-attention` escalates,
+`plumb-done` closes it, and `plumb-status` reports it. If a tool does not
+support slash commands, read and follow the matching command file.
+<!-- plumbline:end -->
 
 ## Project quick facts
 

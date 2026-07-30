@@ -168,7 +168,7 @@ recovery protects privacy and improves the quality of the regression harness.
 - **2026-07-30 — Clean replacement verification:** the fresh
   `feat/core-hardening-clean` worktree passed `pnpm verify` (30 agent-harness
   tests, 706-file Biome check, 14/14 TypeScript tasks, 1,782 Vitest tests,
-  Rust format/Clippy, and 958/958 executed Rust tests), the privacy guard and its 19
+  Rust format/Clippy, and 958/958 executed Rust tests), the privacy guard and its 20
   tests, all ticket/rule guards, and `git diff --check`. The public speaker
   first harness run used generated 20-speaker LibriSpeech at 15.95% DER /
   0.980 pipeline B3-F1. Independent review rejected the unofficial VoxConverse
@@ -202,3 +202,14 @@ recovery protects privacy and improves the quality of the regression harness.
   incomplete. Stable final-commit/final-flush/Stop-completion signals and a
   synthetic sink regression now cover it. All immutable gates and reviews must
   be repeated on the successor commit.
+- **2026-07-30 — Managed-governance boundary:** Plumbline's managed workflow
+  uses general owner-safety policy wording that is not private evidence. A
+  twentieth privacy regression permits that policy context while proving that
+  absolute and ephemeral worktree paths in the same managed files still fail.
+- **2026-07-30 — Plumbline-integrated verification:** after reconciling the
+  owner-installed governance framework additively with Lumen's canonical rules,
+  `pnpm verify` passed again (30 agent-harness tests, 708-file Biome check,
+  14/14 TypeScript tasks, 1,782 Vitest tests, Rust format/Clippy, and 958/958
+  executed Rust tests with 9 intentional skips). The earlier 706-file result
+  remains the pre-integration checkpoint rather than being retroactively
+  rewritten.

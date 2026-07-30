@@ -53,8 +53,9 @@ scrubbed durable conclusions into tracked tickets and this handoff.
   application identifiers, private runtime provenance and measurements,
   local-database harnesses, known private fixture/title/participant markers,
   raw handoffs, and prohibited attribution. It can scan the working tree or an
-  immutable `--commit <sha>` and its focused suite is 19 tests, including an
-  explicit rejection for ephemeral machine-local worktree paths.
+  immutable `--commit <sha>` and its focused suite is 20 tests, including an
+  explicit rejection for ephemeral machine-local worktree paths and a
+  managed-governance policy-context boundary.
 - Added LUM-0187 / issue #247 so hosted verification is rerun after the current
   billing/spending block is restored.
 
@@ -111,14 +112,14 @@ contaminated feature branch.
 
 - `pnpm verify`: passed end to end.
   - agent-run contract: 30/30;
-  - Biome: 706 files, no failures or warnings;
+  - Biome: 708 files, no failures or warnings;
   - workspace TypeScript: 14/14 tasks;
   - Vitest: 211 files passed, one evaluation file explicitly skipped;
     1,782 tests passed and one skipped;
   - Rust format and Clippy with `-D warnings`: passed;
   - Rust nextest: 958/958 executed tests passed, 9 tests intentionally skipped;
     the longest adverse-uplink replay completed in about 25 seconds.
-- `pnpm privacy:check && pnpm privacy:check:test`: guard clean, 19/19 tests.
+- `pnpm privacy:check && pnpm privacy:check:test`: guard clean, 20/20 tests.
 - `pnpm tickets:issues`: all 185 tickets have issue linkage.
 - `pnpm tickets:check`: no new unbacked status claims; 81 historical
   violations remain baselined.

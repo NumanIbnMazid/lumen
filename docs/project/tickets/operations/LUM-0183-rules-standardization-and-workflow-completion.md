@@ -8,7 +8,8 @@
 **Updated:** 2026-07-30
 **Issue:** #241
 **Landed:**
-**Related:** LUM-0181, LUM-0182, PR #242, `.rules/`, `AGENTIC-WORKFLOW.md`
+**Related:** LUM-0181, LUM-0182, PR #242, `.rules/`, `AGENTIC-WORKFLOW.md`,
+Plumbline
 
 ## Problem
 
@@ -332,3 +333,15 @@ The LUM-0181/LUM-0182 rules-and-agents work left several rollout gaps:
   PR draft and this ticket `In Progress` until that owner-controlled billing
   blocker, the branch-wide Clippy debt above, and the owner-only `.agent-mode`
   comment decision are resolved.
+
+- **2026-07-30 — Plumbline integration reconciled:** the owner-installed
+  Plumbline 0.1.0 managed core, project rules, commands, Cursor bridge, and
+  configuration are now tracked on the clean canonical branch. Existing
+  `.rules/` and `AGENTIC-WORKFLOW.md` remain mandatory; the AGENTS/Claude
+  bridges declare Plumbline additive and resolve overlap by the stricter rule.
+  The Claude session hook uses portable `plumb context` instead of an
+  owner-machine executable path. `.plumbline/runs/` is ignored because run
+  journals are local runtime state and can contain machine paths; scrubbed
+  conclusions remain in tickets and the tracked handoff. The owner-controlled
+  configuration still declares no Plumbline gates, so repository gates remain
+  authoritative and no Plumbline-gate pass is claimed.

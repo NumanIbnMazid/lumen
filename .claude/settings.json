@@ -9,6 +9,14 @@
             "command": "bash \"$CLAUDE_PROJECT_DIR/scripts/agents/session-context.sh\""
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node node_modules/@numanibnmazid/plumbline/bin/plumb.mjs context 2>/dev/null || plumb context"
+          }
+        ]
       }
     ]
   }
