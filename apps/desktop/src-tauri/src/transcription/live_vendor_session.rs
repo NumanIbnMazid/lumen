@@ -73,6 +73,7 @@ fn feed_realtime(ring: &Arc<AudioRingBuffer>, pcm: &[i16]) {
 /// What the product would have shown, summarised.
 struct SessionOutcome {
     rows: usize,
+    characters: usize,
     unattributed_rows: usize,
     durable_speakers: usize,
     first_row_after: Option<Duration>,
@@ -91,6 +92,11 @@ fn observe(live_buffer: &Arc<LiveTranscriptBuffer>, started: Instant) -> Session
         .count();
     SessionOutcome {
         rows: segments.len(),
+        // Row count alone cannot show whether the tail of a session survived:
+        // vendors segment at very different granularities, and losing the last
+        // seconds of speech can leave the count unchanged (LUM-0201). Characters
+        // are what the user actually loses.
+        characters: segments.iter().map(|row| row.text.chars().count()).sum(),
         unattributed_rows,
         durable_speakers,
         first_row_after: segments.first().map(|_| started.elapsed()),
@@ -99,8 +105,9 @@ fn observe(live_buffer: &Arc<LiveTranscriptBuffer>, started: Instant) -> Session
 
 fn report(vendor: &str, outcome: &SessionOutcome, truth_speakers: usize) {
     println!(
-        "[live {vendor}] rows={} unattributed={} durable_speakers={}/{} first_row_after={:?}",
+        "[live {vendor}] rows={} characters={} unattributed={} durable_speakers={}/{} first_row_after={:?}",
         outcome.rows,
+        outcome.characters,
         outcome.unattributed_rows,
         outcome.durable_speakers,
         truth_speakers,
