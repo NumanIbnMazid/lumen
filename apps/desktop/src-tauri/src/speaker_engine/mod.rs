@@ -340,11 +340,28 @@ pub(crate) fn count_weighted_fold(centroid: &mut [f32], n_a: u32, other: &[f32],
 
 pub(crate) fn l2_normalize(v: &mut [f32]) {
     let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-    if norm > 0.0 {
+    // `norm > 0.0` alone lets two vectors through unchanged that must not be:
+    // a NaN norm fails the comparison and leaves the NaN in place, and a
+    // denormal norm passes it and divides into infinity. Either way the caller
+    // believes it is holding a unit vector and stores it as a centroid
+    // (LUM-0199).
+    if norm.is_finite() && norm > f32::MIN_POSITIVE {
         for x in v.iter_mut() {
             *x /= norm;
         }
     }
+}
+
+/// A turn embedding is only evidence if every component is a real number.
+///
+/// Non-finite components arrive from a corrupt frame, a resampler that divided
+/// by zero, or a profile vector loaded from somewhere it should not have been.
+/// Clustering state outlives the turn that created it, so admitting one here
+/// does not spoil one row — it spoils that voice for the rest of the meeting.
+pub(crate) fn is_usable_embedding(embedding: &[f32]) -> bool {
+    !embedding.is_empty()
+        && embedding.iter().all(|value| value.is_finite())
+        && embedding.iter().any(|value| *value != 0.0)
 }
 
 /// Single source of truth for speaker identity during a live session.
@@ -647,7 +664,7 @@ impl SpeakerEngine {
         label: &str,
         embedding: &[f32],
     ) -> Option<TurnEmbeddingOutcome> {
-        if embedding.is_empty() || embedding.iter().all(|x| *x == 0.0) {
+        if !is_usable_embedding(embedding) {
             return None;
         }
         let cluster_id = self.cluster_id_for_label(label)?;
@@ -783,7 +800,7 @@ impl SpeakerEngine {
         embedding: &[f32],
         require_distinct_to_originate: bool,
     ) -> Option<String> {
-        if embedding.is_empty() || embedding.iter().all(|x| *x == 0.0) {
+        if !is_usable_embedding(embedding) {
             return None;
         }
         let mut incoming = embedding.to_vec();
@@ -989,7 +1006,17 @@ impl SpeakerEngine {
     pub fn load_profile_embeddings(&self, embeddings: Vec<(String, Vec<f32>)>) {
         let mut st = self.write();
         for (profile_id, mut emb) in embeddings {
-            if emb.is_empty() {
+            // Profile vectors come from the database and from cross-device
+            // sync, so they are as untrusted as a turn embedding and get the
+            // same admission test (LUM-0199). An unusable one is dropped rather
+            // than stored inert: a profile that can never match is a person the
+            // user enrolled and will never be recognised as, and that is worth
+            // failing loudly in the logs.
+            if !is_usable_embedding(&emb) {
+                log::warn!(
+                    "[speaker-engine] profile '{profile_id}' has an unusable voice vector; \
+                     it cannot be matched until re-enrolled"
+                );
                 continue;
             }
             l2_normalize(&mut emb);
@@ -1993,6 +2020,9 @@ mod tests;
 
 #[cfg(test)]
 mod der_eval;
+
+#[cfg(test)]
+mod degenerate_audio;
 
 /// Test-only record of what the online clustering actually decided, turn by turn.
 ///
