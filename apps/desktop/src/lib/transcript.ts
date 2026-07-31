@@ -223,48 +223,10 @@ export function groupIntoSentencesWithSpans(
  * even as later chunks are appended.
  */
 export function groupIntoSentences(segments: TranscriptSegment[]): Sentence[] {
-  const sentences: Sentence[] = [];
-  let current: Sentence | null = null;
-
-  for (const seg of segments) {
-    const text = seg.text.trim();
-    if (!text) continue;
-    const speakerId = seg.speaker_id ?? seg.speakerId ?? null;
-    const startMs = Number(seg.start_ms ?? seg.startMs ?? 0);
-    const endMs = Number(seg.end_ms ?? seg.endMs ?? startMs);
-    const startMsSafe = Number.isFinite(startMs) ? startMs : 0;
-    const endMsSafe = Number.isFinite(endMs) ? endMs : startMsSafe;
-
-    const shouldStartNew = opensNewTurn(current, speakerId, startMsSafe);
-
-    if (shouldStartNew) {
-      current = {
-        id: seg.id,
-        speakerId,
-        startMs: startMsSafe,
-        endMs: endMsSafe,
-        text,
-        speakerUpdatedAt: seg.speaker_updated_at ?? null,
-        speakerUpdateReason: seg.speaker_update_reason ?? null,
-        isComplete: SENTENCE_END.test(text),
-      };
-      sentences.push(current);
-    } else {
-      // current is non-null here because shouldStartNew is false.
-      const c = current as Sentence;
-      const sep = /[.,!?:;]$/.test(c.text) ? ' ' : ' ';
-      c.text = `${c.text}${sep}${text}`;
-      c.endMs = endMsSafe;
-      const segUpdatedAt = seg.speaker_updated_at ?? null;
-      if (segUpdatedAt && (!c.speakerUpdatedAt || segUpdatedAt >= c.speakerUpdatedAt)) {
-        c.speakerUpdatedAt = segUpdatedAt;
-        c.speakerUpdateReason = seg.speaker_update_reason ?? c.speakerUpdateReason;
-      }
-      c.isComplete = SENTENCE_END.test(text);
-    }
-  }
-
-  return sentences;
+  // Delegates rather than re-implements. This was a second near-identical copy
+  // of the same loop, which is how the live view and the committed transcript
+  // drifted apart in the first place (LUM-0191). One implementation, one rule.
+  return groupIntoSentencesWithSpans(segments).sentences;
 }
 
 /**

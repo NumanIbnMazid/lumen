@@ -48,3 +48,52 @@ export function opensNewTurn(
   if (startMs > current.endMs && startMs - current.endMs > LIVE_TURN_PAUSE_MS) return true;
   return current.text.length >= LIVE_TURN_MAX_CHARS && current.isComplete;
 }
+
+/**
+ * Break one segment's text into rows at sentence boundaries when it is too long
+ * to read as one (LUM-0203).
+ *
+ * {@link opensNewTurn} can only split *between* segments, which is enough for a
+ * vendor that commits often. ElevenLabs commits on detected pauses: measured, it
+ * sent 20 partials and a single final over 20 s of speech, so twenty seconds
+ * arrived as one segment and rendered as one wall of text. The character limit
+ * could not help — it fires only when the current row is complete, and a row
+ * that is still growing never is.
+ *
+ * Splits only at terminal punctuation. A stretch of speech the recogniser never
+ * punctuated is returned whole: an over-long row is worse than a readable one,
+ * and a row starting mid-clause is worse than both.
+ */
+export function splitOverlongTurnText(text: string): string[] {
+  if (text.length <= LIVE_TURN_MAX_CHARS) return [text];
+
+  const rows: string[] = [];
+  let rest = text;
+
+  while (rest.length > LIVE_TURN_MAX_CHARS) {
+    // The last sentence end at or before the limit, so a row is never cut mid
+    // clause and never grows past the limit when it did not have to.
+    const window = rest.slice(0, LIVE_TURN_MAX_CHARS);
+    const cut = lastSentenceEnd(window);
+    if (cut <= 0) break;
+    rows.push(rest.slice(0, cut).trim());
+    rest = rest.slice(cut).trimStart();
+  }
+
+  if (rest.length > 0) rows.push(rest);
+  return rows.length > 0 ? rows : [text];
+}
+
+/** Index just past the last terminal punctuation in `text`, or 0 if there is none. */
+function lastSentenceEnd(text: string): number {
+  for (let index = text.length - 1; index >= 0; index--) {
+    const character = text[index];
+    if (character !== '.' && character !== '!' && character !== '?') continue;
+    // Keep a closing quote with the sentence it ends.
+    let end = index + 1;
+    const next = text[end];
+    if (next === '"' || next === "'" || next === '”' || next === '’') end++;
+    return end;
+  }
+  return 0;
+}
