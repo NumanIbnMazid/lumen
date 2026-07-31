@@ -4101,13 +4101,17 @@ mod latency_probe {
             .await
             .expect("connect speechmatics");
         let (mut tx, mut rx) = socket.split();
-        let start = start_recognition_message(
-            "en",
-            "enhanced",
-            json!({"type": "speaker"}),
-            1.0,
-            "flexible",
-        );
+        // The same shape production sends, at the shipping "speed" preset
+        // (0.7 s / fixed). A fabricated config is rejected *after* the auth
+        // handshake succeeds, which reads confusingly as an auth problem — the
+        // server's own words are the fastest way to see the difference.
+        let diarization_cfg = json!({
+            "get_speakers": true,
+            "speaker_sensitivity": 0.5,
+            "prefer_current_speaker": true,
+            "max_speakers": 8,
+        });
+        let start = start_recognition_message("en", "enhanced", diarization_cfg, 0.7, "fixed");
         tx.send(Message::Text(start.to_string()))
             .await
             .expect("send StartRecognition");
@@ -4115,26 +4119,37 @@ mod latency_probe {
         // Read the handshake reply before streaming: a rejected StartRecognition
         // closes the socket, and "AlreadyClosed" on the first audio frame says
         // nothing about why.
-        match tokio::time::timeout(Duration::from_secs(10), rx.next()).await {
-            Ok(Some(Ok(Message::Text(text)))) => {
-                // A rejected key is the owner's to fix, and it must not read as a
-                // latency result or as a code defect. Say so plainly and stop.
-                if text.contains("\"Error\"") {
-                    eprintln!("skip: Speechmatics refused the session - {text}");
+        // Speechmatics sends session-usage info before RecognitionStarted, so
+        // read until the session is actually open rather than assuming the first
+        // message is the answer.
+        loop {
+            match tokio::time::timeout(Duration::from_secs(10), rx.next()).await {
+                Ok(Some(Ok(Message::Text(text)))) => {
+                    // A rejected key is the owner's to fix, and it must not read as a
+                    // latency result or as a code defect. Say so plainly and stop.
+                    if text.contains("\"Error\"") {
+                        eprintln!("skip: Speechmatics refused the session - {text}");
+                        return;
+                    }
+                    println!("[speechmatics handshake] {text}");
+                    if text.contains("RecognitionStarted") {
+                        break;
+                    }
+                }
+                Ok(Some(Ok(other))) => println!("[speechmatics handshake] non-text: {other:?}"),
+                Ok(Some(Err(error))) => {
+                    eprintln!("skip: Speechmatics handshake error: {error}");
                     return;
                 }
-                println!("[speechmatics handshake] {text}");
+                Ok(None) => {
+                    eprintln!("skip: Speechmatics closed before replying to StartRecognition");
+                    return;
+                }
+                Err(_) => {
+                    println!("[speechmatics handshake] no RecognitionStarted within 10s");
+                    break;
+                }
             }
-            Ok(Some(Ok(other))) => println!("[speechmatics handshake] non-text: {other:?}"),
-            Ok(Some(Err(error))) => {
-                eprintln!("skip: Speechmatics handshake error: {error}");
-                return;
-            }
-            Ok(None) => {
-                eprintln!("skip: Speechmatics closed before replying to StartRecognition");
-                return;
-            }
-            Err(_) => println!("[speechmatics handshake] no reply within 10s"),
         }
 
         let pcm = fixture_pcm();

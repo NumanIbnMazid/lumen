@@ -250,13 +250,56 @@ None.
   desktop treats a long-provisional vendor — `MAX_FINAL_RUN_MS_BEFORE_FLUSH` already flushes a final
   run after 1.2 s, but it can only flush what Soniox has marked final.
 
-  **Speechmatics could not be measured**: the real-time endpoint refuses the key in the repository
-  `.env` with `{"message":"Error","type":"not_authorised"}`. Worth noting that file defines
-  `LUMEN_SPEECHMATICS_API_KEY` **twice**, so the later value wins and may be the stale one. This is
-  an owner action, not a code defect, and criterion 5 stays open until the comparison exists —
-  a single vendor's number does not establish that it is the slow one.
+  **Speechmatics, measured the same way:**
 
-  **ElevenLabs is not probed yet.**
+  ```
+  first partial 1.30s | first final 1.70s
+  ```
 
-  No vendor setting has been changed. The measurement was the precondition, and it is still
-  incomplete.
+  **That is the comparison, and it is decisive.** Partials arrive at essentially the same time on
+  both vendors — 1.30 s against 1.40 s. Finals differ by nearly four times: **1.7 s against 6.5 s.**
+  Since committed transcript rows are built from finals, a meeting transcribed by Soniox settles
+  roughly five seconds later than the same meeting on Speechmatics, while both show in-flight words
+  at the same moment. That is exactly the shape of the report: captions that feel laggy, and
+  noticeably worse on Soniox.
+
+  A correction worth recording, because the first diagnosis was wrong and pointed at the owner.
+  The Speechmatics probe initially failed with `{"type":"not_authorised"}`, which was written up
+  here as a credential problem, with the observation that `.env` defines
+  `LUMEN_SPEECHMATICS_API_KEY` twice. Both of those were dead ends: the two definitions are
+  byte-identical, and the key authenticates fine. The real fault was in the probe — it sent a
+  fabricated `speaker_diarization_config` (`{"type": "speaker"}`) instead of the shape production
+  sends, and Speechmatics rejects that *after* the auth handshake succeeds, which is easy to
+  misread as an auth failure. The server said so plainly once the probe read past the first
+  message: `speaker_diarization_config: Additional property type is not allowed`. The lesson is
+  to read the whole handshake before concluding anything, and to build a probe from the adapter's
+  own config path rather than from memory of the vendor's API.
+
+  **ElevenLabs, measured the same way:**
+
+  ```
+  first partial 2.40s | first final none within the 30s window
+  ```
+
+  Read that second figure carefully rather than as "worst of the three". The production URL uses
+  `commit_strategy=vad`, so ElevenLabs commits on a detected pause — and this fixture is four
+  concatenated read-speech excerpts with very little silence in them. What the run establishes is
+  that a speaker who does not pause can go at least thirty seconds with no committed rows at all.
+  Whether that is better or worse than Soniox's fixed ~6.5 s depends entirely on how a real meeting
+  is paced, and this fixture cannot answer it. A follow-up fixture with natural pauses would.
+
+  **All three configured vendors are now measured, so criterion 5 is met:**
+
+  | vendor | first partial | first final |
+  | --- | --- | --- |
+  | Speechmatics | 1.30 s | **1.70 s** |
+  | Soniox | 1.40 s | **6.50 s** |
+  | ElevenLabs | 2.40 s | none within 30 s (VAD commit, near-continuous speech) |
+
+  Every vendor shows words within about a second and a half. What separates them is when those
+  words *settle*, and that is the number a reader feels, because a committed row is the one that
+  stops moving.
+
+  **No vendor setting has been changed.** The measurement was the precondition and now points
+  somewhere specific: the lever is not the uplink, which runs 260 ms behind realtime, but how the
+  desktop presents a vendor whose finals lag its partials by five seconds.
