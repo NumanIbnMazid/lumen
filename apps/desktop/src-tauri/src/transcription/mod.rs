@@ -5,6 +5,8 @@
 
 pub mod elevenlabs;
 pub mod live_common;
+#[cfg(test)]
+mod live_vendor_session;
 pub mod relay;
 pub mod soniox;
 pub mod speechmatics;

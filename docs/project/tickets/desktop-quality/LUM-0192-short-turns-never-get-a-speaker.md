@@ -274,6 +274,33 @@ implementation.
   enough that a small change could break the gate. If it moves the wrong way the answer is to
   require a higher cosine before a padded turn may claim a span, not to lower the bound.
 
+  - 2026-07-31 — **Validated end to end against real vendors, live.**
+
+    `apps/desktop/src-tauri/src/transcription/live_vendor_session.rs` starts the production
+    streamer through the same `TranscriptionHandle` the app uses, against the real vendor endpoint,
+    feeding 45 s of the labelled four-reader fixture into a real `AudioRingBuffer` at true realtime
+    pace, with the real acoustic tap, the real `LiveTranscriptBuffer`, the real embedding worker and
+    the real local-context scheduler behind it. What comes out is the transcript the product would
+    have shown.
+
+    | vendor | rows | unattributed rows | speakers found |
+    | --- | --- | --- | --- |
+    | Speechmatics | 61 | **0** | **4 / 4** |
+    | Soniox | 15 | **0** | **4 / 4** |
+    | ElevenLabs | 4 | **0** | 3 / 4 |
+
+    Zero unattributed rows on every vendor, and the correct speaker count on the two that commit
+    rows at a normal rate. ElevenLabs commits on detected pauses and produced only four rows for
+    45 s of near-continuous speech, so one participant never got a row to be attributed — a
+    consequence of commit granularity on this fixture, not of attribution.
+
+    **A caution worth recording.** The first run of this harness reported
+    `unattributed=15, durable_speakers=0/4`, which reads as a catastrophic product failure. It was
+    the harness: production also calls `spawn_embedding_worker` and `spawn_local_context_scheduler`
+    when a recording starts, and the harness did neither, so the acoustic engine never ran. Checking
+    the production wiring before believing the number is what separated a harness bug from a
+    release blocker.
+
   **Still open.** Criteria 4, 5 and 6 are partly addressed: the replay demonstrates no new durable
   speaker and a zero unknown-row rate, but there is no dedicated regression test yet for a short
   turn from an already-confirmed speaker, and no fixture where a participant speaks only briefly —
