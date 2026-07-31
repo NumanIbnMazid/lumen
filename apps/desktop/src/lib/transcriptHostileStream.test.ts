@@ -274,6 +274,44 @@ describe('the caption path under a hostile segment stream', () => {
     }
   });
 
+  /**
+   * The user-visible complaint behind this is "laggy". A regroup that rebuilds
+   * every row on every arriving final is O(n²) over a meeting, and the cost
+   * lands on the render of the row somebody is trying to read. The guard is
+   * structural rather than a timer: if every sentence before the last one is
+   * the *same object* after the next final arrives, no work was done on it.
+   */
+  it('does no work on rows that cannot have changed, however long the meeting runs', () => {
+    const total = 3_000;
+    const stream = Array.from({ length: total }, (_, index) =>
+      segment({
+        id: `s${index}`,
+        // Terminal punctuation on every fourth segment, so rows actually close
+        // and the list grows rather than becoming one enormous sentence.
+        text: index % 4 === 3 ? `word${index}.` : `word${index}`,
+        start_ms: index * 700,
+        end_ms: index * 700 + 600,
+        speaker_id: `spk-${Math.floor(index / 40) % 5}`,
+      })
+    );
+
+    let cache = regroupIncrementally({ segments: [], sentences: [], firstSegmentIndex: [] }, []);
+    let rebuiltRows = 0;
+    for (let end = 1; end <= total; end++) {
+      const previous = cache.sentences;
+      cache = regroupIncrementally(cache, stream.slice(0, end));
+      // Only the final row may be rebuilt by an append; anything earlier that
+      // changed identity is work that did not need doing.
+      for (let row = 0; row < previous.length - 1; row++) {
+        if (cache.sentences[row] !== previous[row]) rebuiltRows++;
+      }
+    }
+
+    expect(rebuiltRows, 'settled rows were rebuilt while the meeting was still running').toBe(0);
+    expect(cache.sentences.length).toBeGreaterThan(1);
+    expect(cache.sentences).toEqual(groupIntoSentencesWithSpans(stream).sentences);
+  });
+
   it('does not choke on text the tokenizer did not expect', () => {
     const hostile = [
       'مرحبا بالعالم',

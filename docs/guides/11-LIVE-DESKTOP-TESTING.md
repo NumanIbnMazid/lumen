@@ -780,19 +780,25 @@ pnpm transcription:qa:test
 
 Direct vendor probe and offline comparison use the API package's
 `live:probe`/`live:score` scripts. They do not currently implement `--help`.
-This is a validated English, eight-second example using the registered 1089
-fixture and its exact selected-waveform reference:
+This is an English example using the registered 1089 fixture and its exact
+selected-waveform reference. **Do not add `--seconds`** unless you also supply a
+reference written for exactly that window: the reference describes the whole
+20 s waveform, so feeding a prefix makes every unplayed word count against the
+vendor. A documented eight-second form of this command reported WER 0.510 for
+Speechmatics when the transcript was a word-exact prefix of the reference and
+0.510 was simply the share never played. The probe now refuses that combination
+rather than printing the number.
 
 ```bash
 mkdir -p .qa-fixtures/live-probe
 set -o pipefail
 pnpm --filter @lumen/api live:probe -- \
   --vendor all \
-  --file fixtures/audio/librispeech/1089.wav \
+  --file .qa-fixtures/generated/live-probe-exact-1089.wav \
   --reference .qa-fixtures/generated/live-probe-exact-1089.reference.txt \
-  --seconds 8 \
   --chunk-ms 100 \
-  | jq --arg fixture "fixtures/audio/librispeech/1089.wav" \
+  | sed -n '/^{/,$p' \
+  | jq --arg fixture ".qa-fixtures/generated/live-probe-exact-1089.wav" \
       '.fixture.path = $fixture' \
       > .qa-fixtures/live-probe/1089-all.scrubbed.json
 
