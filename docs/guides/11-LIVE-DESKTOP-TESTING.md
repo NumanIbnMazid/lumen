@@ -1,0 +1,969 @@
+# Live desktop and dashboard testing runbook
+
+This is the canonical operator guide for testing Lumen's desktop app and admin
+dashboard with real controls, registered labelled audio, managed accounts, and
+every implemented vendor path. Use it for repeatable acceptance testing, bug
+reproduction, and handoff between operators.
+
+The fixture catalogue and provenance boundary remain in
+[`labelled-audio-fixture-registry.md`](../project/testing/labelled-audio-fixture-registry.md).
+The long-running programme state and open quality work remain in the owning
+tickets and
+[`core-feature-hardening-handoff.md`](../project/testing/core-feature-hardening-handoff.md).
+This document is the stable **how to operate the app** reference.
+
+## What counts as evidence
+
+Always name the execution lane in the result. The lanes answer different
+questions and are not interchangeable.
+
+| Lane | What is operated | What it proves | What it does not prove |
+| --- | --- | --- | --- |
+| Native interactive | Debug Tauri app, real macOS permissions, real buttons, isolated file-as-mic input | Native window, IPC, recording lifecycle, persistence, post-meeting UI, managed routing | Another OS, another device, or an untested vendor/fixture |
+| Browser design QA | Real React desktop UI in Vite with the dev-only Tauri bridge and synthetic live simulator | Layout, keyboard/focus, accessibility tree, responsive states, live rendering cadence | Native IPC, macOS capture, vendor quality, persistence |
+| Headless native core | Real Rust streamer, ring buffer, acoustic tap, speaker engine, and real vendor endpoint under `tauri::test::mock_app()` | The production live pipeline below the Record button, including paced delivery, terminal transcript rows, and speaker output | First-row latency, pointer navigation, OS permission prompts, native WebView behavior |
+| Direct protocol probe | API probe against one vendor with sample-clock audio | Vendor protocol, partial/final timing, completion, normalized WER/CER | Desktop mixer, local speaker engine, recording UI, persisted session |
+
+Never shorten “headless native core passed” to “the desktop UI passed.” Never
+call a direct probe an end-to-end desktop run. A release claim needs the lanes
+required by its ticket.
+
+## Non-negotiable safety boundary
+
+- Use only synthetic data or public, licensed, registered fixtures. Never use a
+  private recording, transcript, meeting title, participant identity, or normal
+  application database as test data.
+- Do not bypass authentication, signed entitlements, quota checks, macOS
+  permissions, vendor routing, TLS checks, or release-build guards. The replay
+  account is a supported debug seam that still exercises normal entitlement,
+  routing, quota, provisioning, and usage paths.
+- Do not paste passwords, access tokens, vendor keys, user UUIDs, or `.env`
+  contents into a command, screenshot, issue, report, or this document.
+- Do not kill or reconfigure a process you did not start. Inspect and reuse a
+  healthy owner process. If isolation requires a second instance and the ports
+  or data roots cannot be separated, stop and record the blocker.
+- Use a fresh disposable desktop data root for every scored native replay.
+  Replay mode intentionally disables library sync so test voices cannot enter a
+  human library and human voices cannot contaminate the benchmark.
+- Restore a dashboard routing policy only when the current test authorizes that
+  reversible write. Record the original policy version and exact route before
+  editing; read the restored policy back afterward.
+- Grant macOS permissions through the normal system dialog or System Settings.
+  A denied or unavailable permission is a test result, not something to evade.
+
+---
+
+## Part I — Computer-use skills and navigation discipline
+
+### 1. Observe before acting
+
+At the start of every run:
+
+1. Read the current branch and working-tree state. Do not reset, stash, stage,
+   or clean files that may belong to another operator.
+2. Inspect existing terminals and listeners. Identify which process owns the
+   API, dashboard, desktop, and Vite ports. Reuse a healthy process when its
+   branch, configuration, and data boundary match the run.
+3. Write down the immutable build commit, date/time, macOS version, machine
+   architecture, app lane, fixture ID/checksum, route, and expected result.
+4. Take a baseline screenshot only when it contains no credential, user ID,
+   private meeting content, or owner-specific filesystem path.
+5. Before each click, state the expected visible state change. After the click,
+   verify that change. A pointer movement or successful automation call is not
+   proof that the intended control acted.
+
+### 2. Control the real Mac deliberately
+
+Use semantic controls first and coordinates last:
+
+- Bring the intended app to the foreground and verify its title/content before
+  typing. Do not assume the most recently opened window still has focus.
+- Prefer visible labels, accessibility names, keyboard focus, and stable roles
+  (`button`, `tab`, `checkbox`, `dialog`) over screen coordinates.
+- If a coordinate click is unavoidable, take a fresh observation immediately
+  before it. Window movement, scaling, permission sheets, and the Pulse window
+  can all invalidate old coordinates.
+- Use one browser tab for the authoritative dashboard state and, only for a
+  deliberate conflict test, a second tab for a stale draft. Label the tabs in
+  the test notes so they are never confused.
+- When a native permission sheet appears, stop other input, read the app name
+  and requested capability, then choose the authorized action. Do not blindly
+  press Return.
+- After opening a menu, modal, drawer, or popover, confirm focus moved inside
+  it. Close with its visible control or `Escape`, then confirm focus returns to
+  the trigger.
+- Wait on an observable state (`Recording`, `Paused`, `Stopping…`, saved policy
+  version, completed recap), not an arbitrary sleep. Record timeout boundaries.
+
+### 3. Keyboard and accessibility pass
+
+Run the main workflow once without a pointer:
+
+1. Use `Tab` and `Shift+Tab` from the top of the window. Every actionable
+   control must be reachable in a logical order and display a visible focus
+   indicator.
+2. Activate buttons with `Space` or `Return`; change native selects with arrow
+   keys; close dismissible dialogs and popovers with `Escape`.
+3. In the dashboard routing editor, verify the primary-vendor controls are
+   announced distinctly: Batch transcription, Live transcription, Recap, and
+   Chat.
+4. In a session, open **Recap**, **Transcript**, **Notes**, **Audio Playback**,
+   and **Video Playback** as tabs. Verify the selected tab exposes
+   `aria-selected=true` and focus is not lost when the content changes.
+5. Open a transcript speaker name. The picker must focus its search input,
+   expose menu items, close on `Escape`, and restore focus to the same speaker
+   control.
+6. With VoiceOver enabled, listen to one caption row, one meeting row, capture
+   status transitions, a speaker-correction success, a recap error, and an
+   Assistant abstention. Fields must not run together and dynamic status must
+   not announce every partial word.
+7. Check 200% browser zoom and a narrow window. Test daybreak plus one dark
+   theme. Include hover, focus, disabled, loading, empty, success, warning, and
+   error states.
+
+Accessibility acceptance uses WCAG 2.2 AA principles: semantic controls,
+visible focus, meaningful names, focus containment/restoration, text error
+messages, and at least 24×24 CSS-pixel web targets. Record the exact exception
+when native sizing follows a platform convention instead.
+
+### 4. macOS permissions
+
+#### Microphone
+
+The first native recording may request microphone access. Approve it only for
+the intended Lumen debug or packaged app. If it was previously denied:
+
+1. Open **Apple menu → System Settings → Privacy & Security → Microphone**.
+2. Enable the intended Lumen app/build.
+3. Quit and relaunch that app if macOS or the app requests it.
+4. Start a short isolated recording and verify the Pulse signal track responds
+   to the selected microphone.
+
+Apple documents the current path in
+[Allow use of the microphone and audio input](https://support.apple.com/guide/mac-help/mchl7fa8e3cc/mac).
+
+#### System audio
+
+Lumen uses ScreenCaptureKit on macOS 12.3+ for system audio. The app checks
+permission before capture and returns an actionable error rather than silently
+falling back to mic-only.
+
+1. Turn on **Capture system audio** in Lumen.
+2. If prompted, choose **Allow** or **Allow While Using the App** for the
+   intended Lumen build.
+3. If no prompt appears or access was denied, open **Apple menu → System
+   Settings → Privacy & Security → Screen & System Audio Recording** and enable
+   Lumen.
+4. Quit and relaunch Lumen; newly granted ScreenCaptureKit access can require a
+   restart.
+5. Play a registered fixture or synthetic tone through the selected system
+   output and verify the capture status/signal changes with the microphone
+   muted.
+
+Apple documents the current path in
+[Allow apps to use screen and audio recording](https://support.apple.com/guide/mac-help/mchl592e5686/mac).
+
+For deterministic file-as-mic replay, keep **Capture system audio** off. That
+avoids recording ambient computer sound and prevents double-feeding the
+fixture.
+
+#### Accessibility permission for automation
+
+The Lumen product does not require Accessibility permission for recording. A
+computer-control tool may require it to operate the Mac. Grant it only to the
+specific approved automation host under **System Settings → Privacy & Security
+→ Accessibility**, never to an unknown binary, and remove it when the testing
+need ends. Apple documents this control in
+[Allow accessibility apps to access your Mac](https://support.apple.com/guide/mac-help/mh43185/mac).
+
+### 5. Browser/dashboard operating method
+
+- Use the URL printed by `pnpm dev:cloud`; the defaults are API
+  `http://127.0.0.1:8787` and dashboard `http://127.0.0.1:1440`, but process
+  output is authoritative.
+- Use the ordinary browser window for manual testing. For automated observation,
+  locate controls by role/name and re-read the DOM after each state change.
+- Capture browser console errors, page errors, failed network requests, HTTP
+  status, and the response's stable error code. Never record authorization
+  headers or complete response bodies that may contain identifiers.
+- When an accessibility-tree summary looks truncated or suspicious, inspect
+  the DOM/computed accessible name before filing a defect. A prior run almost
+  filed a dangling-label bug that was only tool-output truncation.
+- For a concurrency test, open the routing page in two independent tabs. Load
+  both at the same version, save tab A, then attempt tab B. Tab B must preserve
+  its stale draft, show a conflict, and offer **Reapply draft** or **Reload
+  current—discard draft**. Never use this pattern against production.
+
+### 6. Observation journal
+
+Keep one row per meaningful transition:
+
+| Time from start | Action/input | Expected | Visible result | Native/log result | Verdict |
+| --- | --- | --- | --- | --- | --- |
+| 00:00 | Start recording | Pulse opens, route shown | Recording, timer running | session open | Pass/fail |
+| 00:01 | First audio tick | Heard-audio status | signal moves | audio accepted | Pass/fail |
+| 00:02 | First partial | readable live tail | text appears | partial event | latency |
+| 00:05 | First final | stable row | row stops rewriting | final persisted | latency |
+| end | Stop recording | bounded finalize | Stopping… then session | close/completion | Pass/fail |
+
+Do not infer a backend event solely from animation. Pair visible evidence with
+the narrowest safe log, API, or persisted readback available.
+
+---
+
+## Part II — Lumen environment, accounts, credits, dashboard, and vendors
+
+### 1. Preflight
+
+From the repository root:
+
+```bash
+git status --short --branch
+pnpm --version
+rustc --version
+```
+
+Then:
+
+1. Confirm the intended branch and commit.
+2. Confirm registered fixtures exist and match their committed or registry
+   checksum.
+3. Confirm vendor credentials are present only in an approved ignored secret
+   environment. Do not print them.
+4. Confirm whether the cloud stack will use in-memory storage or PostgreSQL.
+   The dashboard must state **Temporary in-memory store** or **PostgreSQL
+   store**; authentication identity is a separate fact.
+5. Confirm no normal Lumen desktop instance is using the test data root.
+
+### 2. Start or reuse the cloud stack
+
+```bash
+pnpm dev:cloud
+```
+
+The script:
+
+- creates/reuses local signing keys under the ignored `.dev/cloud/` directory;
+- writes the local API URL and entitlement public key to the desktop's ignored
+  environment;
+- configures the dashboard's local admin session;
+- starts the API, dashboard, and landing app;
+- forwards real server-side vendor keys without writing them to desktop or
+  dashboard environment files;
+- defaults to an in-memory control-plane store unless
+  `LUMEN_DEV_USE_POSTGRES=1` is explicitly configured.
+
+Do not start a duplicate if an owner process already provides the correct
+stack. Do not press `Ctrl+C` in a terminal you did not start.
+
+### 3. Dashboard authentication modes
+
+There are two supported modes:
+
+- **Local dev-token mode:** `pnpm dev:cloud` configures the synthetic local
+  admin token used by the dashboard. The browser enters the dashboard without
+  a password. An explicit dev token plus a loopback API keeps this mode active
+  even when Supabase is also configured. This token is for local development
+  only and is not a production login bypass.
+- **Supabase mode:** on a non-loopback/deployed dashboard without the explicit
+  local dev-token condition, use the normal dashboard sign-in/MFA flow. The
+  account must carry the admin role. Do not change role claims merely to
+  unblock a test.
+
+The local API also defines synthetic non-admin principals for memory-backed
+unit/development paths. Do not use the non-UUID `pro_user` or `free_user`
+principals for PostgreSQL native replay: PostgreSQL/Supabase foreign keys
+require a real, existing UUID-backed test user.
+
+### 4. Set up the test account
+
+Use a dedicated, non-production Supabase account created through the normal
+product sign-in flow.
+
+1. In the desktop first-run flow or **Settings → Cloud & sync**, sign in with
+   the test account. Keep its email and UUID out of reports.
+2. If eligible, use **Claim trial & refresh plan** (or **Sign in, claim trial &
+   refresh plan**) in the first-run flow. Trial claims still enforce one claim
+   per account and device fingerprint.
+3. If the trial is already claimed, the device was already used, or the account
+   has a subscription, do not reset the fingerprint or alter the database.
+   Use the existing test subscription or an audited admin bonus grant.
+4. In **Settings → Cloud & sync**, use **Refresh plan** and confirm the displayed
+   plan, included minutes/credits, and managed/BYOK state.
+5. In dashboard **Users**, find the same test account and verify account status,
+   subscription/trial, active sessions, usage, and effective managed config.
+
+For guarded native replay, the API must map its dedicated local replay bearer
+to this existing UUID-backed user:
+
+- server process: `LUMEN_DEV_LIVE_TEST_USER_ID=<test-user-uuid>`;
+- debug desktop: `LUMEN_TEST_API_USER_ID=<same-test-user-uuid>` and
+  `LUMEN_TEST_API_TOKEN=tok-live-test` (the repository's fixed, non-secret,
+  non-production replay bearer);
+- both sides use the API URL printed by `pnpm dev:cloud`.
+
+Keep these values in an ignored, mode-0600 local environment file or an
+approved secret store. Source that file into the API and desktop terminals;
+do not paste the values into shell commands. The replay token is accepted only
+in non-production and only when the server mapping is a syntactically valid
+existing UUID. Normal signed entitlement, route, quota, provisioning, and
+usage enforcement still run.
+
+### 5. Grant bonus minutes or AI credits
+
+Bonus usage is the supported way to increase a test account's allowance. It is
+audited; it does not erase recorded usage or activate a suspended/no-plan
+account.
+
+1. Open dashboard **Users** (`/users`).
+2. Search for and select the dedicated test account. Verify the drawer belongs
+   to the intended account before changing anything.
+3. In the drawer footer, select **Grant bonus**.
+4. Keep **Adjustment type → Grant bonus allowance**.
+5. Enter whole-number **Minutes** and/or **AI credits**. At least one must be
+   greater than zero. Each adjustment allows at most 10,000 minutes and 10,000
+   credits.
+6. Select **Grant bonus**. Wait for the modal to close and the usage section to
+   show **Includes admin bonus** with the new totals.
+7. Select **Refresh usage** and verify the same totals remain.
+8. In the desktop, refresh the plan and verify included allowance increased.
+9. Open dashboard **Audit log** and confirm a `user.usage_adjustment` entry for
+   the intended test account without copying its identifier into evidence.
+
+Use **Reduce usage** only to correct synthetic recorded usage for the current
+billing period. It cannot reduce below zero and is not a general reset. Do not
+delete usage rows directly.
+
+If the test account is suspended, has no usable trial/subscription, lacks the
+needed managed capability, or cannot be found, bonus allowance is not a bypass.
+Repair the supported account state or record the run as blocked.
+
+### 6. Enable managed or BYOK mode
+
+In dashboard **Users**, the selected account drawer shows **Vendor access**.
+Use **Enable own-key mode** only for a BYOK test leg; use **Disable own-key
+mode** to return to managed routing. Refresh the desktop plan after changing
+the flag.
+
+- **Managed:** the dashboard policy selects the vendor; master keys stay on the
+  API; the Pulse window shows the active backend.
+- **BYOK/direct:** enable own-key mode, then use **Desktop → Settings →
+  Transcription** to enter the key in its password field. Never paste a key into
+  a command or screenshot.
+- A managed run does not prove BYOK, and a direct run does not prove the relay.
+  Record `managed-direct`, `managed-relay`, or `BYOK-direct` exactly.
+
+### 7. Change the managed vendor safely
+
+Implemented realtime vendors are **Speechmatics**, **Soniox**, and
+**ElevenLabs**. AssemblyAI is used for recap/chat and batch-related capability
+routing; it is not a fourth realtime caption adapter.
+
+1. Open dashboard **Vendor routing** (`/vendor-routing`).
+2. Record the visible policy version and the current Live transcription
+   primary/fallback chain. Do not copy private operator identifiers.
+3. In **Vendor registry**, confirm the target is active and advertises
+   `stt.live`.
+4. Select **Edit routing**.
+5. Change **Primary vendor for Live transcription**. If selecting the existing
+   fallback, confirm the former primary moves into that fallback position.
+6. Confirm primary and fallbacks are distinct. Do not leave a phantom fallback
+   that names the primary again.
+7. Select **Preview changes**. Read every operational change and pricing side
+   effect. Save must remain disabled until the current draft has a successful
+   preview.
+8. Select **Save**. Wait for the saved version announcement.
+9. Reload the page and verify the new version and exact chain. Treat this
+   readback—not the click—as the persisted result.
+10. Start a **new** desktop recording. Confirm the provider label in Pulse;
+    never assume an in-progress session switched vendors.
+11. After the leg, repeat the edit/preview/save/reload sequence to restore the
+    authorized original policy, then read the exact original chain back.
+
+If the stored policy is invalid, the page must say **Stored policy is invalid
+and inactive** and all runtime routing must fail closed until an administrator
+uses **Review safe repair**, previews, and explicitly saves a valid
+replacement. Never hide or hand-edit around this state.
+
+### 8. Dashboard areas used during a run
+
+| Area | Purpose |
+| --- | --- |
+| Overview | Confirm control-plane availability and storage backend |
+| Users | Account status, plan/trial, usage, bonus grant, BYOK permission, effective config |
+| Vendor routing | Select and read back managed capability routes |
+| Vendor ops | Vendor lifecycle/usage health and operational status |
+| API logs | Filter provider/operation status without exposing headers or payload secrets |
+| Audit log | Confirm routing, usage, account, and config operator actions |
+| Managed config / Config rollouts | Inspect global/per-user effective settings; do not alter unless in test scope |
+| Rate cards / Finance | Confirm cost attribution when the test explicitly includes billing |
+
+---
+
+## Part III — App-specific desktop procedure
+
+### 1. Start the desktop
+
+For a normal native debug run:
+
+```bash
+pnpm --filter @lumen/desktop dev
+```
+
+The equivalent package command starts Vite and `tauri dev`. Use only one
+instance on the normal data root. If a build is already running, identify its
+branch, environment, and data root before reuse.
+
+For a deterministic native replay, first create a new disposable directory and
+load the guarded replay environment without placing secrets in shell history:
+
+```bash
+replay_data_root=$(mktemp -d /tmp/lumen-live-replay.XXXXXX)
+export LUMEN_TEST_REPLAY=1
+export LUMEN_TEST_DATA_DIR="$replay_data_root"
+export LUMEN_TEST_API_URL="<API URL printed by dev:cloud>"
+export LUMEN_TEST_AUDIO_FILE="$PWD/fixtures/audio/librispeech/1089.wav"
+pnpm --filter @lumen/desktop dev
+```
+
+`LUMEN_TEST_API_TOKEN` and `LUMEN_TEST_API_USER_ID` must already be present in
+the shell from the approved local secret environment. Do not inline them in the
+command. Replay activation requires a debug build, `LUMEN_TEST_REPLAY=1`, the
+complete account tuple, a fresh data root, and a WAV path. It cannot compile
+into a release build.
+
+### 2. First-run and sign-in
+
+1. Complete only the intended first-run options.
+2. For managed cloud tests, use the embedded sign-in and normal Supabase flow.
+3. Use the first-run trial action only if the account/device is eligible.
+4. Confirm the first-run page shows the refreshed plan before finishing.
+5. If continuing local-only, mark managed transcription, recap, and Assistant
+   test legs as not runnable rather than pretending local UI proves them.
+
+### 3. Desktop map
+
+The primary sidebar surfaces are:
+
+- **Live** — recording setup, Start recording, active recording status, and
+  recent meetings;
+- **Meetings** — saved meeting library and cross-meeting Ask panel;
+- **Speakers** — voice library, profile history, rename, merge, unlink, delete,
+  and acoustic diagnostics;
+- **Automations** — post-meeting automation settings;
+- **Settings** — General, Cloud & sync, Devices, Transcription, Recap,
+  Appearance, Storage, Help, and About.
+
+On **Live**, configure **Microphone**, **Spoken language**, optional **Recap
+defaults**, **Capture system audio**, and the meeting-mute privacy option before
+starting. Microphone and spoken language lock during recording; system audio
+can be toggled during a live session.
+
+### 4. Audio-source matrix
+
+Run sources independently before mixing them:
+
+| Leg | Microphone | System audio | Fixture delivery | Purpose |
+| --- | --- | --- | --- | --- |
+| Deterministic replay | File-as-mic active | Off | Guarded WAV source at realtime pace | Accuracy, speaker, persistence, recap, Assistant |
+| Physical mic | Selected device, unmuted | Off | Speak a synthetic script | Permission, device selection, mute/pause, local acoustics |
+| System only | Muted or meeting-mute privacy on | On | Play registered fixture through system output | ScreenCaptureKit and remote-participant path |
+| Mixed meeting | Explicit mic state | On | Synthetic local speech + registered system fixture | Mixer alignment, echo, privacy, overlap |
+| Silence | Muted | Off | No audio | Honest empty state, bounded Stop, no invented transcript |
+
+Do not play a fixture through speakers during file-as-mic replay. That can feed
+the same signal twice and contaminate both the mic and system paths.
+
+### 5. Start, observe, pause/mute, and stop
+
+1. On **Live**, verify the vendor indicator, microphone, spoken language,
+   system-audio state, and recap defaults.
+2. Select **Start recording** (keyboard shortcut shown by the UI: `⌘N`).
+3. Confirm the Pulse window opens and shows **Recording**, a running timer, and
+   the intended provider label.
+4. Observe the signal track and capture-progress strip. Record time to heard
+   audio, first partial, first stable final, and first identified speaker.
+5. Open **Captions**. Verify new rows append without old words migrating between
+   rows. Scroll up; verify a “return to live” affordance appears if applicable,
+   and live updates do not steal the reader's position.
+6. Open **Details**. Verify Input, Language, System audio, waveform, and privacy
+   controls match the start state.
+7. Test **Mute microphone** / **Unmute microphone**. With a physical mic, the
+   signal and new mic-derived text should respond; system audio must continue
+   if enabled.
+8. Test **Pause recording** / **Resume recording**. The timer/status and data
+   flow must pause/resume without creating a second session.
+9. If system audio is in scope, toggle **Capture system audio** once mid-session
+   and verify an explicit success or actionable failure. Do not change the
+   microphone or spoken language mid-session; those controls intentionally
+   apply to the next recording.
+10. Select **Stop recording** once. Confirm **Stopping…** appears, duplicate
+    presses are disabled, tail audio is finalized or marked incomplete, and the
+    app reaches the saved meeting within the ticket's bound.
+11. If Stop exceeds the bound, preserve the UI state and logs. Do not force-quit
+    until the failure evidence is captured and the run's privacy boundary is
+    safe.
+
+The main **Live** surface also shows the active recording and can reopen Pulse
+through the **Recording · time · Open live** control. Current builds may also
+show live captions in the main window; verify both surfaces agree on row text,
+speaker labels, and terminal state.
+
+### 6. Transcript and speaker correction
+
+Open **Meetings**, select the saved meeting, then **Transcript**.
+
+1. Compare visible chronological text with the registered reference. Score the
+   persisted final transcript, not partials.
+2. Compare expected, visible, and persisted speaker count. Record unknown,
+   provisional, auto-corrected, and durable states separately.
+3. Select a speaker name on one transcript line. Its accessible name is
+   “`<current label>. Change speaker`”.
+4. In the quick picker:
+   - assign only that line to another meeting speaker;
+   - assign it to an unlinked voice-library profile;
+   - type a new name and create the intended correction;
+   - cancel with `Escape` and verify no change.
+5. Verify the corrected line persists after navigating away, reopening the
+   meeting, and restarting the isolated app.
+6. Verify an existing-name collision asks before merging identities. Never
+   accept a merge merely to make a metric look better.
+7. Use the session speaker-management panel for cluster-wide correction. Its
+   “voices needing a name” queue must distinguish a genuinely unknown voice
+   from a confidently numbered but unnamed speaker.
+8. Confirm correction success is announced once and focus returns to the
+   trigger. Check that unchanged transcript rows retain visual identity rather
+   than repainting the whole meeting.
+
+For learning/matching:
+
+1. Use only synthetic voices you control or corpus uses explicitly permitted by
+   the registry. Public corpus publication is not consent for biometric
+   enrollment.
+2. Correct a consented synthetic speaker to a named test profile.
+3. Record whether learning was offered/permitted, the created/updated profile,
+   and its confidence/source—never retain the voice vector in evidence.
+4. Start a new isolated test session with the same consented voice and test
+   match, non-match, lookalike, and negative-correction behavior.
+5. In **Speakers**, verify profile name, linked sessions/speakers, rename,
+   unlink, merge confirmation, and delete behavior. Destructive **Reset all
+   voice data** is outside an ordinary run; use only on a disposable root with
+   explicit authorization.
+
+### 7. Recap and templates
+
+Open the saved meeting's **Recap** tab.
+
+1. Wait for diarization/summarization to finish or for an explicit failure. An
+   empty recap must never be accepted as an ordinary success.
+2. Check meeting title/context, overview, decisions, action items, owners,
+   uncertainty, and key timestamps against human-labelled truth.
+3. Turn evidence timestamps on and click every consequential claim. Verify the
+   selected transcript span actually supports the claim, including negation,
+   modality, speaker, time, and value.
+4. Change recap **Language**, **Template**, and length/detail controls, then
+   select **Regenerate** once. The button must prevent double submission.
+5. Run built-in templates plus a valid custom template. For a custom template,
+   test required title, session context, sections, evidence policy, and an
+   intentionally incomplete definition. Incomplete templates must be rejected
+   with an actionable message.
+6. Compare concise, standard, and detailed results without requiring wording
+   identity. Score labelled facts: decision/action/owner recall, contradiction,
+   unsupported claim, evidence validity, and omission.
+7. Toggle **Evidence visible/hidden** and copy the recap. Confirm pasted prose
+   does not leak raw internal citation markers.
+8. Reopen the meeting and verify the selected recap version/template metadata
+   persists. Existing recaps keep their settings until regeneration.
+
+### 8. AI Assistant
+
+Select **AI Assistant** from the session header.
+
+Use a fixed question set tied to the registered truth:
+
+- one directly answerable fact;
+- one decision and its owner;
+- one chronology or comparison question;
+- one correction-sensitive speaker question;
+- one absent-topic control that must abstain;
+- one misleading premise or contradicted claim;
+- one question whose answer is uncertain/conditional in the transcript;
+- one follow-up that tests conversation context without letting old evidence
+  answer the new question.
+
+For each answer:
+
+1. Record exact question ID, not private free-form context.
+2. Verify every citation lands on text that supports the answer.
+3. Verify unsupported questions return an honest “not found”/refinement path,
+   not an invented answer.
+4. Test **Retry with evidence**, **Edit question**, **Copy answer**, **Save to
+   notes**, **Helpful**, and **Needs work** where shown.
+5. Confirm one failed or negative answer does not contaminate the next turn.
+6. Record false answer, false refusal, citation error, and evidence-verifier
+   rejection separately. A safe refusal is not automatically accurate, and a
+   cited answer is not automatically supported.
+
+Repeat the labelled recap/Assistant matrix for every configured recap/chat
+model route required by the ticket. Realtime STT vendor coverage does not imply
+recap/chat model coverage.
+
+---
+
+## Part IV — Labelled audio and all-vendor execution
+
+### 1. Where fixtures live
+
+- Small redistributable excerpts: `fixtures/audio/`, with committed attribution
+  and checksums.
+- Larger downloaded/generated corpora: `.qa-fixtures/` (Git ignored).
+- Download cache: `${XDG_CACHE_HOME:-~/.cache}/lumen/eval/`.
+- Public model cache: `~/.lumen/models/`.
+- Never place evaluation material beside private app data under `~/.lumen/`.
+
+Registered suites include:
+
+- LibriSpeech sequential 20-speaker excerpts for high-cardinality clustering;
+- LibriSpeech exact reader 1089 plus mild and severe adverse mutations for
+  WER/CER, partial stability, and graceful degradation;
+- a three-reader alternating live fixture for turn/speaker convergence;
+- FLEURS Bengali `bn_in` for Unicode-safe WER/CER and language behavior;
+- AMI ES2004a for natural overlap-aware diarization;
+- AMI/QMSum fixtures for recap and Assistant decisions/actions/evidence.
+
+Before using a local generated file, record its registry ID, source utterance
+IDs, transformation version, SHA-256, duration, sample rate, channels, and
+reference boundary.
+
+### 2. Fixture preparation and scoring
+
+Speaker gates:
+
+```bash
+bash scripts/speaker-harness.sh
+```
+
+Transcription/meeting-intelligence fixture generation and tests:
+
+```bash
+node scripts/transcription-qa/build-ami-speaker-truth.mjs
+node scripts/transcription-qa/build-qmsum-fixture.mjs
+pnpm transcription:qa:test
+```
+
+Direct vendor probe and offline comparison use the API package's
+`live:probe`/`live:score` scripts. They do not currently implement `--help`.
+This is a validated English, eight-second example using the registered 1089
+fixture and its exact selected-waveform reference:
+
+```bash
+mkdir -p .qa-fixtures/live-probe
+set -o pipefail
+pnpm --filter @lumen/api live:probe -- \
+  --vendor all \
+  --file fixtures/audio/librispeech/1089.wav \
+  --reference .qa-fixtures/generated/live-probe-exact-1089.reference.txt \
+  --seconds 8 \
+  --chunk-ms 100 \
+  | jq --arg fixture "fixtures/audio/librispeech/1089.wav" \
+      '.fixture.path = $fixture' \
+      > .qa-fixtures/live-probe/1089-all.scrubbed.json
+
+pnpm --filter @lumen/api live:score -- \
+  .qa-fixtures/live-probe/1089-all.scrubbed.json \
+  --out .qa-fixtures/live-probe/1089-all.score.md
+```
+
+The probe resolves `fixture.path` to an absolute local path in its raw JSON.
+The `jq` stage above replaces it before anything is retained; do not redirect
+an unsanitized probe result or use the probe's `--out` option for publishable
+evidence. Before attaching or copying either retained file, verify both:
+
+```bash
+if rg -n '(/Users/|/home/|[A-Za-z]:\\\\Users\\\\)' \
+  .qa-fixtures/live-probe/1089-all.scrubbed.json \
+  .qa-fixtures/live-probe/1089-all.score.md
+then
+  echo "BLOCK: owner-local path remains in evidence" >&2
+  false
+fi
+```
+
+The `all` probe must contain three result objects with `status: "passed"`, one
+each for `speechmatics`, `soniox`, and `elevenlabs`; command exit zero is also
+required. A missing key or failed leg makes the probe fail. Keep the report
+under the ignored `.qa-fixtures/` tree until its privacy check passes.
+
+### 3. Native file-as-mic behavior
+
+The debug source replaces only `cpal` microphone capture with a WAV read at
+10 ms real-time ticks. The real mixer, ring, acoustic tap, live vendor route,
+transcript buffer, persistence, speaker engine, post-meeting recap, and
+Assistant remain in path. It parks after the fixture ends until the operator
+selects Stop.
+
+Preflight the disposable root before Record:
+
+- zero meetings;
+- zero voice profiles/identifiers;
+- replay mode shown as intentionally isolated;
+- cloud library pull/push disabled;
+- real entitlement/routing/quota readback succeeds;
+- intended fixture and vendor shown;
+- system audio off.
+
+If any pre-existing meeting or voice appears, reject the run and create a new
+root. Isolation from the normal profile does not make a reused test database
+clean.
+
+### 4. Headless real-vendor desktop core
+
+The ignored tests in
+`apps/desktop/src-tauri/src/transcription/live_vendor_session.rs` run the same
+`TranscriptionHandle` used by the app, a real ring, real acoustic worker, and
+45 seconds of four committed readers at real-time pace.
+
+With the three vendor keys already loaded securely in the environment:
+
+```bash
+cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml \
+  transcription::live_vendor_session -- --ignored --nocapture
+```
+
+Cargo exits zero even when a test prints `skip:` and returns, so its summary is
+not an all-vendor verdict by itself. A complete run must contain exactly these
+three result lines, with nonzero `rows` and no `skip:` line:
+
+```text
+[live speechmatics] rows=...
+[live soniox] rows=...
+[live elevenlabs] rows=...
+```
+
+Record rows, unattributed rows, and durable speakers versus four-speaker truth
+from those lines. The harness also prints `first_row_after`, but its current
+implementation samples only after the fixture has been fed and the session has
+stopped; **do not report that field as first-row latency**. Use the direct
+protocol probe for vendor partial/final timing and native interactive
+observation for visible first-row timing until the native harness timestamps a
+row at arrival.
+
+ElevenLabs commits on detected pauses and has no vendor realtime diarization,
+so near-continuous fixtures need a separate naturally paused leg; do not turn a
+row-count limitation into a false speaker verdict.
+
+These tests spend vendor money. Run only the selected short fixture matrix and
+record repetitions/cost boundaries.
+
+### 5. Browser design-QA lane
+
+Run the real desktop React frontend without native Tauri:
+
+```bash
+cd apps/desktop
+pnpm exec vite --port 1420 --strictPort
+```
+
+Open `http://localhost:1420`. The dev-only bridge installs only when Tauri is
+absent. Select **Start recording** or, from the browser console, use:
+
+```javascript
+__lumenLiveSim.start()
+__lumenLiveSim.heal()
+__lumenLiveSim.stop()
+```
+
+The simulator uses synthetic content and 12 synthetic speaker IDs. Use it for:
+
+- Pulse/main live caption layout and no-reflow observation;
+- responsive widths and 200% zoom;
+- keyboard/focus and accessibility-tree checks;
+- partial-to-final rendering, speaker heal, scroll-follow, and empty/error UI;
+- daybreak and dark-theme screenshots.
+
+Browser panes can report the page as hidden, which throttles timers and causes
+the app to skip hidden-page polling. Record visibility state before measuring
+cadence. If a test overrides it to `visible`, disclose that intervention; the
+result is design-QA evidence, not native timing.
+
+### 6. Minimum all-vendor matrix
+
+Run the same fixture version, reference boundary, route type, and repetitions
+for Speechmatics, Soniox, and ElevenLabs:
+
+1. clean exact English;
+2. mild echo/noise;
+3. severe low-SNR/echo/dropout;
+4. Bengali explicit language and auto language;
+5. natural multi-speaker meeting with overlap;
+6. naturally paused speech for VAD-commit providers;
+7. silence and near-silence;
+8. clipped/very quiet/very loud input;
+9. Stop during backlog and immediately after fixture end;
+10. disconnect/reconnect, token refresh, and unavailable vendor;
+11. long-session bounded-memory/latency stability;
+12. mic-only, system-only, and mixed-source paths where platform acceptance is
+    required.
+
+Repeat managed direct, managed relay, and BYOK direct where implemented. A
+result may say “all realtime vendors” only after all three vendors ran the same
+fixture/scorer boundary. AssemblyAI belongs in the separate recap/chat matrix.
+
+---
+
+## Part V — Logs, evidence, cleanup, and troubleshooting
+
+### 1. Desktop logs and diagnostics
+
+In the desktop, open **Settings → Help → Diagnostics**.
+
+- **Copy diagnostic report** includes app version, platform/architecture,
+  bundle ID, resolved log directory, speaker model/gate presence, and recent UI
+  errors. Review and redact it before attaching anywhere.
+- **Open log folder** reveals the OS-resolved directory. Inspect `lumen.log`
+  and rotated `lumen.*.log`; do not guess the path because dev and packaged
+  builds can differ.
+- Capture only the lines around the opaque test run and stable error code.
+  Remove tokens, URLs with query secrets, user/session identifiers, transcript
+  text, private paths, and vendor response bodies before publication.
+
+For a dev build, also observe the terminal that started the app. Do not use a
+different process's terminal as a test-control surface.
+
+### 2. Dashboard/API observations
+
+- **API logs:** filter by provider and operation; retain status, duration,
+  typed error/degradation, and opaque run label. Do not retain headers or full
+  request/response payloads.
+- **Vendor ops:** verify the expected processor received usage and completion.
+- **Audit log:** verify route changes, bonus grants, BYOK changes, and repairs.
+- **Network panel:** record method, path template, status, request ID, and stable
+  error code. Redact exact account/session IDs.
+- **Console:** record reproducible page errors and accessibility warnings. A
+  clean console is supporting evidence, not proof of correctness.
+
+### 3. Result record
+
+Use this template for each leg:
+
+```markdown
+## <opaque run label>
+
+- Commit/build:
+- Date/time and platform:
+- Lane: native interactive | browser design QA | headless native core | direct probe
+- Fixture ID/version/SHA-256:
+- Reference boundary and scorer version:
+- Vendor and capability:
+- Route: managed-direct | managed-relay | BYOK-direct
+- Routing policy version:
+- Account state: trial/subscribed, active, managed/BYOK (no identifier)
+- Mic/system-audio/mute/language settings:
+- Repetition:
+- Expected:
+- Visible observations:
+- First audio / partial / stable final / completion timing:
+- WER/CER and partial rewrite/retraction metrics:
+- Expected/visible/persisted speakers; unknown/confused share; DER/B3-F1:
+- Correction and permitted-learning outcome:
+- Recap decision/action/owner/evidence results:
+- Assistant answer/abstention/citation results:
+- Stop/reconnect/degradation result:
+- Scrubbed log/request IDs:
+- Pass/fail and exact acceptance criterion:
+- Coverage gaps:
+```
+
+Never put application meeting IDs, account identifiers, owner-local paths, or
+verbatim private content in the record.
+
+### 4. Prior procedures actually exercised
+
+This section is historical context, not a current acceptance claim.
+
+- A native macOS debug bundle has been exercised with the guarded
+  `LUMEN_TEST_AUDIO_FILE` source, system audio disabled, dashboard-controlled
+  managed routing, normal Start/Stop, Pulse observation, persisted transcript,
+  recap, evidence navigation, and Assistant interaction.
+- Speechmatics and Soniox have historical native labelled replay evidence, but
+  sanitized legacy reports are not release proof for the current build.
+- On 2026-07-31 the headless native core ran all three realtime vendors through
+  the production streamer and speaker engine using the four-reader registered
+  fixture. That proves the below-button pipeline at that commit, not native
+  pointer navigation.
+- On 2026-07-31 the real desktop React UI was operated in the browser design-QA
+  lane. It exercised Live, Meetings, session detail, Recap, speaker chips,
+  Pulse captions, synthetic speaker healing, narrow width, 200% zoom, and
+  accessibility-name checks. It did not operate a native macOS WebView.
+- Direct same-audio protocol probes have run Speechmatics, Soniox, and
+  ElevenLabs, including Bengali and adverse mutations. Those results remain
+  direct-protocol evidence only.
+
+Always rerun the ticket's required matrix at the candidate commit. Do not
+inherit “passed” from this history.
+
+### 5. Cleanup
+
+1. Stop the recording through **Stop recording** and wait for terminal state.
+2. Restore the authorized original dashboard route and read the version/chain
+   back.
+3. Return BYOK permission and desktop mode to their authorized starting state.
+4. Confirm no active test session remains in dashboard **Users**.
+5. Quit only the desktop instance and cloud stack that you started.
+6. Review the disposable replay root for required scrubbed metrics. Then remove
+   it only when the run explicitly authorizes deletion and durable evidence is
+   already stored. Never delete the normal Lumen data root.
+7. Clear temporary screenshots/log excerpts that contain identifiers after the
+   scrubbed report is durable.
+8. Check `git status`; test output must not have modified source, settings,
+   governance files, or fixture truth unexpectedly.
+9. Update the owning ticket, GitHub issue, and Project item with exact commands,
+   results, failures, and remaining gaps. A skipped vendor remains open.
+
+### 6. Common failures
+
+| Symptom | Check | Correct response |
+| --- | --- | --- |
+| Dashboard cannot reach API | Printed API URL, API terminal, dashboard environment | Reuse/start the intended stack; do not change auth to mask outage |
+| PostgreSQL UUID/foreign-key error | Replay mapping names an existing UUID-backed test user | Fix supported test-account mapping; do not use `pro_user` |
+| No managed captions | Signed-in state, refreshed entitlement, bonus/plan, live route, vendor credential | Repair the failed supported prerequisite; do not bypass entitlement |
+| Pulse shows wrong vendor | New recording started after policy readback? managed vs BYOK? | Stop safely, correct mode/route, start a new isolated leg |
+| System audio silently absent | Screen & System Audio Recording permission, app restart, toggle state | Grant normally and relaunch; preserve explicit failure |
+| Fixture creates no mic signal | Replay guards, WAV PCM format/path, fresh debug build | Fix harness input; do not switch to private audio |
+| Every row is unknown | Did acoustic embedding worker/model start? Is this browser mock identity data? | Validate production wiring/fixture before filing product defect |
+| ElevenLabs has no final on continuous speech | VAD-commit behavior and fixture pauses | Run naturally paused fixture; report unknown settle time |
+| Stop hangs | Capture UI, streamer/backlog logs, vendor completion | Preserve evidence; use bounded failure procedure, not force-quit first |
+| Browser timing stalls | `document.visibilityState`, hidden-page polling | Disclose/repair harness; do not call it native latency |
+| Speaker count looks perfect but one person is missing | Confusion/ownership, not only unknown-row count | Score against truth; zero unknowns can still hide a merged participant |
+| Recap/Assistant is cited but wrong | Open exact evidence span and compare predicate/value/modality | Fail groundedness; citation syntax alone is not evidence |
+
+## Source map
+
+Use these paths to check the procedure when the app changes:
+
+- Cloud launcher: `scripts/dev-cloud.sh`
+- Dashboard auth/routes: `apps/dashboard/src/lib/auth.tsx`,
+  `apps/dashboard/src/App.tsx`
+- Bonus usage UI: `apps/dashboard/src/pages/UsersPage.tsx`
+- Vendor routing UI: `apps/dashboard/src/pages/VendorRoutingPage.tsx`
+- Desktop routes/sidebar: `apps/desktop/src/App.tsx`,
+  `apps/desktop/src/components/Sidebar.tsx`
+- Recording setup: `apps/desktop/src/components/RecordingInputControls.tsx`
+- Pulse controls: `apps/desktop/src/windows/Pulse.tsx`
+- Session tabs: `apps/desktop/src/pages/SessionDetail.tsx`
+- Speaker correction: `apps/desktop/src/components/SpeakerQuickPicker.tsx`
+- Recap and Assistant: `apps/desktop/src/components/SessionRecapTab.tsx`,
+  `apps/desktop/src/components/SessionAssistant.tsx`
+- Debug replay guards: `apps/desktop/src-tauri/src/runtime_paths.rs`,
+  `apps/desktop/src-tauri/src/audio/mod.rs`
+- System audio permissions: `apps/desktop/src-tauri/src/audio/system.rs`
+- Native all-vendor core: `apps/desktop/src-tauri/src/transcription/live_vendor_session.rs`
+- Browser simulator: `apps/desktop/src/lib/devBrowserMock.ts`
+- Diagnostics: `apps/desktop/src/components/HelpDiagnosticsPanel.tsx`
+- Fixture registry:
+  `docs/project/testing/labelled-audio-fixture-registry.md`
+- Owning harness ticket:
+  `docs/project/tickets/desktop-quality/LUM-0088-live-session-test-harness.md`
+
+When a label, route, replay guard, or permission behavior changes, update this
+runbook in the same change. Do not leave operators following a remembered UI.

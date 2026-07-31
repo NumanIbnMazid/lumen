@@ -2,6 +2,11 @@
 
 This document describes the full testing strategy for Lumen, including how to run tests locally, interpret results, and extend the suite.
 
+For native desktop/dashboard operation, test-account and bonus setup, macOS
+permissions, managed/BYOK vendor switching, labelled-audio replay, UI
+navigation, logs, and the all-vendor evidence record, use the canonical
+[Live desktop and dashboard testing runbook](11-LIVE-DESKTOP-TESTING.md).
+
 ---
 
 ## Overview
