@@ -142,6 +142,15 @@ function TranscriptSentenceRowInner({
     <article ref={activeLineRef} className={rowClass}>
       <header className="lumen-transcript-turn-meta">
         {timeEl}
+        {/*
+          These pieces sit side by side through CSS, with nothing between them
+          in the markup — so the accessible name concatenated into
+          "00:08?Unknown speakerAuto-corrected:" and a screen reader read two
+          fields as one word (LUM-0194). The separators are invisible; they
+          exist only so the timestamp, the speaker and any marker are heard as
+          the distinct things they look like.
+        */}
+        <span className="sr-only">, </span>
         {onExportClip && sentence.isComplete ? (
           <button
             type="button"
@@ -183,6 +192,7 @@ function TranscriptSentenceRowInner({
           />
         )}
         {speakerControl}
+        <span className="sr-only">, </span>
         <span
           className="lumen-transcript-corrected-slot"
           data-visible={wasAutoHealed}

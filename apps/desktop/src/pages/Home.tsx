@@ -265,6 +265,14 @@ function RecentSessions({ onNavigate }: { onNavigate: () => void }) {
                   >
                     {s.title ?? fallbackMeetingTitle(s.id)}
                   </span>
+                  {/*
+                    The title and the metadata columns are separated visually by
+                    flex layout and by nothing at all in the markup, so the
+                    accessible name came out as "Weekly product sync4 voices32:00"
+                    and a screen reader read the meeting title into the voice
+                    count (LUM-0194). Invisible separators; no layout change.
+                  */}
+                  <span className="sr-only">, </span>
                   <div className="flex shrink-0 items-center gap-2 text-xs">
                     {chip ? (
                       <span
@@ -283,9 +291,11 @@ function RecentSessions({ onNavigate }: { onNavigate: () => void }) {
                           {formatVoiceCount(s.speakerCount)}
                         </span>
                       )}
+                      {formatVoiceCount(s.speakerCount) && <span className="sr-only">, </span>}
                       {s.durationMs != null && (
                         <span className="lumen-tabular-nums">{formatDuration(s.durationMs)}</span>
                       )}
+                      {s.durationMs != null && <span className="sr-only">, </span>}
                       <span>{formatSessionDate(s.createdAt)}</span>
                     </div>
                   </div>
