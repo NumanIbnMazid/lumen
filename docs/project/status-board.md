@@ -96,6 +96,7 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 | [LUM-0197](./tickets/desktop-quality/LUM-0197-the-main-window-cannot-show-a-meeting-being-transcribed.md) | The main window cannot show a meeting being transcribed | desktop-quality | P1 | #258 |
 | [LUM-0198](./tickets/desktop-quality/LUM-0198-the-live-transcript-trusts-whatever-the-vendor-sends.md) | The live transcript trusts whatever the vendor sends | desktop-quality | P1 | #259 |
 | [LUM-0199](./tickets/desktop-quality/LUM-0199-one-unusable-voice-vector-fills-a-meeting-with-strangers.md) | One unusable voice vector fills a meeting with strangers | desktop-quality | P0 | #260 |
+| [LUM-0200](./tickets/operations/LUM-0200-the-vendor-probe-scores-words-that-were-never-played.md) | The vendor probe scores words that were never played | operations | P1 | #261 |
 
 ## In Review
 

@@ -121,7 +121,11 @@ function readPcm16Wav(path, maxSeconds) {
   }
   const requestedBytes = Math.floor(maxSeconds * 16_000) * 2;
   const audio = pcm.subarray(0, Math.min(pcm.length, requestedBytes));
-  return { audio, durationMs: audio.length / PCM_BYTES_PER_MS };
+  return {
+    audio,
+    durationMs: audio.length / PCM_BYTES_PER_MS,
+    fixtureDurationMs: pcm.length / PCM_BYTES_PER_MS,
+  };
 }
 
 function readExactReference(path) {
@@ -733,10 +737,24 @@ async function main() {
   const options = parseArgs(process.argv.slice(2));
   loadRepoEnv();
   const fixture = resolve(repoRoot, options.file);
-  const { audio, durationMs } = readPcm16Wav(fixture, options.seconds);
+  const { audio, durationMs, fixtureDurationMs } = readPcm16Wav(fixture, options.seconds);
   const reference = readExactReference(
     options.reference ? resolve(repoRoot, options.reference) : ''
   );
+  // A reference describes a waveform, not a prefix of one. `--seconds` feeds
+  // less audio than the fixture holds, and every word after the cut then counts
+  // against the vendor as a deletion.
+  //
+  // This is not hypothetical: the documented eight-second command scored the
+  // 20 s reader-1089 fixture and reported WER 0.510 for Speechmatics. The
+  // hypothesis was a word-exact prefix of the reference and 0.510 was precisely
+  // the share of the reference never played. Refusing is the only safe answer —
+  // a wrong accuracy number that looks plausible is worse than no number.
+  if (reference && durationMs < fixtureDurationMs - 1) {
+    throw new Error(
+      `refusing to score: --seconds fed ${(durationMs / 1000).toFixed(2)}s of a ${(fixtureDurationMs / 1000).toFixed(2)}s fixture, but the reference describes the whole file, so every unplayed word would count as a vendor error. Drop --seconds, or supply a reference written for exactly the window you are feeding.`
+    );
+  }
   const runByVendor = {
     speechmatics: runSpeechmatics,
     soniox: runSoniox,
