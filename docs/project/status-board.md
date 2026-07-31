@@ -92,6 +92,7 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 | [LUM-0193](./tickets/desktop-quality/LUM-0193-a-brief-participant-is-merged-into-another-speaker.md) | A brief participant is merged into another speaker | desktop-quality | P0 | #254 |
 | [LUM-0194](./tickets/desktop-quality/LUM-0194-screen-readers-hear-transcript-rows-as-one-run-on-word.md) | Screen readers hear transcript and session rows as one run-on word | desktop-quality | P2 | #255 |
 | [LUM-0195](./tickets/desktop-quality/LUM-0195-a-narrow-window-clips-the-home-surface.md) | A narrow window clips the home surface instead of reflowing it | desktop-quality | P2 | #256 |
+| [LUM-0196](./tickets/desktop-quality/LUM-0196-the-caption-hint-tells-you-to-open-what-you-are-reading.md) | The caption hint tells you to open what you are already reading | desktop-quality | P2 | #257 |
 
 ## In Review
 

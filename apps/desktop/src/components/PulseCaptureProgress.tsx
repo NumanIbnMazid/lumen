@@ -2,6 +2,9 @@ import { memo } from 'react';
 import { type CaptureProgressStatus, captureProgressState } from '../lib/captureProgress.js';
 
 export interface PulseCaptureProgressProps {
+  /** Whether the captions pane is open, so the hint stops telling the user to
+      open something they are already reading (LUM-0196). */
+  captionsVisible?: boolean | undefined;
   status: CaptureProgressStatus;
   /**
    * Recording duration. Quantise to whole seconds at the call site: this row is
@@ -60,6 +63,7 @@ export const PulseCaptureProgress = memo(function PulseCaptureProgress({
   captionCount,
   heardAudio,
   blockedMessage,
+  captionsVisible,
 }: PulseCaptureProgressProps) {
   const state = captureProgressState({
     status,
@@ -67,6 +71,7 @@ export const PulseCaptureProgress = memo(function PulseCaptureProgress({
     finalCount: captionCount,
     heardAudio,
     blockedMessage,
+    captionsVisible,
   });
   if (state.kind === 'inactive') return null;
 

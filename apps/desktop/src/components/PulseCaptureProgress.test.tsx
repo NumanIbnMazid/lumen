@@ -7,6 +7,7 @@ import {
   CAPTURE_FIRST_CAPTION_HINT,
   CAPTURE_LISTENING_LABEL,
   CAPTURE_SLOW_CAPTION_MS,
+  captureProgressState,
 } from '../lib/captureProgress.js';
 import { userMessageForQuotaReason } from '../lib/userFacingError.js';
 import { PulseCaptureProgress } from './PulseCaptureProgress.js';
@@ -162,5 +163,22 @@ describe('PulseCaptureProgress — refused capture (LUM-0174)', () => {
     render({ elapsedMs: 2_000, blockedMessage: PLAN });
     const className = container?.querySelector('output')?.getAttribute('class') ?? '';
     expect(className.split(/\s+/)).toContain('h-7');
+  });
+});
+
+describe('captions hint respects the pane state (LUM-0196)', () => {
+  const base = { status: 'recording' as const, elapsedMs: 20_000, finalCount: 3, heardAudio: true };
+
+  it('offers to open captions while the pane is closed', () => {
+    const state = captureProgressState({ ...base, captionsVisible: false });
+    expect(state.detail).toContain('open Captions');
+  });
+
+  it('stops telling the user to open captions they are already reading', () => {
+    // The old copy issued this instruction for the whole meeting, including to
+    // anyone watching their captions scroll past.
+    const state = captureProgressState({ ...base, captionsVisible: true });
+    expect(state.detail).toBe('Captions are coming through.');
+    expect(state.detail).not.toContain('open Captions');
   });
 });

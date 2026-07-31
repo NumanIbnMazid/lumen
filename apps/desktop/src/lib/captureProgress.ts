@@ -72,6 +72,16 @@ export interface CaptureProgressInput {
    * refused stream as listening, waiting, or on the way.
    */
   blockedMessage?: string | null | undefined;
+  /**
+   * Whether the captions pane is already open (LUM-0196).
+   *
+   * Without this the hint told the user to open something they were already
+   * reading, for the whole meeting — the one instruction guaranteed to be wrong
+   * for anyone actually watching their captions. When the pane is open the same
+   * state is still worth reporting; it just should not issue an instruction that
+   * has already been carried out.
+   */
+  captionsVisible?: boolean | undefined;
 }
 
 export interface CaptureProgress {
@@ -131,7 +141,9 @@ export function captureProgressState(input: CaptureProgressInput): CaptureProgre
     return present(
       'captioning',
       CAPTURE_LISTENING_LABEL,
-      'Captions are coming through — open Captions to read them.'
+      input.captionsVisible === true
+        ? 'Captions are coming through.'
+        : 'Captions are coming through — open Captions to read them.'
     );
   }
   if (!hasSound && elapsedMs >= CAPTURE_SILENCE_HINT_MS) {
