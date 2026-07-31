@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { HomeLiveCaptions } from '../components/HomeLiveCaptions.js';
 import { GlassCard, Section, Stat } from '../components/ui/index.js';
 import { useRecording, useRecordingStable } from '../hooks/useRecording.js';
 import { formatDuration, formatSessionDate, useSessions } from '../hooks/useSessions.js';
@@ -23,6 +24,14 @@ export function Home() {
     <div className="flex h-full flex-col overflow-y-auto px-4 pb-14 pt-12 sm:px-8">
       <div className="fade-up mx-auto w-full max-w-5xl space-y-4">
         {error && <ErrorBanner error={error} onDismiss={dismissError} />}
+
+        {/*
+          Live captions for the meeting being recorded, collapsed by default
+          (LUM-0197). Above the bento grid so that expanding it does not require
+          scrolling past the cockpit, and absent entirely when nothing is
+          recording — the idle landing surface is byte-for-byte what it was.
+        */}
+        <HomeLiveCaptions />
 
         {/* Bento cockpit — an asymmetric grid that puts the one primary action
             in the dominant tile and surrounds it with at-a-glance context. */}

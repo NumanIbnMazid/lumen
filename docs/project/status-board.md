@@ -93,6 +93,9 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 | [LUM-0194](./tickets/desktop-quality/LUM-0194-screen-readers-hear-transcript-rows-as-one-run-on-word.md) | Screen readers hear transcript and session rows as one run-on word | desktop-quality | P2 | #255 |
 | [LUM-0195](./tickets/desktop-quality/LUM-0195-a-narrow-window-clips-the-home-surface.md) | A narrow window clips the home surface instead of reflowing it | desktop-quality | P2 | #256 |
 | [LUM-0196](./tickets/desktop-quality/LUM-0196-the-caption-hint-tells-you-to-open-what-you-are-reading.md) | The caption hint tells you to open what you are already reading | desktop-quality | P2 | #257 |
+| [LUM-0197](./tickets/desktop-quality/LUM-0197-the-main-window-cannot-show-a-meeting-being-transcribed.md) | The main window cannot show a meeting being transcribed | desktop-quality | P1 | #258 |
+| [LUM-0198](./tickets/desktop-quality/LUM-0198-the-live-transcript-trusts-whatever-the-vendor-sends.md) | The live transcript trusts whatever the vendor sends | desktop-quality | P1 | #259 |
+| [LUM-0199](./tickets/desktop-quality/LUM-0199-one-unusable-voice-vector-fills-a-meeting-with-strangers.md) | One unusable voice vector fills a meeting with strangers | desktop-quality | P0 | #260 |
 
 ## In Review
 
