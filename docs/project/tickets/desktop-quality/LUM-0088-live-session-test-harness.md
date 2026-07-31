@@ -194,6 +194,14 @@ relay reconnect / uplink stall. Split the harness accordingly:
   three-result/no-skip criterion distinguishes a real all-vendor run, the
   fixed non-secret replay bearer is documented, and runnable probe/scorer
   commands replace nonexistent `--help` guidance.
+- 2026-07-31 — Expanded the computer-use section with an explicit
+  multi-monitor, occlusion, focus-theft, Space/full-screen, display-change, and
+  concurrent-human-use protocol. It now requires a window map, a focus guard
+  before every action, state reacquisition after interruption, no blind action
+  replay, and an eleven-case display/focus matrix. Accessibility focus
+  management guidance informed the keyboard-focus and modal restoration
+  requirements. A second monitor or Space is explicitly not treated as input
+  isolation.
 
 - 2026-07-26 — Registered FLEURS `bn_in` dev row 1530 with owner metadata,
   CC BY 4.0 provenance, exact selected-row reference, transformation details,

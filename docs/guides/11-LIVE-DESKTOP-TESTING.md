@@ -95,7 +95,111 @@ Use semantic controls first and coordinates last:
 - Wait on an observable state (`Recording`, `Paused`, `Stopping…`, saved policy
   version, completed recap), not an arbitrary sleep. Record timeout boundaries.
 
-### 3. Keyboard and accessibility pass
+### 3. Multi-monitor, occlusion, focus, and concurrent-use protocol
+
+A window being open does not mean it is visible, on the expected display, or
+receiving input. macOS keyboard focus is shared across displays and Spaces; a
+second monitor does not isolate automation from a person using the computer.
+Treat foreground ownership as a precondition for every destructive or typed
+action.
+
+#### Establish the window map
+
+Before starting the recording matrix:
+
+1. Record the number of connected displays, their scaling, which display owns
+   the menu bar, the active Space, and whether Stage Manager or a full-screen
+   app is in use. Do not include private desktop contents in evidence.
+2. Locate and distinguish the Lumen main window, Pulse window, dashboard
+   browser window, relevant terminal, and any macOS permission sheet by app,
+   window title, visible content, and current state. “A dark Lumen window” is
+   not a sufficient identity check.
+3. Assign a stable role to each display in the observation notes—for example,
+   main app and Pulse on display A, dashboard on display B. The assignment is a
+   test convention, not an assumption about where a window remains.
+4. Check for minimized, full-screen, tiled, hidden, off-screen, and occluded
+   windows. Use `Command+Tab` to activate an application and `Command+\`` to
+   cycle its windows; use the Window menu or Mission Control to identify a
+   window before moving it. Do not drag an unidentified window by remembered
+   coordinates.
+5. If a display was disconnected, re-scaled, mirrored, or rearranged, discard
+   every saved coordinate and screenshot-derived target. Re-observe all
+   windows and verify that critical controls remain on-screen.
+
+#### Focus guard before every action
+
+Immediately before clicking, typing, pasting, pressing a shortcut, or
+confirming a dialog, verify all of these:
+
+- the intended application is frontmost;
+- the intended window—not another window from the same app—is key;
+- its title/content and the expected control state match the observation;
+- no permission sheet, alert, menu, popover, or browser autofill surface is
+  intercepting input;
+- the pointer target or keyboard focus indicator is visible;
+- no person or other automation has interacted with the Mac since the last
+  observation.
+
+After the action, verify the expected state change in the same window. If the
+window, focus, display arrangement, or UI state changed between observation
+and action, treat the action as **not executed** and reacquire state. Never
+repeat a click blindly: a repeated click can turn Start into Stop, unmute a
+microphone, submit a second bonus grant, or overwrite a routing draft.
+
+Typed input has the strictest guard. If focus cannot be proven, do not type.
+Clear non-secret test fields before retrying so partial input cannot be
+mistaken for the intended value. Never use clipboard history as evidence that
+text reached the correct field.
+
+#### When another person is using the Mac
+
+Visible native UI automation and simultaneous human use are not safely
+composable in one macOS login session. Keyboard focus and pointer ownership are
+global even when windows are on different monitors.
+
+- At the first human pointer, keyboard, Space, or application switch, stop
+  issuing UI input. Preserve the last confirmed state and timestamp the
+  interruption.
+- Continue only background-safe observation or non-interactive commands that
+  cannot alter the owner's processes or files.
+- Resume native UI input only after a quiet boundary, then rediscover displays,
+  Spaces, frontmost app, key window, dialogs, and recording state from scratch.
+- Do not pull a window to the foreground while the person is typing. Do not
+  “win” focus back in a loop.
+- For genuinely concurrent work, use a dedicated physical test Mac, a separate
+  interactive login/VM with its own display session, or schedule an exclusive
+  UI-test interval. A different Space or monitor alone is not isolation.
+
+An interruption does not automatically invalidate audio already captured.
+Mark the interval, then verify timestamp continuity, transcript continuity,
+provider connection, microphone/system-audio state, and whether the app stayed
+Recording while backgrounded. Exclude latency samples whose observation point
+was hidden or interrupted.
+
+#### Required focus and display edge-case matrix
+
+Run these independently; do not combine them into one ambiguous session:
+
+| Case | Action | Required observation |
+| --- | --- | --- |
+| Pulse on another display | Put Pulse on display B and main Lumen on A | Captions/status remain current; controls act only in the targeted window |
+| Window fully occluded | Cover Lumen with another non-private test window, then reveal it | Recording and transcript continue; reveal does not reset or jump state |
+| App backgrounded | Activate the dashboard or terminal for a bounded interval | Native capture continues; provider/elapsed/transcript recover without duplication |
+| Minimize and restore | Minimize the noncritical window, then restore semantically | No stale screenshot target is reused; state is unchanged except elapsed time |
+| Space/full-screen switch | Move away from and return to the Lumen Space | Recording lifecycle continues and focus is explicitly reacquired |
+| Same-app window ambiguity | Open main and Pulse, then cycle windows | Title/content check prevents a main-window shortcut from acting in Pulse or vice versa |
+| Focus stolen before typing | Deliberately activate another safe field between observation and input | Guard aborts; no text or shortcut is sent to the wrong app |
+| Permission sheet during start | Trigger an authorized first-use prompt | Input stops, sheet/app/capability are read, and recording state is re-read afterward |
+| Display scale/arrangement change | Change scaling or rearrange displays before a non-recording UI pass | Coordinates are discarded; controls remain visible and usable after rediscovery |
+| Display disconnect/reconnect | Exercise only outside a valuable recording | Windows recover on an available display; no off-screen modal blocks the next run |
+| Human-use interruption | Simulate one pointer or app-switch intervention | Automation yields, journals the interval, and performs full focus/state reacquisition |
+
+For browser design QA, also record `document.visibilityState`. Hidden browser
+tabs may throttle timers, and the Lumen simulator can deliberately skip work
+while hidden. A hidden-tab timing result is not native-background evidence and
+must not be reported as caption latency.
+
+### 4. Keyboard and accessibility pass
 
 Run the main workflow once without a pointer:
 
@@ -126,7 +230,7 @@ visible focus, meaningful names, focus containment/restoration, text error
 messages, and at least 24×24 CSS-pixel web targets. Record the exact exception
 when native sizing follows a platform convention instead.
 
-### 4. macOS permissions
+### 5. macOS permissions
 
 #### Microphone
 
@@ -176,7 +280,7 @@ specific approved automation host under **System Settings → Privacy & Security
 need ends. Apple documents this control in
 [Allow accessibility apps to access your Mac](https://support.apple.com/guide/mac-help/mh43185/mac).
 
-### 5. Browser/dashboard operating method
+### 6. Browser/dashboard operating method
 
 - Use the URL printed by `pnpm dev:cloud`; the defaults are API
   `http://127.0.0.1:8787` and dashboard `http://127.0.0.1:1440`, but process
@@ -194,7 +298,7 @@ need ends. Apple documents this control in
   its stale draft, show a conflict, and offer **Reapply draft** or **Reload
   current—discard draft**. Never use this pattern against production.
 
-### 6. Observation journal
+### 7. Observation journal
 
 Keep one row per meaningful transition:
 
