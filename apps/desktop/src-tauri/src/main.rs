@@ -14,6 +14,8 @@ mod db;
 mod export;
 mod ipc;
 mod live_transcript_buffer;
+#[cfg(test)]
+mod live_transcript_hostile_input;
 mod meeting_abort;
 mod model_transcript;
 mod observability;
