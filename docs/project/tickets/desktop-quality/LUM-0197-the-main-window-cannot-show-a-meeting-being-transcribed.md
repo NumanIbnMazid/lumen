@@ -70,3 +70,18 @@ the Pulse window and the transcript components themselves.
 
 - 2026-07-31 — Opened after the owner reviewed the observation from the LUM-0191 UI pass and chose
   "show live captions, keep collapsed by default".
+- 2026-07-31 — Verified in the real native app, not only in the browser lane: a guarded file-as-mic
+  replay on a disposable data root, streaming a 105 s four-speaker labelled fixture. The collapsed
+  bar, the recording-only presence, and the expanded pane all behaved as specified.
+
+  The same run found a defect this ticket introduced. The backend refused the stream
+  (`subscription_inactive`, returned at second zero), and for the whole meeting the expanded pane
+  said **"Listening… First words appear after ~2 s of speech"** while Pulse, two windows away in the
+  same app, correctly said *"Captions off — Live captions need an active Lumen plan…"*. Reusing
+  `LiveTranscript` brought its optimistic empty state along with it — the same class of defect as
+  LUM-0174, on a new surface. Fixed: the header reads **Captions off · Why** and the pane shows the
+  reason instead of mounting a transcript that will never receive a word. Both regression tests fail
+  against the version that shipped an hour earlier.
+
+  Also observed in that run: bounded stop at 3 s, one persisted meeting of 238.4 s, and **zero**
+  transcript segments — the honest empty state, with no invented transcript.

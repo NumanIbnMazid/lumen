@@ -41,7 +41,7 @@ function writeStoredExpanded(expanded: boolean): void {
  * away, not a second home for the transcript.
  */
 export function HomeLiveCaptions() {
-  const { status, meetingId } = useRecording();
+  const { status, meetingId, liveCaptionsWarning } = useRecording();
   const [expanded, setExpanded] = useState(readStoredExpanded);
 
   const toggle = useCallback(() => {
@@ -55,7 +55,14 @@ export function HomeLiveCaptions() {
   const capturing = status === 'recording' || status === 'paused';
   if (!capturing || !meetingId) return null;
 
-  const live = status === 'recording';
+  // The backend can refuse the stream outright — no plan, no minutes, no
+  // vendor. Observed in the running app: with `subscription_inactive` returned
+  // at second zero, this pane sat on "Listening… first words appear after ~2 s
+  // of speech" for the whole meeting while Pulse, two windows away, correctly
+  // said captions were off and why. Reusing the transcript component brought
+  // its optimistic empty state along with it (LUM-0174, LUM-0197).
+  const blockedReason = liveCaptionsWarning?.trim() || null;
+  const live = status === 'recording' && !blockedReason;
 
   return (
     <section
@@ -90,10 +97,10 @@ export function HomeLiveCaptions() {
           className="min-w-0 flex-1 truncate text-sm font-semibold"
           style={{ color: 'var(--lumen-text-primary)' }}
         >
-          Live captions
+          {blockedReason ? 'Captions off' : 'Live captions'}
         </span>
         <span className="text-xs font-medium" style={{ color: 'var(--lumen-text-tertiary)' }}>
-          {expanded ? 'Hide' : 'Show'}
+          {expanded ? 'Hide' : blockedReason ? 'Why' : 'Show'}
         </span>
         <svg
           viewBox="0 0 24 24"
@@ -127,16 +134,28 @@ export function HomeLiveCaptions() {
           // past the halfway mark and the rest of the window is empty, so a
           // fixed 26rem cap would show six lines while 700 px sat unused
           // underneath. The floor keeps it readable when the window is short.
-          className="flex h-[clamp(14rem,52vh,44rem)] min-h-0 flex-col border-t px-2 pb-2"
+          className={[
+            'flex min-h-0 flex-col border-t px-2 pb-2',
+            blockedReason ? '' : 'h-[clamp(14rem,52vh,44rem)]',
+          ].join(' ')}
           style={{ borderColor: 'var(--lumen-glass-border)' }}
         >
-          <LiveTranscript
-            meetingId={meetingId}
-            isActive
-            isFollowingLiveRecording
-            layout="column-fill"
-            compactChrome
-          />
+          {blockedReason ? (
+            <p
+              className="m-auto max-w-md px-4 py-6 text-center text-sm leading-relaxed"
+              style={{ color: 'var(--lumen-status-warn-text)' }}
+            >
+              {blockedReason}
+            </p>
+          ) : (
+            <LiveTranscript
+              meetingId={meetingId}
+              isActive
+              isFollowingLiveRecording
+              layout="column-fill"
+              compactChrome
+            />
+          )}
         </div>
       )}
     </section>

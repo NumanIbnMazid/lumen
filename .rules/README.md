@@ -36,6 +36,13 @@ Before non-trivial work:
    (billing, quota, or provider outage) — never treat that as a code failure or
    as permission to skip the gates.
 7. For desktop UI work, also read `.rules/lumen-theming.mdc`.
+7b. Before the first native action of any session that operates the real
+   desktop app or the admin dashboard, read
+   `docs/guides/11-LIVE-DESKTOP-TESTING.md` and
+   `.plumbline/project/50-desktop-navigation.md`. Read them from disk, not
+   from memory of an earlier session, and update the runbook in the same
+   change whenever a user flow, control label, route, permission prompt, or
+   replay guard moves.
 8. Read root `AGENTIC-WORKFLOW.md` whenever root `.agent-mode` says
    `mode: agentic` (the default — it then governs the whole session), and in
    `mode: regular` whenever the owner explicitly requests autonomous,

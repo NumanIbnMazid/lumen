@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const recordingState = {
   status: 'idle' as 'idle' | 'recording' | 'paused' | 'stopping',
   meetingId: null as string | null,
+  liveCaptionsWarning: null as string | null,
 };
 
 vi.mock('../hooks/useRecording.js', () => ({
@@ -46,6 +47,7 @@ beforeEach(() => {
   window.sessionStorage.clear();
   recordingState.status = 'idle';
   recordingState.meetingId = null;
+  recordingState.liveCaptionsWarning = null;
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
@@ -129,6 +131,51 @@ describe('HomeLiveCaptions (LUM-0197)', () => {
 
     expect(toggleButton().getAttribute('aria-expanded')).toBe('true');
     expect(container?.querySelector('[data-testid="live-transcript-stub"]')).not.toBeNull();
+  });
+
+  /**
+   * Observed in the running app, not imagined: with the backend returning
+   * `subscription_inactive` at second zero, this pane sat on "Listening… first
+   * words appear after ~2 s of speech" for a whole meeting, while Pulse — the
+   * same app, two windows away — correctly said captions were off and how to
+   * turn them on. A surface that reuses the transcript component inherits its
+   * optimism unless it is told otherwise.
+   */
+  it('says captions are off, and why, when the backend refused the stream', () => {
+    recordingState.status = 'recording';
+    recordingState.meetingId = 'meeting-1';
+    recordingState.liveCaptionsWarning =
+      'Live captions need an active Lumen plan. Claim a free trial or subscribe.';
+    render();
+
+    expect(toggleButton().textContent).toContain('Captions off');
+    expect(toggleButton().textContent).not.toContain('Live captions');
+    expect(toggleButton().textContent).toContain('Why');
+
+    act(() => toggleButton().click());
+
+    const panel = container?.querySelector('#home-live-captions-panel');
+    expect(panel?.textContent).toContain('Live captions need an active Lumen plan');
+    // The transcript must not be mounted at all: it is the component that
+    // claims to be listening, and nothing is going to arrive in it.
+    expect(container?.querySelector('[data-testid="live-transcript-stub"]')).toBeNull();
+  });
+
+  it('shows the transcript normally once the block clears', () => {
+    recordingState.status = 'recording';
+    recordingState.meetingId = 'meeting-1';
+    recordingState.liveCaptionsWarning = 'Live captions need an active Lumen plan.';
+    render();
+    act(() => toggleButton().click());
+    expect(container?.querySelector('[data-testid="live-transcript-stub"]')).toBeNull();
+
+    recordingState.liveCaptionsWarning = null;
+    render();
+
+    expect(toggleButton().textContent).toContain('Live captions');
+    expect(container?.querySelector('[data-testid="live-transcript-stub"]')?.textContent).toBe(
+      'meeting-1'
+    );
   });
 
   it('still offers captions while paused', () => {

@@ -609,9 +609,32 @@ the same signal twice and contaminate both the mic and system paths.
     safe.
 
 The main **Live** surface also shows the active recording and can reopen Pulse
-through the **Recording · time · Open live** control. Current builds may also
-show live captions in the main window; verify both surfaces agree on row text,
-speaker labels, and terminal state.
+through the **Recording · time · Open live** control.
+
+While a meeting is capturing, the main window also carries a **Live captions**
+section above the cockpit grid. It is **collapsed by default** and absent
+entirely when nothing is recording; the disclosure remembers its state for the
+rest of the app session and opens collapsed again next launch. Expanding mounts
+the transcript — collapsed, it is not rendered at all, so a collapsed pane is
+not evidence that captions are flowing.
+
+Verify in both states:
+
+1. Collapsed while recording: the header is present, reads **Live captions ·
+   Show**, exposes `aria-expanded="false"`, and no caption row exists in the
+   document.
+2. Expanded: rows appear for the active meeting, follow the live tail, and
+   scroll inside the pane rather than growing the page.
+3. Against Pulse, with both open: row text, speaker labels, and terminal state
+   must agree. They read the same transcript store, so a divergence is a real
+   defect, not two views of different data.
+4. Not recording: the section is absent and the landing surface is unchanged.
+5. Backend refused the stream (no plan, no minutes, no vendor): the header reads
+   **Captions off · Why**, and expanding shows the same reason Pulse shows —
+   not an empty transcript. This is the state to check first when a run has no
+   captions, and it is worth checking on purpose: a surface that reuses the
+   transcript component inherits its "Listening…" empty state unless it is told
+   the stream was refused.
 
 ### 6. Transcript and speaker correction
 
@@ -1052,6 +1075,7 @@ Use these paths to check the procedure when the app changes:
 - Vendor routing UI: `apps/dashboard/src/pages/VendorRoutingPage.tsx`
 - Desktop routes/sidebar: `apps/desktop/src/App.tsx`,
   `apps/desktop/src/components/Sidebar.tsx`
+- Main-window live captions: `apps/desktop/src/components/HomeLiveCaptions.tsx`
 - Recording setup: `apps/desktop/src/components/RecordingInputControls.tsx`
 - Pulse controls: `apps/desktop/src/windows/Pulse.tsx`
 - Session tabs: `apps/desktop/src/pages/SessionDetail.tsx`
