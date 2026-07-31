@@ -1,0 +1,321 @@
+import { describe, expect, it } from 'vitest';
+import type { TranscriptSegment } from '../hooks/useTranscript.js';
+import { regroupIncrementally } from './incrementalGrouping.js';
+import {
+  appendSegmentsToSentences,
+  groupIntoSentences,
+  groupIntoSentencesWithSpans,
+} from './transcript.js';
+import { resolveLiveTurnViewState, tailPrefixCount } from './transcriptTailView.js';
+
+/**
+ * What the caption path does with a segment stream that is not well behaved.
+ *
+ * The Rust buffer now repairs what a vendor sends (LUM-0198), but the frontend
+ * reads segments from three places — the live event stream, the safety-net
+ * poll, and a persisted replay — and only one of them comes through that
+ * repair. A stream that skips it must still not crash, must not lose words,
+ * and above all must not move words between rows: that reflow is the thing the
+ * user actually complains about (LUM-0191).
+ */
+
+function segment(
+  payload: Partial<TranscriptSegment> & Pick<TranscriptSegment, 'id'>
+): TranscriptSegment {
+  return {
+    meeting_id: 'm',
+    start_ms: 0,
+    end_ms: 0,
+    text: '',
+    language: null,
+    speaker_id: null,
+    ...payload,
+  };
+}
+
+/** Row index the in-flight words render on, live. */
+function liveRowIndex(finals: TranscriptSegment[], partial: TranscriptSegment): number {
+  const tail = resolveLiveTurnViewState(groupIntoSentences(finals), partial);
+  if (tail.kind === 'none') return -1;
+  return tailPrefixCount(groupIntoSentences(finals), tail);
+}
+
+/**
+ * Row index the same words land on once committed — the production commit
+ * path, not a re-derivation of it. `appendSegmentsToSentences` is what the
+ * store actually calls, so a divergence here is a divergence the user sees.
+ */
+function committedRowIndex(finals: TranscriptSegment[], committed: TranscriptSegment): number {
+  const rows = appendSegmentsToSentences(groupIntoSentences(finals), [
+    { ...committed, id: 'final-of-partial' },
+  ]);
+  return rows.length - 1;
+}
+
+describe('the caption path under a hostile segment stream', () => {
+  it('survives timestamps no clock could produce', () => {
+    const hostile = [
+      segment({ id: 'a', text: 'negative start', start_ms: -5_000, end_ms: -1_000 }),
+      segment({ id: 'b', text: 'backwards span', start_ms: 9_000, end_ms: 1_000 }),
+      segment({ id: 'c', text: 'not a number', start_ms: Number.NaN, end_ms: Number.NaN }),
+      segment({
+        id: 'd',
+        text: 'infinite',
+        start_ms: Number.POSITIVE_INFINITY,
+        end_ms: Number.POSITIVE_INFINITY,
+      }),
+      segment({
+        id: 'e',
+        text: 'beyond safe integers',
+        start_ms: Number.MAX_SAFE_INTEGER + 2,
+        end_ms: Number.MAX_SAFE_INTEGER + 3,
+      }),
+      segment({ id: 'f', text: 'normal', start_ms: 1_000, end_ms: 2_000 }),
+    ];
+
+    const sentences = groupIntoSentences(hostile);
+
+    const rendered = sentences.map((s) => s.text).join(' ');
+    for (const seg of hostile) {
+      expect(rendered, `"${seg.text}" was dropped from the transcript`).toContain(seg.text);
+    }
+    for (const sentence of sentences) {
+      expect(
+        Number.isFinite(sentence.startMs),
+        `sentence ${sentence.id} has a non-finite start`
+      ).toBe(true);
+      expect(Number.isFinite(sentence.endMs), `sentence ${sentence.id} has a non-finite end`).toBe(
+        true
+      );
+    }
+  });
+
+  it('does not move words between rows when the stream is hostile', () => {
+    // Each case is (already-committed finals, the in-flight partial). The row
+    // the partial renders on live must be the row it lands on once committed.
+    const cases: Array<{ name: string; finals: TranscriptSegment[]; partial: TranscriptSegment }> =
+      [
+        {
+          name: 'partial with no timing at all',
+          finals: [
+            segment({
+              id: 'f1',
+              text: 'Committed line.',
+              start_ms: 0,
+              end_ms: 2_000,
+              speaker_id: 's1',
+            }),
+          ],
+          partial: segment({
+            id: 'p',
+            text: 'in flight',
+            start_ms: 0,
+            end_ms: 0,
+            speaker_id: null,
+          }),
+        },
+        {
+          name: 'partial whose start precedes the committed tail',
+          finals: [
+            segment({
+              id: 'f1',
+              text: 'Committed line.',
+              start_ms: 4_000,
+              end_ms: 8_000,
+              speaker_id: 's1',
+            }),
+          ],
+          partial: segment({
+            id: 'p',
+            text: 'in flight',
+            start_ms: 1_000,
+            end_ms: 2_000,
+            speaker_id: 's1',
+          }),
+        },
+        {
+          name: 'partial with a NaN clock',
+          finals: [
+            segment({
+              id: 'f1',
+              text: 'Committed line.',
+              start_ms: 0,
+              end_ms: 2_000,
+              speaker_id: 's1',
+            }),
+          ],
+          partial: segment({
+            id: 'p',
+            text: 'in flight',
+            start_ms: Number.NaN,
+            end_ms: Number.NaN,
+            speaker_id: 's1',
+          }),
+        },
+        {
+          name: 'partial from a different speaker',
+          finals: [
+            segment({
+              id: 'f1',
+              text: 'Committed line.',
+              start_ms: 0,
+              end_ms: 2_000,
+              speaker_id: 's1',
+            }),
+          ],
+          partial: segment({
+            id: 'p',
+            text: 'in flight',
+            start_ms: 2_100,
+            end_ms: 2_400,
+            speaker_id: 's2',
+          }),
+        },
+        {
+          name: 'partial after a long silence',
+          finals: [
+            segment({
+              id: 'f1',
+              text: 'Committed line.',
+              start_ms: 0,
+              end_ms: 2_000,
+              speaker_id: 's1',
+            }),
+          ],
+          partial: segment({
+            id: 'p',
+            text: 'in flight',
+            start_ms: 60_000,
+            end_ms: 60_400,
+            speaker_id: 's1',
+          }),
+        },
+        {
+          name: 'first words of the meeting',
+          finals: [],
+          partial: segment({
+            id: 'p',
+            text: 'in flight',
+            start_ms: 0,
+            end_ms: 400,
+            speaker_id: null,
+          }),
+        },
+      ];
+
+    const migrated: string[] = [];
+    for (const scenario of cases) {
+      const live = liveRowIndex(scenario.finals, scenario.partial);
+      if (live === -1) continue; // deliberately not rendered live; nothing can jump
+      const committed = committedRowIndex(scenario.finals, scenario.partial);
+      if (live !== committed)
+        migrated.push(`${scenario.name}: live row ${live} → committed row ${committed}`);
+    }
+
+    expect(
+      migrated,
+      'words changed row between the live view and the committed transcript'
+    ).toEqual([]);
+  });
+
+  it('keeps every word when the speaker flips on every single segment', () => {
+    const segments = Array.from({ length: 200 }, (_, index) =>
+      segment({
+        id: `s${index}`,
+        text: `word${index}`,
+        start_ms: index * 500,
+        end_ms: index * 500 + 400,
+        speaker_id: `spk-${index % 7}`,
+      })
+    );
+
+    const sentences = groupIntoSentences(segments);
+    const rendered = sentences.map((s) => s.text).join(' ');
+    for (let index = 0; index < 200; index++) {
+      expect(rendered).toContain(`word${index}`);
+    }
+    // Every row must own its speaker; a row with two speakers in it is the
+    // attribution bug users see as a line "belonging to the wrong person".
+    expect(sentences.length).toBe(200);
+  });
+
+  it('regroups incrementally to the same result as a full regroup, however the stream arrives', () => {
+    const build = (count: number, speakerOf: (index: number) => string | null) =>
+      Array.from({ length: count }, (_, index) =>
+        segment({
+          id: `s${index}`,
+          text: index % 4 === 3 ? `word${index}.` : `word${index}`,
+          start_ms: index * 700,
+          end_ms: index * 700 + 600,
+          speaker_id: speakerOf(index),
+        })
+      );
+
+    const streams = [
+      build(60, (i) => (i < 30 ? 's1' : 's2')),
+      build(60, () => null),
+      build(60, (i) => (i % 2 === 0 ? 's1' : 's2')),
+      // A late speaker-heal: the same segments, every id reassigned at once.
+      build(60, (i) => (i < 45 ? 's3' : 's1')),
+    ];
+
+    let cache = regroupIncrementally({ segments: [], sentences: [], firstSegmentIndex: [] }, []);
+    for (const stream of streams) {
+      // Feed it one segment at a time, the way the event stream delivers.
+      for (let end = 1; end <= stream.length; end++) {
+        cache = regroupIncrementally(cache, stream.slice(0, end));
+      }
+      const full = groupIntoSentencesWithSpans(stream);
+      expect(cache.sentences.map((s) => s.text)).toEqual(full.sentences.map((s) => s.text));
+      expect(cache.sentences.map((s) => s.speakerId)).toEqual(
+        full.sentences.map((s) => s.speakerId)
+      );
+      expect(cache.firstSegmentIndex).toEqual(full.firstSegmentIndex);
+    }
+  });
+
+  it('does not choke on text the tokenizer did not expect', () => {
+    const hostile = [
+      'مرحبا بالعالم',
+      '🎙️ 👩‍👩‍👧‍👦 family emoji',
+      'é́́ stacked marks',
+      'line separator',
+      '‮reversed override',
+      'ＦＵＬＬＷＩＤＴＨ',
+      'a'.repeat(20_000),
+    ];
+    const segments = hostile.map((text, index) =>
+      segment({
+        id: `h${index}`,
+        text,
+        start_ms: index * 1_000,
+        end_ms: index * 1_000 + 900,
+        speaker_id: 's1',
+      })
+    );
+
+    const sentences = groupIntoSentences(segments);
+    const rendered = sentences.map((s) => s.text).join(' ');
+    for (const text of hostile) {
+      expect(rendered).toContain(text);
+    }
+  });
+
+  it('ignores a duplicate id without losing the row it duplicates', () => {
+    const segments = [
+      segment({ id: 'dup', text: 'first arrival.', start_ms: 0, end_ms: 1_000, speaker_id: 's1' }),
+      segment({
+        id: 'dup',
+        text: 'second arrival.',
+        start_ms: 2_000,
+        end_ms: 3_000,
+        speaker_id: 's2',
+      }),
+    ];
+
+    const sentences = groupIntoSentences(segments);
+    const rendered = sentences.map((s) => s.text).join(' ');
+    expect(rendered).toContain('first arrival.');
+    expect(rendered).toContain('second arrival.');
+  });
+});
