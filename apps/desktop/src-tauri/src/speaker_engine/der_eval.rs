@@ -226,7 +226,7 @@ fn cluster(embeddings: &[Vec<f32>], threshold: f32) -> (Vec<SweepCluster>, Vec<u
 
 /// Resolve a recording path to 16 kHz mono f32 PCM, decrypting `*.wav.enc`
 /// through the production crypto path (machine-bound `~/.lumen/dev.key`).
-fn load_16k(path: &Path) -> Result<Vec<f32>, String> {
+pub(super) fn load_16k(path: &Path) -> Result<Vec<f32>, String> {
     let is_enc = path.extension().is_some_and(|e| e == "enc");
     let mut _tmp_guard: Option<TmpFile> = None;
     let wav_path: PathBuf = if is_enc {

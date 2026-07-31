@@ -251,7 +251,18 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     if norm_a == 0.0 || norm_b == 0.0 {
         return 0.0;
     }
-    dot / (norm_a.sqrt() * norm_b.sqrt())
+    let cosine = dot / (norm_a.sqrt() * norm_b.sqrt());
+    // A non-finite similarity is worse than a wrong one. Callers pick the
+    // nearest voice with `cos > best`, and every comparison against NaN is
+    // false — so one NaN seeded into `best` freezes the search there and the
+    // speaker stops matching the cluster they already own. The next turn
+    // originates another cluster, and the meeting fills with one-row strangers
+    // (LUM-0199). Two vectors that cannot be compared are not similar.
+    if cosine.is_finite() {
+        cosine
+    } else {
+        0.0
+    }
 }
 
 /// Verdict from the acoustic confidence gate.
