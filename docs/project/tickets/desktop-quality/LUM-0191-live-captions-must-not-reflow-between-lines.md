@@ -356,3 +356,15 @@ None.
   A test now pins that the caption path loses no words and duplicates none across the handoff, in
   either order.
 
+- 2026-07-31 — The last case listed as open here is closed: the 360-character long-turn split. It
+  mattered more than it looked because of the vendor timing measured above — Soniox's first partial
+  arrives at 1.3 s but its final does not settle for ~6.4 s, so a single hypothesis has seconds to
+  grow past the split boundary while the user is reading it. Live and committed now agree at every
+  step of an eight-row fixture that crosses the boundary, and the in-flight text is never truncated
+  at it. The guard asserts that every step was actually compared, because an empty divergence list
+  proves nothing if the loop skipped its own subject.
+
+  Soniox reported `request_timeout` and a null completion time on every probe leg. The desktop stop
+  path is covered separately by the stop-wedge tests, which pass, so this reads as probe-side and is
+  recorded rather than chased.
+

@@ -7,6 +7,7 @@ import {
   groupIntoSentencesWithSpans,
 } from './transcript.js';
 import { resolveLiveTurnViewState, tailPrefixCount } from './transcriptTailView.js';
+import { LIVE_TURN_MAX_CHARS } from './transcriptTurns.js';
 
 /**
  * What the caption path does with a segment stream that is not well behaved.
@@ -410,5 +411,83 @@ describe('the caption path under a hostile segment stream', () => {
     const rendered = sentences.map((s) => s.text).join(' ');
     expect(rendered).toContain('first arrival.');
     expect(rendered).toContain('second arrival.');
+  });
+});
+
+/**
+ * A slow-settling vendor keeps one hypothesis in flight for a long time.
+ * Measured: Soniox's first partial lands at 1.3 s but its final does not settle
+ * for ~6.4 s, so the in-flight text has seconds to grow — past the 360-character
+ * boundary at which a long turn is split into a new row.
+ *
+ * The split is decided by `opensNewTurn` for the live view and by the same
+ * function inside grouping for the committed one, but they see different
+ * inputs: live sees one growing partial, committed sees the finals it became.
+ * If they disagree about where the break falls, the user watches a paragraph
+ * reorganise itself several seconds after reading it.
+ */
+describe('a vendor whose finals settle seconds late', () => {
+  const SENTENCE = 'This is a committed sentence of a reasonable length. ';
+
+  it('splits a long turn at the same place live as it does once committed', () => {
+    // Enough sentences to cross 360 characters mid-turn, all one speaker with
+    // no pause, so the character limit is the only thing that can split them.
+    const finals = Array.from({ length: 8 }, (_, index) =>
+      segment({
+        id: `f${index}`,
+        text: SENTENCE.trim(),
+        start_ms: index * 3_000,
+        end_ms: index * 3_000 + 2_900,
+        speaker_id: 's1',
+      })
+    );
+
+    const committedRows = groupIntoSentences(finals);
+    expect(committedRows.length, 'the fixture never reached the split boundary').toBeGreaterThan(1);
+
+    // Replay the same words as a single growing hypothesis, the way a
+    // slow-settling vendor delivers them, and check the live row index against
+    // the committed one at every step.
+    const migrated: string[] = [];
+    let compared = 0;
+    for (let count = 1; count <= finals.length; count++) {
+      const priorFinals = finals.slice(0, count - 1);
+      const inFlight = finals[count - 1];
+      if (!inFlight) continue;
+      const live = liveRowIndex(priorFinals, inFlight);
+      if (live === -1) continue;
+      compared++;
+      const committed = committedRowIndex(priorFinals, inFlight);
+      if (live !== committed) {
+        migrated.push(`after ${count - 1} committed rows: live ${live} vs committed ${committed}`);
+      }
+    }
+
+    // An empty `migrated` proves nothing if nothing was compared — a guard that
+    // skips its own subject is the failure mode this suite exists to avoid.
+    expect(compared, 'no step was actually compared').toBe(finals.length);
+    expect(migrated, 'the long-turn split falls in a different place live').toEqual([]);
+  });
+
+  it('keeps every word when the hypothesis grows past the split boundary', () => {
+    const long = SENTENCE.repeat(12).trim();
+    const priorFinals = [
+      segment({ id: 'f0', text: 'Opening line.', start_ms: 0, end_ms: 1_000, speaker_id: 's1' }),
+    ];
+    const inFlight = segment({
+      id: 'p',
+      text: long,
+      start_ms: 1_100,
+      end_ms: 7_500,
+      speaker_id: 's1',
+    });
+
+    const state = resolveLiveTurnViewState(groupIntoSentences(priorFinals), inFlight);
+    expect(state.kind).not.toBe('none');
+    const drawn = state.kind === 'none' ? '' : state.sentence.text;
+    expect(drawn.length, 'the in-flight text was truncated at the split boundary').toBeGreaterThan(
+      LIVE_TURN_MAX_CHARS
+    );
+    expect(drawn).toContain(SENTENCE.trim());
   });
 });
