@@ -140,6 +140,43 @@ type MockSpeaker = {
 };
 let sessionSpeakers: MockSpeaker[] = MOCK_SPEAKERS.map((s) => ({ ...s }));
 
+/**
+ * The live simulator emits rows owned by `sim-spk-01…12`, but `speakers_list`
+ * only ever returned the `mock-1` fixture speakers — so every simulated caption
+ * fell back to the shared "Unknown speaker" label and design QA could not see a
+ * named speaker, a speaker chip, or a colour that meant anything.
+ *
+ * That made the simulator misleading in the one place it matters: it looked
+ * exactly like the real "everything is Unknown speaker" defect while being an
+ * artifact of the fixture. These rows give the simulated speakers identities so
+ * the live surface can actually be evaluated. A deliberate mix: named and
+ * recognised, named and manually confirmed, and one left unidentified so the
+ * unknown state stays observable too.
+ */
+function simSpeakerRows(): MockSpeaker[] {
+  const names = [
+    'Rashid Khan',
+    'Ada Lovelace',
+    null,
+    'Kai',
+    'Mira Patel',
+    'Tom Okafor',
+    'Yui Nakamura',
+    'Sofia Rossi',
+    'Ben Adler',
+    'Nadia Haddad',
+    'Leo Martins',
+    'Hana Kim',
+  ];
+  return SIM_SPEAKERS.map((id, index) => ({
+    id,
+    meeting_id: LIVE_MEETING_ID,
+    label: `S${index + 1}`,
+    name: names[index] ?? null,
+    match_source: names[index] == null ? 'unknown' : index % 3 === 0 ? 'manual' : 'auto',
+  }));
+}
+
 // A short diarized conversation so the transcript surface renders populated for
 // design QA (speaker turns, colour rails, an unnamed "Speaker N"). Wire format
 // is snake_case; speaker_id links to MOCK_SPEAKERS. Not real data.
@@ -755,7 +792,13 @@ function mockInvoke(cmd: string, args?: unknown): Promise<unknown> {
       updatedAt: Date.now(),
     });
   }
-  if (cmd === 'speakers_list') return Promise.resolve(sessionSpeakers);
+  if (cmd === 'speakers_list') {
+    const a = (args ?? {}) as Record<string, unknown>;
+    const meeting = String(a.meeting_id ?? a.meetingId ?? '');
+    // The live simulator owns its own speakers; the fixture sessions own theirs.
+    if (meeting === LIVE_MEETING_ID) return Promise.resolve(simSpeakerRows());
+    return Promise.resolve(sessionSpeakers);
+  }
   // Speaker correction flow (design-QA): mutate the in-session speakers and emit
   // `speaker-updated` (meetingId payload) so `useSpeakers` re-fetches, exactly like
   // the real Rust path. Args are read loosely (snake_case + camelCase).

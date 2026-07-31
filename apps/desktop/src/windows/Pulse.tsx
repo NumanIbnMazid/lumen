@@ -645,6 +645,7 @@ export function Pulse() {
           captionCount={finalSegments.length}
           heardAudio={heardAudio}
           blockedMessage={transcriptPlanNotice}
+          captionsVisible={showTranscript}
         />
 
         {showRecordingChrome ? (
