@@ -529,6 +529,11 @@ describe('resolveLiveTurnViewState', () => {
         speakerId: 'sp1',
         startMs: 18_000,
         endMs: 37_000,
+        // Production derives this from the text: `groupIntoSentences` sets
+        // `isComplete` from terminal punctuation, and "take place" has none.
+        // The helper's `true` default described a row this sentence cannot be,
+        // and an untimed hypothesis only joins a turn that is still open.
+        isComplete: false,
       }),
     ];
     const state = resolveLiveTurnViewState(

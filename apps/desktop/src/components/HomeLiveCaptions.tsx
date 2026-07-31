@@ -122,7 +122,12 @@ export function HomeLiveCaptions() {
       {expanded && (
         <div
           id="home-live-captions-panel"
-          className="flex h-[min(52vh,26rem)] min-h-0 flex-col border-t px-2 pb-2"
+          // Proportional first, with a floor and a ceiling. Observed in the
+          // real app on a 2560×1359 window: the landing content ends barely
+          // past the halfway mark and the rest of the window is empty, so a
+          // fixed 26rem cap would show six lines while 700 px sat unused
+          // underneath. The floor keeps it readable when the window is short.
+          className="flex h-[clamp(14rem,52vh,44rem)] min-h-0 flex-col border-t px-2 pb-2"
           style={{ borderColor: 'var(--lumen-glass-border)' }}
         >
           <LiveTranscript

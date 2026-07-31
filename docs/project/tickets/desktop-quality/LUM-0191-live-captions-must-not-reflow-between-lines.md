@@ -303,3 +303,12 @@ None.
   **No vendor setting has been changed.** The measurement was the precondition and now points
   somewhere specific: the lever is not the uplink, which runs 260 ms behind realtime, but how the
   desktop presents a vendor whose finals lag its partials by five seconds.
+
+- 2026-07-31 — Closed the last known reflow case, found by an adversarial stream probe
+  (`transcriptHostileStream.test.ts`) rather than by observation. An untimed, unattributed partial
+  arriving after a turn that had *finished* on terminal punctuation was painted inside that finished
+  sentence, then dropped to a row of its own the moment the final landed — because the live view
+  inherited the previous row's speaker while the commit path reads the segment's own. "Stays in the
+  active turn" now holds only while a turn is actually active: a finished turn takes no more untimed
+  guesses. The `transcript.test.ts` fixture that described the opposite had claimed
+  `isComplete: true` for text ending in "take place", which `groupIntoSentences` cannot produce.

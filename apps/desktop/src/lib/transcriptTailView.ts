@@ -326,8 +326,16 @@ export function resolveLiveTurnViewState(
   // painted inside the previous speaker's line and dropped to their own line the
   // moment the final landed. It is also wrong on its own terms — unattributed
   // words must not be shown as somebody's.
+  //
+  // "Stays in the active turn" is the whole justification, so it only holds
+  // while there *is* an active turn. Once the previous row has finished on
+  // terminal punctuation, joining it means painting the next person's opening
+  // words inside a sentence that already ended — and the commit path, which
+  // reads the segment's own speaker, then drops them to a row of their own.
+  // A finished turn takes no more untimed guesses (LUM-0191).
   const hasTiming = startMs > 0;
-  const laneSpeakerId = hasTiming ? explicitSpeaker : last.speakerId;
+  const inheritsActiveTurn = !hasTiming && !last.isComplete;
+  const laneSpeakerId = inheritsActiveTurn ? last.speakerId : explicitSpeaker;
   const laneStartMs = hasTiming ? startMs : last.endMs;
 
   if (opensNewTurn(last, laneSpeakerId, laneStartMs)) {
