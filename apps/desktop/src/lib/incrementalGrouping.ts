@@ -58,7 +58,16 @@ export function regroupIncrementally(
   if (keep > 0) keep--;
 
   const resumeAt = keep > 0 ? (cache.firstSegmentIndex[keep] ?? 0) : 0;
-  const regrouped = groupIntoSentencesWithSpans(next.slice(resumeAt));
+  // Carry the breaks that are already on screen into the rebuild, translated
+  // into the slice's coordinates. This is what makes a row survive attribution
+  // arriving late enough to have merged it away (LUM-0202) — and it has to be
+  // done here, at the resume point, because that is exactly the region being
+  // rewritten while the reader is looking at it.
+  const establishedBreaks = new Set<number>();
+  for (const startsAt of cache.firstSegmentIndex) {
+    if (startsAt >= resumeAt && startsAt < next.length) establishedBreaks.add(startsAt - resumeAt);
+  }
+  const regrouped = groupIntoSentencesWithSpans(next.slice(resumeAt), establishedBreaks);
   if (keep === 0) {
     return {
       segments: next,

@@ -98,6 +98,7 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 | [LUM-0199](./tickets/desktop-quality/LUM-0199-one-unusable-voice-vector-fills-a-meeting-with-strangers.md) | One unusable voice vector fills a meeting with strangers | desktop-quality | P0 | #260 |
 | [LUM-0200](./tickets/operations/LUM-0200-the-vendor-probe-scores-words-that-were-never-played.md) | The vendor probe scores words that were never played | operations | P1 | #261 |
 | [LUM-0201](./tickets/operations/LUM-0201-the-vendor-probe-truncates-a-slow-settling-vendors-transcript.md) | The vendor probe truncates a slow-settling vendor's transcript | operations | P2 | #262 |
+| [LUM-0202](./tickets/desktop-quality/LUM-0202-attribution-arriving-late-moves-words-to-another-line.md) | Attribution arriving late moves words to another line | desktop-quality | P0 | #263 |
 
 ## In Review
 
