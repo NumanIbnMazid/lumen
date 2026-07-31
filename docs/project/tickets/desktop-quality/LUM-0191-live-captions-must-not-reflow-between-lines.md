@@ -312,3 +312,47 @@ None.
   active turn" now holds only while a turn is actually active: a finished turn takes no more untimed
   guesses. The `transcript.test.ts` fixture that described the opposite had claimed
   `isComplete: true` for text ending in "take place", which `groupIntoSentences` cannot produce.
+
+- 2026-07-31 — All-vendor accuracy and latency, measured on the registered 20 s reader-1089 fixture
+  and its two adverse mutations, through the direct protocol probe. **These replace the earlier
+  eight-second numbers, which were withdrawn under LUM-0200** — that command scored a truncated
+  window against a full-file reference and reported a perfect Speechmatics transcript as WER 0.510.
+
+  | fixture | vendor | WER | CER | first partial | first final |
+  | --- | --- | --- | --- | --- | --- |
+  | clean | Speechmatics | 0.000 | 0.000 | 1275 ms | 2386 ms |
+  | clean | Soniox | 0.041 | 0.056 | 1305 ms | 6389 ms |
+  | clean | ElevenLabs | 0.000 | 0.000 | 2447 ms | 20704 ms |
+  | mild echo/noise | Speechmatics | 0.000 | 0.000 | 1223 ms | 2328 ms |
+  | mild echo/noise | Soniox | 0.041 | 0.056 | 1313 ms | 6408 ms |
+  | mild echo/noise | ElevenLabs | 0.000 | 0.000 | 2505 ms | 20912 ms |
+  | severe | Speechmatics | 0.469 | 0.373 | 1265 ms | 2392 ms |
+  | severe | Soniox | 0.327 | 0.258 | 1413 ms | 1899 ms |
+  | severe | ElevenLabs | 0.469 | 0.365 | 2516 ms | 14326 ms |
+
+  The owner's report that live transcription is "laggy — with some vendors it's more visible like in
+  Soniox" is confirmed and quantified: on good audio Soniox's finals settle at ~6.4 s against
+  Speechmatics' ~2.3 s, consistently across both clean and mild fixtures, with a p95 final-arrival
+  lag of 6.66 s. Partials are not the problem — Soniox's first partial (1305 ms) is as fast as
+  anyone's. Under severe degradation the ordering inverts: Soniox is the most accurate of the three
+  (0.327 against 0.469) and its finals settle fastest.
+
+  ElevenLabs commits on detected pauses, so on continuous read speech its first final lands at the
+  end of the fixture. That is its documented VAD behaviour, not a regression.
+
+  Soniox reported `request_timeout` at completion on every leg. Accuracy and timing were unaffected,
+  but the completion handshake is worth its own look.
+
+- 2026-07-31 — A hypothesis worth recording because it was wrong. Soniox's probe metrics show
+  `maxRetractedCharacters: 54` across 4 non-monotonic revisions, which reads as text being retracted
+  on screen — the obvious explanation for "words jumping". Inspecting the actual partial events, it
+  is not retraction at all: as the front of an utterance is committed to a final, the next partial
+  carries only the uncommitted tail, so the string legitimately gets shorter. Speechmatics does the
+  same, 20 times on the same fixture; ElevenLabs never does.
+
+  The probe's retraction metric therefore reports a false signal for any vendor with a sliding
+  partial window, and no caption-level fix was warranted. What the finding did surface is a genuine
+  risk: the slide and the final that justifies it are two separate events, and nothing orders them.
+  A test now pins that the caption path loses no words and duplicates none across the handoff, in
+  either order.
+
