@@ -339,6 +339,61 @@ describe('the caption path under a hostile segment stream', () => {
     }
   });
 
+  /**
+   * Two of the three vendors slide their partial window forward: as the front
+   * of an utterance is committed to a final, the next partial carries only the
+   * uncommitted tail. Measured on the 20 s reader fixture, Speechmatics slid 20
+   * times and Soniox 4; ElevenLabs never did.
+   *
+   * The handoff is a pair of events, and nothing guarantees they arrive in the
+   * helpful order. If the shortened partial is applied before the final that
+   * carries the words it dropped, those words are on screen in one frame and
+   * gone in the next — read as text vanishing mid-sentence.
+   */
+  it('never drops words during a vendor partial-window handoff', () => {
+    const committed: TranscriptSegment[] = [];
+    const opening = 'Angry with himself.';
+    const tail = 'He tried to hide his face from their eyes';
+
+    // Frame 1: the whole utterance so far is in flight.
+    const wide = segment({
+      id: 'p',
+      text: `${opening} ${tail}`,
+      start_ms: 0,
+      end_ms: 0,
+      speaker_id: 's1',
+    });
+    const before = resolveLiveTurnViewState(groupIntoSentences(committed), wide);
+    expect(before.kind).not.toBe('none');
+
+    // Frame 2: the vendor committed the opening, and the partial slid forward —
+    // but the final has not been applied to the store yet.
+    const slid = segment({ id: 'p', text: tail, start_ms: 0, end_ms: 0, speaker_id: 's1' });
+    const during = resolveLiveTurnViewState(groupIntoSentences(committed), slid);
+
+    expect(during.kind, 'the uncommitted tail disappeared during the handoff').not.toBe('none');
+    expect(during.kind === 'none' ? '' : during.sentence.text).toContain(tail);
+
+    // Frame 3: the final lands. Nothing may be lost or duplicated across the
+    // three frames — every word of the utterance is on screen exactly once.
+    committed.push(
+      segment({ id: 'f1', text: opening, start_ms: 0, end_ms: 1_500, speaker_id: 's1' })
+    );
+    const after = resolveLiveTurnViewState(groupIntoSentences(committed), slid);
+    expect(after.kind).toBe('append');
+    if (after.kind === 'none') throw new Error('unreachable');
+
+    // What the user sees is the tail row's text. The committed row it grew out
+    // of is suppressed by `hideTrailingFinal`, so counting occurrences here —
+    // not in the whole state object, which also carries the prefix as
+    // bookkeeping — is what "rendered twice" actually means.
+    const drawn = after.sentence.text;
+    expect(after.hideTrailingFinal, 'the committed row would be drawn a second time').toBe(true);
+    expect(drawn.split(opening).length - 1, 'the opening was drawn twice').toBe(1);
+    expect(drawn.split(tail).length - 1, 'the tail was drawn twice').toBe(1);
+    expect(drawn.indexOf(opening)).toBeLessThan(drawn.indexOf(tail));
+  });
+
   it('ignores a duplicate id without losing the row it duplicates', () => {
     const segments = [
       segment({ id: 'dup', text: 'first arrival.', start_ms: 0, end_ms: 1_000, speaker_id: 's1' }),
