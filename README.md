@@ -234,5 +234,6 @@ node scripts/sync-app-version.mjs --set 0.2.0   # bump all manifests to 0.2.0
 | [`docs/03-ARCHITECTURE.md`](docs/03-ARCHITECTURE.md) | High-level architecture (includes Speechmatics-centric desktop notes) |
 | [`docs/07-DEVELOPMENT.md`](docs/07-DEVELOPMENT.md) | Toolchain, verify scripts, contribution workflow |
 | [`docs/04-DATABASE.md`](docs/04-DATABASE.md) | SQLite-oriented data model |
+| [`docs/guides/11-LIVE-DESKTOP-TESTING.md`](docs/guides/11-LIVE-DESKTOP-TESTING.md) | Canonical live desktop/dashboard operator runbook, test accounts, vendor switching, labelled audio, and evidence |
 | [`docs/project/`](docs/project/) | Canonical roadmap, status board, and Jira/Asana-style implementation tickets |
 | [`briefs/`](briefs/) | Per-phase implementation briefs (numbered) |

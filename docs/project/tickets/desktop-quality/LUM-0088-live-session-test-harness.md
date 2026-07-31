@@ -5,7 +5,7 @@
 **Priority:** P1
 **Owner:** Unassigned
 **Created:** 2026-07-12
-**Updated:** 2026-07-28
+**Updated:** 2026-07-31
 **Issue:** #127
 **Related:** LUM-0089, LUM-0090, LUM-0091;
 `docs/project/design/live-session-test-harness-2026-07-12.md`;
@@ -173,6 +173,27 @@ relay reconnect / uplink stall. Split the harness accordingly:
   the measurement surface.
 
 ## Notes / updates
+
+- 2026-07-31 — Created the canonical operator runbook at
+  `docs/guides/11-LIVE-DESKTOP-TESTING.md` and indexed it from the root and
+  testing guides. It separates native interactive, browser design-QA, headless
+  native-core, and direct-protocol evidence; documents supported test-account,
+  trial, admin bonus, managed/BYOK, vendor-routing, macOS permission, fixture,
+  Start/Stop, speaker-correction/learning, recap-template, Assistant, logging,
+  cleanup, and result-record procedures; and explicitly forbids auth,
+  entitlement, permission, privacy, or release-guard bypasses. Capability
+  selection: `anchor-browser-automation` informed the semantic browser-control
+  and state-readback discipline (its external connector was not available or
+  needed for this repository edit); `accessibility` informed keyboard, focus,
+  live-region, target-size, zoom, and VoiceOver coverage. Repository code,
+  registered fixture documentation, prior run checkpoints, and current Apple
+  permission guidance were the evidence sources. Independent source review
+  initially blocked publication on five runbook errors; all were corrected:
+  retained probe output is explicitly path-scrubbed and verified, first-row
+  timing is no longer attributed to the post-stop native observation, a
+  three-result/no-skip criterion distinguishes a real all-vendor run, the
+  fixed non-secret replay bearer is documented, and runnable probe/scorer
+  commands replace nonexistent `--help` guidance.
 
 - 2026-07-26 — Registered FLEURS `bn_in` dev row 1530 with owner metadata,
   CC BY 4.0 provenance, exact selected-row reference, transformation details,
