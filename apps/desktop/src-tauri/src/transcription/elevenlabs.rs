@@ -1618,3 +1618,116 @@ mod tests {
         assert_eq!(second[0].start_ms, 12_000);
     }
 }
+
+/// Real-vendor latency probe (LUM-0191 criterion 5). Third sibling of the
+/// Soniox and Speechmatics probes; the whole point is that all three are
+/// measured the same way, so "this one feels laggier" becomes a number.
+#[cfg(test)]
+mod latency_probe {
+    use std::time::{Duration, Instant};
+
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::Value;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::HeaderName;
+    use tokio_tungstenite::tungstenite::Message;
+
+    use super::{audio_chunk_msg, build_url};
+
+    const RATE: u32 = 16_000;
+    const PROBE_SECONDS: usize = 30;
+    const FRAME_MS: usize = 100;
+
+    fn fixture_pcm() -> Vec<i16> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../fixtures/audio/librispeech");
+        let mut pcm: Vec<i16> = Vec::new();
+        for name in ["1089.wav", "1188.wav", "121.wav", "1221.wav"] {
+            let mut reader = hound::WavReader::open(root.join(name)).expect("open fixture");
+            pcm.extend(reader.samples::<i16>().map(|s| s.expect("pcm")));
+        }
+        pcm.truncate(PROBE_SECONDS * RATE as usize);
+        pcm
+    }
+
+    #[tokio::test]
+    #[ignore = "real ElevenLabs call — set LUMEN_ELEVENLABS_API_KEY and run with --ignored"]
+    async fn elevenlabs_first_word_latency() {
+        let Ok(api_key) = std::env::var("LUMEN_ELEVENLABS_API_KEY") else {
+            eprintln!("skip: LUMEN_ELEVENLABS_API_KEY not set");
+            return;
+        };
+        let mut request = build_url(None, Some("en"))
+            .into_client_request()
+            .expect("request");
+        request.headers_mut().insert(
+            HeaderName::from_static("xi-api-key"),
+            api_key.parse().expect("api key header"),
+        );
+        let (socket, _) = tokio_tungstenite::connect_async(request)
+            .await
+            .expect("connect elevenlabs");
+        let (mut tx, mut rx) = socket.split();
+
+        let pcm = fixture_pcm();
+        let frame = FRAME_MS * RATE as usize / 1_000;
+        let started = Instant::now();
+        let mut first_partial: Option<Duration> = None;
+        let mut first_final: Option<Duration> = None;
+
+        for (index, chunk) in pcm.chunks(frame).enumerate() {
+            let mut bytes = Vec::with_capacity(chunk.len() * 2);
+            for sample in chunk {
+                bytes.extend_from_slice(&sample.to_le_bytes());
+            }
+            tx.send(audio_chunk_msg(&bytes)).await.expect("send audio");
+            let target = Duration::from_millis(((index + 1) * FRAME_MS) as u64);
+            if let Some(wait) = target.checked_sub(started.elapsed()) {
+                tokio::time::sleep(wait).await;
+            }
+            while let Ok(Some(Ok(message))) =
+                tokio::time::timeout(Duration::from_millis(1), rx.next()).await
+            {
+                let Message::Text(text) = message else {
+                    continue;
+                };
+                let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                let kind = value
+                    .get("message_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let has_text = value
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|body| !body.trim().is_empty());
+                match kind {
+                    "partial_transcript" if has_text => {
+                        first_partial.get_or_insert(started.elapsed());
+                    }
+                    "committed_transcript" | "committed_transcript_with_timestamps" if has_text => {
+                        let elapsed = started.elapsed();
+                        first_partial.get_or_insert(elapsed);
+                        first_final.get_or_insert(elapsed);
+                    }
+                    // A refused key or a transcriber fault is the owner's to fix
+                    // and must not read as a latency result.
+                    "error" | "transcriber_error" | "invalid_api_key" => {
+                        eprintln!("skip: ElevenLabs refused the session - {text}");
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        println!(
+            "[latency elevenlabs] first partial {first_partial:?} | first final {first_final:?}"
+        );
+        assert!(
+            first_partial.is_some(),
+            "ElevenLabs produced no words for {PROBE_SECONDS}s of speech"
+        );
+    }
+}
