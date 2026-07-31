@@ -25,6 +25,10 @@ use crate::speaker_engine::{
 };
 
 const MAX_SEGMENTS_IN_MEMORY: usize = 50_000;
+/// How far back an exactly repeated final is recognised as a replay (LUM-0198).
+/// A reconnect resends the frames it just sent, so this only has to span a
+/// socket's own retry window.
+const DUPLICATE_FINAL_LOOKBACK_ROWS: usize = 32;
 const MAX_LEXICAL_EVIDENCE_UNITS_PER_SEGMENT: usize = 512;
 const MAX_LEXICAL_EVIDENCE_TEXT_CHARS: usize = 128;
 
@@ -1131,6 +1135,29 @@ impl LiveTranscriptBuffer {
         speaker_label: Option<&str>,
         lexical_evidence: Vec<TranscriptLexicalEvidenceJson>,
     ) -> (TranscriptSegmentRow, bool) {
+        // The row's own fields get the same treatment its lexical evidence has
+        // always had, a few lines down: a vendor is an untrusted source, and the
+        // sub-units were being validated while the segment carrying them was
+        // not (LUM-0198).
+        //
+        // Repair rather than reject. The words are the product; a line with a
+        // bad clock is still the line the user said, and dropping it would turn
+        // a cosmetic vendor bug into missing transcript.
+        let start_ms = start_ms.max(0);
+        let end_ms = end_ms.max(start_ms);
+        let confidence =
+            confidence.filter(|value| value.is_finite() && (0.0..=1.0).contains(value));
+
+        // A socket that retries after a reconnect replays finals it already
+        // sent. An identical span carrying identical text is not two things
+        // somebody said — no two utterances share a start and an end — so
+        // committing it again would visibly stutter the transcript. Returning
+        // the row already committed keeps the caller's emit idempotent: the
+        // frontend keys rows by id and re-renders the one it has.
+        if let Some(existing) = self.already_committed(start_ms, end_ms, &text) {
+            return (self.snapshot_row(&existing), false);
+        }
+
         let id = Uuid::new_v4().to_string();
         let now = now_ms();
         self.record_commit_latency_chain(end_ms);
@@ -1245,6 +1272,26 @@ impl LiveTranscriptBuffer {
         }
 
         (self.snapshot_row(&row), new_speaker)
+    }
+
+    /// The already-committed row for an exactly repeated final, if there is one.
+    ///
+    /// Bounded to the recent tail: a retry replays the frames it just sent, so
+    /// looking further back would cost a full scan on every commit to catch a
+    /// case that cannot happen.
+    fn already_committed(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        text: &str,
+    ) -> Option<LiveTranscriptSegment> {
+        let segments = self.segments.read().expect("segments lock poisoned");
+        segments
+            .iter()
+            .rev()
+            .take(DUPLICATE_FINAL_LOOKBACK_ROWS)
+            .find(|row| row.start_ms == start_ms && row.end_ms == end_ms && &*row.text == text)
+            .cloned()
     }
 
     /// Atomically claim a local rolling context once its end has moved by the

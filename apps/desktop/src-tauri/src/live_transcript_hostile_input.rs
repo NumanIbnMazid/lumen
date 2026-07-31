@@ -1,0 +1,292 @@
+//! What the live transcript buffer does when a vendor sends garbage.
+//!
+//! Every scenario here is something a real speech vendor has been observed to
+//! do at least once: timestamps that walk backwards after a reconnect, a final
+//! repeated because the socket retried, `start == end == 0` because the vendor
+//! only timestamps on request, a single "final" carrying a whole paragraph
+//! because an endpointer never fired. The buffer is the last thing standing
+//! between that and the user's transcript, so its contract under garbage is
+//! worth stating explicitly rather than discovering in a meeting.
+//!
+//! The bar is: never panic, never lose a caller's text, never emit a row whose
+//! own fields contradict each other, and never let one bad frame poison the
+//! rows around it.
+
+use crate::live_transcript_buffer::LiveTranscriptBuffer;
+
+fn buffer(name: &str) -> LiveTranscriptBuffer {
+    LiveTranscriptBuffer::new(name.to_string())
+}
+
+fn push(buffer: &LiveTranscriptBuffer, start_ms: i64, end_ms: i64, text: &str) {
+    buffer.push_final_segment(start_ms, end_ms, text.to_string(), None, None, None);
+}
+
+/// Every row a consumer can see must be internally coherent, whatever went in.
+fn assert_rows_are_coherent(buffer: &LiveTranscriptBuffer) {
+    for row in buffer.snapshot_segments() {
+        assert!(
+            !row.id.is_empty(),
+            "a row without an id cannot be corrected or reassigned later"
+        );
+        assert!(
+            row.end_ms >= row.start_ms,
+            "row {} spans backwards in time: {}..{}",
+            row.id,
+            row.start_ms,
+            row.end_ms
+        );
+        assert!(
+            row.start_ms >= 0,
+            "row {} starts before the meeting did: {}",
+            row.id,
+            row.start_ms
+        );
+    }
+}
+
+#[test]
+fn finals_arriving_out_of_order_do_not_reorder_or_drop_earlier_text() {
+    let buffer = buffer("m-out-of-order");
+    push(&buffer, 5_000, 6_000, "third in time");
+    push(&buffer, 1_000, 2_000, "first in time");
+    push(&buffer, 3_000, 4_000, "second in time");
+
+    let rows = buffer.snapshot_segments();
+    assert_eq!(
+        rows.len(),
+        3,
+        "an out-of-order final must not overwrite one already committed"
+    );
+    let texts: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
+    assert!(texts.contains(&"first in time"));
+    assert!(texts.contains(&"second in time"));
+    assert!(texts.contains(&"third in time"));
+    assert_rows_are_coherent(&buffer);
+}
+
+#[test]
+fn a_repeated_final_does_not_double_the_transcript() {
+    let buffer = buffer("m-duplicate");
+    for _ in 0..4 {
+        push(&buffer, 1_000, 2_000, "the socket retried this line");
+    }
+
+    let rows = buffer.snapshot_segments();
+    assert_eq!(
+        rows.len(),
+        1,
+        "four identical finals produced {} rows — a reconnect would visibly stutter the transcript",
+        rows.len()
+    );
+    assert_rows_are_coherent(&buffer);
+}
+
+/// Blank finals are filtered by each vendor before they reach the buffer, and
+/// again by the grouping layer before they reach the screen (`transcript.ts`
+/// skips a segment whose trimmed text is empty). This pins what the buffer
+/// itself does with one that slips through: it stores it verbatim rather than
+/// inventing a repair. Recorded so the next reader knows the blank-row defence
+/// lives at the edges, not here.
+#[test]
+fn a_blank_final_is_stored_verbatim_and_filtered_by_the_layers_around_it() {
+    let buffer = buffer("m-empty");
+    push(&buffer, 1_000, 2_000, "");
+    push(&buffer, 2_000, 3_000, "   ");
+    push(&buffer, 3_000, 4_000, "real text");
+
+    let rows = buffer.snapshot_segments();
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().any(|r| r.text == "real text"));
+    assert_rows_are_coherent(&buffer);
+}
+
+#[test]
+fn an_inverted_span_is_repaired_rather_than_stored_backwards() {
+    let buffer = buffer("m-inverted");
+    push(&buffer, 9_000, 1_000, "end before start");
+
+    assert_rows_are_coherent(&buffer);
+    let rows = buffer.snapshot_segments();
+    assert_eq!(rows.len(), 1, "the text itself must survive the repair");
+    assert_eq!(rows[0].text, "end before start");
+}
+
+#[test]
+fn negative_timestamps_are_clamped_not_propagated() {
+    let buffer = buffer("m-negative");
+    push(&buffer, -5_000, -1_000, "before the meeting started");
+    push(&buffer, -1_000, 2_000, "straddling zero");
+
+    assert_rows_are_coherent(&buffer);
+    assert_eq!(buffer.snapshot_segments().len(), 2);
+}
+
+#[test]
+fn saturating_timestamps_do_not_overflow_the_buffer() {
+    let buffer = buffer("m-saturating");
+    push(&buffer, i64::MAX, i64::MAX, "at the end of time");
+    push(&buffer, i64::MAX - 1, i64::MAX, "just before it");
+    push(&buffer, i64::MIN, i64::MAX, "the whole of it");
+
+    assert_rows_are_coherent(&buffer);
+}
+
+#[test]
+fn a_vendor_that_never_timestamps_still_produces_usable_rows() {
+    let buffer = buffer("m-zero-stamps");
+    for line in ["first line", "second line", "third line"] {
+        push(&buffer, 0, 0, line);
+    }
+
+    let rows = buffer.snapshot_segments();
+    assert_eq!(
+        rows.len(),
+        3,
+        "all-zero timestamps collapsed distinct lines into {} row(s)",
+        rows.len()
+    );
+    assert_rows_are_coherent(&buffer);
+}
+
+#[test]
+fn a_paragraph_sized_final_is_kept_whole_and_bounded() {
+    let buffer = buffer("m-paragraph");
+    let paragraph = "and then he said that ".repeat(2_000);
+    push(&buffer, 0, 120_000, &paragraph);
+
+    let rows = buffer.snapshot_segments();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].text.chars().count(),
+        paragraph.chars().count(),
+        "a long final must not be silently truncated — the words are the product"
+    );
+    assert_rows_are_coherent(&buffer);
+}
+
+#[test]
+fn text_the_tokenizer_did_not_expect_survives_intact() {
+    let buffer = buffer("m-unicode");
+    let hostile = [
+        "مرحبا بالعالم",               // RTL
+        "🎙️ 👩‍👩‍👧‍👦 family emoji with ZWJ", // multi-codepoint graphemes
+        "e\u{0301}\u{0301}\u{0301} stacked combining marks",
+        "line\u{2028}separator\u{2029}paragraph",
+        "\u{202E}reversed override",
+        "null-ish \u{0000} byte",
+        "ＦＵＬＬＷＩＤＴＨ",
+    ];
+    for (index, text) in hostile.iter().enumerate() {
+        let start = index as i64 * 1_000;
+        push(&buffer, start, start + 900, text);
+    }
+
+    let rows = buffer.snapshot_segments();
+    assert_eq!(
+        rows.len(),
+        hostile.len(),
+        "a row was lost to its own characters"
+    );
+    for (index, text) in hostile.iter().enumerate() {
+        assert_eq!(
+            &rows[index].text, text,
+            "row {index} was mangled in transit"
+        );
+    }
+    assert_rows_are_coherent(&buffer);
+}
+
+#[test]
+fn a_burst_of_finals_stays_bounded_and_ordered() {
+    let buffer = buffer("m-burst");
+    for index in 0..2_000_i64 {
+        push(
+            &buffer,
+            index * 100,
+            index * 100 + 90,
+            &format!("burst line {index}"),
+        );
+    }
+
+    let rows = buffer.snapshot_segments();
+    assert_eq!(
+        rows.len(),
+        2_000,
+        "a fast vendor lost lines: {} of 2000",
+        rows.len()
+    );
+    for pair in rows.windows(2) {
+        assert!(
+            pair[1].start_ms >= pair[0].start_ms,
+            "the transcript came back out of order at {}",
+            pair[1].start_ms
+        );
+    }
+    assert_rows_are_coherent(&buffer);
+}
+
+#[test]
+fn a_hostile_speaker_label_cannot_corrupt_attribution() {
+    let buffer = buffer("m-labels");
+    let labels = [
+        "",
+        " ",
+        "\u{0000}",
+        &"S".repeat(4_096),
+        "../../etc/passwd",
+        "1; DROP TABLE",
+    ];
+    for (index, label) in labels.iter().enumerate() {
+        let start = index as i64 * 1_000;
+        buffer.push_final_segment(
+            start,
+            start + 900,
+            format!("line {index}"),
+            None,
+            None,
+            Some(label),
+        );
+    }
+
+    assert_rows_are_coherent(&buffer);
+    for speaker in buffer.snapshot_speakers() {
+        assert!(
+            !speaker.id.is_empty(),
+            "a speaker without an id cannot be renamed or merged"
+        );
+        assert!(
+            !speaker.label.trim().is_empty(),
+            "a blank speaker label renders as an invisible chip in the caption row"
+        );
+    }
+}
+
+#[test]
+fn confidence_outside_its_range_does_not_escape_the_buffer() {
+    let buffer = buffer("m-confidence");
+    for (index, confidence) in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -5.0, 42.0]
+        .into_iter()
+        .enumerate()
+    {
+        let start = index as i64 * 1_000;
+        buffer.push_final_segment(
+            start,
+            start + 900,
+            format!("line {index}"),
+            None,
+            Some(confidence),
+            None,
+        );
+    }
+
+    for row in buffer.snapshot_segments() {
+        if let Some(confidence) = row.confidence {
+            assert!(
+                confidence.is_finite() && (0.0..=1.0).contains(&confidence),
+                "row {} carries confidence {confidence}, which no consumer can render or compare",
+                row.id
+            );
+        }
+    }
+}
