@@ -14,15 +14,27 @@ export function Home() {
   const { error, dismissError } = useRecordingStable();
 
   return (
-    <div className="flex h-full flex-col overflow-y-auto px-8 pb-14 pt-12">
+    // 32 px of padding on each side is comfortable on a normal window and
+    // punishing on a narrow one: at a 375 px viewport it left 263 px for
+    // content that wanted 366, so the page grew a horizontal scrollbar and
+    // clipped body text mid-word (LUM-0195). Narrow windows are reachable by
+    // dragging the window, and 200% zoom halves the usable width, so this is a
+    // real state rather than a hypothetical one.
+    <div className="flex h-full flex-col overflow-y-auto px-4 pb-14 pt-12 sm:px-8">
       <div className="fade-up mx-auto w-full max-w-5xl space-y-4">
         {error && <ErrorBanner error={error} onDismiss={dismissError} />}
 
         {/* Bento cockpit — an asymmetric grid that puts the one primary action
             in the dominant tile and surrounds it with at-a-glance context. */}
+        {/*
+          `min-w-0` on the grid children is not cosmetic. A grid item defaults to
+          `min-width: auto`, so it refuses to shrink below its content and the
+          whole row overflows instead of wrapping — which is why a 375 px window
+          clipped the greeting mid-word rather than reflowing it (LUM-0195).
+        */}
         <div className="grid gap-4 lg:grid-cols-3">
           {/* Hero tile: greeting + the single primary action. */}
-          <GlassCard strong className="lg:col-span-2">
+          <GlassCard strong className="min-w-0 lg:col-span-2">
             <div className="flex h-full flex-col justify-between gap-9 p-7">
               <div className="flex items-start gap-4">
                 <div
@@ -74,7 +86,7 @@ export function Home() {
           <VoicesLibraryOverviewCard />
 
           {/* Recent sessions — wide supporting tile. */}
-          <div className="lg:col-span-2">
+          <div className="min-w-0 lg:col-span-2">
             <RecentSessions onNavigate={() => navigate('/sessions')} />
           </div>
 
@@ -296,7 +308,17 @@ function RecentSessions({ onNavigate }: { onNavigate: () => void }) {
                         <span className="lumen-tabular-nums">{formatDuration(s.durationMs)}</span>
                       )}
                       {s.durationMs != null && <span className="sr-only">, </span>}
-                      <span>{formatSessionDate(s.createdAt)}</span>
+                      {/*
+                        On a narrow window the metadata cluster refused to give
+                        ground and squeezed the meeting title down to a single
+                        letter — the least important field winning against the
+                        one the user is actually scanning for (LUM-0195). The
+                        date is the first thing worth dropping visually; it stays
+                        in the accessible name so nothing is lost to assistive
+                        technology.
+                      */}
+                      <span className="hidden sm:inline">{formatSessionDate(s.createdAt)}</span>
+                      <span className="sr-only sm:hidden">{formatSessionDate(s.createdAt)}</span>
                     </div>
                   </div>
                 </button>
