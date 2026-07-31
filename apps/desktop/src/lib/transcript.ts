@@ -148,7 +148,24 @@ export interface GroupedSentences {
 }
 
 /** {@link groupIntoSentences}, also reporting where each sentence began. */
-export function groupIntoSentencesWithSpans(segments: TranscriptSegment[]): GroupedSentences {
+/**
+ * @param establishedBreaks segment indices that already started a row on screen.
+ *
+ * A break, once drawn, is sticky (LUM-0202). Without this, words that arrived
+ * before the speaker engine resolved a voice opened their own row — null is not
+ * the previous row's speaker — and were then merged away the moment attribution
+ * assigned them that same speaker, moving text somebody was reading up a line.
+ * Both decisions are individually right; recomputing boundaries from what is
+ * known *now* is what lets something learned late rewrite the past.
+ *
+ * The cost is at most one extra row per unattributed run, because consecutive
+ * unattributed segments already share a row: `opensNewTurn` compares null to
+ * null and finds no change.
+ */
+export function groupIntoSentencesWithSpans(
+  segments: TranscriptSegment[],
+  establishedBreaks?: ReadonlySet<number>
+): GroupedSentences {
   const sentences: Sentence[] = [];
   const firstSegmentIndex: number[] = [];
   let current: Sentence | null = null;
@@ -164,7 +181,7 @@ export function groupIntoSentencesWithSpans(segments: TranscriptSegment[]): Grou
     const startMsSafe = Number.isFinite(startMs) ? startMs : 0;
     const endMsSafe = Number.isFinite(endMs) ? endMs : startMsSafe;
 
-    if (opensNewTurn(current, speakerId, startMsSafe)) {
+    if (establishedBreaks?.has(index) || opensNewTurn(current, speakerId, startMsSafe)) {
       current = {
         id: seg.id,
         speakerId,

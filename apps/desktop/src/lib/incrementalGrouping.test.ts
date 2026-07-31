@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import { EMPTY_GROUPING_CACHE, regroupIncrementally } from './incrementalGrouping.js';
-import { groupIntoSentences } from './transcript.js';
+import { groupIntoSentences, groupIntoSentencesWithSpans } from './transcript.js';
 
 /**
  * LUM-0191 — a heal must not rebuild the whole transcript, and must not change
@@ -53,16 +53,38 @@ describe('incremental grouping (LUM-0191)', () => {
     expect(shape(cache.sentences)).toEqual(shape(groupIntoSentences(healed)));
   });
 
-  it('matches a full regroup when a heal MERGES a row into its neighbour', () => {
-    // The hard case: healing `c` to sp2 with a small gap joins it to `b`, so the
-    // row count drops. A cache that only relabelled would disagree.
+  /**
+   * Contract change, LUM-0202. This test previously required the opposite: a
+   * heal that made `c` match its neighbour had to *merge* the two rows, and the
+   * row count had to drop. That merge is the defect the owner reported from a
+   * live Speechmatics session — words appear under an unknown speaker, then jump
+   * up into the previous line when attribution resolves.
+   *
+   * A row keeps its place and takes the new name. Relabelling in place is now
+   * the required behaviour, not the thing a correct cache had to avoid.
+   */
+  it('relabels a healed row in place instead of merging it into its neighbour', () => {
     const healed = BASE.map((s) =>
       s.id === 'c' ? { ...s, speaker_id: 'sp2', start_ms: 4_100, end_ms: 5_100 } : s
     );
     const cache = regroupIncrementally(primed(), healed);
-    const full = groupIntoSentences(healed);
-    expect(shape(cache.sentences)).toEqual(shape(full));
-    expect(cache.sentences.length).toBeLessThan(BASE.length);
+
+    expect(cache.sentences.length, 'a drawn row was dissolved').toBe(BASE.length);
+    const relabelled = cache.sentences.find((sentence) => sentence.text === 'Third turn.');
+    expect(relabelled?.speakerId, 'the row kept its place but not its new name').toBe('sp2');
+    // Neighbours are untouched: nothing was absorbed in either direction.
+    expect(cache.sentences.map((sentence) => sentence.text)).toEqual(
+      BASE.map((segment) => segment.text)
+    );
+  });
+
+  it('agrees with a full regroup that is given the same drawn breaks', () => {
+    const healed = BASE.map((s) =>
+      s.id === 'c' ? { ...s, speaker_id: 'sp2', start_ms: 4_100, end_ms: 5_100 } : s
+    );
+    const cache = regroupIncrementally(primed(), healed);
+    const full = groupIntoSentencesWithSpans(healed, new Set(cache.firstSegmentIndex));
+    expect(shape(cache.sentences)).toEqual(shape(full.sentences));
   });
 
   it('keeps the object identity of every sentence before the change', () => {
