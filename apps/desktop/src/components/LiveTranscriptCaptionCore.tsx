@@ -182,6 +182,10 @@ export const LiveTranscriptCaptionCore = memo(function LiveTranscriptCaptionCore
       meetingId={meetingId}
       isActive={isActive}
       finalSentences={finalSentences}
+      // This pane does not fold and does not re-sort, so the list it renders
+      // and the list the commit path judges against are the same one. Stated
+      // rather than defaulted (LUM-0191).
+      commitBoundarySentences={finalSentences}
       scrollRef={scrollRef}
       atBottomRef={atBottomRef}
       isLiveTailFollowMode={isLiveTailFollowMode}

@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import type { Speaker } from '../hooks/useSpeakers.js';
+import { type Speaker, buildSpeakerNameMap } from '../hooks/useSpeakers.js';
 import {
   UNKNOWN_SPEAKER_LABEL,
+  isProvisionalRowSpeaker,
   isUnknownSpeakerLabel,
   speakerCaptionName,
   speakerChipLabel,
@@ -183,5 +184,41 @@ describe('isUnknownSpeakerLabel (LUM-0134 coalescing guard)', () => {
       isUnknownSpeakerLabel(speakerCaptionName('sp-1', new Map([['sp-1', 'Rashid']]), []))
     ).toBe(false);
     expect(isUnknownSpeakerLabel(UNKNOWN_SPEAKER_LABEL.toLowerCase())).toBe(false);
+  });
+});
+
+describe('isProvisionalRowSpeaker — the one fold rule (LUM-0191)', () => {
+  // Two surfaces folded the same transcript with two predicates: a label test
+  // in the live layer and an id test (`speakerId == null ||
+  // provisionalSpeakerIds.has(id)`) in the session pane. These are the two
+  // rows where the answers differ, which is why there is now one rule.
+  const resolve = (speakerMap: Map<string, string>, order: string[]) => (id: string | null) =>
+    speakerCaptionName(id, speakerMap, order);
+
+  it('folds an acoustic hypothesis the speaker projection has never heard of', () => {
+    // Not null, and not in the provisional id set either — the id test said
+    // "identified" while the row on screen read `Unknown speaker`.
+    expect(isProvisionalRowSpeaker('acoustic-only', resolve(new Map(), ['sp-1']))).toBe(true);
+  });
+
+  it('a provisional cluster cannot carry a name, which is what keeps the two folds equal', () => {
+    // Both surfaces fold with this rule but invalidate on different signals:
+    // the session pane on `speakerMap` (which contains provisional clusters),
+    // the live layer on a revision built from the promoted speakers only. They
+    // agree only because `buildSpeakerNameMap` resolves every provisional
+    // cluster to the sentinel BEFORE it reads the name, so no provisional-only
+    // change can flip the predicate. If this test ever fails, the fix is not
+    // here — it is that the two folds must invalidate on the same signal, or
+    // the row counts will index a longer list than the one on screen.
+    const map = buildSpeakerNameMap([
+      speaker({ id: 'sp-prov', name: 'Ada Lovelace', match_source: 'provisional' }),
+    ]);
+    expect(map.get('sp-prov')).toBe(UNKNOWN_SPEAKER_LABEL);
+    expect(isProvisionalRowSpeaker('sp-prov', resolve(map, []))).toBe(true);
+  });
+
+  it('folds an unattributed row and keeps a numbered one', () => {
+    expect(isProvisionalRowSpeaker(null, resolve(new Map(), ['sp-1']))).toBe(true);
+    expect(isProvisionalRowSpeaker('sp-1', resolve(new Map(), ['sp-1']))).toBe(false);
   });
 });

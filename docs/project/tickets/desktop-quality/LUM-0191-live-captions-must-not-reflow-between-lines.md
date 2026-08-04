@@ -82,7 +82,9 @@ produce that number before it changes any vendor knob.
 
 - Changing which words the provider returns, or their accuracy.
 - Speaker naming quality and the "Unknown speaker" rate — that is LUM-0192.
-- Post-meeting transcript rendering and playback highlighting.
+- Post-meeting transcript rendering and playback highlighting. **Qualified 2026-08-05:** unifying
+  the provisional-fold rule did change which rows fold on the post-meeting pane. The change is
+  bounded and named in the notes below; it is recorded rather than claimed to be zero.
 - Any change to the stop/flush/finalize path.
 
 ## Scope
@@ -438,4 +440,62 @@ None.
 
   Lane: unit tests only. Neither reviewer operated a surface, so this entry claims no live-surface
   evidence.
+
+- 2026-08-05 — **The tracked next unit is done: one fold rule, one fold site.**
+
+  The trailing-provisional fold ran on two surfaces with two different predicates over the same
+  transcript — `speakerId == null || provisionalSpeakerIds.has(id)` in `LiveTranscript`, and
+  `isUnknownSpeakerLabel(speakerName(id))` in `LiveTranscriptPartialLayer` — and
+  `commitBoundarySentences` was optional with a fallback that reads exactly like correct wiring
+  until a user watches their words jump.
+
+  - `isProvisionalRowSpeaker` in `apps/desktop/src/lib/speakerDisplay.ts` is now the single rule,
+    keyed on the **resolved label**, and both surfaces call it. The two predicates genuinely
+    disagreed, in one direction: a transcript-only acoustic hypothesis is absent from the speaker
+    projection, so it is neither null nor provisional *by id*, while still rendering as
+    `Unknown speaker`. The id test left those on screen as permanent unknown rows.
+  - `LiveTranscript` no longer folds before handing the list down. It passes the raw grouped
+    finals, so **the layer is the only place the live lane folds.** Its own `visibleFinalSentences`
+    remains for the post-meeting/playback list and for the live row counts, computed with the same
+    rule through the same resolver, so the counts and the rendered rows cannot disagree. The memo
+    had to move below `order`: the label a row resolves to depends on the numbering.
+  - `commitBoundarySentences` is **required**; `LiveTranscriptCaptionCore` states it explicitly.
+
+  **A second guard, because the first one was not enough.** The component test renders the layer
+  with props the test writes, so it cannot see which list a *pane* chooses — and that choice is the
+  whole of both prior regressions here. No test renders `LiveTranscript` at all
+  (`HomeLiveCaptions.test.tsx` mocks it away), so reverting the one line that feeds the layer left
+  the suite green. A source lock now asserts that neither list a pane passes is a coalesced view;
+  it was **executed red** against that exact reverted line. The behavioural test was separately
+  executed red (1 prefix row against 0) with the boundary taken from the folded row.
+
+  **Behaviour that changes, on the post-meeting pane — a non-goal above, so it is named here.**
+  Nothing that folded before stops folding. Exactly one class newly folds: a row whose speaker id
+  is absent from the speaker projection entirely. Such a row can never be named or numbered — any
+  promoted speaker is in the numbering order — so **no row carrying a real, named or numbered
+  speaker can be relabelled or merged by this change.** What does change is that on the Echo tab
+  after recording, an unattributed hole of that kind, between two rows of the same confirmed
+  speaker and within the existing adjacency and duration bounds, now takes the neighbour's speaker
+  or is absorbed into the row above. The knock-on is that the line-level correction menu then
+  reports the *neighbour* as the current speaker, and in the merge branch a correction targets a
+  row spanning three utterances. Both hazards already existed for null and provisional rows; this
+  widens the input class rather than creating them.
+
+  **An assertion of mine that an independent reviewer falsified, kept here because it was in the
+  code as documentation.** The first version of the rule claimed the id test also wrongly folded
+  "a provisional cluster the voice library has already named". It cannot: `buildSpeakerNameMap`
+  resolves every provisional cluster to the shared sentinel *before* it reads the speaker's name,
+  so a provisional id never carries an identity. The claim and the test case asserting it are gone.
+  In their place is a test that pins the property the design actually rests on — the two surfaces
+  invalidate their folds on different signals (the pane on `speakerMap`, which includes provisional
+  clusters; the layer on a revision built from promoted speakers only) and agree **only** because
+  no provisional-only change can flip the predicate. The day that stops being true, that test fires
+  and points at the desynchronisation instead of a user seeing a stale row count.
+
+  Reviewer verdict: **GOOD WITH RISKS**, five findings, all acted on. Full report in the run's
+  `findings/reviewer-fold-unification.md`. It also enumerated every pane and confirmed the change
+  is inert on none of the five live surfaces — the question that sank the previous two rounds.
+
+  Lane: unit tests only. The reviewer did not operate a surface either, so this entry claims no
+  live-surface evidence.
 
