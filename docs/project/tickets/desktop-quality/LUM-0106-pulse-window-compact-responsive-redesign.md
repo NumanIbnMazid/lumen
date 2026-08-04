@@ -61,6 +61,8 @@ None.
 ## Acceptance criteria
 
 - [x] Pulse opens at a compact 380×140 logical pixels (including macOS title-bar safety).
+      **Superseded 2026-08-05 by LUM-0196:** Captions now ship expanded, so the first paint is
+      380×500 to match. 140 remains the minimum height and the collapsed size.
 - [x] Mute, pause/resume, stop/close, and minimize remain visible at the minimum supported width/height.
 - [x] Opening details or captions does not reset a manually resized width.
 - [x] Details and captions can be independently revealed and hidden with accessible state.

@@ -641,9 +641,14 @@ pub(crate) fn build_pulse_window(
     };
     tauri::WebviewWindowBuilder::new(app, "pulse", tauri::WebviewUrl::App(url.into()))
         .title("Lumen Recording")
-        // Match Pulse's default compact HUD so the preloaded first paint never
-        // flashes the old settings-heavy 440×350 card.
-        .inner_size(380.0, 140.0)
+        // Match Pulse's own default disclosure so the preloaded first paint
+        // never flashes a wrong-sized card. Captions ship expanded
+        // (LUM-0196), so that is `COMPACT_WITH_TRANSCRIPT_H` in `Pulse.tsx` —
+        // compact chrome plus the transcript panel. When this and the
+        // frontend default disagree the window visibly jumps on open, which is
+        // what the 140 px compact height did once Captions stopped opening
+        // collapsed.
+        .inner_size(380.0, 500.0)
         .min_inner_size(320.0, 140.0)
         .background_color(hwnd_background(&settings.theme))
         .devtools(false)
