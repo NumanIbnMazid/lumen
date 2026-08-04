@@ -150,16 +150,37 @@ export function coalesceTrailingProvisionalTurn(
       continue;
     }
 
-    const runText = run.reduce((text, row) => joinTurnText(text, row.text), '');
     if (previousIsNear && nextIsNear && previous?.speakerId === next?.speakerId && next) {
-      output[output.length - 1] = {
-        ...previous,
-        endMs: Math.max(previous.endMs, next.endMs),
-        text: joinTurnText(joinTurnText(previous.text, runText), next.text),
-        isComplete: next.isComplete,
-      };
+      // Whether to merge or relabel turns on one thing: did the row above
+      // finish a sentence?
+      //
+      // If it did not, the unresolved words are the middle of an utterance that
+      // got split, and the pieces do not stand alone — a row reading ". Uh" and
+      // the next starting with a comma. Merging repairs that.
+      //
+      // If it did, the run is a readable line of its own, and merging *moves*
+      // it: three rows became one, and the reader watched the words they were
+      // part-way through jump up the moment the next turn landed. That is the
+      // reported defect (LUM-0202), and it is the common case, because the row
+      // above has usually just ended on punctuation.
+      //
+      // Either way the hole is resolved, so it never sits on screen as a
+      // permanent unknown row (LUM-0134).
+      const runText = run.reduce((text, row) => joinTurnText(text, row.text), '');
+      if (!previous.isComplete) {
+        output[output.length - 1] = {
+          ...previous,
+          endMs: Math.max(previous.endMs, next.endMs),
+          text: joinTurnText(joinTurnText(previous.text, runText), next.text),
+          isComplete: next.isComplete,
+        };
+        changed = true;
+        index = runEnd + 1;
+        continue;
+      }
+      output.push(...run.map((row) => ({ ...row, speakerId: previous.speakerId })));
       changed = true;
-      index = runEnd + 1;
+      index = runEnd;
       continue;
     }
 

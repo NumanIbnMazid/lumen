@@ -407,6 +407,11 @@ describe('resolveLiveTurnViewState', () => {
       startMs: 0,
       endMs: 6_000,
       text: 'Board. And we do not have many items',
+      // Production derives this from the text, and "many items" has no terminal
+      // punctuation. It matters here: an unfinished row means the unresolved
+      // words continue it, which is what makes merging the repair rather than a
+      // relocation (LUM-0202).
+      isComplete: false,
     });
     const unresolved = S({
       id: 'unresolved',
