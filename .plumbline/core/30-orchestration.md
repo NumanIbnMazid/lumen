@@ -38,6 +38,14 @@ genuinely do not touch, and prefer it over sequential only then. Router is what
 the hand-off table in `agents/orchestrator.md` describes: classification, not
 decomposition — use it when the work belongs whole to one role.
 
+Two commands make this mechanical rather than remembered. `plumb plan add`
+declares what a unit owns and prints which existing units it collides with;
+`plumb plan` shows the resulting waves and how many workers each one justifies.
+Then `plumb claim <unit>` takes the files at the moment work starts, and
+**refuses an overlap with a live claim** — naming the holder, so the answer is
+"land that unit first" rather than "good luck". Claims expire, so a crashed
+worker cannot hold the tree.
+
 Parallel needs **both** of these, not either:
 
 1. the units touch **disjoint file sets, declared in the plan** before any
@@ -54,6 +62,14 @@ journal that records what happened. Systems that talk more than they write are
 the ones that surprise you.
 
 ## Loop safety (T2) — all five, every time
+
+`plumb loop -- <command>` supplies all five by construction, which matters
+because anyone implementing them by hand gets four: the one people skip is the
+circuit breaker, and it is the one that stops a bad night costing a fortune.
+`autonomy.persistence` chooses how hard it pushes — `cautious` stops at the
+first red gate or A1, `steady` works through a bounded number of failures,
+`relentless` continues through anything recoverable. No level removes a ceiling:
+what persistence changes is what counts as recoverable.
 
 1. **Completion promise.** A fixed string the agent emits only when the backlog
    is genuinely finished. Exit after at least two consecutive promises: one
@@ -81,6 +97,12 @@ the ones that surprise you.
 
 A worktree is a fresh checkout, not a fresh machine, and the difference is where
 parallel runs actually break:
+
+`plumb worktree new <unit>` handles all of this: it creates the worktree for a
+planned unit, copies the untracked files you declare, varies every fixed-number
+resource so two units cannot collide, runs the project's setup command, and
+reports a failed setup rather than leaving it to look like a code fault.
+`plumb check` reports a stash while worktrees are live. The detail behind each:
 
 - **A worktree is not ready to work in.** Dependencies, caches, build output, and
   local databases are not shared with the main checkout, so a unit that skips
@@ -163,6 +185,14 @@ Rules that keep it honest:
 - **Review independence is structural.** The reviewer must not be the author.
   Self-review is not review.
 
+`plumb orchestration` checks the shape a run actually had against the four rules
+above, from the event log: more than one agent acting as orchestrator, a worker
+spawned by a worker, a unit reviewed by whoever wrote it, and a handoff that
+left no finding behind. It reports and never refuses — these are shapes, a flat
+team is a legitimate exception, and a check that blocks work gets silenced
+within a week. Findings also appear in `plumb doctor`, because an unread audit
+is not an audit.
+
 ## Delegating well
 
 A delegate loads this project's rule surface the same way a fresh session does —
@@ -210,8 +240,13 @@ Three legal triggers, and no others:
 that you did. A half-finished unit handed to a different role or model is how
 work gets silently redone — the new worker cannot tell which half it inherited.
 
-Record every rotation where the work is tracked: what rotated, from what to
-what, which trigger fired. A tier escalation also gets a line in `budget.jsonl`,
+Record every rotation with `plumb rotate --kind role|skill|model --to <x>
+--trigger <phase|repeated-failure|gate-failure>`. The trigger list is closed on
+purpose: "it felt stuck" is how a run ends up on the strongest model for
+everything. Rotating a unit that is in flight is refused unless you say
+`--abandon` out loud, and `plumb rotate audit` reports the escalation that was
+never followed by a passing gate — the one worth learning from, because it cost
+more and bought nothing. A tier escalation also gets a line in `budget.jsonl`,
 because an unexplained escalation is how a budget disappears without anyone
 being able to say when.
 
