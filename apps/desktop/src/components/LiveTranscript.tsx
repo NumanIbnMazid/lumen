@@ -1187,6 +1187,17 @@ export function LiveTranscript({
               meetingId={meetingId}
               isActive={isActive}
               finalSentences={visibleFinalSentences}
+              // This pane folds provisional runs before handing the list down,
+              // so the layer cannot see the raw trailing final the commit path
+              // will judge against. Give it explicitly (LUM-0191).
+              //
+              // `baseFinalSentences`, not `finalSentences`: the latter is a
+              // conditionally re-sorted copy, and the grouper this must agree
+              // with appends to the *ingest*-last row. Under a live deep link
+              // the sorted copy's last element is a different utterance
+              // entirely, so the boundary would name a row the final never
+              // touches.
+              commitBoundarySentences={baseFinalSentences}
               scrollRef={scrollRef}
               atBottomRef={atBottomRef}
               isLiveTailFollowMode={isLiveTailFollowMode}

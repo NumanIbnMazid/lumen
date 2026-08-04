@@ -5,7 +5,7 @@
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-31
-**Updated:** 2026-07-31
+**Updated:** 2026-08-05
 **Issue:** #252
 **Landed:**
 **Related:** LUM-0134 (voice tags on unnamed live speakers), LUM-0164 (live-transcript
@@ -367,4 +367,75 @@ None.
   Soniox reported `request_timeout` and a null completion time on every probe leg. The desktop stop
   path is covered separately by the stop-wedge tests, which pass, so this reads as probe-side and is
   recorded rather than chased.
+
+- 2026-08-05 — **Correction to the entry above: the 360-character long-turn split was reverted**
+  (`b04f21e`), so the case it declared closed is open again. An independent reviewer found the
+  split shipping data loss: one 550-character final plus one appended final produced row ids
+  `[L, L#0, L#1, L, L#0, L#1, L#2, N]` — duplicate React keys and ~500 duplicated characters,
+  permanently. The per-piece loop pushed the same segment index once per piece and broke the
+  strictly-increasing `firstSegmentIndex` invariant the incremental resume point depends on.
+
+  The test that certified both paths agreed was green throughout. It passed `[]` as the finals
+  list, which is the one input where the live tail delegates instead of reaching the split — a
+  green suite proving only what its input exercises. `splitOverlongTurnText` and its unit tests
+  remain in the tree with no caller; the rule is sound and the caller was not.
+
+- 2026-08-05 — **The last open reflow case is closed: the coalesce pre-pass and the grouper judged
+  different rows.** The live panes render `coalesceTrailingProvisionalTurn`'s output, whose merge
+  branch folds an unattributed hole *and the turn after it* into the row above.
+  `resolveLiveTurnViewState` then evaluated `opensNewTurn` against that merged row while the commit
+  path evaluated the raw trailing final. The merged text clears `LIVE_TURN_MAX_CHARS` (200 since
+  LUM-0203) when the raw final does not, so the in-flight words drew their own row and jumped up a
+  line the moment the final landed.
+
+  Fix: `resolveLiveTurnViewState` takes an optional `commitBoundary` row and makes the *decision*
+  against it while still *rendering* the visible coalesced row.
+  `apps/desktop/src/lib/transcriptTailView.coalesceBoundary.test.ts` was executed **red without the
+  fix** (live row index 1 against committed row index 0) and green with it.
+
+  **Two independent reviewers ran; neither was the author, and both found real defects.**
+
+  *Reviewer 1 — DEFECTIVE.* The fix was **inert on the two panes it was written for**.
+  `LiveTranscript.tsx:1189` passes `visibleFinalSentences` — already coalesced — as the layer's
+  `finalSentences`, so the "raw" boundary the layer derived was the merged row again and
+  `commitBoundary ?? last` resolved to exactly what it was meant to replace. It bit only on
+  `TranscriptOverlay` and `PulseTranscriptPanel`, which pass raw finals. The author's tests were
+  green throughout. Repaired: `LiveTranscriptPartialLayer` now takes an explicit
+  `commitBoundarySentences` prop and `LiveTranscript` passes its raw list; `appendedTailRow`
+  receives the boundary row rather than re-deriving the coalesced one, and the crossed-in-transit
+  guard reads it too.
+
+  *Reviewer 2 — GOOD WITH RISKS.* It enumerated all five live panes and confirmed there is no
+  second inert pane. Four findings fixed here:
+  - the boundary list was `finalSentences`, a **conditionally re-sorted copy**, while the grouper
+    appends to the *ingest*-last row — reachable live via a deep link, and this ticket's own defect
+    by the back door. It is now `baseFinalSentences`, the grouper's own output. The load-bearing
+    invariant (boundary-last and render-last must be the same utterance; the coalesce preserves it,
+    a re-sort does not) is written down at the prop.
+  - the two `endMs` guards changed source with nothing covering them. A new test with
+    `previous.endMs 9000 > next.endMs 6000` pins them, and it showed the reviewer's prediction was
+    understated: judged against the merged row the words are not duplicated but **dropped
+    entirely** (`kind: 'none'`).
+  - an unreachable null branch in `appendedTailRow`, removed.
+  - the test header oversold test 3 as a regression guard; it collapses onto the 2-argument form
+    when the fix is removed. Test 2 is the real guard and was executed red.
+
+  **Tracked, deliberately not done — this is the next unit on this ticket.** The same fold still
+  runs twice with **different predicates** (`speakerId == null || provisionalSpeakerIds.has(...)`
+  in the layer against `isUnknownSpeakerLabel(speakerName(...))` in the pane), and both the
+  parameter and the prop are optional with the *wrong* default — the shape of the trap that sprang
+  twice in this ticket. Unifying them changes which runs fold on the session pane, so it is a unit
+  of its own rather than a tail-end edit.
+
+  **Residual risk, accepted and recorded rather than silently fixed.** Under a live deep link with
+  out-of-order finals the *render* list is still the sorted copy, so the row drawn into can differ
+  from the row decided for. That is pre-existing (sorted display against an ingest-order grouper)
+  and closing it changes deep-link behaviour during a recording — a product decision.
+
+  **Found in passing, pre-existing and unticketed:** `TranscriptOverlay.tsx:49-52` computes its
+  "N lines" header from raw finals with no coalesce while the body renders the coalesced list. The
+  number and the rows it labels have never agreed.
+
+  Lane: unit tests only. Neither reviewer operated a surface, so this entry claims no live-surface
+  evidence.
 
