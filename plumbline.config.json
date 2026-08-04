@@ -7,9 +7,14 @@
     "maxCostUsd": 10000,
     "maxHours": 10000,
     "maxIterations": 500,
-    "windDownPct": 500
+    "windDownPct": 85
   },
-  "gates": [],
+  "gates": [
+    {
+      "name": "verify",
+      "command": ["pnpm", "verify"]
+    }
+  ],
   "autonomy": {
     "maxDays": 3,
     "maxConsecutiveFailures": 5,
@@ -24,5 +29,10 @@
   "tracker": "github",
   "dashboard": {
     "port": 7317
+  },
+  "models": {
+    "cheap": "claude-haiku-4-5-20251001",
+    "standard": "claude-sonnet-5",
+    "strong": "claude-opus-5"
   }
 }
