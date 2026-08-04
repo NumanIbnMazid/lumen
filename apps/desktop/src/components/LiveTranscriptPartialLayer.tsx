@@ -11,6 +11,7 @@ import { useTranscriptPartial } from '../hooks/useTranscript.js';
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import { followLiveTail } from '../lib/liveTranscriptScroll.js';
 import { isUnknownSpeakerLabel } from '../lib/speakerDisplay.js';
+import type { Sentence } from '../lib/transcript.js';
 import {
   type TailViewState,
   coalesceTrailingProvisionalTurn,
@@ -61,6 +62,27 @@ export interface LiveTranscriptPartialLayerProps extends LiveTranscriptLiveBodyP
   anchorOnlyScroll?: boolean;
   /** Bumps tail speaker chrome when assigned names change (stable-speaker Pulse path). */
   tailSpeakerRevision?: string | undefined;
+  /**
+   * The finals as the COMMIT path sees them, when `finalSentences` has already
+   * been through `coalesceTrailingProvisionalTurn` before it arrived (LUM-0191).
+   *
+   * `LiveTranscript` folds provisional runs itself and hands the folded list
+   * down, so the layer cannot recover the raw trailing final on its own — its
+   * own fold is then a no-op and the boundary row it would derive is the merged
+   * one. Deriving the turn boundary from a merged row is the whole defect, so
+   * the pane that folds early must say what it folded from. Panes that pass raw
+   * finals (`LiveTranscriptCaptionCore` → overlay, Pulse) omit this.
+   */
+  //
+  // **Invariant, load-bearing and easy to break:** the last element of this
+  // list and the last element of `finalSentences` must be the *same utterance*.
+  // The lane decision is taken against this list while the row is rendered into
+  // `finalSentences`, so if they name different utterances the tail is decided
+  // for one row and drawn into another. The trailing coalesce preserves it — a
+  // merge consumes `previous + run + next`, so the merged row's tail is still
+  // the last raw utterance, and a relabel does not move rows. **A re-sort does
+  // not.** Pass the grouper's own output, never a reordered copy of it.
+  commitBoundarySentences?: Sentence[];
   suppressScrollHandlerUntilRef: RefObject<number>;
 }
 
@@ -78,6 +100,7 @@ export const LiveTranscriptPartialLayer = memo(function LiveTranscriptPartialLay
   isLiveTailFollowMode,
   anchorOnlyScroll = false,
   tailSpeakerRevision,
+  commitBoundarySentences,
   suppressScrollHandlerUntilRef,
   shouldVirtualize,
   virtualWindow,
@@ -102,12 +125,20 @@ export const LiveTranscriptPartialLayer = memo(function LiveTranscriptPartialLay
       isUnknownSpeakerLabel(speakerName(speakerId))
     );
   }, [finalSentences, speakerName, tailSpeakerRevision]);
+  // The turn-boundary decision is made against the RAW trailing final, not the
+  // coalesced row above (LUM-0191). Coalescing can fold an unattributed hole and
+  // the turn after it into one long row; the commit path never sees that fold,
+  // so judging against it makes the live tail open a row that the final then
+  // takes away. Rendering still uses the coalesced list — that is what the
+  // reader sees.
+  const commitBoundarySource = commitBoundarySentences ?? finalSentences;
+  const commitBoundary = commitBoundarySource[commitBoundarySource.length - 1] ?? null;
   const tail = useMemo(
     () =>
       isActive
-        ? resolveLiveTurnViewState(displayFinalSentences, partialSegment)
+        ? resolveLiveTurnViewState(displayFinalSentences, partialSegment, commitBoundary)
         : resolveTailViewState(displayFinalSentences, partialSegment),
-    [displayFinalSentences, partialSegment, isActive]
+    [displayFinalSentences, partialSegment, isActive, commitBoundary]
   );
   // `prefixCount` is derived directly from `tail.kind`. The previous
   // implementation re-ran `mergePartialIntoSentences` (O(N) array spread)

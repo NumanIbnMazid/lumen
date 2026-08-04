@@ -1,6 +1,6 @@
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import type { Sentence } from './transcript.js';
-import { SENTENCE_END, opensNewTurn } from './transcriptTurns.js';
+import { SENTENCE_END, type TurnBoundaryRow, opensNewTurn } from './transcriptTurns.js';
 
 export type TailViewState =
   | { kind: 'none' }
@@ -304,10 +304,21 @@ function activeTurnOnly(last: Sentence): TailViewState {
  * inherits the active turn's speaker for the lane decision, so unattributed
  * in-flight words stay where they are instead of opening a row that the final
  * would then take away.
+ *
+ * `commitBoundary` is the row the **commit** path will judge this speech
+ * against, when that is not the row on screen. The live panes render
+ * `coalesceTrailingProvisionalTurn`'s output, which can fold an unattributed
+ * hole and the turn after it into the row above; grouping runs on the raw
+ * finals and never sees that fold. Judging the boundary against the merged row
+ * reintroduced exactly the reflow this module exists to remove, because the
+ * merged text clears `LIVE_TURN_MAX_CHARS` (see `transcriptTurns.ts`) while the
+ * raw final it will be appended to does not. Pass the raw trailing final and
+ * the two sides agree again; rendering still uses the row the reader can see.
  */
 export function resolveLiveTurnViewState(
   finalSentences: Sentence[],
-  partial: TranscriptSegment | null
+  partial: TranscriptSegment | null,
+  commitBoundary?: TurnBoundaryRow | null
 ): TailViewState {
   const last = finalSentences[finalSentences.length - 1];
   if (!last) return resolveTailViewState(finalSentences, partial);
@@ -354,19 +365,23 @@ export function resolveLiveTurnViewState(
   // words inside a sentence that already ended — and the commit path, which
   // reads the segment's own speaker, then drops them to a row of their own.
   // A finished turn takes no more untimed guesses (LUM-0191).
+  const boundary = commitBoundary ?? last;
   const hasTiming = startMs > 0;
-  const inheritsActiveTurn = !hasTiming && !last.isComplete;
-  const laneSpeakerId = inheritsActiveTurn ? last.speakerId : explicitSpeaker;
-  const laneStartMs = hasTiming ? startMs : last.endMs;
+  const inheritsActiveTurn = !hasTiming && !boundary.isComplete;
+  const laneSpeakerId = inheritsActiveTurn ? boundary.speakerId : explicitSpeaker;
+  const laneStartMs = hasTiming ? startMs : boundary.endMs;
 
-  if (opensNewTurn(last, laneSpeakerId, laneStartMs)) {
-    return appendedTailRow(finalSentences, partial, laneSpeakerId, startMs, endMs);
+  if (opensNewTurn(boundary, laneSpeakerId, laneStartMs)) {
+    return appendedTailRow(boundary, partial, laneSpeakerId, startMs, endMs);
   }
 
   // Final and partial events can cross in transit. Once the committed turn
   // covers the partial's entire time range, rendering that old hypothesis
-  // again would briefly duplicate the final word.
-  if (endMs > 0 && last.endMs > 0 && endMs <= last.endMs) {
+  // again would briefly duplicate the final word. Judged against `boundary`
+  // for the same reason the lane is: a merged row carries
+  // `max(previous.endMs, next.endMs)`, so out-of-order finals could make it
+  // claim audio the committed turn never covered and swallow live words.
+  if (endMs > 0 && boundary.endMs > 0 && endMs <= boundary.endMs) {
     return activeTurnOnly(last);
   }
 
@@ -391,15 +406,19 @@ export function resolveLiveTurnViewState(
  * row, so nothing above moves and the final that follows lands in the same
  * place. The stale-echo guard stays: a hypothesis that only covers audio the
  * current speaker has already committed is a duplicate, not new speech.
+ *
+ * `last` is the **commit boundary** row, not necessarily the row on screen —
+ * the two differ once a caller renders a coalesced list. The echo guard has to
+ * use the same row the lane decision used, or it can refuse words on the
+ * strength of an `endMs` that only the merged row has.
  */
 function appendedTailRow(
-  finalSentences: Sentence[],
+  last: TurnBoundaryRow,
   partial: TranscriptSegment,
   speakerId: string | null,
   startMs: number,
   endMs: number
 ): TailViewState {
-  const last = finalSentences[finalSentences.length - 1];
   const text = partial.text.trim();
   if (!text) return { kind: 'none' };
   // A hypothesis that starts inside audio a *finished* row already committed is
@@ -411,7 +430,7 @@ function appendedTailRow(
   // The completeness test is what separates that from a real interruption. If
   // the last row is still mid-utterance, someone talking over it is exactly
   // what an overlapping partial means, and it belongs on its own row.
-  const overlapsCommittedAudio = startMs > 0 && !!last && last.endMs > 0 && startMs < last.endMs;
+  const overlapsCommittedAudio = startMs > 0 && last.endMs > 0 && startMs < last.endMs;
   if (overlapsCommittedAudio && (last.isComplete || speakerId === last.speakerId)) {
     return { kind: 'none' };
   }
