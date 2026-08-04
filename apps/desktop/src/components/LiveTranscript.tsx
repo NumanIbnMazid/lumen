@@ -13,8 +13,12 @@ import { useSettings } from '../hooks/useSettings.js';
 import { useSpeakers } from '../hooks/useSpeakers.js';
 import { useStickySpeakerNumbering } from '../hooks/useStickySpeakerNumbering.js';
 import { useTranscriptFinals, useTranscriptPartial } from '../hooks/useTranscript.js';
-import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import { useVoiceTagResolver, voiceTagBudgetForSurface } from '../hooks/useVoiceTags.js';
+import {
+  EMPTY_GROUPING_CACHE,
+  type GroupingCache,
+  regroupIncrementally,
+} from '../lib/incrementalGrouping.js';
 import { liveTranscriptStatusLabel } from '../lib/liveTranscriptAnnouncer.js';
 import {
   SMOOTH_JUMP_SUPPRESS_MS,
@@ -32,8 +36,6 @@ import { speakerCaptionName, speakerNumberingOrder } from '../lib/speakerDisplay
 import { useStableSpeakerChromeResolvers } from '../lib/stableSpeakerChrome.js';
 import {
   type Sentence,
-  appendSegmentsToSentences,
-  groupIntoSentences,
   sentenceIndexAtPlayhead,
   sentenceIndexAtRecapJump,
   speakerColor,
@@ -298,45 +300,26 @@ export function LiveTranscript({
     return () => window.clearTimeout(t);
   }, [activeMs, inFilePlaybackSync]);
 
-  // Hot path: `groupIntoSentences` is O(N) over the *full* transcript. With
-  // ~1 final/sec during recording, recomputing on every final landed cost
-  // O(N²) work over the lifetime of a long meeting and the user perceived
-  // it as captions getting slower over time.
+  // Hot path: grouping is O(N) over the *full* transcript. With ~1 final/sec
+  // during recording, recomputing on every final cost O(N²) over the lifetime
+  // of a long meeting and the user perceived it as captions getting slower.
   //
-  // Incremental strategy:
-  //   - keep a ref to the last (`finalSegments`, sentences) pair we computed
-  //   - when `finalSegments` is a pure append onto the prior reference
-  //     (the dominant case — the `transcript-segment` listener appends in
-  //     `useTranscript`), only group the appended tail via
-  //     `appendSegmentsToSentences`, keeping the prefix sentences referentially
-  //     stable
-  //   - fall back to the full O(N) `groupIntoSentences` only when the array
-  //     is shorter than before or differs in the middle (in-place delta
-  //     patches from `mergeTranscriptDelta`, fresh snapshots, or meeting
-  //     swaps)
-  const incrementalCacheRef = useRef<{
-    segments: TranscriptSegment[];
-    sentences: Sentence[];
-  }>({ segments: [], sentences: [] });
+  // This used to be a second, bespoke incremental cache living here: append the
+  // tail when it could, full regroup when it could not. That is why the sticky
+  // row breaks of LUM-0202 never reached the screen — they were implemented in
+  // `regroupIncrementally`, and the captions did not use it. A speaker-heal
+  // patches a segment in place, the array differs in the middle, the bespoke
+  // cache fell back to a full regroup with no memory of which rows were already
+  // drawn, and the healed row was merged into the one above it. That is the
+  // reported jump: words appear under an unknown speaker and then move up.
+  //
+  // One grouper now, the tested one. It also resumes from the last sentence
+  // boundary rather than rebuilding everything when a heal lands mid-array.
+  const incrementalCacheRef = useRef<GroupingCache>(EMPTY_GROUPING_CACHE);
   const baseFinalSentences = useMemo<Sentence[]>(() => {
-    const cache = incrementalCacheRef.current;
-    if (cache.segments === finalSegments) return cache.sentences;
-    const prev = cache.segments;
-    let common = 0;
-    const minLen = Math.min(prev.length, finalSegments.length);
-    while (common < minLen && prev[common] === finalSegments[common]) common++;
-    let sentences: Sentence[];
-    if (common === prev.length && finalSegments.length >= prev.length) {
-      const newTail = finalSegments.slice(common);
-      sentences =
-        newTail.length === 0
-          ? cache.sentences
-          : appendSegmentsToSentences(cache.sentences, newTail);
-    } else {
-      sentences = groupIntoSentences(finalSegments);
-    }
-    incrementalCacheRef.current = { segments: finalSegments, sentences };
-    return sentences;
+    const next = regroupIncrementally(incrementalCacheRef.current, finalSegments);
+    incrementalCacheRef.current = next;
+    return next.sentences;
   }, [finalSegments]);
 
   const finalSentences = useMemo(() => {
