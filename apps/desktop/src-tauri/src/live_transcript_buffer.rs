@@ -1149,13 +1149,26 @@ impl LiveTranscriptBuffer {
             confidence.filter(|value| value.is_finite() && (0.0..=1.0).contains(value));
 
         // A socket that retries after a reconnect replays finals it already
-        // sent. An identical span carrying identical text is not two things
-        // somebody said — no two utterances share a start and an end — so
-        // committing it again would visibly stutter the transcript. Returning
-        // the row already committed keeps the caller's emit idempotent: the
-        // frontend keys rows by id and re-renders the one it has.
-        if let Some(existing) = self.already_committed(start_ms, end_ms, &text) {
-            return (self.snapshot_row(&existing), false);
+        // sent, with their original positions. Recognising that keeps the
+        // caller's emit idempotent: the frontend keys rows by id, so returning
+        // the row already committed re-renders the one it has.
+        //
+        // Only a *positioned* span can be recognised this way, and the
+        // distinction is the whole safety of it. ElevenLabs leaves timestamps
+        // zeroed when a final carries no word timing, and Soniox and the relay
+        // both fall back to zero — so for those vendors every final is (0, 0)
+        // and exact text is the only discriminator left. "Yeah." said twice in a
+        // meeting would be silently dropped: real transcript lost in exchange
+        // for a cosmetic stutter that was never observed in production.
+        //
+        // Compared against what the caller submitted, before clamping, because
+        // clamping is lossy: two distinct negative spans both become (0, 0), and
+        // two distinct inverted spans both become (start, start).
+        let positioned = start_ms > 0 && end_ms > start_ms;
+        if positioned {
+            if let Some(existing) = self.already_committed(start_ms, end_ms, &text, speaker_label) {
+                return (self.snapshot_row(&existing), false);
+            }
         }
 
         let id = Uuid::new_v4().to_string();
@@ -1284,13 +1297,26 @@ impl LiveTranscriptBuffer {
         start_ms: i64,
         end_ms: i64,
         text: &str,
+        speaker_label: Option<&str>,
     ) -> Option<LiveTranscriptSegment> {
+        let label = speaker_label
+            .map(str::trim)
+            .filter(|label| !label.is_empty());
         let segments = self.segments.read().expect("segments lock poisoned");
         segments
             .iter()
             .rev()
             .take(DUPLICATE_FINAL_LOOKBACK_ROWS)
-            .find(|row| row.start_ms == start_ms && row.end_ms == end_ms && &*row.text == text)
+            .find(|row| {
+                row.start_ms == start_ms
+                    && row.end_ms == end_ms
+                    && &*row.text == text
+                    // A replay carries the label it was sent with. Two speakers
+                    // saying the same words over the same span is not a replay,
+                    // and folding them would move one person's line onto the
+                    // other's row.
+                    && row.provider_speaker_label.as_deref() == label
+            })
             .cloned()
     }
 

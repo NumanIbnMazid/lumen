@@ -1,6 +1,6 @@
 # LUM-0203 — A vendor that rarely commits renders as one wall of text
 
-**Status:** In Progress
+**Status:** Blocked
 **Track:** desktop-quality
 **Priority:** P1
 **Owner:** Unassigned
@@ -134,3 +134,36 @@ view and the committed transcript drifted apart originally (LUM-0191); this remo
 - 2026-07-31 — Wired in after the tail view learned to carry preceding rows. Recorded honestly: the
   measured ElevenLabs turn is below the split threshold, so this alone does not change what the
   reporter saw.
+
+## 2026-08-04 — the split was wired in, reviewed independently, and reverted
+
+Three independent reviewers were run on this session's work because the rule requires it and I had
+been reviewing my own changes. The caption reviewer returned **DEFECTIVE**, with four findings, and
+the first was verified here directly before acting:
+
+1. **A long final that split was permanently duplicated.** The per-piece loop pushed the same
+   segment index once per piece, breaking the strictly-increasing `firstSegmentIndex` invariant that
+   `regroupIncrementally`'s resume point depends on. Reproduced: one 550-character final plus one
+   appended final yields row ids `[L, L#0, L#1, L, L#0, L#1, L#2, N]` — duplicate React keys, ~500
+   duplicated characters, and it never heals.
+2. **The live tail never split once a single final existed.** `withOutgrownRows` was reachable only
+   through the `!last` branch, so with one committed final a 335-character hypothesis was one live
+   row and three committed rows. The test certifying the two agreed passed `[]` as the finals list —
+   the one input that takes the delegating path. A vacuous test, again.
+3. Where the split did fire, the tail re-rendered the outgrown rows' words.
+4. The two splitters split different units — per segment versus per accumulated turn — so a
+   220-character hypothesis was 2 live rows and committed as 1. That is the reported defect, caused
+   by the fix for a different one.
+
+**Reverted.** `splitOverlongTurnText` and its unit tests stay: the rule itself was checked for
+termination and integrity across every edge input and is sound. Nothing calls it. `LIVE_TURN_MAX_CHARS`
+stays at 200, which acts through the between-segment rule and is unaffected by this revert.
+
+The blocking lesson: the whole thing shipped with `tsc` clean and 1088 tests green. None of the four
+defects had coverage, and the one test written to prove the two paths agreed exercised the only
+input where one of them delegates.
+
+**To do this properly** the two splitters must operate on the same unit — the accumulated turn, not
+the segment — and `firstSegmentIndex` needs to stop being a per-row parallel array before a row can
+exist that does not begin a segment.
+

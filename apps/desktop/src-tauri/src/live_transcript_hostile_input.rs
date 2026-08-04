@@ -290,3 +290,54 @@ fn confidence_outside_its_range_does_not_escape_the_buffer() {
         }
     }
 }
+
+/// The duplicate guard added for LUM-0198 was too broad, and an independent
+/// review caught it before it reached anyone.
+///
+/// It keys on `(start_ms, end_ms, text)`. ElevenLabs commits with the timestamps
+/// left zeroed when a final carries no word timing, and Soniox and the relay
+/// both fall back to `0` — so for those vendors every final is `(0, 0)` and the
+/// only discriminator left is the exact text. Any short line repeated inside the
+/// lookback window is then silently dropped, which is real transcript loss in
+/// exchange for a cosmetic stutter that was never observed in production.
+#[test]
+fn a_line_repeated_by_a_vendor_that_does_not_timestamp_is_not_dropped() {
+    let buffer = buffer("m-zero-stamp-repeat");
+    push(&buffer, 0, 0, "Yeah.");
+    push(&buffer, 0, 0, "That makes sense.");
+    push(&buffer, 0, 0, "Yeah.");
+
+    let rows = buffer.snapshot_segments();
+    assert_eq!(
+        rows.len(),
+        3,
+        "a repeated short line was dropped: {:?}",
+        rows.iter().map(|r| r.text.as_str()).collect::<Vec<_>>()
+    );
+}
+
+/// Clamping runs before the duplicate check, so two spans that were distinct on
+/// the wire can collapse onto each other and the second is discarded.
+#[test]
+fn two_distinct_negative_spans_are_not_collapsed_into_one() {
+    let buffer = buffer("m-negative-collapse");
+    push(&buffer, -5_000, -1_000, "okay");
+    push(&buffer, -3_000, -2_000, "okay");
+
+    assert_eq!(
+        buffer.snapshot_segments().len(),
+        2,
+        "clamping made two distinct finals look identical"
+    );
+}
+
+/// A genuine replay is what the guard exists for: the same positioned span, sent
+/// again after a reconnect. That must still collapse.
+#[test]
+fn a_positioned_span_sent_twice_is_still_recognised_as_a_replay() {
+    let buffer = buffer("m-real-replay");
+    push(&buffer, 4_000, 6_000, "the socket retried this line");
+    push(&buffer, 4_000, 6_000, "the socket retried this line");
+
+    assert_eq!(buffer.snapshot_segments().len(), 1);
+}

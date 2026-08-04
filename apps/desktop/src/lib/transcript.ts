@@ -1,7 +1,7 @@
 import type { CSSProperties } from 'react';
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import { resolveTailViewState, tailPrefixCount } from './transcriptTailView.js';
-import { SENTENCE_END, opensNewTurn, splitOverlongTurnText } from './transcriptTurns.js';
+import { SENTENCE_END, opensNewTurn } from './transcriptTurns.js';
 
 export interface Sentence {
   /** First segment's id — stable React key. */
@@ -181,42 +181,29 @@ export function groupIntoSentencesWithSpans(
     const startMsSafe = Number.isFinite(startMs) ? startMs : 0;
     const endMsSafe = Number.isFinite(endMs) ? endMs : startMsSafe;
 
-    // A vendor that commits rarely delivers a whole turn as one segment, so the
-    // between-segment rule has nothing to work with and twenty seconds of speech
-    // arrive as a single row. Anything past the first piece exists *because* the
-    // text was too long, so it always opens a row — and the live tail applies
-    // the same rule, so the two place the break identically (LUM-0203).
-    const pieces = splitOverlongTurnText(text);
-    for (let piece = 0; piece < pieces.length; piece++) {
-      const pieceText = pieces[piece];
-      if (!pieceText) continue;
-      const startsRow =
-        piece > 0 || establishedBreaks?.has(index) || opensNewTurn(current, speakerId, startMsSafe);
-
-      if (startsRow) {
-        current = {
-          id: piece === 0 ? seg.id : `${seg.id}#${piece - 1}`,
-          speakerId,
-          startMs: startMsSafe,
-          endMs: endMsSafe,
-          text: pieceText,
-          speakerUpdatedAt: seg.speaker_updated_at ?? null,
-          speakerUpdateReason: seg.speaker_update_reason ?? null,
-          isComplete: SENTENCE_END.test(pieceText),
-        };
-        sentences.push(current);
-        firstSegmentIndex.push(index);
-      } else {
-        const c = current as Sentence;
-        c.text = `${c.text} ${pieceText}`;
-        c.endMs = endMsSafe;
-        const segUpdatedAt = seg.speaker_updated_at ?? null;
-        if (segUpdatedAt && (!c.speakerUpdatedAt || segUpdatedAt >= c.speakerUpdatedAt)) {
-          c.speakerUpdatedAt = segUpdatedAt;
-          c.speakerUpdateReason = seg.speaker_update_reason ?? c.speakerUpdateReason;
-        }
-        c.isComplete = SENTENCE_END.test(pieceText);
+    if (establishedBreaks?.has(index) || opensNewTurn(current, speakerId, startMsSafe)) {
+      current = {
+        id: seg.id,
+        speakerId,
+        startMs: startMsSafe,
+        endMs: endMsSafe,
+        text,
+        speakerUpdatedAt: seg.speaker_updated_at ?? null,
+        speakerUpdateReason: seg.speaker_update_reason ?? null,
+        isComplete: SENTENCE_END.test(text),
+      };
+      sentences.push(current);
+      firstSegmentIndex.push(index);
+    } else {
+      const c = current as Sentence;
+      c.text = `${c.text} ${text}`;
+      c.endMs = endMsSafe;
+      const segUpdatedAt = seg.speaker_updated_at ?? null;
+      if (segUpdatedAt && (!c.speakerUpdatedAt || segUpdatedAt >= c.speakerUpdatedAt)) {
+        c.speakerUpdatedAt = segUpdatedAt;
+        c.speakerUpdateReason = seg.speaker_update_reason ?? c.speakerUpdateReason;
       }
+      c.isComplete = SENTENCE_END.test(text);
     }
   }
 

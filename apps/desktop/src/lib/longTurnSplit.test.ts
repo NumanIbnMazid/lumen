@@ -1,7 +1,4 @@
 import { describe, expect, it } from 'vitest';
-import type { TranscriptSegment } from '../hooks/useTranscript.js';
-import { groupIntoSentences } from './transcript.js';
-import { resolveLiveTurnViewState } from './transcriptTailView.js';
 import { LIVE_TURN_MAX_CHARS, splitOverlongTurnText } from './transcriptTurns.js';
 
 /**
@@ -65,74 +62,11 @@ describe('splitting a turn that is too long to read as one row', () => {
   });
 });
 
-describe('the live view and the committed transcript agree about the split', () => {
-  const segment = (text: string): TranscriptSegment => ({
-    id: 'bulk',
-    meeting_id: 'm',
-    start_ms: 0,
-    end_ms: 20_000,
-    text,
-    language: 'en',
-    speaker_id: 'spk-1',
-  });
-
-  /**
-   * The whole reason the committed-side split was held back until the tail view
-   * could carry preceding rows: if the hypothesis renders as one row and its
-   * final renders as several, every word after the first break moves the moment
-   * it commits — the reflow this work exists to remove, recreated by the fix for
-   * a different complaint.
-   */
-  it('places the same breaks in an over-long hypothesis as in the final it becomes', () => {
-    const bulk = SENTENCE.repeat(20).trim();
-
-    const live = resolveLiveTurnViewState([], segment(bulk));
-    expect(live.kind).toBe('append');
-    if (live.kind === 'none') throw new Error('unreachable');
-    const liveRows = [...(live.precedingRows ?? []), live.sentence];
-
-    const committedRows = groupIntoSentences([segment(bulk)]);
-
-    expect(liveRows.length, 'the hypothesis rendered as one row').toBeGreaterThan(1);
-    expect(
-      liveRows.map((row) => row.text),
-      'the hypothesis splits differently from the final it becomes'
-    ).toEqual(committedRows.map((row) => row.text));
-    // Row identity has to match too, or React re-keys every row at commit.
-    expect(liveRows.map((row) => row.id)).toEqual(committedRows.map((row) => row.id));
-  });
-
-  it('keeps a drawn break in place as the hypothesis keeps growing', () => {
-    const grown: string[][] = [];
-    for (const repeats of [12, 16, 20, 24]) {
-      const state = resolveLiveTurnViewState([], segment(SENTENCE.repeat(repeats).trim()));
-      if (state.kind === 'none') throw new Error('unreachable');
-      grown.push((state.precedingRows ?? []).map((row) => row.text));
-    }
-
-    // Each growth step may add rows above the tail; it must never rewrite one
-    // already drawn, or the reader watches the paragraph re-cut itself.
-    for (let step = 1; step < grown.length; step++) {
-      const before = grown[step - 1] ?? [];
-      const after = grown[step] ?? [];
-      expect(after.slice(0, before.length), `growth step ${step} re-cut a drawn row`).toEqual(
-        before
-      );
-    }
-  });
-});
-
-describe('a sentence longer than the limit', () => {
-  it('breaks at the next boundary instead of abandoning the split', () => {
-    // Measured while choosing a threshold: a 345-character passage produced one
-    // row at a 120-character limit and three at 160, because its first sentence
-    // ended at 134. Giving up when nothing ends before the limit threw away the
-    // whole split, which is worse than a row slightly over it.
-    const long = `${'a'.repeat(LIVE_TURN_MAX_CHARS + 40)}. Then a short one. And another one here.`;
-    const rows = splitOverlongTurnText(long);
-
-    expect(rows.length, 'the split was abandoned').toBeGreaterThan(1);
-    expect(rows[0]?.endsWith('.')).toBe(true);
-    expect(rows.join(' ')).toBe(long);
-  });
-});
+/**
+ * The wiring these described was reverted. `splitOverlongTurnText` is a sound
+ * rule with nothing calling it: an independent review found that wiring it into
+ * grouping broke `firstSegmentIndex`'s strictly-increasing invariant and
+ * duplicated a long final permanently, and that the live tail never reached the
+ * split at all once one final existed — so the agreement these asserted was
+ * between one path that split and one that could not. See LUM-0203.
+ */

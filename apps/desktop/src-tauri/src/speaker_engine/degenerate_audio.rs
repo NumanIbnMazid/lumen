@@ -92,12 +92,31 @@ fn garbage_cannot_poison_a_voice_that_was_already_established() {
     );
 }
 
-/// `l2_normalize` divides by the norm and only guards `norm > 0.0`. A vector of
-/// denormals has a norm that is positive and small enough that the division
-/// overflows to infinity, which is the same poison as a NaN by another route.
+/// A vector too small or too large to normalise must not become a centroid.
+///
+/// The original version of this test used `[1e-30; 256]` and claimed to exercise
+/// a denormal norm. It did not: `1e-30` squared is exactly `0.0` in f32, so the
+/// sum underflows and the pre-existing `norm > 0.0` guard already caught it —
+/// the test passed before the fix it was written for. An independent review
+/// found that, and measured the real bound: the smallest nonzero norm any f32
+/// vector can produce is 3.74e-23, so a denormal norm is unreachable.
+///
+/// The reachable case is the opposite one, and it is now covered: components
+/// large enough that the sum of squares overflows give an infinite norm.
 #[test]
-fn a_vanishingly_small_embedding_does_not_normalize_into_infinity() {
+fn an_embedding_that_cannot_be_normalized_does_not_become_a_centroid() {
     let engine = engine();
+    for (name, embedding) in [
+        ("underflowing", vec![1e-30_f32; EMBED_DIM]),
+        ("overflowing", vec![1e30_f32; EMBED_DIM]),
+    ] {
+        assert_eq!(
+            engine.assign_turn_acoustically(&embedding),
+            None,
+            "{name} norm produced a voice"
+        );
+    }
+
     let tiny: Vec<f32> = vec![1e-30_f32; EMBED_DIM];
 
     // Either outcome is defensible — refuse it, or normalize it to something

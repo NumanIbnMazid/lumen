@@ -115,16 +115,9 @@ export const LiveTranscriptPartialLayer = memo(function LiveTranscriptPartialLay
   // meeting with thousands of finals that copy ran at the partial cadence
   // (3-10 Hz) and dominated the caption-rendering hot path.
   const prefixCount = tailPrefixCount(displayFinalSentences, tail);
-  // Rows the in-flight turn has outgrown render above the tail, in the same
-  // block as the committed finals. Without this a vendor that commits rarely
-  // leaves the whole turn in one unbounded tail row (LUM-0203).
-  const precedingRows = tail.kind === 'append' ? tail.precedingRows : undefined;
   const prefixSentences = useMemo(
-    () =>
-      precedingRows?.length
-        ? [...displayFinalSentences.slice(0, prefixCount), ...precedingRows]
-        : displayFinalSentences.slice(0, prefixCount),
-    [displayFinalSentences, prefixCount, precedingRows]
+    () => displayFinalSentences.slice(0, prefixCount),
+    [displayFinalSentences, prefixCount]
   );
 
   const tailFollowScheduledRef = useRef(false);
