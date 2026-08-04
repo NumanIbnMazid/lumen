@@ -74,7 +74,10 @@ export function HomeLiveCaptions() {
         type="button"
         onClick={toggle}
         aria-expanded={expanded}
-        aria-controls="home-live-captions-panel"
+        // Only while the panel exists. Collapsed is the default state, and the
+        // panel is not rendered then, so an unconditional aria-controls points
+        // at nothing for most of this control's life.
+        {...(expanded ? { 'aria-controls': 'home-live-captions-panel' } : {})}
         className="flex w-full items-center gap-3 px-5 py-3.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[color-mix(in_srgb,var(--lumen-accent-from)_55%,transparent)]"
       >
         <span className="relative flex h-2.5 w-2.5 shrink-0" aria-hidden="true">
@@ -99,6 +102,12 @@ export function HomeLiveCaptions() {
         >
           {blockedReason ? 'Captions off' : 'Live captions'}
         </span>
+        {/*
+          Adjacent spans concatenate into one accessible name with nothing
+          between them — "Captions offWhy". The same defect was fixed twice
+          already on this page (LUM-0194); a separator is the fix each time.
+        */}
+        <span className="sr-only">, </span>
         <span className="text-xs font-medium" style={{ color: 'var(--lumen-text-tertiary)' }}>
           {expanded ? 'Hide' : blockedReason ? 'Why' : 'Show'}
         </span>
@@ -126,6 +135,19 @@ export function HomeLiveCaptions() {
         transcript store and drives its own poll; keeping it mounted behind a
         collapsed header would pay for a stream nobody is reading.
       */}
+      {/*
+        The state change has to reach somebody who is not watching this corner
+        of the screen. Pulse has an assertive announcer for exactly this; the
+        main window is the surface for people who do not have Pulse open, and
+        had no announcement path for its own most important state (WCAG 4.1.3).
+        `<output>` rather than a span with role and aria-live: it carries both
+        implicitly, and polite is right here — this is important, but not worth
+        cutting across whatever the reader is in the middle of.
+      */}
+      <output className="sr-only">
+        {blockedReason ? `Live captions are off. ${blockedReason}` : ''}
+      </output>
+
       {expanded && (
         <div
           id="home-live-captions-panel"

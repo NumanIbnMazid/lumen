@@ -178,6 +178,56 @@ describe('HomeLiveCaptions (LUM-0197)', () => {
     );
   });
 
+  /**
+   * Found by an independent design review, and it is the third time this exact
+   * defect has been fixed on this page (LUM-0194): two adjacent spans with
+   * nothing between them concatenate into one accessible name.
+   */
+  it('separates the label from the affordance in the accessible name', () => {
+    recordingState.status = 'recording';
+    recordingState.meetingId = 'meeting-1';
+    render();
+    expect(toggleButton().textContent).not.toContain('Live captionsShow');
+    expect(toggleButton().textContent).toContain('Live captions, Show');
+  });
+
+  it('does not point aria-controls at a panel that is not rendered', () => {
+    recordingState.status = 'recording';
+    recordingState.meetingId = 'meeting-1';
+    render();
+
+    // Collapsed is the default, and the panel does not exist then.
+    expect(toggleButton().getAttribute('aria-controls')).toBeNull();
+    expect(container?.querySelector('#home-live-captions-panel')).toBeNull();
+
+    act(() => toggleButton().click());
+
+    expect(toggleButton().getAttribute('aria-controls')).toBe('home-live-captions-panel');
+    expect(container?.querySelector('#home-live-captions-panel')).not.toBeNull();
+  });
+
+  /**
+   * WCAG 4.1.3. Pulse has an assertive announcer for this; the main window is
+   * the surface for people who do not have Pulse open, and had no announcement
+   * path at all for its own most important state.
+   */
+  it('announces a mid-session transition into captions off', () => {
+    recordingState.status = 'recording';
+    recordingState.meetingId = 'meeting-1';
+    render();
+
+    // <output> carries role="status" and aria-live="polite" implicitly.
+    const liveRegion = () => container?.querySelector('output');
+    expect(liveRegion()).not.toBeNull();
+    expect(liveRegion()?.textContent?.trim()).toBe('');
+
+    recordingState.liveCaptionsWarning = 'Live captions need an active Lumen plan.';
+    render();
+
+    expect(liveRegion()?.textContent).toContain('Live captions are off');
+    expect(liveRegion()?.textContent).toContain('need an active Lumen plan');
+  });
+
   it('still offers captions while paused', () => {
     recordingState.status = 'paused';
     recordingState.meetingId = 'meeting-1';
