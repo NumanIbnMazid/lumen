@@ -14,7 +14,12 @@ import { useSettings } from '../hooks/useSettings.js';
 import { useTranscriptFinals } from '../hooks/useTranscript.js';
 import { CAPTURE_AUDIBLE_LEVEL } from '../lib/captureProgress.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
-import { resolvePulseMeetingId, shouldResetPulseDisclosure } from '../lib/pulseMeetingIdentity.js';
+import {
+  PULSE_DEFAULT_DISCLOSURE,
+  type PulseDisclosure,
+  resolvePulseMeetingId,
+  shouldResetPulseDisclosure,
+} from '../lib/pulseMeetingIdentity.js';
 import {
   TRANSCRIPTION_LANGUAGE_AUTO_HINT,
   TRANSCRIPTION_LANGUAGE_OPTIONS,
@@ -29,7 +34,8 @@ const BOTH_VISIBLE_H = 620;
 const COMPACT_WITH_TRANSCRIPT_H = 500;
 /**
  * Min window height when transcript is collapsed and full recording chrome is shown — guards low
- * layout reads. Align with `open_pulse_window` inner height in `recording.rs` (first paint).
+ * layout reads. Not the first-paint height: that is `build_pulse_window`'s `inner_size` in
+ * `recording.rs`, which tracks `PULSE_DEFAULT_DISCLOSURE` and so is `COMPACT_WITH_TRANSCRIPT_H`.
  */
 const PULSE_COLLAPSED_FLOOR_FULL_CHROME_H = 320;
 /** Min height when transcript collapsed + compact chrome — keep in sync with `resize_pulse_window` min (Rust). */
@@ -103,9 +109,11 @@ export function Pulse() {
   const { settings, save, saving } = useSettings();
   const [muted, setMuted] = useState(false);
   const [bars, setBars] = useState<number[]>(Array(WAVE_BARS).fill(0));
-  const [showTranscript, setShowTranscript] = useState(false);
+  const [showTranscript, setShowTranscript] = useState(PULSE_DEFAULT_DISCLOSURE.showTranscript);
   /** Full header / waveform / capture summary vs compact (transport + system-audio only). */
-  const [showRecordingChrome, setShowRecordingChrome] = useState(false);
+  const [showRecordingChrome, setShowRecordingChrome] = useState(
+    PULSE_DEFAULT_DISCLOSURE.showRecordingChrome
+  );
   /**
    * Sticky "we have picked up audio at least once this session" latch (LUM-0134).
    * `audioLevel` is instantaneous and falls to ~0 between words, so the collapsed
@@ -355,10 +363,7 @@ export function Pulse() {
   }, [showTranscript, showRecordingChrome, applyPulseSize]);
 
   const resizeThen = useCallback(
-    async (
-      next: { showRecordingChrome: boolean; showTranscript: boolean },
-      applyState: () => void
-    ) => {
+    async (next: Readonly<PulseDisclosure>, applyState: () => void) => {
       if (next.showTranscript) {
         await applyPulseSize(pulseExpandedWindowHeight(next.showRecordingChrome));
       }
@@ -397,9 +402,9 @@ export function Pulse() {
   // Keep the session-rebind reset pointing at the current `resizeThen` closure.
   useEffect(() => {
     resetDisclosureRef.current = () => {
-      void resizeThen({ showRecordingChrome: false, showTranscript: false }, () => {
-        setShowRecordingChrome(false);
-        setShowTranscript(false);
+      void resizeThen(PULSE_DEFAULT_DISCLOSURE, () => {
+        setShowRecordingChrome(PULSE_DEFAULT_DISCLOSURE.showRecordingChrome);
+        setShowTranscript(PULSE_DEFAULT_DISCLOSURE.showTranscript);
       });
     };
   }, [resizeThen]);

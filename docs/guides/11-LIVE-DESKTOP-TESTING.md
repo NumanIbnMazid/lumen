@@ -587,9 +587,15 @@ the same signal twice and contaminate both the mic and system paths.
    the intended provider label.
 4. Observe the signal track and capture-progress strip. Record time to heard
    audio, first partial, first stable final, and first identified speaker.
-5. Open **Captions**. Verify new rows append without old words migrating between
-   rows. Scroll up; verify a “return to live” affordance appears if applicable,
-   and live updates do not steal the reader's position.
+5. Verify Pulse opens with **Captions already expanded** and the window sized to
+   the transcript — captions are the default disclosure (LUM-0196), so a session
+   must never open onto an empty shell. Then verify new rows append without old
+   words migrating between rows. Scroll up; verify a “return to live” affordance
+   appears if applicable, and live updates do not steal the reader's position.
+   Collapse **Captions** and confirm the window shrinks to the compact HUD, then
+   stop and start a new recording: the rebound shell must come back **expanded**,
+   because the Pulse webview is built once and only hidden, so a disclosure left
+   collapsed would otherwise persist into the next meeting.
 6. Open **Details**. Verify Input, Language, System audio, waveform, and privacy
    controls match the start state.
 7. Test **Mute microphone** / **Unmute microphone**. With a physical mic, the
