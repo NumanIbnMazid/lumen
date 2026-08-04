@@ -33,6 +33,14 @@ The same ladder applies to reasoning effort where the tool exposes one. Effort
 is a dial, not a personality: raise it for the decision, lower it for the
 typing.
 
+`plumb models` shows which tiers are mapped, audits what actually ran against
+what the plan said each unit was, and measures the saving against this run's own
+rates — what it would have cost with everything on the dearest tier it used. It
+reports "not measurable" rather than a flattering number when the ledger cannot
+support one, because a cost optimisation nobody can measure is a cost
+optimisation nobody can trust. The audit runs both directions: mechanical work
+on the strongest model, and design decisions on the cheapest.
+
 Delegates route by **tier**, not by model name. Each role in `.plumbline/agents/`
 declares `cheap`, `standard`, or `strong`, and `models` in
 `plumbline.config.json` maps those to identifiers this owner actually has. A
@@ -88,6 +96,15 @@ At **the configured wind-down threshold** (default 80% of any ceiling):
 Reaching 100% must then be a non-event, because the run was already safe to
 kill. This is the single most valuable budget rule: it converts a hard cut from
 a catastrophe into an interruption.
+
+It is checked in every mode, not only under the watchdog. Where the mode makes
+wind-down mandatory — M2 — the completion guard refuses to let a turn end while
+the run is past the threshold with units still open, and says what to do. Under
+M0 and M1 it advises instead: blocking an attended session's every turn at 80%
+would make the guard something people switch off, and a guard that is off
+enforces nothing. Record what a unit cost with `plumb spend --unit <slug>
+--cost <usd> --model <id>`; the model is what makes the routing rule auditable
+afterwards.
 
 ## Cheapest wins, in order
 

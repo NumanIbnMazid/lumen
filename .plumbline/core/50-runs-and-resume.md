@@ -20,6 +20,14 @@ M2 exists because the failure profile changes when nobody is watching:
 questions become deadlocks, small errors compound for hours, and usage limits
 arrive mid-flight.
 
+Two of those rows are checked mechanically rather than trusted. An M2 run whose
+checkpoint is older than thirty minutes is reported by `plumb check`, `plumb
+status`, and `plumb doctor`, and so is an M2 run with no supervisor recorded —
+the two states that look identical from outside and mean opposite things. The
+rest are obligations on you: no tool can tell whether you waited for an answer
+you should have assumed. `plumb run mode <runId> <M0|M1|M2>` prints what the
+mode currently enforces, and changes it when the owner goes to bed.
+
 ## Who starts a run
 
 **The agent does, from an ordinary prompt.** The owner should never have to
@@ -146,6 +154,14 @@ for the rules above — and for the wind-down rule in `40-budget.md`, which mean
 hard cut at 100% loses at most one unit's uncommitted progress, and the
 checkpoint says exactly which unit that was.
 
+**One supervisor, always.** `plumb watch` takes a lock on the run. A second
+supervisor — another terminal, or a service installed beside a running one —
+is refused, because two of them do the same units twice and both append to the
+same ledger, so the cost ceiling trips at half the real spend while the budget
+looks fine. A holder whose process is gone, or whose heartbeat has stopped, is
+not live and does not block; `--takeover` covers the case where you know it is
+gone and the lock says otherwise.
+
 **Resume is external.** An agent cannot reschedule itself once its tool refuses
 to run. A watchdog outside the agent detects the limit message, parses the reset
 time, waits past it with jitter, and relaunches with a cold-start prompt that
@@ -155,6 +171,14 @@ does this.
 **Verify before trusting on resume.** If the working tree disagrees with the
 checkpoint, reconcile carefully or escalate. Never bulldoze a tree that someone —
 possibly the owner — touched while the run was down.
+
+You are not asked to work this out unaided. Each attempt records what it left
+behind, and `plumb resume check` classifies the tree against that record as
+`clean`, `run-leftovers` (yours, unchanged since you recorded them), or
+`foreign` (anything else). The supervisor runs it before relaunching and hands
+you the verdict. It is conservative on purpose — a wrong `foreign` costs the
+owner a glance, a wrong `run-leftovers` costs them their work — and `foreign`
+raises an A1 naming the paths rather than touching them.
 
 **Prevention beats recovery.** Check the quota window before starting a long
 run; starting a six-hour run twenty minutes before a reset boundary is
