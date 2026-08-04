@@ -1,5 +1,9 @@
 # Operating the real desktop app
 
+> Lane definitions, the dashboard, and the shared non-negotiables now live in
+> [`60-surface-testing.md`](./60-surface-testing.md). This file is the
+> desktop-specific detail.
+
 Applies whenever work requires driving Lumen's actual desktop application or the
 admin dashboard — starting a recording, clicking through a session, checking a
 live surface, reproducing a report against the real UI. It does not apply to
