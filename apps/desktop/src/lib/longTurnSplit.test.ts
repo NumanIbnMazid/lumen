@@ -1,4 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import type { TranscriptSegment } from '../hooks/useTranscript.js';
+import { groupIntoSentences } from './transcript.js';
+import { resolveLiveTurnViewState } from './transcriptTailView.js';
 import { LIVE_TURN_MAX_CHARS, splitOverlongTurnText } from './transcriptTurns.js';
 
 /**
@@ -58,6 +61,63 @@ describe('splitting a turn that is too long to read as one row', () => {
     const quoted = `${'He said "the migration is done." '.repeat(20)}`.trim();
     for (const row of splitOverlongTurnText(quoted)) {
       expect(row.startsWith('He said')).toBe(true);
+    }
+  });
+});
+
+describe('the live view and the committed transcript agree about the split', () => {
+  const segment = (text: string): TranscriptSegment => ({
+    id: 'bulk',
+    meeting_id: 'm',
+    start_ms: 0,
+    end_ms: 20_000,
+    text,
+    language: 'en',
+    speaker_id: 'spk-1',
+  });
+
+  /**
+   * The whole reason the committed-side split was held back until the tail view
+   * could carry preceding rows: if the hypothesis renders as one row and its
+   * final renders as several, every word after the first break moves the moment
+   * it commits — the reflow this work exists to remove, recreated by the fix for
+   * a different complaint.
+   */
+  it('places the same breaks in an over-long hypothesis as in the final it becomes', () => {
+    const bulk = SENTENCE.repeat(20).trim();
+
+    const live = resolveLiveTurnViewState([], segment(bulk));
+    expect(live.kind).toBe('append');
+    if (live.kind === 'none') throw new Error('unreachable');
+    const liveRows = [...(live.precedingRows ?? []), live.sentence];
+
+    const committedRows = groupIntoSentences([segment(bulk)]);
+
+    expect(liveRows.length, 'the hypothesis rendered as one row').toBeGreaterThan(1);
+    expect(
+      liveRows.map((row) => row.text),
+      'the hypothesis splits differently from the final it becomes'
+    ).toEqual(committedRows.map((row) => row.text));
+    // Row identity has to match too, or React re-keys every row at commit.
+    expect(liveRows.map((row) => row.id)).toEqual(committedRows.map((row) => row.id));
+  });
+
+  it('keeps a drawn break in place as the hypothesis keeps growing', () => {
+    const grown: string[][] = [];
+    for (const repeats of [12, 16, 20, 24]) {
+      const state = resolveLiveTurnViewState([], segment(SENTENCE.repeat(repeats).trim()));
+      if (state.kind === 'none') throw new Error('unreachable');
+      grown.push((state.precedingRows ?? []).map((row) => row.text));
+    }
+
+    // Each growth step may add rows above the tail; it must never rewrite one
+    // already drawn, or the reader watches the paragraph re-cut itself.
+    for (let step = 1; step < grown.length; step++) {
+      const before = grown[step - 1] ?? [];
+      const after = grown[step] ?? [];
+      expect(after.slice(0, before.length), `growth step ${step} re-cut a drawn row`).toEqual(
+        before
+      );
     }
   });
 });

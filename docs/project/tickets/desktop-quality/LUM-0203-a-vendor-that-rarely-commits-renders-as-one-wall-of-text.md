@@ -78,20 +78,33 @@ work has spent its time removing.
 
 ## Progress
 
-The splitting rule is written and tested (`splitOverlongTurnText`, in the shared
-`transcriptTurns.ts`), and is **deliberately not yet wired into grouping**.
+The splitting rule is written, tested, and **now wired into both sides**.
 
-Splitting the committed side alone would make the two sides disagree. `TailViewState` returns a
-single `sentence`, so an over-long hypothesis renders as one live row; if grouping split the final
-it becomes, every word after the first break would jump to a new line the moment it committed —
-which is the reflow the rest of this work exists to remove, reintroduced by the fix for a different
-complaint.
+`TailViewState`'s `append` variant now carries `precedingRows`, and
+`LiveTranscriptPartialLayer` renders them in the same block as the committed finals, above the
+in-flight tail. `groupIntoSentencesWithSpans` applies the identical rule, so the live view and the
+committed transcript place the breaks in the same positions **and give them the same ids** — the
+first piece keeps the segment id, later pieces are suffixed.
 
-**What is needed first:** `TailViewState`'s `append` variant must be able to carry the rows that
-precede the tail (`precedingRows: Sentence[]` or equivalent), and `LiveTranscriptPartialLayer` must
-render them between the committed finals and the in-flight row. Once the live view can show a split
-hypothesis, the same rule goes into `groupIntoSentencesWithSpans` and both sides agree by
-construction.
+That id convention was got wrong first: preceding rows were numbered from the front while grouping
+numbered from the back, so the texts matched while every id differed. React would have re-keyed and
+remounted the whole turn at commit — identical text, visible flash. A test compares ids, not only
+text, for exactly this reason. A second test drives the hypothesis through four growth steps and
+requires that a row already drawn is never re-cut.
+
+### What this does not resolve
+
+Measured, the reported ElevenLabs case does **not** reach the split. Twenty seconds of that speech
+is **345 characters**, and `LIVE_TURN_MAX_CHARS` is 360 — so the first break would come at roughly
+twenty-one seconds of uninterrupted speech, and the reported turn renders as one row exactly as
+before.
+
+The mechanism is now correct and consistent, and it does break up a genuinely long turn. Whether
+360 characters is the right line for a *row somebody is reading as it arrives* is a separate
+question, and a real one: 360 characters is four or five sentences. Lowering it is a one-constant
+change that affects every vendor's row size and every existing reflow guard, so it is the owner's
+call rather than a number to tune on a hunch. **Owner's call: should a live row break sooner than
+360 characters?**
 
 Also landed on the way: `groupIntoSentences` was a second, near-identical copy of the grouping loop
 and now delegates to `groupIntoSentencesWithSpans`. Two copies of the boundary rule is how the live
@@ -104,3 +117,6 @@ view and the committed transcript drifted apart originally (LUM-0191); this remo
 - 2026-07-31 — Half of this was implemented and then reverted rather than shipped. The committed
   side split cleanly and its tests passed, but it would have introduced a reflow at commit time. A
   fix for one complaint that recreates another is not a fix.
+- 2026-07-31 — Wired in after the tail view learned to carry preceding rows. Recorded honestly: the
+  measured ElevenLabs turn is below the split threshold, so this alone does not change what the
+  reporter saw.

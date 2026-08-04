@@ -1,6 +1,6 @@
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import type { Sentence } from './transcript.js';
-import { SENTENCE_END, opensNewTurn } from './transcriptTurns.js';
+import { SENTENCE_END, opensNewTurn, splitOverlongTurnText } from './transcriptTurns.js';
 
 export type TailViewState =
   | { kind: 'none' }
@@ -16,6 +16,16 @@ export type TailViewState =
       trailingFinalText?: string;
       /** Committed text kept inside the stable active-turn row. */
       committedPrefixText?: string;
+      /**
+       * Rows the in-flight turn has already outgrown, rendered above the tail.
+       *
+       * A vendor that commits rarely keeps one hypothesis alive for a whole
+       * turn (ElevenLabs sent 20 partials and a single final over 20 s), so
+       * without this the tail is a single unbounded row — one wall of text —
+       * and the transcript would only break it up at commit time, moving every
+       * word after the first break (LUM-0203).
+       */
+      precedingRows?: Sentence[];
     };
 
 const MAX_PROVISIONAL_RUN_MS = 4_000;
@@ -200,7 +210,7 @@ export function resolveTailViewState(
       // committed history; append B without removing or moving A's row.
       return {
         kind: 'append',
-        sentence: {
+        ...withOutgrownRows({
           id: partial.id,
           speakerId: explicitSpeaker,
           startMs,
@@ -209,7 +219,7 @@ export function resolveTailViewState(
           speakerUpdatedAt: partial.speaker_updated_at ?? null,
           speakerUpdateReason: partial.speaker_update_reason ?? null,
           isComplete: SENTENCE_END.test(text),
-        },
+        }),
       };
     }
 
@@ -242,7 +252,7 @@ export function resolveTailViewState(
   return {
     kind: 'append',
     ...(trailingFinalText !== undefined ? { trailingFinalText } : {}),
-    sentence: {
+    ...withOutgrownRows({
       id: partial.id,
       speakerId,
       startMs: continuesLastUtterance ? last.startMs : startMs,
@@ -251,6 +261,45 @@ export function resolveTailViewState(
       speakerUpdatedAt: partial.speaker_updated_at ?? null,
       speakerUpdateReason: partial.speaker_update_reason ?? null,
       isComplete: SENTENCE_END.test(displayText),
+    }),
+  };
+}
+
+/**
+ * Break an in-flight row that has outgrown a readable line, using the same rule
+ * grouping uses so the two cannot place the break differently (LUM-0203).
+ *
+ * Piece ids are derived from the partial's id and the piece index. The split
+ * scans greedily from the front, so a boundary already drawn keeps its index as
+ * the hypothesis grows — the rows above the tail do not re-key while somebody
+ * is reading them.
+ */
+function withOutgrownRows(sentence: Sentence): {
+  precedingRows: Sentence[];
+  sentence: Sentence;
+} {
+  const pieces = splitOverlongTurnText(sentence.text);
+  if (pieces.length <= 1) return { precedingRows: [], sentence };
+
+  // The first piece keeps the base id, later pieces are suffixed — the same
+  // convention grouping uses. Assigning them in the other order made the texts
+  // match while every id differed, so React re-keyed and remounted the whole
+  // turn the moment it committed.
+  const pieceId = (index: number) => (index === 0 ? sentence.id : `${sentence.id}#${index - 1}`);
+  const last = pieces[pieces.length - 1] ?? sentence.text;
+  const precedingRows = pieces.slice(0, -1).map((text, index) => ({
+    ...sentence,
+    id: pieceId(index),
+    text,
+    isComplete: SENTENCE_END.test(text),
+  }));
+  return {
+    precedingRows,
+    sentence: {
+      ...sentence,
+      id: pieceId(pieces.length - 1),
+      text: last,
+      isComplete: SENTENCE_END.test(last),
     },
   };
 }
@@ -430,7 +479,7 @@ export function tailScrollFollowKey(
 ): string {
   const tailKey =
     tail.kind === 'append'
-      ? `append:${tail.sentence.id}|${tail.hideTrailingFinal ? 'hide' : 'full'}`
+      ? `append:${tail.sentence.id}|${tail.hideTrailingFinal ? 'hide' : 'full'}|${tail.precedingRows?.length ?? 0}`
       : 'none';
   return `${prefixCount}|${finalCount}|${tailKey}`;
 }
