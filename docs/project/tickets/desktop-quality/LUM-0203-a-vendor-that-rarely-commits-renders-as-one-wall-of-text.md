@@ -99,12 +99,26 @@ is **345 characters**, and `LIVE_TURN_MAX_CHARS` is 360 — so the first break w
 twenty-one seconds of uninterrupted speech, and the reported turn renders as one row exactly as
 before.
 
-The mechanism is now correct and consistent, and it does break up a genuinely long turn. Whether
-360 characters is the right line for a *row somebody is reading as it arrives* is a separate
-question, and a real one: 360 characters is four or five sentences. Lowering it is a one-constant
-change that affects every vendor's row size and every existing reflow guard, so it is the owner's
-call rather than a number to tune on a hunch. **Owner's call: should a live row break sooner than
-360 characters?**
+That question is now answered with measurement rather than left open. Splitting the 20 s passage at
+a range of limits:
+
+| limit | rows | longest row | approx seconds per row |
+| --- | --- | --- | --- |
+| 120 | 3 | 136 | 6.7 |
+| 200 | 3 | 136 | 6.7 |
+| 240 | 2 | 208 | 10.0 |
+| 320 | 2 | 270 | 10.0 |
+| **360 (was)** | **1** | **345** | **20.0** |
+
+At 360 the reported turn is a single row — the reported defect. At 200 it is three, one per
+sentence. `git log -S` shows 360 was introduced as a round number alongside `LIVE_TURN_PAUSE_MS`
+and never tuned against anything, so there was no deliberate choice to preserve.
+
+`LIVE_TURN_MAX_CHARS` is now **200**. The whole desktop suite — 1082 tests including every reflow
+guard — passes at that value. Shorter rows do not add movement: a break is sticky once drawn
+(LUM-0202) and rows only ever end on sentence boundaries, so this chunks the paragraph without
+introducing churn. It is one constant and trivially revertable if it reads as too aggressive in a
+real meeting.
 
 Also landed on the way: `groupIntoSentences` was a second, near-identical copy of the grouping loop
 and now delegates to `groupIntoSentencesWithSpans`. Two copies of the boundary rule is how the live

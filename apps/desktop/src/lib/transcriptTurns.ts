@@ -17,8 +17,21 @@
 /** Pause after which the same speaker resuming starts a new row. */
 export const LIVE_TURN_PAUSE_MS = 1_500;
 
-/** A long finished paragraph splits here so live rows stay readable. */
-export const LIVE_TURN_MAX_CHARS = 360;
+/**
+ * A long turn splits here so live rows stay readable.
+ *
+ * 200 characters is roughly one to two sentences, or about seven seconds of
+ * speech. The previous 360 was introduced as a round number alongside
+ * {@link LIVE_TURN_PAUSE_MS} and never tuned; measured against 20 s of real
+ * vendor output — 345 characters, three sentences — it produced a single row,
+ * which is the "appears as bulk, hard to follow" the owner reported. At 200 the
+ * same passage is three rows, one per sentence.
+ *
+ * Shorter rows do not mean more movement: a break is sticky once drawn
+ * (LUM-0202) and rows only ever end on sentence boundaries, so this chunks the
+ * paragraph without adding churn.
+ */
+export const LIVE_TURN_MAX_CHARS = 200;
 
 /** Trailing sentence punctuation — a row is "complete" once it ends on one. */
 export const SENTENCE_END = /[.!?](?:["'”’])?\s*$/;
