@@ -9,16 +9,12 @@ import {
 } from 'react';
 import { useCloudEntitlements } from '../hooks/useCloudEntitlements.js';
 import type { HtmlMediaClockMs } from '../hooks/useHtmlMediaClock.js';
+import { useIncrementalGroupedSentences } from '../hooks/useIncrementalGroupedSentences.js';
 import { useSettings } from '../hooks/useSettings.js';
 import { useSpeakers } from '../hooks/useSpeakers.js';
 import { useStickySpeakerNumbering } from '../hooks/useStickySpeakerNumbering.js';
 import { useTranscriptFinals, useTranscriptPartial } from '../hooks/useTranscript.js';
 import { useVoiceTagResolver, voiceTagBudgetForSurface } from '../hooks/useVoiceTags.js';
-import {
-  EMPTY_GROUPING_CACHE,
-  type GroupingCache,
-  regroupIncrementally,
-} from '../lib/incrementalGrouping.js';
 import { liveTranscriptStatusLabel } from '../lib/liveTranscriptAnnouncer.js';
 import {
   SMOOTH_JUMP_SUPPRESS_MS,
@@ -315,12 +311,7 @@ export function LiveTranscript({
   //
   // One grouper now, the tested one. It also resumes from the last sentence
   // boundary rather than rebuilding everything when a heal lands mid-array.
-  const incrementalCacheRef = useRef<GroupingCache>(EMPTY_GROUPING_CACHE);
-  const baseFinalSentences = useMemo<Sentence[]>(() => {
-    const next = regroupIncrementally(incrementalCacheRef.current, finalSegments);
-    incrementalCacheRef.current = next;
-    return next.sentences;
-  }, [finalSegments]);
+  const baseFinalSentences = useIncrementalGroupedSentences(finalSegments);
 
   const finalSentences = useMemo(() => {
     const s = baseFinalSentences;
