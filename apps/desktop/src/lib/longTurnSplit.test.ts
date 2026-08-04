@@ -121,3 +121,18 @@ describe('the live view and the committed transcript agree about the split', () 
     }
   });
 });
+
+describe('a sentence longer than the limit', () => {
+  it('breaks at the next boundary instead of abandoning the split', () => {
+    // Measured while choosing a threshold: a 345-character passage produced one
+    // row at a 120-character limit and three at 160, because its first sentence
+    // ended at 134. Giving up when nothing ends before the limit threw away the
+    // whole split, which is worse than a row slightly over it.
+    const long = `${'a'.repeat(LIVE_TURN_MAX_CHARS + 40)}. Then a short one. And another one here.`;
+    const rows = splitOverlongTurnText(long);
+
+    expect(rows.length, 'the split was abandoned').toBeGreaterThan(1);
+    expect(rows[0]?.endsWith('.')).toBe(true);
+    expect(rows.join(' ')).toBe(long);
+  });
+});

@@ -71,17 +71,37 @@ export function splitOverlongTurnText(text: string): string[] {
   let rest = text;
 
   while (rest.length > LIVE_TURN_MAX_CHARS) {
-    // The last sentence end at or before the limit, so a row is never cut mid
-    // clause and never grows past the limit when it did not have to.
-    const window = rest.slice(0, LIVE_TURN_MAX_CHARS);
-    const cut = lastSentenceEnd(window);
-    if (cut <= 0) break;
+    // Prefer the last sentence end at or before the limit, so a row is never
+    // cut mid-clause and never grows past the limit when it did not have to.
+    //
+    // When a single sentence is itself longer than the limit there is nothing
+    // at or before it, and giving up there abandons the whole split: measured,
+    // a 345-character passage produced one row at a 120-character limit and
+    // three at 160, because the first sentence ended at 134. Falling forward to
+    // the next boundary keeps rows near the limit instead.
+    const cut =
+      lastSentenceEnd(rest.slice(0, LIVE_TURN_MAX_CHARS)) ||
+      firstSentenceEnd(rest, LIVE_TURN_MAX_CHARS);
+    if (cut <= 0 || cut >= rest.length) break;
     rows.push(rest.slice(0, cut).trim());
     rest = rest.slice(cut).trimStart();
   }
 
   if (rest.length > 0) rows.push(rest);
   return rows.length > 0 ? rows : [text];
+}
+
+/** Index just past the first terminal punctuation at or after `from`, or 0 if there is none. */
+function firstSentenceEnd(text: string, from: number): number {
+  for (let index = Math.max(0, from); index < text.length; index++) {
+    const character = text[index];
+    if (character !== '.' && character !== '!' && character !== '?') continue;
+    let end = index + 1;
+    const next = text[end];
+    if (next === '"' || next === "'" || next === '\u201d' || next === '\u2019') end++;
+    return end;
+  }
+  return 0;
 }
 
 /** Index just past the last terminal punctuation in `text`, or 0 if there is none. */
