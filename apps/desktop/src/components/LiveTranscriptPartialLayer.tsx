@@ -10,7 +10,7 @@ import {
 import { useTranscriptPartial } from '../hooks/useTranscript.js';
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import { followLiveTail } from '../lib/liveTranscriptScroll.js';
-import { isUnknownSpeakerLabel } from '../lib/speakerDisplay.js';
+import { isProvisionalRowSpeaker } from '../lib/speakerDisplay.js';
 import type { Sentence } from '../lib/transcript.js';
 import {
   type TailViewState,
@@ -63,26 +63,32 @@ export interface LiveTranscriptPartialLayerProps extends LiveTranscriptLiveBodyP
   /** Bumps tail speaker chrome when assigned names change (stable-speaker Pulse path). */
   tailSpeakerRevision?: string | undefined;
   /**
-   * The finals as the COMMIT path sees them, when `finalSentences` has already
-   * been through `coalesceTrailingProvisionalTurn` before it arrived (LUM-0191).
+   * The finals as the COMMIT path sees them — the grouper's own output, in
+   * ingest order (LUM-0191).
    *
-   * `LiveTranscript` folds provisional runs itself and hands the folded list
-   * down, so the layer cannot recover the raw trailing final on its own — its
-   * own fold is then a no-op and the boundary row it would derive is the merged
-   * one. Deriving the turn boundary from a merged row is the whole defect, so
-   * the pane that folds early must say what it folded from. Panes that pass raw
-   * finals (`LiveTranscriptCaptionCore` → overlay, Pulse) omit this.
+   * **Required at this boundary, and deliberately so.** It was optional, and
+   * both times this ticket regressed it was because a pane could quietly not
+   * pass it and fall back to the row on screen. A fallback here is
+   * indistinguishable from correct wiring until a user watches their words
+   * jump, so there is none: every pane states the list the commit path will
+   * judge against, even when that is the same list it renders.
+   *
+   * `resolveLiveTurnViewState` below still accepts the boundary as optional.
+   * That is not a contradiction — a caller that does not fold has no second
+   * list to name, and its composition tests use the two-argument form to show
+   * the differential. The obligation belongs to the pane, so it is enforced
+   * where panes are wired rather than where the rule is written.
+   *
+   * **Invariant, load-bearing and easy to break:** the last element of this
+   * list and the last element of `finalSentences` must be the *same utterance*.
+   * The lane decision is taken against this list while the row is rendered into
+   * `finalSentences`, so if they name different utterances the tail is decided
+   * for one row and drawn into another. The trailing coalesce preserves it — a
+   * merge consumes `previous + run + next`, so the merged row's tail is still
+   * the last raw utterance, and a relabel does not move rows. **A re-sort does
+   * not.** Pass the grouper's own output, never a reordered copy of it.
    */
-  //
-  // **Invariant, load-bearing and easy to break:** the last element of this
-  // list and the last element of `finalSentences` must be the *same utterance*.
-  // The lane decision is taken against this list while the row is rendered into
-  // `finalSentences`, so if they name different utterances the tail is decided
-  // for one row and drawn into another. The trailing coalesce preserves it — a
-  // merge consumes `previous + run + next`, so the merged row's tail is still
-  // the last raw utterance, and a relabel does not move rows. **A re-sort does
-  // not.** Pass the grouper's own output, never a reordered copy of it.
-  commitBoundarySentences?: Sentence[];
+  commitBoundarySentences: Sentence[];
   suppressScrollHandlerUntilRef: RefObject<number>;
 }
 
@@ -117,12 +123,16 @@ export const LiveTranscriptPartialLayer = memo(function LiveTranscriptPartialLay
     // The callback can be stable while its name map changes in place.
     // Reading the revision makes confirmed-attribution updates recompute.
     void tailSpeakerRevision;
-    // Coalescing keys off the resolved NAME on purpose — a trailing turn is
-    // provisional exactly when its label carries no identity yet. The voice tag
-    // (LUM-0134) is a separate, id-keyed channel and must not enter here, or
-    // two provisional turns would stop coalescing.
+    // Coalescing keys off the resolved NAME on purpose — see
+    // `isProvisionalRowSpeaker`, which is the single rule every surface folds
+    // by. The voice tag (LUM-0134) is a separate, id-keyed channel and must not
+    // enter here, or two provisional turns would stop coalescing.
+    //
+    // **This is the only place the live lane folds.** Panes hand down the raw
+    // grouped finals; folding twice with two predicates is what made the tail
+    // decide against one row and draw into another.
     return coalesceTrailingProvisionalTurn(finalSentences, (speakerId) =>
-      isUnknownSpeakerLabel(speakerName(speakerId))
+      isProvisionalRowSpeaker(speakerId, speakerName)
     );
   }, [finalSentences, speakerName, tailSpeakerRevision]);
   // The turn-boundary decision is made against the RAW trailing final, not the
@@ -131,8 +141,7 @@ export const LiveTranscriptPartialLayer = memo(function LiveTranscriptPartialLay
   // so judging against it makes the live tail open a row that the final then
   // takes away. Rendering still uses the coalesced list — that is what the
   // reader sees.
-  const commitBoundarySource = commitBoundarySentences ?? finalSentences;
-  const commitBoundary = commitBoundarySource[commitBoundarySource.length - 1] ?? null;
+  const commitBoundary = commitBoundarySentences[commitBoundarySentences.length - 1] ?? null;
   const tail = useMemo(
     () =>
       isActive

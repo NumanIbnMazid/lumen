@@ -28,7 +28,11 @@ import {
   maxTranscriptSpanMs,
   needsSyntheticPlaybackTimeline,
 } from '../lib/playbackTranscriptHighlight.js';
-import { speakerCaptionName, speakerNumberingOrder } from '../lib/speakerDisplay.js';
+import {
+  isProvisionalRowSpeaker,
+  speakerCaptionName,
+  speakerNumberingOrder,
+} from '../lib/speakerDisplay.js';
 import { useStableSpeakerChromeResolvers } from '../lib/stableSpeakerChrome.js';
 import {
   type Sentence,
@@ -336,16 +340,6 @@ export function LiveTranscript({
     playbackUrlAnchorMs,
     isFollowingLiveRecording,
   ]);
-  const visibleFinalSentences = useMemo(
-    () =>
-      coalesceTrailingProvisionalTurn(
-        finalSentences,
-        (speakerId) => speakerId == null || provisionalSpeakerIds.has(speakerId)
-      ),
-    [finalSentences, provisionalSpeakerIds]
-  );
-  // Playback / deep-link paths use finals only (no live partial in this pane).
-  const sentences = visibleFinalSentences;
   // Match the speaker strip: only the authoritative backend projection drives
   // "Speaker N" labels and palette indices. Transcript-only acoustic
   // hypotheses stay `Identifying…` instead of flashing phantom numbers while
@@ -354,6 +348,27 @@ export function LiveTranscript({
   // Session-sticky: once numbered, a speaker keeps their "Speaker N" even when
   // a backend fork/merge/evidence-filter reshuffles the snapshot (LUM-0055).
   const order = useStickySpeakerNumbering(meetingId, snapshotOrder);
+
+  // The post-meeting / playback lane's fold. The live lane folds inside
+  // `LiveTranscriptPartialLayer` and nowhere else; this list is what the
+  // non-live list renders, and what the live lane's row counts are taken from
+  // so the counts and the rendered rows cannot disagree.
+  //
+  // The predicate is `isProvisionalRowSpeaker`, the same one the layer uses,
+  // resolved through the same `speakerCaptionName(id, speakerMap, order)` the
+  // rows themselves render with. It used to be an id test here and a label test
+  // there, over the same transcript (LUM-0191). It must sit below `order`: the
+  // label a row resolves to depends on the numbering, so folding before it is
+  // known would fold rows that are about to be named.
+  const visibleFinalSentences = useMemo(
+    () =>
+      coalesceTrailingProvisionalTurn(finalSentences, (speakerId) =>
+        isProvisionalRowSpeaker(speakerId, (id) => speakerCaptionName(id, speakerMap, order))
+      ),
+    [finalSentences, speakerMap, order]
+  );
+  // Playback / deep-link paths use finals only (no live partial in this pane).
+  const sentences = visibleFinalSentences;
 
   // `transcriptTailMs` is used for playback timeline math. Partials extend the
   // tail by at most a few hundred ms — well within the rounding playback uses —
@@ -1186,11 +1201,12 @@ export function LiveTranscript({
             <LiveTranscriptPartialLayer
               meetingId={meetingId}
               isActive={isActive}
-              finalSentences={visibleFinalSentences}
-              // This pane folds provisional runs before handing the list down,
-              // so the layer cannot see the raw trailing final the commit path
-              // will judge against. Give it explicitly (LUM-0191).
-              //
+              // The RAW grouped finals, not `visibleFinalSentences` (LUM-0191).
+              // This pane used to fold provisional runs and hand the folded
+              // list down, so the layer folded a second time with a second
+              // predicate and could not recover the row the commit path judges.
+              // The layer is now the only place the live lane folds.
+              finalSentences={finalSentences}
               // `baseFinalSentences`, not `finalSentences`: the latter is a
               // conditionally re-sorted copy, and the grouper this must agree
               // with appends to the *ingest*-last row. Under a live deep link

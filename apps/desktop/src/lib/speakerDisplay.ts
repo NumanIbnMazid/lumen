@@ -17,6 +17,39 @@ export function isUnknownSpeakerLabel(name: string): boolean {
   return name === UNKNOWN_SPEAKER_LABEL;
 }
 
+/**
+ * The one rule that decides whether a transcript row's speaker is still
+ * unresolved, for `coalesceTrailingProvisionalTurn` (LUM-0191).
+ *
+ * It keys off the **resolved label**, not the speaker id, and that is the
+ * decision rather than an implementation detail. A row is provisional exactly
+ * when the reader sees no identity on it. An id-keyed test
+ * (`speakerId == null || provisionalSpeakerIds.has(id)`) answers a different
+ * question and got a different answer: a transcript-only acoustic hypothesis is
+ * absent from the speaker projection entirely, so it is neither null nor
+ * provisional by id while still rendering as `Unknown speaker`, and the id test
+ * left it on screen as a permanent unknown row.
+ *
+ * Two surfaces used to fold with two predicates over the same transcript. Call
+ * this from both, or they will diverge again.
+ *
+ * **Invariant this rests on:** `buildSpeakerNameMap` resolves *every*
+ * provisional cluster to the shared sentinel before it looks at the speaker's
+ * name, so a provisional id can never carry an identity here. The two surfaces
+ * invalidate their folds on different signals — the pane on `speakerMap`, which
+ * includes provisional clusters, the layer on a revision built from the
+ * promoted speakers only — and they agree today solely because no
+ * provisional-only change can flip this predicate. If that ever stops being
+ * true, the folds desynchronise and the row counts index a longer list than the
+ * one on screen. `speakerDisplay.test.ts` pins it.
+ */
+export function isProvisionalRowSpeaker(
+  speakerId: string | null,
+  speakerName: (id: string | null) => string
+): boolean {
+  return isUnknownSpeakerLabel(speakerName(speakerId));
+}
+
 function speakerCreatedAtMs(speaker: Speaker): number {
   return speaker.created_at ?? speaker.createdAt ?? 0;
 }
