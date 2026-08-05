@@ -1829,7 +1829,14 @@ fn padded_evidence_needs_a_second_sighting_before_it_becomes_a_person() {
     );
 
     // The same voice again is corroboration no single window can fake.
-    let created = e.attribute_turn_to_known_voice(&voice(4, 0.06));
+    //
+    // `voice(4, 0.9)` rather than `voice(4, 0.06)`: the latter sits at cosine
+    // 0.99995 against the first sighting, which is not what a person saying two
+    // different things looks like — measured, one reader against themselves
+    // ranges 0.699..0.823, while stationary room tone ranges 0.968..0.984. A
+    // second sighting that alike is a constant signal, and corroboration now
+    // refuses it (LUM-0204). This pair sits at ~0.776, inside the human band.
+    let created = e.attribute_turn_to_known_voice(&voice(4, 0.9));
     assert!(
         created.is_some(),
         "a distinct voice heard twice is a person, however briefly it spoke"
