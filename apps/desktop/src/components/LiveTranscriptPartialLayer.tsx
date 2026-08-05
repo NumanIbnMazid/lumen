@@ -11,6 +11,7 @@ import { useTranscriptPartial } from '../hooks/useTranscript.js';
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import { followLiveTail } from '../lib/liveTranscriptScroll.js';
 import { isProvisionalRowSpeaker } from '../lib/speakerDisplay.js';
+import { markSpeakerContinuations } from '../lib/transcript.js';
 import type { Sentence } from '../lib/transcript.js';
 import {
   type TailViewState,
@@ -131,8 +132,12 @@ export const LiveTranscriptPartialLayer = memo(function LiveTranscriptPartialLay
     // **This is the only place the live lane folds.** Panes hand down the raw
     // grouped finals; folding twice with two predicates is what made the tail
     // decide against one row and draw into another.
-    return coalesceTrailingProvisionalTurn(finalSentences, (speakerId) =>
-      isProvisionalRowSpeaker(speakerId, speakerName)
+    // Marked after coalescing, because coalescing changes which rows are
+    // adjacent and therefore which of them continue one another (LUM-0207).
+    return markSpeakerContinuations(
+      coalesceTrailingProvisionalTurn(finalSentences, (speakerId) =>
+        isProvisionalRowSpeaker(speakerId, speakerName)
+      )
     );
   }, [finalSentences, speakerName, tailSpeakerRevision]);
   // The turn-boundary decision is made against the RAW trailing final, not the

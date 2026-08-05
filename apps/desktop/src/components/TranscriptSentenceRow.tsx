@@ -175,7 +175,13 @@ function TranscriptSentenceRowInner({
             </svg>
           </button>
         ) : null}
-        {markerVoiceTag ? (
+        {/*
+          A row continuing the same speaker shows no identity: no tag, no
+          avatar, no name. Repeating those made one person talking for a minute
+          read as several separate turns (LUM-0207). The timestamp and the clip
+          control stay — those are per-row and still useful.
+        */}
+        {sentence.continuesSpeaker ? null : markerVoiceTag ? (
           <SpeakerVoiceTag tag={markerVoiceTag} color={accentColor} />
         ) : sentence.speakerId && order ? (
           <SpeakerAvatar
@@ -191,7 +197,7 @@ function TranscriptSentenceRowInner({
             aria-hidden
           />
         )}
-        {speakerControl}
+        {sentence.continuesSpeaker ? null : speakerControl}
         <span className="sr-only">, </span>
         <span
           className="lumen-transcript-corrected-slot"
