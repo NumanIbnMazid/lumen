@@ -1275,3 +1275,145 @@ fn elevenlabs_row_sequence_never_rewrites_a_committed_row() {
         truth_speakers,
     );
 }
+
+/// The AMI meeting slice, and why the reader fixture cannot replace it.
+///
+/// `fixture()` concatenates four LibriSpeech readers end to end: one voice at a
+/// time, long turns, a clean boundary between each. Every caption capture in
+/// this run used it, and it is structurally incapable of showing what the owner
+/// kept reporting — a speaker change mishandled, or an opening left
+/// unattributed — because it barely has speaker changes and has no short turns
+/// at all.
+///
+/// This slice has 36 segments across 4 speakers in 120 s: **23 speaker changes,
+/// and 21 of the 36 turns under two seconds**. Attribution needs one to two
+/// seconds of a new voice (LUM-0192), so most of these turns are shorter than
+/// the engine's own latency. That is the shape LUM-0206 lives in.
+///
+/// Built by `scripts/speaker-harness.sh`, which downloads and cuts it. Absent
+/// means "run the harness first", not "skip quietly".
+pub(super) fn ami_meeting_fixture() -> (Vec<i16>, usize) {
+    let path = std::env::temp_dir()
+        .join("lumen-speaker-harness")
+        .join("ami-es2004a-720-840.wav");
+    assert!(
+        path.is_file(),
+        "the AMI meeting slice is missing at {}. Run `bash scripts/speaker-harness.sh` once to \
+         build it — this leg deliberately refuses to fall back to the reader fixture, which cannot \
+         show the defect it exists to measure.",
+        path.display()
+    );
+    let mut reader = hound::WavReader::open(&path).expect("open AMI fixture");
+    assert_eq!(reader.spec().sample_rate, RATE, "AMI fixture rate");
+    let pcm: Vec<i16> = reader.samples::<i16>().map(|s| s.expect("pcm")).collect();
+    (pcm, 4)
+}
+
+/// LUM-0206: what happens to a new speaker's opening words in a real meeting.
+///
+/// Records the row list every ~250 ms while feeding the AMI slice, then reports
+/// the thing the owner sees: rows that are still unattributed when the session
+/// ends, and rows whose speaker never resolved after first appearing.
+///
+/// Measurement, not a gate. The number it prints is the size of the defect, and
+/// a fix has to move it.
+#[test]
+#[ignore = "real Speechmatics session on the AMI meeting slice — set LUMEN_SPEECHMATICS_API_KEY and LUMEN_LIVE_VENDOR_LEGS=1"]
+fn speechmatics_meeting_attribution_of_turn_openings() {
+    let api_key = require_vendor_key("LUMEN_SPEECHMATICS_API_KEY");
+    let (pcm, truth_speakers) = ami_meeting_fixture();
+    let (ring, live_buffer, db) = session_scaffold("live-speechmatics-meeting");
+    let app = tauri::test::mock_app();
+    let handle = Arc::new(super::TranscriptionHandle::new());
+    handle
+        .start_speechmatics(
+            app.handle().clone(),
+            "live-speechmatics-meeting".to_string(),
+            Arc::clone(&ring),
+            RATE,
+            Some("en".to_string()),
+            api_key,
+            None,
+            String::new(),
+            "enhanced".to_string(),
+            0.7,
+            "speed".to_string(),
+            0.5,
+            8,
+            uplink(),
+            Arc::clone(&db),
+            Some(Arc::clone(&live_buffer)),
+        )
+        .expect("speechmatics streamer started");
+
+    let frames: Arc<std::sync::Mutex<Vec<Vec<crate::db::TranscriptSegmentRow>>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let capture = Arc::clone(&frames);
+    let buffer_for_capture = Arc::clone(&live_buffer);
+    let started = Instant::now();
+    feed_realtime_observed(&ring, &pcm, move |_| {
+        capture
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(buffer_for_capture.snapshot_segments());
+    });
+    handle.stop_and_join();
+    let session_elapsed = started.elapsed();
+    let acoustic_settled = settle_acoustic(&live_buffer);
+    let outcome = observe(&live_buffer, session_elapsed, acoustic_settled);
+    report("speechmatics-meeting", &outcome, truth_speakers);
+    assert_acoustic_engine_was_alive("speechmatics-meeting", &outcome);
+
+    let frames = frames.lock().unwrap_or_else(|error| error.into_inner());
+    let final_rows = live_buffer.snapshot_segments();
+    let unattributed = final_rows
+        .iter()
+        .filter(|row| row.speaker_id.is_none())
+        .count();
+
+    // A row that arrived without a speaker and still has none: the words a
+    // reader watched appear under "Unknown speaker" and never saw resolve.
+    let mut never_resolved = 0;
+    for row in &final_rows {
+        let arrived_unattributed = frames
+            .iter()
+            .flatten()
+            .find(|seen| seen.id == row.id)
+            .is_some_and(|seen| seen.speaker_id.is_none());
+        if arrived_unattributed && row.speaker_id.is_none() {
+            never_resolved += 1;
+        }
+    }
+
+    println!(
+        "[live speechmatics meeting] rows={} unattributed_at_end={} never_resolved={} \
+         durable_speakers={}/{} frames={}",
+        final_rows.len(),
+        unattributed,
+        never_resolved,
+        outcome.durable_speakers,
+        truth_speakers,
+        frames.len(),
+    );
+    assert!(
+        final_rows.len() > 1,
+        "the meeting produced no transcript to measure"
+    );
+    write_meeting_capture(&frames);
+}
+
+/// Capture for the frontend replay, alongside the reader-fixture one.
+fn write_meeting_capture(frames: &[Vec<crate::db::TranscriptSegmentRow>]) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let dir = root.join(".qa-fixtures/live-sequence");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join("speechmatics-meeting-rows.json");
+    if std::fs::write(&path, serde_json::to_string(frames).unwrap_or_default()).is_ok() {
+        println!(
+            "[live speechmatics meeting] capture written to {}",
+            path.display()
+        );
+    }
+}
