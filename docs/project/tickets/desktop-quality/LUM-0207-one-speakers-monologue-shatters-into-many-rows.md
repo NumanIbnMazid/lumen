@@ -1,6 +1,6 @@
 # LUM-0207 — One speaker's monologue shatters into many rows
 
-**Status:** Open
+**Status:** In Review
 **Track:** desktop-quality
 **Priority:** P1
 **Owner:** Unassigned
@@ -96,4 +96,24 @@ Where it goes: the parent that maps rows to `TranscriptSentenceRow` — `LiveTra
 and its `renderRow` callback, plus the session transcript list — passing a `continuesSpeaker` prop.
 `TranscriptSentenceRow` then suppresses the voice tag, avatar and speaker control for it, keeping
 the timestamp and the clip button, which are per-row and still useful.
+
+## 2026-08-05 — closed
+
+Both halves are in.
+
+1. A pause no longer ends a turn. That was the direct cause of the reported 00:00 / 00:16 / 00:41
+   split: 1.5 s is crossed constantly mid-thought, so a turn ended whenever the speaker paused to
+   think. A turn ends when somebody else starts talking.
+2. A row whose speaker is unchanged from the row above shows no tag, avatar or name.
+   `markSpeakerContinuations` is a pure pass over the display list, applied after coalescing because
+   coalescing changes which rows are adjacent. An unattributed row is never marked — claiming it
+   continues the speaker above would assert an identity nothing established.
+
+The approach matters as much as the result. Flagging the row during grouping was tried first and
+reverted: `regroupIncrementally` resumes at a sentence boundary with no previous row in hand, so it
+cannot tell whether the row continues the one above, and the incremental path then disagreed with a
+full regroup on the first rebuilt row. It is a property of a *pair* of rows, so it belongs after
+grouping, not inside it.
+
+1109 desktop tests pass, gate green.
 
