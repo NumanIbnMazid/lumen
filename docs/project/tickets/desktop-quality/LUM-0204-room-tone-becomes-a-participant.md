@@ -1,6 +1,6 @@
 # LUM-0204 — Room tone becomes a participant
 
-**Status:** In Progress
+**Status:** In Review
 **Track:** desktop-quality
 **Priority:** P1
 **Owner:** Unassigned
@@ -161,3 +161,35 @@ LUM-0193 failed for want of exactly that.
 - 2026-08-05 — Found by the near-silence vendor legs on their first run at a dither level that can
   actually reach the embedder. Not from a user report. Nine paid vendor sessions; six passed, the
   three near-silence legs failed for this reason and no other.
+
+## 2026-08-05 — fixed, with the measurement that chose the fix
+
+Of the three candidates recorded, the **ceiling on corroboration similarity** was taken, and it was
+chosen by measurement rather than argument. Two disjoint windows of the same source, through this
+project's own embedder:
+
+| source | n | min | mean | max |
+| --- | --- | --- | --- | --- |
+| stationary dither | 5 | 0.968 | 0.977 | 0.984 |
+| one reader, different words | 5 | 0.699 | 0.770 | 0.823 |
+
+The band between 0.823 and 0.968 is empty, and the reason is structural rather than incidental: a
+person saying two different things cannot resemble themselves as closely as a constant signal
+resembles itself. `MAX_ACOUSTIC_COSINE_FOR_CORROBORATION` is 0.90 — mid-band, about 0.08 clear of
+the most self-similar human measured and 0.07 clear of the least self-similar noise. Small samples,
+so the margin matters more than the midpoint.
+
+`corroborate_pending_voice` now requires a second sighting to sit in that band: alike enough to be
+the same person, not so alike that it can only be a constant.
+
+**Re-measured against the brief-speaker replay, which is what the ticket demanded** — six earlier
+single-lever attempts on LUM-0193 failed for want of exactly this. Run with the ceiling and again
+with it removed, same fixture, same run: **B³-F1 1.000 and DER 18.10% both ways.** The
+brief-participant recovery is untouched. Release harness also unchanged: LibriSpeech DER 14.37% /
+B³-F1 0.967, AMI ES2004a 27.65% / 0.905, both legs PASS.
+
+**Not yet closed**, because the ticket's own two caveats still stand: the harness feeds the ring
+directly and bypasses the mixer's per-source AGC, so what reaches the engine from a real quiet room
+is still unmeasured; and the original observation was of a cluster owning no committed row. The
+30-second dither leg is the standing check.
+

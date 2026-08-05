@@ -2084,9 +2084,19 @@ impl EngineState {
     /// first sighting is remembered and refused.
     fn corroborate_pending_voice(&mut self, incoming: &[f32]) -> bool {
         if let Some(index) = self.pending_voices.iter().position(|pending| {
-            pending.len() == incoming.len()
-                && gates::cosine_similarity(pending, incoming)
-                    >= gates::MIN_ACOUSTIC_COSINE_FOR_MATCH
+            if pending.len() != incoming.len() {
+                return false;
+            }
+            let cosine = gates::cosine_similarity(pending, incoming);
+            // A floor because two sightings of one person must actually
+            // resemble each other, and a ceiling because they must not
+            // resemble each other *too* much: a person saying two different
+            // things cannot match themselves as closely as a constant signal
+            // matches itself. Room tone is the one input that clears the floor
+            // trivially, and it is what mints a participant from a silent
+            // stretch of a meeting (LUM-0204).
+            cosine >= gates::MIN_ACOUSTIC_COSINE_FOR_MATCH
+                && cosine < gates::MAX_ACOUSTIC_COSINE_FOR_CORROBORATION
         }) {
             self.pending_voices.remove(index);
             return true;
