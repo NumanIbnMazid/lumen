@@ -100,6 +100,7 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 | [LUM-0201](./tickets/operations/LUM-0201-the-vendor-probe-truncates-a-slow-settling-vendors-transcript.md) | The vendor probe truncates a slow-settling vendor's transcript | operations | P2 | #262 |
 | [LUM-0202](./tickets/desktop-quality/LUM-0202-attribution-arriving-late-moves-words-to-another-line.md) | Attribution arriving late moves words to another line | desktop-quality | P0 | #263 |
 | [LUM-0203](./tickets/desktop-quality/LUM-0203-a-vendor-that-rarely-commits-renders-as-one-wall-of-text.md) | A vendor that rarely commits renders as one wall of text | desktop-quality | P1 | #264 |
+| [LUM-0204](./tickets/desktop-quality/LUM-0204-room-tone-becomes-a-participant.md) | Room tone becomes a participant | desktop-quality | P1 | #265 |
 
 ## In Review
 

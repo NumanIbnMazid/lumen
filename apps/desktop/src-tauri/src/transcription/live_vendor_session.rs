@@ -13,9 +13,14 @@
 //! engine behind it. What comes out is the transcript the product would have
 //! shown, and it is scored against the fixture's exact truth.
 //!
-//! Every leg is `#[ignore]`d and skips without its vendor key, because each run
-//! spends the owner's money.
+//! Every leg is `#[ignore]`d, because each run spends the owner's money. Spend
+//! needs a positive signal from the operator ([`vendor_key`]); a leg that was
+//! asked for and cannot find its key **panics**, because at that point the run
+//! was requested explicitly and a green summary that measured nothing is worse
+//! than a red one.
 
+use std::io::BufRead;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -25,11 +30,19 @@ use crate::db::DbHandle;
 use crate::ipc::settings::LiveTranscriptUplinkSettings;
 use crate::live_transcript_buffer::LiveTranscriptBuffer;
 
-const RATE: u32 = 16_000;
-/// Long enough for several speaker turns, short enough to be cheap to re-run.
-const SESSION_SECONDS: usize = 45;
+pub(super) const RATE: u32 = 16_000;
+/// The whole labelled fixture: four readers of 8.000 s each. [`fixture_seconds`]
+/// asserts the fixture is at least as long as it is asked for, so this constant
+/// cannot drift away from the audio without a failure.
+const SESSION_SECONDS: usize = 32;
 
-fn uplink() -> LiveTranscriptUplinkSettings {
+/// What production waits for between "the streamer stopped" and "read the
+/// roster": `ipc/recording.rs:424-430`. Same value, because the harness claims
+/// to report what the product would have shown. Cited again on
+/// [`settle_acoustic`], which must stay the same span.
+const ACOUSTIC_DRAIN_TIMEOUT: Duration = Duration::from_secs(45);
+
+pub(super) fn uplink() -> LiveTranscriptUplinkSettings {
     LiveTranscriptUplinkSettings {
         skip_to_live_enabled: false,
         max_ring_seconds: 4.0,
@@ -38,27 +51,255 @@ fn uplink() -> LiveTranscriptUplinkSettings {
     }
 }
 
+/// Opt-in for the dotenv fallback. Spending the owner's money is an
+/// entitlement, and an entitlement needs a positive signal — not the mere
+/// presence of a file that every populated dev tree has.
+const SPEND_OPT_IN: &str = "LUMEN_LIVE_VENDOR_LEGS";
+
+/// The dotenv files this repository already loads, in the order
+/// `scripts/lib/load-dotenv.sh` loads them: later files override earlier ones.
+const DOTENV_FILES: [&str; 3] = [".env", "apps/desktop/.env", "apps/desktop/src-tauri/.env"];
+
+/// The vendor key for `name`, from the process environment or — only when the
+/// paid legs have been explicitly enabled — from this repository's dotenv files.
+///
+/// The thin wrapper: it supplies the real environment and the real file paths to
+/// [`resolve_vendor_key`], which holds the decision and is what the tests drive.
+/// Keeping the two apart is deliberate — the rule below decides whether money is
+/// spent, and a rule that can only be exercised by mutating the process
+/// environment is a rule nothing tests.
+///
+/// The value is returned, never printed, and never put into the process
+/// environment, so it cannot leak into a child's `/proc` view. Vendor text that
+/// might quote it back is scrubbed before printing —
+/// [`super::live_vendor_conditions`].
+pub(super) fn vendor_key(name: &str) -> Option<String> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let files: Vec<PathBuf> = DOTENV_FILES
+        .iter()
+        .map(|relative| root.join(relative))
+        .collect();
+    resolve_vendor_key(|key| std::env::var(key).ok(), &files, name)
+}
+
+/// The spend rule itself: environment first, dotenv files only on an explicit
+/// opt-in.
+///
+/// Precedence, and why each step is what it is:
+///
+/// * A non-empty `name` in `env_lookup` wins: that is the operator speaking
+///   directly.
+/// * An **empty** `name` in `env_lookup` means *this vendor is off*, and stops
+///   there. `LUMEN_SONIOX_API_KEY= cargo test … -- --ignored` is the ordinary
+///   way to disable one vendor, and a fallback that read the file anyway would
+///   spend money against an explicit instruction not to.
+/// * **Every** source requires `LUMEN_LIVE_VENDOR_LEGS=1`, the exported
+///   environment included, so a bare `cargo test -- --ignored` on a dev machine
+///   cannot bill the owner unprompted however their shell is set up. Gating the
+///   files alone left the commoner path open: a key exported for a probe or by
+///   a shell rc was consent enough, and nothing on the command line said money
+///   was about to be spent.
+/// * The file fallback exists at all because the documented procedure ("with
+///   the three vendor keys already loaded securely in the environment") assumes
+///   a shell that can export them, and a session whose permission layer refuses
+///   shell substitution cannot.
+/// * Among the files, the last one that assigns `name` wins, and a final
+///   assignment to nothing disables the key rather than falling back to an
+///   earlier file.
+///
+/// Each file is *parsed* exactly as `scripts/lib/load-dotenv.sh` parses it —
+/// `export KEY=value` accepted, exactly one surrounding quote pair stripped,
+/// comments and blank lines skipped, the last assignment in a file winning even
+/// when it is blank — and the files are read in the same order. A harness that
+/// authenticates with a different value than every other tool here is a trap:
+/// its only symptom is an auth rejection.
+///
+/// Precedence against the environment is **not** the shell loader's, and the
+/// difference is intentional. The script `export`s every assignment
+/// unconditionally (`load-dotenv.sh:37-38`), so a file overwrites a variable the
+/// operator had already exported; here the environment wins and an empty
+/// environment value stops the lookup dead. A tool that loads a dotenv file is
+/// doing what it was asked to do; a test harness that spends money must not
+/// override the operator's own instruction not to.
+fn resolve_vendor_key(
+    env_lookup: impl Fn(&str) -> Option<String>,
+    files: &[PathBuf],
+    name: &str,
+) -> Option<String> {
+    let from_env = match env_lookup(name) {
+        // Set but empty: explicitly disabled. Do not fall through to the file,
+        // and do not let the opt-in below revive it.
+        Some(value) if value.is_empty() => return None,
+        other => other,
+    };
+    // The opt-in gates *every* source, not only the files. It used to gate the
+    // files alone, which meant an operator who had exported a vendor key for
+    // some other reason — a probe, a previous session, a shell rc — billed all
+    // twelve legs from a bare `cargo test -- --ignored` with no statement of
+    // intent anywhere on the command line. Two independent switches must be
+    // thrown to spend money: `--ignored`, and this.
+    if env_lookup(SPEND_OPT_IN).as_deref() != Some("1") {
+        return None;
+    }
+    if let Some(from_env) = from_env {
+        return Some(from_env);
+    }
+    let mut resolved: Option<String> = None;
+    for path in files {
+        if let Some(value) = dotenv_value(path, name) {
+            resolved = Some(value);
+        }
+    }
+    resolved.filter(|value| !value.is_empty())
+}
+
+/// The last assignment of `name` in one dotenv file, or `None` when the file
+/// has none (or does not exist).
+///
+/// An assignment to nothing returns `Some("")` rather than `None`, so that a
+/// blanked last line overrides both an earlier line and an earlier file — the
+/// shell loader's behaviour, and the one an operator disabling a key expects.
+fn dotenv_value(path: &Path, name: &str) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut found = None;
+    // Line by line rather than `read_to_string`: every other secret in the file
+    // is none of this process's business and need not be resident in its heap.
+    for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // `export KEY=value` is an assignment to `KEY`, not to `export KEY`.
+        let line = line.strip_prefix("export ").unwrap_or(line).trim_start();
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() != name {
+            continue;
+        }
+        // No early exit on an empty value: the last assignment wins even when
+        // it is blank, because blanking the last line is how a key is disabled.
+        found = Some(strip_one_quote_pair(value.trim()).to_string());
+    }
+    found
+}
+
+/// Strip exactly one matching pair of surrounding quotes, as the shell loader
+/// does. `trim_matches` would take any number of either quote from either end,
+/// so it truncates a secret that legitimately ends in `"` or `'`.
+fn strip_one_quote_pair(value: &str) -> &str {
+    for quote in ['"', '\''] {
+        if value.len() >= 2 && value.starts_with(quote) && value.ends_with(quote) {
+            return &value[1..value.len() - 1];
+        }
+    }
+    value
+}
+
+/// The key for a leg that has already been asked for by name.
+///
+/// These legs are `#[ignore]`d, so reaching this function means an operator
+/// typed `--ignored`. A missing key is then operator error, not a reason to
+/// succeed: printing `skip:` and returning leaves cargo exiting zero on a run
+/// that measured nothing, which is the exact shape of false evidence this
+/// harness exists to remove.
+pub(super) fn require_vendor_key(name: &str) -> String {
+    vendor_key(name).unwrap_or_else(|| {
+        panic!(
+            "{}",
+            missing_key_message(name, std::env::var(SPEND_OPT_IN).ok().as_deref())
+        )
+    })
+}
+
+/// Why the key could not be found, in the operator's own terms.
+///
+/// `opt_in` is what the process environment holds for [`SPEND_OPT_IN`] —
+/// `None` for unset, `Some(value)` otherwise — and the message quotes it back.
+/// The rule accepts the exact string `1` and nothing else, so
+/// `LUMEN_LIVE_VENDOR_LEGS=true` disables the file fallback while looking to the
+/// operator like it enabled it. A panic that names only the variable sends them
+/// to check a file that was never read; one that names the value they set ends
+/// the search on the first line.
+///
+/// Separate from the panic so it can be read by a test without mutating the
+/// process environment every other test in this binary shares.
+fn missing_key_message(name: &str, opt_in: Option<&str>) -> String {
+    let opt_in_state = match opt_in {
+        Some("1") => format!(
+            "{SPEND_OPT_IN}=1, so the environment and the {DOTENV_FILES:?} fallback were both \
+             consulted and neither held a value"
+        ),
+        Some(other) => format!(
+            "{SPEND_OPT_IN} is set to {other:?}, which is not the exact string \"1\", so no \
+             source was consulted — not the dotenv files, and not an exported key either"
+        ),
+        None => format!(
+            "{SPEND_OPT_IN} is unset, so no source was consulted — an exported key is not \
+             consent to spend on its own"
+        ),
+    };
+    format!(
+        "{name} is not available, so this paid leg cannot run. Set {SPEND_OPT_IN}=1 and either \
+         export {name} or put it in one of {DOTENV_FILES:?} — {opt_in_state}. An empty {name} in \
+         the environment means the vendor is deliberately disabled; deselect the leg instead of \
+         running it."
+    )
+}
+
 /// Four committed CC BY 4.0 readers in turn — a labelled multi-speaker meeting
 /// with exact truth, not a single continuous voice.
 fn fixture() -> (Vec<i16>, usize) {
+    fixture_seconds(SESSION_SECONDS)
+}
+
+/// The same labelled fixture, truncated to `seconds`. Vendor spend scales with
+/// session length, so the condition legs buy a shorter slice of the identical
+/// audio rather than a different recording — same truth, same readers, same
+/// turn order, so their numbers stay comparable with the baseline legs.
+///
+/// A fixture shorter than `seconds` is a failure, not a shorter session:
+/// `truncate` is a no-op on a vector that is already short, so without the
+/// assertion below a leg asking for more audio than exists would quietly stream
+/// less and report the length it asked for.
+///
+/// The truth count is derived from where the truncation lands, not from the
+/// number of files read. The readers are concatenated, so a slice shorter than
+/// the whole fixture simply does not contain the later ones — returning 4 for a
+/// 20 s slice would hand every gate a truth it can never reach and make
+/// `durable <= truth` pass on a roster that is one participant too large.
+pub(super) fn fixture_seconds(seconds: usize) -> (Vec<i16>, usize) {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../fixtures/audio/librispeech");
     let readers = ["1089.wav", "1188.wav", "121.wav", "1221.wav"];
     let mut pcm: Vec<i16> = Vec::new();
+    let mut reader_starts: Vec<usize> = Vec::with_capacity(readers.len());
     for name in readers {
+        reader_starts.push(pcm.len());
         let mut reader = hound::WavReader::open(root.join(name)).expect("open fixture");
         assert_eq!(reader.spec().sample_rate, RATE, "fixture rate");
         pcm.extend(reader.samples::<i16>().map(|s| s.expect("pcm")));
     }
-    pcm.truncate(SESSION_SECONDS * RATE as usize);
-    (pcm, readers.len())
+    let wanted = seconds * RATE as usize;
+    assert!(
+        pcm.len() >= wanted,
+        "the fixture holds {:.1}s of audio but {seconds}s was asked for; a session cannot be \
+         longer than its recording, and reporting the requested length would be a lie",
+        pcm.len() as f64 / f64::from(RATE),
+    );
+    pcm.truncate(wanted);
+    let truth_speakers = reader_starts
+        .iter()
+        .filter(|start| **start < wanted)
+        .count();
+    (pcm, truth_speakers)
 }
 
 /// Feed the ring at true realtime pace, exactly as the mixer would.
 ///
 /// Bursting would let a vendor batch the whole meeting and report numbers no
 /// user will ever see; the point of this harness is the timing.
-fn feed_realtime(ring: &Arc<AudioRingBuffer>, pcm: &[i16]) {
+pub(super) fn feed_realtime(ring: &Arc<AudioRingBuffer>, pcm: &[i16]) {
     let tick = RATE as usize / 50; // 20 ms, the mixer's cadence
     let started = Instant::now();
     for (index, chunk) in pcm.chunks(tick).enumerate() {
@@ -70,16 +311,112 @@ fn feed_realtime(ring: &Arc<AudioRingBuffer>, pcm: &[i16]) {
     }
 }
 
-/// What the product would have shown, summarised.
-struct SessionOutcome {
-    rows: usize,
-    characters: usize,
-    unattributed_rows: usize,
-    durable_speakers: usize,
-    first_row_after: Option<Duration>,
+/// Wait for the acoustic queue exactly as production does before reading the
+/// roster (`ipc/recording.rs:424-430`), and report whether it settled.
+///
+/// A buffer that is still working reads low: queued embedding jobs are not yet
+/// applied, `acoustic_finalized` stays false, which keeps the
+/// `settled_before_ms` watermark active in `snapshot_speakers_for_ui_limited`
+/// and discards evidence near the end of the session. Every gate in these legs
+/// is one-sided in the direction undercounting helps
+/// (`engine_speakers == 0`, `durable_speakers <= truth`), so an unsettled buffer
+/// biases all of them toward passing.
+///
+/// Which is why the return value is not advisory. A timeout re-enters that bias
+/// through the back door — the numbers below become a lower bound, every gate
+/// passes more easily on a lower bound, and the leg reports `ok` having measured
+/// nothing. Callers must fail on `false`; a printed warning beside a green leg
+/// is exactly the shape of false evidence this harness exists to remove.
+#[must_use]
+pub(super) fn settle_acoustic(live_buffer: &Arc<LiveTranscriptBuffer>) -> bool {
+    let settled = live_buffer.drain_embedding_pipeline(ACOUSTIC_DRAIN_TIMEOUT);
+    if !settled {
+        println!(
+            "[live-drain] acoustic pipeline did not settle within {ACOUSTIC_DRAIN_TIMEOUT:?}; \
+             the speaker numbers below are a lower bound and this leg measured nothing"
+        );
+    }
+    settled
 }
 
-fn observe(live_buffer: &Arc<LiveTranscriptBuffer>, started: Instant) -> SessionOutcome {
+/// What the product would have shown, summarised.
+pub(super) struct SessionOutcome {
+    pub(super) rows: usize,
+    pub(super) characters: usize,
+    pub(super) unattributed_rows: usize,
+    pub(super) durable_speakers: usize,
+    /// Clusters the **engine** holds, before the UI projection drops the ones
+    /// that own no committed row (`snapshot_speakers` vs
+    /// `snapshot_speakers_for_ui`). On a session that commits nothing the
+    /// projected count is zero by construction, so this is the only number that
+    /// can see a participant minted from noise.
+    pub(super) engine_speakers: usize,
+    /// Audio the send loop **took from the ring**, from the turn tap
+    /// (`live_transcript_buffer.rs:759-771`). Zero means the send loop never
+    /// ran, which every "nothing was invented" claim here depends on not being
+    /// the case.
+    ///
+    /// This is the tap clock, and production's own field docs say what it
+    /// cannot do: it advances when a chunk leaves the ring, *before* it is
+    /// written, so on its own it cannot separate "the send loop never read from
+    /// the ring" from "the send loop read from the ring and the socket refused
+    /// the bytes". Read it as evidence the harness reached the uplink, not as
+    /// evidence the vendor received anything. For that, see
+    /// [`Self::uplink_wire_audio_ms`].
+    pub(super) sent_audio_ms: i64,
+    /// Audio the vendor socket **accepted**, counted after the flush that
+    /// carried it returned Ok (`live_transcript_buffer.rs:77-88`). This is the
+    /// wire clock, and the only number in this struct that can say the bytes
+    /// left the machine.
+    ///
+    /// `None` means no uplink reported one, which is not the same as zero: only
+    /// `soniox.rs:824` (direct) and `relay.rs:657` (managed) record it.
+    /// Speechmatics and ElevenLabs never populate it, so a leg on those vendors
+    /// has the tap clock and nothing better.
+    pub(super) uplink_wire_audio_ms: Option<i64>,
+    /// Audio the send loop could not hand to the vendor in time. Printed on
+    /// every leg because `sent_audio_ms` says nothing about it, and a leg that
+    /// lost a third of its audio measured a third less than it claims.
+    pub(super) dropped_audio_ms: i64,
+    /// Whether the embedding worker thread started and whether it actually
+    /// loaded the ONNX model (`embedding_worker.rs:533`, `:556`).
+    ///
+    /// `worker_loop` acquires the model at startup and, when the download or the
+    /// load fails, logs a warning and **returns** — the session then runs with
+    /// no acoustic speaker evidence at all. Every speaker gate in these legs
+    /// reads zero in that state and passes vacuously, so these two flags are
+    /// what separates "the engine invented nobody" from "there was no engine".
+    pub(super) worker_started: bool,
+    pub(super) embedder_loaded: bool,
+    /// Whether [`settle_acoustic`] drained the pipeline within its timeout. When
+    /// false every speaker number below is a lower bound.
+    pub(super) acoustic_settled: bool,
+    /// Wall clock from the first sample entering the ring to the streamer having
+    /// stopped, sampled by the caller.
+    ///
+    /// **Not first-row latency.** Nothing in this harness timestamps a row at
+    /// arrival, so no reading of it can be reported as one; the direct protocol
+    /// probe is what measures vendor partial/final timing. It is here because a
+    /// session that ended far short of the audio it fed is otherwise invisible.
+    /// Sampled by the caller so that the acoustic drain and the error-settle
+    /// wait — harness bookkeeping — stay outside the reported duration.
+    pub(super) session_elapsed: Duration,
+}
+
+/// Read what the product would have shown.
+///
+/// `session_elapsed` and `acoustic_settled` are passed in rather than measured
+/// here: the caller is the only one that knows when the session stopped and
+/// whether the drain it ran came back clean, and everything between that moment
+/// and this call — the acoustic drain, the error-settle wait — is harness
+/// bookkeeping that has no business inside a reported duration.
+pub(super) fn observe(
+    live_buffer: &Arc<LiveTranscriptBuffer>,
+    session_elapsed: Duration,
+    acoustic_settled: bool,
+) -> SessionOutcome {
+    let acoustic = live_buffer.acoustic_diagnostics();
+    let evidence = live_buffer.stream_evidence_snapshot();
     let segments = live_buffer.snapshot_segments();
     let speakers = live_buffer.snapshot_speakers_for_ui();
     let durable_speakers = speakers
@@ -91,6 +428,13 @@ fn observe(live_buffer: &Arc<LiveTranscriptBuffer>, started: Instant) -> Session
         .filter(|row| row.speaker_id.is_none())
         .count();
     SessionOutcome {
+        engine_speakers: live_buffer.snapshot_speakers().len(),
+        sent_audio_ms: evidence.sent_audio_ms.unwrap_or(0),
+        uplink_wire_audio_ms: evidence.uplink_wire_audio_ms,
+        dropped_audio_ms: evidence.dropped_audio_ms,
+        worker_started: acoustic.worker_started,
+        embedder_loaded: acoustic.embedder_loaded,
+        acoustic_settled,
         rows: segments.len(),
         // Row count alone cannot show whether the tail of a session survived:
         // vendors segment at very different granularities, and losing the last
@@ -99,23 +443,84 @@ fn observe(live_buffer: &Arc<LiveTranscriptBuffer>, started: Instant) -> Session
         characters: segments.iter().map(|row| row.text.chars().count()).sum(),
         unattributed_rows,
         durable_speakers,
-        first_row_after: segments.first().map(|_| started.elapsed()),
+        session_elapsed,
     }
 }
 
-fn report(vendor: &str, outcome: &SessionOutcome, truth_speakers: usize) {
+/// The numbers, then the evidence that they mean anything.
+///
+/// The second line is not decoration. `engine_speakers=0` reads identically on a
+/// machine whose embedding model never loaded and on a machine whose engine
+/// correctly declined to invent anyone; `sent_audio_ms=30000` reads identically
+/// on a socket that accepted every byte and on one that refused them all. The
+/// flags and the wire clock are what separate those pairs, so they are printed
+/// beside every leg's numbers whether the leg gates on them or not.
+pub(super) fn report(vendor: &str, outcome: &SessionOutcome, truth_speakers: usize) {
     println!(
-        "[live {vendor}] rows={} characters={} unattributed={} durable_speakers={}/{} first_row_after={:?}",
+        "[live {vendor}] rows={} characters={} unattributed={} durable_speakers={}/{} \
+         engine_speakers={} sent_audio_ms={} session_elapsed={:?}",
         outcome.rows,
         outcome.characters,
         outcome.unattributed_rows,
         outcome.durable_speakers,
         truth_speakers,
-        outcome.first_row_after,
+        outcome.engine_speakers,
+        outcome.sent_audio_ms,
+        outcome.session_elapsed,
+    );
+    println!(
+        "[live-evidence {vendor}] worker_started={} embedder_loaded={} acoustic_settled={} \
+         uplink_wire_audio_ms={} dropped_audio_ms={}",
+        outcome.worker_started,
+        outcome.embedder_loaded,
+        outcome.acoustic_settled,
+        // "not reported" and "zero" are different facts: Speechmatics and
+        // ElevenLabs never record a wire clock, so printing 0 for them would
+        // read as a delivery failure that did not happen.
+        outcome
+            .uplink_wire_audio_ms
+            .map_or_else(|| "not-reported".to_string(), |ms| ms.to_string()),
+        outcome.dropped_audio_ms,
     );
 }
 
-fn session_scaffold(
+/// The two facts that decide whether a leg's speaker numbers mean anything at
+/// all. Every leg in both files calls this, before reading any gate.
+///
+/// * **The acoustic engine was alive.** `worker_loop` acquires the ONNX model at
+///   startup and, if the download or the load fails, logs a warning and returns
+///   (`embedding_worker.rs:536-554`). On a fresh machine, on a metered network,
+///   or on any run where that download times out, the session then holds no
+///   embedder — `engine_speakers` is 0 and `durable_speakers` is 0, every gate
+///   in these legs passes, and nine paid sessions certify nothing. The warning
+///   goes to a `log` facade that has no sink in a test binary, so nothing else
+///   would ever mention it.
+/// * **The pipeline settled.** An unsettled drain leaves the same numbers as a
+///   lower bound, and every gate here passes more easily on a lower bound.
+///
+/// `worker_started` is printed but not asserted: `embedder_loaded` implies it
+/// (the flag is set later in the same function), so asserting both would only
+/// duplicate the failure. It is on the line because a `worker_started=false`
+/// beside `embedder_loaded=false` says the thread never spawned, which is a
+/// different repair from a model that failed to download.
+pub(super) fn assert_acoustic_engine_was_alive(label: &str, outcome: &SessionOutcome) {
+    assert!(
+        outcome.acoustic_settled,
+        "{label}: the acoustic pipeline did not settle within {ACOUSTIC_DRAIN_TIMEOUT:?}, so every \
+         speaker number this leg reports is a lower bound and each of its gates passes more easily \
+         on one — this leg measured nothing"
+    );
+    assert!(
+        outcome.embedder_loaded,
+        "{label}: the embedding model never loaded (worker_started={}), so the local acoustic \
+         engine could not originate a speaker however it behaved. engine_speakers={} and \
+         durable_speakers={} are properties of a missing model, not of the product — check the \
+         model download in ~/.lumen/models before reading anything else in this run",
+        outcome.worker_started, outcome.engine_speakers, outcome.durable_speakers,
+    );
+}
+
+pub(super) fn session_scaffold(
     meeting: &str,
 ) -> (
     Arc<AudioRingBuffer>,
@@ -148,13 +553,341 @@ fn session_scaffold(
     (ring, live_buffer, db)
 }
 
+// ---------------------------------------------------------------------------
+// Offline guards for the harness itself — cheap, non-ignored, no vendor.
+//
+// Every value below is synthetic. A real key is never written to a temp file,
+// never printed, and never asserted against.
+// ---------------------------------------------------------------------------
+
+/// A synthetic dotenv file that removes itself, readable only by its owner.
+///
+/// Two properties, and neither is about today's contents — every value written
+/// here is synthetic and no real key is ever put in one. This is the helper the
+/// next person reaches for when a dotenv case needs covering, and that case may
+/// not be synthetic:
+///
+/// * **0600.** `fs::write` creates at the process umask (0644 on a normal box)
+///   in a directory that is world-traversable on Linux, so the file is readable
+///   by every account on the machine for as long as it exists.
+/// * **Cleanup on the failure path.** Removal in `Drop` runs when an assertion
+///   panics, which is precisely the run that used to leave the file behind.
+struct SyntheticDotenv {
+    path: PathBuf,
+}
+
+impl SyntheticDotenv {
+    fn path(&self) -> &PathBuf {
+        &self.path
+    }
+}
+
+impl Drop for SyntheticDotenv {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn write_dotenv(body: &str) -> SyntheticDotenv {
+    use std::io::Write;
+    let path = std::env::temp_dir().join(format!("lumen-dotenv-{}.env", uuid::Uuid::new_v4()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Set at creation, not after: a chmod afterwards leaves a window in
+        // which the file exists at the umask and already holds its contents.
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path).expect("create synthetic dotenv");
+    file.write_all(body.as_bytes())
+        .expect("write synthetic dotenv");
+    SyntheticDotenv { path }
+}
+
+#[test]
+fn fixture_is_exactly_as_long_as_the_session_claims_to_be() {
+    let (pcm, truth_speakers) = fixture();
+    assert_eq!(
+        pcm.len(),
+        SESSION_SECONDS * RATE as usize,
+        "SESSION_SECONDS must describe the audio these legs actually stream"
+    );
+    assert_eq!(truth_speakers, 4);
+}
+
+#[test]
+#[should_panic(expected = "a session cannot be longer than its recording")]
+fn asking_for_more_audio_than_the_fixture_holds_is_a_failure_not_a_short_session() {
+    let _ = fixture_seconds(SESSION_SECONDS + 1);
+}
+
+#[test]
+fn truth_speakers_counts_only_the_readers_a_slice_actually_contains() {
+    // The readers are 8.000 s each and concatenated, so a 20 s slice ends inside
+    // the third and the fourth reader is simply not in the audio. Reporting 4
+    // there would hand `durable_speakers <= truth_speakers` a ceiling one
+    // participant above the truth, which is the shape of the defect that gate
+    // exists to catch.
+    assert_eq!(fixture_seconds(8).1, 1);
+    assert_eq!(fixture_seconds(20).1, 3);
+    assert_eq!(fixture_seconds(24).1, 3, "reader four starts at 24.0s");
+    assert_eq!(fixture_seconds(25).1, 4);
+    assert_eq!(fixture_seconds(SESSION_SECONDS).1, 4);
+}
+
+/// Environment stub for [`resolve_vendor_key`]: `Some("")` is a variable that is
+/// set and empty, `None` is one that is not set at all. The distinction is the
+/// whole spend rule, and `std::env` cannot express it in a test without mutating
+/// state every other test in this binary shares.
+fn env_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+    let pairs: Vec<(String, String)> = pairs
+        .iter()
+        .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+        .collect();
+    move |wanted| {
+        pairs
+            .iter()
+            .find(|(key, _)| key == wanted)
+            .map(|(_, value)| value.clone())
+    }
+}
+
+#[test]
+fn an_empty_vendor_variable_disables_the_vendor_and_the_file_is_not_consulted() {
+    // `LUMEN_SONIOX_API_KEY= cargo test … -- --ignored` is how one vendor is
+    // deselected. Falling through to a populated .env would bill the owner for
+    // the one leg they explicitly turned off.
+    let dotenv = write_dotenv("LUMEN_TEST_KEY=synthetic-from-file\n");
+    let resolved = resolve_vendor_key(
+        env_of(&[("LUMEN_TEST_KEY", ""), (SPEND_OPT_IN, "1")]),
+        std::slice::from_ref(dotenv.path()),
+        "LUMEN_TEST_KEY",
+    );
+    assert_eq!(
+        resolved, None,
+        "an empty vendor variable means off, whatever the file holds"
+    );
+}
+
+#[test]
+fn without_the_spend_opt_in_the_dotenv_files_are_never_read() {
+    // Every populated dev tree has these files. Their presence is not consent to
+    // spend, so a bare `cargo test -- --ignored` must find no key.
+    let dotenv = write_dotenv("LUMEN_TEST_KEY=synthetic-from-file\n");
+    assert_eq!(
+        resolve_vendor_key(
+            env_of(&[]),
+            std::slice::from_ref(dotenv.path()),
+            "LUMEN_TEST_KEY"
+        ),
+        None,
+        "the file must not be read without {SPEND_OPT_IN}=1"
+    );
+    assert_eq!(
+        resolve_vendor_key(
+            env_of(&[(SPEND_OPT_IN, "1")]),
+            std::slice::from_ref(dotenv.path()),
+            "LUMEN_TEST_KEY"
+        )
+        .as_deref(),
+        Some("synthetic-from-file"),
+        "with the opt-in, the same file is the fallback it exists to be"
+    );
+}
+
+#[test]
+fn an_exported_key_still_needs_the_spend_opt_in() {
+    // The gap this closes: a key exported for some other reason — a probe, an
+    // earlier session, a shell rc — used to be sufficient on its own, so a bare
+    // `cargo test -- --ignored` billed every leg with no statement of intent
+    // anywhere. Delete the opt-in check and this is the assertion that fails.
+    let dotenv = write_dotenv("LUMEN_TEST_KEY=synthetic-from-file\n");
+    assert_eq!(
+        resolve_vendor_key(
+            env_of(&[("LUMEN_TEST_KEY", "synthetic-from-env")]),
+            std::slice::from_ref(dotenv.path()),
+            "LUMEN_TEST_KEY"
+        ),
+        None,
+        "an exported key without {SPEND_OPT_IN}=1 must not start a paid session"
+    );
+    assert_eq!(
+        resolve_vendor_key(
+            env_of(&[
+                ("LUMEN_TEST_KEY", "synthetic-from-env"),
+                (SPEND_OPT_IN, "1")
+            ]),
+            std::slice::from_ref(dotenv.path()),
+            "LUMEN_TEST_KEY"
+        )
+        .as_deref(),
+        Some("synthetic-from-env"),
+        "with both switches thrown, the exported key is the one used"
+    );
+}
+
+#[test]
+fn a_later_dotenv_file_overrides_an_earlier_one() {
+    // The shell loader's order, and the one an operator expects when the desktop
+    // .env is there to override the repo root's.
+    let earlier = write_dotenv("LUMEN_TEST_KEY=synthetic-root\n");
+    let later = write_dotenv("LUMEN_TEST_KEY=synthetic-desktop\n");
+    assert_eq!(
+        resolve_vendor_key(
+            env_of(&[(SPEND_OPT_IN, "1")]),
+            &[earlier.path().clone(), later.path().clone()],
+            "LUMEN_TEST_KEY"
+        )
+        .as_deref(),
+        Some("synthetic-desktop"),
+    );
+    // And a blanked assignment in the later file disables the key rather than
+    // resurrecting the earlier file's value.
+    let blanked = write_dotenv("LUMEN_TEST_KEY=\n");
+    assert_eq!(
+        resolve_vendor_key(
+            env_of(&[(SPEND_OPT_IN, "1")]),
+            &[earlier.path().clone(), blanked.path().clone()],
+            "LUMEN_TEST_KEY"
+        ),
+        None,
+    );
+}
+
+#[test]
+fn a_non_empty_environment_value_wins_over_the_files() {
+    let dotenv = write_dotenv("LUMEN_TEST_KEY=synthetic-from-file\n");
+    assert_eq!(
+        resolve_vendor_key(
+            env_of(&[
+                ("LUMEN_TEST_KEY", "synthetic-from-env"),
+                (SPEND_OPT_IN, "1")
+            ]),
+            std::slice::from_ref(dotenv.path()),
+            "LUMEN_TEST_KEY"
+        )
+        .as_deref(),
+        Some("synthetic-from-env"),
+        "the operator speaking directly outranks a file"
+    );
+}
+
+#[test]
+fn dotenv_reader_accepts_export_and_strips_one_quote_pair() {
+    let dotenv = write_dotenv(concat!(
+        "# a comment mentioning LUMEN_TEST_KEY=not-this\n",
+        "LUMEN_TEST_KEY_SUFFIX=wrong-key\n",
+        "PREFIX_LUMEN_TEST_KEY=wrong-key\n",
+        "export LUMEN_TEST_KEY=\"synthetic-value\"\n",
+    ));
+    assert_eq!(
+        dotenv_value(dotenv.path(), "LUMEN_TEST_KEY").as_deref(),
+        Some("synthetic-value"),
+        "`export KEY=` and one quote pair are what the shell loader accepts"
+    );
+}
+
+#[test]
+fn dotenv_reader_keeps_a_value_that_ends_in_a_quote() {
+    // `trim_matches(['"', '\''])` ate every quote at both ends, silently
+    // truncating any secret whose own last character is a quote.
+    let dotenv = write_dotenv("LUMEN_TEST_KEY=\"'synthetic'\"\n");
+    assert_eq!(
+        dotenv_value(dotenv.path(), "LUMEN_TEST_KEY").as_deref(),
+        Some("'synthetic'"),
+        "exactly one pair comes off, as in scripts/lib/load-dotenv.sh"
+    );
+}
+
+#[test]
+fn dotenv_reader_honours_a_blanked_last_assignment() {
+    // Blanking the last line is how an operator disables a key. Resurrecting the
+    // earlier line would authenticate with a value the operator just revoked.
+    let dotenv = write_dotenv("LUMEN_TEST_KEY=synthetic-old\nLUMEN_TEST_KEY=\n");
+    assert_eq!(
+        dotenv_value(dotenv.path(), "LUMEN_TEST_KEY").as_deref(),
+        Some(""),
+        "the last assignment wins even when it is empty"
+    );
+}
+
+#[test]
+fn dotenv_reader_returns_none_for_an_absent_key_or_file() {
+    let dotenv = write_dotenv("OTHER_KEY=synthetic-value\n");
+    let path = dotenv.path().clone();
+    assert_eq!(dotenv_value(&path, "LUMEN_TEST_KEY"), None);
+    drop(dotenv);
+    assert_eq!(dotenv_value(&path, "LUMEN_TEST_KEY"), None);
+}
+
+#[test]
+fn a_synthetic_dotenv_is_owner_only_and_does_not_outlive_a_failing_test() {
+    // The file is a stand-in for one holding a real key: readable by every
+    // account on the box until it is removed, and removed only if the test that
+    // wrote it reached its last line.
+    let dotenv = write_dotenv("LUMEN_TEST_KEY=synthetic-value\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dotenv.path())
+            .expect("stat synthetic dotenv")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "a synthetic dotenv must not be group- or world-readable, got {mode:o}"
+        );
+    }
+    drop(dotenv);
+
+    // The leak is a *failing* test, not a passing one: cleanup that sits after
+    // the assertions never runs on the path that matters.
+    let mut probe: Option<PathBuf> = None;
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let guard = write_dotenv("LUMEN_TEST_KEY=synthetic-value\n");
+        probe = Some(guard.path().clone());
+        assert!(guard.path().exists(), "the probe file was never written");
+        panic!("synthetic failure while a dotenv is on disk");
+    }));
+    assert!(unwound.is_err(), "the probe was supposed to panic");
+    let probe = probe.expect("the probe wrote a file before panicking");
+    assert!(
+        !probe.exists(),
+        "a panicking test left a dotenv behind: {}",
+        probe.display()
+    );
+}
+
+#[test]
+fn the_missing_key_panic_names_the_opt_in_value_it_saw() {
+    // `=true` is the plausible wrong value: it disables every source while
+    // reading, to whoever typed it, like it enabled them.
+    let truthy = missing_key_message("LUMEN_TEST_KEY", Some("true"));
+    assert!(
+        truthy.contains("\"true\"") && truthy.contains("no source was consulted"),
+        "the panic must name the value it saw and say nothing was read: {truthy}"
+    );
+    let unset = missing_key_message("LUMEN_TEST_KEY", None);
+    assert!(
+        unset.contains("is unset") && unset.contains("no source was consulted"),
+        "an unset opt-in is a different repair from a wrong one: {unset}"
+    );
+    let enabled = missing_key_message("LUMEN_TEST_KEY", Some("1"));
+    assert!(
+        enabled.contains("neither held a value"),
+        "with the opt-in on, the files were read and the key is genuinely absent: {enabled}"
+    );
+    // The value is quoted back, so a key must never be passed as one.
+    assert!(enabled.contains("LUMEN_TEST_KEY"));
+}
+
 #[test]
 #[ignore = "real Soniox session — set LUMEN_SONIOX_API_KEY and run with --ignored"]
 fn soniox_live_session() {
-    let Ok(api_key) = std::env::var("LUMEN_SONIOX_API_KEY") else {
-        eprintln!("skip: LUMEN_SONIOX_API_KEY not set");
-        return;
-    };
+    let api_key = require_vendor_key("LUMEN_SONIOX_API_KEY");
     let (pcm, truth_speakers) = fixture();
     let (ring, live_buffer, db) = session_scaffold("live-soniox");
     let app = tauri::test::mock_app();
@@ -179,9 +912,12 @@ fn soniox_live_session() {
     let started = Instant::now();
     feed_realtime(&ring, &pcm);
     handle.stop_and_join();
+    let session_elapsed = started.elapsed();
+    let acoustic_settled = settle_acoustic(&live_buffer);
 
-    let outcome = observe(&live_buffer, started);
+    let outcome = observe(&live_buffer, session_elapsed, acoustic_settled);
     report("soniox", &outcome, truth_speakers);
+    assert_acoustic_engine_was_alive("soniox", &outcome);
     assert!(
         outcome.rows > 0,
         "Soniox produced no transcript rows at all"
@@ -191,10 +927,7 @@ fn soniox_live_session() {
 #[test]
 #[ignore = "real Speechmatics session — set LUMEN_SPEECHMATICS_API_KEY and run with --ignored"]
 fn speechmatics_live_session() {
-    let Ok(api_key) = std::env::var("LUMEN_SPEECHMATICS_API_KEY") else {
-        eprintln!("skip: LUMEN_SPEECHMATICS_API_KEY not set");
-        return;
-    };
+    let api_key = require_vendor_key("LUMEN_SPEECHMATICS_API_KEY");
     let (pcm, truth_speakers) = fixture();
     let (ring, live_buffer, db) = session_scaffold("live-speechmatics");
     let app = tauri::test::mock_app();
@@ -223,9 +956,12 @@ fn speechmatics_live_session() {
     let started = Instant::now();
     feed_realtime(&ring, &pcm);
     handle.stop_and_join();
+    let session_elapsed = started.elapsed();
+    let acoustic_settled = settle_acoustic(&live_buffer);
 
-    let outcome = observe(&live_buffer, started);
+    let outcome = observe(&live_buffer, session_elapsed, acoustic_settled);
     report("speechmatics", &outcome, truth_speakers);
+    assert_acoustic_engine_was_alive("speechmatics", &outcome);
     assert!(
         outcome.rows > 0,
         "Speechmatics produced no transcript rows at all"
@@ -235,10 +971,7 @@ fn speechmatics_live_session() {
 #[test]
 #[ignore = "real ElevenLabs session — set LUMEN_ELEVENLABS_API_KEY and run with --ignored"]
 fn elevenlabs_live_session() {
-    let Ok(api_key) = std::env::var("LUMEN_ELEVENLABS_API_KEY") else {
-        eprintln!("skip: LUMEN_ELEVENLABS_API_KEY not set");
-        return;
-    };
+    let api_key = require_vendor_key("LUMEN_ELEVENLABS_API_KEY");
     let (pcm, truth_speakers) = fixture();
     let (ring, live_buffer, db) = session_scaffold("live-elevenlabs");
     let app = tauri::test::mock_app();
@@ -262,9 +995,12 @@ fn elevenlabs_live_session() {
     let started = Instant::now();
     feed_realtime(&ring, &pcm);
     handle.stop_and_join();
+    let session_elapsed = started.elapsed();
+    let acoustic_settled = settle_acoustic(&live_buffer);
 
-    let outcome = observe(&live_buffer, started);
+    let outcome = observe(&live_buffer, session_elapsed, acoustic_settled);
     report("elevenlabs", &outcome, truth_speakers);
+    assert_acoustic_engine_was_alive("elevenlabs", &outcome);
     // Deliberately not asserted on row count: ElevenLabs commits on detected
     // pauses, and this fixture is near-continuous read speech, so an empty
     // transcript here is a property of the fixture as much as the vendor. The
