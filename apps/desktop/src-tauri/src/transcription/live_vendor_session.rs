@@ -300,15 +300,33 @@ pub(super) fn fixture_seconds(seconds: usize) -> (Vec<i16>, usize) {
 /// Bursting would let a vendor batch the whole meeting and report numbers no
 /// user will ever see; the point of this harness is the timing.
 pub(super) fn feed_realtime(ring: &Arc<AudioRingBuffer>, pcm: &[i16]) {
+    feed_realtime_observed(ring, pcm, |_| {});
+}
+
+/// As [`feed_realtime`], calling `observe` every 250 ms of fed audio.
+///
+/// The final state of a session cannot show the defect users actually report:
+/// words appearing under one speaker and moving to another line once
+/// attribution resolves. That is a property of the *sequence* of snapshots, so
+/// capturing it needs a hook while the audio is still being fed (LUM-0202).
+pub(super) fn feed_realtime_observed(
+    ring: &Arc<AudioRingBuffer>,
+    pcm: &[i16],
+    mut observe: impl FnMut(Duration),
+) {
     let tick = RATE as usize / 50; // 20 ms, the mixer's cadence
     let started = Instant::now();
     for (index, chunk) in pcm.chunks(tick).enumerate() {
         ring.push(chunk);
+        if index % 12 == 11 {
+            observe(started.elapsed());
+        }
         let target = Duration::from_millis(((index + 1) * 20) as u64);
         if let Some(wait) = target.checked_sub(started.elapsed()) {
             std::thread::sleep(wait);
         }
     }
+    observe(started.elapsed());
 }
 
 /// Wait for the acoustic queue exactly as production does before reading the
@@ -1005,4 +1023,131 @@ fn elevenlabs_live_session() {
     // pauses, and this fixture is near-continuous read speech, so an empty
     // transcript here is a property of the fixture as much as the vendor. The
     // number is the point; a false gate would not be.
+}
+
+/// LUM-0202, against the vendor the owner actually reported it on.
+///
+/// The defect is not visible in a session's final state. It is that words
+/// appear under one speaker and then move to the line above once attribution
+/// resolves — a property of the *sequence* of snapshots, which is why every
+/// green result so far failed to contradict the report.
+///
+/// This records the row list every ~250 ms of a real Speechmatics session and
+/// writes it where the frontend suite can replay it. The Rust side asserts the
+/// one thing it can see without the grouping rules: a committed row's text must
+/// never change once written. Row *placement* is a frontend question, and
+/// `apps/desktop/src/lib/realSpeechmaticsReflow.test.ts` answers it from this
+/// capture.
+#[test]
+#[ignore = "real Speechmatics session — set LUMEN_SPEECHMATICS_API_KEY and run with --ignored"]
+fn speechmatics_row_sequence_never_rewrites_a_committed_row() {
+    let api_key = require_vendor_key("LUMEN_SPEECHMATICS_API_KEY");
+    let (pcm, _truth_speakers) = fixture();
+    let (ring, live_buffer, db) = session_scaffold("live-speechmatics-sequence");
+    let app = tauri::test::mock_app();
+    let handle = Arc::new(super::TranscriptionHandle::new());
+    handle
+        .start_speechmatics(
+            app.handle().clone(),
+            "live-speechmatics-sequence".to_string(),
+            Arc::clone(&ring),
+            RATE,
+            Some("en".to_string()),
+            api_key,
+            None,
+            String::new(),
+            "enhanced".to_string(),
+            0.7,
+            "speed".to_string(),
+            0.5,
+            8,
+            uplink(),
+            Arc::clone(&db),
+            Some(Arc::clone(&live_buffer)),
+        )
+        .expect("speechmatics streamer started");
+
+    // Each frame is the whole row list as the UI would poll it.
+    let frames: Arc<std::sync::Mutex<Vec<Vec<crate::db::TranscriptSegmentRow>>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let capture = Arc::clone(&frames);
+    let buffer_for_capture = Arc::clone(&live_buffer);
+    feed_realtime_observed(&ring, &pcm, move |_elapsed| {
+        capture
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(buffer_for_capture.snapshot_segments());
+    });
+    handle.stop_and_join();
+    let _ = settle_acoustic(&live_buffer);
+    frames
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push(live_buffer.snapshot_segments());
+
+    let frames = frames.lock().unwrap_or_else(|error| error.into_inner());
+    let last = frames.last().expect("at least one frame");
+    println!(
+        "[live speechmatics sequence] frames={} final_rows={} speaker_changes_observed={}",
+        frames.len(),
+        last.len(),
+        count_speaker_changes(&frames)
+    );
+    assert!(
+        last.len() > 1,
+        "the session produced {} row(s) — nothing to observe",
+        last.len()
+    );
+
+    // A committed row's words are permanent. Its speaker may still resolve
+    // later; that is the whole point of the capture.
+    for pair in frames.windows(2) {
+        for (index, before) in pair[0].iter().enumerate() {
+            let Some(after) = pair[1].iter().find(|row| row.id == before.id) else {
+                panic!("row {} disappeared from the transcript", before.id);
+            };
+            assert_eq!(
+                before.text, after.text,
+                "row {index} ({}) had its words rewritten after commit",
+                before.id
+            );
+        }
+    }
+
+    write_sequence_capture(&frames);
+}
+
+/// How many rows changed speaker between consecutive frames — the event that
+/// makes the reported jump possible at all. Zero would mean the capture cannot
+/// answer the question, so the leg says so rather than passing quietly.
+fn count_speaker_changes(frames: &[Vec<crate::db::TranscriptSegmentRow>]) -> usize {
+    let mut changes = 0;
+    for pair in frames.windows(2) {
+        for before in &pair[0] {
+            if let Some(after) = pair[1].iter().find(|row| row.id == before.id) {
+                if before.speaker_id != after.speaker_id {
+                    changes += 1;
+                }
+            }
+        }
+    }
+    changes
+}
+
+/// Write the capture where the frontend suite can replay it. Ignored by git —
+/// it is evidence for one run, not a committed fixture.
+fn write_sequence_capture(frames: &[Vec<crate::db::TranscriptSegmentRow>]) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let dir = root.join(".qa-fixtures/live-sequence");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let json = serde_json::to_string(frames).unwrap_or_default();
+    let path = dir.join("speechmatics-rows.json");
+    if std::fs::write(&path, json).is_ok() {
+        println!(
+            "[live speechmatics sequence] capture written to {}",
+            path.display()
+        );
+    }
 }
