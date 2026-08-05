@@ -72,3 +72,28 @@ repeats**. They are currently the same decision, and they should not be.
 
 - 2026-08-05 — Filed from the owner's transcript. The lesson worth keeping: LUM-0203's fixture could
   not have shown this defect, and the number was tuned on it anyway.
+
+## 2026-08-05 — first half landed; second half needs a different approach
+
+**Landed:** the pause clause no longer ends a turn. That was the direct cause of the reported
+00:00 / 00:16 / 00:41 split. A turn now ends only when somebody else starts talking.
+
+**Attempted and reverted:** marking a length-split row as `continuesSpeaker` inside
+`groupIntoSentencesWithSpans`, so the renderer could drop the repeated avatar and name.
+
+It does not work as grouping state, and the reason is worth recording because it is not obvious.
+The flag was computed from the loop-local `current` — "a row opened while the speaker did not
+change". `regroupIncrementally` resumes from a sentence boundary with `current === null`, so the
+first rebuilt row cannot tell whether it continues the row above it, and the incremental path and a
+full regroup disagree on that row. Caught by the existing identity guard over 150 rows.
+
+**The approach that works:** derive it at render time from the adjacent row, not in grouping. The
+list has row `i-1` in hand; a row continues the previous speaker when
+`row.speakerId === previous.speakerId` and the previous row did not end a turn. That is a property
+of a *pair* of rows, which is why storing it on one of them fights the incremental grouper.
+
+Where it goes: the parent that maps rows to `TranscriptSentenceRow` — `LiveTranscriptFinalsBlock`
+and its `renderRow` callback, plus the session transcript list — passing a `continuesSpeaker` prop.
+`TranscriptSentenceRow` then suppresses the voice tag, avatar and speaker control for it, keeping
+the timestamp and the clip button, which are per-row and still useful.
+
