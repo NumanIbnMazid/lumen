@@ -137,7 +137,11 @@ const SCENARIOS: Scenario[] = [
     expected: 'new',
   },
   {
-    name: 'the same speaker returning after a real pause gets a new row',
+    // Reversed for LUM-0207. A pause no longer ends a turn: people stop for
+    // longer than 1.5 s mid-thought constantly, and every one of those started
+    // a row that repeated the speaker's name, so one monologue read as several
+    // turns. A turn ends when somebody else starts talking.
+    name: 'the same speaker returning after a real pause stays in their turn',
     finals: [
       sentence({
         id: 'turn-1',
@@ -155,7 +159,7 @@ const SCENARIOS: Scenario[] = [
       start_ms: 9_000,
       end_ms: 10_000,
     }),
-    expected: 'new',
+    expected: 'same',
   },
   {
     name: 'a long finished paragraph splits instead of growing forever',
