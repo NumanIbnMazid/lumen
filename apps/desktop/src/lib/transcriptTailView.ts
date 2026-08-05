@@ -344,31 +344,19 @@ export function resolveLiveTurnViewState(
     return activeTurnOnly(last);
   }
 
-  // `startMs <= 0` means the vendor gave no timing for this hypothesis, not
-  // that the speech began at the start of the meeting. Without a position there
-  // is nothing to place a new row against, and Speechmatics is known to attach
-  // a throwaway provisional cluster to such a hypothesis and then fold it into
-  // the preceding speaker on finalization. An untimed hypothesis therefore
-  // stays in the active turn.
+  // In-flight words join the turn already on screen; only an explicit,
+  // *different* speaker opens a row. Same rule `opensNewTurn` applies to
+  // committed segments, so the two cannot disagree and nothing moves
+  // (LUM-0205).
   //
-  // A *timed* hypothesis uses whatever speaker the backend resolved — including
-  // none. Inheriting the active turn's speaker for an unattributed partial was
-  // the single most common reflow left: the engine resolves no speaker for the
-  // first seconds of a new voice (LUM-0192), so that person's opening words
-  // painted inside the previous speaker's line and dropped to their own line the
-  // moment the final landed. It is also wrong on its own terms — unattributed
-  // words must not be shown as somebody's.
-  //
-  // "Stays in the active turn" is the whole justification, so it only holds
-  // while there *is* an active turn. Once the previous row has finished on
-  // terminal punctuation, joining it means painting the next person's opening
-  // words inside a sentence that already ended — and the commit path, which
-  // reads the segment's own speaker, then drops them to a row of their own.
-  // A finished turn takes no more untimed guesses (LUM-0191).
+  // An *untimed* hypothesis keeps its older exemption: Speechmatics attaches a
+  // throwaway provisional cluster to those and folds it back into the preceding
+  // speaker on finalization, so honouring that label would open a row the
+  // commit path never opens.
   const boundary = commitBoundary ?? last;
   const hasTiming = startMs > 0;
   const inheritsActiveTurn = !hasTiming && !boundary.isComplete;
-  const laneSpeakerId = inheritsActiveTurn ? boundary.speakerId : explicitSpeaker;
+  const laneSpeakerId = (inheritsActiveTurn ? null : explicitSpeaker) ?? boundary.speakerId;
   const laneStartMs = hasTiming ? startMs : boundary.endMs;
 
   if (opensNewTurn(boundary, laneSpeakerId, laneStartMs)) {

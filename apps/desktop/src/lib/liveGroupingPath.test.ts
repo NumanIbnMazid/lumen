@@ -10,11 +10,17 @@ import { appendSegmentsToSentences, groupIntoSentences } from './transcript.js';
  * > with small chunks of words and then jumps previous line where speaker name
  * > was identified
  *
- * The first fix made row breaks sticky in `regroupIncrementally`. It did not
- * reach the screen: `LiveTranscript` carried its *own* incremental cache that
- * called `appendSegmentsToSentences` for appends and a full `groupIntoSentences`
- * for anything else, and neither knows about established breaks. Two grouping
- * caches, one of them fixed.
+ * The first fix made row breaks sticky in `regroupIncrementally`, and it did not
+ * reach the screen: `LiveTranscript` carried its *own* incremental cache, so
+ * there were two grouping caches and only one was fixed. That is what this file
+ * was written to pin, and it still is.
+ *
+ * The *contract* has since been reversed by LUM-0205: unattributed words now
+ * join the turn already on screen instead of opening a row of their own, so the
+ * question is no longer "does the row survive" but "was there ever a separate
+ * row to survive". Under both contracts the defect is the same — the bespoke
+ * cache and the shared grouper disagreeing — so the comparison is what matters
+ * and it is kept.
  *
  * This models the exact live sequence — a final arrives unattributed, then a
  * speaker-heal patches it in place — through both, so the difference is visible
@@ -82,7 +88,9 @@ describe('the grouping path the live captions actually use', () => {
       ESTABLISHED,
       chunk(null),
     ]);
-    expect(afterArrival.length).toBe(2);
+    // Under LUM-0205 an unattributed chunk joins the turn on screen, so there is
+    // one row here, not two.
+    expect(afterArrival.length).toBe(1);
 
     // Heal patches the segment in place, so the array differs in the middle and
     // the bespoke cache falls back to a full regroup with no established breaks.
@@ -91,22 +99,25 @@ describe('the grouping path the live captions actually use', () => {
       chunk('spk-1'),
     ]);
 
-    expect(
-      afterHeal.length,
-      'this is the reported jump: the row was dissolved into the one above it'
-    ).toBe(1);
+    // The bespoke cache full-regroups on a mid-array change, so it lands on
+    // whatever the current rule says — one row. Recorded, not asserted as
+    // desirable: the point is that it and the shared grouper agree now.
+    expect(afterHeal.length).toBe(1);
   });
 
   it('does not jump through the shared incremental grouper', () => {
     let cache: GroupingCache = { segments: [], sentences: [], firstSegmentIndex: [] };
     cache = regroupIncrementally(cache, [ESTABLISHED]);
     cache = regroupIncrementally(cache, [ESTABLISHED, chunk(null)]);
-    expect(cache.sentences.length).toBe(2);
+    expect(cache.sentences.length).toBe(1);
 
     cache = regroupIncrementally(cache, [ESTABLISHED, chunk('spk-1')]);
 
-    expect(cache.sentences.length, 'the healed row was dissolved').toBe(2);
-    expect(cache.sentences[1]?.text).toContain('And the migration.');
-    expect(cache.sentences[1]?.speakerId).toBe('spk-1');
+    // Under LUM-0205 the chunk never had a row of its own to lose: it joined
+    // the turn on screen when it arrived unattributed, and attribution only
+    // renamed what was already there.
+    expect(cache.sentences.length).toBe(1);
+    expect(cache.sentences[0]?.text).toContain('And the migration.');
+    expect(cache.sentences[0]?.speakerId).toBe('spk-1');
   });
 });

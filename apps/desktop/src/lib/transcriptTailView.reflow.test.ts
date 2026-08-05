@@ -183,7 +183,10 @@ const SCENARIOS: Scenario[] = [
     // (LUM-0192), so this is the most common live shape there is. Painting
     // those words inside the previous speaker's row and then dropping them to
     // their own row is the reflow the owner sees most often.
-    name: 'an unattributed timed partial opens its own row',
+    // Reversed for LUM-0205, after four reports. An unattributed partial is not
+    // evidence of a new speaker, only of attribution lagging the first seconds
+    // of a turn; a row of its own is what produced the "Unknown speaker" line.
+    name: 'an unattributed timed partial joins the active turn',
     finals: [
       sentence({
         id: 'turn-1',
@@ -200,7 +203,7 @@ const SCENARIOS: Scenario[] = [
       start_ms: 4_100,
       end_ms: 5_000,
     }),
-    expected: 'new',
+    expected: 'same',
   },
   {
     name: 'an unattributed partial continuing an unattributed turn stays in it',

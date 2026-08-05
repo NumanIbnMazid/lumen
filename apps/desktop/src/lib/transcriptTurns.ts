@@ -57,7 +57,20 @@ export function opensNewTurn(
   speakerId: string | null,
   startMs: number
 ): boolean {
-  if (!current || current.speakerId !== speakerId) return true;
+  if (!current) return true;
+  // An unattributed segment continues whatever turn is open. It is not evidence
+  // of a new speaker, only of attribution not having caught up — which on this
+  // engine is the first second or two of every turn. Treating it as a speaker
+  // change is what put live words under "Unknown speaker" and then moved them
+  // into the line above, reported four times (LUM-0205).
+  //
+  // Both halves of the caption path use this rule, so the live view and the
+  // committed transcript place the words identically and nothing moves. The
+  // cost, chosen deliberately: those words sit under the current speaker's name
+  // before anyone knows they are theirs, marked provisional rather than
+  // asserted. Movement now happens only when attribution resolves to a
+  // *different* speaker — once, at a boundary a reader can follow.
+  if (speakerId !== null && current.speakerId !== speakerId) return true;
   if (startMs > current.endMs && startMs - current.endMs > LIVE_TURN_PAUSE_MS) return true;
   return current.text.length >= LIVE_TURN_MAX_CHARS && current.isComplete;
 }
