@@ -1,6 +1,6 @@
 # LUM-0205 — Live words appear under Unknown speaker, then move to the line above
 
-**Status:** Open
+**Status:** In Review
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned
@@ -109,3 +109,35 @@ attempts: `opensNewTurn` returns early only for a non-null differing speaker, an
 
 - 2026-08-05 — Opened after the third report. The two prior fixes were real and are not being
   reverted; they addressed committed-row reflow, which was a genuine and separate defect.
+
+## 2026-08-05 — landed
+
+Both halves of the rule are in, and the seven blocking tests were rewritten to the new contract
+rather than worked around.
+
+- `opensNewTurn` returns early only for a **non-null** differing speaker. An unattributed segment
+  continues whatever turn is open.
+- The live lane uses `(inheritsActiveTurn ? null : explicitSpeaker) ?? boundary.speakerId`, so
+  in-flight words join the turn on screen. The untimed exemption is kept: Speechmatics attaches a
+  throwaway provisional cluster to untimed hypotheses and folds it back on finalization, so
+  honouring that label would open a row the commit path never opens.
+
+Both sides of the caption path now apply the same rule, so they cannot disagree and the words never
+move. The "Unknown speaker" row a reader watched words appear in and then leave does not exist any
+more — visible directly in the synthetic regression, where null-speaker rows went from 2 to 0.
+
+**Rows carrying a provisional *cluster* are untouched.** Those have an identity the engine actually
+asserted, so they still stand alone and still take a voice tag. What merged away is only the rows
+with no speaker at all.
+
+Superseded and rewritten, with the reasoning kept in each file: `lateAttribution.test.ts` and
+`liveGroupingPath.test.ts` (LUM-0202's contract — an unattributed row keeps its own row — is the
+opposite of this one), the LUM-0191 reflow scenario for an unattributed timed partial, and three
+counts in `speakerDisplaySyntheticRegression.test.ts`.
+
+1105 desktop tests pass, including the real Speechmatics capture replayed through the caption path.
+
+**Still open:** the provisional marker. In-flight words now sit under the current speaker's name
+before anyone knows they are theirs. The trade was chosen deliberately, but it should read as
+provisional rather than asserted, and today it does not.
+

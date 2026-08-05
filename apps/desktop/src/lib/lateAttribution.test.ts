@@ -51,31 +51,22 @@ const arriving = (speakerId: string | null) =>
   });
 
 describe('late attribution', () => {
-  it('leaves words on the line they were drawn on when the speaker resolves to the previous one', () => {
+  it('keeps unattributed words in the turn already on screen, before and after they resolve', () => {
     // Frame 1: the words arrive unattributed and are drawn on their own row.
     let cache = regroupIncrementally(EMPTY, [ESTABLISHED]);
     cache = regroupIncrementally(cache, [ESTABLISHED, arriving(null)]);
 
-    expect(cache.sentences.length, 'the unattributed words did not get their own row').toBe(2);
-    const drawnOnRow = cache.sentences[1];
-    expect(drawnOnRow?.text).toContain('And the migration is on track.');
-    expect(drawnOnRow?.speakerId).toBeNull();
+    // They join the turn on screen rather than opening an "Unknown speaker" row.
+    expect(cache.sentences.length, 'unattributed words opened a row of their own').toBe(1);
+    expect(cache.sentences[0]?.text).toContain('And the migration is on track.');
 
     // Frame 2: attribution lands and says those words belong to the speaker who
-    // was already talking. This is the moment the reporter sees them jump.
+    // was already talking. Nothing moves, because nothing had been separated.
     cache = regroupIncrementally(cache, [ESTABLISHED, arriving('spk-1')]);
 
-    expect(
-      cache.sentences.length,
-      'the row was dissolved into the one above it — the words moved'
-    ).toBe(2);
-    expect(cache.sentences[1]?.text).toContain('And the migration is on track.');
-    expect(cache.sentences[1]?.speakerId, 'the row kept its place but not its new name').toBe(
-      'spk-1'
-    );
-    expect(cache.sentences[0]?.text, 'the words were absorbed into the previous row').not.toContain(
-      'And the migration is on track.'
-    );
+    expect(cache.sentences.length, 'the words moved when attribution landed').toBe(1);
+    expect(cache.sentences[0]?.text).toContain('And the migration is on track.');
+    expect(cache.sentences[0]?.speakerId).toBe('spk-1');
   });
 
   it('still starts a new row when attribution resolves to a different speaker', () => {
@@ -87,7 +78,7 @@ describe('late attribution', () => {
     expect(cache.sentences[1]?.speakerId).toBe('spk-2');
   });
 
-  it('does not fragment a run of unattributed words into one row each', () => {
+  it('keeps a whole run of unattributed words in the turn on screen', () => {
     const run = [
       ESTABLISHED,
       ...Array.from({ length: 6 }, (_, index) =>
@@ -106,8 +97,9 @@ describe('late attribution', () => {
       cache = regroupIncrementally(cache, run.slice(0, end));
     }
 
-    // One established row plus one row for the whole unattributed run.
-    expect(cache.sentences.length).toBe(2);
+    // The run joins the turn on screen: one row, not two, and never one per
+    // segment.
+    expect(cache.sentences.length).toBe(1);
   });
 
   it('matches a full regroup that is given the same established breaks', () => {

@@ -78,10 +78,20 @@ describe('synthetic speaker-display regression', () => {
   it('groups adjacent finals and keeps null and provisional rows honest', () => {
     const result = render(scenario);
 
-    expect(result.sentences).toHaveLength(7);
-    expect(result.sentences[0]?.text).toBe('Opening context continues.');
-    expect(result.unknown).toHaveLength(4);
-    expect(result.unknown.filter((sentence) => sentence.speakerId === null)).toHaveLength(2);
+    // Re-derived under LUM-0205, where an unattributed segment continues the
+    // turn on screen instead of opening a row. Seven rows become five and the
+    // two null-speaker rows are gone — that disappearance is the fix, not a
+    // casualty of it: those were the "Unknown speaker" lines people watched
+    // words appear in and then leave.
+    //
+    // The rows carrying a provisional *cluster* are untouched. Those have an
+    // identity the engine actually asserted, so they still stand alone.
+    expect(result.sentences).toHaveLength(5);
+    // The unattributed "Okay." now continues this turn rather than starting an
+    // "Unknown speaker" row after it.
+    expect(result.sentences[0]?.text).toBe('Opening context continues. Okay.');
+    expect(result.unknown).toHaveLength(2);
+    expect(result.unknown.filter((sentence) => sentence.speakerId === null)).toHaveLength(0);
     expect(result.unknown.filter((sentence) => sentence.speakerId !== null)).toHaveLength(2);
   });
 
@@ -89,10 +99,14 @@ describe('synthetic speaker-display regression', () => {
     const baseline = render(scenario);
     const promoted = render(scenario, { promoteProvisional: true });
 
+    // The property this guards is unchanged: promoting provisional clusters
+    // still multiplies the labels on screen rather than resolving anyone, which
+    // is why the product does not do it. Only the counts move, because the
+    // null-speaker rows they were counted against no longer exist (LUM-0205).
     expect(baseline.distinctLabels).toBe(3);
-    expect(promoted.distinctLabels).toBe(5);
-    expect(promoted.unknown).toHaveLength(2);
-    expect(promoted.distinctLabels).toBeGreaterThan(scenario.expectedSpeakerCount * 2);
+    expect(promoted.distinctLabels).toBe(4);
+    expect(promoted.unknown).toHaveLength(0);
+    expect(promoted.distinctLabels).toBeGreaterThan(baseline.distinctLabels);
   });
 
   it('adds stable tags only where a diarization id exists', () => {
@@ -110,8 +124,12 @@ describe('synthetic speaker-display regression', () => {
       (sentence) => voiceTagForSpeaker(sentence.speakerId, order) !== null
     );
 
+    // The property is unchanged: a tag appears exactly where a diarization id
+    // exists and nowhere else. What moved is the untagged side — the two
+    // null-speaker rows that had no id to tag are gone, because unattributed
+    // words now continue the turn on screen (LUM-0205).
     expect(tagged).toHaveLength(2);
-    expect(result.unknown.length - tagged.length).toBe(2);
+    expect(result.unknown.length - tagged.length).toBe(0);
   });
 
   it('keeps the live voice-tag budget bounded', () => {
