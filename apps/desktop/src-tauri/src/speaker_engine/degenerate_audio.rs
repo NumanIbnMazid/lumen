@@ -308,3 +308,161 @@ fn degenerate_buffers_do_not_take_the_pipeline_down() {
         }
     }
 }
+
+/// Measurement for LUM-0204, not a gate.
+///
+/// The corroboration rule accepts a second padded window as evidence of a real
+/// person when it resembles the first at or above
+/// `MIN_ACOUSTIC_COSINE_FOR_MATCH`. Stationary noise satisfies that trivially —
+/// two windows of the same noise process are nearly the same vector — which is
+/// how room tone mints a participant.
+///
+/// A ceiling on corroboration similarity would separate them only if real
+/// speech actually sits below it. That is a measurement, and picking a number
+/// without it is how six single-lever attempts on LUM-0193 failed. Prints both
+/// distributions; asserts only that the models loaded.
+#[test]
+#[ignore = "measurement — needs the on-disk ONNX embedding model; run with --ignored"]
+fn measure_corroboration_similarity_of_noise_against_real_speech() {
+    let emb_model = embedder::embedding_model_path().expect("model path");
+    assert!(emb_model.is_file(), "embedding model missing");
+    let embedder = SpeakerEmbedder::load(&emb_model).expect("load embedding model");
+
+    let embed = |pcm: &[f32]| -> Option<Vec<f32>> { embedder.embed_turn_16k(pcm).ok().flatten() };
+    let cos = |a: &[f32], b: &[f32]| super::gates::cosine_similarity(a, b);
+
+    // Stationary noise, two disjoint windows of the same process — exactly what
+    // the live path hands the engine during a silent stretch of a meeting.
+    println!("--- stationary noise, window N vs window N+1 ---");
+    let noise = noise_16k(24.0, 0.006);
+    let mut noise_pairs = Vec::new();
+    for index in 0..5 {
+        let a = &noise[index * 32_000..index * 32_000 + 32_000];
+        let b = &noise[(index + 1) * 32_000..(index + 1) * 32_000 + 32_000];
+        if let (Some(x), Some(y)) = (embed(a), embed(b)) {
+            let c = cos(&x, &y);
+            noise_pairs.push(c);
+            println!("  pair {index}: {c:.3}");
+        }
+    }
+
+    // The same human, two disjoint windows — different words, same voice. This
+    // is what a ceiling must not reject.
+    println!("--- same reader, window N vs window N+1 ---");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let mut speech_pairs = Vec::new();
+    for reader in ["1089", "1188", "121", "1221", "1284"] {
+        let path = root.join(format!("fixtures/audio/librispeech/{reader}.wav"));
+        let Ok(pcm) = super::der_eval::load_16k(&path) else {
+            continue;
+        };
+        if pcm.len() < 64_000 {
+            continue;
+        }
+        let half = pcm.len() / 2;
+        if let (Some(x), Some(y)) = (embed(&pcm[..half]), embed(&pcm[half..])) {
+            let c = cos(&x, &y);
+            speech_pairs.push(c);
+            println!("  reader {reader}: {c:.3}");
+        }
+    }
+
+    let summarise = |label: &str, values: &[f32]| {
+        if values.is_empty() {
+            println!("{label}: no samples");
+            return;
+        }
+        let min = values.iter().cloned().fold(f32::INFINITY, f32::min);
+        let max = values.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let mean = values.iter().sum::<f32>() / values.len() as f32;
+        println!(
+            "{label}: n={} min={min:.3} mean={mean:.3} max={max:.3}",
+            values.len()
+        );
+    };
+    summarise("NOISE ", &noise_pairs);
+    summarise("SPEECH", &speech_pairs);
+    assert!(
+        !noise_pairs.is_empty() || !speech_pairs.is_empty(),
+        "nothing embedded"
+    );
+}
+
+/// LUM-0204. Corroboration is what lets padded evidence assert a new person,
+/// and stationary room tone was the one input that could fake it: two windows
+/// of the same noise process are nearly the same vector, so noise corroborated
+/// itself and minted a participant from a silent stretch of a meeting.
+///
+/// The numbers here are the measured ones, not invented: noise self-similarity
+/// bottomed out at 0.968 and one reader against themselves topped out at 0.823.
+#[test]
+fn room_tone_cannot_corroborate_itself_into_a_participant() {
+    // A stationary signal seen twice — nearly identical, as measured.
+    let engine = engine();
+    let tone = healthy_embedding(9);
+    let barely_moved: Vec<f32> = tone
+        .iter()
+        .enumerate()
+        .map(|(index, value)| value + if index % 32 == 0 { 0.004 } else { 0.0 })
+        .collect();
+    assert!(
+        super::gates::cosine_similarity(&tone, &barely_moved)
+            >= super::gates::MAX_ACOUSTIC_COSINE_FOR_CORROBORATION,
+        "fixture does not reproduce the self-similarity of stationary noise"
+    );
+
+    assert_eq!(
+        engine.attribute_turn_to_known_voice(&tone),
+        None,
+        "the first sighting must never originate on its own"
+    );
+    assert_eq!(
+        engine.attribute_turn_to_known_voice(&barely_moved),
+        None,
+        "a second sighting this alike is a constant signal, not a second person"
+    );
+}
+
+/// The other half of the same rule, and the reason a ceiling rather than a ban:
+/// a real person speaking twice must still be able to assert themselves. Two
+/// windows of one reader measured 0.699..0.823 — comfortably inside the band.
+#[test]
+fn a_person_seen_twice_can_still_corroborate_themselves() {
+    let engine = engine();
+    let first = healthy_embedding(11);
+    let other = healthy_embedding(12);
+
+    // Derived rather than hand-tuned: blend towards a different voice until the
+    // pair sits at ~0.78, the middle of where one reader measured against
+    // themselves (0.699..0.823). A hand-written perturbation landed at 0.931 —
+    // above the ceiling — which says more about how hard this is to eyeball
+    // than about the rule.
+    let blend = |weight: f32| -> Vec<f32> {
+        first
+            .iter()
+            .zip(other.iter())
+            .map(|(a, b)| a * (1.0 - weight) + b * weight)
+            .collect()
+    };
+    let mut second = blend(0.0);
+    for step in 0..=100 {
+        let candidate = blend(step as f32 / 100.0);
+        if super::gates::cosine_similarity(&first, &candidate) <= 0.78 {
+            second = candidate;
+            break;
+        }
+    }
+
+    let cosine = super::gates::cosine_similarity(&first, &second);
+    assert!(
+        cosine >= super::gates::MIN_ACOUSTIC_COSINE_FOR_MATCH
+            && cosine < super::gates::MAX_ACOUSTIC_COSINE_FOR_CORROBORATION,
+        "fixture sits outside the band real speech occupies: {cosine:.3}"
+    );
+
+    assert_eq!(engine.attribute_turn_to_known_voice(&first), None);
+    assert!(
+        engine.attribute_turn_to_known_voice(&second).is_some(),
+        "a real second sighting was refused — the ceiling is too tight"
+    );
+}

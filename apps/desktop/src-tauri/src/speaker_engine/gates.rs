@@ -317,6 +317,31 @@ pub const MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY: u32 = 2;
 /// match boundary and a same-voice turn dipping to ~0.44 could read as distinct.
 pub const MAX_ACOUSTIC_COSINE_FOR_DISTINCT: f32 = 0.30;
 
+/// Upper bound on how alike two sightings may be and still corroborate a new
+/// voice (LUM-0204).
+///
+/// Corroboration exists because one padded window can be odd for reasons that
+/// have nothing to do with a new person, while a person who is really there
+/// speaks more than once. Stationary room tone satisfies that perfectly and is
+/// the one input that can: two windows of the same noise process embed to
+/// almost the same vector, so noise corroborates itself and mints a
+/// participant out of a silent stretch of a meeting.
+///
+/// Measured on this project's own models rather than chosen — two disjoint
+/// windows of the same source:
+///
+/// | source | n | min | mean | max |
+/// | --- | --- | --- | --- | --- |
+/// | stationary dither | 5 | 0.968 | 0.977 | 0.984 |
+/// | one reader, different words | 5 | 0.699 | 0.770 | 0.823 |
+///
+/// The gap is the whole basis for this constant: a real person saying two
+/// different things cannot resemble themselves as closely as a constant signal
+/// does. 0.90 sits in the middle of an empty band, roughly 0.08 clear of the
+/// most self-similar human measured and 0.07 clear of the least self-similar
+/// noise. Small samples, so the margin matters more than the midpoint.
+pub const MAX_ACOUSTIC_COSINE_FOR_CORROBORATION: f32 = 0.90;
+
 /// Consecutive confidently-divergent turn embeddings required before a label
 /// FORKS away from its cluster. One divergent turn can be noise: a short
 /// sub-turn, far-field audio, or an interjection the segmenter attributed to
