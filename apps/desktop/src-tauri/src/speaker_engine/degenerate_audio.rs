@@ -455,8 +455,9 @@ fn a_person_seen_twice_can_still_corroborate_themselves() {
 
     let cosine = super::gates::cosine_similarity(&first, &second);
     assert!(
-        cosine >= super::gates::MIN_ACOUSTIC_COSINE_FOR_MATCH
-            && cosine < super::gates::MAX_ACOUSTIC_COSINE_FOR_CORROBORATION,
+        (super::gates::MIN_ACOUSTIC_COSINE_FOR_MATCH
+            ..super::gates::MAX_ACOUSTIC_COSINE_FOR_CORROBORATION)
+            .contains(&cosine),
         "fixture sits outside the band real speech occupies: {cosine:.3}"
     );
 
