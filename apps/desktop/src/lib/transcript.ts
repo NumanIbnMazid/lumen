@@ -191,10 +191,24 @@ export function groupIntoSentencesWithSpans(
     const startMsSafe = Number.isFinite(startMs) ? startMs : 0;
     const endMsSafe = Number.isFinite(endMs) ? endMs : startMsSafe;
 
+    // Read from the pushed list rather than `current`: the branch below narrows
+    // `current`, and the last pushed sentence is the same row.
+    const openRow = sentences.length > 0 ? sentences[sentences.length - 1] : undefined;
+    const hadOpenRow: boolean = openRow !== undefined;
+    const openSpeakerId: string | null = openRow?.speakerId ?? null;
     if (establishedBreaks?.has(index) || opensNewTurn(current, speakerId, startMsSafe)) {
+      // A row that opens while the speaker is unchanged opened because the
+      // previous one grew too long, so it is the same turn continuing and it
+      // carries that turn's speaker. Without this, a length split landing on an
+      // unattributed segment produced an "Unknown speaker" row in the middle of
+      // somebody's sentence — measured on the AMI meeting slice, it was the one
+      // such row left after LUM-0205 folded the other 27 away (LUM-0206).
+      const continuesTurn: boolean =
+        hadOpenRow && (speakerId === null || openSpeakerId === speakerId);
+      const rowSpeakerId: string | null = continuesTurn ? openSpeakerId : speakerId;
       current = {
         id: seg.id,
-        speakerId,
+        speakerId: rowSpeakerId,
         startMs: startMsSafe,
         endMs: endMsSafe,
         text,
