@@ -354,12 +354,15 @@ describe('appendSegmentsToSentences', () => {
     expect(grouped[0]?.text).toBe("It's actually. The next step");
   });
 
-  it('starts a fresh turn for a real pause even when the speaker is unchanged', () => {
+  it('keeps the same speaker in one turn across a real pause', () => {
     const grouped = groupIntoSentences([
       P({ id: 's1', text: 'First thought.', speaker_id: 'sp1', start_ms: 0, end_ms: 1000 }),
       P({ id: 's2', text: 'After the pause.', speaker_id: 'sp1', start_ms: 2800, end_ms: 3500 }),
     ]);
-    expect(grouped.map((row) => row.id)).toEqual(['s1', 's2']);
+    // One row, not two: the pause is inside the turn, and the text of both
+    // segments belongs to it (LUM-0207).
+    expect(grouped.map((row) => row.id)).toEqual(['s1']);
+    expect(grouped[0]?.text).toBe('First thought. After the pause.');
   });
 
   it('bounds a long speaker turn at a punctuation boundary', () => {

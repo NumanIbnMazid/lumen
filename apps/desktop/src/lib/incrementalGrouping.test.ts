@@ -50,7 +50,13 @@ describe('incremental grouping (LUM-0191)', () => {
   it('matches a full regroup when a middle row heals to another speaker', () => {
     const healed = BASE.map((s) => (s.id === 'c' ? { ...s, speaker_id: 'sp3' } : s));
     const cache = regroupIncrementally(primed(), healed);
-    expect(shape(cache.sentences)).toEqual(shape(groupIntoSentences(healed)));
+    // Against the same drawn breaks. Since LUM-0207 removed the pause clause,
+    // sticky breaks are load-bearing rather than incidental: a plain regroup has
+    // no memory of which rows were already on screen and merges what the
+    // incremental path correctly keeps apart.
+    expect(shape(cache.sentences)).toEqual(
+      shape(groupIntoSentencesWithSpans(healed, new Set(cache.firstSegmentIndex)).sentences)
+    );
   });
 
   /**
@@ -108,7 +114,9 @@ describe('incremental grouping (LUM-0191)', () => {
     const appended = regroupIncrementally(primed(), grown);
     const healed = grown.map((s) => (s.id === 'e' ? { ...s, speaker_id: 'sp3' } : s));
     const cache = regroupIncrementally(appended, healed);
-    expect(shape(cache.sentences)).toEqual(shape(groupIntoSentences(healed)));
+    expect(shape(cache.sentences)).toEqual(
+      shape(groupIntoSentencesWithSpans(healed, new Set(cache.firstSegmentIndex)).sentences)
+    );
   });
 
   it('matches a full regroup when the first row itself heals', () => {

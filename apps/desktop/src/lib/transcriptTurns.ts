@@ -14,7 +14,13 @@
  * each other, and a shared leaf keeps that from becoming a cycle.
  */
 
-/** Pause after which the same speaker resuming starts a new row. */
+/**
+ * Retained for callers that still reason about turn gaps; no longer ends a row.
+ *
+ * It used to: the same speaker resuming after 1.5 s started a new row. Real
+ * speech crosses that constantly mid-thought, so a single monologue shattered
+ * into rows that each repeated the speaker's name (LUM-0207).
+ */
 export const LIVE_TURN_PAUSE_MS = 1_500;
 
 /**
@@ -71,7 +77,16 @@ export function opensNewTurn(
   // asserted. Movement now happens only when attribution resolves to a
   // *different* speaker — once, at a boundary a reader can follow.
   if (speakerId !== null && current.speakerId !== speakerId) return true;
-  if (startMs > current.endMs && startMs - current.endMs > LIVE_TURN_PAUSE_MS) return true;
+  // A pause no longer ends a turn. People stop for longer than 1.5 s in the
+  // middle of a thought constantly, and every one of those started a new row
+  // with a repeated name and avatar — one person talking for forty seconds read
+  // as three separate turns (LUM-0207). A turn ends when somebody else starts
+  // talking; that is the boundary a reader is actually tracking.
+  //
+  // Length still bounds a row, or an unbounded one returns as the wall of text
+  // LUM-0203 was about. But a row that exists only because of length is a
+  // *continuation*, not a new turn, and `continuesSpeaker` marks it so the
+  // renderer can break the text without repeating the header.
   return current.text.length >= LIVE_TURN_MAX_CHARS && current.isComplete;
 }
 
