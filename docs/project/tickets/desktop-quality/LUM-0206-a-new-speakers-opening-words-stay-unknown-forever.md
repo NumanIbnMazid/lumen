@@ -1,6 +1,6 @@
 # LUM-0206 — A new speaker's opening words stay "Unknown speaker" forever
 
-**Status:** Open
+**Status:** In Review
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned
@@ -75,3 +75,35 @@ how two people become one.
   should have been found by running the real app against the meeting fixtures rather than waiting
   for a report. Every capture so far has been the LibriSpeech reader set, which has clean turn
   boundaries and long turns — precisely the shape that hides this.
+
+## 2026-08-05 — measured on meeting audio, and the leading candidate falsified
+
+**The capture that should have existed from the start.** Every caption capture in this run used the
+four-reader LibriSpeech fixture: one voice at a time, long turns, clean boundaries. It cannot show a
+speaker change mishandled. `speechmatics_meeting_attribution_of_turn_openings` drives a real
+Speechmatics session on the AMI ES2004a slice instead — **23 speaker changes, 21 of 36 turns under
+two seconds** — and refuses to fall back to the reader fixture rather than skipping quietly.
+
+**What it found.** 265 rows, 28 unattributed, and none of them resolved. Their durations are
+160–1240 ms, **median 400 ms** — "Yeah.", "The main", "that's".
+
+**The leading candidate was wrong, and the measurement said so.** This ticket assumed the rows
+carried a provisional cluster whose centroid could be compared against the following speaker's.
+**Zero of them carry a cluster.** `MIN_EMBED_SAMPLES` is 1.2 s and the median row is 400 ms, so most
+are physically too short to embed and no acoustic evidence for them can ever exist. The centroid
+comparison was implemented, measured, found to change nothing (21 → 22, inside run-to-run noise) and
+reverted.
+
+**What actually fixes it is in the caption path, not the engine.** 27 of the 28 already fold into
+the turn on screen since LUM-0205. The one remaining was a length split landing on an unattributed
+segment, which opened a row with no speaker in the middle of somebody's sentence — a row that opens
+while the speaker is unchanged opened *because the previous one grew too long*, so it is the same
+turn continuing and now carries that turn's speaker.
+
+Replayed through the caption rule: **18 rows a reader sees, zero of them "Unknown speaker."**
+
+**Not closed.** The engine still mints six clusters for four people on this fixture
+(`engine_speakers=6 durable_speakers=4/4`), which is the phantom-participant problem from a
+different angle and is not addressed here. The rows are no longer visible as Unknown, but the
+clustering underneath is still wrong.
+
