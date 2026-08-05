@@ -14,6 +14,16 @@ export interface Sentence {
   speakerUpdateReason: string | null;
   /** True once the sentence ended on . ! or ? — useful for fade/typing UI. */
   isComplete: boolean;
+  /**
+   * True when the row above belongs to the same speaker, so this row is a
+   * continuation of their turn rather than a new one.
+   *
+   * Derived from a *pair* of rows and applied after grouping, deliberately.
+   * Computing it inside grouping fights the incremental path, which resumes at
+   * a sentence boundary with no previous row in hand and so cannot tell —
+   * the two paths then disagree on the first rebuilt row (LUM-0207).
+   */
+  continuesSpeaker?: boolean;
 }
 
 /**
@@ -418,4 +428,35 @@ export function speakerOrder(sentences: Sentence[]): string[] {
     order.push(sid);
   }
   return order;
+}
+
+/**
+ * Mark rows whose speaker is unchanged from the row above.
+ *
+ * Where the text breaks and where the speaker header repeats were the same
+ * decision, and they should not be: one person talking for a minute rendered as
+ * several rows each stamped with their name and avatar, which reads as several
+ * turns (LUM-0207). The break still happens — an unbounded row is the wall of
+ * text LUM-0203 was about — but the renderer can now tell a continuation from a
+ * new turn and show the identity only once.
+ *
+ * Pure, and applied to the display list rather than during grouping, so the
+ * incremental grouper's output is untouched and its equivalence with a full
+ * regroup still holds.
+ */
+export function markSpeakerContinuations(sentences: Sentence[]): Sentence[] {
+  let changed = false;
+  const marked = sentences.map((sentence, index) => {
+    const previous = index > 0 ? sentences[index - 1] : null;
+    // An unattributed row never continues anybody: saying it does would assert
+    // an identity nothing established.
+    const continues =
+      !!previous && sentence.speakerId !== null && previous.speakerId === sentence.speakerId;
+    if (continues === !!sentence.continuesSpeaker) return sentence;
+    changed = true;
+    return continues
+      ? { ...sentence, continuesSpeaker: true }
+      : { ...sentence, continuesSpeaker: false };
+  });
+  return changed ? marked : sentences;
 }
