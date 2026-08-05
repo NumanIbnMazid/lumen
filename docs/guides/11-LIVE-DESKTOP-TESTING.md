@@ -857,21 +857,51 @@ clean.
 
 ### 4. Headless real-vendor desktop core
 
-The ignored tests in
-`apps/desktop/src-tauri/src/transcription/live_vendor_session.rs` run the same
-`TranscriptionHandle` used by the app, a real ring, real acoustic worker, and
-45 seconds of four committed readers at real-time pace.
+Two files, both `#[ignore]`d, both spending real vendor money on every run:
 
-With the three vendor keys already loaded securely in the environment:
+- `apps/desktop/src-tauri/src/transcription/live_vendor_session.rs` — three
+  baseline legs, one per vendor, on clean audio.
+- `apps/desktop/src-tauri/src/transcription/live_vendor_conditions.rs` — nine
+  condition legs, three per vendor, on degenerate audio.
+
+Both run the same `TranscriptionHandle` the app uses, a real ring, a real
+acoustic tap and embedding worker, and the labelled four-reader fixture at
+real-time pace. The whole fixture is **32.0 seconds** (four readers of 8.000 s);
+the baseline legs stream all of it and the condition legs stream the first 30 s.
+
+#### Spend is opt-in, and a missing key is a failure
+
+Two switches must both be thrown before a single vendor session is bought:
+`--ignored` on the command line, and `LUMEN_LIVE_VENDOR_LEGS=1`. **The opt-in
+gates every source, the exported environment included** — a key you exported for
+some other reason is not consent to spend, so a bare `cargo test -- --ignored`
+cannot bill you however your shell is set up.
+
+With the opt-in set, a leg resolves its key from the environment first, then
+falls back to the repo `.env` files (`.env`, `apps/desktop/.env`,
+`apps/desktop/src-tauri/.env`, later overriding earlier). Setting a vendor
+variable to empty (`LUMEN_SONIOX_API_KEY=`) means *this vendor is off* and is
+never overridden by a file.
+
+A leg that was asked for and cannot find its key **panics**; it no longer prints
+`skip:` and returns, so cargo can no longer exit zero on a run that measured
+nothing. Note what that means for an empty variable: it disables the *key*, not
+the *leg*. Running a leg whose vendor you blanked gives you a red run, not a
+skipped one — deselect it with a test-name filter instead.
+
+#### Baseline legs
 
 ```bash
-cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml \
-  transcription::live_vendor_session -- --ignored --nocapture
+cargo test --config 'env.LUMEN_LIVE_VENDOR_LEGS="1"' \
+  --manifest-path apps/desktop/src-tauri/Cargo.toml --bins \
+  transcription::live_vendor_session -- --ignored --nocapture --test-threads=1
 ```
 
-Cargo exits zero even when a test prints `skip:` and returns, so its summary is
-not an all-vendor verdict by itself. A complete run must contain exactly these
-three result lines, with nonzero `rows` and no `skip:` line:
+Keep `--config 'env.…'` even when the three keys are already exported — the
+opt-in gates the environment too, and without it every leg panics on a missing
+key. Its one alternative is exporting `LUMEN_LIVE_VENDOR_LEGS=1` yourself. A
+complete run must contain exactly these three result lines, each with nonzero
+`rows`:
 
 ```text
 [live speechmatics] rows=...
@@ -879,20 +909,71 @@ three result lines, with nonzero `rows` and no `skip:` line:
 [live elevenlabs] rows=...
 ```
 
-Record rows, unattributed rows, and durable speakers versus four-speaker truth
-from those lines. The harness also prints `first_row_after`, but its current
-implementation samples only after the fixture has been fed and the session has
-stopped; **do not report that field as first-row latency**. Use the direct
-protocol probe for vendor partial/final timing and native interactive
-observation for visible first-row timing until the native harness timestamps a
-row at arrival.
+Record rows, characters, unattributed rows, and durable speakers versus
+four-speaker truth from those lines. The harness also prints `session_elapsed`,
+which is the wall clock from the first sample fed to the streamer having
+stopped; **it is not first-row latency and must never be reported as one**.
+Nothing here timestamps a row at arrival. Use the direct protocol probe for
+vendor partial/final timing and native interactive observation for visible
+first-row timing.
 
-ElevenLabs commits on detected pauses and has no vendor realtime diarization,
-so near-continuous fixtures need a separate naturally paused leg; do not turn a
+ElevenLabs commits on detected pauses and has no vendor realtime diarization, so
+near-continuous fixtures need a separate naturally paused leg; do not turn a
 row-count limitation into a false speaker verdict.
 
+#### Condition legs (nine paid sessions)
+
+```bash
+cargo test --config 'env.LUMEN_LIVE_VENDOR_LEGS="1"' \
+  --manifest-path apps/desktop/src-tauri/Cargo.toml --bins \
+  transcription::live_vendor_conditions -- --ignored --nocapture --test-threads=1
+```
+
+`--test-threads=1` is not optional: three parallel sessions against one vendor
+can draw a 429 that the reconnect path swallows, and the leg then reads as a
+success that measured nothing. Nine 30-second sessions take roughly five
+minutes wall clock.
+
+Every leg first proves three things, because every gate below is an *absence*
+and an absence only says something about the product when whatever would have
+filled it was working:
+
+1. **It reached the vendor** — `sent_audio_ms > 0` and at least half the audio it
+   fed, because "no speaker was invented" is trivially true of a session that
+   spent 30 s in reconnect backoff. On the Soniox legs this is strengthened to
+   `uplink_wire_audio_ms`, the accepted-bytes clock; the other two vendor paths
+   do not record one, so there the number is audio *taken from the ring*, never
+   audio proven delivered.
+2. **The acoustic engine was alive** — `embedder_loaded`. Without the ONNX model
+   the embedding worker exits at startup and every speaker number is zero on any
+   input, which passes every gate below while measuring nothing.
+3. **The pipeline settled** — `acoustic_settled`. An unsettled drain leaves every
+   number a lower bound, and each gate below passes more easily on one.
+
+A leg that fails any of the three is red, not a soft warning: the run cost money
+and its numbers would otherwise read as evidence. After that:
+
+| Leg | Audio | Gate | Measurement only |
+| --- | --- | --- | --- |
+| Near-silence (×3) | Low-level dither, ~−49 dBFS — deliberately **above** the −55 dBFS embedder floor, or the gate could not observe the engine at all | `engine_speakers == 0`: no participant may be born from an empty room | rows, characters |
+| Clipped gain (×3) | Fixture ×12 into the rails, ~−7.6 dBFS | `durable_speakers <= 4`: bad gain must not manufacture participants | transcript quality |
+| Quiet gain (×3) | Fixture at 2%, ~−60.4 dBFS | none in practice — see below | everything |
+
+The quiet legs sit below the −55 dBFS silence gate in the speaker embedder, so
+no embedding is produced and the roster is empty whatever the vendor returned.
+Their `durable_speakers=0/4` is therefore a **measurement**, not a passing gate:
+report it as "no speaker was identified at all", never as "the roster gate
+held". The clipped legs are where that gate is genuinely exercised, on all three
+vendors.
+
+A near-silence Soniox leg legitimately reports `no transcript lines were
+produced for … (completion state: …)` — the audio arrived and the vendor
+honestly returned no words. Any other `[live-error …]` line, including the
+variant saying audio "could not be delivered", fails the leg.
+
 These tests spend vendor money. Run only the selected short fixture matrix and
-record repetitions/cost boundaries.
+record repetitions/cost boundaries. Do not run either file's legs to "check
+something quickly".
 
 ### 5. Browser design-QA lane
 
@@ -1097,7 +1178,8 @@ Use these paths to check the procedure when the app changes:
 - Debug replay guards: `apps/desktop/src-tauri/src/runtime_paths.rs`,
   `apps/desktop/src-tauri/src/audio/mod.rs`
 - System audio permissions: `apps/desktop/src-tauri/src/audio/system.rs`
-- Native all-vendor core: `apps/desktop/src-tauri/src/transcription/live_vendor_session.rs`
+- Native all-vendor core: `apps/desktop/src-tauri/src/transcription/live_vendor_session.rs`,
+  `apps/desktop/src-tauri/src/transcription/live_vendor_conditions.rs`
 - Browser simulator: `apps/desktop/src/lib/devBrowserMock.ts`
 - Diagnostics: `apps/desktop/src/components/HelpDiagnosticsPanel.tsx`
 - Fixture registry:

@@ -55,6 +55,20 @@ pub const MIN_EMBED_SAMPLES: usize = 19_200;
 /// truncated from the front; CAM++ accuracy saturates well before this.
 pub const MAX_EMBED_SAMPLES: usize = 192_000;
 
+/// Silence gate for [`SpeakerEmbedder::embed_turn_16k`] (≈ -55 dBFS): a turn
+/// whose RMS is below this carries no voice and yields no embedding.
+///
+/// In the `[-1, 1]` sample scale [`crate::audio::resample_to_16k`] produces
+/// (`i16 / 32_768`), so a level in i16 counts converts the same way.
+///
+/// Named rather than inline because it decides which audio can reach the
+/// acoustic engine *at all*: below this floor no embedding exists, so the
+/// engine cannot originate a speaker whatever it does downstream. Any harness
+/// that claims to gate that behaviour has to place its input above this number,
+/// and [`crate::transcription::live_vendor_conditions`] asserts exactly that
+/// against this constant.
+pub const EMBED_SILENCE_FLOOR_RMS: f32 = 0.0018;
+
 /// `~/.lumen/models/<EMBEDDING_MODEL_FILE>`
 pub fn embedding_model_path() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".lumen").join("models").join(EMBEDDING_MODEL_FILE))
@@ -171,9 +185,8 @@ impl SpeakerEmbedder {
         } else {
             samples
         };
-        // Silence gate: RMS below -55 dBFS carries no voice.
         let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt();
-        if rms < 0.0018 {
+        if rms < EMBED_SILENCE_FLOOR_RMS {
             return Ok(None);
         }
 
