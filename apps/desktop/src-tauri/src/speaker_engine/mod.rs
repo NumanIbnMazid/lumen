@@ -2095,8 +2095,8 @@ impl EngineState {
             // matches itself. Room tone is the one input that clears the floor
             // trivially, and it is what mints a participant from a silent
             // stretch of a meeting (LUM-0204).
-            cosine >= gates::MIN_ACOUSTIC_COSINE_FOR_MATCH
-                && cosine < gates::MAX_ACOUSTIC_COSINE_FOR_CORROBORATION
+            (gates::MIN_ACOUSTIC_COSINE_FOR_MATCH..gates::MAX_ACOUSTIC_COSINE_FOR_CORROBORATION)
+                .contains(&cosine)
         }) {
             self.pending_voices.remove(index);
             return true;
