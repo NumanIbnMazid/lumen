@@ -107,3 +107,28 @@ Replayed through the caption rule: **18 rows a reader sees, zero of them "Unknow
 different angle and is not addressed here. The rows are no longer visible as Unknown, but the
 clustering underneath is still wrong.
 
+### The six-clusters-for-four question, answered rather than left open
+
+The same capture shows `engine_speakers=6` against four real participants, rows distributed
+94 / 85 / 43 / 7 / 5 / 3. The obvious next move is to merge clusters whose centroids match. **That
+was already tried, measured, and rejected**, and the reasoning is in `consolidate_local_first`:
+
+> `assign_turn_acoustically` is already the local-first cluster decision: it compares each context
+> with the current centroids at the session's managed threshold. Re-running a centroid-to-centroid
+> merge afterwards is not an independent confirmation. In particular, two adjacent people can each
+> have several internally consistent contexts yet still be close enough to collapse here, as the
+> labelled native Soniox replay demonstrated (**15 readers became 13**).
+
+It returns `Vec::new()` on purpose. Local-first is the path this capture exercises
+(`live_transcript_buffer.rs:2375`), so the six clusters are the accepted cost of not merging, and
+the alternative was measured as worse — losing two real people out of fifteen.
+
+Gating a merge on authority instead does not help here either: the three small clusters are small
+*because* they have few observations, so an authority-gated rule cannot reach them, while an
+ungated one is the rule that lost two readers.
+
+**So this is a clustering-quality limit, not a defect with a rule fix.** It is bounded by the
+release harness — AMI ES2004a B³-F1 0.905 against a 0.90 floor, which is a thin margin worth
+watching — and improving it means better evidence per turn, not better merging of the evidence
+already there. Recorded here so the next reader does not re-run the experiment that already failed.
+
