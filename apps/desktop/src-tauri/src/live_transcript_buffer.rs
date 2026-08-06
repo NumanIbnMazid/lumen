@@ -192,6 +192,24 @@ fn is_zero(value: &i64) -> bool {
     *value == 0
 }
 
+/// Does a segment `[row_start, row_end)` fall inside the span `[start, end)`?
+///
+/// One definition, used by every range operation, because the two that existed
+/// disagreed with nothing and agreed with each other on the wrong answer. A
+/// transcript row's span is half-open: a segment that ends exactly where the
+/// span begins belongs to the row above, and one that begins exactly where the
+/// span ends belongs to the row below. Speech is contiguous, so with a closed
+/// range those two segments matched on essentially every row.
+///
+/// A zero-length segment is kept when it starts inside the span, so a
+/// degenerate row is not silently unreachable by a correction.
+fn overlaps_half_open(row_start: i64, row_end: i64, start: i64, end: i64) -> bool {
+    if row_start == row_end {
+        return row_start >= start && row_start < end;
+    }
+    row_end > start && row_start < end
+}
+
 fn push_stream_signal(signals: &mut Vec<String>, signal: &str) {
     let signal = signal.trim();
     if signal.is_empty() || signals.iter().any(|existing| existing == signal) {
@@ -1817,6 +1835,14 @@ impl LiveTranscriptBuffer {
     /// Reassign every in-memory segment overlapping `[start_ms, end_ms]` to
     /// `speaker_id`. Used by the Transcript tab's per-sentence speaker picker
     /// while capture is still in RAM.
+    /// Reassign every buffered segment inside the half-open span
+    /// `[start_ms, end_ms)`.
+    ///
+    /// The live buffer has to answer this question the same way the database
+    /// does, or a correction means one thing during the meeting and another
+    /// after it. See `DbHandle::assign_speaker_for_range` for why touching the
+    /// boundary is not overlapping: rows are contiguous, so a closed range
+    /// silently took a bite out of the neighbouring speaker's row.
     pub fn assign_speaker_for_range(
         &self,
         start_ms: i64,
@@ -1828,7 +1854,7 @@ impl LiveTranscriptBuffer {
         let mut count = 0usize;
         let mut segments = self.segments.write().expect("segments lock poisoned");
         for row in segments.iter_mut() {
-            if row.end_ms < start_ms || row.start_ms > end_ms {
+            if !overlaps_half_open(row.start_ms, row.end_ms, start_ms, end_ms) {
                 continue;
             }
             row.speaker_id = speaker_id.map(|s| s.to_string());
@@ -1839,12 +1865,12 @@ impl LiveTranscriptBuffer {
         count
     }
 
-    /// Most common `speaker_id` among segments overlapping `[start_ms, end_ms]`.
+    /// Most common `speaker_id` among segments inside `[start_ms, end_ms)`.
     pub fn dominant_speaker_id_in_range(&self, start_ms: i64, end_ms: i64) -> Option<String> {
         let g = self.segments.read().unwrap_or_else(|e| e.into_inner());
         let mut counts: HashMap<String, usize> = HashMap::new();
         for row in g.iter() {
-            if row.end_ms < start_ms || row.start_ms > end_ms {
+            if !overlaps_half_open(row.start_ms, row.end_ms, start_ms, end_ms) {
                 continue;
             }
             if let Some(ref sid) = row.speaker_id {
@@ -4162,6 +4188,44 @@ mod tests {
         assert_eq!(
             b.dominant_speaker_id_in_range(0, 300).as_deref(),
             Some(s2.as_str())
+        );
+    }
+
+    /// Correcting one row must not take a bite out of the rows either side.
+    ///
+    /// Speech is contiguous: on the recorded AMI Speechmatics leg, 262 of 263
+    /// consecutive segment pairs satisfy `seg[i].end_ms == seg[i+1].start_ms`.
+    /// A closed range therefore matched both neighbours on essentially every
+    /// row, so "who spoke this line?" quietly relabelled part of the line above
+    /// and the line below — and the words then jumped between rows on the next
+    /// regroup, which is the LUM-0191/0202/0205 failure arriving through the
+    /// one door that exists to *fix* attribution.
+    #[test]
+    fn correcting_one_row_leaves_the_touching_neighbours_alone() {
+        let b = LiveTranscriptBuffer::new("m-boundary".into());
+        // Three contiguous rows, three different speakers, no gaps anywhere.
+        let _ = b.push_final_segment(0, 1_000, "before".into(), None, None, Some("S1"));
+        let (mid, _) = b.push_final_segment(1_000, 2_000, "the row".into(), None, None, Some("S2"));
+        let _ = b.push_final_segment(2_000, 3_000, "after".into(), None, None, Some("S3"));
+
+        let before_id = b.snapshot_segments()[0].speaker_id.clone();
+        let after_id = b.snapshot_segments()[2].speaker_id.clone();
+        let corrected = mid.speaker_id.expect("mid speaker");
+
+        // The reader clicks the middle row and names it. Its span is exactly
+        // the row: [1000, 2000).
+        let touched = b.assign_speaker_for_range(1_000, 2_000, Some(&corrected), "manual_range");
+        assert_eq!(touched, 1, "only the row the reader clicked");
+
+        let rows = b.snapshot_segments();
+        assert_eq!(rows[0].speaker_id, before_id, "the row above is untouched");
+        assert_eq!(rows[2].speaker_id, after_id, "the row below is untouched");
+
+        // And the vote that routes future speech is taken over the same span,
+        // so it must not count the neighbours either.
+        assert_eq!(
+            b.dominant_speaker_id_in_range(1_000, 2_000).as_deref(),
+            Some(corrected.as_str()),
         );
     }
 }
