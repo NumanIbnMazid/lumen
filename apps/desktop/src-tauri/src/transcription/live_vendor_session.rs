@@ -1399,20 +1399,49 @@ fn speechmatics_meeting_attribution_of_turn_openings() {
         final_rows.len() > 1,
         "the meeting produced no transcript to measure"
     );
-    write_meeting_capture(&frames);
+    write_meeting_capture("speechmatics", &frames, &live_buffer);
 }
 
-/// Capture for the frontend replay, alongside the reader-fixture one.
-fn write_meeting_capture(frames: &[Vec<crate::db::TranscriptSegmentRow>]) {
+/// Capture for the frontend replay: the rows a reader saw, and the speaker list
+/// that decides what each row is *called*.
+///
+/// One writer, because two drifted. The Speechmatics leg had its own copy of
+/// this — the sibling comment below says so, and predicted the drift — so when
+/// the speaker list was added to the shared helper, the Speechmatics capture
+/// silently kept writing rows only, and a paid run produced a file that still
+/// could not answer the question it was run to answer.
+///
+/// The speaker list is the point. Rows alone cannot express the reported
+/// defect: a row whose cluster was never promoted carries a perfectly ordinary
+/// `speaker_id` and still renders "Unknown speaker", because
+/// `speakerCaptionName` resolves an unpromoted cluster to that sentinel. A
+/// replay holding only segments can measure "no row has a null speaker" — which
+/// is a different claim from "no reader sees Unknown", and the second one is
+/// the report.
+fn write_meeting_capture(
+    vendor: &str,
+    frames: &[Vec<crate::db::TranscriptSegmentRow>],
+    live_buffer: &Arc<LiveTranscriptBuffer>,
+) {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let dir = root.join(".qa-fixtures/live-sequence");
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
-    let path = dir.join("speechmatics-meeting-rows.json");
+    let path = dir.join(format!("{vendor}-meeting-rows.json"));
     if std::fs::write(&path, serde_json::to_string(frames).unwrap_or_default()).is_ok() {
         println!(
-            "[live speechmatics meeting] capture written to {}",
+            "[live {vendor} meeting] capture written to {}",
+            path.display()
+        );
+    }
+
+    let speakers = live_buffer.snapshot_speakers_for_ui();
+    let path = dir.join(format!("{vendor}-meeting-speakers.json"));
+    if std::fs::write(&path, serde_json::to_string(&speakers).unwrap_or_default()).is_ok() {
+        println!(
+            "[live {vendor} meeting] {} speaker row(s) written to {}",
+            speakers.len(),
             path.display()
         );
     }
@@ -1477,38 +1506,7 @@ fn meeting_capture_after_start(
         "{vendor} produced no meeting transcript to measure"
     );
 
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let dir = root.join(".qa-fixtures/live-sequence");
-    if std::fs::create_dir_all(&dir).is_ok() {
-        let path = dir.join(format!("{vendor}-meeting-rows.json"));
-        if std::fs::write(&path, serde_json::to_string(&*frames).unwrap_or_default()).is_ok() {
-            println!(
-                "[live {vendor} meeting] capture written to {}",
-                path.display()
-            );
-        }
-
-        // The rows alone cannot answer the question the owner actually asked.
-        // A row whose cluster is still provisional carries a perfectly non-null
-        // `speaker_id` and yet renders as "Unknown speaker" on screen, because
-        // `speakerCaptionName` resolves an unpromoted cluster to that sentinel.
-        // Capturing only `snapshot_segments()` meant the replay could measure
-        // "no row has a null speaker" and report it as "no reader sees Unknown",
-        // which are different claims — and the second one is the report.
-        //
-        // This is the same run's recurring lesson in a new place: evidence that
-        // cannot express the defect produces a green result about something
-        // else. Paid captures are worth carrying the speaker list too.
-        let speakers = live_buffer.snapshot_speakers_for_ui();
-        let path = dir.join(format!("{vendor}-meeting-speakers.json"));
-        if std::fs::write(&path, serde_json::to_string(&speakers).unwrap_or_default()).is_ok() {
-            println!(
-                "[live {vendor} meeting] {} speaker row(s) written to {}",
-                speakers.len(),
-                path.display()
-            );
-        }
-    }
+    write_meeting_capture(vendor, &frames, live_buffer);
 }
 
 /// LUM-0206 on Soniox. The owner asked for all three vendors and only
