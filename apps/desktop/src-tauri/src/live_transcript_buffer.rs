@@ -1419,6 +1419,20 @@ impl LiveTranscriptBuffer {
         self.engine.attribute_turn_to_known_voice(embedding)
     }
 
+    /// Bind a turn to a cluster the segmentation model already attributed it to
+    /// — see
+    /// [`crate::speaker_engine::SpeakerEngine::attach_embedding_to_cluster`],
+    /// including why `teach` must be false for a padded turn.
+    pub fn attach_embedding_to_cluster(
+        &self,
+        cluster_id: &str,
+        embedding: &[f32],
+        teach: bool,
+    ) -> bool {
+        self.engine
+            .attach_embedding_to_cluster(cluster_id, embedding, teach)
+    }
+
     /// Point one committed segment at `speaker_id` (LUM-0066 late binding: a
     /// label-less segment commits with no speaker, then its embedding lands and
     /// names the acoustic cluster it belongs to). Returns true when it applied.

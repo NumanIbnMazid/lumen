@@ -1867,3 +1867,113 @@ fn padded_evidence_that_resembles_a_known_voice_never_originates() {
         "no phantom participant appeared"
     );
 }
+
+// ---------------------------------------------------------------------
+// Binding a turn to a cluster the segmentation model already chose
+// (LUM-0206). Each of these was raised by an independent review of the
+// change that introduced `attach_embedding_to_cluster`, and each failed
+// against the first version of it.
+// ---------------------------------------------------------------------
+
+/// A vector pointing mostly along `axis`, with a little of `other` mixed in.
+fn leaning(axis: usize, other: usize, mix: f32) -> Vec<f32> {
+    let mut v = vec![0.0f32; 256];
+    v[axis] = 1.0;
+    v[other] = mix;
+    v
+}
+
+#[test]
+fn a_padded_turn_may_take_the_group_identity_but_never_teaches_it() {
+    // LUM-0192's safety argument is that a padded window "costs at most one
+    // mislabelled row and can never invent a participant" — it never
+    // contemplated that window being folded into somebody's centroid. At
+    // embedding_count = 1, which is a cluster's whole first window, the next
+    // fold lands at weight one half and drags the voice half-way to a stranger
+    // for the rest of the meeting.
+    let e = engine();
+    let owner = e
+        .assign_turn_acoustically(&leaning(0, 1, 0.0))
+        .expect("cluster");
+    let before = e.embedding_for_cluster(&owner).expect("centroid");
+
+    // The padded member is mostly the neighbour's voice.
+    let bound = e.attach_embedding_to_cluster(&owner, &leaning(1, 0, 0.2), false);
+
+    assert!(bound, "the row is still attributed to the group's speaker");
+    let after = e.embedding_for_cluster(&owner).expect("centroid");
+    assert_eq!(
+        after.0, before.0,
+        "a padded window must not move the centroid"
+    );
+    assert_eq!(
+        after.1, before.1,
+        "nor count as an observation — that alone would grant the cluster \
+         authority and lower the bar for naming it from the voice library"
+    );
+}
+
+#[test]
+fn an_unpadded_group_member_does_teach_the_cluster() {
+    let e = engine();
+    let owner = e
+        .assign_turn_acoustically(&leaning(0, 1, 0.0))
+        .expect("cluster");
+    let (_, count_before) = e.embedding_for_cluster(&owner).expect("centroid");
+
+    assert!(e.attach_embedding_to_cluster(&owner, &leaning(0, 1, 0.1), true));
+
+    let (_, count_after) = e.embedding_for_cluster(&owner).expect("centroid");
+    assert_eq!(
+        count_after,
+        count_before + 1,
+        "the observation was recorded"
+    );
+}
+
+#[test]
+fn binding_refuses_what_the_caller_must_not_attribute() {
+    let e = engine();
+    let owner = e
+        .assign_turn_acoustically(&leaning(0, 1, 0.0))
+        .expect("cluster");
+
+    // A cluster merged away on another thread between the group's decision and
+    // this call. Returning true here would have the worker record a timeline
+    // span pointing at a dead identity.
+    assert!(
+        !e.attach_embedding_to_cluster("no-such-cluster", &leaning(0, 1, 0.0), true),
+        "an unknown cluster is not something to attribute a row to"
+    );
+
+    // `embed_turn_16k` rejects only a non-positive norm, so a NaN component
+    // reaches here; before this path existed such a turn produced no span at
+    // all, because `assign_turn_acoustically` returned None.
+    assert!(
+        !e.attach_embedding_to_cluster(&owner, &vec![f32::NAN; 256], true),
+        "an unusable embedding is not an observation"
+    );
+    assert!(!e.attach_embedding_to_cluster(&owner, &[], false));
+}
+
+#[test]
+fn a_mid_session_embedder_change_does_not_erase_what_a_cluster_learned() {
+    // `observe_turn_embedding` already refuses this and keeps the centroid.
+    // The first version of `attach_embedding_to_cluster` replaced it instead,
+    // silently resetting the count to 1.
+    let e = engine();
+    let owner = e
+        .assign_turn_acoustically(&leaning(0, 1, 0.0))
+        .expect("cluster");
+    assert!(e.attach_embedding_to_cluster(&owner, &leaning(0, 1, 0.1), true));
+    let (kept, count) = e.embedding_for_cluster(&owner).expect("centroid");
+
+    assert!(
+        !e.attach_embedding_to_cluster(&owner, &vec![0.5f32; 128], true),
+        "a different-width embedding wins nothing"
+    );
+
+    let (after, after_count) = e.embedding_for_cluster(&owner).expect("centroid");
+    assert_eq!(after, kept, "the established centroid survives");
+    assert_eq!(after_count, count, "and so does its evidence count");
+}
