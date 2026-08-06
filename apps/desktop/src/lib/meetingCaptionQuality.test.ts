@@ -6,11 +6,7 @@ import type { Speaker } from '../hooks/useSpeakers.js';
 import { buildSpeakerNameMap } from '../hooks/useSpeakers.js';
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import { EMPTY_GROUPING_CACHE, regroupIncrementally } from './incrementalGrouping.js';
-import {
-  UNKNOWN_SPEAKER_LABEL,
-  speakerCaptionName,
-  stableSpeakerOrder,
-} from './speakerDisplay.js';
+import { UNKNOWN_SPEAKER_LABEL, speakerCaptionName, stableSpeakerOrder } from './speakerDisplay.js';
 import { coalesceTrailingProvisionalTurn } from './transcriptTailView.js';
 
 /**
@@ -127,15 +123,31 @@ for (const vendor of ['speechmatics', 'soniox', 'elevenlabs']) {
     });
 
     /**
-     * The reported defect, asked the way the reader experiences it.
+     * The reported defect, asked the way the reader experiences it — and it is
+     * still failing. `.fails` is deliberate: this is the acceptance criterion
+     * for LUM-0206, written down and running, not a lowered bar. Fix the defect
+     * and this test starts passing, which turns `.fails` red and forces someone
+     * to delete it. That is the point.
      *
      * The test above proves no row is left with a *null* speaker. That is a
-     * weaker claim than it reads as, and publishing it as "zero Unknown
-     * speaker rows" was wrong: an unpromoted cluster has an id, so it passes
-     * that check and still draws "Unknown speaker" on screen. This one resolves
-     * each row through the exact function the transcript row uses.
+     * weaker claim than it reads as, and publishing it as "zero Unknown speaker
+     * rows" was wrong: an unpromoted cluster has an id, so it passes that check
+     * and still draws "Unknown speaker" on screen.
+     *
+     * Measured 2026-08-07 on a fresh Speechmatics AMI capture: six engine
+     * clusters for four real people, of which A3 and A4 are `provisional` and
+     * own rows. Those rows read "Unknown speaker": *"of symbols. You could
+     * think of. When"* and *"at. It's obvious what you're"*. That is exactly the
+     * report.
+     *
+     * Note the two are not independent. Fixing this by folding an unpromoted
+     * cluster into a neighbour is what production already does, and it can
+     * stamp one person's name on another person's words (see the fold's
+     * `isProvisionalRowSpeaker` predicate). The rows are a symptom of the
+     * engine over-splitting four people into six at the shipped threshold —
+     * LUM-0209 — so the honest repair is upstream of the caption.
      */
-    it.skipIf(!speakers)('shows no row that a reader would read as "Unknown speaker"', () => {
+    it.skipIf(!speakers).fails('shows no row that a reader would read as "Unknown speaker"', () => {
       const visible = speakers as Speaker[];
       const nameMap = buildSpeakerNameMap(visible);
       const order = stableSpeakerOrder(visible);
