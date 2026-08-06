@@ -2,8 +2,15 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import type { Speaker } from '../hooks/useSpeakers.js';
+import { buildSpeakerNameMap } from '../hooks/useSpeakers.js';
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import { EMPTY_GROUPING_CACHE, regroupIncrementally } from './incrementalGrouping.js';
+import {
+  UNKNOWN_SPEAKER_LABEL,
+  speakerCaptionName,
+  stableSpeakerOrder,
+} from './speakerDisplay.js';
 import { coalesceTrailingProvisionalTurn } from './transcriptTailView.js';
 
 /**
@@ -54,6 +61,31 @@ function loadMeeting(vendor: string): CapturedRow[][] | null {
   }
 }
 
+/**
+ * The speaker list as the app would have received it, captured beside the rows.
+ *
+ * Without it, this file could only ask "does any row have a null speaker id?",
+ * which is not the reported defect. A row whose cluster the engine never
+ * promoted carries a perfectly ordinary cluster id and still renders
+ * "Unknown speaker", because `buildSpeakerNameMap` maps a provisional cluster
+ * onto that sentinel (useSpeakers.ts) and `speakerCaptionName` returns it for
+ * any id missing from the visible order.
+ *
+ * Older captures predate this file. They are paid runs and cannot be
+ * regenerated on a whim, so the label assertion skips for them and says so,
+ * rather than passing on the weaker question and reading as proof.
+ */
+function loadSpeakers(vendor: string): Speaker[] | null {
+  const path = resolve(CAPTURE_DIR, `${vendor}-meeting-speakers.json`);
+  if (!existsSync(path)) return null;
+  try {
+    const speakers = JSON.parse(readFileSync(path, 'utf8')) as Speaker[];
+    return Array.isArray(speakers) && speakers.length > 0 ? speakers : null;
+  } catch {
+    return null;
+  }
+}
+
 const toSegment = (row: CapturedRow): TranscriptSegment => ({
   id: row.id,
   meeting_id: row.meeting_id,
@@ -68,6 +100,7 @@ const toSegment = (row: CapturedRow): TranscriptSegment => ({
 
 for (const vendor of ['speechmatics', 'soniox', 'elevenlabs']) {
   const frames = loadMeeting(vendor);
+  const speakers = loadSpeakers(vendor);
 
   describe.skipIf(!frames)(`${vendor}, a real meeting replayed through the caption path`, () => {
     const captured = () => frames as CapturedRow[][];
@@ -76,7 +109,7 @@ for (const vendor of ['speechmatics', 'soniox', 'elevenlabs']) {
       return coalesceTrailingProvisionalTurn(cache.sentences, (speakerId) => speakerId == null);
     };
 
-    it('shows no Unknown speaker rows, however many fragments arrive unattributed', () => {
+    it('folds every unattributed fragment into the turn it belongs to', () => {
       const last = captured()[captured().length - 1] ?? [];
       const rawUnattributed = last.filter((row) => !row.speaker_id).length;
 
@@ -89,8 +122,33 @@ for (const vendor of ['speechmatics', 'soniox', 'elevenlabs']) {
       const unknown = rows.filter((sentence) => sentence.speakerId === null);
       expect(
         unknown.map((sentence) => sentence.text.slice(0, 40)),
-        'words reached the screen under no speaker'
+        'words reached the screen under no speaker at all'
       ).toEqual([]);
+    });
+
+    /**
+     * The reported defect, asked the way the reader experiences it.
+     *
+     * The test above proves no row is left with a *null* speaker. That is a
+     * weaker claim than it reads as, and publishing it as "zero Unknown
+     * speaker rows" was wrong: an unpromoted cluster has an id, so it passes
+     * that check and still draws "Unknown speaker" on screen. This one resolves
+     * each row through the exact function the transcript row uses.
+     */
+    it.skipIf(!speakers)('shows no row that a reader would read as "Unknown speaker"', () => {
+      const visible = speakers as Speaker[];
+      const nameMap = buildSpeakerNameMap(visible);
+      const order = stableSpeakerOrder(visible);
+      const last = captured()[captured().length - 1] ?? [];
+
+      const unknown = render(last)
+        .map((sentence) => ({
+          label: speakerCaptionName(sentence.speakerId, nameMap, order),
+          text: sentence.text.slice(0, 60),
+        }))
+        .filter((row) => row.label === UNKNOWN_SPEAKER_LABEL);
+
+      expect(unknown, 'rows that render as Unknown speaker').toEqual([]);
     });
 
     it('never moves a settled row to another line as the meeting runs', () => {

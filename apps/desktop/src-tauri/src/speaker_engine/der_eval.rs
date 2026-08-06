@@ -1712,6 +1712,7 @@ fn evaluate_pipeline_der_with_spans(
     );
     let mut best: Option<(f32, f32)> = None;
     let mut best_der: Option<(f64, f32)> = None;
+    let mut shipped: Option<(f64, f32)> = None;
     for &t in SWEEP {
         let (_c, labels) = cluster(&embeddings, t);
         let (paired_hyp, paired_ref): (Vec<usize>, Vec<usize>) = labels
@@ -1745,6 +1746,10 @@ fn evaluate_pipeline_der_with_spans(
         if best_der.is_none_or(|(value, _)| der.der < value) {
             best_der = Some((der.der, t));
         }
+        // The one row in this table that is a claim about the product.
+        if (t - SHIPPED_THRESHOLD).abs() < f32::EPSILON {
+            shipped = Some((der.der, f1));
+        }
         println!(
             "  {:>6.2}  {:>8}  {:>6.3}  {:>7.3}  {:>7.2}  {:>7.2}  {:>7.2}  {:>7.2}",
             t,
@@ -1757,29 +1762,88 @@ fn evaluate_pipeline_der_with_spans(
             der.confusion_seconds / denominator * 100.0
         );
     }
+    // Print the winning threshold beside each sweep-best, so a silent move away
+    // from the shipped one is visible in the log rather than inferable from it.
     if let Some((f1, t)) = best {
-        println!("  => best pipeline B3-F1 {:.3} @ thresh {:.2}", f1, t);
+        println!(
+            "  => best pipeline B3-F1 {:.3} @ thresh {:.2}{}",
+            f1,
+            t,
+            threshold_note(t)
+        );
     }
     if let Some((der, t)) = best_der {
         println!(
-            "  => best zero-collar overlap-aware DER {:.2}% @ thresh {:.2}",
+            "  => best zero-collar overlap-aware DER {:.2}% @ thresh {:.2}{}",
             der * 100.0,
-            t
+            t,
+            threshold_note(t)
         );
     }
-    match (best_der, best) {
-        (Some((der, _)), Some((f1, _))) => Some(PipelineSweepBest { der, b3_f1: f1 }),
-        _ => None,
+    match shipped {
+        Some((der, b3_f1)) => {
+            println!(
+                "  => SHIPPED thresh {:.2}: DER {:.2}%, B3-F1 {:.3}  <- what the gate asserts",
+                SHIPPED_THRESHOLD,
+                der * 100.0,
+                b3_f1
+            );
+            Some(PipelineSweepBest {
+                der,
+                b3_f1,
+                best_der: best_der.map(|(value, _)| value),
+                best_b3_f1: best.map(|(value, _)| value),
+            })
+        }
+        // SWEEP not containing the shipped threshold is a harness bug, not an
+        // exploratory choice: it would leave the gate with nothing to assert
+        // about the product. Say so instead of quietly falling back to best.
+        None => {
+            println!(
+                "  => SHIPPED thresh {:.2} is not in SWEEP — nothing to assert about the product",
+                SHIPPED_THRESHOLD
+            );
+            None
+        }
     }
 }
 
-/// Sweep-best pipeline scores, used by the LUM-0119 machine regression gate.
+/// The clustering threshold a build actually runs, and the only one a release
+/// gate may assert.
+///
+/// The gate used to assert the sweep-*best* DER and B-cubed F1, which can come
+/// from two different thresholds and neither of them this one. That is a claim
+/// about a configuration nobody ships. Worse, it was already hiding a floor
+/// violation: on the AMI slice the sweep-best came from 0.40 while the product
+/// ran 0.45, and the scores at the two are not close.
+///
+/// Note this is the *compiled* default. A plan can override it at runtime —
+/// `packages/billing-core/src/catalog.ts` ships `acousticMatchThreshold: 0.55`,
+/// which wins via `audio/mod.rs` — so a plan-shaped leg is a third number
+/// again. Recorded in LUM-0209; asserting the compiled default is the floor,
+/// not the whole story.
+const SHIPPED_THRESHOLD: f32 = super::gates::MIN_ACOUSTIC_COSINE_FOR_MATCH;
+
+fn threshold_note(t: f32) -> &'static str {
+    if (t - SHIPPED_THRESHOLD).abs() < f32::EPSILON {
+        " (the shipped threshold)"
+    } else {
+        " (NOT the shipped threshold — diagnostics only)"
+    }
+}
+
+/// Pipeline scores at the shipped threshold, used by the LUM-0119 machine
+/// regression gate, with the sweep-best carried alongside as diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct PipelineSweepBest {
-    /// Best (lowest) zero-collar overlap-aware DER across the threshold sweep.
+    /// Zero-collar overlap-aware DER at [`SHIPPED_THRESHOLD`].
     der: f64,
-    /// Best (highest) B-cubed F1 across the threshold sweep.
+    /// B-cubed F1 at [`SHIPPED_THRESHOLD`].
     b3_f1: f32,
+    /// Best DER anywhere in the sweep. Reported, never asserted.
+    best_der: Option<f64>,
+    /// Best B-cubed F1 anywhere in the sweep. Reported, never asserted.
+    best_b3_f1: Option<f32>,
 }
 
 /// LUM-0119: the machine-asserted regression gate. Bounds come from the
@@ -1803,17 +1867,33 @@ fn der_gate_verdict(
     if let Some(max_der) = max_der {
         if best.der > max_der {
             return Err(format!(
-                "DER gate REGRESSION: best zero-collar DER {:.2}% exceeds the bound {:.2}%",
+                "DER gate REGRESSION: zero-collar DER {:.2}% at the shipped threshold {:.2} \
+                 exceeds the bound {:.2}%{}",
                 best.der * 100.0,
-                max_der * 100.0
+                SHIPPED_THRESHOLD,
+                max_der * 100.0,
+                best.best_der
+                    .map(|value| format!(
+                        " (the sweep reaches {:.2}% somewhere else, which is not what ships)",
+                        value * 100.0
+                    ))
+                    .unwrap_or_default()
             ));
         }
     }
     if let Some(min_f1) = min_b3_f1 {
         if best.b3_f1 < min_f1 {
             return Err(format!(
-                "DER gate REGRESSION: best B3-F1 {:.3} is below the bound {:.3}",
-                best.b3_f1, min_f1
+                "DER gate REGRESSION: B3-F1 {:.3} at the shipped threshold {:.2} is below the \
+                 bound {:.3}{}",
+                best.b3_f1,
+                SHIPPED_THRESHOLD,
+                min_f1,
+                best.best_b3_f1
+                    .map(|value| format!(
+                        " (the sweep reaches {value:.3} somewhere else, which is not what ships)"
+                    ))
+                    .unwrap_or_default()
             ));
         }
     }
@@ -3381,12 +3461,19 @@ mod gate_tests {
         assert!(regressed.purity_regressed);
     }
 
+    /// Scores at the shipped threshold, with a sweep that did better elsewhere.
+    fn shipped(der: f64, b3_f1: f32) -> Option<PipelineSweepBest> {
+        Some(PipelineSweepBest {
+            der,
+            b3_f1,
+            best_der: Some(der - 0.05),
+            best_b3_f1: Some(b3_f1 + 0.05),
+        })
+    }
+
     #[test]
     fn der_gate_passes_within_bounds_and_without_bounds() {
-        let best = Some(PipelineSweepBest {
-            der: 0.12,
-            b3_f1: 0.91,
-        });
+        let best = shipped(0.12, 0.91);
         assert!(der_gate_verdict(best, Some(0.16), Some(0.85)).is_ok());
         assert!(der_gate_verdict(best, None, None).is_ok());
         assert!(der_gate_verdict(None, None, None).is_ok());
@@ -3394,10 +3481,7 @@ mod gate_tests {
 
     #[test]
     fn der_gate_fails_on_der_regression() {
-        let best = Some(PipelineSweepBest {
-            der: 0.19,
-            b3_f1: 0.95,
-        });
+        let best = shipped(0.19, 0.95);
         let err = der_gate_verdict(best, Some(0.16), None).unwrap_err();
         assert!(err.contains("19.00%"), "actual DER in message: {err}");
         assert!(err.contains("16.00%"), "bound in message: {err}");
@@ -3405,14 +3489,39 @@ mod gate_tests {
 
     #[test]
     fn der_gate_fails_on_b3_f1_regression_and_on_missing_scores() {
-        let best = Some(PipelineSweepBest {
-            der: 0.10,
-            b3_f1: 0.70,
-        });
+        let best = shipped(0.10, 0.70);
         assert!(der_gate_verdict(best, None, Some(0.85)).is_err());
         // Bounds requested but the sweep produced nothing → loud failure, not
         // a silent pass.
         assert!(der_gate_verdict(None, Some(0.16), None).is_err());
+    }
+
+    /// The defect this gate had: it asserted the best score anywhere in the
+    /// threshold sweep, so a build could be below the floor at the threshold it
+    /// actually runs and the harness would still print PASS. Both bounds here
+    /// are satisfied *somewhere* in the sweep and violated where it matters.
+    #[test]
+    fn der_gate_judges_the_shipped_threshold_not_the_sweeps_best_moment() {
+        let best = Some(PipelineSweepBest {
+            der: 0.28,
+            b3_f1: 0.86,
+            best_der: Some(0.14),
+            best_b3_f1: Some(0.94),
+        });
+
+        let der_error = der_gate_verdict(best, Some(0.16), None).unwrap_err();
+        assert!(der_error.contains("28.00%"), "shipped DER: {der_error}");
+        assert!(
+            der_error.contains("14.00%") && der_error.contains("not what ships"),
+            "the better sweep score is named as a diagnostic, not a defence: {der_error}"
+        );
+
+        let f1_error = der_gate_verdict(best, None, Some(0.90)).unwrap_err();
+        assert!(f1_error.contains("0.860"), "shipped B3-F1: {f1_error}");
+        assert!(
+            f1_error.contains("0.940") && f1_error.contains("not what ships"),
+            "same for the F1 side: {f1_error}"
+        );
     }
 
     #[test]
