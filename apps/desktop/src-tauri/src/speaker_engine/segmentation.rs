@@ -19,6 +19,16 @@
 //! become boundaries, window-edge splits are harmless (the WeSpeaker embedder +
 //! clustering re-join a speaker's sub-turns). Identity is decided downstream,
 //! never from these local indices.
+//!
+//! Inside ONE window, though, the index is hard evidence about who is who, and
+//! it used to be spent on padding and then dropped — clustering re-derived the
+//! same relation from bare embeddings, or failed to. It is the common case, not
+//! a corner: a live local-first job is a 2-8 s context zero-padded into exactly
+//! one window, so all of its sub-turns are mutually comparable, and the AMI
+//! slice changes speaker inside most contexts (23 changes in 120 s, LUM-0206).
+//! So each turn now leaves here with its [`TurnOrigin`], and callers ask
+//! [`TurnOrigin::same_speaker_as`]. That is evidence FOR the downstream
+//! decision, never a substitute for it.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -85,6 +95,49 @@ impl SpeakerTurn {
     pub fn is_padded(&self) -> bool {
         self.embed_start != self.start || self.embed_end != self.end
     }
+}
+
+/// Which of pyannote's LOCAL speakers a turn is, and the window that decided it.
+///
+/// The index alone means nothing: the model resolves up to three speakers per
+/// 10 s window and renumbers them freely between windows. It means something
+/// only beside another index from the SAME window, so the window travels with
+/// it — that pairing is what makes the comparison safe to hand to a caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TurnOrigin {
+    /// 0-based ordinal of the 10 s window this turn was cut from.
+    pub window: usize,
+    /// The single-bit [`POWERSET`] mask (0b001 / 0b010 / 0b100) pyannote gave
+    /// every frame of this run.
+    pub local_speaker: u8,
+}
+
+impl TurnOrigin {
+    /// pyannote's own verdict on whether two turns are the same person, or
+    /// `None` where it has no opinion.
+    ///
+    /// `Some(true)` is a must-link and `Some(false)` a cannot-link, and both are
+    /// free — the segmentation pass has already run. `None` across windows does
+    /// not mean "probably different": the two indices are unrelated there, and
+    /// comparing them anyway would manufacture contradictions out of noise.
+    // The consumer (averaging must-linked sub-turns into one observation,
+    // refusing cannot-linked ones into one cluster) is a separate, owner-gated
+    // change to the clustering path; this side is the evidence, ready for it.
+    #[allow(dead_code)]
+    pub fn same_speaker_as(self, other: Self) -> Option<bool> {
+        (self.window == other.window).then(|| self.local_speaker == other.local_speaker)
+    }
+}
+
+/// A turn plus what pyannote already knew about who spoke it.
+///
+/// [`SpeakerTurn`] is what the rest of the app has always consumed. The origin
+/// is the part that used to be computed, spent on choosing safe padding frames,
+/// and then discarded at the end of [`push_turn`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SegmentedTurn {
+    pub turn: SpeakerTurn,
+    pub origin: TurnOrigin,
 }
 
 pub fn segmentation_model_path() -> Option<PathBuf> {
@@ -224,7 +277,24 @@ impl PyannoteSegmenter {
     /// Runs shorter than the embedding floor are **recovered**, not dropped:
     /// see [`SpeakerTurn`] for why the embedding window and the owned span are
     /// tracked separately.
+    ///
+    /// Drops each turn's [`TurnOrigin`] on the floor. Call
+    /// [`Self::speaker_turn_spans_with_origin`] instead when you are deciding
+    /// identity — that is where pyannote's answer to "same person?" lives.
     pub fn speaker_turn_spans(&self, pcm16k: &[f32]) -> Result<Vec<SpeakerTurn>, String> {
+        Ok(self
+            .speaker_turn_spans_with_origin(pcm16k)?
+            .into_iter()
+            .map(|segmented| segmented.turn)
+            .collect())
+    }
+
+    /// The same turns, each still carrying the local speaker pyannote assigned
+    /// it — see [`TurnOrigin`] for why the window ordinal comes with it.
+    pub fn speaker_turn_spans_with_origin(
+        &self,
+        pcm16k: &[f32],
+    ) -> Result<Vec<SegmentedTurn>, String> {
         let mut turns = Vec::new();
         let mut win_start = 0usize;
         while win_start < pcm16k.len() {
@@ -234,41 +304,8 @@ impl PyannoteSegmenter {
             window[..end - win_start].copy_from_slice(&pcm16k[win_start..end]);
             let masks = self.window_masks(&window)?;
 
-            // Walk frames; a turn = run of identical single-speaker mask.
             let valid_frames = ((end - win_start) / FRAME_SHIFT).min(masks.len());
-            let mut run_mask = 0u8;
-            let mut run_start_frame = 0usize;
-            let is_single = |m: u8| m.count_ones() == 1;
-            for (f, &m) in masks.iter().enumerate().take(valid_frames) {
-                if is_single(m) && m == run_mask {
-                    continue; // extend current run
-                }
-                // Close the previous run if it was a single speaker.
-                if is_single(run_mask) {
-                    push_turn(
-                        &mut turns,
-                        win_start,
-                        run_start_frame,
-                        f,
-                        pcm16k.len(),
-                        &masks[..valid_frames],
-                        run_mask,
-                    );
-                }
-                run_mask = if is_single(m) { m } else { 0 };
-                run_start_frame = f;
-            }
-            if is_single(run_mask) {
-                push_turn(
-                    &mut turns,
-                    win_start,
-                    run_start_frame,
-                    valid_frames,
-                    pcm16k.len(),
-                    &masks[..valid_frames],
-                    run_mask,
-                );
-            }
+            turns_from_masks(&mut turns, win_start, &masks[..valid_frames], pcm16k.len());
             win_start += WINDOW_SAMPLES;
         }
         Ok(turns)
@@ -336,8 +373,43 @@ impl PyannoteSegmenter {
     }
 }
 
+/// Cut one window's per-frame masks into turns: every maximal run of the same
+/// single active speaker. Overlap (popcount==2) and silence (0) end the run.
+///
+/// Split out of [`PyannoteSegmenter::speaker_turn_spans_with_origin`] so the
+/// run-splitting and the local-speaker stamping can be tested from synthetic
+/// masks. The window's own inference is the only part that needs the model, and
+/// none of the reasoning about who is who lives there.
+fn turns_from_masks(turns: &mut Vec<SegmentedTurn>, win_start: usize, masks: &[u8], total: usize) {
+    let mut run_mask = 0u8;
+    let mut run_start_frame = 0usize;
+    let is_single = |m: u8| m.count_ones() == 1;
+    for (f, &m) in masks.iter().enumerate() {
+        if is_single(m) && m == run_mask {
+            continue; // extend current run
+        }
+        // Close the previous run if it was a single speaker.
+        if is_single(run_mask) {
+            push_turn(turns, win_start, run_start_frame, f, total, masks, run_mask);
+        }
+        run_mask = if is_single(m) { m } else { 0 };
+        run_start_frame = f;
+    }
+    if is_single(run_mask) {
+        push_turn(
+            turns,
+            win_start,
+            run_start_frame,
+            masks.len(),
+            total,
+            masks,
+            run_mask,
+        );
+    }
+}
+
 /// Convert a frame run [f_start, f_end) in the window starting at `win_start`
-/// into a [`SpeakerTurn`].
+/// into a [`SegmentedTurn`].
 ///
 /// A run at or above the embedding floor keeps its own audio. A shorter run is
 /// recovered by centring a floor-sized embedding window on it while the turn
@@ -345,7 +417,7 @@ impl PyannoteSegmenter {
 /// of the floor are dropped: at that size the padding would be mostly the
 /// neighbours' audio, so the embedding would describe them rather than the blip.
 fn push_turn(
-    turns: &mut Vec<SpeakerTurn>,
+    turns: &mut Vec<SegmentedTurn>,
     win_start: usize,
     f_start: usize,
     f_end: usize,
@@ -353,17 +425,29 @@ fn push_turn(
     masks: &[u8],
     run_mask: u8,
 ) {
+    // `run_mask` describes the run's OWN frames, so it survives padding: a
+    // recovered interjection borrows a neighbour's audio for the embedder but is
+    // still pyannote's assertion about who spoke `start..end`.
+    let origin = TurnOrigin {
+        // Windows are non-overlapping and advance by exactly WINDOW_SAMPLES, so
+        // the start offset names the window.
+        window: win_start / WINDOW_SAMPLES,
+        local_speaker: run_mask,
+    };
     let a = win_start + f_start * FRAME_SHIFT;
     let b = (win_start + f_end * FRAME_SHIFT).min(total);
     if b <= a {
         return;
     }
     if b - a >= MIN_TURN_SAMPLES {
-        turns.push(SpeakerTurn {
-            start: a,
-            end: b,
-            embed_start: a,
-            embed_end: b,
+        turns.push(SegmentedTurn {
+            turn: SpeakerTurn {
+                start: a,
+                end: b,
+                embed_start: a,
+                embed_end: b,
+            },
+            origin,
         });
         return;
     }
@@ -375,11 +459,14 @@ fn push_turn(
     if embed_end.saturating_sub(embed_start) < MIN_TURN_SAMPLES {
         return;
     }
-    turns.push(SpeakerTurn {
-        start: a,
-        end: b,
-        embed_start,
-        embed_end,
+    turns.push(SegmentedTurn {
+        turn: SpeakerTurn {
+            start: a,
+            end: b,
+            embed_start,
+            embed_end,
+        },
+        origin,
     });
 }
 
@@ -481,7 +568,7 @@ mod tests {
         let masks = vec![0u8; 300];
         push_turn(&mut turns, 0, 100, 140, 80_000, &masks, 0b001);
         assert_eq!(turns.len(), 1);
-        let turn = turns[0];
+        let turn = turns[0].turn;
         assert!(turn.is_padded());
         assert!(turn.embed_end - turn.embed_start >= MIN_TURN_SAMPLES);
         // The turn still owns only the speech pyannote found — padding feeds the
@@ -497,7 +584,7 @@ mod tests {
         let masks = vec![0b001u8; 300];
         push_turn(&mut turns, 0, 0, 200, 200_000, &masks, 0b001);
         assert_eq!(turns.len(), 1);
-        let turn = turns[0];
+        let turn = turns[0].turn;
         assert!(!turn.is_padded());
         assert_eq!((turn.embed_start, turn.embed_end), (turn.start, turn.end));
     }
@@ -542,5 +629,105 @@ mod tests {
         let masks = vec![0u8; 300];
         push_turn(&mut turns, 0, 100, 105, 80_000, &masks, 0b001);
         assert!(turns.is_empty());
+    }
+
+    #[test]
+    fn a_speaker_change_inside_one_window_leaves_here_as_a_cannot_link() {
+        // The shape of most live contexts: one voice, then a different one, both
+        // inside the single 10 s window a 2-8 s context is padded into. pyannote
+        // has already said these are two people; the turns must say so too, or
+        // clustering re-derives it from bare embeddings and joins them on one
+        // cosine above threshold.
+        let mut masks = vec![0b001u8; 400];
+        for m in masks.iter_mut().skip(200) {
+            *m = 0b010;
+        }
+        let mut turns = Vec::new();
+        turns_from_masks(&mut turns, 0, &masks, 400 * FRAME_SHIFT);
+
+        assert_eq!(turns.len(), 2, "the speaker change is a boundary");
+        assert_eq!(turns[0].origin.local_speaker, 0b001);
+        assert_eq!(turns[1].origin.local_speaker, 0b010);
+        assert_eq!(
+            turns[0].origin.same_speaker_as(turns[1].origin),
+            Some(false),
+            "two voices in one window must reach the caller as a cannot-link"
+        );
+    }
+
+    #[test]
+    fn a_voice_returning_after_an_interruption_leaves_here_as_a_must_link() {
+        // A, B, A within one window. The two A runs are the same person and the
+        // model knows it, so a caller can pool them into one observation instead
+        // of clustering each short run alone.
+        let mut masks = vec![0b001u8; 600];
+        for m in masks.iter_mut().take(400).skip(200) {
+            *m = 0b010;
+        }
+        let mut turns = Vec::new();
+        turns_from_masks(&mut turns, 0, &masks, 600 * FRAME_SHIFT);
+
+        assert_eq!(turns.len(), 3);
+        assert_eq!(
+            turns[0].origin.same_speaker_as(turns[2].origin),
+            Some(true),
+            "the returning voice must be linked to its earlier run"
+        );
+        assert_eq!(
+            turns[0].origin.same_speaker_as(turns[1].origin),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn a_turn_is_stamped_with_the_window_that_produced_it() {
+        let masks = vec![0b001u8; 400];
+        let mut turns = Vec::new();
+        turns_from_masks(&mut turns, WINDOW_SAMPLES * 2, &masks, WINDOW_SAMPLES * 3);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].origin.window, 2);
+    }
+
+    #[test]
+    fn indices_from_different_windows_carry_no_verdict_either_way() {
+        // Why the window travels with the index at all: pyannote renumbers its
+        // speakers every 10 s, so across windows "same index" is not a must-link
+        // and "different index" is not a cannot-link. Answering anything but
+        // `None` here would invent constraints out of renumbering.
+        let first = TurnOrigin {
+            window: 0,
+            local_speaker: 0b001,
+        };
+        let same_index_next_window = TurnOrigin {
+            window: 1,
+            local_speaker: 0b001,
+        };
+        assert_eq!(first.same_speaker_as(same_index_next_window), None);
+        assert_eq!(
+            same_index_next_window.same_speaker_as(TurnOrigin {
+                window: 1,
+                local_speaker: 0b100,
+            }),
+            Some(false),
+            "within one window it still answers"
+        );
+    }
+
+    #[test]
+    fn a_recovered_short_turn_reports_the_voice_it_owns_not_the_one_it_borrowed() {
+        // `embedding_window` may pad an interjection with a neighbour's audio.
+        // The index must keep describing the run's own frames, otherwise the
+        // evidence would say the interjection IS the neighbour — the exact
+        // mislabelling padding was accepted as a trade against.
+        let mut masks = vec![0b010u8; 300];
+        for m in masks.iter_mut().take(140).skip(100) {
+            *m = 0b001;
+        }
+        let mut turns = Vec::new();
+        push_turn(&mut turns, 0, 100, 140, 300 * FRAME_SHIFT, &masks, 0b001);
+
+        assert_eq!(turns.len(), 1);
+        assert!(turns[0].turn.is_padded());
+        assert_eq!(turns[0].origin.local_speaker, 0b001);
     }
 }

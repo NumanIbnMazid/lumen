@@ -2071,12 +2071,27 @@ fn model_transcript_lines(
 /// else in the product — the transcript, header, and recap all number the same
 /// person "Speaker 2" / "Unidentified speaker 2" — so the user was shown a token
 /// they could not map to anything. This mirrors `recap_safe_speaker_labels`.
-fn assistant_speaker_labels(speakers: &[SpeakerRow]) -> HashMap<&str, String> {
+///
+/// That "same person, same number" claim only held while nobody was named. The
+/// ordinal is therefore the speaker's POSITION in the visible roster, named
+/// people included, not a running count of anonymous rows: on roster
+/// [Rina, A2, A4] the transcript shows A4 as "Speaker 3", and asking the
+/// Assistant "who said that?" used to answer "Unidentified speaker 2" — a row
+/// that exists in the transcript and belongs to somebody else (gap hunt,
+/// 2026-08-07). `speakers_with_speech` keeps the roster equal to the one the UI
+/// numbers over, where a voice profile enrolled but never heard is hidden.
+fn assistant_speaker_labels<'a>(speakers: &'a [SpeakerRow]) -> HashMap<&'a str, String> {
     let mut labels = HashMap::with_capacity(speakers.len());
-    let mut anonymous_ordinal = 0usize;
+    let mut visible_position = 0usize;
 
     for speaker in speakers {
-        let display = if speaker.match_source == "provisional" {
+        let provisional = speaker.match_source == "provisional";
+        let visible = !provisional;
+        if visible {
+            visible_position += 1;
+        }
+
+        let display = if provisional {
             "Unidentified speaker".to_string()
         } else if let Some(name) = speaker
             .name
@@ -2085,9 +2100,10 @@ fn assistant_speaker_labels(speakers: &[SpeakerRow]) -> HashMap<&str, String> {
             .filter(|name| !name.is_empty())
         {
             name.to_string()
+        } else if visible {
+            format!("Unidentified speaker {visible_position}")
         } else {
-            anonymous_ordinal += 1;
-            format!("Unidentified speaker {anonymous_ordinal}")
+            "Unidentified speaker".to_string()
         };
         labels.insert(speaker.id.as_str(), display);
     }
@@ -2112,7 +2128,17 @@ fn build_transcript_context(db: &DbHandle, meeting_id: &str, query: &str) -> (St
     // LUM-0135: read the whole speaker set at once. Anonymous ordinals are only
     // stable if every durable speaker is numbered together, so a per-segment
     // lookup cannot produce them.
-    let meeting_speakers = db.get_speakers(meeting_id).unwrap_or_default();
+    // The roster the UI numbers over, read from the one function that defines
+    // it, rather than the whole speaker table narrowed by a second filter here.
+    // Deriving "was this person heard?" from the segments in *this prompt* is
+    // subtly not the same question: a cluster owning only the active partial has
+    // no committed segment yet, so it dropped out of the count while still
+    // sitting in the rail — and every anonymous speaker after it was numbered
+    // one lower than the row on screen. Mid-meeting "who said that?" is exactly
+    // when the Assistant is asked.
+    let meeting_speakers = db
+        .get_terminal_visible_speakers(meeting_id)
+        .unwrap_or_default();
     let speaker_map = assistant_speaker_labels(&meeting_speakers);
     let lines = model_transcript_lines(&segments, &speaker_map);
 
@@ -2274,6 +2300,10 @@ mod tests {
             row("A3", Some("Omar"), "voice_library"),
             row("A9", None, "unknown"),
         ];
+        // No second "was this person heard?" filter: the caller hands the
+        // roster the UI numbers over, and asking the question twice is what
+        // shifted every anonymous ordinal down by one whenever a cluster owned
+        // only the active partial.
         let labels = assistant_speaker_labels(&speakers);
         let label_for = |label: &str, match_source: &str| {
             labels
@@ -2285,10 +2315,11 @@ mod tests {
         assert_eq!(label_for("A17", "provisional"), "Unidentified speaker");
         assert_eq!(label_for("A1", "manual"), "Rina");
         assert_eq!(label_for("A3", "voice_library"), "Omar");
-        // Ordinals are assigned in row order across the durable anonymous
-        // speakers only, matching `recap_safe_speaker_labels`.
+        // Ordinals are positions in the visible roster — Rina and Omar hold
+        // slots 2 and 3 — so the Assistant says the number the transcript
+        // shows. Matches `recap_safe_speaker_labels`.
         assert_eq!(label_for("A2", "unknown"), "Unidentified speaker 1");
-        assert_eq!(label_for("A9", "unknown"), "Unidentified speaker 2");
+        assert_eq!(label_for("A9", "unknown"), "Unidentified speaker 4");
 
         let rendered = labels.values().cloned().collect::<Vec<_>>().join(" ");
         for cluster in ["A17", "A2", "A9"] {
@@ -2297,6 +2328,57 @@ mod tests {
                 "internal cluster id {cluster} leaked to the user in {rendered}"
             );
         }
+    }
+
+    /// "Who said that?" has to answer with the number on the row the user is
+    /// looking at. A named participant holds their slot in the numbering, so
+    /// the person the transcript calls "Speaker 3" is "Unidentified speaker 3"
+    /// to the Assistant — not 2, which is somebody else's row.
+    #[test]
+    fn the_assistant_numbers_anonymous_speakers_the_way_the_transcript_does() {
+        let segment = |id: &str, speaker_id: &str, start_ms: i64, text: &str| {
+            crate::db::TranscriptSegmentRow {
+                id: id.into(),
+                meeting_id: "meeting-1".into(),
+                start_ms,
+                end_ms: start_ms + 400,
+                text: text.into(),
+                language: Some("en".into()),
+                confidence: None,
+                speaker_id: Some(speaker_id.into()),
+                speaker_updated_at: None,
+                speaker_update_reason: None,
+                created_at: 0,
+            }
+        };
+        let speaker =
+            |id: &str, label: &str, name: Option<&str>, match_source: &str| crate::db::SpeakerRow {
+                id: id.into(),
+                meeting_id: "meeting-1".into(),
+                label: label.into(),
+                name: name.map(str::to_string),
+                voice_profile_id: None,
+                match_source: match_source.into(),
+                created_at: 0,
+                updated_at: None,
+            };
+
+        let segments = vec![
+            segment("seg-1", "named", 1_000, "Let's start."),
+            segment("seg-2", "unknown-a", 2_000, "Sounds right."),
+            segment("seg-3", "unknown-b", 3_000, "I'll own the migration."),
+        ];
+        let speakers = vec![
+            speaker("named", "A1", Some("Rina"), "manual"),
+            speaker("unknown-a", "A2", None, "unknown"),
+            speaker("unknown-b", "A4", None, "unknown"),
+        ];
+
+        let transcript = build_transcript_from_snapshot(&segments, &speakers, "who owns migration");
+
+        assert!(transcript.contains("[00:01] Rina: Let's start."));
+        assert!(transcript.contains("[00:02] Unidentified speaker 2: Sounds right."));
+        assert!(transcript.contains("[00:03] Unidentified speaker 3: I'll own the migration."));
     }
 
     #[test]

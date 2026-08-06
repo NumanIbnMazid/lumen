@@ -8,7 +8,7 @@
 pub mod capture_failure;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -25,18 +25,54 @@ use crate::{
     speechmatics_batch,
 };
 
+/// The speaker ids this transcript actually attributes speech to. Mirrors the
+/// `TRIM`/`NULLIF` of `DbHandle::get_segment_speaker_id_set` so a roster built
+/// from rows in hand numbers identically to one built from disk.
+fn speaker_ids_with_speech(segments: &[TranscriptSegmentRow]) -> HashSet<String> {
+    segments
+        .iter()
+        .filter_map(|seg| seg.speaker_id.as_deref().map(str::trim))
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 /// Model-facing speaker labels must preserve useful turn boundaries without
 /// promoting acoustic cluster ids (A1/A2/…) into person-like identity.
 ///
 /// Provisional fragments are deliberately unnumbered because they are not
 /// terminal people. Durable anonymous speakers receive stable ordinals so a
 /// recap can distinguish turns while never seeing the implementation label.
-fn recap_safe_speaker_labels(speakers: &[SpeakerRow]) -> HashMap<String, String> {
+///
+/// The ordinal is the speaker's POSITION in the visible roster, named people
+/// included — not a running count of anonymous rows. Counting only anonymous
+/// rows made the recap disagree with the transcript the moment anybody was
+/// named: on roster [Rina, A2, A4] the transcript showed A4 as "Speaker 3"
+/// while the recap called that same person "Unidentified speaker 2", and the
+/// transcript's "Speaker 2" row belonged to somebody else, so a reader looking
+/// up a commitment pinned it on the wrong participant (gap hunt, 2026-08-07).
+/// Naming is not an edge case — voice-library recognition names people with no
+/// user action at all.
+///
+/// `speakers_with_speech` is what keeps the roster equal to
+/// `get_terminal_visible_speakers`, which the UI numbers over: a voice profile
+/// enrolled but never heard is hidden on screen, so it must not silently
+/// consume a number here either.
+fn recap_safe_speaker_labels(
+    speakers: &[SpeakerRow],
+    speakers_with_speech: &HashSet<String>,
+) -> HashMap<String, String> {
     let mut labels = HashMap::with_capacity(speakers.len());
-    let mut anonymous_ordinal = 0usize;
+    let mut visible_position = 0usize;
 
     for speaker in speakers {
-        let display = if speaker.match_source.eq_ignore_ascii_case("provisional") {
+        let provisional = speaker.match_source.eq_ignore_ascii_case("provisional");
+        let visible = !provisional && speakers_with_speech.contains(&speaker.id);
+        if visible {
+            visible_position += 1;
+        }
+
+        let display = if provisional {
             "Unidentified speaker".to_string()
         } else if let Some(name) = speaker
             .name
@@ -45,9 +81,10 @@ fn recap_safe_speaker_labels(speakers: &[SpeakerRow]) -> HashMap<String, String>
             .filter(|name| !name.is_empty())
         {
             name.to_string()
+        } else if visible {
+            format!("Unidentified speaker {visible_position}")
         } else {
-            anonymous_ordinal += 1;
-            format!("Unidentified speaker {anonymous_ordinal}")
+            "Unidentified speaker".to_string()
         };
         labels.insert(speaker.id.clone(), display);
     }
@@ -74,7 +111,7 @@ fn transcript_lines_from_rows(
     segments: &[TranscriptSegmentRow],
     speakers: &[SpeakerRow],
 ) -> Vec<TranscriptLineJson> {
-    let speaker_labels = recap_safe_speaker_labels(speakers);
+    let speaker_labels = recap_safe_speaker_labels(speakers, &speaker_ids_with_speech(segments));
     coalesce_db_transcript(segments)
         .into_iter()
         .map(|turn| {
@@ -109,7 +146,10 @@ fn resolve_speaker_names_for_recap(
         Err(_) => return lines.to_vec(),
     };
 
-    let labels_by_id = recap_safe_speaker_labels(&speakers);
+    let speakers_with_speech = db
+        .get_segment_speaker_id_set(meeting_id)
+        .unwrap_or_default();
+    let labels_by_id = recap_safe_speaker_labels(&speakers, &speakers_with_speech);
     let mut label_to_name: HashMap<String, String> = HashMap::new();
     for sp in &speakers {
         let display_name = labels_by_id
@@ -812,6 +852,11 @@ mod tests {
     use crate::db::{SpeakerRow, TranscriptSegmentRow};
     use crate::live_transcript_buffer::TranscriptStreamEvidence;
     use crate::transcript_reliability::TranscriptCoverage;
+    use std::collections::HashSet;
+
+    fn all_spoke(speakers: &[SpeakerRow]) -> HashSet<String> {
+        speakers.iter().map(|s| s.id.clone()).collect()
+    }
 
     fn speaker(id: &str, label: &str, name: Option<&str>, match_source: &str) -> SpeakerRow {
         SpeakerRow {
@@ -1013,15 +1058,73 @@ mod tests {
             speaker("library", "A5", Some("Omar"), "voice_library"),
         ];
 
-        let labels = recap_safe_speaker_labels(&speakers);
+        let labels = recap_safe_speaker_labels(&speakers, &all_spoke(&speakers));
         assert_eq!(labels["provisional"], "Unidentified speaker");
         assert_eq!(labels["unknown-a"], "Unidentified speaker 1");
         assert_eq!(labels["manual"], "Rina");
-        assert_eq!(labels["unknown-b"], "Unidentified speaker 2");
+        // Third of the four visible rows, so the transcript calls this person
+        // "Speaker 3" — Rina holds slot 2 and consumes that number.
+        assert_eq!(labels["unknown-b"], "Unidentified speaker 3");
         assert_eq!(labels["library"], "Omar");
         assert!(labels.values().all(|label| !label.contains("A1")));
         assert!(labels.values().all(|label| !label.contains("A2")));
         assert!(labels.values().all(|label| !label.contains("A4")));
+    }
+
+    /// The recap's number and the transcript's are the same number. Naming one
+    /// person used to shift every anonymous speaker after them down by one, so
+    /// "Unidentified speaker 2 owns the migration" sent the reader to a
+    /// "Speaker 2" row that belonged to a different participant.
+    #[test]
+    fn a_named_speaker_does_not_shift_the_anonymous_numbers_below_them() {
+        let speakers = vec![
+            speaker("named", "A1", Some("Rina"), "manual"),
+            speaker("unknown-a", "A2", None, "unknown"),
+            speaker("unknown-b", "A4", None, "unknown"),
+        ];
+        let segments = vec![
+            segment("seg-1", "named", 0, 500, "Let's start."),
+            segment("seg-2", "unknown-a", 600, 1_000, "Sounds right."),
+            segment(
+                "seg-3",
+                "unknown-b",
+                1_100,
+                1_500,
+                "I'll own the migration.",
+            ),
+        ];
+
+        let lines = transcript_lines_from_rows(&segments, &speakers);
+
+        // On screen these three hold positions 1, 2 and 3, so the transcript
+        // reads "Rina", "Speaker 2", "Speaker 3".
+        assert_eq!(lines[0].speaker_label, "Rina");
+        assert_eq!(lines[1].speaker_label, "Unidentified speaker 2");
+        assert_eq!(lines[2].speaker_label, "Unidentified speaker 3");
+    }
+
+    /// A voice profile enrolled but never heard is dropped by
+    /// `get_terminal_visible_speakers`, so it holds no position on screen. It
+    /// must hold none here either, or positional numbering would drift the
+    /// opposite way from the bug it fixes.
+    #[test]
+    fn an_enrolled_speaker_who_never_spoke_holds_no_position() {
+        let speakers = vec![
+            speaker("ghost", "A1", Some("Omar"), "voice_library"),
+            speaker("unknown-a", "A2", None, "unknown"),
+        ];
+        let segments = vec![segment(
+            "seg-1",
+            "unknown-a",
+            0,
+            500,
+            "Only voice in the room.",
+        )];
+
+        let lines = transcript_lines_from_rows(&segments, &speakers);
+
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].speaker_label, "Unidentified speaker 1");
     }
 
     #[test]

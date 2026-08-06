@@ -63,10 +63,15 @@ describe('splitting a turn that is too long to read as one row', () => {
 });
 
 /**
- * The wiring these described was reverted. `splitOverlongTurnText` is a sound
- * rule with nothing calling it: an independent review found that wiring it into
- * grouping broke `firstSegmentIndex`'s strictly-increasing invariant and
- * duplicated a long final permanently, and that the live tail never reached the
- * split at all once one final existed — so the agreement these asserted was
- * between one path that split and one that could not. See LUM-0203.
+ * The wiring these described was reverted. An independent review found that
+ * putting `splitOverlongTurnText` into *grouping* broke `firstSegmentIndex`'s
+ * strictly-increasing invariant and duplicated a long final permanently, and
+ * that the live tail never reached the split at all once one final existed — so
+ * the agreement these asserted was between one path that split and one that
+ * could not. See LUM-0203.
+ *
+ * The rule itself was always sound, and it now has a caller: chapter markers use
+ * it to place interior pips inside a turn, which since LUM-0207 can be a whole
+ * lecture. That is a display-time read of the text, not a change to how rows are
+ * grouped, so it does not revive any of the above.
  */

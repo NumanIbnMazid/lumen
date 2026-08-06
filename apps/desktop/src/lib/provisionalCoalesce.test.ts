@@ -90,6 +90,79 @@ describe('a short unattributed run between two turns by the same speaker', () =>
   });
 });
 
+/**
+ * The gap every test in this file shared until now: they all pass
+ * `speakerId === null`, and production passes `isProvisionalRowSpeaker`, which
+ * is also true for a row the engine *did* attribute to a distinct voice it
+ * cannot yet name. So the rule the app actually runs had never been exercised.
+ *
+ * This is not hypothetical. The fresh AMI capture has six engine clusters for
+ * four real people, two of them unpromoted and owning rows.
+ */
+describe('a short run that the engine attributed to a voice it cannot name', () => {
+  // The label a reader sees is what makes a row provisional, so an unpromoted
+  // cluster is provisional here while still carrying an id — exactly what
+  // `isProvisionalRowSpeaker` reports in the app.
+  const readerSeesNoName = (speakerId: string | null) =>
+    speakerId === null || speakerId === 'cluster-A3';
+
+  const interjection = [
+    sentence({
+      id: 'a',
+      text: 'Do you want to take that one?',
+      speakerId: 'spk-ada',
+      startMs: 0,
+      endMs: 4_000,
+    }),
+    sentence({
+      id: 'b',
+      text: 'Yeah.',
+      speakerId: 'cluster-A3',
+      startMs: 4_100,
+      endMs: 5_000,
+    }),
+    sentence({
+      id: 'c',
+      text: 'Great, thanks.',
+      speakerId: 'spk-ada',
+      startMs: 5_100,
+      endMs: 8_000,
+    }),
+  ];
+
+  it('is not given the surrounding speaker’s name', () => {
+    const result = coalesceTrailingProvisionalTurn(interjection, readerSeesNoName);
+
+    expect(result.length, 'the interjection was dissolved into the row above').toBe(3);
+    expect(result[1]?.speakerId, 'one person’s words were put under another person’s name').toBe(
+      'cluster-A3'
+    );
+  });
+
+  it('keeps the voice tag that tells unnamed people apart', () => {
+    // The tag is resolved from the rendered row's speaker id (LUM-0134), so
+    // rewriting the id erased the only signal that this was somebody else.
+    const result = coalesceTrailingProvisionalTurn(interjection, readerSeesNoName);
+    expect(result[1]?.speakerId).not.toBe(result[0]?.speakerId);
+    expect(result[1]?.speakerId).not.toBe(result[2]?.speakerId);
+  });
+
+  it('still folds a genuine attribution hole in the same shape', () => {
+    // The guard must cost LUM-0205 nothing: a row with no speaker at all has no
+    // competing claim, so healing it from its neighbours invents nothing. On the
+    // AMI capture all 21 unattributed rows are this case.
+    const hole = [
+      interjection[0] as Sentence,
+      sentence({ id: 'b', text: 'Yeah.', speakerId: null, startMs: 4_100, endMs: 5_000 }),
+      interjection[2] as Sentence,
+    ];
+    const result = coalesceTrailingProvisionalTurn(hole, readerSeesNoName);
+    expect(result[1]?.speakerId, 'an id-less hole still takes the surrounding speaker').toBe(
+      'spk-ada'
+    );
+  });
+});
+
 describe('a run that continues an unfinished sentence', () => {
   it('is merged, because its pieces do not stand alone as rows', () => {
     // The distinction the rule turns on. Here the row above has not finished a

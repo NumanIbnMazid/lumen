@@ -10,7 +10,13 @@ import {
 const T0 = 1_700_000_000_000;
 
 function run(
-  steps: Array<{ isLive: boolean; hasEvidence: boolean; rowCount: number; nowMs: number }>,
+  steps: Array<{
+    isLive: boolean;
+    hasEvidence: boolean;
+    rowCount: number;
+    charCount?: number;
+    nowMs: number;
+  }>,
   start: LiveAnnouncerState = INITIAL_LIVE_ANNOUNCER_STATE
 ): { messages: string[]; state: LiveAnnouncerState } {
   let state = start;
@@ -81,10 +87,46 @@ describe('nextLiveTranscriptAnnouncement', () => {
     ]);
   });
 
+  it('keeps reporting one growing row as progress, not as a stall', () => {
+    // LUM-0207 made one person holding the floor one row however long, so the
+    // row count of a lecture, a dictation or a long presentation never leaves
+    // 1. Replays the measured 60-minute single-speaker stream: one row, 58,015
+    // characters at the end. Judged on rows alone this announces "no new lines
+    // in the last 4 minutes" and three more like it while somebody is talking.
+    const totalChars = 58_015;
+    const steps = [{ isLive: true, hasEvidence: true, rowCount: 1, charCount: 0, nowMs: T0 }];
+    for (let s = 1; s <= 3_600; s += 1) {
+      steps.push({
+        isLive: true,
+        hasEvidence: true,
+        rowCount: 1,
+        charCount: Math.round((totalChars * s) / 3_600),
+        nowMs: T0 + s * 1_000,
+      });
+    }
+    const { messages } = run(steps);
+    expect(messages[0]).toBe('Live transcript started.');
+    expect(messages.slice(1)).toEqual([
+      'Live transcript, 1 line.',
+      'Live transcript, 1 line.',
+      'Live transcript, 1 line.',
+      'Live transcript, 1 line.',
+      'Live transcript, 1 line.',
+    ]);
+  });
+
   it('reports a stalled transcript as a fact rather than implying progress', () => {
-    const steps = [{ isLive: true, hasEvidence: true, rowCount: 4, nowMs: T0 }];
+    // The character count is frozen too, so this is a real absence of transcript
+    // rather than one unbroken turn: both signals have to be still to say so.
+    const steps = [{ isLive: true, hasEvidence: true, rowCount: 4, charCount: 812, nowMs: T0 }];
     for (let s = 1; s <= 70; s += 1) {
-      steps.push({ isLive: true, hasEvidence: true, rowCount: 4, nowMs: T0 + s * 1_000 });
+      steps.push({
+        isLive: true,
+        hasEvidence: true,
+        rowCount: 4,
+        charCount: 812,
+        nowMs: T0 + s * 1_000,
+      });
     }
     const { messages } = run(steps);
     expect(messages).toEqual([

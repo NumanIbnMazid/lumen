@@ -214,7 +214,37 @@ pub fn wire_echo_trusted(user_confirmed: bool, stored_print_count: usize) -> boo
 /// itself, so every vendor re-label became a permanent new "Speaker N").
 /// Server/dashboard-tunable per plan via `acousticMatchThreshold`; this is the
 /// fallback when managed config is unset.
-pub const MIN_ACOUSTIC_COSINE_FOR_MATCH: f32 = 0.45;
+///
+/// **0.45 → 0.40, 2026-08-07 (LUM-0209).** 0.45 was below the project's own
+/// accuracy floor on meeting audio and nobody knew, because the release gate
+/// asserted the best score anywhere in a threshold sweep rather than the score
+/// here. Measured on the real harness, four real participants in AMI ES2004a:
+///
+/// | thresh | clusters | B³-F1 | DER%  |
+/// |--------|----------|-------|-------|
+/// | 0.40   | 6        | 0.905 | 27.65 |
+/// | 0.45   | 7        | 0.876 | 28.79 |
+/// | 0.50   | 8        | 0.894 | 29.16 |
+/// | 0.55   | 9        | 0.864 | 30.06 |
+///
+/// The floor is 0.90. **0.40 is the only value in the sweep that clears both
+/// published floors** (LibriSpeech-20 wants ≥0.93 / ≤20% DER and gets
+/// 0.944 / 17.94%).
+///
+/// It costs the reader control nothing: on LibriSpeech-20, 0.40 and 0.45 score
+/// *identically* — 18 clusters, F1 0.944, DER 17.94% — so this move is free
+/// there and buys one fewer phantom participant on meeting audio.
+///
+/// Two things it is honest to write down. 0.50 is better on clean read speech
+/// (exactly 20 clusters for 20 readers, F1 0.967) and fails AMI at 0.894, so
+/// this is a choice to optimise the condition the product actually records —
+/// a meeting — over the control. And the plan value was 0.55, chosen because a
+/// labelled reader replay showed merging at 0.50; that measurement could see
+/// merging ("15 became 13") but not over-splitting, since an over-split cluster
+/// stays provisional and was assumed invisible. It is not invisible: it renders
+/// as an "Unknown speaker" row, which is the defect the owner reported for
+/// weeks (LUM-0206).
+pub const MIN_ACOUSTIC_COSINE_FOR_MATCH: f32 = 0.40;
 
 /// The best candidate must beat the runner-up by at least this cosine margin,
 /// else the match is ambiguous and resolves to `Unknown` (kills the "confidently
@@ -600,10 +630,14 @@ mod tests {
     fn d_spk_2_weak_match_stays_unknown() {
         // A similar-but-different voice scores below the threshold → Unknown,
         // never the enrolled name. This is the wrong-library-label defense.
-        // 0.40 is below the recalibrated 0.45 match floor (LUM-0071).
+        //
+        // Expressed relative to the floor rather than as a literal. It was
+        // written as 0.40 against a 0.45 floor, so moving the floor to 0.40
+        // (LUM-0209) turned "just below" into "exactly at" and the test failed
+        // for a reason that had nothing to do with what it guards.
         assert_eq!(
             acoustic_match(
-                0.40,
+                MIN_ACOUSTIC_COSINE_FOR_MATCH - 0.05,
                 0.05,
                 MIN_ACOUSTIC_COSINE_FOR_MATCH,
                 MIN_ACOUSTIC_RUNNER_UP_MARGIN

@@ -546,7 +546,22 @@ pub(super) fn session_scaffold(
     Arc<DbHandle>,
 ) {
     let ring = Arc::new(AudioRingBuffer::new());
-    let live_buffer = Arc::new(LiveTranscriptBuffer::new(meeting.into()));
+    // `LUMEN_ACOUSTIC_MATCH_THRESHOLD` reaches a real recording through
+    // `audio::mod`, which these legs bypass — so the harness could not measure
+    // the one number it was being used to argue about. Every published claim
+    // about a threshold came from the offline sweep, which has no promotion or
+    // durability gate, and the live path's asymmetry between merging (visible:
+    // "15 readers became 13") and over-splitting (assumed hidden, actually
+    // rendered as "Unknown speaker" rows) is exactly what made 0.55 look safe.
+    // Same variable, same precedence, so a leg can be re-run at any candidate.
+    let live_buffer = Arc::new(LiveTranscriptBuffer::with_settings(
+        meeting.into(),
+        std::env::var("LUMEN_ACOUSTIC_MATCH_THRESHOLD")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<f32>().ok())
+            .unwrap_or(crate::speaker_engine::gates::MIN_ACOUSTIC_COSINE_FOR_MATCH),
+        crate::live_transcript_buffer::DEFAULT_LOCAL_CONTEXT_ADVANCE_MS,
+    ));
     live_buffer.set_local_first(true);
     let tap = Arc::new(crate::speaker_engine::turn_audio::TurnAudioTap::new(
         RATE,

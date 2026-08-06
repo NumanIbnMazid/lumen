@@ -23,9 +23,10 @@
  *   0–20% correct, and the rendered-row word-count p10/p25 is 1–2 words — i.e.
  *   exactly that population. A spoken "Speaker 2" would make the screen reader
  *   the most confidently wrong surface in the product.
- * - A milestone that finds no new rows says so, rather than implying progress.
- *   It is an anomaly signal, not a text-absence stall heuristic that would fire
- *   on ordinary silence.
+ * - A milestone that finds no new transcript says so, rather than implying
+ *   progress. It is an anomaly signal, not a text-absence stall heuristic that
+ *   would fire on ordinary silence. Rows are not what "no new transcript"
+ *   measures — see `charCount`.
  */
 
 /**
@@ -49,8 +50,10 @@ export interface LiveAnnouncerState {
   started: boolean;
   /** Elapsed ms of the most recent milestone announced; -1 before any. */
   lastMilestoneMs: number;
-  /** Row count observed at the previous milestone, to detect a stalled transcript. */
+  /** Row count observed at the previous milestone, for the spoken "N lines". */
   rowCountAtLastMilestone: number;
+  /** Character count at the previous milestone, to detect a stalled transcript. */
+  charCountAtLastMilestone: number;
   /** Timestamp of the first evidence, so elapsed time is measured from a real event. */
   firstEvidenceAtMs: number | null;
   /** True once the end-of-capture line has been announced, so it fires once. */
@@ -61,6 +64,7 @@ export const INITIAL_LIVE_ANNOUNCER_STATE: LiveAnnouncerState = {
   started: false,
   lastMilestoneMs: -1,
   rowCountAtLastMilestone: 0,
+  charCountAtLastMilestone: 0,
   firstEvidenceAtMs: null,
   ended: false,
 };
@@ -74,8 +78,30 @@ export interface LiveAnnouncerInput {
    * earliest honest proof the pipeline produced something.
    */
   hasEvidence: boolean;
-  /** Rendered rows (speaker turns), not raw segments. */
+  /**
+   * Rendered rows (speaker turns), not raw segments. Chooses the phrasing, and
+   * is the fallback progress signal when no `charCount` is supplied.
+   */
   rowCount: number;
+  /**
+   * Characters of transcript text so far — anything that keeps rising while one
+   * person keeps talking. This, not `rowCount`, is what a milestone measures.
+   *
+   * Rows stopped being a progress signal at LUM-0207: a turn ends when somebody
+   * else starts, so a lecture, a dictation, or a fifteen-minute presentation
+   * inside a meeting is one row for its whole length. Replaying a 60-minute
+   * single-speaker stream through the real grouping ends at one row of 58,015
+   * characters, and the row-count check called that a stall at the 5, 15, 30
+   * and 60-minute marks — four "no new lines" lines while somebody was talking.
+   *
+   * Optional only so a caller that has not been wired yet still gets its
+   * milestones rather than none. That fallback is not a legitimate
+   * configuration to choose: the one production surface is `LiveTranscript`,
+   * whose turns are exactly the long ones, and while it went unwired this whole
+   * fix was inert in the running app. Anything mounting this announcer should
+   * pass `charCount`.
+   */
+  charCount?: number;
   /** `Date.now()`-scale clock, injected so this stays pure and testable. */
   nowMs: number;
 }
@@ -118,7 +144,7 @@ export function nextLiveTranscriptAnnouncement(
   input: LiveAnnouncerInput,
   state: LiveAnnouncerState
 ): LiveAnnouncerResult {
-  const { isLive, hasEvidence, rowCount, nowMs } = input;
+  const { isLive, hasEvidence, rowCount, charCount = 0, nowMs } = input;
 
   // Capture finished. Report what was captured — a count is a fact; "saved" or
   // "complete" would not be, since persistence is a separate step this module
@@ -147,6 +173,7 @@ export function nextLiveTranscriptAnnouncement(
         started: true,
         firstEvidenceAtMs: nowMs,
         rowCountAtLastMilestone: rowCount,
+        charCountAtLastMilestone: charCount,
       },
     };
   }
@@ -157,7 +184,11 @@ export function nextLiveTranscriptAnnouncement(
   const mark = dueMilestone(elapsed, state.lastMilestoneMs);
   if (mark == null) return { message: null, state };
 
-  const grew = rowCount > state.rowCountAtLastMilestone;
+  // Either signal moving is progress. A turn that never ends holds `rowCount`
+  // at 1 while its text grows without bound, so rows alone would take the else
+  // branch and report a working transcript as stalled (see `charCount`).
+  const grew =
+    rowCount > state.rowCountAtLastMilestone || charCount > state.charCountAtLastMilestone;
   const sinceLast = state.lastMilestoneMs < 0 ? mark : mark - state.lastMilestoneMs;
   const message = grew
     ? `Live transcript, ${plural(rowCount, 'line', 'lines')}.`
@@ -165,7 +196,12 @@ export function nextLiveTranscriptAnnouncement(
 
   return {
     message,
-    state: { ...state, lastMilestoneMs: mark, rowCountAtLastMilestone: rowCount },
+    state: {
+      ...state,
+      lastMilestoneMs: mark,
+      rowCountAtLastMilestone: rowCount,
+      charCountAtLastMilestone: charCount,
+    },
   };
 }
 

@@ -6,7 +6,7 @@
 use std::{
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        mpsc, Arc, OnceLock,
     },
     time::Duration,
 };
@@ -507,17 +507,80 @@ pub fn stable_stream_signal(provider: &str, raw_kind: Option<&str>) -> String {
     format!("{provider}:{kind}")
 }
 
+/// One queued emission. Type-erased so a single queue carries every payload
+/// shape the vendors emit.
+type EmitJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// The one thread every live event is posted from.
+///
+/// This was a `std::thread::spawn` per emission, which gave the WebView no
+/// order at all: `AppHandle::emit` off the main thread always falls through to
+/// `proxy.send_event`, so arrival order was decided by whichever detached
+/// thread reached the proxy first. The 2026-08-07 gap hunt measured that shape
+/// inverting a two-event burst in ~2% of trials and a three-event burst in ~14%
+/// on an idle machine — and back-to-back bursts are the ordinary case, because
+/// ElevenLabs' `commit_segment` emits one final per speaker-split turn in a
+/// tight loop and Soniox's receive loop flushes mid-token-loop on a speaker
+/// switch. The live transcript appends finals in arrival order and does not
+/// re-sort while recording, so an inversion is two speakers' rows swapped in
+/// front of the reader, until the meeting is persisted and refetched
+/// `ORDER BY start_ms` and the text visibly rewrites itself.
+///
+/// A single thread keeps the property the per-event spawn existed for — the
+/// caller never touches the WebView, so a stop-time worker join cannot deadlock
+/// it — and adds a total order on top.
+struct OrderedEmitter {
+    jobs: mpsc::Sender<EmitJob>,
+}
+
+impl OrderedEmitter {
+    fn new() -> Self {
+        let (jobs, queue) = mpsc::channel::<EmitJob>();
+        if let Err(e) = std::thread::Builder::new()
+            .name("lumen-live-emitter".into())
+            .spawn(move || {
+                for job in queue {
+                    job();
+                }
+            })
+        {
+            // The receiver was dropped with the failed spawn, so every `submit`
+            // from here on takes the fallback arm below.
+            log::warn!("[live-emit] emitter thread failed to spawn: {e}");
+        }
+        Self { jobs }
+    }
+
+    /// Queue one emission. Never blocks: the queue is unbounded, so this
+    /// returns as soon as the job is handed over.
+    fn submit(&self, job: EmitJob) {
+        if let Err(mpsc::SendError(job)) = self.jobs.send(job) {
+            // No emitter thread — it failed to spawn, or it panicked inside an
+            // emit. An unordered event still beats a dropped one.
+            std::thread::spawn(job);
+        }
+    }
+}
+
+/// Process-wide rather than per-session, because the order that matters is the
+/// one the WebView sees across event types: a `speaker-updated` overtaking the
+/// `transcript-segment` it renames is the same defect as two swapped rows.
+static LIVE_EMITTER: OnceLock<OrderedEmitter> = OnceLock::new();
+
 /// Emit off the async runtime so a stop-time worker join can never deadlock the
-/// WebView (the same guard the Speechmatics streamer uses for finals).
+/// WebView (the same guard the Speechmatics streamer uses for finals), and in
+/// submission order — see `OrderedEmitter`.
 pub fn emit_nonblocking<R: tauri::Runtime, S: Serialize + Send + 'static + Clone>(
     app: &tauri::AppHandle<R>,
     event: &'static str,
     payload: S,
 ) {
     let app = app.clone();
-    std::thread::spawn(move || {
-        let _ = app.emit(event, payload);
-    });
+    LIVE_EMITTER
+        .get_or_init(OrderedEmitter::new)
+        .submit(Box::new(move || {
+            let _ = app.emit(event, payload);
+        }));
 }
 
 pub fn seconds_to_frames(seconds: f64) -> usize {
@@ -751,6 +814,44 @@ mod tests {
             gate.should_warn(t0 + LOSSLESS_BACKLOG_WARN_INTERVAL),
             "a recovered-then-recurring condition warns again immediately"
         );
+    }
+
+    #[test]
+    fn a_burst_of_events_reaches_the_webview_in_the_order_it_was_submitted() {
+        use std::sync::Mutex;
+
+        // One vendor commit routinely emits several finals back to back, and the
+        // live transcript appends them in arrival order without ever re-sorting,
+        // so a swap here is Speaker B's row drawn above Speaker A's. The
+        // 2026-08-07 gap hunt measured the old thread-per-event shape inverting
+        // a three-event burst in ~14% of trials on an idle machine; making the
+        // first job the slowest turns that 14% into a certainty, so the
+        // assertion below is not a coin toss.
+        let emitter = OrderedEmitter::new();
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let (ran, finished) = mpsc::channel();
+        let submission_started = std::time::Instant::now();
+        for (index, work_ms) in [90u64, 60, 30].into_iter().enumerate() {
+            let delivered = Arc::clone(&delivered);
+            let ran = ran.clone();
+            emitter.submit(Box::new(move || {
+                std::thread::sleep(Duration::from_millis(work_ms));
+                delivered.lock().unwrap().push(index);
+                let _ = ran.send(());
+            }));
+        }
+        // The deadlock guard the per-event spawn was written for: handing over
+        // three emissions must not cost the caller even the first job's work.
+        assert!(
+            submission_started.elapsed() < Duration::from_millis(50),
+            "submitting must not wait on the emitter"
+        );
+        for _ in 0..3 {
+            finished
+                .recv_timeout(Duration::from_secs(5))
+                .expect("every submitted emission runs");
+        }
+        assert_eq!(*delivered.lock().unwrap(), vec![0, 1, 2]);
     }
 
     #[test]
