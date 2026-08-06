@@ -132,3 +132,64 @@ release harness — AMI ES2004a B³-F1 0.905 against a 0.90 floor, which is a th
 watching — and improving it means better evidence per turn, not better merging of the evidence
 already there. Recorded here so the next reader does not re-run the experiment that already failed.
 
+## 2026-08-07 — the "zero Unknown speaker rows" result is withdrawn. It was measuring the wrong thing.
+
+**Reopened.** The capture above proved something narrower than it was reported as, and the
+difference is the whole ticket.
+
+`meetingCaptionQuality.test.ts` asserted `sentence.speakerId === null`. A row whose cluster the
+engine never promoted carries a perfectly ordinary cluster id, so it passed that check — and still
+renders **"Unknown speaker"**, because `buildSpeakerNameMap` maps a provisional cluster onto that
+sentinel and `speakerCaptionName` returns it. "No row has a null speaker" and "no reader sees
+Unknown" are different claims. The second one is the report.
+
+The capture could not tell them apart either: it wrote `snapshot_segments()` and discarded
+`snapshot_speakers_for_ui()`, which is the only place `match_source` lives.
+
+**Fixed the evidence, then re-ran the paid leg.** The capture now writes the speaker list beside the
+rows (one writer for all three vendors — Speechmatics had its own copy, and the drift its own
+comment predicted is what hid this). Fresh Speechmatics AMI capture, 2026-08-07:
+
+```
+266 rows, 21 unattributed, durable_speakers=4/4, engine_speakers=6
+A1 unknown   A2 unknown   A3 PROVISIONAL   A4 PROVISIONAL   A5 unknown   A6 unknown
+```
+
+Replayed through the caption path and resolved through the app's own `speakerCaptionName`:
+**two rows render as "Unknown speaker"** —
+
+- *"of symbols. You could think of. When"*
+- *"at. It's obvious what you're"*
+
+That is the owner's report, reproduced in a test for the first time. The test is now
+`it.fails(...)`: it is the acceptance criterion, running, and fixing the defect turns it red so
+nobody can leave it behind.
+
+### Why the obvious repair is not the repair
+
+Production already folds these. `LiveTranscript.tsx` and `LiveTranscriptPartialLayer.tsx` pass
+`isProvisionalRowSpeaker` to `coalesceTrailingProvisionalTurn`, which is true for an attributed-but-
+unpromoted cluster — so the fold rewrites the row's speaker id to the neighbour's. When the
+unpromoted cluster is a real second person interjecting between two turns by the same speaker, that
+puts one person's words under another person's name and erases the voice tag that exists to tell
+them apart. Verified shape: `[A "Do you want"] [B "yeah"] [A "to take that one"]` renders as one
+row, *"Ada: Do you want yeah to take that one"*.
+
+Every test of this fold passes `speakerId == null` instead — the weaker predicate — so **the tests
+have never exercised the rule production runs.** Same disease as the fixture blindness, one layer
+down.
+
+### Where the fix actually belongs
+
+A3 and A4 are not two more participants. There are four people and six clusters, so they are
+fragments of people who already have a cluster. Promoting them would show six participants;
+folding them can attribute words to the wrong one. Both are wrong because the input is wrong.
+
+This is the same root as **LUM-0209**: at the threshold the product ships, the engine splits four
+people into seven clusters (0.45) or nine (0.55) — not the six measured at the sweep-best 0.40 that
+every earlier report quoted. Fewer, truer clusters is the repair; the caption rule cannot invent
+identity the engine did not establish.
+
+**Blocked on the owner decision recorded in `ATTENTION.md`** (which threshold ships, or fix the
+evidence first via LUM-0210).
+
