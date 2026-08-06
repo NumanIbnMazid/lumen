@@ -8392,6 +8392,19 @@ impl DbHandle {
         Ok(())
     }
 
+    /// Reassign every segment inside the half-open span `[start_ms, end_ms)`.
+    ///
+    /// Half-open is the whole point. The caller's span is a transcript row the
+    /// reader clicked, and rows are contiguous — 262 of 263 consecutive
+    /// Speechmatics segments on the AMI slice satisfy
+    /// `seg[i].end_ms == seg[i+1].start_ms`. A closed range therefore matched
+    /// the neighbouring rows' boundary segments *every time*, so correcting one
+    /// row also relabelled a piece of the row above and the row below: on the
+    /// recorded ElevenLabs leg, naming the two-word row "Um, when" (1.8 s) also
+    /// renamed the next row's 14.3-second segment, which belongs to somebody
+    /// else. Words then jumped between lines on the next regroup, which is the
+    /// exact failure LUM-0191/0202/0205 were about, arriving through the one
+    /// door that is supposed to be a correction.
     pub fn assign_speaker_for_range(
         &self,
         meeting_id: &str,
@@ -8407,14 +8420,20 @@ impl DbHandle {
                  speaker_updated_at = ?2,
                  speaker_update_reason = ?3
              WHERE meeting_id = ?4
-               AND NOT (end_ms < ?5 OR start_ms > ?6)",
+               AND NOT (end_ms <= ?5 OR start_ms >= ?6)",
             params![speaker_id, now, reason, meeting_id, start_ms, end_ms],
         )?;
         self.sync_transcript_document_snapshot(meeting_id, "manual_range_assign")?;
         Ok(())
     }
 
-    /// Most common `speaker_id` among persisted segments overlapping a range.
+    /// Most common `speaker_id` among persisted segments inside the half-open
+    /// span `[start_ms, end_ms)`.
+    ///
+    /// Half-open for the same reason as [`Self::assign_speaker_for_range`]: this
+    /// vote decides which cluster future speech routes to, and a closed range
+    /// let the neighbouring rows' touching segments vote in a ballot about a row
+    /// they are not part of.
     pub fn dominant_speaker_id_in_range(
         &self,
         meeting_id: &str,
@@ -8427,7 +8446,7 @@ impl DbHandle {
              FROM transcript_segment
              WHERE meeting_id = ?1
                AND speaker_id IS NOT NULL
-               AND NOT (end_ms < ?2 OR start_ms > ?3)
+               AND NOT (end_ms <= ?2 OR start_ms >= ?3)
              GROUP BY speaker_id
              ORDER BY c DESC
              LIMIT 1",
@@ -10663,6 +10682,77 @@ mod overlapping_schema_migration_tests {
         let row = listed.iter().find(|m| m.id == "m-lang").unwrap();
         assert_eq!(row.declared_language.as_deref(), Some("auto"));
         assert_eq!(row.detected_language.as_deref(), Some("hi"));
+    }
+
+    /// A speaker correction is scoped to the row the reader clicked, and that
+    /// row's span is half-open.
+    ///
+    /// Measured on the recorded AMI legs before this was fixed: correcting one
+    /// Speechmatics row swept 21 segments belonging to a different speaker
+    /// across 15 of 16 rows, and on ElevenLabs, naming a two-word 1.8-second row
+    /// also renamed the next row's 14.3-second segment. Every leak was an exact
+    /// boundary touch — `seg[i].end_ms == seg[i+1].start_ms` — because speech is
+    /// contiguous and the range was closed at both ends.
+    #[test]
+    fn correcting_one_row_does_not_relabel_the_rows_that_touch_it() {
+        let db = DbHandle::open_in_memory().unwrap();
+        let mid = "m-half-open-range";
+        db.insert_meeting(mid).unwrap();
+        let above = db.insert_speaker(mid, "S1").unwrap();
+        let clicked = db.insert_speaker(mid, "S2").unwrap();
+        let below = db.insert_speaker(mid, "S3").unwrap();
+        let chosen = db.insert_speaker(mid, "S4").unwrap();
+
+        {
+            let conn = db.conn.lock().unwrap();
+            // Three rows, contiguous with no gaps — the ordinary shape.
+            for (id, start_ms, end_ms, speaker_id) in [
+                ("seg-above", 0_i64, 1_000_i64, above.id.as_str()),
+                ("seg-clicked", 1_000, 2_000, clicked.id.as_str()),
+                ("seg-below", 2_000, 3_000, below.id.as_str()),
+            ] {
+                conn.execute(
+                    "INSERT INTO transcript_segment
+                     (id, meeting_id, start_ms, end_ms, text, language,
+                      confidence, speaker_id, created_at)
+                     VALUES (?1, ?2, ?3, ?4, 'hello', 'en', 1.0, ?5, ?6)",
+                    params![id, mid, start_ms, end_ms, speaker_id, start_ms],
+                )
+                .unwrap();
+            }
+        }
+
+        // The vote that routes future speech must see only the clicked row.
+        assert_eq!(
+            db.dominant_speaker_id_in_range(mid, 1_000, 2_000).unwrap(),
+            Some(clicked.id.clone()),
+        );
+
+        db.assign_speaker_for_range(mid, 1_000, 2_000, Some(&chosen.id), "manual_range")
+            .unwrap();
+
+        let owner = |segment_id: &str| -> Option<String> {
+            db.conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT speaker_id FROM transcript_segment WHERE id = ?1",
+                    params![segment_id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(owner("seg-clicked"), Some(chosen.id), "the row was renamed");
+        assert_eq!(
+            owner("seg-above"),
+            Some(above.id),
+            "the row above is intact"
+        );
+        assert_eq!(
+            owner("seg-below"),
+            Some(below.id),
+            "the row below is intact"
+        );
     }
 
     #[test]
