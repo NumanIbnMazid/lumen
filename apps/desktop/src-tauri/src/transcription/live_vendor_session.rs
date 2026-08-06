@@ -1487,6 +1487,27 @@ fn meeting_capture_after_start(
                 path.display()
             );
         }
+
+        // The rows alone cannot answer the question the owner actually asked.
+        // A row whose cluster is still provisional carries a perfectly non-null
+        // `speaker_id` and yet renders as "Unknown speaker" on screen, because
+        // `speakerCaptionName` resolves an unpromoted cluster to that sentinel.
+        // Capturing only `snapshot_segments()` meant the replay could measure
+        // "no row has a null speaker" and report it as "no reader sees Unknown",
+        // which are different claims — and the second one is the report.
+        //
+        // This is the same run's recurring lesson in a new place: evidence that
+        // cannot express the defect produces a green result about something
+        // else. Paid captures are worth carrying the speaker list too.
+        let speakers = live_buffer.snapshot_speakers_for_ui();
+        let path = dir.join(format!("{vendor}-meeting-speakers.json"));
+        if std::fs::write(&path, serde_json::to_string(&speakers).unwrap_or_default()).is_ok() {
+            println!(
+                "[live {vendor} meeting] {} speaker row(s) written to {}",
+                speakers.len(),
+                path.display()
+            );
+        }
     }
 }
 
