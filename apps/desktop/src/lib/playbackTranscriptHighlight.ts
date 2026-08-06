@@ -218,7 +218,9 @@ export function buildChapterMarkers(
     // ones. Below four rows, require instead that every row start differs,
     // which with the reach test above is the same guarantee the proportion was
     // reaching for.
-    (sentences.length >= 4 ? !needsSyntheticPlaybackTimeline(sentences) : distinct.size === sentences.length);
+    (sentences.length >= 4
+      ? !needsSyntheticPlaybackTimeline(sentences)
+      : distinct.size === sentences.length);
 
   const n = sentences.length;
   const stride = n > CHAPTER_MARKER_HARD_CAP ? Math.ceil(n / CHAPTER_MARKER_HARD_CAP) : 1;
