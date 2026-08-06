@@ -365,7 +365,7 @@ describe('appendSegmentsToSentences', () => {
     expect(grouped[0]?.text).toBe('First thought. After the pause.');
   });
 
-  it('bounds a long speaker turn at a punctuation boundary', () => {
+  it('keeps a long speaker turn as one turn (LUM-0207)', () => {
     const longSentence = `${'word '.repeat(75).trim()}.`;
     const grouped = groupIntoSentences([
       P({ id: 's1', text: longSentence, speaker_id: 'sp1', start_ms: 0, end_ms: 10_000 }),
@@ -377,7 +377,8 @@ describe('appendSegmentsToSentences', () => {
         end_ms: 11_000,
       }),
     ]);
-    expect(grouped.map((row) => row.id)).toEqual(['s1', 's2']);
+    // One turn: length no longer ends one (LUM-0207).
+    expect(grouped.map((row) => row.id)).toEqual(['s1']);
   });
 });
 

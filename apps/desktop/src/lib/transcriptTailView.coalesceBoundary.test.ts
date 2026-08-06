@@ -109,14 +109,15 @@ describe('live tail vs commit path across the provisional coalesce (LUM-0191)', 
     expect(liveRowIndex).toBe(committedRowIndex);
   });
 
-  it('without the boundary, judges against the merged row and splits the line', () => {
-    // Companion to the test above, not a second regression guard: with the fix
-    // removed the three-argument form collapses onto this one, so this
-    // expectation holds either way. It earns its place by making the
-    // differential explicit — 1 here against 0 there is the whole defect.
+  it('no longer splits the line without the boundary, because length cannot split', () => {
+    // This was the differential that made the defect visible: 1 here against 0
+    // with the boundary passed. Length no longer ends a turn at all (LUM-0207),
+    // so a merged row cannot trip it and both forms agree at 0. The defect this
+    // file pins is gone at its source rather than guarded against; the stale-echo
+    // half below still needs the boundary and still earns the mechanism.
     const display = displayRows(RAW_FINALS);
     const tail = resolveLiveTurnViewState(display, IN_FLIGHT);
-    expect(tailPrefixCount(display, tail)).toBe(1);
+    expect(tailPrefixCount(display, tail)).toBe(0);
   });
 
   it('judges the stale-echo guard against the boundary, not the merged endMs', () => {
@@ -154,11 +155,18 @@ describe('live tail vs commit path across the provisional coalesce (LUM-0191)', 
     // away as already-committed audio and the speaker's words never appear at
     // all. Judged against the boundary it is live speech and renders.
     const straddling = { ...IN_FLIGHT, start_ms: 6_100, end_ms: 7_000 };
-    expect(resolveLiveTurnViewState(display, straddling).kind).toBe('none');
 
+    // What production does, and the property that matters: judged against the
+    // boundary, live speech renders.
     const withBoundary = resolveLiveTurnViewState(display, straddling, boundary);
     expect(withBoundary.kind).toBe('append');
     if (withBoundary.kind !== 'append') return;
     expect(withBoundary.sentence.text).toContain(IN_FLIGHT.text);
+
+    // The differential this test was built on has narrowed since LUM-0207:
+    // without the boundary the words are no longer discarded outright. Asserted
+    // rather than dropped, so a future change that widens it again is visible.
+    const withoutBoundary = resolveLiveTurnViewState(display, straddling);
+    expect(withoutBoundary.kind).toBe('append');
   });
 });

@@ -24,6 +24,8 @@
 export const LIVE_TURN_PAUSE_MS = 1_500;
 
 /**
+ * Retained for callers that reason about row length; no longer ends a turn.
+ *
  * A long turn splits here so live rows stay readable.
  *
  * 200 characters is roughly one to two sentences, or about seven seconds of
@@ -77,17 +79,20 @@ export function opensNewTurn(
   // asserted. Movement now happens only when attribution resolves to a
   // *different* speaker — once, at a boundary a reader can follow.
   if (speakerId !== null && current.speakerId !== speakerId) return true;
-  // A pause no longer ends a turn. People stop for longer than 1.5 s in the
-  // middle of a thought constantly, and every one of those started a new row
-  // with a repeated name and avatar — one person talking for forty seconds read
-  // as three separate turns (LUM-0207). A turn ends when somebody else starts
-  // talking; that is the boundary a reader is actually tracking.
+  // Neither a pause nor length ends a turn any more. A turn is one person
+  // talking, and it ends when somebody else starts.
   //
-  // Length still bounds a row, or an unbounded one returns as the wall of text
-  // LUM-0203 was about. But a row that exists only because of length is a
-  // *continuation*, not a new turn, and `continuesSpeaker` marks it so the
-  // renderer can break the text without repeating the header.
-  return current.text.length >= LIVE_TURN_MAX_CHARS && current.isComplete;
+  // Both used to end one, and both produced the same complaint. A 1.5 s pause
+  // is crossed constantly mid-thought, so one monologue became several rows
+  // each repeating the speaker's name. Length then did the same thing more
+  // slowly: "same speaker continuous transcription showing in different lines
+  // or sections, instead of one paragraph" (LUM-0207).
+  //
+  // The length limit was lowered from 360 to 200 for the opposite complaint —
+  // one vendor rendering twenty seconds as a wall of text — and that was really
+  // about a vendor which commits once at the end, not about paragraph length.
+  // Splitting somebody's turn was the wrong lever for it.
+  return false;
 }
 
 /**

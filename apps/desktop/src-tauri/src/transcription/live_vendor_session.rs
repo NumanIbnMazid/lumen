@@ -1417,3 +1417,140 @@ fn write_meeting_capture(frames: &[Vec<crate::db::TranscriptSegmentRow>]) {
         );
     }
 }
+
+/// The meeting-capture body, shared by the Soniox and ElevenLabs legs.
+///
+/// Speechmatics has its own copy above because it was written first and proved
+/// the shape; these two must measure identically to be comparable with it, so
+/// they share one implementation rather than three that drift.
+fn meeting_capture_after_start(
+    vendor: &str,
+    handle: &Arc<super::TranscriptionHandle>,
+    ring: &Arc<AudioRingBuffer>,
+    pcm: &[i16],
+    live_buffer: &Arc<LiveTranscriptBuffer>,
+    truth_speakers: usize,
+) {
+    let frames: Arc<std::sync::Mutex<Vec<Vec<crate::db::TranscriptSegmentRow>>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let capture = Arc::clone(&frames);
+    let buffer_for_capture = Arc::clone(live_buffer);
+    let started = Instant::now();
+    feed_realtime_observed(ring, pcm, move |_| {
+        capture
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(buffer_for_capture.snapshot_segments());
+    });
+    handle.stop_and_join();
+    let session_elapsed = started.elapsed();
+    let acoustic_settled = settle_acoustic(live_buffer);
+    let outcome = observe(live_buffer, session_elapsed, acoustic_settled);
+    let label = format!("{vendor}-meeting");
+    report(&label, &outcome, truth_speakers);
+    assert_acoustic_engine_was_alive(&label, &outcome);
+
+    let frames = frames.lock().unwrap_or_else(|error| error.into_inner());
+    let final_rows = live_buffer.snapshot_segments();
+    let unattributed = final_rows
+        .iter()
+        .filter(|row| row.speaker_id.is_none())
+        .count();
+    let clusters = final_rows
+        .iter()
+        .filter_map(|row| row.speaker_id.as_deref())
+        .collect::<std::collections::HashSet<_>>()
+        .len();
+
+    println!(
+        "[live {vendor} meeting] rows={} unattributed={} distinct_clusters={} \
+         durable_speakers={}/{} frames={}",
+        final_rows.len(),
+        unattributed,
+        clusters,
+        outcome.durable_speakers,
+        truth_speakers,
+        frames.len(),
+    );
+    assert!(
+        final_rows.len() > 1,
+        "{vendor} produced no meeting transcript to measure"
+    );
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let dir = root.join(".qa-fixtures/live-sequence");
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let path = dir.join(format!("{vendor}-meeting-rows.json"));
+        if std::fs::write(&path, serde_json::to_string(&*frames).unwrap_or_default()).is_ok() {
+            println!(
+                "[live {vendor} meeting] capture written to {}",
+                path.display()
+            );
+        }
+    }
+}
+
+/// LUM-0206 on Soniox. The owner asked for all three vendors and only
+/// Speechmatics had been driven against meeting audio.
+#[test]
+#[ignore = "real Soniox session on the AMI meeting slice — set LUMEN_SONIOX_API_KEY and LUMEN_LIVE_VENDOR_LEGS=1"]
+fn soniox_meeting_attribution_of_turn_openings() {
+    let api_key = require_vendor_key("LUMEN_SONIOX_API_KEY");
+    let (pcm, truth_speakers) = ami_meeting_fixture();
+    let (ring, live_buffer, db) = session_scaffold("live-soniox-meeting");
+    let app = tauri::test::mock_app();
+    let handle = Arc::new(super::TranscriptionHandle::new());
+    handle
+        .start_soniox(
+            app.handle().clone(),
+            "live-soniox-meeting".to_string(),
+            Arc::clone(&ring),
+            RATE,
+            Some("en".to_string()),
+            api_key,
+            None,
+            uplink(),
+            None,
+            LiveCredentialRenewal::Reusable,
+            Arc::clone(&db),
+            Some(Arc::clone(&live_buffer)),
+        )
+        .expect("soniox streamer started");
+    meeting_capture_after_start("soniox", &handle, &ring, &pcm, &live_buffer, truth_speakers);
+}
+
+/// LUM-0206 on ElevenLabs. It commits on detected pauses, so a meeting with 23
+/// speaker changes is a far better test of it than the reader fixture, which
+/// has almost none.
+#[test]
+#[ignore = "real ElevenLabs session on the AMI meeting slice — set LUMEN_ELEVENLABS_API_KEY and LUMEN_LIVE_VENDOR_LEGS=1"]
+fn elevenlabs_meeting_attribution_of_turn_openings() {
+    let api_key = require_vendor_key("LUMEN_ELEVENLABS_API_KEY");
+    let (pcm, truth_speakers) = ami_meeting_fixture();
+    let (ring, live_buffer, db) = session_scaffold("live-elevenlabs-meeting");
+    let app = tauri::test::mock_app();
+    let handle = Arc::new(super::TranscriptionHandle::new());
+    handle
+        .start_elevenlabs(
+            app.handle().clone(),
+            "live-elevenlabs-meeting".to_string(),
+            Arc::clone(&ring),
+            RATE,
+            Some("en".to_string()),
+            super::elevenlabs::ElevenLabsAuth::ApiKey(api_key),
+            None,
+            uplink(),
+            LiveCredentialRenewal::Reusable,
+            Arc::clone(&db),
+            Some(Arc::clone(&live_buffer)),
+        )
+        .expect("elevenlabs streamer started");
+    meeting_capture_after_start(
+        "elevenlabs",
+        &handle,
+        &ring,
+        &pcm,
+        &live_buffer,
+        truth_speakers,
+    );
+}

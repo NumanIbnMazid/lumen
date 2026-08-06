@@ -162,7 +162,10 @@ const SCENARIOS: Scenario[] = [
     expected: 'same',
   },
   {
-    name: 'a long finished paragraph splits instead of growing forever',
+    // Reversed for LUM-0207: length no longer ends a turn. One person talking
+    // is one turn however long, and splitting it was what produced "same
+    // speaker continuous transcription showing in different lines or sections".
+    name: 'a long finished paragraph stays one turn',
     finals: [
       sentence({
         id: 'turn-1',
@@ -180,7 +183,7 @@ const SCENARIOS: Scenario[] = [
       start_ms: 40_200,
       end_ms: 41_000,
     }),
-    expected: 'new',
+    expected: 'same',
   },
   {
     // The engine resolves no speaker for the first seconds of a new voice

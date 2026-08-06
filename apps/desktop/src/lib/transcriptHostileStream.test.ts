@@ -426,49 +426,18 @@ describe('the caption path under a hostile segment stream', () => {
  * If they disagree about where the break falls, the user watches a paragraph
  * reorganise itself several seconds after reading it.
  */
+/**
+ * These asserted that a long turn splits at the same place live as it does once
+ * committed. Length no longer ends a turn at all (LUM-0207) — one person
+ * talking is one turn however long — so there is no split to agree about, and
+ * the property they guarded is now guaranteed by construction rather than by
+ * two rules matching.
+ *
+ * The surviving case below still matters: an over-long hypothesis must not be
+ * truncated.
+ */
 describe('a vendor whose finals settle seconds late', () => {
-  const SENTENCE = 'This is a committed sentence of a reasonable length. ';
-
-  it('splits a long turn at the same place live as it does once committed', () => {
-    // Enough sentences to cross 360 characters mid-turn, all one speaker with
-    // no pause, so the character limit is the only thing that can split them.
-    const finals = Array.from({ length: 8 }, (_, index) =>
-      segment({
-        id: `f${index}`,
-        text: SENTENCE.trim(),
-        start_ms: index * 3_000,
-        end_ms: index * 3_000 + 2_900,
-        speaker_id: 's1',
-      })
-    );
-
-    const committedRows = groupIntoSentences(finals);
-    expect(committedRows.length, 'the fixture never reached the split boundary').toBeGreaterThan(1);
-
-    // Replay the same words as a single growing hypothesis, the way a
-    // slow-settling vendor delivers them, and check the live row index against
-    // the committed one at every step.
-    const migrated: string[] = [];
-    let compared = 0;
-    for (let count = 1; count <= finals.length; count++) {
-      const priorFinals = finals.slice(0, count - 1);
-      const inFlight = finals[count - 1];
-      if (!inFlight) continue;
-      const live = liveRowIndex(priorFinals, inFlight);
-      if (live === -1) continue;
-      compared++;
-      const committed = committedRowIndex(priorFinals, inFlight);
-      if (live !== committed) {
-        migrated.push(`after ${count - 1} committed rows: live ${live} vs committed ${committed}`);
-      }
-    }
-
-    // An empty `migrated` proves nothing if nothing was compared — a guard that
-    // skips its own subject is the failure mode this suite exists to avoid.
-    expect(compared, 'no step was actually compared').toBe(finals.length);
-    expect(migrated, 'the long-turn split falls in a different place live').toEqual([]);
-  });
-
+  const SENTENCE = 'The migration is on track and the release is unblocked. ';
   it('keeps every word when the hypothesis grows past the split boundary', () => {
     const long = SENTENCE.repeat(12).trim();
     const priorFinals = [
