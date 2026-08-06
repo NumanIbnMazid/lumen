@@ -125,7 +125,7 @@ impl TurnOrigin {
     // change to the clustering path; this side is the evidence, ready for it.
     #[allow(dead_code)]
     pub fn same_speaker_as(self, other: Self) -> Option<bool> {
-        (self.window == other.window).then(|| self.local_speaker == other.local_speaker)
+        (self.window == other.window).then_some(self.local_speaker == other.local_speaker)
     }
 }
 
