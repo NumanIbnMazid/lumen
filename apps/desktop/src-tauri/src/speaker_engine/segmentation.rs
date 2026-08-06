@@ -120,10 +120,6 @@ impl TurnOrigin {
     /// free — the segmentation pass has already run. `None` across windows does
     /// not mean "probably different": the two indices are unrelated there, and
     /// comparing them anyway would manufacture contradictions out of noise.
-    // The consumer (averaging must-linked sub-turns into one observation,
-    // refusing cannot-linked ones into one cluster) is a separate, owner-gated
-    // change to the clustering path; this side is the evidence, ready for it.
-    #[allow(dead_code)]
     pub fn same_speaker_as(self, other: Self) -> Option<bool> {
         (self.window == other.window).then_some(self.local_speaker == other.local_speaker)
     }
@@ -281,6 +277,11 @@ impl PyannoteSegmenter {
     /// Drops each turn's [`TurnOrigin`] on the floor. Call
     /// [`Self::speaker_turn_spans_with_origin`] instead when you are deciding
     /// identity — that is where pyannote's answer to "same person?" lives.
+    ///
+    /// Test-only now that the live worker groups sub-turns by their origin. It
+    /// stays because the eval harness scores segmentation itself, where the
+    /// origin is not the subject and carrying it would be noise.
+    #[cfg(test)]
     pub fn speaker_turn_spans(&self, pcm16k: &[f32]) -> Result<Vec<SpeakerTurn>, String> {
         Ok(self
             .speaker_turn_spans_with_origin(pcm16k)?

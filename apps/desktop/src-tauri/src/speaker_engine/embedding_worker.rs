@@ -684,14 +684,22 @@ fn worker_loop(
 
         // Split the vendor turn into single-speaker sub-turns (LUM-0068). When
         // segmentation is off/empty, fall back to the whole turn = prior behavior.
-        let whole_turn = crate::speaker_engine::segmentation::SpeakerTurn {
-            start: 0,
-            end: pcm_16k.len(),
-            embed_start: 0,
-            embed_end: pcm_16k.len(),
+        // `_with_origin`, because identity is being decided below and that is
+        // exactly what the plain call drops.
+        let whole_turn = crate::speaker_engine::segmentation::SegmentedTurn {
+            turn: crate::speaker_engine::segmentation::SpeakerTurn {
+                start: 0,
+                end: pcm_16k.len(),
+                embed_start: 0,
+                embed_end: pcm_16k.len(),
+            },
+            origin: crate::speaker_engine::segmentation::TurnOrigin {
+                window: 0,
+                local_speaker: 0,
+            },
         };
-        let ranges: Vec<crate::speaker_engine::segmentation::SpeakerTurn> = match &segmenter {
-            Some(seg) => match seg.speaker_turn_spans(&pcm_16k) {
+        let ranges: Vec<crate::speaker_engine::segmentation::SegmentedTurn> = match &segmenter {
+            Some(seg) => match seg.speaker_turn_spans_with_origin(&pcm_16k) {
                 Ok(t) if !t.is_empty() => t,
                 _ => vec![whole_turn],
             },
@@ -705,9 +713,18 @@ fn worker_loop(
         // (2026-07-10 field regression: a named speaker was re-pointed to
         // "Speaker N" mid-meeting). Label-less turns keep all sub-turns —
         // each is clustered acoustically on its own.
-        let ranges: Vec<crate::speaker_engine::segmentation::SpeakerTurn> =
+        let ranges: Vec<crate::speaker_engine::segmentation::SegmentedTurn> =
             if !job.label.is_empty() && ranges.len() > 1 {
-                dominant_turn(&ranges).into_iter().collect()
+                let plain: Vec<_> = ranges.iter().map(|segmented| segmented.turn).collect();
+                dominant_turn(&plain)
+                    .and_then(|winner| {
+                        ranges
+                            .iter()
+                            .find(|segmented| segmented.turn == winner)
+                            .copied()
+                    })
+                    .into_iter()
+                    .collect()
             } else {
                 ranges
             };
@@ -719,7 +736,69 @@ fn worker_loop(
         let mut dominant: Option<(usize, String)> = None; // (samples, cluster_id)
         let mut label_forked = false;
         let mut had_embedding = false;
-        for turn in &ranges {
+        // Sub-turns the segmentation model has already put together.
+        //
+        // `speaker_turn_spans` assigns every run in this window a local speaker,
+        // so it has *already decided* which of these sub-turns are one voice.
+        // Clustering each one independently threw that away and asked the
+        // embedder to re-derive it from two seconds of audio — which is how a
+        // brief fragment beside a long turn ended up in a cluster of its own.
+        // Measured on the AMI slice across all three vendors: four real people,
+        // six clusters, of which the three extras held 1.6-2.8 s each. Two were
+        // never promoted and rendered "Unknown speaker"; the third was promoted
+        // and rendered as a participant who is not in the meeting (LUM-0206).
+        //
+        // So the group decides once, from its strongest member, and the rest
+        // teach that cluster instead of voting on it.
+        //
+        // Membership is `same_speaker_as`, never a key rebuilt here. pyannote
+        // renumbers its local speakers freely between windows, so index 1 in
+        // window 3 and index 1 in window 4 are unrelated — that function
+        // returns `None` across windows for exactly this reason, and
+        // re-deriving the rule beside it is how the two drift apart. A job
+        // holds a handful of sub-turns, so the linear scan costs nothing.
+        let mut group_cluster: Vec<(crate::speaker_engine::segmentation::TurnOrigin, String)> =
+            Vec::new();
+        let mut pending_spans: Vec<(i64, i64, String)> = Vec::new();
+        let ranges: Vec<crate::speaker_engine::segmentation::SegmentedTurn> =
+            if job.label.is_empty() && ranges.len() > 1 {
+                // Groups in the order they start; within a group, strongest first
+                // (unpadded before padded, then longest) so its first member makes
+                // the decision below.
+                //
+                // Ordering groups by their earliest turn, NOT by pyannote's speaker
+                // index: that index is renumbered freely between windows and means
+                // nothing on its own, so making it the primary sort would order the
+                // engine's identity decisions — cluster creation, centroid folds,
+                // the pending-voice corroboration queue — by a number with no
+                // meaning. Earliest-start keeps those decisions in the time order
+                // they have always happened in.
+                let mut group_start: std::collections::HashMap<(usize, u8), usize> =
+                    std::collections::HashMap::new();
+                for segmented in &ranges {
+                    let key = (segmented.origin.window, segmented.origin.local_speaker);
+                    let entry = group_start.entry(key).or_insert(segmented.turn.start);
+                    *entry = (*entry).min(segmented.turn.start);
+                }
+                let mut ordered = ranges.clone();
+                ordered.sort_by_key(|segmented| {
+                    let key = (segmented.origin.window, segmented.origin.local_speaker);
+                    (
+                        group_start
+                            .get(&key)
+                            .copied()
+                            .unwrap_or(segmented.turn.start),
+                        segmented.origin.local_speaker,
+                        segmented.turn.is_padded(),
+                        std::cmp::Reverse(segmented.turn.end.saturating_sub(segmented.turn.start)),
+                    )
+                });
+                ordered
+            } else {
+                ranges
+            };
+        for segmented in &ranges {
+            let turn = &segmented.turn;
             let (a, b) = (turn.start, turn.end.min(pcm_16k.len()));
             let embed_end = turn.embed_end.min(pcm_16k.len());
             if b <= a || embed_end <= turn.embed_start {
@@ -730,13 +809,42 @@ fn worker_loop(
                     consecutive_errors = 0;
                     had_embedding = true;
                     let sub_cluster = if job.label.is_empty() {
-                        // A padded window is partly the neighbours' voices, so it
-                        // may recognise someone but must not declare a new person
-                        // (LUM-0192).
-                        if turn.is_padded() {
-                            buf.attribute_turn_to_known_voice(&embedding)
+                        // Already decided for this local speaker in this window:
+                        // fold the audio in and reuse the answer, so the group
+                        // cannot split itself across clusters.
+                        let already = group_cluster.iter().find(|(origin, _)| {
+                            segmented.origin.same_speaker_as(*origin) == Some(true)
+                        });
+                        if let Some((_, id)) = already {
+                            let id = id.clone();
+                            // Reuse the identity, but only let the cluster LEARN
+                            // from audio that is really this speaker's. A padded
+                            // window is partly the neighbours' voices, and the
+                            // whole "Unknown speaker" repair is the reused id and
+                            // its span — the fold contributes nothing to it and
+                            // would trade one mislabelled row for a permanently
+                            // dragged centroid (LUM-0192).
+                            let sound =
+                                buf.attach_embedding_to_cluster(&id, &embedding, !turn.is_padded());
+                            // `false` means the embedding was unusable or the
+                            // cluster was merged away on another thread since the
+                            // group decided. Either way there is nothing to
+                            // attribute, and recording a span anyway would point
+                            // the timeline at a dead or unearned identity.
+                            sound.then_some(id)
                         } else {
-                            buf.assign_turn_acoustically(&embedding)
+                            // A padded window is partly the neighbours' voices, so it
+                            // may recognise someone but must not declare a new person
+                            // (LUM-0192).
+                            let decided = if turn.is_padded() {
+                                buf.attribute_turn_to_known_voice(&embedding)
+                            } else {
+                                buf.assign_turn_acoustically(&embedding)
+                            };
+                            if let Some(id) = decided.clone() {
+                                group_cluster.push((segmented.origin, id));
+                            }
+                            decided
                         }
                     } else {
                         buf.observe_turn_embedding_for_label(&job.label, &embedding)
@@ -748,15 +856,23 @@ fn worker_loop(
                             })
                     };
                     if let Some(cluster_id) = sub_cluster {
-                        // Record this single-speaker sub-turn on the local speaker
+                        // Queue this single-speaker sub-turn for the local speaker
                         // timeline (LUM-0073a1) — the source of truth for
                         // local-first attribution (Track A). pcm_16k is 16 kHz, so
                         // sample_index / 16 = ms; offset by the job's absolute start.
-                        buf.record_local_speaker_segment(
+                        //
+                        // Queued, not written, because `local_speaker_at` breaks an
+                        // overlap tie in favour of the newest observation. Deciding
+                        // the group's cluster needs its strongest member first,
+                        // which is not time order, and writing in that order would
+                        // let a grouping detail move a tie. The flush below restores
+                        // time order, which is what segmentation emits and what this
+                        // has always recorded.
+                        pending_spans.push((
                             acoustic_start_ms + (a as i64) / 16,
                             acoustic_start_ms + (b as i64) / 16,
                             cluster_id.clone(),
-                        );
+                        ));
                         if job.label.is_empty() {
                             let len = b - a;
                             if dominant.as_ref().is_none_or(|(l, _)| len > *l) {
@@ -776,12 +892,20 @@ fn worker_loop(
                             "[speaker-embedder] 20 consecutive embedding failures — \
                              disabling acoustic evidence for this session"
                         );
+                        // These spans were earned before the embedder started
+                        // failing, and this is the last chance to write them —
+                        // the worker is about to stop for the session. Dropping
+                        // them here would silently lose attribution that the
+                        // pre-batching code had already recorded.
+                        flush_spans(&buf, &mut pending_spans);
                         acknowledge_pending_drains(&mut pending_drain_acks);
                         return;
                     }
                 }
             }
         }
+
+        flush_spans(&buf, &mut pending_spans);
 
         if !had_embedding {
             acknowledge_pending_drains(&mut pending_drain_acks);
@@ -876,6 +1000,25 @@ fn worker_loop(
             emit_speaker_heal(buf.meeting_id());
         }
         acknowledge_pending_drains(&mut pending_drain_acks);
+    }
+}
+
+/// Write a job's local-speaker spans in time order, whatever order the identity
+/// decisions were taken in.
+///
+/// Deciding a group's cluster needs its strongest member first, which is not
+/// time order, and `local_speaker_at` breaks an overlap tie in favour of the
+/// newest observation — so writing as we decide would let a grouping detail
+/// move a tie. Segmentation emits turns in time order, which is what this has
+/// always recorded; sorting here restores exactly that.
+///
+/// One function because there are two exits: the ordinary end of a job, and the
+/// give-up return after twenty consecutive embedding failures, where these are
+/// the last spans the session will ever record.
+fn flush_spans(buf: &Arc<LiveTranscriptBuffer>, spans: &mut Vec<(i64, i64, String)>) {
+    spans.sort_by_key(|(start_ms, end_ms, _)| (*start_ms, *end_ms));
+    for (start_ms, end_ms, cluster_id) in spans.drain(..) {
+        buf.record_local_speaker_segment(start_ms, end_ms, cluster_id);
     }
 }
 

@@ -807,6 +807,79 @@ impl SpeakerEngine {
         self.assign_turn_acoustically_inner(embedding, true)
     }
 
+    /// Bind a turn to a cluster somebody else already chose, and optionally let
+    /// that cluster learn from it.
+    ///
+    /// Neither an assignment nor a fork: the caller has independent evidence
+    /// that this audio belongs to `cluster_id` — the segmentation model has
+    /// said two turns in one window are the same local speaker
+    /// ([`segmentation::TurnOrigin::same_speaker_as`]). Re-deciding that
+    /// acoustically per sub-turn is what let a two-second fragment mint a
+    /// cluster of its own beside the forty-second turn it belongs to.
+    ///
+    /// **`teach` must be false for a padded turn**, and the caller owns that
+    /// decision because only it knows. A recovered short run's embedding window
+    /// deliberately reaches into its neighbours' audio, and with other voices
+    /// on both sides `embedding_window` falls back to a symmetric window with no
+    /// mask check at all — so the vector can be mostly somebody else. LUM-0192
+    /// accepts that on the explicit grounds that such a window "costs at most
+    /// one mislabelled row and can never invent a participant". Folding it would
+    /// break exactly that: at `embedding_count = 1`, which is a cluster's whole
+    /// first window, the next fold lands at weight one half and drags the
+    /// centroid half-way to a stranger for the rest of the meeting. It would
+    /// also push the count to
+    /// [`gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY`], lowering the bar for
+    /// naming that voice from the library and arming it to veto a correct merge.
+    ///
+    /// Returns whether the binding is sound — the embedding is usable and the
+    /// cluster still exists. `false` means the caller has nothing to attribute
+    /// and must not record a span: a cluster can be merged away on another
+    /// thread between the group's decision and this call.
+    pub fn attach_embedding_to_cluster(
+        &self,
+        cluster_id: &str,
+        embedding: &[f32],
+        teach: bool,
+    ) -> bool {
+        if !is_usable_embedding(embedding) {
+            return false;
+        }
+        let mut incoming = embedding.to_vec();
+        l2_normalize(&mut incoming);
+        let mut st = self.write();
+        let Some(cluster) = st.clusters.get_mut(cluster_id) else {
+            return false;
+        };
+        if !teach {
+            return true;
+        }
+        match cluster.embedding.as_mut() {
+            Some(centroid) if centroid.len() == incoming.len() => {
+                let n = cluster.embedding_count as f32;
+                for (acc, x) in centroid.iter_mut().zip(incoming.iter()) {
+                    *acc = (*acc * n + *x) / (n + 1.0);
+                }
+                l2_normalize(centroid);
+                cluster.embedding_count = cluster.embedding_count.saturating_add(1);
+            }
+            // An established centroid of a different width means the embedding
+            // model changed mid-session. The turn wins nothing; keep what the
+            // cluster has learned, exactly as `observe_turn_embedding` does.
+            Some(_) => {
+                log::warn!(
+                    "[speaker-engine] embedding dim changed mid-session; keeping cluster centroid"
+                );
+                return false;
+            }
+            None => {
+                cluster.embedding = Some(incoming);
+                cluster.embedding_count = 1;
+            }
+        }
+        cluster.updated_at = Some(now_ms());
+        true
+    }
+
     fn assign_turn_acoustically_inner(
         &self,
         embedding: &[f32],

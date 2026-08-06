@@ -1,6 +1,6 @@
 # LUM-0206 — A new speaker's opening words stay "Unknown speaker" forever
 
-**Status:** In Review
+**Status:** Done
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned
@@ -241,3 +241,58 @@ carried out of segmentation (commit `9b9fda55`) and nothing consumes it yet. Con
 repair for both defects above, and it does not require trading one fixture against another the way
 a threshold move does.
 
+
+## 2026-08-07 — fixed, and it was not the promotion gate either
+
+The repair is upstream of both the caption and the gate. pyannote's segmentation
+pass already assigns every run in a window a local speaker, so it has **already decided** which
+sub-turns are one voice. That verdict was computed, spent on choosing padding frames, and then
+discarded — every sub-turn was re-clustered from scratch by embedding cosine. Asking a 1.8-second
+fragment to re-derive from audio what the model had just told us for free is what minted the extra
+clusters.
+
+Now a job's label-less sub-turns are grouped by `TurnOrigin::same_speaker_as`, the group decides its
+cluster once from its strongest member, and the rest bind to that answer.
+
+**Measured on the AMI ES2004a slice, all three vendors, after independent review:**
+
+| | before | after |
+| --- | --- | --- |
+| engine clusters (4 real participants) | 6 | **4** |
+| provisional clusters | 2 | **0** |
+| rows a reader reads as "Unknown speaker" | 2 | **0** |
+| durable speakers | 4/4 | 4/4 |
+
+Identical on Speechmatics, Soniox and ElevenLabs — which is what settles it as the local engine
+rather than any vendor integration. `meetingCaptionQuality.test.ts` now asserts the reader-facing
+label directly instead of `it.fails`, and the release harness is unchanged and green at the shipped
+threshold (LibriSpeech B³-F1 0.944 / DER 17.94%, AMI 0.905 / 27.65%).
+
+### What the review caught, because it matters more than the result
+
+Two independent reviewers blocked on the same defect in the first version, and both were right:
+`observe_embedding_for_cluster` folded **padded** audio into a centroid with no gate. A recovered
+short run's embedding window deliberately reaches into its neighbours' audio, and where both
+neighbours are other voices `embedding_window` falls back to a symmetric window with no mask check
+at all — so the vector can be mostly somebody else. LUM-0192 tolerates that on the stated grounds
+that it "costs at most one mislabelled row and can never invent a participant". Folding it breaks
+precisely that: at `embedding_count = 1`, which is a cluster's entire first window, the next fold
+lands at weight one half and drags the voice half-way toward a stranger permanently. It also pushed
+the count to `MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY`, lowering the bar for naming that voice from
+the library and arming it to veto a correct merge — the over-splitting this ticket exists to fix,
+made durable.
+
+A padded turn now takes the group's identity and never teaches it. The reused id and its timeline
+span are the whole repair; the fold contributed nothing, and re-measuring after removing it produced
+identical numbers.
+
+Four further defects from the same review, all fixed: a width mismatch silently erased an
+established centroid instead of refusing (its sibling `observe_turn_embedding` refuses); the
+method's `bool` return was documented as the guard against attributing an unusable embedding or a
+merged-away cluster and then dropped at its only call site; the give-up return after twenty
+consecutive embedding failures skipped the span flush, losing spans the previous code had already
+written and which are the last that session records; and groups were ordered by pyannote's speaker
+index, a number explicitly meaningless on its own, rather than by earliest start — which put the
+engine's identity decisions in an arbitrary order.
+
+Engine tests now cover the contract, including the two cases that failed against the first version.
