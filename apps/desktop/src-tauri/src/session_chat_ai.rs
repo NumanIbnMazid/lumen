@@ -2080,7 +2080,7 @@ fn model_transcript_lines(
 /// that exists in the transcript and belongs to somebody else (gap hunt,
 /// 2026-08-07). `speakers_with_speech` keeps the roster equal to the one the UI
 /// numbers over, where a voice profile enrolled but never heard is hidden.
-fn assistant_speaker_labels<'a>(speakers: &'a [SpeakerRow]) -> HashMap<&'a str, String> {
+fn assistant_speaker_labels(speakers: &[SpeakerRow]) -> HashMap<&str, String> {
     let mut labels = HashMap::with_capacity(speakers.len());
     let mut visible_position = 0usize;
 
