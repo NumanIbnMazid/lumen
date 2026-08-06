@@ -193,3 +193,51 @@ identity the engine did not establish.
 **Blocked on the owner decision recorded in `ATTENTION.md`** (which threshold ships, or fix the
 evidence first via LUM-0210).
 
+## 2026-08-07 (later) — all three vendors measured, and the threshold was not the cause
+
+The threshold shipped at 0.40 (LUM-0209) and **the visible symptom survived it**. Fresh paid
+captures on all three vendors, each carrying its speaker list, replayed through the app's own
+`speakerCaptionName`:
+
+| vendor | rows a reader sees as "Unknown speaker" |
+| --- | --- |
+| speechmatics | 2 |
+| soniox | 2 |
+| elevenlabs | 2 |
+
+Two on every vendor, and the same two lines each time. Identical across three independent vendors is
+conclusive that this is the local engine, not an integration.
+
+**The cluster table says exactly what is happening.** Four real participants, six clusters, on every
+vendor:
+
+| cluster | speechmatics | soniox | elevenlabs | promoted? |
+| --- | --- | --- | --- | --- |
+| A1 | 85 rows / 39.0 s | 19 / 33.4 s | 9 / 33.4 s | yes |
+| A2 | 94 rows / 45.7 s | 23 / 38.9 s | 9 / 41.3 s | yes |
+| A5 | 43 rows / 15.6 s | 9 / 14.1 s | 2 / 16.8 s | yes |
+| **A6** | 7 rows / **2.8 s** | 1 / **2.6 s** | **0 rows / 0.0 s** | **yes** |
+| **A3** | 5 rows / **1.6 s** | 1 / **2.0 s** | 1 / **1.8 s** | no — provisional |
+| **A4** | 3 rows / **2.0 s** | 1 / **1.9 s** | 1 / **2.0 s** | no — provisional |
+
+Three real people are A1/A2/A5. The fourth is somewhere in A3/A4/A6, which are all sub-three-second
+fragments of people who already have a cluster.
+
+**Two separate visible defects, not one:**
+
+1. **A3 and A4 stay provisional and render "Unknown speaker".** This is the reported defect.
+2. **A6 is promoted on the same evidence and renders as "Speaker N" — a phantom participant.** On
+   ElevenLabs it owns **zero rows and zero seconds** and is still in the visible roster.
+
+**The promotion gate is the inconsistency, not the clustering threshold.** A6 at 2.8 s is promoted
+while A4 at 2.0 s is held. Lowering the match threshold cannot help either one: the problem is that
+a two-second fragment has too little evidence to be joined to the forty-second turn it belongs to,
+and the gate then either hides it (Unknown) or invents a participant (phantom).
+
+**This is what LUM-0210 is for.** pyannote already decides which of *its* local speakers each frame
+belongs to, which is direct must-link/cannot-link evidence — "this two-second fragment is the same
+voice as that forty-second turn" — and it was computed, used for padding, and thrown away. It is now
+carried out of segmentation (commit `9b9fda55`) and nothing consumes it yet. Consuming it is the
+repair for both defects above, and it does not require trading one fixture against another the way
+a threshold move does.
+
