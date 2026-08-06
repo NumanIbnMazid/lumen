@@ -40,6 +40,15 @@ export const AUTO_HEAL_REASONS: ReadonlySet<string> = new Set([
   'voice_library_wire_redirect',
   'voice_library_overlap_redirect',
   'print_overlap_consolidation',
+  // The commonest one, and it was missing. In a session with no enrolled voice
+  // profiles — the default — none of the four above ever fires, so the marker
+  // this whole affordance exists for never appeared. The rolling local-window
+  // path corrects a row's speaker as later evidence arrives, and it used to
+  // write `local_first_window` for that as well as for a row's *first*
+  // attribution. One name for two events meant either marking ordinary
+  // attribution as a correction or marking nothing; the buffer now separates
+  // them (`LOCAL_FIRST_RELABEL` in live_transcript_buffer.rs).
+  'local_first_relabel',
 ]);
 
 /**

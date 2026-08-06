@@ -192,6 +192,24 @@ fn is_zero(value: &i64) -> bool {
     *value == 0
 }
 
+/// The rolling local-window path gave a row its **first** speaker.
+///
+/// Not a correction, so the frontend must not mark it as one: the row said
+/// "Identifying…" a moment ago and now says a name, which is the pipeline
+/// working rather than changing its mind.
+pub(crate) const LOCAL_FIRST_WINDOW: &str = "local_first_window";
+
+/// The rolling local-window path **changed** the speaker on a row that already
+/// showed one.
+///
+/// This is the reader's experience of a name silently swapping under words they
+/// have already read, and `AUTO_HEAL_REASONS` in `apps/desktop/src/lib/transcript.ts`
+/// carries it so the "auto-corrected" marker appears. Kept distinct from
+/// [`LOCAL_FIRST_WINDOW`] deliberately: marking every first attribution would
+/// put a correction badge on ordinary attribution and teach the reader to
+/// ignore it.
+pub(crate) const LOCAL_FIRST_RELABEL: &str = "local_first_relabel";
+
 /// Does a segment `[row_start, row_end)` fall inside the span `[start, end)`?
 ///
 /// One definition, used by every range operation, because the two that existed
@@ -1464,9 +1482,14 @@ impl LiveTranscriptBuffer {
             }
             // Manual and recognition/merge ownership is terminal here. Only an
             // assignment made by this rolling local-window path may be revised
-            // as more overlapping boundary evidence arrives.
+            // as more overlapping boundary evidence arrives — either of its two
+            // reasons, since a row this path has already corrected once is still
+            // its own to correct again.
             if row.speaker_id.is_some()
-                && row.speaker_update_reason.as_deref() != Some("local_first_window")
+                && !matches!(
+                    row.speaker_update_reason.as_deref(),
+                    Some(LOCAL_FIRST_WINDOW) | Some(LOCAL_FIRST_RELABEL)
+                )
             {
                 continue;
             }
@@ -1503,9 +1526,24 @@ impl LiveTranscriptBuffer {
                 {
                     continue;
                 }
+                // Two different events wear one name unless we separate them.
+                // Giving an unattributed row its first speaker is the pipeline
+                // working. Changing the name on a row the reader has already
+                // read is a silent correction, and the frontend shows the
+                // "auto-corrected" marker only for reasons on its allowlist —
+                // so an unmarked relabel is the app quietly swapping who said
+                // something while somebody is looking at it.
+                let corrects_a_visible_name = row.speaker_id.is_some();
                 row.speaker_id = Some(cluster_id);
                 row.speaker_updated_at = Some(now);
-                row.speaker_update_reason = Some("local_first_window".to_string());
+                row.speaker_update_reason = Some(
+                    if corrects_a_visible_name {
+                        LOCAL_FIRST_RELABEL
+                    } else {
+                        LOCAL_FIRST_WINDOW
+                    }
+                    .to_string(),
+                );
                 reassigned += 1;
             }
         }
@@ -3154,6 +3192,52 @@ mod tests {
             .find(|segment| segment.id == row.id)
             .expect("committed final");
         assert_eq!(stored.speaker_id.as_deref(), Some("later-window"));
+    }
+
+    /// Giving a row its first name and changing the name on a row somebody has
+    /// already read are different events, and only the second is a surprise.
+    ///
+    /// They shared one reason string, `local_first_window`, which is not on the
+    /// frontend's `AUTO_HEAL_REASONS` allowlist — and in a session with no
+    /// enrolled voice profiles, which is the default, none of the four reasons
+    /// that *are* on it ever fires. So the "auto-corrected" marker, whose entire
+    /// job is to make a silent relabel legible, never appeared in the ordinary
+    /// case. Adding the shared string to the allowlist would have been worse:
+    /// every ordinary first attribution would wear a correction badge.
+    #[test]
+    fn a_relabel_is_reported_differently_from_a_first_attribution() {
+        let b = LiveTranscriptBuffer::new("m-relabel-reason".into());
+        b.set_local_first(true);
+        b.record_local_speaker_segment(0, 5_000, "first".into());
+        let (row, _) = b.push_final_segment(1_000, 4_000, "turn".into(), None, None, None);
+
+        // The row had no speaker: this is attribution working, not correcting.
+        let _ = b.attribute_segments_to_local_speakers_in_range(0, 5_000);
+        let reason_of = |id: &str| -> Option<String> {
+            b.snapshot_segments()
+                .into_iter()
+                .find(|segment| segment.id == id)
+                .and_then(|segment| segment.speaker_update_reason)
+        };
+        assert_eq!(reason_of(&row.id).as_deref(), Some(LOCAL_FIRST_WINDOW));
+
+        // Two agreeing later windows change a name the reader can already see.
+        b.record_local_speaker_segment(0, 5_000, "later-window".into());
+        let _ = b.attribute_segments_to_local_speakers_in_range(0, 5_000);
+        b.record_local_speaker_segment(0, 5_000, "later-window".into());
+        let (_, rewritten) = b.attribute_segments_to_local_speakers_in_range(0, 5_000);
+
+        assert_eq!(rewritten, 1);
+        assert_eq!(reason_of(&row.id).as_deref(), Some(LOCAL_FIRST_RELABEL));
+
+        // And a row this path has already corrected stays its to correct: the
+        // ownership guard must accept both of its own reasons, or a second
+        // change would be refused for the wrong reason.
+        b.record_local_speaker_segment(0, 5_000, "final-word".into());
+        let _ = b.attribute_segments_to_local_speakers_in_range(0, 5_000);
+        b.record_local_speaker_segment(0, 5_000, "final-word".into());
+        let (_, again) = b.attribute_segments_to_local_speakers_in_range(0, 5_000);
+        assert_eq!(again, 1, "a corrected row is still this path's to correct");
     }
 
     #[test]
