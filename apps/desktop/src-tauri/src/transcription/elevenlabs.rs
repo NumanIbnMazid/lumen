@@ -59,7 +59,41 @@ const ELEVENLABS_MODEL: &str = "scribe_v2_realtime";
 const UPLINK_WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RECONNECT_MAX_ATTEMPTS: u32 = 6;
+/// Budget for the vendor's terminal `committed_transcript` **only**.
+///
+/// It used to be armed the instant Stop was pressed, concurrently with
+/// `flush_and_commit` still pushing the ring — so the whole 2 s was spent on
+/// the drain, the receiver expired mid-flush, and `stream_once`'s select
+/// dropped the send future before `commit: true` was ever written. A 4 s
+/// backlog is the state `live_common` treats as healthy and recoverable, and
+/// shifting it over a roughly-realtime uplink costs about 4 s: that is
+/// arithmetic, not tuning, and it is why a congested link ended meetings
+/// mid-sentence. The deadline now starts when the commit is actually on the
+/// wire; see `commit_sent` and `stop_flush_budget`.
 const FINAL_DRAIN_MS: u64 = 2_000;
+/// Extra time `stream_once` gives the receiver past `FINAL_DRAIN_MS` before it
+/// calls the session's completion unverifiable.
+const DRAIN_RECV_MARGIN_MS: u64 = 250;
+/// Ceiling on the stop-time flush. Sized from the residual backlog rather than
+/// fixed, because the uplink shifts audio at roughly realtime; this caps the
+/// pathological socket that has stopped accepting entirely. 10 s is the most
+/// the ring can be holding at Stop (`LIVE_UPLINK_RING_CEILING_SECONDS`).
+const MAX_STOP_FLUSH_MS: u64 = 10_000;
+/// Slack on top of `backlog / 1.0x`, covering the tail write, the commit and
+/// the terminal socket flush that share the same budget.
+const STOP_FLUSH_SLACK_MS: u64 = 1_500;
+/// Worst-case wall time this backend can hold the exclusive streamer slot after
+/// Stop. The flush and the terminal drain are **sequential** now — the drain is
+/// armed by `flush_and_commit` on its way out — so the worst case is their sum,
+/// not the larger of the two.
+pub(crate) const WORST_CASE_STOP_HOLD_MS: u64 =
+    MAX_STOP_FLUSH_MS + FINAL_DRAIN_MS + DRAIN_RECV_MARGIN_MS;
+/// `ipc::transcription::KICKOFF_RETRY_BUDGET_MS` is derived from Soniox's hold,
+/// because that backend has always had the longest stop path. Sequencing this
+/// one lengthens it too, so assert here that it still fits inside the budget
+/// the kickoff retry already allows — otherwise a stop that now legitimately
+/// takes longer would reintroduce the retry trap on a different backend.
+const _: () = assert!(WORST_CASE_STOP_HOLD_MS <= super::soniox::WORST_CASE_STOP_HOLD_MS);
 /// ElevenLabs recommends 100–1,000 ms input chunks. The mixer still captures
 /// at 20 ms; this is only the wire-batching interval.
 const ELEVENLABS_UPLINK_BATCH_MS: u64 = 100;
@@ -368,12 +402,26 @@ async fn stream_once<R: tauri::Runtime>(
     let (ws_tx, ws_rx) = ws.split();
     let pending_audio = new_pending_audio();
 
+    // The terminal drain is armed from here, not from `stop_signal`. Arming it
+    // at Stop ran the deadline concurrently with the ring flush, so on a
+    // congested uplink this select's `recv` arm won at Stop + FINAL_DRAIN_MS,
+    // dropped the pinned `send` future mid-flush, and the `commit: true` that
+    // finalizes the last utterance never went out.
+    //
+    // Sequencing the two this way is what deadlocked Soniox when it landed
+    // there, because a wedged write meant `commit_sent` was never armed and
+    // neither arm below could complete. It cannot deadlock here: every await in
+    // `send_audio_loop` and `flush_and_commit` is bounded — each write by
+    // `UPLINK_WRITE_TIMEOUT`, the whole stop flush by `stop_flush_budget` — so
+    // `send` always resolves and always arms this signal on its way out.
+    let (commit_sent_tx, commit_sent_rx) = tokio::sync::watch::channel(false);
+
     let mut recv = tokio::spawn(receive_loop(
         ws_rx,
         app.clone(),
         meeting_id.clone(),
         live_buffer.clone(),
-        stop_signal.clone(),
+        commit_sent_rx,
     ));
 
     let send = send_audio_loop(
@@ -384,6 +432,7 @@ async fn stream_once<R: tauri::Runtime>(
         live_buffer.clone(),
         stop_signal.clone(),
         Arc::clone(&pending_audio),
+        commit_sent_tx,
     );
     tokio::pin!(send);
 
@@ -396,9 +445,12 @@ async fn stream_once<R: tauri::Runtime>(
             }
             if send_res.is_ok()
                 && *stop_signal.borrow()
-                && tokio::time::timeout(Duration::from_millis(FINAL_DRAIN_MS + 250), &mut recv)
-                    .await
-                    .is_err()
+                && tokio::time::timeout(
+                    Duration::from_millis(FINAL_DRAIN_MS + DRAIN_RECV_MARGIN_MS),
+                    &mut recv,
+                )
+                .await
+                .is_err()
             {
                 if let Some(buffer) = live_buffer.as_ref() {
                     buffer.note_stream_degradation("elevenlabs_completion_unverifiable");
@@ -443,6 +495,7 @@ fn audio_chunk_msg(pcm: &[u8]) -> Message {
 
 /// Base64-JSON audio uplink. Same notify-driven backpressure as the binary
 /// streamers, only the framing differs (JSON message vs binary frame).
+#[allow(clippy::too_many_arguments)]
 async fn send_audio_loop(
     mut ws_tx: WsSink,
     ring: Arc<AudioRingBuffer>,
@@ -451,6 +504,7 @@ async fn send_audio_loop(
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     mut stop_signal: tokio::sync::watch::Receiver<bool>,
     pending_audio: Arc<std::sync::atomic::AtomicUsize>,
+    commit_sent: tokio::sync::watch::Sender<bool>,
 ) -> Result<(), String> {
     let frame_samples = uplink_frame_samples(native_rate);
     let max_ring_samples = samples_for_duration_ms(
@@ -487,6 +541,7 @@ async fn send_audio_loop(
                 frame_samples,
                 live_buffer.as_ref(),
                 &pending_audio,
+                &commit_sent,
             )
             .await;
         }
@@ -573,6 +628,7 @@ async fn send_audio_loop(
                         frame_samples,
                         live_buffer.as_ref(),
                         &pending_audio,
+                        &commit_sent,
                     )
                     .await;
                 }
@@ -583,9 +639,79 @@ async fn send_audio_loop(
     }
 }
 
+/// Stop-time flush budget, sized from the audio still in the ring rather than
+/// fixed. The uplink shifts audio at roughly realtime, so `backlog + slack` is
+/// the honest expectation; `MAX_STOP_FLUSH_MS` caps a socket that has stopped
+/// accepting entirely.
+fn stop_flush_budget(backlog_ms: i64) -> Duration {
+    let needed = backlog_ms.max(0) as u64 + STOP_FLUSH_SLACK_MS;
+    Duration::from_millis(needed.min(MAX_STOP_FLUSH_MS))
+}
+
 /// Drain remaining audio, then send a final chunk with `commit: true` so the
 /// server flushes its last committed transcript before we close.
+///
+/// `commit_sent` arms `receive_loop`'s terminal drain and is flipped on the way
+/// out of *every* path, expired flush included. The two are deliberately
+/// sequential: the receiver used to start its 2 s budget at Stop, which spent
+/// it on this drain and cancelled the flush before the commit went out.
 async fn flush_and_commit<S>(
+    ws_tx: &mut S,
+    ring: &Arc<AudioRingBuffer>,
+    native_rate: u32,
+    frame_samples: usize,
+    live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
+    pending_audio: &std::sync::atomic::AtomicUsize,
+    commit_sent: &tokio::sync::watch::Sender<bool>,
+) -> Result<(), String>
+where
+    S: futures_util::Sink<Message> + Unpin,
+    S::Error: std::fmt::Display,
+{
+    // HARD bound on the whole stop path. Each write is capped by
+    // `UPLINK_WRITE_TIMEOUT`, but the loop around them is not: capture keeps
+    // feeding the ring, so a socket accepting audio slower than realtime never
+    // runs it dry and the drain never ends.
+    let budget = stop_flush_budget(super::live_common::samples_to_ms(ring.len(), native_rate));
+    let outcome = tokio::time::timeout(
+        budget,
+        drain_then_commit(
+            ws_tx,
+            ring,
+            native_rate,
+            frame_samples,
+            live_buffer,
+            pending_audio,
+        ),
+    )
+    .await;
+    let result = match outcome {
+        Ok(result) => result,
+        Err(_) => {
+            record_stop_flush_loss(
+                ring,
+                native_rate,
+                live_buffer,
+                pending_audio,
+                "elevenlabs_stop_flush_budget_expired",
+            );
+            log::error!(
+                "[elevenlabs] stop-time flush did not finish inside {:.2}s — the uplink is \
+                 shifting audio slower than it was captured; abandoning it so the session closes",
+                budget.as_secs_f64(),
+            );
+            Err("elevenlabs stop flush budget expired".to_string())
+        }
+    };
+    // Leaving this unarmed on a failure path would leave the receiver waiting
+    // on a signal that never comes, which is worse than the race it replaced.
+    let _ = commit_sent.send(true);
+    result
+}
+
+/// The drain, the capture tail and the terminal `commit: true`, split out so
+/// the whole sequence sits under one budget in `flush_and_commit`.
+async fn drain_then_commit<S>(
     ws_tx: &mut S,
     ring: &Arc<AudioRingBuffer>,
     native_rate: u32,
@@ -757,13 +883,14 @@ async fn receive_loop<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     meeting_id: String,
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
-    mut stop_signal: tokio::sync::watch::Receiver<bool>,
+    mut commit_sent: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
     // With timestamps enabled ElevenLabs sends a bare committed event followed
     // by the timestamped representation of the same utterance. Hold the bare
     // event briefly so the transcript gets one row with useful audio bounds.
     let mut commits = CommitAccumulator::default();
     let mut partials = ConsecutivePartialStabilizer::default();
+    let mut last_committed_end_ms = 0i64;
     let mut drain_deadline = None;
     loop {
         let msg = if let Some(deadline) = drain_deadline {
@@ -783,8 +910,12 @@ async fn receive_loop<R: tauri::Runtime>(
         } else {
             tokio::select! {
                 biased;
-                changed = stop_signal.changed() => {
-                    if changed.is_err() || *stop_signal.borrow() {
+                changed = commit_sent.changed() => {
+                    // Armed by `flush_and_commit` once the ring is drained and
+                    // `commit: true` is on the wire, so this budget is spent
+                    // entirely on the vendor's terminal transcript and never on
+                    // the drain that produces it.
+                    if changed.is_err() || *commit_sent.borrow() {
                         drain_deadline =
                             Some(tokio::time::Instant::now() + Duration::from_millis(FINAL_DRAIN_MS));
                     }
@@ -850,16 +981,18 @@ async fn receive_loop<R: tauri::Runtime>(
                         .and_then(|l| l.as_str())
                         .unwrap_or("en")
                         .to_string();
+                    let (start_ms, end_ms, speaker_id) =
+                        partial_bounds_and_speaker(live_buffer.as_ref(), last_committed_end_ms);
                     let _ = tauri::Emitter::emit(
                         &app,
                         "transcript-partial",
                         PartialEvent {
                             meeting_id: meeting_id.clone(),
-                            start_ms: 0,
-                            end_ms: 0,
+                            start_ms,
+                            end_ms,
                             text: stable_text,
                             language: lang,
-                            speaker_id: None,
+                            speaker_id,
                             server_emitted_at_ms: wall_clock_ms(),
                         },
                     );
@@ -868,6 +1001,7 @@ async fn receive_loop<R: tauri::Runtime>(
             "committed_transcript" | "committed_transcript_with_timestamps" => {
                 partials.reset();
                 for segment in commits.accept(&v) {
+                    last_committed_end_ms = last_committed_end_ms.max(segment.end_ms);
                     commit_segment(&app, &meeting_id, live_buffer.as_ref(), segment);
                 }
             }
@@ -900,6 +1034,52 @@ async fn receive_loop<R: tauri::Runtime>(
             _ => {}
         }
     }
+}
+
+/// Audio bounds and speaker for the words still in flight.
+///
+/// ElevenLabs commits only on a pause it detects, and LUM-0203 measured one
+/// commit at 20704 ms over a 20 s fixture. Emitting every partial with zeroed
+/// bounds and no speaker therefore drew a second person's live words inside the
+/// previous person's row, under their name and colour, for the whole commit gap
+/// — not the second or two LUM-0205 priced in when it decided an unattributed
+/// segment continues the open turn. The committed path already knows better
+/// (`commit_segment` splits by `local_speaker_at`), which is why the passage
+/// visibly jumps out into its own row the moment the commit lands.
+///
+/// The vendor cannot supply the missing evidence: `partial_transcript` carries
+/// only `message_type` and `text` (protocol record, 2026-07-26), and
+/// `include_timestamps` affects the finals alone. So the bounds come from our
+/// own clocks — the previous commit's end, and the uplink tap's sent-audio
+/// clock for the tail. With no tap there is no audio clock to speak from, and
+/// the partial stays untimed rather than guessing.
+fn partial_bounds_and_speaker(
+    live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
+    last_committed_end_ms: i64,
+) -> (i64, i64, Option<String>) {
+    const UNTIMED: (i64, i64, Option<String>) = (0, 0, None);
+    let Some(buf) = live_buffer else {
+        return UNTIMED;
+    };
+    let start_ms = last_committed_end_ms.max(0);
+    let Some(end_ms) = buf
+        .stream_evidence_snapshot()
+        .sent_audio_ms
+        .filter(|sent_ms| *sent_ms > start_ms)
+    else {
+        return UNTIMED;
+    };
+    // Only the newest acoustic window can speak for words that are still
+    // arriving. Asking about the whole hypothesis lets whoever has held the
+    // floor since the last commit out-overlap the person who just cut in, which
+    // is the wrong-name case itself. Nothing is recoverable in the first
+    // cadence after a voice changes — no context covers the new voice yet.
+    let scoped_start_ms = start_ms.max(end_ms - buf.local_context_advance_ms());
+    (
+        start_ms,
+        end_ms,
+        buf.local_speaker_at(scoped_start_ms, end_ms),
+    )
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1174,6 +1354,50 @@ fn commit_segment<R: tauri::Runtime>(
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize as TestAtomicUsize;
+    use std::sync::Mutex as TestMutex;
+    use tauri::Listener;
+
+    /// A real loopback WebSocket that plays a fixed vendor script at the client
+    /// and then closes, so `receive_loop` can be driven over the real protocol.
+    async fn scripted_websocket(
+        script: Vec<String>,
+    ) -> (
+        super::super::socket_test_support::TestWebSocket,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind scripted vendor");
+        let address = listener.local_addr().expect("scripted vendor address");
+        let vendor = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept scripted client");
+            let mut websocket = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("accept websocket handshake");
+            for message in script {
+                websocket
+                    .send(Message::Text(message))
+                    .await
+                    .expect("send scripted message");
+            }
+            let _ = websocket.close(None).await;
+        });
+
+        let stream = tokio::net::TcpStream::connect(address)
+            .await
+            .expect("connect scripted vendor");
+        let (websocket, _) = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio_tungstenite::client_async(
+                format!("ws://{address}"),
+                MaybeTlsStream::Plain(stream),
+            ),
+        )
+        .await
+        .expect("websocket handshake timeout")
+        .expect("websocket handshake");
+        (websocket, vendor)
+    }
 
     #[tokio::test]
     async fn successful_tail_audio_then_failed_final_commit_marks_stream_incomplete() {
@@ -1206,6 +1430,7 @@ mod tests {
         ));
         let pending = new_pending_audio();
 
+        let (commit_sent, mut armed) = tokio::sync::watch::channel(false);
         let result = flush_and_commit(
             &mut sink,
             &ring,
@@ -1213,10 +1438,15 @@ mod tests {
             1_600,
             Some(&buffer),
             pending.as_ref(),
+            &commit_sent,
         )
         .await;
 
         assert!(result.is_err(), "the synthetic final commit must fail");
+        assert!(
+            armed.has_changed().is_ok_and(|changed| changed) && *armed.borrow_and_update(),
+            "a failed commit must still release the receiver's terminal drain"
+        );
         assert_eq!(
             accepted_audio.load(Ordering::Relaxed),
             1,
@@ -1262,6 +1492,7 @@ mod tests {
                 Some(Arc::clone(&buffer)),
                 stop_rx,
                 new_pending_audio(),
+                tokio::sync::watch::channel(false).0,
             ),
         )
         .await
@@ -1279,6 +1510,188 @@ mod tests {
                 .iter()
                 .any(|signal| signal == "elevenlabs_uplink_write_dropped_audio"),
             "{evidence:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopping_with_a_backlog_finishes_the_flush_before_the_terminal_drain_starts() {
+        // A silent peer, so the only thing that can end `receive_loop` is its
+        // own terminal drain — the deadline under test. A loopback socket
+        // cannot pace the *sender*: the kernel buffered 4 s of base64 audio in
+        // 416 ms when this test tried, which is not a congested uplink at all.
+        // The sink below does the pacing instead, one 100 ms frame per 100 ms.
+        let (websocket, vendor) = super::super::socket_test_support::stalling_websocket().await;
+        let (_ws_tx, ws_rx) = websocket.split();
+
+        let saw_final_commit = Arc::new(AtomicBool::new(false));
+        let saw_for_sink = Arc::clone(&saw_final_commit);
+        let sink = futures_util::sink::unfold((), move |(), message: Message| {
+            let saw = Arc::clone(&saw_for_sink);
+            async move {
+                tokio::time::sleep(Duration::from_millis(ELEVENLABS_UPLINK_BATCH_MS)).await;
+                if let Message::Text(text) = &message {
+                    let is_final_commit = serde_json::from_str::<Value>(text.as_str())
+                        .ok()
+                        .and_then(|payload| payload.get("commit").and_then(Value::as_bool))
+                        .unwrap_or(false);
+                    if is_final_commit {
+                        saw.store(true, Ordering::Relaxed);
+                    }
+                }
+                Ok::<(), String>(())
+            }
+        });
+        futures_util::pin_mut!(sink);
+
+        let rate = 16_000_u32;
+        let ring = Arc::new(AudioRingBuffer::new());
+        // 4 s queued at Stop. `live_common` treats that as healthy and
+        // recoverable (LIVE_UPLINK_RING_CAP_SECONDS), and it needs about 4 s of
+        // uplink — twice the 2 s the receiver used to allow for the whole stop.
+        ring.push(&super::super::socket_test_support::adverse_pcm(4, rate));
+
+        let app = tauri::test::mock_app();
+        let buffer = Arc::new(LiveTranscriptBuffer::new(
+            "elevenlabs-stop-drain-order".into(),
+        ));
+        let pending = new_pending_audio();
+        let (commit_sent_tx, commit_sent_rx) = tokio::sync::watch::channel(false);
+
+        let mut recv = tokio::spawn(receive_loop(
+            ws_rx,
+            app.handle().clone(),
+            "elevenlabs-stop-drain-order".to_string(),
+            Some(Arc::clone(&buffer)),
+            commit_sent_rx,
+        ));
+        let flush = flush_and_commit(
+            &mut sink,
+            &ring,
+            rate,
+            uplink_frame_samples(rate),
+            Some(&buffer),
+            pending.as_ref(),
+            &commit_sent_tx,
+        );
+        tokio::pin!(flush);
+
+        // The same select `stream_once` runs, where at Stop the send half is
+        // exactly this flush. Whichever side finishes first cancels the other,
+        // and the receiver winning is the loss itself.
+        let flushed = tokio::select! {
+            result = &mut flush => result,
+            _ = &mut recv => panic!(
+                "the receiver abandoned the flush — its terminal drain expired while the \
+                 sender was still pushing the backlog, so `commit: true` never went out \
+                 and the end of the meeting was lost"
+            ),
+        };
+        recv.abort();
+        vendor.abort();
+
+        assert!(
+            flushed.is_ok(),
+            "the stop-time flush must succeed: {flushed:?}"
+        );
+        assert!(
+            saw_final_commit.load(Ordering::Relaxed),
+            "the vendor must receive `commit: true` so the last utterance finalizes"
+        );
+        assert_eq!(ring.len(), 0, "the whole backlog must reach the vendor");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_live_partial_carries_the_bounds_and_speaker_of_the_words_still_arriving() {
+        let rate = 16_000_u32;
+        let app = tauri::test::mock_app();
+        let seen = Arc::new(TestMutex::new(Vec::<Value>::new()));
+        let sink = Arc::clone(&seen);
+        app.handle().listen("transcript-partial", move |event| {
+            if let Ok(payload) = serde_json::from_str::<Value>(event.payload()) {
+                sink.lock().unwrap().push(payload);
+            }
+        });
+
+        let buffer = Arc::new(LiveTranscriptBuffer::new(
+            "elevenlabs-partial-speaker".into(),
+        ));
+        let tap = Arc::new(crate::speaker_engine::turn_audio::TurnAudioTap::new(
+            rate, 30,
+        ));
+        buffer.attach_turn_tap(Arc::clone(&tap));
+        // 12 s of audio has reached the uplink; the acoustic timeline says a
+        // second voice took the floor at 9 s, three seconds before the commit
+        // that would otherwise be the first chance to say so.
+        //
+        // 9 s, not 8 s, and the difference is the whole test. At 8 s the
+        // unscoped query [4 000, 12 000] gives both speakers exactly 4 000 ms,
+        // and `local_speaker_evidence` breaks the tie towards the latest entry —
+        // so the scoped and unscoped answers agreed by construction and the
+        // scoping this test exists to pin could be deleted with it still green.
+        // At 9 s they disagree: scoped [8 000, 12 000] gives spk_a 1 000 ms
+        // against spk_b's 3 000 ms, while unscoped gives spk_a 5 000 ms and
+        // picks the wrong person — which is the defect.
+        tap.push(&super::super::socket_test_support::adverse_pcm(12, rate));
+        buffer.record_local_speaker_segment(0, 9_000, "spk_a".into());
+        buffer.record_local_speaker_segment(9_000, 12_000, "spk_b".into());
+
+        // The stabilizer only exposes a prefix corroborated by two consecutive
+        // hypotheses, so the script needs both.
+        let (websocket, vendor) = scripted_websocket(vec![
+            json!({
+                "message_type": "committed_transcript_with_timestamps",
+                "text": "so that is settled",
+                "language_code": "en",
+                "words": [
+                    {"text": "so", "start": 3.0, "end": 3.3, "type": "word"},
+                    {"text": "that is settled", "start": 3.3, "end": 4.0, "type": "word"},
+                ],
+            })
+            .to_string(),
+            json!({"message_type": "partial_transcript", "text": "actually wait"}).to_string(),
+            json!({"message_type": "partial_transcript", "text": "actually wait I"}).to_string(),
+        ])
+        .await;
+        let (_ws_tx, ws_rx) = websocket.split();
+        let (_commit_sent_tx, commit_sent_rx) = tokio::sync::watch::channel(false);
+
+        receive_loop(
+            ws_rx,
+            app.handle().clone(),
+            "elevenlabs-partial-speaker".to_string(),
+            Some(Arc::clone(&buffer)),
+            commit_sent_rx,
+        )
+        .await
+        .expect("scripted vendor must close cleanly");
+        vendor.abort();
+
+        let partials = seen.lock().unwrap().clone();
+        assert_eq!(partials.len(), 1, "{partials:?}");
+        let partial = &partials[0];
+        assert_eq!(partial["text"], "actually wait", "{partial}");
+        assert_eq!(
+            partial["speaker_id"], "spk_b",
+            "in-flight words must carry the voice the acoustic timeline heard, \
+             not sit under the previous row's name until the next commit: {partial}"
+        );
+        assert_eq!(
+            (partial["start_ms"].as_i64(), partial["end_ms"].as_i64()),
+            (Some(4_000), Some(12_000)),
+            "the hypothesis spans the last commit's end to the uplink's sent clock: {partial}"
+        );
+    }
+
+    #[test]
+    fn the_stop_flush_budget_scales_with_the_backlog_it_must_actually_shift() {
+        // A backlog only clears at roughly realtime, so a fixed budget is a bet
+        // on how congested the link was. Slack covers the tail write, the
+        // commit and the socket flush that share the budget.
+        assert_eq!(stop_flush_budget(0), Duration::from_millis(1_500));
+        assert_eq!(stop_flush_budget(4_000), Duration::from_millis(5_500));
+        assert_eq!(
+            stop_flush_budget(120_000),
+            Duration::from_millis(MAX_STOP_FLUSH_MS)
         );
     }
 

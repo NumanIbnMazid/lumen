@@ -1310,14 +1310,16 @@ async fn receive_loop<R: tauri::Runtime>(
             return Err(format!("soniox error {kind}: {msg}"));
         }
 
-        // Provisional (non-final) text for the live partial caption.
-        let mut partial_tail = String::new();
-        let mut partial_tail_start_ms = None;
-        let mut partial_tail_end_ms = None;
-        let mut partial_tail_speaker = None;
+        let tokens = v.get("tokens").and_then(|t| t.as_array());
+        // Provisional (non-final) text for the live partial caption, cut into
+        // one run per speaker.
+        let provisional_spans = match tokens {
+            Some(tokens) => provisional_speaker_spans(tokens),
+            None => Vec::new(),
+        };
         let mut saw_final_token = false;
 
-        if let Some(tokens) = v.get("tokens").and_then(|t| t.as_array()) {
+        if let Some(tokens) = tokens {
             for tok in tokens {
                 let tok_text = tok.get("text").and_then(|t| t.as_str()).unwrap_or("");
                 let is_final = tok
@@ -1379,17 +1381,6 @@ async fn receive_loop<R: tauri::Runtime>(
                     if let Some(evidence) = lexical_evidence_from_final_token(tok) {
                         seg.lexical_evidence.push(evidence);
                     }
-                } else {
-                    partial_tail.push_str(tok_text);
-                    if partial_tail_start_ms.is_none() {
-                        partial_tail_start_ms = tok.get("start_ms").and_then(|m| m.as_i64());
-                    }
-                    if let Some(end) = tok.get("end_ms").and_then(|m| m.as_i64()) {
-                        partial_tail_end_ms = Some(end);
-                    }
-                    if speaker.is_some() {
-                        partial_tail_speaker = speaker;
-                    }
                 }
             }
         }
@@ -1398,21 +1389,23 @@ async fn receive_loop<R: tauri::Runtime>(
             flush_segment(&app, &meeting_id, live_buffer.as_ref(), &mut seg);
         }
 
-        // Emit a live partial = confirmed-but-unflushed text + provisional tail.
-        let partial_text = format!("{}{}", seg.text, partial_tail);
-        if !partial_text.trim().is_empty() {
-            let (start_ms, end_ms) =
-                partial_timing(&seg, partial_tail_start_ms, partial_tail_end_ms);
-            let partial_speaker = seg.speaker.as_deref().or(partial_tail_speaker.as_deref());
-            let speaker_id =
-                resolve_partial_speaker(live_buffer.as_ref(), partial_speaker, start_ms, end_ms);
+        // Emit a live partial = confirmed-but-unflushed text + provisional
+        // tail, narrowed to the voice still talking when the window straddles a
+        // handoff.
+        if let Some(caption) = partial_caption(&seg, &provisional_spans) {
+            let speaker_id = resolve_partial_speaker(
+                live_buffer.as_ref(),
+                caption.speaker.as_deref(),
+                caption.start_ms,
+                caption.end_ms,
+            );
             let _ = app.emit(
                 "transcript-partial",
                 PartialEvent {
                     meeting_id: meeting_id.clone(),
-                    start_ms,
-                    end_ms,
-                    text: partial_text.trim().to_string(),
+                    start_ms: caption.start_ms,
+                    end_ms: caption.end_ms,
+                    text: caption.text,
                     language: seg.language.clone().unwrap_or_else(|| "en".to_string()),
                     speaker_id,
                     server_emitted_at_ms: wall_clock_ms(),
@@ -1428,6 +1421,144 @@ async fn receive_loop<R: tauri::Runtime>(
             return Ok(());
         }
     }
+}
+
+/// One contiguous same-speaker run inside Soniox's provisional token window.
+#[derive(Debug, Default, PartialEq)]
+struct ProvisionalSpan {
+    speaker: Option<String>,
+    text: String,
+    start_ms: Option<i64>,
+    end_ms: Option<i64>,
+}
+
+/// What the live caption line carries for one vendor message.
+#[derive(Debug, PartialEq)]
+struct PartialCaption {
+    text: String,
+    start_ms: i64,
+    end_ms: i64,
+    speaker: Option<String>,
+}
+
+/// Soniox re-sends its entire non-final window in every message — LUM-0191
+/// measured first partial at 1.40 s against first final at 6.50 s on the direct
+/// path, so roughly six seconds of speech is provisional at any instant — while
+/// LUM-0206 measured 21 of 36 AMI turns under 2 s. One hypothesis therefore
+/// routinely holds two or three people's words. Cut it on speaker change, the
+/// same boundary the final branch of the message loop already uses. A token
+/// without a label continues the run in flight: Soniox drops the label on some
+/// tokens mid-revision, and splitting there would cut the caption at a word
+/// where nobody changed.
+fn provisional_speaker_spans(tokens: &[Value]) -> Vec<ProvisionalSpan> {
+    let mut spans: Vec<ProvisionalSpan> = Vec::new();
+    for tok in tokens {
+        if tok
+            .get("is_final")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let text = tok.get("text").and_then(Value::as_str).unwrap_or("");
+        if text == ENDPOINT_TOKEN || text == FINALIZE_TOKEN {
+            continue;
+        }
+        let speaker = tok
+            .get("speaker")
+            .map(|s| match s {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+            .filter(|s| !s.is_empty() && s != "null");
+        let start_ms = tok.get("start_ms").and_then(Value::as_i64);
+        let end_ms = tok.get("end_ms").and_then(Value::as_i64);
+
+        let continues_run = spans.last().is_some_and(|span| {
+            speaker.is_none() || span.speaker.is_none() || span.speaker == speaker
+        });
+        match spans.last_mut() {
+            Some(span) if continues_run => {
+                span.text.push_str(text);
+                if span.speaker.is_none() {
+                    span.speaker = speaker;
+                }
+                if span.start_ms.is_none() {
+                    span.start_ms = start_ms;
+                }
+                if end_ms.is_some() {
+                    span.end_ms = end_ms;
+                }
+            }
+            _ => spans.push(ProvisionalSpan {
+                speaker,
+                text: text.to_string(),
+                start_ms,
+                end_ms,
+            }),
+        }
+    }
+    spans
+}
+
+/// The caption line shows one voice: the newest one. Confirmed-but-unflushed
+/// final text rides along only while the provisional tail is still that same
+/// voice — behind a handoff it is the previous speaker's sentence, and it
+/// reaches the screen as its own row on the next final flush instead of sitting
+/// under the incoming speaker's name now. Speechmatics splits the identical
+/// case at `contiguous_speaker_text_spans`; Soniox had no equivalent, so its
+/// caption resolved one name over the whole multi-speaker span.
+fn partial_caption(
+    seg: &SegmentAccum,
+    provisional_spans: &[ProvisionalSpan],
+) -> Option<PartialCaption> {
+    let incoming = provisional_spans.last();
+    let carries_final_run = provisional_spans.len() < 2
+        && incoming.is_none_or(|span| {
+            span.speaker.is_none() || seg.speaker.is_none() || span.speaker == seg.speaker
+        });
+
+    let (text, start_ms, end_ms, speaker) = if carries_final_run {
+        let (start_ms, end_ms) = partial_timing(
+            seg,
+            incoming.and_then(|span| span.start_ms),
+            incoming.and_then(|span| span.end_ms),
+        );
+        (
+            format!(
+                "{}{}",
+                seg.text,
+                incoming.map_or("", |span| span.text.as_str())
+            ),
+            start_ms,
+            end_ms,
+            seg.speaker
+                .clone()
+                .or_else(|| incoming.and_then(|span| span.speaker.clone())),
+        )
+    } else {
+        // Unreachable with an empty tail: `carries_final_run` is true whenever
+        // there is no incoming span.
+        let span = incoming?;
+        let start_ms = span.start_ms.unwrap_or(0);
+        (
+            span.text.clone(),
+            start_ms,
+            span.end_ms.unwrap_or(start_ms),
+            span.speaker.clone(),
+        )
+    };
+
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    Some(PartialCaption {
+        text: text.to_string(),
+        start_ms,
+        end_ms,
+        speaker,
+    })
 }
 
 fn partial_timing(
@@ -2365,6 +2496,101 @@ mod tests {
         assert_eq!(
             partial_timing(&seg, Some(45_120), Some(46_040)),
             (40_000, 46_040)
+        );
+    }
+
+    /// LUM-0191 measured Soniox's provisional window at ~6.4 s on the direct
+    /// path and LUM-0206 measured 21 of 36 AMI turns under 2 s, so one message
+    /// routinely straddles a handoff. This is that shape: speaker 1 part
+    /// finalized and still in flight, with speaker 2's opening words already
+    /// inside the same non-final window.
+    fn handoff_message() -> Vec<Value> {
+        vec![
+            serde_json::json!({ "text": "we shipped it ", "is_final": true, "speaker": "1", "start_ms": 40_000, "end_ms": 41_200 }),
+            serde_json::json!({ "text": "on Tuesday ", "is_final": false, "speaker": "1", "start_ms": 41_200, "end_ms": 42_100 }),
+            serde_json::json!({ "text": "did it ", "is_final": false, "speaker": "2", "start_ms": 42_400, "end_ms": 43_000 }),
+            serde_json::json!({ "text": "break anything", "is_final": false, "start_ms": 43_000, "end_ms": 43_800 }),
+        ]
+    }
+
+    #[test]
+    fn provisional_tokens_are_cut_into_one_run_per_speaker() {
+        let spans = provisional_speaker_spans(&handoff_message());
+        assert_eq!(
+            spans,
+            vec![
+                ProvisionalSpan {
+                    speaker: Some("1".into()),
+                    text: "on Tuesday ".into(),
+                    start_ms: Some(41_200),
+                    end_ms: Some(42_100),
+                },
+                ProvisionalSpan {
+                    speaker: Some("2".into()),
+                    // The unlabelled token stays with the run in flight rather
+                    // than opening a third span.
+                    text: "did it break anything".into(),
+                    start_ms: Some(42_400),
+                    end_ms: Some(43_800),
+                },
+            ],
+            "finalized text never enters a provisional span, and a speaker change starts a new one"
+        );
+    }
+
+    #[test]
+    fn live_caption_carries_only_the_speaker_still_talking() {
+        let seg = SegmentAccum {
+            text: "we shipped it ".into(),
+            start_ms: Some(40_000),
+            end_ms: Some(41_200),
+            speaker: Some("1".into()),
+            language: Some("en".into()),
+            ..Default::default()
+        };
+        let caption = partial_caption(&seg, &provisional_speaker_spans(&handoff_message()))
+            .expect("a hypothesis with text always produces a caption");
+        assert_eq!(
+            caption,
+            PartialCaption {
+                text: "did it break anything".into(),
+                start_ms: 42_400,
+                end_ms: 43_800,
+                speaker: Some("2".into()),
+            },
+            "speaker 1's words must not ride into speaker 2's caption, and the span handed to \
+             local_speaker_at must cover only the words in flight"
+        );
+    }
+
+    #[test]
+    fn live_caption_still_leads_with_confirmed_text_while_one_person_talks() {
+        let seg = SegmentAccum {
+            text: "we shipped it ".into(),
+            start_ms: Some(40_000),
+            end_ms: Some(41_200),
+            speaker: Some("1".into()),
+            language: Some("en".into()),
+            ..Default::default()
+        };
+        let single_speaker = vec![
+            serde_json::json!({ "text": "on Tuesday ", "is_final": false, "speaker": "1", "start_ms": 41_200, "end_ms": 42_100 }),
+            serde_json::json!({ "text": "after lunch", "is_final": false, "start_ms": 42_100, "end_ms": 42_900 }),
+        ];
+        assert_eq!(
+            partial_caption(&seg, &provisional_speaker_spans(&single_speaker)),
+            Some(PartialCaption {
+                text: "we shipped it on Tuesday after lunch".into(),
+                start_ms: 40_000,
+                end_ms: 42_900,
+                speaker: Some("1".into()),
+            }),
+            "splitting on a handoff must not shorten the ordinary single-speaker caption"
+        );
+        assert_eq!(
+            partial_caption(&SegmentAccum::default(), &[]),
+            None,
+            "an empty hypothesis emits nothing"
         );
     }
 

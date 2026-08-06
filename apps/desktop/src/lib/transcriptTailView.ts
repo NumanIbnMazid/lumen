@@ -140,7 +140,35 @@ export function coalesceTrailingProvisionalTurn(
       continue;
     }
 
-    if (previousIsNear && nextIsNear && previous?.speakerId === next?.speakerId && next) {
+    // The engine asserting *a* voice it cannot name is not the same as the
+    // engine having no opinion, and only the second may be healed from a
+    // neighbour.
+    //
+    // A row with a speaker id belongs to a distinct acoustic cluster: the
+    // engine has said "this is a different voice from the one I just named".
+    // Relabelling it to the surrounding speaker overrules that with adjacency,
+    // and adjacency is not evidence of identity. The shape is ordinary — A
+    // talks, B says "yeah", A continues — so it is a backchannel or a short
+    // objection, and both sides being the same person is precisely when the old
+    // rule fired. Verified before this guard:
+    // `[A "Do you want"] [B "yeah"] [A "to take that one"]` rendered as one row
+    // reading "Ada: Do you want yeah to take that one". It also erased B's voice
+    // tag, which is the designed way to tell unnamed people apart (LUM-0134),
+    // because the tag is resolved from the row's speaker id.
+    //
+    // An id-less row has no competing claim, so folding it invents nothing;
+    // that is LUM-0205 and it stays. On the fresh AMI capture all 21
+    // unattributed rows are id-less and still fold — this guard costs the fold
+    // nothing there and stops it putting a name on somebody else's words.
+    const runIsUnclaimed = run.every((row) => row.speakerId === null);
+
+    if (
+      runIsUnclaimed &&
+      previousIsNear &&
+      nextIsNear &&
+      previous?.speakerId === next?.speakerId &&
+      next
+    ) {
       // Whether to merge or relabel turns on one thing: did the row above
       // finish a sentence?
       //

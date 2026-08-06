@@ -1096,6 +1096,16 @@ export function LiveTranscript({
         isLive={isLiveCaptionMode}
         hasEvidence={sentenceCount > 0 || livePartialSegment != null}
         rowCount={sentenceCount}
+        // The partial counts here because `hasEvidence` already accepts it. A
+        // vendor that finalises in long pause-to-pause windows — Soniox holds
+        // ~6.5 s, ElevenLabs longer — can leave the committed characters
+        // unchanged across a whole milestone gap while words are visibly
+        // arriving, which is the same false "transcription has stalled" in a
+        // narrower window.
+        charCount={
+          visibleFinalSentences.reduce((total, sentence) => total + sentence.text.length, 0) +
+          (livePartialSegment?.text.length ?? 0)
+        }
       />
 
       {!compactChrome || isFollowingLiveRecording || sentenceCount > 0 ? (

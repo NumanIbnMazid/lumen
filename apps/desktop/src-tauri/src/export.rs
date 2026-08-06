@@ -33,7 +33,7 @@ pub fn export_transcript(
         .get_transcript_segments(&meeting_id)
         .map_err(|e| e.to_string())?;
 
-    let speaker_map = build_speaker_map(&db, &segments);
+    let speaker_map = build_speaker_map(&db, &meeting_id)?;
 
     let content = match format.as_str() {
         "txt" => format_transcript_txt(&segments, &speaker_map),
@@ -102,19 +102,18 @@ fn format_transcript_txt(
     speaker_map: &HashMap<String, String>,
 ) -> String {
     let mut out = String::new();
-    let mut last_speaker = String::new();
+    let mut open_speaker: Option<String> = None;
     for seg in segments {
         if seg.text.trim().is_empty() {
             continue;
         }
-        let speaker = speaker_label(&seg.speaker_id, speaker_map);
-        if speaker != last_speaker {
+        if let Some(speaker) = turn_heading(&seg.speaker_id, speaker_map, open_speaker.as_deref()) {
             if !out.is_empty() {
                 out.push('\n');
             }
             out.push_str(&speaker);
             out.push_str(":\n");
-            last_speaker = speaker;
+            open_speaker = Some(speaker);
         }
         out.push_str(seg.text.trim());
         out.push('\n');
@@ -158,20 +157,19 @@ fn format_transcript_md(
         .unwrap_or_else(|| "Meeting Transcript".to_string());
 
     let mut out = format!("# {title}\n\n");
-    let mut last_speaker = String::new();
+    let mut open_speaker: Option<String> = None;
 
     for seg in segments {
         if seg.text.trim().is_empty() {
             continue;
         }
-        let speaker = speaker_label(&seg.speaker_id, speaker_map);
         let start_s = seg.start_ms / 1000;
         let mm = start_s / 60;
         let ss = start_s % 60;
 
-        if speaker != last_speaker {
+        if let Some(speaker) = turn_heading(&seg.speaker_id, speaker_map, open_speaker.as_deref()) {
             out.push_str(&format!("\n**{speaker}** `[{mm:02}:{ss:02}]`\n\n"));
-            last_speaker = speaker;
+            open_speaker = Some(speaker);
         }
         out.push_str(seg.text.trim());
         out.push('\n');
@@ -309,27 +307,43 @@ fn format_summary_txt(summary: &SummaryRow, title: &str) -> String {
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn build_speaker_map(db: &DbHandle, segments: &[TranscriptSegmentRow]) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    for seg in segments {
-        if let Some(ref sid) = seg.speaker_id {
-            map.entry(sid.clone()).or_insert_with(|| {
-                db.get_speaker(sid)
-                    .ok()
-                    .flatten()
-                    .map(|sp| {
-                        sp.name
-                            .as_ref()
-                            .map(|n| n.trim())
-                            .filter(|n| !n.is_empty())
-                            .map(|n| n.to_string())
-                            .unwrap_or(sp.label)
-                    })
-                    .unwrap_or_else(|| "Speaker".to_string())
-            });
-        }
-    }
-    map
+/// Names for the people the reader actually saw, keyed by speaker id.
+///
+/// Same rule as `recap_safe_speaker_labels` (post_meeting.rs) and
+/// `assistant_speaker_labels` (session_chat_ai.rs): an acoustic cluster id
+/// never becomes a person's name. The export used to resolve each segment with
+/// `get_speaker` and fall back to `sp.label`, which is the raw engine token —
+/// `format!("A{}", …)` for local clusters, `S1`/`S2` for vendor forks — so a
+/// file sent to a colleague named people `A3:` and `S7:` while the page it was
+/// exported from said "Speaker 1" and "Speaker 2".
+///
+/// The ordinals come from position in the terminal-visible list, which
+/// `get_speakers` already sorts by first-seen, so they match
+/// `speakerCaptionName` over `stableSpeakerOrder` (speakerDisplay.ts) name for
+/// name. Named people occupy positions there too — numbering only the
+/// anonymous ones is the separate off-by-one this must not repeat.
+///
+/// Provisional clusters are absent by construction: they are hidden from the
+/// speaker rail, the voice count, the recap and the Assistant, and the export
+/// was the one surface still giving them a heading of their own.
+fn build_speaker_map(db: &DbHandle, meeting_id: &str) -> Result<HashMap<String, String>, String> {
+    let visible = db
+        .get_terminal_visible_speakers(meeting_id)
+        .map_err(|e| e.to_string())?;
+    Ok(visible
+        .into_iter()
+        .enumerate()
+        .map(|(position, sp)| {
+            let display = sp
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| format!("Speaker {}", position + 1));
+            (sp.id, display)
+        })
+        .collect())
 }
 
 fn speaker_label(speaker_id: &Option<String>, map: &HashMap<String, String>) -> String {
@@ -338,6 +352,47 @@ fn speaker_label(speaker_id: &Option<String>, map: &HashMap<String, String>) -> 
         .and_then(|id| map.get(id))
         .cloned()
         .unwrap_or_else(|| "Speaker".to_string())
+}
+
+/// The heading this segment opens, or `None` when it belongs under the one
+/// already open.
+///
+/// Mirrors `opensNewTurn` (transcriptTurns.ts): a segment nobody has attributed
+/// yet is attribution lagging, not a new person — on this engine that is the
+/// first second or two of every turn (LUM-0205). The txt and md formatters open
+/// a block whenever the label changes, so without this an ordinary meeting
+/// exported a nameless `Speaker:` block into the middle of somebody's turn.
+///
+/// The distinction that matters is between **no id** and **an id the app hides**,
+/// and folding them together is a different bug wearing this one's clothes. A
+/// row carrying a provisional cluster is a voice the engine positively says is
+/// *not* the one currently open, and provisional is the weak-cluster bucket —
+/// exactly the short backchannel fragments. Appending those to the open block
+/// puts B's "yeah" inside A's paragraph, unmarked, which is precisely what
+/// `coalesceTrailingProvisionalTurn` was changed to stop doing on screen
+/// (`runIsUnclaimed`, transcriptTailView.ts). It would also split this file
+/// against itself: `speaker_label` is unchanged, so .srt and .json emit a
+/// separate cue for that row while .txt and .md would attribute the words to
+/// the person before it — four formats, two answers to who spoke.
+///
+/// So: `None` continues the open turn, and an unhidden id opens its own block
+/// under the generic heading, matching both `speaker_label` and the "Unknown
+/// speaker" row the reader saw.
+fn turn_heading(
+    speaker_id: &Option<String>,
+    map: &HashMap<String, String>,
+    open: Option<&str>,
+) -> Option<String> {
+    match speaker_id.as_deref() {
+        Some(id) => match map.get(id) {
+            Some(name) if open != Some(name.as_str()) => Some(name.clone()),
+            Some(_) => None,
+            None => (open != Some("Speaker")).then(|| "Speaker".to_string()),
+        },
+        // Nothing is open yet, so the words need some heading; the generic
+        // fallback is the honest one.
+        None => open.is_none().then(|| "Speaker".to_string()),
+    }
 }
 
 fn ms_to_srt_timestamp(ms: i64) -> String {
@@ -431,6 +486,96 @@ mod tests {
         ];
         let out = format_transcript_txt(&segs, &speakers());
         assert_eq!(out, "Alice:\none\ntwo\n\nBob:\nthree\n");
+    }
+
+    /// A meeting shaped like an ordinary one: a named person, an anonymous
+    /// cluster the app numbers, a provisional cluster it hides everywhere, and
+    /// the unattributed row that opens a turn while attribution catches up.
+    fn db_with_mixed_speakers() -> (DbHandle, String) {
+        let db = DbHandle::open_in_memory().unwrap();
+        let mid = "m-export-speakers".to_string();
+        db.insert_meeting(&mid).unwrap();
+        // Written as a document so `created_at` is explicit: the ordinals below
+        // are positions in the first-seen order, and `insert_speaker` stamps
+        // `now_ms()`, which ties within a test and then breaks by uuid.
+        let doc: crate::db::TranscriptJson = serde_json::from_value(serde_json::json!({
+            "schema": 3,
+            "speakers": [
+                { "id": "spk-named", "label": "S1", "name": "Alice",
+                  "match_source": "manual", "created_at": 10, "updated_at": 10 },
+                { "id": "spk-anon", "label": "A3",
+                  "match_source": "local_acoustic", "created_at": 20, "updated_at": 20 },
+                { "id": "spk-prov", "label": "A5",
+                  "match_source": "provisional", "created_at": 30, "updated_at": 30 },
+            ],
+            "segments": [
+                { "id": "seg-a", "start_ms": 0, "end_ms": 1_000,
+                  "text": "morning all", "speaker_id": "spk-named" },
+                { "id": "seg-b", "start_ms": 1_000, "end_ms": 2_000, "text": "and then" },
+                { "id": "seg-c", "start_ms": 2_000, "end_ms": 3_000,
+                  "text": "morning", "speaker_id": "spk-anon" },
+                { "id": "seg-d", "start_ms": 3_000, "end_ms": 4_000,
+                  "text": "mm hm", "speaker_id": "spk-prov" },
+                { "id": "seg-e", "start_ms": 4_000, "end_ms": 5_000,
+                  "text": "shall we start", "speaker_id": "spk-anon" },
+            ],
+            "metadata": { "source": "live_only" }
+        }))
+        .unwrap();
+        db.apply_transcript_document_with_rebuild(&mid, &doc)
+            .unwrap();
+        (db, mid)
+    }
+
+    #[test]
+    fn an_unnamed_speaker_exports_as_speaker_n_not_as_its_engine_cluster_id() {
+        let (db, mid) = db_with_mixed_speakers();
+        let map = build_speaker_map(&db, &mid).unwrap();
+        assert_eq!(map.get("spk-named").map(String::as_str), Some("Alice"));
+        // Second position in the visible list, so the same number the page the
+        // export button sits on renders — never the cluster id `A3`.
+        assert_eq!(map.get("spk-anon").map(String::as_str), Some("Speaker 2"));
+        assert!(
+            !map.contains_key("spk-prov"),
+            "a provisional cluster is not a person the reader was ever shown"
+        );
+    }
+
+    #[test]
+    fn txt_export_reproduces_the_blocks_the_reader_saw_on_screen() {
+        let (db, mid) = db_with_mixed_speakers();
+        let segments = db.get_transcript_segments(&mid).unwrap();
+        let map = build_speaker_map(&db, &mid).unwrap();
+        // The unattributed row ("and then") continues Alice's turn, because
+        // nobody has claimed it and attribution lagging is not a new person.
+        // The provisional row ("mm hm") does NOT continue Speaker 2's: the
+        // engine has positively said that is a different voice, and provisional
+        // is the weak-cluster bucket, so it is exactly the short backchannel a
+        // colleague must not read as part of somebody else's paragraph. It gets
+        // its own generic block, which is what the reader saw as an "Unknown
+        // speaker" row and what .srt and .json already emit for it.
+        assert_eq!(
+            format_transcript_txt(&segments, &map),
+            "Alice:\nmorning all\nand then\n\nSpeaker 2:\nmorning\n\n\
+             Speaker:\nmm hm\n\nSpeaker 2:\nshall we start\n"
+        );
+    }
+
+    #[test]
+    fn md_export_gives_no_heading_to_an_unattributed_row_and_its_own_to_a_provisional_one() {
+        let (db, mid) = db_with_mixed_speakers();
+        let segments = db.get_transcript_segments(&mid).unwrap();
+        let map = build_speaker_map(&db, &mid).unwrap();
+        let out = format_transcript_md(&segments, &map, &db, &mid);
+        let (heading, body) = out.split_once("\n\n").expect("title line");
+        assert!(heading.starts_with("# "), "{heading}");
+        assert_eq!(
+            body,
+            "\n**Alice** `[00:00]`\n\nmorning all\nand then\n\n\
+             **Speaker 2** `[00:02]`\n\nmorning\n\n\
+             **Speaker** `[00:03]`\n\nmm hm\n\n\
+             **Speaker 2** `[00:04]`\n\nshall we start\n"
+        );
     }
 
     #[test]

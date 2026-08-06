@@ -95,10 +95,22 @@ function profile(opts: {
     chatModel: opts.chatModel ?? 'gemini-2.5-flash-lite',
     maxSpeakers: opts.maxSpeakers,
     speakerThreshold: 0.82,
-    // The labelled native 15-reader Soniox replay merged two adjacent readers
-    // at 0.50. Raising to 0.55 restored 15/15 without oversplitting the
-    // independent 20-reader Speechmatics capture (also 20/20).
-    acousticMatchThreshold: 0.55,
+    // 0.55 → 0.40, 2026-08-07 (LUM-0209). 0.55 was below the accuracy floor on
+    // both fixtures — LibriSpeech-20 F1 0.929 against a 0.93 floor, AMI 0.864
+    // against 0.90 — and split four real participants into nine clusters. 0.40
+    // is the only value in the sweep clearing both floors (0.944 and 0.905).
+    //
+    // The earlier reasoning here was that a labelled 15-reader Soniox replay
+    // merged two adjacent readers at 0.50, so 0.55 was safer. That measurement
+    // could see merging, because two readers becoming one is loud, but not
+    // over-splitting, because an over-split cluster is never promoted and was
+    // assumed invisible. It is not invisible: it renders as an "Unknown
+    // speaker" row, which is what users have been reporting (LUM-0206).
+    //
+    // This is the fallback for a plan that sets nothing. It stays tunable per
+    // plan and per user from the dashboard, which is the right place for a
+    // deployment whose audio is cleaner than a meeting.
+    acousticMatchThreshold: 0.4,
     // The 20-reader A/B retained more people at this 4 s advance than at 2 s,
     // while retaining the overlap needed for speaker-boundary evidence.
     localContextAdvanceMs: 4_000,

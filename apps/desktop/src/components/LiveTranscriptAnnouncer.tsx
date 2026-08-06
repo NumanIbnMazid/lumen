@@ -12,6 +12,18 @@ export interface LiveTranscriptAnnouncerProps {
   hasEvidence: boolean;
   /** Rendered rows (speaker turns), not raw vendor segments. */
   rowCount: number;
+  /**
+   * Characters of transcript on screen, and the only progress signal that
+   * survives a long turn.
+   *
+   * A turn ends when somebody else starts (LUM-0207), so one person presenting
+   * for fifteen minutes is one row that grows. Counting rows, the announcer
+   * concluded transcription had stalled and said so four times to a blind user
+   * while the speaker was still talking. Include the in-flight partial: a
+   * vendor that finalises in long pause-to-pause windows can leave the
+   * committed total still across a whole milestone gap.
+   */
+  charCount: number;
 }
 
 /**
@@ -56,6 +68,7 @@ export const LiveTranscriptAnnouncer = memo(function LiveTranscriptAnnouncer({
   isLive,
   hasEvidence,
   rowCount,
+  charCount,
 }: LiveTranscriptAnnouncerProps) {
   const nodeRef = useRef<HTMLOutputElement>(null);
   const stateRef = useRef<LiveAnnouncerState>(INITIAL_LIVE_ANNOUNCER_STATE);
@@ -71,7 +84,7 @@ export const LiveTranscriptAnnouncer = memo(function LiveTranscriptAnnouncer({
 
   useEffect(() => {
     const { message, state } = nextLiveTranscriptAnnouncement(
-      { isLive, hasEvidence, rowCount, nowMs: Date.now() },
+      { isLive, hasEvidence, rowCount, charCount, nowMs: Date.now() },
       stateRef.current
     );
     stateRef.current = state;
