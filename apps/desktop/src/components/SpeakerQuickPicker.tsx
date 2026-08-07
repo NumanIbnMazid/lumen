@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { Speaker } from '../hooks/useSpeakers.js';
+import { useStickySpeakerNumbering } from '../hooks/useStickySpeakerNumbering.js';
 import type { VoiceLibraryProfile } from '../hooks/useVoiceLibrary.js';
 import {
   type SpeakerAssignTarget,
@@ -12,7 +13,7 @@ import {
 import {
   speakerChipLabel,
   speakerIsUnidentified,
-  stableSpeakerOrder,
+  speakerNumberingOrder,
 } from '../lib/speakerDisplay.js';
 import { speakerColor } from '../lib/transcript.js';
 
@@ -222,7 +223,11 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
     panel.style.left = `${left}px`;
   }, [anchorRect]);
 
-  const speakerOrder = useMemo(() => stableSpeakerOrder(speakers), [speakers]);
+  // Sticky: the picker names and colours the same people the rows do.
+  const speakerOrder = useStickySpeakerNumbering(
+    meetingId,
+    useMemo(() => speakerNumberingOrder(speakers), [speakers])
+  );
   const excludeSpeakerId = scope === 'cluster' ? props.fromSpeakerId : props.currentSpeakerId;
 
   const { meetingOptions, libraryOptions } = useMemo(() => {

@@ -71,6 +71,17 @@ function loadMeeting(vendor: string): CapturedRow[][] | null {
  * regenerated on a whim, so the label assertion skips for them and says so,
  * rather than passing on the weaker question and reading as proof.
  */
+function loadSpeakerFrames(vendor: string): Speaker[][] | null {
+  const path = resolve(CAPTURE_DIR, `${vendor}-meeting-speaker-frames.json`);
+  if (!existsSync(path)) return null;
+  try {
+    const frames = JSON.parse(readFileSync(path, 'utf8')) as Speaker[][];
+    return Array.isArray(frames) && frames.length > 0 ? frames : null;
+  } catch {
+    return null;
+  }
+}
+
 function loadSpeakers(vendor: string): Speaker[] | null {
   const path = resolve(CAPTURE_DIR, `${vendor}-meeting-speakers.json`);
   if (!existsSync(path)) return null;
@@ -97,6 +108,7 @@ const toSegment = (row: CapturedRow): TranscriptSegment => ({
 for (const vendor of ['speechmatics', 'soniox', 'elevenlabs']) {
   const frames = loadMeeting(vendor);
   const speakers = loadSpeakers(vendor);
+  const speakerFrames = loadSpeakerFrames(vendor);
 
   describe.skipIf(!frames)(`${vendor}, a real meeting replayed through the caption path`, () => {
     const captured = () => frames as CapturedRow[][];
@@ -156,6 +168,92 @@ for (const vendor of ['speechmatics', 'soniox', 'elevenlabs']) {
         .filter((row) => row.label === UNKNOWN_SPEAKER_LABEL);
 
       expect(unknown, 'rows that render as Unknown speaker').toEqual([]);
+    });
+
+    /**
+     * The question asked the way a reader lives it: not "was it right at the
+     * end?" but "was it ever wrong while I was watching?"
+     *
+     * Both tests above read `captured()[captured().length - 1]` — the final
+     * frame. That is the end of the meeting, and it is not what anybody
+     * experiences. The owner's live Soniox session showed three rows reading
+     * "Unknown speaker" at 1:43, mid-monologue, on a capture whose last frame
+     * scored clean. A gate that only looks at the end cannot see that, and this
+     * run has now made the same class of mistake four times: a fixture that
+     * could not show a speaker change, a threshold nobody runs, a capture that
+     * discarded promotion state, and a gate that only reads the last frame.
+     *
+     * A row being Unknown for a moment is honest — a voice needs about a second
+     * before anything can be said about it. Staying Unknown is the defect. So
+     * this bounds the dwell: no single row may render "Unknown speaker" across
+     * more frames than the promotion gate needs, resolved against the roster as
+     * it stood AT each frame rather than with end-of-meeting knowledge.
+     */
+    // `.fails` is the honest state: this is the acceptance criterion, running,
+    // against a defect that is not fixed. Measured on the 2026-08-07 Soniox
+    // capture, the worst row reads "Unknown speaker" for 38 frames — about 9.1
+    // seconds — which is what the owner watched happen live. Fix the promotion
+    // path and this starts passing, which turns `.fails` red and forces its
+    // removal.
+    it.skipIf(!speakerFrames).fails('does not leave a row reading "Unknown speaker"', () => {
+      const rosters = speakerFrames as Speaker[][];
+      const frames = captured();
+      // Frames are polled at a fixed cadence, so a frame count is a duration.
+      // Five seconds is what the durability gate needs to promote a cluster
+      // (MIN_CONFIRMED_LOCAL_SPEECH_MS), and it is already generous as a thing
+      // to read: five seconds of somebody's words under "Unknown speaker" is
+      // the complaint, not the tolerance.
+      //
+      // The first version of this budget was ten seconds, chosen loosely, and
+      // the measured worst case is 9.1s — so it passed while the defect it
+      // exists to catch was sitting inside it. A threshold set where the
+      // current behaviour happens to land is not a standard.
+      const MAX_UNKNOWN_FRAMES = Math.ceil((5_000 / 120_000) * frames.length);
+
+      // Keyed on `sentence.id` — the first segment's id, stable while a row
+      // grows. Keying on the text was the first attempt and made this test
+      // vacuous: a live row's text lengthens every frame, so the dwell clock
+      // restarted continually and nothing could ever exceed the budget. It
+      // passed, which is exactly how a test that cannot fail announces itself.
+      const unknownSince = new Map<string, number>();
+      let worstFrames = 0;
+      let worstText = '';
+      const stuck: string[] = [];
+      for (const [index, frame] of frames.entries()) {
+        const roster = rosters[Math.min(index, rosters.length - 1)] ?? [];
+        const nameMap = buildSpeakerNameMap(roster);
+        const order = stableSpeakerOrder(roster);
+        const seen = new Set<string>();
+        for (const sentence of render(frame)) {
+          seen.add(sentence.id);
+          const label = speakerCaptionName(sentence.speakerId, nameMap, order);
+          if (label !== UNKNOWN_SPEAKER_LABEL) {
+            unknownSince.delete(sentence.id);
+            continue;
+          }
+          const since = unknownSince.get(sentence.id) ?? index;
+          unknownSince.set(sentence.id, since);
+          const dwell = index - since;
+          if (dwell > worstFrames) {
+            worstFrames = dwell;
+            worstText = sentence.text.slice(0, 60);
+          }
+          if (dwell > MAX_UNKNOWN_FRAMES && !stuck.includes(sentence.id)) {
+            stuck.push(`${sentence.text.slice(0, 48)} (${dwell} frames)`);
+          }
+        }
+        for (const key of [...unknownSince.keys()]) {
+          if (!seen.has(key)) unknownSince.delete(key);
+        }
+      }
+
+      const perFrameMs = 120_000 / Math.max(1, frames.length);
+      console.info(
+        `[${vendor}] longest a row read "Unknown speaker": ${worstFrames} frames ` +
+          `(~${Math.round((worstFrames * perFrameMs) / 100) / 10}s) — "${worstText}"`
+      );
+
+      expect(stuck.slice(0, 5), 'rows that stayed "Unknown speaker"').toEqual([]);
     });
 
     it('never moves a settled row to another line as the meeting runs', () => {

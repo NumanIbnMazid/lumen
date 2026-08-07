@@ -1069,7 +1069,15 @@ fn run_row_sequence_leg(
     // Each frame is the whole row list as the UI would poll it.
     let frames: Arc<std::sync::Mutex<Vec<Vec<crate::db::TranscriptSegmentRow>>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
+    // The roster AS IT WAS at each frame, not just at the end. Resolving a
+    // caption label needs to know which clusters were promoted *then*: with only
+    // the final roster, every frame gets labelled with end-of-meeting knowledge,
+    // so a row that read "Unknown speaker" for ninety seconds scores clean. That
+    // is the gap the owner's Soniox session found and this capture could not.
+    let speaker_frames: Arc<std::sync::Mutex<Vec<Vec<crate::db::SpeakerRow>>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
     let capture = Arc::clone(&frames);
+    let capture_speakers = Arc::clone(&speaker_frames);
     let buffer_for_capture = Arc::clone(live_buffer);
     let started = Instant::now();
     feed_realtime_observed(ring, pcm, move |_elapsed| {
@@ -1077,6 +1085,10 @@ fn run_row_sequence_leg(
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .push(buffer_for_capture.snapshot_segments());
+        capture_speakers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(buffer_for_capture.snapshot_speakers_for_ui());
     });
     handle.stop_and_join();
     let session_elapsed = started.elapsed();
@@ -1363,10 +1375,17 @@ fn speechmatics_meeting_attribution_of_turn_openings() {
 
     let frames: Arc<std::sync::Mutex<Vec<Vec<crate::db::TranscriptSegmentRow>>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
+    let speaker_frames: Arc<std::sync::Mutex<Vec<Vec<crate::db::SpeakerRow>>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
     let capture = Arc::clone(&frames);
+    let capture_speakers = Arc::clone(&speaker_frames);
     let buffer_for_capture = Arc::clone(&live_buffer);
     let started = Instant::now();
     feed_realtime_observed(&ring, &pcm, move |_| {
+        capture_speakers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(buffer_for_capture.snapshot_speakers_for_ui());
         capture
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -1414,7 +1433,14 @@ fn speechmatics_meeting_attribution_of_turn_openings() {
         final_rows.len() > 1,
         "the meeting produced no transcript to measure"
     );
-    write_meeting_capture("speechmatics", &frames, &live_buffer);
+    write_meeting_capture(
+        "speechmatics",
+        &frames,
+        &speaker_frames
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()),
+        &live_buffer,
+    );
 }
 
 /// Capture for the frontend replay: the rows a reader saw, and the speaker list
@@ -1436,6 +1462,7 @@ fn speechmatics_meeting_attribution_of_turn_openings() {
 fn write_meeting_capture(
     vendor: &str,
     frames: &[Vec<crate::db::TranscriptSegmentRow>],
+    speaker_frames: &[Vec<crate::db::SpeakerRow>],
     live_buffer: &Arc<LiveTranscriptBuffer>,
 ) {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
@@ -1447,6 +1474,21 @@ fn write_meeting_capture(
     if std::fs::write(&path, serde_json::to_string(frames).unwrap_or_default()).is_ok() {
         println!(
             "[live {vendor} meeting] capture written to {}",
+            path.display()
+        );
+    }
+
+    // Per-frame roster: what a reader could have been told at each moment.
+    let path = dir.join(format!("{vendor}-meeting-speaker-frames.json"));
+    if std::fs::write(
+        &path,
+        serde_json::to_string(speaker_frames).unwrap_or_default(),
+    )
+    .is_ok()
+    {
+        println!(
+            "[live {vendor} meeting] {} speaker frame(s) written to {}",
+            speaker_frames.len(),
             path.display()
         );
     }
@@ -1477,7 +1519,17 @@ fn meeting_capture_after_start(
 ) {
     let frames: Arc<std::sync::Mutex<Vec<Vec<crate::db::TranscriptSegmentRow>>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
+    // The roster AS IT WAS at each frame, not just at the end. Resolving a
+    // caption label needs to know which clusters were promoted *then*: with only
+    // the final roster, every frame gets labelled with end-of-meeting knowledge,
+    // so a row that read "Unknown speaker" for ninety seconds scores clean. That
+    // is the gap the owner's live Soniox session found and this capture could
+    // not — the gate was measuring the end of a meeting, not the experience of
+    // sitting through one.
+    let speaker_frames: Arc<std::sync::Mutex<Vec<Vec<crate::db::SpeakerRow>>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
     let capture = Arc::clone(&frames);
+    let capture_speakers = Arc::clone(&speaker_frames);
     let buffer_for_capture = Arc::clone(live_buffer);
     let started = Instant::now();
     feed_realtime_observed(ring, pcm, move |_| {
@@ -1485,6 +1537,10 @@ fn meeting_capture_after_start(
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .push(buffer_for_capture.snapshot_segments());
+        capture_speakers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(buffer_for_capture.snapshot_speakers_for_ui());
     });
     handle.stop_and_join();
     let session_elapsed = started.elapsed();
@@ -1521,7 +1577,14 @@ fn meeting_capture_after_start(
         "{vendor} produced no meeting transcript to measure"
     );
 
-    write_meeting_capture(vendor, &frames, live_buffer);
+    write_meeting_capture(
+        vendor,
+        &frames,
+        &speaker_frames
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()),
+        live_buffer,
+    );
 }
 
 /// LUM-0206 on Soniox. The owner asked for all three vendors and only

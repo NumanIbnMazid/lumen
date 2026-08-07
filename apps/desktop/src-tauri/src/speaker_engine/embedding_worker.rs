@@ -817,21 +817,45 @@ fn worker_loop(
                         });
                         if let Some((_, id)) = already {
                             let id = id.clone();
-                            // Reuse the identity, but only let the cluster LEARN
-                            // from audio that is really this speaker's. A padded
-                            // window is partly the neighbours' voices, and the
-                            // whole "Unknown speaker" repair is the reused id and
-                            // its span — the fold contributes nothing to it and
-                            // would trade one mislabelled row for a permanently
-                            // dragged centroid (LUM-0192).
-                            let sound =
-                                buf.attach_embedding_to_cluster(&id, &embedding, !turn.is_padded());
-                            // `false` means the embedding was unusable or the
-                            // cluster was merged away on another thread since the
-                            // group decided. Either way there is nothing to
-                            // attribute, and recording a span anyway would point
-                            // the timeline at a dead or unearned identity.
-                            sound.then_some(id)
+                            // The group's verdict is a PRIOR, never an override.
+                            //
+                            // Ask this turn's own audio first: `attribute_turn_to_
+                            // known_voice` matches an existing voice and can never
+                            // originate one. If it recognises somebody, that is
+                            // acoustic evidence about THIS audio and it wins —
+                            // including when it names a different person from the
+                            // group. pyannote resolves up to three speakers per
+                            // window and is not always right about which run is
+                            // whose; forcing every member onto the group's answer
+                            // made a wrong grouping outrank a correct recognition,
+                            // and speakers the engine used to identify correctly
+                            // stopped being identified at all (owner report,
+                            // 2026-08-07, Soniox).
+                            //
+                            // Only when this turn's audio says nothing — the short
+                            // or padded fragment the grouping exists for — does the
+                            // group answer for it. Then reuse the identity but let
+                            // the cluster learn only from audio that is really this
+                            // speaker's: a padded window is partly the neighbours'
+                            // voices, and folding it would trade one mislabelled
+                            // row for a permanently dragged centroid (LUM-0192).
+                            match buf.attribute_turn_to_known_voice(&embedding) {
+                                Some(recognised) => Some(recognised),
+                                None => {
+                                    // `false` means the embedding was unusable or
+                                    // the cluster was merged away on another thread
+                                    // since the group decided. Either way there is
+                                    // nothing to attribute, and recording a span
+                                    // anyway would point the timeline at a dead or
+                                    // unearned identity.
+                                    buf.attach_embedding_to_cluster(
+                                        &id,
+                                        &embedding,
+                                        !turn.is_padded(),
+                                    )
+                                    .then_some(id)
+                                }
+                            }
                         } else {
                             // A padded window is partly the neighbours' voices, so it
                             // may recognise someone but must not declare a new person
