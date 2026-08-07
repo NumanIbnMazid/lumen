@@ -19,8 +19,15 @@ import { coalesceTrailingProvisionalTurn } from './transcriptTailView.js';
  * evidence about a vendor.
  *
  * `transcription::live_vendor_session::<vendor>_row_sequence_never_rewrites_a_committed_row`
- * records the row list every ~250 ms of a real paid session and writes it to
- * `.qa-fixtures/live-sequence/<vendor>-rows.json`. This replays that sequence
+ * records the row list every **240 ms** of a real paid session and writes it to
+ * `.qa-fixtures/live-sequence/<vendor>-rows.json`. Exactly 240: the writer pushes
+ * the mixer's 20 ms chunks and snapshots on every twelfth
+ * (`live_vendor_session.rs:317`, `:321`). Its own doc comment rounds that to
+ * "every ~250 ms" (`:1298`), and reading the rounding as the cadence understates
+ * every duration derived from a frame count by 4 %. This suite asserts on row
+ * membership and never converts frames to milliseconds, so nothing here depends
+ * on it — `meetingCaptionQuality.test.ts` does, and it carries the constant and a
+ * guard that the capture matches it. This replays that sequence
  * through the grouping path the live surfaces actually use and asks the only
  * question that matters: did any words move between lines?
  *
@@ -79,10 +86,20 @@ const toSegment = (row: CapturedRow): TranscriptSegment => ({
   speaker_update_reason: row.speaker_update_reason,
 });
 
-/** The rows a reader sees: grouped, then coalesced exactly as the layer does. */
+/** The rows a reader sees: grouped, then coalesced as closely as this capture allows. */
 function rendered(cache: GroupingCache) {
-  // Every unresolved speaker is "provisional" — the same predicate the layer
-  // uses, reduced to what a capture can know.
+  // **Not the production predicate, and the difference is not cosmetic.** Both
+  // live surfaces fold with `isProvisionalRowSpeaker`, which resolves the row's
+  // *label* and so also folds a row whose cluster the engine never promoted
+  // (`LiveTranscript.tsx:366`, `LiveTranscriptPartialLayer.tsx:139`). The id
+  // test below is strictly narrower.
+  //
+  // It stays because there is nothing here to resolve a label against: the
+  // capture writer for `<vendor>-rows.json` records rows only, and no
+  // `<vendor>-speakers.json` sits beside it. `meetingCaptionQuality.test.ts`
+  // uses the production predicate because the meeting captures do carry a
+  // roster. Recorded rather than silently accepted, because "the same predicate
+  // the layer uses" is what the previous comment claimed and it was not true.
   return coalesceTrailingProvisionalTurn(cache.sentences, (speakerId) => speakerId == null);
 }
 
@@ -97,10 +114,15 @@ export function describeVendorReflow(vendor: string): void {
     it("never moves a settled row's words to another line", () => {
       const captured = frames as CapturedRow[][];
       let cache = EMPTY_GROUPING_CACHE;
-      let previous: string[] = [];
+      let previous: { id: string; text: string }[] = [];
       const migrations: string[] = [];
       let speakerChanges = 0;
       let lastSpeakers = new Map<string, string | null>();
+      // What the trailing-row exemption below cannot see, counted so its cost is
+      // a number this file prints rather than a footnote somebody has to find.
+      let hiddenTruncations = 0;
+      let hiddenChars = 0;
+      let hiddenInTrailingRow = 0;
 
       for (const [index, frame] of captured.entries()) {
         for (const row of frame) {
@@ -111,21 +133,46 @@ export function describeVendorReflow(vendor: string): void {
         lastSpeakers = new Map(frame.map((row) => [row.id, row.speaker_id]));
 
         cache = regroupIncrementally(cache, frame.map(toSegment));
-        const now = rendered(cache).map((sentence) => sentence.text);
+        const now = rendered(cache).map((sentence) => ({ id: sentence.id, text: sentence.text }));
 
         // Everything but the last row has settled; the last is still in flight.
+        //
+        // The exemption is kept, and it is why this test can report zero on a
+        // capture that does contain a defect. The question here is row
+        // *membership* — did words a reader finished reading move to a different
+        // line — and comparing by position is the right question for that. Row
+        // *text* stability is a different question, keyed on `sentence.id` with
+        // no exemption, and `captionRowStability.test.ts` owns it. Measured on
+        // the committed `speechmatics-rows.json`: this loop reports 0
+        // migrations while 3 truncations removing 114 characters happen, all
+        // three in the previous frame's trailing row — the row it skips.
         const settled = Math.max(0, Math.min(previous.length, now.length) - 1);
         for (let row = 0; row < settled; row++) {
-          if (previous[row] !== now[row]) {
+          if (previous[row]?.text !== now[row]?.text) {
             migrations.push(
-              `frame ${index}, row ${row}: "${(previous[row] ?? '').slice(0, 50)}" -> "${(now[row] ?? '').slice(0, 50)}"`
+              `frame ${index}, row ${row}: "${(previous[row]?.text ?? '').slice(0, 50)}" -> "${(now[row]?.text ?? '').slice(0, 50)}"`
             );
           }
         }
         if (now.length < previous.length) {
           migrations.push(`frame ${index}: rows shrank ${previous.length} -> ${now.length}`);
         }
+
+        const byId = new Map(now.map((sentence) => [sentence.id, sentence.text]));
+        for (const [row, before] of previous.entries()) {
+          const after = byId.get(before.id);
+          if (after === undefined || after.startsWith(before.text)) continue;
+          hiddenTruncations++;
+          hiddenChars += Math.max(0, before.text.length - after.length);
+          if (row === previous.length - 1) hiddenInTrailingRow++;
+        }
         previous = now;
+      }
+
+      if (hiddenTruncations > 0) {
+        console.info(
+          `[${vendor}] this test's trailing-row exemption hides ${hiddenTruncations} row truncations removing ${hiddenChars} characters a reader had already read (${hiddenInTrailingRow} of them in the previous frame's trailing row) — asserted in captionRowStability.test.ts, not here`
+        );
       }
 
       // The capture has to contain the event that causes the defect, or a clean

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { UNKNOWN_SPEAKER_LABEL, isUnknownSpeakerLabel } from '../lib/speakerDisplay.js';
+import { isUnknownSpeakerLabel, speakerIdentityGapLabel } from '../lib/speakerDisplay.js';
 import {
   type Speaker,
   buildSpeakerNameMap,
@@ -140,14 +140,26 @@ describe('buildSpeakerNameMap (the label policy `useSpeakers` actually applies)'
       mk('p1', { match: 'provisional' }),
       mk('p2', { match: 'PROVISIONAL' }),
     ]);
-    expect(map.get('p1')).toBe(UNKNOWN_SPEAKER_LABEL);
-    expect(map.get('p2')).toBe(UNKNOWN_SPEAKER_LABEL);
+    // The `unpromoted` entry, not `unattributed`. These assertions read
+    // `UNKNOWN_SPEAKER_LABEL` until 2026-08-08 and passed for the wrong reason:
+    // that constant is the label for "no voice at all", and a provisional
+    // cluster is a voice the engine has heard and cannot vouch for. Both entries
+    // hold the same words today, so this is not a behaviour change — it is the
+    // assertion naming the entry this code path is supposed to use, so it keeps
+    // testing the right thing if the copy ever diverges.
+    expect(map.get('p1')).toBe(speakerIdentityGapLabel('unpromoted'));
+    expect(map.get('p2')).toBe(speakerIdentityGapLabel('unpromoted'));
   });
 
-  it('keeps the sentinel EXACTLY equal to the constant the voice tag gates on', () => {
+  it('keeps the sentinel inside the set the voice tag gates on', () => {
     // `TranscriptSentenceRow` shows the LUM-0134 marker only when
-    // `isUnknownSpeakerLabel(speakerName)`. A drifting copy here would
-    // silently drop the marker from every unpromoted row.
+    // `isUnknownSpeakerLabel(speakerName)`. That predicate is now set membership
+    // over the identity-gap label table, so this passes for any words the
+    // `unpromoted` entry holds — which is the guarantee that matters: an
+    // unpromoted row keeps its voice tag through a copy change. Before the
+    // table, the predicate was equality with one constant and this test was the
+    // only thing standing between a copy edit and every unpromoted row losing
+    // the marker that distinguishes two live speakers.
     const value = buildSpeakerNameMap([mk('p', { match: 'provisional' })]).get('p') ?? '';
     expect(isUnknownSpeakerLabel(value)).toBe(true);
   });
@@ -156,6 +168,6 @@ describe('buildSpeakerNameMap (the label policy `useSpeakers` actually applies)'
     // A provisional cluster is not identity evidence; numbering it can split a
     // visible person or invent a participant.
     const map = buildSpeakerNameMap([mk('loud', { match: 'provisional', name: null })]);
-    expect(map.get('loud')).toBe(UNKNOWN_SPEAKER_LABEL);
+    expect(map.get('loud')).toBe(speakerIdentityGapLabel('unpromoted'));
   });
 });

@@ -56,9 +56,12 @@ export interface TurnBoundaryRow {
  * True when `speakerId` speaking from `startMs` opens a new row rather than
  * extending `current`.
  *
- * A new row starts when the speaker changes, when the same speaker resumes
- * after a real pause, or when a long paragraph has reached a natural
- * punctuation boundary.
+ * A new row starts when the speaker changes, and when the engine stops having
+ * an opinion about who is speaking. Neither a pause nor row length ends a turn.
+ *
+ * `speakerId` must already have been through {@link resolveTurnIdentities}. A
+ * raw `null` off a segment is not the same value as "nobody can claim this
+ * speech", and this rule cannot tell them apart on its own.
  */
 export function opensNewTurn(
   current: TurnBoundaryRow | null,
@@ -66,19 +69,42 @@ export function opensNewTurn(
   startMs: number
 ): boolean {
   if (!current) return true;
-  // An unattributed segment continues whatever turn is open. It is not evidence
-  // of a new speaker, only of attribution not having caught up — which on this
-  // engine is the first second or two of every turn. Treating it as a speaker
-  // change is what put live words under "Unknown speaker" and then moved them
-  // into the line above, reported four times (LUM-0205).
-  //
-  // Both halves of the caption path use this rule, so the live view and the
-  // committed transcript place the words identically and nothing moves. The
-  // cost, chosen deliberately: those words sit under the current speaker's name
-  // before anyone knows they are theirs, marked provisional rather than
-  // asserted. Movement now happens only when attribution resolves to a
-  // *different* speaker — once, at a boundary a reader can follow.
   if (speakerId !== null && current.speakerId !== speakerId) return true;
+  // "No acoustic opinion" is not "the same speaker continuing", so it does not
+  // join a row that already carries somebody's name.
+  //
+  // This reverses the rule that stood here, and the reversal was measured
+  // rather than argued. The old rule was: an unattributed final continues
+  // whatever turn is open, because a null id is attribution not having caught
+  // up — the first second or two of every turn on this engine — and treating it
+  // as a speaker change was what put live words under "Unknown speaker" and
+  // then moved them into the line above (LUM-0205, reported four times). The
+  // cost was stated and accepted at the time: those words sit under the current
+  // speaker's name before anyone knows they are theirs.
+  //
+  // That cost turned out to be the defect the owner reported, in three of its
+  // four faces. Scored against the AMI words layer, the words a null final
+  // carries are frequently *not* the open row's speaker's: B's "Yeah. The main"
+  // (finals at 15.00-15.40, 15.40-15.76, 15.76-16.00) rendered inside a row
+  // whose majority is D and wore D's id. Row-level counts on the three
+  // committed vendor captures: 7 / 2 / 3 rows mixing two people's finals
+  // (speechmatics / soniox / elevenlabs), and every one of the six
+  // ground-truth interjections the vendors did transcribe was absorbed — ASR
+  // recall 2/2, 2/2, 1/2 against row recall 0/2, 0/2, 0/1. Continuing the open
+  // row is how all of that happened.
+  //
+  // The break has to fire only at the edges of an unattributed run, never
+  // inside one: consecutive null finals still share a row, because null against
+  // null asserts nothing about anybody and splitting there would shatter a
+  // single unresolved stretch into a row per final. Hence the `current`
+  // speaker test rather than a bare `speakerId === null`.
+  //
+  // `speakerId` here is the *resolved* identity of the speech, not the raw field
+  // off the segment: callers run {@link resolveTurnIdentities} first, and it is
+  // what decides whether a hole in attribution counts as "no opinion" at all.
+  // Asking this rule with the raw null was measured and it is a defect of its
+  // own — see that function.
+  if (speakerId === null && current.speakerId !== null) return true;
   // Neither a pause nor length ends a turn any more. A turn is one person
   // talking, and it ends when somebody else starts.
   //
@@ -93,6 +119,258 @@ export function opensNewTurn(
   // about a vendor which commits once at the end, not about paragraph length.
   // Splitting somebody's turn was the wrong lever for it.
   return false;
+}
+
+/**
+ * Turn each segment's raw speaker field into the identity its words are judged
+ * by, filling a hole in attribution only when the finals around it agree.
+ *
+ * `speaker_id: null` does not mean "somebody else". It means the engine had no
+ * opinion about that span yet, and on this engine that is the first second or
+ * two of every turn plus a scatter of word-sized gaps inside one
+ * (`live_transcript_buffer.rs:1241` commits before the acoustic window has run).
+ * Two different questions get confused if the raw null is handed straight to
+ * {@link opensNewTurn}, and both have been shipped in this repository:
+ *
+ * - Treat the hole as a continuation of whatever row is open and you print the
+ *   previous speaker's name over words that are routinely somebody else's. On
+ *   the AMI slice, B's "Yeah. The main" (finals 15.00-15.76 s) rendered inside a
+ *   row whose majority is D and wore D's id; 7 / 2 / 3 rows on the three
+ *   committed captures held two people's finals, and every one of the six
+ *   ground-truth interjections the vendors transcribed was absorbed (LUM-0205).
+ * - Treat the hole as its own identity unconditionally and one person talking
+ *   shatters. Measured on the same captures: 13 / 12 / 8 rendered rows became
+ *   34 / 19 / 19, sixteen of speechmatics' twenty-one new rows carried the same
+ *   name as the row above them, and the splits landed mid-sentence
+ *   ("…basically on off volume" / "up and down channel one two"). That is
+ *   LUM-0207, which commit 486040ee had removed, arriving again as the side
+ *   effect of fixing the first bullet.
+ *
+ * The evidence that separates them is what the engine said on *both* sides of
+ * the hole:
+ *
+ * - **The same speaker on both sides** — the hole is bridged and keeps that
+ *   speaker. Read what that asserts precisely, because the sentence that stood
+ *   here asserted more: it said the hole sits inside one continuous stretch of
+ *   one person talking "with nothing else in between, so it is attribution lag".
+ *   That is false where it matters most, and the counter-example is the
+ *   interjection the owner reported. Measured in this tree: A's 96.27-98.96 s
+ *   turn lands in a hole the engine brackets with B on all three vendors
+ *   (speechmatics 96.40-98.00 s, soniox 96.30-97.92 s, elevenlabs
+ *   96.26-98.40 s; `before` and `after` both B), so this arm bridges it and A's
+ *   words are read under B's name. The row-truth gate prices exactly that: the
+ *   absorbing row is impure on every vendor with 6 of A's words inside it
+ *   (`92.3-103.4s majority=B minority=A:6` speechmatics, `92.4-103.2s` soniox,
+ *   `92.1-103.9s` elevenlabs). What the arm really says is *the engine named
+ *   nobody else near this hole* — and two people talking at once is the class it
+ *   cannot see, because the engine labelled the interrupted speaker on both
+ *   sides of the interruption.
+ *
+ *   Kept anyway, with that cost, because both alternatives were measured and
+ *   both are worse. Separating a hole that one speaker's own finals surround is
+ *   the rule that shatters that speaker's turn — the second bullet above, 13 /
+ *   12 / 8 rendered rows became 34 / 19 / 19. Giving it its own row under the
+ *   neighbour's name (the previous release's answer, applied after grouping)
+ *   produced three consecutive rows all reading "Speaker 2" around this very
+ *   interjection, which is not a reader telling two people apart. Separating it
+ *   honestly needs evidence this layer does not have: the engine's segmentation,
+ *   or the promotion gate. It is the same standard
+ *   `coalesceTrailingProvisionalTurn` already required of itself
+ *   (`previous.speakerId === next.speakerId`), moved to where the finals are.
+ * - **Different speakers on either side** — a seam. Adjacency alone does pick a
+ *   winner by coin toss, so the hole goes to the side the *size of the hole*
+ *   supports: a hole holding more than {@link SEAM_FRAGMENT_MAX_WORDS} words is
+ *   the following speaker's, and a hole of one or two words is the preceding
+ *   speaker's.
+ *
+ *   This arm used to claim nobody, and that was measured to be the worst of the
+ *   three available answers rather than the safe one. What it asserted: "the
+ *   honest answer is a row that claims nobody." Why it was chosen: at a genuine
+ *   handoff either neighbour is a guess, and a wrong name is worse than no name.
+ *   Why it is now wrong: on the three committed captures **all seven** rows this
+ *   arm left unnamed sit directly beside a row naming their own true speaker, so
+ *   "nobody" is not a cautious answer there — it is a fourth answer that is wrong
+ *   every time. Scored against the AMI word truth by the same metric
+ *   `meetingRowTruth.test.ts` uses (a row's truth is the majority truth speaker
+ *   over its finals; a cluster's is the majority over every final carrying it),
+ *   measured in this tree twice:
+ *
+ *   | answer for a seam hole | right | wrong |
+ *   | --- | --- | --- |
+ *   | take the preceding speaker | 3 of 7 | 4 of 7 |
+ *   | take the following speaker | 4 of 7 | 3 of 7 |
+ *   | claim nobody | **0 of 7** | **7 of 7** |
+ *   | this rule, on the hole's word count | **7 of 7** | 0 of 7 |
+ *
+ *   Why word count is the evidence, and how much of it is fitted. The seven holes
+ *   are four distinct moments in the meeting, each seen by one or two vendors:
+ *   the handoffs at 15 s and 31 s, where the hole is the *next* speaker's opening
+ *   words (4 rows), and the two tails at 109.8 s and 113.2 s, where the hole is
+ *   the last word or two of the turn already on screen (3 rows). Those are the
+ *   two producers of a hole this engine has, and the module docstring already
+ *   named them before anybody scored them: "the first second or two of every turn
+ *   plus a scatter of word-sized gaps inside one". So the rule asks which of the
+ *   two a hole looks like. Measured here, twice: the tail holes hold 1, 1 and 2
+ *   words; the onset holes hold 3, 4, 4 and 5. Any threshold at 3 words
+ *   separates all four moments.
+ *
+ *   Stated plainly because it matters to whoever changes this next: the threshold
+ *   is fitted to four measured moments, not derived. The same separation exists
+ *   in milliseconds — the tails run 600, 600 and 660 ms, the onsets 680, 1 000,
+ *   1 480 and 1 879 ms — and duration was rejected *because* of the margin: 20 ms
+ *   between the two groups against a whole word. A form of the test with an
+ *   independently justified constant was also measured and is worse: the engine's
+ *   1.2 s embedding minimum as the threshold scores 5 of 7, because it sends both
+ *   680 ms and 1 000 ms onsets the wrong way. Three other candidates were scored
+ *   and none reaches the prior: "the final before the hole did not end its
+ *   sentence" 4 of 7, "the hole's own text starts mid-sentence" 4 of 7, "the
+ *   longer adjacent run wins" 2 of 7. A fresh capture (plan E4) is the lane that
+ *   can widen four moments into enough of them to derive a threshold instead of
+ *   fitting one; until it exists, 3 words is the fitted value that beats every
+ *   alternative measured here.
+ *
+ *   What it costs, measured in this tree twice, so it is not sold as free. Naming
+ *   a seam hole moves its words out of the row a reader is already looking at,
+ *   which is the owner's first complaint. Row rewrites and characters taken off
+ *   rows already on screen, speechmatics / soniox / elevenlabs: HEAD 9 / 441,
+ *   0 / 0, 1 / 50; claiming nobody 10 / 506, 1 / 13, 1 / 50; this rule 9 / 498,
+ *   0 / 0, 1 / 50. Same event count as HEAD, at the same nine frames, and the
+ *   extra 57 characters are two of those nine events removing the whole hole
+ *   instead of part of it — because the whole hole is the other speaker's.
+ * - **Nothing named after it yet** — the live case, every hole's first moment.
+ *   It continues the open turn. Chosen against the alternative, and the
+ *   alternative was measured rather than argued.
+ *
+ *   The metric is stated because the number that stood here did not survive one:
+ *   it read "9 of the 10 unattributed runs on the speechmatics capture later
+ *   prove to belong to the speaker already in the row", and nine is not
+ *   obtainable under any reading anybody has been able to reconstruct. What is
+ *   measured here, in this tree, is structural and reproducible from the three
+ *   captures: take each vendor's settled final list, group consecutive finals
+ *   whose raw id is `null` into one run, and ask what this function resolves the
+ *   run to. Of **26 runs across the three captures, 22 keep the speaker already
+ *   in the row** — 18 bracketed on both sides, 1 with nothing named after, 3
+ *   seams the seam arm below reads as fragments — and **4 move to the speaker
+ *   named after them**. Per vendor: speechmatics 8 of 10, soniox 4 of 4,
+ *   elevenlabs 10 of 12.
+ *
+ *   So giving every hole its own row from its first frame would show a reader an
+ *   "Unknown speaker" row five times for every one whose words really do change
+ *   hands, and each of the five then has to either vanish as it merges away —
+ *   which is words moving up a line while somebody reads them (LUM-0202) — or
+ *   stay as a second row under the same name (LUM-0207). The cost of the choice
+ *   made instead is stated rather than hidden: for as long as nothing follows,
+ *   those words sit under the open speaker's name, and they move the moment a
+ *   different speaker is named after them and the hole is too big to be that
+ *   speaker's own tail. One correction beats five flashes.
+ * - **Nothing named before it** — the opening of the transcript, or a batch whose
+ *   caller had no earlier speaker to seed. There is no turn to continue, so it
+ *   stands alone with no name. This arm has no branch of its own — `before` is
+ *   simply still `null` — so it is correct by construction and no mutation of
+ *   this function can single it out.
+ *
+ * @param texts each segment's text, positionally aligned with `speakerIds`.
+ *
+ * Required rather than optional, and it is the seam arm that needs it: how many
+ * words a hole holds is the only evidence this layer has for which side of a
+ * handoff it belongs to. An optional parameter would have needed a default, and
+ * every default available is a measured-worse rule — an absent text reads as a
+ * nought-word hole, which is "take the preceding speaker", 3 of 7.
+ *
+ * @param speakerBefore the last speaker the engine named *before* `speakerIds`
+ * begins, for a caller that is resolving a window rather than the whole
+ * transcript.
+ *
+ * Without it a windowed caller silently gets the fourth bullet — "nothing named
+ * before it" — at its own first segment, however much history sits behind the
+ * window. That is not a hypothetical: `regroupIncrementally` rebuilds from a
+ * resume point, and measured against the real modules,
+ * `[spk-a "Alpha talk."][null "hole"][spk-a "more alpha."]` resolves to
+ * `spk-a, spk-a, spk-a` whole and to `null, spk-a` from `.slice(1)`, which is a
+ * different row boundary for the same meeting.
+ */
+export function resolveTurnIdentities(
+  speakerIds: readonly (string | null)[],
+  texts: readonly string[],
+  speakerBefore: string | null = null
+): (string | null)[] {
+  const resolved: (string | null)[] = new Array(speakerIds.length).fill(null);
+  let before: string | null = speakerBefore;
+  let index = 0;
+  while (index < speakerIds.length) {
+    const own = speakerIds[index] ?? null;
+    if (own !== null) {
+      resolved[index] = own;
+      before = own;
+      index++;
+      continue;
+    }
+    // One decision per unattributed *run*, not per segment. The previous shape
+    // walked the array backwards to build a next-named lookup and then decided
+    // each index on its own; every index inside one run reads the same `before`
+    // and the same next-named value, so the two are equivalent — and the run is
+    // the unit the word count has to be measured over.
+    let end = index;
+    while (end + 1 < speakerIds.length && (speakerIds[end + 1] ?? null) === null) end++;
+    let after: string | null = null;
+    for (let ahead = end + 1; ahead < speakerIds.length; ahead++) {
+      const named = speakerIds[ahead] ?? null;
+      if (named !== null) {
+        after = named;
+        break;
+      }
+    }
+    let identity: string | null;
+    if (after !== null && before !== null && after !== before) {
+      let words = 0;
+      for (let member = index; member <= end; member++) {
+        words += countSpokenWords(texts[member] ?? '');
+      }
+      identity = words <= SEAM_FRAGMENT_MAX_WORDS ? before : after;
+    } else {
+      // Not a seam: bridged, or nothing named after, both of which keep the
+      // speaker already in the row; or nothing named before, which has nobody to
+      // keep and no evidence to weigh.
+      identity = after === null || after === before ? before : null;
+    }
+    for (let member = index; member <= end; member++) resolved[member] = identity;
+    index = end + 1;
+  }
+  return resolved;
+}
+
+/**
+ * How many words a seam hole may hold and still be read as the tail of the turn
+ * already on screen rather than the opening of the next one.
+ *
+ * Two, because the three tail holes measured on the committed captures hold one,
+ * one and two words and the four onset holes hold three or more. Fitted to those
+ * four moments and not derived from anything — the paragraph on the seam arm in
+ * {@link resolveTurnIdentities} says how much confidence that is worth and which
+ * lane can replace it. Do not move it to make a number move.
+ */
+export const SEAM_FRAGMENT_MAX_WORDS = 2;
+
+/**
+ * Words in a stretch of transcript text.
+ *
+ * Tokens with no letter or digit do not count, because vendors emit bare
+ * punctuation as its own final routinely: the speechmatics capture's 113.24 s
+ * hole reads `". Right"`, which is two whitespace tokens and one word.
+ *
+ * On these three captures the filter changes no outcome — measured: it is the
+ * only hole of the seven that holds a punctuation-only token, and counting it
+ * would take that hole from one word to two, still inside
+ * {@link SEAM_FRAGMENT_MAX_WORDS}. It is here for the case that is not on these
+ * captures, a hole whose text is entirely punctuation, where a count of one would
+ * be a claim about speech that nobody made.
+ */
+export function countSpokenWords(text: string): number {
+  let words = 0;
+  for (const token of text.trim().split(/\s+/)) {
+    if (/[\p{L}\p{N}]/u.test(token)) words++;
+  }
+  return words;
 }
 
 /**

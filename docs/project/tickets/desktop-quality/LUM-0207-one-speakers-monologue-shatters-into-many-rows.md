@@ -1,11 +1,17 @@
 # LUM-0207 — One speaker's monologue shatters into many rows
 
-**Status:** In Review
+**Status:** In Progress
+<!-- Not In Review: both fixes below (4a8b320, f1dd186) are committed on this branch but not
+     merged into `main`. `git merge-base --is-ancestor 4a8b320 main` fails, so the guard's own
+     rule (a status of In Review/Done must name a commit reachable from the integration
+     branch) is not satisfied yet. Setting this ticket to In Review would be the exact defect
+     LUM-0147 exists to prevent. -->
+**Landed:** <not merged — committed as 4a8b320 and f1dd186 on `feat/phase1-app-hardening`; `main` is at 95b44b8 and is not a descendant>
 **Track:** desktop-quality
 **Priority:** P1
 **Owner:** Unassigned
 **Created:** 2026-08-05
-**Updated:** 2026-08-05
+**Updated:** 2026-08-07
 **Related:** LUM-0203 (lowered the character limit — made this worse), LUM-0191 (the rule itself)
 
 ## Problem
@@ -72,6 +78,9 @@ repeats**. They are currently the same decision, and they should not be.
 
 - 2026-08-05 — Filed from the owner's transcript. The lesson worth keeping: LUM-0203's fixture could
   not have shown this defect, and the number was tuned on it anyway.
+- 2026-08-07 — Status corrected from In Review to In Progress: both fixes are written, tested, and
+  committed on this branch, but neither has been merged into `main`, so they are not yet
+  evidenced as landed.
 
 ## 2026-08-05 — first half landed; second half needs a different approach
 

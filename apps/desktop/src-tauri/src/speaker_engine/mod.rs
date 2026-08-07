@@ -803,6 +803,19 @@ impl SpeakerEngine {
     /// Measured, it recovered nobody on that fixture and cost two unattributed
     /// rows and a phantom hypothesis on the balanced one. The brief speaker is
     /// lost further downstream, not here.
+    ///
+    /// **It does not teach either, and that is the whole point of the split.**
+    /// [`Self::attach_embedding_to_cluster`] argues at length that a padded
+    /// window must never be folded into a centroid, because at
+    /// `embedding_count = 1` the next fold lands at weight one half and drags the
+    /// voice half-way to a stranger for the rest of the meeting. This function
+    /// used to fold on every match and so contradicted that argument for exactly
+    /// the same evidence: `attribute_turn_to_known_voice` is only ever called
+    /// with a window the segmenter had to widen past the real speech. Recognising
+    /// is safe because a wrong match costs one row; folding is not, because a
+    /// wrong fold costs every later row. A caller that does have unpadded audio
+    /// and wants the cluster to learn from it says so through
+    /// `attach_embedding_to_cluster`'s explicit `teach`.
     pub fn attribute_turn_to_known_voice(&self, embedding: &[f32]) -> Option<String> {
         self.assign_turn_acoustically_inner(embedding, true)
     }
@@ -880,10 +893,15 @@ impl SpeakerEngine {
         true
     }
 
+    /// `padded_window` is the one fact both asymmetries hang off: the embedder
+    /// saw audio that reaches past the run's own speech, so part of the vector is
+    /// somebody else. Such evidence may match (a wrong match costs one row) but
+    /// may neither originate a cluster nor teach one (either costs every later
+    /// row).
     fn assign_turn_acoustically_inner(
         &self,
         embedding: &[f32],
-        require_distinct_to_originate: bool,
+        padded_window: bool,
     ) -> Option<String> {
         if !is_usable_embedding(embedding) {
             return None;
@@ -909,7 +927,13 @@ impl SpeakerEngine {
 
         if let Some((cos, id)) = best.clone() {
             if cos >= self.match_threshold {
-                if let Some(c) = st.clusters.get_mut(&id) {
+                // A padded window recognises but never teaches — see
+                // `attribute_turn_to_known_voice`. The guard sits on the whole
+                // block, not just the averaging arm: the arm under it *replaces*
+                // the centroid outright (no centroid yet, or one of another
+                // width), which is a bigger claim on the cluster than folding is,
+                // not a smaller one.
+                if let Some(c) = st.clusters.get_mut(&id).filter(|_| !padded_window) {
                     match c.embedding.as_mut() {
                         Some(centroid) if centroid.len() == incoming.len() => {
                             let n = c.embedding_count as f32;
@@ -947,7 +971,7 @@ impl SpeakerEngine {
         // fake. A brief participant clears this easily: they say four short
         // things, not one.
         let nearest = best.as_ref().map(|(cosine, _)| *cosine).unwrap_or(-1.0);
-        if require_distinct_to_originate {
+        if padded_window {
             let distinct = nearest < gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT;
             let corroborated = distinct && st.corroborate_pending_voice(&incoming);
             if !distinct || !corroborated {

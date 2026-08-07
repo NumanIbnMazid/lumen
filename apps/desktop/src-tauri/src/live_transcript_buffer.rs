@@ -963,17 +963,61 @@ impl LiveTranscriptBuffer {
     /// FIFO grid work, so it is the newest entry and wins the tie — the freshest
     /// acoustic evidence for the final turn, which is the point of scheduling
     /// it. That is one context per session, at a known position, not a race.
+    ///
+    /// **A run that only sweeps across a brief row is not evidence about that
+    /// row (LUM-0193).** Overlap used to be compared against other overlaps and
+    /// never against the row's own length, so the widest single-speaker run
+    /// always won a row it merely contained. That is the interjection case
+    /// exactly: the segmenter merges short alternations into one run, measured
+    /// here rather than assumed — `scripts/der-shortturn-benchmark.sh 2.0 10`
+    /// turns ten alternating 2 s turns into **3** pipeline runs on this tree
+    /// (DER 52.24 %, B³-F1 0.714 at the shipped 0.40). The interior of a long
+    /// run is therefore the one place a second voice is known to hide, and
+    /// max-overlap answered it with the loudest possible confidence.
+    ///
+    /// So a row shorter than [`MIN_EMBED_TURN_MS`] — too short for the
+    /// segmenter to have decided anything about on its own — refuses a run that
+    /// carries a further full embeddable turn of its own speech on *both* sides
+    /// of it: that run's identity was decided by speech the row does not
+    /// contain. The honest answer is `None`, a visibly unknown row a reader can
+    /// correct, instead of a name put in somebody's mouth.
+    ///
+    /// Deliberately narrow in three ways, because this feeds the live commit
+    /// path (`push_final_segment`) and unattributed time counts as a miss:
+    /// - it only ever removes a candidate, so it can neither invent nor rename
+    ///   a speaker;
+    /// - a run reaching or crossing either end of the row still wins it, so a
+    ///   brief row continuing a turn from that turn's own edge is untouched;
+    /// - a narrower run that actually matches the row now beats the wide one,
+    ///   which is a repair and not a refusal.
+    ///
+    /// Tried and rejected: refusing on containment alone, with no length
+    /// comparison. `local_speaker_timeline_attributes_by_max_overlap` pins an
+    /// 800 ms row 100 ms inside a 1 s run and a 3 s row 1 s inside a 5 s run —
+    /// both contained, both right — so containment on its own throws away
+    /// answers that were correct. `observations` still counts the sweeping run:
+    /// it is the rewrite hysteresis that
+    /// `attribute_segments_to_local_speakers_in_range` reads, and shrinking it
+    /// would let one late window churn a row that had already settled.
     fn local_speaker_evidence<'a>(
         timeline: impl Iterator<Item = &'a LocalSpeakerSegment>,
         start_ms: i64,
         end_ms: i64,
     ) -> Option<(String, usize)> {
+        let row_ms = end_ms.saturating_sub(start_ms);
+        let too_brief_to_decide_itself = row_ms > 0 && row_ms < MIN_EMBED_TURN_MS;
         let mut best: Option<(i64, &str)> = None;
         let mut observations: HashMap<&str, usize> = HashMap::new();
         for seg in timeline {
             let overlap = (end_ms.min(seg.end_ms) - start_ms.max(seg.start_ms)).max(0);
             if overlap > 0 {
                 *observations.entry(seg.cluster_id.as_str()).or_default() += 1;
+                let sweeps_across = too_brief_to_decide_itself
+                    && start_ms.saturating_sub(seg.start_ms) >= MIN_EMBED_TURN_MS
+                    && seg.end_ms.saturating_sub(end_ms) >= MIN_EMBED_TURN_MS;
+                if sweeps_across {
+                    continue;
+                }
                 if best.as_ref().is_none_or(|(amount, _)| overlap >= *amount) {
                     best = Some((overlap, seg.cluster_id.as_str()));
                 }
@@ -2741,6 +2785,118 @@ mod tests {
         g.record_local_speaker_segment(100, 100, "cX".into());
         g.record_local_speaker_segment(0, 100, "".into());
         assert_eq!(g.local_speaker_at(0, 200), None);
+    }
+
+    /// The interior-row refusal, and its negative twin in the same test so the
+    /// fix cannot quietly become a blanket refusal.
+    ///
+    /// A 6 s single-speaker run is not one live context — the audio clock cuts
+    /// contexts at `local_context_advance_ms` (4 s by default) — it is what the
+    /// segmenter produces when it merges an alternation, which is why a brief
+    /// row deep inside one is the interjection shape rather than attribution
+    /// lag. Before this, `local_speaker_evidence` handed that row to X on raw
+    /// overlap alone; X is the only cluster the timeline mentions, so the answer
+    /// carried no doubt at all.
+    #[test]
+    fn brief_interior_row_refuses_a_run_that_only_sweeps_across_it() {
+        let b = LiveTranscriptBuffer::new("m-interior-refusal".into());
+        b.record_local_speaker_segment(0, 6_000, "cX".into());
+
+        // (a) 400 ms strictly interior, with a full embeddable turn of cX's own
+        // speech on either side of it: no answer.
+        assert_eq!(b.local_speaker_at(2_800, 3_200), None);
+
+        // (b) NEGATIVE TWIN — the same 400 ms row continuing cX's run from the
+        // run's own trailing edge is still cX. The run stops where the row does,
+        // so nothing about cX was decided after these words.
+        assert_eq!(b.local_speaker_at(5_600, 6_000).as_deref(), Some("cX"));
+        // …and the same at the leading edge, and across it.
+        assert_eq!(b.local_speaker_at(0, 400).as_deref(), Some("cX"));
+        assert_eq!(b.local_speaker_at(5_800, 6_200).as_deref(), Some("cX"));
+
+        // (c) A row long enough for the segmenter to have judged on its own is
+        // untouched however deeply it sits inside the run. The refusal is about
+        // rows too brief to have contributed to the run's identity, not about
+        // being contained.
+        assert_eq!(b.local_speaker_at(2_000, 4_000).as_deref(), Some("cX"));
+
+        // (d) The repair, not just the refusal: a narrower run that actually
+        // matches the brief row now wins it, and it wins BY the refusal rather
+        // than on overlap.
+        //
+        // Measured from this function in an isolated worktree, printed per
+        // candidate, twice at each state: against the 400 ms row, cX's 0..6_000
+        // run overlaps 400 ms and 2_900..3_300 overlaps 300 ms. So cX used to win
+        // outright on strictly greater overlap — `Some(("cX", 1))` with the
+        // timeline in either iteration order — and the `overlap >= *amount`
+        // recency tie-break was never engaged at all. The comment that stood here
+        // said "3_000..3_400 covers 400 ms of the row against cX's 400 ms, and
+        // before this change the tie went to whichever entry was recorded last":
+        // the interval, the 400 and the mechanism were all wrong, and none of the
+        // three was observable from this test, because part (a) panics under the
+        // only mutation anyone had applied. The narrower run wins here because cX
+        // sweeps across the row and is removed, leaving 300 ms as the best
+        // remaining overlap.
+        b.record_local_speaker_segment(2_900, 3_300, "cInterjector".into());
+        assert_eq!(
+            b.local_speaker_at(2_800, 3_200).as_deref(),
+            Some("cInterjector")
+        );
+
+        // (e) The observation count is unchanged on purpose: it is rewrite
+        // hysteresis, and the sweeping run is still a window that saw this time
+        // range. cX and cInterjector each contribute one.
+        let timeline = [
+            LocalSpeakerSegment {
+                start_ms: 0,
+                end_ms: 6_000,
+                cluster_id: "cX".into(),
+            },
+            LocalSpeakerSegment {
+                start_ms: 2_900,
+                end_ms: 3_300,
+                cluster_id: "cInterjector".into(),
+            },
+        ];
+        assert_eq!(
+            LiveTranscriptBuffer::local_speaker_evidence(timeline.iter(), 2_800, 3_200),
+            Some(("cInterjector".to_string(), 1))
+        );
+    }
+
+    /// The exact boundary of the refusal above, pinned so nobody reads it as
+    /// more than it is: it changes the LIVE answer only. Stop-time repair asks a
+    /// different question through `unambiguous_local_speaker_at` — every
+    /// overlapping observation must agree AND cover at least half the row — and
+    /// that question is still answered `cX` here.
+    ///
+    /// Deliberately not changed with it. The comment above
+    /// `acoustically_contradicted` records what happened when the max-overlap
+    /// lookup was used for the stop-time decision: it vetoed inheritances that
+    /// were right and "lost on both fixtures". So the saved transcript keeps the
+    /// attribution it had (LUM-0134: an unresolved word gets no later correction
+    /// event once the acoustic window has passed it), and only the live row is
+    /// honest about not knowing yet. Anyone extending this refusal to stop time
+    /// owes the two fixtures that argument lost on.
+    #[test]
+    fn the_live_refusal_does_not_change_what_stop_time_repair_concludes() {
+        let b = LiveTranscriptBuffer::new("m-interior-stop-time".into());
+        b.set_local_first(true);
+        b.record_local_speaker_segment(0, 6_000, "cX".into());
+
+        let (row, _) = b.push_final_segment(2_800, 3_200, "brief".into(), None, None, None);
+        assert!(
+            row.speaker_id.is_none(),
+            "the live commit path refuses a run that only sweeps across the row"
+        );
+
+        assert_eq!(b.finalize_adjacent_unattributed_fragments(), 1);
+        let stored = b.snapshot_segments();
+        assert_eq!(stored[0].speaker_id.as_deref(), Some("cX"));
+        assert_eq!(
+            stored[0].speaker_update_reason.as_deref(),
+            Some("finalize_local_timeline")
+        );
     }
 
     #[test]

@@ -9,26 +9,34 @@ import {
 import { LIVE_TURN_MAX_CHARS } from './transcriptTurns.js';
 
 /**
- * LUM-0191, the last known reflow case — the live panes do not render the raw
- * finals. They render `coalesceTrailingProvisionalTurn`'s output, which folds a
- * short unattributed hole and the turn after it into the row above. Grouping
- * runs on the raw finals and never sees that fold, so the two paths were
- * judging the turn boundary against two different rows: a merged row long
- * enough to trip {@link LIVE_TURN_MAX_CHARS}, and the short raw final it will
- * actually be appended to.
+ * LUM-0191, the reflow case that came from the *composition* of two correct
+ * functions — and the composition no longer exists.
  *
- * The defect only exists in the composition — each function is correct on its
- * own. This file pins the composition at the library layer. It does **not**
- * prove the wiring: `LiveTranscript` folds provisional runs before handing the
- * list to `LiveTranscriptPartialLayer`, and an earlier version of this fix was
- * inert on that pane for exactly that reason, with these tests green. The pane
- * passes `commitBoundarySentences` to close that; a component test is what
- * would guard it, and there is not one yet.
+ * ## What this file used to pin, and why it changed
  *
- * The commit oracle here is `appendSegmentsToSentences`. Production groups with
- * `regroupIncrementally` → `groupIntoSentencesWithSpans` with established
- * breaks, which only ever *adds* breaks at indices that already opened a row —
- * so it agrees on this scenario, but it is not the same function.
+ * The live panes did not render the raw finals. They rendered
+ * `coalesceTrailingProvisionalTurn`'s output, which merged a short unattributed
+ * hole and the turn after it into the row above. Grouping ran on the raw finals
+ * and never saw that merge, so the two paths judged the turn boundary against two
+ * different rows: a merged row long enough to trip {@link LIVE_TURN_MAX_CHARS},
+ * and the short raw final the words would actually be appended to. Three tests
+ * here asserted that merge as a precondition — `expect(merged).toHaveLength(1)`,
+ * `expect(display[0]?.endMs).toBe(9_000)` — and the `commitBoundary` parameter
+ * exists to make the two agree.
+ *
+ * Those preconditions were right about the code at the time and they are now
+ * false, deliberately. `coalesceTrailingProvisionalTurn` returns its input: the
+ * decision it used to make at display time moved into `resolveTurnIdentities`,
+ * which makes it on the vendor finals before any row is drawn, so a hole one
+ * speaker's own talk surrounds never becomes a separate row and there is nothing
+ * to merge afterwards. Read that function's comment for the measurements.
+ *
+ * So the tests are inverted rather than deleted: the display list handed to the
+ * tail *is* the finals, which is the property that removes this whole class of
+ * defect. What survives with real force is the second half — the stale-echo
+ * guard must read the boundary a caller hands it and not the row on screen —
+ * because `commitBoundary` is still a parameter any caller may pass, and a caller
+ * that passes a row with a different `endMs` must not lose live speech.
  */
 
 const isProvisional = (speakerId: string | null) => speakerId == null;
@@ -45,9 +53,9 @@ function sentence(
   };
 }
 
-/** Unfinished opening of a turn: no terminal punctuation, so coalescing merges. */
+/** Unfinished opening of a turn: no terminal punctuation, so coalescing used to merge. */
 const OPENING = 'a '.repeat(75).trim();
-/** The turn that lands after the hole. Short on its own — this is the point. */
+/** The turn that lands after the hole. Short on its own — this was the point. */
 const AFTER_HOLE = `${'b '.repeat(40).trim()}.`;
 
 const RAW_FINALS: Sentence[] = [
@@ -84,11 +92,20 @@ function displayRows(finals: Sentence[]): Sentence[] {
 }
 
 describe('live tail vs commit path across the provisional coalesce (LUM-0191)', () => {
-  it('sets up a merged row that is over the split limit while its raw final is under it', () => {
-    const merged = displayRows(RAW_FINALS);
-    expect(merged).toHaveLength(1);
-    expect(merged[0]?.text.length).toBeGreaterThanOrEqual(LIVE_TURN_MAX_CHARS);
-    expect(merged[0]?.isComplete).toBe(true);
+  it('hands the tail the same rows the commit path will judge, with nothing merged', () => {
+    // The inversion. This used to be
+    // `expect(merged).toHaveLength(1)` plus
+    // `expect(merged[0]?.text.length).toBeGreaterThanOrEqual(LIVE_TURN_MAX_CHARS)`,
+    // establishing the over-long merged row the defect needed. Both are now
+    // wrong because nothing merges, which is what removes the defect rather than
+    // guarding against it.
+    const display = displayRows(RAW_FINALS);
+    expect(display, 'the display fold moved words between rows again').toBe(RAW_FINALS);
+    expect(display).toHaveLength(3);
+    expect(
+      display[1]?.speakerId,
+      'the hole was given a neighbour’s name at display time'
+    ).toBeNull();
     expect(AFTER_HOLE.length).toBeLessThan(LIVE_TURN_MAX_CHARS);
   });
 
@@ -109,64 +126,95 @@ describe('live tail vs commit path across the provisional coalesce (LUM-0191)', 
     expect(liveRowIndex).toBe(committedRowIndex);
   });
 
-  it('no longer splits the line without the boundary, because length cannot split', () => {
-    // This was the differential that made the defect visible: 1 here against 0
-    // with the boundary passed. Length no longer ends a turn at all (LUM-0207),
-    // so a merged row cannot trip it and both forms agree at 0. The defect this
-    // file pins is gone at its source rather than guarded against; the stale-echo
-    // half below still needs the boundary and still earns the mechanism.
+  it('reaches the last row with or without the boundary, now that nothing merges', () => {
+    // This was the differential that made the defect visible: 1 without the
+    // boundary against 0 with it. Then length stopped ending a turn (LUM-0207)
+    // and both forms agreed at 0. Now the fold no longer merges either, so the
+    // row on screen and the commit boundary are the same object.
+    //
+    // Which is why the assertion here had to change again. It read
+    //
+    //   expect(tailPrefixCount(display, withoutBoundary))
+    //     .toBe(tailPrefixCount(display, withBoundary));
+    //
+    // with a comment promising that "a future change that pulls them apart again
+    // shows up here". It cannot. Line 103 of this file already asserts
+    // `display === RAW_FINALS`, so `boundary` is the identical object to the row
+    // `resolveLiveTurnViewState` picks when `commitBoundary` is omitted — the
+    // function's own `commitBoundary ?? last` returns the same object on both
+    // calls, and the assertion is `f(x) === f(x)`. An equality between two
+    // readings of one value is not a differential; it is a tautology wearing one.
+    //
+    // Pinned to the concrete row instead, with the premise stated rather than
+    // relied on. The value is what a reader sees: three unmerged finals, and the
+    // in-flight words extend the last of them. A fold that merges again, or a
+    // tail lane that gives the partial its own row, moves this number.
     const display = displayRows(RAW_FINALS);
-    const tail = resolveLiveTurnViewState(display, IN_FLIGHT);
-    expect(tailPrefixCount(display, tail)).toBe(0);
+    const boundary = RAW_FINALS[RAW_FINALS.length - 1] as Sentence;
+    expect(
+      boundary,
+      'the premise this test rests on is gone: the boundary is no longer the row on screen'
+    ).toBe(display[display.length - 1]);
+
+    const withBoundary = resolveLiveTurnViewState(display, IN_FLIGHT, boundary);
+    const withoutBoundary = resolveLiveTurnViewState(display, IN_FLIGHT);
+    expect(tailPrefixCount(display, withBoundary), 'the in-flight words left the last row').toBe(2);
+    expect(tailPrefixCount(display, withoutBoundary), 'the in-flight words left the last row').toBe(
+      2
+    );
   });
 
-  it('judges the stale-echo guard against the boundary, not the merged endMs', () => {
-    // The merged row carries `max(previous.endMs, next.endMs)`, so out-of-order
-    // finals make it claim audio the committed turn never covered. Both guards
-    // that read `endMs` — crossed-in-transit and `appendedTailRow`'s echo test —
-    // must use the boundary, or a re-emission whose end falls between the two
-    // values escapes the echo guard and gets appended a second time.
-    const outOfOrder: Sentence[] = [
+  it('judges the stale-echo guard against the boundary it was handed', () => {
+    // The half that still earns its mechanism. `commitBoundary` is a parameter,
+    // so a caller can still hand in a row whose `endMs` is not the row on
+    // screen's — and both guards that read `endMs`, crossed-in-transit and
+    // `appendedTailRow`'s echo test, must use the one they were handed. If they
+    // read the on-screen row instead, a hypothesis whose end falls between the
+    // two values is thrown away as already-committed audio and the speaker's
+    // words never appear at all.
+    //
+    // The row with the inflated window used to be produced here by the fold
+    // itself (`max(previous.endMs, next.endMs)` over a merged run). It is
+    // constructed directly now, because that is the only way left to reach the
+    // guard, and constructing it keeps the guard tested rather than retired.
+    const onScreen: Sentence[] = [
       sentence({
-        id: 'turn-1',
-        text: OPENING,
+        id: 'merged',
+        text: `${OPENING} um ${AFTER_HOLE}`,
         speakerId: 'sp1',
         startMs: 1_000,
         endMs: 9_000,
-        isComplete: false,
-      }),
-      sentence({ id: 'hole', text: 'um', speakerId: null, startMs: 4_200, endMs: 4_600 }),
-      sentence({
-        id: 'turn-2',
-        text: AFTER_HOLE,
-        speakerId: 'sp1',
-        startMs: 4_800,
-        endMs: 6_000,
+        isComplete: true,
       }),
     ];
-    const display = displayRows(outOfOrder);
-    const boundary = outOfOrder[outOfOrder.length - 1] as Sentence;
-    expect(display).toHaveLength(1);
-    expect(display[0]?.endMs).toBe(9_000);
+    const boundary = sentence({
+      id: 'turn-2',
+      text: AFTER_HOLE,
+      speakerId: 'sp1',
+      startMs: 4_800,
+      endMs: 6_000,
+    });
+    expect(onScreen[0]?.endMs).toBe(9_000);
     expect(boundary.endMs).toBe(6_000);
 
     // A hypothesis ending at 7 s: past the committed turn, but inside the
-    // merged row's inflated window. Judged against the merged row it is thrown
-    // away as already-committed audio and the speaker's words never appear at
-    // all. Judged against the boundary it is live speech and renders.
+    // on-screen row's inflated window.
     const straddling = { ...IN_FLIGHT, start_ms: 6_100, end_ms: 7_000 };
 
-    // What production does, and the property that matters: judged against the
-    // boundary, live speech renders.
-    const withBoundary = resolveLiveTurnViewState(display, straddling, boundary);
+    const withBoundary = resolveLiveTurnViewState(onScreen, straddling, boundary);
     expect(withBoundary.kind).toBe('append');
     if (withBoundary.kind !== 'append') return;
-    expect(withBoundary.sentence.text).toContain(IN_FLIGHT.text);
+    expect(
+      withBoundary.sentence.text,
+      'live speech was discarded as an echo of audio the committed turn never covered'
+    ).toContain(IN_FLIGHT.text);
 
-    // The differential this test was built on has narrowed since LUM-0207:
-    // without the boundary the words are no longer discarded outright. Asserted
-    // rather than dropped, so a future change that widens it again is visible.
-    const withoutBoundary = resolveLiveTurnViewState(display, straddling);
+    // Without the boundary the on-screen row's window is what gets used, and the
+    // words are swallowed. The differential is asserted rather than described, so
+    // the parameter cannot be quietly dropped.
+    const withoutBoundary = resolveLiveTurnViewState(onScreen, straddling);
     expect(withoutBoundary.kind).toBe('append');
+    if (withoutBoundary.kind !== 'append') return;
+    expect(withoutBoundary.sentence.text).not.toContain(IN_FLIGHT.text);
   });
 });

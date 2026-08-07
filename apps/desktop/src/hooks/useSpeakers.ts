@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useEffect, useMemo, useState } from 'react';
-import { UNKNOWN_SPEAKER_LABEL } from '../lib/speakerDisplay.js';
+import { speakerIdentityGapLabel } from '../lib/speakerDisplay.js';
 
 export interface Speaker {
   id: string;
@@ -61,8 +61,8 @@ export function speakerRecognitionStatus(raw: string | null | undefined): Speake
 }
 
 /**
- * Speaker id → the name {@link speakerCaptionName} should print, or the shared
- * unknown sentinel for a cluster the backend has not promoted.
+ * Speaker id → the name {@link speakerCaptionName} should print, or the
+ * `unpromoted` identity-gap label for a cluster the backend has not promoted.
  *
  * Extracted from {@link useSpeakers} so the label policy can be exercised
  * without a React renderer. The LUM-0154 synthetic harness calls THIS function,
@@ -72,15 +72,22 @@ export function buildSpeakerNameMap(rawSpeakers: Speaker[]): Map<string, string>
   const map = new Map<string, string>();
   for (const s of rawSpeakers) {
     if (speakerIsProvisional(s)) {
-      // Shared constant, not a literal: `isUnknownSpeakerLabel` (LUM-0134)
-      // decides whether a row shows its voice tag by comparing against this
-      // exact string, so a drifting copy here would silently drop the tag.
+      // The `unpromoted` entry of the identity-gap table, not a literal and not
+      // the `unattributed` one: a provisional cluster is a voice the engine has
+      // heard and cannot yet vouch for, which is a different statement from
+      // "these words belong to no voice at all". Both entries hold the same
+      // words today (see `SpeakerIdentityGap`), so naming the right one is what
+      // keeps this row pointing at the right entry if they ever diverge.
+      //
+      // `isUnknownSpeakerLabel` (LUM-0134) decides whether a row shows its voice
+      // tag, and it is set membership over that same table — so a copy change
+      // here cannot silently drop the tag, which a drifting literal would.
       //
       // Provisional stays on the sentinel after the meeting ends (LUM-0154).
       // A cluster is acoustic evidence, not proof of a new person. Numbering it
       // would invent a participant and can split one real person across two
       // visible labels.
-      map.set(s.id, UNKNOWN_SPEAKER_LABEL);
+      map.set(s.id, speakerIdentityGapLabel('unpromoted'));
       continue;
     }
     const name = s.name?.trim();

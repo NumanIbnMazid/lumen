@@ -1,13 +1,18 @@
 # LUM-0204 — Room tone becomes a participant
 
-**Status:** In Review
+**Status:** In Progress
+<!-- Not In Review: the corroboration-ceiling fix below (bc34bee) is committed on this branch
+     but not merged into `main`. `git merge-base --is-ancestor bc34bee main` fails, so the
+     guard's own rule (a status of In Review/Done must name a commit reachable from the
+     integration branch) is not satisfied yet. Setting this ticket to In Review would be the
+     exact defect LUM-0147 exists to prevent. -->
+**Landed:** <not merged — committed as bc34bee on `feat/phase1-app-hardening`; `main` is at 95b44b8 and is not a descendant>
 **Track:** desktop-quality
 **Priority:** P1
 **Owner:** Unassigned
 **Created:** 2026-08-05
-**Updated:** 2026-08-05
+**Updated:** 2026-08-07
 **Issue:** #265
-**Landed:**
 **Related:** LUM-0193 (brief participant merged away — the corroboration rule this defect exploits
 was added there), LUM-0199 (unusable vectors; its probe found the *segmentation* path clean),
 LUM-0192 (short turns)
@@ -161,6 +166,9 @@ LUM-0193 failed for want of exactly that.
 - 2026-08-05 — Found by the near-silence vendor legs on their first run at a dither level that can
   actually reach the embedder. Not from a user report. Nine paid vendor sessions; six passed, the
   three near-silence legs failed for this reason and no other.
+- 2026-08-07 — Status corrected from In Review to In Progress: the fix is written, tested, and
+  committed on this branch, but it has not been merged into `main`, so it is not yet evidenced
+  as landed.
 
 ## 2026-08-05 — fixed, with the measurement that chose the fix
 

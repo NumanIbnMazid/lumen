@@ -1,0 +1,941 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+import type { Speaker } from '../hooks/useSpeakers.js';
+import { buildSpeakerNameMap } from '../hooks/useSpeakers.js';
+import type { TranscriptSegment } from '../hooks/useTranscript.js';
+import { EMPTY_GROUPING_CACHE, regroupIncrementally } from './incrementalGrouping.js';
+import {
+  isProvisionalRowSpeaker,
+  speakerCaptionName,
+  stableSpeakerOrder,
+} from './speakerDisplay.js';
+import type { Sentence } from './transcript.js';
+import { segmentsEqual } from './transcriptCursor.js';
+import { coalesceTrailingProvisionalTurn } from './transcriptTailView.js';
+
+/**
+ * D3 and D4, scored against the AMI manual words layer: does a rendered row hold
+ * one person's words, does it print that person's name, and does a short
+ * interjection get a row of its own?
+ *
+ * Nothing in this repository asked those questions. `meetingCaptionQuality.test.ts`
+ * loads no ground truth at all — it asks "is any row's speaker id null?" and "does
+ * any row read Unknown speaker?", both of which a row confidently carrying the
+ * wrong person's cluster passes. `scripts/speaker-harness.sh` scores the acoustic
+ * timeline as time spans, and DER never sees a row.
+ *
+ * ## The metric, and the one that was rejected
+ *
+ * Truth words are credited to a **vendor final** by word midpoint inside that
+ * final's own span, and the final's majority truth speaker is the one owning most
+ * of them. A row's speaker is then the majority over its member finals.
+ *
+ * The obvious alternative — credit a row with every truth word whose midpoint
+ * falls inside the *row's* span — was measured and thrown away. The AMI ES2004a
+ * 720–840 s window holds 21.0 s of genuinely concurrent truth turns, so scoring
+ * the ground-truth turns *themselves* under it gives 15 of 36 "contaminated" and
+ * 19.1 % of words "in the wrong row" — worse than any vendor. A gate on that
+ * metric is unsatisfiable by construction, and every reduction in it can be bought
+ * by shortening rows instead of attributing them correctly.
+ *
+ * ## No expected numbers are written down here
+ *
+ * Three honest implementations of the per-final metric disagreed on this exact
+ * fixture: 8/3/4 impure rows, then 8/0/2, then the 7/2/3 this file prints. A
+ * fourth measurement disagreed about the intra-final count too (3/10/8 finals
+ * here against 2/9/7 measured beside it). Each assertion therefore states the
+ * invariant and prints what it measured; the baseline is whatever the run
+ * reports, recorded outside the test. Pinning any of those numbers as an
+ * expected value would encode a scorer's rounding as a product contract.
+ *
+ * ## Why all three assertions, not just the first
+ *
+ * Forcing an unattributed final onto its own row makes the row pure while still
+ * stamping the previous speaker's id on it — `transcript.ts:215-217` sets
+ * `rowSpeakerId = continuesTurn ? openSpeakerId : speakerId` and `continuesTurn`
+ * is true whenever `speakerId === null`. Measured directly: breaking at the
+ * unattributed segment turns `[D "Long stretch by D. Yeah. The main"]` into
+ * `[D "Long stretch by D."] [D "Yeah. The main"]` — a pure row with the wrong
+ * name on it. A purity-only gate would go green on that change while the caption
+ * still prints somebody else's name, so the label assertion exists to stop it.
+ *
+ * And the recall assertion is split in two because a vendor can simply not
+ * transcribe the interrupting speaker: ElevenLabs rendered `"Yeah."` for a
+ * stretch where D spoke eleven words, and produced nothing at all for A's 2.9 s
+ * turn. Row construction cannot recover words that never arrived, and optimising
+ * row boundaries for them would waste the work.
+ *
+ * The captures are paid vendor runs. A vendor with no capture, or with a capture
+ * that cannot express the defect, skips loudly here rather than passing quietly —
+ * four green publications in this run came from evidence that could not express
+ * what it was certifying.
+ */
+
+/**
+ * Nothing this file reads is in the repository.
+ *
+ * `.qa-fixtures/` is gitignored (`.gitignore:78`) and `git ls-files .qa-fixtures`
+ * is empty. The capture writer says so itself — "Ignored by git — it is evidence
+ * for one run, not a committed fixture" (`live_vendor_session.rs:1187-1188`).
+ * An earlier draft of this file called these inputs *committed* in three places,
+ * which made the gate a permanent red on any clean checkout: red for a reason no
+ * change to this repository could ever fix, which teaches a reader to ignore
+ * reds. So an absent input skips loudly below, naming the path and the command
+ * that rebuilds it.
+ *
+ * Committing them is deliberately not this file's decision. What may enter git
+ * is governed by `docs/project/testing/labelled-audio-fixture-registry.md`: the
+ * truth layer is a licensed-corpus derivative, and each capture is a paid vendor
+ * session.
+ */
+const FIXTURE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '../../../../.qa-fixtures');
+const TRUTH_PATH = resolve(FIXTURE_DIR, 'generated/ami-es2004a.word-truth.json');
+const rowsPath = (vendor: string) =>
+  resolve(FIXTURE_DIR, `live-sequence/${vendor}-meeting-rows.json`);
+const speakersPath = (vendor: string) =>
+  resolve(FIXTURE_DIR, `live-sequence/${vendor}-meeting-speakers.json`);
+
+/** Free and deterministic: the AMI words layer, from the manual annotations. */
+const REBUILD_TRUTH =
+  'node scripts/transcription-qa/build-ami-speaker-truth.mjs ' +
+  '--words .qa-fixtures/corpora/ami-annotations/words --out .qa-fixtures/generated ' +
+  '--meeting ES2004a';
+
+/**
+ * One vendor's meeting capture. **This spends money** — a real session on the
+ * AMI slice, per invocation — and the leg panics rather than skipping if either
+ * switch is missing, on purpose (`live_vendor_session.rs:57`).
+ */
+const rebuildCapture = (vendor: string) =>
+  [
+    `LUMEN_${vendor.toUpperCase()}_API_KEY=… cargo test`,
+    `--config 'env.LUMEN_LIVE_VENDOR_LEGS="1"'`,
+    '--manifest-path apps/desktop/src-tauri/Cargo.toml --bins',
+    `${vendor}_meeting_attribution_of_turn_openings`,
+    '-- --ignored --nocapture --test-threads=1',
+  ].join(' ');
+
+/**
+ * The replay window `scripts/speaker-harness.sh:168` cuts, in seconds.
+ *
+ * 120 s is the length of the replayed *audio*, not of any capture: the last
+ * final ends at 118.72 s (speechmatics), 113.16 s (soniox) and 106.32 s
+ * (elevenlabs), so 58 of the 434 windowed truth words sit past the shortest
+ * capture's tail. That is safe here and must not be "fixed" by shortening the
+ * window — a truth word with no covering final is simply excluded from ASR
+ * recall, and therefore from every assertion. E6 item 5 is being repaired for
+ * the mirror-image mistake, a hardcoded 120 s span asserted over a 113.16 s
+ * capture; do not re-derive that lesson backwards from this constant.
+ */
+const WINDOW_START_SEC = 720;
+const WINDOW_LENGTH_SEC = 120;
+
+/**
+ * Silence that ends a truth turn, matching the generated turn layer's own rule
+ * (`scripts/transcription-qa/build-ami-speaker-truth.mjs:267`, `--max-gap` default
+ * 0.5 s). Turns are re-derived here from the words layer rather than read from
+ * `ami-es2004a.turn-truth.json` so the whole gate rests on one artefact, and so
+ * the windowing happens before the merge instead of after it.
+ */
+const TURN_GAP_MS = 500;
+
+/** An interjection, as acceptance criterion 4 defines it: a 1–3 s turn. */
+const INTERJECTION_MIN_MS = 1_000;
+const INTERJECTION_MAX_MS = 3_000;
+
+/**
+ * One truth word in a row that belongs to somebody else is boundary rounding —
+ * AMI word times and vendor final times are two different clocks agreeing to
+ * about a word. Two is a fragment.
+ */
+const MIN_MINORITY_WORDS = 2;
+
+interface CapturedRow {
+  id: string;
+  meeting_id: string;
+  start_ms: number;
+  end_ms: number;
+  text: string;
+  language: string | null;
+  speaker_id: string | null;
+  speaker_updated_at: number | null;
+  speaker_update_reason: string | null;
+}
+
+/** `{speaker, start, end}` in seconds, absolute in the full 1049 s meeting. */
+interface TruthWord {
+  speaker: string;
+  start: number;
+  end: number;
+}
+
+interface Span {
+  speaker: string;
+  startMs: number;
+  endMs: number;
+}
+
+function loadJson<T>(path: string): T | null {
+  if (!existsSync(path)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf8')) as T;
+    return Array.isArray(parsed) && parsed.length > 0 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+const loadFrames = (vendor: string) => loadJson<CapturedRow[][]>(rowsPath(vendor));
+
+const loadSpeakers = (vendor: string) => loadJson<Speaker[]>(speakersPath(vendor));
+
+/**
+ * The full meeting's words, cut to the replayed window and rebased to it.
+ *
+ * `ami-es2004a.word-truth.json` holds all 2614 words of ES2004a, 0.37–1049.04 s.
+ * It is gitignored like everything else under `.qa-fixtures/`, but unlike the
+ * captures it is free to rebuild (`REBUILD_TRUTH`) from the licensed annotations.
+ * The 720–840 s window the captures replay is derived here by subtraction, so no
+ * second truth artefact and no extra build step are needed.
+ */
+function windowedTruthWords(): Span[] {
+  const words = loadJson<TruthWord[]>(TRUTH_PATH);
+  if (!words) return [];
+  const startMs = WINDOW_START_SEC * 1_000;
+  const endMs = startMs + WINDOW_LENGTH_SEC * 1_000;
+  const out: Span[] = [];
+  for (const word of words) {
+    const wordStart = Math.round(word.start * 1_000);
+    const wordEnd = Math.round(word.end * 1_000);
+    const middle = (wordStart + wordEnd) / 2;
+    if (middle < startMs || middle >= endMs) continue;
+    out.push({ speaker: word.speaker, startMs: wordStart - startMs, endMs: wordEnd - startMs });
+  }
+  return out.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+}
+
+/** Consecutive words of one speaker, merged across gaps under `TURN_GAP_MS`. */
+function truthTurns(words: Span[]): Span[] {
+  const bySpeaker = new Map<string, Span[]>();
+  for (const word of words) {
+    const list = bySpeaker.get(word.speaker);
+    if (list) list.push(word);
+    else bySpeaker.set(word.speaker, [word]);
+  }
+  const turns: Span[] = [];
+  for (const [speaker, list] of bySpeaker) {
+    let current: Span | null = null;
+    for (const word of [...list].sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs)) {
+      if (current && word.startMs - current.endMs < TURN_GAP_MS) {
+        current.endMs = Math.max(current.endMs, word.endMs);
+        continue;
+      }
+      current = { speaker, startMs: word.startMs, endMs: word.endMs };
+      turns.push(current);
+    }
+  }
+  return turns.sort(
+    (a, b) => a.startMs - b.startMs || a.endMs - b.endMs || a.speaker.localeCompare(b.speaker)
+  );
+}
+
+/**
+ * Truth turns in `[minMs, maxMs]` whose neighbours are somebody else.
+ *
+ * "Neighbour" is the turn immediately before and after in start order. AMI turns
+ * genuinely overlap, so that ordering is a convention rather than a fact about
+ * the room; it is the same convention the acceptance criterion uses when it says
+ * "a speaker other than the current one".
+ */
+function interjections(turns: Span[], minMs: number, maxMs: number): Span[] {
+  return turns.filter((turn, index) => {
+    const length = turn.endMs - turn.startMs;
+    if (length < minMs || length > maxMs) return false;
+    const before = turns[index - 1];
+    const after = turns[index + 1];
+    if (!before || !after) return false;
+    return before.speaker !== turn.speaker && after.speaker !== turn.speaker;
+  });
+}
+
+const overlaps = (a: { startMs: number; endMs: number }, b: { startMs: number; endMs: number }) =>
+  a.startMs < b.endMs && b.startMs < a.endMs;
+
+/** Milliseconds as seconds, for reports a human reads next to the AMI annotations. */
+const sec = (ms: number, digits = 1) => (ms / 1_000).toFixed(digits);
+
+/** Truth words per speaker whose midpoint falls inside `[startMs, endMs]`. */
+function truthWordsIn(words: Span[], startMs: number, endMs: number): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const word of words) {
+    const middle = (word.startMs + word.endMs) / 2;
+    if (middle < startMs || middle > endMs) continue;
+    counts.set(word.speaker, (counts.get(word.speaker) ?? 0) + 1);
+  }
+  return counts;
+}
+
+/** Argmax, ties broken by speaker name so a rerun cannot report a different winner. */
+function majority(counts: Map<string, number>): string | null {
+  let best: string | null = null;
+  let bestCount = 0;
+  for (const [speaker, count] of [...counts.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    if (count > bestCount) {
+      best = speaker;
+      bestCount = count;
+    }
+  }
+  return best;
+}
+
+const toSegment = (row: CapturedRow): TranscriptSegment => ({
+  id: row.id,
+  meeting_id: row.meeting_id,
+  start_ms: row.start_ms,
+  end_ms: row.end_ms,
+  text: row.text,
+  language: row.language,
+  speaker_id: row.speaker_id,
+  speaker_updated_at: row.speaker_updated_at,
+  speaker_update_reason: row.speaker_update_reason,
+});
+
+/**
+ * Hand the grouper back the same object for a row this frame did not change.
+ *
+ * `regroupIncrementally` finds its resume point by reference equality
+ * (`incrementalGrouping.ts:41`) and the store deliberately keeps the previous
+ * object for every unchanged row (`useTranscript.ts:349-366`, LUM-0191). Mapping
+ * each frame to fresh objects — which `realVendorReflow.ts:113` and
+ * `meetingCaptionQuality.test.ts:116` both do — makes `common` zero at every
+ * frame, so `establishedBreaks` carries *every* known break instead of only the
+ * ones inside the rebuilt region. That is strictly more break-stickiness than
+ * production has, which means strictly more rows, which understates a row-purity
+ * defect. Measured both ways on these captures: the impure-row counts are
+ * identical, but the interned path is the one that ships.
+ *
+ * The same helper sits in `captionRowStability.test.ts`. Neither file may reach
+ * into the other in this wave — one unit owns one file — so it is duplicated
+ * rather than shared, deliberately and temporarily.
+ */
+function makeSegmentInterner(): (frame: CapturedRow[]) => TranscriptSegment[] {
+  let previous = new Map<string, TranscriptSegment>();
+  return (frame) => {
+    const next = new Map<string, TranscriptSegment>();
+    const segments = frame.map((row) => {
+      const fresh = toSegment(row);
+      const kept = previous.get(row.id);
+      const segment = kept && segmentsEqual(kept, fresh) ? kept : fresh;
+      next.set(row.id, segment);
+      return segment;
+    });
+    previous = next;
+    return segments;
+  };
+}
+
+/**
+ * The fold production runs, not a reduction of it.
+ *
+ * `LiveTranscript.tsx:366` and `LiveTranscriptPartialLayer.tsx:139` fold with
+ * `isProvisionalRowSpeaker` resolved through `speakerCaptionName`, so an
+ * unpromoted cluster — which carries a perfectly ordinary id — folds too. The
+ * existing meeting gate folds with `(speakerId) => speakerId == null`
+ * (`meetingCaptionQuality.test.ts:117`), a different predicate over the same
+ * rows; repairing that file is E6's job, not this one's.
+ */
+function productionFold(roster: Speaker[]): (sentences: Sentence[]) => Sentence[] {
+  const nameMap = buildSpeakerNameMap(roster);
+  const order = stableSpeakerOrder(roster);
+  return (sentences) =>
+    coalesceTrailingProvisionalTurn(sentences, (speakerId) =>
+      isProvisionalRowSpeaker(speakerId, (id) => speakerCaptionName(id, nameMap, order))
+    );
+}
+
+/**
+ * Which vendor finals ended up in which rendered row.
+ *
+ * `Sentence` carries no member list, so the mapping is reconstructed: grouping
+ * hands back `firstSegmentIndex`, a partition of the segment array, and the fold
+ * only ever passes a row through, relabels it, or space-joins a consecutive run
+ * into one row. Walking both lists and accumulating until the text matches
+ * exactly recovers the partition — and throws rather than guessing if it ever
+ * stops matching, because a silently wrong membership map would make every number
+ * below meaningless.
+ */
+function rowMembership(
+  preFold: Sentence[],
+  firstSegmentIndex: number[],
+  segmentCount: number,
+  folded: Sentence[]
+): number[][] {
+  const preFoldMembers = firstSegmentIndex.map((from, index) => {
+    const to = firstSegmentIndex[index + 1] ?? segmentCount;
+    return Array.from({ length: Math.max(0, to - from) }, (_, offset) => from + offset);
+  });
+  if (folded === preFold) return preFoldMembers;
+
+  const out: number[][] = [];
+  let source = 0;
+  for (const row of folded) {
+    if (source >= preFold.length) {
+      throw new Error('the caption fold returned more rows than grouping produced');
+    }
+    let text = preFold[source]?.text ?? '';
+    const members = [...(preFoldMembers[source] ?? [])];
+    source++;
+    while (text !== row.text && source < preFold.length) {
+      const nextText = preFold[source]?.text ?? '';
+      text = text && nextText ? `${text} ${nextText}` : text || nextText;
+      members.push(...(preFoldMembers[source] ?? []));
+      source++;
+    }
+    if (text !== row.text) {
+      throw new Error(`could not map a folded row back to its finals: ${row.text.slice(0, 60)}`);
+    }
+    out.push(members);
+  }
+  return out;
+}
+
+interface ScoredFinal {
+  startMs: number;
+  endMs: number;
+  text: string;
+  speakerId: string | null;
+  /** Majority truth speaker over the words inside this final's own span. */
+  truth: string | null;
+  /** How many of those words are the majority speaker's. */
+  words: number;
+  /**
+   * How many are somebody else's — words this final holds and the row metric
+   * throws away. Measured, printed, never asserted; see the purity test.
+   */
+  minorityWords: number;
+}
+
+interface ScoredRow {
+  row: Sentence;
+  finals: ScoredFinal[];
+  /** Truth words per speaker, credited through the finals this row holds. */
+  words: Map<string, number>;
+  truth: string | null;
+  label: string;
+}
+
+interface Scored {
+  rows: ScoredRow[];
+  /** Majority truth speaker per cluster id, over every final carrying it. */
+  clusterTruth: Map<string, string | null>;
+  scoredFinals: number;
+}
+
+/** Replay every frame, then score the settled last frame against truth. */
+function score(frames: CapturedRow[][], roster: Speaker[], words: Span[]): Scored {
+  const fold = productionFold(roster);
+  const intern = makeSegmentInterner();
+  // Persistent across frames, as the live surface keeps it
+  // (`useIncrementalGroupedSentences.ts:22`). A fresh cache would discard
+  // `establishedBreaks` and score a path nothing ships.
+  let cache = EMPTY_GROUPING_CACHE;
+  for (const frame of frames) cache = regroupIncrementally(cache, intern(frame));
+
+  const segments = cache.segments;
+  const folded = fold(cache.sentences);
+  const membership = rowMembership(
+    cache.sentences,
+    cache.firstSegmentIndex,
+    segments.length,
+    folded
+  );
+
+  const nameMap = buildSpeakerNameMap(roster);
+  const order = stableSpeakerOrder(roster);
+  const clusterWords = new Map<string, Map<string, number>>();
+  const rows: ScoredRow[] = [];
+  let scoredFinals = 0;
+
+  for (const [index, row] of folded.entries()) {
+    const finals: ScoredFinal[] = [];
+    const rowWords = new Map<string, number>();
+    for (const segmentIndex of membership[index] ?? []) {
+      const segment = segments[segmentIndex];
+      // Grouping skips empty finals, so they belong to no row on screen.
+      if (!segment || !segment.text.trim()) continue;
+      const startMs = Number(segment.start_ms ?? 0);
+      const endMs = Number(segment.end_ms ?? startMs);
+      const counts = truthWordsIn(words, startMs, endMs);
+      const truth = majority(counts);
+      const speakerId = segment.speaker_id ?? null;
+      const owned = truth ? (counts.get(truth) ?? 0) : 0;
+      const inFinal = [...counts.values()].reduce((sum, count) => sum + count, 0);
+      finals.push({
+        startMs,
+        endMs,
+        text: segment.text.trim(),
+        speakerId,
+        truth,
+        words: owned,
+        minorityWords: inFinal - owned,
+      });
+      if (!truth) continue;
+      scoredFinals++;
+      rowWords.set(truth, (rowWords.get(truth) ?? 0) + owned);
+      if (!speakerId) continue;
+      const cluster = clusterWords.get(speakerId) ?? new Map<string, number>();
+      cluster.set(truth, (cluster.get(truth) ?? 0) + owned);
+      clusterWords.set(speakerId, cluster);
+    }
+    rows.push({
+      row,
+      finals,
+      words: rowWords,
+      truth: majority(rowWords),
+      label: speakerCaptionName(row.speakerId, nameMap, order),
+    });
+  }
+
+  const clusterTruth = new Map<string, string | null>();
+  for (const [cluster, counts] of clusterWords) clusterTruth.set(cluster, majority(counts));
+  return { rows, clusterTruth, scoredFinals };
+}
+
+/** Speakers other than the row's own majority contributing at least two words. */
+function minorityIn(row: ScoredRow): { speaker: string; words: number }[] {
+  return [...row.words.entries()]
+    .filter(([speaker, count]) => speaker !== row.truth && count >= MIN_MINORITY_WORDS)
+    .map(([speaker, count]) => ({ speaker, words: count }))
+    .sort((a, b) => b.words - a.words || a.speaker.localeCompare(b.speaker));
+}
+
+/**
+ * How long a row may run and still count as *this interjection's* row.
+ *
+ * Without a bound, any row whose majority truth speaker happens to be the
+ * interjector scores as separating them, however long it is: a 23 s row that is
+ * mostly A's other speech and happens to span A's 2.9 s aside is not the aside
+ * getting a row of its own, and crediting it would let a report claim a
+ * separation a reader never saw.
+ *
+ * The numbers are a shape rule, not a measurement. Twice the turn, because a
+ * separated row is allowed to be sloppy at both ends but not to be a different
+ * utterance; plus one second flat, because a vendor final routinely opens before
+ * the first word and closes after the last, and a 1 s turn cannot be held by a
+ * row capped at 2 s. Do not tune either to move a number.
+ */
+const OWN_ROW_SPAN_FACTOR = 2;
+const OWN_ROW_SPAN_SLACK_MS = 1_000;
+
+interface Recall {
+  total: number;
+  /** Interjections with any vendor final overlapping them at all. */
+  anyText: number;
+  /** Interjections where an overlapping final is mostly the interjector's words. */
+  asr: number;
+  /** Of those, ones given a row of their own, distinct from both neighbours. */
+  row: number;
+  /** Of those rows, how many carry no speaker id — a row, but an unnamed one. */
+  rowUnnamed: number;
+  missed: string[];
+  /** The unnamed ones, spelled out, because they are asserted separately. */
+  unnamed: string[];
+}
+
+/**
+ * Two numbers, deliberately, because they have different owners.
+ *
+ * ASR recall is the vendor's: with no word-level vendor timings in these
+ * captures, "did the vendor transcribe this interjection" is approximated as "is
+ * there a final overlapping it whose own majority truth speaker is the
+ * interjector". That is the honest reading of the fixture — a long final full of
+ * the *other* speaker's words overlapping the interjection is not the
+ * interjection being transcribed, and counting it as one is how ElevenLabs's
+ * missing 2.9 s turn would have looked recalled.
+ *
+ * Row recall is ours: of the interjections whose words did arrive, how many got a
+ * row of their own, no longer than `OWN_ROW_SPAN_FACTOR` allows, carrying a
+ * different speaker from the rows either side. A row with no speaker id counts
+ * toward the number — it is not the neighbour's row and does not print the
+ * neighbour's name — and is *also* collected in `unnamed`, which the test
+ * asserts empty. An unnamed row is D2's defect; earlier this file said it "must
+ * not be laundered through D4's number" while only counting it, and the label
+ * assertion cannot catch it either, because that one filters unnamed rows out
+ * before it looks for a wrong name.
+ */
+function interjectionRecall(scored: Scored, targets: Span[]): Recall {
+  const finals = scored.rows.flatMap((row) => row.finals);
+  let anyText = 0;
+  let asr = 0;
+  let row = 0;
+  let rowUnnamed = 0;
+  const missed: string[] = [];
+  const unnamed: string[] = [];
+
+  for (const turn of targets) {
+    const at = `${turn.speaker} ${sec(turn.startMs, 2)}-${sec(turn.endMs, 2)}s`;
+    const covering = finals.filter((final) => overlaps(final, turn));
+    if (covering.length > 0) anyText++;
+    if (!covering.some((final) => final.truth === turn.speaker)) continue;
+    asr++;
+
+    const budgetMs = (turn.endMs - turn.startMs) * OWN_ROW_SPAN_FACTOR + OWN_ROW_SPAN_SLACK_MS;
+    const separating = scored.rows.filter((candidate, index) => {
+      if (candidate.truth !== turn.speaker) return false;
+      if (!overlaps({ startMs: candidate.row.startMs, endMs: candidate.row.endMs }, turn)) {
+        return false;
+      }
+      const before = scored.rows[index - 1];
+      const after = scored.rows[index + 1];
+      const differs = (neighbour: ScoredRow | undefined) =>
+        !neighbour || neighbour.row.speakerId !== candidate.row.speakerId;
+      return differs(before) && differs(after);
+    });
+    const own = separating.find(
+      (candidate) => candidate.row.endMs - candidate.row.startMs <= budgetMs
+    );
+    if (!own) {
+      const absorbed = scored.rows.find((candidate) =>
+        overlaps({ startMs: candidate.row.startMs, endMs: candidate.row.endMs }, turn)
+      );
+      const overlong = separating[0];
+      const why = overlong
+        ? [
+            `(a row whose majority is ${turn.speaker} does span it, but it runs`,
+            `${sec(overlong.row.endMs - overlong.row.startMs)}s against the`,
+            `${sec(budgetMs)}s this turn may claim, so it is that speaker's other`,
+            'talk, not this aside)',
+          ].join(' ')
+        : '';
+      missed.push(
+        [
+          `${at} absorbed into a row whose majority is ${absorbed?.truth ?? 'nobody'}`,
+          `labelled "${absorbed?.label ?? 'no row'}"`,
+          why,
+        ]
+          .filter(Boolean)
+          .join(' ')
+      );
+      continue;
+    }
+    row++;
+    if (!own.row.speakerId) {
+      rowUnnamed++;
+      unnamed.push(`${at} got a row of its own, and that row carries no speaker id`);
+    }
+  }
+  return { total: targets.length, anyText, asr, row, rowUnnamed, missed, unnamed };
+}
+
+const VENDORS = ['speechmatics', 'soniox', 'elevenlabs'] as const;
+
+const TRUTH_WORDS = windowedTruthWords();
+const TRUTH_TURNS = truthTurns(TRUTH_WORDS);
+const INTERJECTIONS = interjections(TRUTH_TURNS, INTERJECTION_MIN_MS, INTERJECTION_MAX_MS);
+/** The 0.3–3.0 s band, reported for scale only — never asserted on. */
+const SHORT_TURNS = interjections(TRUTH_TURNS, 300, INTERJECTION_MAX_MS);
+
+/**
+ * Which inputs are absent here, each with the command that rebuilds it.
+ *
+ * A test that cannot see its fixture must say which file and how to get it. The
+ * distinction between "no file" and "a file that holds nothing useful" is kept,
+ * because the second is a corrupt rebuild and the first is just a fresh clone.
+ */
+function missingInputs(): string[] {
+  const out: string[] = [];
+  if (!existsSync(TRUTH_PATH)) {
+    out.push(`${TRUTH_PATH}\n      rebuild (free): ${REBUILD_TRUTH}`);
+  } else if (TRUTH_WORDS.length === 0) {
+    out.push(
+      `${TRUTH_PATH} exists but holds no word inside ` +
+        `${WINDOW_START_SEC}-${WINDOW_START_SEC + WINDOW_LENGTH_SEC} s` +
+        `\n      rebuild (free): ${REBUILD_TRUTH}`
+    );
+  }
+  for (const vendor of VENDORS) {
+    const gone = [rowsPath(vendor), speakersPath(vendor)].filter((path) => !existsSync(path));
+    if (gone.length > 0) {
+      out.push(`${gone.join('\n    ')}\n      rebuild (COSTS MONEY): ${rebuildCapture(vendor)}`);
+    }
+  }
+  return out;
+}
+
+const MISSING = missingInputs();
+
+if (MISSING.length > 0) {
+  console.warn(
+    [
+      'D3/D4: these inputs are absent here, and `.qa-fixtures/` is gitignored so absent is the',
+      'normal state on a fresh clone. Everything that needs one SKIPPED below — nothing passed.',
+      `\n    ${MISSING.join('\n    ')}`,
+    ].join(' ')
+  );
+}
+
+/** Which vendors could be scored at all, for the suite-level guard at the end. */
+const capability = new Map<string, number>();
+
+for (const vendor of VENDORS) {
+  const frames = loadFrames(vendor);
+  const roster = loadSpeakers(vendor);
+  const ready = !!frames && !!roster && TRUTH_WORDS.length > 0;
+  if (ready) capability.set(vendor, (frames as CapturedRow[][]).length);
+  if (!ready) {
+    console.warn(
+      [
+        `[${vendor}] D3/D4 NOT MEASURED: SKIPPED, not passed. Missing`,
+        !frames || !roster ? `${rowsPath(vendor)} or ${speakersPath(vendor)}` : TRUTH_PATH,
+        '— see the rebuild command above.',
+      ].join(' ')
+    );
+  }
+
+  describe.skipIf(!ready)(`${vendor}, a rendered row scored against the AMI words layer`, () => {
+    // Scored once. Replaying 501 frames and counting truth words per final is the
+    // expensive part, and all three assertions ask about the same rendering.
+    let scored: Scored;
+
+    const rendering = () => {
+      scored ??= score(frames as CapturedRow[][], roster as Speaker[], TRUTH_WORDS);
+      return scored;
+    };
+
+    /**
+     * The last frame, and only the last frame.
+     *
+     * It is the settled state — every late attribution has landed and every heal
+     * has run — so it is the reading most favourable to the code. A row mixing
+     * two people *there* is not a transient. Whether a row was wrong while the
+     * reader was watching it is a different question and it has its own gate
+     * (`captionRowStability.test.ts`).
+     *
+     * ## What a green here does and does not say
+     *
+     * It says: no row holds two finals whose majority truth speakers differ. It
+     * does **not** say the acceptance criterion's words, "zero rows contain
+     * segments belonging to two different ground-truth speakers", because a
+     * single vendor final can itself straddle a handoff and carry both people's
+     * words. That contamination is inside one segment the vendor sent us, and no
+     * row boundary can undo it, so it is reported beside the assertion and never
+     * asserted on — a gate on it would be unsatisfiable by any correct change,
+     * which is the trap the row-span metric fell into above.
+     *
+     * The number is worth watching all the same: the run that first measured it
+     * found finals holding two or more of somebody else's words on every vendor,
+     * so a green row-purity number arriving with that count unchanged means the
+     * words are still mixed, one layer down.
+     */
+    it('never renders a row mixing finals attributed to two different people', () => {
+      const { rows, scoredFinals } = rendering();
+      const contaminatable = rows.filter(
+        (row) => row.finals.filter((final) => final.truth).length >= 2
+      ).length;
+
+      // The capture has to contain rows that could be impure, or a clean result
+      // is a statement about the fixture and not about the caption path.
+      expect(
+        scoredFinals,
+        `no ${vendor} final overlaps a truth word, so nothing here can be scored`
+      ).toBeGreaterThan(0);
+      expect(
+        contaminatable,
+        `every ${vendor} row holds at most one scoreable final, so no row can be impure`
+      ).toBeGreaterThan(0);
+
+      const impure = rows.filter((row) => minorityIn(row).length > 0);
+      const scored = rows.flatMap((row) => row.finals).filter((final) => final.truth);
+      const insideFinals = scored.reduce((sum, final) => sum + final.minorityWords, 0);
+      console.info(
+        `[${vendor}] rows=${rows.length} contaminatable=${contaminatable} ` +
+          `impureRows=${impure.length} scoredFinals=${scoredFinals} ` +
+          `crossSpeakerFinals=${rows.reduce(
+            (sum, row) =>
+              sum + row.finals.filter((final) => final.truth && final.truth !== row.truth).length,
+            0
+          )}`
+      );
+      // The layer below the assertion: words the vendor put inside one final
+      // that belong to somebody else, which the row metric discards. Reported so
+      // a green above is never reported as acceptance criterion 3.
+      console.info(
+        `[${vendor}] insideFinals: minorityWords=${insideFinals} ` +
+          `majorityWords=${scored.reduce((sum, final) => sum + final.words, 0)} ` +
+          `finalsWithAnyMinority=${scored.filter((final) => final.minorityWords > 0).length} ` +
+          `finalsWith${MIN_MINORITY_WORDS}OrMore=${
+            scored.filter((final) => final.minorityWords >= MIN_MINORITY_WORDS).length
+          } (the vendor's mixing, not ours — never asserted)`
+      );
+      for (const row of impure.slice(0, 3)) {
+        const alien = row.finals
+          .filter((final) => final.truth && final.truth !== row.truth)
+          .slice(0, 4)
+          .map(
+            (final) =>
+              `    ${final.truth} ${sec(final.startMs, 2)}-${sec(final.endMs, 2)}s ` +
+              `id=${final.speakerId?.slice(0, 8) ?? 'NULL'} ${JSON.stringify(final.text.slice(0, 40))}`
+          );
+        console.info(
+          `[${vendor}] row ${sec(row.row.startMs)}-${sec(row.row.endMs)}s ` +
+            `majority=${row.truth} label="${row.label}" ` +
+            `minority=${JSON.stringify(minorityIn(row))}\n${alien.join('\n')}`
+        );
+      }
+
+      expect(
+        impure.slice(0, 5).map(
+          (row) =>
+            `${sec(row.row.startMs)}-${sec(row.row.endMs)}s ` +
+            `majority=${row.truth} minority=${minorityIn(row)
+              .map((entry) => `${entry.speaker}:${entry.words}`)
+              .join(',')}`
+        ),
+        'rows mixing finals attributed to two different people'
+      ).toEqual([]);
+    }, 180_000);
+
+    /**
+     * The assertion that stops a purity fix from shipping a fake green.
+     *
+     * A row's rendered name comes from its `speakerId`, and a cluster is only as
+     * good as the person it mostly belongs to. So the cluster's own majority
+     * truth speaker is what the row's name *says*, and it has to agree with what
+     * the row's words *are*.
+     */
+    it("never prints one person's name on another person's row", () => {
+      const { rows, clusterTruth } = rendering();
+
+      // A capture whose every row is unattributed cannot express a wrong name.
+      const named = rows.filter((row) => row.row.speakerId && row.truth);
+      expect(
+        named.length,
+        `no ${vendor} row carries both a speaker id and scoreable words`
+      ).toBeGreaterThan(0);
+
+      const mislabelled = named.filter(
+        (row) => clusterTruth.get(row.row.speakerId as string) !== row.truth
+      );
+      console.info(
+        `[${vendor}] namedRows=${named.length} mislabelledRows=${mislabelled.length} ` +
+          `unnamedRows=${rows.filter((row) => !row.row.speakerId).length} ` +
+          `clusters=${[...clusterTruth.entries()]
+            .map(([id, truth]) => `${id.slice(0, 8)}->${truth}`)
+            .join(' ')}`
+      );
+
+      expect(
+        mislabelled.map(
+          (row) =>
+            `${sec(row.row.startMs)}-${sec(row.row.endMs)}s ` +
+            `words are ${row.truth}, renders "${row.label}" ` +
+            `(cluster ${(row.row.speakerId as string).slice(0, 8)} is mostly ` +
+            `${clusterTruth.get(row.row.speakerId as string)})`
+        ),
+        "rows printing one person's name over another person's words"
+      ).toEqual([]);
+    }, 180_000);
+
+    /**
+     * Recall over the ground-truth interjections, as two numbers.
+     *
+     * If the vendor transcribed none of them this test skips rather than
+     * comparing 0 with 0 — that equality is exactly the vacuous green this run
+     * has already published four times.
+     */
+    it('gives every interjection it heard a row of its own', (ctx) => {
+      const scoring = rendering();
+
+      // Without a short truth turn between two other speakers there is no D4 to
+      // find, whatever the caption does.
+      expect(
+        INTERJECTIONS.length,
+        'the AMI window holds no 1-3 s turn between two other speakers'
+      ).toBeGreaterThan(0);
+
+      const recall = interjectionRecall(scoring, INTERJECTIONS);
+      const wide = interjectionRecall(scoring, SHORT_TURNS);
+      console.info(
+        `[${vendor}] interjections 1-3s: total=${recall.total} ` +
+          `overlappedByAnyText=${recall.anyText} asrRecall=${recall.asr}/${recall.total} ` +
+          `rowRecall=${recall.row}/${recall.asr} (of which unnamed rows: ${recall.rowUnnamed})\n` +
+          `[${vendor}] same, 0.3-3.0s band for scale: total=${wide.total} ` +
+          `asrRecall=${wide.asr} rowRecall=${wide.row}/${wide.asr} unnamed=${wide.rowUnnamed}`
+      );
+      for (const line of recall.missed) console.info(`[${vendor}]   ${line}`);
+      for (const line of recall.unnamed) console.info(`[${vendor}]   ${line}`);
+
+      if (recall.asr === 0) {
+        console.warn(
+          [
+            `[${vendor}] D4 ROW RECALL NOT MEASURED: ${vendor} transcribed none of the`,
+            `${recall.total} truth interjections.`,
+            `${recall.anyText} of them are overlapped only by another speaker's final,`,
+            'which is not the same thing. No row rule can recover words that never',
+            `arrived, so ${vendor} SKIPPED, not passed.`,
+          ].join(' ')
+        );
+        ctx.skip();
+        return;
+      }
+
+      expect(
+        recall.missed,
+        `interjections the ${vendor} transcript contains but no row separates`
+      ).toEqual([]);
+
+      // Separating an interjection into a row that says nothing about who spoke
+      // is D2's defect wearing D4's clothes. Necessarily empty while row recall
+      // is 0, so this is a trap set for the fix rather than a live measurement —
+      // and the fix is exactly the change that creates unnamed rows.
+      expect(
+        recall.unnamed,
+        `interjections ${vendor} separated into a row with no speaker id — a row, not an attribution`
+      ).toEqual([]);
+    }, 180_000);
+  });
+}
+
+/**
+ * Every vendor above can skip, and a run where all three skipped would report no
+ * failure at all. A gate that goes quiet when the fixture directory is empty is
+ * the failure mode this file exists to avoid, so when the inputs *are* here this
+ * asserts they can still express D3 and D4.
+ *
+ * When they are not here it skips, loudly, naming every absent path and the
+ * command for it. It used to fail instead, and that was wrong in a way worth
+ * spelling out: `.qa-fixtures/` is gitignored, so absent is the normal state on
+ * every machine that has not run the generators, and CI. The gate was therefore
+ * red for a reason no change to this repository could fix — a red that trains
+ * readers to ignore reds, which costs more than the silence it was guarding
+ * against. Loud and skipped keeps both properties: nobody reads a pass, and
+ * nobody has to fix an unfixable failure.
+ */
+it('the local QA fixtures can express D3 and D4 at all', (ctx) => {
+  if (TRUTH_WORDS.length === 0 || capability.size === 0) {
+    console.warn(
+      [
+        'D3/D4 NOT MEASURED on any vendor: no scoreable input is present here, so this suite',
+        'SKIPPED — it did not pass.',
+        `\n    ${MISSING.join('\n    ')}`,
+      ].join(' ')
+    );
+    ctx.skip();
+    return;
+  }
+  expect(
+    INTERJECTIONS.length,
+    `the window holds ${TRUTH_TURNS.length} truth turns and no 1-3 s interjection between two ` +
+      `other speakers, so D4 has no target in ${WINDOW_LENGTH_SEC} s of AMI ES2004a`
+  ).toBeGreaterThan(0);
+  const named = INTERJECTIONS.map(
+    (turn) => `${turn.speaker} ${sec(turn.startMs, 2)}-${sec(turn.endMs, 2)}`
+  ).join(', ');
+  console.info(
+    `[truth] windowed words=${TRUTH_WORDS.length} turns=${TRUTH_TURNS.length} ` +
+      `interjections 1-3s=${INTERJECTIONS.length} 0.3-3.0s=${SHORT_TURNS.length} (${named})`
+  );
+  console.info(`[truth] scoreable captures: ${[...capability.keys()].join(', ')}`);
+});

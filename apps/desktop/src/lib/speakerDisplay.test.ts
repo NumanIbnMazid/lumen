@@ -1,12 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import { type Speaker, buildSpeakerNameMap } from '../hooks/useSpeakers.js';
 import {
+  type SpeakerIdentityGap,
   UNKNOWN_SPEAKER_LABEL,
   isProvisionalRowSpeaker,
   isUnknownSpeakerLabel,
+  noIdentityLabelSet,
   speakerCaptionName,
   speakerChipLabel,
   speakerDisplayName,
+  speakerIdentityGap,
+  speakerIdentityGapLabel,
   speakerIsUnidentified,
   speakerMatchStatus,
   speakerNumberingOrder,
@@ -56,6 +60,17 @@ describe('speakerDisplay', () => {
     expect(speakerCaptionName('sp-1', map, ['sp-1', 'sp-2'])).toBe('Alice');
   });
 
+  // The next two tests pin the owner's copy decision in `e3897fce`
+  // (2026-07-25), which replaced `Identifying…` with `Unknown speaker` at
+  // exactly the three sites the identity-gap table now covers. The reason is in
+  // the test names: for a cluster the promotion gate never clears, a
+  // progress-flavoured label promises work that never arrives.
+  //
+  // They assert the literal words on purpose. Route them through
+  // `speakerIdentityGapLabel` and a copy change stops being visible here, which
+  // is precisely what must not happen: changing what a reader reads has to be a
+  // deliberate edit to these two lines, not a silent consequence of editing the
+  // table.
   it('labels a low-evidence voice honestly without promising background work', () => {
     const provisional = speaker({ id: 'startup', match_source: 'provisional' });
     expect(speakerChipLabel(provisional, ['startup'])).toBe('Unknown speaker');
@@ -125,9 +140,14 @@ describe('speakerDisplay', () => {
     });
 
     it('does not reserve a speaker number for a provisional partial hypothesis', () => {
-      // A startup cluster can be visible only as "Identifying…" and then be
+      // A startup cluster can be visible only as an unnamed row and then be
       // discarded. It must never occupy the session-sticky Speaker 1 slot,
       // otherwise the first confirmed real person starts as Speaker 2.
+      //
+      // This comment said "visible only as \"Identifying…\"" until 2026-08-08.
+      // False since `e3897fce`: no code path in the app emits that string —
+      // `grep -rn Identifying apps/desktop/src apps/desktop/src-tauri/src`
+      // matches comments only, measured twice in this tree.
       const order = speakerNumberingOrder([speaker({ id: 'real-speaker', created_at: 100 })]);
       expect(order).toEqual(['real-speaker']);
       expect(speakerCaptionName('real-speaker', new Map(), order)).toBe('Speaker 1');
@@ -210,15 +230,156 @@ describe('isProvisionalRowSpeaker — the one fold rule (LUM-0191)', () => {
     // change can flip the predicate. If this test ever fails, the fix is not
     // here — it is that the two folds must invalidate on the same signal, or
     // the row counts will index a longer list than the one on screen.
+    //
+    // The assertion names the `unpromoted` gap rather than `UNKNOWN_SPEAKER_LABEL`
+    // so that a deliberate copy change to one entry leaves this invariant green.
+    // Read as equality with the unattributed constant it went red under exactly
+    // that mutation, which would have pointed the next reader at the fold when
+    // nothing about the fold had changed.
     const map = buildSpeakerNameMap([
       speaker({ id: 'sp-prov', name: 'Ada Lovelace', match_source: 'provisional' }),
     ]);
-    expect(map.get('sp-prov')).toBe(UNKNOWN_SPEAKER_LABEL);
+    expect(map.get('sp-prov')).toBe(speakerIdentityGapLabel('unpromoted'));
     expect(isProvisionalRowSpeaker('sp-prov', resolve(map, []))).toBe(true);
   });
 
   it('folds an unattributed row and keeps a numbered one', () => {
     expect(isProvisionalRowSpeaker(null, resolve(new Map(), ['sp-1']))).toBe(true);
     expect(isProvisionalRowSpeaker('sp-1', resolve(new Map(), ['sp-1']))).toBe(false);
+  });
+});
+
+describe('SpeakerIdentityGap — one label was answering three questions', () => {
+  const provisionalMap = buildSpeakerNameMap([
+    speaker({ id: 'sp-prov', match_source: 'provisional' }),
+  ]);
+
+  /**
+   * Every shape a row's speaker can take, with the gap it belongs to. This is
+   * the whole classification: if a shape is missing here it is because
+   * `speakerCaptionName` has no branch for it.
+   */
+  const shapes: {
+    what: string;
+    speakerId: string | null;
+    speakerMap: Map<string, string>;
+    order: string[];
+    gap: SpeakerIdentityGap | null;
+  }[] = [
+    {
+      what: 'the engine attributed these words to no voice at all',
+      speakerId: null,
+      speakerMap: new Map(),
+      order: ['sp-1'],
+      gap: 'unattributed',
+    },
+    {
+      what: 'a cluster the promotion gate has not cleared',
+      speakerId: 'sp-prov',
+      speakerMap: provisionalMap,
+      order: [],
+      gap: 'unpromoted',
+    },
+    {
+      what: 'a transcript-only acoustic hypothesis the projection has never sent',
+      speakerId: 'acoustic-only',
+      speakerMap: new Map(),
+      order: ['sp-1'],
+      gap: 'unnumbered',
+    },
+    {
+      what: 'a promoted, unnamed speaker holding a reserved number',
+      speakerId: 'sp-1',
+      speakerMap: new Map(),
+      order: ['sp-1'],
+      gap: null,
+    },
+    {
+      what: 'a speaker with an assigned name',
+      speakerId: 'sp-1',
+      speakerMap: new Map([['sp-1', 'Rashid']]),
+      order: [],
+      gap: null,
+    },
+  ];
+
+  it.each(shapes)('classifies $what', ({ speakerId, speakerMap, order, gap }) => {
+    expect(speakerIdentityGap(speakerId, speakerMap, order)).toBe(gap);
+  });
+
+  it.each(shapes)(
+    'the gap and the rendered label cannot disagree for $what',
+    ({ speakerId, speakerMap, order, gap }) => {
+      // The reason `speakerIdentityGap` is a second function instead of a second
+      // return value is that the caption resolver is on the per-row per-frame
+      // path. The cost of that is two copies of the resolution order, and this
+      // is what stops them drifting: LUM-0191 was two surfaces folding one
+      // transcript with two predicates that disagreed on two rows.
+      const label = speakerCaptionName(speakerId, speakerMap, order);
+      expect(isUnknownSpeakerLabel(label)).toBe(gap !== null);
+      if (gap) expect(label).toBe(speakerIdentityGapLabel(gap));
+    }
+  );
+
+  it('folds all three gaps and only those three', () => {
+    // `isProvisionalRowSpeaker` is the one fold rule, and it must not become
+    // "folds `unattributed` but not `unpromoted`" the day the copy diverges.
+    for (const { speakerId, speakerMap, order, gap } of shapes) {
+      const resolved = (id: string | null) => speakerCaptionName(id, speakerMap, order);
+      expect(isProvisionalRowSpeaker(speakerId, resolved)).toBe(gap !== null);
+    }
+  });
+
+  it('derives the fold set from the label table instead of restating the strings', () => {
+    // `isUnknownSpeakerLabel` used to be `name === UNKNOWN_SPEAKER_LABEL`, so a
+    // gap given different words stopped matching the predicate the fold uses.
+    // Whether that could actually move a row boundary is NOT measured: on the
+    // three committed captures the mutation moves nothing, because
+    // `meetingRowTruth` and `captionRowStability` build their own name maps and
+    // the captures hold no unpromoted cluster row (2026-08-08, twice). This test
+    // pins the structure, and the claim stops there.
+    //
+    // Proving it with a divergent table rather than the shipped one is the
+    // point: a hand-written set passes against the shipped strings too, and only
+    // stops passing on the change it is supposed to catch.
+    const divergent = {
+      unattributed: 'Unknown speaker',
+      unpromoted: 'Still listening',
+      unnumbered: 'Not numbered yet',
+    } as const;
+    const set = noIdentityLabelSet(divergent);
+    expect([...set].sort()).toEqual(['Not numbered yet', 'Still listening', 'Unknown speaker']);
+  });
+
+  it('gives every gap a label, so a new gap cannot ship without a copy decision', () => {
+    // The `Record` type is the exhaustiveness check — `tsc` fails if a member of
+    // the union is missing — and the loop makes it a runtime one too.
+    const everyGap: Record<SpeakerIdentityGap, true> = {
+      unattributed: true,
+      unpromoted: true,
+      unnumbered: true,
+    };
+    for (const gap of Object.keys(everyGap) as SpeakerIdentityGap[]) {
+      expect(speakerIdentityGapLabel(gap).trim().length).toBeGreaterThan(0);
+    }
+  });
+
+  it('all three gaps still read the same words, which is why no row grouping moved', () => {
+    // Measured in this tree, twice, on 2026-08-08: splitting the label three
+    // ways changed no gate figure, because the split is structural and the words
+    // are the owner's from `e3897fce`.
+    //
+    // If this test ever fails, the copy has diverged deliberately, and one gate
+    // must be fixed in the SAME change or it will lie. Measured under exactly
+    // that mutation: the soniox `.fails` acceptance test for the owner's second
+    // complaint (`meetingCaptionQuality.test.ts:592`) selects rows by
+    // `label === UNKNOWN_SPEAKER_LABEL`, so unpromoted rows leave its count, the
+    // dwell drops from `worst=38 frames (9120ms) unknownRowFrames=46` to
+    // `6 frames (1440ms)` and 7, and vitest reports `Expect test to fail`. The
+    // acceptance gate greens on a copy edit with no behaviour change. Every
+    // equality comparison against `UNKNOWN_SPEAKER_LABEL` outside this file has
+    // to become `isUnknownSpeakerLabel` first.
+    expect(speakerIdentityGapLabel('unpromoted')).toBe(UNKNOWN_SPEAKER_LABEL);
+    expect(speakerIdentityGapLabel('unnumbered')).toBe(UNKNOWN_SPEAKER_LABEL);
   });
 });

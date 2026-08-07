@@ -1,6 +1,12 @@
 # LUM-0208 — Correcting one speaker row silently relabels the rows either side
 
-**Status:** In Review
+**Status:** In Progress
+<!-- Not In Review: the half-open-range fix below (264ce76) is committed on this branch but not
+     merged into `main`. `git merge-base --is-ancestor 264ce76 main` fails, so the guard's own
+     rule (a status of In Review/Done must name a commit reachable from the integration
+     branch) is not satisfied yet. Setting this ticket to In Review would be the exact defect
+     LUM-0147 exists to prevent. -->
+**Landed:** <not merged — committed as 264ce76 on `feat/phase1-app-hardening`; `main` is at 95b44b8 and is not a descendant>
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned
@@ -92,3 +98,6 @@ Four call sites, all now on one rule:
   correction could wipe an entire lecture-length meeting, which is wrong — the row span is
   the right scope. The defect is the off-by-one at its edges, which is smaller in
   description and fires on nearly every row.
+- 2026-08-07 — Status corrected from In Review to In Progress: the fix is written, tested, and
+  committed on this branch, but it has not been merged into `main`, so it is not yet evidenced
+  as landed.
