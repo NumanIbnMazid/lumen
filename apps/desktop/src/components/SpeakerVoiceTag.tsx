@@ -44,6 +44,17 @@ export function SpeakerVoiceTag({ tag, color }: SpeakerVoiceTagProps) {
   return (
     <span
       className="lumen-transcript-voice-tag"
+      // Only the ring takes the speaker's accent; the glyph stays neutral.
+      //
+      // Painting the letter in the palette colour too was tried on 2026-08-07,
+      // to answer a report that a row showed "two different colours". It is
+      // wrong twice over, and `TranscriptSentenceRow.voiceTag.test.tsx` says so:
+      // the glyph is 9 px, the smallest ink in the row, and the palette was
+      // re-derived for 4.5:1 at the 13 px name (LUM-0164) — not at 9 px. And the
+      // letter is what makes two unnamed speakers distinguishable with no colour
+      // at all, which is what a colour-blind reader or forced-colours mode sees.
+      // The real mismatch was between surfaces, not inside this tag: four views
+      // sorted speakers independently of the transcript's sticky order.
       style={{ borderColor: color }}
       role="img"
       aria-label={label}

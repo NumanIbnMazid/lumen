@@ -23,6 +23,7 @@ import {
   useSession,
 } from '../hooks/useSessions.js';
 import { useSpeakers } from '../hooks/useSpeakers.js';
+import { useStickySpeakerNumbering } from '../hooks/useStickySpeakerNumbering.js';
 import { useSyncStatus } from '../hooks/useSyncStatus.js';
 import { useTranscript, useTranscriptFinals } from '../hooks/useTranscript.js';
 import { deriveConversationAnalytics } from '../lib/conversationAnalyticsAdapter.js';
@@ -48,7 +49,7 @@ import {
   readRecapJumpMsFromLocationState,
 } from '../lib/recapJumpNavigation.js';
 import { clampSeekSeconds } from '../lib/seekClamp.js';
-import { speakerCaptionName, stableSpeakerOrder } from '../lib/speakerDisplay.js';
+import { speakerCaptionName, speakerNumberingOrder } from '../lib/speakerDisplay.js';
 import { type Sentence, groupIntoSentences, speakerColor } from '../lib/transcript.js';
 import { userMessageForQuotaReason } from '../lib/userFacingError.js';
 
@@ -802,7 +803,12 @@ function EchoTab({
   // Conversation analytics (LUM-0052) — reuses the per-meeting shared transcript
   // store (no new subscription), shown only in review (not live, where turns churn).
   const { finalSegments } = useTranscript(meetingId, { isActive: isLive });
-  const speakerOrder = useMemo(() => stableSpeakerOrder(speakers), [speakers]);
+  // Sticky, so the post-meeting transcript keeps the numbering and colours the
+  // live one established rather than re-deriving them from a resorted roster.
+  const speakerOrder = useStickySpeakerNumbering(
+    meetingId,
+    useMemo(() => speakerNumberingOrder(speakers), [speakers])
+  );
   const speakerNameMap = useMemo(
     () => new Map(speakers.map((s) => [s.id, s.name ?? ''] as const)),
     [speakers]
