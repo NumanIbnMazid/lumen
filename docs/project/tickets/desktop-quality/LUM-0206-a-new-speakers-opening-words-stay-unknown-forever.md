@@ -1,12 +1,28 @@
 # LUM-0206 — A new speaker's opening words stay "Unknown speaker" forever
 
-**Status:** Done
+**Status:** In Progress
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-08-05
-**Updated:** 2026-08-05
+**Updated:** 2026-08-07
 **Related:** LUM-0205 (fixed the moving), LUM-0192 (attribution latency), LUM-0134 (voice tags)
+
+## Reopened 2026-08-07 — it was closed while its own gate was still failing
+
+Marked Done on 2026-08-05 on the strength of a meeting capture that showed zero "Unknown speaker"
+rows. That measurement read the **last frame** of the capture, which is the end of the meeting and
+not what anybody experiences. When the same capture was re-scored frame by frame against the
+speaker roster as it stood *at each frame*, the worst row read "Unknown speaker" for 38 frames —
+about 9.1 seconds. `meetingCaptionQuality.test.ts` has carried that as a running `.fails`
+acceptance test since commit `37214853`, so this ticket has been Done and failing at the same time.
+
+The owner reported it again on 2026-08-07 in the same breath as three other live-caption defects:
+"Still a lot of transcriptions are falling under unknown speaker."
+
+Status corrected to In Progress. The acceptance criterion is now the existing test's own budget:
+no row may read "Unknown speaker" for longer than the promotion gate needs, with `.fails` removed
+rather than the budget relaxed.
 
 ## Problem
 

@@ -1,6 +1,6 @@
 # Lumen ticket status board
 
-**Updated:** 2026-07-31
+**Updated:** 2026-08-08
 
 This board is a compact status index. Detailed scope, acceptance criteria, and verification evidence live in each ticket. Repository evidence must use registered public-labelled or fully synthetic fixtures; private runtime data and raw agent handoffs are prohibited.
 
@@ -99,8 +99,11 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 | [LUM-0200](./tickets/operations/LUM-0200-the-vendor-probe-scores-words-that-were-never-played.md) | The vendor probe scores words that were never played | operations | P1 | #261 |
 | [LUM-0201](./tickets/operations/LUM-0201-the-vendor-probe-truncates-a-slow-settling-vendors-transcript.md) | The vendor probe truncates a slow-settling vendor's transcript | operations | P2 | #262 |
 | [LUM-0202](./tickets/desktop-quality/LUM-0202-attribution-arriving-late-moves-words-to-another-line.md) | Attribution arriving late moves words to another line | desktop-quality | P0 | #263 |
-| [LUM-0203](./tickets/desktop-quality/LUM-0203-a-vendor-that-rarely-commits-renders-as-one-wall-of-text.md) | A vendor that rarely commits renders as one wall of text | desktop-quality | P1 | #264 |
 | [LUM-0204](./tickets/desktop-quality/LUM-0204-room-tone-becomes-a-participant.md) | Room tone becomes a participant | desktop-quality | P1 | #265 |
+| [LUM-0205](./tickets/desktop-quality/LUM-0205-live-words-appear-under-unknown-speaker-then-move.md) | Live words appear under Unknown speaker, then move to the line above | desktop-quality | P0 | — |
+| [LUM-0207](./tickets/desktop-quality/LUM-0207-one-speakers-monologue-shatters-into-many-rows.md) | One speaker's monologue shatters into many rows | desktop-quality | P1 | — |
+| [LUM-0208](./tickets/desktop-quality/LUM-0208-correcting-one-speaker-row-relabels-its-neighbours.md) | Correcting one speaker row silently relabels the rows either side | desktop-quality | P0 | — |
+| [LUM-0209](./tickets/desktop-quality/LUM-0209-the-release-gate-scores-a-threshold-nobody-ships.md) | The speaker release gate scored a threshold nobody ships | desktop-quality | P1 | — |
 
 ## In Review
 
@@ -167,6 +170,7 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 | [LUM-0144](./tickets/cloud-platform/LUM-0144-unclean-shutdown-never-releases-live-session-slot.md) | Unclean shutdown can retain a live-session slot | cloud-platform | P0 | #185 |
 | [LUM-0150](./tickets/desktop-quality/LUM-0150-evaluate-sqlcipher-for-the-transcript-database.md) | Evaluate SQLCipher for transcript data at rest | desktop-quality | P1 | #191 |
 | [LUM-0180](./tickets/desktop-quality/LUM-0180-daybreak-speaker-palette-was-derived-against-a-background-the-app-never-paints.md) | The daybreak speaker palette was derived against a background the app never paints | desktop-quality | P2 | #238 |
+| [LUM-0210](./tickets/desktop-quality/LUM-0210-lumen-transcribes-with-no-vendor-and-no-network.md) | Lumen transcribes with no vendor and no network (on-device STT engine) | desktop-quality | P1 (Ready; Phase 0 spike gates the rest, and starts after LUM-0204–0209 merge) | #266 |
 
 ## Blocked
 
@@ -183,6 +187,7 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 | [LUM-0181](./tickets/operations/LUM-0181-repository-rules-skill-routing-project-board-sync.md) | Harden repository rules, skill routing, and project-board synchronization | operations | P1 | #237 |
 | [LUM-0182](./tickets/operations/LUM-0182-autonomous-agentic-operations-harness.md) | Autonomous agentic operations: cross-tool harness, budget, resume, and owner-attention protocol | operations | P1 | #239 |
 | [LUM-0187](./tickets/operations/LUM-0187-rerun-hosted-verification-after-billing-recovery.md) | Re-run hosted verification after GitHub Actions billing recovery | operations | P0 | #247 |
+| [LUM-0203](./tickets/desktop-quality/LUM-0203-a-vendor-that-rarely-commits-renders-as-one-wall-of-text.md) | A vendor that rarely commits renders as one wall of text | desktop-quality | P1 | #264 |
 
 ## Done
 

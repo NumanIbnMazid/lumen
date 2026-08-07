@@ -18,8 +18,6 @@ export type TailViewState =
       committedPrefixText?: string;
     };
 
-const MAX_PROVISIONAL_RUN_MS = 4_000;
-
 function partialExplicitSpeaker(partial: TranscriptSegment): string | null {
   const sid = partial.speaker_id ?? partial.speakerId ?? null;
   return sid?.trim() ? sid : null;
@@ -74,142 +72,64 @@ function joinTurnText(prefix: string, suffix: string): string {
 }
 
 /**
- * Fold short speaker-unresolved runs into an adjacent confirmed turn. This
- * applies to the whole visible transcript, not only the current tail: an
- * unresolved word receives no later correction event when local acoustic
- * evidence never covered it, and otherwise remained `Identifying…` forever.
+ * Leaves every row exactly where it is. Kept as the place the display-time fold
+ * used to happen, because the reason it stopped is the whole point.
  *
- * When confirmed speakers differ on either side, punctuation is the safe turn
- * boundary: a complete unresolved fragment closes the prior turn; an
- * incomplete fragment opens the following turn. We never bridge a real pause.
+ * It used to find a short run of rows the reader sees no name on, sitting between
+ * two confirmed turns, and resolve it: **relabel** the run to the surrounding
+ * speaker when the row above had finished a sentence, or **merge** the run and
+ * the turn after it into the row above when it had not. The intent was real — an
+ * unresolved word receives no later correction event once the acoustic window
+ * has passed it, so without healing it read `Identifying…` forever (LUM-0134,
+ * LUM-0205).
+ *
+ * Both actions assert an identity the engine never asserted. Relabelling says so
+ * literally, by writing the neighbour's id onto the row; merging says the same
+ * thing by putting the words inside the neighbour's row, where they are read
+ * under the neighbour's name. Measured on the three committed vendor captures
+ * while this code was live: the fold renamed A's 96.3-98.4 s interjection to
+ * "Speaker 2" on soniox and elevenlabs, where the vendor final carries
+ * `speaker_id = null` on all three vendors and the engine had asserted nothing at
+ * all; on speechmatics its merge branch put the same words back inside B's row
+ * wholesale, ten rows at a time. It also undid between half and five sixths of
+ * the honesty grouping had just produced (rows carrying no speaker 10 → 5, 4 → 1,
+ * 12 → 2 as the fold ran) and it manufactured adjacent rows under one name
+ * (0 → 6 on soniox, 1 → 9 on elevenlabs), which is LUM-0207 by a second route.
+ *
+ * What replaces it is not a weaker version of it. The decision moved one layer
+ * down, to where the evidence is: `resolveTurnIdentities` in `transcriptTurns.ts`
+ * asks the same two-sided question this fold asked — is the *same* speaker named
+ * on both sides of the hole? — but asks it of the vendor **finals**, before any
+ * row is drawn, and answers it by leaving the hole inside that speaker's turn
+ * rather than by renaming a row afterwards. So a hole one speaker's own talk
+ * surrounds never becomes a separate row in the first place, and nothing has to
+ * be taken back.
+ *
+ * That leaves this function with only the runs grouping deliberately refused to
+ * resolve: a hole at a seam, where the engine named different people either side
+ * of it. Adjacency cannot settle those — that is what "different people either
+ * side" means — so the honest rendering is a row that claims nobody, and this
+ * function's whole remaining job is not to put a name on it. Measured after the
+ * grouping change, on every frame of all three captures: the input array is
+ * returned unchanged, 0 rows relabelled, 0 rows merged away.
+ *
+ * **It is therefore dead weight at its two call sites** (`LiveTranscript.tsx:365`
+ * and `LiveTranscriptPartialLayer.tsx:138`, plus `realVendorReflow.ts:103`).
+ * Removing them is those files' owners' change, not this one's. The parameter is
+ * kept and ignored rather than dropped, so the call sites still compile and the
+ * removal can be one commit that reads clearly.
+ *
+ * A row reading "Unknown speaker" until the meeting ends is the residue, and it
+ * is real: worst 100.1 s on speechmatics, 83.8 s on elevenlabs, on rows the
+ * engine never attributed. It belongs to the promotion path
+ * (`live_transcript_buffer.rs`), not to a display fold, and pretending otherwise
+ * by writing a neighbour's name over it is what this function was doing.
  */
 export function coalesceTrailingProvisionalTurn(
   sentences: Sentence[],
-  isProvisionalSpeaker: (speakerId: string | null) => boolean
+  _isProvisionalSpeaker: (speakerId: string | null) => boolean
 ): Sentence[] {
-  if (sentences.length < 2) return sentences;
-  const output: Sentence[] = [];
-  let changed = false;
-
-  for (let index = 0; index < sentences.length; ) {
-    const current = sentences[index];
-    if (!current || !isProvisionalSpeaker(current.speakerId)) {
-      if (current) output.push(current);
-      index++;
-      continue;
-    }
-
-    let runEnd = index + 1;
-    while (
-      runEnd < sentences.length &&
-      isProvisionalSpeaker(sentences[runEnd]?.speakerId ?? null)
-    ) {
-      runEnd++;
-    }
-    const run = sentences.slice(index, runEnd);
-    const first = run[0];
-    const last = run[run.length - 1];
-    const previous = output[output.length - 1];
-    const next = sentences[runEnd];
-    if (!first || !last) {
-      index = runEnd;
-      continue;
-    }
-
-    // A short attribution hole is safe to heal from its surrounding turn.
-    // Longer unresolved speech may contain a real speaker change, so leave it
-    // visible instead of inventing an assignment that the engine never made.
-    if (Math.max(0, last.endMs - first.startMs) > MAX_PROVISIONAL_RUN_MS) {
-      output.push(...run);
-      index = runEnd;
-      continue;
-    }
-
-    const previousIsNear =
-      !!previous &&
-      !isProvisionalSpeaker(previous.speakerId) &&
-      (first.startMs <= 0 || first.startMs - previous.endMs <= 1_500);
-    const nextIsNear =
-      !!next &&
-      !isProvisionalSpeaker(next.speakerId) &&
-      (next.startMs <= 0 || next.startMs - last.endMs <= 1_500);
-
-    if (!previousIsNear && !nextIsNear) {
-      output.push(...run);
-      index = runEnd;
-      continue;
-    }
-
-    // The engine asserting *a* voice it cannot name is not the same as the
-    // engine having no opinion, and only the second may be healed from a
-    // neighbour.
-    //
-    // A row with a speaker id belongs to a distinct acoustic cluster: the
-    // engine has said "this is a different voice from the one I just named".
-    // Relabelling it to the surrounding speaker overrules that with adjacency,
-    // and adjacency is not evidence of identity. The shape is ordinary — A
-    // talks, B says "yeah", A continues — so it is a backchannel or a short
-    // objection, and both sides being the same person is precisely when the old
-    // rule fired. Verified before this guard:
-    // `[A "Do you want"] [B "yeah"] [A "to take that one"]` rendered as one row
-    // reading "Ada: Do you want yeah to take that one". It also erased B's voice
-    // tag, which is the designed way to tell unnamed people apart (LUM-0134),
-    // because the tag is resolved from the row's speaker id.
-    //
-    // An id-less row has no competing claim, so folding it invents nothing;
-    // that is LUM-0205 and it stays. On the fresh AMI capture all 21
-    // unattributed rows are id-less and still fold — this guard costs the fold
-    // nothing there and stops it putting a name on somebody else's words.
-    const runIsUnclaimed = run.every((row) => row.speakerId === null);
-
-    if (
-      runIsUnclaimed &&
-      previousIsNear &&
-      nextIsNear &&
-      previous?.speakerId === next?.speakerId &&
-      next
-    ) {
-      // Whether to merge or relabel turns on one thing: did the row above
-      // finish a sentence?
-      //
-      // If it did not, the unresolved words are the middle of an utterance that
-      // got split, and the pieces do not stand alone — a row reading ". Uh" and
-      // the next starting with a comma. Merging repairs that.
-      //
-      // If it did, the run is a readable line of its own, and merging *moves*
-      // it: three rows became one, and the reader watched the words they were
-      // part-way through jump up the moment the next turn landed. That is the
-      // reported defect (LUM-0202), and it is the common case, because the row
-      // above has usually just ended on punctuation.
-      //
-      // Either way the hole is resolved, so it never sits on screen as a
-      // permanent unknown row (LUM-0134).
-      const runText = run.reduce((text, row) => joinTurnText(text, row.text), '');
-      if (!previous.isComplete) {
-        output[output.length - 1] = {
-          ...previous,
-          endMs: Math.max(previous.endMs, next.endMs),
-          text: joinTurnText(joinTurnText(previous.text, runText), next.text),
-          isComplete: next.isComplete,
-        };
-        changed = true;
-        index = runEnd + 1;
-        continue;
-      }
-      output.push(...run.map((row) => ({ ...row, speakerId: previous.speakerId })));
-      changed = true;
-      index = runEnd;
-      continue;
-    }
-
-    // One-sided or different-speaker adjacency is not identity evidence. The
-    // unresolved words may be the opening of a new turn; guessing here is what
-    // made a new speaker's transcript appear inside the previous person's row.
-    output.push(...run);
-    index = runEnd;
-  }
-
-  return changed ? output : sentences;
+  return sentences;
 }
 
 /** Full text for the one stable active row: committed prefix + mutable suffix. */
@@ -333,15 +253,30 @@ function activeTurnOnly(last: Sentence): TailViewState {
  * in-flight words stay where they are instead of opening a row that the final
  * would then take away.
  *
+ * **That inheritance is only correct because the commit path answers the same
+ * way, and for one release it did not.** When an unattributed final opened its
+ * own row unconditionally, in-flight words rendered inside the previous
+ * speaker's row and then dropped onto a line of their own the instant the
+ * provider finalized them — on every new voice, on every vendor, which is the
+ * commonest live shape there is (LUM-0192). `resolveTurnIdentities` closes it
+ * from the other side: a hole with nothing named after it yet continues the open
+ * turn on the commit path too, so both sides say "same row" and the words do not
+ * move. The agreement is asserted directly in
+ * `transcriptTailView.liveCommittedAgreement.test.ts`, against the one-pass
+ * grouper — do not rely on the sentence above staying true on its own.
+ *
  * `commitBoundary` is the row the **commit** path will judge this speech
- * against, when that is not the row on screen. The live panes render
- * `coalesceTrailingProvisionalTurn`'s output, which can fold an unattributed
- * hole and the turn after it into the row above; grouping runs on the raw
- * finals and never sees that fold. Judging the boundary against the merged row
+ * against, when that is not the row on screen. It exists because the live panes
+ * used to render a folded list, in which an unattributed hole and the turn after
+ * it had been merged into the row above, while grouping ran on the raw finals
+ * and never saw that fold. Judging the boundary against the merged row
  * reintroduced exactly the reflow this module exists to remove, because the
  * merged text clears `LIVE_TURN_MAX_CHARS` (see `transcriptTurns.ts`) while the
- * raw final it will be appended to does not. Pass the raw trailing final and
- * the two sides agree again; rendering still uses the row the reader can see.
+ * raw final it will be appended to does not. Nothing merges any more
+ * (`coalesceTrailingProvisionalTurn` returns its input), so on today's code the
+ * two rows are the same row and this parameter changes nothing; it is kept
+ * because the callers pass it and because "the row on screen" and "the row the
+ * commit path judges against" are still two different ideas.
  */
 export function resolveLiveTurnViewState(
   finalSentences: Sentence[],
@@ -373,9 +308,11 @@ export function resolveLiveTurnViewState(
   }
 
   // In-flight words join the turn already on screen; only an explicit,
-  // *different* speaker opens a row. Same rule `opensNewTurn` applies to
-  // committed segments, so the two cannot disagree and nothing moves
-  // (LUM-0205).
+  // *different* speaker opens a row. The commit path reaches the same answer for
+  // the same words, by `resolveTurnIdentities` reading a hole with nothing named
+  // after it as a continuation of the open turn, so nothing moves when the final
+  // lands (LUM-0205). Asserted in
+  // `transcriptTailView.liveCommittedAgreement.test.ts`.
   //
   // An *untimed* hypothesis keeps its older exemption: Speechmatics attaches a
   // throwaway provisional cluster to those and folds it back into the preceding

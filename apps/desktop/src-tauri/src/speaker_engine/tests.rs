@@ -1914,6 +1914,76 @@ fn a_padded_turn_may_take_the_group_identity_but_never_teaches_it() {
 }
 
 #[test]
+fn a_padded_turn_that_recognises_a_voice_does_not_teach_it_either() {
+    // The hole the sibling test above left open. `attach_embedding_to_cluster`
+    // has refused to fold borrowed audio since LUM-0206, but the *recognised*
+    // side of the same decision went through `attribute_turn_to_known_voice`,
+    // which folded every match. So a padded fragment was protected exactly when
+    // the engine had no idea who it was, and folded the moment it resembled
+    // somebody — the case where a wrong fold does real damage, because the voice
+    // it resembles is the one it is about to be printed under.
+    //
+    // Measured here twice, with the guard mutated out and then restored, on the
+    // fixture below (match cosine 0.7809): the fold moved centroid[0] 1.0000 ->
+    // 0.9436 and centroid[1] 0.0000 -> 0.3310, cosine(before, after) 0.943628,
+    // and pushed embedding_count 1 -> 2. With the guard in place all four are
+    // unchanged and the cosine is 1.000000. That count of 2 is
+    // `MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY`, so one borrowed window also
+    // bought the cluster the authority to be named from the voice library and to
+    // veto a merge.
+    let e = engine();
+    let owner = e
+        .assign_turn_acoustically(&leaning(0, 1, 0.0))
+        .expect("cluster");
+    let (before, count_before) = e.embedding_for_cluster(&owner).expect("centroid");
+
+    // Above MIN_ACOUSTIC_COSINE_FOR_MATCH (0.40) so it recognises, but leaning
+    // hard into a second axis — a window that is partly the neighbour.
+    let padded = leaning(0, 1, 0.8);
+    assert!(
+        super::gates::cosine_similarity(&before, &padded)
+            >= super::gates::MIN_ACOUSTIC_COSINE_FOR_MATCH,
+        "fixture no longer matches, so it would prove nothing about teaching"
+    );
+    assert_eq!(
+        e.attribute_turn_to_known_voice(&padded).as_deref(),
+        Some(owner.as_str()),
+        "recognition is the half that must keep working"
+    );
+
+    let (after, count_after) = e.embedding_for_cluster(&owner).expect("centroid");
+    assert_eq!(after, before, "a padded window must not move the centroid");
+    assert_eq!(count_after, count_before, "nor count as an observation");
+}
+
+#[test]
+fn unpadded_acoustic_evidence_still_teaches_the_voice_it_matched() {
+    // The other direction of the same change, because the cheap way to satisfy
+    // the test above is to stop folding everywhere — which would leave every
+    // centroid frozen at its first window and is how a voice stops being
+    // recognised as it warms up. `assign_turn_acoustically` is the unpadded
+    // caller and must still learn.
+    let e = engine();
+    let owner = e
+        .assign_turn_acoustically(&leaning(0, 1, 0.0))
+        .expect("cluster");
+    let (before, count_before) = e.embedding_for_cluster(&owner).expect("centroid");
+
+    assert_eq!(
+        e.assign_turn_acoustically(&leaning(0, 1, 0.8)).as_deref(),
+        Some(owner.as_str())
+    );
+
+    let (after, count_after) = e.embedding_for_cluster(&owner).expect("centroid");
+    assert_eq!(
+        count_after,
+        count_before + 1,
+        "the observation was recorded"
+    );
+    assert_ne!(after, before, "and it moved the centroid");
+}
+
+#[test]
 fn an_unpadded_group_member_does_teach_the_cluster() {
     let e = engine();
     let owner = e

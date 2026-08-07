@@ -67,7 +67,36 @@ export function regroupIncrementally(
   for (const startsAt of cache.firstSegmentIndex) {
     if (startsAt >= resumeAt && startsAt < next.length) establishedBreaks.add(startsAt - resumeAt);
   }
-  const regrouped = groupIntoSentencesWithSpans(next.slice(resumeAt), establishedBreaks);
+  // The last speaker the engine named before the resume point, handed across the
+  // slice edge.
+  //
+  // `groupIntoSentencesWithSpans` resolves a hole in attribution from what the
+  // engine said on *both* sides of it, and a slice starting at a hole has thrown
+  // the left side away — so the same meeting resolved whole and resolved from
+  // here disagreed about who a hole belongs to. Measured against the real
+  // modules: `[spk-a "Alpha talk."][null "hole"][spk-a "more alpha."]` resolves
+  // to `spk-a` throughout when grouped whole and to `null, spk-a` from
+  // `.slice(1)`.
+  //
+  // The raw field, not the kept row's `speakerId`, because that is what the
+  // whole-array pass would have carried into this index: the pre-pass's
+  // left-hand state is the last *named* segment, and a resolved hole never
+  // becomes one. Reading it off the kept sentence instead would seed a row's
+  // display name, which is a different value whenever a row starts at a hole.
+  let speakerBefore: string | null = null;
+  for (let index = resumeAt - 1; index >= 0; index--) {
+    const named = next[index]?.speaker_id ?? next[index]?.speakerId ?? null;
+    if (named !== null) {
+      speakerBefore = named;
+      break;
+    }
+  }
+  const regrouped = groupIntoSentencesWithSpans(
+    next.slice(resumeAt),
+    establishedBreaks,
+    undefined,
+    speakerBefore
+  );
   if (keep === 0) {
     return {
       segments: next,

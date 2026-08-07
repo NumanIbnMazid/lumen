@@ -1,7 +1,7 @@
 import type { CSSProperties } from 'react';
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import { resolveTailViewState, tailPrefixCount } from './transcriptTailView.js';
-import { SENTENCE_END, opensNewTurn } from './transcriptTurns.js';
+import { SENTENCE_END, opensNewTurn, resolveTurnIdentities } from './transcriptTurns.js';
 
 export interface Sentence {
   /** First segment's id — stable React key. */
@@ -104,21 +104,48 @@ export function appendSegmentsToSentences(
   const out = prevSentences.slice();
   let current: Sentence | null = out.length > 0 ? (out[out.length - 1] ?? null) : null;
 
-  for (const seg of newSegments) {
+  // Identities resolve over the batch, seeded with the speaker the open row
+  // already carries so a hole arriving first in the batch can still be read as a
+  // continuation of it.
+  //
+  // Append-only, so the seed is the best "who spoke before this" available: a
+  // hole that continued the open row in one call cannot be taken back out of it
+  // in the next, however the following batch turns out. That is the difference
+  // between this helper and {@link groupIntoSentencesWithSpans}, which is handed
+  // the whole array and re-judges. Nothing in the app calls this function today
+  // — the live path is `regroupIncrementally` — and the difference is why it
+  // must not become the live path without re-reading this.
+  const seeded = resolveTurnIdentities(
+    newSegments.map((seg) => seg.speaker_id ?? seg.speakerId ?? null),
+    newSegments.map((seg) => seg.text ?? ''),
+    current?.speakerId ?? null
+  );
+
+  for (const [batchIndex, seg] of newSegments.entries()) {
     const text = seg.text.trim();
     if (!text) continue;
-    const speakerId = seg.speaker_id ?? seg.speakerId ?? null;
+    const turnSpeakerId = seeded[batchIndex] ?? null;
     const startMs = Number(seg.start_ms ?? seg.startMs ?? 0);
     const endMs = Number(seg.end_ms ?? seg.endMs ?? startMs);
     const startMsSafe = Number.isFinite(startMs) ? startMs : 0;
     const endMsSafe = Number.isFinite(endMs) ? endMs : startMsSafe;
 
-    const shouldStartNew = opensNewTurn(current, speakerId, startMsSafe);
+    const shouldStartNew = opensNewTurn(current, turnSpeakerId, startMsSafe);
 
     if (shouldStartNew) {
       current = {
         id: seg.id,
-        speakerId,
+        // The resolved identity, matching `groupIntoSentencesWithSpans`. This read
+        // the raw `speaker_id` field, which was invisible while a seam hole
+        // resolved to `null` — raw and resolved were the same value there — and
+        // became visible the moment the seam arm started naming one: a batch
+        // containing `[spk-d, null, null, spk-b]` opened a row per unattributed
+        // final, each carrying no name, where the one-pass grouper opens one row
+        // carrying `spk-b`. Two implementations of the committed path answering
+        // the boundary question differently is LUM-0191, and it is asserted in
+        // `transcript.test.ts` ("re-judges the hole once the whole batch is in
+        // hand").
+        speakerId: turnSpeakerId,
         startMs: startMsSafe,
         endMs: endMsSafe,
         text,
@@ -180,21 +207,99 @@ export interface GroupedSentences {
  * The cost is at most one extra row per unattributed run, because consecutive
  * unattributed segments already share a row: `opensNewTurn` compares null to
  * null and finds no change.
+ *
+ * @param establishedMembership segment index → id of the row that segment is
+ * already rendered inside.
+ *
+ * The other half of stickiness, and the half `establishedBreaks` cannot do.
+ * A set of break indices makes an *existing* break survive; it cannot stop a
+ * *new* one from opening in the middle of a row a reader is already reading,
+ * which is the measured D1-A defect: on the committed captures a late
+ * `null → id` transition opened a break inside a rendered row 9 times on
+ * speechmatics (441 characters taken off rows already on screen) and once on
+ * elevenlabs (50 characters). Passing membership lets a caller say "this
+ * segment is already in that row", and the row keeps it.
+ *
+ * Honoured narrowly, because the wide version is a different defect. A segment
+ * that now carries a *different named* speaker always breaks, however long it
+ * has been rendered where it is. Keeping it would print one person's words
+ * under another person's name, which is what the break rule in
+ * `transcriptTurns.ts` was just changed to stop; row stability is worth a lot
+ * and it is not worth that. So membership can suppress exactly one break: the
+ * one an *unattributed* segment opens against a named row.
+ *
+ * Which is a real trade and not a free win, so say it plainly. Suppressing that
+ * break re-admits LUM-0205's absorption for that one segment: the row keeps the
+ * name it already had and the unattributed words sit under it. The argument for
+ * allowing it is that the reader is already looking at those words in that row,
+ * so no name is newly asserted and nothing moves. The argument against is the
+ * measurement that motivated this whole change — unattributed finals are
+ * routinely somebody else's words. Whoever passes this map is making that trade
+ * and owes the run a number for it; the row-truth gate's label assertion is
+ * what prices it.
+ *
+ * An `establishedBreaks` entry wins over membership at the same index. A break
+ * already drawn there means the row *starts* at that segment, so the two never
+ * genuinely disagree; the precedence is written down so a future reader does
+ * not have to work out which way the `||` falls.
+ *
+ * No caller passes this yet, so it changes nothing today — every number
+ * measured for this change is attributable to the break and the identity rules
+ * alone.
+ *
+ * And it now cannot change anything even if a caller does. The suppression needs
+ * a segment whose resolved identity is `null` at a point where a break would
+ * otherwise fire, and the seam rule left no such input: a hole resolves to the
+ * open row's own speaker (no break to suppress), or to the speaker named after it
+ * (a contradiction this guard must refuse), or to `null` only when nothing at all
+ * was named before it — and then no named row is open, so `opensNewTurn` does not
+ * break either. Asserted as inertness rather than deleted in
+ * `transcript.test.ts` ("can no longer hold an unattributed segment in the row it
+ * is rendered inside"), because this is the shape a future unit reaches for and
+ * the note it needs is that the guards are still right and the resolution rule is
+ * what closed the door.
+ *
+ * @param speakerBefore the last speaker the engine named before `segments[0]`,
+ * for a caller regrouping a window of a longer transcript.
+ *
+ * Required, not optional, for a windowed caller: the pre-pass below asks what the
+ * engine said on *both* sides of a hole, and a window starting at a hole has
+ * thrown the left-hand side away. `regroupIncrementally` is that caller, and
+ * without the seed it resolved a hole at its resume point to "nobody" where the
+ * same meeting regrouped whole resolves it to the speaker around it — one
+ * transcript live, a different one after a reload, which is the defect
+ * `incrementalGrouping.ts` exists to prevent.
  */
 export function groupIntoSentencesWithSpans(
   segments: TranscriptSegment[],
-  establishedBreaks?: ReadonlySet<number>
+  establishedBreaks?: ReadonlySet<number>,
+  establishedMembership?: ReadonlyMap<number, string>,
+  speakerBefore?: string | null
 ): GroupedSentences {
   const sentences: Sentence[] = [];
   const firstSegmentIndex: number[] = [];
   let current: Sentence | null = null;
+
+  // One pass over the whole array first, because the boundary question cannot be
+  // answered from the left alone: whether a hole in attribution is one person's
+  // own speech or the seam between two people is decided by what the engine said
+  // on *both* sides of it. See `resolveTurnIdentities`.
+  //
+  // "The whole array" is the whole array the caller is grouping, which for a
+  // windowed caller is not the whole meeting — hence `speakerBefore`, which
+  // carries the left-hand side across the window's edge.
+  const turnIdentities = resolveTurnIdentities(
+    segments.map((seg) => seg?.speaker_id ?? seg?.speakerId ?? null),
+    segments.map((seg) => seg?.text ?? ''),
+    speakerBefore ?? null
+  );
 
   for (let index = 0; index < segments.length; index++) {
     const seg = segments[index];
     if (!seg) continue;
     const text = seg.text.trim();
     if (!text) continue;
-    const speakerId = seg.speaker_id ?? seg.speakerId ?? null;
+    const turnSpeakerId = turnIdentities[index] ?? null;
     const startMs = Number(seg.start_ms ?? seg.startMs ?? 0);
     const endMs = Number(seg.end_ms ?? seg.endMs ?? startMs);
     const startMsSafe = Number.isFinite(startMs) ? startMs : 0;
@@ -203,21 +308,112 @@ export function groupIntoSentencesWithSpans(
     // Read from the pushed list rather than `current`: the branch below narrows
     // `current`, and the last pushed sentence is the same row.
     const openRow = sentences.length > 0 ? sentences[sentences.length - 1] : undefined;
-    const hadOpenRow: boolean = openRow !== undefined;
     const openSpeakerId: string | null = openRow?.speakerId ?? null;
-    if (establishedBreaks?.has(index) || opensNewTurn(current, speakerId, startMsSafe)) {
-      // A row that opens while the speaker is unchanged opened because the
-      // previous one grew too long, so it is the same turn continuing and it
-      // carries that turn's speaker. Without this, a length split landing on an
-      // unattributed segment produced an "Unknown speaker" row in the middle of
-      // somebody's sentence — measured on the AMI meeting slice, it was the one
-      // such row left after LUM-0205 folded the other 27 away (LUM-0206).
-      const continuesTurn: boolean =
-        hadOpenRow && (speakerId === null || openSpeakerId === speakerId);
-      const rowSpeakerId: string | null = continuesTurn ? openSpeakerId : speakerId;
+    // Membership can only ever suppress a break, never open one, and only when
+    // the segment's resolved identity does not contradict the row it would join.
+    //
+    // `turnSpeakerId`, not the raw `speakerId`, and that is the whole point of
+    // the clause. The break this test suppresses is judged on the resolved
+    // identity a few lines down, so testing the raw field asked a different
+    // question than the one being answered: if the pre-pass resolves a hole to X
+    // while the open row is Y, `speakerId === null` was still true, membership
+    // still suppressed the break, and the segment joined Y's row and was read
+    // under Y's name — the absorption this whole change exists to stop, arriving
+    // through the one parameter that was supposed to be the conservative half.
+    // Nothing could reach it while no caller passed the map; the map now has a
+    // caller in sight, so it is closed before it acquires one.
+    const heldByOpenRow =
+      openRow !== undefined &&
+      establishedMembership?.get(index) === openRow.id &&
+      (turnSpeakerId === null || openSpeakerId === turnSpeakerId);
+    if (
+      establishedBreaks?.has(index) ||
+      (!heldByOpenRow && opensNewTurn(current, turnSpeakerId, startMsSafe))
+    ) {
+      // A row asserts the identity of the speech in it, and nothing else.
+      //
+      // This line used to read
+      // `continuesTurn = hadOpenRow && (speakerId === null || openSpeakerId === speakerId)`
+      // with `rowSpeakerId = continuesTurn ? openSpeakerId : speakerId`, so a
+      // forced break at an *unattributed* segment still stamped the previous
+      // row's speaker onto the new row. The reason it was chosen: back when row
+      // length could end a turn, a length split landing on an unattributed
+      // segment produced an "Unknown speaker" row in the middle of somebody's
+      // sentence — measured on the AMI meeting slice, the one such row left
+      // after LUM-0205 folded the other 27 away (LUM-0206).
+      //
+      // Why it is now wrong. Length stopped ending a turn (LUM-0207), so the
+      // producer that clause was written for no longer exists; what reaches it
+      // instead is a genuine "the engine has no opinion here" break. Measured
+      // in this tree, forcing the break while keeping the inheritance produces
+      // a *pure* row wearing somebody else's name:
+      //
+      //   shipped, no forced break:    [["D","Long stretch by D. Yeah. The main"]]
+      //   break forced, id inherited:  [["D","Long stretch by D."],["D","Yeah. The main"]]
+      //
+      // The second line is B's words under D's name, and a gate that measures
+      // only row purity reports it as fixed. That is the fake green this
+      // repository published four times, and it is why the break and the
+      // inheritance had to change together rather than in two units.
+      //
+      // The `openSpeakerId === speakerId` arm was never load-bearing: it
+      // returned `speakerId` by another route. So the honest rule is the
+      // identity of the speech, and `openSpeakerId` survives only for the
+      // membership test above.
+      //
+      // `turnSpeakerId`, and the difference from the reverted clause is the
+      // whole of it: `openSpeakerId` is *the row above's name*, asserted
+      // whatever the evidence; `turnSpeakerId` is what the engine's own finals
+      // say about this speech, read on both sides (`resolveTurnIdentities`). For
+      // a named segment they are the same value. They differ only where a row
+      // *starts* at a hole the two-sided evidence has already claimed, and that
+      // needs a break the identity rule did not ask for — which is exactly what
+      // `establishedBreaks` is: a row that is on screen stays on screen
+      // (LUM-0202).
+      //
+      // Measured in this tree, that combination is reachable and a reader sees
+      // it. Frames `sp1 "One." / null "two and" / null "three." / sp2 "four."`
+      // then the ordinary late attribution `three. -> sp1`: the hole is a
+      // three-word seam in the first frame, so a row opens at it under sp2's
+      // name, and in the second frame the remaining hole is bracketed by sp1 on
+      // both sides. Regrouped whole the second frame is one row,
+      // `sp1 "One. two and three."`. On the live path the drawn break survives, so
+      // the row stays — correctly, moving it is LUM-0202 — but with the raw field
+      // as its name the reader got `Speaker 1 / Unknown speaker / Speaker 1`
+      // across three rows of one person's sentence, and a reload of the same
+      // meeting named all of it. That is a live-versus-saved disagreement about
+      // *who spoke*, which is worse than the row-count disagreement LUM-0202
+      // deliberately accepts. The exact frames are in
+      // `incrementalGrouping.test.ts` ("names a hole the same way live and after
+      // a reload"); the hole is three words there rather than two because a
+      // shorter one is read as sp1's own tail and never opens a row at all.
+      //
+      // Two alternatives were measured and rejected. Dropping the drawn break so
+      // the row merges away is LUM-0202 itself — words move up a line while
+      // somebody is reading them, and `captionRowStability.test.ts` is the gate
+      // that prices it. Leaving the name off is what the reviews blocked.
+      //
+      // The Rust export's txt and md formatters already read the resolved
+      // identity, not the raw field: `export.rs:106-112` and `:163-174` call
+      // `resolve_turn_identities(segments)` and hand the *resolved* value to
+      // `turn_heading`. The raw field survives only at `:138` (srt) and `:234`
+      // (json), two paths that never run the pre-pass at all. The claim that
+      // stood here — that the export "mirrors the same rule with the raw field"
+      // — was wrong about another file, and it was still wrong after this
+      // rule changed; a reviewer measured it and it is corrected rather than
+      // deleted so the next reader does not go looking for a difference at a
+      // line that already matches.
+      //
+      // What does differ, and belongs to whoever owns `export.rs`: this rule
+      // gives a seam hole a name, so on the three captures the screen now has
+      // zero rows with no speaker where it had 4 / 1 / 2. `turn_heading`'s
+      // `None` arm writes `Speaker:`, so any hole the Rust side still resolves
+      // to `None` is exported under a name the screen never shows. Mirroring
+      // needs the word count that this file now passes into
+      // `resolveTurnIdentities`, which `export.rs` has and does not use.
       current = {
         id: seg.id,
-        speakerId: rowSpeakerId,
+        speakerId: turnSpeakerId,
         startMs: startMsSafe,
         endMs: endMsSafe,
         text,

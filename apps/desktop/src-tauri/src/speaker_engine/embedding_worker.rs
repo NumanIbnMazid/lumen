@@ -834,27 +834,34 @@ fn worker_loop(
                             //
                             // Only when this turn's audio says nothing — the short
                             // or padded fragment the grouping exists for — does the
-                            // group answer for it. Then reuse the identity but let
-                            // the cluster learn only from audio that is really this
-                            // speaker's: a padded window is partly the neighbours'
-                            // voices, and folding it would trade one mislabelled
-                            // row for a permanently dragged centroid (LUM-0192).
+                            // group answer for it.
+                            //
+                            // Either way the cluster learns only from audio that is
+                            // really this speaker's: a padded window is partly the
+                            // neighbours' voices, and folding it would trade one
+                            // mislabelled row for a permanently dragged centroid
+                            // (LUM-0192). That is why recognition and learning are
+                            // two calls here. They used to be one on the recognised
+                            // side — `attribute_turn_to_known_voice` folded its own
+                            // match — so an unmatched padded fragment was protected
+                            // while a *matched* one, the same borrowed audio, was
+                            // folded into whoever it resembled.
+                            let bind = |cluster: String| {
+                                // `false` means the embedding was unusable or the
+                                // cluster was merged away on another thread since
+                                // the group decided. Either way there is nothing to
+                                // attribute, and recording a span anyway would
+                                // point the timeline at a dead or unearned identity.
+                                buf.attach_embedding_to_cluster(
+                                    &cluster,
+                                    &embedding,
+                                    !turn.is_padded(),
+                                )
+                                .then_some(cluster)
+                            };
                             match buf.attribute_turn_to_known_voice(&embedding) {
-                                Some(recognised) => Some(recognised),
-                                None => {
-                                    // `false` means the embedding was unusable or
-                                    // the cluster was merged away on another thread
-                                    // since the group decided. Either way there is
-                                    // nothing to attribute, and recording a span
-                                    // anyway would point the timeline at a dead or
-                                    // unearned identity.
-                                    buf.attach_embedding_to_cluster(
-                                        &id,
-                                        &embedding,
-                                        !turn.is_padded(),
-                                    )
-                                    .then_some(id)
-                                }
+                                Some(recognised) => bind(recognised),
+                                None => bind(id),
                             }
                         } else {
                             // A padded window is partly the neighbours' voices, so it
