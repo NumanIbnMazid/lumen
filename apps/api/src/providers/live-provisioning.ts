@@ -16,6 +16,8 @@ import type { SpeechmaticsTokenMinter } from './speechmatics.js';
  *                             (Speechmatics, Soniox, ElevenLabs)
  *   authMode 'server-proxy'-> issue a single-use relay ticket; the desktop connects
  *                             to Lumen's /live-relay and the server holds the key.
+ *   authMode 'local'       -> nothing to provision; audio never leaves the device
+ *                             (local, moonshine). No token, no relay.
  *
  * The vendor master key never reaches the client in either arm.
  */
@@ -90,7 +92,13 @@ export interface LiveProvisionContext {
 export async function provisionLive(
   deps: LiveProvisionDeps,
   ctx: LiveProvisionContext
-): Promise<LiveGrant> {
+): Promise<LiveGrant | null> {
+  if (ctx.authMode === 'local') {
+    // On-device vendors never provision — audio never leaves the machine.
+    // Returning null tells the caller no network grant is required; the
+    // desktop transcribes with its bundled model and must never hit the relay.
+    return null;
+  }
   if (ctx.authMode === 'server-proxy') {
     // The current relay speaks Soniox's protocol. A generic ticket for an
     // unknown proxy vendor would claim one processor while the relay uses

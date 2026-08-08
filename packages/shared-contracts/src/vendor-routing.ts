@@ -40,6 +40,8 @@ export const KNOWN_VENDOR_IDS = [
   'google',
   'azure',
   'aws',
+  'local',
+  'moonshine',
 ] as const;
 
 /** Capability keys — the purposes user flows depend on. */
@@ -65,8 +67,9 @@ export type VendorStatus = z.infer<typeof VendorStatus>;
  * How the client obtains capability access. Never exposes secrets to clients:
  *  - `server-proxy`: request is proxied through apps/api (vendor key stays server-side).
  *  - `temp-token`: apps/api mints a short-lived per-session token (e.g. Speechmatics RT).
+ *  - `local`: on-device engine — no credential, no network, no provisioning (LUM-0210/0211).
  */
-export const VENDOR_AUTH_MODES = ['server-proxy', 'temp-token'] as const;
+export const VENDOR_AUTH_MODES = ['server-proxy', 'temp-token', 'local'] as const;
 export const VendorAuthMode = z.enum(VENDOR_AUTH_MODES);
 export type VendorAuthMode = z.infer<typeof VendorAuthMode>;
 

@@ -71,7 +71,7 @@ export interface Settings {
    * or `soniox`. Distinct from `transcriptionBackend` (post-session batch). The
    * BYO-key path dispatches on this; the managed-cloud path stays Speechmatics.
    */
-  liveTranscriptionBackend: 'speechmatics' | 'soniox' | 'elevenlabs';
+  liveTranscriptionBackend: 'speechmatics' | 'soniox' | 'elevenlabs' | 'local' | 'moonshine';
   /** Soniox API key — live captions when `liveTranscriptionBackend = soniox`. */
   sonioxApiKey: string | null;
   /** ElevenLabs API key — live captions when `liveTranscriptionBackend = elevenlabs`. */
@@ -242,13 +242,16 @@ export function normalizeSettingsInbound(s: Settings): Settings {
     typeof s.speechmaticsRegion === 'string' && s.speechmaticsRegion.trim()
       ? s.speechmaticsRegion.trim().toLowerCase()
       : 'eu1';
-  const liveTranscriptionBackend: 'speechmatics' | 'soniox' | 'elevenlabs' = (() => {
-    const raw =
-      typeof s.liveTranscriptionBackend === 'string'
-        ? s.liveTranscriptionBackend.trim().toLowerCase()
-        : '';
-    return raw === 'soniox' || raw === 'elevenlabs' ? raw : 'speechmatics';
-  })();
+  const liveTranscriptionBackend: 'speechmatics' | 'soniox' | 'elevenlabs' | 'local' | 'moonshine' =
+    (() => {
+      const raw =
+        typeof s.liveTranscriptionBackend === 'string'
+          ? s.liveTranscriptionBackend.trim().toLowerCase()
+          : '';
+      if (raw === 'soniox' || raw === 'elevenlabs' || raw === 'local' || raw === 'moonshine')
+        return raw;
+      return 'speechmatics';
+    })();
   const liveCaptionMode: 'standard' | 'enhanced' =
     typeof s.liveCaptionMode === 'string' && s.liveCaptionMode.trim().toLowerCase() === 'standard'
       ? 'standard'

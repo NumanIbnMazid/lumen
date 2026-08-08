@@ -642,10 +642,16 @@ export function SettingsPage() {
                           value={form.liveTranscriptionBackend || 'speechmatics'}
                           onChange={(e) => {
                             const v = e.target.value;
-                            set(
-                              'liveTranscriptionBackend',
-                              v === 'soniox' || v === 'elevenlabs' ? v : 'speechmatics'
-                            );
+                            if (
+                              v === 'soniox' ||
+                              v === 'elevenlabs' ||
+                              v === 'local' ||
+                              v === 'moonshine'
+                            ) {
+                              set('liveTranscriptionBackend', v);
+                            } else {
+                              set('liveTranscriptionBackend', 'speechmatics');
+                            }
                           }}
                         >
                           <option value="speechmatics">Speechmatics — default, low-latency</option>
@@ -654,6 +660,10 @@ export function SettingsPage() {
                           </option>
                           <option value="elevenlabs">
                             ElevenLabs — Scribe v2, ~150 ms, 90+ languages
+                          </option>
+                          <option value="local">On-device (Lumen Local) — no network, no cost</option>
+                          <option value="moonshine">
+                            On-device — Moonshine — streaming, no network
                           </option>
                         </select>
                       </Field>
@@ -690,6 +700,30 @@ export function SettingsPage() {
                             onChange={(e) => set('elevenlabsApiKey', e.target.value || null)}
                           />
                         </Field>
+                      )}
+
+                      {(form.liveTranscriptionBackend === 'local' ||
+                        form.liveTranscriptionBackend === 'moonshine') && (
+                        <div className="rounded-xl border border-white/10 bg-white/[0.03] p-4 text-sm">
+                          <div
+                            className="font-medium"
+                            style={{ color: 'var(--lumen-text-primary)' }}
+                          >
+                            {form.liveTranscriptionBackend === 'local'
+                              ? 'On-device (Lumen Local)'
+                              : 'On-device — Moonshine'}
+                          </div>
+                          <p
+                            className="mt-1 text-xs leading-relaxed"
+                            style={{ color: 'var(--lumen-text-tertiary)' }}
+                          >
+                            No API key, no network. Audio never leaves this machine. Speaker
+                            attribution uses the local acoustic timeline (no vendor diarization).
+                            {form.liveTranscriptionBackend === 'moonshine'
+                              ? ' English MIT model; non-English Moonshine models are non-commercial.'
+                              : ' Language coverage and WER pending LUM-0210 Phase 0.'}
+                          </p>
+                        </div>
                       )}
                     </Section>
 

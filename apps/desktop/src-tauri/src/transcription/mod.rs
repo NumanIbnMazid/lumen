@@ -5,6 +5,8 @@
 
 pub mod elevenlabs;
 pub mod live_common;
+pub mod local;
+pub mod moonshine;
 #[cfg(test)]
 mod live_vendor_conditions;
 #[cfg(test)]
@@ -264,6 +266,77 @@ impl TranscriptionHandle {
                 live_buffer,
                 rx,
             );
+        });
+
+        *self.join.lock().unwrap() = Some(handle);
+        Ok(())
+    }
+
+    /// Starts the **local** on-device zipformer streamer (LUM-0210). No API key,
+    /// no network — the decoder runs in-process via `ort`. Sets
+    /// `active_backend = "local"` for the indicator.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_local<R: tauri::Runtime>(
+        &self,
+        app: tauri::AppHandle<R>,
+        meeting_id: String,
+        ring: Arc<AudioRingBuffer>,
+        native_rate: u32,
+        language: Option<String>,
+        db: Arc<DbHandle>,
+        live_buffer: Option<Arc<LiveTranscriptBuffer>>,
+    ) -> Result<(), TranscriptionError> {
+        let mut tx_guard = self.stop_tx.lock().unwrap();
+        if tx_guard.is_some() {
+            return Err(TranscriptionError::AlreadyRunning);
+        }
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        *tx_guard = Some(tx);
+        drop(tx_guard);
+        configure_ring_hard_limit(&ring, native_rate);
+
+        *self.active_backend.lock().unwrap() = Some("local".to_string());
+        let _ = app.emit("transcription-backend-changed", "local");
+
+        let streamer = local::LocalStreamer::new(language.clone());
+        let handle = std::thread::spawn(move || {
+            streamer.run(app, meeting_id, ring, native_rate, language, db, live_buffer, rx);
+        });
+
+        *self.join.lock().unwrap() = Some(handle);
+        Ok(())
+    }
+
+    /// Starts the **moonshine** on-device streamer (LUM-0211). Also no API key,
+    /// no network — runs via `libmoonshine` FFI. Sets `active_backend =
+    /// "moonshine"` for the indicator. Kept behind the same `local` auth mode
+    /// (no credential) so contracts need no second offline value.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_moonshine<R: tauri::Runtime>(
+        &self,
+        app: tauri::AppHandle<R>,
+        meeting_id: String,
+        ring: Arc<AudioRingBuffer>,
+        native_rate: u32,
+        language: Option<String>,
+        db: Arc<DbHandle>,
+        live_buffer: Option<Arc<LiveTranscriptBuffer>>,
+    ) -> Result<(), TranscriptionError> {
+        let mut tx_guard = self.stop_tx.lock().unwrap();
+        if tx_guard.is_some() {
+            return Err(TranscriptionError::AlreadyRunning);
+        }
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        *tx_guard = Some(tx);
+        drop(tx_guard);
+        configure_ring_hard_limit(&ring, native_rate);
+
+        *self.active_backend.lock().unwrap() = Some("moonshine".to_string());
+        let _ = app.emit("transcription-backend-changed", "moonshine");
+
+        let streamer = moonshine::MoonshineStreamer::new(language.clone());
+        let handle = std::thread::spawn(move || {
+            streamer.run(app, meeting_id, ring, native_rate, language, db, live_buffer, rx);
         });
 
         *self.join.lock().unwrap() = Some(handle);

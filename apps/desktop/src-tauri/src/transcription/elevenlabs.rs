@@ -46,6 +46,9 @@ use super::live_common::{
     uplink_ring_cap_seconds, uplink_ring_ceiling_seconds, wall_clock_ms, PartialEvent,
     SegmentEvent, SAFETY_WAKE_MS, UPLINK_SHED_KEEP_FRACTION,
 };
+use super::live_common::{
+    partial_bounds_and_speaker, split_committed_segment_by_speaker, CommittedSegment, TimedWord,
+};
 use crate::{
     audio::AudioRingBuffer, db::DbHandle, ipc::settings::LiveTranscriptUplinkSettings,
     live_transcript_buffer::LiveTranscriptBuffer,
@@ -1047,82 +1050,6 @@ async fn receive_loop<R: tauri::Runtime>(
 /// (`commit_segment` splits by `local_speaker_at`), which is why the passage
 /// visibly jumps out into its own row the moment the commit lands.
 ///
-/// The vendor cannot supply the missing evidence: `partial_transcript` carries
-/// only `message_type` and `text` (protocol record, 2026-07-26), and
-/// `include_timestamps` affects the finals alone. So the bounds come from our
-/// own clocks — the previous commit's end, and the uplink tap's sent-audio
-/// clock for the tail. With no tap there is no audio clock to speak from, and
-/// the partial stays untimed rather than guessing.
-fn partial_bounds_and_speaker(
-    live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
-    last_committed_end_ms: i64,
-) -> (i64, i64, Option<String>) {
-    const UNTIMED: (i64, i64, Option<String>) = (0, 0, None);
-    let Some(buf) = live_buffer else {
-        return UNTIMED;
-    };
-    let start_ms = last_committed_end_ms.max(0);
-    let Some(end_ms) = buf
-        .stream_evidence_snapshot()
-        .sent_audio_ms
-        .filter(|sent_ms| *sent_ms > start_ms)
-    else {
-        return UNTIMED;
-    };
-    // Only the newest acoustic window can speak for words that are still
-    // arriving. Asking about the whole hypothesis lets whoever has held the
-    // floor since the last commit out-overlap the person who just cut in, which
-    // is the wrong-name case itself. Nothing is recoverable in the first
-    // cadence after a voice changes — no context covers the new voice yet.
-    let scoped_start_ms = start_ms.max(end_ms - buf.local_context_advance_ms());
-    (
-        start_ms,
-        end_ms,
-        buf.local_speaker_at(scoped_start_ms, end_ms),
-    )
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct TimedWord {
-    text: String,
-    start_ms: i64,
-    end_ms: i64,
-    lexical: bool,
-    logprob: Option<f64>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct CommittedSegment {
-    text: String,
-    language: Option<String>,
-    start_ms: i64,
-    end_ms: i64,
-    words: Vec<TimedWord>,
-}
-
-impl CommittedSegment {
-    fn confidence(&self) -> Option<f64> {
-        let values = self.words.iter().filter_map(|word| word.logprob);
-        let (sum, count) = values.fold((0.0, 0usize), |(sum, count), value| {
-            (sum + value, count + 1)
-        });
-        (count > 0).then(|| sum / count as f64)
-    }
-
-    fn lexical_evidence(&self) -> Vec<crate::db::TranscriptLexicalEvidenceJson> {
-        self.words
-            .iter()
-            .filter(|word| word.lexical)
-            .map(|word| crate::db::TranscriptLexicalEvidenceJson {
-                text: word.text.clone(),
-                start_ms: word.start_ms,
-                end_ms: word.end_ms,
-                score: word.logprob,
-            })
-            .collect()
-    }
-}
-
 fn parse_committed_segment(v: &Value) -> Option<CommittedSegment> {
     // LUM-0131: decoder control tokens (`<|en|>`, `<|nospeech|>`) arrive typed as
     // ordinary words. Strip them before anything downstream — text, lexical
@@ -1219,78 +1146,6 @@ impl CommitAccumulator {
 struct AttributedCommittedSegment {
     segment: CommittedSegment,
     speaker_id: Option<String>,
-}
-
-/// ElevenLabs Realtime has no diarization and can commit a long uninterrupted
-/// block containing several people. Split its timestamped words at the local
-/// acoustic timeline's speaker changes before creating durable transcript
-/// rows; otherwise one max-overlap lookup could assign the entire block to one
-/// person.
-fn split_committed_segment_by_speaker(
-    segment: CommittedSegment,
-    mut speaker_at: impl FnMut(i64, i64) -> Option<String>,
-) -> Vec<AttributedCommittedSegment> {
-    if segment.words.is_empty() {
-        return vec![AttributedCommittedSegment {
-            segment,
-            speaker_id: None,
-        }];
-    }
-
-    let authoritative_text = segment.text.clone();
-    let language = segment.language.clone();
-    let mut turns = Vec::new();
-    let mut current_words = Vec::<TimedWord>::new();
-    let mut current_speaker: Option<String> = None;
-
-    let flush = |words: &mut Vec<TimedWord>,
-                 speaker_id: &mut Option<String>,
-                 turns: &mut Vec<AttributedCommittedSegment>| {
-        if words.is_empty() {
-            return;
-        }
-        let text = words
-            .iter()
-            .map(|word| word.text.as_str())
-            .collect::<String>();
-        let start_ms = words.first().map(|word| word.start_ms).unwrap_or(0);
-        let end_ms = words.last().map(|word| word.end_ms).unwrap_or(start_ms);
-        turns.push(AttributedCommittedSegment {
-            segment: CommittedSegment {
-                text: text.trim().to_string(),
-                language: language.clone(),
-                start_ms,
-                end_ms,
-                words: std::mem::take(words),
-            },
-            speaker_id: speaker_id.take(),
-        });
-    };
-
-    for word in segment.words {
-        let observed = speaker_at(word.start_ms, word.end_ms);
-        let is_boundary_neutral = word.end_ms <= word.start_ms
-            || !word
-                .text
-                .chars()
-                .any(|character| character.is_alphanumeric());
-        let speaker = if is_boundary_neutral {
-            observed.or_else(|| current_speaker.clone())
-        } else {
-            observed
-        };
-        if !current_words.is_empty() && speaker != current_speaker {
-            flush(&mut current_words, &mut current_speaker, &mut turns);
-        }
-        current_speaker = speaker;
-        current_words.push(word);
-    }
-    flush(&mut current_words, &mut current_speaker, &mut turns);
-
-    if turns.len() == 1 {
-        turns[0].segment.text = authoritative_text;
-    }
-    turns
 }
 
 /// Push a committed ElevenLabs transcript as a final segment. Scribe realtime

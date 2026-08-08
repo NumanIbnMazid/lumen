@@ -39,6 +39,10 @@ export const SEED_RATE_CARDS: ProviderRateCard[] = [
   // routed to it only where the plan doesn't need speaker labels).
   card('rc_el_rt_enh', 'elevenlabs', 'rt_enhanced', 'hour', 0.39),
   card('rc_el_rt_std', 'elevenlabs', 'rt_standard', 'hour', 0.39),
+  // On-device vendors have zero marginal cost — they produce a finite
+  // positive margin delta and must never poison margin math with NaN/Infinity.
+  card('rc_local_rt', 'local', 'local_rt', 'hour', 0),
+  card('rc_moonshine_rt', 'moonshine', 'moonshine_rt', 'hour', 0),
 ];
 
 function card(

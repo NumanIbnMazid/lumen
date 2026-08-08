@@ -735,7 +735,8 @@ fn default_live_transcription_backend() -> String {
 }
 /// Live STT backends whose real-time streamer is implemented. Anything else
 /// falls back to the default so a stale/unknown value can't wedge live captions.
-const SUPPORTED_LIVE_BACKENDS: [&str; 3] = ["speechmatics", "soniox", "elevenlabs"];
+const SUPPORTED_LIVE_BACKENDS: [&str; 5] =
+    ["speechmatics", "soniox", "elevenlabs", "local", "moonshine"];
 
 /// Normalize the live backend to a supported, lowercased id; unknown/stale
 /// values fall back to the default so live captions never wedge on a bad config.

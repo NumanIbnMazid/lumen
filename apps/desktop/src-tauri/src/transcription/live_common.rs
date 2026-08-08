@@ -912,3 +912,155 @@ mod tests {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Shared speaker-attribution helpers (moved from elevenlabs.rs for reuse
+// by local and moonshine vendors). Two vendors now need word-level speaker
+// splits, so this logic lives in exactly one place.
+// ---------------------------------------------------------------------------
+
+/// One decoded word with its time bounds and whether it is lexical speech
+/// (vs punctuation / control). Mirrors elevenlabs.rs:TimedWord so the split
+/// helper stays vendor-neutral.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TimedWord {
+    pub text: String,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub lexical: bool,
+    pub logprob: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CommittedSegment {
+    pub text: String,
+    pub language: Option<String>,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub words: Vec<TimedWord>,
+}
+
+impl CommittedSegment {
+    pub(crate) fn confidence(&self) -> Option<f64> {
+        let values = self.words.iter().filter_map(|word| word.logprob);
+        let (sum, count) = values.fold((0.0, 0usize), |(sum, count), value| {
+            (sum + value, count + 1)
+        });
+        (count > 0).then(|| sum / count as f64)
+    }
+
+    pub(crate) fn lexical_evidence(&self) -> Vec<crate::db::TranscriptLexicalEvidenceJson> {
+        self.words
+            .iter()
+            .filter(|word| word.lexical)
+            .map(|word| crate::db::TranscriptLexicalEvidenceJson {
+                text: word.text.clone(),
+                start_ms: word.start_ms,
+                end_ms: word.end_ms,
+                score: word.logprob,
+            })
+            .collect()
+    }
+}
+
+pub(crate) struct AttributedCommittedSegment {
+    pub segment: CommittedSegment,
+    pub speaker_id: Option<String>,
+}
+
+/// Derive (start_ms, end_ms, speaker_id) for a *partial* hypothesis that has
+/// no vendor timestamps yet. Uses the previous commit's end as the start and
+/// the tap's sent-audio clock for the end, scoped to the local context window.
+/// Returns (0,0,None) when untimed.
+pub(crate) fn partial_bounds_and_speaker(
+    live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
+    last_committed_end_ms: i64,
+) -> (i64, i64, Option<String>) {
+    const UNTIMED: (i64, i64, Option<String>) = (0, 0, None);
+    let Some(buf) = live_buffer else {
+        return UNTIMED;
+    };
+    let start_ms = last_committed_end_ms.max(0);
+    let Some(end_ms) = buf
+        .stream_evidence_snapshot()
+        .sent_audio_ms
+        .filter(|sent_ms| *sent_ms > start_ms)
+    else {
+        return UNTIMED;
+    };
+    let scoped_start_ms = start_ms.max(end_ms - buf.local_context_advance_ms());
+    (start_ms, end_ms, buf.local_speaker_at(scoped_start_ms, end_ms))
+}
+
+/// ElevenLabs Realtime has no diarization and can commit a long block
+/// containing several people. Split its timestamped words at the local
+/// acoustic timeline's speaker changes before creating durable rows;
+/// otherwise one max-overlap lookup could assign the entire block to one person.
+/// This is shared by local and moonshine, which are also no-diarization
+/// vendors with word timestamps.
+pub(crate) fn split_committed_segment_by_speaker(
+    segment: CommittedSegment,
+    mut speaker_at: impl FnMut(i64, i64) -> Option<String>,
+) -> Vec<AttributedCommittedSegment> {
+    if segment.words.is_empty() {
+        return vec![AttributedCommittedSegment {
+            segment,
+            speaker_id: None,
+        }];
+    }
+
+    let authoritative_text = segment.text.clone();
+    let language = segment.language.clone();
+    let mut turns = Vec::new();
+    let mut current_words = Vec::<TimedWord>::new();
+    let mut current_speaker: Option<String> = None;
+
+    let flush = |words: &mut Vec<TimedWord>,
+                 speaker_id: &mut Option<String>,
+                 turns: &mut Vec<AttributedCommittedSegment>| {
+        if words.is_empty() {
+            return;
+        }
+        let text = words
+            .iter()
+            .map(|word| word.text.as_str())
+            .collect::<String>();
+        let start_ms = words.first().map(|word| word.start_ms).unwrap_or(0);
+        let end_ms = words.last().map(|word| word.end_ms).unwrap_or(start_ms);
+        turns.push(AttributedCommittedSegment {
+            segment: CommittedSegment {
+                text: text.trim().to_string(),
+                language: language.clone(),
+                start_ms,
+                end_ms,
+                words: std::mem::take(words),
+            },
+            speaker_id: speaker_id.take(),
+        });
+    };
+
+    for word in segment.words {
+        let observed = speaker_at(word.start_ms, word.end_ms);
+        let is_boundary_neutral = word.end_ms <= word.start_ms
+            || !word
+                .text
+                .chars()
+                .any(|character| character.is_alphanumeric());
+        let speaker = if is_boundary_neutral {
+            observed.or_else(|| current_speaker.clone())
+        } else {
+            observed
+        };
+        if !current_words.is_empty() && speaker != current_speaker {
+            flush(&mut current_words, &mut current_speaker, &mut turns);
+        }
+        current_speaker = speaker;
+        current_words.push(word);
+    }
+    flush(&mut current_words, &mut current_speaker, &mut turns);
+
+    if turns.len() == 1 {
+        turns[0].segment.text = authoritative_text;
+    }
+    turns
+}

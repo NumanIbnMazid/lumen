@@ -215,6 +215,10 @@ const ASSEMBLYAI_UNCONFIGURED_BODY = {
 
 function liveVendorConfigurationError(env: ApiEnv, vendor: string): string | null {
   if (process.env.VITEST === 'true') return null;
+  if (vendor === 'local' || vendor === 'moonshine') {
+    // On-device vendors have no credential and never need provisioning.
+    return null;
+  }
   if (vendor === 'soniox') {
     return env.sonioxApiKey ? null : 'soniox_unconfigured';
   }
@@ -985,6 +989,16 @@ export function createApp(deps: AppDeps): Hono {
             sonioxEndpointing: config.sonioxEndpointing,
           }
         );
+        if (candidateGrant === null) {
+          // On-device vendor (local / moonshine) — no network grant required.
+          // Treat as successfully provisioned so the session is bound to this
+          // vendor without minting a token or opening a relay ticket.
+          grant = null;
+          selectedLiveVendor = candidateVendor;
+          channel = `stt.live.${candidateVendor}`;
+          // Use a sentinel null-grant marker; finalize below without a token.
+          break;
+        }
         if (candidateGrant.vendor !== candidateVendor) {
           throw new Error('live_grant_vendor_mismatch');
         }

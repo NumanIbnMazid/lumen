@@ -130,6 +130,34 @@ const SEED: SeedVendor[] = [
     notes:
       'Live adapter implemented (Scribe v2 Realtime, ~150 ms, 90+ languages). No diarization on realtime. Bengali accuracy pending the LUM-0056 bakeoff.',
   },
+  {
+    id: 'local',
+    displayName: 'On-device (Lumen Local)',
+    status: 'active',
+    capabilities: ['stt.live', 'stt.batch'],
+    regions: [],
+    languages: ['en'],
+    supportsBengali: false,
+    supportsCodeSwitching: false,
+    authMode: 'local',
+    trainsOnCustomerData: false,
+    notes:
+      'On-device streaming transducer via ONNX Runtime. No network, no vendor cost. No diarization — speaker attribution uses the local acoustic timeline. Manual testing enabled (LUM-0210 Phase 0 pending bakeoff).',
+  },
+  {
+    id: 'moonshine',
+    displayName: 'On-device — Moonshine',
+    status: 'active',
+    capabilities: ['stt.live', 'stt.batch'],
+    regions: [],
+    languages: ['en'],
+    supportsBengali: false,
+    supportsCodeSwitching: false,
+    authMode: 'local',
+    trainsOnCustomerData: false,
+    notes:
+      'On-device streaming via Moonshine Voice core (ONNX Runtime). No network, no vendor cost. Manual testing enabled (LUM-0211 Phase 0 pending bakeoff). Word timestamps via optional attention decoder; speaker attribution uses local acoustic timeline.',
+  },
 ];
 
 /** The default vendor registry seed, stamped with `now`. */

@@ -963,6 +963,44 @@ pub(crate) fn kick_off_speechmatics(
         return Ok(Some(()));
     }
 
+    if settings
+        .live_transcription_backend
+        .trim()
+        .eq_ignore_ascii_case("local")
+    {
+        transcription
+            .start_local(
+                app,
+                meeting_id,
+                ring,
+                native_rate,
+                configured_language,
+                Arc::clone(db),
+                Some(live_buffer),
+            )
+            .map_err(|e| e.to_string())?;
+        return Ok(Some(()));
+    }
+
+    if settings
+        .live_transcription_backend
+        .trim()
+        .eq_ignore_ascii_case("moonshine")
+    {
+        transcription
+            .start_moonshine(
+                app,
+                meeting_id,
+                ring,
+                native_rate,
+                configured_language,
+                Arc::clone(db),
+                Some(live_buffer),
+            )
+            .map_err(|e| e.to_string())?;
+        return Ok(Some(()));
+    }
+
     let Some(key) = settings
         .speechmatics_api_key
         .filter(|k| !k.trim().is_empty())

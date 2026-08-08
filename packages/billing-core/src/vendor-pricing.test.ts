@@ -5,6 +5,9 @@ import { VENDOR_PRICING_REFERENCE, scanRateCardsForDrift } from './vendor-pricin
 describe('VENDOR_PRICING_REFERENCE vs SEED_RATE_CARDS', () => {
   it('keeps seed cards aligned with the vendor reference catalogue', () => {
     for (const card of SEED_RATE_CARDS) {
+      // Zero-cost on-device vendors have no pricing-page reference; the drift
+      // monitor skips them (detectDrift returns null when prev <= 0).
+      if (card.unitCostUsd === 0) continue;
       const ref = VENDOR_PRICING_REFERENCE.find(
         (r) => r.provider === card.provider && r.sku === card.sku && r.unit === card.unit
       );

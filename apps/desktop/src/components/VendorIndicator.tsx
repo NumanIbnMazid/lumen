@@ -7,6 +7,8 @@ const VENDOR_LABELS: Record<string, string> = {
   gladia: 'Gladia',
   elevenlabs: 'ElevenLabs',
   assemblyai: 'AssemblyAI',
+  local: 'On-device (Local)',
+  moonshine: 'On-device — Moonshine',
 };
 
 export function vendorLabel(id: string | null | undefined): string {
