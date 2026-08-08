@@ -750,10 +750,10 @@ pub(crate) fn kick_off_speechmatics(
             .live_transcript_buffer()
             .ok_or_else(|| "Start recording before live captions.".to_string())?;
         seed_acoustic_voice_library(db, &live_buffer);
-        // Dispatch on the server's LiveGrant (LUM-0062). Relay vendors stream
-        // through Lumen with a ticket (no vendor key on the client); direct
-        // vendors connect with a short-lived token. Absent grant / Speechmatics
-        // → the existing direct Speechmatics path (unchanged).
+        // Dispatch on the server's LiveGrant (LUM-0062/LUM-0210/LUM-0211). Relay
+        // vendors stream through Lumen with a ticket; direct vendors connect
+        // with a short-lived token; `local` vendors run on-device with no
+        // network grant at all. Absent grant / Speechmatics → existing path.
         use crate::cloud::types::LiveGrant;
         match token_resp.grant.clone() {
             Some(LiveGrant::Relay {
@@ -825,6 +825,32 @@ pub(crate) fn kick_off_speechmatics(
                         Some(wss_url),
                         uplink,
                         renewal,
+                        Arc::clone(db),
+                        Some(live_buffer),
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+            Some(LiveGrant::Local { vendor, .. }) if vendor_matches(&vendor, "local") => {
+                transcription
+                    .start_local(
+                        app,
+                        meeting_id,
+                        ring,
+                        native_rate,
+                        configured_language,
+                        Arc::clone(db),
+                        Some(live_buffer),
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+            Some(LiveGrant::Local { vendor, .. }) if vendor_matches(&vendor, "moonshine") => {
+                transcription
+                    .start_moonshine(
+                        app,
+                        meeting_id,
+                        ring,
+                        native_rate,
+                        configured_language,
                         Arc::clone(db),
                         Some(live_buffer),
                     )

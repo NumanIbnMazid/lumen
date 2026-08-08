@@ -989,25 +989,17 @@ export function createApp(deps: AppDeps): Hono {
             sonioxEndpointing: config.sonioxEndpointing,
           }
         );
-        if (candidateGrant === null) {
-          // On-device vendor (local / moonshine) — no network grant required.
-          // Treat as successfully provisioned so the session is bound to this
-          // vendor without minting a token or opening a relay ticket.
-          grant = null;
-          selectedLiveVendor = candidateVendor;
-          channel = `stt.live.${candidateVendor}`;
-          // Use a sentinel null-grant marker; finalize below without a token.
-          break;
-        }
         if (candidateGrant.vendor !== candidateVendor) {
           throw new Error('live_grant_vendor_mismatch');
         }
         grant = candidateGrant;
         selectedLiveVendor = candidateVendor;
         channel =
-          candidateVendor === 'speechmatics'
-            ? speechmaticsChannel('live', config.liveAccuracy.value)
-            : `stt.live.${candidateVendor}`;
+          candidateGrant.mode === 'local'
+            ? `stt.live.${candidateVendor}`
+            : candidateVendor === 'speechmatics'
+              ? speechmaticsChannel('live', config.liveAccuracy.value)
+              : `stt.live.${candidateVendor}`;
         break;
       } catch {
         // Pre-stream provisioning failure: try only the next explicitly

@@ -5,12 +5,12 @@
 
 pub mod elevenlabs;
 pub mod live_common;
-pub mod local;
-pub mod moonshine;
 #[cfg(test)]
 mod live_vendor_conditions;
 #[cfg(test)]
 mod live_vendor_session;
+pub mod local;
+pub mod moonshine;
 pub mod relay;
 pub mod soniox;
 pub mod speechmatics;
@@ -300,7 +300,16 @@ impl TranscriptionHandle {
 
         let streamer = local::LocalStreamer::new(language.clone());
         let handle = std::thread::spawn(move || {
-            streamer.run(app, meeting_id, ring, native_rate, language, db, live_buffer, rx);
+            streamer.run(
+                app,
+                meeting_id,
+                ring,
+                native_rate,
+                language,
+                db,
+                live_buffer,
+                rx,
+            );
         });
 
         *self.join.lock().unwrap() = Some(handle);
@@ -336,7 +345,16 @@ impl TranscriptionHandle {
 
         let streamer = moonshine::MoonshineStreamer::new(language.clone());
         let handle = std::thread::spawn(move || {
-            streamer.run(app, meeting_id, ring, native_rate, language, db, live_buffer, rx);
+            streamer.run(
+                app,
+                meeting_id,
+                ring,
+                native_rate,
+                language,
+                db,
+                live_buffer,
+                rx,
+            );
         });
 
         *self.join.lock().unwrap() = Some(handle);

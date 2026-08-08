@@ -105,7 +105,11 @@ impl LocalStreamer {
             Some(d) => d,
             None => {
                 log::error!("[local-stt] no home directory for model");
-                emit_nonblocking(&app, "transcription-error", "local model: no home directory");
+                emit_nonblocking(
+                    &app,
+                    "transcription-error",
+                    "local model: no home directory",
+                );
                 return;
             }
         };
@@ -124,7 +128,11 @@ impl LocalStreamer {
             Ok(d) => d,
             Err(e) => {
                 log::error!("[local-stt] decoder load failed: {e}");
-                emit_nonblocking(&app, "transcription-error", format!("local model load: {e}"));
+                emit_nonblocking(
+                    &app,
+                    "transcription-error",
+                    format!("local model load: {e}"),
+                );
                 return;
             }
         };
@@ -174,7 +182,8 @@ impl LocalStreamer {
 
                 // Emit partial on cadence if we have words.
                 if !pending_words.is_empty()
-                    && last_partial_emit.elapsed() >= Duration::from_millis(LOCAL_PARTIAL_CADENCE_MS)
+                    && last_partial_emit.elapsed()
+                        >= Duration::from_millis(LOCAL_PARTIAL_CADENCE_MS)
                 {
                     let (start_ms, end_ms, speaker_id) =
                         partial_bounds_and_speaker(live_buffer.as_ref(), last_committed_end_ms);
@@ -216,7 +225,11 @@ impl LocalStreamer {
                 // Commit when we have enough words.
                 if pending_words.len() >= LOCAL_COMMIT_EVERY_WORDS {
                     let words = std::mem::take(&mut pending_words);
-                    let text: String = words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+                    let text: String = words
+                        .iter()
+                        .map(|w| w.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ");
                     let start_ms = words.first().map(|w| w.start_ms).unwrap_or(offset_ms);
                     let end_ms = words.last().map(|w| w.end_ms).unwrap_or(start_ms + 40);
                     let segment = CommittedSegment {
@@ -246,7 +259,11 @@ impl LocalStreamer {
         }
         if !pending_words.is_empty() {
             let words = std::mem::take(&mut pending_words);
-            let text: String = words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+            let text: String = words
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
             let start_ms = words.first().map(|w| w.start_ms).unwrap_or(offset_ms);
             let end_ms = words.last().map(|w| w.end_ms).unwrap_or(start_ms + 40);
             let segment = CommittedSegment {

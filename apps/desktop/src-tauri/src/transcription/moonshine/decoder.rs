@@ -91,7 +91,11 @@ impl MoonshineOpts {
     }
 
     /// Apply an external options patch but re-assert the invariants.
-    pub fn apply_patch(&mut self, patch_word_timestamps: Option<bool>, patch_identify: Option<bool>) {
+    pub fn apply_patch(
+        &mut self,
+        patch_word_timestamps: Option<bool>,
+        patch_identify: Option<bool>,
+    ) {
         if let Some(v) = patch_word_timestamps {
             self.word_timestamps = v;
         }
@@ -138,7 +142,7 @@ impl MoonshineDecoder {
         }
         let threads = opts.threads.clamp(1, 4);
         let _ = threads; // intra_op thread budget — real impl would pass to ORT session
-        // Validate header version / struct sizes at startup.
+                         // Validate header version / struct sizes at startup.
         sys::validate_struct_sizes().map_err(MoonshineError::Moonshine)?;
         if sys::moonshine_get_version() != MOONSHINE_HEADER_VERSION {
             return Err(MoonshineError::Moonshine(format!(
@@ -185,9 +189,9 @@ impl MoonshineDecoder {
         // Real impl would call moonshine_create_stream again.
         self.stream_handle = sys::moonshine_create_stream(self.handle);
         if self.stream_handle < 0 {
-            return Err(MoonshineError::Moonshine(
-                sys::moonshine_error_to_string(self.stream_handle),
-            ));
+            return Err(MoonshineError::Moonshine(sys::moonshine_error_to_string(
+                self.stream_handle,
+            )));
         }
         Ok(())
     }
@@ -199,7 +203,10 @@ impl MoonshineDecoder {
             return Ok(Vec::new());
         }
         // Assert invariants on every call.
-        assert!(!self.opts.identify_speakers, "identify_speakers must be false");
+        assert!(
+            !self.opts.identify_speakers,
+            "identify_speakers must be false"
+        );
         // Forcibly keep word_timestamps true — if somehow flipped, fix it.
         if !self.opts.word_timestamps {
             self.opts.word_timestamps = true;

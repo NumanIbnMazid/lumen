@@ -109,7 +109,8 @@ pub type SignedConfig = SignedEnvelope<EffectiveManagedConfig>;
 
 /// How to connect the live session, decided server-side from the routed vendor
 /// (LUM-0062). `direct` carries a short-lived vendor token; `relay` carries a
-/// single-use ticket for Lumen's own audio relay (the vendor key stays server-side).
+/// single-use ticket for Lumen's own audio relay (the vendor key stays server-side);
+/// `local` is on-device (LUM-0210/0211) with no network credential.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "lowercase")]
 pub enum LiveGrant {
@@ -127,6 +128,11 @@ pub enum LiveGrant {
         relay_wss_url: String,
         #[serde(rename = "relayTicket")]
         relay_ticket: String,
+        #[serde(rename = "expiresAtMs")]
+        expires_at_ms: i64,
+    },
+    Local {
+        vendor: String,
         #[serde(rename = "expiresAtMs")]
         expires_at_ms: i64,
     },
@@ -268,6 +274,10 @@ pub fn fresh_direct_credential(
         )),
         Some(LiveGrant::Relay { .. }) => {
             Err("managed live re-grant switched to relay mode; cannot resume the direct stream"
+                .to_string())
+        }
+        Some(LiveGrant::Local { .. }) => {
+            Err("managed live re-grant switched to local mode; cannot resume the direct stream"
                 .to_string())
         }
         None => Err(

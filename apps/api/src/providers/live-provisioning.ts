@@ -92,12 +92,16 @@ export interface LiveProvisionContext {
 export async function provisionLive(
   deps: LiveProvisionDeps,
   ctx: LiveProvisionContext
-): Promise<LiveGrant | null> {
+): Promise<LiveGrant> {
   if (ctx.authMode === 'local') {
     // On-device vendors never provision — audio never leaves the machine.
-    // Returning null tells the caller no network grant is required; the
-    // desktop transcribes with its bundled model and must never hit the relay.
-    return null;
+    // Return a `local` grant so `/session/token` can succeed without a
+    // network token/ticket and the desktop knows to run its bundled model.
+    return {
+      mode: 'local',
+      vendor: ctx.vendor,
+      expiresAtMs: Date.now() + 3_600_000,
+    };
   }
   if (ctx.authMode === 'server-proxy') {
     // The current relay speaks Soniox's protocol. A generic ticket for an

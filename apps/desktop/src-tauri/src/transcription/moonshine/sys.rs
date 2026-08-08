@@ -231,10 +231,7 @@ pub fn moonshine_add_pcm(
 }
 
 /// Poll the transcript for a stream. Mock returns empty transcript.
-pub fn moonshine_poll_transcript(
-    _handle: c_int,
-    _stream: c_int,
-) -> *mut transcript_t {
+pub fn moonshine_poll_transcript(_handle: c_int, _stream: c_int) -> *mut transcript_t {
     // Allocate an empty transcript on the heap; caller must free via moonshine_free_transcript.
     let t = Box::new(transcript_t {
         lines: std::ptr::null_mut(),
@@ -338,7 +335,10 @@ mod tests {
 
     #[test]
     fn moonshine_error_to_string_is_bounded() {
-        assert_eq!(moonshine_error_to_string(MOONSHINE_ERROR_INVALID_HANDLE), "invalid_handle");
+        assert_eq!(
+            moonshine_error_to_string(MOONSHINE_ERROR_INVALID_HANDLE),
+            "invalid_handle"
+        );
         assert_eq!(moonshine_error_to_string(999), "error_999");
     }
 }

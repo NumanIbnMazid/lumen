@@ -38,7 +38,12 @@ pub const LOCAL_MODEL_SIZE_MB: u64 = 85;
 
 /// Cache directory: `~/.lumen/models/local/<MODEL_TAG>/`
 fn model_dir() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join(".lumen").join("models").join("local").join(MODEL_TAG))
+    dirs::home_dir().map(|h| {
+        h.join(".lumen")
+            .join("models")
+            .join("local")
+            .join(MODEL_TAG)
+    })
 }
 
 pub fn model_path() -> Option<PathBuf> {

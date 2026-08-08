@@ -13,6 +13,10 @@ import { EpochMs } from './primitives.js';
  *   the vendor key and forwards audio (any future server-proxy vendor, plus
  *   Soniox as an operational fallback). The ticket only opens a Lumen relay socket — it is not a vendor
  *   credential.
+ * - `local`   — on-device STT (local zipformer / moonshine). No network grant,
+ *   no token/ticket — audio never leaves the device. Exists so a managed
+ *   routing policy can route `stt.live` to `local`/`moonshine` without the
+ *   `/session/token` seam treating it as a provisioning failure (LUM-0210/0211).
  */
 export const LiveGrant = z.discriminatedUnion('mode', [
   z.object({
@@ -27,6 +31,11 @@ export const LiveGrant = z.discriminatedUnion('mode', [
     vendor: z.string().min(1),
     relayWssUrl: z.string().min(1),
     relayTicket: z.string().min(1),
+    expiresAtMs: EpochMs,
+  }),
+  z.object({
+    mode: z.literal('local'),
+    vendor: z.string().min(1),
     expiresAtMs: EpochMs,
   }),
 ]);

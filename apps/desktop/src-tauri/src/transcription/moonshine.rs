@@ -102,7 +102,11 @@ impl MoonshineStreamer {
             Some(d) => d,
             None => {
                 log::error!("[moonshine] no home directory for model");
-                emit_nonblocking(&app, "transcription-error", "moonshine model: no home directory");
+                emit_nonblocking(
+                    &app,
+                    "transcription-error",
+                    "moonshine model: no home directory",
+                );
                 return;
             }
         };
@@ -112,7 +116,9 @@ impl MoonshineStreamer {
         {
             // Check via manifest — if no files on disk, warn and run mock.
             // In production this would refuse to start per E1, but mock keeps tests green.
-            log::warn!("[moonshine] model not downloaded for {lang_str}-{arch_str} — running in mock mode");
+            log::warn!(
+                "[moonshine] model not downloaded for {lang_str}-{arch_str} — running in mock mode"
+            );
         }
 
         // Thread budget: clamp(N/2-1,1,4) — intra_op threads for ONNX.
@@ -198,7 +204,8 @@ impl MoonshineStreamer {
 
                 // Emit partial via OrderedEmitter (emit_nonblocking) on cadence.
                 if !pending_words.is_empty()
-                    && last_partial_emit.elapsed() >= Duration::from_millis(MOONSHINE_PARTIAL_CADENCE_MS)
+                    && last_partial_emit.elapsed()
+                        >= Duration::from_millis(MOONSHINE_PARTIAL_CADENCE_MS)
                 {
                     let (start_ms, end_ms, speaker_id) =
                         partial_bounds_and_speaker(live_buffer.as_ref(), last_committed_end_ms);
@@ -237,8 +244,15 @@ impl MoonshineStreamer {
                 // Commit when enough words.
                 if pending_words.len() >= MOONSHINE_COMMIT_EVERY_WORDS {
                     let words = std::mem::take(&mut pending_words);
-                    let text: String = words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
-                    let start_ms = words.first().map(|w| w.start_ms).unwrap_or(stream_offset_ms);
+                    let text: String = words
+                        .iter()
+                        .map(|w| w.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let start_ms = words
+                        .first()
+                        .map(|w| w.start_ms)
+                        .unwrap_or(stream_offset_ms);
                     let end_ms = words.last().map(|w| w.end_ms).unwrap_or(start_ms + 40);
                     let segment = CommittedSegment {
                         text: text.clone(),
@@ -268,8 +282,15 @@ impl MoonshineStreamer {
         }
         if !pending_words.is_empty() {
             let words = std::mem::take(&mut pending_words);
-            let text: String = words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
-            let start_ms = words.first().map(|w| w.start_ms).unwrap_or(stream_offset_ms);
+            let text: String = words
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let start_ms = words
+                .first()
+                .map(|w| w.start_ms)
+                .unwrap_or(stream_offset_ms);
             let end_ms = words.last().map(|w| w.end_ms).unwrap_or(start_ms + 40);
             let segment = CommittedSegment {
                 text,
@@ -386,9 +407,15 @@ mod tests {
         // Structural test — ensure the run method references the required symbols
         // by checking this file's source contains the contract phrases.
         let src = include_str!("moonshine.rs");
-        assert!(src.contains("try_drain_chunk"), "must drain via try_drain_chunk");
+        assert!(
+            src.contains("try_drain_chunk"),
+            "must drain via try_drain_chunk"
+        );
         assert!(src.contains("resample_to_16k"), "must resample_to_16k");
-        assert!(src.contains("emit_nonblocking"), "must emit via OrderedEmitter");
+        assert!(
+            src.contains("emit_nonblocking"),
+            "must emit via OrderedEmitter"
+        );
         assert!(src.contains("split_committed_segment_by_speaker"));
         assert!(src.contains("report_terminal_audio_loss"));
         assert!(src.contains("identify_speakers"));

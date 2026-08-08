@@ -130,13 +130,9 @@ pub fn moonshine_manifest_via_ffi(
     let word_timestamps = true;
     let identify_speakers = false;
     // Call the sys mock / real FFI.
-    let json = sys::moonshine_get_stt_dependencies(
-        language,
-        arch,
-        word_timestamps,
-        identify_speakers,
-    )
-    .map_err(|e| format!("moonshine_get_stt_dependencies: {e}"))?;
+    let json =
+        sys::moonshine_get_stt_dependencies(language, arch, word_timestamps, identify_speakers)
+            .map_err(|e| format!("moonshine_get_stt_dependencies: {e}"))?;
     let _ = word_timestamps; // ensure the flag is present for grep
     let manifest: Manifest =
         serde_json::from_str(&json).map_err(|e| format!("manifest parse: {e}"))?;
@@ -371,6 +367,10 @@ mod tests {
 
     #[test]
     fn model_tag_contains_header_version() {
-        assert!(MODEL_TAG.contains("30000") || MODEL_TAG.contains("v30000") || MODEL_TAG.contains(&MOONSHINE_HEADER_VERSION.to_string()));
+        assert!(
+            MODEL_TAG.contains("30000")
+                || MODEL_TAG.contains("v30000")
+                || MODEL_TAG.contains(&MOONSHINE_HEADER_VERSION.to_string())
+        );
     }
 }

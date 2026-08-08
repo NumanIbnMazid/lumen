@@ -989,7 +989,11 @@ pub(crate) fn partial_bounds_and_speaker(
         return UNTIMED;
     };
     let scoped_start_ms = start_ms.max(end_ms - buf.local_context_advance_ms());
-    (start_ms, end_ms, buf.local_speaker_at(scoped_start_ms, end_ms))
+    (
+        start_ms,
+        end_ms,
+        buf.local_speaker_at(scoped_start_ms, end_ms),
+    )
 }
 
 /// ElevenLabs Realtime has no diarization and can commit a long block
