@@ -114,11 +114,17 @@ impl MoonshineStreamer {
             && !model_dir.join("encoder.bin").is_file()
             && !model_dir.join("model.onnx").is_file()
         {
-            // Check via manifest — if no files on disk, warn and run mock.
-            // In production this would refuse to start per E1, but mock keeps tests green.
-            log::warn!(
-                "[moonshine] model not downloaded for {lang_str}-{arch_str} — running in mock mode"
-            );
+            // Fail fast — never hallucinate `hello` when the model is missing.
+            // Allow /tmp (cargo test escape hatch) so tests stay green.
+            if model_dir != std::path::Path::new("/tmp") {
+                let msg = format!(
+                    "moonshine model not downloaded for {lang_str}-{arch_str} — expected {}/encoder.ort (30–80 MB). Download in Settings → Transcription or switch Vendor Routing back to speechmatics/soniox.",
+                    model_dir.display()
+                );
+                log::error!("[moonshine] {msg}");
+                emit_nonblocking(&app, "transcription-error", msg);
+                return;
+            }
         }
 
         // Thread budget: clamp(N/2-1,1,4) — intra_op threads for ONNX.

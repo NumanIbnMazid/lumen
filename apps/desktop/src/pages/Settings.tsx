@@ -178,6 +178,31 @@ export function SettingsPage() {
   const [templateModalOpen, setTemplateModalOpen] = useState(false);
   const [templateModalCreate, setTemplateModalCreate] = useState(false);
   const lastSavedRef = useRef<string>('');
+  const [localModelStatus, setLocalModelStatus] = useState<{
+    state: string;
+    tag?: string;
+    path?: string;
+    size_mb?: number;
+    reason?: string;
+  } | null>(null);
+  const [moonshineModelStatus, setMoonshineModelStatus] = useState<{
+    state: string;
+    tag?: string;
+    path?: string;
+    reason?: string;
+  } | null>(null);
+  const [localDownloadProgress, setLocalDownloadProgress] = useState<{
+    percent?: number;
+    downloaded_bytes: number;
+    total_bytes?: number;
+  } | null>(null);
+  const [moonshineDownloadProgress, setMoonshineDownloadProgress] = useState<{
+    percent?: number;
+    downloaded_bytes: number;
+    total_bytes?: number;
+  } | null>(null);
+  const [localDownloading, setLocalDownloading] = useState(false);
+  const [moonshineDownloading, setMoonshineDownloading] = useState(false);
   /** Always latest form for debounced save (avoids persisting a stale snapshot). */
   const formRef = useRef<Settings | null>(null);
   formRef.current = form;
@@ -216,6 +241,60 @@ export function SettingsPage() {
       clearInterval(timer);
     };
   }, []);
+
+  // On-device model status + progress (LUM-0210/LUM-0211)
+  useEffect(() => {
+    if (activeTab !== 'transcription') return;
+    const refresh = () => {
+      invoke<{ state: string; tag?: string; path?: string; size_mb?: number; reason?: string }>(
+        'get_local_model_status'
+      )
+        .then(setLocalModelStatus)
+        .catch(() => {});
+      invoke<{ state: string; tag?: string; path?: string; reason?: string }>(
+        'get_moonshine_model_status',
+        { lang: 'en', arch: 'medium_streaming' }
+      )
+        .then(setMoonshineModelStatus)
+        .catch(() => {});
+    };
+    refresh();
+    let unlistenProgress: (() => void) | null = null;
+    let unlistenError: (() => void) | null = null;
+    listen<{ vendor: string; downloaded_bytes: number; total_bytes?: number; percent?: number }>(
+      'model-download-progress',
+      ({ payload }) => {
+        if (payload.vendor === 'local') setLocalDownloadProgress(payload);
+        if (payload.vendor === 'moonshine') setMoonshineDownloadProgress(payload);
+        if (payload.percent !== undefined && payload.percent >= 100) {
+          // Re-check status on completion
+          window.setTimeout(refresh, 600);
+          if (payload.vendor === 'local') setLocalDownloading(false);
+          if (payload.vendor === 'moonshine') setMoonshineDownloading(false);
+        }
+      }
+    ).then((fn) => {
+      unlistenProgress = fn;
+    });
+    listen<{ vendor: string; error: string }>('model-download-error', ({ payload }) => {
+      if (payload.vendor === 'local') {
+        setLocalDownloading(false);
+        setLocalModelStatus((s) => (s ? { ...s, state: 'failed', reason: payload.error } : s));
+      }
+      if (payload.vendor === 'moonshine') {
+        setMoonshineDownloading(false);
+        setMoonshineModelStatus((s) => (s ? { ...s, state: 'failed', reason: payload.error } : s));
+      }
+    }).then((fn) => {
+      unlistenError = fn;
+    });
+    const timer = window.setInterval(refresh, 8000);
+    return () => {
+      unlistenProgress?.();
+      unlistenError?.();
+      window.clearInterval(timer);
+    };
+  }, [activeTab]);
 
   const activeBackendEffective = activeTranscriptionBackend ?? '';
   const activeBackendLabel =
@@ -661,7 +740,9 @@ export function SettingsPage() {
                           <option value="elevenlabs">
                             ElevenLabs — Scribe v2, ~150 ms, 90+ languages
                           </option>
-                          <option value="local">On-device (Lumen Local) — no network, no cost</option>
+                          <option value="local">
+                            On-device (Lumen Local) — no network, no cost
+                          </option>
                           <option value="moonshine">
                             On-device — Moonshine — streaming, no network
                           </option>
@@ -704,7 +785,7 @@ export function SettingsPage() {
 
                       {(form.liveTranscriptionBackend === 'local' ||
                         form.liveTranscriptionBackend === 'moonshine') && (
-                        <div className="rounded-xl border border-white/10 bg-white/[0.03] p-4 text-sm">
+                        <div className="space-y-3 rounded-xl border border-white/10 bg-white/[0.03] p-4 text-sm">
                           <div
                             className="font-medium"
                             style={{ color: 'var(--lumen-text-primary)' }}
@@ -714,7 +795,7 @@ export function SettingsPage() {
                               : 'On-device — Moonshine'}
                           </div>
                           <p
-                            className="mt-1 text-xs leading-relaxed"
+                            className="text-xs leading-relaxed"
                             style={{ color: 'var(--lumen-text-tertiary)' }}
                           >
                             No API key, no network. Audio never leaves this machine. Speaker
@@ -723,6 +804,57 @@ export function SettingsPage() {
                               ? ' English MIT model; non-English Moonshine models are non-commercial.'
                               : ' Language coverage and WER pending LUM-0210 Phase 0.'}
                           </p>
+                          {/* Model download status + progress (LUM-0210/LUM-0211) */}
+                          {form.liveTranscriptionBackend === 'local' ? (
+                            <OnDeviceModelBlock
+                              vendor="local"
+                              displayName="Lumen Local"
+                              status={localModelStatus}
+                              progress={localDownloadProgress}
+                              downloading={localDownloading}
+                              onDownload={() => {
+                                setLocalDownloading(true);
+                                setLocalDownloadProgress({
+                                  downloaded_bytes: 0,
+                                  percent: 0,
+                                });
+                                invoke('download_local_model').catch((e) => {
+                                  setLocalDownloading(false);
+                                  setLocalModelStatus((s) => ({
+                                    ...(s ?? { state: 'failed' }),
+                                    state: 'failed',
+                                    reason: String(e),
+                                  }));
+                                });
+                              }}
+                            />
+                          ) : (
+                            <OnDeviceModelBlock
+                              vendor="moonshine"
+                              displayName="Moonshine"
+                              status={moonshineModelStatus}
+                              progress={moonshineDownloadProgress}
+                              downloading={moonshineDownloading}
+                              onDownload={() => {
+                                setMoonshineDownloading(true);
+                                setMoonshineDownloadProgress({
+                                  downloaded_bytes: 0,
+                                  percent: 0,
+                                });
+                                invoke('download_moonshine_model', {
+                                  lang: 'en',
+                                  arch: 'medium_streaming',
+                                }).catch((e) => {
+                                  setMoonshineDownloading(false);
+                                  setMoonshineModelStatus((s) => ({
+                                    ...(s ?? { state: 'failed' }),
+                                    state: 'failed',
+                                    reason: String(e),
+                                  }));
+                                });
+                              }}
+                            />
+                          )}
                         </div>
                       )}
                     </Section>
@@ -1351,6 +1483,124 @@ function Section({
         ) : null}
       </div>
       <div className="glass rounded-2xl p-5 space-y-5">{children}</div>
+    </div>
+  );
+}
+
+function OnDeviceModelBlock({
+  vendor,
+  displayName,
+  status,
+  progress,
+  downloading,
+  onDownload,
+}: {
+  vendor: string;
+  displayName: string;
+  status: { state: string; tag?: string; path?: string; size_mb?: number; reason?: string } | null;
+  progress: { percent?: number; downloaded_bytes: number; total_bytes?: number } | null;
+  downloading: boolean;
+  onDownload: () => void;
+}) {
+  const state = status?.state ?? 'loading';
+  const isReady = state === 'ready';
+  const isFailed = state === 'failed';
+  const isNotDownloaded = state === 'not_downloaded';
+  const sizeLabel =
+    vendor === 'local'
+      ? '85 MB'
+      : status?.path?.includes('tiny')
+        ? '40 MB'
+        : status?.path?.includes('small')
+          ? '130 MB'
+          : '250 MB';
+  const pct = progress?.percent ?? (downloading ? 0 : undefined);
+  return (
+    <div className="space-y-2 rounded-lg border border-white/5 bg-black/20 p-3">
+      <div className="flex items-center justify-between">
+        <span className="text-xs font-medium" style={{ color: 'var(--lumen-text-primary)' }}>
+          Model: {displayName} {status?.tag ? `(${status.tag})` : ''}
+        </span>
+        <span
+          className="rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
+          style={{
+            background: isReady
+              ? 'rgba(34,197,94,0.15)'
+              : isFailed
+                ? 'rgba(239,68,68,0.15)'
+                : 'rgba(251,191,36,0.15)',
+            color: isReady
+              ? 'rgb(134,239,172)'
+              : isFailed
+                ? 'rgb(252,165,165)'
+                : 'rgb(253,230,138)',
+            border: `1px solid ${isReady ? 'rgba(34,197,94,0.3)' : isFailed ? 'rgba(239,68,68,0.3)' : 'rgba(251,191,36,0.3)'}`,
+          }}
+        >
+          {isReady
+            ? 'Ready'
+            : isFailed
+              ? 'Failed'
+              : isNotDownloaded
+                ? 'Not downloaded'
+                : 'Checking…'}
+        </span>
+      </div>
+      {status?.path ? (
+        <p className="truncate font-mono text-[10px]" style={{ color: 'var(--lumen-text-muted)' }}>
+          {status.path}
+        </p>
+      ) : null}
+      {isFailed && status?.reason ? (
+        <p className="text-[11px]" style={{ color: 'rgb(252,165,165)' }}>
+          {status.reason}
+        </p>
+      ) : null}
+      {isNotDownloaded || isFailed ? (
+        <p className="text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
+          Size ~{sizeLabel}. Download once, then transcribe with no network.
+        </p>
+      ) : null}
+      {downloading && pct !== undefined ? (
+        <div className="space-y-1">
+          <div className="h-2 w-full overflow-hidden rounded-full bg-white/10">
+            <div
+              className="h-full rounded-full bg-white transition-all duration-200"
+              style={{ width: `${Math.max(2, Math.min(100, pct))}%` }}
+            />
+          </div>
+          <p className="text-[11px] tabular-nums" style={{ color: 'var(--lumen-text-muted)' }}>
+            Downloading {displayName} — {pct!.toFixed(1)}%{' '}
+            {progress && progress.total_bytes
+              ? `(${(progress.downloaded_bytes / (1024 * 1024)).toFixed(1)} / ${(progress.total_bytes / (1024 * 1024)).toFixed(1)} MB)`
+              : `(${(progress?.downloaded_bytes ?? 0) / (1024 * 1024)} MB)`}
+          </p>
+        </div>
+      ) : null}
+      <button
+        type="button"
+        className="w-full rounded-xl border px-3 py-2 text-sm font-medium outline-none transition-colors disabled:opacity-50"
+        style={{
+          borderColor: 'var(--lumen-glass-border)',
+          color: 'var(--lumen-text-primary)',
+          background: isReady ? 'rgba(34,197,94,0.08)' : 'var(--lumen-glass-fill)',
+        }}
+        disabled={downloading || isReady}
+        onClick={onDownload}
+      >
+        {downloading
+          ? 'Downloading…'
+          : isReady
+            ? 'Model ready ✓'
+            : isFailed
+              ? 'Retry download'
+              : `Download ${displayName} (~${sizeLabel})`}
+      </button>
+      {isReady ? (
+        <p className="text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
+          Model is ready. Select {displayName} in Live caption provider or Vendor Routing.
+        </p>
+      ) : null}
     </div>
   );
 }

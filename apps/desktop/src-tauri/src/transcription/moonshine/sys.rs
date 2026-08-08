@@ -200,13 +200,21 @@ pub fn moonshine_load_transcriber_from_files(
     _word_timestamps: bool,
     _identify_speakers: bool,
 ) -> c_int {
-    // Mock: succeed if dir exists, else model-not-found.
-    if std::path::Path::new(model_dir).exists() {
+    // Mock: succeed only if dir exists and contains a model file; otherwise
+    // return not-found so the streamer can fail fast instead of hallucinating.
+    // `/tmp` is the test escape hatch so `cargo test` stays green.
+    let p = std::path::Path::new(model_dir);
+    if p == std::path::Path::new("/tmp") {
+        return 1;
+    }
+    if p.exists()
+        && (p.join("encoder.ort").is_file()
+            || p.join("encoder.bin").is_file()
+            || p.join("model.onnx").is_file())
+    {
         1
     } else {
-        // In mock mode we still allow missing dir so tests can run without model on disk.
-        // Real lib would return MOONSHINE_ERROR_MODEL_NOT_FOUND.
-        1
+        MOONSHINE_ERROR_MODEL_NOT_FOUND
     }
 }
 

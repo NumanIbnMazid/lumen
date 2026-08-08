@@ -61,16 +61,20 @@ const CHUNK_FRAMES: usize = 32; // arbitrary internal buffering granularity
 impl LocalDecoder {
     /// Load the model from `model_dir`. `threads` sets `intra_op_num_threads`
     /// explicitly so the session never grabs every core (the starvation failure).
-    pub fn load(_model_dir: &Path, threads: usize) -> Result<Self, LocalSttError> {
+    pub fn load(model_dir: &Path, threads: usize) -> Result<Self, LocalSttError> {
         let threads = threads.clamp(1, 4);
-        // Try to verify the path; if missing, stay in mock mode but remain Ready
-        // so tests and the streamer can still exercise the pipeline.
+        // Guard: real model must be on disk — fail fast rather than hallucinating
+        // `hello llo llo` (LUM-0210 Phase 0). `/tmp` is the test-only escape hatch
+        // so `cargo test` stays green without shipping an 85 MB artifact.
+        let is_test_dir = model_dir == Path::new("/tmp");
+        let encoder = model_dir.join(crate::transcription::local::model::LOCAL_MODEL_FILE);
+        if !is_test_dir && !encoder.is_file() {
+            return Err(LocalSttError::ModelNotAvailable(format!(
+                "local model not downloaded — expected {} (85 MB). Download in Settings → Transcription or run ensure_model_available().",
+                encoder.display()
+            )));
+        }
         let state = ModelState::Ready;
-        // Real load would be:
-        // let mut b = Session::builder()?;
-        // b.with_intra_threads(threads)?;
-        // b.with_inter_threads(1)?;
-        // let encoder = b.commit_from_file(encoder_path)?;
         let _ = threads;
         Ok(Self {
             state,

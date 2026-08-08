@@ -373,6 +373,8 @@ export function VendorRoutingPage() {
     }
   };
 
+  const isOnDeviceVendor = (id: string) => id === 'local' || id === 'moonshine';
+
   const routingColumns = useMemo<ColumnDef<RoutingSummaryRow>[]>(
     () => [
       {
@@ -392,20 +394,29 @@ export function VendorRoutingPage() {
             const current =
               draft.routes.find((r) => r.capability === capability)?.primaryVendorId ??
               row.original.primaryVendorId;
+            const currentIsOnDevice = isOnDeviceVendor(current);
             return (
-              <RoutingPrimaryVendorSelect
-                capability={capability}
-                current={current}
-                options={options}
-                problems={visibleProblems}
-                disabled={conflict !== null || busy !== 'idle'}
-                onChange={(vendorId) => {
-                  // Any edit invalidates a prior preview (preview-before-save).
-                  setDraft(applyPrimarySwap(draft, capability, vendorId));
-                  setPreview(null);
-                  setProblems(null);
-                }}
-              />
+              <div className="flex flex-col gap-1">
+                <RoutingPrimaryVendorSelect
+                  capability={capability}
+                  current={current}
+                  options={options}
+                  problems={visibleProblems}
+                  disabled={conflict !== null || busy !== 'idle'}
+                  onChange={(vendorId) => {
+                    setDraft(applyPrimarySwap(draft, capability, vendorId));
+                    setPreview(null);
+                    setProblems(null);
+                  }}
+                />
+                {currentIsOnDevice ? (
+                  <span className="text-[11px] leading-snug text-amber-700">
+                    On-device — requires model download on each desktop (Settings → Transcription →
+                    Download {current === 'local' ? 'Lumen Local (~85 MB)' : 'Moonshine (~250 MB)'}
+                    ). Until downloaded, sessions will show a clear error instead of a transcript.
+                  </span>
+                ) : null}
+              </div>
             );
           }
           return (

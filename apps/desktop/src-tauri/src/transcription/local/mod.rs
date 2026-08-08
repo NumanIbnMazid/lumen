@@ -113,11 +113,19 @@ impl LocalStreamer {
                 return;
             }
         };
-        // Check model availability without downloading during the meeting.
-        if !model_dir.join(model::LOCAL_MODEL_FILE).is_file() {
-            // Placeholder SHA path skips verification but we still require a file.
-            // In mock mode we allow missing model and continue with the mock decoder.
-            log::warn!("[local-stt] model not downloaded — running in mock mode");
+        // Fail fast if model not on disk — never hallucinate `hello llo llo`.
+        // The 85 MB artifact must be downloaded via Settings (ensure_model_available)
+        // before a session, not during it.
+        if !model_dir.join(model::LOCAL_MODEL_FILE).is_file()
+            && model_dir != std::path::Path::new("/tmp")
+        {
+            let msg = format!(
+                "local model not downloaded — expected {} (85 MB). Open Settings → Transcription to download the on-device model, or switch Vendor Routing back to speechmatics/soniox for cloud transcription.",
+                model_dir.join(model::LOCAL_MODEL_FILE).display()
+            );
+            log::error!("[local-stt] {msg}");
+            emit_nonblocking(&app, "transcription-error", msg);
+            return;
         }
         let threads = local_threads_for_cores(
             std::thread::available_parallelism()

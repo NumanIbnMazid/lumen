@@ -252,6 +252,19 @@ fn atomic_write_part(target: &Path, bytes: &[u8]) -> Result<(), String> {
 /// renames. Never overwrites a valid file. Call from a worker thread; never
 /// during a meeting.
 pub fn ensure_model_available_for(lang: &str, arch: &str) -> Result<PathBuf, String> {
+    ensure_model_available_for_with_progress(lang, arch, |_, _| {})
+}
+
+/// Same as `ensure_model_available_for` but calls `on_progress(downloaded, total)` as
+/// bytes stream per file, so the UI can show a progress bar.
+pub fn ensure_model_available_for_with_progress<F>(
+    lang: &str,
+    arch: &str,
+    mut on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(u64, Option<u64>),
+{
     let dir = model_dir_for(lang, arch).ok_or_else(|| "no home directory".to_string())?;
     let manifest = manifest_for_lang_arch(lang, arch)?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("create moonshine dir: {e}"))?;
@@ -260,7 +273,6 @@ pub fn ensure_model_available_for(lang: &str, arch: &str) -> Result<PathBuf, Str
         for file in &group.files {
             let target = dir.join(&file.name);
             if target.is_file() {
-                // Verify existing file still matches crc32c (antivirus quarantine / corruption).
                 if let Ok(bytes) = std::fs::read(&target) {
                     if verify_crc32c(&bytes, &file.checksum).is_ok() {
                         continue;
@@ -269,7 +281,7 @@ pub fn ensure_model_available_for(lang: &str, arch: &str) -> Result<PathBuf, Str
                 }
             }
             log::info!("[moonshine] downloading {} ({})", file.name, file.url);
-            let resp = reqwest::blocking::Client::builder()
+            let mut resp = reqwest::blocking::Client::builder()
                 .timeout(std::time::Duration::from_secs(600))
                 .build()
                 .map_err(|e| format!("http client: {e}"))?
@@ -278,16 +290,35 @@ pub fn ensure_model_available_for(lang: &str, arch: &str) -> Result<PathBuf, Str
                 .map_err(|e| format!("moonshine download {}: {e}", file.name))?
                 .error_for_status()
                 .map_err(|e| format!("moonshine download {}: {e}", file.name))?;
-            let bytes = resp
-                .bytes()
-                .map_err(|e| format!("moonshine read {}: {e}", file.name))?;
-            // Per-file crc32c verification.
-            verify_crc32c(&bytes, &file.checksum)?;
-            // Atomic .part write.
-            atomic_write_part(&target, &bytes)?;
+            let total = resp.content_length().or(Some(file.size));
+            let part = PathBuf::from(format!("{}.part", target.display()));
+            let mut out_file = std::fs::File::create(&part)
+                .map_err(|e| format!("create part {}: {e}", part.display()))?;
+            let mut downloaded: u64 = 0;
+            let mut sink = Vec::new();
+            use std::io::Read;
+            let mut buf = [0u8; 8192];
+            loop {
+                let n = resp
+                    .read(&mut buf)
+                    .map_err(|e| format!("moonshine read {}: {e}", file.name))?;
+                if n == 0 {
+                    break;
+                }
+                sink.extend_from_slice(&buf[..n]);
+                downloaded += n as u64;
+                on_progress(downloaded, total);
+                use std::io::Write;
+                out_file
+                    .write_all(&buf[..n])
+                    .map_err(|e| format!("write part {}: {e}", part.display()))?;
+            }
+            verify_crc32c(&sink, &file.checksum)?;
+            drop(out_file);
+            std::fs::rename(&part, &target)
+                .map_err(|e| format!("install {}: {e}", target.display()))?;
         }
     }
-    // Persist manifest as version record.
     if let Some(manifest_path) = manifest_path_for(lang, arch) {
         let json = serde_json::to_string_pretty(&manifest).unwrap_or_default();
         let _ = atomic_write_part(&manifest_path, json.as_bytes());

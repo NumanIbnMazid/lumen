@@ -66,6 +66,10 @@ use ipc::{
         delete_meeting, empty_trash, get_meeting, list_meetings, list_trashed_meetings,
         permanently_delete_meeting, rename_meeting, restore_meeting, search_meetings,
     },
+    on_device_models::{
+        download_local_model, download_moonshine_model, get_local_model_status,
+        get_moonshine_model_status,
+    },
     pipeline::{
         delete_voice_profile, generate_summary, get_meeting_playback_path, get_speaker_snippet,
         get_summary, get_voice_profile_sessions, get_voice_profile_speakers, list_summary_versions,
@@ -651,6 +655,11 @@ fn main() {
             open_overlay_window,
             show_overlay_window,
             close_overlay_window,
+            // on-device STT models (LUM-0210/LUM-0211)
+            get_local_model_status,
+            download_local_model,
+            get_moonshine_model_status,
+            download_moonshine_model,
             // settings
             get_settings,
             get_settings_boot,

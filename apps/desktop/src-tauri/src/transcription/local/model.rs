@@ -89,6 +89,15 @@ pub fn model_state() -> ModelState {
 /// atomically to `.part` → verify → rename. Never overwrites a valid file.
 /// Call from a worker thread; never during a meeting.
 pub fn ensure_model_available() -> Result<PathBuf, String> {
+    ensure_model_available_with_progress(|_, _| {})
+}
+
+/// Same as `ensure_model_available` but calls `on_progress(downloaded, total)` as
+/// bytes stream in, so the UI can show a progress bar.
+pub fn ensure_model_available_with_progress<F>(mut on_progress: F) -> Result<PathBuf, String>
+where
+    F: FnMut(u64, Option<u64>),
+{
     let dir = model_dir().ok_or_else(|| "no home directory".to_string())?;
     let path = dir.join(LOCAL_MODEL_FILE);
     if path.is_file() {
@@ -97,12 +106,9 @@ pub fn ensure_model_available() -> Result<PathBuf, String> {
         return Ok(path);
     }
     std::fs::create_dir_all(&dir).map_err(|e| format!("create local model dir: {e}"))?;
-    // Streaming zipformer artifacts are multiple files; the canonical download
-    // path is via the model dir. For now, download the encoder alone; decoder
-    // and joiner are fetched the same way when Phase 0 pins real URLs.
     let url = format!("{LOCAL_MODEL_BASE_URL}/{LOCAL_MODEL_FILE}");
     log::info!("[local-stt] downloading local model ({url})");
-    let resp = reqwest::blocking::Client::builder()
+    let mut resp = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(600))
         .build()
         .map_err(|e| format!("http client: {e}"))?
@@ -111,10 +117,30 @@ pub fn ensure_model_available() -> Result<PathBuf, String> {
         .map_err(|e| format!("local model download failed: {e}"))?
         .error_for_status()
         .map_err(|e| format!("local model download failed: {e}"))?;
-    let bytes = resp.bytes().map_err(|e| format!("local model read: {e}"))?;
-    verify_model_bytes(&bytes)?;
+    let total = resp.content_length();
     let part = path.with_extension("onnx.part");
-    std::fs::write(&part, &bytes).map_err(|e| format!("write local model: {e}"))?;
+    let mut file = std::fs::File::create(&part).map_err(|e| format!("create part file: {e}"))?;
+    let mut downloaded: u64 = 0;
+    let mut sink = Vec::new();
+    use std::io::Read;
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = resp
+            .read(&mut buf)
+            .map_err(|e| format!("local model read: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        sink.extend_from_slice(&buf[..n]);
+        downloaded += n as u64;
+        on_progress(downloaded, total);
+        use std::io::Write;
+        file.write_all(&buf[..n])
+            .map_err(|e| format!("write part: {e}"))?;
+    }
+    let bytes = sink;
+    verify_model_bytes(&bytes)?;
+    drop(file);
     std::fs::rename(&part, &path).map_err(|e| format!("install local model: {e}"))?;
     log::info!(
         "[local-stt] local model installed ({} MB, tag={})",

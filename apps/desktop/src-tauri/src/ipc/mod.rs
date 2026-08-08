@@ -8,6 +8,7 @@ pub mod devices;
 pub mod diagnostics;
 pub mod margins;
 pub mod meetings;
+pub mod on_device_models;
 pub mod pipeline;
 pub mod recap_prompt;
 pub mod recap_summary;
