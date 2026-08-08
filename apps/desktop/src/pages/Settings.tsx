@@ -1261,6 +1261,52 @@ export function SettingsPage() {
                     </Section>
                   </>
                 )}
+                <Section
+                  title="On-device models"
+                  description="Download once to transcribe with no network. Models are cached in ~/.lumen/models/ — Lumen Local ~85 MB, Moonshine ~250 MB (medium streaming). Download before selecting them in Live caption provider or Vendor Routing; otherwise sessions show a clear error instead of a transcript."
+                >
+                  <OnDeviceModelBlock
+                    vendor="local"
+                    displayName="Lumen Local"
+                    status={localModelStatus}
+                    progress={localDownloadProgress}
+                    downloading={localDownloading}
+                    onDownload={() => {
+                      setLocalDownloading(true);
+                      setLocalDownloadProgress({ downloaded_bytes: 0, percent: 0 });
+                      invoke('download_local_model').catch((e) => {
+                        setLocalDownloading(false);
+                        setLocalModelStatus((s) => ({
+                          ...(s ?? { state: 'failed' }),
+                          state: 'failed',
+                          reason: String(e),
+                        }));
+                      });
+                    }}
+                  />
+                  <OnDeviceModelBlock
+                    vendor="moonshine"
+                    displayName="Moonshine"
+                    status={moonshineModelStatus}
+                    progress={moonshineDownloadProgress}
+                    downloading={moonshineDownloading}
+                    onDownload={() => {
+                      setMoonshineDownloading(true);
+                      setMoonshineDownloadProgress({ downloaded_bytes: 0, percent: 0 });
+                      invoke('download_moonshine_model', {
+                        lang: 'en',
+                        arch: 'medium_streaming',
+                      }).catch((e) => {
+                        setMoonshineDownloading(false);
+                        setMoonshineModelStatus((s) => ({
+                          ...(s ?? { state: 'failed' }),
+                          state: 'failed',
+                          reason: String(e),
+                        }));
+                      });
+                    }}
+                  />
+                </Section>
               </>
             ) : null}
 
