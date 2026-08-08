@@ -116,7 +116,17 @@ where
         .send()
         .map_err(|e| format!("local model download failed: {e}"))?
         .error_for_status()
-        .map_err(|e| format!("local model download failed: {e}"))?;
+        .map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("404") {
+                format!(
+                    "local model not yet published (404 for {url}) — the zipformer artifact (85 MB) is still being pinned (LUM-0210 Phase 0). For now, switch Vendor Routing back to speechmatics/soniox/elevenlabs for cloud transcription, or manually place the model at {} and retry. See docs/project/tickets/desktop-quality/LUM-0210.",
+                    path.display()
+                )
+            } else {
+                format!("local model download failed: {msg}")
+            }
+        })?;
     let total = resp.content_length();
     let part = path.with_extension("onnx.part");
     let mut file = std::fs::File::create(&part).map_err(|e| format!("create part file: {e}"))?;

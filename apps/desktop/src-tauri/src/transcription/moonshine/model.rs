@@ -289,7 +289,17 @@ where
                 .send()
                 .map_err(|e| format!("moonshine download {}: {e}", file.name))?
                 .error_for_status()
-                .map_err(|e| format!("moonshine download {}: {e}", file.name))?;
+                .map_err(|e| {
+                    let msg = e.to_string();
+                    if msg.contains("404") || file.url.contains("example.com") {
+                        format!(
+                            "moonshine model not yet published (404 for {} — placeholder https://example.com in LUM-0211 Phase 0 mock). For now, use Lumen Local or switch Vendor Routing to speechmatics/soniox/elevenlabs. See LUM-0211 for the real UsefulSensors/moonshine artifact when pinned.",
+                            file.url
+                        )
+                    } else {
+                        format!("moonshine download {}: {msg}", file.name)
+                    }
+                })?;
             let total = resp.content_length().or(Some(file.size));
             let part = PathBuf::from(format!("{}.part", target.display()));
             let mut out_file = std::fs::File::create(&part)
