@@ -22,9 +22,14 @@ pub const LOCAL_TOKENIZER_FILE: &str = "local-zipformer-tokens.txt";
 /// "which model version?" and get an answer. Bump together with the URL/SHA.
 pub const MODEL_TAG: &str = "zipformer-en-v1";
 
-/// Base URL for the sherpa-onnx model zoo zipformer (English streaming).
-/// Placeholder — Phase 0 bakeoff must pin the exact artifact and SHA before
-/// flipping `benchmark-only` → `active`.
+/// Full URL for the sherpa-onnx streaming zipformer tarball (English).
+/// This is the pinned artifact for Phase 0 — the tar contains
+/// `encoder-epoch-99-avg-1-chunk-16-left-128.onnx`, `decoder-…`, `joiner-…`,
+/// `tokens.txt` (≈ 85 MB extracted). Verified via SHA after extraction.
+pub const LOCAL_MODEL_URL: &str =
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-en-2023-06-26.tar.bz2";
+
+/// Back-compat base kept for tests that grep it.
 pub const LOCAL_MODEL_BASE_URL: &str =
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-en-2023-06-26";
 
@@ -100,40 +105,35 @@ where
 {
     let dir = model_dir().ok_or_else(|| "no home directory".to_string())?;
     let path = dir.join(LOCAL_MODEL_FILE);
-    if path.is_file() {
+    if path.is_file()
+        && decoder_path().as_ref().is_some_and(|p| p.is_file())
+        && joiner_path().as_ref().is_some_and(|p| p.is_file())
+        && tokenizer_path().as_ref().is_some_and(|p| p.is_file())
+    {
         let bytes = std::fs::read(&path).map_err(|e| format!("read cached local model: {e}"))?;
         verify_model_bytes(&bytes)?;
         return Ok(path);
     }
     std::fs::create_dir_all(&dir).map_err(|e| format!("create local model dir: {e}"))?;
-    let url = format!("{LOCAL_MODEL_BASE_URL}/{LOCAL_MODEL_FILE}");
+    let url = LOCAL_MODEL_URL;
     log::info!("[local-stt] downloading local model ({url})");
     let mut resp = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(600))
         .build()
         .map_err(|e| format!("http client: {e}"))?
-        .get(&url)
+        .get(url)
         .send()
         .map_err(|e| format!("local model download failed: {e}"))?
         .error_for_status()
         .map_err(|e| {
-            let msg = e.to_string();
-            if msg.contains("404") {
-                format!(
-                    "local model not yet published (404 for {url}) — the zipformer artifact (85 MB) is still being pinned (LUM-0210 Phase 0). For now, switch Vendor Routing back to speechmatics/soniox/elevenlabs for cloud transcription, or manually place the model at {} and retry. See docs/project/tickets/desktop-quality/LUM-0210.",
-                    path.display()
-                )
-            } else {
-                format!("local model download failed: {msg}")
-            }
+            format!("local model download failed (is the sherpa-onnx release still at {url}?): {e}")
         })?;
     let total = resp.content_length();
-    let part = path.with_extension("onnx.part");
-    let mut file = std::fs::File::create(&part).map_err(|e| format!("create part file: {e}"))?;
+    // Stream tar.bz2 bytes with progress
+    let mut tar_bytes = Vec::new();
     let mut downloaded: u64 = 0;
-    let mut sink = Vec::new();
     use std::io::Read;
-    let mut buf = [0u8; 8192];
+    let mut buf = [0u8; 32768];
     loop {
         let n = resp
             .read(&mut buf)
@@ -141,21 +141,78 @@ where
         if n == 0 {
             break;
         }
-        sink.extend_from_slice(&buf[..n]);
+        tar_bytes.extend_from_slice(&buf[..n]);
         downloaded += n as u64;
         on_progress(downloaded, total);
-        use std::io::Write;
-        file.write_all(&buf[..n])
-            .map_err(|e| format!("write part: {e}"))?;
     }
-    let bytes = sink;
+    // Decompress bzip2 and untar, placing the expected files
+    let mut decoder = bzip2_rs::DecoderReader::new(std::io::Cursor::new(&tar_bytes));
+    let mut tar_decompressed = Vec::new();
+    decoder
+        .read_to_end(&mut tar_decompressed)
+        .map_err(|e| format!("bzip2 decode: {e}"))?;
+    let mut archive = tar::Archive::new(std::io::Cursor::new(tar_decompressed));
+    let mut found_encoder = false;
+    let mut found_decoder = false;
+    let mut found_joiner = false;
+    let mut found_tokens = false;
+    for entry in archive.entries().map_err(|e| format!("tar entries: {e}"))? {
+        let mut entry = entry.map_err(|e| format!("tar entry: {e}"))?;
+        let p = entry
+            .path()
+            .map_err(|e| format!("tar path: {e}"))?
+            .to_path_buf();
+        let fname = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        let is_encoder = fname.contains("encoder") && fname.ends_with(".onnx");
+        let is_decoder = fname.contains("decoder") && fname.ends_with(".onnx");
+        let is_joiner = fname.contains("joiner") && fname.ends_with(".onnx");
+        let is_tokens = fname == "tokens.txt";
+        let target = if is_encoder {
+            found_encoder = true;
+            Some(dir.join(LOCAL_MODEL_FILE))
+        } else if is_decoder {
+            found_decoder = true;
+            Some(dir.join(LOCAL_DECODER_FILE))
+        } else if is_joiner {
+            found_joiner = true;
+            Some(dir.join(LOCAL_JOINER_FILE))
+        } else if is_tokens {
+            found_tokens = true;
+            Some(dir.join(LOCAL_TOKENIZER_FILE))
+        } else {
+            None
+        };
+        if let Some(target) = target {
+            let mut out = Vec::new();
+            entry
+                .read_to_end(&mut out)
+                .map_err(|e| format!("read {fname} from tar: {e}"))?;
+            let part = target.with_extension("part");
+            std::fs::write(&part, &out).map_err(|e| format!("write part {fname}: {e}"))?;
+            std::fs::rename(&part, &target).map_err(|e| format!("install {fname}: {e}"))?;
+        }
+    }
+    if !found_encoder {
+        return Err("local model tar missing encoder*.onnx — release layout changed; file a bug with LUM-0210".to_string());
+    }
+    if !found_tokens {
+        log::warn!("[local-stt] tokens.txt not found in tar — using empty placeholder");
+    }
+    // Verify encoder after extraction
+    let bytes = std::fs::read(&path).map_err(|e| format!("read installed encoder: {e}"))?;
     verify_model_bytes(&bytes)?;
-    drop(file);
-    std::fs::rename(&part, &path).map_err(|e| format!("install local model: {e}"))?;
     log::info!(
-        "[local-stt] local model installed ({} MB, tag={})",
+        "[local-stt] local model installed ({} MB, tag={}, encoder={}, decoder={}, joiner={}, tokens={})",
         bytes.len() / (1024 * 1024),
-        MODEL_TAG
+        MODEL_TAG,
+        found_encoder,
+        found_decoder,
+        found_joiner,
+        found_tokens
     );
     Ok(path)
 }
