@@ -2,7 +2,10 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { ConversationAnalyticsPanel } from '../components/ConversationAnalyticsPanel.js';
+import {
+  ConversationAnalyticsPanel,
+  conversationInsightSpeakerName,
+} from '../components/ConversationAnalyticsPanel.js';
 import { ExportMenu } from '../components/ExportMenu.js';
 import { LanguageChip } from '../components/LanguageChip.js';
 import { LiveCaptionsQuotaBanner } from '../components/LiveCaptionsQuotaBanner.js';
@@ -49,7 +52,7 @@ import {
   readRecapJumpMsFromLocationState,
 } from '../lib/recapJumpNavigation.js';
 import { clampSeekSeconds } from '../lib/seekClamp.js';
-import { speakerCaptionName, speakerNumberingOrder } from '../lib/speakerDisplay.js';
+import { speakerNumberingOrder } from '../lib/speakerDisplay.js';
 import { type Sentence, groupIntoSentences, speakerColor } from '../lib/transcript.js';
 import { userMessageForQuotaReason } from '../lib/userFacingError.js';
 
@@ -787,7 +790,7 @@ function EchoTab({
     );
   }, [location.pathname, location.search, location.hash, location.state, navigate]);
 
-  const { speakers } = useSpeakers(meetingId);
+  const { speakers, speakerMap } = useSpeakers(meetingId);
   const { liveCaptionsWarning } = useRecordingStable();
   const { entitlement } = useCloudEntitlements();
 
@@ -808,10 +811,6 @@ function EchoTab({
   const speakerOrder = useStickySpeakerNumbering(
     meetingId,
     useMemo(() => speakerNumberingOrder(speakers), [speakers])
-  );
-  const speakerNameMap = useMemo(
-    () => new Map(speakers.map((s) => [s.id, s.name ?? ''] as const)),
-    [speakers]
   );
   const terminalVisibleSpeakerIds = useMemo(
     () => new Set(speakers.map((speaker) => speaker.id)),
@@ -848,7 +847,7 @@ function EchoTab({
           {!isLive ? (
             <ConversationAnalyticsPanel
               analytics={analytics}
-              nameFor={(sid) => speakerCaptionName(sid, speakerNameMap, speakerOrder)}
+              nameFor={(sid) => conversationInsightSpeakerName(sid, speakerMap, speakerOrder)}
               colorFor={(sid) =>
                 speakerColor(sid, speakerOrder).lineStyle.color ?? 'var(--lumen-text-tertiary)'
               }

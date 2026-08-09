@@ -1,4 +1,14 @@
 import type { ConversationAnalytics } from '@lumen/core';
+import { speakerCaptionName } from '../lib/speakerDisplay.js';
+
+/** Shared safe-name boundary used by the post-meeting insights consumer. */
+export function conversationInsightSpeakerName(
+  speakerId: string,
+  speakerMap: Map<string, string>,
+  speakerOrder: string[]
+): string {
+  return speakerCaptionName(speakerId, speakerMap, speakerOrder);
+}
 
 interface ConversationAnalyticsPanelProps {
   analytics: ConversationAnalytics;

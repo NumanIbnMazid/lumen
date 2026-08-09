@@ -62,5 +62,9 @@ describe('TranscriptSentenceRow continuation memoization', () => {
 
     expect(container.querySelector('.lumen-transcript-speaker-name')).toBeNull();
     expect(container.querySelector('.lumen-transcript-turn-dot')).toBeNull();
+    expect(container.querySelector('.lumen-transcript-turn-colon')).toBeNull();
+    expect(container.querySelector('.lumen-transcript-time')?.textContent).toBe('00:04');
+    expect(container.textContent).not.toContain('Speaker 1');
+    expect(container.textContent).toContain('And this stays in the same turn.');
   });
 });

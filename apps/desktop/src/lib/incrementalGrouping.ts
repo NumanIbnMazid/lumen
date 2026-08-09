@@ -1,5 +1,6 @@
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import { type Sentence, groupIntoSentencesWithSpans } from './transcript.js';
+import { backendTurnKey } from './transcriptTurns.js';
 
 /**
  * What the grouper remembers between transcript updates.
@@ -64,8 +65,17 @@ export function regroupIncrementally(
   // done here, at the resume point, because that is exactly the region being
   // rewritten while the reader is looking at it.
   const establishedBreaks = new Set<number>();
-  for (const startsAt of cache.firstSegmentIndex) {
-    if (startsAt >= resumeAt && startsAt < next.length) establishedBreaks.add(startsAt - resumeAt);
+  for (let sentenceIndex = 0; sentenceIndex < cache.firstSegmentIndex.length; sentenceIndex++) {
+    const startsAt = cache.firstSegmentIndex[sentenceIndex];
+    const sentence = cache.sentences[sentenceIndex];
+    if (
+      startsAt !== undefined &&
+      startsAt >= resumeAt &&
+      startsAt < next.length &&
+      backendTurnKey(sentence) === null
+    ) {
+      establishedBreaks.add(startsAt - resumeAt);
+    }
   }
   // The last speaker the engine named before the resume point, handed across the
   // slice edge.
@@ -84,11 +94,13 @@ export function regroupIncrementally(
   // becomes one. Reading it off the kept sentence instead would seed a row's
   // display name, which is a different value whenever a row starts at a hole.
   let speakerBefore: string | null = null;
-  for (let index = resumeAt - 1; index >= 0; index--) {
-    const named = next[index]?.speaker_id ?? next[index]?.speakerId ?? null;
-    if (named !== null) {
-      speakerBefore = named;
-      break;
+  if (next.every((segment) => backendTurnKey(segment) === null)) {
+    for (let index = resumeAt - 1; index >= 0; index--) {
+      const named = next[index]?.speaker_id ?? next[index]?.speakerId ?? null;
+      if (named !== null) {
+        speakerBefore = named;
+        break;
+      }
     }
   }
   const regrouped = groupIntoSentencesWithSpans(

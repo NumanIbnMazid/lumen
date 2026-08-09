@@ -1491,6 +1491,25 @@ button.lumen-transcript-time--clickable:hover {
   cursor: default;
 }
 
+/* A continuation hides repeated speaker chrome but each immutable line keeps
+ * its own compact correction target. The label stays in the accessibility tree. */
+.lumen-transcript-continuation-speaker-action {
+  display: inline-flex;
+  width: 1.25rem;
+  height: 1.25rem;
+  flex: 0 0 1.25rem;
+  align-items: center;
+  justify-content: center;
+  border-radius: 0.375rem;
+  opacity: 1;
+}
+
+.lumen-transcript-continuation-speaker-action:hover,
+.lumen-transcript-continuation-speaker-action:focus-visible,
+.lumen-transcript-continuation-speaker-action[aria-expanded="true"] {
+  opacity: 1;
+}
+
 /* Session recap: summary / diarization pipeline */
 @keyframes recap-spinner {
   to {

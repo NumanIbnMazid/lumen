@@ -36,6 +36,7 @@ import {
 import { useStableSpeakerChromeResolvers } from '../lib/stableSpeakerChrome.js';
 import {
   type Sentence,
+  markSpeakerContinuations,
   sentenceIndexAtPlayhead,
   sentenceIndexAtRecapJump,
   speakerColor,
@@ -224,7 +225,8 @@ export function LiveTranscript({
   const livePartialSegment = useTranscriptPartial(meetingId, {
     isActive: Boolean(isActive && isLiveCaptionMode),
   });
-  const { speakers, provisionalSpeakerIds, speakerMap, speakerStatusMap } = useSpeakers(meetingId);
+  const { speakers, provisionalSpeakerIds, speakerMap, speakerStatusMap, speakerContinuationMap } =
+    useSpeakers(meetingId);
   const { settings } = useSettings();
   const { status: cloudStatus } = useCloudEntitlements();
   const [speakerCorrectionTarget, setSpeakerCorrectionTarget] =
@@ -360,13 +362,12 @@ export function LiveTranscript({
   // there, over the same transcript (LUM-0191). It must sit below `order`: the
   // label a row resolves to depends on the numbering, so folding before it is
   // known would fold rows that are about to be named.
-  const visibleFinalSentences = useMemo(
-    () =>
-      coalesceTrailingProvisionalTurn(finalSentences, (speakerId) =>
-        isProvisionalRowSpeaker(speakerId, (id) => speakerCaptionName(id, speakerMap, order))
-      ),
-    [finalSentences, speakerMap, order]
-  );
+  const visibleFinalSentences = useMemo(() => {
+    const visible = coalesceTrailingProvisionalTurn(finalSentences, (speakerId) =>
+      isProvisionalRowSpeaker(speakerId, (id) => speakerCaptionName(id, speakerMap, order))
+    );
+    return markSpeakerContinuations(visible, speakerContinuationMap);
+  }, [finalSentences, speakerContinuationMap, speakerMap, order]);
   // Playback / deep-link paths use finals only (no live partial in this pane).
   const sentences = visibleFinalSentences;
 
@@ -1229,6 +1230,7 @@ export function LiveTranscript({
               isLiveTailFollowMode={isLiveTailFollowMode}
               tailSpeakerRevision={speakerChromeRevision}
               suppressScrollHandlerUntilRef={suppressScrollHandlerUntilRef}
+              speakerContinuationMap={speakerContinuationMap}
               shouldVirtualize={shouldVirtualize}
               virtualWindow={virtualWindow}
               renderRow={renderLiveCaptionRow}

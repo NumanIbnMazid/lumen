@@ -10,12 +10,10 @@ import {
 import { useTranscriptPartial } from '../hooks/useTranscript.js';
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import { followLiveTail } from '../lib/liveTranscriptScroll.js';
-import { isProvisionalRowSpeaker } from '../lib/speakerDisplay.js';
-import { markSpeakerContinuations } from '../lib/transcript.js';
+import { continuesCanonicalSpeaker, markSpeakerContinuations } from '../lib/transcript.js';
 import type { Sentence } from '../lib/transcript.js';
 import {
   type TailViewState,
-  coalesceTrailingProvisionalTurn,
   resolveLiveTurnViewState,
   resolveTailViewState,
   tailPrefixCount,
@@ -91,6 +89,8 @@ export interface LiveTranscriptPartialLayerProps extends LiveTranscriptLiveBodyP
    */
   commitBoundarySentences: Sentence[];
   suppressScrollHandlerUntilRef: RefObject<number>;
+  /** Canonical profile identity used only to suppress repeated display chrome. */
+  speakerContinuationMap: ReadonlyMap<string, string>;
 }
 
 /**
@@ -109,6 +109,7 @@ export const LiveTranscriptPartialLayer = memo(function LiveTranscriptPartialLay
   tailSpeakerRevision,
   commitBoundarySentences,
   suppressScrollHandlerUntilRef,
+  speakerContinuationMap,
   shouldVirtualize,
   virtualWindow,
   renderRow,
@@ -124,36 +125,35 @@ export const LiveTranscriptPartialLayer = memo(function LiveTranscriptPartialLay
     // The callback can be stable while its name map changes in place.
     // Reading the revision makes confirmed-attribution updates recompute.
     void tailSpeakerRevision;
-    // Coalescing keys off the resolved NAME on purpose — see
-    // `isProvisionalRowSpeaker`, which is the single rule every surface folds
-    // by. The voice tag (LUM-0134) is a separate, id-keyed channel and must not
-    // enter here, or two provisional turns would stop coalescing.
-    //
-    // **This is the only place the live lane folds.** Panes hand down the raw
-    // grouped finals; folding twice with two predicates is what made the tail
-    // decide against one row and draw into another.
-    // Marked after coalescing, because coalescing changes which rows are
-    // adjacent and therefore which of them continue one another (LUM-0207).
-    return markSpeakerContinuations(
-      coalesceTrailingProvisionalTurn(finalSentences, (speakerId) =>
-        isProvisionalRowSpeaker(speakerId, speakerName)
-      )
-    );
-  }, [finalSentences, speakerName, tailSpeakerRevision]);
-  // The turn-boundary decision is made against the RAW trailing final, not the
-  // coalesced row above (LUM-0191). Coalescing can fold an unattributed hole and
-  // the turn after it into one long row; the commit path never sees that fold,
-  // so judging against it makes the live tail open a row that the final then
-  // takes away. Rendering still uses the coalesced list — that is what the
-  // reader sees.
+    // Backend membership already fixed row boundaries. This layer may refresh
+    // only pair-derived continuation chrome; it never coalesces neighbours.
+    return markSpeakerContinuations(finalSentences, speakerContinuationMap);
+  }, [finalSentences, tailSpeakerRevision, speakerContinuationMap]);
+  // Kept as an explicit pane contract for the keyless legacy path. Current
+  // keyed rows use their own immutable membership on both lists.
   const commitBoundary = commitBoundarySentences[commitBoundarySentences.length - 1] ?? null;
-  const tail = useMemo(
+  const unresolvedTail = useMemo(
     () =>
       isActive
         ? resolveLiveTurnViewState(displayFinalSentences, partialSegment, commitBoundary)
         : resolveTailViewState(displayFinalSentences, partialSegment),
     [displayFinalSentences, partialSegment, isActive, commitBoundary]
   );
+  const tail = useMemo(() => {
+    if (unresolvedTail.kind === 'none') return unresolvedTail;
+    const tailPrefix = tailPrefixCount(displayFinalSentences, unresolvedTail);
+    const previous = tailPrefix > 0 ? (displayFinalSentences[tailPrefix - 1] ?? null) : null;
+    const continues = continuesCanonicalSpeaker(
+      previous,
+      unresolvedTail.sentence,
+      speakerContinuationMap
+    );
+    if (continues === !!unresolvedTail.sentence.continuesSpeaker) return unresolvedTail;
+    return {
+      ...unresolvedTail,
+      sentence: { ...unresolvedTail.sentence, continuesSpeaker: continues },
+    };
+  }, [displayFinalSentences, speakerContinuationMap, unresolvedTail]);
   // `prefixCount` is derived directly from `tail.kind`. The previous
   // implementation re-ran `mergePartialIntoSentences` (O(N) array spread)
   // here for the sole purpose of inspecting `merged.length` — on a long

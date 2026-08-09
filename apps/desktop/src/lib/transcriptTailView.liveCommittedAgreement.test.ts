@@ -3,6 +3,10 @@ import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import { groupIntoSentences } from './transcript.js';
 import { resolveLiveTurnViewState, tailPrefixCount } from './transcriptTailView.js';
 
+const TURN_A = 'turn-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+const TURN_C = 'turn-cccccccccccccccccccccccccccccccc';
+const TURN_BRIEF = 'turn-ffffffffffffffffffffffffffffffff';
+
 /**
  * The live tail and the **one-pass** committed grouper, on the same words.
  *
@@ -175,5 +179,75 @@ describe('the live tail and the one-pass committed grouper agree on the row', ()
     expect(
       SCENARIOS.filter((scenario) => (scenario.partial.speaker_id ?? null) === null).length
     ).toBeGreaterThanOrEqual(4);
+  });
+});
+
+describe('current-format partial/final membership', () => {
+  it('uses one row key from opening partial through final and owner repair', () => {
+    const partial = segment({
+      id: 'partial',
+      text: 'A brief answer',
+      turn_key: TURN_BRIEF,
+      start_ms: 1_000,
+      end_ms: 1_700,
+    });
+    const live = resolveLiveTurnViewState([], partial);
+    expect(live.kind).toBe('append');
+    if (live.kind !== 'append') throw new Error('expected live membership row');
+    expect(live.sentence.id).toBe(TURN_BRIEF);
+
+    const committed = groupIntoSentences([
+      { ...partial, id: 'final', speaker_id: 'speaker-c', speaker_updated_at: 10 },
+    ]);
+    expect(committed).toHaveLength(1);
+    expect(committed[0]).toMatchObject({
+      id: TURN_BRIEF,
+      turnKey: TURN_BRIEF,
+      speakerId: 'speaker-c',
+      text: 'A brief answer',
+    });
+
+    const healed = groupIntoSentences([
+      { ...partial, id: 'final', speaker_id: 'speaker-d', speaker_updated_at: 20 },
+    ]);
+    expect(healed[0]).toMatchObject({
+      id: TURN_BRIEF,
+      turnKey: TURN_BRIEF,
+      speakerId: 'speaker-d',
+      text: 'A brief answer',
+    });
+  });
+
+  it('keeps a following membership in a separate row even when its owner is unresolved', () => {
+    const finals = [
+      segment({
+        id: 'final-a',
+        text: 'Speaker A is talking.',
+        speaker_id: 'speaker-a',
+        turn_key: TURN_A,
+        start_ms: 0,
+        end_ms: 1_000,
+      }),
+    ];
+    const partial = segment({
+      id: 'partial',
+      text: 'brief interruption',
+      turn_key: TURN_C,
+      start_ms: 1_000,
+      end_ms: 1_600,
+    });
+    const grouped = groupIntoSentences(finals);
+    const live = resolveLiveTurnViewState(grouped, partial);
+    expect(live.kind).toBe('append');
+    if (live.kind !== 'append') throw new Error('expected separate live row');
+    expect(tailPrefixCount(grouped, live)).toBe(1);
+    expect(live.sentence).toMatchObject({
+      id: TURN_C,
+      turnKey: TURN_C,
+      speakerId: null,
+    });
+
+    const committed = groupIntoSentences([...finals, { ...partial, id: 'final-c' }]);
+    expect(committed.map((row) => row.id)).toEqual([TURN_A, TURN_C]);
   });
 });

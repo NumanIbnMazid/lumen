@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useEffect, useMemo, useState } from 'react';
-import { speakerIdentityGapLabel } from '../lib/speakerDisplay.js';
+import { assignedSpeakerName, speakerIdentityGapLabel } from '../lib/speakerDisplay.js';
 
 export interface Speaker {
   id: string;
@@ -26,8 +26,38 @@ export interface Speaker {
   createdAt?: number;
 }
 
+function normalizedSourceAlias(raw: string | null | undefined): string | null {
+  const value = raw?.trim().toLowerCase();
+  return value ? value : null;
+}
+
+function speakerSourceState(speaker: Speaker): {
+  value: string;
+  conflicted: boolean;
+  snake: string | null;
+  camel: string | null;
+} {
+  const snake = normalizedSourceAlias(speaker.match_source);
+  const camel = normalizedSourceAlias(speaker.matchSource);
+  const conflicted = snake !== null && camel !== null && snake !== camel;
+  return {
+    value: conflicted ? 'provisional' : (camel ?? snake ?? 'unknown'),
+    conflicted,
+    snake,
+    camel,
+  };
+}
+
+/**
+ * Normalize the dual snake/camel wire aliases once. Conflicting aliases are a
+ * hostile/invalid boundary shape and fail closed as provisional evidence.
+ */
+export function normalizedSpeakerMatchSource(speaker: Speaker): string {
+  return speakerSourceState(speaker).value;
+}
+
 export function speakerIsProvisional(speaker: Speaker): boolean {
-  return (speaker.matchSource ?? speaker.match_source ?? '').toLowerCase() === 'provisional';
+  return normalizedSpeakerMatchSource(speaker) === 'provisional';
 }
 
 /**
@@ -71,6 +101,7 @@ export function speakerRecognitionStatus(raw: string | null | undefined): Speake
 export function buildSpeakerNameMap(rawSpeakers: Speaker[]): Map<string, string> {
   const map = new Map<string, string>();
   for (const s of rawSpeakers) {
+    const name = assignedSpeakerName(s);
     if (speakerIsProvisional(s)) {
       // The `unpromoted` entry of the identity-gap table, not a literal and not
       // the `unattributed` one: a provisional cluster is a voice the engine has
@@ -90,12 +121,80 @@ export function buildSpeakerNameMap(rawSpeakers: Speaker[]): Map<string, string>
       map.set(s.id, speakerIdentityGapLabel('unpromoted'));
       continue;
     }
-    const name = s.name?.trim();
     // Only assigned names — raw diarization labels (S1, S2) belong in
     // `speaker.label` and are rendered as "Speaker N" via speakerCaptionName.
     if (name) map.set(s.id, name);
   }
   return map;
+}
+
+export interface SpeakerDisplayProjection {
+  /** Confirmed/durable participants allowed into speaker rails and pickers. */
+  speakers: Speaker[];
+  /** Evidence-backed row owners that may receive a stable neutral voice tag. */
+  provisionalSpeakerIds: Set<string>;
+  /** Row-label policy, including durable known identities and neutral gaps. */
+  speakerMap: Map<string, string>;
+  speakerStatusMap: Map<string, SpeakerRecognitionStatus>;
+  /**
+   * Row owner id → stable presentation identity used only for adjacency chrome.
+   * Two acoustic clusters linked to one saved voice share a value; anonymous
+   * clusters keep separate values even when their rendered labels match.
+   */
+  speakerContinuationMap: Map<string, string>;
+}
+
+/**
+ * Build the presentation-only identity used to suppress repeated speaker
+ * headers. This never changes backend turn membership or text placement.
+ *
+ * A saved profile is the canonical person identity. A provisional row is not
+ * allowed to claim profile fields, even if a hostile/impossible payload carries
+ * them, so it remains scoped to its own opaque row id. Prefixes prevent a raw
+ * row id from colliding with a profile id that happens to contain the same
+ * bytes.
+ */
+export function buildSpeakerContinuationMap(rawSpeakers: Speaker[]): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const speaker of rawSpeakers) {
+    const speakerId = speaker.id.trim();
+    if (!speakerId) continue;
+    const profileId = speakerIsProvisional(speaker) ? '' : speaker.voice_profile_id?.trim();
+    map.set(speakerId, profileId ? `profile:${profileId}` : `speaker:${speakerId}`);
+  }
+  return map;
+}
+
+/**
+ * Project one backend speaker snapshot into the four display channels.
+ *
+ * Keeping this as one pure boundary prevents the participant rail, transcript
+ * labels, neutral voice-tag eligibility, and recognition provenance from
+ * silently applying different promotion rules. The backend snapshot is already
+ * row-evidence scoped; a keyless/ambiguous observation has no speaker row and
+ * therefore cannot be admitted or named here.
+ */
+export function projectSpeakersForDisplay(rawSpeakers: Speaker[]): SpeakerDisplayProjection {
+  const speakers: Speaker[] = [];
+  const provisionalSpeakerIds = new Set<string>();
+  const speakerStatusMap = new Map<string, SpeakerRecognitionStatus>();
+
+  for (const speaker of rawSpeakers) {
+    if (speakerIsProvisional(speaker)) provisionalSpeakerIds.add(speaker.id);
+    else speakers.push(speaker);
+    speakerStatusMap.set(
+      speaker.id,
+      speakerRecognitionStatus(normalizedSpeakerMatchSource(speaker))
+    );
+  }
+
+  return {
+    speakers,
+    provisionalSpeakerIds,
+    speakerMap: buildSpeakerNameMap(rawSpeakers),
+    speakerStatusMap,
+    speakerContinuationMap: buildSpeakerContinuationMap(rawSpeakers),
+  };
 }
 
 export function speakerListsEqual(a: Speaker[], b: Speaker[]): boolean {
@@ -109,9 +208,18 @@ export function speakerListsEqual(a: Speaker[], b: Speaker[]): boolean {
     if (x.label !== y.label) return false;
     if ((x.name ?? null) !== (y.name ?? null)) return false;
     if ((x.voice_profile_id ?? null) !== (y.voice_profile_id ?? null)) return false;
-    const xSource = x.matchSource ?? x.match_source ?? null;
-    const ySource = y.matchSource ?? y.match_source ?? null;
-    if (xSource !== ySource) return false;
+    const xSource = speakerSourceState(x);
+    const ySource = speakerSourceState(y);
+    if (xSource.value !== ySource.value || xSource.conflicted !== ySource.conflicted) return false;
+    // Matching snake/camel duplicates are semantically the same as one alias.
+    // Once a payload is conflicting, retain both fields in equality so a
+    // masked hostile-field change cannot be swallowed as an identical event.
+    if (
+      (xSource.conflicted || ySource.conflicted) &&
+      (xSource.snake !== ySource.snake || xSource.camel !== ySource.camel)
+    ) {
+      return false;
+    }
   }
   return true;
 }
@@ -161,28 +269,5 @@ export function useSpeakers(meetingId: string | null) {
     };
   }, [meetingId]);
 
-  const speakers = useMemo(
-    () => rawSpeakers.filter((speaker) => !speakerIsProvisional(speaker)),
-    [rawSpeakers]
-  );
-
-  // Keep the provisional identity state available to transcript numbering.
-  // The visible speaker list intentionally filters these rows, but their ids
-  // can still arrive on a live partial before the hypothesis is confirmed.
-  const provisionalSpeakerIds = useMemo(
-    () => new Set(rawSpeakers.filter(speakerIsProvisional).map((speaker) => speaker.id)),
-    [rawSpeakers]
-  );
-
-  const speakerMap = useMemo(() => buildSpeakerNameMap(rawSpeakers), [rawSpeakers]);
-
-  const speakerStatusMap = useMemo(() => {
-    const map = new Map<string, SpeakerRecognitionStatus>();
-    for (const s of rawSpeakers) {
-      map.set(s.id, speakerRecognitionStatus(s.matchSource ?? s.match_source));
-    }
-    return map;
-  }, [rawSpeakers]);
-
-  return { speakers, provisionalSpeakerIds, speakerMap, speakerStatusMap };
+  return useMemo(() => projectSpeakersForDisplay(rawSpeakers), [rawSpeakers]);
 }
