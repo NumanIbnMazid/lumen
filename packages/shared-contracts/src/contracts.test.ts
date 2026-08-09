@@ -2,7 +2,15 @@ import { describe, expect, it } from 'vitest';
 import { EffectiveManagedConfig } from './config.js';
 import { EntitlementSnapshot, SignedEntitlement, signedEnvelope } from './entitlements.js';
 import { PlanRevision } from './plans.js';
-import { AccuracyMode, TranscriptLatencyMode } from './primitives.js';
+import {
+  AccuracyMode,
+  SPEECHMATICS_BATCH_REGIONS,
+  SPEECHMATICS_REALTIME_HOSTS,
+  SPEECHMATICS_REALTIME_REGIONS,
+  SPEECHMATICS_REGIONS,
+  SpeechmaticsRegion,
+  TranscriptLatencyMode,
+} from './primitives.js';
 import { PricingAlert, ProviderRateCard } from './providers.js';
 import { Subscription, TrialGrant } from './subscription.js';
 import { UsageEvent, UsageIngestRequest } from './usage.js';
@@ -85,6 +93,25 @@ describe('config contracts', () => {
   it('enumerates accuracy and latency modes', () => {
     expect(AccuracyMode.options).toContain('enhanced');
     expect(TranscriptLatencyMode.options).toContain('balanced');
+  });
+
+  it('keeps current batch regions separate from realtime routing hosts', () => {
+    expect(SPEECHMATICS_BATCH_REGIONS).toEqual(['eu1', 'eu2', 'us1', 'us2', 'au1']);
+    expect(SPEECHMATICS_REGIONS).toBe(SPEECHMATICS_BATCH_REGIONS);
+    expect(SPEECHMATICS_REALTIME_REGIONS).toEqual(['global', 'eu', 'us']);
+    expect(SPEECHMATICS_REALTIME_HOSTS).toEqual([
+      'global.rt.speechmatics.com',
+      'eu.rt.speechmatics.com',
+      'us.rt.speechmatics.com',
+    ]);
+
+    expect(SpeechmaticsRegion.parse('eu1')).toBe('eu1');
+    expect(SpeechmaticsRegion.parse('us1')).toBe('us1');
+    expect(SpeechmaticsRegion.parse('eu2')).toBe('eu2');
+    expect(SpeechmaticsRegion.parse('us2')).toBe('us2');
+    expect(SpeechmaticsRegion.parse('uk')).toBe('eu1');
+    expect(SpeechmaticsRegion.parse('au1')).toBe('au1');
+    expect(() => SpeechmaticsRegion.parse('ap-southeast')).toThrow();
   });
 });
 
