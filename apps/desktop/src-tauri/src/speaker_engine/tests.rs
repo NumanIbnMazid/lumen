@@ -1440,40 +1440,101 @@ fn consolidation_proceeds_when_acoustics_agree_or_are_silent() {
 fn d_spk_2_library_match_confidence_gate() {
     let e = engine();
     let r = e.resolve_label("S1").expect("r");
+    e.load_profile_embeddings(vec![("vp-a".into(), voice_a())]);
     // No centroid yet → NoEvidence (never a guessed name).
     assert_eq!(
-        e.acoustic_library_match(&r.cluster_id, &[("vp-a".into(), voice_a())]),
+        e.seeded_acoustic_library_match(&r.cluster_id),
         LibraryMatchVerdict::NoEvidence
     );
     let _ = e.observe_turn_embedding("S1", &voice_a());
     let _ = e.observe_turn_embedding("S1", &voice_a_take2());
+    e.load_profile_embeddings(vec![("vp-b".into(), voice_b())]);
     // Confident single match.
-    match e.acoustic_library_match(
-        &r.cluster_id,
-        &[("vp-a".into(), voice_a()), ("vp-b".into(), voice_b())],
-    ) {
+    match e.seeded_acoustic_library_match(&r.cluster_id) {
         LibraryMatchVerdict::Match { profile_id, cosine } => {
             assert_eq!(profile_id, "vp-a");
             assert!(cosine > 0.9);
         }
         other => panic!("expected match, got {other:?}"),
     }
+
     // A different voice's library entry only → below threshold → Unknown.
+    let unlike = engine();
+    let unlike_cluster = unlike.resolve_label("S1").expect("r").cluster_id;
+    let _ = unlike.observe_turn_embedding("S1", &voice_a());
+    let _ = unlike.observe_turn_embedding("S1", &voice_a_take2());
+    unlike.load_profile_embeddings(vec![("vp-b".into(), voice_b())]);
     assert_eq!(
-        e.acoustic_library_match(&r.cluster_id, &[("vp-b".into(), voice_b())]),
+        unlike.seeded_acoustic_library_match(&unlike_cluster),
         LibraryMatchVerdict::Unknown
     );
+
     // Two near-tied enrolled voices → ambiguous → Unknown.
+    let tied = engine();
+    let tied_cluster = tied.resolve_label("S1").expect("r").cluster_id;
+    let _ = tied.observe_turn_embedding("S1", &voice_a());
+    let _ = tied.observe_turn_embedding("S1", &voice_a_take2());
+    tied.load_profile_embeddings(vec![
+        ("vp-a".into(), voice_a()),
+        ("vp-a2".into(), voice_a_take2()),
+    ]);
     assert_eq!(
-        e.acoustic_library_match(
-            &r.cluster_id,
-            &[
-                ("vp-a".into(), voice_a()),
-                ("vp-a2".into(), voice_a_take2()),
-            ],
-        ),
+        tied.seeded_acoustic_library_match(&tied_cluster),
         LibraryMatchVerdict::Unknown
     );
+}
+
+#[test]
+fn voice_library_unknown_decisions_have_no_routine_log_path() {
+    // Both routine Unknown branches can run after every eligible turn. Exercise
+    // them repeatedly with identifier-shaped sentinels, then statically pin the
+    // shared decision function to zero output macros. Zero is the privacy and
+    // amplification bound: neither supplied id can enter logs, regardless of
+    // how often the matcher is called.
+    let ambiguous = engine();
+    let ambiguous_cluster = "cluster-private-ambiguous";
+    assert!(ambiguous.register_manual_cluster(ambiguous_cluster, "S1", None, None));
+    assert!(ambiguous.attach_embedding_to_cluster(ambiguous_cluster, &voice_a(), true));
+    assert!(ambiguous.attach_embedding_to_cluster(ambiguous_cluster, &voice_a_take2(), true));
+    ambiguous.load_profile_embeddings(vec![
+        ("profile-private-a".into(), voice_a()),
+        ("profile-private-b".into(), voice_a_take2()),
+    ]);
+    for _ in 0..32 {
+        assert_eq!(
+            ambiguous.seeded_acoustic_library_match(ambiguous_cluster),
+            LibraryMatchVerdict::Unknown
+        );
+    }
+
+    let blocked = engine();
+    let blocked_cluster = "cluster-private-negative";
+    assert!(blocked.register_manual_cluster(blocked_cluster, "S1", None, None));
+    assert!(blocked.attach_embedding_to_cluster(blocked_cluster, &voice_a(), true));
+    assert!(blocked.attach_embedding_to_cluster(blocked_cluster, &voice_a_take2(), true));
+    blocked.load_profile_embeddings(vec![("profile-private-negative".into(), voice_a())]);
+    blocked.load_profile_negatives(vec![("profile-private-negative".into(), voice_a())]);
+    for _ in 0..32 {
+        assert_eq!(
+            blocked.seeded_acoustic_library_match(blocked_cluster),
+            LibraryMatchVerdict::Unknown
+        );
+    }
+
+    let source = include_str!("mod.rs");
+    let decision_path = source
+        .split_once("    fn acoustic_library_match_iter<'a>(")
+        .and_then(|(_, rest)| {
+            rest.split_once("    /// Seed the canonical voice-library embeddings")
+        })
+        .map(|(body, _)| body)
+        .expect("shared voice-library decision function source");
+    for output_macro in ["log::", "println!", "eprintln!", "dbg!"] {
+        assert!(
+            !decision_path.contains(output_macro),
+            "routine matcher decision path must remain silent; found {output_macro}"
+        );
+    }
 }
 
 #[test]
@@ -1485,9 +1546,10 @@ fn lum_0025_correction_negative_blocks_repeat_mistake() {
     let r = e.resolve_label("S1").expect("r");
     let _ = e.observe_turn_embedding("S1", &voice_a());
     let _ = e.observe_turn_embedding("S1", &voice_a_take2());
+    e.load_profile_embeddings(vec![("vp-alice".into(), voice_a())]);
     assert!(e.record_correction_negative(&r.cluster_id, "vp-alice"));
     assert_eq!(
-        e.acoustic_library_match(&r.cluster_id, &[("vp-alice".into(), voice_a())]),
+        e.seeded_acoustic_library_match(&r.cluster_id),
         LibraryMatchVerdict::Unknown
     );
     // The pending negative is queued for persistence exactly once.
@@ -1501,18 +1563,25 @@ fn lum_0025_correction_negative_blocks_repeat_mistake() {
     let r2 = e2.resolve_label("S1").expect("r2");
     let _ = e2.observe_turn_embedding("S1", &voice_a());
     let _ = e2.observe_turn_embedding("S1", &voice_a_take2());
-    e2.load_profile_negatives(drained);
+    e2.load_profile_embeddings(vec![("vp-alice".into(), voice_a())]);
+    e2.load_profile_negatives(drained.clone());
     assert_eq!(
-        e2.acoustic_library_match(&r2.cluster_id, &[("vp-alice".into(), voice_a())]),
+        e2.seeded_acoustic_library_match(&r2.cluster_id),
         LibraryMatchVerdict::Unknown
     );
     // A genuinely different profile is unaffected by Alice's negatives.
+    let e3 = engine();
+    let r3 = e3.resolve_label("S1").expect("r3");
+    let _ = e3.observe_turn_embedding("S1", &voice_a());
+    let _ = e3.observe_turn_embedding("S1", &voice_a_take2());
+    e3.load_profile_embeddings(vec![("vp-a-real".into(), voice_a())]);
+    e3.load_profile_negatives(drained);
     assert_eq!(
-        e2.acoustic_library_match(&r2.cluster_id, &[("vp-a-real".into(), voice_a())]),
+        e3.seeded_acoustic_library_match(&r3.cluster_id),
         LibraryMatchVerdict::Match {
             profile_id: "vp-a-real".into(),
-            cosine: e2
-                .embedding_for_cluster(&r2.cluster_id)
+            cosine: e3
+                .embedding_for_cluster(&r3.cluster_id)
                 .map(|(c, _)| gates::cosine_similarity(&c, &voice_a()))
                 .unwrap_or(0.0)
         }
@@ -1575,9 +1644,10 @@ fn reseed_negatives_does_not_stack_duplicates() {
     let r2 = e2.resolve_label("S1").expect("r2");
     let _ = e2.observe_turn_embedding("S1", &voice_a());
     let _ = e2.observe_turn_embedding("S1", &voice_a_take2());
+    e2.load_profile_embeddings(vec![("vp-alice".into(), voice_a())]);
     // Still blocked (the correction still teaches), and the bucket did not grow.
     assert_eq!(
-        e2.acoustic_library_match(&r2.cluster_id, &[("vp-alice".into(), voice_a())]),
+        e2.seeded_acoustic_library_match(&r2.cluster_id),
         LibraryMatchVerdict::Unknown
     );
     assert_eq!(e2.negative_count_for_test("vp-alice"), 1);
@@ -2046,4 +2116,78 @@ fn a_mid_session_embedder_change_does_not_erase_what_a_cluster_learned() {
     let (after, after_count) = e.embedding_for_cluster(&owner).expect("centroid");
     assert_eq!(after, kept, "the established centroid survives");
     assert_eq!(after_count, count, "and so does its evidence count");
+}
+
+fn synthetic_voice_embedding(mut seed: u64) -> Vec<f32> {
+    let mut embedding = Vec::with_capacity(256);
+    for _ in 0..256 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let unit = (seed as u32) as f32 / u32::MAX as f32;
+        embedding.push(unit * 2.0 - 1.0);
+    }
+    l2_normalize(&mut embedding);
+    embedding
+}
+
+/// Manual, deterministic microbenchmark for LUM-0055's exact matcher. Kept
+/// ignored so normal unit-test latency is unaffected; run in release mode with
+/// `--ignored --nocapture` to compare the same synthetic inputs across changes.
+#[test]
+#[ignore = "manual synthetic scale benchmark"]
+fn voice_library_match_synthetic_scale() {
+    for (library_size, decisions) in [(10, 20_000), (100, 2_000), (1_000, 200), (10_000, 20)] {
+        let e = engine();
+        let query = synthetic_voice_embedding(1);
+        let cluster_id = e.resolve_label("S1").expect("cluster").cluster_id;
+        let _ = e.observe_turn_embedding("S1", &query);
+        let _ = e.observe_turn_embedding("S1", &query);
+
+        let mut profiles = Vec::with_capacity(library_size);
+        profiles.push(("profile-best".to_string(), query));
+        profiles.extend((1..library_size).map(|index| {
+            (
+                format!("profile-{index}"),
+                synthetic_voice_embedding(index as u64 + 1),
+            )
+        }));
+        e.load_profile_embeddings(profiles);
+
+        let clone_candidates = || {
+            let st = e.read();
+            st.profile_embeddings
+                .iter()
+                .map(|(profile_id, embedding)| (profile_id.clone(), embedding.clone()))
+                .collect::<Vec<_>>()
+        };
+        let control_candidates = clone_candidates();
+        assert_eq!(
+            e.acoustic_library_match(&cluster_id, &control_candidates),
+            e.seeded_acoustic_library_match(&cluster_id),
+            "borrowed scan changed the exact verdict at {library_size} profiles"
+        );
+        for _ in 0..3 {
+            let candidates = clone_candidates();
+            std::hint::black_box(e.acoustic_library_match(&cluster_id, &candidates));
+            std::hint::black_box(e.seeded_acoustic_library_match(&cluster_id));
+        }
+        let legacy_started = std::time::Instant::now();
+        for _ in 0..decisions {
+            let candidates = clone_candidates();
+            std::hint::black_box(e.acoustic_library_match(&cluster_id, &candidates));
+        }
+        let legacy_elapsed = legacy_started.elapsed();
+
+        let borrowed_started = std::time::Instant::now();
+        for _ in 0..decisions {
+            std::hint::black_box(e.seeded_acoustic_library_match(&cluster_id));
+        }
+        let borrowed_elapsed = borrowed_started.elapsed();
+        println!(
+            "voice_library_match profiles={library_size} decisions={decisions} legacy_clone_ns={} borrowed_ns={}",
+            legacy_elapsed.as_nanos() / decisions as u128,
+            borrowed_elapsed.as_nanos() / decisions as u128,
+        );
+    }
 }
