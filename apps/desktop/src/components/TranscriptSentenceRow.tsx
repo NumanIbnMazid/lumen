@@ -242,6 +242,7 @@ export const TranscriptSentenceRow = memo(TranscriptSentenceRowInner, (prev, nex
     prev.sentence.id === next.sentence.id &&
     prev.sentence.text === next.sentence.text &&
     prev.sentence.isComplete === next.sentence.isComplete &&
+    prev.sentence.continuesSpeaker === next.sentence.continuesSpeaker &&
     // Re-render when the engine heals this row's speaker so the "corrected"
     // marker appears even if the display name happens to be unchanged (G2).
     prev.sentence.speakerUpdatedAt === next.sentence.speakerUpdatedAt &&
