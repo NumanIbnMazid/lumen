@@ -7,6 +7,11 @@ import { buildSpeakerNameMap, speakerIsProvisional } from '../hooks/useSpeakers.
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import { EMPTY_GROUPING_CACHE, regroupIncrementally } from './incrementalGrouping.js';
 import {
+  MEETING_VENDORS,
+  evidenceCapability,
+  loadMeetingEvidenceCapture,
+} from './meetingEvidenceCapture.testSupport.js';
+import {
   UNKNOWN_SPEAKER_LABEL,
   isProvisionalRowSpeaker,
   speakerCaptionName,
@@ -365,10 +370,13 @@ function describeDwell(report: DwellReport, perFrameMs: number): string {
   );
 }
 
-for (const vendor of ['speechmatics', 'soniox', 'elevenlabs']) {
-  const frames = loadMeeting(vendor);
-  const speakers = loadSpeakers(vendor);
-  const speakerFrames = loadSpeakerFrames(vendor);
+for (const vendor of MEETING_VENDORS) {
+  const freshResult = loadMeetingEvidenceCapture<CapturedRow, Speaker>(CAPTURE_DIR, vendor);
+  const fresh = freshResult.status === 'verified' ? freshResult.capture : null;
+  const frames = fresh?.rows ?? loadMeeting(vendor);
+  const speakers = fresh?.speakers ?? loadSpeakers(vendor);
+  const speakerFrames = fresh?.speakerFrames ?? loadSpeakerFrames(vendor);
+  const freshDwell = evidenceCapability(fresh, 'displayed_unknown_dwell');
 
   // Announce every gap on stderr. The default reporter prints a skip count and
   // no names, so "10 passed | 2 skipped" read as a clean run for weeks while
@@ -387,8 +395,23 @@ for (const vendor of ['speechmatics', 'soniox', 'elevenlabs']) {
       `[${vendor}] NO ROSTER: ${vendor}-meeting-speakers.json absent — folding falls back to the id test, which is narrower than the label test both live surfaces use`
     );
   }
+  if (!freshDwell.measurable) {
+    console.warn(
+      `[${vendor}] FRESH DISPLAYED-UNKNOWN DWELL UNMEASURED: ${freshResult.status === 'unmeasured' ? freshResult.reason : freshDwell.reason}. Legacy fixed-name captures below are diagnostic-only and cannot pass fresh acceptance.`
+    );
+  }
 
-  describe.skipIf(!frames)(`${vendor}, a real meeting replayed through the caption path`, () => {
+  describe.skipIf(!freshDwell.measurable)(
+    `${vendor}, generation-bound displayed Unknown evidence`,
+    () => {
+      it('binds every displayed row frame to its same-generation roster frame', () => {
+        expect(evidenceCapability(fresh, 'displayed_unknown_dwell').measurable).toBe(true);
+      });
+    }
+  );
+
+  const captureKind = fresh ? 'fresh verified' : 'LEGACY DIAGNOSTIC';
+  describe.skipIf(!frames)(`${vendor}, ${captureKind}, meeting caption replay`, () => {
     const captured = () => frames as CapturedRow[][];
 
     /**

@@ -1,11 +1,34 @@
-import { existsSync, readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  truncateSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import type { Speaker } from '../hooks/useSpeakers.js';
 import { buildSpeakerNameMap } from '../hooks/useSpeakers.js';
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import { EMPTY_GROUPING_CACHE, regroupIncrementally } from './incrementalGrouping.js';
+import {
+  EVIDENCE_BARRIER_EVENT,
+  EVIDENCE_BARRIER_SENTINEL,
+  MAX_MEETING_EVIDENCE_MANIFEST_BYTES,
+  MAX_MEETING_ROWS_BYTES,
+  MEETING_FIXTURE_ID,
+  MEETING_FIXTURE_PCM_SHA256,
+  type MeetingEvidenceManifest,
+  artifactEvidence,
+  evidenceCapability,
+  loadMeetingEvidenceCapture,
+  verifyMeetingEvidenceCaptureData,
+} from './meetingEvidenceCapture.testSupport.js';
 import {
   isProvisionalRowSpeaker,
   speakerCaptionName,
@@ -223,10 +246,20 @@ const VENDORS = ['speechmatics', 'soniox', 'elevenlabs'] as const;
 const capability = new Map<string, number>();
 
 for (const vendor of VENDORS) {
-  const frames = loadFrames(vendor);
-  const roster = loadSpeakers(vendor);
+  const freshResult = loadMeetingEvidenceCapture<CapturedRow, Speaker>(CAPTURE_DIR, vendor);
+  const fresh = freshResult.status === 'verified' ? freshResult.capture : null;
+  const frames = fresh?.rows ?? loadFrames(vendor);
+  const roster = fresh?.speakers ?? loadSpeakers(vendor);
+  const partialFinalCapability = evidenceCapability(fresh, 'partial_to_final_handoff');
+  const ledgerLateCapability = evidenceCapability(fresh, 'late_attribution');
   const late = frames ? lateAttributions(frames) : { nullToId: 0, idToId: 0 };
   if (frames && roster) capability.set(vendor, late.nullToId);
+
+  if (!fresh) {
+    console.warn(
+      `[${vendor}] FRESH CAPTURE UNMEASURED: ${freshResult.status === 'unmeasured' ? freshResult.reason : 'capture unavailable'}. Fixed-name legacy artifacts remain diagnostic-only and cannot pass a fresh-vendor lane.`
+    );
+  }
 
   if (frames && roster && late.nullToId === 0) {
     // Loud, and at collection time, because a skipped test is one silent number
@@ -240,8 +273,55 @@ for (const vendor of VENDORS) {
     );
   }
 
+  if (!partialFinalCapability.measurable) {
+    console.warn(
+      `[${vendor}] PARTIAL→FINAL HANDOFF UNMEASURED: ${partialFinalCapability.reason}. ` +
+        `${vendor}-meeting-evidence.json must come from the same fresh generation as the row capture. SKIPPED, not passed.`
+    );
+  }
+  if (!ledgerLateCapability.measurable) {
+    console.warn(
+      `[${vendor}] LEDGER LATE ATTRIBUTION UNMEASURED: ${ledgerLateCapability.reason}. The legacy row-derived D1-A lane below remains available, but it does not prove ordered partial→final ownership. SKIPPED, not passed.`
+    );
+  }
+
+  describe.skipIf(!partialFinalCapability.measurable)(
+    `${vendor}, ordered partial/final evidence contract`,
+    () => {
+      it('contains the ordered tokenized events needed to measure a handoff', () => {
+        const captured = fresh?.manifest as MeetingEvidenceManifest;
+        expect(captured.counts.partials).toBeGreaterThan(0);
+        expect(captured.counts.finals).toBeGreaterThan(0);
+        expect(
+          captured.events.every(
+            (event, index) =>
+              event.sequence === index &&
+              (index === 0 ||
+                event.elapsed_ms >= (captured.events[index - 1]?.elapsed_ms ?? Number.MAX_VALUE))
+          ),
+          'partial/final evidence is not a total elapsed-time order'
+        ).toBe(true);
+        const tokens = captured.events.flatMap((event) => event.text_tokens ?? []);
+        expect(tokens.length).toBeGreaterThan(0);
+        expect(
+          tokens.every((token) => /^w\d{4,}$/.test(token)),
+          'the ledger exposed something other than bounded session-local word tokens'
+        ).toBe(true);
+      });
+    }
+  );
+
+  describe.skipIf(!ledgerLateCapability.measurable)(
+    `${vendor}, fresh generation-bound late-attribution evidence`,
+    () => {
+      it('recomputes a real transition from the verified row frames', () => {
+        expect(evidenceCapability(fresh, 'late_attribution').measurable).toBe(true);
+      });
+    }
+  );
+
   describe.skipIf(!frames || !roster)(
-    `${vendor}, caption row stability under late attribution`,
+    `${vendor}, ${fresh ? 'fresh verified' : 'LEGACY DIAGNOSTIC'}, caption row stability under late attribution`,
     () => {
       it.skipIf(late.nullToId === 0)(
         `a row a reader already read never loses its tail (${late.nullToId} late attributions)`,
@@ -303,4 +383,376 @@ it('at least one committed capture can express D1-A', () => {
     counts.filter((entry) => !entry.endsWith(':0')),
     `D1-A unmeasured on every vendor: no capture holds a late attribution (${perCapture})`
   ).not.toEqual([]);
+});
+
+function syntheticFreshCapture() {
+  const generation = '0123456789abcdef0123456789abcdef';
+  const rows = Buffer.from(
+    JSON.stringify([
+      [{ id: 'row-a', speaker_id: null, turn_key: 'turn-a' }],
+      [{ id: 'row-a', speaker_id: 'speaker-a', turn_key: 'turn-a' }],
+    ])
+  );
+  const speakerFrames = Buffer.from(JSON.stringify([[], [{ id: 'speaker-a' }]]));
+  const speakers = Buffer.from(JSON.stringify([{ id: 'speaker-a' }]));
+  const manifest: MeetingEvidenceManifest = {
+    schema_version: 1,
+    vendor: 'soniox',
+    generation_id: generation,
+    fixture: {
+      id: MEETING_FIXTURE_ID,
+      pcm_sha256: MEETING_FIXTURE_PCM_SHA256,
+      sample_format: 'pcm_s16le',
+      sample_rate_hz: 16_000,
+      channels: 1,
+      samples: 1_920_000,
+      duration_ms: 120_000,
+    },
+    events_truncated: false,
+    invalid_payloads: 0,
+    dropped_events: 0,
+    event_delivery_barrier: {
+      event: EVIDENCE_BARRIER_EVENT,
+      sentinel: EVIDENCE_BARRIER_SENTINEL,
+      stream_joined: true,
+      observed_after_join: true,
+      sequence: 4,
+    },
+    artifacts: {
+      rows: artifactEvidence(`soniox-meeting-${generation}-rows.json`, rows, 2),
+      speaker_frames: artifactEvidence(
+        `soniox-meeting-${generation}-speaker-frames.json`,
+        speakerFrames,
+        2
+      ),
+      speakers: artifactEvidence(`soniox-meeting-${generation}-speakers.json`, speakers, 1),
+    },
+    counts: { events: 5, partials: 1, finals: 1, frames: 2, late_attributions: 1 },
+    capabilities: {
+      partial_to_final_handoff: { measurable: true, reason: 'synthetic' },
+      late_attribution: { measurable: true, reason: 'synthetic' },
+      displayed_unknown_dwell: { measurable: true, reason: 'synthetic' },
+      asr_recalled_short_interjection_ownership: { measurable: false, reason: 'truth required' },
+      provider_boundary_evidence: { measurable: false, reason: 'not captured' },
+      local_acoustic_evidence: { measurable: false, reason: 'not captured' },
+      stable_turn_membership: { measurable: true, reason: 'synthetic' },
+    },
+    row_memberships: [{ row_token: 'r0001', turn_key: 't0001' }],
+    events: [
+      {
+        sequence: 0,
+        elapsed_ms: 100,
+        kind: 'partial',
+        text_tokens: ['w0001', 'w0002'],
+        turn_key: 't0001',
+      },
+      {
+        sequence: 1,
+        elapsed_ms: 200,
+        kind: 'final',
+        text_tokens: ['w0001', 'w0002'],
+        row_token: 'r0001',
+        turn_key: 't0001',
+      },
+      { sequence: 2, elapsed_ms: 240, kind: 'frame', frame_index: 0 },
+      { sequence: 3, elapsed_ms: 480, kind: 'frame', frame_index: 1 },
+      { sequence: 4, elapsed_ms: 500, kind: 'barrier' },
+    ],
+  };
+  return {
+    manifest,
+    bytes: {
+      [manifest.artifacts.rows.file]: rows,
+      [manifest.artifacts.speaker_frames.file]: speakerFrames,
+      [manifest.artifacts.speakers.file]: speakers,
+    },
+  };
+}
+
+it('a legacy row capture cannot masquerade as a verified fresh capture', () => {
+  expect(evidenceCapability(null, 'partial_to_final_handoff')).toEqual({
+    measurable: false,
+    reason: 'verified fresh capture absent',
+  });
+  expect(evidenceCapability(null, 'late_attribution').measurable).toBe(false);
+});
+
+it('a stale manifest cannot accept a changed artifact from another generation', () => {
+  const fixture = syntheticFreshCapture();
+  fixture.bytes[fixture.manifest.artifacts.rows.file] = Buffer.from('[]');
+  expect(verifyMeetingEvidenceCaptureData('soniox', fixture.manifest, fixture.bytes)).toEqual({
+    status: 'unmeasured',
+    reason: 'artifact size/digest mismatch',
+  });
+});
+
+it.each([
+  ['keyless common tokens', undefined, undefined, ['w0001', 'w0001'], ['w0001', 'w0002']],
+  ['mismatched keys', 't0001', 't0002', ['w0001', 'w0002'], ['w0001', 'w0002']],
+  ['unrelated text', 't0001', 't0001', ['w0001', 'w0002'], ['w0003', 'w0004']],
+])('%s cannot masquerade as a measurable handoff', (_label, partialKey, finalKey, a, b) => {
+  const fixture = syntheticFreshCapture();
+  const { turn_key: _partialTurnKey, ...partial } = fixture.manifest.events[0] as NonNullable<
+    (typeof fixture.manifest.events)[number]
+  >;
+  fixture.manifest.events[0] = {
+    ...partial,
+    text_tokens: a,
+    ...(partialKey ? { turn_key: partialKey } : {}),
+  };
+  const { turn_key: _finalTurnKey, ...finalEvent } = fixture.manifest.events[1] as NonNullable<
+    (typeof fixture.manifest.events)[number]
+  >;
+  fixture.manifest.events[1] = {
+    ...finalEvent,
+    text_tokens: b,
+    ...(finalKey ? { turn_key: finalKey } : {}),
+  };
+  const result = verifyMeetingEvidenceCaptureData('soniox', fixture.manifest, fixture.bytes);
+  expect(result.status).toBe('verified');
+  const capture = result.status === 'verified' ? result.capture : null;
+  expect(evidenceCapability(capture, 'partial_to_final_handoff')).toEqual({
+    measurable: false,
+    reason: 'no keyed correlated handoff',
+  });
+});
+
+it('one row changing its turn key makes stable membership unmeasured', () => {
+  const fixture = syntheticFreshCapture();
+  const changed = Buffer.from(
+    JSON.stringify([
+      [{ id: 'row-a', speaker_id: null, turn_key: 'turn-a' }],
+      [{ id: 'row-a', speaker_id: 'speaker-a', turn_key: 'turn-b' }],
+    ])
+  );
+  fixture.manifest.artifacts.rows = artifactEvidence(
+    fixture.manifest.artifacts.rows.file,
+    changed,
+    2
+  );
+  fixture.bytes[fixture.manifest.artifacts.rows.file] = changed;
+  const result = verifyMeetingEvidenceCaptureData('soniox', fixture.manifest, fixture.bytes);
+  expect(result.status).toBe('verified');
+  const capture = result.status === 'verified' ? result.capture : null;
+
+  expect(evidenceCapability(capture, 'stable_turn_membership')).toEqual({
+    measurable: false,
+    reason: 'stable keyed final/row membership is not proven',
+  });
+});
+
+it('a final token pair absent from serialized row membership is unmeasured', () => {
+  const fixture = syntheticFreshCapture();
+  fixture.manifest.events[1] = {
+    ...(fixture.manifest.events[1] as MeetingEvidenceManifest['events'][number]),
+    row_token: 'r9999',
+    turn_key: 't9999',
+  };
+  const result = verifyMeetingEvidenceCaptureData('soniox', fixture.manifest, fixture.bytes);
+  expect(result.status).toBe('verified');
+  const capture = result.status === 'verified' ? result.capture : null;
+  expect(evidenceCapability(capture, 'stable_turn_membership').measurable).toBe(false);
+});
+
+it.each(['duplicate barrier', 'transcript after barrier'])(
+  '%s makes ordered event capabilities unmeasured',
+  (mutation) => {
+    const fixture = syntheticFreshCapture();
+    if (mutation === 'duplicate barrier') {
+      fixture.manifest.events.push({ sequence: 5, elapsed_ms: 510, kind: 'barrier' });
+    } else {
+      fixture.manifest.events.push({
+        sequence: 5,
+        elapsed_ms: 510,
+        kind: 'final',
+        text_tokens: ['w0001', 'w0002'],
+        row_token: 'r0001',
+        turn_key: 't0001',
+      });
+      fixture.manifest.counts.finals++;
+    }
+    fixture.manifest.counts.events++;
+    const result = verifyMeetingEvidenceCaptureData('soniox', fixture.manifest, fixture.bytes);
+    expect(result.status).toBe('verified');
+    const capture = result.status === 'verified' ? result.capture : null;
+    expect(evidenceCapability(capture, 'partial_to_final_handoff')).toEqual({
+      measurable: false,
+      reason: 'event barrier unmeasured',
+    });
+    expect(evidenceCapability(capture, 'stable_turn_membership').measurable).toBe(false);
+  }
+);
+
+it.each([null, 7, 'manifest', { artifacts: null }])(
+  'hostile manifest shape %# fails closed',
+  (manifest) => {
+    expect(verifyMeetingEvidenceCaptureData('soniox', manifest, null).status).toBe('unmeasured');
+  }
+);
+
+it('malformed event tokens and a malformed row mixed with valid data fail closed', () => {
+  const badTokens = syntheticFreshCapture();
+  (badTokens.manifest.events[0] as unknown as { text_tokens: unknown }).text_tokens = null;
+  expect(
+    verifyMeetingEvidenceCaptureData('soniox', badTokens.manifest, badTokens.bytes)
+  ).toMatchObject({ status: 'unmeasured', reason: 'event ledger shape is invalid' });
+
+  const badRows = syntheticFreshCapture();
+  const bytes = Buffer.from(
+    JSON.stringify([
+      [{ id: 'row-a', speaker_id: null, turn_key: 'turn-a' }, null],
+      [{ id: 'row-a', speaker_id: 'speaker-a', turn_key: 'turn-a' }],
+    ])
+  );
+  badRows.manifest.artifacts.rows = artifactEvidence(
+    badRows.manifest.artifacts.rows.file,
+    bytes,
+    2
+  );
+  badRows.bytes[badRows.manifest.artifacts.rows.file] = bytes;
+  expect(verifyMeetingEvidenceCaptureData('soniox', badRows.manifest, badRows.bytes)).toMatchObject(
+    { status: 'unmeasured', reason: 'artifact rows or frame counts are invalid' }
+  );
+});
+
+function temporaryCaptureDirectory(): { root: string; captureDir: string } {
+  const root = mkdtempSync(join(tmpdir(), 'lumen-meeting-evidence-'));
+  const captureDir = join(root, '.qa-fixtures', 'live-sequence');
+  mkdirSync(captureDir, { recursive: true });
+  return { root, captureDir };
+}
+
+function writeSyntheticCapture(
+  captureDir: string,
+  fixture: ReturnType<typeof syntheticFreshCapture>
+): void {
+  for (const artifact of [
+    fixture.manifest.artifacts.rows,
+    fixture.manifest.artifacts.speaker_frames,
+    fixture.manifest.artifacts.speakers,
+  ]) {
+    writeFileSync(resolve(captureDir, artifact.file), fixture.bytes[artifact.file] as Uint8Array);
+  }
+  writeFileSync(
+    resolve(captureDir, 'soniox-meeting-evidence.json'),
+    JSON.stringify(fixture.manifest)
+  );
+}
+
+it('a fourth traversal artifact is rejected before fixed-tuple artifact I/O', () => {
+  const { root, captureDir } = temporaryCaptureDirectory();
+  try {
+    const fixture = syntheticFreshCapture();
+    const target = resolve(root, 'private-target.json');
+    const targetBytes = Buffer.from('private-looking-target-content');
+    writeFileSync(target, targetBytes);
+    const artifacts = fixture.manifest.artifacts as unknown as Record<string, unknown>;
+    artifacts.private = artifactEvidence('../../private-target.json', targetBytes, 1);
+    writeSyntheticCapture(captureDir, fixture);
+    const result = loadMeetingEvidenceCapture(captureDir, 'soniox');
+    expect(result).toEqual({ status: 'unmeasured', reason: 'manifest artifact set is invalid' });
+    expect(readFileSync(target)).toEqual(targetBytes);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it.each(['qa parent', 'live directory', 'manifest', 'rows artifact'])(
+  'a symlinked %s fails closed without changing its target',
+  (mutation) => {
+    const root = mkdtempSync(join(tmpdir(), 'lumen-meeting-evidence-symlink-'));
+    const qaDir = resolve(root, '.qa-fixtures');
+    const captureDir = resolve(qaDir, 'live-sequence');
+    const targetDir = resolve(root, 'outside');
+    const targetFile = resolve(root, 'outside-target');
+    const targetBytes = Buffer.from('private-looking-target-content');
+    try {
+      mkdirSync(targetDir);
+      writeFileSync(targetFile, targetBytes);
+      const fixture = syntheticFreshCapture();
+      if (mutation === 'qa parent') {
+        symlinkSync(targetDir, qaDir);
+      } else {
+        mkdirSync(qaDir);
+        if (mutation === 'live directory') {
+          symlinkSync(targetDir, captureDir);
+        } else {
+          mkdirSync(captureDir);
+          if (mutation === 'manifest') {
+            symlinkSync(targetFile, resolve(captureDir, 'soniox-meeting-evidence.json'));
+          } else {
+            writeSyntheticCapture(captureDir, fixture);
+            rmSync(resolve(captureDir, fixture.manifest.artifacts.rows.file));
+            symlinkSync(targetFile, resolve(captureDir, fixture.manifest.artifacts.rows.file));
+          }
+        }
+      }
+      const result = loadMeetingEvidenceCapture(captureDir, 'soniox');
+      expect(result.status).toBe('unmeasured');
+      expect(result.status === 'unmeasured' ? result.reason : '').not.toContain('private-looking');
+      expect(readFileSync(targetFile)).toEqual(targetBytes);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+);
+
+it.each(['manifest', 'rows artifact'])(
+  'an oversized %s is rejected before allocation',
+  (mutation) => {
+    const { root, captureDir } = temporaryCaptureDirectory();
+    try {
+      const fixture = syntheticFreshCapture();
+      writeSyntheticCapture(captureDir, fixture);
+      const path =
+        mutation === 'manifest'
+          ? resolve(captureDir, 'soniox-meeting-evidence.json')
+          : resolve(captureDir, fixture.manifest.artifacts.rows.file);
+      truncateSync(
+        path,
+        (mutation === 'manifest' ? MAX_MEETING_EVIDENCE_MANIFEST_BYTES : MAX_MEETING_ROWS_BYTES) + 1
+      );
+      const result = loadMeetingEvidenceCapture(captureDir, 'soniox');
+      expect(result.status).toBe('unmeasured');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+);
+
+it('private-looking invalid manifest JSON fails with a content-free reason', () => {
+  const { root, captureDir } = temporaryCaptureDirectory();
+  try {
+    writeFileSync(
+      resolve(captureDir, 'soniox-meeting-evidence.json'),
+      'private-looking-invalid-json'
+    );
+    expect(loadMeetingEvidenceCapture(captureDir, 'soniox')).toEqual({
+      status: 'unmeasured',
+      reason: 'manifest JSON is invalid',
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it('private-looking invalid artifact JSON fails with a content-free reason', () => {
+  const { root, captureDir } = temporaryCaptureDirectory();
+  try {
+    const fixture = syntheticFreshCapture();
+    const privateInvalid = Buffer.from('private-looking-invalid-artifact-json');
+    fixture.manifest.artifacts.rows = artifactEvidence(
+      fixture.manifest.artifacts.rows.file,
+      privateInvalid,
+      2
+    );
+    fixture.bytes[fixture.manifest.artifacts.rows.file] = privateInvalid;
+    writeSyntheticCapture(captureDir, fixture);
+    expect(loadMeetingEvidenceCapture(captureDir, 'soniox')).toEqual({
+      status: 'unmeasured',
+      reason: 'capture artifact JSON is invalid',
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

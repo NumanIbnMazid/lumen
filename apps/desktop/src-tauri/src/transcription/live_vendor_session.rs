@@ -19,10 +19,16 @@
 //! was requested explicitly and a green summary that measured nothing is worse
 //! than a red one.
 
-use std::io::BufRead;
+use std::collections::HashMap;
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use tauri::{Emitter, Listener};
 
 use crate::audio::AudioRingBuffer;
 use crate::cloud::types::LiveCredentialRenewal;
@@ -41,6 +47,1746 @@ const SESSION_SECONDS: usize = 32;
 /// to report what the product would have shown. Cited again on
 /// [`settle_acoustic`], which must stay the same span.
 const ACOUSTIC_DRAIN_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Versioned, privacy-safe evidence written beside the legacy meeting capture.
+///
+/// The existing row and roster files remain unchanged because several baseline
+/// readers consume them directly. The ledger is an additive manifest/event
+/// stream and is written last, so its presence means the other files from that
+/// generation were written first.
+const MEETING_EVIDENCE_SCHEMA_VERSION: u32 = 1;
+const MEETING_FIXTURE_ID: &str = "ami-es2004a-720-840";
+const MEETING_FIXTURE_PCM_SHA256: &str =
+    "e7bdcba69cb93fda0af8cbe38bdcb5738472efc3dd244837b5cf5e9affd881a3";
+const MEETING_FIXTURE_SAMPLES: usize = 1_920_000;
+const MEETING_FIXTURE_DURATION_MS: u64 = 120_000;
+const EVIDENCE_BARRIER_EVENT: &str = "transcript-evidence-barrier";
+const EVIDENCE_BARRIER_SENTINEL: &str = "ordered-transcript-events-drained-v1";
+const MAX_LEDGER_EVENTS: usize = 20_000;
+const MAX_EVENT_TEXT_TOKENS: usize = 96;
+const MAX_SESSION_LOCAL_TOKENS: usize = 8_192;
+const MAX_EVENT_PAYLOAD_BYTES: usize = 64 * 1024;
+const MAX_RAW_IDENTIFIER_BYTES: usize = 256;
+const MAX_PARTIAL_FINAL_HANDOFF_MS: u64 = 15_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct CaptureCapability {
+    measurable: bool,
+    reason: String,
+}
+
+impl CaptureCapability {
+    fn measured(reason: impl Into<String>) -> Self {
+        Self {
+            measurable: true,
+            reason: reason.into(),
+        }
+    }
+
+    fn unmeasured(reason: impl Into<String>) -> Self {
+        Self {
+            measurable: false,
+            reason: reason.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct MeetingCaptureCapabilities {
+    partial_to_final_handoff: CaptureCapability,
+    late_attribution: CaptureCapability,
+    displayed_unknown_dwell: CaptureCapability,
+    asr_recalled_short_interjection_ownership: CaptureCapability,
+    provider_boundary_evidence: CaptureCapability,
+    local_acoustic_evidence: CaptureCapability,
+    stable_turn_membership: CaptureCapability,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct MeetingEvidenceCounts {
+    events: usize,
+    partials: usize,
+    finals: usize,
+    frames: usize,
+    late_attributions: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct MeetingEvidenceLedger {
+    schema_version: u32,
+    vendor: String,
+    generation_id: String,
+    fixture: MeetingFixtureAttestation,
+    events_truncated: bool,
+    dropped_events: usize,
+    invalid_payloads: usize,
+    event_delivery_barrier: EventDeliveryBarrier,
+    artifacts: MeetingEvidenceArtifacts,
+    counts: MeetingEvidenceCounts,
+    capabilities: MeetingCaptureCapabilities,
+    #[serde(default)]
+    row_memberships: Vec<RowMembershipEvidence>,
+    events: Vec<MeetingEvidenceEvent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct RowMembershipEvidence {
+    row_token: String,
+    turn_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct MeetingEvidenceArtifacts {
+    rows: ArtifactEvidence,
+    speaker_frames: ArtifactEvidence,
+    speakers: ArtifactEvidence,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct ArtifactEvidence {
+    file: String,
+    sha256: String,
+    bytes: usize,
+    frame_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct MeetingFixtureAttestation {
+    id: String,
+    pcm_sha256: String,
+    sample_format: String,
+    sample_rate_hz: u32,
+    channels: u16,
+    samples: usize,
+    duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct EventDeliveryBarrier {
+    event: String,
+    sentinel: String,
+    stream_joined: bool,
+    observed_after_join: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sequence: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct MeetingEvidenceEvent {
+    sequence: u64,
+    elapsed_ms: u64,
+    kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    frame_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    end_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    text_tokens: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    text_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    row_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    speaker_token: Option<String>,
+    /// Optional until the backend membership unit wires it. Readers must not
+    /// infer it from `speaker_token`, because owner changes are chrome and turn
+    /// membership is immutable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_provenance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider_turn_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_candidate_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_candidate_result: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    assignment_reason: Option<String>,
+}
+
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+impl MeetingEvidenceEvent {
+    fn empty(kind: &str, elapsed_ms: u64) -> Self {
+        Self {
+            sequence: 0,
+            elapsed_ms,
+            kind: kind.to_string(),
+            frame_index: None,
+            start_ms: None,
+            end_ms: None,
+            text_tokens: Vec::new(),
+            text_truncated: false,
+            row_token: None,
+            speaker_token: None,
+            turn_key: None,
+            owner_token: None,
+            owner_provenance: None,
+            provider_turn_token: None,
+            local_candidate_token: None,
+            local_candidate_result: None,
+            assignment_reason: None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct SessionTokeniser {
+    values: HashMap<String, String>,
+    counters: HashMap<char, usize>,
+    exhausted: bool,
+    rejected: bool,
+}
+
+impl SessionTokeniser {
+    /// Replace a provider/local identifier with an opaque token that is useful
+    /// only inside this capture. The reverse map is deliberately never
+    /// serialized, so wire labels, UUIDs, profile ids, and names cannot leak
+    /// through the evidence file.
+    fn opaque(&mut self, namespace: char, raw: Option<&str>) -> Option<String> {
+        let raw = raw?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        if raw.len() > MAX_RAW_IDENTIFIER_BYTES {
+            self.rejected = true;
+            return None;
+        }
+        let key = format!("{namespace}\0{raw}");
+        if let Some(token) = self.values.get(&key) {
+            return Some(token.clone());
+        }
+        if self.values.len() >= MAX_SESSION_LOCAL_TOKENS {
+            self.exhausted = true;
+            return None;
+        }
+        let next = self.counters.entry(namespace).or_insert(0);
+        *next += 1;
+        let token = format!("{namespace}{next:04}");
+        self.values.insert(key, token.clone());
+        Some(token)
+    }
+
+    fn existing(&self, namespace: char, raw: &str) -> Option<&str> {
+        if raw.is_empty() || raw.len() > MAX_RAW_IDENTIFIER_BYTES {
+            return None;
+        }
+        self.values
+            .get(&format!("{namespace}\0{raw}"))
+            .map(String::as_str)
+    }
+
+    fn text_tokens(&mut self, text: &str) -> (Vec<String>, bool) {
+        let mut tokens = Vec::with_capacity(MAX_EVENT_TEXT_TOKENS);
+        let mut truncated = false;
+        for (index, word) in text
+            .split_whitespace()
+            .take(MAX_EVENT_TEXT_TOKENS + 1)
+            .enumerate()
+        {
+            if index == MAX_EVENT_TEXT_TOKENS {
+                truncated = true;
+                break;
+            }
+            let mut normalized = String::new();
+            for ch in word.chars() {
+                if ch.is_alphanumeric() || ch == '\'' {
+                    if normalized.chars().count() >= 64 {
+                        truncated = true;
+                        break;
+                    }
+                    normalized.extend(ch.to_lowercase());
+                }
+            }
+            if normalized.is_empty() {
+                continue;
+            }
+            if let Some(token) = self.opaque('w', Some(&normalized)) {
+                tokens.push(token);
+            } else {
+                truncated = true;
+            }
+        }
+        (tokens, truncated)
+    }
+}
+
+struct MeetingEvidenceState {
+    next_sequence: u64,
+    events: Vec<MeetingEvidenceEvent>,
+    tokeniser: SessionTokeniser,
+    dropped_events: usize,
+    invalid_payloads: usize,
+    stream_joined: bool,
+    barrier_sequence: Option<u64>,
+}
+
+impl Default for MeetingEvidenceState {
+    fn default() -> Self {
+        Self {
+            next_sequence: 0,
+            events: Vec::new(),
+            tokeniser: SessionTokeniser::default(),
+            dropped_events: 0,
+            invalid_payloads: 0,
+            stream_joined: false,
+            barrier_sequence: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct MeetingEvidenceRecorder {
+    started: Instant,
+    state: Arc<Mutex<MeetingEvidenceState>>,
+    _listener_cleanup: Arc<ListenerCleanup>,
+}
+
+struct ListenerCleanup {
+    action: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Drop for ListenerCleanup {
+    fn drop(&mut self) {
+        if let Some(action) = self
+            .action
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        {
+            action();
+        }
+    }
+}
+
+impl MeetingEvidenceRecorder {
+    fn attach<R: tauri::Runtime>(app: &tauri::AppHandle<R>, meeting_id: &str) -> Self {
+        let meeting_id = meeting_id.to_string();
+        let started = Instant::now();
+        let state = Arc::new(Mutex::new(MeetingEvidenceState::default()));
+        let mut listener_ids = Vec::new();
+        for (event_name, kind) in [
+            ("transcript-partial", "partial"),
+            ("transcript-segment", "final"),
+            (EVIDENCE_BARRIER_EVENT, "barrier"),
+        ] {
+            let sink_state = Arc::clone(&state);
+            let sink_meeting_id = meeting_id.clone();
+            listener_ids.push(app.listen(event_name, move |event| {
+                record_payload(
+                    &sink_state,
+                    started,
+                    &sink_meeting_id,
+                    kind,
+                    event.payload(),
+                );
+            }));
+        }
+        let cleanup_app = app.clone();
+        Self {
+            started,
+            state,
+            _listener_cleanup: Arc::new(ListenerCleanup {
+                action: Mutex::new(Some(Box::new(move || {
+                    for id in listener_ids {
+                        cleanup_app.unlisten(id);
+                    }
+                }))),
+            }),
+        }
+    }
+
+    fn record_frame(&self) {
+        self.with_state(|state, elapsed_ms| state.record_frame(elapsed_ms));
+    }
+
+    fn mark_stream_joined(&self) {
+        self.with_state(|state, _| state.stream_joined = true);
+    }
+
+    fn ledger(
+        &self,
+        vendor: &str,
+        generation_id: &str,
+        fixture: &MeetingFixtureAttestation,
+        artifacts: MeetingEvidenceArtifacts,
+        frames: &[Vec<crate::db::TranscriptSegmentRow>],
+        speaker_frames: &[Vec<crate::db::SpeakerRow>],
+    ) -> MeetingEvidenceLedger {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.build_ledger(
+            vendor,
+            generation_id,
+            fixture,
+            artifacts,
+            frames,
+            speaker_frames,
+        )
+    }
+
+    fn with_state(&self, f: impl FnOnce(&mut MeetingEvidenceState, u64)) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let observed = self.started.elapsed().as_millis() as u64;
+        let elapsed_ms = state
+            .events
+            .last()
+            .map_or(observed, |last| observed.max(last.elapsed_ms));
+        f(&mut state, elapsed_ms);
+    }
+}
+
+fn record_payload(
+    state: &Arc<Mutex<MeetingEvidenceState>>,
+    started: Instant,
+    meeting_id: &str,
+    kind: &str,
+    payload: &str,
+) {
+    if payload.len() > MAX_EVENT_PAYLOAD_BYTES {
+        state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .invalid_payloads += 1;
+        return;
+    }
+    let Ok(value) = serde_json::from_str::<Value>(payload) else {
+        state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .invalid_payloads += 1;
+        return;
+    };
+    if json_str(&value, &["meeting_id", "meetingId"]) != Some(meeting_id) {
+        return;
+    }
+    let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
+    let observed = started.elapsed().as_millis() as u64;
+    let elapsed_ms = state
+        .events
+        .last()
+        .map_or(observed, |last| observed.max(last.elapsed_ms));
+    state.record_wire_event(kind, &value, elapsed_ms);
+}
+
+impl MeetingEvidenceState {
+    fn push(&mut self, mut event: MeetingEvidenceEvent) {
+        if self.events.len() >= MAX_LEDGER_EVENTS {
+            self.dropped_events += 1;
+            return;
+        }
+        event.sequence = self.next_sequence;
+        self.next_sequence += 1;
+        self.events.push(event);
+    }
+
+    fn record_wire_event(&mut self, kind: &str, value: &Value, elapsed_ms: u64) {
+        if kind == "barrier" {
+            if self.barrier_sequence.is_some()
+                || !self.stream_joined
+                || json_str(value, &["sentinel"]) != Some(EVIDENCE_BARRIER_SENTINEL)
+            {
+                self.invalid_payloads += 1;
+                return;
+            }
+            let sequence = self.next_sequence;
+            self.push(MeetingEvidenceEvent::empty("barrier", elapsed_ms));
+            self.barrier_sequence = Some(sequence);
+            return;
+        }
+        if self.barrier_sequence.is_some() {
+            self.invalid_payloads += 1;
+            return;
+        }
+
+        let (text_tokens, text_truncated) = self
+            .tokeniser
+            .text_tokens(json_str(value, &["text"]).unwrap_or_default());
+        let (owner_provenance, bad_owner_provenance) = scrub_signal(
+            json_str(value, &["owner_provenance", "ownerProvenance"]),
+            OWNER_PROVENANCE_VALUES,
+        );
+        let (local_candidate_result, bad_candidate_result) = scrub_signal(
+            json_str(value, &["local_candidate_result", "localCandidateResult"]),
+            LOCAL_CANDIDATE_RESULT_VALUES,
+        );
+        let (assignment_reason, bad_assignment_reason) = scrub_signal(
+            json_str(value, &["assignment_reason", "assignmentReason"]),
+            ASSIGNMENT_REASON_VALUES,
+        );
+        self.invalid_payloads +=
+            usize::from(bad_owner_provenance || bad_candidate_result || bad_assignment_reason);
+        let event = MeetingEvidenceEvent {
+            sequence: 0,
+            elapsed_ms,
+            kind: kind.to_string(),
+            frame_index: None,
+            start_ms: json_i64(value, &["start_ms", "startMs"]),
+            end_ms: json_i64(value, &["end_ms", "endMs"]),
+            text_tokens,
+            text_truncated,
+            row_token: self
+                .tokeniser
+                .opaque('r', json_str(value, &["id", "row_id", "rowId"])),
+            speaker_token: self
+                .tokeniser
+                .opaque('s', json_str(value, &["speaker_id", "speakerId"])),
+            turn_key: self
+                .tokeniser
+                .opaque('t', json_str(value, &["turn_key", "turnKey"])),
+            owner_token: self
+                .tokeniser
+                .opaque('o', json_str(value, &["owner_id", "ownerId"])),
+            owner_provenance,
+            provider_turn_token: self.tokeniser.opaque(
+                'p',
+                json_str(value, &["provider_turn_token", "providerTurnToken"]),
+            ),
+            local_candidate_token: self.tokeniser.opaque(
+                'c',
+                json_str(value, &["local_candidate_id", "localCandidateId"]),
+            ),
+            local_candidate_result,
+            assignment_reason,
+        };
+        self.push(event);
+    }
+
+    fn record_frame(&mut self, elapsed_ms: u64) {
+        let frame_index = self
+            .events
+            .iter()
+            .filter(|event| event.kind == "frame")
+            .count();
+        let mut event = MeetingEvidenceEvent::empty("frame", elapsed_ms);
+        event.frame_index = Some(frame_index);
+        self.push(event);
+    }
+
+    fn build_ledger(
+        &self,
+        vendor: &str,
+        generation_id: &str,
+        fixture: &MeetingFixtureAttestation,
+        artifacts: MeetingEvidenceArtifacts,
+        frames: &[Vec<crate::db::TranscriptSegmentRow>],
+        speaker_frames: &[Vec<crate::db::SpeakerRow>],
+    ) -> MeetingEvidenceLedger {
+        let row_values = frames
+            .iter()
+            .map(|frame| {
+                frame
+                    .iter()
+                    .map(|row| serde_json::to_value(row).unwrap_or(Value::Null))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let speaker_values = speaker_frames
+            .iter()
+            .map(|frame| {
+                frame
+                    .iter()
+                    .map(|speaker| serde_json::to_value(speaker).unwrap_or(Value::Null))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        self.build_ledger_values(
+            vendor,
+            generation_id,
+            fixture,
+            artifacts,
+            &row_values,
+            &speaker_values,
+        )
+    }
+
+    fn build_ledger_values(
+        &self,
+        vendor: &str,
+        generation_id: &str,
+        fixture: &MeetingFixtureAttestation,
+        artifacts: MeetingEvidenceArtifacts,
+        frames: &[Vec<Value>],
+        speaker_frames: &[Vec<Value>],
+    ) -> MeetingEvidenceLedger {
+        let partials = self
+            .events
+            .iter()
+            .filter(|event| event.kind == "partial")
+            .count();
+        let finals = self
+            .events
+            .iter()
+            .filter(|event| event.kind == "final")
+            .count();
+        let frame_events = self
+            .events
+            .iter()
+            .filter(|event| event.kind == "frame")
+            .collect::<Vec<_>>();
+        let frame_count = frame_events.len();
+        let complete = self.dropped_events == 0
+            && self.invalid_payloads == 0
+            && !self.tokeniser.exhausted
+            && !self.tokeniser.rejected;
+        let barrier_observed = self.stream_joined && self.barrier_sequence.is_some();
+        let ordered = self.events.windows(2).all(|pair| {
+            pair[1].sequence == pair[0].sequence + 1 && pair[1].elapsed_ms >= pair[0].elapsed_ms
+        });
+        let handoff_pair = self.events.iter().enumerate().any(|(index, partial)| {
+            partial.kind == "partial"
+                && self.events[index + 1..]
+                    .iter()
+                    .any(|final_event| correlated_handoff(partial, final_event))
+        });
+
+        let mut previous_owners: HashMap<String, Option<String>> = HashMap::new();
+        let mut late_attributions = 0;
+        for frame in frames {
+            for row in frame {
+                let Some(row_id) = json_str(row, &["id", "row_id", "rowId"]) else {
+                    continue;
+                };
+                if row_id.len() > MAX_RAW_IDENTIFIER_BYTES {
+                    continue;
+                }
+                let owner = json_str(row, &["owner_id", "ownerId"])
+                    .or_else(|| json_str(row, &["speaker_id", "speakerId"]))
+                    .filter(|value| value.len() <= MAX_RAW_IDENTIFIER_BYTES)
+                    .map(str::to_string);
+                if let Some(before) = previous_owners.get(row_id) {
+                    if before != &owner && (before.is_none() || owner.is_some()) {
+                        late_attributions += 1;
+                    }
+                }
+                previous_owners.insert(row_id.to_string(), owner);
+            }
+        }
+
+        let ordered_frame_refs = frame_events
+            .iter()
+            .enumerate()
+            .all(|(index, event)| event.frame_index == Some(index));
+        let aligned_rows = frame_count > 1 && frame_count == frames.len() && ordered_frame_refs;
+        let aligned_roster = aligned_rows && frame_count == speaker_frames.len();
+        let frame_rows = frames.iter().flatten().collect::<Vec<_>>();
+        let mut raw_membership: HashMap<String, String> = HashMap::new();
+        let mut token_membership: HashMap<String, String> = HashMap::new();
+        let mut immutable_membership = !frame_rows.is_empty() && aligned_rows && finals > 0;
+        for row in &frame_rows {
+            let Some(row_id) = json_str(row, &["id", "row_id", "rowId"]) else {
+                immutable_membership = false;
+                continue;
+            };
+            let Some(turn_key) = json_str(row, &["turn_key", "turnKey"]) else {
+                immutable_membership = false;
+                continue;
+            };
+            if row_id.len() > MAX_RAW_IDENTIFIER_BYTES
+                || turn_key.len() > MAX_RAW_IDENTIFIER_BYTES
+                || raw_membership
+                    .get(row_id)
+                    .is_some_and(|previous| previous != turn_key)
+            {
+                immutable_membership = false;
+                continue;
+            }
+            raw_membership.insert(row_id.to_string(), turn_key.to_string());
+            match (
+                self.tokeniser.existing('r', row_id),
+                self.tokeniser.existing('t', turn_key),
+            ) {
+                (Some(row_token), Some(turn_token)) => {
+                    token_membership.insert(row_token.to_string(), turn_token.to_string());
+                }
+                _ => immutable_membership = false,
+            }
+        }
+        let finals_agree = finals > 0
+            && self
+                .events
+                .iter()
+                .filter(|event| event.kind == "final")
+                .all(|event| match (&event.row_token, &event.turn_key) {
+                    (Some(row), Some(turn)) => token_membership.get(row) == Some(turn),
+                    _ => false,
+                });
+        let stable_turns = immutable_membership && finals_agree;
+        let mut row_memberships = token_membership
+            .into_iter()
+            .map(|(row_token, turn_key)| RowMembershipEvidence {
+                row_token,
+                turn_key,
+            })
+            .collect::<Vec<_>>();
+        row_memberships.sort_by(|left, right| left.row_token.cmp(&right.row_token));
+        let provenance = !frame_rows.is_empty()
+            && frame_rows.iter().all(|row| {
+                signal_allowed(
+                    json_str(row, &["owner_provenance", "ownerProvenance"]),
+                    OWNER_PROVENANCE_VALUES,
+                ) || signal_allowed(
+                    json_str(row, &["assignment_reason", "assignmentReason"]),
+                    ASSIGNMENT_REASON_VALUES,
+                )
+            });
+        let provider_boundaries = self
+            .events
+            .iter()
+            .any(|event| event.provider_turn_token.is_some())
+            || frame_rows.iter().any(|row| {
+                json_str(row, &["provider_turn_token", "providerTurnToken"])
+                    .is_some_and(|value| value.len() <= MAX_RAW_IDENTIFIER_BYTES)
+            });
+        let local_acoustic = self.events.iter().any(|event| {
+            event.local_candidate_token.is_some() || event.local_candidate_result.is_some()
+        }) || frame_rows.iter().any(|row| {
+            json_str(row, &["local_candidate_id", "localCandidateId"])
+                .is_some_and(|value| value.len() <= MAX_RAW_IDENTIFIER_BYTES)
+                || signal_allowed(
+                    json_str(row, &["local_candidate_result", "localCandidateResult"]),
+                    LOCAL_CANDIDATE_RESULT_VALUES,
+                )
+        });
+
+        let complete_reason = if complete && ordered {
+            None
+        } else {
+            Some(format!(
+                "ledger incomplete: ordered={ordered}, dropped_events={}, invalid_payloads={}, token_space_exhausted={}",
+                self.dropped_events, self.invalid_payloads, self.tokeniser.exhausted
+            ))
+        };
+        let event_complete_reason = complete_reason.clone().or_else(|| {
+            (!barrier_observed).then(|| {
+                "ordered transcript event barrier was not observed after stream join".to_string()
+            })
+        });
+        let capabilities = MeetingCaptureCapabilities {
+            partial_to_final_handoff: if let Some(reason) = &event_complete_reason {
+                CaptureCapability::unmeasured(reason.clone())
+            } else if handoff_pair {
+                CaptureCapability::measured(format!(
+                    "ordered ledger contains a correlated partial/final pair within {MAX_PARTIAL_FINAL_HANDOFF_MS} ms"
+                ))
+            } else {
+                CaptureCapability::unmeasured(format!(
+                    "needs an ordered token-overlapping partial/final pair within {MAX_PARTIAL_FINAL_HANDOFF_MS} ms with an equal nonempty turn_key; captured {partials} partial(s) and {finals} final(s)"
+                ))
+            },
+            late_attribution: if let Some(reason) = &complete_reason {
+                CaptureCapability::unmeasured(reason.clone())
+            } else if !aligned_rows {
+                CaptureCapability::unmeasured(format!(
+                    "needs at least two ordered frame references aligned with the row artifact; ledger_frames={frame_count}, row_frames={}",
+                    frames.len()
+                ))
+            } else if late_attributions > 0 {
+                CaptureCapability::measured(format!(
+                    "{late_attributions} captured row owner/speaker transition(s)"
+                ))
+            } else {
+                CaptureCapability::unmeasured(
+                    "no captured row changed from unresolved to owned or between owners",
+                )
+            },
+            displayed_unknown_dwell: if let Some(reason) = &complete_reason {
+                CaptureCapability::unmeasured(reason.clone())
+            } else if aligned_roster {
+                CaptureCapability::measured(format!(
+                    "{frame_count} ordered row frames align with a roster snapshot at each instant"
+                ))
+            } else {
+                CaptureCapability::unmeasured(format!(
+                    "needs at least two ordered frame references aligned with both artifacts; ledger_frames={frame_count}, row_frames={}, roster_frames={}",
+                    frames.len(), speaker_frames.len()
+                ))
+            },
+            stable_turn_membership: if let Some(reason) = &complete_reason {
+                CaptureCapability::unmeasured(reason.clone())
+            } else if let Some(reason) = &event_complete_reason {
+                CaptureCapability::unmeasured(reason.clone())
+            } else if stable_turns {
+                CaptureCapability::measured(
+                    "finals exist, each row id keeps one turn_key, and final row/turn tokens agree",
+                )
+            } else {
+                CaptureCapability::unmeasured(
+                    "needs finals plus immutable row-id/turn-key membership and final row-token/turn-key agreement",
+                )
+            },
+            asr_recalled_short_interjection_ownership: CaptureCapability::unmeasured(format!(
+                "truth-backed TypeScript scorer must observe a nonzero ASR-recalled 1-3 s denominator; producer prerequisites: barrier={barrier_observed}, aligned_roster={aligned_roster}, stable_turns={stable_turns}, provenance={provenance}"
+            )),
+            provider_boundary_evidence: if let Some(reason) = &event_complete_reason {
+                CaptureCapability::unmeasured(reason.clone())
+            } else if provider_boundaries {
+                CaptureCapability::measured(
+                    "at least one scrubbed session-local provider turn token",
+                )
+            } else {
+                CaptureCapability::unmeasured(
+                    "no provider_turn_token was emitted (valid for vendors without diarization)",
+                )
+            },
+            local_acoustic_evidence: if let Some(reason) = &event_complete_reason {
+                CaptureCapability::unmeasured(reason.clone())
+            } else if local_acoustic {
+                CaptureCapability::measured(
+                    "at least one local acoustic candidate or result was captured",
+                )
+            } else {
+                CaptureCapability::unmeasured(
+                    "no local_candidate_id/local_candidate_result was emitted",
+                )
+            },
+        };
+
+        MeetingEvidenceLedger {
+            schema_version: MEETING_EVIDENCE_SCHEMA_VERSION,
+            vendor: safe_vendor(vendor).to_string(),
+            generation_id: generation_id.to_string(),
+            fixture: fixture.clone(),
+            events_truncated: !complete,
+            dropped_events: self.dropped_events,
+            invalid_payloads: self.invalid_payloads,
+            event_delivery_barrier: EventDeliveryBarrier {
+                event: EVIDENCE_BARRIER_EVENT.to_string(),
+                sentinel: EVIDENCE_BARRIER_SENTINEL.to_string(),
+                stream_joined: self.stream_joined,
+                observed_after_join: barrier_observed,
+                sequence: self.barrier_sequence,
+            },
+            counts: MeetingEvidenceCounts {
+                events: self.events.len(),
+                partials,
+                finals,
+                frames: frame_count,
+                late_attributions,
+            },
+            artifacts,
+            capabilities,
+            row_memberships,
+            events: self.events.clone(),
+        }
+    }
+}
+
+fn correlated_handoff(partial: &MeetingEvidenceEvent, final_event: &MeetingEvidenceEvent) -> bool {
+    if final_event.kind != "final"
+        || partial.text_tokens.is_empty()
+        || final_event.text_tokens.is_empty()
+        || final_event.elapsed_ms < partial.elapsed_ms
+        || final_event.elapsed_ms - partial.elapsed_ms > MAX_PARTIAL_FINAL_HANDOFF_MS
+    {
+        return false;
+    }
+    if !matches!(
+        (&partial.turn_key, &final_event.turn_key),
+        (Some(partial_turn), Some(final_turn)) if partial_turn == final_turn
+    ) {
+        return false;
+    }
+
+    let prefix = partial
+        .text_tokens
+        .iter()
+        .zip(&final_event.text_tokens)
+        .take_while(|(left, right)| left == right)
+        .count();
+    let shorter = partial.text_tokens.len().min(final_event.text_tokens.len());
+    let mut remaining = HashMap::<&str, usize>::new();
+    for token in &final_event.text_tokens {
+        *remaining.entry(token).or_default() += 1;
+    }
+    let overlap = partial.text_tokens.iter().fold(0, |matched, token| {
+        let Some(count) = remaining.get_mut(token.as_str()) else {
+            return matched;
+        };
+        if *count == 0 {
+            matched
+        } else {
+            *count -= 1;
+            matched + 1
+        }
+    });
+    let needed = shorter.min(2);
+    prefix >= needed || (overlap >= needed && overlap * 3 >= shorter.max(1) * 2)
+}
+
+fn json_str<'a>(value: &'a Value, names: &[&str]) -> Option<&'a str> {
+    names
+        .iter()
+        .find_map(|name| value.get(*name).and_then(Value::as_str))
+}
+
+fn json_i64(value: &Value, names: &[&str]) -> Option<i64> {
+    names
+        .iter()
+        .find_map(|name| value.get(*name).and_then(Value::as_i64))
+        // A malformed provider timestamp must not make an unbounded artefact.
+        .map(|number| number.clamp(-60_000, 600_000))
+}
+
+const OWNER_PROVENANCE_VALUES: &[&str] = &[
+    "unresolved",
+    "provider",
+    "provider_unique_anchor",
+    "local",
+    "local_strict_coverage",
+    "local_fallback",
+    "profile_match",
+    "manual",
+];
+const LOCAL_CANDIDATE_RESULT_VALUES: &[&str] = &[
+    "supported",
+    "rejected",
+    "ambiguous",
+    "unavailable",
+    "pending",
+];
+const ASSIGNMENT_REASON_VALUES: &[&str] = &[
+    "unresolved",
+    "provider_boundary",
+    "provider_acoustic_agreement",
+    "local_strict_coverage",
+    "local_overlap",
+    "stable_turn_membership",
+    "manual",
+];
+
+fn scrub_signal(raw: Option<&str>, allowed: &[&str]) -> (Option<String>, bool) {
+    let Some(raw) = raw else { return (None, false) };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (None, false);
+    }
+    if trimmed.len() <= 64 {
+        let normalized = trimmed.to_ascii_lowercase();
+        if allowed.contains(&normalized.as_str()) {
+            return (Some(normalized), false);
+        }
+    }
+    (Some("unrecognized".to_string()), true)
+}
+
+fn signal_allowed(raw: Option<&str>, allowed: &[&str]) -> bool {
+    matches!(scrub_signal(raw, allowed), (Some(_), false))
+}
+
+fn safe_vendor(vendor: &str) -> &'static str {
+    match vendor {
+        "speechmatics" => "speechmatics",
+        "soniox" => "soniox",
+        "elevenlabs" => "elevenlabs",
+        _ => "unrecognized",
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn attest_meeting_fixture(
+    spec: hound::WavSpec,
+    samples: usize,
+    pcm_sha256: &str,
+) -> Result<MeetingFixtureAttestation, String> {
+    if spec.channels != 1
+        || spec.sample_rate != RATE
+        || spec.bits_per_sample != 16
+        || spec.sample_format != hound::SampleFormat::Int
+        || samples != MEETING_FIXTURE_SAMPLES
+    {
+        return Err(format!(
+            "registered AMI fixture format mismatch: channels={}, rate={}, bits={}, format={:?}, samples={}",
+            spec.channels,
+            spec.sample_rate,
+            spec.bits_per_sample,
+            spec.sample_format,
+            samples
+        ));
+    }
+    if pcm_sha256 != MEETING_FIXTURE_PCM_SHA256 {
+        return Err("registered AMI fixture PCM digest mismatch".to_string());
+    }
+    Ok(MeetingFixtureAttestation {
+        id: MEETING_FIXTURE_ID.to_string(),
+        pcm_sha256: pcm_sha256.to_string(),
+        sample_format: "pcm_s16le".to_string(),
+        sample_rate_hz: RATE,
+        channels: 1,
+        samples,
+        duration_ms: MEETING_FIXTURE_DURATION_MS,
+    })
+}
+
+fn private_capture_directory(dir: &Path) -> std::io::Result<()> {
+    fn unsafe_path() -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "unsafe meeting evidence storage boundary",
+        )
+    }
+
+    fn ensure_directory(path: &Path) -> std::io::Result<()> {
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
+                    return Err(unsafe_path());
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                builder.create(path)?;
+                let metadata = std::fs::symlink_metadata(path)?;
+                if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
+                    return Err(unsafe_path());
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
+    }
+
+    if dir.file_name().and_then(|name| name.to_str()) != Some("live-sequence") {
+        return Err(unsafe_path());
+    }
+    let qa_dir = dir.parent().ok_or_else(unsafe_path)?;
+    if qa_dir.file_name().and_then(|name| name.to_str()) != Some(".qa-fixtures") {
+        return Err(unsafe_path());
+    }
+    let project_dir = qa_dir.parent().ok_or_else(unsafe_path)?;
+    let project_metadata = std::fs::symlink_metadata(project_dir)?;
+    if project_metadata.file_type().is_symlink() || !project_metadata.file_type().is_dir() {
+        return Err(unsafe_path());
+    }
+    ensure_directory(qa_dir)?;
+    ensure_directory(dir)?;
+    Ok(())
+}
+
+fn ensure_regular_or_absent(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.file_type().is_symlink() && metadata.file_type().is_file() => {
+            Ok(())
+        }
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "unsafe meeting evidence file type",
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn ensure_absent(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "meeting evidence generation file already exists",
+        )),
+        Err(error) => Err(error),
+    }
+}
+
+fn ensure_capture_parent(path: &Path) -> std::io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "meeting evidence file has no capture directory",
+        )
+    })?;
+    private_capture_directory(parent)
+}
+
+fn write_private_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    ensure_capture_parent(path)?;
+    ensure_absent(path)?;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+fn generation_file(vendor: &str, generation_id: &str, suffix: &str) -> std::io::Result<String> {
+    if safe_vendor(vendor) != vendor
+        || generation_id.len() != 32
+        || !generation_id.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "unsafe vendor or generation id",
+        ));
+    }
+    Ok(format!("{vendor}-meeting-{generation_id}-{suffix}.json"))
+}
+
+fn write_artifact(
+    dir: &Path,
+    file: String,
+    bytes: &[u8],
+    frame_count: usize,
+) -> std::io::Result<ArtifactEvidence> {
+    write_private_new(&dir.join(&file), bytes)?;
+    Ok(ArtifactEvidence {
+        file,
+        sha256: sha256_hex(bytes),
+        bytes: bytes.len(),
+        frame_count,
+    })
+}
+
+fn stage_generation_artifacts(
+    dir: &Path,
+    vendor: &str,
+    generation_id: &str,
+    rows: (&[u8], usize),
+    speaker_frames: (&[u8], usize),
+    speakers: &[u8],
+) -> std::io::Result<MeetingEvidenceArtifacts> {
+    private_capture_directory(dir)?;
+    Ok(MeetingEvidenceArtifacts {
+        rows: write_artifact(
+            dir,
+            generation_file(vendor, generation_id, "rows")?,
+            rows.0,
+            rows.1,
+        )?,
+        speaker_frames: write_artifact(
+            dir,
+            generation_file(vendor, generation_id, "speaker-frames")?,
+            speaker_frames.0,
+            speaker_frames.1,
+        )?,
+        speakers: write_artifact(
+            dir,
+            generation_file(vendor, generation_id, "speakers")?,
+            speakers,
+            1,
+        )?,
+    })
+}
+
+fn publish_generation_manifest(
+    dir: &Path,
+    vendor: &str,
+    generation_id: &str,
+    bytes: &[u8],
+) -> std::io::Result<PathBuf> {
+    generation_file(vendor, generation_id, "manifest")?;
+    private_capture_directory(dir)?;
+    let final_path = dir.join(format!("{vendor}-meeting-evidence.json"));
+    let temp_path = dir.join(format!(".{vendor}-meeting-evidence-{generation_id}.tmp"));
+    ensure_regular_or_absent(&final_path)?;
+    write_private_new(&temp_path, bytes)?;
+    ensure_regular_or_absent(&final_path)?;
+    std::fs::rename(&temp_path, &final_path)?;
+    Ok(final_path)
+}
+
+fn test_fixture_attestation() -> MeetingFixtureAttestation {
+    attest_meeting_fixture(
+        hound::WavSpec {
+            channels: 1,
+            sample_rate: RATE,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+        MEETING_FIXTURE_SAMPLES,
+        MEETING_FIXTURE_PCM_SHA256,
+    )
+    .expect("registered fixture contract")
+}
+
+fn test_artifacts(frame_count: usize) -> MeetingEvidenceArtifacts {
+    let artifact = |suffix: &str, frames| ArtifactEvidence {
+        file: format!("soniox-meeting-00000000000000000000000000000000-{suffix}.json"),
+        sha256: "0".repeat(64),
+        bytes: 2,
+        frame_count: frames,
+    };
+    MeetingEvidenceArtifacts {
+        rows: artifact("rows", frame_count),
+        speaker_frames: artifact("speaker-frames", frame_count),
+        speakers: artifact("speakers", 1),
+    }
+}
+
+fn test_ledger(
+    state: &MeetingEvidenceState,
+    frames: &[Vec<Value>],
+    speaker_frames: &[Vec<Value>],
+) -> MeetingEvidenceLedger {
+    state.build_ledger_values(
+        "soniox",
+        "00000000000000000000000000000000",
+        &test_fixture_attestation(),
+        test_artifacts(frames.len()),
+        frames,
+        speaker_frames,
+    )
+}
+
+#[test]
+fn meeting_evidence_uses_only_bounded_session_local_tokens() {
+    let mut state = MeetingEvidenceState::default();
+    let long_tail = (0..120)
+        .map(|index| format!("word{index}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    state.record_wire_event(
+        "partial",
+        &serde_json::json!({
+            "meeting_id": "synthetic-meeting",
+            "text": format!("private-looking phrase {long_tail}"),
+            "start_ms": 100,
+            "end_ms": 900,
+            "speaker_id": "speaker-private-uuid",
+            "turn_key": "turn-private-key",
+            "owner_id": "owner-private-uuid",
+            "owner_provenance": "provider_unique_anchor",
+            "provider_turn_token": "vendor-private-label",
+            "local_candidate_id": "candidate-private-uuid",
+            "local_candidate_result": "supported",
+            "assignment_reason": "provider_acoustic_agreement"
+        }),
+        10,
+    );
+    let ledger = test_ledger(&state, &[], &[]);
+    let json = serde_json::to_string(&ledger).expect("serialize evidence ledger");
+
+    for forbidden in [
+        "private-looking",
+        "speaker-private-uuid",
+        "turn-private-key",
+        "owner-private-uuid",
+        "vendor-private-label",
+        "candidate-private-uuid",
+    ] {
+        assert!(
+            !json.contains(forbidden),
+            "raw provider/user material leaked into the evidence ledger: {forbidden}"
+        );
+    }
+    let event = &ledger.events[0];
+    assert_eq!(event.text_tokens.len(), MAX_EVENT_TEXT_TOKENS);
+    assert!(
+        event.text_truncated,
+        "the bounded text lane must announce truncation"
+    );
+    assert_eq!(event.speaker_token.as_deref(), Some("s0001"));
+    assert_eq!(event.turn_key.as_deref(), Some("t0001"));
+    assert_eq!(event.owner_token.as_deref(), Some("o0001"));
+    assert_eq!(event.provider_turn_token.as_deref(), Some("p0001"));
+    assert_eq!(event.local_candidate_token.as_deref(), Some("c0001"));
+    assert_eq!(
+        event.owner_provenance.as_deref(),
+        Some("provider_unique_anchor")
+    );
+}
+
+#[test]
+fn meeting_evidence_capabilities_require_the_lane_they_claim() {
+    let mut state = MeetingEvidenceState::default();
+    state.record_wire_event(
+        "partial",
+        &serde_json::json!({
+            "text": "brief reply",
+            "start_ms": 1_000,
+            "end_ms": 1_800,
+            "turn_key": "turn-a"
+        }),
+        100,
+    );
+    state.record_wire_event(
+        "final",
+        &serde_json::json!({
+            "id": "row-a",
+            "text": "brief reply",
+            "start_ms": 1_000,
+            "end_ms": 1_800,
+            "turn_key": "turn-a"
+        }),
+        200,
+    );
+    state.record_frame(240);
+    state.record_frame(480);
+    state.stream_joined = true;
+    state.record_wire_event(
+        "barrier",
+        &serde_json::json!({ "sentinel": EVIDENCE_BARRIER_SENTINEL }),
+        500,
+    );
+    let row_frames = vec![
+        vec![serde_json::json!({
+            "id": "row-a",
+            "start_ms": 1_000,
+            "end_ms": 1_800,
+            "speaker_id": null,
+            "turn_key": "turn-a",
+            "owner_id": null,
+            "owner_provenance": "unresolved"
+        })],
+        vec![serde_json::json!({
+            "id": "row-a",
+            "start_ms": 1_000,
+            "end_ms": 1_800,
+            "speaker_id": "speaker-a",
+            "turn_key": "turn-a",
+            "owner_id": "speaker-a",
+            "owner_provenance": "local_strict_coverage"
+        })],
+    ];
+    let speaker_frames = vec![
+        Vec::new(),
+        vec![serde_json::json!({
+            "id": "speaker-a",
+            "match_source": "local"
+        })],
+    ];
+
+    let ledger = test_ledger(&state, &row_frames, &speaker_frames);
+    assert!(ledger.capabilities.partial_to_final_handoff.measurable);
+    assert!(ledger.capabilities.late_attribution.measurable);
+    assert!(ledger.capabilities.displayed_unknown_dwell.measurable);
+    assert!(ledger.capabilities.stable_turn_membership.measurable);
+    assert_eq!(
+        ledger.row_memberships,
+        vec![RowMembershipEvidence {
+            row_token: "r0001".to_string(),
+            turn_key: "t0001".to_string(),
+        }]
+    );
+    assert!(
+        !ledger
+            .capabilities
+            .asr_recalled_short_interjection_ownership
+            .measurable
+    );
+    assert_eq!(ledger.counts.late_attributions, 1);
+
+    let ledger = test_ledger(&state, &row_frames, &[]);
+    assert!(
+        !ledger.capabilities.displayed_unknown_dwell.measurable,
+        "removing the frame roster must make displayed Unknown dwell unmeasured"
+    );
+    assert!(
+        !ledger
+            .capabilities
+            .asr_recalled_short_interjection_ownership
+            .measurable,
+        "the interjection ownership lane must not survive a missing roster"
+    );
+
+    let mut changed_membership = row_frames.clone();
+    changed_membership[1][0]["turn_key"] = Value::String("turn-b".to_string());
+    let ledger = test_ledger(&state, &changed_membership, &speaker_frames);
+    assert!(
+        !ledger.capabilities.stable_turn_membership.measurable,
+        "one row id changing turn_key must invalidate stable membership"
+    );
+}
+
+#[test]
+fn meeting_evidence_unrelated_partial_and_final_events_do_not_measure_a_handoff() {
+    let mut state = MeetingEvidenceState::default();
+    state.record_wire_event(
+        "partial",
+        &serde_json::json!({ "text": "red apple", "turn_key": "turn-a" }),
+        100,
+    );
+    state.record_wire_event(
+        "final",
+        &serde_json::json!({ "text": "blue sky", "turn_key": "turn-a" }),
+        200,
+    );
+
+    state.stream_joined = true;
+    state.record_wire_event(
+        "barrier",
+        &serde_json::json!({ "sentinel": EVIDENCE_BARRIER_SENTINEL }),
+        300,
+    );
+    let ledger = test_ledger(&state, &[], &[]);
+    assert!(
+        !ledger.capabilities.partial_to_final_handoff.measurable,
+        "unrelated tokenized events must not make the handoff lane measurable"
+    );
+}
+
+#[test]
+fn meeting_evidence_handoff_rejects_keyless_common_tokens_and_mismatched_keys() {
+    for (partial_key, final_key) in [(None, None), (Some("turn-a"), Some("turn-b"))] {
+        let mut state = MeetingEvidenceState::default();
+        state.record_wire_event(
+            "partial",
+            &serde_json::json!({ "text": "yes yes", "turn_key": partial_key }),
+            100,
+        );
+        state.record_wire_event(
+            "final",
+            &serde_json::json!({ "text": "yes no", "turn_key": final_key }),
+            200,
+        );
+        state.stream_joined = true;
+        state.record_wire_event(
+            "barrier",
+            &serde_json::json!({ "sentinel": EVIDENCE_BARRIER_SENTINEL }),
+            300,
+        );
+        assert!(
+            !test_ledger(&state, &[], &[])
+                .capabilities
+                .partial_to_final_handoff
+                .measurable
+        );
+    }
+}
+
+#[test]
+fn meeting_evidence_barrier_must_be_correct_and_after_join() {
+    let mut missing = MeetingEvidenceState::default();
+    missing.record_wire_event(
+        "partial",
+        &serde_json::json!({ "text": "brief reply", "turn_key": "turn-a" }),
+        100,
+    );
+    missing.record_wire_event(
+        "final",
+        &serde_json::json!({ "text": "brief reply", "turn_key": "turn-a" }),
+        200,
+    );
+    assert!(
+        !test_ledger(&missing, &[], &[])
+            .capabilities
+            .partial_to_final_handoff
+            .measurable
+    );
+
+    for (joined, sentinel) in [(false, EVIDENCE_BARRIER_SENTINEL), (true, "wrong")] {
+        let mut state = MeetingEvidenceState::default();
+        state.stream_joined = joined;
+        state.record_wire_event("barrier", &serde_json::json!({ "sentinel": sentinel }), 10);
+        assert_eq!(state.barrier_sequence, None);
+        assert_eq!(state.invalid_payloads, 1);
+    }
+
+    let mut terminal = MeetingEvidenceState::default();
+    terminal.record_wire_event(
+        "partial",
+        &serde_json::json!({ "text": "brief reply", "turn_key": "turn-a" }),
+        100,
+    );
+    terminal.record_wire_event(
+        "final",
+        &serde_json::json!({ "text": "brief reply", "turn_key": "turn-a" }),
+        200,
+    );
+    terminal.stream_joined = true;
+    terminal.record_wire_event(
+        "barrier",
+        &serde_json::json!({ "sentinel": EVIDENCE_BARRIER_SENTINEL }),
+        300,
+    );
+    let accepted_events = terminal.events.len();
+    terminal.record_wire_event(
+        "barrier",
+        &serde_json::json!({ "sentinel": EVIDENCE_BARRIER_SENTINEL }),
+        310,
+    );
+    terminal.record_wire_event(
+        "final",
+        &serde_json::json!({ "text": "too late", "turn_key": "turn-a" }),
+        320,
+    );
+    assert_eq!(terminal.events.len(), accepted_events);
+    assert_eq!(
+        terminal
+            .events
+            .iter()
+            .filter(|event| event.kind == "barrier")
+            .count(),
+        1
+    );
+    assert_eq!(terminal.invalid_payloads, 2);
+    assert!(
+        !test_ledger(&terminal, &[], &[])
+            .capabilities
+            .partial_to_final_handoff
+            .measurable
+    );
+}
+
+#[test]
+fn meeting_evidence_rejects_unbounded_and_non_allowlisted_payload_fields() {
+    let mut state = MeetingEvidenceState::default();
+    state.record_wire_event(
+        "final",
+        &serde_json::json!({
+            "text": "safe",
+            "owner_provenance": "Alice",
+            "assignment_reason": "sk_live_secret",
+            "id": "x".repeat(MAX_RAW_IDENTIFIER_BYTES + 1)
+        }),
+        10,
+    );
+    let event = &state.events[0];
+    assert_eq!(event.owner_provenance.as_deref(), Some("unrecognized"));
+    assert_eq!(event.assignment_reason.as_deref(), Some("unrecognized"));
+    assert_eq!(event.row_token, None);
+    assert!(state.invalid_payloads > 0);
+    assert!(state.tokeniser.rejected);
+
+    let shared = Arc::new(Mutex::new(MeetingEvidenceState::default()));
+    record_payload(
+        &shared,
+        Instant::now(),
+        "meeting",
+        "partial",
+        &"x".repeat(MAX_EVENT_PAYLOAD_BYTES + 1),
+    );
+    assert_eq!(
+        shared
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .invalid_payloads,
+        1
+    );
+}
+
+#[test]
+fn meeting_evidence_fixture_attestation_rejects_any_contract_mutation() {
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: RATE,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    assert!(
+        attest_meeting_fixture(spec, MEETING_FIXTURE_SAMPLES, MEETING_FIXTURE_PCM_SHA256).is_ok()
+    );
+    assert!(attest_meeting_fixture(
+        spec,
+        MEETING_FIXTURE_SAMPLES - 1,
+        MEETING_FIXTURE_PCM_SHA256
+    )
+    .is_err());
+    let private_digest = "0".repeat(64);
+    let digest_error = attest_meeting_fixture(spec, MEETING_FIXTURE_SAMPLES, &private_digest)
+        .expect_err("mutated digest must fail closed");
+    assert_eq!(digest_error, "registered AMI fixture PCM digest mismatch");
+    assert!(!digest_error.contains(&private_digest));
+}
+
+#[test]
+fn meeting_evidence_failed_generation_keeps_old_manifest_and_artifacts() {
+    let root = std::env::temp_dir().join(format!("lumen-evidence-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).expect("create synthetic project root");
+    let dir = root.join(".qa-fixtures/live-sequence");
+    let old_generation = "11111111111111111111111111111111";
+    let old = stage_generation_artifacts(
+        &dir,
+        "soniox",
+        old_generation,
+        (b"[[1]]", 1),
+        (b"[[]]", 1),
+        b"[]",
+    )
+    .expect("stage old generation");
+    let manifest_path = publish_generation_manifest(&dir, "soniox", old_generation, b"old")
+        .expect("publish old manifest");
+    let old_rows = std::fs::read(dir.join(&old.rows.file)).expect("old rows");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&manifest_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(dir.join(&old.rows.file))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    let next_generation = "22222222222222222222222222222222";
+    let collision =
+        dir.join(generation_file("soniox", next_generation, "speaker-frames").expect("safe name"));
+    write_private_new(&collision, b"collision").expect("create staged collision");
+    assert!(stage_generation_artifacts(
+        &dir,
+        "soniox",
+        next_generation,
+        (b"[[2]]", 1),
+        (b"[[]]", 1),
+        b"[]",
+    )
+    .is_err());
+    assert_eq!(std::fs::read(&manifest_path).expect("manifest"), b"old");
+    assert_eq!(
+        std::fs::read(dir.join(old.rows.file)).expect("old rows"),
+        old_rows
+    );
+    std::fs::remove_dir_all(&root).expect("remove synthetic evidence project");
+}
+
+#[cfg(unix)]
+#[test]
+fn meeting_evidence_storage_rejects_symlinked_boundaries_and_files() {
+    use std::os::unix::fs::symlink;
+
+    let marker = b"private-looking-target-content";
+
+    let root = std::env::temp_dir().join(format!("lumen-evidence-qa-{}", uuid::Uuid::new_v4()));
+    let target = root.join("outside");
+    std::fs::create_dir_all(&target).expect("create synthetic outside directory");
+    std::fs::write(target.join("marker"), marker).expect("write synthetic target marker");
+    symlink(&target, root.join(".qa-fixtures")).expect("link qa boundary");
+    let error = private_capture_directory(&root.join(".qa-fixtures/live-sequence"))
+        .expect_err("symlinked qa boundary must fail");
+    assert_eq!(
+        error.to_string(),
+        "unsafe meeting evidence storage boundary"
+    );
+    assert_eq!(std::fs::read(target.join("marker")).unwrap(), marker);
+    std::fs::remove_file(root.join(".qa-fixtures")).expect("remove qa symlink");
+    std::fs::remove_dir_all(&root).expect("remove qa test root");
+
+    let root = std::env::temp_dir().join(format!("lumen-evidence-live-{}", uuid::Uuid::new_v4()));
+    let qa = root.join(".qa-fixtures");
+    let target = root.join("outside");
+    std::fs::create_dir_all(&qa).expect("create qa directory");
+    std::fs::create_dir(&target).expect("create live target");
+    std::fs::write(target.join("marker"), marker).expect("write live target marker");
+    symlink(&target, qa.join("live-sequence")).expect("link live boundary");
+    assert!(private_capture_directory(&qa.join("live-sequence")).is_err());
+    assert_eq!(std::fs::read(target.join("marker")).unwrap(), marker);
+    std::fs::remove_file(qa.join("live-sequence")).expect("remove live symlink");
+    std::fs::remove_dir_all(&root).expect("remove live test root");
+
+    let root = std::env::temp_dir().join(format!("lumen-evidence-files-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).expect("create file test root");
+    let dir = root.join(".qa-fixtures/live-sequence");
+    private_capture_directory(&dir).expect("create safe capture directory");
+    let target = root.join("outside-target");
+    std::fs::write(&target, marker).expect("write file target marker");
+    let manifest = dir.join("soniox-meeting-evidence.json");
+    symlink(&target, &manifest).expect("link manifest target");
+    let publish_error = publish_generation_manifest(
+        &dir,
+        "soniox",
+        "11111111111111111111111111111111",
+        b"manifest",
+    )
+    .expect_err("symlinked manifest must fail");
+    assert!(!publish_error
+        .to_string()
+        .contains(root.to_string_lossy().as_ref()));
+    assert_eq!(std::fs::read(&target).unwrap(), marker);
+    std::fs::remove_file(&manifest).expect("remove manifest symlink");
+
+    let artifact = dir.join(
+        generation_file("soniox", "22222222222222222222222222222222", "rows")
+            .expect("safe artifact name"),
+    );
+    symlink(&target, &artifact).expect("link artifact target");
+    let artifact_error = write_artifact(
+        &dir,
+        artifact.file_name().unwrap().to_str().unwrap().to_string(),
+        b"[]",
+        1,
+    )
+    .expect_err("symlinked artifact must fail");
+    assert!(!artifact_error
+        .to_string()
+        .contains(root.to_string_lossy().as_ref()));
+    assert_eq!(std::fs::read(&target).unwrap(), marker);
+    std::fs::remove_file(&artifact).expect("remove artifact symlink");
+    std::fs::remove_dir_all(&root).expect("remove file test root");
+}
+
+#[test]
+fn meeting_evidence_events_are_backward_readable_without_membership_fields() {
+    let event: MeetingEvidenceEvent = serde_json::from_value(serde_json::json!({
+        "sequence": 0,
+        "elapsed_ms": 20,
+        "kind": "partial",
+        "start_ms": 0,
+        "end_ms": 200,
+        "text_tokens": ["w0001"]
+    }))
+    .expect("legacy event without membership fields remains readable");
+
+    assert_eq!(event.turn_key, None);
+    assert_eq!(event.owner_token, None);
+    assert_eq!(event.owner_provenance, None);
+    assert_eq!(event.provider_turn_token, None);
+}
+
+#[test]
+fn meeting_evidence_attach_clones_defer_then_unregister_real_listeners() {
+    let app = tauri::test::mock_app();
+    let recorder = MeetingEvidenceRecorder::attach(app.handle(), "listener-test");
+    let state = Arc::clone(&recorder.state);
+    let clone = recorder.clone();
+    app.emit(
+        "transcript-partial",
+        serde_json::json!({ "meeting_id": "listener-test", "text": "one" }),
+    )
+    .expect("emit first event");
+    assert_eq!(state.lock().unwrap().events.len(), 1);
+    drop(recorder);
+    app.emit(
+        "transcript-partial",
+        serde_json::json!({ "meeting_id": "listener-test", "text": "two" }),
+    )
+    .expect("emit while clone remains");
+    assert_eq!(state.lock().unwrap().events.len(), 2);
+    drop(clone);
+    app.emit(
+        "transcript-partial",
+        serde_json::json!({ "meeting_id": "listener-test", "text": "three" }),
+    )
+    .expect("emit after cleanup");
+    assert_eq!(state.lock().unwrap().events.len(), 2);
+}
 
 pub(super) fn uplink() -> LiveTranscriptUplinkSettings {
     LiveTranscriptUplinkSettings {
@@ -1319,21 +3065,28 @@ fn elevenlabs_row_sequence_never_rewrites_a_committed_row() {
 ///
 /// Built by `scripts/speaker-harness.sh`, which downloads and cuts it. Absent
 /// means "run the harness first", not "skip quietly".
-pub(super) fn ami_meeting_fixture() -> (Vec<i16>, usize) {
+pub(super) fn ami_meeting_fixture() -> (Vec<i16>, usize, MeetingFixtureAttestation) {
     let path = std::env::temp_dir()
         .join("lumen-speaker-harness")
         .join("ami-es2004a-720-840.wav");
     assert!(
         path.is_file(),
-        "the AMI meeting slice is missing at {}. Run `bash scripts/speaker-harness.sh` once to \
+        "the registered AMI meeting slice is missing. Run `bash scripts/speaker-harness.sh` once to \
          build it — this leg deliberately refuses to fall back to the reader fixture, which cannot \
-         show the defect it exists to measure.",
-        path.display()
+         show the defect it exists to measure."
     );
     let mut reader = hound::WavReader::open(&path).expect("open AMI fixture");
-    assert_eq!(reader.spec().sample_rate, RATE, "AMI fixture rate");
+    let spec = reader.spec();
     let pcm: Vec<i16> = reader.samples::<i16>().map(|s| s.expect("pcm")).collect();
-    (pcm, 4)
+    let mut pcm_bytes = Vec::with_capacity(pcm.len() * 2);
+    for sample in &pcm {
+        pcm_bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    let digest = sha256_hex(&pcm_bytes);
+    let attestation = attest_meeting_fixture(spec, pcm.len(), &digest).unwrap_or_else(|reason| {
+        panic!("refusing to send an unattested meeting fixture: {reason}")
+    });
+    (pcm, 4, attestation)
 }
 
 /// LUM-0206: what happens to a new speaker's opening words in a real meeting.
@@ -1348,9 +3101,10 @@ pub(super) fn ami_meeting_fixture() -> (Vec<i16>, usize) {
 #[ignore = "real Speechmatics session on the AMI meeting slice — set LUMEN_SPEECHMATICS_API_KEY and LUMEN_LIVE_VENDOR_LEGS=1"]
 fn speechmatics_meeting_attribution_of_turn_openings() {
     let api_key = require_vendor_key("LUMEN_SPEECHMATICS_API_KEY");
-    let (pcm, truth_speakers) = ami_meeting_fixture();
+    let (pcm, truth_speakers, fixture) = ami_meeting_fixture();
     let (ring, live_buffer, db) = session_scaffold("live-speechmatics-meeting");
     let app = tauri::test::mock_app();
+    let evidence = MeetingEvidenceRecorder::attach(app.handle(), "live-speechmatics-meeting");
     let handle = Arc::new(super::TranscriptionHandle::new());
     handle
         .start_speechmatics(
@@ -1372,74 +3126,15 @@ fn speechmatics_meeting_attribution_of_turn_openings() {
             Some(Arc::clone(&live_buffer)),
         )
         .expect("speechmatics streamer started");
-
-    let frames: Arc<std::sync::Mutex<Vec<Vec<crate::db::TranscriptSegmentRow>>>> =
-        Arc::new(std::sync::Mutex::new(Vec::new()));
-    let speaker_frames: Arc<std::sync::Mutex<Vec<Vec<crate::db::SpeakerRow>>>> =
-        Arc::new(std::sync::Mutex::new(Vec::new()));
-    let capture = Arc::clone(&frames);
-    let capture_speakers = Arc::clone(&speaker_frames);
-    let buffer_for_capture = Arc::clone(&live_buffer);
-    let started = Instant::now();
-    feed_realtime_observed(&ring, &pcm, move |_| {
-        capture_speakers
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push(buffer_for_capture.snapshot_speakers_for_ui());
-        capture
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push(buffer_for_capture.snapshot_segments());
-    });
-    handle.stop_and_join();
-    let session_elapsed = started.elapsed();
-    let acoustic_settled = settle_acoustic(&live_buffer);
-    let outcome = observe(&live_buffer, session_elapsed, acoustic_settled);
-    report("speechmatics-meeting", &outcome, truth_speakers);
-    assert_acoustic_engine_was_alive("speechmatics-meeting", &outcome);
-
-    let frames = frames.lock().unwrap_or_else(|error| error.into_inner());
-    let final_rows = live_buffer.snapshot_segments();
-    let unattributed = final_rows
-        .iter()
-        .filter(|row| row.speaker_id.is_none())
-        .count();
-
-    // A row that arrived without a speaker and still has none: the words a
-    // reader watched appear under "Unknown speaker" and never saw resolve.
-    let mut never_resolved = 0;
-    for row in &final_rows {
-        let arrived_unattributed = frames
-            .iter()
-            .flatten()
-            .find(|seen| seen.id == row.id)
-            .is_some_and(|seen| seen.speaker_id.is_none());
-        if arrived_unattributed && row.speaker_id.is_none() {
-            never_resolved += 1;
-        }
-    }
-
-    println!(
-        "[live speechmatics meeting] rows={} unattributed_at_end={} never_resolved={} \
-         durable_speakers={}/{} frames={}",
-        final_rows.len(),
-        unattributed,
-        never_resolved,
-        outcome.durable_speakers,
-        truth_speakers,
-        frames.len(),
-    );
-    assert!(
-        final_rows.len() > 1,
-        "the meeting produced no transcript to measure"
-    );
-    write_meeting_capture(
+    meeting_capture_after_start(
         "speechmatics",
-        &frames,
-        &speaker_frames
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()),
+        &handle,
+        &ring,
+        &pcm,
         &live_buffer,
+        truth_speakers,
+        &evidence,
+        &fixture,
     );
 }
 
@@ -1464,51 +3159,73 @@ fn write_meeting_capture(
     frames: &[Vec<crate::db::TranscriptSegmentRow>],
     speaker_frames: &[Vec<crate::db::SpeakerRow>],
     live_buffer: &Arc<LiveTranscriptBuffer>,
+    evidence: &MeetingEvidenceRecorder,
+    fixture: &MeetingFixtureAttestation,
 ) {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let dir = root.join(".qa-fixtures/live-sequence");
-    if std::fs::create_dir_all(&dir).is_err() {
-        return;
-    }
-    let path = dir.join(format!("{vendor}-meeting-rows.json"));
-    if std::fs::write(&path, serde_json::to_string(frames).unwrap_or_default()).is_ok() {
-        println!(
-            "[live {vendor} meeting] capture written to {}",
-            path.display()
-        );
-    }
-
-    // Per-frame roster: what a reader could have been told at each moment.
-    let path = dir.join(format!("{vendor}-meeting-speaker-frames.json"));
-    if std::fs::write(
-        &path,
-        serde_json::to_string(speaker_frames).unwrap_or_default(),
-    )
-    .is_ok()
-    {
-        println!(
-            "[live {vendor} meeting] {} speaker frame(s) written to {}",
-            speaker_frames.len(),
-            path.display()
-        );
-    }
-
     let speakers = live_buffer.snapshot_speakers_for_ui();
-    let path = dir.join(format!("{vendor}-meeting-speakers.json"));
-    if std::fs::write(&path, serde_json::to_string(&speakers).unwrap_or_default()).is_ok() {
+    let rows_bytes = serde_json::to_vec(frames).expect("serialize meeting row frames");
+    let speaker_frame_bytes =
+        serde_json::to_vec(speaker_frames).expect("serialize meeting speaker frames");
+    let speaker_bytes =
+        serde_json::to_vec(&speakers).expect("serialize final meeting speaker roster");
+    let generation_id = uuid::Uuid::new_v4().simple().to_string();
+    let artifacts = stage_generation_artifacts(
+        &dir,
+        vendor,
+        &generation_id,
+        (&rows_bytes, frames.len()),
+        (&speaker_frame_bytes, speaker_frames.len()),
+        &speaker_bytes,
+    )
+    .expect("stage immutable meeting capture generation");
+    let ledger = evidence.ledger(
+        vendor,
+        &generation_id,
+        fixture,
+        artifacts,
+        frames,
+        speaker_frames,
+    );
+    let ledger_bytes = serde_json::to_vec(&ledger).expect("serialize meeting evidence ledger");
+    publish_generation_manifest(&dir, vendor, &generation_id, &ledger_bytes)
+        .expect("atomically publish meeting evidence manifest");
+    println!(
+        "[live {vendor} meeting] generation {} with {} ordered evidence event(s) published as {vendor}-meeting-evidence.json",
+        generation_id,
+        ledger.events.len()
+    );
+    for (name, capability) in [
+        (
+            "partial_to_final_handoff",
+            &ledger.capabilities.partial_to_final_handoff,
+        ),
+        ("late_attribution", &ledger.capabilities.late_attribution),
+        (
+            "displayed_unknown_dwell",
+            &ledger.capabilities.displayed_unknown_dwell,
+        ),
+        (
+            "asr_recalled_short_interjection_ownership",
+            &ledger
+                .capabilities
+                .asr_recalled_short_interjection_ownership,
+        ),
+    ] {
         println!(
-            "[live {vendor} meeting] {} speaker row(s) written to {}",
-            speakers.len(),
-            path.display()
+            "[live {vendor} meeting capability] {name}={} — {}",
+            if capability.measurable {
+                "MEASURED"
+            } else {
+                "UNMEASURED"
+            },
+            capability.reason,
         );
     }
 }
 
-/// The meeting-capture body, shared by the Soniox and ElevenLabs legs.
-///
-/// Speechmatics has its own copy above because it was written first and proved
-/// the shape; these two must measure identically to be comparable with it, so
-/// they share one implementation rather than three that drift.
+/// The meeting-capture body shared by all three vendors.
 fn meeting_capture_after_start(
     vendor: &str,
     handle: &Arc<super::TranscriptionHandle>,
@@ -1516,6 +3233,8 @@ fn meeting_capture_after_start(
     pcm: &[i16],
     live_buffer: &Arc<LiveTranscriptBuffer>,
     truth_speakers: usize,
+    evidence: &MeetingEvidenceRecorder,
+    fixture: &MeetingFixtureAttestation,
 ) {
     let frames: Arc<std::sync::Mutex<Vec<Vec<crate::db::TranscriptSegmentRow>>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1531,18 +3250,23 @@ fn meeting_capture_after_start(
     let capture = Arc::clone(&frames);
     let capture_speakers = Arc::clone(&speaker_frames);
     let buffer_for_capture = Arc::clone(live_buffer);
+    let evidence_for_capture = evidence.clone();
     let started = Instant::now();
     feed_realtime_observed(ring, pcm, move |_| {
+        let row_frame = buffer_for_capture.snapshot_segments();
+        let speaker_frame = buffer_for_capture.snapshot_speakers_for_ui();
+        evidence_for_capture.record_frame();
         capture
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .push(buffer_for_capture.snapshot_segments());
+            .push(row_frame);
         capture_speakers
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .push(buffer_for_capture.snapshot_speakers_for_ui());
+            .push(speaker_frame);
     });
     handle.stop_and_join();
+    evidence.mark_stream_joined();
     let session_elapsed = started.elapsed();
     let acoustic_settled = settle_acoustic(live_buffer);
     let outcome = observe(live_buffer, session_elapsed, acoustic_settled);
@@ -1584,6 +3308,8 @@ fn meeting_capture_after_start(
             .lock()
             .unwrap_or_else(|error| error.into_inner()),
         live_buffer,
+        evidence,
+        fixture,
     );
 }
 
@@ -1593,9 +3319,10 @@ fn meeting_capture_after_start(
 #[ignore = "real Soniox session on the AMI meeting slice — set LUMEN_SONIOX_API_KEY and LUMEN_LIVE_VENDOR_LEGS=1"]
 fn soniox_meeting_attribution_of_turn_openings() {
     let api_key = require_vendor_key("LUMEN_SONIOX_API_KEY");
-    let (pcm, truth_speakers) = ami_meeting_fixture();
+    let (pcm, truth_speakers, fixture) = ami_meeting_fixture();
     let (ring, live_buffer, db) = session_scaffold("live-soniox-meeting");
     let app = tauri::test::mock_app();
+    let evidence = MeetingEvidenceRecorder::attach(app.handle(), "live-soniox-meeting");
     let handle = Arc::new(super::TranscriptionHandle::new());
     handle
         .start_soniox(
@@ -1613,7 +3340,16 @@ fn soniox_meeting_attribution_of_turn_openings() {
             Some(Arc::clone(&live_buffer)),
         )
         .expect("soniox streamer started");
-    meeting_capture_after_start("soniox", &handle, &ring, &pcm, &live_buffer, truth_speakers);
+    meeting_capture_after_start(
+        "soniox",
+        &handle,
+        &ring,
+        &pcm,
+        &live_buffer,
+        truth_speakers,
+        &evidence,
+        &fixture,
+    );
 }
 
 /// LUM-0206 on ElevenLabs. It commits on detected pauses, so a meeting with 23
@@ -1623,9 +3359,10 @@ fn soniox_meeting_attribution_of_turn_openings() {
 #[ignore = "real ElevenLabs session on the AMI meeting slice — set LUMEN_ELEVENLABS_API_KEY and LUMEN_LIVE_VENDOR_LEGS=1"]
 fn elevenlabs_meeting_attribution_of_turn_openings() {
     let api_key = require_vendor_key("LUMEN_ELEVENLABS_API_KEY");
-    let (pcm, truth_speakers) = ami_meeting_fixture();
+    let (pcm, truth_speakers, fixture) = ami_meeting_fixture();
     let (ring, live_buffer, db) = session_scaffold("live-elevenlabs-meeting");
     let app = tauri::test::mock_app();
+    let evidence = MeetingEvidenceRecorder::attach(app.handle(), "live-elevenlabs-meeting");
     let handle = Arc::new(super::TranscriptionHandle::new());
     handle
         .start_elevenlabs(
@@ -1649,5 +3386,7 @@ fn elevenlabs_meeting_attribution_of_turn_openings() {
         &pcm,
         &live_buffer,
         truth_speakers,
+        &evidence,
+        &fixture,
     );
 }

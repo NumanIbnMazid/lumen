@@ -1,0 +1,734 @@
+import { createHash } from 'node:crypto';
+import { constants, closeSync, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
+import { basename, dirname, resolve } from 'node:path';
+
+export const MEETING_FIXTURE_ID = 'ami-es2004a-720-840';
+export const MEETING_FIXTURE_PCM_SHA256 =
+  'e7bdcba69cb93fda0af8cbe38bdcb5738472efc3dd244837b5cf5e9affd881a3';
+export const EVIDENCE_BARRIER_EVENT = 'transcript-evidence-barrier';
+export const EVIDENCE_BARRIER_SENTINEL = 'ordered-transcript-events-drained-v1';
+export const MAX_PARTIAL_FINAL_HANDOFF_MS = 15_000;
+export const MAX_MEETING_EVIDENCE_MANIFEST_BYTES = 32 * 1024 * 1024;
+export const MAX_MEETING_ROWS_BYTES = 64 * 1024 * 1024;
+export const MAX_MEETING_SPEAKER_FRAMES_BYTES = 16 * 1024 * 1024;
+export const MAX_MEETING_SPEAKERS_BYTES = 1024 * 1024;
+
+const MAX_LEDGER_EVENTS = 20_000;
+const MAX_FRAME_COUNT = 2_000;
+const MAX_ROW_MEMBERSHIPS = 8_192;
+const MAX_EVENT_TEXT_TOKENS = 96;
+const MAX_IDENTIFIER_BYTES = 256;
+const MAX_COUNTER = 2_000_000;
+const MAX_REASON_BYTES = 1_024;
+const ARTIFACT_KEYS = ['rows', 'speaker_frames', 'speakers'] as const;
+const EVENT_KINDS = new Set(['partial', 'final', 'frame', 'barrier']);
+
+export const MEETING_VENDORS = ['speechmatics', 'soniox', 'elevenlabs'] as const;
+export type MeetingVendor = (typeof MEETING_VENDORS)[number];
+
+export interface EvidenceCapability {
+  measurable: boolean;
+  reason: string;
+}
+
+export interface MeetingEvidenceEvent {
+  sequence: number;
+  elapsed_ms: number;
+  kind: string;
+  frame_index?: number;
+  text_tokens?: string[];
+  row_token?: string;
+  turn_key?: string;
+}
+
+export interface ArtifactEvidence {
+  file: string;
+  sha256: string;
+  bytes: number;
+  frame_count: number;
+}
+
+export interface RowMembershipEvidence {
+  row_token: string;
+  turn_key: string;
+}
+
+export interface MeetingEvidenceManifest {
+  schema_version: number;
+  vendor: string;
+  generation_id: string;
+  fixture: {
+    id: string;
+    pcm_sha256: string;
+    sample_format: string;
+    sample_rate_hz: number;
+    channels: number;
+    samples: number;
+    duration_ms: number;
+  };
+  events_truncated: boolean;
+  dropped_events: number;
+  invalid_payloads: number;
+  event_delivery_barrier: {
+    event: string;
+    sentinel: string;
+    stream_joined: boolean;
+    observed_after_join: boolean;
+    sequence?: number;
+  };
+  artifacts: {
+    rows: ArtifactEvidence;
+    speaker_frames: ArtifactEvidence;
+    speakers: ArtifactEvidence;
+  };
+  counts: {
+    events: number;
+    partials: number;
+    finals: number;
+    frames: number;
+    late_attributions: number;
+  };
+  capabilities: {
+    partial_to_final_handoff: EvidenceCapability;
+    late_attribution: EvidenceCapability;
+    displayed_unknown_dwell: EvidenceCapability;
+    asr_recalled_short_interjection_ownership: EvidenceCapability;
+    provider_boundary_evidence: EvidenceCapability;
+    local_acoustic_evidence: EvidenceCapability;
+    stable_turn_membership: EvidenceCapability;
+  };
+  row_memberships: RowMembershipEvidence[];
+  events: MeetingEvidenceEvent[];
+}
+
+export interface VerifiedMeetingEvidenceCapture<TRow = unknown, TSpeaker = unknown> {
+  manifest: MeetingEvidenceManifest;
+  rows: TRow[][];
+  speakerFrames: TSpeaker[][];
+  speakers: TSpeaker[];
+}
+
+export type MeetingEvidenceCaptureResult<TRow = unknown, TSpeaker = unknown> =
+  | { status: 'verified'; capture: VerifiedMeetingEvidenceCapture<TRow, TSpeaker> }
+  | { status: 'unmeasured'; reason: string };
+
+export type EvidenceLane =
+  | 'partial_to_final_handoff'
+  | 'late_attribution'
+  | 'displayed_unknown_dwell'
+  | 'stable_turn_membership';
+
+type ArtifactKey = (typeof ARTIFACT_KEYS)[number];
+type ArtifactBytes = Record<string, Uint8Array>;
+type EnvelopeResult =
+  | { status: 'valid'; manifest: MeetingEvidenceManifest }
+  | { status: 'invalid'; reason: string };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isSafeInteger(value: unknown, maximum: number): value is number {
+  return Number.isSafeInteger(value) && (value as number) >= 0 && (value as number) <= maximum;
+}
+
+function isBoundedString(value: unknown, maximum = MAX_IDENTIFIER_BYTES): value is string {
+  return typeof value === 'string' && value.length > 0 && Buffer.byteLength(value) <= maximum;
+}
+
+function hasExactlyKeys(value: Record<string, unknown>, expected: readonly string[]): boolean {
+  const actual = Object.keys(value).sort();
+  const wanted = [...expected].sort();
+  return actual.length === wanted.length && actual.every((key, index) => key === wanted[index]);
+}
+
+export function sha256Hex(bytes: Uint8Array): string {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+export function artifactEvidence(
+  file: string,
+  bytes: Uint8Array,
+  frameCount: number
+): ArtifactEvidence {
+  return { file, sha256: sha256Hex(bytes), bytes: bytes.byteLength, frame_count: frameCount };
+}
+
+function generationFile(vendor: MeetingVendor, generation: string, suffix: string): string {
+  return `${vendor}-meeting-${generation}-${suffix}.json`;
+}
+
+function validArtifact(
+  artifact: unknown,
+  expectedFile: string,
+  maximumBytes: number,
+  maximumFrames: number
+): artifact is ArtifactEvidence {
+  if (!isRecord(artifact)) return false;
+  return (
+    artifact.file === expectedFile &&
+    basename(expectedFile) === expectedFile &&
+    typeof artifact.sha256 === 'string' &&
+    /^[0-9a-f]{64}$/.test(artifact.sha256) &&
+    isSafeInteger(artifact.bytes, maximumBytes) &&
+    artifact.bytes >= 2 &&
+    isSafeInteger(artifact.frame_count, maximumFrames)
+  );
+}
+
+function validCapability(value: unknown): value is EvidenceCapability {
+  return (
+    isRecord(value) &&
+    typeof value.measurable === 'boolean' &&
+    typeof value.reason === 'string' &&
+    Buffer.byteLength(value.reason) <= MAX_REASON_BYTES
+  );
+}
+
+function validEvent(value: unknown): value is MeetingEvidenceEvent {
+  if (!isRecord(value)) return false;
+  if (
+    !isSafeInteger(value.sequence, MAX_LEDGER_EVENTS) ||
+    !isSafeInteger(value.elapsed_ms, MAX_COUNTER) ||
+    typeof value.kind !== 'string' ||
+    !EVENT_KINDS.has(value.kind)
+  ) {
+    return false;
+  }
+  if (value.frame_index !== undefined && !isSafeInteger(value.frame_index, MAX_FRAME_COUNT)) {
+    return false;
+  }
+  if (value.kind === 'frame' && value.frame_index === undefined) return false;
+  if (value.text_tokens !== undefined) {
+    if (
+      !Array.isArray(value.text_tokens) ||
+      value.text_tokens.length > MAX_EVENT_TEXT_TOKENS ||
+      !value.text_tokens.every((token) => typeof token === 'string' && /^w\d{4,8}$/.test(token))
+    ) {
+      return false;
+    }
+  }
+  for (const [field, pattern] of [
+    ['row_token', /^r\d{4,8}$/],
+    ['turn_key', /^t\d{4,8}$/],
+  ] as const) {
+    const token = value[field];
+    if (token !== undefined && (typeof token !== 'string' || !pattern.test(token))) return false;
+  }
+  return true;
+}
+
+function validRowMembership(value: unknown): value is RowMembershipEvidence {
+  return (
+    isRecord(value) &&
+    hasExactlyKeys(value, ['row_token', 'turn_key']) &&
+    typeof value.row_token === 'string' &&
+    /^r\d{4,8}$/.test(value.row_token) &&
+    typeof value.turn_key === 'string' &&
+    /^t\d{4,8}$/.test(value.turn_key)
+  );
+}
+
+function envelope(vendor: MeetingVendor, value: unknown): EnvelopeResult {
+  if (!isRecord(value)) return { status: 'invalid', reason: 'manifest shape is invalid' };
+  if (value.schema_version !== 1) return { status: 'invalid', reason: 'schema-v1 manifest absent' };
+  if (value.vendor !== vendor) return { status: 'invalid', reason: 'manifest vendor mismatch' };
+  if (typeof value.generation_id !== 'string' || !/^[0-9a-f]{32}$/.test(value.generation_id)) {
+    return { status: 'invalid', reason: 'unsafe generation id' };
+  }
+
+  const fixture = value.fixture;
+  if (
+    !isRecord(fixture) ||
+    fixture.id !== MEETING_FIXTURE_ID ||
+    fixture.pcm_sha256 !== MEETING_FIXTURE_PCM_SHA256 ||
+    fixture.sample_format !== 'pcm_s16le' ||
+    fixture.sample_rate_hz !== 16_000 ||
+    fixture.channels !== 1 ||
+    fixture.samples !== 1_920_000 ||
+    fixture.duration_ms !== 120_000
+  ) {
+    return {
+      status: 'invalid',
+      reason: 'manifest does not attest the registered public AMI PCM fixture',
+    };
+  }
+
+  if (
+    typeof value.events_truncated !== 'boolean' ||
+    !isSafeInteger(value.dropped_events, MAX_LEDGER_EVENTS) ||
+    !isSafeInteger(value.invalid_payloads, MAX_LEDGER_EVENTS)
+  ) {
+    return { status: 'invalid', reason: 'manifest evidence counters are invalid' };
+  }
+
+  const counts = value.counts;
+  if (
+    !isRecord(counts) ||
+    !isSafeInteger(counts.events, MAX_LEDGER_EVENTS) ||
+    !isSafeInteger(counts.partials, MAX_LEDGER_EVENTS) ||
+    !isSafeInteger(counts.finals, MAX_LEDGER_EVENTS) ||
+    !isSafeInteger(counts.frames, MAX_FRAME_COUNT) ||
+    !isSafeInteger(counts.late_attributions, MAX_COUNTER)
+  ) {
+    return { status: 'invalid', reason: 'manifest evidence counters are invalid' };
+  }
+
+  const barrier = value.event_delivery_barrier;
+  if (
+    !isRecord(barrier) ||
+    typeof barrier.event !== 'string' ||
+    typeof barrier.sentinel !== 'string' ||
+    typeof barrier.stream_joined !== 'boolean' ||
+    typeof barrier.observed_after_join !== 'boolean' ||
+    (barrier.sequence !== undefined && !isSafeInteger(barrier.sequence, MAX_LEDGER_EVENTS))
+  ) {
+    return { status: 'invalid', reason: 'event barrier metadata is invalid' };
+  }
+
+  const artifacts = value.artifacts;
+  if (!isRecord(artifacts) || !hasExactlyKeys(artifacts, ARTIFACT_KEYS)) {
+    return { status: 'invalid', reason: 'manifest artifact set is invalid' };
+  }
+  const expected = {
+    rows: generationFile(vendor, value.generation_id, 'rows'),
+    speaker_frames: generationFile(vendor, value.generation_id, 'speaker-frames'),
+    speakers: generationFile(vendor, value.generation_id, 'speakers'),
+  };
+  const maximumBytes: Record<ArtifactKey, number> = {
+    rows: MAX_MEETING_ROWS_BYTES,
+    speaker_frames: MAX_MEETING_SPEAKER_FRAMES_BYTES,
+    speakers: MAX_MEETING_SPEAKERS_BYTES,
+  };
+  const maximumFrames: Record<ArtifactKey, number> = {
+    rows: MAX_FRAME_COUNT,
+    speaker_frames: MAX_FRAME_COUNT,
+    speakers: 1,
+  };
+  for (const key of ARTIFACT_KEYS) {
+    if (!validArtifact(artifacts[key], expected[key], maximumBytes[key], maximumFrames[key])) {
+      return { status: 'invalid', reason: `${key} artifact metadata is invalid` };
+    }
+  }
+
+  const capabilities = value.capabilities;
+  const capabilityKeys = [
+    'partial_to_final_handoff',
+    'late_attribution',
+    'displayed_unknown_dwell',
+    'asr_recalled_short_interjection_ownership',
+    'provider_boundary_evidence',
+    'local_acoustic_evidence',
+    'stable_turn_membership',
+  ] as const;
+  if (
+    !isRecord(capabilities) ||
+    !capabilityKeys.every((key) => validCapability(capabilities[key]))
+  ) {
+    return { status: 'invalid', reason: 'manifest capability metadata is invalid' };
+  }
+
+  if (
+    !Array.isArray(value.row_memberships) ||
+    value.row_memberships.length > MAX_ROW_MEMBERSHIPS ||
+    !value.row_memberships.every(validRowMembership)
+  ) {
+    return { status: 'invalid', reason: 'row membership evidence is invalid' };
+  }
+  if (
+    !Array.isArray(value.events) ||
+    value.events.length > MAX_LEDGER_EVENTS ||
+    !value.events.every(validEvent)
+  ) {
+    return { status: 'invalid', reason: 'event ledger shape is invalid' };
+  }
+  return { status: 'valid', manifest: value as unknown as MeetingEvidenceManifest };
+}
+
+function parseArray(bytes: Uint8Array): unknown[] | null {
+  try {
+    const parsed = JSON.parse(Buffer.from(bytes).toString('utf8')) as unknown;
+    return Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function validRow(value: unknown): value is Record<string, unknown> {
+  if (!isRecord(value) || !isBoundedString(value.id)) return false;
+  if (value.speaker_id !== null && !isBoundedString(value.speaker_id)) return false;
+  if (value.owner_id !== undefined && value.owner_id !== null && !isBoundedString(value.owner_id)) {
+    return false;
+  }
+  if (value.turn_key !== undefined && !isBoundedString(value.turn_key)) return false;
+  return true;
+}
+
+function validSpeaker(value: unknown): value is Record<string, unknown> {
+  return isRecord(value) && isBoundedString(value.id);
+}
+
+function artifactBytesShape(
+  manifest: MeetingEvidenceManifest,
+  value: unknown
+): value is ArtifactBytes {
+  if (!isRecord(value)) return false;
+  const expected = ARTIFACT_KEYS.map((key) => manifest.artifacts[key].file);
+  return (
+    hasExactlyKeys(value, expected) && expected.every((file) => value[file] instanceof Uint8Array)
+  );
+}
+
+export function verifyMeetingEvidenceCaptureData<TRow = unknown, TSpeaker = unknown>(
+  vendor: MeetingVendor,
+  manifestValue: unknown,
+  artifactBytesValue: unknown
+): MeetingEvidenceCaptureResult<TRow, TSpeaker> {
+  try {
+    const checked = envelope(vendor, manifestValue);
+    if (checked.status === 'invalid') return { status: 'unmeasured', reason: checked.reason };
+    const { manifest } = checked;
+    if (!artifactBytesShape(manifest, artifactBytesValue)) {
+      return { status: 'unmeasured', reason: 'capture artifact byte set is invalid' };
+    }
+    const artifactBytes = artifactBytesValue;
+    for (const key of ARTIFACT_KEYS) {
+      const artifact = manifest.artifacts[key];
+      const bytes = artifactBytes[artifact.file] as Uint8Array;
+      if (bytes.byteLength !== artifact.bytes || sha256Hex(bytes) !== artifact.sha256) {
+        return { status: 'unmeasured', reason: 'artifact size/digest mismatch' };
+      }
+    }
+
+    const rowsValue = parseArray(artifactBytes[manifest.artifacts.rows.file] as Uint8Array);
+    const speakerFramesValue = parseArray(
+      artifactBytes[manifest.artifacts.speaker_frames.file] as Uint8Array
+    );
+    const speakersValue = parseArray(artifactBytes[manifest.artifacts.speakers.file] as Uint8Array);
+    if (!rowsValue || !speakerFramesValue || !speakersValue) {
+      return { status: 'unmeasured', reason: 'capture artifact JSON is invalid' };
+    }
+    if (
+      !rowsValue.every((frame) => Array.isArray(frame) && frame.every((row) => validRow(row))) ||
+      !speakerFramesValue.every(
+        (frame) => Array.isArray(frame) && frame.every((speaker) => validSpeaker(speaker))
+      ) ||
+      !speakersValue.every(validSpeaker) ||
+      rowsValue.length !== manifest.artifacts.rows.frame_count ||
+      speakerFramesValue.length !== manifest.artifacts.speaker_frames.frame_count ||
+      manifest.artifacts.speakers.frame_count !== 1 ||
+      rowsValue.length !== speakerFramesValue.length
+    ) {
+      return { status: 'unmeasured', reason: 'artifact rows or frame counts are invalid' };
+    }
+
+    if (manifest.counts.events !== manifest.events.length) {
+      return { status: 'unmeasured', reason: 'event count does not match the ledger' };
+    }
+    const ordered = manifest.events.every(
+      (event, index) =>
+        event.sequence === index &&
+        (index === 0 || event.elapsed_ms >= (manifest.events[index - 1]?.elapsed_ms ?? 0))
+    );
+    const frameEvents = manifest.events.filter((event) => event.kind === 'frame');
+    const partialEvents = manifest.events.filter((event) => event.kind === 'partial');
+    const finalEvents = manifest.events.filter((event) => event.kind === 'final');
+    const contiguousFrames = frameEvents.every((event, index) => event.frame_index === index);
+    if (
+      !ordered ||
+      !contiguousFrames ||
+      partialEvents.length !== manifest.counts.partials ||
+      finalEvents.length !== manifest.counts.finals ||
+      frameEvents.length !== manifest.counts.frames ||
+      frameEvents.length !== rowsValue.length
+    ) {
+      return { status: 'unmeasured', reason: 'ordered frame references are invalid' };
+    }
+    return {
+      status: 'verified',
+      capture: {
+        manifest,
+        rows: rowsValue as TRow[][],
+        speakerFrames: speakerFramesValue as TSpeaker[][],
+        speakers: speakersValue as TSpeaker[],
+      },
+    };
+  } catch {
+    return { status: 'unmeasured', reason: 'capture evidence is malformed' };
+  }
+}
+
+type BoundedReadResult =
+  | { status: 'read'; bytes: Uint8Array }
+  | { status: 'absent' }
+  | { status: 'unsafe' };
+
+function readRegularNoFollow(
+  path: string,
+  maximumBytes: number,
+  expectedBytes?: number
+): BoundedReadResult {
+  let before: ReturnType<typeof lstatSync>;
+  try {
+    before = lstatSync(path);
+  } catch {
+    return { status: 'absent' };
+  }
+  if (
+    before.isSymbolicLink() ||
+    !before.isFile() ||
+    before.size > maximumBytes ||
+    (expectedBytes !== undefined && before.size !== expectedBytes)
+  ) {
+    return { status: 'unsafe' };
+  }
+
+  let descriptor: number | null = null;
+  try {
+    descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const opened = fstatSync(descriptor);
+    if (
+      !opened.isFile() ||
+      opened.size !== before.size ||
+      opened.size > maximumBytes ||
+      (expectedBytes !== undefined && opened.size !== expectedBytes)
+    ) {
+      return { status: 'unsafe' };
+    }
+    const bytes = Buffer.alloc(opened.size);
+    let offset = 0;
+    while (offset < bytes.byteLength) {
+      const read = readSync(descriptor, bytes, offset, bytes.byteLength - offset, offset);
+      if (read === 0) return { status: 'unsafe' };
+      offset += read;
+    }
+    return { status: 'read', bytes };
+  } catch {
+    return { status: 'unsafe' };
+  } finally {
+    if (descriptor !== null) {
+      try {
+        closeSync(descriptor);
+      } catch {
+        // The read already failed closed; do not surface path-bearing OS details.
+      }
+    }
+  }
+}
+
+function safeCaptureDirectory(captureDir: string): boolean {
+  const resolved = resolve(captureDir);
+  const qaDir = dirname(resolved);
+  if (basename(resolved) !== 'live-sequence' || basename(qaDir) !== '.qa-fixtures') return false;
+  try {
+    const qa = lstatSync(qaDir);
+    if (qa.isSymbolicLink() || !qa.isDirectory()) return false;
+    const live = lstatSync(resolved);
+    return !live.isSymbolicLink() && live.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+export function loadMeetingEvidenceCapture<TRow = unknown, TSpeaker = unknown>(
+  captureDir: string,
+  vendor: MeetingVendor
+): MeetingEvidenceCaptureResult<TRow, TSpeaker> {
+  if (!safeCaptureDirectory(captureDir)) {
+    return { status: 'unmeasured', reason: 'capture directory is absent or unsafe' };
+  }
+  const manifestRead = readRegularNoFollow(
+    resolve(captureDir, `${vendor}-meeting-evidence.json`),
+    MAX_MEETING_EVIDENCE_MANIFEST_BYTES
+  );
+  if (manifestRead.status === 'absent') return { status: 'unmeasured', reason: 'manifest absent' };
+  if (manifestRead.status === 'unsafe') {
+    return { status: 'unmeasured', reason: 'manifest file is unsafe or oversized' };
+  }
+
+  let manifestValue: unknown;
+  try {
+    manifestValue = JSON.parse(Buffer.from(manifestRead.bytes).toString('utf8')) as unknown;
+  } catch {
+    return { status: 'unmeasured', reason: 'manifest JSON is invalid' };
+  }
+  const checked = envelope(vendor, manifestValue);
+  if (checked.status === 'invalid') return { status: 'unmeasured', reason: checked.reason };
+  const { manifest } = checked;
+  const maximumBytes: Record<ArtifactKey, number> = {
+    rows: MAX_MEETING_ROWS_BYTES,
+    speaker_frames: MAX_MEETING_SPEAKER_FRAMES_BYTES,
+    speakers: MAX_MEETING_SPEAKERS_BYTES,
+  };
+  const artifactBytes: ArtifactBytes = {};
+  for (const key of ARTIFACT_KEYS) {
+    const artifact = manifest.artifacts[key];
+    const read = readRegularNoFollow(
+      resolve(captureDir, artifact.file),
+      maximumBytes[key],
+      artifact.bytes
+    );
+    if (read.status !== 'read') {
+      return { status: 'unmeasured', reason: 'capture artifact is absent or unsafe' };
+    }
+    artifactBytes[artifact.file] = read.bytes;
+  }
+  return verifyMeetingEvidenceCaptureData<TRow, TSpeaker>(vendor, manifest, artifactBytes);
+}
+
+function barrierMeasured(manifest: MeetingEvidenceManifest): boolean {
+  const barrier = manifest.event_delivery_barrier;
+  if (
+    barrier.event !== EVIDENCE_BARRIER_EVENT ||
+    barrier.sentinel !== EVIDENCE_BARRIER_SENTINEL ||
+    !barrier.stream_joined ||
+    !barrier.observed_after_join ||
+    !Number.isSafeInteger(barrier.sequence)
+  ) {
+    return false;
+  }
+  const barriers = manifest.events.filter((event) => event.kind === 'barrier');
+  if (barriers.length !== 1) return false;
+  const sequence = barrier.sequence as number;
+  const event = manifest.events[sequence];
+  return (
+    event?.kind === 'barrier' &&
+    event.sequence === sequence &&
+    !manifest.events
+      .slice(sequence + 1)
+      .some((later) => later.kind === 'partial' || later.kind === 'final')
+  );
+}
+
+function correlatedHandoff(
+  partial: MeetingEvidenceEvent,
+  finalEvent: MeetingEvidenceEvent
+): boolean {
+  const partialTokens = partial.text_tokens ?? [];
+  const finalTokens = finalEvent.text_tokens ?? [];
+  if (
+    partial.kind !== 'partial' ||
+    finalEvent.kind !== 'final' ||
+    !partial.turn_key ||
+    partial.turn_key !== finalEvent.turn_key ||
+    partialTokens.length === 0 ||
+    finalTokens.length === 0 ||
+    finalEvent.elapsed_ms < partial.elapsed_ms ||
+    finalEvent.elapsed_ms - partial.elapsed_ms > MAX_PARTIAL_FINAL_HANDOFF_MS
+  ) {
+    return false;
+  }
+  let prefix = 0;
+  while (partialTokens[prefix] && partialTokens[prefix] === finalTokens[prefix]) prefix++;
+  const remaining = new Map<string, number>();
+  for (const token of finalTokens) remaining.set(token, (remaining.get(token) ?? 0) + 1);
+  let overlap = 0;
+  for (const token of partialTokens) {
+    const count = remaining.get(token) ?? 0;
+    if (count > 0) {
+      overlap++;
+      remaining.set(token, count - 1);
+    }
+  }
+  const shorter = Math.min(partialTokens.length, finalTokens.length);
+  const needed = Math.min(shorter, 2);
+  return prefix >= needed || (overlap >= needed && overlap * 3 >= Math.max(1, shorter) * 2);
+}
+
+export function recomputeLateAttributions(rows: unknown[][]): number {
+  const previous = new Map<string, string | null>();
+  let transitions = 0;
+  for (const frame of rows) {
+    if (!Array.isArray(frame)) continue;
+    for (const raw of frame) {
+      if (!isRecord(raw) || typeof raw.id !== 'string') continue;
+      const owner =
+        typeof raw.owner_id === 'string'
+          ? raw.owner_id
+          : typeof raw.speaker_id === 'string'
+            ? raw.speaker_id
+            : null;
+      if (previous.has(raw.id)) {
+        const before = previous.get(raw.id) ?? null;
+        if (before !== owner && (before === null || owner !== null)) transitions++;
+      }
+      previous.set(raw.id, owner);
+    }
+  }
+  return transitions;
+}
+
+function stableRowMembership(capture: VerifiedMeetingEvidenceCapture): boolean {
+  const rawMembership = new Map<string, string>();
+  let observedRows = 0;
+  for (const frame of capture.rows) {
+    for (const raw of frame) {
+      if (!isRecord(raw) || typeof raw.id !== 'string' || !isBoundedString(raw.turn_key)) {
+        return false;
+      }
+      if (rawMembership.has(raw.id) && rawMembership.get(raw.id) !== raw.turn_key) return false;
+      rawMembership.set(raw.id, raw.turn_key);
+      observedRows++;
+    }
+  }
+  if (observedRows === 0) return false;
+
+  const scrubbedMembership = new Map<string, string>();
+  for (const membership of capture.manifest.row_memberships) {
+    if (scrubbedMembership.has(membership.row_token)) return false;
+    scrubbedMembership.set(membership.row_token, membership.turn_key);
+  }
+  if (scrubbedMembership.size === 0) return false;
+  const finals = capture.manifest.events.filter((event) => event.kind === 'final');
+  return (
+    finals.length > 0 &&
+    finals.every(
+      (event) =>
+        !!event.row_token &&
+        !!event.turn_key &&
+        scrubbedMembership.get(event.row_token) === event.turn_key
+    )
+  );
+}
+
+export function evidenceCapability(
+  capture: VerifiedMeetingEvidenceCapture | null,
+  lane: EvidenceLane
+): EvidenceCapability {
+  if (!capture) return { measurable: false, reason: 'verified fresh capture absent' };
+  const { manifest, rows, speakerFrames } = capture;
+  const declared = manifest.capabilities[lane];
+  if (!declared.measurable) {
+    return { measurable: false, reason: `${lane} capability is unmeasured by the producer` };
+  }
+  if (manifest.events_truncated || manifest.dropped_events > 0 || manifest.invalid_payloads > 0) {
+    return { measurable: false, reason: 'ledger is incomplete or rejected payload evidence' };
+  }
+  if (lane === 'partial_to_final_handoff') {
+    if (!barrierMeasured(manifest))
+      return { measurable: false, reason: 'event barrier unmeasured' };
+    const handoff = manifest.events.some((partial, index) =>
+      manifest.events.slice(index + 1).some((finalEvent) => correlatedHandoff(partial, finalEvent))
+    );
+    if (!handoff) return { measurable: false, reason: 'no keyed correlated handoff' };
+  } else if (lane === 'late_attribution') {
+    const transitions = recomputeLateAttributions(rows);
+    if (transitions <= 0 || transitions !== manifest.counts.late_attributions) {
+      return {
+        measurable: false,
+        reason: 'row artifacts do not prove the declared transition count',
+      };
+    }
+  } else if (lane === 'displayed_unknown_dwell') {
+    if (rows.length < 2 || rows.length !== speakerFrames.length) {
+      return { measurable: false, reason: 'row and roster frame artifacts are not aligned' };
+    }
+  } else if (
+    manifest.counts.finals <= 0 ||
+    !barrierMeasured(manifest) ||
+    !stableRowMembership(capture)
+  ) {
+    return { measurable: false, reason: 'stable keyed final/row membership is not proven' };
+  }
+  return { measurable: true, reason: 'verified capture independently proves this lane' };
+}

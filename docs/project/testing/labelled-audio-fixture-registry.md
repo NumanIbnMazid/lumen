@@ -66,6 +66,14 @@ and runs the production speaker pipeline with machine thresholds.
   `scripts/transcription-qa/build-ami-speaker-truth.mjs`, then clipped and
   shifted by `window-speaker-truth.mjs`.
 - **Window:** 720–840 seconds; four reference speakers and natural overlap.
+- **Derived live-vendor input:**
+  `${TMPDIR:-/tmp}/lumen-speaker-harness/ami-es2004a-720-840.wav`, produced by
+  the exact `ffmpeg` cut and PCM conversion in `scripts/speaker-harness.sh`.
+- **Derived PCM contract:** mono signed 16-bit little-endian PCM at 16 kHz,
+  exactly 1,920,000 samples / 120,000 ms. The WAV's decoded PCM bytes have
+  SHA-256
+  `e7bdcba69cb93fda0af8cbe38bdcb5738472efc3dd244837b5cf5e9affd881a3`.
+  Live-vendor tests must attest this contract before sending audio.
 - **Baseline/gate:** 32.78% zero-collar overlap-aware DER (maximum 38%);
   pipeline B3-F1 0.934 (minimum 0.90).
 - **Use:** zero-collar DER on natural multi-speaker conversation.

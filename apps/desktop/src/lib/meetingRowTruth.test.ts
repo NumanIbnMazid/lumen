@@ -7,6 +7,11 @@ import { buildSpeakerNameMap } from '../hooks/useSpeakers.js';
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import { EMPTY_GROUPING_CACHE, regroupIncrementally } from './incrementalGrouping.js';
 import {
+  MEETING_VENDORS,
+  evidenceCapability,
+  loadMeetingEvidenceCapture,
+} from './meetingEvidenceCapture.testSupport.js';
+import {
   isProvisionalRowSpeaker,
   speakerCaptionName,
   stableSpeakerOrder,
@@ -91,6 +96,7 @@ import { coalesceTrailingProvisionalTurn } from './transcriptTailView.js';
  * session.
  */
 const FIXTURE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '../../../../.qa-fixtures');
+const CAPTURE_DIR = resolve(FIXTURE_DIR, 'live-sequence');
 const TRUTH_PATH = resolve(FIXTURE_DIR, 'generated/ami-es2004a.word-truth.json');
 const rowsPath = (vendor: string) =>
   resolve(FIXTURE_DIR, `live-sequence/${vendor}-meeting-rows.json`);
@@ -629,7 +635,7 @@ function interjectionRecall(scored: Scored, targets: Span[]): Recall {
   return { total: targets.length, anyText, asr, row, rowUnnamed, missed, unnamed };
 }
 
-const VENDORS = ['speechmatics', 'soniox', 'elevenlabs'] as const;
+const VENDORS = MEETING_VENDORS;
 
 const TRUTH_WORDS = windowedTruthWords();
 const TRUTH_TURNS = truthTurns(TRUTH_WORDS);
@@ -677,13 +683,30 @@ if (MISSING.length > 0) {
 }
 
 /** Which vendors could be scored at all, for the suite-level guard at the end. */
-const capability = new Map<string, number>();
+const legacyCapability = new Map<string, number>();
+const freshD4Capability = new Map<string, number>();
 
 for (const vendor of VENDORS) {
-  const frames = loadFrames(vendor);
-  const roster = loadSpeakers(vendor);
+  const freshResult = loadMeetingEvidenceCapture<CapturedRow, Speaker>(CAPTURE_DIR, vendor);
+  const fresh = freshResult.status === 'verified' ? freshResult.capture : null;
+  const frames = fresh?.rows ?? loadFrames(vendor);
+  const roster = fresh?.speakers ?? loadSpeakers(vendor);
   const ready = !!frames && !!roster && TRUTH_WORDS.length > 0;
-  if (ready) capability.set(vendor, (frames as CapturedRow[][]).length);
+  const stableMembership = evidenceCapability(fresh, 'stable_turn_membership');
+  let freshD4Recall: Recall | null = null;
+  if (ready) legacyCapability.set(vendor, (frames as CapturedRow[][]).length);
+  if (fresh && TRUTH_WORDS.length > 0 && stableMembership.measurable) {
+    freshD4Recall = interjectionRecall(
+      score(fresh.rows, fresh.speakers, TRUTH_WORDS),
+      INTERJECTIONS
+    );
+    if (freshD4Recall.asr > 0) freshD4Capability.set(vendor, freshD4Recall.asr);
+  }
+  if (!fresh) {
+    console.warn(
+      `[${vendor}] FRESH D3/D4 UNMEASURED: ${freshResult.status === 'unmeasured' ? freshResult.reason : 'capture unavailable'}. Legacy fixed-name rows remain diagnostic-only and cannot pass fresh truth acceptance.`
+    );
+  }
   if (!ready) {
     console.warn(
       [
@@ -694,7 +717,8 @@ for (const vendor of VENDORS) {
     );
   }
 
-  describe.skipIf(!ready)(`${vendor}, a rendered row scored against the AMI words layer`, () => {
+  const captureKind = fresh ? 'fresh verified' : 'LEGACY DIAGNOSTIC';
+  describe.skipIf(!ready)(`${vendor}, ${captureKind}, AMI row truth`, () => {
     // Scored once. Replaying 501 frames and counting truth words per final is the
     // expensive part, and all three assertions ask about the same rendering.
     let scored: Scored;
@@ -896,6 +920,31 @@ for (const vendor of VENDORS) {
       ).toEqual([]);
     }, 180_000);
   });
+
+  describe.skipIf(!fresh || TRUTH_WORDS.length === 0)(
+    `${vendor}, fresh generation-bound D4 acceptance`,
+    () => {
+      it('owns every ASR-recalled 1-3 s interjection in its own row', (ctx) => {
+        if (!stableMembership.measurable) {
+          console.warn(
+            `[${vendor}] FRESH D4 ROW OWNERSHIP UNMEASURED: ${stableMembership.reason}. SKIPPED, not passed.`
+          );
+          ctx.skip();
+          return;
+        }
+        const recall = freshD4Recall as Recall;
+        if (recall.asr === 0) {
+          console.warn(
+            `[${vendor}] FRESH D4 ROW OWNERSHIP UNMEASURED: ASR recalled 0/${recall.total} truth interjections. SKIPPED, not passed.`
+          );
+          ctx.skip();
+          return;
+        }
+        expect(recall.missed, 'fresh ASR-recalled interjections without their own row').toEqual([]);
+        expect(recall.unnamed, 'fresh interjection rows without an owner').toEqual([]);
+      });
+    }
+  );
 }
 
 /**
@@ -914,7 +963,7 @@ for (const vendor of VENDORS) {
  * nobody has to fix an unfixable failure.
  */
 it('the local QA fixtures can express D3 and D4 at all', (ctx) => {
-  if (TRUTH_WORDS.length === 0 || capability.size === 0) {
+  if (TRUTH_WORDS.length === 0 || legacyCapability.size === 0) {
     console.warn(
       [
         'D3/D4 NOT MEASURED on any vendor: no scoreable input is present here, so this suite',
@@ -937,5 +986,16 @@ it('the local QA fixtures can express D3 and D4 at all', (ctx) => {
     `[truth] windowed words=${TRUTH_WORDS.length} turns=${TRUTH_TURNS.length} ` +
       `interjections 1-3s=${INTERJECTIONS.length} 0.3-3.0s=${SHORT_TURNS.length} (${named})`
   );
-  console.info(`[truth] scoreable captures: ${[...capability.keys()].join(', ')}`);
+  console.info(`[truth] scoreable legacy diagnostics: ${[...legacyCapability.keys()].join(', ')}`);
+});
+
+it('at least one generation-bound capture can enter fresh D3/D4 acceptance', (ctx) => {
+  if (TRUTH_WORDS.length === 0 || freshD4Capability.size === 0) {
+    console.warn(
+      'FRESH D3/D4 UNMEASURED on every vendor: no verified capture has measurable stable membership plus a nonzero ASR-recalled 1-3 s denominator. SKIPPED, not passed.'
+    );
+    ctx.skip();
+    return;
+  }
+  expect([...freshD4Capability.values()].every((asrDenominator) => asrDenominator > 0)).toBe(true);
 });
