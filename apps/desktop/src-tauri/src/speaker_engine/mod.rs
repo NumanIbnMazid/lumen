@@ -1010,25 +1010,60 @@ impl SpeakerEngine {
         c.embedding.as_ref().map(|e| (e.clone(), c.embedding_count))
     }
 
-    /// Acoustic voice-library match for a cluster (D-SPK-2 decision point).
-    /// `candidates` are `(profile_id, stored_embedding)` pairs the caller
-    /// loaded from the voice library. Precision-first: the best candidate
-    /// must clear [`gates::MIN_ACOUSTIC_COSINE_FOR_MATCH`], beat the
-    /// runner-up by [`gates::MIN_ACOUSTIC_RUNNER_UP_MARGIN`], and not sit in
-    /// negative-example territory for that profile — otherwise `Unknown`.
+    /// Acoustic voice-library match over an explicit candidate slice. Kept for
+    /// offline evaluation lanes that compare controlled subsets; production
+    /// recognition uses [`Self::seeded_acoustic_library_match`] so it can scan
+    /// the engine-owned library without materialising this slice.
+    #[cfg(test)]
     pub fn acoustic_library_match(
         &self,
         cluster_id: &str,
         candidates: &[(String, Vec<f32>)],
     ) -> LibraryMatchVerdict {
         let st = self.read();
+        self.acoustic_library_match_iter(
+            &st,
+            cluster_id,
+            candidates
+                .iter()
+                .map(|(profile_id, embedding)| (profile_id.as_str(), embedding.as_slice())),
+            candidates.len(),
+        )
+    }
+
+    /// Production D-SPK-2 decision point. Scans the seeded voice library in
+    /// place under the engine read lock; only a successful winning profile id
+    /// is copied into the verdict, rather than cloning every profile embedding
+    /// on every recognition attempt.
+    fn seeded_acoustic_library_match(&self, cluster_id: &str) -> LibraryMatchVerdict {
+        let st = self.read();
+        self.acoustic_library_match_iter(
+            &st,
+            cluster_id,
+            st.profile_embeddings
+                .iter()
+                .map(|(profile_id, embedding)| (profile_id.as_str(), embedding.as_slice())),
+            st.profile_embeddings.len(),
+        )
+    }
+
+    /// Shared exact scan for both production's borrowed library and controlled
+    /// offline candidate subsets. The scan order and strict `>` comparisons
+    /// intentionally preserve the original best/runner-up/tie semantics.
+    fn acoustic_library_match_iter<'a>(
+        &self,
+        st: &EngineState,
+        cluster_id: &str,
+        candidates: impl Iterator<Item = (&'a str, &'a [f32])>,
+        candidate_count: usize,
+    ) -> LibraryMatchVerdict {
         let Some(c) = st.clusters.get(cluster_id) else {
             return LibraryMatchVerdict::NoEvidence;
         };
         let Some(centroid) = c.embedding.as_deref() else {
             return LibraryMatchVerdict::NoEvidence;
         };
-        if candidates.is_empty() {
+        if candidate_count == 0 {
             return LibraryMatchVerdict::NoEvidence;
         }
         // A cluster below authority (1 turn) may still be NAMED immediately when
@@ -1051,14 +1086,14 @@ impl SpeakerEngine {
             match best {
                 Some((b, _)) if cos > b => {
                     second = b;
-                    best = Some((cos, profile_id.as_str()));
+                    best = Some((cos, profile_id));
                 }
                 Some(_) => {
                     if cos > second {
                         second = cos;
                     }
                 }
-                None => best = Some((cos, profile_id.as_str())),
+                None => best = Some((cos, profile_id)),
             }
         }
         let Some((best_cos, best_profile)) = best else {
@@ -1069,10 +1104,6 @@ impl SpeakerEngine {
         // voice is NOT that profile" blocks a repeat of the same mistake.
         if let Some(negatives) = st.profile_negatives.get(best_profile) {
             if gates::negative_evidence_blocks_match(centroid, negatives, self.match_threshold) {
-                log::info!(
-                    "[speaker-engine] acoustic library match for cluster {cluster_id} \
-                     blocked by negative evidence on profile {best_profile} — staying unknown",
-                );
                 return LibraryMatchVerdict::Unknown;
             }
         }
@@ -1087,25 +1118,11 @@ impl SpeakerEngine {
                 profile_id: best_profile.to_string(),
                 cosine: best_cos,
             },
-            // Log WHY a cluster with a real centroid stayed unnamed. This is the
-            // answer to "the local engine embeds but never names" (the Soniox /
-            // no-wire-echo path): a best cosine just under `match_threshold`
-            // means the enrolled voice IS this speaker but enrollment and live
-            // centroids are slightly misaligned (tune the floor / enrollment);
-            // a far-lower best cosine means the enrolled voices simply are not
-            // the people in this meeting and "Speaker N" is correct.
-            gates::AcousticVerdict::Unknown => {
-                log::info!(
-                    "[speaker-engine] cluster {cluster_id} unnamed: best cosine {best_cos:.3} \
-                     vs '{best_profile}' (runner-up {second:.3}, floor {effective_floor:.2}{}, \
-                     margin {:.2}, {} candidate voices, {} obs) — no confident library match",
-                    if single_obs { " single-obs" } else { "" },
-                    gates::MIN_ACOUSTIC_RUNNER_UP_MARGIN,
-                    candidates.len(),
-                    c.embedding_count,
-                );
-                LibraryMatchVerdict::Unknown
-            }
+            // Routine Unknown decisions can repeat after every eligible turn.
+            // Keep this path silent: cluster and profile ids are linkable
+            // meeting/participant identifiers, while even identifier-free
+            // per-attempt diagnostics would be unbounded log amplification.
+            gates::AcousticVerdict::Unknown => LibraryMatchVerdict::Unknown,
         }
     }
 
@@ -1131,16 +1148,6 @@ impl SpeakerEngine {
             l2_normalize(&mut emb);
             st.profile_embeddings.insert(profile_id, emb);
         }
-    }
-
-    /// `(profile_id, embedding)` candidate list for acoustic library
-    /// matching, from the seeded voice-library embeddings.
-    pub fn profile_embedding_candidates(&self) -> Vec<(String, Vec<f32>)> {
-        self.read()
-            .profile_embeddings
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect()
     }
 
     /// Number of enrolled voice-library profiles seeded into the engine — the
@@ -1188,8 +1195,7 @@ impl SpeakerEngine {
         {
             return None;
         }
-        let candidates = self.profile_embedding_candidates();
-        let (profile_id, cosine) = match self.acoustic_library_match(cluster_id, &candidates) {
+        let (profile_id, cosine) = match self.seeded_acoustic_library_match(cluster_id) {
             LibraryMatchVerdict::Match { profile_id, cosine } => (profile_id, cosine),
             _ => return None,
         };
