@@ -35,7 +35,8 @@ pub mod turn_audio;
 pub mod vad;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::RwLock;
+use std::ops::{Deref, DerefMut};
+use std::sync::{RwLock, RwLockWriteGuard};
 
 use crate::db::SpeakerRow;
 
@@ -233,9 +234,24 @@ pub enum RecognitionOutcome {
 }
 
 /// How many unmatched distinct voices may wait for corroboration at once.
-const MAX_PENDING_VOICES: usize = 8;
+pub(crate) const MAX_PENDING_VOICES: usize = 8;
+pub(crate) const MAX_AUTOMATIC_SESSION_CLUSTERS: usize = 240;
+pub(crate) const MAX_SESSION_CLUSTERS: usize = 256;
+pub(crate) const MAX_ALIAS_ENTRIES: usize = 512;
+pub(crate) const MAX_ROUTED_LABELS: usize = 256;
+pub(crate) const MAX_FORK_DIVERGENCE_STREAKS: usize = 256;
+pub(crate) const MAX_ENGINE_KEY_BYTES: usize = 64;
+pub(crate) const MAX_BOUNDARY_ENGINE_PROJECTION_BYTES: usize = 384 * 1024;
+
+fn bounded_engine_key(value: &str) -> bool {
+    !value.is_empty() && value.len() <= MAX_ENGINE_KEY_BYTES && value.is_ascii()
+}
 
 struct EngineState {
+    /// Non-wrapping audit epoch for every attempted write family.
+    global_write_epoch: u64,
+    /// Non-wrapping dependency epoch for acoustic assignment inputs only.
+    acoustic_assignment_epoch: u64,
     clusters: HashMap<String, Cluster>,
     alias_index: HashMap<String, String>,
     /// Labels whose alias was explicitly re-pointed (line correction or
@@ -287,6 +303,298 @@ struct EngineState {
     /// centroid toward this one session with ever-growing weight. This gates
     /// the acoustic save to once per pair per session.
     acoustic_enrolled: HashSet<(String, String)>,
+}
+
+/// Checked engine write guard. Epoch successors are reserved before mutable
+/// access and published exactly once on drop, so `u64::MAX` closes mutation
+/// without reusing an ABA token.
+struct EngineWriteGuard<'a> {
+    state: RwLockWriteGuard<'a, EngineState>,
+    next_global_epoch: u64,
+    next_assignment_epoch: Option<u64>,
+}
+
+impl Deref for EngineWriteGuard<'_> {
+    type Target = EngineState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+
+impl DerefMut for EngineWriteGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.state
+    }
+}
+
+impl Drop for EngineWriteGuard<'_> {
+    fn drop(&mut self) {
+        self.state.global_write_epoch = self.next_global_epoch;
+        if let Some(next) = self.next_assignment_epoch {
+            self.state.acoustic_assignment_epoch = next;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BoundaryPlanError {
+    OverCapacity,
+    RevisionExhausted,
+    UnsupportedEmbedding,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FixedBoundaryKey {
+    len: u8,
+    bytes: [u8; MAX_ENGINE_KEY_BYTES],
+}
+
+impl FixedBoundaryKey {
+    pub(crate) fn from_str(value: &str) -> Result<Self, BoundaryPlanError> {
+        if !bounded_engine_key(value) {
+            return Err(BoundaryPlanError::OverCapacity);
+        }
+        let mut bytes = [0; MAX_ENGINE_KEY_BYTES];
+        bytes[..value.len()].copy_from_slice(value.as_bytes());
+        Ok(Self {
+            len: value.len() as u8,
+            bytes,
+        })
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..self.len as usize]).unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct FixedBoundaryEmbedding {
+    len: u16,
+    values: [f32; 256],
+}
+
+impl FixedBoundaryEmbedding {
+    pub(crate) fn from_slice(value: &[f32]) -> Result<Self, BoundaryPlanError> {
+        if !matches!(value.len(), 192 | 256) || !is_usable_embedding(value) {
+            return Err(BoundaryPlanError::UnsupportedEmbedding);
+        }
+        let mut values = [0.0; 256];
+        values[..value.len()].copy_from_slice(value);
+        Ok(Self {
+            len: value.len() as u16,
+            values,
+        })
+    }
+
+    pub(crate) fn as_slice(&self) -> &[f32] {
+        &self.values[..self.len as usize]
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [f32] {
+        &mut self.values[..self.len as usize]
+    }
+
+    fn to_vec(self) -> Vec<f32> {
+        self.as_slice().to_vec()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct BoundaryAcousticCandidate {
+    pub(crate) id: FixedBoundaryKey,
+    pub(crate) label: FixedBoundaryKey,
+    pub(crate) centroid: FixedBoundaryEmbedding,
+    pub(crate) observations: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BoundaryEngineProjection {
+    pub(crate) assignment_epoch: u64,
+    pub(crate) next_acoustic_ordinal: u32,
+    pub(crate) candidates: Vec<BoundaryAcousticCandidate>,
+    pub(crate) cluster_count: usize,
+    pub(crate) alias_count: usize,
+    pub(crate) lock_visits: usize,
+    pub(crate) bytes: usize,
+    pending_voices: Vec<FixedBoundaryEmbedding>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BoundaryEmbeddingInput {
+    pub(crate) embedding: FixedBoundaryEmbedding,
+    pub(crate) padded: bool,
+}
+
+#[derive(Debug)]
+enum BoundaryEngineOperation {
+    ReplaceEmbedding {
+        id: String,
+        embedding: Vec<f32>,
+        observations: u32,
+        updated_at: i64,
+    },
+    Insert {
+        id: String,
+        cluster: Cluster,
+        alias_label: String,
+        alias_target: String,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) struct BoundaryEnginePlan {
+    expected_assignment_epoch: u64,
+    expected_next_acoustic_ordinal: u32,
+    planned_next_acoustic_ordinal: u32,
+    expected_cluster_count: usize,
+    expected_alias_count: usize,
+    operations: [Option<BoundaryEngineOperation>; 2],
+    result_cluster_ids: [Option<FixedBoundaryKey>; 2],
+    pending_voices: Vec<Vec<f32>>,
+    pub(crate) primitive_visits: usize,
+    pub(crate) owned_bytes: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BoundaryCommitError {
+    Stale,
+    Exhausted,
+    Capacity,
+}
+
+pub(crate) struct SealedBoundaryEngineCommit<'a> {
+    state: RwLockWriteGuard<'a, EngineState>,
+    plan: BoundaryEnginePlan,
+    next_global_epoch: u64,
+    next_assignment_epoch: u64,
+    applied: bool,
+}
+
+pub(crate) struct BoundaryEngineGarbage {
+    displaced_pending_voices: Option<Vec<Vec<f32>>>,
+}
+
+impl BoundaryEngineGarbage {
+    fn empty() -> Self {
+        Self {
+            displaced_pending_voices: None,
+        }
+    }
+}
+
+pub(crate) struct BoundaryEngineCommitOutput {
+    pub(crate) _result_cluster_ids: [Option<FixedBoundaryKey>; 2],
+    pub(crate) operation_count: usize,
+    pub(crate) _garbage: BoundaryEngineGarbage,
+    #[cfg(test)]
+    pub(crate) allocation_marks: [usize; 6],
+}
+
+impl BoundaryEnginePlan {
+    pub(crate) fn result_cluster_ids(&self) -> [Option<FixedBoundaryKey>; 2] {
+        self.result_cluster_ids
+    }
+}
+
+impl SealedBoundaryEngineCommit<'_> {
+    pub(crate) fn expected_assignment_epoch(&self) -> u64 {
+        self.plan.expected_assignment_epoch
+    }
+
+    /// Infallible after the coordinator validated every engine/buffer
+    /// precondition. All displaced heap owners move into fixed garbage slots
+    /// and are dropped by the caller after releasing every commit lock/gate.
+    pub(crate) fn apply_prevalidated(&mut self) -> BoundaryEngineCommitOutput {
+        debug_assert!(!self.applied);
+        #[cfg(test)]
+        let mut allocation_marks = [0usize; 6];
+        #[cfg(test)]
+        {
+            allocation_marks[0] =
+                crate::live_transcript_buffer::boundary_commit_allocations::count();
+        }
+        let mut garbage = BoundaryEngineGarbage::empty();
+        let mut operation_count = 0usize;
+        #[allow(clippy::unused_enumerate_index)]
+        for (_index, operation) in self.plan.operations.iter_mut().enumerate() {
+            let Some(operation) = operation.take() else {
+                continue;
+            };
+            operation_count += 1;
+            match operation {
+                BoundaryEngineOperation::ReplaceEmbedding {
+                    id,
+                    embedding,
+                    observations,
+                    updated_at,
+                } => {
+                    let cluster = self
+                        .state
+                        .clusters
+                        .get_mut(&id)
+                        .expect("sealed replacement cluster prevalidated");
+                    cluster.embedding = Some(embedding);
+                    cluster.embedding_count = observations;
+                    cluster.updated_at = Some(updated_at);
+                }
+                BoundaryEngineOperation::Insert {
+                    id,
+                    cluster,
+                    alias_label,
+                    alias_target,
+                } => {
+                    debug_assert!(self.state.clusters.insert(id, cluster).is_none());
+                    debug_assert!(self
+                        .state
+                        .alias_index
+                        .insert(alias_label, alias_target)
+                        .is_none());
+                }
+            }
+            #[cfg(test)]
+            {
+                allocation_marks[_index + 1] =
+                    crate::live_transcript_buffer::boundary_commit_allocations::count();
+            }
+        }
+        std::mem::swap(
+            &mut self.state.pending_voices,
+            &mut self.plan.pending_voices,
+        );
+        garbage.displaced_pending_voices = Some(std::mem::take(&mut self.plan.pending_voices));
+        #[cfg(test)]
+        {
+            allocation_marks[3] =
+                crate::live_transcript_buffer::boundary_commit_allocations::count();
+        }
+        self.state.next_acoustic_ordinal = self.plan.planned_next_acoustic_ordinal;
+        self.applied = true;
+        let result_cluster_ids = std::mem::take(&mut self.plan.result_cluster_ids);
+        #[cfg(test)]
+        {
+            allocation_marks[4] =
+                crate::live_transcript_buffer::boundary_commit_allocations::count();
+            allocation_marks[5] = operation_count;
+        }
+        BoundaryEngineCommitOutput {
+            _result_cluster_ids: result_cluster_ids,
+            operation_count,
+            _garbage: garbage,
+            #[cfg(test)]
+            allocation_marks,
+        }
+    }
+}
+
+impl Drop for SealedBoundaryEngineCommit<'_> {
+    fn drop(&mut self) {
+        if self.applied {
+            self.state.global_write_epoch = self.next_global_epoch;
+            self.state.acoustic_assignment_epoch = self.next_assignment_epoch;
+        }
+    }
 }
 
 /// Cap on stored negative examples per profile — oldest are dropped. Keeps
@@ -403,13 +711,15 @@ impl SpeakerEngine {
             meeting_id,
             match_threshold: match_threshold.clamp(0.35, 0.90),
             state: RwLock::new(EngineState {
-                clusters: HashMap::new(),
-                alias_index: HashMap::new(),
-                routed_labels: HashSet::new(),
+                global_write_epoch: 0,
+                acoustic_assignment_epoch: 0,
+                clusters: HashMap::with_capacity(MAX_SESSION_CLUSTERS),
+                alias_index: HashMap::with_capacity(MAX_ALIAS_ENTRIES),
+                routed_labels: HashSet::with_capacity(MAX_ROUTED_LABELS),
                 correction_detached: HashSet::new(),
                 active_partial: None,
-                fork_divergence_streak: HashMap::new(),
-                pending_voices: Vec::new(),
+                fork_divergence_streak: HashMap::with_capacity(MAX_FORK_DIVERGENCE_STREAKS),
+                pending_voices: Vec::with_capacity(MAX_PENDING_VOICES),
                 next_wire_ordinal: 0,
                 next_acoustic_ordinal: 0,
                 profile_embeddings: HashMap::new(),
@@ -425,8 +735,404 @@ impl SpeakerEngine {
         self.state.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn write(&self) -> std::sync::RwLockWriteGuard<'_, EngineState> {
+    /// The sole raw write-lock constructor. No other production or test path
+    /// may call `state.write()` directly.
+    fn state_write_lock(&self) -> RwLockWriteGuard<'_, EngineState> {
         self.state.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write_checked(&self, assignment: bool) -> Option<EngineWriteGuard<'_>> {
+        let state = self.state_write_lock();
+        if state.clusters.len() > MAX_SESSION_CLUSTERS {
+            return None;
+        }
+        let next_global_epoch = state.global_write_epoch.checked_add(1)?;
+        let next_assignment_epoch = if assignment {
+            Some(state.acoustic_assignment_epoch.checked_add(1)?)
+        } else {
+            None
+        };
+        Some(EngineWriteGuard {
+            state,
+            next_global_epoch,
+            next_assignment_epoch,
+        })
+    }
+
+    fn write_assignment(&self) -> Option<EngineWriteGuard<'_>> {
+        self.write_checked(true)
+    }
+
+    fn write_metadata(&self) -> Option<EngineWriteGuard<'_>> {
+        self.write_checked(false)
+    }
+
+    /// Legacy databases may contain sessions produced before the hard cluster
+    /// cap existed. Once observed, ordinary live identity work must quarantine
+    /// that state before any scan, allocation, or mutation; boundary planning
+    /// is not a special case.
+    fn legacy_cluster_state_over_capacity(&self) -> bool {
+        self.read().clusters.len() > MAX_SESSION_CLUSTERS
+    }
+
+    pub(crate) fn snapshot_local_boundary_candidates(
+        &self,
+    ) -> Result<BoundaryEngineProjection, BoundaryPlanError> {
+        let mut candidates = Vec::with_capacity(MAX_SESSION_CLUSTERS);
+        let mut pending_voices = Vec::with_capacity(MAX_PENDING_VOICES);
+        let state = self.read();
+        #[cfg(test)]
+        let lock_allocations_before =
+            crate::live_transcript_buffer::boundary_commit_allocations::counts();
+        if state.clusters.len() > MAX_SESSION_CLUSTERS
+            || state.alias_index.len() > MAX_ALIAS_ENTRIES
+            || state.routed_labels.len() > MAX_ROUTED_LABELS
+            || state.fork_divergence_streak.len() > MAX_FORK_DIVERGENCE_STREAKS
+            || state.pending_voices.len() > MAX_PENDING_VOICES
+        {
+            return Err(BoundaryPlanError::OverCapacity);
+        }
+        let mut bytes = 0usize;
+        let mut lock_visits = 0usize;
+        for cluster in state.clusters.values() {
+            lock_visits += 1;
+            if !bounded_engine_key(&cluster.id) || !bounded_engine_key(&cluster.label) {
+                return Err(BoundaryPlanError::OverCapacity);
+            }
+            let Some(centroid) = cluster.embedding.as_ref() else {
+                continue;
+            };
+            if !matches!(centroid.len(), 192 | 256) || !is_usable_embedding(centroid) {
+                return Err(BoundaryPlanError::UnsupportedEmbedding);
+            }
+            bytes = bytes
+                .checked_add(cluster.id.len())
+                .and_then(|value| value.checked_add(cluster.label.len()))
+                .and_then(|value| value.checked_add(centroid.len() * size_of::<f32>()))
+                .ok_or(BoundaryPlanError::OverCapacity)?;
+            if bytes > MAX_BOUNDARY_ENGINE_PROJECTION_BYTES {
+                return Err(BoundaryPlanError::OverCapacity);
+            }
+            candidates.push(BoundaryAcousticCandidate {
+                id: FixedBoundaryKey::from_str(&cluster.id)?,
+                label: FixedBoundaryKey::from_str(&cluster.label)?,
+                centroid: FixedBoundaryEmbedding::from_slice(centroid)?,
+                observations: cluster.embedding_count,
+            });
+        }
+        for embedding in &state.pending_voices {
+            let fixed = FixedBoundaryEmbedding::from_slice(embedding)?;
+            bytes = bytes
+                .checked_add(size_of_val(fixed.as_slice()))
+                .filter(|value| *value <= MAX_BOUNDARY_ENGINE_PROJECTION_BYTES)
+                .ok_or(BoundaryPlanError::OverCapacity)?;
+            pending_voices.push(fixed);
+        }
+        #[cfg(test)]
+        crate::live_transcript_buffer::boundary_planner_test_metrics::record_engine_lock(
+            lock_allocations_before,
+        );
+        Ok(BoundaryEngineProjection {
+            assignment_epoch: state.acoustic_assignment_epoch,
+            next_acoustic_ordinal: state.next_acoustic_ordinal,
+            candidates,
+            cluster_count: state.clusters.len(),
+            alias_count: state.alias_index.len(),
+            lock_visits,
+            bytes,
+            pending_voices,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn plan_local_boundary_assignments(
+        &self,
+        inputs: [Option<BoundaryEmbeddingInput>; 2],
+        cancelled: &dyn crate::live_transcript_buffer::BoundaryCancellation,
+    ) -> Result<BoundaryEnginePlan, BoundaryPlanError> {
+        if inputs.iter().all(Option::is_none) {
+            return Err(BoundaryPlanError::UnsupportedEmbedding);
+        }
+        let projection = self.snapshot_local_boundary_candidates()?;
+        Self::plan_local_boundary_assignments_from_projection(
+            projection,
+            self.match_threshold,
+            inputs,
+            cancelled,
+        )
+    }
+
+    pub(crate) fn boundary_match_threshold(&self) -> f32 {
+        self.match_threshold
+    }
+
+    pub(crate) fn plan_local_boundary_assignments_from_projection(
+        projection: BoundaryEngineProjection,
+        match_threshold: f32,
+        inputs: [Option<BoundaryEmbeddingInput>; 2],
+        cancelled: &dyn crate::live_transcript_buffer::BoundaryCancellation,
+    ) -> Result<BoundaryEnginePlan, BoundaryPlanError> {
+        if inputs.iter().all(Option::is_none) {
+            return Err(BoundaryPlanError::UnsupportedEmbedding);
+        }
+        if cancelled.cancelled() {
+            return Err(BoundaryPlanError::Cancelled);
+        }
+        let mut simulated = projection.candidates;
+        let mut pending_voices = projection.pending_voices;
+        let mut replacements: [Option<(FixedBoundaryKey, FixedBoundaryEmbedding, u32)>; 2] =
+            std::array::from_fn(|_| None);
+        let mut inserts: [Option<Cluster>; 2] = std::array::from_fn(|_| None);
+        let mut insert_count = 0usize;
+        let mut result_cluster_ids: [Option<FixedBoundaryKey>; 2] = std::array::from_fn(|_| None);
+        let mut next_acoustic_ordinal = projection.next_acoustic_ordinal;
+        let mut primitive_visits = projection.lock_visits;
+
+        for (input_index, mut input) in inputs.into_iter().enumerate() {
+            let Some(mut input) = input.take() else {
+                continue;
+            };
+            if !matches!(input.embedding.as_slice().len(), 192 | 256)
+                || !is_usable_embedding(input.embedding.as_slice())
+            {
+                return Err(BoundaryPlanError::UnsupportedEmbedding);
+            }
+            l2_normalize(input.embedding.as_mut_slice());
+            let mut best: Option<(f32, usize)> = None;
+            for (candidate_index, candidate) in simulated.iter().enumerate() {
+                primitive_visits = primitive_visits
+                    .checked_add(1)
+                    .ok_or(BoundaryPlanError::OverCapacity)?;
+                if primitive_visits > 800_000 {
+                    return Err(BoundaryPlanError::OverCapacity);
+                }
+                if primitive_visits % 64 == 0 && cancelled.cancelled() {
+                    return Err(BoundaryPlanError::Cancelled);
+                }
+                if candidate.centroid.as_slice().len() != input.embedding.as_slice().len() {
+                    continue;
+                }
+                let cosine = gates::cosine_similarity(
+                    candidate.centroid.as_slice(),
+                    input.embedding.as_slice(),
+                );
+                if best.as_ref().is_none_or(|(score, _)| cosine > *score) {
+                    best = Some((cosine, candidate_index));
+                }
+            }
+            if let Some((cosine, candidate_index)) = best {
+                if cosine >= match_threshold {
+                    let candidate = &mut simulated[candidate_index];
+                    result_cluster_ids[input_index] = Some(candidate.id);
+                    if !input.padded {
+                        let count = candidate.observations;
+                        let centroid_len = candidate.centroid.len as usize;
+                        count_weighted_fold(
+                            &mut candidate.centroid.values[..centroid_len],
+                            count,
+                            input.embedding.as_slice(),
+                            1,
+                        );
+                        candidate.observations = count
+                            .checked_add(1)
+                            .ok_or(BoundaryPlanError::RevisionExhausted)?;
+                        if let Some(existing) = replacements
+                            .iter_mut()
+                            .flatten()
+                            .find(|(id, _, _)| id == &candidate.id)
+                        {
+                            existing.1 = candidate.centroid;
+                            existing.2 = candidate.observations;
+                        } else {
+                            let Some(slot) = replacements.iter_mut().find(|slot| slot.is_none())
+                            else {
+                                return Err(BoundaryPlanError::OverCapacity);
+                            };
+                            *slot =
+                                Some((candidate.id, candidate.centroid, candidate.observations));
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            if input.padded {
+                let corroborated = pending_voices.iter().position(|pending| {
+                    pending.as_slice().len() == input.embedding.as_slice().len()
+                        && (gates::MIN_ACOUSTIC_COSINE_FOR_MATCH
+                            ..gates::MAX_ACOUSTIC_COSINE_FOR_CORROBORATION)
+                            .contains(&gates::cosine_similarity(
+                                pending.as_slice(),
+                                input.embedding.as_slice(),
+                            ))
+                });
+                if let Some(index) = corroborated {
+                    pending_voices.remove(index);
+                } else {
+                    if pending_voices.len() >= MAX_PENDING_VOICES {
+                        pending_voices.remove(0);
+                    }
+                    pending_voices.push(input.embedding);
+                    continue;
+                }
+            }
+
+            if projection.cluster_count + insert_count >= MAX_AUTOMATIC_SESSION_CLUSTERS {
+                continue;
+            }
+            next_acoustic_ordinal = next_acoustic_ordinal
+                .checked_add(1)
+                .ok_or(BoundaryPlanError::RevisionExhausted)?;
+            let label = format!("A{next_acoustic_ordinal}");
+            if !bounded_engine_key(&label) {
+                return Err(BoundaryPlanError::OverCapacity);
+            }
+            let id = new_cluster_id();
+            let cluster = Cluster {
+                id: id.clone(),
+                label: label.clone(),
+                identity: Identity::Anonymous,
+                prints: Vec::new(),
+                embedding: Some(input.embedding.as_slice().to_vec()),
+                embedding_count: 1,
+                created_at: now_ms(),
+                updated_at: None,
+            };
+            simulated.push(BoundaryAcousticCandidate {
+                id: FixedBoundaryKey::from_str(&id)?,
+                label: FixedBoundaryKey::from_str(&label)?,
+                centroid: input.embedding,
+                observations: 1,
+            });
+            result_cluster_ids[input_index] = Some(FixedBoundaryKey::from_str(&id)?);
+            inserts[insert_count] = Some(cluster);
+            insert_count += 1;
+        }
+
+        if cancelled.cancelled() {
+            return Err(BoundaryPlanError::Cancelled);
+        }
+        let mut operations: [Option<BoundaryEngineOperation>; 2] = std::array::from_fn(|_| None);
+        let mut operation_index = 0usize;
+        for (id, centroid, observations) in replacements.into_iter().flatten() {
+            operations[operation_index] = Some(BoundaryEngineOperation::ReplaceEmbedding {
+                id: id.as_str().to_string(),
+                embedding: centroid.to_vec(),
+                observations,
+                updated_at: now_ms(),
+            });
+            operation_index += 1;
+        }
+        for cluster in inserts.into_iter().flatten() {
+            if operation_index >= operations.len() {
+                return Err(BoundaryPlanError::OverCapacity);
+            }
+            let id = cluster.id.clone();
+            operations[operation_index] = Some(BoundaryEngineOperation::Insert {
+                id: id.clone(),
+                alias_label: cluster.label.clone(),
+                alias_target: id,
+                cluster,
+            });
+            operation_index += 1;
+        }
+        let owned_bytes = projection
+            .bytes
+            .saturating_add(
+                simulated
+                    .iter()
+                    .map(|candidate| {
+                        candidate.id.as_str().len()
+                            + candidate.label.as_str().len()
+                            + size_of_val(candidate.centroid.as_slice())
+                    })
+                    .sum::<usize>(),
+            )
+            .saturating_add(
+                pending_voices
+                    .iter()
+                    .map(|embedding| size_of_val(embedding.as_slice()))
+                    .sum::<usize>(),
+            );
+        if owned_bytes > 8 * 1024 * 1024 {
+            return Err(BoundaryPlanError::OverCapacity);
+        }
+        Ok(BoundaryEnginePlan {
+            expected_assignment_epoch: projection.assignment_epoch,
+            expected_next_acoustic_ordinal: projection.next_acoustic_ordinal,
+            planned_next_acoustic_ordinal: next_acoustic_ordinal,
+            expected_cluster_count: projection.cluster_count,
+            expected_alias_count: projection.alias_count,
+            operations,
+            result_cluster_ids,
+            pending_voices: pending_voices
+                .into_iter()
+                .map(FixedBoundaryEmbedding::to_vec)
+                .collect(),
+            primitive_visits,
+            owned_bytes,
+        })
+    }
+
+    /// Acquire the engine stage of the sealed boundary transaction. The caller
+    /// must then acquire segments and timeline in the documented coordinator
+    /// order before invoking `apply_prevalidated`.
+    pub(crate) fn prepare_local_boundary_commit(
+        &self,
+        plan: BoundaryEnginePlan,
+    ) -> Result<SealedBoundaryEngineCommit<'_>, BoundaryCommitError> {
+        let state = self.state_write_lock();
+        let next_global_epoch = state
+            .global_write_epoch
+            .checked_add(1)
+            .ok_or(BoundaryCommitError::Exhausted)?;
+        let next_assignment_epoch = state
+            .acoustic_assignment_epoch
+            .checked_add(1)
+            .ok_or(BoundaryCommitError::Exhausted)?;
+        if state.acoustic_assignment_epoch != plan.expected_assignment_epoch
+            || state.next_acoustic_ordinal != plan.expected_next_acoustic_ordinal
+            || state.clusters.len() != plan.expected_cluster_count
+            || state.alias_index.len() != plan.expected_alias_count
+        {
+            return Err(BoundaryCommitError::Stale);
+        }
+        let inserts = plan
+            .operations
+            .iter()
+            .filter(|operation| matches!(operation, Some(BoundaryEngineOperation::Insert { .. })))
+            .count();
+        if state.clusters.len().saturating_add(inserts) > MAX_AUTOMATIC_SESSION_CLUSTERS
+            || state.alias_index.len().saturating_add(inserts) > MAX_ALIAS_ENTRIES
+            || state.clusters.capacity() < state.clusters.len().saturating_add(inserts)
+            || state.alias_index.capacity() < state.alias_index.len().saturating_add(inserts)
+        {
+            return Err(BoundaryCommitError::Capacity);
+        }
+        for operation in plan.operations.iter().flatten() {
+            match operation {
+                BoundaryEngineOperation::ReplaceEmbedding { id, .. }
+                    if !state.clusters.contains_key(id) =>
+                {
+                    return Err(BoundaryCommitError::Stale);
+                }
+                BoundaryEngineOperation::Insert {
+                    id, alias_label, ..
+                } if state.clusters.contains_key(id)
+                    || state.alias_index.contains_key(alias_label) =>
+                {
+                    return Err(BoundaryCommitError::Stale);
+                }
+                _ => {}
+            }
+        }
+        Ok(SealedBoundaryEngineCommit {
+            state,
+            plan,
+            next_global_epoch,
+            next_assignment_epoch,
+            applied: false,
+        })
     }
 
     // ------------------------------------------------------------------
@@ -439,7 +1145,7 @@ impl SpeakerEngine {
     /// `L{n}` cluster (never stealing a native `S{n}` slot).
     pub fn resolve_label(&self, raw_label: &str) -> Option<Resolved> {
         let label = raw_label.trim();
-        if label.is_empty() {
+        if !bounded_engine_key(label) {
             return None;
         }
         if let Some(id) = self.read().alias_index.get(label) {
@@ -448,7 +1154,10 @@ impl SpeakerEngine {
                 created: false,
             });
         }
-        let mut st = self.write();
+        if self.legacy_cluster_state_over_capacity() {
+            return None;
+        }
+        let mut st = self.write_assignment()?;
         // Re-check under the write lock (another thread may have raced).
         if let Some(id) = st.alias_index.get(label) {
             return Some(Resolved {
@@ -465,22 +1174,28 @@ impl SpeakerEngine {
                 .find(|c| c.identity.profile_id() == Some(profile_id))
                 .map(|c| c.id.clone())
             {
+                if !Self::can_insert_alias(&st, label) {
+                    return None;
+                }
                 st.alias_index.insert(label.to_string(), existing.clone());
                 return Some(Resolved {
                     cluster_id: existing,
                     created: false,
                 });
             }
-            st.next_wire_ordinal += 1;
+            if st.alias_index.len() > MAX_ALIAS_ENTRIES.saturating_sub(2) {
+                return None;
+            }
+            st.next_wire_ordinal = st.next_wire_ordinal.checked_add(1)?;
             let internal = format!("L{}", st.next_wire_ordinal);
-            let id = Self::insert_cluster(&mut st, &internal, Identity::Anonymous);
+            let id = Self::insert_automatic_cluster(&mut st, &internal, Identity::Anonymous)?;
             st.alias_index.insert(label.to_string(), id.clone());
             return Some(Resolved {
                 cluster_id: id,
                 created: true,
             });
         }
-        let id = Self::insert_cluster(&mut st, label, Identity::Anonymous);
+        let id = Self::insert_automatic_cluster(&mut st, label, Identity::Anonymous)?;
         Some(Resolved {
             cluster_id: id,
             created: true,
@@ -496,7 +1211,49 @@ impl SpeakerEngine {
         self.read().alias_index.get(label).cloned()
     }
 
-    fn insert_cluster(st: &mut EngineState, label: &str, identity: Identity) -> String {
+    fn can_insert_alias(st: &EngineState, label: &str) -> bool {
+        bounded_engine_key(label)
+            && (st.alias_index.contains_key(label) || st.alias_index.len() < MAX_ALIAS_ENTRIES)
+    }
+
+    fn advance_fork_streak(st: &mut EngineState, label: &str) -> Option<u32> {
+        if !bounded_engine_key(label)
+            || (!st.fork_divergence_streak.contains_key(label)
+                && st.fork_divergence_streak.len() >= MAX_FORK_DIVERGENCE_STREAKS)
+        {
+            return None;
+        }
+        let streak = st
+            .fork_divergence_streak
+            .entry(label.to_string())
+            .or_insert(0);
+        *streak = streak.checked_add(1)?;
+        Some(*streak)
+    }
+
+    #[cfg(test)]
+    fn remember_pending_voice(pending_voices: &mut Vec<Vec<f32>>, embedding: Vec<f32>) -> bool {
+        if !matches!(embedding.len(), 192 | 256) || !is_usable_embedding(&embedding) {
+            return false;
+        }
+        if pending_voices.len() >= MAX_PENDING_VOICES {
+            pending_voices.remove(0);
+        }
+        pending_voices.push(embedding);
+        true
+    }
+
+    fn insert_automatic_cluster(
+        st: &mut EngineState,
+        label: &str,
+        identity: Identity,
+    ) -> Option<String> {
+        if st.clusters.len() >= MAX_AUTOMATIC_SESSION_CLUSTERS
+            || st.clusters.len() > MAX_SESSION_CLUSTERS
+            || !Self::can_insert_alias(st, label)
+        {
+            return None;
+        }
         let id = new_cluster_id();
         st.clusters.insert(
             id.clone(),
@@ -512,13 +1269,13 @@ impl SpeakerEngine {
             },
         );
         st.alias_index.insert(label.to_string(), id.clone());
-        id
+        Some(id)
     }
 
     /// Next unused native-style label (`S{n}`), for fork clusters. Scans both
     /// primary labels and aliases so an allocation can never collide with a
     /// Speechmatics-issued label seen so far.
-    fn next_fork_label(st: &EngineState) -> String {
+    fn next_fork_label(st: &EngineState) -> Option<String> {
         let mut max_n: u32 = 0;
         let candidates = st
             .clusters
@@ -535,7 +1292,7 @@ impl SpeakerEngine {
                 }
             }
         }
-        format!("S{}", max_n.saturating_add(1))
+        Some(format!("S{}", max_n.checked_add(1)?))
     }
 
     // ------------------------------------------------------------------
@@ -546,15 +1303,21 @@ impl SpeakerEngine {
     /// unseen and marks it the active talker (UI evidence before the first
     /// final commits).
     pub fn observe_partial(&self, label: &str) -> Option<Resolved> {
+        if self.legacy_cluster_state_over_capacity() {
+            return None;
+        }
         let resolved = self.resolve_label(label)?;
-        self.write().active_partial = Some(resolved.cluster_id.clone());
+        self.write_metadata()?.active_partial = Some(resolved.cluster_id.clone());
         Some(resolved)
     }
 
     /// A final segment committed for `label`. Clears the active partial.
     pub fn observe_final(&self, label: &str) -> Option<Resolved> {
+        if self.legacy_cluster_state_over_capacity() {
+            return None;
+        }
         let resolved = self.resolve_label(label)?;
-        self.write().active_partial = None;
+        self.write_metadata()?.active_partial = None;
         Some(resolved)
     }
 
@@ -569,6 +1332,9 @@ impl SpeakerEngine {
     /// a different physical voice). Labels re-pointed by a correction or
     /// merge never fork: the re-pointing already asserted the voice.
     pub fn observe_prints(&self, label: &str, incoming: &[String]) -> Option<PrintsOutcome> {
+        if self.legacy_cluster_state_over_capacity() {
+            return None;
+        }
         let trimmed: Vec<String> = incoming
             .iter()
             .map(|s| s.trim().to_string())
@@ -578,7 +1344,7 @@ impl SpeakerEngine {
             return None;
         }
         let resolved = self.resolve_label(label)?;
-        let mut st = self.write();
+        let mut st = self.write_assignment()?;
         let label_key = label.trim().to_string();
         let existing = st
             .clusters
@@ -589,13 +1355,17 @@ impl SpeakerEngine {
         if !st.routed_labels.contains(&label_key)
             && gates::should_fork_on_prints(&existing, &trimmed)
         {
-            let fork_label = Self::next_fork_label(&st);
-            let fork_id = Self::insert_cluster(&mut st, &fork_label, Identity::Anonymous);
+            let fork_label = Self::next_fork_label(&st)?;
+            let fork_id =
+                Self::insert_automatic_cluster(&mut st, &fork_label, Identity::Anonymous)?;
             if let Some(c) = st.clusters.get_mut(&fork_id) {
                 c.prints = trimmed;
             }
             // Future words bearing this label belong to the new voice; past
             // segments keep their original cluster.
+            if !Self::can_insert_alias(&st, &label_key) {
+                return None;
+            }
             st.alias_index.insert(label_key, fork_id.clone());
             log::info!(
                 "[speaker-engine] forked label '{label}' onto fresh cluster '{fork_label}' \
@@ -628,7 +1398,12 @@ impl SpeakerEngine {
     /// heuristics. For paths where a human (or an established merge) already
     /// asserted the prints belong to this voice.
     pub fn union_prints(&self, cluster_id: &str, prints: &[String]) {
-        let mut st = self.write();
+        if self.legacy_cluster_state_over_capacity() {
+            return;
+        }
+        let Some(mut st) = self.write_metadata() else {
+            return;
+        };
         if let Some(c) = st.clusters.get_mut(cluster_id) {
             for p in prints {
                 let t = p.trim();
@@ -641,6 +1416,9 @@ impl SpeakerEngine {
     }
 
     pub fn prints_for_cluster(&self, cluster_id: &str) -> Vec<String> {
+        if self.legacy_cluster_state_over_capacity() {
+            return Vec::new();
+        }
         self.read()
             .clusters
             .get(cluster_id)
@@ -650,7 +1428,12 @@ impl SpeakerEngine {
 
     /// Drain the print stash for enrollment (prints move to the DB).
     pub fn take_prints_for_cluster(&self, cluster_id: &str) -> Vec<String> {
-        let mut st = self.write();
+        if self.legacy_cluster_state_over_capacity() {
+            return Vec::new();
+        }
+        let Some(mut st) = self.write_metadata() else {
+            return Vec::new();
+        };
         st.clusters
             .get_mut(cluster_id)
             .map(|c| std::mem::take(&mut c.prints))
@@ -676,14 +1459,14 @@ impl SpeakerEngine {
         label: &str,
         embedding: &[f32],
     ) -> Option<TurnEmbeddingOutcome> {
-        if !is_usable_embedding(embedding) {
+        if self.legacy_cluster_state_over_capacity() || !is_usable_embedding(embedding) {
             return None;
         }
         let cluster_id = self.cluster_id_for_label(label)?;
         let mut incoming = embedding.to_vec();
         l2_normalize(&mut incoming);
 
-        let mut st = self.write();
+        let mut st = self.write_assignment()?;
         let label_key = label.trim().to_string();
         let divergent = !st.routed_labels.contains(&label_key)
             && st.clusters.get(&cluster_id).is_some_and(|c| {
@@ -704,12 +1487,8 @@ impl SpeakerEngine {
             // not steal a (possibly named) label. Withhold the fork until the
             // divergence persists, and do NOT fold the divergent embedding
             // into the centroid meanwhile (it is confidently another voice).
-            let streak = st
-                .fork_divergence_streak
-                .entry(label_key.clone())
-                .or_insert(0);
-            *streak = streak.saturating_add(1);
-            if *streak < gates::MIN_CONSECUTIVE_DIVERGENT_TURNS_FOR_FORK {
+            let streak = Self::advance_fork_streak(&mut st, &label_key)?;
+            if streak < gates::MIN_CONSECUTIVE_DIVERGENT_TURNS_FOR_FORK {
                 log::info!(
                     "[speaker-engine] divergent turn for label '{label}' withheld \
                      (streak {streak} < {}); centroid untouched",
@@ -721,11 +1500,15 @@ impl SpeakerEngine {
                 });
             }
             st.fork_divergence_streak.remove(&label_key);
-            let fork_label = Self::next_fork_label(&st);
-            let fork_id = Self::insert_cluster(&mut st, &fork_label, Identity::Anonymous);
+            let fork_label = Self::next_fork_label(&st)?;
+            let fork_id =
+                Self::insert_automatic_cluster(&mut st, &fork_label, Identity::Anonymous)?;
             if let Some(c) = st.clusters.get_mut(&fork_id) {
                 c.embedding = Some(incoming);
                 c.embedding_count = 1;
+            }
+            if !Self::can_insert_alias(&st, &label_key) {
+                return None;
             }
             st.alias_index.insert(label_key, fork_id.clone());
             log::info!(
@@ -749,12 +1532,13 @@ impl SpeakerEngine {
                 c.embedding_count = 1;
             }
             Some(centroid) if centroid.len() == incoming.len() => {
+                let next_count = c.embedding_count.checked_add(1)?;
                 let n = c.embedding_count as f32;
                 for (acc, x) in centroid.iter_mut().zip(incoming.iter()) {
                     *acc = (*acc * n + *x) / (n + 1.0);
                 }
                 l2_normalize(centroid);
-                c.embedding_count = c.embedding_count.saturating_add(1);
+                c.embedding_count = next_count;
             }
             Some(_) => {
                 // Dimension mismatch — embedding-model change mid-session.
@@ -854,12 +1638,14 @@ impl SpeakerEngine {
         embedding: &[f32],
         teach: bool,
     ) -> bool {
-        if !is_usable_embedding(embedding) {
+        if self.legacy_cluster_state_over_capacity() || !is_usable_embedding(embedding) {
             return false;
         }
         let mut incoming = embedding.to_vec();
         l2_normalize(&mut incoming);
-        let mut st = self.write();
+        let Some(mut st) = self.write_assignment() else {
+            return false;
+        };
         let Some(cluster) = st.clusters.get_mut(cluster_id) else {
             return false;
         };
@@ -868,12 +1654,15 @@ impl SpeakerEngine {
         }
         match cluster.embedding.as_mut() {
             Some(centroid) if centroid.len() == incoming.len() => {
+                let Some(next_count) = cluster.embedding_count.checked_add(1) else {
+                    return false;
+                };
                 let n = cluster.embedding_count as f32;
                 for (acc, x) in centroid.iter_mut().zip(incoming.iter()) {
                     *acc = (*acc * n + *x) / (n + 1.0);
                 }
                 l2_normalize(centroid);
-                cluster.embedding_count = cluster.embedding_count.saturating_add(1);
+                cluster.embedding_count = next_count;
             }
             // An established centroid of a different width means the embedding
             // model changed mid-session. The turn wins nothing; keep what the
@@ -903,13 +1692,13 @@ impl SpeakerEngine {
         embedding: &[f32],
         padded_window: bool,
     ) -> Option<String> {
-        if !is_usable_embedding(embedding) {
+        if self.legacy_cluster_state_over_capacity() || !is_usable_embedding(embedding) {
             return None;
         }
         let mut incoming = embedding.to_vec();
         l2_normalize(&mut incoming);
 
-        let mut st = self.write();
+        let mut st = self.write_assignment()?;
         // Nearest existing cluster by centroid cosine.
         let mut best: Option<(f32, String)> = None;
         for c in st.clusters.values() {
@@ -936,12 +1725,13 @@ impl SpeakerEngine {
                 if let Some(c) = st.clusters.get_mut(&id).filter(|_| !padded_window) {
                     match c.embedding.as_mut() {
                         Some(centroid) if centroid.len() == incoming.len() => {
+                            let next_count = c.embedding_count.checked_add(1)?;
                             let n = c.embedding_count as f32;
                             for (acc, x) in centroid.iter_mut().zip(incoming.iter()) {
                                 *acc = (*acc * n + *x) / (n + 1.0);
                             }
                             l2_normalize(centroid);
-                            c.embedding_count = c.embedding_count.saturating_add(1);
+                            c.embedding_count = next_count;
                         }
                         _ => {
                             c.embedding = Some(incoming);
@@ -986,9 +1776,12 @@ impl SpeakerEngine {
         }
 
         // No same-voice cluster — originate a new acoustic identity.
-        st.next_acoustic_ordinal += 1;
+        if st.clusters.len() >= MAX_AUTOMATIC_SESSION_CLUSTERS {
+            return None;
+        }
+        st.next_acoustic_ordinal = st.next_acoustic_ordinal.checked_add(1)?;
         let label = format!("A{}", st.next_acoustic_ordinal);
-        let id = Self::insert_cluster(&mut st, &label, Identity::Anonymous);
+        let id = Self::insert_automatic_cluster(&mut st, &label, Identity::Anonymous)?;
         if let Some(c) = st.clusters.get_mut(&id) {
             c.embedding = Some(incoming);
             c.embedding_count = 1;
@@ -1005,6 +1798,9 @@ impl SpeakerEngine {
 
     /// The cluster's acoustic centroid and observation count, when present.
     pub fn embedding_for_cluster(&self, cluster_id: &str) -> Option<(Vec<f32>, u32)> {
+        if self.legacy_cluster_state_over_capacity() {
+            return None;
+        }
         let st = self.read();
         let c = st.clusters.get(cluster_id)?;
         c.embedding.as_ref().map(|e| (e.clone(), c.embedding_count))
@@ -1020,6 +1816,9 @@ impl SpeakerEngine {
         cluster_id: &str,
         candidates: &[(String, Vec<f32>)],
     ) -> LibraryMatchVerdict {
+        if self.legacy_cluster_state_over_capacity() {
+            return LibraryMatchVerdict::NoEvidence;
+        }
         let st = self.read();
         self.acoustic_library_match_iter(
             &st,
@@ -1130,7 +1929,9 @@ impl SpeakerEngine {
     /// the DB at session start. These power the D-SPK-2 veto in `recognize`
     /// and are the candidate set for [`Self::acoustic_library_match`].
     pub fn load_profile_embeddings(&self, embeddings: Vec<(String, Vec<f32>)>) {
-        let mut st = self.write();
+        let Some(mut st) = self.write_metadata() else {
+            return;
+        };
         for (profile_id, mut emb) in embeddings {
             // Profile vectors come from the database and from cross-device
             // sync, so they are as untrusted as a turn embedding and get the
@@ -1159,7 +1960,9 @@ impl SpeakerEngine {
     /// Seed the display name for each enrolled profile (LUM-0064), so an
     /// acoustic match can attach the right name.
     pub fn load_profile_names(&self, names: Vec<(String, String)>) {
-        let mut st = self.write();
+        let Some(mut st) = self.write_metadata() else {
+            return;
+        };
         for (profile_id, name) in names {
             let name = name.trim();
             if profile_id.trim().is_empty() || name.is_empty() {
@@ -1186,6 +1989,9 @@ impl SpeakerEngine {
     /// Returns the attached identity when it fired (so the caller can refresh
     /// the UI), else `None`.
     pub fn apply_acoustic_recognition(&self, cluster_id: &str) -> Option<AcousticRecognition> {
+        if self.legacy_cluster_state_over_capacity() {
+            return None;
+        }
         // Cheap pre-check: only anonymous clusters are eligible.
         if !self
             .read()
@@ -1199,7 +2005,7 @@ impl SpeakerEngine {
             LibraryMatchVerdict::Match { profile_id, cosine } => (profile_id, cosine),
             _ => return None,
         };
-        let mut st = self.write();
+        let mut st = self.write_assignment()?;
         // A name is required to display the recognition.
         let name = st.profile_names.get(&profile_id)?.clone();
         // Re-verify under the write lock (the cluster may have been named or
@@ -1281,7 +2087,9 @@ impl SpeakerEngine {
 
     /// Seed negative acoustic examples persisted from earlier sessions.
     pub fn load_profile_negatives(&self, negatives: Vec<(String, Vec<f32>)>) {
-        let mut st = self.write();
+        let Some(mut st) = self.write_metadata() else {
+            return;
+        };
         for (profile_id, mut emb) in negatives {
             // The same admission test the positive profile vectors get. A
             // negative is what blocks a wrong match from repeating, so an
@@ -1305,11 +2113,16 @@ impl SpeakerEngine {
     /// negative example for that profile — in memory immediately, and queued
     /// for the caller to persist.
     pub fn record_correction_negative(&self, cluster_id: &str, wrong_profile_id: &str) -> bool {
+        if self.legacy_cluster_state_over_capacity() {
+            return false;
+        }
         let wrong_profile_id = wrong_profile_id.trim();
         if wrong_profile_id.is_empty() {
             return false;
         }
-        let mut st = self.write();
+        let Some(mut st) = self.write_metadata() else {
+            return false;
+        };
         let Some(centroid) = st
             .clusters
             .get(cluster_id)
@@ -1341,7 +2154,9 @@ impl SpeakerEngine {
 
     /// Correction-time negatives awaiting DB persistence (drained).
     pub fn drain_pending_negative_examples(&self) -> Vec<(String, Vec<f32>)> {
-        std::mem::take(&mut self.write().pending_negative_persist)
+        self.write_metadata()
+            .map(|mut state| std::mem::take(&mut state.pending_negative_persist))
+            .unwrap_or_default()
     }
 
     /// Claim the (one-time, this-session) right to fold `cluster_id`'s acoustic
@@ -1356,9 +2171,11 @@ impl SpeakerEngine {
         if cluster_id.is_empty() || profile_id.is_empty() {
             return false;
         }
-        self.write()
-            .acoustic_enrolled
-            .insert((cluster_id.to_string(), profile_id.to_string()))
+        self.write_metadata().is_some_and(|mut state| {
+            state
+                .acoustic_enrolled
+                .insert((cluster_id.to_string(), profile_id.to_string()))
+        })
     }
 
     fn centroid_evidence(c: &Cluster) -> Option<gates::CentroidEvidence<'_>> {
@@ -1385,6 +2202,9 @@ impl SpeakerEngine {
         display_name: &str,
         source: RecognitionSource,
     ) -> RecognitionOutcome {
+        if self.legacy_cluster_state_over_capacity() {
+            return RecognitionOutcome::Refused;
+        }
         let name = display_name.trim();
         let profile_id = profile_id.trim();
         if name.is_empty() || profile_id.is_empty() {
@@ -1394,7 +2214,9 @@ impl SpeakerEngine {
             return RecognitionOutcome::Refused;
         };
 
-        let mut st = self.write();
+        let Some(mut st) = self.write_assignment() else {
+            return RecognitionOutcome::Refused;
+        };
         let Some(cluster) = st.clusters.get(&cluster_id) else {
             return RecognitionOutcome::Refused;
         };
@@ -1570,7 +2392,9 @@ impl SpeakerEngine {
     /// `Manual` so the recognizer cannot reclaim it this session.
     pub fn rename(&self, cluster_id: &str, name: &str) -> bool {
         let trimmed = name.trim();
-        let mut st = self.write();
+        let Some(mut st) = self.write_metadata() else {
+            return false;
+        };
         let Some(c) = st.clusters.get_mut(cluster_id) else {
             return false;
         };
@@ -1589,7 +2413,9 @@ impl SpeakerEngine {
         if trimmed.is_empty() {
             return false;
         }
-        let mut st = self.write();
+        let Some(mut st) = self.write_metadata() else {
+            return false;
+        };
         let Some(c) = st.clusters.get_mut(cluster_id) else {
             return false;
         };
@@ -1612,11 +2438,16 @@ impl SpeakerEngine {
         name: Option<&str>,
         profile_id: Option<&str>,
     ) -> bool {
-        let label = label.trim();
-        if id.is_empty() || label.is_empty() {
+        if self.legacy_cluster_state_over_capacity() {
             return false;
         }
-        let mut st = self.write();
+        let label = label.trim();
+        if !bounded_engine_key(id) || !bounded_engine_key(label) {
+            return false;
+        }
+        let Some(mut st) = self.write_assignment() else {
+            return false;
+        };
         if let Some(existing) = st.alias_index.get(label) {
             if existing != id {
                 log::warn!(
@@ -1625,6 +2456,13 @@ impl SpeakerEngine {
                 );
                 return false;
             }
+        }
+        let creating = !st.clusters.contains_key(id);
+        if creating && st.clusters.len() >= MAX_SESSION_CLUSTERS {
+            return false;
+        }
+        if !Self::can_insert_alias(&st, label) {
+            return false;
         }
         let identity = Identity::Manual {
             name: name
@@ -1667,12 +2505,22 @@ impl SpeakerEngine {
     /// user said only some lines were misattributed, not that the clusters
     /// are one voice.
     pub fn route_label_to_cluster(&self, label: &str, target_cluster_id: &str) -> bool {
-        let label = label.trim();
-        if label.is_empty() {
+        if self.legacy_cluster_state_over_capacity() {
             return false;
         }
-        let mut st = self.write();
+        let label = label.trim();
+        if !bounded_engine_key(label) || !bounded_engine_key(target_cluster_id) {
+            return false;
+        }
+        let Some(mut st) = self.write_assignment() else {
+            return false;
+        };
         if !st.clusters.contains_key(target_cluster_id) {
+            return false;
+        }
+        if !Self::can_insert_alias(&st, label)
+            || (!st.routed_labels.contains(label) && st.routed_labels.len() >= MAX_ROUTED_LABELS)
+        {
             return false;
         }
         if let Some(previous) = st.alias_index.get(label).cloned() {
@@ -1701,7 +2549,10 @@ impl SpeakerEngine {
         into_cluster_id: &str,
         reason: &str,
     ) -> Option<MergeEffect> {
-        let mut st = self.write();
+        if self.legacy_cluster_state_over_capacity() {
+            return None;
+        }
+        let mut st = self.write_assignment()?;
         let orphan_identity = st
             .clusters
             .get(from_cluster_id)
@@ -1749,6 +2600,10 @@ impl SpeakerEngine {
                 "[speaker-engine] refusing automatic merge of manual cluster {from_id} \
                  into {into_id} ({reason}) — manual identity is terminal",
             );
+            return None;
+        }
+        if !st.routed_labels.contains(&orphan.label) && st.routed_labels.len() >= MAX_ROUTED_LABELS
+        {
             return None;
         }
         let orphan_prints = orphan.prints.clone();
@@ -1849,9 +2704,14 @@ impl SpeakerEngine {
         &self,
         allow_single_observation_heal: bool,
     ) -> Vec<MergeEffect> {
+        if self.legacy_cluster_state_over_capacity() {
+            return Vec::new();
+        }
         let mut effects = Vec::new();
         loop {
-            let mut st = self.write();
+            let Some(mut st) = self.write_assignment() else {
+                break;
+            };
             let Some((dup_id, canonical_id)) = Self::find_consolidation_candidate(
                 &st,
                 self.match_threshold,
@@ -2029,6 +2889,9 @@ impl SpeakerEngine {
 
     /// Every cluster, ordered by first appearance.
     pub fn snapshot_rows(&self) -> Vec<SpeakerRow> {
+        if self.legacy_cluster_state_over_capacity() {
+            return Vec::new();
+        }
         let st = self.read();
         let mut rows: Vec<SpeakerRow> = st
             .clusters
@@ -2049,6 +2912,9 @@ impl SpeakerEngine {
     /// is internal bookkeeping that must not reach the speaker strip or the
     /// flush document.
     pub fn snapshot_rows_with_evidence(&self, evidence_ids: &HashSet<String>) -> Vec<SpeakerRow> {
+        if self.legacy_cluster_state_over_capacity() {
+            return Vec::new();
+        }
         let active = self.active_partial_cluster_id();
         self.snapshot_rows()
             .into_iter()
@@ -2090,6 +2956,9 @@ impl SpeakerEngine {
     /// stable persistence. This is the `aliases` column / document field of
     /// schema v2 (brief 0024).
     pub fn aliases_for_cluster(&self, cluster_id: &str) -> Vec<String> {
+        if self.legacy_cluster_state_over_capacity() {
+            return Vec::new();
+        }
         let st = self.read();
         let mut labels: Vec<String> = st
             .alias_index
@@ -2131,10 +3000,351 @@ impl SpeakerEngine {
     /// True when a cluster other than `label`'s carries `profile_id` —
     /// cheap pre-check before paying for DB lookups on the hot path.
     pub fn profile_linked_to_other_cluster(&self, label: &str, profile_id: &str) -> bool {
+        if self.legacy_cluster_state_over_capacity() {
+            return false;
+        }
         let own = self.cluster_id_for_label(label);
         self.read().clusters.values().any(|c| {
             c.identity.profile_id() == Some(profile_id) && own.as_deref() != Some(c.id.as_str())
         })
+    }
+
+    #[cfg(test)]
+    fn boundary_state_counts_for_test(&self) -> BoundaryStateCounts {
+        let state = self.read();
+        BoundaryStateCounts {
+            clusters: state.clusters.len(),
+            aliases: state.alias_index.len(),
+            routed_labels: state.routed_labels.len(),
+            fork_streaks: state.fork_divergence_streak.len(),
+            pending_voices: state.pending_voices.len(),
+        }
+    }
+
+    #[cfg(test)]
+    fn boundary_revisions_for_test(&self) -> BoundaryRevisions {
+        let state = self.read();
+        BoundaryRevisions {
+            global: state.global_write_epoch,
+            assignment: state.acoustic_assignment_epoch,
+        }
+    }
+
+    #[cfg(test)]
+    fn exhaust_boundary_revisions_for_test(&self) {
+        let mut state = self.state_write_lock();
+        state.global_write_epoch = u64::MAX;
+        state.acoustic_assignment_epoch = u64::MAX;
+    }
+
+    #[cfg(test)]
+    fn force_legacy_overcap_for_test(&self) {
+        let mut state = self.state_write_lock();
+        while state.clusters.len() <= MAX_SESSION_CLUSTERS {
+            let index = state.clusters.len();
+            let id = format!("legacy-{index}");
+            state.clusters.insert(
+                id.clone(),
+                Cluster {
+                    id,
+                    label: format!("X{index}"),
+                    identity: Identity::Anonymous,
+                    prints: Vec::new(),
+                    embedding: None,
+                    embedding_count: 0,
+                    created_at: 0,
+                    updated_at: None,
+                },
+            );
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_boundary_projection_cap_for_test(&self) {
+        let mut state = self.state_write_lock();
+        state.clusters.clear();
+        state.alias_index.clear();
+        for index in 0..MAX_SESSION_CLUSTERS {
+            let id = format!("c{index:063}");
+            let label = format!("s{index:063}");
+            let mut embedding = vec![0.0; 256];
+            embedding[index] = 1.0;
+            state.clusters.insert(
+                id.clone(),
+                Cluster {
+                    id,
+                    label,
+                    identity: Identity::Anonymous,
+                    prints: Vec::new(),
+                    embedding: Some(embedding),
+                    embedding_count: 1,
+                    created_at: 0,
+                    updated_at: None,
+                },
+            );
+        }
+    }
+
+    #[cfg(test)]
+    fn exercise_secondary_cap_helpers_for_test(&self) -> SecondaryCapExercise {
+        let mut state = self.state_write_lock();
+        let mut seeded_forks = true;
+        for index in 0..MAX_FORK_DIVERGENCE_STREAKS {
+            seeded_forks &= Self::advance_fork_streak(&mut state, &format!("f{index}")) == Some(1);
+        }
+        let rejected_new_fork = Self::advance_fork_streak(&mut state, "fork-overflow").is_none();
+        let accepted_existing_fork = Self::advance_fork_streak(&mut state, "f0") == Some(2);
+        let rejected_wide_fork =
+            Self::advance_fork_streak(&mut state, &"x".repeat(MAX_ENGINE_KEY_BYTES + 1)).is_none();
+        let mut seeded_pending = true;
+        for index in 0..MAX_PENDING_VOICES {
+            seeded_pending &= Self::remember_pending_voice(&mut state.pending_voices, {
+                let mut embedding = vec![0.0; 256];
+                embedding[index] = 1.0;
+                embedding
+            });
+        }
+        let bounded_pending_overflow = Self::remember_pending_voice(&mut state.pending_voices, {
+            let mut embedding = vec![0.0; 256];
+            embedding[MAX_PENDING_VOICES] = 1.0;
+            embedding
+        }) && state.pending_voices.len() == MAX_PENDING_VOICES;
+        let rejected_bad_pending =
+            !Self::remember_pending_voice(&mut state.pending_voices, vec![1.0; 191]);
+        SecondaryCapExercise {
+            seeded_forks,
+            rejected_new_fork,
+            accepted_existing_fork,
+            rejected_wide_fork,
+            seeded_pending,
+            bounded_pending_overflow,
+            rejected_bad_pending,
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BoundaryStateCounts {
+    clusters: usize,
+    aliases: usize,
+    routed_labels: usize,
+    fork_streaks: usize,
+    pending_voices: usize,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BoundaryRevisions {
+    global: u64,
+    assignment: u64,
+}
+
+#[cfg(test)]
+struct SecondaryCapExercise {
+    seeded_forks: bool,
+    rejected_new_fork: bool,
+    accepted_existing_fork: bool,
+    rejected_wide_fork: bool,
+    seeded_pending: bool,
+    bounded_pending_overflow: bool,
+    rejected_bad_pending: bool,
+}
+
+#[cfg(test)]
+mod atomic_boundary_contract_tests {
+    use super::*;
+
+    fn basis(index: usize) -> Vec<f32> {
+        let mut value = vec![0.0; 256];
+        value[index % 256] = 1.0;
+        value
+    }
+
+    #[test]
+    fn automatic_creation_stops_at_240_and_manual_reserve_ends_at_256() {
+        let engine = SpeakerEngine::new("atomic-caps".into());
+        for index in 0..MAX_AUTOMATIC_SESSION_CLUSTERS {
+            assert!(
+                engine.assign_turn_acoustically(&basis(index)).is_some(),
+                "{index}"
+            );
+        }
+        assert_eq!(engine.assign_turn_acoustically(&basis(250)), None);
+        for index in MAX_AUTOMATIC_SESSION_CLUSTERS..MAX_SESSION_CLUSTERS {
+            assert!(engine.register_manual_cluster(
+                &format!("manual-{index}"),
+                &format!("M{index}"),
+                None,
+                None,
+            ));
+        }
+        assert!(!engine.register_manual_cluster("cluster-257", "M257", None, None));
+        assert_eq!(engine.boundary_state_counts_for_test().clusters, 256);
+    }
+
+    #[test]
+    fn secondary_caps_and_ascii_widths_fail_closed_without_displacing_existing_keys() {
+        let engine = SpeakerEngine::new("secondary-caps".into());
+        for index in 0..MAX_SESSION_CLUSTERS {
+            assert!(engine.register_manual_cluster(
+                &format!("manual-{index}"),
+                &format!("M{index}"),
+                None,
+                None,
+            ));
+        }
+        for index in 0..MAX_ROUTED_LABELS {
+            assert!(engine.route_label_to_cluster(&format!("r{index}"), "manual-0"));
+        }
+        assert!(!engine.route_label_to_cluster("route-overflow", "manual-0"));
+        assert!(!engine.route_label_to_cluster(&"x".repeat(MAX_ENGINE_KEY_BYTES + 1), "manual-0",));
+        assert!(engine.route_label_to_cluster("r0", "manual-0"));
+        let exercise = engine.exercise_secondary_cap_helpers_for_test();
+        assert!(exercise.seeded_forks);
+        assert!(exercise.rejected_new_fork);
+        assert!(exercise.accepted_existing_fork);
+        assert!(exercise.rejected_wide_fork);
+        assert!(exercise.seeded_pending);
+        assert!(exercise.bounded_pending_overflow);
+        assert!(exercise.rejected_bad_pending);
+        let counts = engine.boundary_state_counts_for_test();
+        assert_eq!(counts.routed_labels, MAX_ROUTED_LABELS);
+        assert_eq!(counts.aliases, MAX_ALIAS_ENTRIES);
+        assert_eq!(counts.pending_voices, MAX_PENDING_VOICES);
+        assert_eq!(counts.fork_streaks, MAX_FORK_DIVERGENCE_STREAKS);
+    }
+
+    #[test]
+    fn assignment_and_global_epochs_are_nonwrapping_and_dependency_scoped() {
+        let engine = SpeakerEngine::new("atomic-revisions".into());
+        let initial = engine.boundary_revisions_for_test();
+        assert!(engine.register_manual_cluster("manual", "M1", None, None));
+        let assignment = engine.boundary_revisions_for_test();
+        assert_eq!(assignment.global, initial.global + 1);
+        assert_eq!(assignment.assignment, initial.assignment + 1);
+        assert!(engine.rename("manual", "Alice"));
+        let named = engine.boundary_revisions_for_test();
+        assert_eq!(named.global, assignment.global + 1);
+        assert_eq!(named.assignment, assignment.assignment);
+
+        engine.exhaust_boundary_revisions_for_test();
+        assert!(!engine.rename("manual", "must-refuse"));
+        assert_eq!(engine.boundary_revisions_for_test().global, u64::MAX);
+    }
+
+    #[test]
+    fn boundary_projection_is_fixed_bounded_and_rejects_legacy_overcap_before_scan() {
+        let engine = SpeakerEngine::new("projection".into());
+        for index in 0..4 {
+            assert!(engine.assign_turn_acoustically(&basis(index)).is_some());
+        }
+        let projection = engine
+            .snapshot_local_boundary_candidates()
+            .expect("bounded projection");
+        assert!(projection.lock_visits <= MAX_SESSION_CLUSTERS);
+        assert!(projection.bytes <= MAX_BOUNDARY_ENGINE_PROJECTION_BYTES);
+        assert_eq!(projection.candidates.len(), 4);
+
+        engine.force_legacy_overcap_for_test();
+        assert_eq!(
+            engine.snapshot_local_boundary_candidates(),
+            Err(BoundaryPlanError::OverCapacity)
+        );
+    }
+
+    #[test]
+    fn legacy_overcap_is_globally_quarantined_before_assignment_identity_and_routing_work() {
+        let engine = SpeakerEngine::new("global-legacy-quarantine".into());
+        engine.force_legacy_overcap_for_test();
+        let before_counts = engine.boundary_state_counts_for_test();
+        let before_revisions = engine.boundary_revisions_for_test();
+        assert_eq!(before_counts.clusters, MAX_SESSION_CLUSTERS + 1);
+        let assignment_embedding = basis(0);
+        let known_embedding = basis(1);
+        let prints = vec!["legacy-print".to_string()];
+        let acoustic_candidates: Vec<(String, Vec<f32>)> = Vec::new();
+        let evidence_ids = HashSet::new();
+
+        let (
+            (
+                assigned,
+                known,
+                recognized,
+                linked,
+                merged,
+                registered,
+                routed,
+                all_other_families_refused,
+            ),
+            allocations,
+        ) = crate::live_transcript_buffer::boundary_commit_allocations::measure(|| {
+            let mut all_other_families_refused = true;
+            all_other_families_refused &= engine.resolve_label("legacy-new").is_none();
+            all_other_families_refused &= engine.observe_partial("legacy-new").is_none();
+            all_other_families_refused &= engine.observe_final("legacy-new").is_none();
+            all_other_families_refused &= engine.observe_prints("legacy-new", &prints).is_none();
+            engine.union_prints("legacy-0", &prints);
+            all_other_families_refused &= engine.prints_for_cluster("legacy-0").is_empty();
+            all_other_families_refused &= engine.take_prints_for_cluster("legacy-0").is_empty();
+            all_other_families_refused &= engine
+                .observe_turn_embedding("X0", &assignment_embedding)
+                .is_none();
+            all_other_families_refused &=
+                !engine.attach_embedding_to_cluster("legacy-0", &assignment_embedding, true);
+            all_other_families_refused &= engine.embedding_for_cluster("legacy-0").is_none();
+            all_other_families_refused &= matches!(
+                engine.acoustic_library_match("legacy-0", &acoustic_candidates),
+                LibraryMatchVerdict::NoEvidence
+            );
+            all_other_families_refused &= matches!(
+                engine.recognize(
+                    "X0",
+                    "legacy-profile",
+                    "Legacy",
+                    RecognitionSource::PrintOverlap,
+                ),
+                RecognitionOutcome::Refused
+            );
+            all_other_families_refused &= engine
+                .merge_clusters("legacy-0", "legacy-1", "legacy")
+                .is_none();
+            all_other_families_refused &= engine.snapshot_rows().is_empty();
+            all_other_families_refused &=
+                engine.snapshot_rows_with_evidence(&evidence_ids).is_empty();
+            all_other_families_refused &= engine.aliases_for_cluster("legacy-0").is_empty();
+            all_other_families_refused &=
+                !engine.record_correction_negative("legacy-0", "legacy-profile");
+            (
+                engine.assign_turn_acoustically(&assignment_embedding),
+                engine.attribute_turn_to_known_voice(&known_embedding),
+                engine.apply_acoustic_recognition("legacy-0"),
+                engine.profile_linked_to_other_cluster("X0", "profile-legacy"),
+                engine.consolidate(),
+                engine.register_manual_cluster("legacy-manual", "LM", None, None),
+                engine.route_label_to_cluster("legacy-route", "legacy-0"),
+                all_other_families_refused,
+            )
+        });
+
+        assert_eq!(assigned, None);
+        assert_eq!(known, None);
+        assert!(recognized.is_none());
+        assert!(!linked);
+        assert!(merged.is_empty());
+        assert!(!registered);
+        assert!(!routed);
+        assert!(all_other_families_refused);
+        assert_eq!(
+            allocations, 0,
+            "quarantine must be O(1) and allocation-free"
+        );
+        assert_eq!(engine.boundary_state_counts_for_test(), before_counts);
+        assert_eq!(engine.boundary_revisions_for_test(), before_revisions);
+        assert_eq!(
+            engine.snapshot_local_boundary_candidates(),
+            Err(BoundaryPlanError::OverCapacity)
+        );
     }
 }
 

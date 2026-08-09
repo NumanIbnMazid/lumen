@@ -10,8 +10,8 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
     sync::{
-        atomic::{AtomicBool, AtomicI64, Ordering},
-        Arc, OnceLock, RwLock,
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
+        Arc, Mutex, OnceLock, RwLock, RwLockWriteGuard,
     },
     time::Duration,
 };
@@ -19,10 +19,239 @@ use std::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+#[cfg(test)]
+pub(crate) mod boundary_commit_allocations {
+    use std::{
+        alloc::{GlobalAlloc, Layout, System},
+        cell::Cell,
+    };
+
+    pub(super) struct CountingSystem;
+
+    thread_local! {
+        static TRACKING: Cell<bool> = const { Cell::new(false) };
+        static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+        static DEALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+        static LIVE_BYTES: Cell<usize> = const { Cell::new(0) };
+        static PEAK_LIVE_BYTES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn record_allocation(bytes: usize) {
+        if TRACKING.try_with(Cell::get).unwrap_or(false) {
+            let _ = ALLOCATIONS.try_with(|count| count.set(count.get().saturating_add(1)));
+            let _ = LIVE_BYTES.try_with(|live| {
+                let next = live.get().saturating_add(bytes);
+                live.set(next);
+                let _ = PEAK_LIVE_BYTES.try_with(|peak| peak.set(peak.get().max(next)));
+            });
+        }
+    }
+
+    fn record_deallocation(bytes: usize) {
+        if TRACKING.try_with(Cell::get).unwrap_or(false) {
+            let _ = DEALLOCATIONS.try_with(|count| count.set(count.get().saturating_add(1)));
+            let _ = LIVE_BYTES.try_with(|live| live.set(live.get().saturating_sub(bytes)));
+        }
+    }
+
+    unsafe impl GlobalAlloc for CountingSystem {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let allocation = unsafe { System.alloc(layout) };
+            record_allocation(layout.size());
+            allocation
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            let allocation = unsafe { System.alloc_zeroed(layout) };
+            record_allocation(layout.size());
+            allocation
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            record_deallocation(layout.size());
+            unsafe { System.dealloc(ptr, layout) };
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            let allocation = unsafe { System.realloc(ptr, layout, new_size) };
+            record_deallocation(layout.size());
+            record_allocation(new_size);
+            allocation
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) struct AllocationMetrics {
+        pub(crate) allocations: usize,
+        pub(crate) deallocations: usize,
+        pub(crate) peak_live_bytes: usize,
+    }
+
+    fn reset() {
+        ALLOCATIONS.with(|count| count.set(0));
+        DEALLOCATIONS.with(|count| count.set(0));
+        LIVE_BYTES.with(|bytes| bytes.set(0));
+        PEAK_LIVE_BYTES.with(|bytes| bytes.set(0));
+    }
+
+    fn metrics() -> AllocationMetrics {
+        AllocationMetrics {
+            allocations: ALLOCATIONS.with(Cell::get),
+            deallocations: DEALLOCATIONS.with(Cell::get),
+            peak_live_bytes: PEAK_LIVE_BYTES.with(Cell::get),
+        }
+    }
+
+    pub(crate) fn measure<T>(run: impl FnOnce() -> T) -> (T, usize) {
+        reset();
+        TRACKING.with(|tracking| tracking.set(true));
+        let result = run();
+        TRACKING.with(|tracking| tracking.set(false));
+        let allocations = ALLOCATIONS.with(Cell::get);
+        (result, allocations)
+    }
+
+    pub(crate) fn measure_detailed<T>(run: impl FnOnce() -> T) -> (T, AllocationMetrics) {
+        reset();
+        TRACKING.with(|tracking| tracking.set(true));
+        let result = run();
+        TRACKING.with(|tracking| tracking.set(false));
+        (result, metrics())
+    }
+
+    pub(crate) fn measure_detailed_with_live_baseline<T>(
+        live_baseline: usize,
+        run: impl FnOnce() -> T,
+    ) -> (T, AllocationMetrics) {
+        reset();
+        LIVE_BYTES.with(|bytes| bytes.set(live_baseline));
+        PEAK_LIVE_BYTES.with(|bytes| bytes.set(live_baseline));
+        TRACKING.with(|tracking| tracking.set(true));
+        let result = run();
+        TRACKING.with(|tracking| tracking.set(false));
+        (result, metrics())
+    }
+
+    pub(crate) fn count() -> usize {
+        ALLOCATIONS.with(Cell::get)
+    }
+
+    pub(crate) fn counts() -> (usize, usize) {
+        (ALLOCATIONS.with(Cell::get), DEALLOCATIONS.with(Cell::get))
+    }
+}
+
+#[cfg(test)]
+#[global_allocator]
+static BOUNDARY_COMMIT_TEST_ALLOCATOR: boundary_commit_allocations::CountingSystem =
+    boundary_commit_allocations::CountingSystem;
+
+#[cfg(test)]
+pub(crate) mod boundary_planner_test_metrics {
+    use std::cell::Cell;
+
+    #[derive(Debug, Clone, Copy, Default)]
+    pub(crate) struct PlannerMetrics {
+        pub(crate) span_visits: usize,
+        pub(crate) row_lock_allocations: usize,
+        pub(crate) row_lock_deallocations: usize,
+        pub(crate) timeline_lock_allocations: usize,
+        pub(crate) timeline_lock_deallocations: usize,
+        pub(crate) engine_lock_allocations: usize,
+        pub(crate) engine_lock_deallocations: usize,
+    }
+
+    thread_local! {
+        static TRACKING: Cell<bool> = const { Cell::new(false) };
+        static METRICS: Cell<PlannerMetrics> = const { Cell::new(PlannerMetrics {
+            span_visits: 0,
+            row_lock_allocations: 0,
+            row_lock_deallocations: 0,
+            timeline_lock_allocations: 0,
+            timeline_lock_deallocations: 0,
+            engine_lock_allocations: 0,
+            engine_lock_deallocations: 0,
+        }) };
+    }
+
+    pub(crate) fn measure<T>(run: impl FnOnce() -> T) -> (T, PlannerMetrics) {
+        METRICS.with(|metrics| metrics.set(PlannerMetrics::default()));
+        TRACKING.with(|tracking| tracking.set(true));
+        let result = run();
+        TRACKING.with(|tracking| tracking.set(false));
+        (result, METRICS.with(Cell::get))
+    }
+
+    pub(crate) fn record_span_visit() {
+        if TRACKING.with(Cell::get) {
+            METRICS.with(|metrics| {
+                let mut value = metrics.get();
+                value.span_visits = value.span_visits.saturating_add(1);
+                metrics.set(value);
+            });
+        }
+    }
+
+    pub(crate) fn record_row_lock(before: (usize, usize)) {
+        if !TRACKING.with(Cell::get) {
+            return;
+        }
+        let after = super::boundary_commit_allocations::counts();
+        METRICS.with(|metrics| {
+            let mut value = metrics.get();
+            value.row_lock_allocations = value
+                .row_lock_allocations
+                .saturating_add(after.0.saturating_sub(before.0));
+            value.row_lock_deallocations = value
+                .row_lock_deallocations
+                .saturating_add(after.1.saturating_sub(before.1));
+            metrics.set(value);
+        });
+    }
+
+    pub(crate) fn record_timeline_lock(before: (usize, usize)) {
+        if !TRACKING.with(Cell::get) {
+            return;
+        }
+        let after = super::boundary_commit_allocations::counts();
+        METRICS.with(|metrics| {
+            let mut value = metrics.get();
+            value.timeline_lock_allocations = value
+                .timeline_lock_allocations
+                .saturating_add(after.0.saturating_sub(before.0));
+            value.timeline_lock_deallocations = value
+                .timeline_lock_deallocations
+                .saturating_add(after.1.saturating_sub(before.1));
+            metrics.set(value);
+        });
+    }
+
+    pub(crate) fn record_engine_lock(before: (usize, usize)) {
+        if !TRACKING.with(Cell::get) {
+            return;
+        }
+        let after = super::boundary_commit_allocations::counts();
+        METRICS.with(|metrics| {
+            let mut value = metrics.get();
+            value.engine_lock_allocations = value
+                .engine_lock_allocations
+                .saturating_add(after.0.saturating_sub(before.0));
+            value.engine_lock_deallocations = value
+                .engine_lock_deallocations
+                .saturating_add(after.1.saturating_sub(before.1));
+            metrics.set(value);
+        });
+    }
+}
+
 use crate::db::{now_ms, SpeakerRow, TranscriptLexicalEvidenceJson, TranscriptSegmentRow};
 use crate::speaker_engine::turn_audio::TurnAudioTap;
 use crate::speaker_engine::{
-    MergeEffect, PrintsOutcome, RecognitionOutcome, RecognitionSource, SpeakerEngine,
+    BoundaryAcousticCandidate, BoundaryCommitError as EngineBoundaryCommitError,
+    BoundaryEmbeddingInput, BoundaryEngineCommitOutput, BoundaryEnginePlan, BoundaryPlanError,
+    FixedBoundaryEmbedding, FixedBoundaryKey, MergeEffect, PrintsOutcome, RecognitionOutcome,
+    RecognitionSource, SpeakerEngine, MAX_ENGINE_KEY_BYTES, MAX_PENDING_VOICES,
+    MAX_SESSION_CLUSTERS,
 };
 
 const MAX_SEGMENTS_IN_MEMORY: usize = 50_000;
@@ -283,6 +512,8 @@ struct LiveTranscriptSegment {
     turn_assignment_reason: TurnAssignmentReason,
     speaker_updated_at: Option<i64>,
     speaker_update_reason: Option<String>,
+    /// Checked attribution revision used by the sealed boundary coordinator.
+    speaker_revision: u64,
     created_at: i64,
 }
 
@@ -406,6 +637,52 @@ struct LocalSpeakerSegment {
     cluster_id: String,
 }
 
+struct RevisionedWriteGuard<'a, T> {
+    value: RwLockWriteGuard<'a, T>,
+    revision: &'a AtomicU64,
+    next_revision: u64,
+    publish_revision: bool,
+}
+
+impl<T> std::ops::Deref for RevisionedWriteGuard<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.value
+    }
+}
+
+impl<T> std::ops::DerefMut for RevisionedWriteGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.value
+    }
+}
+
+impl<T> Drop for RevisionedWriteGuard<'_, T> {
+    fn drop(&mut self) {
+        if self.publish_revision {
+            self.revision.store(self.next_revision, Ordering::Release);
+        }
+    }
+}
+
+impl<T> RevisionedWriteGuard<'_, T> {
+    fn mark_mutated(&mut self) {
+        self.publish_revision = true;
+    }
+}
+
+pub(crate) struct SpeakerStateTransition<'a> {
+    epoch: &'a AtomicU64,
+    next_even: u64,
+}
+
+impl Drop for SpeakerStateTransition<'_> {
+    fn drop(&mut self) {
+        self.epoch.store(self.next_even, Ordering::Release);
+    }
+}
+
 /// One provider socket's timestamp namespace. Provider times restart at zero
 /// after reconnect; `audio_origin_ms` anchors them to the meeting drain clock.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -413,6 +690,372 @@ pub struct VendorEpoch {
     pub vendor: String,
     pub sequence: u64,
     pub audio_origin_ms: i64,
+}
+
+/// Confidence attached to a provider-supplied speaker-change position.
+///
+/// This is deliberately identity-free: Soniox may tell the local acoustic
+/// engine where a change probably happened, but never who either voice is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoundaryStability {
+    Provisional,
+    Final,
+}
+
+pub(crate) trait BoundaryCancellation: Send + Sync {
+    fn cancelled(&self) -> bool;
+}
+
+impl BoundaryCancellation for AtomicBool {
+    fn cancelled(&self) -> bool {
+        self.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct BoundaryPlanCancellation {
+    owner: std::sync::Weak<LiveTranscriptBuffer>,
+    generation: Arc<AtomicU64>,
+    expected_generation: u64,
+}
+
+impl BoundaryPlanCancellation {
+    pub(crate) fn upgrade_current(&self) -> Option<Arc<LiveTranscriptBuffer>> {
+        if self.cancelled() {
+            return None;
+        }
+        let owner = self.owner.upgrade()?;
+        (!self.cancelled()).then_some(owner)
+    }
+}
+
+impl BoundaryCancellation for BoundaryPlanCancellation {
+    fn cancelled(&self) -> bool {
+        self.owner.strong_count() == 0
+            || self.generation.load(Ordering::Acquire) != self.expected_generation
+    }
+}
+
+const SONIOX_BOUNDARY_RECORD_CAP: usize = 8;
+const SONIOX_BOUNDARY_TTL_MS: i64 = 12_000;
+const SONIOX_BOUNDARY_MAX_LEAD_MS: i64 = 250;
+const SONIOX_BOUNDARY_CONFIRM_TOLERANCE_MS: i64 = 100;
+const SONIOX_BOUNDARY_CONFIRM_HORIZON_MS: i64 = 2_000;
+pub(crate) const MAX_SONIOX_BOUNDARY_ROW_DELTAS: usize = 64;
+const MAX_SONIOX_BOUNDARY_PLANNER_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SONIOX_BOUNDARY_PLANNER_VISITS: usize = 800_000;
+
+#[derive(Clone, Copy)]
+struct BoundaryPlannerReservation {
+    input_bytes: usize,
+    engine_bytes: usize,
+    snapshot_bytes: usize,
+    assembly_bytes: usize,
+    total_bytes: usize,
+}
+
+impl BoundaryPlannerReservation {
+    fn max_for(
+        input_count: usize,
+        request_and_retry_bytes: usize,
+    ) -> Result<Self, SonioxBoundaryCommitError> {
+        if !(1..=2).contains(&input_count) {
+            return Err(SonioxBoundaryCommitError::Invalid);
+        }
+        let checked_product = |left: usize, right: usize| {
+            left.checked_mul(right)
+                .ok_or(SonioxBoundaryCommitError::Capacity)
+        };
+        let checked_sum = |parts: &[usize]| {
+            parts.iter().try_fold(0usize, |sum, part| {
+                sum.checked_add(*part)
+                    .ok_or(SonioxBoundaryCommitError::Capacity)
+            })
+        };
+
+        let input_bytes = request_and_retry_bytes;
+
+        // Engine projection plus its current simulation clone, pending-voice
+        // projection/simulation/plan owners, and both fixed operation/result
+        // envelopes. The operation allowance covers six bounded 64-byte keys,
+        // one 256-float embedding, and container/UUID transients per input.
+        let engine_projection_bytes = checked_sum(&[
+            std::mem::size_of::<crate::speaker_engine::BoundaryEngineProjection>(),
+            checked_product(
+                MAX_SESSION_CLUSTERS,
+                std::mem::size_of::<BoundaryAcousticCandidate>(),
+            )?,
+            checked_product(
+                MAX_PENDING_VOICES,
+                std::mem::size_of::<FixedBoundaryEmbedding>(),
+            )?,
+            checked_product(2, std::mem::size_of::<BoundaryEmbeddingInput>())?,
+            checked_product(
+                2,
+                std::mem::size_of::<(FixedBoundaryKey, FixedBoundaryEmbedding, u32)>(),
+            )?,
+            checked_product(2, std::mem::size_of::<crate::speaker_engine::Cluster>())?,
+        ])?;
+        let engine_plan_bytes = checked_sum(&[
+            checked_product(MAX_PENDING_VOICES, std::mem::size_of::<Vec<f32>>())?,
+            checked_product(MAX_PENDING_VOICES, 256 * std::mem::size_of::<f32>())?,
+            checked_product(
+                2,
+                6 * MAX_ENGINE_KEY_BYTES + 256 * std::mem::size_of::<f32>(),
+            )?,
+            checked_product(2, std::mem::size_of::<Option<FixedBoundaryKey>>())?,
+            std::mem::size_of::<BoundaryEnginePlan>(),
+        ])?;
+        let engine_bytes = checked_sum(&[engine_projection_bytes, engine_plan_bytes])?;
+
+        let snapshot_bytes = checked_sum(&[
+            checked_product(
+                MAX_SONIOX_BOUNDARY_ROW_DELTAS,
+                std::mem::size_of::<BoundaryRowProjection>(),
+            )?,
+            checked_product(
+                LOCAL_TIMELINE_CAP,
+                std::mem::size_of::<BoundarySpanProjection>(),
+            )?,
+        ])?;
+
+        // Assembly owns the fixed deltas and both the span projection and the
+        // replacement timeline concurrently. The final allowance covers exact
+        // bounded strings plus Vec/VecDeque block slack and test/helper channel
+        // transients that the allocator oracle observes on the planner thread.
+        let row_string_bytes = checked_product(
+            MAX_SONIOX_BOUNDARY_ROW_DELTAS,
+            3 * MAX_ENGINE_KEY_BYTES + LOCAL_FIRST_RELABEL.len().max(LOCAL_FIRST_WINDOW.len()),
+        )?;
+        let assembly_bytes = checked_sum(&[
+            std::mem::size_of::<[Option<BoundaryRowDelta>; MAX_SONIOX_BOUNDARY_ROW_DELTAS]>(),
+            row_string_bytes,
+            checked_product(
+                LOCAL_TIMELINE_CAP,
+                std::mem::size_of::<LocalSpeakerSegment>(),
+            )?,
+            checked_product(LOCAL_TIMELINE_CAP, MAX_ENGINE_KEY_BYTES)?,
+            std::mem::size_of::<SonioxBoundaryApplyPlan>(),
+        ])?;
+        let total_bytes =
+            checked_sum(&[input_bytes, engine_bytes, snapshot_bytes, assembly_bytes])?;
+        Ok(Self {
+            input_bytes,
+            engine_bytes,
+            snapshot_bytes,
+            assembly_bytes,
+            total_bytes,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PlannerBudget {
+    reservation: BoundaryPlannerReservation,
+    claimed_bytes: usize,
+}
+
+impl PlannerBudget {
+    pub(crate) fn for_inputs(
+        input_count: usize,
+        limit: usize,
+        request_and_retry_bytes: usize,
+    ) -> Result<Self, SonioxBoundaryCommitError> {
+        let reservation =
+            BoundaryPlannerReservation::max_for(input_count, request_and_retry_bytes)?;
+        if reservation.total_bytes > limit {
+            return Err(SonioxBoundaryCommitError::Capacity);
+        }
+        Ok(Self {
+            reservation,
+            claimed_bytes: 0,
+        })
+    }
+
+    fn claim(&mut self, bytes: usize) -> Result<(), SonioxBoundaryCommitError> {
+        self.claimed_bytes = self
+            .claimed_bytes
+            .checked_add(bytes)
+            .filter(|claimed| *claimed <= self.reservation.total_bytes)
+            .ok_or(SonioxBoundaryCommitError::Capacity)?;
+        Ok(())
+    }
+
+    pub(crate) fn claim_inputs(&mut self) -> Result<(), SonioxBoundaryCommitError> {
+        self.claim(self.reservation.input_bytes)
+    }
+
+    fn claim_engine(&mut self) -> Result<(), SonioxBoundaryCommitError> {
+        self.claim(self.reservation.engine_bytes)
+    }
+
+    fn claim_snapshots(&mut self) -> Result<(), SonioxBoundaryCommitError> {
+        self.claim(self.reservation.snapshot_bytes)
+    }
+
+    fn claim_assembly(&mut self) -> Result<(), SonioxBoundaryCommitError> {
+        self.claim(self.reservation.assembly_bytes)
+    }
+
+    fn reserved_bytes(&self) -> usize {
+        self.reservation.total_bytes
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SonioxBoundaryInference {
+    pub(crate) start_ms: i64,
+    pub(crate) end_ms: i64,
+    pub(crate) embedding: FixedBoundaryEmbedding,
+    pub(crate) padded: bool,
+}
+
+#[derive(Debug)]
+struct BoundaryRowProjection {
+    index: usize,
+    id: FixedBoundaryKey,
+    start_ms: i64,
+    end_ms: i64,
+    speaker_id: Option<FixedBoundaryKey>,
+    speaker_revision: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BoundarySpanProjection {
+    start_ms: i64,
+    end_ms: i64,
+    cluster_id: FixedBoundaryKey,
+}
+
+#[derive(Debug)]
+struct BoundaryRowDelta {
+    index: usize,
+    id: String,
+    start_ms: i64,
+    end_ms: i64,
+    expected_speaker_id: Option<String>,
+    expected_speaker_revision: u64,
+    replacement_speaker_id: Option<String>,
+    replacement_updated_at: Option<i64>,
+    replacement_reason: Option<String>,
+}
+
+pub(crate) struct SonioxBoundaryApplyPlan {
+    job: crate::speaker_engine::embedding_worker::LocalBoundaryJob,
+    attempt: u8,
+    expected_segments_epoch: u64,
+    expected_timeline_epoch: u64,
+    expected_transition_epoch: u64,
+    engine_plan: BoundaryEnginePlan,
+    replacement_timeline: VecDeque<LocalSpeakerSegment>,
+    row_deltas: [Option<BoundaryRowDelta>; MAX_SONIOX_BOUNDARY_ROW_DELTAS],
+    row_delta_count: usize,
+    notify_updated: bool,
+    notify_heal: bool,
+    pub(crate) planner_bytes: usize,
+    pub(crate) primitive_visits: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SonioxBoundaryCommitError {
+    Stale,
+    Stopped,
+    Invalid,
+    TooManyRows,
+    Capacity,
+}
+
+pub(crate) struct SonioxBoundaryCommitReceipt {
+    pub(crate) notify_updated: bool,
+    pub(crate) notify_heal: bool,
+    pub(crate) operation_count: usize,
+    pub(crate) row_swaps: usize,
+    pub(crate) attempt: u8,
+    #[cfg(test)]
+    allocation_marks: [usize; 6],
+    #[cfg(test)]
+    engine_allocation_marks: [usize; 6],
+}
+
+struct BoundaryRowGarbage {
+    _speaker_id: Option<String>,
+    _speaker_update_reason: Option<String>,
+}
+
+struct SonioxBoundaryCommitGarbage {
+    _engine: BoundaryEngineCommitOutput,
+    _timeline: VecDeque<LocalSpeakerSegment>,
+    _rows: [Option<BoundaryRowGarbage>; MAX_SONIOX_BOUNDARY_ROW_DELTAS],
+}
+
+#[cfg(test)]
+struct AtomicCommitPause {
+    after_operation: usize,
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+static ATOMIC_COMMIT_PAUSE: Mutex<Option<AtomicCommitPause>> = Mutex::new(None);
+
+#[cfg(test)]
+fn pause_atomic_commit_for_test(after_operation: usize) {
+    let pause = {
+        let mut slot = ATOMIC_COMMIT_PAUSE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if slot
+            .as_ref()
+            .is_some_and(|pause| pause.after_operation == after_operation)
+        {
+            slot.take()
+        } else {
+            None
+        }
+    };
+    if let Some(pause) = pause {
+        let _ = pause.entered.send(());
+        let _ = pause.release.recv();
+    }
+}
+
+#[cfg(not(test))]
+fn pause_atomic_commit_for_test(_after_operation: usize) {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SonioxBoundaryRecordState {
+    Candidate { first_seen_at_ms: i64 },
+    Admitted { dispatched: bool },
+}
+
+#[derive(Clone, Debug)]
+struct SonioxBoundaryRecord {
+    observation_sequence: u64,
+    cut_ms: i64,
+    stability: BoundaryStability,
+    expires_at_ms: i64,
+    state: SonioxBoundaryRecordState,
+}
+
+#[derive(Default)]
+struct SonioxBoundaryState {
+    active_epoch: Option<u64>,
+    generation: u64,
+    admission_open: bool,
+    greatest_sequence: u64,
+    greatest_cut_ms: i64,
+    last_admitted_cut_ms: Option<i64>,
+    records: VecDeque<SonioxBoundaryRecord>,
+    accepted_total: u64,
+    pending_high_water: usize,
+    native_call_in_flight: bool,
+}
+
+#[cfg(test)]
+pub(crate) struct SonioxBoundaryDebugSnapshot {
+    pub current_records: usize,
+    pub pending_high_water: usize,
+    pub accepted_total: u64,
 }
 
 /// Provider diarization is boundary evidence, not participant identity. The
@@ -699,12 +1342,28 @@ pub struct LiveTranscriptBuffer {
     ordered_emitter: OnceLock<crate::transcription::live_common::SessionEmitter>,
     engine: SpeakerEngine,
     segments: RwLock<VecDeque<LiveTranscriptSegment>>,
+    segments_content_epoch: AtomicU64,
     /// Immutable membership allocator. When nested, lock before `segments`.
     turn_ledger: RwLock<LiveTurnLedger>,
     stream_evidence: RwLock<TranscriptStreamEvidence>,
     /// Optional handle to the acoustic embedding worker (LUM-0055). When
     /// attached, every sufficiently long final is enqueued for embedding.
     embedding_jobs: RwLock<Option<crate::speaker_engine::embedding_worker::EmbeddingJobSender>>,
+    /// One lifecycle/apply guard for Soniox position hints. Retirement and a
+    /// completed inference's whole mutation batch are mutually ordered here.
+    soniox_boundaries: Mutex<SonioxBoundaryState>,
+    /// Manual stop linearizes here without waiting for an already-entered
+    /// boundary apply guard. The worker checks it between native calls and
+    /// before apply, allowing the priority tail to be queued immediately.
+    soniox_boundary_stop_pending: AtomicBool,
+    soniox_boundary_plan_generation: Arc<AtomicU64>,
+    #[cfg(test)]
+    boundary_event_attempts: AtomicU64,
+    /// Narrow cancellation/mutation gate. A boundary apply holds this only for
+    /// one bounded in-memory mutation at a time; stop uses it to make the
+    /// cancellation store mutually ordered with the next mutation without
+    /// waiting behind the full post-native apply batch.
+    soniox_boundary_mutation_gate: Mutex<()>,
     /// Acoustic engine liveness telemetry (LUM-0073c), written by the embedding
     /// worker thread and read by the diagnostic IPC.
     acoustic_status: Arc<crate::speaker_engine::embedding_worker::AcousticEngineStatus>,
@@ -715,6 +1374,10 @@ pub struct LiveTranscriptBuffer {
     /// Locally-derived speaker timeline (LUM-0073a1): time span -> local cluster,
     /// one per embedded sub-turn. The foundation for local-first attribution.
     local_timeline: RwLock<VecDeque<LocalSpeakerSegment>>,
+    local_timeline_content_epoch: AtomicU64,
+    /// Even when quiescent, odd while an ordinary engine -> row/timeline
+    /// causal mutation is between its component writes.
+    speaker_state_transition_epoch: AtomicU64,
     /// When true (managed `speaker_identity_source = "local"`, LUM-0073a2), the
     /// worker re-points each text final onto the local speaker timeline instead
     /// of the vendor's diarization label. Default off = legacy vendor labels.
@@ -773,15 +1436,24 @@ impl LiveTranscriptBuffer {
             engine: SpeakerEngine::with_threshold(meeting_id.clone(), match_threshold),
             meeting_id,
             ordered_emitter: OnceLock::new(),
-            segments: RwLock::new(VecDeque::new()),
+            segments: RwLock::new(VecDeque::with_capacity(MAX_SEGMENTS_IN_MEMORY)),
+            segments_content_epoch: AtomicU64::new(0),
             turn_ledger: RwLock::new(LiveTurnLedger::default()),
             stream_evidence: RwLock::new(TranscriptStreamEvidence::default()),
             embedding_jobs: RwLock::new(None),
+            soniox_boundaries: Mutex::new(SonioxBoundaryState::default()),
+            soniox_boundary_stop_pending: AtomicBool::new(false),
+            soniox_boundary_plan_generation: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            boundary_event_attempts: AtomicU64::new(0),
+            soniox_boundary_mutation_gate: Mutex::new(()),
             acoustic_status: Arc::new(
                 crate::speaker_engine::embedding_worker::AcousticEngineStatus::default(),
             ),
             turn_tap: RwLock::new(None),
-            local_timeline: RwLock::new(VecDeque::new()),
+            local_timeline: RwLock::new(VecDeque::with_capacity(LOCAL_TIMELINE_CAP)),
+            local_timeline_content_epoch: AtomicU64::new(0),
+            speaker_state_transition_epoch: AtomicU64::new(0),
             local_first: AtomicBool::new(false),
             last_local_context_end_ms: AtomicI64::new(i64::MIN),
             audio_clock_contexts_active: AtomicBool::new(false),
@@ -793,10 +1465,138 @@ impl LiveTranscriptBuffer {
         }
     }
 
+    fn segments_write(&self) -> Option<RevisionedWriteGuard<'_, VecDeque<LiveTranscriptSegment>>> {
+        let value = self
+            .segments
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        let next_revision = self
+            .segments_content_epoch
+            .load(Ordering::Acquire)
+            .checked_add(1)?;
+        Some(RevisionedWriteGuard {
+            value,
+            revision: &self.segments_content_epoch,
+            next_revision,
+            publish_revision: true,
+        })
+    }
+
+    fn timeline_write(&self) -> Option<RevisionedWriteGuard<'_, VecDeque<LocalSpeakerSegment>>> {
+        let value = self
+            .local_timeline
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        let next_revision = self
+            .local_timeline_content_epoch
+            .load(Ordering::Acquire)
+            .checked_add(1)?;
+        Some(RevisionedWriteGuard {
+            value,
+            revision: &self.local_timeline_content_epoch,
+            next_revision,
+            publish_revision: true,
+        })
+    }
+
+    fn segments_commit_write(
+        &self,
+        expected_revision: u64,
+    ) -> Option<RevisionedWriteGuard<'_, VecDeque<LiveTranscriptSegment>>> {
+        let value = self
+            .segments
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        let current = self.segments_content_epoch.load(Ordering::Acquire);
+        if current != expected_revision {
+            return None;
+        }
+        Some(RevisionedWriteGuard {
+            value,
+            revision: &self.segments_content_epoch,
+            next_revision: current.checked_add(1)?,
+            publish_revision: false,
+        })
+    }
+
+    fn timeline_commit_write(
+        &self,
+        expected_revision: u64,
+    ) -> Option<RevisionedWriteGuard<'_, VecDeque<LocalSpeakerSegment>>> {
+        let value = self
+            .local_timeline
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        let current = self.local_timeline_content_epoch.load(Ordering::Acquire);
+        if current != expected_revision {
+            return None;
+        }
+        Some(RevisionedWriteGuard {
+            value,
+            revision: &self.local_timeline_content_epoch,
+            next_revision: current.checked_add(1)?,
+            publish_revision: false,
+        })
+    }
+
+    fn advance_row_speaker_revision(row: &mut LiveTranscriptSegment) -> bool {
+        let Some(next) = row.speaker_revision.checked_add(1) else {
+            return false;
+        };
+        row.speaker_revision = next;
+        true
+    }
+
+    pub(crate) fn begin_speaker_state_transition(&self) -> Option<SpeakerStateTransition<'_>> {
+        loop {
+            let observed = self.speaker_state_transition_epoch.load(Ordering::Acquire);
+            if observed == u64::MAX || observed > u64::MAX - 2 {
+                return None;
+            }
+            if observed & 1 == 1 {
+                std::thread::yield_now();
+                continue;
+            }
+            let odd = observed.checked_add(1)?;
+            let next_even = odd.checked_add(1)?;
+            if self
+                .speaker_state_transition_epoch
+                .compare_exchange(observed, odd, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(SpeakerStateTransition {
+                    epoch: &self.speaker_state_transition_epoch,
+                    next_even,
+                });
+            }
+        }
+    }
+
     pub(crate) fn ordered_emitter(&self) -> &crate::transcription::live_common::SessionEmitter {
         self.ordered_emitter.get_or_init(|| {
-            crate::transcription::live_common::SessionEmitter::new(&self.meeting_id)
+            let emitter = crate::transcription::live_common::SessionEmitter::new(&self.meeting_id);
+            emitter.advance_boundary_advisory_generation(
+                self.soniox_boundary_plan_generation.load(Ordering::Acquire),
+            );
+            emitter
         })
+    }
+
+    fn advance_boundary_advisory_generation(&self, generation: u64) {
+        if let Some(emitter) = self.ordered_emitter.get() {
+            emitter.advance_boundary_advisory_generation(generation);
+        }
+    }
+
+    pub(crate) fn boundary_plan_cancellation(
+        self: &Arc<Self>,
+        expected_generation: u64,
+    ) -> BoundaryPlanCancellation {
+        BoundaryPlanCancellation {
+            owner: Arc::downgrade(self),
+            generation: Arc::clone(&self.soniox_boundary_plan_generation),
+            expected_generation,
+        }
     }
 
     /// Attach the stream clock used by the STT uplink. The audio ring feeds this
@@ -811,6 +1611,7 @@ impl LiveTranscriptBuffer {
     /// used by the STT uplink. Read the tap before taking the ledger lock: the
     /// canonical nested order is ledger -> segments -> local timeline.
     pub fn begin_vendor_epoch(&self, vendor: &str) -> VendorEpoch {
+        let vendor = vendor.trim().to_ascii_lowercase();
         let audio_origin_ms = self
             .turn_tap
             .read()
@@ -822,10 +1623,26 @@ impl LiveTranscriptBuffer {
             .turn_ledger
             .write()
             .unwrap_or_else(|error| error.into_inner());
-        ledger.next_epoch_sequence = ledger.next_epoch_sequence.saturating_add(1);
+        let Some(sequence) = ledger
+            .next_epoch_sequence
+            .checked_add(1)
+            .filter(|sequence| *sequence < u64::MAX)
+        else {
+            ledger.next_epoch_sequence = u64::MAX;
+            drop(ledger);
+            if vendor == "soniox" {
+                self.request_soniox_boundary_stop();
+            }
+            return VendorEpoch {
+                vendor,
+                sequence: u64::MAX,
+                audio_origin_ms,
+            };
+        };
+        ledger.next_epoch_sequence = sequence;
         VendorEpoch {
-            vendor: vendor.trim().to_ascii_lowercase(),
-            sequence: ledger.next_epoch_sequence,
+            vendor,
+            sequence,
             audio_origin_ms,
         }
     }
@@ -833,6 +1650,1327 @@ impl LiveTranscriptBuffer {
     /// Convert a socket-relative provider clock to the meeting drain clock.
     pub fn normalize_provider_ms(&self, epoch: &VendorEpoch, provider_ms: i64) -> i64 {
         epoch.audio_origin_ms.saturating_add(provider_ms.max(0))
+    }
+
+    /// Activate the Soniox boundary lane for exactly one live socket. A
+    /// reconnect is a new timestamp/sequence namespace even when Soniox
+    /// recycles the same opaque diarization labels.
+    pub fn activate_soniox_boundary_epoch(&self, epoch: &VendorEpoch) -> bool {
+        if epoch.vendor != "soniox" || epoch.sequence == u64::MAX {
+            return false;
+        }
+        let mut state = self
+            .soniox_boundaries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if state.admission_open && state.active_epoch == Some(epoch.sequence) {
+            return true;
+        }
+        let Some(next_generation) = state.generation.checked_add(1) else {
+            state.admission_open = false;
+            state.active_epoch = None;
+            state.records.clear();
+            self.soniox_boundary_plan_generation
+                .store(u64::MAX, Ordering::Release);
+            return false;
+        };
+        state.generation = next_generation;
+        self.soniox_boundary_plan_generation
+            .store(next_generation, Ordering::Release);
+        state.active_epoch = Some(epoch.sequence);
+        state.admission_open = true;
+        state.greatest_sequence = 0;
+        state.greatest_cut_ms = 0;
+        state.last_admitted_cut_ms = None;
+        state.records.clear();
+        let _mutation_gate = self
+            .soniox_boundary_mutation_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        self.soniox_boundary_stop_pending
+            .store(false, Ordering::Release);
+        let generation = state.generation;
+        drop(_mutation_gate);
+        drop(state);
+        self.advance_boundary_advisory_generation(generation);
+        true
+    }
+
+    /// Retire only a terminal socket. Transcript endpoints and speaker
+    /// switches close turns, not the socket-scoped acoustic-hint lifecycle.
+    pub fn retire_soniox_boundary_epoch(&self, epoch: &VendorEpoch) {
+        if epoch.vendor != "soniox" {
+            return;
+        }
+        let mut state = self
+            .soniox_boundaries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut retired_generation = None;
+        if state.active_epoch == Some(epoch.sequence) {
+            state.admission_open = false;
+            state.active_epoch = None;
+            if let Some(next_generation) = state.generation.checked_add(1) {
+                state.generation = next_generation;
+                self.soniox_boundary_plan_generation
+                    .store(next_generation, Ordering::Release);
+                retired_generation = Some(next_generation);
+            } else {
+                self.soniox_boundary_plan_generation
+                    .store(u64::MAX, Ordering::Release);
+            }
+            state.records.clear();
+        }
+        drop(state);
+        if let Some(generation) = retired_generation {
+            self.advance_boundary_advisory_generation(generation);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_soniox_boundary_epoch_active(&self, epoch: &VendorEpoch) -> bool {
+        let state = self
+            .soniox_boundaries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        epoch.vendor == "soniox"
+            && state.admission_open
+            && state.active_epoch == Some(epoch.sequence)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_soniox_boundary_generation(&self, epoch: &VendorEpoch) -> Option<u64> {
+        let state = self
+            .soniox_boundaries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        (epoch.vendor == "soniox"
+            && state.admission_open
+            && state.active_epoch == Some(epoch.sequence))
+        .then_some(state.generation)
+    }
+
+    fn soniox_boundary_audio_clock_ms(&self) -> Option<i64> {
+        self.turn_tap
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .map(|tap| tap.stream_end_ms().max(0))
+    }
+
+    pub(crate) fn turn_tap_stream_end_for_boundary_planner(&self) -> Option<i64> {
+        self.soniox_boundary_audio_clock_ms()
+    }
+
+    pub(crate) fn valid_soniox_boundary_time(cut_ms: i64, clock_ms: i64) -> bool {
+        let Some(maximum) = clock_ms.checked_add(SONIOX_BOUNDARY_MAX_LEAD_MS) else {
+            return false;
+        };
+        let minimum = clock_ms
+            .checked_sub(SONIOX_BOUNDARY_TTL_MS)
+            .unwrap_or(i64::MIN);
+        cut_ms > 0 && cut_ms >= minimum && cut_ms <= maximum
+    }
+
+    fn soniox_boundary_span_ms(&self) -> i64 {
+        self.local_context_advance_ms.max(2_400).clamp(2_400, 8_000)
+    }
+
+    fn soniox_boundary_job(
+        &self,
+        epoch_sequence: u64,
+        generation: u64,
+        observation_sequence: u64,
+        cut_ms: i64,
+    ) -> Option<crate::speaker_engine::embedding_worker::LocalBoundaryJob> {
+        let span_ms = self.soniox_boundary_span_ms();
+        let left_ms = span_ms / 2;
+        let right_ms = span_ms.saturating_sub(left_ms);
+        let start_ms = cut_ms.checked_sub(left_ms).unwrap_or(0).max(0);
+        let end_ms = cut_ms.checked_add(right_ms)?;
+        (end_ms > start_ms).then_some(crate::speaker_engine::embedding_worker::LocalBoundaryJob {
+            boundary_epoch: epoch_sequence,
+            generation,
+            observation_sequence,
+            start_ms,
+            cut_ms,
+            end_ms,
+        })
+    }
+
+    fn sweep_soniox_boundary_records(state: &mut SonioxBoundaryState, now_ms: i64) {
+        state
+            .records
+            .retain(|record| record.expires_at_ms >= now_ms);
+    }
+
+    fn enqueue_soniox_boundary_jobs(
+        &self,
+        jobs: Vec<crate::speaker_engine::embedding_worker::LocalBoundaryJob>,
+    ) -> usize {
+        if jobs.is_empty() {
+            return 0;
+        }
+        if self.soniox_boundary_stop_pending.load(Ordering::Acquire) {
+            return 0;
+        }
+        let sender = self
+            .embedding_jobs
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let Some(sender) = sender else {
+            return 0;
+        };
+        let Some(now_ms) = self.soniox_boundary_audio_clock_ms() else {
+            return 0;
+        };
+        jobs.into_iter()
+            .filter(|job| {
+                job.cut_ms > 0
+                    && job.end_ms > job.start_ms
+                    && job.cut_ms <= now_ms.saturating_add(SONIOX_BOUNDARY_MAX_LEAD_MS)
+                    && now_ms.saturating_sub(job.cut_ms) <= SONIOX_BOUNDARY_TTL_MS
+                    && sender.enqueue_boundary(job.clone())
+            })
+            .count()
+    }
+
+    /// Admit a label-free Soniox boundary observation. Sequence and time are
+    /// validated before state mutation; equal-response distinct final cuts are
+    /// allowed while an exact `(sequence, cut, stability)` replay is not.
+    pub fn observe_soniox_boundary(
+        &self,
+        epoch: &VendorEpoch,
+        observation_sequence: u64,
+        cut_ms: i64,
+        stability: BoundaryStability,
+    ) -> bool {
+        let Some(now_ms) = self.soniox_boundary_audio_clock_ms() else {
+            return false;
+        };
+        if epoch.vendor != "soniox"
+            || self.soniox_boundary_stop_pending.load(Ordering::Acquire)
+            || observation_sequence == 0
+            || cut_ms <= 0
+            || cut_ms > now_ms.saturating_add(SONIOX_BOUNDARY_MAX_LEAD_MS)
+            || now_ms.saturating_sub(cut_ms) > SONIOX_BOUNDARY_TTL_MS
+        {
+            return false;
+        }
+
+        let mut ready_jobs = Vec::new();
+        let accepted = {
+            let mut state = self
+                .soniox_boundaries
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if !state.admission_open || state.active_epoch != Some(epoch.sequence) {
+                return false;
+            }
+            Self::sweep_soniox_boundary_records(&mut state, now_ms);
+            if observation_sequence < state.greatest_sequence
+                || cut_ms < state.greatest_cut_ms
+                || state.records.iter().any(|record| {
+                    record.observation_sequence == observation_sequence
+                        && record.cut_ms == cut_ms
+                        && record.stability == stability
+                })
+            {
+                return false;
+            }
+
+            let matching_candidate = state.records.iter().position(|record| {
+                matches!(record.state, SonioxBoundaryRecordState::Candidate { .. })
+                    && record.cut_ms.abs_diff(cut_ms) <= SONIOX_BOUNDARY_CONFIRM_TOLERANCE_MS as u64
+            });
+            let (admit_cut, confirmed_index) = match (stability, matching_candidate) {
+                (BoundaryStability::Provisional, Some(index)) => {
+                    let record = &state.records[index];
+                    let SonioxBoundaryRecordState::Candidate { first_seen_at_ms } = record.state
+                    else {
+                        unreachable!();
+                    };
+                    if observation_sequence <= record.observation_sequence
+                        || now_ms.saturating_sub(first_seen_at_ms)
+                            > SONIOX_BOUNDARY_CONFIRM_HORIZON_MS
+                    {
+                        return false;
+                    }
+                    (Some(record.cut_ms), Some(index))
+                }
+                (BoundaryStability::Final, Some(index)) => {
+                    let record = &state.records[index];
+                    if observation_sequence <= record.observation_sequence {
+                        return false;
+                    }
+                    (Some(record.cut_ms), Some(index))
+                }
+                (BoundaryStability::Provisional, None) => {
+                    if state.records.len() >= SONIOX_BOUNDARY_RECORD_CAP {
+                        return false;
+                    }
+                    state.records.push_back(SonioxBoundaryRecord {
+                        observation_sequence,
+                        cut_ms,
+                        stability,
+                        expires_at_ms: cut_ms.saturating_add(SONIOX_BOUNDARY_TTL_MS),
+                        state: SonioxBoundaryRecordState::Candidate {
+                            first_seen_at_ms: now_ms,
+                        },
+                    });
+                    state.greatest_sequence = state.greatest_sequence.max(observation_sequence);
+                    state.greatest_cut_ms = state.greatest_cut_ms.max(cut_ms);
+                    state.pending_high_water = state.pending_high_water.max(state.records.len());
+                    return true;
+                }
+                (BoundaryStability::Final, None) => (Some(cut_ms), None),
+            };
+
+            let admit_cut = admit_cut.expect("admitted boundary has a cut");
+            if state
+                .last_admitted_cut_ms
+                .is_some_and(|last| admit_cut.saturating_sub(last) < self.local_context_advance_ms)
+            {
+                if let Some(index) = confirmed_index {
+                    let _ = state.records.remove(index);
+                }
+                return false;
+            }
+            if confirmed_index.is_none() && state.records.len() >= SONIOX_BOUNDARY_RECORD_CAP {
+                return false;
+            }
+            if let Some(index) = confirmed_index {
+                let _ = state.records.remove(index);
+            }
+
+            let generation = state.generation;
+            let Some(job) = self.soniox_boundary_job(
+                epoch.sequence,
+                generation,
+                observation_sequence,
+                admit_cut,
+            ) else {
+                return false;
+            };
+            let dispatched = job.end_ms <= now_ms;
+            state.records.push_back(SonioxBoundaryRecord {
+                observation_sequence,
+                cut_ms: admit_cut,
+                stability,
+                expires_at_ms: admit_cut.saturating_add(SONIOX_BOUNDARY_TTL_MS),
+                state: SonioxBoundaryRecordState::Admitted { dispatched },
+            });
+            state.greatest_sequence = state.greatest_sequence.max(observation_sequence);
+            state.greatest_cut_ms = state.greatest_cut_ms.max(admit_cut);
+            state.last_admitted_cut_ms = Some(admit_cut);
+            state.accepted_total = state.accepted_total.saturating_add(1);
+            state.pending_high_water = state.pending_high_water.max(state.records.len());
+            if dispatched {
+                ready_jobs.push(job);
+            }
+            true
+        };
+        let _ = self.enqueue_soniox_boundary_jobs(ready_jobs);
+        accepted
+    }
+
+    /// Wake deferred boundary work from the audio clock. Cadence callers invoke
+    /// this only after enqueueing every due cadence endpoint.
+    pub fn pump_ready_soniox_boundaries(&self, now_ms: i64) -> usize {
+        if self.soniox_boundary_stop_pending.load(Ordering::Acquire) {
+            return 0;
+        }
+        let mut jobs = Vec::new();
+        {
+            let mut state = self
+                .soniox_boundaries
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            Self::sweep_soniox_boundary_records(&mut state, now_ms);
+            if !state.admission_open {
+                return 0;
+            }
+            let epoch = state.active_epoch;
+            let generation = state.generation;
+            for record in &mut state.records {
+                if let SonioxBoundaryRecordState::Admitted { dispatched } = &mut record.state {
+                    if !*dispatched {
+                        let Some(job) = self.soniox_boundary_job(
+                            epoch.unwrap_or_default(),
+                            generation,
+                            record.observation_sequence,
+                            record.cut_ms,
+                        ) else {
+                            *dispatched = true;
+                            continue;
+                        };
+                        let still_valid = record.cut_ms > 0
+                            && record.cut_ms <= now_ms.saturating_add(SONIOX_BOUNDARY_MAX_LEAD_MS)
+                            && now_ms.saturating_sub(record.cut_ms) <= SONIOX_BOUNDARY_TTL_MS;
+                        if still_valid && job.end_ms <= now_ms {
+                            *dispatched = true;
+                            jobs.push(job);
+                        }
+                    }
+                }
+            }
+        }
+        self.enqueue_soniox_boundary_jobs(jobs)
+    }
+
+    /// Linearize stop without waiting behind a boundary result's whole apply.
+    /// The narrow gate can wait only for one already-running bounded in-memory
+    /// mutation. Once this returns, no later mutation or event can enter and
+    /// the stop-time tail can enter its priority lane immediately.
+    pub(crate) fn request_soniox_boundary_stop(&self) {
+        let mut lifecycle = self
+            .soniox_boundaries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _mutation_gate = self
+            .soniox_boundary_mutation_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        self.soniox_boundary_stop_pending
+            .store(true, Ordering::Release);
+        lifecycle.admission_open = false;
+        lifecycle.active_epoch = None;
+        if let Some(next_generation) = lifecycle.generation.checked_add(1) {
+            lifecycle.generation = next_generation;
+            self.soniox_boundary_plan_generation
+                .store(next_generation, Ordering::Release);
+        } else {
+            self.soniox_boundary_plan_generation
+                .store(u64::MAX, Ordering::Release);
+        }
+        lifecycle.records.clear();
+        let generation = lifecycle.generation;
+        drop(_mutation_gate);
+        drop(lifecycle);
+        self.advance_boundary_advisory_generation(generation);
+    }
+
+    /// Retire tracker state after stop has requested the priority tail. This is
+    /// deliberately non-blocking: the atomic request is already authoritative,
+    /// and a reconnect activation resets any bounded state left behind if an
+    /// older apply guard happened to own the mutex at this instant.
+    pub(crate) fn finish_soniox_boundary_stop(&self) {
+        let state = self.soniox_boundaries.try_lock();
+        let mut state = match state {
+            Ok(state) => state,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        state.admission_open = false;
+        state.active_epoch = None;
+        if let Some(next_generation) = state.generation.checked_add(1) {
+            state.generation = next_generation;
+            self.soniox_boundary_plan_generation
+                .store(next_generation, Ordering::Release);
+        } else {
+            self.soniox_boundary_plan_generation
+                .store(u64::MAX, Ordering::Release);
+        }
+        state.records.clear();
+        let generation = state.generation;
+        drop(state);
+        self.advance_boundary_advisory_generation(generation);
+    }
+
+    /// Synchronous convenience used outside the stop-tail scheduler.
+    pub fn retire_soniox_boundaries_for_stop(&self) {
+        self.request_soniox_boundary_stop();
+        self.finish_soniox_boundary_stop();
+    }
+
+    /// Revalidate a queued fixed-size job at the worker consumption boundary,
+    /// immediately before any PCM extraction or native admission.
+    pub(crate) fn is_soniox_boundary_job_current(
+        &self,
+        job: &crate::speaker_engine::embedding_worker::LocalBoundaryJob,
+        now_ms: i64,
+    ) -> bool {
+        if self.soniox_boundary_stop_pending.load(Ordering::Acquire)
+            || job.observation_sequence == 0
+            || job.cut_ms <= 0
+            || job.end_ms <= job.start_ms
+            || job.cut_ms > now_ms.saturating_add(SONIOX_BOUNDARY_MAX_LEAD_MS)
+            || now_ms.saturating_sub(job.cut_ms) > SONIOX_BOUNDARY_TTL_MS
+        {
+            return false;
+        }
+        let Some(expected) = self.soniox_boundary_job(
+            job.boundary_epoch,
+            job.generation,
+            job.observation_sequence,
+            job.cut_ms,
+        ) else {
+            return false;
+        };
+        if expected != *job {
+            return false;
+        }
+        let state = self
+            .soniox_boundaries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.admission_open
+            && state.active_epoch == Some(job.boundary_epoch)
+            && state.generation == job.generation
+            && state.records.iter().any(|record| {
+                record.observation_sequence == job.observation_sequence
+                    && record.cut_ms == job.cut_ms
+                    && matches!(
+                        record.state,
+                        SonioxBoundaryRecordState::Admitted { dispatched: true }
+                    )
+            })
+    }
+
+    pub(crate) fn is_boundary_advisory_current(&self, generation: u64) -> bool {
+        if self.soniox_boundary_stop_pending.load(Ordering::Acquire) {
+            return false;
+        }
+        let state = self
+            .soniox_boundaries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.admission_open && state.generation == generation
+    }
+
+    /// Admission fence before each non-preemptible native call. The worker is
+    /// single threaded, therefore no more than one boundary native call can be
+    /// in flight when stop gives the tail lane priority.
+    pub(crate) fn begin_soniox_boundary_native_call(
+        &self,
+        epoch_sequence: u64,
+        generation: u64,
+    ) -> bool {
+        if self.soniox_boundary_stop_pending.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut state = self
+            .soniox_boundaries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let admitted = state.admission_open
+            && state.active_epoch == Some(epoch_sequence)
+            && state.generation == generation
+            && !self.soniox_boundary_stop_pending.load(Ordering::Acquire)
+            && !state.native_call_in_flight;
+        if admitted {
+            state.native_call_in_flight = true;
+        }
+        admitted
+    }
+
+    pub(crate) fn end_soniox_boundary_native_call(&self, _epoch_sequence: u64, _generation: u64) {
+        self.soniox_boundaries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .native_call_in_flight = false;
+    }
+
+    /// Apply a fully computed boundary result as one mutation batch under the
+    /// same guard as retirement. No partially applied boundary can survive a
+    /// socket reconnect or manual stop.
+    #[cfg(test)]
+    pub(crate) fn apply_if_active_soniox_boundary_epoch<T>(
+        &self,
+        epoch_sequence: u64,
+        generation: u64,
+        apply: impl FnOnce(&Self) -> T,
+    ) -> Option<T> {
+        if self.soniox_boundary_stop_pending.load(Ordering::Acquire) {
+            return None;
+        }
+        let state = self
+            .soniox_boundaries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !state.admission_open
+            || state.active_epoch != Some(epoch_sequence)
+            || state.generation != generation
+            || self.soniox_boundary_stop_pending.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        let result = apply(self);
+        drop(state);
+        Some(result)
+    }
+
+    /// Cooperative fence for a result that acquired the lifecycle guard just
+    /// before stop requested retirement. It needs no mutex (and is therefore
+    /// safe inside the guarded closure) and prevents expensive later stages.
+    pub(crate) fn continue_soniox_boundary_apply(
+        &self,
+        _epoch_sequence: u64,
+        _generation: u64,
+    ) -> bool {
+        !self.soniox_boundary_stop_pending.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn soniox_boundary_stop_requested_for_test(&self) -> bool {
+        self.soniox_boundary_stop_pending.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn boundary_debug_snapshot(&self) -> SonioxBoundaryDebugSnapshot {
+        let state = self
+            .soniox_boundaries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        SonioxBoundaryDebugSnapshot {
+            current_records: state.records.len(),
+            pending_high_water: state.pending_high_water,
+            accepted_total: state.accepted_total,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_boundary_event_attempt_for_test(&self) {
+        self.boundary_event_attempts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn boundary_event_attempts_for_test(&self) -> u64 {
+        self.boundary_event_attempts.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn exhaust_vendor_epoch_sequence_for_test(&self) {
+        self.turn_ledger
+            .write()
+            .unwrap_or_else(|error| error.into_inner())
+            .next_epoch_sequence = u64::MAX - 1;
+    }
+
+    #[cfg(test)]
+    fn snapshot_boundary_rows_chunked(
+        &self,
+        job: &crate::speaker_engine::embedding_worker::LocalBoundaryJob,
+        cancelled: &dyn BoundaryCancellation,
+    ) -> Result<(u64, Vec<BoundaryRowProjection>, usize), SonioxBoundaryCommitError> {
+        let expected = self.segments_content_epoch.load(Ordering::Acquire);
+        let mut rows = Vec::with_capacity(MAX_SONIOX_BOUNDARY_ROW_DELTAS);
+        let mut visits = 0usize;
+        let mut index = 0usize;
+        loop {
+            if cancelled.cancelled() {
+                return Err(SonioxBoundaryCommitError::Stopped);
+            }
+            let chunk_len =
+                self.snapshot_boundary_rows_chunk_into(job, expected, index, &mut rows)?;
+            visits = visits.saturating_add(chunk_len);
+            index = index.saturating_add(chunk_len);
+            if chunk_len < 64 {
+                break;
+            }
+        }
+        if self.segments_content_epoch.load(Ordering::Acquire) != expected {
+            return Err(SonioxBoundaryCommitError::Stale);
+        }
+        Ok((expected, rows, visits))
+    }
+
+    fn snapshot_boundary_rows_chunk_into(
+        &self,
+        job: &crate::speaker_engine::embedding_worker::LocalBoundaryJob,
+        expected_epoch: u64,
+        cursor: usize,
+        rows: &mut Vec<BoundaryRowProjection>,
+    ) -> Result<usize, SonioxBoundaryCommitError> {
+        let segments = self
+            .segments
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        #[cfg(test)]
+        let lock_allocations_before = boundary_commit_allocations::counts();
+        if self.segments_content_epoch.load(Ordering::Acquire) != expected_epoch {
+            return Err(SonioxBoundaryCommitError::Stale);
+        }
+        let remaining = segments.len().saturating_sub(cursor);
+        let chunk_len = remaining.min(64);
+        for offset in 0..chunk_len {
+            let row = &segments[cursor + offset];
+            let repairable = row.speaker_id.is_none()
+                || matches!(
+                    row.speaker_update_reason.as_deref(),
+                    Some(LOCAL_FIRST_WINDOW) | Some(LOCAL_FIRST_RELABEL)
+                );
+            if !repairable || row.end_ms <= job.start_ms || row.start_ms >= job.end_ms {
+                continue;
+            }
+            if rows.len() >= MAX_SONIOX_BOUNDARY_ROW_DELTAS {
+                return Err(SonioxBoundaryCommitError::TooManyRows);
+            }
+            rows.push(BoundaryRowProjection {
+                index: cursor + offset,
+                id: FixedBoundaryKey::from_str(&row.id)
+                    .map_err(|_| SonioxBoundaryCommitError::Capacity)?,
+                start_ms: row.start_ms,
+                end_ms: row.end_ms,
+                speaker_id: row
+                    .speaker_id
+                    .as_deref()
+                    .map(FixedBoundaryKey::from_str)
+                    .transpose()
+                    .map_err(|_| SonioxBoundaryCommitError::Capacity)?,
+                speaker_revision: row.speaker_revision,
+            });
+        }
+        #[cfg(test)]
+        boundary_planner_test_metrics::record_row_lock(lock_allocations_before);
+        Ok(chunk_len)
+    }
+
+    #[cfg(test)]
+    fn snapshot_boundary_timeline_chunked(
+        &self,
+        cancelled: &dyn BoundaryCancellation,
+    ) -> Result<(u64, Vec<BoundarySpanProjection>, usize), SonioxBoundaryCommitError> {
+        let expected = self.local_timeline_content_epoch.load(Ordering::Acquire);
+        let mut timeline = Vec::with_capacity(LOCAL_TIMELINE_CAP);
+        let mut visits = 0usize;
+        let mut index = 0usize;
+        loop {
+            if cancelled.cancelled() {
+                return Err(SonioxBoundaryCommitError::Stopped);
+            }
+            let chunk_len =
+                self.snapshot_boundary_timeline_chunk_into(expected, index, &mut timeline)?;
+            visits = visits.saturating_add(chunk_len);
+            index = index.saturating_add(chunk_len);
+            if chunk_len < 64 {
+                break;
+            }
+        }
+        if self.local_timeline_content_epoch.load(Ordering::Acquire) != expected {
+            return Err(SonioxBoundaryCommitError::Stale);
+        }
+        Ok((expected, timeline, visits))
+    }
+
+    fn snapshot_boundary_timeline_chunk_into(
+        &self,
+        expected_epoch: u64,
+        cursor: usize,
+        timeline: &mut Vec<BoundarySpanProjection>,
+    ) -> Result<usize, SonioxBoundaryCommitError> {
+        let source = self
+            .local_timeline
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        #[cfg(test)]
+        let lock_allocations_before = boundary_commit_allocations::counts();
+        if self.local_timeline_content_epoch.load(Ordering::Acquire) != expected_epoch
+            || source.len() > LOCAL_TIMELINE_CAP
+        {
+            return Err(SonioxBoundaryCommitError::Capacity);
+        }
+        let remaining = source.len().saturating_sub(cursor);
+        let chunk_len = remaining.min(64);
+        for offset in 0..chunk_len {
+            let segment = &source[cursor + offset];
+            timeline.push(BoundarySpanProjection {
+                start_ms: segment.start_ms,
+                end_ms: segment.end_ms,
+                cluster_id: FixedBoundaryKey::from_str(&segment.cluster_id)
+                    .map_err(|_| SonioxBoundaryCommitError::Capacity)?,
+            });
+        }
+        #[cfg(test)]
+        boundary_planner_test_metrics::record_timeline_lock(lock_allocations_before);
+        Ok(chunk_len)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn plan_soniox_boundary_result(
+        &self,
+        job: crate::speaker_engine::embedding_worker::LocalBoundaryJob,
+        inferred: Vec<SonioxBoundaryInference>,
+        attempt: u8,
+        cancelled: &dyn BoundaryCancellation,
+    ) -> Result<SonioxBoundaryApplyPlan, SonioxBoundaryCommitError> {
+        let limit = MAX_SONIOX_BOUNDARY_PLANNER_BYTES;
+        let input_count = inferred.len();
+        let mut fixed_inferred: [Option<SonioxBoundaryInference>; 2] =
+            std::array::from_fn(|_| None);
+        for (index, inference) in inferred.into_iter().enumerate() {
+            let Some(slot) = fixed_inferred.get_mut(index) else {
+                return Err(SonioxBoundaryCommitError::Invalid);
+            };
+            *slot = Some(inference);
+        }
+        let mut budget = PlannerBudget::for_inputs(
+            input_count,
+            limit,
+            std::mem::size_of::<[Option<SonioxBoundaryInference>; 2]>(),
+        )?;
+        budget.claim_inputs()?;
+        let Some(clock_ms) = self.soniox_boundary_audio_clock_ms() else {
+            return Err(SonioxBoundaryCommitError::Invalid);
+        };
+        if input_count == 0
+            || input_count > 2
+            || !self.is_soniox_boundary_job_current(&job, clock_ms)
+        {
+            return Err(SonioxBoundaryCommitError::Invalid);
+        }
+        let transition_epoch = self.speaker_state_transition_epoch.load(Ordering::Acquire);
+        if transition_epoch & 1 == 1 || transition_epoch == u64::MAX {
+            return Err(SonioxBoundaryCommitError::Stale);
+        }
+        budget.claim_engine()?;
+        let engine_inputs = fixed_inferred.map(|inference| {
+            inference.map(|inference| BoundaryEmbeddingInput {
+                embedding: inference.embedding,
+                padded: inference.padded,
+            })
+        });
+        let engine_plan = self
+            .engine
+            .plan_local_boundary_assignments(engine_inputs, cancelled)
+            .map_err(|error| match error {
+                BoundaryPlanError::Cancelled => SonioxBoundaryCommitError::Stopped,
+                BoundaryPlanError::OverCapacity | BoundaryPlanError::UnsupportedEmbedding => {
+                    SonioxBoundaryCommitError::Capacity
+                }
+                BoundaryPlanError::RevisionExhausted => SonioxBoundaryCommitError::Stale,
+            })?;
+        let result_keys = engine_plan.result_cluster_ids();
+        budget.claim_snapshots()?;
+        let (segments_epoch, rows, row_visits) =
+            self.snapshot_boundary_rows_chunked(&job, cancelled)?;
+        let (timeline_epoch, projected_timeline, timeline_visits) =
+            self.snapshot_boundary_timeline_chunked(cancelled)?;
+        if self.speaker_state_transition_epoch.load(Ordering::Acquire) != transition_epoch {
+            return Err(SonioxBoundaryCommitError::Stale);
+        }
+        budget.claim_assembly()?;
+        Self::assemble_soniox_boundary_plan(
+            job,
+            fixed_inferred,
+            attempt,
+            transition_epoch,
+            engine_plan,
+            result_keys,
+            segments_epoch,
+            rows,
+            row_visits,
+            timeline_epoch,
+            projected_timeline,
+            timeline_visits,
+            cancelled,
+            budget.reserved_bytes(),
+        )
+    }
+
+    pub(crate) fn plan_soniox_boundary_result_weak(
+        cancellation: &BoundaryPlanCancellation,
+        job: crate::speaker_engine::embedding_worker::LocalBoundaryJob,
+        inferred: [Option<SonioxBoundaryInference>; 2],
+        attempt: u8,
+        mut budget: PlannerBudget,
+    ) -> Result<SonioxBoundaryApplyPlan, SonioxBoundaryCommitError> {
+        if inferred.iter().all(Option::is_none) || cancellation.cancelled() {
+            return Err(SonioxBoundaryCommitError::Invalid);
+        }
+        budget.claim_engine()?;
+        let session = cancellation
+            .upgrade_current()
+            .ok_or(SonioxBoundaryCommitError::Stopped)?;
+        #[cfg(test)]
+        let meeting_id = session.meeting_id().to_string();
+        let Some(clock_ms) = session.soniox_boundary_audio_clock_ms() else {
+            return Err(SonioxBoundaryCommitError::Invalid);
+        };
+        if !session.is_soniox_boundary_job_current(&job, clock_ms) {
+            return Err(SonioxBoundaryCommitError::Invalid);
+        }
+        let transition_epoch = session
+            .speaker_state_transition_epoch
+            .load(Ordering::Acquire);
+        if transition_epoch & 1 == 1 || transition_epoch == u64::MAX {
+            return Err(SonioxBoundaryCommitError::Stale);
+        }
+        let segments_epoch = session.segments_content_epoch.load(Ordering::Acquire);
+        let timeline_epoch = session.local_timeline_content_epoch.load(Ordering::Acquire);
+        let engine_projection = session.engine.snapshot_local_boundary_candidates();
+        let match_threshold = session.engine.boundary_match_threshold();
+        drop(session);
+        let engine_inputs = inferred.map(|inference| {
+            inference.map(|inference| BoundaryEmbeddingInput {
+                embedding: inference.embedding,
+                padded: inference.padded,
+            })
+        });
+        let engine_plan = SpeakerEngine::plan_local_boundary_assignments_from_projection(
+            engine_projection.map_err(|error| match error {
+                BoundaryPlanError::Cancelled => SonioxBoundaryCommitError::Stopped,
+                BoundaryPlanError::OverCapacity | BoundaryPlanError::UnsupportedEmbedding => {
+                    SonioxBoundaryCommitError::Capacity
+                }
+                BoundaryPlanError::RevisionExhausted => SonioxBoundaryCommitError::Stale,
+            })?,
+            match_threshold,
+            engine_inputs,
+            cancellation,
+        )
+        .map_err(|error| match error {
+            BoundaryPlanError::Cancelled => SonioxBoundaryCommitError::Stopped,
+            BoundaryPlanError::OverCapacity | BoundaryPlanError::UnsupportedEmbedding => {
+                SonioxBoundaryCommitError::Capacity
+            }
+            BoundaryPlanError::RevisionExhausted => SonioxBoundaryCommitError::Stale,
+        })?;
+        let result_keys = engine_plan.result_cluster_ids();
+        #[cfg(test)]
+        if crate::speaker_engine::embedding_worker::pause_boundary_planning_for_test(
+            &meeting_id,
+            crate::speaker_engine::embedding_worker::BoundaryPlanningPause::AfterEngineProjection,
+            cancellation,
+        ) {
+            return Err(SonioxBoundaryCommitError::Stopped);
+        }
+
+        budget.claim_snapshots()?;
+        let mut rows = Vec::with_capacity(MAX_SONIOX_BOUNDARY_ROW_DELTAS);
+        let mut row_visits = 0usize;
+        let mut row_cursor = 0usize;
+        loop {
+            let session = cancellation
+                .upgrade_current()
+                .ok_or(SonioxBoundaryCommitError::Stopped)?;
+            let chunk_len = session.snapshot_boundary_rows_chunk_into(
+                &job,
+                segments_epoch,
+                row_cursor,
+                &mut rows,
+            )?;
+            drop(session);
+            row_visits = row_visits.saturating_add(chunk_len);
+            row_cursor = row_cursor.saturating_add(chunk_len);
+            #[cfg(test)]
+            if crate::speaker_engine::embedding_worker::pause_boundary_planning_for_test(
+                &meeting_id,
+                crate::speaker_engine::embedding_worker::BoundaryPlanningPause::AfterRowChunk,
+                cancellation,
+            ) {
+                return Err(SonioxBoundaryCommitError::Stopped);
+            }
+            if cancellation.cancelled() {
+                return Err(SonioxBoundaryCommitError::Stopped);
+            }
+            if chunk_len < 64 {
+                break;
+            }
+        }
+
+        let mut projected_timeline = Vec::with_capacity(LOCAL_TIMELINE_CAP);
+        let mut timeline_visits = 0usize;
+        let mut timeline_cursor = 0usize;
+        loop {
+            let session = cancellation
+                .upgrade_current()
+                .ok_or(SonioxBoundaryCommitError::Stopped)?;
+            let chunk_len = session.snapshot_boundary_timeline_chunk_into(
+                timeline_epoch,
+                timeline_cursor,
+                &mut projected_timeline,
+            )?;
+            drop(session);
+            timeline_visits = timeline_visits.saturating_add(chunk_len);
+            timeline_cursor = timeline_cursor.saturating_add(chunk_len);
+            #[cfg(test)]
+            if crate::speaker_engine::embedding_worker::pause_boundary_planning_for_test(
+                &meeting_id,
+                crate::speaker_engine::embedding_worker::BoundaryPlanningPause::AfterTimelineChunk,
+                cancellation,
+            ) {
+                return Err(SonioxBoundaryCommitError::Stopped);
+            }
+            if cancellation.cancelled() {
+                return Err(SonioxBoundaryCommitError::Stopped);
+            }
+            if chunk_len < 64 {
+                break;
+            }
+        }
+        let session = cancellation
+            .upgrade_current()
+            .ok_or(SonioxBoundaryCommitError::Stopped)?;
+        let transition_is_current = session
+            .speaker_state_transition_epoch
+            .load(Ordering::Acquire)
+            == transition_epoch;
+        drop(session);
+        if !transition_is_current {
+            return Err(SonioxBoundaryCommitError::Stale);
+        }
+
+        budget.claim_assembly()?;
+        Self::assemble_soniox_boundary_plan(
+            job,
+            inferred,
+            attempt,
+            transition_epoch,
+            engine_plan,
+            result_keys,
+            segments_epoch,
+            rows,
+            row_visits,
+            timeline_epoch,
+            projected_timeline,
+            timeline_visits,
+            cancellation,
+            budget.reserved_bytes(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assemble_soniox_boundary_plan(
+        job: crate::speaker_engine::embedding_worker::LocalBoundaryJob,
+        inferred: [Option<SonioxBoundaryInference>; 2],
+        attempt: u8,
+        transition_epoch: u64,
+        engine_plan: BoundaryEnginePlan,
+        result_keys: [Option<FixedBoundaryKey>; 2],
+        segments_epoch: u64,
+        rows: Vec<BoundaryRowProjection>,
+        row_visits: usize,
+        timeline_epoch: u64,
+        mut projected_timeline: Vec<BoundarySpanProjection>,
+        timeline_visits: usize,
+        cancelled: &dyn BoundaryCancellation,
+        reserved_bytes: usize,
+    ) -> Result<SonioxBoundaryApplyPlan, SonioxBoundaryCommitError> {
+        for input_index in 0..2 {
+            let Some(inference) = inferred[input_index] else {
+                continue;
+            };
+            let Some(cluster_id) = result_keys[input_index] else {
+                continue;
+            };
+            if inference.end_ms <= inference.start_ms {
+                continue;
+            }
+            if projected_timeline.len() >= LOCAL_TIMELINE_CAP {
+                projected_timeline.remove(0);
+            }
+            projected_timeline.push(BoundarySpanProjection {
+                start_ms: inference.start_ms,
+                end_ms: inference.end_ms,
+                cluster_id,
+            });
+        }
+
+        let mut row_deltas: [Option<BoundaryRowDelta>; MAX_SONIOX_BOUNDARY_ROW_DELTAS] =
+            std::array::from_fn(|_| None);
+        let mut row_delta_count = 0usize;
+        let now = now_ms();
+        let mut primitive_visits = engine_plan
+            .primitive_visits
+            .saturating_add(row_visits)
+            .saturating_add(timeline_visits);
+        let row_projection_bytes = rows.capacity() * size_of::<BoundaryRowProjection>();
+        for row in rows {
+            primitive_visits = primitive_visits.saturating_add(1);
+            if primitive_visits > MAX_SONIOX_BOUNDARY_PLANNER_VISITS {
+                return Err(SonioxBoundaryCommitError::Capacity);
+            }
+            if primitive_visits % 64 == 0 && cancelled.cancelled() {
+                return Err(SonioxBoundaryCommitError::Stopped);
+            }
+            let mut best_overlap = [0_i64; 2];
+            let mut supporting_windows = [0_usize; 2];
+            let mut winner_full_cover = [false; 2];
+            let mut competing_full_cover = [false; 2];
+            for segment in &projected_timeline {
+                primitive_visits = primitive_visits
+                    .checked_add(1)
+                    .ok_or(SonioxBoundaryCommitError::Capacity)?;
+                if primitive_visits > MAX_SONIOX_BOUNDARY_PLANNER_VISITS {
+                    return Err(SonioxBoundaryCommitError::Capacity);
+                }
+                if primitive_visits % 64 == 0 && cancelled.cancelled() {
+                    return Err(SonioxBoundaryCommitError::Stopped);
+                }
+                #[cfg(test)]
+                boundary_planner_test_metrics::record_span_visit();
+                let overlap =
+                    (row.end_ms.min(segment.end_ms) - row.start_ms.max(segment.start_ms)).max(0);
+                let full_cover = segment.start_ms <= row.start_ms && segment.end_ms >= row.end_ms;
+                for candidate_index in 0..2 {
+                    let Some(candidate) = result_keys[candidate_index] else {
+                        continue;
+                    };
+                    if segment.cluster_id == candidate {
+                        if overlap > 0 {
+                            supporting_windows[candidate_index] =
+                                supporting_windows[candidate_index].saturating_add(1);
+                            best_overlap[candidate_index] =
+                                best_overlap[candidate_index].max(overlap);
+                        }
+                        winner_full_cover[candidate_index] |= full_cover;
+                    } else {
+                        competing_full_cover[candidate_index] |= full_cover;
+                    }
+                }
+            }
+            let winner_index = (0..2)
+                .filter(|index| result_keys[*index].is_some() && best_overlap[*index] > 0)
+                .max_by_key(|index| (best_overlap[*index], *index));
+            let Some(winner_index) = winner_index else {
+                continue;
+            };
+            let cluster_id = result_keys[winner_index].expect("winner key");
+            if row.speaker_id == Some(cluster_id) {
+                continue;
+            }
+            if row.speaker_id.is_some()
+                && supporting_windows[winner_index] < 2
+                && (!winner_full_cover[winner_index] || competing_full_cover[winner_index])
+            {
+                continue;
+            }
+            if row_delta_count >= MAX_SONIOX_BOUNDARY_ROW_DELTAS {
+                return Err(SonioxBoundaryCommitError::TooManyRows);
+            }
+            row_deltas[row_delta_count] = Some(BoundaryRowDelta {
+                index: row.index,
+                id: row.id.as_str().to_string(),
+                start_ms: row.start_ms,
+                end_ms: row.end_ms,
+                expected_speaker_id: row.speaker_id.map(|id| id.as_str().to_string()),
+                expected_speaker_revision: row.speaker_revision,
+                replacement_speaker_id: Some(cluster_id.as_str().to_string()),
+                replacement_updated_at: Some(now),
+                replacement_reason: Some(if row.speaker_id.is_some() {
+                    LOCAL_FIRST_RELABEL.to_string()
+                } else {
+                    LOCAL_FIRST_WINDOW.to_string()
+                }),
+            });
+            row_delta_count += 1;
+        }
+        let mut replacement_timeline = VecDeque::with_capacity(LOCAL_TIMELINE_CAP);
+        let mut timeline_string_bytes = 0usize;
+        for segment in projected_timeline {
+            let cluster_id = segment.cluster_id.as_str().to_string();
+            timeline_string_bytes = timeline_string_bytes.saturating_add(cluster_id.capacity());
+            replacement_timeline.push_back(LocalSpeakerSegment {
+                start_ms: segment.start_ms,
+                end_ms: segment.end_ms,
+                cluster_id,
+            });
+        }
+        let row_string_bytes = row_deltas
+            .iter()
+            .flatten()
+            .map(|delta| {
+                delta.id.capacity()
+                    + delta
+                        .expected_speaker_id
+                        .as_ref()
+                        .map_or(0, String::capacity)
+                    + delta
+                        .replacement_speaker_id
+                        .as_ref()
+                        .map_or(0, String::capacity)
+                    + delta
+                        .replacement_reason
+                        .as_ref()
+                        .map_or(0, String::capacity)
+            })
+            .sum::<usize>();
+        let derived_planner_bytes = engine_plan
+            .owned_bytes
+            .saturating_add(replacement_timeline.capacity() * size_of::<LocalSpeakerSegment>())
+            .saturating_add(timeline_string_bytes)
+            .saturating_add(row_projection_bytes)
+            .saturating_add(size_of_val(&row_deltas))
+            .saturating_add(row_string_bytes);
+        if derived_planner_bytes > reserved_bytes
+            || reserved_bytes > MAX_SONIOX_BOUNDARY_PLANNER_BYTES
+        {
+            return Err(SonioxBoundaryCommitError::Capacity);
+        }
+        Ok(SonioxBoundaryApplyPlan {
+            job,
+            attempt,
+            expected_segments_epoch: segments_epoch,
+            expected_timeline_epoch: timeline_epoch,
+            expected_transition_epoch: transition_epoch,
+            engine_plan,
+            replacement_timeline,
+            row_deltas,
+            row_delta_count,
+            notify_updated: true,
+            notify_heal: row_delta_count > 0,
+            planner_bytes: reserved_bytes,
+            primitive_visits,
+        })
+    }
+
+    pub(crate) fn commit_soniox_boundary_plan(
+        &self,
+        mut plan: SonioxBoundaryApplyPlan,
+    ) -> Result<SonioxBoundaryCommitReceipt, SonioxBoundaryCommitError> {
+        #[cfg(test)]
+        let mut allocation_marks = [0usize; 6];
+        #[cfg(test)]
+        {
+            allocation_marks[0] = boundary_commit_allocations::count();
+        }
+        // Sole lock order: lifecycle -> stop gate -> sealed engine -> rows -> timeline.
+        let lifecycle = self
+            .soniox_boundaries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mutation_gate = self
+            .soniox_boundary_mutation_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(clock_ms) = self.soniox_boundary_audio_clock_ms() else {
+            return Err(SonioxBoundaryCommitError::Invalid);
+        };
+        if self.soniox_boundary_stop_pending.load(Ordering::Acquire)
+            || !lifecycle.admission_open
+            || lifecycle.active_epoch != Some(plan.job.boundary_epoch)
+            || lifecycle.generation != plan.job.generation
+        {
+            return Err(SonioxBoundaryCommitError::Stopped);
+        }
+        if !Self::valid_soniox_boundary_time(plan.job.cut_ms, clock_ms)
+            || plan.expected_transition_epoch & 1 == 1
+            || self.speaker_state_transition_epoch.load(Ordering::Acquire)
+                != plan.expected_transition_epoch
+        {
+            return Err(SonioxBoundaryCommitError::Stale);
+        }
+        let mut engine = self
+            .engine
+            .prepare_local_boundary_commit(plan.engine_plan)
+            .map_err(|error| match error {
+                EngineBoundaryCommitError::Stale => SonioxBoundaryCommitError::Stale,
+                EngineBoundaryCommitError::Exhausted => SonioxBoundaryCommitError::Stale,
+                EngineBoundaryCommitError::Capacity => SonioxBoundaryCommitError::Capacity,
+            })?;
+        let mut segments = self
+            .segments_commit_write(plan.expected_segments_epoch)
+            .ok_or(SonioxBoundaryCommitError::Stale)?;
+        let mut timeline = self
+            .timeline_commit_write(plan.expected_timeline_epoch)
+            .ok_or(SonioxBoundaryCommitError::Stale)?;
+        if engine.expected_assignment_epoch() == u64::MAX
+            || timeline.capacity() < plan.replacement_timeline.len()
+            || self.acoustic_status.turns_embedded.load(Ordering::Acquire) == u64::MAX
+        {
+            return Err(SonioxBoundaryCommitError::Capacity);
+        }
+        for delta in plan.row_deltas.iter().flatten() {
+            let Some(row) = segments.get(delta.index) else {
+                return Err(SonioxBoundaryCommitError::Stale);
+            };
+            if row.id != delta.id
+                || row.start_ms != delta.start_ms
+                || row.end_ms != delta.end_ms
+                || row.speaker_id != delta.expected_speaker_id
+                || row.speaker_revision != delta.expected_speaker_revision
+                || row.speaker_revision == u64::MAX
+            {
+                return Err(SonioxBoundaryCommitError::Stale);
+            }
+        }
+        if plan.row_deltas.iter().flatten().count() != plan.row_delta_count {
+            return Err(SonioxBoundaryCommitError::Invalid);
+        }
+        #[cfg(test)]
+        {
+            allocation_marks[1] = boundary_commit_allocations::count();
+        }
+
+        pause_atomic_commit_for_test(0);
+        let engine_output = engine.apply_prevalidated();
+        #[cfg(test)]
+        let engine_allocation_marks = engine_output.allocation_marks;
+        #[cfg(test)]
+        {
+            allocation_marks[2] = boundary_commit_allocations::count();
+        }
+        pause_atomic_commit_for_test(1);
+        let mut timeline_garbage = VecDeque::new();
+        std::mem::swap(&mut timeline_garbage, &mut *timeline);
+        std::mem::swap(&mut *timeline, &mut plan.replacement_timeline);
+        #[cfg(test)]
+        {
+            allocation_marks[3] = boundary_commit_allocations::count();
+        }
+        pause_atomic_commit_for_test(2);
+        let mut row_garbage: [Option<BoundaryRowGarbage>; MAX_SONIOX_BOUNDARY_ROW_DELTAS] =
+            std::array::from_fn(|_| None);
+        let mut row_swaps = 0usize;
+        for (slot, delta) in plan.row_deltas.iter_mut().enumerate() {
+            let Some(mut delta) = delta.take() else {
+                continue;
+            };
+            let row = &mut segments[delta.index];
+            let old_speaker =
+                std::mem::replace(&mut row.speaker_id, delta.replacement_speaker_id.take());
+            let old_reason = std::mem::replace(
+                &mut row.speaker_update_reason,
+                delta.replacement_reason.take(),
+            );
+            row.speaker_updated_at = delta.replacement_updated_at;
+            row.speaker_revision += 1;
+            row_garbage[slot] = Some(BoundaryRowGarbage {
+                _speaker_id: old_speaker,
+                _speaker_update_reason: old_reason,
+            });
+            row_swaps += 1;
+            pause_atomic_commit_for_test(3 + row_swaps - 1);
+        }
+        self.acoustic_status
+            .turns_embedded
+            .fetch_add(1, Ordering::Release);
+        #[cfg(test)]
+        {
+            allocation_marks[4] = boundary_commit_allocations::count();
+        }
+        pause_atomic_commit_for_test(67);
+        segments.mark_mutated();
+        timeline.mark_mutated();
+        let operation_count = engine_output.operation_count;
+        let garbage = SonioxBoundaryCommitGarbage {
+            _engine: engine_output,
+            _timeline: timeline_garbage,
+            _rows: row_garbage,
+        };
+        drop(timeline);
+        drop(segments);
+        drop(engine);
+        drop(mutation_gate);
+        drop(lifecycle);
+        drop(garbage);
+        #[cfg(test)]
+        {
+            allocation_marks[5] = boundary_commit_allocations::count();
+        }
+        Ok(SonioxBoundaryCommitReceipt {
+            notify_updated: plan.notify_updated,
+            notify_heal: plan.notify_heal,
+            operation_count,
+            row_swaps,
+            attempt: plan.attempt,
+            #[cfg(test)]
+            allocation_marks,
+            #[cfg(test)]
+            engine_allocation_marks,
+        })
     }
 
     pub fn validated_provider_label<'a>(
@@ -1354,9 +3492,8 @@ impl LiveTranscriptBuffer {
             );
         }
         let mut t = self
-            .local_timeline
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
+            .timeline_write()
+            .expect("local timeline content epoch exhausted");
         t.push_back(LocalSpeakerSegment {
             start_ms,
             end_ms,
@@ -1514,6 +3651,8 @@ impl LiveTranscriptBuffer {
         let mut best: Option<(i64, &str)> = None;
         let mut observations: HashMap<&str, usize> = HashMap::new();
         for seg in timeline {
+            #[cfg(test)]
+            boundary_planner_test_metrics::record_span_visit();
             let overlap = (end_ms.min(seg.end_ms) - start_ms.max(seg.start_ms)).max(0);
             if overlap > 0 {
                 *observations.entry(seg.cluster_id.as_str()).or_default() += 1;
@@ -1610,12 +3749,7 @@ impl LiveTranscriptBuffer {
         if !self.claim_local_context_end(end_ms) {
             return false;
         }
-        sender.enqueue(crate::speaker_engine::embedding_worker::TurnJob {
-            label: String::new(),
-            segment_id: String::new(),
-            start_ms: end_ms.saturating_sub(MIN_EMBED_TURN_MS),
-            end_ms,
-        });
+        sender.enqueue_local_cadence(end_ms);
         true
     }
 
@@ -1630,6 +3764,9 @@ impl LiveTranscriptBuffer {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let Some(sender) = sender else {
+            if self.local_first() {
+                self.retire_soniox_boundaries_for_stop();
+            }
             self.acoustic_finalized.store(true, Ordering::Relaxed);
             return true;
         };
@@ -1637,6 +3774,11 @@ impl LiveTranscriptBuffer {
         let deadline = std::time::Instant::now() + timeout;
         let mut tail_complete = true;
         if self.local_first() {
+            // Close boundary admission atomically before submitting the tail.
+            // This request never waits for the apply mutex; the worker checks
+            // it after the one native call that may already be in progress and
+            // before any result apply or subsequent native call.
+            self.request_soniox_boundary_stop();
             if let Some(tap) = self
                 .turn_tap
                 .read()
@@ -1652,16 +3794,14 @@ impl LiveTranscriptBuffer {
                     // last speaker does not remain "Identifying…" merely
                     // because the meeting stopped just before the next cadence.
                     tail_complete = sender.prioritize_tail(
-                        crate::speaker_engine::embedding_worker::TurnJob {
-                            label: String::new(),
-                            segment_id: String::new(),
-                            start_ms: end_ms.saturating_sub(MIN_EMBED_TURN_MS),
+                        crate::speaker_engine::embedding_worker::AcousticJob::LocalCadence {
                             end_ms,
                         },
                         deadline.saturating_duration_since(std::time::Instant::now()),
                     );
                 }
             }
+            self.finish_soniox_boundary_stop();
         }
 
         let fifo_complete =
@@ -1802,7 +3942,9 @@ impl LiveTranscriptBuffer {
             .unwrap_or_else(|error| error.into_inner());
         let provider_turn = ledger.scoped_provider_turn(epoch, provider_token);
         let speaker_label = Self::validated_provider_label(epoch, speaker_label);
-        let mut segments = self.segments.write().expect("segments lock poisoned");
+        let mut segments = self
+            .segments_write()
+            .expect("segments content epoch exhausted");
         if positioned {
             if let Some(existing) = Self::already_committed_in(
                 &segments,
@@ -1844,6 +3986,7 @@ impl LiveTranscriptBuffer {
             turn_assignment_reason: binding.assignment_reason,
             speaker_updated_at: None,
             speaker_update_reason: None,
+            speaker_revision: 0,
             created_at: now,
         };
         segments.push_back(row.clone());
@@ -1874,8 +4017,13 @@ impl LiveTranscriptBuffer {
             row.speaker_update_reason = Some(LOCAL_FIRST_WINDOW.to_string());
         }
         if row.speaker_id.is_some() {
-            let mut segments = self.segments.write().expect("segments lock poisoned");
+            let mut segments = self
+                .segments_write()
+                .expect("segments content epoch exhausted");
             if let Some(stored) = segments.iter_mut().find(|stored| stored.id == row.id) {
+                if !Self::advance_row_speaker_revision(stored) {
+                    return (self.snapshot_row(&row), new_speaker);
+                }
                 stored.speaker_id.clone_from(&row.speaker_id);
                 stored.speaker_updated_at = row.speaker_updated_at;
                 stored
@@ -2031,10 +4179,15 @@ impl LiveTranscriptBuffer {
     /// names the acoustic cluster it belongs to). Returns true when it applied.
     pub fn assign_segment_speaker(&self, segment_id: &str, speaker_id: &str, reason: &str) -> bool {
         let now = now_ms();
-        let mut segments = self.segments.write().expect("segments lock poisoned");
+        let mut segments = self
+            .segments_write()
+            .expect("segments content epoch exhausted");
         for row in segments.iter_mut() {
             if row.id == segment_id {
                 if row.speaker_id.as_deref() == Some(speaker_id) {
+                    return false;
+                }
+                if !Self::advance_row_speaker_revision(row) {
                     return false;
                 }
                 row.speaker_id = Some(speaker_id.to_string());
@@ -2082,7 +4235,9 @@ impl LiveTranscriptBuffer {
         let now = now_ms();
         let mut owners = HashSet::new();
         let mut reassigned = 0usize;
-        let mut segments = self.segments.write().expect("segments lock poisoned");
+        let mut segments = self
+            .segments_write()
+            .expect("segments content epoch exhausted");
         for row in segments.iter_mut() {
             if row.end_ms <= context_start_ms || row.start_ms >= context_end_ms {
                 continue;
@@ -2141,6 +4296,9 @@ impl LiveTranscriptBuffer {
                 // so an unmarked relabel is the app quietly swapping who said
                 // something while somebody is looking at it.
                 let corrects_a_visible_name = row.speaker_id.is_some();
+                if !Self::advance_row_speaker_revision(row) {
+                    continue;
+                }
                 row.speaker_id = Some(cluster_id);
                 row.speaker_updated_at = Some(now);
                 row.speaker_update_reason = Some(
@@ -2329,12 +4487,17 @@ impl LiveTranscriptBuffer {
 
         let now = now_ms();
         let mut resolved = 0usize;
-        let mut segments = self.segments.write().expect("segments lock poisoned");
+        let mut segments = self
+            .segments_write()
+            .expect("segments content epoch exhausted");
         for (segment_id, expected_current, target_id) in repairs {
             let Some(row) = segments.iter_mut().find(|row| row.id == segment_id) else {
                 continue;
             };
             if row.speaker_id != expected_current {
+                continue;
+            }
+            if !Self::advance_row_speaker_revision(row) {
                 continue;
             }
             row.speaker_id = Some(target_id);
@@ -2369,7 +4532,9 @@ impl LiveTranscriptBuffer {
             .iter()
             .cloned()
             .collect();
-        let mut segments = self.segments.write().expect("segments lock poisoned");
+        let mut segments = self
+            .segments_write()
+            .expect("segments content epoch exhausted");
         let mut resolved = 0usize;
 
         if self.local_first() && !timeline.is_empty() {
@@ -2379,6 +4544,9 @@ impl LiveTranscriptBuffer {
                 else {
                     continue;
                 };
+                if !Self::advance_row_speaker_revision(row) {
+                    continue;
+                }
                 row.speaker_id = Some(speaker_id);
                 row.speaker_updated_at = Some(now);
                 row.speaker_update_reason = Some("finalize_local_timeline".to_string());
@@ -2465,6 +4633,9 @@ impl LiveTranscriptBuffer {
 
                 if let Some(speaker_id) = inherited.filter(|_| !acoustically_contradicted) {
                     for index in run_start..=run_end {
+                        if !Self::advance_row_speaker_revision(&mut segments[index]) {
+                            continue;
+                        }
                         segments[index].speaker_id = Some(speaker_id.clone());
                         segments[index].speaker_updated_at = Some(now);
                         segments[index].speaker_update_reason =
@@ -2492,9 +4663,14 @@ impl LiveTranscriptBuffer {
         }
         let now = now_ms();
         let mut count = 0usize;
-        let mut segments = self.segments.write().expect("segments lock poisoned");
+        let mut segments = self
+            .segments_write()
+            .expect("segments content epoch exhausted");
         for row in segments.iter_mut() {
             if row.speaker_id.as_deref() == Some(from_speaker_id) {
+                if !Self::advance_row_speaker_revision(row) {
+                    continue;
+                }
                 row.speaker_id = Some(to_speaker_id.to_string());
                 row.speaker_updated_at = Some(now);
                 row.speaker_update_reason = Some(reason.to_string());
@@ -2524,9 +4700,14 @@ impl LiveTranscriptBuffer {
     ) -> usize {
         let now = now_ms();
         let mut count = 0usize;
-        let mut segments = self.segments.write().expect("segments lock poisoned");
+        let mut segments = self
+            .segments_write()
+            .expect("segments content epoch exhausted");
         for row in segments.iter_mut() {
             if !overlaps_half_open(row.start_ms, row.end_ms, start_ms, end_ms) {
+                continue;
+            }
+            if !Self::advance_row_speaker_revision(row) {
                 continue;
             }
             row.speaker_id = speaker_id.map(|s| s.to_string());
@@ -2556,9 +4737,14 @@ impl LiveTranscriptBuffer {
     }
 
     fn touch_segments_for_speaker(&self, speaker_id: &str, now: i64, reason: &str) {
-        let mut segments = self.segments.write().expect("segments lock poisoned");
+        let mut segments = self
+            .segments_write()
+            .expect("segments content epoch exhausted");
         for row in segments.iter_mut() {
             if row.speaker_id.as_deref() == Some(speaker_id) {
+                if !Self::advance_row_speaker_revision(row) {
+                    continue;
+                }
                 row.speaker_updated_at = Some(now);
                 row.speaker_update_reason = Some(reason.to_string());
             }
@@ -2581,9 +4767,8 @@ impl LiveTranscriptBuffer {
         // speaker attribution in exactly the local-first live path. Keep the
         // timeline canonical alongside transcript rows.
         let mut timeline = self
-            .local_timeline
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
+            .timeline_write()
+            .expect("local timeline content epoch exhausted");
         for seg in timeline.iter_mut() {
             if seg.cluster_id == effect.orphan_id {
                 seg.cluster_id = effect.canonical_id.clone();
@@ -3004,6 +5189,7 @@ impl LiveTranscriptBuffer {
         &self,
         cluster_id: &str,
     ) -> Option<crate::speaker_engine::AcousticRecognition> {
+        let _transition = self.begin_speaker_state_transition()?;
         let rec = self.engine.apply_acoustic_recognition(cluster_id)?;
         if let Some(effect) = &rec.merged {
             self.apply_merge_effect(effect);
@@ -3039,6 +5225,9 @@ impl LiveTranscriptBuffer {
         display_name: &str,
         source: RecognitionSource,
     ) -> bool {
+        let Some(_transition) = self.begin_speaker_state_transition() else {
+            return false;
+        };
         match self
             .engine
             .recognize(label, voice_profile_id, display_name, source)
@@ -3059,6 +5248,9 @@ impl LiveTranscriptBuffer {
     /// the same physical voice; reassigns the orphans' segments. Returns
     /// `true` when at least one merge happened.
     pub fn consolidate_speaker_clusters(&self) -> bool {
+        let Some(_transition) = self.begin_speaker_state_transition() else {
+            return false;
+        };
         let effects = self.engine.consolidate();
         for effect in &effects {
             self.apply_merge_effect(effect);
@@ -3071,6 +5263,9 @@ impl LiveTranscriptBuffer {
     /// until each has repeated acoustic evidence; this avoids a boundary
     /// window permanently merging a real new speaker into the previous one.
     pub fn consolidate_local_first_speaker_clusters(&self) -> bool {
+        let Some(_transition) = self.begin_speaker_state_transition() else {
+            return false;
+        };
         let effects = self.engine.consolidate_local_first();
         for effect in &effects {
             self.apply_merge_effect(effect);
@@ -3085,6 +5280,7 @@ impl LiveTranscriptBuffer {
     /// Apply a manual display name to the speaker, if it lives in this
     /// buffer. Returns the meeting id on success (callers use it to emit).
     pub fn apply_speaker_name_if_in_buffer(&self, speaker_id: &str, name: &str) -> Option<String> {
+        let _transition = self.begin_speaker_state_transition()?;
         if !self.engine.contains_cluster(speaker_id) {
             return None;
         }
@@ -3142,6 +5338,9 @@ impl LiveTranscriptBuffer {
         if label.trim().is_empty() {
             return false;
         }
+        let Some(_transition) = self.begin_speaker_state_transition() else {
+            return false;
+        };
         let old_id = self.engine.cluster_id_for_label(label);
         if !self.engine.contains_cluster(&target.id) {
             let _ = self.engine.register_manual_cluster(
@@ -3193,6 +5392,265 @@ impl LiveTranscriptBuffer {
             }
             None => self.engine.route_label_to_cluster(label, &target.id),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn atomic_boundary_job_fixture_for_test(
+        &self,
+        row_count: usize,
+        timeline_count: usize,
+    ) -> crate::speaker_engine::embedding_worker::LocalBoundaryJob {
+        self.set_local_first(true);
+        let tap = Arc::new(TurnAudioTap::new(1_000, 30));
+        self.attach_turn_tap(Arc::clone(&tap));
+        let epoch = self.begin_vendor_epoch("soniox");
+        assert!(self.activate_soniox_boundary_epoch(&epoch));
+        tap.push(&vec![0; 8_000]);
+        let generation = self
+            .active_soniox_boundary_generation(&epoch)
+            .expect("active generation");
+        assert!(self.observe_soniox_boundary(&epoch, 1, 4_000, BoundaryStability::Final,));
+        {
+            let mut rows = self.segments_write().expect("test segment epoch available");
+            rows.clear();
+            for index in 0..row_count {
+                rows.push_back(LiveTranscriptSegment {
+                    id: format!("row-{index}"),
+                    start_ms: 3_500,
+                    end_ms: 4_500,
+                    text: Arc::from("fixture"),
+                    language: None,
+                    confidence: None,
+                    lexical_evidence: Vec::new(),
+                    turn_epoch: epoch.clone(),
+                    provider_turn: None,
+                    speaker_id: None,
+                    turn_key: None,
+                    turn_assignment_reason: TurnAssignmentReason::Unresolved,
+                    speaker_updated_at: None,
+                    speaker_update_reason: None,
+                    speaker_revision: 0,
+                    created_at: 0,
+                });
+            }
+        }
+        {
+            let mut timeline = self
+                .timeline_write()
+                .expect("test timeline epoch available");
+            timeline.clear();
+            for index in 0..timeline_count {
+                timeline.push_back(LocalSpeakerSegment {
+                    start_ms: 3_000,
+                    end_ms: 5_000,
+                    cluster_id: format!("fixture-seed-{index}"),
+                });
+            }
+        }
+        self.soniox_boundary_job(epoch.sequence, generation, 1, 4_000)
+            .expect("centered fixture job")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn atomic_boundary_max_planner_fixture_for_test(
+        &self,
+    ) -> (
+        crate::speaker_engine::embedding_worker::LocalBoundaryJob,
+        Vec<SonioxBoundaryInference>,
+    ) {
+        let job =
+            self.atomic_boundary_job_fixture_for_test(MAX_SEGMENTS_IN_MEMORY, LOCAL_TIMELINE_CAP);
+        {
+            let mut rows = self.segments_write().expect("max fixture rows");
+            for (index, row) in rows.iter_mut().enumerate() {
+                row.id = format!("r{index:063}");
+                if index >= MAX_SONIOX_BOUNDARY_ROW_DELTAS {
+                    row.start_ms = 20_000 + index as i64 * 2;
+                    row.end_ms = row.start_ms + 1;
+                }
+            }
+        }
+        {
+            let mut timeline = self.timeline_write().expect("max fixture timeline");
+            let cluster_id = "t".repeat(64);
+            for segment in timeline.iter_mut() {
+                segment.cluster_id.clone_from(&cluster_id);
+            }
+        }
+        self.engine.force_boundary_projection_cap_for_test();
+        (
+            job,
+            vec![SonioxBoundaryInference {
+                start_ms: 3_000,
+                end_ms: 5_000,
+                embedding: {
+                    let mut embedding = vec![0.0; 256];
+                    embedding[0] = 1.0;
+                    FixedBoundaryEmbedding::from_slice(&embedding).expect("fixed test embedding")
+                },
+                padded: false,
+            }],
+        )
+    }
+
+    #[cfg(test)]
+    fn atomic_boundary_fixture_for_test(&self, row_count: usize) -> AtomicBoundaryFixture {
+        let job = self.atomic_boundary_job_fixture_for_test(row_count, 0);
+        let cancelled = AtomicBool::new(false);
+        let inference = vec![SonioxBoundaryInference {
+            start_ms: 3_000,
+            end_ms: 5_000,
+            embedding: {
+                let mut embedding = vec![0.0; 256];
+                embedding[0] = 1.0;
+                FixedBoundaryEmbedding::from_slice(&embedding).expect("fixed test embedding")
+            },
+            padded: false,
+        }];
+        AtomicBoundaryFixture {
+            plan: self.plan_soniox_boundary_result(job.clone(), inference.clone(), 0, &cancelled),
+            job,
+            inference,
+        }
+    }
+
+    #[cfg(test)]
+    fn commit_atomic_boundary_for_test(
+        &self,
+        fixture: AtomicBoundaryFixture,
+    ) -> Result<(), SonioxBoundaryCommitError> {
+        self.commit_soniox_boundary_plan(fixture.plan?).map(|_| ())
+    }
+
+    #[cfg(test)]
+    fn commit_atomic_boundary_receipt_for_test(
+        &self,
+        fixture: AtomicBoundaryFixture,
+    ) -> Result<SonioxBoundaryCommitReceipt, SonioxBoundaryCommitError> {
+        self.commit_soniox_boundary_plan(fixture.plan?)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn atomic_boundary_state_for_test(&self) -> AtomicBoundaryState {
+        let rows = self
+            .segments
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        AtomicBoundaryState {
+            changed_rows: rows.iter().filter(|row| row.speaker_id.is_some()).count(),
+            clusters: self.engine.snapshot_rows().len(),
+            timeline: self
+                .local_timeline
+                .read()
+                .unwrap_or_else(|error| error.into_inner())
+                .len(),
+            turns_embedded: self.acoustic_status.turns_embedded.load(Ordering::Acquire),
+        }
+    }
+
+    #[cfg(test)]
+    fn bump_segments_content_revision_for_test(&self) -> bool {
+        self.segments_content_epoch
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |revision| {
+                revision.checked_add(1)
+            })
+            .is_ok()
+    }
+
+    #[cfg(test)]
+    fn bump_timeline_content_revision_for_test(&self) -> bool {
+        self.local_timeline_content_epoch
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |revision| {
+                revision.checked_add(1)
+            })
+            .is_ok()
+    }
+
+    #[cfg(test)]
+    fn atomic_boundary_revisions_for_test(&self) -> AtomicBoundaryRevisions {
+        AtomicBoundaryRevisions {
+            segments: self.segments_content_epoch.load(Ordering::Acquire),
+            timeline: self.local_timeline_content_epoch.load(Ordering::Acquire),
+            transition: self.speaker_state_transition_epoch.load(Ordering::Acquire),
+        }
+    }
+
+    #[cfg(test)]
+    fn exhaust_atomic_boundary_revisions_for_test(&self) {
+        self.segments_content_epoch
+            .store(u64::MAX, Ordering::Release);
+        self.local_timeline_content_epoch
+            .store(u64::MAX, Ordering::Release);
+        self.speaker_state_transition_epoch
+            .store(u64::MAX, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    fn begin_speaker_state_transition_for_test(&self) -> bool {
+        self.begin_speaker_state_transition().is_some()
+    }
+
+    #[cfg(test)]
+    fn install_atomic_commit_pause_for_test(
+        &self,
+        after_operation: usize,
+    ) -> AtomicCommitPauseHandle {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *ATOMIC_COMMIT_PAUSE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(AtomicCommitPause {
+            after_operation,
+            entered: entered_tx,
+            release: release_rx,
+        });
+        AtomicCommitPauseHandle {
+            entered: entered_rx,
+            release: release_tx,
+        }
+    }
+}
+
+#[cfg(test)]
+struct AtomicBoundaryFixture {
+    plan: Result<SonioxBoundaryApplyPlan, SonioxBoundaryCommitError>,
+    job: crate::speaker_engine::embedding_worker::LocalBoundaryJob,
+    inference: Vec<SonioxBoundaryInference>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AtomicBoundaryState {
+    pub(crate) changed_rows: usize,
+    pub(crate) clusters: usize,
+    pub(crate) timeline: usize,
+    pub(crate) turns_embedded: u64,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+struct AtomicBoundaryRevisions {
+    segments: u64,
+    timeline: u64,
+    transition: u64,
+}
+
+#[cfg(test)]
+struct AtomicCommitPauseHandle {
+    entered: std::sync::mpsc::Receiver<()>,
+    release: std::sync::mpsc::Sender<()>,
+}
+
+#[cfg(test)]
+impl AtomicCommitPauseHandle {
+    fn wait_until_entered(&self) {
+        self.entered
+            .recv_timeout(Duration::from_secs(2))
+            .expect("commit pause reached");
+    }
+
+    fn release(&self) {
+        self.release.send(()).expect("release commit");
     }
 }
 
@@ -5421,5 +7879,394 @@ mod tests {
             b.dominant_speaker_id_in_range(1_000, 2_000).as_deref(),
             Some(corrected.as_str()),
         );
+    }
+
+    fn boundary_test_buffer(
+        cadence_ms: i64,
+    ) -> (
+        Arc<LiveTranscriptBuffer>,
+        VendorEpoch,
+        crate::speaker_engine::embedding_worker::CapturedJobs,
+        Arc<TurnAudioTap>,
+    ) {
+        let buffer = Arc::new(LiveTranscriptBuffer::with_settings(
+            "m-soniox-boundary".into(),
+            0.45,
+            cadence_ms,
+        ));
+        buffer.set_local_first(true);
+        let tap = Arc::new(TurnAudioTap::new(1_000, 180));
+        buffer.attach_turn_tap(Arc::clone(&tap));
+        let (sender, scheduled) = crate::speaker_engine::embedding_worker::test_job_channel();
+        buffer.attach_embedding_pipeline(sender);
+        let epoch = buffer.begin_vendor_epoch("soniox");
+        assert!(buffer.activate_soniox_boundary_epoch(&epoch));
+        (buffer, epoch, scheduled, tap)
+    }
+
+    #[test]
+    fn boundary_direct_and_relay_confirmed_change_build_identical_job_plan() {
+        let (direct, direct_epoch, direct_jobs, direct_tap) = boundary_test_buffer(4_000);
+        let (relay, relay_epoch, relay_jobs, relay_tap) = boundary_test_buffer(4_000);
+        direct_tap.push(&vec![0; 12_000]);
+        relay_tap.push(&vec![0; 12_000]);
+
+        for (sequence, cut) in [(2, 4_000), (2, 8_000)] {
+            assert!(direct.observe_soniox_boundary(
+                &direct_epoch,
+                sequence,
+                cut,
+                BoundaryStability::Final,
+            ));
+            assert!(relay.observe_soniox_boundary(
+                &relay_epoch,
+                sequence,
+                cut,
+                BoundaryStability::Final,
+            ));
+        }
+
+        let direct: Vec<_> = direct_jobs
+            .drain_boundaries()
+            .into_iter()
+            .map(|job| {
+                (
+                    job.observation_sequence,
+                    job.start_ms,
+                    job.cut_ms,
+                    job.end_ms,
+                )
+            })
+            .collect();
+        let relay: Vec<_> = relay_jobs
+            .drain_boundaries()
+            .into_iter()
+            .map(|job| {
+                (
+                    job.observation_sequence,
+                    job.start_ms,
+                    job.cut_ms,
+                    job.end_ms,
+                )
+            })
+            .collect();
+        assert_eq!(direct, relay);
+        assert_eq!(
+            direct,
+            vec![(2, 2_000, 4_000, 6_000), (2, 6_000, 8_000, 10_000)]
+        );
+    }
+
+    #[test]
+    fn boundary_equal_response_sequence_allows_distinct_final_cuts_and_rejects_exact_replay() {
+        let (buffer, epoch, scheduled, tap) = boundary_test_buffer(4_000);
+        tap.push(&vec![0; 12_000]);
+        assert!(buffer.observe_soniox_boundary(&epoch, 5, 4_000, BoundaryStability::Final));
+        assert!(buffer.observe_soniox_boundary(&epoch, 5, 8_000, BoundaryStability::Final));
+        assert!(!buffer.observe_soniox_boundary(&epoch, 5, 4_000, BoundaryStability::Final));
+        assert!(!buffer.observe_soniox_boundary(&epoch, 4, 12_000, BoundaryStability::Final));
+
+        // Equal response sequence cannot confirm the same provisional even with
+        // timestamp jitter inside the 100 ms candidate tolerance.
+        assert!(buffer.observe_soniox_boundary(&epoch, 6, 11_000, BoundaryStability::Provisional,));
+        assert!(!buffer.observe_soniox_boundary(&epoch, 6, 11_080, BoundaryStability::Provisional,));
+        assert_eq!(scheduled.drain_boundaries().len(), 2);
+    }
+
+    #[test]
+    fn boundary_provisional_requires_a_strictly_newer_confirmation_response() {
+        for confirmation in [BoundaryStability::Provisional, BoundaryStability::Final] {
+            let (buffer, epoch, scheduled, tap) = boundary_test_buffer(4_000);
+            tap.push(&vec![0; 12_000]);
+            assert!(buffer.observe_soniox_boundary(
+                &epoch,
+                1,
+                8_000,
+                BoundaryStability::Provisional,
+            ));
+            assert!(scheduled.drain_boundaries().is_empty());
+            assert!(!buffer.observe_soniox_boundary(&epoch, 1, 8_050, confirmation,));
+            assert!(buffer.observe_soniox_boundary(&epoch, 2, 8_050, confirmation));
+            let jobs = scheduled.drain_boundaries();
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].cut_ms, 8_000);
+            assert_eq!(jobs[0].observation_sequence, 2);
+        }
+    }
+
+    #[test]
+    fn boundary_same_raw_label_after_reconnect_is_neither_change_nor_confirmation() {
+        let (buffer, first_epoch, scheduled, tap) = boundary_test_buffer(4_000);
+        tap.push(&vec![0; 12_000]);
+        assert!(buffer.observe_soniox_boundary(
+            &first_epoch,
+            1,
+            8_000,
+            BoundaryStability::Provisional,
+        ));
+        let second_epoch = buffer.begin_vendor_epoch("soniox");
+        assert!(buffer.activate_soniox_boundary_epoch(&second_epoch));
+        assert!(!buffer.observe_soniox_boundary(
+            &first_epoch,
+            2,
+            8_000,
+            BoundaryStability::Provisional,
+        ));
+        assert!(scheduled.drain_boundaries().is_empty());
+        assert_eq!(buffer.boundary_debug_snapshot().current_records, 0);
+    }
+
+    #[test]
+    fn boundary_epoch_is_not_retired_by_turn_close_endpoint_or_speaker_switch() {
+        let (buffer, epoch, _scheduled, _tap) = boundary_test_buffer(4_000);
+        for reason in ["endpoint", "finished", "speaker_switch"] {
+            buffer.close_epoch_turns(&epoch, reason);
+            assert!(buffer.is_soniox_boundary_epoch_active(&epoch));
+        }
+    }
+
+    #[test]
+    fn boundary_jobs_never_claim_or_phase_shift_cadence_frontier() {
+        let (buffer, epoch, scheduled, tap) = boundary_test_buffer(4_000);
+        tap.push(&vec![0; 8_000]);
+        assert_eq!(
+            buffer.last_local_context_end_ms.load(Ordering::Relaxed),
+            i64::MIN
+        );
+        assert!(buffer.observe_soniox_boundary(&epoch, 1, 4_000, BoundaryStability::Final));
+        assert_eq!(
+            buffer.last_local_context_end_ms.load(Ordering::Relaxed),
+            i64::MIN
+        );
+        assert!(buffer.enqueue_local_context_at(4_000));
+        assert_eq!(scheduled.drain().len(), 1);
+        assert_eq!(scheduled.drain_boundaries().len(), 1);
+    }
+
+    #[test]
+    fn boundary_confirmation_rate_expiry_and_capacity_are_audio_clock_bounded() {
+        let (buffer, epoch, _scheduled, tap) = boundary_test_buffer(4_000);
+        tap.push(&vec![0; 20_000]);
+        for index in 0..8 {
+            assert!(buffer.observe_soniox_boundary(
+                &epoch,
+                index + 1,
+                18_000 + (index as i64 * 200),
+                BoundaryStability::Provisional,
+            ));
+        }
+        assert!(!buffer.observe_soniox_boundary(&epoch, 9, 19_600, BoundaryStability::Provisional,));
+        let full = buffer.boundary_debug_snapshot();
+        assert_eq!(full.current_records, 8);
+        assert_eq!(full.pending_high_water, 8);
+
+        tap.push(&vec![0; 13_000]);
+        buffer.pump_ready_soniox_boundaries(tap.stream_end_ms());
+        let swept = buffer.boundary_debug_snapshot();
+        assert_eq!(swept.current_records, 0);
+        assert_eq!(swept.pending_high_water, 8);
+        assert!(buffer.observe_soniox_boundary(&epoch, 10, 32_000, BoundaryStability::Provisional,));
+    }
+
+    #[test]
+    fn boundary_time_validation_rejects_max_negative_far_future_stale_and_out_of_order() {
+        let (buffer, epoch, _scheduled, tap) = boundary_test_buffer(4_000);
+        tap.push(&vec![0; 20_000]);
+        for cut in [i64::MIN, -1, 0, 7_999, 20_251, i64::MAX] {
+            assert!(
+                !buffer.observe_soniox_boundary(&epoch, 1, cut, BoundaryStability::Final),
+                "invalid cut escaped: {cut}"
+            );
+        }
+        assert!(buffer.observe_soniox_boundary(&epoch, 2, 16_000, BoundaryStability::Final));
+        assert!(!buffer.observe_soniox_boundary(&epoch, 3, 12_000, BoundaryStability::Final,));
+    }
+
+    #[test]
+    fn boundary_rate_inclusivity_is_30_15_8_at_60s_and_60_30_15_at_120s() {
+        for (cadence, at_60, at_120) in [(2_000, 30, 60), (4_000, 15, 30), (8_000, 8, 15)] {
+            for (duration_ms, expected) in [(60_000_i64, at_60), (120_000_i64, at_120)] {
+                let (buffer, epoch, _scheduled, tap) = boundary_test_buffer(cadence);
+                let cuts = (1_i64..=duration_ms).step_by(cadence as usize);
+                for (index, cut) in cuts.enumerate() {
+                    let target = cut.saturating_add((cadence / 2).max(1));
+                    let missing = target.saturating_sub(tap.stream_end_ms()) as usize;
+                    tap.push(&vec![0; missing]);
+                    assert!(buffer.observe_soniox_boundary(
+                        &epoch,
+                        index as u64 + 1,
+                        cut,
+                        BoundaryStability::Final,
+                    ));
+                }
+                assert_eq!(buffer.boundary_debug_snapshot().accepted_total, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn atomic_boundary_exactly_64_rows_commit_and_65_rejects_whole_plan() {
+        let buffer = LiveTranscriptBuffer::new("atomic-row-cap".into());
+        let sixty_four = buffer.atomic_boundary_fixture_for_test(64);
+        let before = buffer.atomic_boundary_state_for_test();
+        assert_eq!(buffer.commit_atomic_boundary_for_test(sixty_four), Ok(()));
+        let after = buffer.atomic_boundary_state_for_test();
+        assert_eq!(after.changed_rows - before.changed_rows, 64);
+
+        let sixty_five = buffer.atomic_boundary_fixture_for_test(65);
+        let before_reject = buffer.atomic_boundary_state_for_test();
+        assert_eq!(
+            buffer.commit_atomic_boundary_for_test(sixty_five),
+            Err(SonioxBoundaryCommitError::TooManyRows)
+        );
+        assert_eq!(buffer.atomic_boundary_state_for_test(), before_reject);
+    }
+
+    #[test]
+    fn segment_append_after_64_snapshot_stales_whole_plan_before_engine_or_timeline_write() {
+        let buffer = LiveTranscriptBuffer::new("atomic-append-stale".into());
+        let fixture = buffer.atomic_boundary_fixture_for_test(64);
+        let AtomicBoundaryFixture {
+            plan,
+            job,
+            inference,
+        } = fixture;
+        let _ =
+            buffer.push_final_segment(3_600, 4_400, "overlapping row 65".into(), None, None, None);
+        let before = buffer.atomic_boundary_state_for_test();
+        assert!(matches!(
+            buffer.commit_soniox_boundary_plan(plan.expect("first 64-row plan")),
+            Err(SonioxBoundaryCommitError::Stale)
+        ));
+        assert_eq!(buffer.atomic_boundary_state_for_test(), before);
+        let retry = buffer.plan_soniox_boundary_result(job, inference, 1, &AtomicBool::new(false));
+        assert!(matches!(retry, Err(SonioxBoundaryCommitError::TooManyRows)));
+        assert_eq!(buffer.atomic_boundary_state_for_test(), before);
+    }
+
+    #[test]
+    fn sealed_boundary_commit_is_zero_allocation_and_fixed_operation_bounded() {
+        let buffer = LiveTranscriptBuffer::new("atomic-zero-allocation".into());
+        let plan = buffer.atomic_boundary_fixture_for_test(64);
+        // Exclude the test-only pause seam's platform mutex lazy init; the
+        // production build compiles every pause call to a no-op.
+        pause_atomic_commit_for_test(usize::MAX);
+        let (result, allocations) = boundary_commit_allocations::measure(|| {
+            buffer.commit_atomic_boundary_receipt_for_test(plan)
+        });
+        let receipt = result.expect("sealed commit");
+        assert_eq!(
+            allocations,
+            0,
+            "sealed commit must not allocate: {:?}",
+            (receipt.allocation_marks, receipt.engine_allocation_marks)
+        );
+        assert!(receipt.operation_count <= 2);
+        assert_eq!(receipt.row_swaps, 64);
+        assert_eq!(receipt.attempt, 0);
+        assert_eq!(buffer.atomic_boundary_state_for_test().timeline, 1);
+    }
+
+    #[test]
+    fn max_boundary_planner_truthfully_bounds_span_visits_owned_bytes_and_read_lock_allocations() {
+        let buffer = LiveTranscriptBuffer::new("atomic-max-planner-accounting".into());
+        let (job, inference) = buffer.atomic_boundary_max_planner_fixture_for_test();
+        let cancelled = AtomicBool::new(false);
+        let ((result, planner_metrics), allocation_metrics) =
+            boundary_commit_allocations::measure_detailed(|| {
+                boundary_planner_test_metrics::measure(|| {
+                    buffer.plan_soniox_boundary_result(job, inference, 0, &cancelled)
+                })
+            });
+
+        let lock_free = planner_metrics.engine_lock_allocations == 0
+            && planner_metrics.engine_lock_deallocations == 0
+            && planner_metrics.row_lock_allocations == 0
+            && planner_metrics.row_lock_deallocations == 0
+            && planner_metrics.timeline_lock_allocations == 0
+            && planner_metrics.timeline_lock_deallocations == 0;
+        let (reported_visits, reported_bytes, bounded_or_pre_rejected) = match &result {
+            Ok(plan) => (
+                plan.primitive_visits,
+                plan.planner_bytes,
+                plan.primitive_visits >= planner_metrics.span_visits
+                    && plan.primitive_visits <= MAX_SONIOX_BOUNDARY_PLANNER_VISITS
+                    && plan.planner_bytes <= MAX_SONIOX_BOUNDARY_PLANNER_BYTES
+                    && plan.planner_bytes >= allocation_metrics.peak_live_bytes
+                    && allocation_metrics.peak_live_bytes <= MAX_SONIOX_BOUNDARY_PLANNER_BYTES,
+            ),
+            Err(SonioxBoundaryCommitError::Capacity) => (
+                0,
+                0,
+                planner_metrics.span_visits <= MAX_SONIOX_BOUNDARY_PLANNER_VISITS,
+            ),
+            Err(other) => panic!("unexpected max-shape planner error: {other:?}"),
+        };
+        assert!(allocation_metrics.allocations > 0);
+        assert!(allocation_metrics.deallocations <= allocation_metrics.allocations);
+        assert!(
+            lock_free && bounded_or_pre_rejected,
+            "max planner metrics: planner={planner_metrics:?} allocations={allocation_metrics:?} reported_visits={reported_visits} reported_bytes={reported_bytes}"
+        );
+    }
+
+    #[test]
+    fn stop_and_commit_have_one_atomic_winner_at_every_fixed_operation() {
+        for pause_after in 0..=67 {
+            let buffer = Arc::new(LiveTranscriptBuffer::new(format!(
+                "atomic-stop-{pause_after}"
+            )));
+            let plan = buffer.atomic_boundary_fixture_for_test(64);
+            let before = buffer.atomic_boundary_state_for_test();
+            let barrier = buffer.install_atomic_commit_pause_for_test(pause_after);
+            let committing = Arc::clone(&buffer);
+            let worker =
+                std::thread::spawn(move || committing.commit_atomic_boundary_for_test(plan));
+            barrier.wait_until_entered();
+            let stopping = Arc::clone(&buffer);
+            let stop = std::thread::spawn(move || stopping.request_soniox_boundary_stop());
+            barrier.release();
+            let result = worker.join().expect("commit thread");
+            stop.join().expect("stop thread");
+            let after = buffer.atomic_boundary_state_for_test();
+            match result {
+                Ok(()) => assert_eq!(after.changed_rows - before.changed_rows, 64),
+                Err(SonioxBoundaryCommitError::Stopped | SonioxBoundaryCommitError::Stale) => {
+                    assert_eq!(after, before)
+                }
+                other => panic!("unexpected commit result: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn content_timeline_and_cross_state_epochs_are_checked_and_nonwrapping() {
+        let buffer = LiveTranscriptBuffer::new("atomic-revision-families".into());
+        let initial = buffer.atomic_boundary_revisions_for_test();
+        buffer.bump_segments_content_revision_for_test();
+        buffer.bump_timeline_content_revision_for_test();
+        let advanced = buffer.atomic_boundary_revisions_for_test();
+        assert_eq!(advanced.segments, initial.segments + 1);
+        assert_eq!(advanced.timeline, initial.timeline + 1);
+        assert_eq!(advanced.transition & 1, 0);
+        buffer.exhaust_atomic_boundary_revisions_for_test();
+        assert!(!buffer.bump_segments_content_revision_for_test());
+        assert!(!buffer.bump_timeline_content_revision_for_test());
+        assert!(!buffer.begin_speaker_state_transition_for_test());
+    }
+
+    #[test]
+    fn vendor_epoch_overflow_closes_boundary_admission_without_reusing_sequence() {
+        let buffer = LiveTranscriptBuffer::new("atomic-epoch-overflow".into());
+        let active = buffer.begin_vendor_epoch("soniox");
+        assert!(buffer.activate_soniox_boundary_epoch(&active));
+        buffer.exhaust_vendor_epoch_sequence_for_test();
+        let terminal = buffer.begin_vendor_epoch("soniox");
+        assert_eq!(terminal.sequence, u64::MAX);
+        assert!(!buffer.is_soniox_boundary_epoch_active(&active));
+        assert!(!buffer.activate_soniox_boundary_epoch(&terminal));
+        let replay = buffer.begin_vendor_epoch("soniox");
+        assert_eq!(replay.sequence, u64::MAX);
+        assert!(!buffer.activate_soniox_boundary_epoch(&replay));
     }
 }
