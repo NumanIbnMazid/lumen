@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import DatePicker from 'react-datepicker';
 import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
@@ -20,14 +20,13 @@ import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import 'react-datepicker/dist/react-datepicker.css';
 import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
 import { pluralize } from '../lib/pluralize.js';
-import { availableLanguageCodes, filterSessionsByLanguage } from '../lib/sessionLanguageFilter.js';
+import { boundedMeetingQueryInput, boundedMeetingTitleInput } from '../lib/sessionNameCollation.js';
 import {
   SESSION_SORT_OPTIONS,
   type SessionSortMode,
   hasActiveSessionFilter,
   sessionDateBucket,
   sortIsChronological,
-  sortSessions,
 } from '../lib/sessionSort.js';
 import { languageLabel } from '../lib/transcriptionLanguageOptions.js';
 
@@ -74,12 +73,27 @@ export function SessionsList() {
     const raw = localStorage.getItem('lumen:sessions-sort');
     return SESSION_SORT_OPTIONS.some((o) => o.value === raw) ? (raw as SessionSortMode) : 'newest';
   });
+  const [page, setPage] = useState(1);
+  const [languageFilter, setLanguageFilter] = useState('');
   const filters: SessionsFilter = {
     query,
     fromMs: fromDate ? startOfDayMs(fromDate) : null,
     toMs: toDate ? endOfDayMs(toDate) : null,
+    language: languageFilter,
+    sort: sortMode,
+    page,
+    pageSize,
   };
-  const { sessions, loading, activeMeetingId, reload } = useSessions(filters);
+  const {
+    sessions,
+    totalCount,
+    unfilteredTotalCount,
+    availableLanguages: availableLanguageCodes,
+    page: resolvedPage,
+    loading,
+    activeMeetingId,
+    reload,
+  } = useSessions(filters);
   const auth = useSupabaseAuth();
   const { meetingIds: conflictMeetingIds } = useUnresolvedSyncConflicts(!!auth?.signedIn);
   const navigate = useNavigate();
@@ -87,24 +101,12 @@ export function SessionsList() {
   const [bulkDeleteIds, setBulkDeleteIds] = useState<string[] | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [deleting, setDeleting] = useState(false);
-  const [page, setPage] = useState(1);
-  // Per-meeting language filter (LUM-0054). Client-side — `search_meetings` already returns the
-  // language columns, so narrowing the loaded page needs no extra query.
-  const [languageFilter, setLanguageFilter] = useState('');
+  const selectionScope = `${query}\u001f${fromDate}\u001f${toDate}\u001f${languageFilter}`;
+  const selectionScopeRef = useRef(selectionScope);
   const availableLanguages = useMemo(
     () =>
-      availableLanguageCodes(sessions).sort((a, b) =>
-        languageLabel(a).localeCompare(languageLabel(b))
-      ),
-    [sessions]
-  );
-  const visibleSessions = useMemo(
-    () => filterSessionsByLanguage(sessions, languageFilter),
-    [sessions, languageFilter]
-  );
-  const sortedSessions = useMemo(
-    () => sortSessions(visibleSessions, sortMode),
-    [visibleSessions, sortMode]
+      [...availableLanguageCodes].sort((a, b) => languageLabel(a).localeCompare(languageLabel(b))),
+    [availableLanguageCodes]
   );
   const clearAllFilters = useCallback(() => {
     setSearchInput('');
@@ -181,17 +183,17 @@ export function SessionsList() {
     reload();
   }, [bulkDeleteIds, deleteTarget, deleting, reload]);
 
-  const totalPages = Math.max(1, Math.ceil(sortedSessions.length / pageSize));
-  const safePage = Math.min(page, totalPages);
-  const paginatedSessions = sortedSessions.slice((safePage - 1) * pageSize, safePage * pageSize);
+  const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
+  const safePage = Math.min(resolvedPage, totalPages);
+  const paginatedSessions = sessions;
   const allCurrentPageSelected =
     paginatedSessions.length > 0 && paginatedSessions.every((s) => selectedIds.includes(s.id));
 
   const pageItems = buildPageItems(safePage, totalPages);
 
   useEffect(() => {
-    if (page !== safePage) setPage(safePage);
-  }, [page, safePage]);
+    if (!loading && page !== safePage) setPage(safePage);
+  }, [loading, page, safePage]);
 
   useEffect(() => {
     const t = setTimeout(() => setQuery(searchInput.trim()), 220);
@@ -206,10 +208,14 @@ export function SessionsList() {
     localStorage.setItem('lumen:sessions-sort', sortMode);
   }, [sortMode]);
 
+  // A selection may span server pages, but never filter scopes: retaining a
+  // hidden id after search/date/language changes could delete a row the user
+  // can no longer see in the current result set.
   useEffect(() => {
-    const valid = new Set(sessions.map((s) => s.id));
-    setSelectedIds((prev) => prev.filter((id) => valid.has(id)));
-  }, [sessions]);
+    if (selectionScopeRef.current === selectionScope) return;
+    selectionScopeRef.current = selectionScope;
+    setSelectedIds([]);
+  }, [selectionScope]);
 
   return (
     <div className="flex h-full flex-col px-8 py-8 overflow-y-auto">
@@ -219,11 +225,9 @@ export function SessionsList() {
           subtitle={
             <>
               <span className="lumen-tabular-nums">
-                {languageFilter
-                  ? `${visibleSessions.length} of ${sessions.length}`
-                  : sessions.length}
+                {languageFilter ? `${totalCount} of ${unfilteredTotalCount}` : totalCount}
               </span>{' '}
-              {sessions.length === 1 && !languageFilter ? 'meeting' : 'meetings'}
+              {totalCount === 1 && !languageFilter ? 'meeting' : 'meetings'}
             </>
           }
         />
@@ -250,7 +254,7 @@ export function SessionsList() {
               type="text"
               value={searchInput}
               onChange={(e) => {
-                setSearchInput(e.target.value);
+                setSearchInput(boundedMeetingQueryInput(e.target.value));
                 setPage(1);
               }}
               placeholder="Search title, transcript, summary, attendees..."
@@ -414,7 +418,7 @@ export function SessionsList() {
           // A search/date filter that matches nothing is NOT first-run: show a
           // distinct "no results" state with a way out, so an existing library
           // never masquerades as an empty one (competitor teardown gap).
-          hasActiveSessionFilter(query, fromDate, toDate) ? (
+          hasActiveSessionFilter(query, fromDate, toDate) || languageFilter ? (
             <NoResultsState onClear={clearAllFilters} />
           ) : (
             <EmptyState />
@@ -456,28 +460,7 @@ export function SessionsList() {
                 }}
               />
             )}
-            {visibleSessions.length === 0 && (
-              <div className="glass rounded-2xl px-6 py-10 text-center">
-                <p className="text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
-                  No sessions match the {languageLabel(languageFilter)} filter.
-                </p>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setLanguageFilter('');
-                    setPage(1);
-                  }}
-                  className="lumen-interactive-hover mt-3 rounded-lg px-3 py-1.5 text-xs font-medium"
-                  style={{
-                    color: 'var(--lumen-text-secondary)',
-                    border: '1px solid var(--lumen-glass-border)',
-                  }}
-                >
-                  Show all languages
-                </button>
-              </div>
-            )}
-            {visibleSessions.length > 0 && (
+            {sessions.length > 0 && (
               <div className="flex items-center justify-between px-1">
                 <label
                   className="inline-flex items-center gap-2 text-xs"
@@ -774,7 +757,7 @@ export function SessionCard({
               autoFocus
               type="text"
               value={renameValue}
-              onChange={(e) => setRenameValue(e.target.value)}
+              onChange={(e) => setRenameValue(boundedMeetingTitleInput(e.target.value))}
               onBlur={() => void submitRename()}
               onKeyDown={(e) => {
                 if (e.key === 'Enter') void submitRename();

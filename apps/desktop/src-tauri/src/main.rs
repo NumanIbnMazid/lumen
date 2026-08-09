@@ -65,6 +65,7 @@ use ipc::{
     meetings::{
         delete_meeting, empty_trash, get_meeting, list_meetings, list_trashed_meetings,
         permanently_delete_meeting, rename_meeting, restore_meeting, search_meetings,
+        search_meetings_page,
     },
     pipeline::{
         delete_voice_profile, generate_summary, get_meeting_playback_path, get_speaker_snippet,
@@ -673,6 +674,7 @@ fn main() {
             // meetings (sessions library)
             list_meetings,
             search_meetings,
+            search_meetings_page,
             get_meeting,
             rename_meeting,
             delete_meeting,

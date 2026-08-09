@@ -232,16 +232,24 @@ function ErrorBanner({ error, onDismiss }: { error: string; onDismiss: () => voi
   );
 }
 
-function RecentSessions({ onNavigate }: { onNavigate: () => void }) {
-  const { sessions, loading } = useSessions();
+/** Exported for the bounded-library regression; Home remains its only product caller. */
+export function RecentSessions({ onNavigate }: { onNavigate: () => void }) {
+  const {
+    sessions: recent,
+    totalCount,
+    loading,
+  } = useSessions({
+    page: 1,
+    pageSize: 5,
+    sort: 'newest',
+  });
   const navigate = useNavigate();
-  const recent = sessions.slice(0, 5);
 
   return (
     <Section
       title="Recent sessions"
       actions={
-        sessions.length > 0 ? (
+        totalCount > 0 ? (
           <button
             type="button"
             onClick={onNavigate}

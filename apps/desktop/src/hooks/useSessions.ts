@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { SessionSortMode } from '../lib/sessionSort.js';
 import { useRecordingStable } from './useRecording.js';
 
 export interface SessionRow {
@@ -31,6 +32,11 @@ export interface SessionRow {
 
 interface UseSessionsReturn {
   sessions: SessionRow[];
+  totalCount: number;
+  unfilteredTotalCount: number;
+  availableLanguages: string[];
+  page: number;
+  pageSize: number;
   loading: boolean;
   activeMeetingId: string | null;
   reload: () => Promise<void>;
@@ -40,33 +46,70 @@ export interface SessionsFilter {
   query?: string;
   fromMs?: number | null;
   toMs?: number | null;
+  language?: string;
+  sort?: SessionSortMode;
+  page?: number;
+  pageSize?: number;
+}
+
+interface SessionsPageResponse {
+  items: SessionRow[];
+  total: number;
+  unfilteredTotal: number;
+  availableLanguages: string[];
+  page: number;
+  pageSize: number;
 }
 
 export function useSessions(filter: SessionsFilter = {}): UseSessionsReturn {
   const [sessions, setSessions] = useState<SessionRow[]>([]);
+  const [totalCount, setTotalCount] = useState(0);
+  const [unfilteredTotalCount, setUnfilteredTotalCount] = useState(0);
+  const [availableLanguages, setAvailableLanguages] = useState<string[]>([]);
+  const [resolvedPage, setResolvedPage] = useState(1);
+  const [resolvedPageSize, setResolvedPageSize] = useState(20);
   const [loading, setLoading] = useState(true);
+  const requestEpochRef = useRef(0);
   const { meetingId: activeMeetingId, status } = useRecordingStable();
+  const previousRecordingStatusRef = useRef(status);
+  const previousActiveMeetingIdRef = useRef(activeMeetingId);
   const query = filter.query?.trim() ?? '';
   const fromMs = filter.fromMs ?? null;
   const toMs = filter.toMs ?? null;
+  const language = filter.language?.trim() ?? '';
+  const sort = filter.sort ?? 'newest';
+  const page = Math.max(1, Math.trunc(filter.page ?? 1));
+  const pageSize = Math.max(1, Math.trunc(filter.pageSize ?? 20));
 
   const reload = useCallback(async () => {
+    const requestEpoch = ++requestEpochRef.current;
     setLoading(true);
     try {
-      const rows = await invoke<SessionRow[]>('search_meetings', {
+      const response = await invoke<SessionsPageResponse>('search_meetings_page', {
         query: query.length ? query : null,
         from_ms: fromMs,
         fromMs,
         to_ms: toMs,
         toMs,
+        language: language.length ? language : null,
+        sort,
+        page,
+        page_size: pageSize,
+        pageSize,
       });
-      setSessions(rows ?? []);
+      if (requestEpoch !== requestEpochRef.current) return;
+      setSessions(response?.items ?? []);
+      setTotalCount(Math.max(0, response?.total ?? 0));
+      setUnfilteredTotalCount(Math.max(0, response?.unfilteredTotal ?? 0));
+      setAvailableLanguages(response?.availableLanguages ?? []);
+      setResolvedPage(Math.max(1, response?.page ?? page));
+      setResolvedPageSize(Math.max(1, response?.pageSize ?? pageSize));
     } catch {
       // ignore
     } finally {
-      setLoading(false);
+      if (requestEpoch === requestEpochRef.current) setLoading(false);
     }
-  }, [fromMs, query, toMs]);
+  }, [fromMs, language, page, pageSize, query, sort, toMs]);
 
   useEffect(() => {
     void reload();
@@ -74,14 +117,20 @@ export function useSessions(filter: SessionsFilter = {}): UseSessionsReturn {
 
   // Reload list when a recording finishes
   useEffect(() => {
-    if (status === 'stopped' || status === 'idle') {
+    const previousStatus = previousRecordingStatusRef.current;
+    previousRecordingStatusRef.current = status;
+    const wasRecording = previousStatus !== 'stopped' && previousStatus !== 'idle';
+    const isFinished = status === 'stopped' || status === 'idle';
+    if (wasRecording && isFinished) {
       void reload();
     }
   }, [status, reload]);
 
   // Ensure a newly started meeting appears immediately in Sessions.
   useEffect(() => {
-    if (activeMeetingId) {
+    const previousMeetingId = previousActiveMeetingIdRef.current;
+    previousActiveMeetingIdRef.current = activeMeetingId;
+    if (activeMeetingId && activeMeetingId !== previousMeetingId) {
       void reload();
     }
   }, [activeMeetingId, reload]);
@@ -89,7 +138,17 @@ export function useSessions(filter: SessionsFilter = {}): UseSessionsReturn {
   // Segment count is intentionally hidden in UI for now, so we skip
   // per-segment live updates here to avoid unnecessary state churn.
 
-  return { sessions, loading, activeMeetingId, reload };
+  return {
+    sessions,
+    totalCount,
+    unfilteredTotalCount,
+    availableLanguages,
+    page: resolvedPage,
+    pageSize: resolvedPageSize,
+    loading,
+    activeMeetingId,
+    reload,
+  };
 }
 
 export interface UseSessionOptions {

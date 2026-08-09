@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import type { SessionRow } from '../hooks/useSessions.js';
 import {
+  MEETING_QUERY_MAX_SCALARS,
+  MEETING_TITLE_MAX_SCALARS,
+  MEETING_TITLE_SORT_KEY_MAX_SCALARS,
+  boundedMeetingQueryInput,
+  boundedMeetingTitleInput,
+  sessionNameSortKey,
+} from './sessionNameCollation.js';
+import {
   type SessionSortMode,
   formatVoiceCount,
   hasActiveSessionFilter,
@@ -37,6 +45,55 @@ describe('sortSessions', () => {
   it('name A–Z, case-insensitive', () => {
     expect(ids('name')).toEqual(['b', 'c', 'a']); // Alpha, mango, Zeta
   });
+  it('uses one deterministic accent-insensitive Unicode order', () => {
+    const unicodeRows = [
+      row({ id: 'z', createdAt: 1, title: 'Zulu' }),
+      row({ id: 'bn', createdAt: 1, title: 'বাংলা' }),
+      row({ id: 'o', createdAt: 1, title: 'Ömega' }),
+      row({ id: 'e', createdAt: 1, title: 'Éclair' }),
+      row({ id: 'a-ring', createdAt: 1, title: 'ångström' }),
+      row({ id: 'a', createdAt: 1, title: 'Alpha' }),
+    ];
+
+    expect(sortSessions(unicodeRows, 'name').map((session) => session.id)).toEqual([
+      'a',
+      'a-ring',
+      'e',
+      'o',
+      'z',
+      'bn',
+    ]);
+  });
+  it('uses deterministic id ties when normalised names and dates match', () => {
+    const tiedRows = [
+      row({ id: 'a', createdAt: 1, title: 'Ångstrom' }),
+      row({ id: 'z', createdAt: 1, title: 'angstrom' }),
+    ];
+
+    expect(sortSessions(tiedRows, 'name').map((session) => session.id)).toEqual(['z', 'a']);
+  });
+  it('lowercases each Unicode scalar without context-sensitive final-sigma drift', () => {
+    const greekRows = [
+      row({ id: 'z', createdAt: 1, title: 'ΟΣ' }),
+      row({ id: 'a', createdAt: 1, title: 'Ος' }),
+    ];
+
+    expect(sortSessions(greekRows, 'name').map((session) => session.id)).toEqual(['a', 'z']);
+  });
+  it('uses SQLite-compatible ordinal id ties instead of locale ordering', () => {
+    const tiedRows = ['a', 'A', 'a-1', 'a1', 'z', 'ä'].map((id) =>
+      row({ id, createdAt: 1, title: 'Same title' })
+    );
+
+    expect(sortSessions(tiedRows, 'name').map((session) => session.id)).toEqual([
+      'ä',
+      'z',
+      'a1',
+      'a-1',
+      'a',
+      'A',
+    ]);
+  });
   it('longest first by duration desc', () => {
     expect(ids('longest')).toEqual(['c', 'a', 'b']);
   });
@@ -44,6 +101,21 @@ describe('sortSessions', () => {
     const before = rows.map((r) => r.id);
     sortSessions(rows, 'name');
     expect(rows.map((r) => r.id)).toEqual(before);
+  });
+});
+
+describe('meeting history text bounds', () => {
+  it('counts Unicode scalars rather than UTF-16 code units', () => {
+    const astralTitle = boundedMeetingTitleInput('😀'.repeat(MEETING_TITLE_MAX_SCALARS + 1));
+    const astralQuery = boundedMeetingQueryInput('𝄞'.repeat(MEETING_QUERY_MAX_SCALARS + 1));
+
+    expect(Array.from(astralTitle)).toHaveLength(MEETING_TITLE_MAX_SCALARS);
+    expect(Array.from(astralQuery)).toHaveLength(MEETING_QUERY_MAX_SCALARS);
+  });
+
+  it('bounds decomposition-heavy Unicode name keys before client-side sorting', () => {
+    const key = sessionNameSortKey('\u{fdfa}'.repeat(MEETING_TITLE_MAX_SCALARS));
+    expect(Array.from(key)).toHaveLength(MEETING_TITLE_SORT_KEY_MAX_SCALARS);
   });
 });
 
