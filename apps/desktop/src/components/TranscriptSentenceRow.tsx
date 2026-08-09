@@ -128,8 +128,95 @@ function TranscriptSentenceRowInner({
     <span className="lumen-transcript-time">{formatTime(displayMs)}</span>
   );
 
+  const clipControl =
+    onExportClip && sentence.isComplete ? (
+      <button
+        type="button"
+        className="lumen-interactive-hover rounded px-1"
+        style={{ color: 'var(--lumen-text-muted)', lineHeight: 1 }}
+        title="Export an audio clip of this moment (±2s)"
+        aria-label="Export an audio clip of this moment"
+        onClick={() => onExportClip(sentence)}
+      >
+        <svg
+          width="11"
+          height="11"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.6"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M8 2v8m0 0 3-3m-3 3L5 7M3 13h10" />
+        </svg>
+      </button>
+    ) : null;
+
+  const correctedStatus = (
+    <span
+      className="lumen-transcript-corrected-slot"
+      data-visible={wasAutoHealed}
+      {...(wasAutoHealed
+        ? {
+            title:
+              'Speaker was auto-corrected — the engine matched this voice to the right speaker',
+            'aria-label': 'Speaker auto-corrected',
+          }
+        : { 'aria-hidden': true })}
+    >
+      <span className="lumen-transcript-corrected">
+        <svg viewBox="0 0 16 16" fill="none" className="h-3 w-3" aria-hidden>
+          <title>Auto-corrected</title>
+          <path
+            d="M13.5 4.5 6.5 11.5 3 8"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      </span>
+    </span>
+  );
+
+  const continuationCorrection = speakerCorrection ? (
+    <button
+      type="button"
+      aria-haspopup="menu"
+      aria-expanded={speakerCorrection.openSentenceId === sentence.id}
+      aria-label={`${speakerName}. Change speaker for this line`}
+      title="Change speaker for this line"
+      onClick={(event) => {
+        event.stopPropagation();
+        speakerCorrection.onOpen(sentence, event.currentTarget.getBoundingClientRect());
+      }}
+      className="lumen-transcript-continuation-speaker-action lumen-interactive-hover"
+      style={{ color: accentColor, opacity: 1 }}
+    >
+      <svg
+        width="12"
+        height="12"
+        viewBox="0 0 16 16"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden
+      >
+        <title>Change speaker for this line</title>
+        <circle cx="6" cy="5" r="2.25" />
+        <path d="M2.5 12c.5-2 1.75-3 3.5-3 1.1 0 2 .35 2.7 1" />
+        <path d="m10 11 3-3m0 0v2.5M13 8h-2.5" />
+      </svg>
+    </button>
+  ) : null;
+
   const rowClass = [
     'lumen-transcript-row lumen-transcript-turn',
+    sentence.continuesSpeaker ? 'lumen-transcript-turn--continuation' : '',
     isLatest ? 'transcript-tail' : 'lumen-transcript-row-virtual',
     isSpeakingNow ? 'lumen-transcript-turn--live' : '',
     isNewRow && !isLatest ? 'transcript-row-enter' : '',
@@ -142,7 +229,19 @@ function TranscriptSentenceRowInner({
     <article ref={activeLineRef} className={rowClass}>
       <header className="lumen-transcript-turn-meta">
         {timeEl}
-        {/*
+        {sentence.continuesSpeaker ? (
+          <>
+            <span className="sr-only">, </span>
+            {clipControl}
+            {continuationCorrection}
+            {correctedStatus}
+            {isSpeakingNow ? (
+              <span className="lumen-pill lumen-pill-live ml-auto text-[9px]">Live</span>
+            ) : null}
+          </>
+        ) : (
+          <>
+            {/*
           These pieces sit side by side through CSS, with nothing between them
           in the markup — so the accessible name concatenated into
           "00:08?Unknown speakerAuto-corrected:" and a screen reader read two
@@ -150,85 +249,36 @@ function TranscriptSentenceRowInner({
           exist only so the timestamp, the speaker and any marker are heard as
           the distinct things they look like.
         */}
-        <span className="sr-only">, </span>
-        {onExportClip && sentence.isComplete ? (
-          <button
-            type="button"
-            className="lumen-interactive-hover rounded px-1"
-            style={{ color: 'var(--lumen-text-muted)', lineHeight: 1 }}
-            title="Export an audio clip of this moment (±2s)"
-            aria-label="Export an audio clip of this moment"
-            onClick={() => onExportClip(sentence)}
-          >
-            <svg
-              width="11"
-              height="11"
-              viewBox="0 0 16 16"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.6"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-            >
-              <path d="M8 2v8m0 0 3-3m-3 3L5 7M3 13h10" />
-            </svg>
-          </button>
-        ) : null}
-        {/*
-          A row continuing the same speaker shows no identity: no tag, no
-          avatar, no name. Repeating those made one person talking for a minute
-          read as several separate turns (LUM-0207). The timestamp and the clip
-          control stay — those are per-row and still useful.
-        */}
-        {sentence.continuesSpeaker ? null : markerVoiceTag ? (
-          <SpeakerVoiceTag tag={markerVoiceTag} color={accentColor} />
-        ) : sentence.speakerId && order ? (
-          <SpeakerAvatar
-            name={speakerName}
-            speakerId={sentence.speakerId}
-            order={order}
-            size={18}
-          />
-        ) : (
-          <span
-            className="lumen-transcript-turn-dot"
-            style={{ background: accentColor }}
-            aria-hidden
-          />
-        )}
-        {sentence.continuesSpeaker ? null : speakerControl}
-        <span className="sr-only">, </span>
-        <span
-          className="lumen-transcript-corrected-slot"
-          data-visible={wasAutoHealed}
-          {...(wasAutoHealed
-            ? {
-                title:
-                  'Speaker was auto-corrected — the engine matched this voice to the right speaker',
-                'aria-label': 'Speaker auto-corrected',
-              }
-            : { 'aria-hidden': true })}
-        >
-          <span className="lumen-transcript-corrected">
-            <svg viewBox="0 0 16 16" fill="none" className="h-3 w-3" aria-hidden>
-              <title>Auto-corrected</title>
-              <path
-                d="M13.5 4.5 6.5 11.5 3 8"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
+            <span className="sr-only">, </span>
+            {clipControl}
+            {/* Speaker identity appears once at the start of a visual paragraph. */}
+            {markerVoiceTag ? (
+              <SpeakerVoiceTag tag={markerVoiceTag} color={accentColor} />
+            ) : sentence.speakerId && order ? (
+              <SpeakerAvatar
+                name={speakerName}
+                speakerId={sentence.speakerId}
+                order={order}
+                size={18}
               />
-            </svg>
-          </span>
-        </span>
-        <span className="lumen-transcript-turn-colon" style={{ color: accentColor }}>
-          :
-        </span>
-        {isSpeakingNow ? (
-          <span className="lumen-pill lumen-pill-live ml-auto text-[9px]">Live</span>
-        ) : null}
+            ) : (
+              <span
+                className="lumen-transcript-turn-dot"
+                style={{ background: accentColor }}
+                aria-hidden
+              />
+            )}
+            {speakerControl}
+            <span className="sr-only">, </span>
+            {correctedStatus}
+            <span className="lumen-transcript-turn-colon" style={{ color: accentColor }}>
+              :
+            </span>
+            {isSpeakingNow ? (
+              <span className="lumen-pill lumen-pill-live ml-auto text-[9px]">Live</span>
+            ) : null}
+          </>
+        )}
       </header>
       <p className={`lumen-transcript-turn-text ${bodyClass} ${textClass}`} style={color.lineStyle}>
         {textContent}

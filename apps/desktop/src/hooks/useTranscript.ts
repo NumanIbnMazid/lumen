@@ -9,7 +9,9 @@ import {
   normalizeSegment,
   rowCursorMs,
   segmentsEqual,
+  shouldClearPartialForFinal,
 } from '../lib/transcriptCursor.js';
+import { backendTurnKey } from '../lib/transcriptTurns.js';
 
 export interface TranscriptSegment {
   id: string;
@@ -28,6 +30,9 @@ export interface TranscriptSegment {
   speakerUpdatedAt?: number | null;
   speaker_update_reason?: string | null;
   speakerUpdateReason?: string | null;
+  /** Immutable backend-owned membership for one logical speaking turn. */
+  turn_key?: string | null;
+  turnKey?: string | null;
   /** Server-side `now_ms()` at insert. Used as a cursor for incremental polling. */
   created_at?: number;
   createdAt?: number;
@@ -171,7 +176,8 @@ function partialStructureKey(p: TranscriptSegment | null): string | null {
   const text = (p.text ?? '').trim();
   if (!text) return null;
   const sid = p.speaker_id ?? p.speakerId ?? '';
-  return `${p.id}|${sid}`;
+  const turnKey = backendTurnKey(p) ?? '';
+  return `${p.id}|${turnKey}|${sid}`;
 }
 
 const stores = new Map<string, TranscriptStore>();
@@ -212,14 +218,24 @@ function appendLiveFinalSegment(store: TranscriptStore, payload: TranscriptSegme
 
   store.finalSegments = [...store.finalSegments, payload];
   refreshLastLabelledSpeaker(store);
-  cancelPendingPartial(store);
-
-  const hadPartial = store.partialSegment != null;
-  store.partialSegment = null;
-  store.partialStructureSnapshot = null;
+  const partial = store.partialSegment;
+  const pendingPartial = store.pendingPartial;
+  // A keyed final may replace only the hypothesis for that same backend turn.
+  // This protects a newer partial if an older final is replayed or delayed. A
+  // keyless partial is the deliberately ambiguous ElevenLabs/legacy lane and
+  // still clears when its first final arrives because it cannot be correlated.
+  const clearsPartial = shouldClearPartialForFinal(partial, payload);
+  const clearsPendingPartial = shouldClearPartialForFinal(pendingPartial, payload);
+  if (clearsPendingPartial) {
+    cancelPendingPartial(store);
+  }
+  if (clearsPartial) {
+    store.partialSegment = null;
+    store.partialStructureSnapshot = null;
+  }
   bumpCombinedSnapshot(store);
 
-  if (hadPartial) {
+  if (clearsPartial) {
     for (const cb of store.partialTextListeners) cb('', null);
   }
   emitLiveFinalCommit(store);
@@ -287,6 +303,7 @@ function setPartial(store: TranscriptStore, payload: TranscriptSegment | null): 
     prev.text === payload.text &&
     prev.start_ms === payload.start_ms &&
     prev.end_ms === payload.end_ms &&
+    backendTurnKey(prev) === backendTurnKey(payload) &&
     (prev.speaker_id ?? null) === (payload.speaker_id ?? null)
   ) {
     return;

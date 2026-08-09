@@ -192,6 +192,7 @@ export const LiveTranscriptCaptionCore = memo(function LiveTranscriptCaptionCore
       anchorOnlyScroll={anchorOnlyScroll}
       tailSpeakerRevision={stableSpeakerChrome ? speakerLabelsRevision : undefined}
       suppressScrollHandlerUntilRef={suppressScrollHandlerUntilRef}
+      speakerContinuationMap={liveSpeakers.speakerContinuationMap}
       shouldVirtualize={false}
       virtualWindow={EMPTY_VIRTUAL_WINDOW}
       renderRow={renderRow}

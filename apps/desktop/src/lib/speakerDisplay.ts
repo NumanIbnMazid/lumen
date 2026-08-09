@@ -106,11 +106,9 @@ const NO_IDENTITY_LABELS = noIdentityLabelSet(SPEAKER_IDENTITY_GAP_LABELS);
  * not this file's to fix; it needs this predicate in place of the equality.
  *
  * It does NOT cover labels invented outside the table. `speakerMetaTitle`'s
- * tooltip text ("Unidentified speaker", `stableSpeakerChrome.ts:41`) and
- * `speakerChipLabel`'s raw-diarization fallback (`speaker.label`, e.g. "S1")
- * are both outside it and neither folds — unchanged from before, and correct:
- * the first is a tooltip, not a row label, and the second does distinguish a
- * speaker.
+ * tooltip text ("Unidentified speaker", `stableSpeakerChrome.ts:41`) is outside
+ * it and does not fold. Raw provider/local labels are deliberately never a
+ * fallback: they are transport evidence, not reader-facing identity.
  */
 export function isUnknownSpeakerLabel(name: string): boolean {
   return NO_IDENTITY_LABELS.has(name);
@@ -134,11 +132,11 @@ export function speakerIdentityGap(
 ): SpeakerIdentityGap | null {
   if (!speakerId) return 'unattributed';
   const name = speakerMap.get(speakerId)?.trim();
-  // `buildSpeakerNameMap` writes the `unpromoted` label into the map for every
-  // provisional cluster BEFORE it reads the speaker's own name, so a mapped
-  // no-identity label here means "provisional", not "somebody named Unknown
-  // speaker". That is the invariant {@link isProvisionalRowSpeaker} rests on and
-  // `speakerDisplay.test.ts` pins it.
+  // `buildSpeakerNameMap` writes the `unpromoted` label for every provisional
+  // cluster instead of trusting provider/local identity material. Production
+  // voice-library matches are durable, non-provisional rows, so a mapped
+  // no-identity label here means "unpromoted", not "somebody named Unknown
+  // speaker".
   if (name) return isUnknownSpeakerLabel(name) ? 'unpromoted' : null;
   return order.indexOf(speakerId) >= 0 ? null : 'unnumbered';
 }
@@ -167,15 +165,11 @@ export function speakerIdentityGap(
  * Two surfaces used to fold with two predicates over the same transcript. Call
  * this from both, or they will diverge again.
  *
- * **Invariant this rests on:** `buildSpeakerNameMap` resolves *every*
- * provisional cluster to the shared sentinel before it looks at the speaker's
- * name, so a provisional id can never carry an identity here. The two surfaces
- * invalidate their folds on different signals — the pane on `speakerMap`, which
- * includes provisional clusters, the layer on a revision built from the
- * promoted speakers only — and they agree today solely because no
- * provisional-only change can flip this predicate. If that ever stops being
- * true, the folds desynchronise and the row counts index a longer list than the
- * one on screen. `speakerDisplay.test.ts` pins it.
+ * **Invariant this rests on:** the resolved label, not rail admission, decides
+ * whether the row is unresolved. Every provisional cluster resolves to the
+ * shared sentinel and folds. A production voice-library match is durable and
+ * resolves to its known identity instead. Neither transition changes the row's
+ * keyed owner. `speakerDisplay.test.ts` pins both cases.
  */
 export function isProvisionalRowSpeaker(
   speakerId: string | null,
@@ -263,17 +257,27 @@ export function speakerMatchStatus(speaker: Speaker): SpeakerMatchStatus {
   return 'unknown';
 }
 
-/** Human-readable display name — never falls back to raw diarization label when a name exists. */
-export function speakerDisplayName(speaker: Speaker): string {
+/**
+ * A reader-facing assigned name, or null when the value is empty or merely a
+ * case/whitespace variant of the raw provider/local diarization label.
+ */
+export function assignedSpeakerName(speaker: Pick<Speaker, 'name' | 'label'>): string | null {
   const name = speaker.name?.trim();
+  if (!name) return null;
+  const rawLabel = speaker.label.trim();
+  return name.toLowerCase() === rawLabel.toLowerCase() ? null : name;
+}
+
+/** Human-readable display name without exposing raw provider/local labels. */
+export function speakerDisplayName(speaker: Speaker): string {
+  const name = assignedSpeakerName(speaker);
   if (name) return name;
-  return speaker.label;
+  return speakerIdentityGapLabel(speakerIsProvisional(speaker) ? 'unpromoted' : 'unnumbered');
 }
 
 /** True when the speaker still shows only a diarization label (S1, S2, …). */
 export function speakerIsUnidentified(speaker: Speaker): boolean {
-  const name = speaker.name?.trim();
-  return !name || name === speaker.label;
+  return assignedSpeakerName(speaker) === null;
 }
 
 /** Chip / caption label — "Speaker 1" for unnamed, display name otherwise. */
@@ -281,7 +285,7 @@ export function speakerChipLabel(speaker: Speaker, order: string[]): string {
   if (speakerIsProvisional(speaker)) return speakerIdentityGapLabel('unpromoted');
   if (!speakerIsUnidentified(speaker)) return speakerDisplayName(speaker);
   const idx = order.indexOf(speaker.id);
-  return idx >= 0 ? `Speaker ${idx + 1}` : speaker.label;
+  return idx >= 0 ? `Speaker ${idx + 1}` : speakerIdentityGapLabel('unnumbered');
 }
 
 /**

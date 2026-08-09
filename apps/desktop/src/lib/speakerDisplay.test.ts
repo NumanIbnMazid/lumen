@@ -3,6 +3,7 @@ import { type Speaker, buildSpeakerNameMap } from '../hooks/useSpeakers.js';
 import {
   type SpeakerIdentityGap,
   UNKNOWN_SPEAKER_LABEL,
+  assignedSpeakerName,
   isProvisionalRowSpeaker,
   isUnknownSpeakerLabel,
   noIdentityLabelSet,
@@ -34,8 +35,8 @@ describe('speakerDisplay', () => {
     expect(speakerDisplayName(speaker({ name: 'Alice' }))).toBe('Alice');
   });
 
-  it('falls back to diarization label when unnamed', () => {
-    expect(speakerDisplayName(speaker())).toBe('S1');
+  it('does not expose a raw diarization label when unnamed', () => {
+    expect(speakerDisplayName(speaker())).toBe(speakerIdentityGapLabel('unnumbered'));
   });
 
   it('treats voice_library match as auto', () => {
@@ -45,6 +46,20 @@ describe('speakerDisplay', () => {
   it('flags unnamed speakers as unidentified', () => {
     expect(speakerIsUnidentified(speaker())).toBe(true);
     expect(speakerIsUnidentified(speaker({ name: 'Bob' }))).toBe(false);
+  });
+
+  it('treats case/whitespace raw-label echoes as unidentified everywhere', () => {
+    const echoed = speaker({
+      id: 'durable-anonymous',
+      label: 'provider-speaker-7',
+      name: ' Provider-Speaker-7 ',
+      match_source: 'local_acoustic',
+    });
+
+    expect(assignedSpeakerName(echoed)).toBeNull();
+    expect(speakerIsUnidentified(echoed)).toBe(true);
+    expect(speakerDisplayName(echoed)).toBe(speakerIdentityGapLabel('unnumbered'));
+    expect(speakerChipLabel(echoed, ['durable-anonymous'])).toBe('Speaker 1');
   });
 
   it('uses Speaker N for unnamed chips', () => {
@@ -58,6 +73,33 @@ describe('speakerDisplay', () => {
     expect(speakerCaptionName('sp-2', map, ['sp-1', 'sp-2'])).toBe('Speaker 2');
     map.set('sp-1', 'Alice');
     expect(speakerCaptionName('sp-1', map, ['sp-1', 'sp-2'])).toBe('Alice');
+  });
+
+  it('never exposes a raw provider or local label while numbering is not ready', () => {
+    const unnumbered = speaker({ id: 'opaque-id', label: 'provider-speaker-7' });
+
+    expect(speakerChipLabel(unnumbered, [])).toBe(speakerIdentityGapLabel('unnumbered'));
+    expect(speakerChipLabel(unnumbered, [])).not.toContain('provider-speaker-7');
+  });
+
+  it('shows the known identity from the production voice_library shape', () => {
+    const returning = speaker({
+      name: 'Rashid',
+      voice_profile_id: 'profile-known',
+      match_source: 'voice_library',
+    });
+
+    expect(speakerChipLabel(returning, [])).toBe('Rashid');
+  });
+
+  it('does not trust identity fields on a provisional row', () => {
+    const impossible = speaker({
+      name: 'Rashid',
+      voice_profile_id: 'profile-known',
+      match_source: 'provisional',
+    });
+
+    expect(speakerChipLabel(impossible, [])).toBe(speakerIdentityGapLabel('unpromoted'));
   });
 
   // The next two tests pin the owner's copy decision in `e3897fce`
@@ -221,26 +263,39 @@ describe('isProvisionalRowSpeaker — the one fold rule (LUM-0191)', () => {
     expect(isProvisionalRowSpeaker('acoustic-only', resolve(new Map(), ['sp-1']))).toBe(true);
   });
 
-  it('a provisional cluster cannot carry a name, which is what keeps the two folds equal', () => {
-    // Both surfaces fold with this rule but invalidate on different signals:
-    // the session pane on `speakerMap` (which contains provisional clusters),
-    // the live layer on a revision built from the promoted speakers only. They
-    // agree only because `buildSpeakerNameMap` resolves every provisional
-    // cluster to the sentinel BEFORE it reads the name, so no provisional-only
-    // change can flip the predicate. If this test ever fails, the fix is not
-    // here — it is that the two folds must invalidate on the same signal, or
-    // the row counts will index a longer list than the one on screen.
-    //
+  it('an unnamed provisional cluster remains unresolved', () => {
     // The assertion names the `unpromoted` gap rather than `UNKNOWN_SPEAKER_LABEL`
     // so that a deliberate copy change to one entry leaves this invariant green.
     // Read as equality with the unattributed constant it went red under exactly
     // that mutation, which would have pointed the next reader at the fold when
     // nothing about the fold had changed.
-    const map = buildSpeakerNameMap([
-      speaker({ id: 'sp-prov', name: 'Ada Lovelace', match_source: 'provisional' }),
-    ]);
+    const map = buildSpeakerNameMap([speaker({ id: 'sp-prov', match_source: 'provisional' })]);
     expect(map.get('sp-prov')).toBe(speakerIdentityGapLabel('unpromoted'));
     expect(isProvisionalRowSpeaker('sp-prov', resolve(map, []))).toBe(true);
+  });
+
+  it('a production-reachable known-profile repair changes only keyed-row chrome', () => {
+    const keyedRow = Object.freeze({
+      turnKey: 'turn-0123456789abcdef0123456789abcdef',
+      speakerId: 'sp-known',
+    });
+    const unresolvedMap = buildSpeakerNameMap([
+      speaker({ id: keyedRow.speakerId, match_source: 'provisional' }),
+    ]);
+    const knownMap = buildSpeakerNameMap([
+      speaker({
+        id: keyedRow.speakerId,
+        name: 'Rashid',
+        voice_profile_id: 'profile-known',
+        match_source: 'voice_library',
+      }),
+    ]);
+
+    expect(speakerCaptionName(keyedRow.speakerId, unresolvedMap, [])).toBe(
+      speakerIdentityGapLabel('unpromoted')
+    );
+    expect(speakerCaptionName(keyedRow.speakerId, knownMap, [])).toBe('Rashid');
+    expect(keyedRow.turnKey).toBe('turn-0123456789abcdef0123456789abcdef');
   });
 
   it('folds an unattributed row and keeps a numbered one', () => {

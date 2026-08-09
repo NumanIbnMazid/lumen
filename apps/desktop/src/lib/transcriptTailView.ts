@@ -1,6 +1,11 @@
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import type { Sentence } from './transcript.js';
-import { SENTENCE_END, type TurnBoundaryRow, opensNewTurn } from './transcriptTurns.js';
+import {
+  SENTENCE_END,
+  type TurnBoundaryRow,
+  backendTurnKey,
+  opensNewTurn,
+} from './transcriptTurns.js';
 
 export type TailViewState =
   | { kind: 'none' }
@@ -21,6 +26,18 @@ export type TailViewState =
 function partialExplicitSpeaker(partial: TranscriptSegment): string | null {
   const sid = partial.speaker_id ?? partial.speakerId ?? null;
   return sid?.trim() ? sid : null;
+}
+
+/** Whether this keyed turn already finalized before a newer membership. */
+function finalsAdvancedPastTurnKey(finalSentences: Sentence[], turnKey: string): boolean {
+  let lastMatch = -1;
+  for (let index = finalSentences.length - 1; index >= 0; index--) {
+    if (backendTurnKey(finalSentences[index]) === turnKey) {
+      lastMatch = index;
+      break;
+    }
+  }
+  return lastMatch >= 0 && lastMatch < finalSentences.length - 1;
 }
 
 /**
@@ -163,6 +180,24 @@ export function resolveTailViewState(
 
   const last = finalSentences[finalSentences.length - 1];
 
+  const partialTurnKey = backendTurnKey(partial);
+  const lastTurnKey = backendTurnKey(last);
+  if (partialTurnKey !== null || lastTurnKey !== null) {
+    if (partialTurnKey !== null && finalsAdvancedPastTurnKey(finalSentences, partialTurnKey)) {
+      return { kind: 'none' };
+    }
+    if (last && partialTurnKey !== null && partialTurnKey === lastTurnKey) {
+      const suffix = livePartialDisplayText(last.text, text);
+      if (!suffix) return { kind: 'none' };
+      return keyedActiveTurn(last, partial, endMs, suffix);
+    }
+    // A keyless partial beside keyed finals is the deliberately ambiguous
+    // ElevenLabs lane. It stays neutral and separate; the current row's owner
+    // is not evidence for it.
+    const speakerId = partialTurnKey === null ? null : explicitSpeaker;
+    return appendedTailRow(partial, speakerId, startMs, endMs, partialTurnKey);
+  }
+
   if (last?.speakerId && explicitSpeaker && explicitSpeaker !== last.speakerId) {
     if (!last.isComplete) {
       // Speaker B started while speaker A's final lacks punctuation. A is still
@@ -171,6 +206,7 @@ export function resolveTailViewState(
         kind: 'append',
         sentence: {
           id: partial.id,
+          turnKey: null,
           speakerId: explicitSpeaker,
           startMs,
           endMs,
@@ -213,6 +249,7 @@ export function resolveTailViewState(
     ...(trailingFinalText !== undefined ? { trailingFinalText } : {}),
     sentence: {
       id: partial.id,
+      turnKey: null,
       speakerId,
       startMs: continuesLastUtterance ? last.startMs : startMs,
       endMs: continuesLastUtterance ? Math.max(last.endMs, endMs) : endMs,
@@ -234,36 +271,40 @@ function activeTurnOnly(last: Sentence): TailViewState {
   };
 }
 
+/** Current-format partial extending the one immutable backend turn. */
+function keyedActiveTurn(
+  last: Sentence,
+  partial: TranscriptSegment,
+  endMs: number,
+  suffix: string
+): TailViewState {
+  const explicitSpeaker = partialExplicitSpeaker(partial);
+  const turnKey = backendTurnKey(last);
+  return {
+    kind: 'append',
+    hideTrailingFinal: true,
+    committedPrefixText: last.text,
+    sentence: {
+      ...last,
+      id: turnKey ?? last.id,
+      turnKey,
+      speakerId: explicitSpeaker ?? last.speakerId,
+      endMs: Math.max(last.endMs, endMs),
+      text: joinTurnText(last.text, suffix),
+      speakerUpdatedAt:
+        partial.speaker_updated_at ?? partial.speakerUpdatedAt ?? last.speakerUpdatedAt,
+      speakerUpdateReason:
+        partial.speaker_update_reason ?? partial.speakerUpdateReason ?? last.speakerUpdateReason,
+      isComplete: false,
+    },
+  };
+}
+
 /**
- * During recording, keep the newest committed speaker turn in the same tail
- * lane between partial and final events. Speechmatics finalizes word-by-word;
- * moving each suffix from a temporary row into a row above makes captions jump.
- *
- * **The lane decision is not made here (LUM-0191).** It is delegated to
- * `opensNewTurn`, the same predicate the final grouping uses in
- * `appendSegmentsToSentences`. That is the whole point: a phrase must land in
- * the same row while it is in flight as it will once the provider commits it,
- * or the user watches their words move between lines. The rules this function
- * used to carry — a forward-adjacent suffix keeping a *different* speaker in
- * the previous person's row, and no equivalent of the long-paragraph split —
- * were exactly where the two answers diverged.
- *
- * A partial with no resolved speaker is not evidence of a speaker change: it
- * inherits the active turn's speaker for the lane decision, so unattributed
- * in-flight words stay where they are instead of opening a row that the final
- * would then take away.
- *
- * **That inheritance is only correct because the commit path answers the same
- * way, and for one release it did not.** When an unattributed final opened its
- * own row unconditionally, in-flight words rendered inside the previous
- * speaker's row and then dropped onto a line of their own the instant the
- * provider finalized them — on every new voice, on every vendor, which is the
- * commonest live shape there is (LUM-0192). `resolveTurnIdentities` closes it
- * from the other side: a hole with nothing named after it yet continues the open
- * turn on the commit path too, so both sides say "same row" and the words do not
- * move. The agreement is asserted directly in
- * `transcriptTailView.liveCommittedAgreement.test.ts`, against the one-pass
- * grouper — do not rely on the sentence above staying true on its own.
+ * During recording, keep a keyed partial in the row with that same immutable
+ * membership. A different key opens a separate row, and a keyless ambiguous
+ * partial beside keyed finals stays neutral instead of inheriting a speaker.
+ * The older speaker-based lane below is used only when both sides are keyless.
  *
  * `commitBoundary` is the row the **commit** path will judge this speech
  * against, when that is not the row on screen. It exists because the live panes
@@ -296,6 +337,28 @@ export function resolveLiveTurnViewState(
   const startMs = Number.isFinite(startMsRaw) ? startMsRaw : 0;
   const endMs = Number.isFinite(endMsRaw) ? endMsRaw : startMs;
 
+  const partialTurnKey = backendTurnKey(partial);
+  const lastTurnKey = backendTurnKey(last);
+  if (partialTurnKey !== null || lastTurnKey !== null) {
+    if (partialTurnKey !== null && finalsAdvancedPastTurnKey(finalSentences, partialTurnKey)) {
+      return activeTurnOnly(last);
+    }
+    if (partialTurnKey !== null && partialTurnKey === lastTurnKey) {
+      if (endMs > 0 && last.endMs > 0 && endMs <= last.endMs) {
+        return activeTurnOnly(last);
+      }
+      const suffix = livePartialDisplayText(last.text, partial.text);
+      return suffix ? keyedActiveTurn(last, partial, endMs, suffix) : activeTurnOnly(last);
+    }
+    return appendedTailRow(
+      partial,
+      partialTurnKey === null ? null : explicitSpeaker,
+      startMs,
+      endMs,
+      partialTurnKey
+    );
+  }
+
   // A vendor that keeps re-emitting an old speaker's hypothesis with no timing,
   // after other speakers have already finalized past them, would otherwise glue
   // a stale line to the bottom of the transcript forever.
@@ -325,7 +388,7 @@ export function resolveLiveTurnViewState(
   const laneStartMs = hasTiming ? startMs : boundary.endMs;
 
   if (opensNewTurn(boundary, laneSpeakerId, laneStartMs)) {
-    return appendedTailRow(boundary, partial, laneSpeakerId, startMs, endMs);
+    return legacyAppendedTailRow(boundary, partial, laneSpeakerId, startMs, endMs);
   }
 
   // Final and partial events can cross in transit. Once the committed turn
@@ -355,25 +418,43 @@ export function resolveLiveTurnViewState(
 /**
  * The in-flight turn as its own row below the committed transcript.
  *
- * Reached only when {@link opensNewTurn} says these words will become their own
- * row, so nothing above moves and the final that follows lands in the same
- * place. The stale-echo guard stays: a hypothesis that only covers audio the
- * current speaker has already committed is a duplicate, not new speech.
- *
- * `last` is the **commit boundary** row, not necessarily the row on screen —
- * the two differ once a caller renders a coalesced list. The echo guard has to
- * use the same row the lane decision used, or it can refuse words on the
- * strength of an `endMs` that only the merged row has.
+ * Current-format append path. Immutable membership has already established
+ * that this is a distinct row, so punctuation, overlap, and neighbouring
+ * speaker chrome are not allowed to suppress it.
  */
 function appendedTailRow(
+  partial: TranscriptSegment,
+  speakerId: string | null,
+  startMs: number,
+  endMs: number,
+  turnKey: string | null
+): TailViewState {
+  const text = partial.text.trim();
+  if (!text) return { kind: 'none' };
+  return {
+    kind: 'append',
+    sentence: {
+      id: turnKey ?? partial.id,
+      turnKey,
+      speakerId,
+      startMs,
+      endMs,
+      text,
+      speakerUpdatedAt: partial.speaker_updated_at ?? null,
+      speakerUpdateReason: partial.speaker_update_reason ?? null,
+      isComplete: SENTENCE_END.test(text),
+    },
+  };
+}
+
+/** Keyless compatibility append with the historical stale-echo suppression. */
+function legacyAppendedTailRow(
   last: TurnBoundaryRow,
   partial: TranscriptSegment,
   speakerId: string | null,
   startMs: number,
   endMs: number
 ): TailViewState {
-  const text = partial.text.trim();
-  if (!text) return { kind: 'none' };
   // A hypothesis that starts inside audio a *finished* row already committed is
   // a re-emission, not new speech. Speechmatics does this: after the next
   // speaker's final lands it repeats the previous speaker's finalized
@@ -387,19 +468,7 @@ function appendedTailRow(
   if (overlapsCommittedAudio && (last.isComplete || speakerId === last.speakerId)) {
     return { kind: 'none' };
   }
-  return {
-    kind: 'append',
-    sentence: {
-      id: partial.id,
-      speakerId,
-      startMs,
-      endMs,
-      text,
-      speakerUpdatedAt: partial.speaker_updated_at ?? null,
-      speakerUpdateReason: partial.speaker_update_reason ?? null,
-      isComplete: SENTENCE_END.test(text),
-    },
-  };
+  return appendedTailRow(partial, speakerId, startMs, endMs, null);
 }
 
 /** Prefix row count for live-caption rendering (stable finals above the tail). */

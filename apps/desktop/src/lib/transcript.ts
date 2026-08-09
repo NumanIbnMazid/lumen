@@ -1,11 +1,18 @@
 import type { CSSProperties } from 'react';
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import { resolveTailViewState, tailPrefixCount } from './transcriptTailView.js';
-import { SENTENCE_END, opensNewTurn, resolveTurnIdentities } from './transcriptTurns.js';
+import {
+  SENTENCE_END,
+  backendTurnKey,
+  opensNewTurn,
+  resolveTurnIdentities,
+} from './transcriptTurns.js';
 
 export interface Sentence {
-  /** First segment's id — stable React key. */
+  /** Backend turn key for current data, otherwise the first legacy segment id. */
   id: string;
+  /** Immutable row membership. `null` only for legacy/keyless data. */
+  turnKey?: string | null;
   speakerId: string | null;
   startMs: number;
   endMs: number;
@@ -24,6 +31,87 @@ export interface Sentence {
    * the two paths then disagree on the first rebuilt row (LUM-0207).
    */
   continuesSpeaker?: boolean;
+}
+
+function rawSpeakerId(segment: TranscriptSegment): string | null {
+  return segment.speaker_id ?? segment.speakerId ?? null;
+}
+
+/**
+ * Resolve speaker holes only inside the all-keyless compatibility lane.
+ * Current-format membership never consults neighbours or word count.
+ */
+function legacyTurnIdentities(
+  segments: TranscriptSegment[],
+  speakerBefore: string | null
+): (string | null)[] {
+  const result: (string | null)[] = new Array(segments.length).fill(null);
+  const keys = segments.map(backendTurnKey);
+  if (keys.every((key) => key === null)) {
+    return resolveTurnIdentities(
+      segments.map(rawSpeakerId),
+      segments.map((segment) => segment.text ?? ''),
+      speakerBefore
+    );
+  }
+
+  // A mixed list is current-format data with an explicitly keyless island.
+  // Keep that island neutral/legacy-local; a keyed neighbour is not authority
+  // to absorb it.
+  let index = 0;
+  while (index < segments.length) {
+    if (keys[index] !== null) {
+      result[index] = rawSpeakerId(segments[index] as TranscriptSegment);
+      index++;
+      continue;
+    }
+    let end = index;
+    while (end + 1 < segments.length && keys[end + 1] === null) end++;
+    const run = segments.slice(index, end + 1);
+    const resolved = resolveTurnIdentities(
+      run.map(rawSpeakerId),
+      run.map((segment) => segment.text ?? ''),
+      null
+    );
+    for (let member = index; member <= end; member++) {
+      result[member] = resolved[member - index] ?? null;
+    }
+    index = end + 1;
+  }
+  return result;
+}
+
+function opensMembershipRow(
+  current: Sentence | null,
+  turnKey: string | null,
+  speakerId: string | null,
+  startMs: number
+): boolean {
+  if (!current) return true;
+  const currentTurnKey = backendTurnKey(current);
+  if (turnKey !== null || currentTurnKey !== null) {
+    return turnKey === null || currentTurnKey === null || turnKey !== currentTurnKey;
+  }
+  return opensNewTurn(current, speakerId, startMs);
+}
+
+function applyKeyedSpeakerChrome(
+  sentence: Sentence,
+  segment: TranscriptSegment,
+  segmentSpeakerId: string | null
+): void {
+  if (backendTurnKey(sentence) === null) return;
+  const updatedAt = segment.speaker_updated_at ?? segment.speakerUpdatedAt ?? null;
+  if (
+    (updatedAt != null &&
+      (sentence.speakerUpdatedAt == null || updatedAt >= sentence.speakerUpdatedAt)) ||
+    (sentence.speakerId === null && segmentSpeakerId !== null)
+  ) {
+    sentence.speakerId = segmentSpeakerId;
+    sentence.speakerUpdatedAt = updatedAt;
+    sentence.speakerUpdateReason =
+      segment.speaker_update_reason ?? segment.speakerUpdateReason ?? sentence.speakerUpdateReason;
+  }
 }
 
 /**
@@ -87,11 +175,8 @@ export function mergePartialIntoSentences(
  * ~1 Hz during recording) this stays O(1), versus `groupIntoSentences`'s
  * O(N) walk over the full transcript every time.
  *
- * Continuation rules mirror {@link groupIntoSentences} so the result is
- * byte-identical to a full re-group: if the last existing sentence is
- * incomplete AND the first new segment carries the same speaker, the new
- * segment is concatenated into it; otherwise the new segment opens a fresh
- * sentence. Subsequent new segments follow the same rules among themselves.
+ * Current-format segments concatenate only when their immutable turn keys
+ * match. Keyless legacy segments retain the historical speaker fallback.
  */
 export function appendSegmentsToSentences(
   prevSentences: Sentence[],
@@ -115,26 +200,27 @@ export function appendSegmentsToSentences(
   // the whole array and re-judges. Nothing in the app calls this function today
   // — the live path is `regroupIncrementally` — and the difference is why it
   // must not become the live path without re-reading this.
-  const seeded = resolveTurnIdentities(
-    newSegments.map((seg) => seg.speaker_id ?? seg.speakerId ?? null),
-    newSegments.map((seg) => seg.text ?? ''),
-    current?.speakerId ?? null
+  const seeded = legacyTurnIdentities(
+    newSegments,
+    backendTurnKey(current) === null ? (current?.speakerId ?? null) : null
   );
 
   for (const [batchIndex, seg] of newSegments.entries()) {
     const text = seg.text.trim();
     if (!text) continue;
-    const turnSpeakerId = seeded[batchIndex] ?? null;
+    const turnKey = backendTurnKey(seg);
+    const turnSpeakerId = turnKey === null ? (seeded[batchIndex] ?? null) : rawSpeakerId(seg);
     const startMs = Number(seg.start_ms ?? seg.startMs ?? 0);
     const endMs = Number(seg.end_ms ?? seg.endMs ?? startMs);
     const startMsSafe = Number.isFinite(startMs) ? startMs : 0;
     const endMsSafe = Number.isFinite(endMs) ? endMs : startMsSafe;
 
-    const shouldStartNew = opensNewTurn(current, turnSpeakerId, startMsSafe);
+    const shouldStartNew = opensMembershipRow(current, turnKey, turnSpeakerId, startMsSafe);
 
     if (shouldStartNew) {
       current = {
-        id: seg.id,
+        id: turnKey ?? seg.id,
+        turnKey,
         // The resolved identity, matching `groupIntoSentencesWithSpans`. This read
         // the raw `speaker_id` field, which was invisible while a seam hole
         // resolved to `null` — raw and resolved were the same value there — and
@@ -163,6 +249,7 @@ export function appendSegmentsToSentences(
       const sep = /[.,!?:;]$/.test(c.text) ? ' ' : ' ';
       c.text = `${c.text}${sep}${text}`;
       c.endMs = endMsSafe;
+      applyKeyedSpeakerChrome(c, seg, turnSpeakerId);
       const segUpdatedAt = seg.speaker_updated_at ?? null;
       if (segUpdatedAt && (!c.speakerUpdatedAt || segUpdatedAt >= c.speakerUpdatedAt)) {
         c.speakerUpdatedAt = segUpdatedAt;
@@ -288,18 +375,15 @@ export function groupIntoSentencesWithSpans(
   // "The whole array" is the whole array the caller is grouping, which for a
   // windowed caller is not the whole meeting — hence `speakerBefore`, which
   // carries the left-hand side across the window's edge.
-  const turnIdentities = resolveTurnIdentities(
-    segments.map((seg) => seg?.speaker_id ?? seg?.speakerId ?? null),
-    segments.map((seg) => seg?.text ?? ''),
-    speakerBefore ?? null
-  );
+  const turnIdentities = legacyTurnIdentities(segments, speakerBefore ?? null);
 
   for (let index = 0; index < segments.length; index++) {
     const seg = segments[index];
     if (!seg) continue;
     const text = seg.text.trim();
     if (!text) continue;
-    const turnSpeakerId = turnIdentities[index] ?? null;
+    const turnKey = backendTurnKey(seg);
+    const turnSpeakerId = turnKey === null ? (turnIdentities[index] ?? null) : rawSpeakerId(seg);
     const startMs = Number(seg.start_ms ?? seg.startMs ?? 0);
     const endMs = Number(seg.end_ms ?? seg.endMs ?? startMs);
     const startMsSafe = Number.isFinite(startMs) ? startMs : 0;
@@ -323,12 +407,14 @@ export function groupIntoSentencesWithSpans(
     // Nothing could reach it while no caller passed the map; the map now has a
     // caller in sight, so it is closed before it acquires one.
     const heldByOpenRow =
+      turnKey === null &&
+      backendTurnKey(openRow) === null &&
       openRow !== undefined &&
       establishedMembership?.get(index) === openRow.id &&
       (turnSpeakerId === null || openSpeakerId === turnSpeakerId);
     if (
-      establishedBreaks?.has(index) ||
-      (!heldByOpenRow && opensNewTurn(current, turnSpeakerId, startMsSafe))
+      (turnKey === null && establishedBreaks?.has(index)) ||
+      (!heldByOpenRow && opensMembershipRow(current, turnKey, turnSpeakerId, startMsSafe))
     ) {
       // A row asserts the identity of the speech in it, and nothing else.
       //
@@ -412,7 +498,8 @@ export function groupIntoSentencesWithSpans(
       // needs the word count that this file now passes into
       // `resolveTurnIdentities`, which `export.rs` has and does not use.
       current = {
-        id: seg.id,
+        id: turnKey ?? seg.id,
+        turnKey,
         speakerId: turnSpeakerId,
         startMs: startMsSafe,
         endMs: endMsSafe,
@@ -427,6 +514,7 @@ export function groupIntoSentencesWithSpans(
       const c = current as Sentence;
       c.text = `${c.text} ${text}`;
       c.endMs = endMsSafe;
+      applyKeyedSpeakerChrome(c, seg, turnSpeakerId);
       const segUpdatedAt = seg.speaker_updated_at ?? null;
       if (segUpdatedAt && (!c.speakerUpdatedAt || segUpdatedAt >= c.speakerUpdatedAt)) {
         c.speakerUpdatedAt = segUpdatedAt;
@@ -440,16 +528,12 @@ export function groupIntoSentencesWithSpans(
 }
 
 /**
- * Group raw vendor finals into bounded speaker turns.
- *
- * A new sentence starts when:
- *   1. the speaker changes,
- *   2. the same speaker resumes after a real pause, OR
- *   3. a long paragraph reaches a natural punctuation boundary.
+ * Group current vendor finals by immutable backend membership. Old documents
+ * without membership retain the legacy speaker resolver.
  *
  * The function preserves the order and timestamps of the input segments;
- * each sentence's id is its first segment's id so React keys stay stable
- * even as later chunks are appended.
+ * each current-format sentence's id is its turn key so partial, final, and
+ * owner-heal renders keep one React identity.
  */
 export function groupIntoSentences(segments: TranscriptSegment[]): Sentence[] {
   // Delegates rather than re-implements. This was a second near-identical copy
@@ -663,14 +747,36 @@ export function speakerOrder(sentences: Sentence[]): string[] {
  * incremental grouper's output is untouched and its equivalence with a full
  * regroup still holds.
  */
-export function markSpeakerContinuations(sentences: Sentence[]): Sentence[] {
+function speakerContinuationKey(
+  speakerId: string | null,
+  identities?: ReadonlyMap<string, string>
+): string | null {
+  if (!speakerId) return null;
+  return identities?.get(speakerId) ?? `speaker:${speakerId}`;
+}
+
+/** True only when two adjacent rows have the same established display owner. */
+export function continuesCanonicalSpeaker(
+  previous: Pick<Sentence, 'speakerId'> | null,
+  current: Pick<Sentence, 'speakerId'>,
+  identities?: ReadonlyMap<string, string>
+): boolean {
+  if (!previous) return false;
+  const previousKey = speakerContinuationKey(previous.speakerId, identities);
+  const currentKey = speakerContinuationKey(current.speakerId, identities);
+  return previousKey !== null && currentKey !== null && previousKey === currentKey;
+}
+
+export function markSpeakerContinuations(
+  sentences: Sentence[],
+  identities?: ReadonlyMap<string, string>
+): Sentence[] {
   let changed = false;
   const marked = sentences.map((sentence, index) => {
-    const previous = index > 0 ? sentences[index - 1] : null;
+    const previous = index > 0 ? (sentences[index - 1] ?? null) : null;
     // An unattributed row never continues anybody: saying it does would assert
     // an identity nothing established.
-    const continues =
-      !!previous && sentence.speakerId !== null && previous.speakerId === sentence.speakerId;
+    const continues = continuesCanonicalSpeaker(previous, sentence, identities);
     if (continues === !!sentence.continuesSpeaker) return sentence;
     changed = true;
     return continues

@@ -1,5 +1,5 @@
 /**
- * The single turn-boundary rule (LUM-0191).
+ * Legacy/keyless turn-boundary compatibility (LUM-0191).
  *
  * Two places have to answer the same question — "does this speech open a new
  * transcript row?" — the live caption tail while words are still in flight, and
@@ -9,9 +9,9 @@
  * moment its final landed. That is the reflow that makes a live transcript hard
  * to read.
  *
- * This module owns the rule so neither side can drift. It deliberately depends
- * on nothing else: `transcript.ts` and `transcriptTailView.ts` already reference
- * each other, and a shared leaf keeps that from becoming a cycle.
+ * Current live and persisted data carry an immutable backend `turn_key`; that
+ * key is the row boundary. The speaker/neighbour rules below remain only for
+ * old documents and explicitly keyless hypotheses.
  */
 
 /**
@@ -47,14 +47,38 @@ export const SENTENCE_END = /[.!?](?:["'”’])?\s*$/;
 /** The parts of an existing row the boundary rule reads. */
 export interface TurnBoundaryRow {
   speakerId: string | null;
+  /** Immutable backend membership. Absent only on legacy/keyless data. */
+  turnKey?: string | null;
   endMs: number;
   text: string;
   isComplete: boolean;
 }
 
+/** The snake/camel wire shapes accepted at the React boundary. */
+export interface TurnMembershipValue {
+  turn_key?: string | null;
+  turnKey?: string | null;
+}
+
+const VALID_TURN_KEY = /^turn-[0-9a-f]{32}$/;
+
 /**
- * True when `speakerId` speaking from `startMs` opens a new row rather than
- * extending `current`.
+ * The exact Rust-owned membership grammar, or `null` for legacy, ambiguous, or
+ * hostile input. When both wire aliases are present they must agree exactly;
+ * silently preferring either one would let a conflicting browser-bridge value
+ * choose React row membership.
+ */
+export function backendTurnKey(value: TurnMembershipValue | null | undefined): string | null {
+  const snakeKey = typeof value?.turn_key === 'string' ? value.turn_key : null;
+  const camelKey = typeof value?.turnKey === 'string' ? value.turnKey : null;
+  if (snakeKey !== null && camelKey !== null && snakeKey !== camelKey) return null;
+  const key = snakeKey ?? camelKey;
+  return key !== null && VALID_TURN_KEY.test(key) ? key : null;
+}
+
+/**
+ * Legacy fallback: true when `speakerId` opens a new row rather than extending
+ * `current`. Current-format callers compare backend turn keys instead.
  *
  * A new row starts when the speaker changes, and when the engine stops having
  * an opinion about who is speaking. Neither a pause nor row length ends a turn.
@@ -66,7 +90,7 @@ export interface TurnBoundaryRow {
 export function opensNewTurn(
   current: TurnBoundaryRow | null,
   speakerId: string | null,
-  startMs: number
+  _startMs: number
 ): boolean {
   if (!current) return true;
   if (speakerId !== null && current.speakerId !== speakerId) return true;
@@ -122,8 +146,8 @@ export function opensNewTurn(
 }
 
 /**
- * Turn each segment's raw speaker field into the identity its words are judged
- * by, filling a hole in attribution only when the finals around it agree.
+ * Legacy fallback for documents with no turn keys. Current-format grouping
+ * never calls this across keyed rows.
  *
  * `speaker_id: null` does not mean "somebody else". It means the engine had no
  * opinion about that span yet, and on this engine that is the first second or

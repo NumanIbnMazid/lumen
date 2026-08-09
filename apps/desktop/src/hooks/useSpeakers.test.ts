@@ -1,8 +1,20 @@
 import { describe, expect, it } from 'vitest';
-import { isUnknownSpeakerLabel, speakerIdentityGapLabel } from '../lib/speakerDisplay.js';
+import {
+  isUnknownSpeakerLabel,
+  speakerCaptionName,
+  speakerChipLabel,
+  speakerIdentityGapLabel,
+} from '../lib/speakerDisplay.js';
+import {
+  speakerLabelsFingerprint,
+  stableSpeakerChromeForOrder,
+} from '../lib/stableSpeakerChrome.js';
+import { mergeVoiceTagOrder, voiceTagForSpeaker } from '../lib/voiceTag.js';
 import {
   type Speaker,
+  buildSpeakerContinuationMap,
   buildSpeakerNameMap,
+  projectSpeakersForDisplay,
   speakerIsProvisional,
   speakerListsEqual,
   speakerRecognitionStatus,
@@ -10,13 +22,19 @@ import {
 
 function mk(
   id: string,
-  opts: { label?: string; name?: string | null; match?: string | null } = {}
+  opts: {
+    label?: string;
+    name?: string | null;
+    match?: string | null;
+    voiceProfileId?: string | null;
+  } = {}
 ): Speaker {
   return {
     id,
     meeting_id: 'm1',
     label: opts.label ?? id,
     name: opts.name ?? null,
+    voice_profile_id: opts.voiceProfileId ?? null,
     match_source: opts.match ?? 'unknown',
   };
 }
@@ -61,10 +79,26 @@ describe('speakerListsEqual', () => {
     expect(speakerListsEqual(a, b)).toBe(false);
   });
 
+  it('detects a newly linked voice profile', () => {
+    const before: Speaker[] = [mk('a', { name: 'Rashid', match: 'voice_library' })];
+    const after: Speaker[] = [
+      mk('a', { name: 'Rashid', match: 'voice_library', voiceProfileId: 'profile-known' }),
+    ];
+    expect(speakerListsEqual(before, after)).toBe(false);
+  });
+
   it('treats matchSource (camel) and match_source (snake) as equivalent fallbacks', () => {
     const a: Speaker[] = [{ ...mk('a'), match_source: 'auto', matchSource: 'auto' }];
     const b: Speaker[] = [{ ...mk('a'), match_source: 'auto' }];
     expect(speakerListsEqual(a, b)).toBe(true);
+  });
+
+  it('does not swallow a changed field inside a conflicting alias pair', () => {
+    const before: Speaker[] = [
+      { ...mk('a'), match_source: 'provisional', matchSource: 'voice_library' },
+    ];
+    const after: Speaker[] = [{ ...mk('a'), match_source: 'manual', matchSource: 'voice_library' }];
+    expect(speakerListsEqual(before, after)).toBe(false);
   });
 
   it('treats undefined name as equivalent to null name', () => {
@@ -120,6 +154,26 @@ describe('speakerIsProvisional', () => {
     expect(speakerIsProvisional(mk('b', { match: 'voice_library' }))).toBe(false);
     expect(speakerIsProvisional(mk('c', { match: 'manual' }))).toBe(false);
   });
+
+  it('fails closed for conflicting aliases in either order', () => {
+    expect(
+      speakerIsProvisional({
+        ...mk('a'),
+        match_source: ' provisional ',
+        matchSource: 'VOICE_LIBRARY',
+      })
+    ).toBe(true);
+    expect(
+      speakerIsProvisional({ ...mk('b'), match_source: 'manual', matchSource: ' provisional ' })
+    ).toBe(true);
+    expect(
+      speakerIsProvisional({
+        ...mk('c'),
+        match_source: ' Voice_Library ',
+        matchSource: 'voice_library',
+      })
+    ).toBe(false);
+  });
 });
 
 describe('buildSpeakerNameMap (the label policy `useSpeakers` actually applies)', () => {
@@ -169,5 +223,200 @@ describe('buildSpeakerNameMap (the label policy `useSpeakers` actually applies)'
     // visible person or invent a participant.
     const map = buildSpeakerNameMap([mk('loud', { match: 'provisional', name: null })]);
     expect(map.get('loud')).toBe(speakerIdentityGapLabel('unpromoted'));
+  });
+
+  it('never publishes a durable name that only echoes the raw diarization label', () => {
+    const projection = projectSpeakersForDisplay([
+      mk('durable-anonymous', {
+        label: 'provider-speaker-7',
+        name: ' Provider-Speaker-7 ',
+        match: 'local_acoustic',
+      }),
+    ]);
+
+    expect(projection.speakerMap.has('durable-anonymous')).toBe(false);
+    expect(
+      speakerCaptionName('durable-anonymous', projection.speakerMap, ['durable-anonymous'])
+    ).toBe('Speaker 1');
+    const railSpeaker = projection.speakers[0];
+    expect(railSpeaker && speakerChipLabel(railSpeaker, ['durable-anonymous'])).toBe('Speaker 1');
+    expect([...projection.speakerMap.values()]).not.toContain('provider-speaker-7');
+  });
+});
+
+describe('projectSpeakersForDisplay', () => {
+  it('projects the production voice_library shape as a durable recognised identity', () => {
+    const provisional = projectSpeakersForDisplay([
+      mk('known-returning', { match: 'provisional' }),
+    ]);
+    const projection = projectSpeakersForDisplay([
+      mk('known-returning', {
+        name: 'Rashid',
+        match: 'voice_library',
+        voiceProfileId: 'profile-known',
+      }),
+    ]);
+
+    expect(projection.speakers.map((speaker) => speaker.id)).toEqual(['known-returning']);
+    expect(projection.provisionalSpeakerIds).toEqual(new Set());
+    expect(projection.speakerMap.get('known-returning')).toBe('Rashid');
+    expect(projection.speakerStatusMap.get('known-returning')).toBe('auto');
+
+    // The stable main/Pulse renderers fingerprint the durable rail. Production
+    // recognition moves this id from the anonymous provisional set into that
+    // rail, so the label/status repair cannot be trapped behind a stale memo.
+    expect(speakerLabelsFingerprint(provisional.speakers)).not.toBe(
+      speakerLabelsFingerprint(projection.speakers)
+    );
+
+    const chrome = stableSpeakerChromeForOrder(
+      ['known-returning'],
+      projection.speakerMap,
+      projection.speakerStatusMap
+    );
+    expect(chrome.speakerName('known-returning')).toBe('Rashid');
+    expect(chrome.speakerMetaTitle('known-returning')).toBe('Recognised voice');
+    expect(chrome.speakerMetaTitle('known-returning')).not.toBe('Unidentified speaker');
+  });
+
+  it('uses one saved profile as canonical continuation identity across cluster ids', () => {
+    const projection = projectSpeakersForDisplay([
+      mk('cluster-a', {
+        name: 'Known person',
+        match: 'voice_library',
+        voiceProfileId: 'profile-known',
+      }),
+      mk('cluster-b', {
+        name: 'Known person',
+        match: 'voice_library',
+        voiceProfileId: 'profile-known',
+      }),
+    ]);
+
+    expect(projection.speakerContinuationMap.get('cluster-a')).toBe('profile:profile-known');
+    expect(projection.speakerContinuationMap.get('cluster-b')).toBe('profile:profile-known');
+  });
+
+  it('keeps same-name people separate without shared profile evidence', () => {
+    const map = buildSpeakerContinuationMap([
+      mk('cluster-a', { name: 'Alex', match: 'manual', voiceProfileId: 'profile-a' }),
+      mk('cluster-b', { name: 'Alex', match: 'manual', voiceProfileId: 'profile-b' }),
+      mk('cluster-c', { name: 'Alex', match: 'manual' }),
+    ]);
+
+    expect(new Set(map.values()).size).toBe(3);
+  });
+
+  it('does not trust profile identity carried by a provisional row', () => {
+    const map = buildSpeakerContinuationMap([
+      mk('provisional-a', {
+        name: 'Known person',
+        match: 'provisional',
+        voiceProfileId: 'profile-known',
+      }),
+      mk('known-b', {
+        name: 'Known person',
+        match: 'voice_library',
+        voiceProfileId: 'profile-known',
+      }),
+    ]);
+
+    expect(map.get('provisional-a')).toBe('speaker:provisional-a');
+    expect(map.get('known-b')).toBe('profile:profile-known');
+  });
+
+  it('does not trust an unreachable profile-linked provisional shape as identity', () => {
+    const projection = projectSpeakersForDisplay([
+      mk('invalid-provisional-profile', {
+        name: 'Rashid',
+        match: 'provisional',
+        voiceProfileId: 'profile-known',
+      }),
+    ]);
+
+    expect(projection.speakers).toEqual([]);
+    expect(projection.provisionalSpeakerIds).toEqual(new Set(['invalid-provisional-profile']));
+    expect(projection.speakerMap.get('invalid-provisional-profile')).toBe(
+      speakerIdentityGapLabel('unpromoted')
+    );
+    expect(projection.speakerStatusMap.get('invalid-provisional-profile')).toBe('unknown');
+  });
+
+  it('fails a conflicting named/profile alias shape closed across every display channel', () => {
+    for (const speaker of [
+      {
+        ...mk('conflict-a', {
+          name: 'Known person',
+          match: 'provisional',
+          voiceProfileId: 'profile-known',
+        }),
+        matchSource: 'voice_library',
+      },
+      {
+        ...mk('conflict-b', {
+          name: 'Known person',
+          match: 'voice_library',
+          voiceProfileId: 'profile-known',
+        }),
+        matchSource: 'provisional',
+      },
+    ]) {
+      const projection = projectSpeakersForDisplay([speaker]);
+      expect(projection.speakers).toEqual([]);
+      expect(projection.provisionalSpeakerIds).toEqual(new Set([speaker.id]));
+      expect(projection.speakerMap.get(speaker.id)).toBe(speakerIdentityGapLabel('unpromoted'));
+      expect(projection.speakerStatusMap.get(speaker.id)).toBe('unknown');
+      expect(projection.speakerContinuationMap.get(speaker.id)).toBe(`speaker:${speaker.id}`);
+      expect([...projection.speakerContinuationMap.values()]).not.toContain(
+        'profile:profile-known'
+      );
+    }
+  });
+
+  it('keeps a sparse provisional voice eligible for one stable tag but outside the rail', () => {
+    const sparse = mk('opaque-cluster', {
+      label: 'provider-speaker-7',
+      match: 'provisional',
+    });
+
+    const first = projectSpeakersForDisplay([sparse]);
+    const refreshed = projectSpeakersForDisplay([{ ...sparse }]);
+    const firstTagOrder = mergeVoiceTagOrder([], ['opaque-cluster'], first.provisionalSpeakerIds);
+    const refreshedTagOrder = mergeVoiceTagOrder(
+      firstTagOrder,
+      ['opaque-cluster'],
+      refreshed.provisionalSpeakerIds
+    );
+
+    expect(first.speakers).toEqual([]);
+    expect(first.provisionalSpeakerIds).toEqual(new Set(['opaque-cluster']));
+    expect(refreshed.provisionalSpeakerIds).toEqual(first.provisionalSpeakerIds);
+    expect(first.speakerMap.get('opaque-cluster')).toBe(speakerIdentityGapLabel('unpromoted'));
+    expect(voiceTagForSpeaker('opaque-cluster', firstTagOrder)).toBe('A');
+    expect(voiceTagForSpeaker('opaque-cluster', refreshedTagOrder)).toBe('A');
+    expect([...first.speakerMap.values()]).not.toContain('provider-speaker-7');
+  });
+
+  it('creates neither a rail entry nor a name for an ambiguous keyless observation', () => {
+    const keylessProjection = projectSpeakersForDisplay([]);
+    const paddedProjection = projectSpeakersForDisplay([
+      mk('ambiguous-local', {
+        label: 'provider-speaker-7',
+        name: 'provider-speaker-7',
+        match: 'provisional',
+      }),
+    ]);
+
+    expect(keylessProjection.speakers).toEqual([]);
+    expect(keylessProjection.provisionalSpeakerIds.size).toBe(0);
+    expect(keylessProjection.speakerMap.size).toBe(0);
+    expect(keylessProjection.speakerStatusMap.size).toBe(0);
+    expect(voiceTagForSpeaker(null, [])).toBeNull();
+
+    expect(paddedProjection.speakers).toEqual([]);
+    expect(paddedProjection.speakerMap.get('ambiguous-local')).toBe(
+      speakerIdentityGapLabel('unpromoted')
+    );
+    expect([...paddedProjection.speakerMap.values()]).not.toContain('provider-speaker-7');
   });
 });
