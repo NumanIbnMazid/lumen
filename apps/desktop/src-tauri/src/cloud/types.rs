@@ -206,11 +206,7 @@ pub(crate) fn validate_direct_wss_url(vendor: &str, wss_url: &str) -> Result<Str
         };
         matches!(
             host,
-            "global.rt.speechmatics.com"
-                | "eu.rt.speechmatics.com"
-                | "us.rt.speechmatics.com"
-                | "eu2.rt.speechmatics.com"
-                | "au.rt.speechmatics.com"
+            "global.rt.speechmatics.com" | "eu.rt.speechmatics.com" | "us.rt.speechmatics.com"
         ) && (path == "v2" || path.starts_with("v2?"))
     } else {
         false
@@ -379,5 +375,24 @@ mod renewal_tests {
             redirected.is_err(),
             "a redirected URL must never receive the token"
         );
+    }
+
+    #[test]
+    fn speechmatics_realtime_allowlist_matches_current_production_hosts() {
+        for host in ["global.rt", "eu.rt", "us.rt"] {
+            let url = format!("wss://{host}.speechmatics.com/v2");
+            assert!(
+                validate_direct_wss_url("speechmatics", &url).is_ok(),
+                "current endpoint must be accepted: {url}"
+            );
+        }
+
+        for host in ["eu2.rt", "au.rt"] {
+            let url = format!("wss://{host}.speechmatics.com/v2");
+            assert!(
+                validate_direct_wss_url("speechmatics", &url).is_err(),
+                "retired endpoint must be rejected: {url}"
+            );
+        }
     }
 }

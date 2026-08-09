@@ -203,8 +203,8 @@ pub struct Settings {
     pub assembly_ai_llm_gateway_region: String,
     /// Speechmatics API key — live captions and batch transcription.
     pub speechmatics_api_key: Option<String>,
-    /// Regional Speechmatics hostname slug (e.g. `eu2`, `eu1`, `us1`). Batch (`*.asr.*`) and realtime
-    /// (`*.rt.*`) services must match the region where the API key was issued — otherwise HTTP 401.
+    /// Speechmatics portal/batch region. Realtime routing maps these values to
+    /// the separate current global/EU/US realtime endpoint set.
     #[serde(default = "default_speechmatics_region")]
     pub speechmatics_region: String,
     /// Live streaming STT backend for **live captions**: `speechmatics` (default)
@@ -427,7 +427,7 @@ impl SyncedSettingsPayload {
             transcription_backend: s.transcription_backend.clone(),
             assembly_ai_llm_gateway_model: s.assembly_ai_llm_gateway_model.clone(),
             assembly_ai_llm_gateway_region: s.assembly_ai_llm_gateway_region.clone(),
-            speechmatics_region: s.speechmatics_region.clone(),
+            speechmatics_region: normalize_speechmatics_region(&s.speechmatics_region),
             live_caption_mode: s.live_caption_mode.clone(),
             batch_transcription_mode: s.batch_transcription_mode.clone(),
             live_transcript_mode: s.live_transcript_mode.clone(),
@@ -460,7 +460,7 @@ impl SyncedSettingsPayload {
         target.transcription_backend = self.transcription_backend.clone();
         target.assembly_ai_llm_gateway_model = self.assembly_ai_llm_gateway_model.clone();
         target.assembly_ai_llm_gateway_region = self.assembly_ai_llm_gateway_region.clone();
-        target.speechmatics_region = self.speechmatics_region.clone();
+        target.speechmatics_region = normalize_speechmatics_region(&self.speechmatics_region);
         target.live_caption_mode = normalize_live_caption_mode(&self.live_caption_mode);
         target.batch_transcription_mode =
             normalize_batch_transcription_mode(&self.batch_transcription_mode);
@@ -761,6 +761,19 @@ fn default_assembly_ai_llm_gateway_region() -> String {
 }
 fn default_speechmatics_region() -> String {
     "eu1".to_string()
+}
+
+/// Keep the persisted Speechmatics portal region inside the current Batch SaaS
+/// region set. Older releases exposed `uk`, which is not a current production
+/// batch region; heal it (and malformed host-like values) to EU1. Realtime
+/// routing must map this slug through its own endpoint table.
+pub(crate) fn normalize_speechmatics_region(raw: &str) -> String {
+    let normalized = raw.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "eu1" | "eu2" | "us1" | "us2" | "au1" => normalized,
+        "uk" => "eu1".to_string(),
+        _ => default_speechmatics_region(),
+    }
 }
 fn default_live_caption_mode() -> String {
     "enhanced".to_string()
@@ -1227,6 +1240,11 @@ pub(crate) fn load_settings_from_disk() -> Settings {
     if s.max_speakers != max_speakers_before {
         migrated = true;
     }
+    let speechmatics_region_before = s.speechmatics_region.clone();
+    s.speechmatics_region = normalize_speechmatics_region(&s.speechmatics_region);
+    if s.speechmatics_region != speechmatics_region_before {
+        migrated = true;
+    }
 
     let store_ver = s.summary_template_store_version.unwrap_or(0);
     if store_ver < SUMMARY_TEMPLATE_STORE_VERSION {
@@ -1294,6 +1312,7 @@ pub fn save_settings_inner(
     };
     settings.live_transcription_backend =
         normalize_live_transcription_backend(&settings.live_transcription_backend);
+    settings.speechmatics_region = normalize_speechmatics_region(&settings.speechmatics_region);
     let rg = settings
         .assembly_ai_llm_gateway_region
         .trim()
@@ -1493,6 +1512,41 @@ mod live_caption_mode_tests {
             "speechmatics"
         );
         assert_eq!(normalize_live_transcription_backend(""), "speechmatics");
+    }
+
+    #[test]
+    fn speechmatics_region_normalizes_legacy_realtime_choices() {
+        assert_eq!(normalize_speechmatics_region("eu1"), "eu1");
+        assert_eq!(normalize_speechmatics_region("US1"), "us1");
+        assert_eq!(normalize_speechmatics_region(" eu2 "), "eu2");
+        assert_eq!(normalize_speechmatics_region("us2"), "us2");
+        assert_eq!(normalize_speechmatics_region("uk"), "eu1");
+        assert_eq!(normalize_speechmatics_region("au1"), "au1");
+        assert_eq!(normalize_speechmatics_region("eu2.rt"), "eu1");
+        assert_eq!(
+            normalize_speechmatics_region("au.rt.speechmatics.com"),
+            "eu1"
+        );
+        assert_eq!(normalize_speechmatics_region(""), "eu1");
+        assert_eq!(normalize_speechmatics_region("ap-southeast"), "eu1");
+    }
+
+    #[test]
+    fn synced_speechmatics_region_heals_before_persist_or_merge() {
+        let legacy = Settings {
+            speechmatics_region: "uk".into(),
+            ..Settings::default()
+        };
+        let payload = SyncedSettingsPayload::from_settings(&legacy);
+        assert_eq!(payload.speechmatics_region, "eu1");
+
+        let mut target = Settings::default();
+        let stale_payload = SyncedSettingsPayload {
+            speechmatics_region: "au.rt.speechmatics.com".into(),
+            ..SyncedSettingsPayload::from_settings(&Settings::default())
+        };
+        stale_payload.merge_into(&mut target);
+        assert_eq!(target.speechmatics_region, "eu1");
     }
 
     #[test]
