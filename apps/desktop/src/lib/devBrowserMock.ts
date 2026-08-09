@@ -18,6 +18,8 @@
  * data fixture; never use it to reason about real content.
  */
 
+import { compareSessionNameText, compareSessionOrdinalText } from './sessionNameCollation.js';
+
 type TauriInternals = {
   invoke: (cmd: string, args?: unknown) => Promise<unknown>;
   transformCallback: (cb: (payload: unknown) => void, once?: boolean) => number;
@@ -637,6 +639,75 @@ function mockInvoke(cmd: string, args?: unknown): Promise<unknown> {
       return true;
     });
     return Promise.resolve(rows);
+  }
+  if (cmd === 'search_meetings_page') {
+    const a = (args ?? {}) as {
+      query?: string | null;
+      from_ms?: number | null;
+      to_ms?: number | null;
+      language?: string | null;
+      sort?: 'newest' | 'oldest' | 'name' | 'longest';
+      page?: number;
+      page_size?: number;
+      pageSize?: number;
+    };
+    const q = (a.query ?? '').trim().toLowerCase();
+    const base = MOCK_SESSIONS.filter((session) => {
+      if (q && !session.title.toLowerCase().includes(q)) return false;
+      if (a.from_ms != null && session.createdAt < a.from_ms) return false;
+      if (a.to_ms != null && session.createdAt > a.to_ms) return false;
+      return true;
+    });
+    const languages = Array.from(
+      new Set(
+        base.flatMap((session) => {
+          const declared = session.declaredLanguage?.toLowerCase();
+          const detected = session.detectedLanguage?.toLowerCase();
+          return [declared && declared !== 'auto' ? declared : null, detected].filter(
+            (value): value is string => Boolean(value)
+          );
+        })
+      )
+    ).sort();
+    const language = (a.language ?? '').trim().toLowerCase();
+    const filtered = base.filter(
+      (session) =>
+        !language ||
+        session.declaredLanguage?.toLowerCase() === language ||
+        session.detectedLanguage?.toLowerCase() === language
+    );
+    filtered.sort((left, right) => {
+      switch (a.sort) {
+        case 'oldest':
+          return left.createdAt - right.createdAt || compareSessionOrdinalText(left.id, right.id);
+        case 'name':
+          return (
+            compareSessionNameText(left.title, right.title) ||
+            right.createdAt - left.createdAt ||
+            compareSessionOrdinalText(right.id, left.id)
+          );
+        case 'longest':
+          return (
+            (right.durationMs ?? 0) - (left.durationMs ?? 0) ||
+            right.createdAt - left.createdAt ||
+            compareSessionOrdinalText(right.id, left.id)
+          );
+        default:
+          return right.createdAt - left.createdAt || compareSessionOrdinalText(right.id, left.id);
+      }
+    });
+    const pageSize = Math.min(50, Math.max(1, Math.trunc(a.page_size ?? a.pageSize ?? 20)));
+    const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+    const page = Math.min(totalPages, Math.max(1, Math.trunc(a.page ?? 1)));
+    const start = (page - 1) * pageSize;
+    return Promise.resolve({
+      items: filtered.slice(start, start + pageSize),
+      total: filtered.length,
+      unfilteredTotal: base.length,
+      availableLanguages: languages,
+      page,
+      pageSize,
+    });
   }
   if (cmd === 'get_meeting') {
     const gid = (args ?? {}) as { id?: string };

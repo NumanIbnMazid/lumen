@@ -52,6 +52,7 @@ import {
   readRecapJumpMsFromLocationState,
 } from '../lib/recapJumpNavigation.js';
 import { clampSeekSeconds } from '../lib/seekClamp.js';
+import { boundedMeetingTitleInput } from '../lib/sessionNameCollation.js';
 import { speakerNumberingOrder } from '../lib/speakerDisplay.js';
 import { type Sentence, groupIntoSentences, speakerColor } from '../lib/transcript.js';
 import { userMessageForQuotaReason } from '../lib/userFacingError.js';
@@ -433,7 +434,7 @@ export function SessionDetail() {
                 autoFocus
                 type="text"
                 value={renameValue}
-                onChange={(e) => setRenameValue(e.target.value)}
+                onChange={(e) => setRenameValue(boundedMeetingTitleInput(e.target.value))}
                 onBlur={() => void submitRename()}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') void submitRename();

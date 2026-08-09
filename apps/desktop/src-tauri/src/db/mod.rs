@@ -1,6 +1,7 @@
 use std::{path::PathBuf, sync::Mutex};
 
 use rand::Rng;
+use rusqlite::functions::FunctionFlags;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use thiserror::Error;
@@ -69,6 +70,118 @@ fn meeting_list_scope_user_id() -> String {
 const MEETING_USER_SCOPE_SQL: &str =
     " AND (?1 = '' OR TRIM(COALESCE(m.user_id, '')) = '' OR m.user_id = ?1)";
 
+const LUMEN_TITLE_SORT_KEY_FN: &str = "lumen_title_sort_key";
+
+/// Product resource limits for meeting-library text. Existing databases keep
+/// their original values; pagination and FTS use a bounded projection so one
+/// legacy/synced row cannot monopolise the single SQLite connection.
+const MEETING_TITLE_MAX_CHARS: usize = 160;
+const MEETING_TITLE_MAX_BYTES: usize = MEETING_TITLE_MAX_CHARS * 4;
+const MEETING_TITLE_SORT_KEY_MAX_CHARS: usize = 16;
+const MEETING_QUERY_MAX_CHARS: usize = 256;
+const MEETING_QUERY_MAX_BYTES: usize = MEETING_QUERY_MAX_CHARS * 4;
+const MEETING_LANGUAGE_MAX_BYTES: usize = 32;
+const MEETING_AVAILABLE_LANGUAGES_MAX: usize = 64;
+const MEETING_LANGUAGE_CANDIDATE_MAX: usize = MEETING_AVAILABLE_LANGUAGES_MAX * 4;
+const MEETING_PAGE_MAX_SERIALIZED_BYTES: usize = 64 * 1024;
+
+fn take_unicode_scalars(value: &str, max_chars: usize) -> String {
+    value.chars().take(max_chars).collect()
+}
+
+fn bounded_meeting_title(value: &str) -> String {
+    take_unicode_scalars(value, MEETING_TITLE_MAX_CHARS)
+}
+
+fn meeting_title_within_limit(value: &str) -> bool {
+    value.len() <= MEETING_TITLE_MAX_BYTES && value.chars().nth(MEETING_TITLE_MAX_CHARS).is_none()
+}
+
+fn valid_meeting_language(value: &str, allow_auto: bool) -> bool {
+    let value = value.trim();
+    if value.is_empty() || value.len() > MEETING_LANGUAGE_MAX_BYTES {
+        return false;
+    }
+    if value.eq_ignore_ascii_case("auto") {
+        return allow_auto;
+    }
+    value.is_ascii()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        && value
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && value
+            .as_bytes()
+            .last()
+            .is_some_and(u8::is_ascii_alphanumeric)
+}
+
+fn normalized_meeting_language(
+    value: Option<&str>,
+    allow_auto: bool,
+) -> Result<Option<String>, DbError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if !valid_meeting_language(value, allow_auto) {
+        return Err(DbError::MeetingInputLimit("language"));
+    }
+    Ok(Some(value.to_ascii_lowercase()))
+}
+
+fn meeting_title_sort_key(value: &str) -> String {
+    value
+        .chars()
+        .take(MEETING_TITLE_SORT_KEY_MAX_CHARS)
+        .map(|character| match character {
+            'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'Ā' | 'ā'
+            | 'Ă' | 'ă' | 'Ą' | 'ą' | 'Ǎ' | 'ǎ' | 'Æ' | 'æ' => 'a',
+            'Ç' | 'ç' | 'Ć' | 'ć' | 'Ĉ' | 'ĉ' | 'Ċ' | 'ċ' | 'Č' | 'č' => 'c',
+            'Ð' | 'ð' | 'Ď' | 'ď' | 'Đ' | 'đ' => 'd',
+            'È' | 'É' | 'Ê' | 'Ë' | 'è' | 'é' | 'ê' | 'ë' | 'Ē' | 'ē' | 'Ĕ' | 'ĕ' | 'Ė' | 'ė'
+            | 'Ę' | 'ę' | 'Ě' | 'ě' => 'e',
+            'Ĝ' | 'ĝ' | 'Ğ' | 'ğ' | 'Ġ' | 'ġ' | 'Ģ' | 'ģ' => 'g',
+            'Ĥ' | 'ĥ' => 'h',
+            'Ì' | 'Í' | 'Î' | 'Ï' | 'ì' | 'í' | 'î' | 'ï' | 'Ĩ' | 'ĩ' | 'Ī' | 'ī' | 'Ĭ' | 'ĭ'
+            | 'Į' | 'į' | 'İ' | 'ı' => 'i',
+            'Ĵ' | 'ĵ' => 'j',
+            'Ķ' | 'ķ' => 'k',
+            'Ĺ' | 'ĺ' | 'Ļ' | 'ļ' | 'Ľ' | 'ľ' | 'Ł' | 'ł' => 'l',
+            'Ñ' | 'ñ' | 'Ń' | 'ń' | 'Ņ' | 'ņ' | 'Ň' | 'ň' => 'n',
+            'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' | 'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'Ō' | 'ō'
+            | 'Ŏ' | 'ŏ' | 'Ő' | 'ő' | 'Ǒ' | 'ǒ' | 'Œ' | 'œ' => 'o',
+            'Ŕ' | 'ŕ' | 'Ŗ' | 'ŗ' | 'Ř' | 'ř' => 'r',
+            'Ś' | 'ś' | 'Ŝ' | 'ŝ' | 'Ş' | 'ş' | 'Š' | 'š' => 's',
+            'Ţ' | 'ţ' | 'Ť' | 'ť' | 'Þ' | 'þ' => 't',
+            'Ù' | 'Ú' | 'Û' | 'Ü' | 'ù' | 'ú' | 'û' | 'ü' | 'Ũ' | 'ũ' | 'Ū' | 'ū' | 'Ŭ' | 'ŭ'
+            | 'Ů' | 'ů' | 'Ű' | 'ű' | 'Ų' | 'ų' => 'u',
+            'Ý' | 'ý' | 'ÿ' | 'Ŷ' | 'ŷ' | 'Ÿ' => 'y',
+            'Ź' | 'ź' | 'Ż' | 'ż' | 'Ž' | 'ž' => 'z',
+            other => other.to_lowercase().next().unwrap_or(other),
+        })
+        .collect()
+}
+
+fn register_runtime_sql_functions(conn: &Connection) -> Result<(), DbError> {
+    conn.create_scalar_function(
+        LUMEN_TITLE_SORT_KEY_FN,
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |context| {
+            let value = context.get::<String>(0)?;
+            Ok(meeting_title_sort_key(&value))
+        },
+    )?;
+    Ok(())
+}
+
 #[derive(Debug, Error)]
 pub enum DbError {
     #[error("rusqlite: {0}")]
@@ -89,6 +202,10 @@ pub enum DbError {
     /// Post-commit pull side-effect failed (e.g. user_preferences merge into config.json).
     #[error("pull apply: {0}")]
     PullApply(String),
+    #[error("meeting {0} exceeds the product resource limit")]
+    MeetingInputLimit(&'static str),
+    #[error("meeting page exceeds the product response limit")]
+    MeetingPageLimit,
 }
 
 /// Per-connection runtime PRAGMAs applied on `open()` and `open_in_memory()`.
@@ -161,6 +278,8 @@ CREATE INDEX IF NOT EXISTS idx_voice_profile_identifier_profile
     ON voice_profile_identifier(voice_profile_id);
 CREATE INDEX IF NOT EXISTS idx_meeting_created
     ON meeting(created_at);
+CREATE INDEX IF NOT EXISTS idx_meeting_created_id
+    ON meeting(created_at, id);
 CREATE INDEX IF NOT EXISTS idx_meeting_user_updated
     ON meeting(user_id, updated_at);
 CREATE INDEX IF NOT EXISTS idx_recording_user_updated
@@ -1287,14 +1406,14 @@ fn is_false(b: &bool) -> bool {
 }
 
 /// Correlated columns for which device holds a meeting's encrypted audio (brief 0014 §E).
-/// `meeting_id_col` must be exactly `m.id` or `f.id`.
+/// `meeting_id_col` must be a known query alias, never caller-controlled SQL.
 fn meeting_audio_device_select_sql(meeting_id_col: &str) -> String {
-    debug_assert!(meeting_id_col == "m.id" || meeting_id_col == "f.id");
+    debug_assert!(matches!(meeting_id_col, "m.id" | "f.id" | "p.id"));
     let key_esc = INSTALL_DEVICE_ID_META_KEY.replace('\'', "''");
     format!(
-        r"(SELECT r.origin_device_id FROM recording r WHERE r.meeting_id = {c} ORDER BY r.created_at DESC LIMIT 1) AS audio_origin_device_id,
-         (SELECT d.label FROM recording r JOIN device d ON d.id = r.origin_device_id WHERE r.meeting_id = {c} ORDER BY r.created_at DESC LIMIT 1) AS audio_device_label,
-         (SELECT d.platform FROM recording r JOIN device d ON d.id = r.origin_device_id WHERE r.meeting_id = {c} ORDER BY r.created_at DESC LIMIT 1) AS audio_device_platform,
+        r"substr((SELECT r.origin_device_id FROM recording r WHERE r.meeting_id = {c} ORDER BY r.created_at DESC LIMIT 1), 1, 128) AS audio_origin_device_id,
+         substr((SELECT d.label FROM recording r JOIN device d ON d.id = r.origin_device_id WHERE r.meeting_id = {c} ORDER BY r.created_at DESC LIMIT 1), 1, 160) AS audio_device_label,
+         substr((SELECT d.platform FROM recording r JOIN device d ON d.id = r.origin_device_id WHERE r.meeting_id = {c} ORDER BY r.created_at DESC LIMIT 1), 1, 32) AS audio_device_platform,
          (CASE WHEN (SELECT r.origin_device_id FROM recording r WHERE r.meeting_id = {c} ORDER BY r.created_at DESC LIMIT 1) IS NOT NULL
               AND (SELECT r.origin_device_id FROM recording r WHERE r.meeting_id = {c} ORDER BY r.created_at DESC LIMIT 1) = (SELECT value FROM app_meta WHERE key = '{key_esc}' LIMIT 1)
               THEN 1 ELSE 0 END) AS audio_on_this_install",
@@ -1308,7 +1427,7 @@ fn meeting_audio_device_select_sql(meeting_id_col: &str) -> String {
 /// stay internal. A dangling segment reference remains countable because the
 /// detail path renders it as an honest unknown speaker rather than dropping it.
 fn meeting_visible_speaker_count_sql(meeting_id_col: &str) -> String {
-    debug_assert!(meeting_id_col == "m.id" || meeting_id_col == "f.id");
+    debug_assert!(matches!(meeting_id_col, "m.id" | "f.id" | "p.id"));
     format!(
         r"(SELECT COUNT(DISTINCT TRIM(visible_ts.speaker_id))
             FROM transcript_segment visible_ts
@@ -1323,6 +1442,153 @@ fn meeting_visible_speaker_count_sql(meeting_id_col: &str) -> String {
              ))",
         c = meeting_id_col,
     )
+}
+
+const MEETING_PAGE_SEARCH_BASE_CTE: &str = "WITH scored AS (
+        SELECT m.id AS meeting_id, 120 AS score
+        FROM meeting m
+        WHERE m.deleted_at IS NULL
+          AND ?3 IS NOT NULL AND lower(COALESCE(substr(m.title, 1, 160), '')) = ?3
+        UNION ALL
+        SELECT m.id AS meeting_id, 95 AS score
+        FROM meeting m
+        WHERE m.deleted_at IS NULL
+          AND ?4 IS NOT NULL AND lower(COALESCE(substr(m.title, 1, 160), '')) LIKE ?4
+        UNION ALL
+        SELECT meeting_search.meeting_id, 80 AS score
+        FROM meeting_search
+        WHERE ?5 IS NOT NULL AND meeting_search MATCH ?5
+        UNION ALL
+        SELECT meeting_search.meeting_id, 60 AS score
+        FROM meeting_search
+        WHERE ?6 IS NOT NULL AND meeting_search MATCH ?6
+     ),
+     ranked AS (
+        SELECT meeting_id, MAX(score) AS best_score
+        FROM scored
+        GROUP BY meeting_id
+     ),
+     filtered AS (
+        SELECT m.id, substr(m.title, 1, 160) AS title, substr(m.status, 1, 32) AS status,
+               m.created_at,
+               m.started_at, m.ended_at, m.duration_ms, m.deleted_at,
+               lower(trim(substr(m.declared_language, 1, 32))) AS declared_language,
+               lower(trim(substr(m.detected_language, 1, 32))) AS detected_language,
+               COALESCE(r.best_score, 0) AS best_score
+        FROM meeting m
+        LEFT JOIN ranked r ON r.meeting_id = m.id
+        WHERE m.deleted_at IS NULL
+          AND length(m.id) BETWEEN 1 AND 128
+          AND (?1 IS NULL OR m.created_at >= ?1)
+          AND (?2 IS NULL OR m.created_at <= ?2)
+          AND r.best_score IS NOT NULL
+          AND (?7 = '' OR TRIM(COALESCE(m.user_id, '')) = '' OR m.user_id = ?7)
+     )";
+
+// The ordinary Home/Sessions path deliberately has no scored/ranked/FTS
+// branches. Exact counts still inspect meeting metadata, but an empty search
+// must not materialise the search CTE or scan the FTS virtual table.
+const MEETING_PAGE_LIST_BASE_CTE: &str = "WITH filtered AS (
+        SELECT m.id, substr(m.title, 1, 160) AS title, substr(m.status, 1, 32) AS status,
+               m.created_at,
+               m.started_at, m.ended_at, m.duration_ms, m.deleted_at,
+               lower(trim(substr(m.declared_language, 1, 32))) AS declared_language,
+               lower(trim(substr(m.detected_language, 1, 32))) AS detected_language,
+               0 AS best_score
+        FROM meeting m
+        WHERE m.deleted_at IS NULL
+          AND length(m.id) BETWEEN 1 AND 128
+          AND (?1 IS NULL OR m.created_at >= ?1)
+          AND (?2 IS NULL OR m.created_at <= ?2)
+          AND (?7 = '' OR TRIM(COALESCE(m.user_id, '')) = '' OR m.user_id = ?7)
+     )";
+
+const MEETING_PAGE_LANGUAGE_FILTER: &str = "(?8 IS NULL
+    OR lower(COALESCE(declared_language, '')) = ?8
+    OR lower(COALESCE(detected_language, '')) = ?8)";
+
+struct MeetingPageSql {
+    count: String,
+    languages: String,
+    page: String,
+}
+
+fn meeting_page_order_sql(sort: &str) -> &'static str {
+    match sort {
+        "oldest" => "created_at ASC, id ASC",
+        "name" => {
+            "lumen_title_sort_key(CASE WHEN title IS NOT NULL THEN substr(title, 1, 16) \
+             WHEN length(replace(id, '-', '')) > 0 \
+             THEN 'Session-' || substr(replace(id, '-', ''), 1, 8) \
+             WHEN length(substr(id, 1, 8)) > 0 THEN 'Session-' || substr(id, 1, 8) \
+             ELSE 'Session' END) \
+             ASC, created_at DESC, id DESC"
+        }
+        "longest" => "COALESCE(duration_ms, 0) DESC, created_at DESC, id DESC",
+        _ => "created_at DESC, id DESC",
+    }
+}
+
+/// Build every statement used by the bounded meeting page contract. Tests
+/// explain these exact strings, preventing a simplified plan fixture from
+/// drifting away from production.
+fn meeting_search_page_sql(has_query: bool, sort: &str) -> MeetingPageSql {
+    let base_cte = if has_query {
+        MEETING_PAGE_SEARCH_BASE_CTE
+    } else {
+        MEETING_PAGE_LIST_BASE_CTE
+    };
+    let count = format!(
+        "{base_cte}
+         SELECT COUNT(*),
+                COALESCE(SUM(CASE WHEN {MEETING_PAGE_LANGUAGE_FILTER} THEN 1 ELSE 0 END), 0)
+         FROM filtered"
+    );
+    let languages = format!(
+        "{base_cte}
+         SELECT language FROM (
+            SELECT lower(trim(declared_language)) AS language
+            FROM filtered
+            WHERE declared_language IS NOT NULL
+              AND trim(declared_language) <> ''
+              AND lower(trim(declared_language)) <> 'auto'
+            UNION
+            SELECT lower(trim(detected_language)) AS language
+            FROM filtered
+            WHERE detected_language IS NOT NULL
+              AND trim(detected_language) <> ''
+         )
+         WHERE language IS NOT NULL AND language <> 'auto'
+         ORDER BY language ASC
+         LIMIT 256"
+    );
+    let order_sql = meeting_page_order_sql(sort);
+    let audio = meeting_audio_device_select_sql("p.id");
+    let visible_speaker_count = meeting_visible_speaker_count_sql("p.id");
+    let page = format!(
+        "{base_cte},
+         paged AS (
+            SELECT * FROM filtered
+            WHERE {MEETING_PAGE_LANGUAGE_FILTER}
+            ORDER BY {order_sql}
+            LIMIT ?9 OFFSET ?10
+         )
+         SELECT p.id, p.title, p.status, p.created_at,
+                p.started_at, p.ended_at, p.duration_ms,
+                (SELECT COUNT(*) FROM transcript_segment ts WHERE ts.meeting_id = p.id)
+                    AS segment_count,
+                p.deleted_at,
+                {audio},
+                p.declared_language, p.detected_language,
+                {visible_speaker_count} AS speaker_count
+         FROM paged p
+         ORDER BY {order_sql}"
+    );
+    MeetingPageSql {
+        count,
+        languages,
+        page,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1361,6 +1627,21 @@ pub struct MeetingRow {
     /// Distinct diarized voices seen in this meeting (LUM-0034: participant count
     /// on library cards). Includes still-unnamed "Speaker N" clusters.
     pub speaker_count: i64,
+}
+
+/// One bounded library page. Counts are computed in SQLite so the renderer
+/// never has to materialise the full meeting history just to show one page.
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct MeetingSearchPage {
+    pub items: Vec<MeetingRow>,
+    /// Matches every active filter, including language.
+    pub total: i64,
+    /// Matches query/date before language is applied; drives "N of M" copy.
+    pub unfiltered_total: i64,
+    pub available_languages: Vec<String>,
+    pub page: i64,
+    pub page_size: i64,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -1906,6 +2187,7 @@ impl DbHandle {
 
         let conn = Connection::open(&path)?;
         conn.execute_batch(RUNTIME_PRAGMAS)?;
+        register_runtime_sql_functions(&conn)?;
 
         // LUM-0145: the DB holds transcripts, summaries, notes, chat and the raw
         // `voice_profile.acoustic_embedding` blobs entirely in plaintext (no
@@ -2073,6 +2355,7 @@ impl DbHandle {
     pub(crate) fn open_in_memory() -> Result<Self, DbError> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(RUNTIME_PRAGMAS)?;
+        register_runtime_sql_functions(&conn)?;
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch(&format!("PRAGMA user_version = {LUMEN_SCHEMA_VERSION};"))?;
         conn.execute_batch(RUNTIME_INDEXES)?;
@@ -4066,7 +4349,7 @@ impl DbHandle {
     ) -> Result<Option<crate::sync::MeetingPushRow>, DbError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, title, status, created_at, started_at, ended_at, duration_ms,
+            "SELECT id, substr(title, 1, 160), status, created_at, started_at, ended_at, duration_ms,
                     title_regen_after_stop, deleted_at, user_id, updated_at
              FROM meeting WHERE id = ?1",
         )?;
@@ -4557,6 +4840,10 @@ impl DbHandle {
         // version is at least as recent as what we have locally (last-write-wins).
         // This prevents a stale pull from clobbering local changes that haven't been
         // pushed yet (Phase 6b last-write-wins for non-document tables).
+        // Keep the remote row's identity/version semantics, but never persist an
+        // unbounded title received from sync. Legacy local rows are preserved;
+        // only newly ingested remote text is projected to the product limit.
+        let bounded_title = row.title.as_deref().map(bounded_meeting_title);
         conn.execute(
             "INSERT OR IGNORE INTO meeting (
                  id, title, status, created_at, started_at, ended_at, duration_ms,
@@ -4564,7 +4851,7 @@ impl DbHandle {
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 row.id,
-                row.title,
+                bounded_title,
                 row.status,
                 row.created_at,
                 row.started_at,
@@ -4585,7 +4872,7 @@ impl DbHandle {
                AND COALESCE(updated_at, 0) <= COALESCE(?11, 0)",
             params![
                 row.id,
-                row.title,
+                bounded_title,
                 row.status,
                 row.created_at,
                 row.started_at,
@@ -5374,6 +5661,8 @@ impl DbHandle {
         declared: Option<&str>,
         detected: Option<&str>,
     ) -> Result<(), DbError> {
+        let declared = normalized_meeting_language(declared, true)?;
+        let detected = normalized_meeting_language(detected, false)?;
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "UPDATE meeting SET declared_language = ?2, detected_language = ?3, updated_at = ?4 \
@@ -5542,6 +5831,12 @@ impl DbHandle {
         from_ms: Option<i64>,
         to_ms: Option<i64>,
     ) -> Result<Vec<MeetingRow>, DbError> {
+        if query.is_some_and(|query| {
+            query.len() > MEETING_QUERY_MAX_BYTES
+                || query.chars().nth(MEETING_QUERY_MAX_CHARS).is_some()
+        }) {
+            return Err(DbError::MeetingInputLimit("query"));
+        }
         let scope_uid = meeting_list_scope_user_id();
         let conn = self.conn.lock().unwrap();
         let q_norm = query
@@ -5571,12 +5866,12 @@ impl DbHandle {
                 SELECT m.id AS meeting_id, 120 AS score
                 FROM meeting m
                 WHERE m.deleted_at IS NULL
-                  AND ?3 IS NOT NULL AND lower(COALESCE(m.title, '')) = ?3
+                  AND ?3 IS NOT NULL AND lower(COALESCE(substr(m.title, 1, 160), '')) = ?3
                 UNION ALL
                 SELECT m.id AS meeting_id, 95 AS score
                 FROM meeting m
                 WHERE m.deleted_at IS NULL
-                  AND ?4 IS NOT NULL AND lower(COALESCE(m.title, '')) LIKE ?4
+                  AND ?4 IS NOT NULL AND lower(COALESCE(substr(m.title, 1, 160), '')) LIKE ?4
                 UNION ALL
                 SELECT meeting_search.meeting_id, 80 AS score
                 FROM meeting_search
@@ -5626,6 +5921,148 @@ impl DbHandle {
             },
         )?;
         rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+    }
+
+    /// Search and sort the meeting library without materialising the complete
+    /// history. Only the selected page performs transcript/speaker/device
+    /// enrichment; count and language metadata stay narrow meeting-table reads.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_meetings_page(
+        &self,
+        query: Option<&str>,
+        from_ms: Option<i64>,
+        to_ms: Option<i64>,
+        language: Option<&str>,
+        sort: &str,
+        requested_page: i64,
+        requested_page_size: i64,
+    ) -> Result<MeetingSearchPage, DbError> {
+        if query.is_some_and(|query| {
+            query.len() > MEETING_QUERY_MAX_BYTES
+                || query.chars().nth(MEETING_QUERY_MAX_CHARS).is_some()
+        }) {
+            return Err(DbError::MeetingInputLimit("query"));
+        }
+        let language = normalized_meeting_language(language, false)?;
+        let scope_uid = meeting_list_scope_user_id();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let q_norm = query
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(|q| q.to_lowercase());
+        let q_like = q_norm.as_ref().map(|q| format!("%{q}%"));
+        let fts_phrase = q_norm.as_ref().map(|q| format!("\"{}\"", fts_escape(q)));
+        let fts_broad = q_norm.as_ref().map(|q| build_broad_fts_query(q));
+        // These are product limits, not caller hints. A hostile or stale UI
+        // cannot make SQLite allocate an unbounded result page.
+        let page_size = requested_page_size.clamp(1, 50);
+
+        let sql = meeting_search_page_sql(q_norm.is_some(), sort);
+        let (unfiltered_total, total): (i64, i64) = conn.query_row(
+            &sql.count,
+            params![
+                from_ms,
+                to_ms,
+                q_norm.as_deref(),
+                q_like.as_deref(),
+                fts_phrase.as_deref(),
+                fts_broad.as_deref(),
+                scope_uid,
+                language.as_deref()
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+
+        let total_pages = if total == 0 {
+            1
+        } else {
+            (total + page_size - 1) / page_size
+        };
+        let page = requested_page.clamp(1, total_pages);
+        let offset = (page - 1).saturating_mul(page_size);
+
+        let mut language_stmt = conn.prepare(&sql.languages)?;
+        let language_candidates = language_stmt
+            .query_map(
+                params![
+                    from_ms,
+                    to_ms,
+                    q_norm.as_deref(),
+                    q_like.as_deref(),
+                    fts_phrase.as_deref(),
+                    fts_broad.as_deref(),
+                    scope_uid
+                ],
+                |row| row.get::<_, String>(0),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        debug_assert!(language_candidates.len() <= MEETING_LANGUAGE_CANDIDATE_MAX);
+        let available_languages = language_candidates
+            .into_iter()
+            .filter(|language| valid_meeting_language(language, false))
+            .take(MEETING_AVAILABLE_LANGUAGES_MAX)
+            .collect::<Vec<_>>();
+
+        let mut page_stmt = conn.prepare(&sql.page)?;
+        let items = page_stmt
+            .query_map(
+                params![
+                    from_ms,
+                    to_ms,
+                    q_norm.as_deref(),
+                    q_like.as_deref(),
+                    fts_phrase.as_deref(),
+                    fts_broad.as_deref(),
+                    scope_uid,
+                    language.as_deref(),
+                    page_size,
+                    offset
+                ],
+                |row| {
+                    let declared_language = row.get::<_, Option<String>>(13)?;
+                    let detected_language = row.get::<_, Option<String>>(14)?;
+                    Ok(MeetingRow {
+                        id: row.get(0)?,
+                        title: row.get(1)?,
+                        status: row.get(2)?,
+                        created_at: row.get(3)?,
+                        started_at: row.get(4)?,
+                        ended_at: row.get(5)?,
+                        duration_ms: row.get(6)?,
+                        segment_count: row.get(7)?,
+                        deleted_at: row.get(8)?,
+                        audio_origin_device_id: row.get(9)?,
+                        audio_device_label: row.get(10)?,
+                        audio_device_platform: row.get(11)?,
+                        audio_on_this_install: row.get::<_, i64>(12)? != 0,
+                        declared_language: declared_language.as_deref().and_then(|language| {
+                            normalized_meeting_language(Some(language), true)
+                                .ok()
+                                .flatten()
+                        }),
+                        detected_language: detected_language.as_deref().and_then(|language| {
+                            normalized_meeting_language(Some(language), false)
+                                .ok()
+                                .flatten()
+                        }),
+                        speaker_count: row.get(15)?,
+                    })
+                },
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let page = MeetingSearchPage {
+            items,
+            total,
+            unfiltered_total,
+            available_languages,
+            page,
+            page_size,
+        };
+        if serde_json::to_vec(&page)?.len() > MEETING_PAGE_MAX_SERIALIZED_BYTES {
+            return Err(DbError::MeetingPageLimit);
+        }
+        Ok(page)
     }
 
     pub fn get_meeting(&self, meeting_id: &str) -> Result<Option<MeetingRow>, DbError> {
@@ -5683,6 +6120,9 @@ impl DbHandle {
     }
 
     pub fn rename_meeting(&self, meeting_id: &str, title: &str) -> Result<(), DbError> {
+        if !meeting_title_within_limit(title) {
+            return Err(DbError::MeetingInputLimit("title"));
+        }
         {
             let conn = self.conn.lock().unwrap();
             conn.execute(
@@ -9869,7 +10309,7 @@ pub(crate) fn refresh_meeting_search_row(
     }
 
     let title: String = conn.query_row(
-        "SELECT COALESCE(title, '') FROM meeting WHERE id = ?1",
+        "SELECT COALESCE(substr(title, 1, 160), '') FROM meeting WHERE id = ?1",
         params![meeting_id],
         |r| r.get(0),
     )?;
@@ -13818,6 +14258,558 @@ mod streaming_insert_tests {
             phrase.iter().any(|m| m.id == mid),
             "phrase search should find the meeting"
         );
+    }
+
+    #[test]
+    fn paged_meeting_search_preserves_search_and_rejects_fts_operator_crashes() {
+        let (db, mid) = fresh_db_with_meeting();
+        db.insert_transcript_segment(
+            &mid,
+            0,
+            1000,
+            "bounded library quarterly review",
+            Some("en"),
+            None,
+        )
+        .expect("insert segment");
+
+        let page = db
+            .search_meetings_page(Some("quarterly"), None, None, None, "newest", 1, 7)
+            .expect("paged plain search");
+        assert_eq!(page.total, 1);
+        assert_eq!(
+            page.items.first().map(|row| row.id.as_str()),
+            Some(mid.as_str())
+        );
+
+        for hostile in [
+            "quarterly \" review",
+            "\"",
+            "NEAR(x y)",
+            "revenue:col",
+            "((",
+        ] {
+            assert!(
+                db.search_meetings_page(Some(hostile), None, None, None, "newest", 1, 7)
+                    .is_ok(),
+                "paged search must not crash on FTS syntax {hostile:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn paged_meeting_search_bounds_a_ten_thousand_meeting_library() {
+        use std::time::{Duration, Instant};
+
+        let db = DbHandle::open_in_memory().expect("open in-memory DB");
+        {
+            let mut conn = db.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let tx = conn.transaction().expect("seed transaction");
+            tx.execute_batch(
+                "WITH digits(d) AS (
+                     VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)
+                 ), numbers(n) AS (
+                     SELECT a.d * 1000 + b.d * 100 + c.d * 10 + d.d
+                     FROM digits a CROSS JOIN digits b CROSS JOIN digits c CROSS JOIN digits d
+                 )
+                 INSERT INTO meeting (
+                     id, title, status, created_at, started_at, ended_at, duration_ms,
+                     declared_language, detected_language
+                 )
+                 SELECT printf('m-%05d', n), printf('Session %05d', 9999 - n), 'done', n,
+                        n, n + 1000, n * 10,
+                        CASE n % 3 WHEN 0 THEN 'en' WHEN 1 THEN 'fr' ELSE 'auto' END,
+                        CASE n % 3 WHEN 2 THEN 'hi' ELSE NULL END
+                 FROM numbers;
+
+                 WITH digits(d) AS (
+                     VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)
+                 ), numbers(n) AS (
+                     SELECT a.d * 1000 + b.d * 100 + c.d * 10 + d.d
+                     FROM digits a CROSS JOIN digits b CROSS JOIN digits c CROSS JOIN digits d
+                 )
+                 INSERT INTO transcript_segment (
+                     id, meeting_id, start_ms, end_ms, text, language, created_at
+                 )
+                 SELECT printf('s-%05d', n), printf('m-%05d', n), 0, 1000,
+                        'synthetic segment', 'en', n
+                 FROM numbers;",
+            )
+            .expect("seed 10k meetings and segments");
+            tx.commit().expect("commit seed");
+        }
+
+        for size in [10_i64, 100, 1_000, 10_000] {
+            let legacy_started = Instant::now();
+            let legacy = db
+                .search_meetings(None, None, Some(size - 1))
+                .expect("legacy scale query");
+            let legacy_elapsed = legacy_started.elapsed();
+            let bounded_started = Instant::now();
+            let bounded = db
+                .search_meetings_page(None, None, Some(size - 1), None, "newest", 1, 50)
+                .expect("bounded scale query");
+            let bounded_elapsed = bounded_started.elapsed();
+            let payload_bytes = serde_json::to_vec(&bounded).unwrap().len();
+
+            assert_eq!(legacy.len(), size as usize);
+            assert_eq!(bounded.total, size);
+            assert_eq!(bounded.items.len(), (size as usize).min(50));
+            assert!(
+                payload_bytes < 64 * 1024,
+                "bounded IPC payload: {payload_bytes}"
+            );
+            if size == 10_000 {
+                assert!(
+                    bounded_elapsed <= Duration::from_millis(100),
+                    "10k bounded page exceeded the 100 ms offline interaction budget: \
+                     {bounded_elapsed:?}"
+                );
+            }
+            eprintln!(
+                "meeting-library scale={size}: legacy_rows={} legacy={legacy_elapsed:?}; \
+                 bounded_rows={} bounded={bounded_elapsed:?}; payload={payload_bytes}B",
+                legacy.len(),
+                bounded.items.len()
+            );
+        }
+
+        let legacy_started = Instant::now();
+        let legacy = db
+            .search_meetings(None, None, None)
+            .expect("legacy full-history query");
+        let legacy_elapsed = legacy_started.elapsed();
+        assert_eq!(legacy.len(), 10_000);
+
+        let page_started = Instant::now();
+        let page = db
+            .search_meetings_page(None, None, None, Some("en"), "newest", i64::MAX, 500)
+            .expect("bounded page query");
+        let page_elapsed = page_started.elapsed();
+
+        assert_eq!(
+            page.page_size, 50,
+            "server must cap caller-controlled page size"
+        );
+        assert_eq!(page.total, 3_334);
+        assert_eq!(page.unfiltered_total, 10_000);
+        assert_eq!(page.page, 67, "oversized page clamps to the last real page");
+        assert_eq!(page.items.len(), 34);
+        assert!(page
+            .items
+            .iter()
+            .all(|row| row.declared_language.as_deref() == Some("en")));
+        assert!(page.items.iter().all(|row| row.segment_count == 1));
+        assert_eq!(page.available_languages, vec!["en", "fr", "hi"]);
+        assert!(
+            page_elapsed <= Duration::from_millis(100),
+            "filtered 10k page exceeded the 100 ms offline interaction budget: {page_elapsed:?}"
+        );
+
+        let name_page_started = Instant::now();
+        let name_page = db
+            .search_meetings_page(None, None, None, None, "name", 1, 50)
+            .expect("unicode-collated 10k name page");
+        let name_page_elapsed = name_page_started.elapsed();
+        assert_eq!(name_page.items.len(), 50);
+        assert!(
+            name_page_elapsed <= Duration::from_millis(100),
+            "name-sorted 10k page exceeded the 100 ms offline interaction budget: \
+             {name_page_elapsed:?}"
+        );
+
+        let (count_plan, language_plan, page_plan) = {
+            use rusqlite::types::Value;
+
+            let conn = db.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let sql = meeting_search_page_sql(false, "newest");
+            assert!(
+                [&sql.count, &sql.languages, &sql.page]
+                    .into_iter()
+                    .all(|statement| !statement.contains("meeting_search")
+                        && !statement.contains("ranked")),
+                "an empty search must not compile FTS/ranking work into the production statements"
+            );
+            let params = [
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Text(String::new()),
+                Value::Null,
+                Value::Integer(50),
+                Value::Integer(0),
+            ];
+            let explain = |statement: &str, values: &[Value]| {
+                let mut stmt = conn
+                    .prepare(&format!("EXPLAIN QUERY PLAN {statement}"))
+                    .expect("prepare exact production query plan");
+                stmt.query_map(rusqlite::params_from_iter(values.iter()), |row| {
+                    row.get::<_, String>(3)
+                })
+                .expect("explain exact production statement")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("collect exact production plan")
+            };
+            (
+                explain(&sql.count, &params[..8]),
+                explain(&sql.languages, &params[..7]),
+                explain(&sql.page, &params),
+            )
+        };
+        assert!(
+            page_plan
+                .iter()
+                .any(|detail| detail.contains("idx_meeting_created_id")),
+            "production page selection must use the meeting order index: {page_plan:?}"
+        );
+        assert!(
+            page_plan
+                .iter()
+                .any(|detail| detail.contains("idx_ts_meeting")),
+            "production page enrichment must seek transcript rows by meeting id: {page_plan:?}"
+        );
+        assert!(
+            page_plan.iter().all(|detail| !detail.contains("SCAN ts")),
+            "selected-page enrichment must not scan the transcript table: {page_plan:?}"
+        );
+        assert!(
+            count_plan
+                .iter()
+                .chain(language_plan.iter())
+                .chain(page_plan.iter())
+                .all(|detail| !detail.contains("meeting_search")),
+            "ordinary production plans must not touch FTS: count={count_plan:?}, \
+             languages={language_plan:?}, page={page_plan:?}"
+        );
+
+        let queried_sql = meeting_search_page_sql(true, "newest");
+        assert!(
+            queried_sql.count.contains("meeting_search")
+                && queried_sql.languages.contains("meeting_search")
+                && queried_sql.page.contains("meeting_search"),
+            "query-bearing production statements must retain ranked FTS semantics"
+        );
+
+        eprintln!(
+            "meeting-library 10k: legacy_rows={} legacy={legacy_elapsed:?}; \
+             bounded_rows={} bounded={page_elapsed:?}; name={name_page_elapsed:?}; \
+             count_plan={count_plan:?}; \
+             language_plan={language_plan:?}; page_plan={page_plan:?}",
+            legacy.len(),
+            page.items.len()
+        );
+    }
+
+    #[test]
+    fn paged_meeting_search_applies_all_sort_language_date_and_page_semantics_in_sql() {
+        let db = DbHandle::open_in_memory().expect("open in-memory DB");
+        {
+            let conn = db.conn.lock().unwrap_or_else(|e| e.into_inner());
+            conn.execute_batch(
+                "INSERT INTO meeting
+                    (id, title, status, created_at, duration_ms, declared_language)
+                 VALUES
+                    ('a', 'Zulu',  'done', 100, 100, 'en'),
+                    ('b', 'Alpha', 'done', 200,  50, 'fr'),
+                    ('d', 'Alpha', 'done', 200, 400, 'en');
+                 INSERT INTO meeting
+                    (id, title, status, created_at, duration_ms,
+                     declared_language, detected_language)
+                 VALUES ('c', NULL, 'done', 300, 300, 'auto', 'hi');",
+            )
+            .expect("seed sort fixture");
+        }
+
+        let ids_for = |sort: &str| {
+            db.search_meetings_page(None, None, None, None, sort, 1, 50)
+                .unwrap()
+                .items
+                .into_iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids_for("newest"), ["c", "d", "b", "a"]);
+        assert_eq!(ids_for("oldest"), ["a", "b", "d", "c"]);
+        assert_eq!(ids_for("name"), ["d", "b", "c", "a"]);
+        assert_eq!(ids_for("longest"), ["d", "c", "a", "b"]);
+
+        let second_page = db
+            .search_meetings_page(None, None, None, None, "newest", 2, 2)
+            .unwrap();
+        assert_eq!(
+            second_page
+                .items
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
+            ["b", "a"]
+        );
+        assert_eq!(second_page.total, 4);
+
+        let hindi = db
+            .search_meetings_page(None, None, None, Some("HI"), "newest", 1, 7)
+            .unwrap();
+        assert_eq!(hindi.total, 1);
+        assert_eq!(hindi.unfiltered_total, 4);
+        assert_eq!(hindi.items[0].id, "c");
+        assert_eq!(hindi.available_languages, ["en", "fr", "hi"]);
+
+        let bounded_date = db
+            .search_meetings_page(None, Some(201), Some(300), None, "newest", 1, 7)
+            .unwrap();
+        assert_eq!(
+            bounded_date
+                .items
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
+            ["c"]
+        );
+    }
+
+    #[test]
+    fn paged_name_sort_uses_deterministic_unicode_collation_across_page_boundaries() {
+        let db = DbHandle::open_in_memory().expect("open in-memory DB");
+        {
+            let conn = db.conn.lock().unwrap_or_else(|e| e.into_inner());
+            conn.execute_batch(
+                "INSERT INTO meeting (id, title, status, created_at)
+                 VALUES
+                    ('z', 'Zulu', 'done', 1),
+                    ('bn', 'বাংলা', 'done', 1),
+                    ('o', 'Ömega', 'done', 1),
+                    ('e', 'Éclair', 'done', 1),
+                    ('a-ring', 'ångström', 'done', 1),
+                    ('a-ring-a', 'Ångstrom', 'done', 1),
+                    ('a-ring-z', 'angstrom', 'done', 1),
+                    ('greek-z', 'ΟΣ', 'done', 1),
+                    ('greek-a', 'Ος', 'done', 1),
+                    ('a', 'Alpha', 'done', 1);",
+            )
+            .expect("seed unicode sort fixture");
+        }
+
+        let first = db
+            .search_meetings_page(None, None, None, None, "name", 1, 5)
+            .expect("first unicode name page");
+        let second = db
+            .search_meetings_page(None, None, None, None, "name", 2, 5)
+            .expect("second unicode name page");
+        let ids = first
+            .items
+            .into_iter()
+            .chain(second.items)
+            .map(|row| row.id)
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            ids,
+            ["a", "a-ring-z", "a-ring-a", "a-ring", "e", "o", "z", "greek-a", "greek-z", "bn"]
+        );
+    }
+
+    #[test]
+    fn paged_name_sort_uses_binary_id_ties_across_page_boundaries() {
+        let db = DbHandle::open_in_memory().expect("open in-memory DB");
+        {
+            let conn = db.conn.lock().unwrap_or_else(|e| e.into_inner());
+            conn.execute_batch(
+                "INSERT INTO meeting (id, title, status, created_at)
+                 VALUES
+                    ('a', 'Same title', 'done', 1),
+                    ('A', 'Same title', 'done', 1),
+                    ('a-1', 'Same title', 'done', 1),
+                    ('a1', 'Same title', 'done', 1),
+                    ('z', 'Same title', 'done', 1),
+                    ('ä', 'Same title', 'done', 1);",
+            )
+            .expect("seed ordinal id tie fixture");
+        }
+
+        let first = db
+            .search_meetings_page(None, None, None, None, "name", 1, 3)
+            .expect("first ordinal id page");
+        let second = db
+            .search_meetings_page(None, None, None, None, "name", 2, 3)
+            .expect("second ordinal id page");
+        let ids = first
+            .items
+            .into_iter()
+            .chain(second.items)
+            .map(|row| row.id)
+            .collect::<Vec<_>>();
+
+        assert_eq!(ids, ["ä", "z", "a1", "a-1", "a", "A"]);
+    }
+
+    #[test]
+    fn paged_meeting_search_bounds_hostile_legacy_text_and_language_metadata() {
+        use std::time::{Duration, Instant};
+
+        let db = DbHandle::open_in_memory().expect("open in-memory DB");
+        let expanding_title = "\u{fdfa}".repeat(100_000);
+        {
+            let mut conn = db.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let tx = conn.transaction().expect("seed hostile legacy rows");
+            tx.execute(
+                "INSERT INTO meeting
+                    (id, title, status, created_at, declared_language, detected_language)
+                 VALUES ('legacy-hostile', ?1, 'done', 20000, ?2, ?3)",
+                params![
+                    expanding_title,
+                    "x".repeat(MEETING_LANGUAGE_MAX_BYTES + 1),
+                    "../../private-language"
+                ],
+            )
+            .expect("seed expanding title");
+            for index in 0..256 {
+                tx.execute(
+                    "INSERT INTO meeting
+                        (id, title, status, created_at, declared_language)
+                     VALUES (?1, ?2, 'done', ?3, ?4)",
+                    params![
+                        format!("language-{index:03}"),
+                        format!("Language fixture {index:03}"),
+                        index,
+                        format!("q{index:03}")
+                    ],
+                )
+                .expect("seed many legacy languages");
+            }
+            tx.commit().expect("commit hostile legacy rows");
+        }
+
+        let started = Instant::now();
+        let page = db
+            .search_meetings_page(None, None, None, None, "name", 1, 50)
+            .expect("bounded hostile name page");
+        let elapsed = started.elapsed();
+        let payload_bytes = serde_json::to_vec(&page)
+            .expect("serialize bounded page")
+            .len();
+
+        assert!(
+            elapsed <= Duration::from_millis(100),
+            "hostile bounded name page: {elapsed:?}"
+        );
+        assert!(
+            payload_bytes <= MEETING_PAGE_MAX_SERIALIZED_BYTES,
+            "payload={payload_bytes}"
+        );
+        assert!(page.available_languages.len() <= MEETING_AVAILABLE_LANGUAGES_MAX);
+        assert!(page.available_languages.iter().all(|language| {
+            language.len() <= MEETING_LANGUAGE_MAX_BYTES && valid_meeting_language(language, false)
+        }));
+        assert!(page.items.iter().all(|meeting| {
+            meeting
+                .title
+                .as_deref()
+                .is_none_or(|title| title.chars().count() <= MEETING_TITLE_MAX_CHARS)
+        }));
+    }
+
+    #[test]
+    fn paged_name_sort_bounds_ten_thousand_maximum_expansion_titles() {
+        use std::time::{Duration, Instant};
+
+        let db = DbHandle::open_in_memory().expect("open in-memory DB");
+        let allowed_expanding_title = "\u{fdfa}".repeat(MEETING_TITLE_MAX_CHARS);
+        {
+            let conn = db.conn.lock().unwrap_or_else(|e| e.into_inner());
+            conn.execute(
+                "WITH digits(d) AS (
+                     VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)
+                 ), numbers(n) AS (
+                     SELECT a.d * 1000 + b.d * 100 + c.d * 10 + d.d
+                     FROM digits a CROSS JOIN digits b CROSS JOIN digits c CROSS JOIN digits d
+                 )
+                 INSERT INTO meeting (id, title, status, created_at)
+                 SELECT printf('expanding-%05d', n), ?1, 'done', n FROM numbers",
+                params![allowed_expanding_title],
+            )
+            .expect("seed 10k maximum-expansion titles");
+        }
+
+        let started = Instant::now();
+        let page = db
+            .search_meetings_page(None, None, None, None, "name", 1, 50)
+            .expect("bounded maximum-expansion name page");
+        let elapsed = started.elapsed();
+        let payload_bytes = serde_json::to_vec(&page)
+            .expect("serialize bounded page")
+            .len();
+
+        assert_eq!(page.total, 10_000);
+        assert_eq!(page.items.len(), 50);
+        assert!(
+            elapsed <= Duration::from_millis(100),
+            "10k maximum-expansion name page exceeded budget: {elapsed:?}"
+        );
+        assert!(payload_bytes <= MEETING_PAGE_MAX_SERIALIZED_BYTES);
+        eprintln!(
+            "meeting-library 10k maximum-expansion name={elapsed:?}; payload={payload_bytes}B"
+        );
+    }
+
+    #[test]
+    fn paged_meeting_input_and_sync_title_boundaries_fail_closed() {
+        use crate::sync::MeetingPushRow;
+
+        let (db, meeting_id) = fresh_db_with_meeting();
+        let oversized_title = "x".repeat(MEETING_TITLE_MAX_CHARS + 1);
+        let oversized_query = "q".repeat(MEETING_QUERY_MAX_CHARS + 1);
+
+        assert!(db.rename_meeting(&meeting_id, &oversized_title).is_err());
+        assert!(db
+            .set_meeting_languages(
+                &meeting_id,
+                Some(&"x".repeat(MEETING_LANGUAGE_MAX_BYTES + 1)),
+                None,
+            )
+            .is_err());
+        assert!(db
+            .search_meetings_page(Some(&oversized_query), None, None, None, "newest", 1, 20,)
+            .is_err());
+
+        let remote = MeetingPushRow {
+            id: meeting_id.clone(),
+            title: Some(oversized_title),
+            status: "done".to_string(),
+            created_at: 1,
+            started_at: None,
+            ended_at: None,
+            duration_ms: None,
+            title_regen_after_stop: 0,
+            deleted_at: None,
+            user_id: None,
+            updated_at: Some(i64::MAX),
+        };
+        db.apply_meeting_from_remote_pull(&remote)
+            .expect("bounded remote title apply");
+        let stored_title = db
+            .get_meeting(&meeting_id)
+            .expect("read meeting")
+            .and_then(|meeting| meeting.title)
+            .expect("stored title");
+        assert_eq!(stored_title.chars().count(), MEETING_TITLE_MAX_CHARS);
+
+        {
+            let conn = db.conn.lock().unwrap_or_else(|e| e.into_inner());
+            conn.execute(
+                "UPDATE meeting SET title = ?1 WHERE id = ?2",
+                params!["\u{fdfa}".repeat(100_000), meeting_id],
+            )
+            .expect("simulate an oversized legacy title");
+        }
+        let outbound_title = db
+            .meeting_row_for_cloud_push(&meeting_id)
+            .expect("read bounded cloud row")
+            .and_then(|row| row.title)
+            .expect("bounded outbound title");
+        assert_eq!(outbound_title.chars().count(), MEETING_TITLE_MAX_CHARS);
     }
 
     #[test]

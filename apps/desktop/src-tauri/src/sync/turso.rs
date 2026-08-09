@@ -1705,15 +1705,11 @@ pub async fn count_remote_active_summary_custom_templates_unscoped(
 /// Fetches `meeting` rows changed after `since_exclusive` for the Turso → local pull path.
 /// When `scope_user_id` is non-empty, rows with that `user_id` **or** legacy empty `user_id` are
 /// returned (brief 0014 §A). See [`super::PULL_USER_SCOPE_SQL`].
-pub async fn fetch_meetings_changed_since_remote(
-    conn: &libsql::Connection,
-    scope_user_id: &str,
-    since_exclusive: i64,
-    since_last_id: &str,
-    limit: i64,
-) -> Result<Vec<super::MeetingPushRow>, String> {
-    let sql = format!(
-        "SELECT id, title, status, created_at, started_at, ended_at, duration_ms, \
+const REMOTE_MEETING_TITLE_PROJECTION: &str = "substr(title, 1, 160) AS title";
+
+fn changed_meetings_pull_sql() -> String {
+    format!(
+        "SELECT id, {REMOTE_MEETING_TITLE_PROJECTION}, status, created_at, started_at, ended_at, duration_ms, \
          title_regen_after_stop, deleted_at, user_id, updated_at \
          FROM meeting \
          WHERE (
@@ -1725,7 +1721,27 @@ pub async fn fetch_meetings_changed_since_remote(
          ) AND {USER_SCOPE} \
          ORDER BY COALESCE(updated_at, started_at, created_at) ASC, id ASC \
          LIMIT ?5"
-    );
+    )
+}
+
+fn meeting_by_id_pull_sql() -> String {
+    format!(
+        "SELECT id, {REMOTE_MEETING_TITLE_PROJECTION}, status, created_at, started_at, ended_at, duration_ms, \
+         title_regen_after_stop, deleted_at, user_id, updated_at \
+         FROM meeting \
+         WHERE id = ?1 \
+           AND ({USER_SCOPE})"
+    )
+}
+
+pub async fn fetch_meetings_changed_since_remote(
+    conn: &libsql::Connection,
+    scope_user_id: &str,
+    since_exclusive: i64,
+    since_last_id: &str,
+    limit: i64,
+) -> Result<Vec<super::MeetingPushRow>, String> {
+    let sql = changed_meetings_pull_sql();
     let mut rows = with_remote_timeout(
         "meeting pull query",
         conn.query(
@@ -1769,13 +1785,7 @@ pub async fn fetch_meeting_by_id_remote(
     scope_user_id: &str,
     meeting_id: &str,
 ) -> Result<Option<super::MeetingPushRow>, String> {
-    let sql = format!(
-        "SELECT id, title, status, created_at, started_at, ended_at, duration_ms, \
-         title_regen_after_stop, deleted_at, user_id, updated_at \
-         FROM meeting \
-         WHERE id = ?1 \
-           AND ({USER_SCOPE})"
-    );
+    let sql = meeting_by_id_pull_sql();
     let mut rows = conn
         .query(
             &sql,
@@ -3416,6 +3426,22 @@ mod remote_credentials_tests {
         let mut sec2 = sec.clone();
         sec2.updated_at = Some(99);
         assert_eq!(super::summary_section_pull_watermark(&sec2), 99);
+    }
+}
+
+#[cfg(test)]
+mod meeting_pull_bounds_tests {
+    use super::{changed_meetings_pull_sql, meeting_by_id_pull_sql};
+
+    #[test]
+    fn every_remote_meeting_fetch_projects_title_before_row_decode() {
+        for sql in [changed_meetings_pull_sql(), meeting_by_id_pull_sql()] {
+            assert!(
+                sql.contains("SELECT id, substr(title, 1, 160) AS title, status"),
+                "remote title must be bounded in SQL before libsql decodes the row: {sql}"
+            );
+            assert!(!sql.contains("SELECT id, title, status"));
+        }
     }
 }
 
