@@ -43,7 +43,7 @@ use crate::{
     audio::AudioRingBuffer,
     db::DbHandle,
     ipc::settings::LiveTranscriptUplinkSettings,
-    live_transcript_buffer::{LiveTranscriptBuffer, TurnEvidence, VendorEpoch},
+    live_transcript_buffer::{BoundaryStability, LiveTranscriptBuffer, TurnEvidence, VendorEpoch},
 };
 
 type WsSink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
@@ -379,6 +379,7 @@ async fn stream_once<R: tauri::Runtime>(
     };
     if let (Some(buffer), Some(epoch)) = (live_buffer.as_ref(), vendor_epoch.as_ref()) {
         buffer.close_epoch_turns(epoch, "relay_socket_terminal");
+        buffer.retire_soniox_boundary_epoch(epoch);
     }
     result
 }
@@ -757,7 +758,12 @@ async fn receive_loop<R: tauri::Runtime>(
         };
         match v.get("t").and_then(|t| t.as_str()).unwrap_or("") {
             "ready" => {
+                let _ =
+                    activate_ready_boundary_epoch(live_buffer.as_deref(), vendor_epoch.as_ref());
                 let _ = relay_ready.send(true);
+            }
+            "speaker_boundary" => {
+                handle_speaker_boundary(live_buffer.as_deref(), vendor_epoch.as_ref(), &v)
             }
             "partial" => emit_partial(
                 &app,
@@ -908,6 +914,86 @@ fn emit_partial<R: tauri::Runtime>(
         "transcript-partial",
         turn_key.as_deref(),
         payload,
+    );
+}
+
+const MAX_SAFE_JSON_INTEGER: u64 = 9_007_199_254_740_991;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RelaySpeakerBoundary {
+    stability: BoundaryStability,
+    observation_sequence: u64,
+    at_ms: i64,
+}
+
+impl RelaySpeakerBoundary {
+    fn parse(value: &Value) -> Option<Self> {
+        const EXACT_KEYS: [&str; 5] = [
+            "t",
+            "boundaryReason",
+            "boundaryStability",
+            "observationSequence",
+            "atMs",
+        ];
+        let object = value.as_object()?;
+        if object.len() != EXACT_KEYS.len()
+            || EXACT_KEYS.iter().any(|key| !object.contains_key(*key))
+            || object.get("t").and_then(Value::as_str) != Some("speaker_boundary")
+        {
+            return None;
+        }
+        if value.get("boundaryReason").and_then(Value::as_str) != Some("speaker_change") {
+            return None;
+        }
+        let stability = match value.get("boundaryStability").and_then(Value::as_str) {
+            Some("provisional") => BoundaryStability::Provisional,
+            Some("final") => BoundaryStability::Final,
+            _ => return None,
+        };
+        let observation_sequence = value.get("observationSequence")?.as_u64()?;
+        if observation_sequence == 0 || observation_sequence > MAX_SAFE_JSON_INTEGER {
+            return None;
+        }
+        let at_ms = value.get("atMs")?.as_i64()?;
+        if at_ms < 0 || at_ms as u64 > MAX_SAFE_JSON_INTEGER {
+            return None;
+        }
+        Some(Self {
+            stability,
+            observation_sequence,
+            at_ms,
+        })
+    }
+}
+
+fn activate_ready_boundary_epoch(
+    live_buffer: Option<&LiveTranscriptBuffer>,
+    vendor_epoch: Option<&VendorEpoch>,
+) -> bool {
+    match (live_buffer, vendor_epoch) {
+        (Some(buffer), Some(epoch)) => buffer.activate_soniox_boundary_epoch(epoch),
+        _ => false,
+    }
+}
+
+pub(crate) fn handle_speaker_boundary(
+    live_buffer: Option<&LiveTranscriptBuffer>,
+    vendor_epoch: Option<&VendorEpoch>,
+    value: &Value,
+) {
+    let (Some(boundary), Some(buffer), Some(epoch)) = (
+        RelaySpeakerBoundary::parse(value),
+        live_buffer,
+        vendor_epoch,
+    ) else {
+        return;
+    };
+    let normalized_cut_ms = buffer.normalize_provider_ms(epoch, boundary.at_ms);
+    let _ = buffer.observe_soniox_boundary(
+        epoch,
+        boundary.observation_sequence,
+        normalized_cut_ms,
+        boundary.stability,
     );
 }
 
@@ -1433,5 +1519,133 @@ mod tests {
             RelayFinalBoundary::parse(&json!({"boundaryReason": "provider-label"})),
             None
         );
+    }
+
+    #[test]
+    fn speaker_boundary_relay_rejects_unknown_stability_without_rejecting_transcript_final() {
+        let invalid = json!({
+            "t": "speaker_boundary",
+            "boundaryReason": "speaker_change",
+            "boundaryStability": "certain",
+            "observationSequence": 1,
+            "atMs": 1_000
+        });
+        assert_eq!(RelaySpeakerBoundary::parse(&invalid), None);
+        assert_eq!(
+            RelayFinalBoundary::parse(&json!({"boundaryReason": "speaker_change"})),
+            Some(RelayFinalBoundary::SpeakerChange),
+            "an invalid boundary control must not poison a valid transcript final"
+        );
+    }
+
+    #[test]
+    fn speaker_boundary_relay_control_requires_positive_sequence_and_bounded_time() {
+        for invalid in [
+            json!({"t":"speaker_boundary","boundaryReason":"speaker_change","boundaryStability":"final","observationSequence":0,"atMs":1}),
+            json!({"t":"speaker_boundary","boundaryReason":"speaker_change","boundaryStability":"final","observationSequence":-1,"atMs":1}),
+            json!({"t":"speaker_boundary","boundaryReason":"speaker_change","boundaryStability":"final","observationSequence":1,"atMs":-1}),
+            json!({"t":"speaker_boundary","boundaryReason":"speaker_change","boundaryStability":"final","observationSequence":1,"atMs":u64::MAX}),
+            json!({"boundaryReason":"speaker_change","boundaryStability":"final","observationSequence":1,"atMs":1}),
+            json!({"t":"speaker_boundary","boundaryReason":"speaker_change","boundaryStability":"final","observationSequence":1,"atMs":1,"speaker":"S1"}),
+            json!({"t":"speaker_boundary","boundaryReason":"speaker_change","boundaryStability":"final","observationSequence":1,"atMs":1,"text":"private words"}),
+            json!({"t":"speaker_boundary","boundaryReason":"speaker_change","boundaryStability":"final","observationSequence":1,"atMs":1,"profileId":"vp-1"}),
+            json!({"t":"speaker_boundary","boundaryReason":"speaker_change","boundaryStability":"final","observationSequence":1,"atMs":1,"participant":"p-1"}),
+            json!({"t":"speaker_boundary","boundaryReason":"speaker_change","boundaryStability":"final","observationSequence":1,"atMs":1,"embedding":[0.1]}),
+            json!({"t":"speaker_boundary","boundaryReason":"speaker_change","boundaryStability":"final","observationSequence":1,"atMs":1,"audio":"AA=="}),
+            json!({"t":"speaker_boundary","boundaryReason":"speaker_change","boundaryStability":"final","observationSequence":1,"atMs":1,"unexpected":true}),
+        ] {
+            assert_eq!(RelaySpeakerBoundary::parse(&invalid), None, "{invalid}");
+        }
+        assert_eq!(
+            RelaySpeakerBoundary::parse(&json!({
+                "t":"speaker_boundary",
+                "boundaryReason":"speaker_change",
+                "boundaryStability":"provisional",
+                "observationSequence":1,
+                "atMs":1
+            })),
+            Some(RelaySpeakerBoundary {
+                stability: BoundaryStability::Provisional,
+                observation_sequence: 1,
+                at_ms: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn speaker_boundary_relay_forwards_equal_sequence_distinct_cuts_and_exact_replay_is_idempotent()
+    {
+        let (buffer, epoch, scheduled, _tap) = boundary_test_buffer(12_000);
+        for at_ms in [4_000, 8_000, 4_000] {
+            handle_speaker_boundary(
+                Some(&buffer),
+                Some(&epoch),
+                &json!({
+                    "t":"speaker_boundary",
+                    "boundaryReason":"speaker_change",
+                    "boundaryStability":"final",
+                    "observationSequence":2,
+                    "atMs":at_ms,
+                }),
+            );
+        }
+        assert_eq!(scheduled.drain_boundaries().len(), 2);
+    }
+
+    #[test]
+    fn speaker_boundary_relay_rechecks_two_sided_normalized_clock_without_poisoning_valid_b() {
+        let (buffer, epoch, scheduled, _tap) = boundary_test_buffer(6_000);
+        for (sequence, at_ms) in [(1, i64::MAX), (2, 6_251), (3, -6_001), (4, 4_000)] {
+            handle_speaker_boundary(
+                Some(&buffer),
+                Some(&epoch),
+                &json!({
+                    "t":"speaker_boundary",
+                    "boundaryReason":"speaker_change",
+                    "boundaryStability":"final",
+                    "observationSequence":sequence,
+                    "atMs":at_ms,
+                }),
+            );
+        }
+        let jobs = scheduled.drain_boundaries();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].cut_ms, 4_000);
+        assert_eq!((jobs[0].start_ms, jobs[0].end_ms), (2_000, 6_000));
+    }
+
+    #[test]
+    fn speaker_boundary_relay_lifecycle_activates_after_ready_and_retires_only_at_socket_terminal()
+    {
+        let buffer = LiveTranscriptBuffer::new("m-relay-boundary-lifecycle".into());
+        let epoch = buffer.begin_vendor_epoch("soniox");
+        assert!(!buffer.is_soniox_boundary_epoch_active(&epoch));
+        assert!(activate_ready_boundary_epoch(Some(&buffer), Some(&epoch)));
+        buffer.close_epoch_turns(&epoch, "speaker_change");
+        assert!(buffer.is_soniox_boundary_epoch_active(&epoch));
+        buffer.retire_soniox_boundary_epoch(&epoch);
+        assert!(!buffer.is_soniox_boundary_epoch_active(&epoch));
+    }
+
+    fn boundary_test_buffer(
+        stream_ms: usize,
+    ) -> (
+        Arc<LiveTranscriptBuffer>,
+        VendorEpoch,
+        crate::speaker_engine::embedding_worker::CapturedJobs,
+        Arc<crate::speaker_engine::turn_audio::TurnAudioTap>,
+    ) {
+        let buffer = Arc::new(LiveTranscriptBuffer::new("m-relay-boundary".into()));
+        buffer.set_local_first(true);
+        let tap = Arc::new(crate::speaker_engine::turn_audio::TurnAudioTap::new(
+            1_000, 30,
+        ));
+        buffer.attach_turn_tap(Arc::clone(&tap));
+        let (sender, scheduled) = crate::speaker_engine::embedding_worker::test_job_channel();
+        buffer.attach_embedding_pipeline(sender);
+        let epoch = buffer.begin_vendor_epoch("soniox");
+        buffer.activate_soniox_boundary_epoch(&epoch);
+        tap.push(&vec![0; stream_ms]);
+        (buffer, epoch, scheduled, tap)
     }
 }

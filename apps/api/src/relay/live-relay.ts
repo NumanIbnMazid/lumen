@@ -23,8 +23,11 @@ const MAX_DESKTOP_CLIENT_MESSAGE_BYTES = 64 * 1024;
 const MAX_SONIOX_UPSTREAM_MESSAGE_BYTES = 1024 * 1024;
 
 const RELAY_FINAL_BOUNDARY_REASONS = ['storage', 'endpoint', 'speaker_change', 'finished'] as const;
+const RELAY_SPEAKER_BOUNDARY_STABILITIES = ['provisional', 'final'] as const;
+const MAX_SONIOX_COMPARISON_LABEL_BYTES = 64;
 
 export type RelayFinalBoundaryReason = (typeof RELAY_FINAL_BOUNDARY_REASONS)[number];
+export type RelaySpeakerBoundaryStability = (typeof RELAY_SPEAKER_BOUNDARY_STABILITIES)[number];
 export type SonioxFinalFlushTrigger = 'duration_cap' | 'endpoint' | 'speaker_change' | 'finished';
 
 export interface RelayLexicalEvidence {
@@ -57,6 +60,13 @@ export type RelayDownFrame =
       lexicalEvidence?: RelayLexicalEvidence[];
       progress?: SonioxRelayProgress;
     }
+  | {
+      t: 'speaker_boundary';
+      boundaryReason: 'speaker_change';
+      boundaryStability: RelaySpeakerBoundaryStability;
+      observationSequence: number;
+      atMs: number;
+    }
   | { t: 'complete'; progress: SonioxRelayProgress }
   | { t: 'error'; message: string; code?: string };
 
@@ -74,7 +84,307 @@ export function serializeRelayDownFrame(frame: RelayDownFrame): string {
   if (frame.t === 'final' && !isRelayFinalBoundaryReason(frame.boundaryReason)) {
     throw new TypeError('invalid relay final boundary');
   }
+  if (frame.t === 'speaker_boundary' && !isRelaySpeakerBoundaryFrame(frame)) {
+    throw new TypeError('invalid relay speaker boundary');
+  }
   return JSON.stringify(frame);
+}
+
+function isRelaySpeakerBoundaryFrame(
+  frame: unknown
+): frame is Extract<RelayDownFrame, { t: 'speaker_boundary' }> {
+  if (!frame || typeof frame !== 'object') return false;
+  const value = frame as Record<string, unknown>;
+  const allowed = new Set([
+    't',
+    'boundaryReason',
+    'boundaryStability',
+    'observationSequence',
+    'atMs',
+  ]);
+  return (
+    Object.keys(value).every((key) => allowed.has(key)) &&
+    value.t === 'speaker_boundary' &&
+    value.boundaryReason === 'speaker_change' &&
+    RELAY_SPEAKER_BOUNDARY_STABILITIES.some((stability) => stability === value.boundaryStability) &&
+    Number.isSafeInteger(value.observationSequence) &&
+    (value.observationSequence as number) > 0 &&
+    Number.isSafeInteger(value.atMs) &&
+    (value.atMs as number) >= 0
+  );
+}
+
+type SonioxBoundaryFrame = Extract<RelayDownFrame, { t: 'speaker_boundary' }>;
+
+interface PendingSonioxSpeakerTransition {
+  oldSpeaker: string;
+  newSpeaker: string;
+  atMs: number;
+  lastObservationSequence: number;
+}
+
+type SonioxFinalEffect = 'seed' | 'same' | 'change';
+type SonioxProvisionalEffect = 'same' | 'start' | 'confirm';
+
+interface ValidatedSonioxCandidate<Effect> {
+  effect: Effect;
+  effectiveAtMs: number | null;
+}
+
+function boundedSonioxComparisonLabel(value: string | undefined): string | undefined {
+  const label = value?.trim();
+  return label && label.length <= MAX_SONIOX_COMPARISON_LABEL_BYTES && /^[\x20-\x7e]+$/.test(label)
+    ? label
+    : undefined;
+}
+
+/** Label-free finalized transition cut, symmetric with direct Soniox. */
+export function sonioxFinalBoundaryAtMs(
+  previousFinalEndMs: number | null | undefined,
+  currentFinalStartMs: number | null | undefined
+): number | null {
+  for (const candidate of [previousFinalEndMs, currentFinalStartMs]) {
+    if (Number.isSafeInteger(candidate) && (candidate as number) >= 0) return candidate as number;
+  }
+  return null;
+}
+
+function validatedSonioxBoundaryAtMs(
+  ...candidates: Array<number | null | undefined>
+): number | null | undefined {
+  for (const candidate of candidates) {
+    if (candidate == null) continue;
+    if (!Number.isSafeInteger(candidate) || candidate <= 0) return undefined;
+    return candidate;
+  }
+  return null;
+}
+
+/**
+ * Reconnect-local comparison state for Soniox speaker transitions. Labels stay
+ * inside this adapter; returned controls contain timing and stability only.
+ */
+export class SonioxSpeakerBoundaryTracker {
+  private responseSequence = 0;
+  private lastFinalSpeaker: string | undefined;
+  private pending: PendingSonioxSpeakerTransition | undefined;
+  private lastRouteClockMs: number | undefined;
+  private lastAcceptedCutMs: number | undefined;
+  private admissionOpen = true;
+
+  beginResponse(): number {
+    if (!this.admissionOpen || this.responseSequence >= Number.MAX_SAFE_INTEGER) {
+      this.admissionOpen = false;
+      return 0;
+    }
+    this.responseSequence += 1;
+    return this.responseSequence;
+  }
+
+  private isClockCandidateValid(clockMs: number, atMs: number | null): boolean {
+    if (
+      !this.admissionOpen ||
+      !Number.isSafeInteger(clockMs) ||
+      clockMs < 0 ||
+      (this.lastRouteClockMs != null && clockMs < this.lastRouteClockMs)
+    ) {
+      return false;
+    }
+    if (atMs != null) {
+      if (
+        !Number.isSafeInteger(atMs) ||
+        atMs <= 0 ||
+        clockMs > Number.MAX_SAFE_INTEGER - 250 ||
+        atMs < Math.max(0, clockMs - 12_000) ||
+        atMs > clockMs + 250 ||
+        (this.lastAcceptedCutMs != null && atMs < this.lastAcceptedCutMs)
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private commitClockCandidate(clockMs: number, atMs: number | null): void {
+    if (atMs != null) this.lastAcceptedCutMs = atMs;
+    this.lastRouteClockMs = clockMs;
+  }
+
+  private validateFinalCandidate(
+    observationSequence: number,
+    next: string,
+    rawAtMs: number | null | undefined
+  ): ValidatedSonioxCandidate<SonioxFinalEffect> | undefined {
+    if (observationSequence <= 0 || observationSequence > this.responseSequence) return undefined;
+    const previous = this.lastFinalSpeaker;
+    if (!previous) {
+      return rawAtMs === undefined ? undefined : { effect: 'seed', effectiveAtMs: rawAtMs };
+    }
+    if (next === previous) {
+      return rawAtMs === undefined ? undefined : { effect: 'same', effectiveAtMs: rawAtMs };
+    }
+    const effectiveAtMs =
+      this.pending?.oldSpeaker === previous && this.pending.newSpeaker === next
+        ? this.pending.atMs
+        : rawAtMs;
+    return effectiveAtMs == null ? undefined : { effect: 'change', effectiveAtMs };
+  }
+
+  private validateProvisionalCandidate(
+    observationSequence: number,
+    next: string,
+    rawAtMs: number | null | undefined
+  ): ValidatedSonioxCandidate<SonioxProvisionalEffect> | undefined {
+    if (observationSequence <= 0 || observationSequence > this.responseSequence) return undefined;
+    const previous = this.lastFinalSpeaker;
+    if (!previous) return undefined;
+    if (next === previous) {
+      return rawAtMs === undefined ? undefined : { effect: 'same', effectiveAtMs: rawAtMs };
+    }
+    if (this.pending?.oldSpeaker === previous && this.pending.newSpeaker === next) {
+      return observationSequence > this.pending.lastObservationSequence
+        ? { effect: 'confirm', effectiveAtMs: this.pending.atMs }
+        : undefined;
+    }
+    return rawAtMs == null ? undefined : { effect: 'start', effectiveAtMs: rawAtMs };
+  }
+
+  private applyFinalCandidate(
+    candidate: ValidatedSonioxCandidate<SonioxFinalEffect>,
+    observationSequence: number,
+    next: string
+  ): SonioxBoundaryFrame[] {
+    if (candidate.effect === 'seed') {
+      this.lastFinalSpeaker = next;
+      this.pending = undefined;
+      return [];
+    }
+    if (candidate.effect === 'same') {
+      this.pending = undefined;
+      return [];
+    }
+    this.lastFinalSpeaker = next;
+    this.pending = undefined;
+    return this.frame('final', observationSequence, candidate.effectiveAtMs);
+  }
+
+  private applyProvisionalCandidate(
+    candidate: ValidatedSonioxCandidate<SonioxProvisionalEffect>,
+    observationSequence: number,
+    next: string
+  ): SonioxBoundaryFrame[] {
+    if (candidate.effect === 'same') {
+      this.pending = undefined;
+      return [];
+    }
+    if (candidate.effect === 'confirm') {
+      const pending = this.pending as PendingSonioxSpeakerTransition;
+      pending.lastObservationSequence = observationSequence;
+      return this.frame('provisional', observationSequence, pending.atMs);
+    }
+    const previous = this.lastFinalSpeaker as string;
+    const atMs = candidate.effectiveAtMs as number;
+    this.pending = {
+      oldSpeaker: previous,
+      newSpeaker: next,
+      atMs,
+      lastObservationSequence: observationSequence,
+    };
+    return this.frame('provisional', observationSequence, atMs);
+  }
+
+  observeFinalAtClock(
+    observationSequence: number,
+    speaker: string | undefined,
+    previousFinalEndMs: number | null | undefined,
+    currentFinalStartMs: number | null | undefined,
+    clockMs: number
+  ): SonioxBoundaryFrame[] {
+    const next = boundedSonioxComparisonLabel(speaker);
+    if (
+      !next ||
+      !Number.isSafeInteger(observationSequence) ||
+      observationSequence <= 0 ||
+      observationSequence > this.responseSequence
+    ) {
+      return [];
+    }
+    const rawAtMs = validatedSonioxBoundaryAtMs(previousFinalEndMs, currentFinalStartMs);
+    const candidate = this.validateFinalCandidate(observationSequence, next, rawAtMs);
+    if (!candidate || !this.isClockCandidateValid(clockMs, candidate.effectiveAtMs)) {
+      return [];
+    }
+    this.commitClockCandidate(clockMs, candidate.effectiveAtMs);
+    return this.applyFinalCandidate(candidate, observationSequence, next);
+  }
+
+  observeProvisionalAtClock(
+    observationSequence: number,
+    speaker: string | undefined,
+    previousFinalEndMs: number | null | undefined,
+    currentProvisionalStartMs: number | null | undefined,
+    clockMs: number
+  ): SonioxBoundaryFrame[] {
+    const next = boundedSonioxComparisonLabel(speaker);
+    if (
+      !next ||
+      !Number.isSafeInteger(observationSequence) ||
+      observationSequence <= 0 ||
+      observationSequence > this.responseSequence
+    ) {
+      return [];
+    }
+    const rawAtMs = validatedSonioxBoundaryAtMs(previousFinalEndMs, currentProvisionalStartMs);
+    const candidate = this.validateProvisionalCandidate(observationSequence, next, rawAtMs);
+    if (!candidate || !this.isClockCandidateValid(clockMs, candidate.effectiveAtMs)) {
+      return [];
+    }
+    this.commitClockCandidate(clockMs, candidate.effectiveAtMs);
+    return this.applyProvisionalCandidate(candidate, observationSequence, next);
+  }
+
+  observeFinal(
+    observationSequence: number,
+    speaker: string | undefined,
+    oldSegmentEndMs: number | null | undefined
+  ): SonioxBoundaryFrame[] {
+    const next = boundedSonioxComparisonLabel(speaker);
+    if (!next || !Number.isSafeInteger(observationSequence)) return [];
+    const rawAtMs = validatedSonioxBoundaryAtMs(oldSegmentEndMs);
+    const candidate = this.validateFinalCandidate(observationSequence, next, rawAtMs);
+    if (!candidate) return [];
+    return this.applyFinalCandidate(candidate, observationSequence, next);
+  }
+
+  observeProvisional(
+    observationSequence: number,
+    speaker: string | undefined,
+    oldSegmentEndMs: number | null | undefined
+  ): SonioxBoundaryFrame[] {
+    const next = boundedSonioxComparisonLabel(speaker);
+    if (!next || !Number.isSafeInteger(observationSequence)) return [];
+    const rawAtMs = validatedSonioxBoundaryAtMs(oldSegmentEndMs);
+    const candidate = this.validateProvisionalCandidate(observationSequence, next, rawAtMs);
+    if (!candidate) return [];
+    return this.applyProvisionalCandidate(candidate, observationSequence, next);
+  }
+
+  private frame(
+    stability: RelaySpeakerBoundaryStability,
+    observationSequence: number,
+    atMs: number | null | undefined
+  ): SonioxBoundaryFrame[] {
+    if (!Number.isSafeInteger(atMs) || (atMs as number) < 0) return [];
+    return [
+      {
+        t: 'speaker_boundary',
+        boundaryReason: 'speaker_change',
+        boundaryStability: stability,
+        observationSequence,
+        atMs: atMs as number,
+      },
+    ];
+  }
 }
 
 export function relayInboundPayloadLimits(): {
@@ -511,6 +821,7 @@ function openSonioxUpstream(
   let lastFinalText = '';
   let lastFinalStart = -1;
   let lastStorageFinal: Extract<RelayDownFrame, { t: 'final' }> | null = null;
+  const speakerBoundaries = new SonioxSpeakerBoundaryTracker();
 
   const resetSegment = (keepSpeaker: boolean) => {
     text = '';
@@ -721,6 +1032,7 @@ function openSonioxUpstream(
     } catch {
       return;
     }
+    const observationSequence = speakerBoundaries.beginResponse();
     if (!sawResponse) {
       sawResponse = true;
       console.info(`[relay:soniox] first response keys: ${Object.keys(msg).sort().join(',')}`);
@@ -752,9 +1064,9 @@ function openSonioxUpstream(
     finalTokensReceived += messageTokens.filter((token) => token.is_final).length;
     provisionalTokensReceived += messageTokens.filter((token) => !token.is_final).length;
     const nowMs = Date.now();
+    const progress = progressTracker.progress(nowMs, audioQueue.queuedBytes);
     if (nowMs - lastProgressLogAtMs >= 5_000) {
       lastProgressLogAtMs = nowMs;
-      const progress = progressTracker.progress(nowMs, audioQueue.queuedBytes);
       const streamRms = Math.sqrt(audioSumSquares / Math.max(1, audioSampleCount));
       const streamRmsDbfs = streamRms > 0 ? 20 * Math.log10(streamRms) : Number.NEGATIVE_INFINITY;
       console.info(
@@ -785,7 +1097,28 @@ function openSonioxUpstream(
         // below). The dedup guard in flush() prevents any double-emit; two
         // speakers' segments differ in text so they are never deduped.
         if (sp && speaker && sp !== speaker) {
+          for (const frame of speakerBoundaries.observeFinalAtClock(
+            observationSequence,
+            sp,
+            endMs,
+            tok.start_ms,
+            progress.upstreamAudioSentMs
+          )) {
+            hooks.onFrame(frame);
+          }
           flush('speaker_change');
+        } else if (sp) {
+          // Establish/update comparison state even when this token did not
+          // close a transcript segment. No label leaves the adapter.
+          for (const frame of speakerBoundaries.observeFinalAtClock(
+            observationSequence,
+            sp,
+            endMs,
+            tok.start_ms,
+            progress.upstreamAudioSentMs
+          )) {
+            hooks.onFrame(frame);
+          }
         }
         text += tokText;
         if (startMs === null && typeof tok.start_ms === 'number') startMs = tok.start_ms;
@@ -806,6 +1139,18 @@ function openSonioxUpstream(
         if (sp) partialTailSpeaker = sp;
         if (tok.language) partialTailLanguage = tok.language;
       }
+    }
+    // Boundary comparison is independent of transcript/UI flush state. A
+    // provisional speaker-change flush clears `speaker`, but a later response
+    // must still be able to repeat/confirm the adapter-local pending change.
+    for (const frame of speakerBoundaries.observeProvisionalAtClock(
+      observationSequence,
+      partialTailSpeaker,
+      endMs,
+      partialTailStartMs,
+      progress.upstreamAudioSentMs
+    )) {
+      hooks.onFrame(frame);
     }
     if (partialCrossesSpeakerBoundary(speaker, partialTailSpeaker)) {
       flush('speaker_change');

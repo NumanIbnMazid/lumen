@@ -14,13 +14,17 @@
 //! evidence", never to a blocked transcript path.
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use tauri::AppHandle;
+#[cfg(test)]
+use std::sync::mpsc::TryRecvError;
 
-use crate::live_transcript_buffer::LiveTranscriptBuffer;
+use tauri::{AppHandle, Emitter};
+
+use crate::live_transcript_buffer::{LiveTranscriptBuffer, PlannerBudget};
+use crate::speaker_engine::FixedBoundaryEmbedding;
 
 /// Liveness telemetry for the acoustic engine (LUM-0073c), shared between the
 /// worker thread and the buffer so the UI can show whether the pipeline is
@@ -174,9 +178,130 @@ use super::turn_audio::TurnAudioTap;
 /// streamer `AppHandle` of its own). Registered once at startup.
 static SPEAKER_EVENT_APP: OnceLock<AppHandle> = OnceLock::new();
 
+#[cfg(test)]
+struct BoundaryApplyTestBarrier {
+    entered: mpsc::Sender<()>,
+    release: mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+static BOUNDARY_APPLY_TEST_BARRIER: std::sync::Mutex<Option<BoundaryApplyTestBarrier>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)]
+pub(crate) enum BoundaryPlanningPause {
+    AfterEngineProjection,
+    AfterRowChunk,
+    AfterTimelineChunk,
+}
+
+#[cfg(test)]
+struct BoundaryPlanningTestBarrier {
+    meeting_id: String,
+    stage: BoundaryPlanningPause,
+    entered: mpsc::Sender<()>,
+    release: mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+static BOUNDARY_PLANNING_TEST_BARRIER: std::sync::Mutex<Option<BoundaryPlanningTestBarrier>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn install_boundary_planning_test_barrier(
+    meeting_id: &str,
+    stage: BoundaryPlanningPause,
+) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    *BOUNDARY_PLANNING_TEST_BARRIER
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(BoundaryPlanningTestBarrier {
+        meeting_id: meeting_id.to_string(),
+        stage,
+        entered: entered_tx,
+        release: release_rx,
+    });
+    (entered_rx, release_tx)
+}
+
+#[cfg(test)]
+pub(crate) fn pause_boundary_planning_for_test(
+    meeting_id: &str,
+    stage: BoundaryPlanningPause,
+    cancelled: &dyn crate::live_transcript_buffer::BoundaryCancellation,
+) -> bool {
+    let barrier = {
+        let mut slot = BOUNDARY_PLANNING_TEST_BARRIER
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if slot
+            .as_ref()
+            .is_some_and(|barrier| barrier.meeting_id == meeting_id && barrier.stage == stage)
+        {
+            slot.take()
+        } else {
+            None
+        }
+    };
+    if let Some(barrier) = barrier {
+        let _ = barrier.entered.send(());
+        loop {
+            if cancelled.cancelled() {
+                return true;
+            }
+            match barrier.release.recv_timeout(Duration::from_millis(2)) {
+                Ok(()) => return cancelled.cancelled(),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return cancelled.cancelled(),
+            }
+        }
+    }
+    cancelled.cancelled()
+}
+
+#[cfg(test)]
+fn install_boundary_apply_test_barrier(entered: mpsc::Sender<()>, release: mpsc::Receiver<()>) {
+    *BOUNDARY_APPLY_TEST_BARRIER
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) =
+        Some(BoundaryApplyTestBarrier { entered, release });
+}
+
+#[cfg(test)]
+fn pause_after_boundary_apply_check_for_test() {
+    let barrier = BOUNDARY_APPLY_TEST_BARRIER
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take();
+    if let Some(barrier) = barrier {
+        let _ = barrier.entered.send(());
+        let _ = barrier.release.recv();
+    }
+}
+
 /// Register the app handle for worker-side `speaker-updated` events.
 pub fn register_speaker_event_emitter(app: AppHandle) {
     let _ = SPEAKER_EVENT_APP.set(app);
+}
+
+pub(crate) fn emit_boundary_advisory_now(
+    kind: crate::transcription::live_common::BoundaryAdvisory,
+    buffer: &LiveTranscriptBuffer,
+) -> bool {
+    let meeting_id = buffer.meeting_id();
+    if meeting_id.is_empty() || meeting_id.len() > 64 || !meeting_id.is_ascii() {
+        return false;
+    }
+    let event = match kind {
+        crate::transcription::live_common::BoundaryAdvisory::SpeakerUpdated => "speaker-updated",
+        crate::transcription::live_common::BoundaryAdvisory::SpeakerHeal => "speaker-heal",
+    };
+    SPEAKER_EVENT_APP
+        .get()
+        .is_some_and(|app| app.emit(event, meeting_id.to_string()).is_ok())
 }
 
 fn emit_speaker_updated(buffer: &LiveTranscriptBuffer) {
@@ -218,11 +343,46 @@ pub struct TurnJob {
     pub end_ms: i64,
 }
 
+/// A Soniox change-position hint after central lifecycle/rate validation.
+/// Provider labels are intentionally absent: this schedules local PCM work,
+/// never provider-authored participant identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalBoundaryJob {
+    pub boundary_epoch: u64,
+    pub generation: u64,
+    pub observation_sequence: u64,
+    pub start_ms: i64,
+    pub cut_ms: i64,
+    pub end_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+pub enum AcousticJob {
+    VendorTurn(TurnJob),
+    LocalCadence { end_ms: i64 },
+    LocalBoundary(LocalBoundaryJob),
+}
+
+impl AcousticJob {
+    #[cfg(test)]
+    pub(crate) fn acoustic_span(&self, cadence_ms: i64, tap_end_ms: i64) -> (i64, i64) {
+        match self {
+            Self::VendorTurn(job) => (job.start_ms.min(tap_end_ms), job.end_ms.min(tap_end_ms)),
+            Self::LocalCadence { end_ms } => {
+                let end_ms = (*end_ms).min(tap_end_ms);
+                (local_context_start_ms(end_ms, cadence_ms), end_ms)
+            }
+            Self::LocalBoundary(job) => (job.start_ms, job.end_ms),
+        }
+    }
+}
+
 /// A stop-time drain barrier is queued after all accepted jobs. The worker
 /// acknowledges it only after it has applied the preceding acoustic evidence,
 /// so persistence cannot race speaker assignment.
 enum EmbeddingWorkerMessage {
     Job(TurnJob),
+    LocalCadence { end_ms: i64 },
     Drain(mpsc::Sender<()>),
 }
 
@@ -231,31 +391,85 @@ enum EmbeddingWorkerMessage {
 /// the rest of the session; this only guarantees that the last spoken turn is
 /// attributed before a bounded finalization timeout persists the transcript.
 enum PriorityEmbeddingWorkerMessage {
-    Tail(TurnJob, mpsc::Sender<()>),
+    Tail(AcousticJob, mpsc::Sender<()>),
 }
 
+// The boundary result deliberately owns one fixed, bounded plan. Boxing this
+// selector variant would add an allocation on every completed hint solely to
+// reduce the enum's stack size; the per-session serial worker has ample stack.
+#[allow(clippy::large_enum_variant)]
 enum WorkerInput {
     Normal(EmbeddingWorkerMessage),
     Priority(PriorityEmbeddingWorkerMessage),
+    Boundary(LocalBoundaryJob),
+    BoundaryPlan(BoundaryPlanningResult),
 }
 
 /// Prefer a stop-time tail job at the next inference boundary, but do not spin
 /// while the regular queue is empty. A short timeout makes the priority lane
 /// responsive without adding a hot-path wake-up to normal captioning.
+#[cfg(test)]
 fn receive_next_work(
     rx: &Receiver<EmbeddingWorkerMessage>,
     priority_rx: &Receiver<PriorityEmbeddingWorkerMessage>,
+    boundary_rx: &Receiver<LocalBoundaryJob>,
 ) -> Option<WorkerInput> {
     loop {
         match priority_rx.try_recv() {
             Ok(message) => return Some(WorkerInput::Priority(message)),
             Err(TryRecvError::Empty | TryRecvError::Disconnected) => {}
         }
+        match rx.try_recv() {
+            Ok(message) => return Some(WorkerInput::Normal(message)),
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => {}
+        }
+        match boundary_rx.try_recv() {
+            Ok(job) => return Some(WorkerInput::Boundary(job)),
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => {}
+        }
         match rx.recv_timeout(Duration::from_millis(20)) {
             Ok(message) => return Some(WorkerInput::Normal(message)),
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => {
-                return priority_rx.try_recv().ok().map(WorkerInput::Priority);
+                if let Ok(message) = priority_rx.try_recv() {
+                    return Some(WorkerInput::Priority(message));
+                }
+                return boundary_rx.try_recv().ok().map(WorkerInput::Boundary);
+            }
+        }
+    }
+}
+
+fn receive_next_work_or_plan(
+    rx: &Receiver<EmbeddingWorkerMessage>,
+    priority_rx: &Receiver<PriorityEmbeddingWorkerMessage>,
+    boundary_rx: &Receiver<LocalBoundaryJob>,
+    plan_rx: &Receiver<BoundaryPlanningResult>,
+) -> Option<WorkerInput> {
+    loop {
+        if let Ok(message) = priority_rx.try_recv() {
+            return Some(WorkerInput::Priority(message));
+        }
+        if let Ok(message) = rx.try_recv() {
+            return Some(WorkerInput::Normal(message));
+        }
+        if let Ok(result) = plan_rx.try_recv() {
+            return Some(WorkerInput::BoundaryPlan(result));
+        }
+        if let Ok(job) = boundary_rx.try_recv() {
+            return Some(WorkerInput::Boundary(job));
+        }
+        match rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(message) => return Some(WorkerInput::Normal(message)),
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => {
+                if let Ok(message) = priority_rx.try_recv() {
+                    return Some(WorkerInput::Priority(message));
+                }
+                if let Ok(result) = plan_rx.try_recv() {
+                    return Some(WorkerInput::BoundaryPlan(result));
+                }
+                return boundary_rx.try_recv().ok().map(WorkerInput::Boundary);
             }
         }
     }
@@ -270,6 +484,7 @@ fn acknowledge_pending_drains(acks: &mut Vec<mpsc::Sender<()>>) {
 /// Bounded queue: a burst beyond this simply drops the oldest evidence
 /// opportunity (turns keep arriving; centroids converge regardless).
 const JOB_QUEUE_CAP: usize = 64;
+const BOUNDARY_JOB_QUEUE_CAP: usize = 4;
 
 /// Choose the beginning of one audio-clock local context. The context span is
 /// deliberately the same as its signed cadence: with the shipping 4 s value,
@@ -319,12 +534,26 @@ impl LocalContextClock {
     }
 }
 
+fn pump_local_context_clock_once(
+    live_buffer: &LiveTranscriptBuffer,
+    clock: &mut LocalContextClock,
+    stream_end_ms: i64,
+) {
+    // Preserve the frozen cadence exactly: every due normal context is offered
+    // before the lower-priority boundary lane is woken by the same clock tick.
+    for context_end_ms in clock.due_through(stream_end_ms) {
+        let _ = live_buffer.enqueue_local_context_at(context_end_ms);
+    }
+    let _ = live_buffer.pump_ready_soniox_boundaries(stream_end_ms);
+}
+
 /// Handle stored on the live buffer; `try_send` so the transcript hot path
 /// can never block on embedding backpressure.
 #[derive(Clone)]
 pub struct EmbeddingJobSender {
     tx: SyncSender<EmbeddingWorkerMessage>,
     priority_tx: SyncSender<PriorityEmbeddingWorkerMessage>,
+    boundary_tx: SyncSender<LocalBoundaryJob>,
 }
 
 impl EmbeddingJobSender {
@@ -338,11 +567,33 @@ impl EmbeddingJobSender {
         }
     }
 
+    pub fn enqueue_local_cadence(&self, end_ms: i64) {
+        match self
+            .tx
+            .try_send(EmbeddingWorkerMessage::LocalCadence { end_ms })
+        {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                log::debug!("[speaker-embedder] job queue full — dropping cadence context");
+            }
+            Err(TrySendError::Disconnected(_)) => {}
+        }
+    }
+
+    /// Boundary work owns a separate low-priority four-job lane. Saturation
+    /// drops the incoming hint and cannot consume cadence or stop-tail slots.
+    pub fn enqueue_boundary(&self, job: LocalBoundaryJob) -> bool {
+        match self.boundary_tx.try_send(job) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => false,
+        }
+    }
+
     /// Process the last captured local context ahead of stale regular work.
     /// This is used only during stop/finalize, after captioning has stopped.
     /// The acknowledgement means the tail itself is applied; callers can then
     /// separately wait for the normal FIFO drain with their remaining budget.
-    pub fn prioritize_tail(&self, job: TurnJob, timeout: Duration) -> bool {
+    pub fn prioritize_tail(&self, job: AcousticJob, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let (done_tx, done_rx) = mpsc::channel();
         let mut message = PriorityEmbeddingWorkerMessage::Tail(job, done_tx);
@@ -420,6 +671,7 @@ pub(crate) struct CapturedJobs {
     // Kept alive so `EmbeddingJobSender::prioritize_tail` sees a connected
     // channel rather than a disconnect that reads as "worker gone".
     _priority_rx: Receiver<PriorityEmbeddingWorkerMessage>,
+    boundary_rx: Receiver<LocalBoundaryJob>,
 }
 
 #[cfg(test)]
@@ -429,9 +681,24 @@ impl CapturedJobs {
     pub(crate) fn drain(&self) -> Vec<TurnJob> {
         let mut jobs = Vec::new();
         while let Ok(message) = self.rx.try_recv() {
-            if let EmbeddingWorkerMessage::Job(job) = message {
-                jobs.push(job);
+            match message {
+                EmbeddingWorkerMessage::Job(job) => jobs.push(job),
+                EmbeddingWorkerMessage::LocalCadence { end_ms } => jobs.push(TurnJob {
+                    label: String::new(),
+                    segment_id: String::new(),
+                    start_ms: 0,
+                    end_ms,
+                }),
+                EmbeddingWorkerMessage::Drain(_) => {}
             }
+        }
+        jobs
+    }
+
+    pub(crate) fn drain_boundaries(&self) -> Vec<LocalBoundaryJob> {
+        let mut jobs = Vec::new();
+        while let Ok(job) = self.boundary_rx.try_recv() {
+            jobs.push(job);
         }
         jobs
     }
@@ -459,9 +726,19 @@ pub(crate) fn test_job_channel() -> (EmbeddingJobSender, CapturedJobs) {
     let (tx, rx) = std::sync::mpsc::sync_channel::<EmbeddingWorkerMessage>(JOB_QUEUE_CAP * 64);
     let (priority_tx, _priority_rx) =
         std::sync::mpsc::sync_channel::<PriorityEmbeddingWorkerMessage>(1);
+    let (boundary_tx, boundary_rx) =
+        std::sync::mpsc::sync_channel::<LocalBoundaryJob>(BOUNDARY_JOB_QUEUE_CAP);
     (
-        EmbeddingJobSender { tx, priority_tx },
-        CapturedJobs { rx, _priority_rx },
+        EmbeddingJobSender {
+            tx,
+            priority_tx,
+            boundary_tx,
+        },
+        CapturedJobs {
+            rx,
+            _priority_rx,
+            boundary_rx,
+        },
     )
 }
 
@@ -475,10 +752,16 @@ pub fn spawn_embedding_worker(
     let (tx, rx) = std::sync::mpsc::sync_channel::<EmbeddingWorkerMessage>(JOB_QUEUE_CAP);
     let (priority_tx, priority_rx) =
         std::sync::mpsc::sync_channel::<PriorityEmbeddingWorkerMessage>(1);
-    let handle = EmbeddingJobSender { tx, priority_tx };
+    let (boundary_tx, boundary_rx) =
+        std::sync::mpsc::sync_channel::<LocalBoundaryJob>(BOUNDARY_JOB_QUEUE_CAP);
+    let handle = EmbeddingJobSender {
+        tx,
+        priority_tx,
+        boundary_tx,
+    };
     std::thread::Builder::new()
         .name("lumen-speaker-embedder".into())
-        .spawn(move || worker_loop(buffer, tap, rx, priority_rx))
+        .spawn(move || worker_loop(buffer, tap, rx, priority_rx, boundary_rx))
         .map(|_| ())
         .unwrap_or_else(|e| {
             log::warn!("[speaker-embedder] failed to spawn worker thread: {e}");
@@ -515,12 +798,11 @@ pub fn spawn_local_context_scheduler(buffer: Weak<LiveTranscriptBuffer>, tap: Ar
             let mut clock = LocalContextClock::new(cadence_ms);
             loop {
                 let stream_end_ms = tap.stream_end_ms();
-                for context_end_ms in clock.due_through(stream_end_ms) {
-                    let Some(live_buffer) = buffer.upgrade() else {
-                        return;
-                    };
-                    let _ = live_buffer.enqueue_local_context_at(context_end_ms);
-                }
+                let Some(live_buffer) = buffer.upgrade() else {
+                    return;
+                };
+                pump_local_context_clock_once(&live_buffer, &mut clock, stream_end_ms);
+                drop(live_buffer);
                 std::thread::sleep(LOCAL_CONTEXT_SCHEDULER_POLL);
             }
         })
@@ -534,6 +816,7 @@ fn worker_loop(
     tap: Arc<TurnAudioTap>,
     rx: Receiver<EmbeddingWorkerMessage>,
     priority_rx: Receiver<PriorityEmbeddingWorkerMessage>,
+    boundary_rx: Receiver<LocalBoundaryJob>,
 ) {
     // Liveness telemetry (LUM-0073c): grab the shared status once at start so
     // the UI can tell "acoustic engine active" from "never loaded" even when
@@ -589,11 +872,68 @@ fn worker_loop(
             None
         }
     };
+    let (boundary_plan_tx, boundary_plan_rx) = spawn_boundary_planner(buffer.clone());
 
     let mut consecutive_errors = 0u32;
-    while let Some(input) = receive_next_work(&rx, &priority_rx) {
+    while let Some(input) =
+        receive_next_work_or_plan(&rx, &priority_rx, &boundary_rx, &boundary_plan_rx)
+    {
+        if let WorkerInput::BoundaryPlan(result) = input {
+            boundary_plan_tx.release_result_slot();
+            let Some(buf) = buffer.upgrade() else {
+                break;
+            };
+            debug_assert!(result.plan.planner_bytes <= 8 * 1024 * 1024);
+            debug_assert!(result.plan.primitive_visits <= 800_000);
+            match buf.commit_soniox_boundary_plan(result.plan) {
+                Ok(receipt) => {
+                    debug_assert!(receipt.operation_count <= 2);
+                    debug_assert!(receipt.row_swaps <= 64);
+                    debug_assert!(receipt.attempt <= 1);
+                    let advisory_current = buf
+                        .turn_tap_stream_end_for_boundary_planner()
+                        .is_some_and(|clock_ms| {
+                            buf.is_soniox_boundary_job_current(&result.job, clock_ms)
+                        });
+                    if advisory_current && receipt.notify_updated {
+                        crate::transcription::live_common::submit_boundary_advisory(
+                            crate::transcription::live_common::BoundaryAdvisory::SpeakerUpdated,
+                            result.job.generation,
+                            Arc::downgrade(&buf),
+                        );
+                    }
+                    if advisory_current && receipt.notify_heal {
+                        crate::transcription::live_common::submit_boundary_advisory(
+                            crate::transcription::live_common::BoundaryAdvisory::SpeakerHeal,
+                            result.job.generation,
+                            Arc::downgrade(&buf),
+                        );
+                    }
+                }
+                Err(crate::live_transcript_buffer::SonioxBoundaryCommitError::Stale)
+                    if result.attempt == 0 =>
+                {
+                    let _ = boundary_plan_tx.try_submit(BoundaryPlanningRequest {
+                        job: result.job,
+                        inferred: result.retry_inferred,
+                        attempt: 1,
+                        cancellation: result.cancellation,
+                        budget: None,
+                        #[cfg(test)]
+                        planner_byte_limit: result.planner_byte_limit,
+                    });
+                }
+                Err(_) => {}
+            }
+            continue;
+        }
         let (first, mut pending_drain_acks) = match input {
-            WorkerInput::Normal(EmbeddingWorkerMessage::Job(job)) => (job, Vec::new()),
+            WorkerInput::Normal(EmbeddingWorkerMessage::Job(job)) => {
+                (AcousticJob::VendorTurn(job), Vec::new())
+            }
+            WorkerInput::Normal(EmbeddingWorkerMessage::LocalCadence { end_ms }) => {
+                (AcousticJob::LocalCadence { end_ms }, Vec::new())
+            }
             WorkerInput::Normal(EmbeddingWorkerMessage::Drain(done)) => {
                 let _ = done.send(());
                 continue;
@@ -601,6 +941,8 @@ fn worker_loop(
             WorkerInput::Priority(PriorityEmbeddingWorkerMessage::Tail(job, done)) => {
                 (job, vec![done])
             }
+            WorkerInput::Boundary(job) => (AcousticJob::LocalBoundary(job), Vec::new()),
+            WorkerInput::BoundaryPlan(_) => unreachable!("handled before acoustic dispatch"),
         };
         let Some(buf) = buffer.upgrade() else {
             // A caller may be synchronously waiting for a final tail context
@@ -609,6 +951,19 @@ fn worker_loop(
             acknowledge_pending_drains(&mut pending_drain_acks);
             break; // session torn down
         };
+        if let AcousticJob::LocalBoundary(job) = first {
+            process_local_boundary_job(
+                &buf,
+                &tap,
+                segmenter.as_ref(),
+                &embedder,
+                job,
+                status.as_deref(),
+                &boundary_plan_tx,
+            );
+            acknowledge_pending_drains(&mut pending_drain_acks);
+            continue;
+        }
         // In vendor-authority mode, retaining only the freshest queued turn is
         // safe: each vendor-labelled final is self-contained and stale acoustic
         // evidence cannot change caption text. In local-first mode that policy
@@ -618,13 +973,17 @@ fn worker_loop(
         // failure: whole speakers had no local segment and remained forever
         // "Identifying". Process every deliberately coalesced local context in
         // chronological order; the 4 s scheduler cadence bounds this work.
-        let mut job = first;
+        let mut acoustic_job = first;
         if !buf.local_first() {
             let mut skipped = 0u32;
             while let Ok(message) = rx.try_recv() {
                 match message {
                     EmbeddingWorkerMessage::Job(newer) => {
-                        job = newer;
+                        acoustic_job = AcousticJob::VendorTurn(newer);
+                        skipped += 1;
+                    }
+                    EmbeddingWorkerMessage::LocalCadence { end_ms } => {
+                        acoustic_job = AcousticJob::LocalCadence { end_ms };
                         skipped += 1;
                     }
                     EmbeddingWorkerMessage::Drain(done) => {
@@ -641,6 +1000,16 @@ fn worker_loop(
                 );
             }
         }
+        let job = match acoustic_job {
+            AcousticJob::VendorTurn(job) => job,
+            AcousticJob::LocalCadence { end_ms } => TurnJob {
+                label: String::new(),
+                segment_id: String::new(),
+                start_ms: local_context_start_ms(end_ms, buf.local_context_advance_ms()),
+                end_ms,
+            },
+            AcousticJob::LocalBoundary(_) => unreachable!("boundary handled before normal work"),
+        };
         // Provider timestamps may lead the captured PCM clock by a few
         // milliseconds (VoxConverse fuzfh: 12 ms). Clamp to audio that is
         // actually present instead of rejecting the whole window at the tail.
@@ -807,6 +1176,10 @@ fn worker_loop(
             } else {
                 ranges
             };
+        let Some(speaker_transition) = buf.begin_speaker_state_transition() else {
+            acknowledge_pending_drains(&mut pending_drain_acks);
+            continue;
+        };
         for segmented in &ranges {
             let turn = &segmented.turn;
             let (a, b) = (turn.start, turn.end.min(pcm_16k.len()));
@@ -947,6 +1320,7 @@ fn worker_loop(
         }
 
         flush_spans(&buf, &mut pending_spans);
+        drop(speaker_transition);
 
         if !had_embedding {
             acknowledge_pending_drains(&mut pending_drain_acks);
@@ -1046,6 +1420,581 @@ fn worker_loop(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct LocalBoundaryEmbedding {
+    turn: crate::speaker_engine::segmentation::SpeakerTurn,
+    embedding: FixedBoundaryEmbedding,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BoundaryInputs {
+    len: u8,
+    values: [Option<LocalBoundaryEmbedding>; 2],
+}
+
+impl BoundaryInputs {
+    fn new() -> Self {
+        Self {
+            len: 0,
+            values: std::array::from_fn(|_| None),
+        }
+    }
+
+    fn try_push(&mut self, value: LocalBoundaryEmbedding) -> bool {
+        let index = self.len as usize;
+        let Some(slot) = self.values.get_mut(index) else {
+            return false;
+        };
+        *slot = Some(value);
+        self.len += 1;
+        true
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn len(&self) -> usize {
+        self.len as usize
+    }
+}
+
+#[derive(Clone)]
+struct BoundaryPlanningRequest {
+    job: LocalBoundaryJob,
+    inferred: BoundaryInputs,
+    attempt: u8,
+    cancellation: crate::live_transcript_buffer::BoundaryPlanCancellation,
+    budget: Option<PlannerBudget>,
+    #[cfg(test)]
+    planner_byte_limit: usize,
+}
+
+#[cfg(test)]
+impl BoundaryPlanningRequest {
+    fn owned_bytes_for_allocator_baseline(&self) -> usize {
+        0
+    }
+}
+
+struct BoundaryPlanningResult {
+    job: LocalBoundaryJob,
+    attempt: u8,
+    plan: crate::live_transcript_buffer::SonioxBoundaryApplyPlan,
+    retry_inferred: BoundaryInputs,
+    cancellation: crate::live_transcript_buffer::BoundaryPlanCancellation,
+    #[cfg(test)]
+    helper_peak_live_bytes: usize,
+    #[cfg(test)]
+    planner_byte_limit: usize,
+}
+
+#[derive(Clone)]
+struct BoundaryPlannerSender {
+    input: SyncSender<BoundaryPlanningRequest>,
+    occupied: Arc<AtomicBool>,
+}
+
+impl BoundaryPlannerSender {
+    fn try_submit(&self, mut request: BoundaryPlanningRequest) -> bool {
+        #[cfg(test)]
+        let limit = request.planner_byte_limit;
+        #[cfg(not(test))]
+        let limit = 8 * 1024 * 1024;
+        let Some(request_and_retry_bytes) = std::mem::size_of::<BoundaryPlanningRequest>()
+            .checked_add(std::mem::size_of::<BoundaryPlanningResult>())
+            .and_then(|bytes| bytes.checked_add(2 * std::mem::size_of::<FixedBoundaryEmbedding>()))
+            .and_then(|bytes| {
+                bytes.checked_add(
+                    2 * std::mem::size_of::<crate::live_transcript_buffer::SonioxBoundaryInference>(
+                    ),
+                )
+            })
+        else {
+            return false;
+        };
+        let Ok(budget) =
+            PlannerBudget::for_inputs(request.inferred.len(), limit, request_and_retry_bytes)
+        else {
+            return false;
+        };
+        request.budget = Some(budget);
+        if self
+            .occupied
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        if self.input.try_send(request).is_err() {
+            self.occupied.store(false, Ordering::Release);
+            return false;
+        }
+        true
+    }
+
+    fn release_result_slot(&self) {
+        self.occupied.store(false, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    fn is_occupied(&self) -> bool {
+        self.occupied.load(Ordering::Acquire)
+    }
+}
+
+fn boundary_inferences(
+    job: &LocalBoundaryJob,
+    inferred: &BoundaryInputs,
+) -> [Option<crate::live_transcript_buffer::SonioxBoundaryInference>; 2] {
+    inferred.values.map(|result| {
+        result.map(
+            |result| crate::live_transcript_buffer::SonioxBoundaryInference {
+                start_ms: job.start_ms.saturating_add(result.turn.start as i64 / 16),
+                end_ms: job.start_ms.saturating_add(result.turn.end as i64 / 16),
+                embedding: result.embedding,
+                padded: result.turn.is_padded(),
+            },
+        )
+    })
+}
+
+fn plan_boundary_request(
+    request: &BoundaryPlanningRequest,
+    job: LocalBoundaryJob,
+) -> Result<
+    crate::live_transcript_buffer::SonioxBoundaryApplyPlan,
+    crate::live_transcript_buffer::SonioxBoundaryCommitError,
+> {
+    let mut budget = request
+        .budget
+        .ok_or(crate::live_transcript_buffer::SonioxBoundaryCommitError::Capacity)?;
+    budget.claim_inputs()?;
+    let inferred = boundary_inferences(&request.job, &request.inferred);
+    LiveTranscriptBuffer::plan_soniox_boundary_result_weak(
+        &request.cancellation,
+        job,
+        inferred,
+        request.attempt,
+        budget,
+    )
+}
+
+fn spawn_boundary_planner(
+    buffer: Weak<LiveTranscriptBuffer>,
+) -> (BoundaryPlannerSender, Receiver<BoundaryPlanningResult>) {
+    let (input_tx, input_rx) = mpsc::sync_channel::<BoundaryPlanningRequest>(1);
+    let (result_tx, result_rx) = mpsc::sync_channel::<BoundaryPlanningResult>(1);
+    let occupied = Arc::new(AtomicBool::new(false));
+    let helper_occupied = Arc::clone(&occupied);
+    let _ = std::thread::Builder::new()
+        .name("lumen-boundary-plan".to_string())
+        .spawn(move || {
+            while let Ok(request) = input_rx.recv() {
+                let job = request.job.clone();
+                #[cfg(test)]
+                let (plan_result, helper_allocations) =
+                    crate::live_transcript_buffer::boundary_commit_allocations::measure_detailed_with_live_baseline(
+                        request.owned_bytes_for_allocator_baseline(),
+                        || {
+                            plan_boundary_request(&request, job.clone())
+                        },
+                    );
+                #[cfg(not(test))]
+                let plan_result = {
+                    plan_boundary_request(&request, job.clone())
+                };
+                let Ok(plan) = plan_result else {
+                    helper_occupied.store(false, Ordering::Release);
+                    if buffer.strong_count() == 0 {
+                        return;
+                    }
+                    continue;
+                };
+                // The helper's upgrade is intentionally transient. If every
+                // session owner disappeared while the bounded plan was in
+                // flight, discard its biometric result and let the thread
+                // release the final strong reference instead of publishing
+                // into a torn-down session.
+                let Some(session) = request.cancellation.upgrade_current() else {
+                    helper_occupied.store(false, Ordering::Release);
+                    if buffer.strong_count() == 0 {
+                        return;
+                    }
+                    continue;
+                };
+                let still_current = session.is_soniox_boundary_job_current(
+                    &job,
+                    session
+                        .turn_tap_stream_end_for_boundary_planner()
+                        .unwrap_or_default(),
+                );
+                drop(session);
+                if !still_current {
+                    helper_occupied.store(false, Ordering::Release);
+                    if buffer.strong_count() == 0 {
+                        return;
+                    }
+                    continue;
+                }
+                if buffer.strong_count() == 0 {
+                    helper_occupied.store(false, Ordering::Release);
+                    return;
+                }
+                let result = BoundaryPlanningResult {
+                    job,
+                    attempt: request.attempt,
+                    plan,
+                    retry_inferred: request.inferred,
+                    cancellation: request.cancellation,
+                    #[cfg(test)]
+                    helper_peak_live_bytes: helper_allocations.peak_live_bytes,
+                    #[cfg(test)]
+                    planner_byte_limit: request.planner_byte_limit,
+                };
+                if result_tx.try_send(result).is_err() {
+                    helper_occupied.store(false, Ordering::Release);
+                    continue;
+                }
+            }
+        });
+    (
+        BoundaryPlannerSender {
+            input: input_tx,
+            occupied,
+        },
+        result_rx,
+    )
+}
+
+/// Keep only PCM-derived evidence closest to the hinted cut: one run crossing
+/// it, otherwise the nearest run on each side. This bounds each hint to one
+/// segmenter call and no more than two embedding calls.
+fn select_boundary_ranges(
+    ranges: &[crate::speaker_engine::segmentation::SegmentedTurn],
+    cut_sample: usize,
+) -> Vec<crate::speaker_engine::segmentation::SegmentedTurn> {
+    if let Some(crossing) = ranges
+        .iter()
+        .filter(|range| range.turn.start < cut_sample && range.turn.end > cut_sample)
+        .max_by_key(|range| range.turn.end.saturating_sub(range.turn.start))
+    {
+        return vec![*crossing];
+    }
+
+    let left = ranges
+        .iter()
+        .filter(|range| range.turn.end <= cut_sample)
+        .max_by_key(|range| range.turn.end);
+    let right = ranges
+        .iter()
+        .filter(|range| range.turn.start >= cut_sample)
+        .min_by_key(|range| range.turn.start);
+    left.into_iter().chain(right).copied().collect()
+}
+
+fn process_local_boundary_job(
+    buffer: &Arc<LiveTranscriptBuffer>,
+    tap: &TurnAudioTap,
+    segmenter: Option<&PyannoteSegmenter>,
+    embedder: &SpeakerEmbedder,
+    job: LocalBoundaryJob,
+    status: Option<&AcousticEngineStatus>,
+    boundary_plan_tx: &BoundaryPlannerSender,
+) {
+    if !buffer.is_soniox_boundary_job_current(&job, tap.stream_end_ms()) {
+        return;
+    }
+    if !buffer.begin_soniox_boundary_native_call(job.boundary_epoch, job.generation) {
+        return;
+    }
+    let Some(pcm) = tap.extract_range_ms(job.start_ms, job.end_ms) else {
+        buffer.end_soniox_boundary_native_call(job.boundary_epoch, job.generation);
+        if let Some(status) = status {
+            status.extract_misses.fetch_add(1, Ordering::Relaxed);
+        }
+        return;
+    };
+    let pcm_16k = crate::audio::resample_to_16k(&pcm, tap.sample_rate());
+    let whole_turn = crate::speaker_engine::segmentation::SegmentedTurn {
+        turn: crate::speaker_engine::segmentation::SpeakerTurn {
+            start: 0,
+            end: pcm_16k.len(),
+            embed_start: 0,
+            embed_end: pcm_16k.len(),
+        },
+        origin: crate::speaker_engine::segmentation::TurnOrigin {
+            window: 0,
+            local_speaker: 0,
+        },
+    };
+    let ranges = match segmenter {
+        Some(segmenter) => match segmenter.speaker_turn_spans_with_origin(&pcm_16k) {
+            Ok(ranges) if !ranges.is_empty() => ranges,
+            _ => vec![whole_turn],
+        },
+        None => vec![whole_turn],
+    };
+    buffer.end_soniox_boundary_native_call(job.boundary_epoch, job.generation);
+
+    let relative_cut_samples = job
+        .cut_ms
+        .saturating_sub(job.start_ms)
+        .saturating_mul(16)
+        .clamp(0, pcm_16k.len() as i64) as usize;
+    let ranges = select_boundary_ranges(&ranges, relative_cut_samples);
+    let mut inferred = BoundaryInputs::new();
+    for range in ranges.into_iter().take(2) {
+        if !buffer.begin_soniox_boundary_native_call(job.boundary_epoch, job.generation) {
+            return;
+        }
+        let embed_start = range.turn.embed_start.min(pcm_16k.len());
+        let embed_end = range.turn.embed_end.min(pcm_16k.len());
+        let result = if embed_end > embed_start {
+            embedder.embed_turn_16k(&pcm_16k[embed_start..embed_end])
+        } else {
+            Ok(None)
+        };
+        buffer.end_soniox_boundary_native_call(job.boundary_epoch, job.generation);
+        match result {
+            Ok(Some(embedding)) => {
+                if let Ok(embedding) = FixedBoundaryEmbedding::from_slice(&embedding) {
+                    let _ = inferred.try_push(LocalBoundaryEmbedding {
+                        turn: range.turn,
+                        embedding,
+                    });
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                log::debug!("[speaker-embedder] local boundary embedding failed: {error}");
+            }
+        }
+    }
+    if inferred.is_empty() {
+        return;
+    }
+    if !buffer.continue_soniox_boundary_apply(job.boundary_epoch, job.generation) {
+        return;
+    }
+    let _ = status;
+    let cancellation = buffer.boundary_plan_cancellation(job.generation);
+    let _ = boundary_plan_tx.try_submit(BoundaryPlanningRequest {
+        job,
+        inferred,
+        attempt: 0,
+        cancellation,
+        budget: None,
+        #[cfg(test)]
+        planner_byte_limit: 8 * 1024 * 1024,
+    });
+}
+
+#[cfg(test)]
+fn apply_and_publish_local_boundary_result(
+    buffer: &Arc<LiveTranscriptBuffer>,
+    job: &LocalBoundaryJob,
+    inferred: Vec<LocalBoundaryEmbedding>,
+    status: Option<&AcousticEngineStatus>,
+) -> bool {
+    apply_local_boundary_result(buffer, job, inferred, status)
+}
+
+#[cfg(test)]
+fn apply_local_boundary_result(
+    buffer: &Arc<LiveTranscriptBuffer>,
+    job: &LocalBoundaryJob,
+    inferred: Vec<LocalBoundaryEmbedding>,
+    _status: Option<&AcousticEngineStatus>,
+) -> bool {
+    if !buffer.continue_soniox_boundary_apply(job.boundary_epoch, job.generation) {
+        return false;
+    }
+    pause_after_boundary_apply_check_for_test();
+    let inference = inferred
+        .into_iter()
+        .map(
+            |result| crate::live_transcript_buffer::SonioxBoundaryInference {
+                start_ms: job.start_ms.saturating_add(result.turn.start as i64 / 16),
+                end_ms: job.start_ms.saturating_add(result.turn.end as i64 / 16),
+                embedding: result.embedding,
+                padded: result.turn.is_padded(),
+            },
+        )
+        .collect();
+    let cancelled = AtomicBool::new(false);
+    let Ok(plan) = buffer.plan_soniox_boundary_result(job.clone(), inference, 0, &cancelled) else {
+        return false;
+    };
+    let Ok(receipt) = buffer.commit_soniox_boundary_plan(plan) else {
+        return false;
+    };
+    debug_assert!(receipt.operation_count <= 2);
+    debug_assert!(receipt.row_swaps <= 64);
+    debug_assert!(receipt.attempt <= 1);
+    #[cfg(test)]
+    if receipt.notify_updated || receipt.notify_heal {
+        buffer.record_boundary_event_attempt_for_test();
+    }
+    true
+}
+
+#[cfg(test)]
+fn boundary_planning_request_fixture(
+    buffer: &Arc<LiveTranscriptBuffer>,
+) -> BoundaryPlanningRequest {
+    let job = buffer.atomic_boundary_job_fixture_for_test(64, 64);
+    let cancellation = buffer.boundary_plan_cancellation(job.generation);
+    BoundaryPlanningRequest {
+        job,
+        inferred: {
+            let mut inputs = BoundaryInputs::new();
+            let _ = inputs.try_push(LocalBoundaryEmbedding {
+                turn: crate::speaker_engine::segmentation::SpeakerTurn {
+                    start: 16_000,
+                    end: 48_000,
+                    embed_start: 16_000,
+                    embed_end: 48_000,
+                },
+                embedding: FixedBoundaryEmbedding::from_slice(&{
+                    let mut embedding = vec![0.0; 256];
+                    embedding[0] = 1.0;
+                    embedding
+                })
+                .expect("fixed test embedding"),
+            });
+            inputs
+        },
+        attempt: 0,
+        cancellation,
+        budget: None,
+        planner_byte_limit: 8 * 1024 * 1024,
+    }
+}
+
+#[cfg(test)]
+struct PlannerLivenessObservation {
+    tail_ack: Duration,
+    fifo_ack: Duration,
+    engine_lock_released_before_pause: bool,
+    chunk_size: usize,
+    planner_bytes: usize,
+    primitive_visits: usize,
+}
+
+#[cfg(test)]
+fn exercise_paused_planner_with_real_worker_for_test(
+    stage: BoundaryPlanningPause,
+) -> PlannerLivenessObservation {
+    let meeting_id = format!("atomic-planner-{stage:?}");
+    let buffer = Arc::new(LiveTranscriptBuffer::new(meeting_id));
+    let request = boundary_planning_request_fixture(&buffer);
+    let cancelled = AtomicBool::new(false);
+    let metrics_plan = buffer
+        .plan_soniox_boundary_result(
+            request.job.clone(),
+            boundary_inferences(&request.job, &request.inferred)
+                .into_iter()
+                .flatten()
+                .collect(),
+            request.attempt,
+            &cancelled,
+        )
+        .expect("same bounded fixture has a measurable plan");
+    let planner_bytes = metrics_plan.planner_bytes;
+    let primitive_visits = metrics_plan.primitive_visits;
+    drop(metrics_plan);
+    let boundary_epoch = request.job.boundary_epoch;
+    let generation = request.job.generation;
+    let (entered, release) = install_boundary_planning_test_barrier(buffer.meeting_id(), stage);
+    let (planner, plan_rx) = spawn_boundary_planner(Arc::downgrade(&buffer));
+
+    let (tx, rx) = mpsc::sync_channel(4);
+    let (priority_tx, priority_rx) = mpsc::sync_channel(1);
+    let (_boundary_tx, boundary_rx) = mpsc::sync_channel(4);
+    let sender = EmbeddingJobSender {
+        tx,
+        priority_tx,
+        boundary_tx: _boundary_tx,
+    };
+    buffer.attach_embedding_pipeline(sender.clone());
+    let worker_buffer = Arc::clone(&buffer);
+    let worker = std::thread::spawn(move || loop {
+        match receive_next_work_or_plan(&rx, &priority_rx, &boundary_rx, &plan_rx)
+            .expect("real scheduler input")
+        {
+            WorkerInput::Priority(PriorityEmbeddingWorkerMessage::Tail(job, done)) => {
+                let AcousticJob::LocalCadence { end_ms } = job else {
+                    panic!("expected local tail")
+                };
+                let resolved = worker_buffer
+                    .observe_partial_label("planner-tail-fixture")
+                    .expect("tail engine write");
+                let mut embedding = vec![0.0; 256];
+                embedding[1] = 1.0;
+                let _ = worker_buffer
+                    .observe_turn_embedding_for_label("planner-tail-fixture", &embedding);
+                worker_buffer.record_local_speaker_segment(
+                    end_ms.saturating_sub(4_000),
+                    end_ms,
+                    resolved.cluster_id,
+                );
+                let _ = done.send(());
+            }
+            WorkerInput::Normal(EmbeddingWorkerMessage::Drain(done)) => {
+                let _ = done.send(());
+                break;
+            }
+            WorkerInput::BoundaryPlan(_) => panic!("cancelled planner must not publish"),
+            WorkerInput::Normal(
+                EmbeddingWorkerMessage::Job(_) | EmbeddingWorkerMessage::LocalCadence { .. },
+            )
+            | WorkerInput::Boundary(_) => panic!("unexpected scheduler work"),
+        }
+    });
+
+    assert!(planner.try_submit(request));
+    entered
+        .recv_timeout(Duration::from_secs(2))
+        .expect("production planner reached lock-free pause");
+    buffer.request_soniox_boundary_stop();
+
+    let tail_started = Instant::now();
+    let tail_applied = sender.prioritize_tail(
+        AcousticJob::LocalCadence { end_ms: 8_000 },
+        Duration::from_millis(250),
+    );
+    let tail_ack = tail_started.elapsed();
+    let fifo_started = Instant::now();
+    let fifo_applied = sender.drain(Duration::from_millis(250));
+    let fifo_ack = fifo_started.elapsed();
+    let after_tail = buffer.atomic_boundary_state_for_test();
+    let later_native_denied = !buffer.begin_soniox_boundary_native_call(boundary_epoch, generation);
+
+    let _ = release.send(());
+    worker.join().expect("real scheduler worker");
+    let helper_deadline = Instant::now() + Duration::from_secs(2);
+    while planner.is_occupied() && Instant::now() < helper_deadline {
+        std::thread::yield_now();
+    }
+    assert!(
+        !planner.is_occupied(),
+        "invalidated planner released its sole slot"
+    );
+    assert_eq!(buffer.atomic_boundary_state_for_test(), after_tail);
+    assert_eq!(buffer.boundary_event_attempts_for_test(), 0);
+    buffer.finish_soniox_boundary_stop();
+
+    PlannerLivenessObservation {
+        tail_ack,
+        fifo_ack,
+        engine_lock_released_before_pause: tail_applied && fifo_applied && later_native_denied,
+        chunk_size: 64,
+        planner_bytes,
+        primitive_visits,
+    }
+}
+
 /// Write a job's local-speaker spans in time order, whatever order the identity
 /// decisions were taken in.
 ///
@@ -1086,16 +2035,297 @@ pub(crate) fn dominant_turn(
 #[cfg(test)]
 mod worker_tests {
     use std::{
-        sync::{mpsc, Arc, Mutex},
-        time::Duration,
+        sync::{atomic::Ordering, mpsc, Arc, Mutex},
+        time::{Duration, Instant},
     };
 
     use super::{
-        dominant_turn, local_context_start_ms, receive_next_work, AcousticEngineStatus,
-        EmbeddingJobSender, EmbeddingWorkerMessage, LocalContextClock,
-        PriorityEmbeddingWorkerMessage, TurnJob, WorkerInput,
+        apply_and_publish_local_boundary_result, dominant_turn,
+        install_boundary_apply_test_barrier, local_context_start_ms, pump_local_context_clock_once,
+        receive_next_work, select_boundary_ranges, test_job_channel, AcousticEngineStatus,
+        AcousticJob, EmbeddingJobSender, EmbeddingWorkerMessage, LocalBoundaryEmbedding,
+        LocalBoundaryJob, LocalContextClock, PriorityEmbeddingWorkerMessage, TurnJob, WorkerInput,
     };
+    use crate::live_transcript_buffer::{BoundaryStability, LiveTranscriptBuffer};
     use crate::speaker_engine::segmentation::SpeakerTurn;
+    use crate::speaker_engine::turn_audio::TurnAudioTap;
+
+    #[test]
+    fn atomic_boundary_one_slot_input_and_result_are_bounded_and_generation_scoped() {
+        let buffer = Arc::new(LiveTranscriptBuffer::new("atomic-slots".into()));
+        let request = super::boundary_planning_request_fixture(&buffer);
+        let second = request.clone();
+        let third = request.clone();
+        let (entered, release) = super::install_boundary_planning_test_barrier(
+            buffer.meeting_id(),
+            super::BoundaryPlanningPause::AfterEngineProjection,
+        );
+        let (planner, result_rx) = super::spawn_boundary_planner(Arc::downgrade(&buffer));
+        assert!(planner.try_submit(request));
+        entered
+            .recv_timeout(Duration::from_secs(2))
+            .expect("claimed input paused");
+        assert!(
+            !planner.try_submit(second),
+            "only one claimed input may exist"
+        );
+        release.send(()).expect("release claimed input");
+        let result = result_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("one completion result");
+        assert!(
+            !planner.try_submit(third),
+            "occupied result keeps the single planner slot claimed"
+        );
+        planner.release_result_slot();
+        buffer.request_soniox_boundary_stop();
+        assert_eq!(result.job.generation, 1);
+        assert!(!buffer.is_soniox_boundary_job_current(
+            &result.job,
+            buffer
+                .turn_tap_stream_end_for_boundary_planner()
+                .expect("fixture clock"),
+        ));
+    }
+
+    #[test]
+    fn production_boundary_helper_reservation_covers_request_retry_and_transient_peak() {
+        let buffer = Arc::new(LiveTranscriptBuffer::new("atomic-production-budget".into()));
+        let (job, source) = buffer.atomic_boundary_max_planner_fixture_for_test();
+        let source = source.into_iter().next().expect("maximum inference");
+        let turn = SpeakerTurn {
+            start: ((source.start_ms - job.start_ms) * 16) as usize,
+            end: ((source.end_ms - job.start_ms) * 16) as usize,
+            embed_start: ((source.start_ms - job.start_ms) * 16) as usize,
+            embed_end: ((source.end_ms - job.start_ms) * 16) as usize,
+        };
+        let mut inferred = super::BoundaryInputs::new();
+        assert!(inferred.try_push(LocalBoundaryEmbedding {
+            turn,
+            embedding: source.embedding,
+        }));
+        assert!(inferred.try_push(LocalBoundaryEmbedding {
+            turn,
+            embedding: source.embedding,
+        }));
+        let request = super::BoundaryPlanningRequest {
+            cancellation: buffer.boundary_plan_cancellation(job.generation),
+            job,
+            inferred,
+            attempt: 0,
+            budget: None,
+            planner_byte_limit: 8 * 1024 * 1024,
+        };
+        let (planner, result_rx) = super::spawn_boundary_planner(Arc::downgrade(&buffer));
+        assert!(planner.try_submit(request));
+        let result = result_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("maximum production helper result");
+        assert!(result.plan.planner_bytes <= 8 * 1024 * 1024);
+        assert!(
+            result.plan.planner_bytes >= result.helper_peak_live_bytes,
+            "published reservation {} omitted the production helper peak {}",
+            result.plan.planner_bytes,
+            result.helper_peak_live_bytes,
+        );
+        let required = result.plan.planner_bytes;
+        planner.release_result_slot();
+        buffer.request_soniox_boundary_stop();
+
+        let rejected_buffer = Arc::new(LiveTranscriptBuffer::new(
+            "atomic-production-budget-rejected".into(),
+        ));
+        let (job, source) = rejected_buffer.atomic_boundary_max_planner_fixture_for_test();
+        let source = source.into_iter().next().expect("maximum inference");
+        let turn = SpeakerTurn {
+            start: ((source.start_ms - job.start_ms) * 16) as usize,
+            end: ((source.end_ms - job.start_ms) * 16) as usize,
+            embed_start: ((source.start_ms - job.start_ms) * 16) as usize,
+            embed_end: ((source.end_ms - job.start_ms) * 16) as usize,
+        };
+        let mut inferred = super::BoundaryInputs::new();
+        assert!(inferred.try_push(LocalBoundaryEmbedding {
+            turn,
+            embedding: source.embedding,
+        }));
+        assert!(inferred.try_push(LocalBoundaryEmbedding {
+            turn,
+            embedding: source.embedding,
+        }));
+        let request = super::BoundaryPlanningRequest {
+            cancellation: rejected_buffer.boundary_plan_cancellation(job.generation),
+            job,
+            inferred,
+            attempt: 0,
+            budget: None,
+            planner_byte_limit: required.saturating_sub(1),
+        };
+        let (rejected_planner, rejected_result_rx) =
+            super::spawn_boundary_planner(Arc::downgrade(&rejected_buffer));
+        let (accepted, allocations) =
+            crate::live_transcript_buffer::boundary_commit_allocations::measure_detailed(|| {
+                rejected_planner.try_submit(request)
+            });
+        assert!(!accepted);
+        assert_eq!(allocations.allocations, 0);
+        assert_eq!(allocations.deallocations, 0);
+        assert_eq!(allocations.peak_live_bytes, 0);
+        assert!(matches!(
+            rejected_result_rx.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        assert!(!rejected_planner.is_occupied());
+        rejected_buffer.request_soniox_boundary_stop();
+    }
+
+    #[test]
+    fn paused_boundary_planner_releases_session_and_exits_after_teardown() {
+        let mut worst_session_release = Duration::ZERO;
+        let mut worst_helper_exit = Duration::ZERO;
+        for stage in [
+            super::BoundaryPlanningPause::AfterEngineProjection,
+            super::BoundaryPlanningPause::AfterRowChunk,
+            super::BoundaryPlanningPause::AfterTimelineChunk,
+        ] {
+            let buffer = Arc::new(LiveTranscriptBuffer::new(format!(
+                "atomic-teardown-{stage:?}"
+            )));
+            let request = super::boundary_planning_request_fixture(&buffer);
+            let disconnected_probe = request.clone();
+            let weak = Arc::downgrade(&buffer);
+            let (entered, release) =
+                super::install_boundary_planning_test_barrier(buffer.meeting_id(), stage);
+            let (planner, result_rx) = super::spawn_boundary_planner(weak.clone());
+            assert!(planner.try_submit(request));
+            entered
+                .recv_timeout(Duration::from_secs(2))
+                .expect("production planner reached the bounded pause");
+
+            drop(buffer);
+            let exit_started = Instant::now();
+            while weak.strong_count() != 0 && exit_started.elapsed() <= Duration::from_millis(250) {
+                std::thread::yield_now();
+            }
+            let released_while_paused = weak.strong_count() == 0;
+            let _ = release.send(());
+            while weak.strong_count() != 0 && exit_started.elapsed() <= Duration::from_millis(250) {
+                std::thread::yield_now();
+            }
+            let session_release = exit_started.elapsed();
+            worst_session_release = worst_session_release.max(session_release);
+            assert_eq!(
+                weak.strong_count(),
+                0,
+                "{stage:?} retained the session beyond the bounded planning contract"
+            );
+            assert!(session_release <= Duration::from_millis(250), "{stage:?}");
+            assert!(
+                released_while_paused,
+                "{stage:?} retained a strong session Arc until the planning pause was released"
+            );
+            assert!(
+                matches!(
+                    result_rx.recv_timeout(Duration::from_millis(250)),
+                    Err(mpsc::RecvTimeoutError::Disconnected)
+                ),
+                "{stage:?} helper must exit instead of publishing after teardown"
+            );
+            let helper_exit = exit_started.elapsed();
+            worst_helper_exit = worst_helper_exit.max(helper_exit);
+            assert!(helper_exit <= Duration::from_millis(250), "{stage:?}");
+            assert!(!planner.is_occupied(), "{stage:?} left its slot claimed");
+            assert!(
+                !planner.try_submit(disconnected_probe),
+                "{stage:?} left a detached helper input receiver alive"
+            );
+        }
+        eprintln!(
+            "AR1 teardown: max session release={}us max helper exit={}us",
+            worst_session_release.as_micros(),
+            worst_helper_exit.as_micros()
+        );
+    }
+
+    #[test]
+    fn paused_max_boundary_planner_is_cancelled_by_stop_and_reconnect_while_pause_is_held() {
+        let mut all_cancelled_while_paused = true;
+        for reconnect in [false, true] {
+            let buffer = Arc::new(LiveTranscriptBuffer::new(format!(
+                "atomic-live-cancel-{}",
+                if reconnect { "reconnect" } else { "stop" }
+            )));
+            let request = super::boundary_planning_request_fixture(&buffer);
+            let (entered, release) = super::install_boundary_planning_test_barrier(
+                buffer.meeting_id(),
+                super::BoundaryPlanningPause::AfterTimelineChunk,
+            );
+            let (planner, _result_rx) = super::spawn_boundary_planner(Arc::downgrade(&buffer));
+            assert!(planner.try_submit(request));
+            entered
+                .recv_timeout(Duration::from_secs(2))
+                .expect("production planner reached the final bounded pause");
+
+            let cancelled_at = Instant::now();
+            if reconnect {
+                let epoch = buffer.begin_vendor_epoch("soniox");
+                assert!(buffer.activate_soniox_boundary_epoch(&epoch));
+            } else {
+                buffer.request_soniox_boundary_stop();
+            }
+            while planner.is_occupied() && cancelled_at.elapsed() <= Duration::from_millis(250) {
+                std::thread::yield_now();
+            }
+            let cancelled_while_paused = !planner.is_occupied();
+
+            let _ = release.send(());
+            let cleanup_deadline = Instant::now() + Duration::from_secs(2);
+            while planner.is_occupied() && Instant::now() < cleanup_deadline {
+                std::thread::yield_now();
+            }
+            if !reconnect {
+                buffer.finish_soniox_boundary_stop();
+            }
+            eprintln!(
+                "{} cancelled while paused: {cancelled_while_paused}",
+                if reconnect { "reconnect" } else { "stop" }
+            );
+            all_cancelled_while_paused &= cancelled_while_paused;
+        }
+        assert!(
+            all_cancelled_while_paused,
+            "stop and reconnect must each cancel the in-flight planner within 250ms while its pause remains held"
+        );
+    }
+
+    #[test]
+    fn paused_engine_row_and_timeline_planning_do_not_delay_real_tail_or_fifo() {
+        for stage in [
+            super::BoundaryPlanningPause::AfterEngineProjection,
+            super::BoundaryPlanningPause::AfterRowChunk,
+            super::BoundaryPlanningPause::AfterTimelineChunk,
+        ] {
+            let observation = super::exercise_paused_planner_with_real_worker_for_test(stage);
+            eprintln!(
+                "{stage:?}: tail={}us fifo={}us planner_bytes={} visits={}",
+                observation.tail_ack.as_micros(),
+                observation.fifo_ack.as_micros(),
+                observation.planner_bytes,
+                observation.primitive_visits,
+            );
+            assert!(
+                observation.tail_ack <= Duration::from_millis(250),
+                "{stage:?}"
+            );
+            assert!(
+                observation.fifo_ack <= Duration::from_millis(250),
+                "{stage:?}"
+            );
+            assert!(observation.engine_lock_released_before_pause);
+            assert!(observation.chunk_size <= 64);
+            assert!(observation.planner_bytes <= 8 * 1024 * 1024);
+            assert!(observation.primitive_visits <= 800_000);
+        }
+    }
 
     #[test]
     fn audio_clock_schedules_contexts_before_a_late_cross_speaker_final() {
@@ -1124,7 +2354,12 @@ mod worker_tests {
     fn final_drain_barrier_waits_for_preceding_jobs() {
         let (tx, rx) = mpsc::sync_channel(4);
         let (priority_tx, _priority_rx) = mpsc::sync_channel(1);
-        let sender = EmbeddingJobSender { tx, priority_tx };
+        let (boundary_tx, _boundary_rx) = mpsc::sync_channel(4);
+        let sender = EmbeddingJobSender {
+            tx,
+            priority_tx,
+            boundary_tx,
+        };
         let processed = Arc::new(Mutex::new(Vec::new()));
         let processed_in_worker = Arc::clone(&processed);
         let worker = std::thread::spawn(move || {
@@ -1133,6 +2368,7 @@ mod worker_tests {
                     EmbeddingWorkerMessage::Job(job) => {
                         processed_in_worker.lock().unwrap().push(job.segment_id);
                     }
+                    EmbeddingWorkerMessage::LocalCadence { .. } => {}
                     EmbeddingWorkerMessage::Drain(done) => {
                         let _ = done.send(());
                     }
@@ -1163,6 +2399,7 @@ mod worker_tests {
     fn final_tail_priority_preempts_backlogged_regular_contexts() {
         let (tx, rx) = mpsc::sync_channel(4);
         let (priority_tx, priority_rx) = mpsc::sync_channel(1);
+        let (_boundary_tx, boundary_rx) = mpsc::sync_channel(4);
         tx.send(EmbeddingWorkerMessage::Job(TurnJob {
             label: String::new(),
             segment_id: "historical".into(),
@@ -1173,28 +2410,37 @@ mod worker_tests {
         let (done_tx, done_rx) = mpsc::channel();
         priority_tx
             .send(PriorityEmbeddingWorkerMessage::Tail(
-                TurnJob {
+                AcousticJob::VendorTurn(TurnJob {
                     label: String::new(),
                     segment_id: "tail".into(),
                     start_ms: 152_000,
                     end_ms: 160_000,
-                },
+                }),
                 done_tx,
             ))
             .unwrap();
 
         let worker = std::thread::spawn(move || {
             let mut processed = Vec::new();
-            match receive_next_work(&rx, &priority_rx).expect("priority tail") {
+            match receive_next_work(&rx, &priority_rx, &boundary_rx).expect("priority tail") {
                 WorkerInput::Priority(PriorityEmbeddingWorkerMessage::Tail(job, done)) => {
+                    let AcousticJob::VendorTurn(job) = job else {
+                        panic!("expected vendor tail")
+                    };
                     processed.push(job.segment_id);
                     let _ = done.send(());
                 }
-                WorkerInput::Normal(_) => panic!("tail must preempt regular backlog"),
+                WorkerInput::Normal(_)
+                | WorkerInput::Boundary(_)
+                | WorkerInput::BoundaryPlan(_) => {
+                    panic!("tail must preempt regular backlog")
+                }
             }
             match rx.recv().expect("regular context") {
                 EmbeddingWorkerMessage::Job(job) => processed.push(job.segment_id),
-                EmbeddingWorkerMessage::Drain(_) => panic!("unexpected drain"),
+                EmbeddingWorkerMessage::LocalCadence { .. } | EmbeddingWorkerMessage::Drain(_) => {
+                    panic!("unexpected message")
+                }
             }
             processed
         });
@@ -1316,6 +2562,588 @@ mod worker_tests {
             "equal lengths keep the earlier turn"
         );
         assert_eq!(dominant_turn(&[]), None);
+    }
+
+    #[test]
+    fn boundary_job_uses_its_explicit_start_not_local_cadence_start() {
+        let job = AcousticJob::LocalBoundary(LocalBoundaryJob {
+            boundary_epoch: 3,
+            generation: 4,
+            observation_sequence: 5,
+            start_ms: 7_600,
+            cut_ms: 9_600,
+            end_ms: 11_600,
+        });
+        assert_eq!(job.acoustic_span(4_000, 12_000), (7_600, 11_600));
+        assert_ne!(
+            job.acoustic_span(4_000, 12_000).0,
+            7_600_i64.saturating_sub(4_000)
+        );
+    }
+
+    #[test]
+    fn boundary_saturation_preserves_every_due_cadence_job_and_tail_priority() {
+        let (sender, scheduled) = test_job_channel();
+        for end_ms in [4_000, 8_000, 12_000] {
+            sender.enqueue_local_cadence(end_ms);
+        }
+        for index in 0..5 {
+            let accepted = sender.enqueue_boundary(LocalBoundaryJob {
+                boundary_epoch: 1,
+                generation: 1,
+                observation_sequence: index + 1,
+                start_ms: index as i64 * 4_000,
+                cut_ms: index as i64 * 4_000 + 2_000,
+                end_ms: index as i64 * 4_000 + 4_000,
+            });
+            assert_eq!(accepted, index < 4);
+        }
+        assert_eq!(
+            scheduled
+                .drain()
+                .into_iter()
+                .map(|job| job.end_ms)
+                .collect::<Vec<_>>(),
+            vec![4_000, 8_000, 12_000]
+        );
+        assert_eq!(scheduled.drain_boundaries().len(), 4);
+    }
+
+    #[test]
+    fn boundary_worker_consumption_revalidates_ttl_after_normal_backlog() {
+        let buffer = Arc::new(LiveTranscriptBuffer::new("m-boundary-consume-ttl".into()));
+        buffer.set_local_first(true);
+        let tap = Arc::new(TurnAudioTap::new(1_000, 30));
+        buffer.attach_turn_tap(Arc::clone(&tap));
+        let (sender, scheduled) = test_job_channel();
+        buffer.attach_embedding_pipeline(sender);
+        let epoch = buffer.begin_vendor_epoch("soniox");
+        buffer.activate_soniox_boundary_epoch(&epoch);
+        tap.push(&vec![0; 6_000]);
+        assert!(buffer.observe_soniox_boundary(&epoch, 1, 4_000, BoundaryStability::Final,));
+        let job = scheduled
+            .drain_boundaries()
+            .pop()
+            .expect("admitted centered job");
+        let (tx, rx) = mpsc::sync_channel(2);
+        let (_priority_tx, priority_rx) = mpsc::sync_channel(1);
+        let (boundary_tx, boundary_rx) = mpsc::sync_channel(4);
+        tx.send(EmbeddingWorkerMessage::LocalCadence { end_ms: 6_000 })
+            .unwrap();
+        boundary_tx.send(job.clone()).unwrap();
+
+        assert!(matches!(
+            receive_next_work(&rx, &priority_rx, &boundary_rx),
+            Some(WorkerInput::Normal(EmbeddingWorkerMessage::LocalCadence {
+                end_ms: 6_000
+            }))
+        ));
+
+        // The queued value stays in the fixed boundary lane while normal work
+        // wins selection. Advancing only the drain-fed tap beyond cut + 12 s
+        // must make the later consumption a no-op before PCM/native work.
+        tap.push(&vec![0; 10_001]);
+        let WorkerInput::Boundary(delayed) =
+            receive_next_work(&rx, &priority_rx, &boundary_rx).expect("queued boundary")
+        else {
+            panic!("expected delayed boundary")
+        };
+        assert!(!buffer.is_soniox_boundary_job_current(&delayed, tap.stream_end_ms()));
+    }
+
+    #[test]
+    fn boundary_old_epoch_job_cannot_apply_after_reconnect() {
+        let buffer = LiveTranscriptBuffer::new("m-old-boundary-epoch".into());
+        let old = buffer.begin_vendor_epoch("soniox");
+        buffer.activate_soniox_boundary_epoch(&old);
+        let generation = buffer.active_soniox_boundary_generation(&old).unwrap();
+        let newer = buffer.begin_vendor_epoch("soniox");
+        buffer.activate_soniox_boundary_epoch(&newer);
+
+        let applied =
+            buffer.apply_if_active_soniox_boundary_epoch(old.sequence, generation, |buf| {
+                buf.record_local_speaker_segment(0, 1_000, "must-not-land".into())
+            });
+        assert!(applied.is_none());
+        assert!(buffer.local_speaker_at(0, 1_000).is_none());
+    }
+
+    #[test]
+    fn boundary_retire_between_inference_and_apply_is_zero_mutation() {
+        let buffer = LiveTranscriptBuffer::new("m-retire-before-apply".into());
+        buffer.set_local_first(true);
+        let epoch = buffer.begin_vendor_epoch("soniox");
+        buffer.activate_soniox_boundary_epoch(&epoch);
+        let generation = buffer.active_soniox_boundary_generation(&epoch).unwrap();
+        let baseline_cluster = buffer
+            .assign_turn_acoustically(&vec![0.03125_f32; 256])
+            .expect("baseline local cluster");
+        buffer.record_local_speaker_segment(2_000, 3_000, baseline_cluster.clone());
+        let row = buffer
+            .push_final_segment(0, 1_000, "synthetic words".into(), None, None, None)
+            .0;
+        let before_rows = serde_json::to_value(buffer.snapshot_segments()).unwrap();
+        let before_speakers = serde_json::to_value(buffer.snapshot_speakers()).unwrap();
+        let before_centroid = buffer.embedding_for_speaker(&baseline_cluster);
+        let before_timeline_owner = buffer.local_speaker_at(2_000, 3_000);
+
+        // PCM inference has completed into a value, but the socket retires
+        // before the single guarded mutation batch is allowed to start.
+        let inferred_embedding = vec![0.0625_f32; 256];
+        buffer.retire_soniox_boundary_epoch(&epoch);
+        let applied =
+            buffer.apply_if_active_soniox_boundary_epoch(epoch.sequence, generation, |buf| {
+                let cluster = buf.assign_turn_acoustically(&inferred_embedding).unwrap();
+                buf.record_local_speaker_segment(0, 1_000, cluster.clone());
+                buf.assign_segment_speaker(&row.id, &cluster, "local_boundary");
+                let _ = buf.try_acoustic_recognition_for_cluster(&cluster);
+                let _ = buf.consolidate_local_first_speaker_clusters();
+            });
+        assert!(applied.is_none());
+        assert_eq!(
+            serde_json::to_value(buffer.snapshot_segments()).unwrap(),
+            before_rows
+        );
+        assert_eq!(
+            serde_json::to_value(buffer.snapshot_speakers()).unwrap(),
+            before_speakers
+        );
+        assert_eq!(
+            buffer.embedding_for_speaker(&baseline_cluster),
+            before_centroid
+        );
+        assert_eq!(buffer.local_speaker_at(2_000, 3_000), before_timeline_owner);
+        assert!(buffer.local_speaker_at(0, 1_000).is_none());
+    }
+
+    #[test]
+    fn boundary_job_runs_one_segmenter_and_at_most_two_embeddings() {
+        let ranges = vec![
+            segmented_turn(0, 10_000, 0),
+            segmented_turn(10_000, 20_000, 1),
+            segmented_turn(20_000, 30_000, 2),
+            segmented_turn(30_000, 40_000, 3),
+        ];
+        let selected = select_boundary_ranges(&ranges, 20_000);
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0].turn, turn(10_000, 20_000));
+        assert_eq!(selected[1].turn, turn(20_000, 30_000));
+
+        let crossing = vec![segmented_turn(5_000, 35_000, 0)];
+        assert_eq!(select_boundary_ranges(&crossing, 20_000).len(), 1);
+    }
+
+    #[test]
+    fn boundary_trigger_has_no_provider_identity_authority() {
+        let debug = format!(
+            "{:?}",
+            AcousticJob::LocalBoundary(LocalBoundaryJob {
+                boundary_epoch: 1,
+                generation: 1,
+                observation_sequence: 2,
+                start_ms: 1_000,
+                cut_ms: 3_000,
+                end_ms: 5_000,
+            })
+        );
+        for forbidden in [
+            "speaker",
+            "label",
+            "profile",
+            "participant",
+            "confidence",
+            "text",
+        ] {
+            assert!(!debug.to_ascii_lowercase().contains(forbidden), "{debug}");
+        }
+    }
+
+    #[test]
+    fn boundary_local_apply_never_reconciles_provider_fragments() {
+        let buffer = Arc::new(LiveTranscriptBuffer::new(
+            "m-boundary-provider-isolation".into(),
+        ));
+        buffer.set_local_first(true);
+        let tap = Arc::new(TurnAudioTap::new(1_000, 30));
+        buffer.attach_turn_tap(Arc::clone(&tap));
+        let (sender, scheduled) = test_job_channel();
+        buffer.attach_embedding_pipeline(sender);
+        let epoch = buffer.begin_vendor_epoch("soniox");
+        assert!(buffer.activate_soniox_boundary_epoch(&epoch));
+        tap.push(&vec![0; 8_000]);
+        assert!(buffer.observe_soniox_boundary(&epoch, 1, 4_000, BoundaryStability::Final));
+        let job = scheduled
+            .drain_boundaries()
+            .pop()
+            .expect("admitted centered boundary job");
+
+        let basis = |index: usize| {
+            let mut embedding = vec![0.0; 256];
+            embedding[index] = 1.0;
+            embedding
+        };
+        let durable_embedding = basis(0);
+        let durable = buffer
+            .assign_turn_acoustically(&durable_embedding)
+            .expect("durable local cluster");
+        assert_eq!(
+            buffer.assign_turn_acoustically(&durable_embedding),
+            Some(durable.clone())
+        );
+        for index in 0..3 {
+            let start_ms = 8_000 + index * 2_200;
+            let (anchor, _) = buffer.push_final_segment(
+                start_ms,
+                start_ms + 2_100,
+                format!("provider anchor {index}"),
+                None,
+                None,
+                Some("provider-1"),
+            );
+            assert!(buffer.assign_segment_speaker(&anchor.id, &durable, "local_first_window"));
+        }
+        let provider_owner = buffer
+            .assign_turn_acoustically(&basis(1))
+            .expect("provisional provider-fragment cluster");
+        let fragment_start = job.start_ms + 100;
+        let fragment_end = job.start_ms + 500;
+        let (fragment, _) = buffer.push_final_segment(
+            fragment_start,
+            fragment_end,
+            "provider-correlated fragment".into(),
+            None,
+            None,
+            Some("provider-1"),
+        );
+        assert!(buffer.assign_segment_speaker(&fragment.id, &provider_owner, "local_first_window"));
+        assert_ne!(provider_owner, durable);
+
+        let inference_start = job.cut_ms - 500;
+        let inference_end = job.cut_ms + 500;
+        assert!(super::apply_local_boundary_result(
+            &buffer,
+            &job,
+            vec![LocalBoundaryEmbedding {
+                turn: SpeakerTurn {
+                    start: ((inference_start - job.start_ms) * 16) as usize,
+                    end: ((inference_end - job.start_ms) * 16) as usize,
+                    embed_start: ((inference_start - job.start_ms) * 16) as usize,
+                    embed_end: ((inference_end - job.start_ms) * 16) as usize,
+                },
+                embedding: crate::speaker_engine::FixedBoundaryEmbedding::from_slice(&basis(2))
+                    .expect("fixed boundary embedding"),
+            }],
+            None,
+        ));
+        let unchanged = buffer
+            .snapshot_segments()
+            .into_iter()
+            .find(|row| row.id == fragment.id)
+            .expect("provider fragment remains present");
+        assert_eq!(
+            unchanged.speaker_id.as_deref(),
+            Some(provider_owner.as_str())
+        );
+        assert_eq!(
+            buffer.reconcile_provider_fragments_in_range(job.start_ms, job.end_ms),
+            1,
+            "provider reconciliation remains a separate path after local atomic apply"
+        );
+        let reconciled = buffer
+            .snapshot_segments()
+            .into_iter()
+            .find(|row| row.id == fragment.id)
+            .expect("reconciled provider fragment remains present");
+        assert_eq!(reconciled.speaker_id.as_deref(), Some(durable.as_str()));
+    }
+
+    #[test]
+    fn boundary_clock_only_advance_schedules_once_after_all_cadence_due() {
+        let buffer = Arc::new(LiveTranscriptBuffer::new("m-clock-boundary".into()));
+        buffer.set_local_first(true);
+        let tap = Arc::new(TurnAudioTap::new(1_000, 30));
+        buffer.attach_turn_tap(Arc::clone(&tap));
+        let (sender, scheduled) = test_job_channel();
+        buffer.attach_embedding_pipeline(sender);
+        buffer.activate_audio_clock_contexts();
+        let epoch = buffer.begin_vendor_epoch("soniox");
+        buffer.activate_soniox_boundary_epoch(&epoch);
+        tap.push(&vec![0; 5_000]);
+        assert!(buffer.observe_soniox_boundary(&epoch, 1, 4_000, BoundaryStability::Final,));
+        assert!(scheduled.drain_boundaries().is_empty());
+
+        tap.push(&vec![0; 3_000]);
+        let mut clock = LocalContextClock::new(4_000);
+        pump_local_context_clock_once(&buffer, &mut clock, tap.stream_end_ms());
+        assert_eq!(
+            scheduled
+                .drain()
+                .into_iter()
+                .map(|job| job.end_ms)
+                .collect::<Vec<_>>(),
+            vec![4_000, 8_000]
+        );
+        assert_eq!(scheduled.drain_boundaries().len(), 1);
+        pump_local_context_clock_once(&buffer, &mut clock, tap.stream_end_ms());
+        assert!(scheduled.drain_boundaries().is_empty());
+    }
+
+    #[test]
+    fn boundary_manual_finalize_drops_unready_right_flank_without_delaying_tail() {
+        let (sender, scheduled) = test_job_channel();
+        let buffer = LiveTranscriptBuffer::new("m-manual-finalize-boundary".into());
+        buffer.set_local_first(true);
+        let tap = Arc::new(TurnAudioTap::new(1_000, 30));
+        buffer.attach_turn_tap(Arc::clone(&tap));
+        buffer.attach_embedding_pipeline(sender);
+        let epoch = buffer.begin_vendor_epoch("soniox");
+        buffer.activate_soniox_boundary_epoch(&epoch);
+        tap.push(&vec![0; 5_000]);
+        assert!(buffer.observe_soniox_boundary(&epoch, 1, 4_000, BoundaryStability::Final,));
+        buffer.retire_soniox_boundaries_for_stop();
+        assert_eq!(buffer.boundary_debug_snapshot().current_records, 0);
+        assert!(scheduled.drain_boundaries().is_empty());
+    }
+
+    #[test]
+    fn boundary_stop_during_native_call_runs_no_further_inference_or_apply() {
+        let buffer = LiveTranscriptBuffer::new("m-stop-native-boundary".into());
+        let epoch = buffer.begin_vendor_epoch("soniox");
+        buffer.activate_soniox_boundary_epoch(&epoch);
+        let generation = buffer.active_soniox_boundary_generation(&epoch).unwrap();
+        assert!(buffer.begin_soniox_boundary_native_call(epoch.sequence, generation));
+        buffer.retire_soniox_boundaries_for_stop();
+        buffer.end_soniox_boundary_native_call(epoch.sequence, generation);
+        assert!(!buffer.begin_soniox_boundary_native_call(epoch.sequence, generation));
+        assert!(buffer
+            .apply_if_active_soniox_boundary_epoch(epoch.sequence, generation, |_| ())
+            .is_none());
+    }
+
+    #[test]
+    fn boundary_stop_request_bypasses_paused_planner_and_makes_tail_next() {
+        let buffer = Arc::new(LiveTranscriptBuffer::new("m-stop-plan-boundary".into()));
+        let request = super::boundary_planning_request_fixture(&buffer);
+        let boundary_epoch = request.job.boundary_epoch;
+        let generation = request.job.generation;
+        let (entered, release) = super::install_boundary_planning_test_barrier(
+            buffer.meeting_id(),
+            super::BoundaryPlanningPause::AfterEngineProjection,
+        );
+        let (planner, result_rx) = super::spawn_boundary_planner(Arc::downgrade(&buffer));
+        assert!(planner.try_submit(request.clone()));
+        entered
+            .recv_timeout(Duration::from_secs(1))
+            .expect("production planner paused outside the commit locks");
+
+        let started = Instant::now();
+        buffer.request_soniox_boundary_stop();
+        assert!(started.elapsed() < Duration::from_millis(250));
+
+        let (tx, rx) = mpsc::sync_channel(2);
+        let (priority_tx, priority_rx) = mpsc::sync_channel(1);
+        let (boundary_tx, boundary_rx) = mpsc::sync_channel(4);
+        tx.send(EmbeddingWorkerMessage::LocalCadence { end_ms: 4_000 })
+            .unwrap();
+        boundary_tx.send(request.job).unwrap();
+        let (done_tx, _done_rx) = mpsc::channel();
+        priority_tx
+            .send(PriorityEmbeddingWorkerMessage::Tail(
+                AcousticJob::LocalCadence { end_ms: 8_000 },
+                done_tx,
+            ))
+            .unwrap();
+
+        assert!(!buffer.begin_soniox_boundary_native_call(boundary_epoch, generation));
+        assert!(buffer
+            .apply_if_active_soniox_boundary_epoch(boundary_epoch, generation, |_| ())
+            .is_none());
+        assert!(matches!(
+            receive_next_work(&rx, &priority_rx, &boundary_rx),
+            Some(WorkerInput::Priority(PriorityEmbeddingWorkerMessage::Tail(
+                AcousticJob::LocalCadence { end_ms: 8_000 },
+                _
+            )))
+        ));
+        let _ = release.send(());
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while planner.is_occupied() && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(!planner.is_occupied());
+        assert!(matches!(
+            result_rx.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        buffer.finish_soniox_boundary_stop();
+        drop(planner);
+        assert!(matches!(
+            result_rx.recv_timeout(Duration::from_millis(250)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn boundary_actual_drain_stop_after_apply_check_has_zero_delta_and_tail_ack() {
+        let buffer = Arc::new(LiveTranscriptBuffer::new("m-stop-after-apply-check".into()));
+        buffer.set_local_first(true);
+        let tap = Arc::new(TurnAudioTap::new(1_000, 30));
+        buffer.attach_turn_tap(Arc::clone(&tap));
+        let epoch = buffer.begin_vendor_epoch("soniox");
+        buffer.activate_soniox_boundary_epoch(&epoch);
+        let generation = buffer.active_soniox_boundary_generation(&epoch).unwrap();
+        let row = buffer
+            .push_final_segment(
+                2_500,
+                5_500,
+                "must remain unassigned".into(),
+                None,
+                None,
+                None,
+            )
+            .0;
+
+        let (tx, rx) = mpsc::sync_channel(4);
+        let (priority_tx, priority_rx) = mpsc::sync_channel(1);
+        let (boundary_tx, boundary_rx) = mpsc::sync_channel(4);
+        buffer.attach_embedding_pipeline(EmbeddingJobSender {
+            tx,
+            priority_tx,
+            boundary_tx,
+        });
+        tap.push(&vec![0; 8_000]);
+        assert!(buffer.observe_soniox_boundary(&epoch, 1, 4_000, BoundaryStability::Final,));
+
+        let before_rows = serde_json::to_value(buffer.snapshot_segments()).unwrap();
+        let before_speakers = serde_json::to_value(buffer.snapshot_speakers()).unwrap();
+        let before_timeline = buffer.local_speaker_at(2_000, 6_000);
+        assert!(buffer.drain_pending_negative_examples().is_empty());
+        let status = buffer.acoustic_status_arc();
+        let before_embedded = status.turns_embedded.load(Ordering::Relaxed);
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        install_boundary_apply_test_barrier(entered_tx, release_rx);
+        let (tail_selected_tx, tail_selected_rx) = mpsc::channel();
+        let (late_native_tx, late_native_rx) = mpsc::channel();
+        let worker_buffer = Arc::clone(&buffer);
+        let worker_status = Arc::clone(&status);
+        let worker = std::thread::spawn(move || loop {
+            match receive_next_work(&rx, &priority_rx, &boundary_rx).expect("worker input") {
+                WorkerInput::Boundary(job) => {
+                    let inferred = vec![LocalBoundaryEmbedding {
+                        turn: SpeakerTurn {
+                            start: 0,
+                            end: 64_000,
+                            embed_start: 0,
+                            embed_end: 64_000,
+                        },
+                        embedding: crate::speaker_engine::FixedBoundaryEmbedding::from_slice(
+                            &vec![0.0625; 256],
+                        )
+                        .expect("fixed boundary embedding"),
+                    }];
+                    let _ = apply_and_publish_local_boundary_result(
+                        &worker_buffer,
+                        &job,
+                        inferred,
+                        Some(&worker_status),
+                    );
+                    let admitted = worker_buffer
+                        .begin_soniox_boundary_native_call(job.boundary_epoch, job.generation);
+                    if admitted {
+                        worker_buffer
+                            .end_soniox_boundary_native_call(job.boundary_epoch, job.generation);
+                    }
+                    late_native_tx.send(admitted).unwrap();
+                }
+                WorkerInput::Priority(PriorityEmbeddingWorkerMessage::Tail(job, done)) => {
+                    tail_selected_tx.send(job).unwrap();
+                    let _ = done.send(());
+                }
+                WorkerInput::Normal(EmbeddingWorkerMessage::Drain(done)) => {
+                    let _ = done.send(());
+                    break;
+                }
+                WorkerInput::Normal(
+                    EmbeddingWorkerMessage::Job(_) | EmbeddingWorkerMessage::LocalCadence { .. },
+                ) => panic!("no ordinary work was queued before stop"),
+                WorkerInput::BoundaryPlan(_) => panic!("no boundary plan was queued"),
+            }
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("actual apply reached post-check barrier");
+
+        let draining_buffer = Arc::clone(&buffer);
+        let (drained_tx, drained_rx) = mpsc::channel();
+        let drain_thread = std::thread::spawn(move || {
+            let complete = draining_buffer.drain_embedding_pipeline(Duration::from_secs(1));
+            drained_tx.send(complete).unwrap();
+        });
+        let stop_deadline = Instant::now() + Duration::from_secs(1);
+        while !buffer.soniox_boundary_stop_requested_for_test() {
+            assert!(
+                Instant::now() < stop_deadline,
+                "stop request did not linearize"
+            );
+            std::thread::yield_now();
+        }
+
+        let released_at = Instant::now();
+        release_tx.send(()).unwrap();
+        assert!(drained_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("actual drain result"));
+        assert!(
+            released_at.elapsed() < Duration::from_millis(250),
+            "without a native call in flight, post-check cancellation must release the tail promptly"
+        );
+        let tail = tail_selected_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("actual priority tail acknowledgement");
+        assert!(matches!(tail, AcousticJob::LocalCadence { end_ms: 8_000 }));
+        assert!(
+            !late_native_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("worker's post-stop native admission result"),
+            "the actual worker must not enter a later boundary native call"
+        );
+        drain_thread.join().unwrap();
+        worker.join().unwrap();
+
+        assert_eq!(
+            serde_json::to_value(buffer.snapshot_segments()).unwrap(),
+            before_rows
+        );
+        assert_eq!(
+            serde_json::to_value(buffer.snapshot_speakers()).unwrap(),
+            before_speakers
+        );
+        assert_eq!(buffer.local_speaker_at(2_000, 6_000), before_timeline);
+        assert!(buffer.drain_pending_negative_examples().is_empty());
+        assert_eq!(
+            status.turns_embedded.load(Ordering::Relaxed),
+            before_embedded
+        );
+        assert_eq!(buffer.boundary_event_attempts_for_test(), 0);
+        assert!(buffer.snapshot_segments()[0].speaker_id.is_none());
+        assert_eq!(buffer.snapshot_segments()[0].id, row.id);
+        assert!(!buffer.begin_soniox_boundary_native_call(epoch.sequence, generation));
+    }
+
+    fn segmented_turn(
+        start: usize,
+        end: usize,
+        local_speaker: u8,
+    ) -> crate::speaker_engine::segmentation::SegmentedTurn {
+        crate::speaker_engine::segmentation::SegmentedTurn {
+            turn: turn(start, end),
+            origin: crate::speaker_engine::segmentation::TurnOrigin {
+                window: 0,
+                local_speaker,
+            },
+        }
     }
 
     fn turn(start: usize, end: usize) -> SpeakerTurn {

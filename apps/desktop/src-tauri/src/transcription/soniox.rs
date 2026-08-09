@@ -50,7 +50,7 @@ use crate::{
     cloud::types::{LiveCredentialRenewal, SonioxEndpointing},
     db::DbHandle,
     ipc::settings::LiveTranscriptUplinkSettings,
-    live_transcript_buffer::{LiveTranscriptBuffer, TurnEvidence, VendorEpoch},
+    live_transcript_buffer::{BoundaryStability, LiveTranscriptBuffer, TurnEvidence, VendorEpoch},
 };
 
 type WsSink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
@@ -498,6 +498,9 @@ async fn stream_once<R: tauri::Runtime>(
     let vendor_epoch = live_buffer
         .as_ref()
         .map(|buffer| buffer.begin_vendor_epoch("soniox"));
+    if let (Some(buffer), Some(epoch)) = (live_buffer.as_ref(), vendor_epoch.as_ref()) {
+        let _ = buffer.activate_soniox_boundary_epoch(epoch);
+    }
 
     // The `<fin>` barrier must start when the finalize control is actually on
     // the wire — NOT when Stop is pressed. Arming it at Stop ran the deadline
@@ -632,6 +635,7 @@ async fn stream_once<R: tauri::Runtime>(
     };
     if let (Some(buffer), Some(epoch)) = (live_buffer.as_ref(), vendor_epoch.as_ref()) {
         buffer.close_epoch_turns(epoch, "soniox_socket_terminal");
+        buffer.retire_soniox_boundary_epoch(epoch);
     }
     result
 }
@@ -1117,6 +1121,9 @@ struct SegmentAccum {
     text: String,
     start_ms: Option<i64>,
     end_ms: Option<i64>,
+    /// Strictly validated normalized end retained only for boundary control.
+    /// Transcript timing keeps its existing defensive normalization behavior.
+    boundary_end_ms: Option<i64>,
     speaker: Option<String>,
     language: Option<String>,
     confidence_sum: f64,
@@ -1206,6 +1213,445 @@ fn report_terminal_state<R: tauri::Runtime>(
     emit_nonblocking(app, "transcription-error", detail);
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SonioxBoundaryObservation {
+    observation_sequence: u64,
+    at_ms: i64,
+    stability: BoundaryStability,
+}
+
+/// Adapter-local label comparison. Raw labels never leave this object; its
+/// only output is a label-free change position for the local acoustic engine.
+#[derive(Default)]
+struct SonioxBoundaryComparison {
+    response_sequence: u64,
+    final_label: Option<String>,
+    pending: Option<PendingSonioxBoundaryTransition>,
+    last_clock_ms: Option<i64>,
+    last_cut_ms: Option<i64>,
+}
+
+struct PendingSonioxBoundaryTransition {
+    old_label: String,
+    new_label: String,
+    at_ms: i64,
+    last_observation_sequence: u64,
+}
+
+#[derive(Clone, Copy)]
+enum SonioxFinalEffect {
+    Seed,
+    Same,
+    Change,
+}
+
+#[derive(Clone, Copy)]
+enum SonioxProvisionalEffect {
+    Same,
+    Start,
+    Confirm,
+}
+
+#[derive(Clone, Copy)]
+struct ValidatedSonioxCandidate<Effect> {
+    effect: Effect,
+    effective_at_ms: Option<i64>,
+}
+
+impl SonioxBoundaryComparison {
+    fn try_begin_response(&mut self) -> Option<u64> {
+        let next = self.response_sequence.checked_add(1)?;
+        self.response_sequence = next;
+        Some(next)
+    }
+
+    #[cfg(test)]
+    fn begin_response(&mut self) -> u64 {
+        self.try_begin_response().unwrap_or(0)
+    }
+
+    fn clock_candidate_is_valid(&self, at_ms: Option<i64>, clock_ms: i64) -> bool {
+        if clock_ms < 0 || self.last_clock_ms.is_some_and(|last| clock_ms < last) {
+            return false;
+        }
+        if let Some(cut_ms) = at_ms {
+            let Some(maximum) = clock_ms.checked_add(250) else {
+                return false;
+            };
+            let minimum = clock_ms.saturating_sub(12_000);
+            if cut_ms <= 0
+                || cut_ms < minimum
+                || cut_ms > maximum
+                || self.last_cut_ms.is_some_and(|last| cut_ms < last)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn commit_clock_candidate(&mut self, at_ms: Option<i64>, clock_ms: i64) {
+        if let Some(cut_ms) = at_ms {
+            self.last_cut_ms = Some(cut_ms);
+        }
+        self.last_clock_ms = Some(clock_ms);
+    }
+
+    fn validate_final_candidate(
+        &self,
+        observation_sequence: u64,
+        label: &str,
+        raw_at_ms: Option<i64>,
+    ) -> Option<ValidatedSonioxCandidate<SonioxFinalEffect>> {
+        if observation_sequence == 0 || observation_sequence > self.response_sequence {
+            return None;
+        }
+        let Some(previous) = self.final_label.as_deref() else {
+            if raw_at_ms.is_some_and(|at_ms| at_ms < 0) {
+                return None;
+            }
+            return Some(ValidatedSonioxCandidate {
+                effect: SonioxFinalEffect::Seed,
+                effective_at_ms: raw_at_ms,
+            });
+        };
+        if previous == label {
+            if raw_at_ms.is_some_and(|at_ms| at_ms < 0) {
+                return None;
+            }
+            return Some(ValidatedSonioxCandidate {
+                effect: SonioxFinalEffect::Same,
+                effective_at_ms: raw_at_ms,
+            });
+        }
+        let effective_at_ms = self
+            .pending
+            .as_ref()
+            .filter(|pending| pending.old_label == previous && pending.new_label == label)
+            .map(|pending| pending.at_ms)
+            .or_else(|| raw_at_ms.filter(|at_ms| *at_ms >= 0))?;
+        Some(ValidatedSonioxCandidate {
+            effect: SonioxFinalEffect::Change,
+            effective_at_ms: Some(effective_at_ms),
+        })
+    }
+
+    fn validate_provisional_candidate(
+        &self,
+        observation_sequence: u64,
+        label: &str,
+        raw_at_ms: Option<i64>,
+    ) -> Option<ValidatedSonioxCandidate<SonioxProvisionalEffect>> {
+        if observation_sequence == 0 || observation_sequence > self.response_sequence {
+            return None;
+        }
+        let previous = self.final_label.as_deref()?;
+        if previous == label {
+            if raw_at_ms.is_some_and(|at_ms| at_ms < 0) {
+                return None;
+            }
+            return Some(ValidatedSonioxCandidate {
+                effect: SonioxProvisionalEffect::Same,
+                effective_at_ms: raw_at_ms,
+            });
+        }
+        if let Some(pending) = self
+            .pending
+            .as_ref()
+            .filter(|pending| pending.old_label == previous && pending.new_label == label)
+        {
+            return (observation_sequence > pending.last_observation_sequence).then_some(
+                ValidatedSonioxCandidate {
+                    effect: SonioxProvisionalEffect::Confirm,
+                    effective_at_ms: Some(pending.at_ms),
+                },
+            );
+        }
+        Some(ValidatedSonioxCandidate {
+            effect: SonioxProvisionalEffect::Start,
+            effective_at_ms: Some(raw_at_ms.filter(|at_ms| *at_ms >= 0)?),
+        })
+    }
+
+    fn apply_final_candidate(
+        &mut self,
+        candidate: ValidatedSonioxCandidate<SonioxFinalEffect>,
+        observation_sequence: u64,
+        label: &str,
+    ) -> Vec<SonioxBoundaryObservation> {
+        match candidate.effect {
+            SonioxFinalEffect::Seed => {
+                self.final_label = Some(label.to_string());
+                self.pending = None;
+                Vec::new()
+            }
+            SonioxFinalEffect::Same => {
+                self.pending = None;
+                Vec::new()
+            }
+            SonioxFinalEffect::Change => {
+                self.final_label = Some(label.to_string());
+                self.pending = None;
+                vec![SonioxBoundaryObservation {
+                    observation_sequence,
+                    at_ms: candidate.effective_at_ms.unwrap_or_default(),
+                    stability: BoundaryStability::Final,
+                }]
+            }
+        }
+    }
+
+    fn apply_provisional_candidate(
+        &mut self,
+        candidate: ValidatedSonioxCandidate<SonioxProvisionalEffect>,
+        observation_sequence: u64,
+        label: &str,
+    ) -> Vec<SonioxBoundaryObservation> {
+        match candidate.effect {
+            SonioxProvisionalEffect::Same => {
+                self.pending = None;
+                Vec::new()
+            }
+            SonioxProvisionalEffect::Confirm => {
+                let at_ms = candidate.effective_at_ms.unwrap_or_default();
+                let previous = self.final_label.clone().unwrap_or_default();
+                self.pending = Some(PendingSonioxBoundaryTransition {
+                    old_label: previous,
+                    new_label: label.to_string(),
+                    at_ms,
+                    last_observation_sequence: observation_sequence,
+                });
+                vec![SonioxBoundaryObservation {
+                    observation_sequence,
+                    at_ms,
+                    stability: BoundaryStability::Provisional,
+                }]
+            }
+            SonioxProvisionalEffect::Start => {
+                let previous = self.final_label.clone().unwrap_or_default();
+                let at_ms = candidate.effective_at_ms.unwrap_or_default();
+                self.pending = Some(PendingSonioxBoundaryTransition {
+                    old_label: previous,
+                    new_label: label.to_string(),
+                    at_ms,
+                    last_observation_sequence: observation_sequence,
+                });
+                vec![SonioxBoundaryObservation {
+                    observation_sequence,
+                    at_ms,
+                    stability: BoundaryStability::Provisional,
+                }]
+            }
+        }
+    }
+
+    fn observe_final_at_clock(
+        &mut self,
+        observation_sequence: u64,
+        label: Option<&str>,
+        at_ms: Option<i64>,
+        clock_ms: i64,
+    ) -> Vec<SonioxBoundaryObservation> {
+        let Some(label) = Self::valid_label(label) else {
+            return Vec::new();
+        };
+        let Some(candidate) = self.validate_final_candidate(observation_sequence, label, at_ms)
+        else {
+            return Vec::new();
+        };
+        if !self.clock_candidate_is_valid(candidate.effective_at_ms, clock_ms) {
+            return Vec::new();
+        }
+        self.commit_clock_candidate(candidate.effective_at_ms, clock_ms);
+        self.apply_final_candidate(candidate, observation_sequence, label)
+    }
+
+    fn observe_provisional_at_clock(
+        &mut self,
+        observation_sequence: u64,
+        label: Option<&str>,
+        at_ms: Option<i64>,
+        clock_ms: i64,
+    ) -> Vec<SonioxBoundaryObservation> {
+        let Some(label) = Self::valid_label(label) else {
+            return Vec::new();
+        };
+        let Some(candidate) =
+            self.validate_provisional_candidate(observation_sequence, label, at_ms)
+        else {
+            return Vec::new();
+        };
+        if !self.clock_candidate_is_valid(candidate.effective_at_ms, clock_ms) {
+            return Vec::new();
+        }
+        self.commit_clock_candidate(candidate.effective_at_ms, clock_ms);
+        self.apply_provisional_candidate(candidate, observation_sequence, label)
+    }
+
+    #[cfg(test)]
+    fn exhaust_response_sequence_for_test(&mut self) {
+        self.response_sequence = u64::MAX;
+    }
+
+    fn valid_label(label: Option<&str>) -> Option<&str> {
+        let label = label?.trim();
+        (!label.is_empty() && label.len() <= 64 && label.is_ascii()).then_some(label)
+    }
+
+    fn observe_final(
+        &mut self,
+        observation_sequence: u64,
+        label: Option<&str>,
+        at_ms: Option<i64>,
+    ) -> Vec<SonioxBoundaryObservation> {
+        let Some(label) = Self::valid_label(label) else {
+            return Vec::new();
+        };
+        let Some(candidate) = self.validate_final_candidate(observation_sequence, label, at_ms)
+        else {
+            return Vec::new();
+        };
+        self.apply_final_candidate(candidate, observation_sequence, label)
+    }
+
+    fn observe_provisional(
+        &mut self,
+        observation_sequence: u64,
+        label: Option<&str>,
+        at_ms: Option<i64>,
+    ) -> Vec<SonioxBoundaryObservation> {
+        let Some(label) = Self::valid_label(label) else {
+            return Vec::new();
+        };
+        let Some(candidate) =
+            self.validate_provisional_candidate(observation_sequence, label, at_ms)
+        else {
+            return Vec::new();
+        };
+        self.apply_provisional_candidate(candidate, observation_sequence, label)
+    }
+
+    #[cfg(test)]
+    fn observe_control(&mut self, _control: &str) -> Vec<SonioxBoundaryObservation> {
+        Vec::new()
+    }
+}
+
+/// Compare one parsed Soniox response in the same causal order as the relay:
+/// all finalized transitions first, then only the newest provisional run.
+/// Historical provisional runs are caption material, not durable boundary
+/// candidates, because a later run in the same revision supersedes them.
+fn observe_direct_response_boundaries_with_clock(
+    comparison: &mut SonioxBoundaryComparison,
+    observation_sequence: u64,
+    tokens: &[Value],
+    initial_final_end_ms: Option<i64>,
+    clock_ms: Option<i64>,
+    mut normalize_time: impl FnMut(i64) -> Option<i64>,
+) -> Vec<SonioxBoundaryObservation> {
+    let mut observations = Vec::new();
+    let mut finalized_end_ms = initial_final_end_ms;
+
+    for token in tokens {
+        if !token
+            .get("is_final")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let text = token.get("text").and_then(Value::as_str).unwrap_or("");
+        if text == ENDPOINT_TOKEN || text == FINALIZE_TOKEN {
+            finalized_end_ms = None;
+            continue;
+        }
+        let speaker = token
+            .get("speaker")
+            .map(|speaker| match speaker {
+                Value::String(speaker) => speaker.clone(),
+                other => other.to_string(),
+            })
+            .filter(|speaker| !speaker.is_empty() && speaker != "null");
+        let boundary_at_ms = finalized_end_ms.or_else(|| {
+            token
+                .get("start_ms")
+                .and_then(Value::as_i64)
+                .and_then(&mut normalize_time)
+        });
+        observations.extend(if let Some(clock_ms) = clock_ms {
+            comparison.observe_final_at_clock(
+                observation_sequence,
+                speaker.as_deref(),
+                boundary_at_ms,
+                clock_ms,
+            )
+        } else {
+            comparison.observe_final(observation_sequence, speaker.as_deref(), boundary_at_ms)
+        });
+        if let Some(end_ms) = token
+            .get("end_ms")
+            .and_then(Value::as_i64)
+            .and_then(&mut normalize_time)
+        {
+            finalized_end_ms = Some(end_ms);
+        }
+    }
+
+    if let Some(latest) = provisional_speaker_spans(tokens).last() {
+        observations.extend(if let Some(clock_ms) = clock_ms {
+            comparison.observe_provisional_at_clock(
+                observation_sequence,
+                latest.speaker.as_deref(),
+                finalized_end_ms,
+                clock_ms,
+            )
+        } else {
+            comparison.observe_provisional(
+                observation_sequence,
+                latest.speaker.as_deref(),
+                finalized_end_ms,
+            )
+        });
+    }
+    observations
+}
+
+#[cfg(test)]
+fn observe_direct_response_boundaries(
+    comparison: &mut SonioxBoundaryComparison,
+    observation_sequence: u64,
+    tokens: &[Value],
+    initial_final_end_ms: Option<i64>,
+    normalize_time: impl FnMut(i64) -> Option<i64>,
+) -> Vec<SonioxBoundaryObservation> {
+    observe_direct_response_boundaries_with_clock(
+        comparison,
+        observation_sequence,
+        tokens,
+        initial_final_end_ms,
+        None,
+        normalize_time,
+    )
+}
+
+fn submit_boundary_observations(
+    live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
+    vendor_epoch: Option<&VendorEpoch>,
+    observations: Vec<SonioxBoundaryObservation>,
+) {
+    let (Some(buffer), Some(epoch)) = (live_buffer, vendor_epoch) else {
+        return;
+    };
+    for observation in observations {
+        let _ = buffer.observe_soniox_boundary(
+            epoch,
+            observation.observation_sequence,
+            observation.at_ms,
+            observation.stability,
+        );
+    }
+}
+
 async fn receive_loop<R: tauri::Runtime>(
     mut ws_rx: WsSource,
     app: tauri::AppHandle<R>,
@@ -1217,6 +1663,7 @@ async fn receive_loop<R: tauri::Runtime>(
     let mut seg = SegmentAccum::default();
     let mut active_provider_token: Option<String> = None;
     let mut drain_deadline = None;
+    let mut boundary_comparison = SonioxBoundaryComparison::default();
 
     loop {
         let msg = if let Some(deadline) = drain_deadline {
@@ -1324,6 +1771,12 @@ async fn receive_loop<R: tauri::Runtime>(
                 continue;
             }
         };
+        let observation_sequence = boundary_comparison.try_begin_response();
+        if observation_sequence.is_none() {
+            if let (Some(buffer), Some(epoch)) = (live_buffer.as_ref(), vendor_epoch.as_ref()) {
+                buffer.retire_soniox_boundary_epoch(epoch);
+            }
+        }
 
         if let Some(buffer) = live_buffer.as_ref() {
             let mut final_audio_ms = v
@@ -1382,6 +1835,30 @@ async fn receive_loop<R: tauri::Runtime>(
         }
 
         let tokens = v.get("tokens").and_then(|t| t.as_array());
+        let boundary_clock_ms = live_buffer
+            .as_ref()
+            .and_then(|buffer| buffer.turn_tap_stream_end_for_boundary_planner());
+        if let (Some(tokens), Some(observation_sequence), Some(clock_ms)) =
+            (tokens, observation_sequence, boundary_clock_ms)
+        {
+            let observations = observe_direct_response_boundaries_with_clock(
+                &mut boundary_comparison,
+                observation_sequence,
+                tokens,
+                seg.boundary_end_ms,
+                Some(clock_ms),
+                |time| {
+                    if time < 0 {
+                        return None;
+                    }
+                    Some(match (live_buffer.as_ref(), vendor_epoch.as_ref()) {
+                        (Some(buffer), Some(epoch)) => buffer.normalize_provider_ms(epoch, time),
+                        _ => time,
+                    })
+                },
+            );
+            submit_boundary_observations(live_buffer.as_ref(), vendor_epoch.as_ref(), observations);
+        }
         // Provisional (non-final) text for the live partial caption, cut into
         // one run per speaker.
         let mut provisional_spans = match tokens {
@@ -1392,9 +1869,11 @@ async fn receive_loop<R: tauri::Runtime>(
             for span in &mut provisional_spans {
                 span.start_ms = span
                     .start_ms
+                    .filter(|time| *time >= 0)
                     .map(|time| buffer.normalize_provider_ms(epoch, time));
                 span.end_ms = span
                     .end_ms
+                    .filter(|time| *time >= 0)
                     .map(|time| buffer.normalize_provider_ms(epoch, time));
             }
         }
@@ -1493,6 +1972,14 @@ async fn receive_loop<R: tauri::Runtime>(
                         seg.end_ms = Some(match (live_buffer.as_ref(), vendor_epoch.as_ref()) {
                             (Some(buffer), Some(epoch)) => buffer.normalize_provider_ms(epoch, end),
                             _ => end,
+                        });
+                        seg.boundary_end_ms = (end >= 0).then(|| {
+                            match (live_buffer.as_ref(), vendor_epoch.as_ref()) {
+                                (Some(buffer), Some(epoch)) => {
+                                    buffer.normalize_provider_ms(epoch, end)
+                                }
+                                _ => end,
+                            }
                         });
                     }
                     if speaker.is_some() {
@@ -2948,6 +3435,656 @@ mod tests {
                 .score,
             None
         );
+    }
+
+    /// Adapter comparison tests stay pure: only label-free positions may leave
+    /// the direct Soniox response-local state machine.
+    #[test]
+    fn speaker_boundary_direct_change_captures_old_normalized_end_before_flush() {
+        let mut comparison = SonioxBoundaryComparison::default();
+        let first_response = comparison.begin_response();
+        assert!(comparison
+            .observe_final(first_response, Some("1"), Some(1_200))
+            .is_empty());
+
+        let changed_response = comparison.begin_response();
+        let observed = comparison.observe_final(changed_response, Some("2"), Some(4_800));
+        assert_eq!(
+            observed,
+            vec![SonioxBoundaryObservation {
+                observation_sequence: changed_response,
+                at_ms: 4_800,
+                stability: BoundaryStability::Final,
+            }]
+        );
+    }
+
+    #[test]
+    fn speaker_boundary_direct_provisional_before_seed_and_future_no_clock_do_not_poison() {
+        let mut comparison = SonioxBoundaryComparison::default();
+        let provisional = comparison.begin_response();
+        assert!(comparison
+            .observe_provisional_at_clock(provisional, Some("B"), Some(5_000), 9_000)
+            .is_empty());
+        assert!(comparison
+            .observe_final(99, Some("B"), Some(5_000))
+            .is_empty());
+        assert!(comparison
+            .observe_provisional(99, Some("B"), Some(5_000))
+            .is_empty());
+
+        let seed = comparison.begin_response();
+        assert!(comparison
+            .observe_final_at_clock(seed, Some("A"), Some(4_500), 8_500)
+            .is_empty());
+        let valid = comparison.begin_response();
+        assert_eq!(
+            comparison.observe_final_at_clock(valid, Some("B"), Some(4_700), 8_700),
+            vec![SonioxBoundaryObservation {
+                observation_sequence: valid,
+                at_ms: 4_700,
+                stability: BoundaryStability::Final,
+            }]
+        );
+    }
+
+    #[test]
+    fn speaker_boundary_direct_malformed_labels_and_invalid_sequence_do_not_poison_frontiers() {
+        for invalid_label in ["", "é", &"x".repeat(65)] {
+            let mut final_comparison = SonioxBoundaryComparison::default();
+            let seed = final_comparison.begin_response();
+            assert!(final_comparison
+                .observe_final_at_clock(seed, Some("A"), Some(4_000), 8_000)
+                .is_empty());
+            let malformed = final_comparison.begin_response();
+            assert!(final_comparison
+                .observe_final_at_clock(malformed, Some(invalid_label), Some(5_000), 9_000)
+                .is_empty());
+            let valid = final_comparison.begin_response();
+            assert_eq!(
+                final_comparison.observe_final_at_clock(valid, Some("B"), Some(4_500), 8_500),
+                vec![SonioxBoundaryObservation {
+                    observation_sequence: valid,
+                    at_ms: 4_500,
+                    stability: BoundaryStability::Final,
+                }]
+            );
+
+            let mut provisional_comparison = SonioxBoundaryComparison::default();
+            let seed = provisional_comparison.begin_response();
+            provisional_comparison.observe_final_at_clock(seed, Some("A"), Some(4_000), 8_000);
+            let malformed = provisional_comparison.begin_response();
+            assert!(provisional_comparison
+                .observe_provisional_at_clock(malformed, Some(invalid_label), Some(5_000), 9_000,)
+                .is_empty());
+            let valid = provisional_comparison.begin_response();
+            assert_eq!(
+                provisional_comparison.observe_provisional_at_clock(
+                    valid,
+                    Some("B"),
+                    Some(4_500),
+                    8_500,
+                ),
+                vec![SonioxBoundaryObservation {
+                    observation_sequence: valid,
+                    at_ms: 4_500,
+                    stability: BoundaryStability::Provisional,
+                }]
+            );
+        }
+
+        let mut invalid_sequence = SonioxBoundaryComparison::default();
+        let seed = invalid_sequence.begin_response();
+        invalid_sequence.observe_final_at_clock(seed, Some("A"), Some(4_000), 8_000);
+        assert!(invalid_sequence
+            .observe_final_at_clock(0, Some("B"), Some(5_000), 9_000)
+            .is_empty());
+        let valid = invalid_sequence.begin_response();
+        assert_eq!(
+            invalid_sequence.observe_final_at_clock(valid, Some("B"), Some(4_500), 8_500),
+            vec![SonioxBoundaryObservation {
+                observation_sequence: valid,
+                at_ms: 4_500,
+                stability: BoundaryStability::Final,
+            }]
+        );
+    }
+
+    #[test]
+    fn speaker_boundary_direct_invalid_sequence_does_not_poison_final_frontier() {
+        let mut comparison = SonioxBoundaryComparison::default();
+        let seed = comparison.begin_response();
+        comparison.observe_final_at_clock(seed, Some("A"), Some(4_000), 8_000);
+        assert!(comparison
+            .observe_final_at_clock(0, Some("B"), Some(5_000), 9_000)
+            .is_empty());
+        let valid = comparison.begin_response();
+        assert_eq!(
+            comparison.observe_final_at_clock(valid, Some("B"), Some(4_500), 8_500),
+            vec![SonioxBoundaryObservation {
+                observation_sequence: valid,
+                at_ms: 4_500,
+                stability: BoundaryStability::Final,
+            }]
+        );
+    }
+
+    #[test]
+    fn speaker_boundary_direct_future_sequence_and_missing_cut_do_not_poison_frontiers() {
+        for stability in [BoundaryStability::Final, BoundaryStability::Provisional] {
+            let mut future = SonioxBoundaryComparison::default();
+            let seed = future.begin_response();
+            future.observe_final_at_clock(seed, Some("A"), Some(4_000), 8_000);
+            let poisoned = match stability {
+                BoundaryStability::Final => {
+                    future.observe_final_at_clock(99, Some("B"), Some(5_000), 9_000)
+                }
+                BoundaryStability::Provisional => {
+                    future.observe_provisional_at_clock(99, Some("B"), Some(5_000), 9_000)
+                }
+            };
+            assert!(poisoned.is_empty());
+            let current = future.begin_response();
+            let observed = match stability {
+                BoundaryStability::Final => {
+                    future.observe_final_at_clock(current, Some("B"), Some(4_500), 8_500)
+                }
+                BoundaryStability::Provisional => {
+                    future.observe_provisional_at_clock(current, Some("B"), Some(4_500), 8_500)
+                }
+            };
+            assert_eq!(
+                observed,
+                vec![SonioxBoundaryObservation {
+                    observation_sequence: current,
+                    at_ms: 4_500,
+                    stability,
+                }]
+            );
+
+            let mut missing_cut = SonioxBoundaryComparison::default();
+            let seed = missing_cut.begin_response();
+            missing_cut.observe_final_at_clock(seed, Some("A"), Some(4_000), 8_000);
+            let invalid = missing_cut.begin_response();
+            let poisoned = match stability {
+                BoundaryStability::Final => {
+                    missing_cut.observe_final_at_clock(invalid, Some("B"), None, 9_000)
+                }
+                BoundaryStability::Provisional => {
+                    missing_cut.observe_provisional_at_clock(invalid, Some("B"), None, 9_000)
+                }
+            };
+            assert!(poisoned.is_empty());
+            let valid = missing_cut.begin_response();
+            let observed = match stability {
+                BoundaryStability::Final => {
+                    missing_cut.observe_final_at_clock(valid, Some("B"), Some(4_500), 8_500)
+                }
+                BoundaryStability::Provisional => {
+                    missing_cut.observe_provisional_at_clock(valid, Some("B"), Some(4_500), 8_500)
+                }
+            };
+            assert_eq!(
+                observed,
+                vec![SonioxBoundaryObservation {
+                    observation_sequence: valid,
+                    at_ms: 4_500,
+                    stability,
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn speaker_boundary_direct_stale_pending_effective_cut_precedes_new_raw_cut_validation() {
+        for final_raw_cut in [None, Some(19_900)] {
+            let mut comparison = SonioxBoundaryComparison::default();
+            let seed = comparison.begin_response();
+            comparison.observe_final_at_clock(seed, Some("A"), Some(1_000), 1_000);
+            let pending = comparison.begin_response();
+            assert_eq!(
+                comparison.observe_provisional_at_clock(pending, Some("B"), Some(1_100), 1_100,),
+                vec![SonioxBoundaryObservation {
+                    observation_sequence: pending,
+                    at_ms: 1_100,
+                    stability: BoundaryStability::Provisional,
+                }]
+            );
+
+            let stale = comparison.begin_response();
+            assert!(comparison
+                .observe_final_at_clock(stale, Some("B"), final_raw_cut, 20_000)
+                .is_empty());
+
+            let clear = comparison.begin_response();
+            assert!(comparison
+                .observe_provisional_at_clock(clear, Some("A"), None, 12_000)
+                .is_empty());
+            let valid = comparison.begin_response();
+            assert_eq!(
+                comparison.observe_final_at_clock(valid, Some("B"), Some(12_000), 12_000),
+                vec![SonioxBoundaryObservation {
+                    observation_sequence: valid,
+                    at_ms: 12_000,
+                    stability: BoundaryStability::Final,
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn speaker_boundary_direct_pending_precedes_invalid_raw_and_negative_seed_is_atomic() {
+        let mut comparison = SonioxBoundaryComparison::default();
+        let seed = comparison.begin_response();
+        comparison.observe_final_at_clock(seed, Some("A"), Some(1_000), 1_000);
+        let pending = comparison.begin_response();
+        assert_eq!(
+            comparison.observe_provisional_at_clock(pending, Some("B"), Some(1_100), 1_100),
+            vec![SonioxBoundaryObservation {
+                observation_sequence: pending,
+                at_ms: 1_100,
+                stability: BoundaryStability::Provisional,
+            }]
+        );
+        let confirmed = comparison.begin_response();
+        assert_eq!(
+            comparison.observe_final_at_clock(confirmed, Some("B"), Some(-1), 1_200),
+            vec![SonioxBoundaryObservation {
+                observation_sequence: confirmed,
+                at_ms: 1_100,
+                stability: BoundaryStability::Final,
+            }]
+        );
+
+        let mut direct = SonioxBoundaryComparison::default();
+        let invalid = direct.begin_response();
+        assert!(direct
+            .observe_final(invalid, Some("A"), Some(-1))
+            .is_empty());
+        let valid_seed = direct.begin_response();
+        assert!(direct
+            .observe_final(valid_seed, Some("B"), Some(1_000))
+            .is_empty());
+        let valid_change = direct.begin_response();
+        assert_eq!(
+            direct.observe_final(valid_change, Some("C"), Some(1_200)),
+            vec![SonioxBoundaryObservation {
+                observation_sequence: valid_change,
+                at_ms: 1_200,
+                stability: BoundaryStability::Final,
+            }]
+        );
+    }
+
+    #[test]
+    fn speaker_boundary_direct_malformed_label_does_not_poison_provisional_frontier() {
+        let mut comparison = SonioxBoundaryComparison::default();
+        let seed = comparison.begin_response();
+        comparison.observe_final_at_clock(seed, Some("A"), Some(4_000), 8_000);
+        let malformed = comparison.begin_response();
+        assert!(comparison
+            .observe_provisional_at_clock(malformed, Some("é"), Some(5_000), 9_000)
+            .is_empty());
+        let valid = comparison.begin_response();
+        assert_eq!(
+            comparison.observe_provisional_at_clock(valid, Some("B"), Some(4_500), 8_500),
+            vec![SonioxBoundaryObservation {
+                observation_sequence: valid,
+                at_ms: 4_500,
+                stability: BoundaryStability::Provisional,
+            }]
+        );
+    }
+
+    #[test]
+    fn speaker_boundary_direct_two_sided_time_poison_does_not_advance_comparison_state() {
+        let mut comparison = SonioxBoundaryComparison::default();
+        let seed = comparison.try_begin_response().expect("seed response");
+        assert!(comparison
+            .observe_final_at_clock(seed, Some("A"), Some(4_000), 4_000)
+            .is_empty());
+        for cut in [i64::MAX, 4_251, -8_001] {
+            let sequence = comparison.try_begin_response().expect("poison response");
+            assert!(comparison
+                .observe_final_at_clock(sequence, Some("B"), Some(cut), 4_000)
+                .is_empty());
+        }
+        let valid = comparison.try_begin_response().expect("valid response");
+        assert_eq!(
+            comparison.observe_final_at_clock(valid, Some("B"), Some(4_100), 4_100),
+            vec![SonioxBoundaryObservation {
+                observation_sequence: valid,
+                at_ms: 4_100,
+                stability: BoundaryStability::Final,
+            }]
+        );
+    }
+
+    #[test]
+    fn speaker_boundary_direct_sequence_and_route_frontiers_refuse_overflow_or_regression() {
+        let mut comparison = SonioxBoundaryComparison::default();
+        let first = comparison.try_begin_response().expect("first response");
+        comparison.observe_final_at_clock(first, Some("A"), Some(8_000), 8_000);
+        let regressing = comparison.try_begin_response().expect("clock regression");
+        assert!(comparison
+            .observe_provisional_at_clock(regressing, Some("B"), Some(8_100), 7_999,)
+            .is_empty());
+        comparison.exhaust_response_sequence_for_test();
+        assert_eq!(comparison.try_begin_response(), None);
+    }
+
+    #[test]
+    fn speaker_boundary_direct_endpoint_finalize_and_duration_flush_emit_no_boundary() {
+        let mut comparison = SonioxBoundaryComparison::default();
+        let response = comparison.begin_response();
+        comparison.observe_final(response, Some("1"), Some(1_000));
+        for control in [ENDPOINT_TOKEN, FINALIZE_TOKEN, "duration_cap"] {
+            assert!(comparison.observe_control(control).is_empty());
+        }
+    }
+
+    #[test]
+    fn speaker_boundary_direct_provisional_confirmation_keeps_original_cut_and_drops_return() {
+        let mut comparison = SonioxBoundaryComparison::default();
+        let first = comparison.begin_response();
+        comparison.observe_final(first, Some("1"), Some(800));
+        let provisional = comparison.begin_response();
+        assert_eq!(
+            comparison.observe_provisional(provisional, Some("2"), Some(900))[0].at_ms,
+            900
+        );
+        let confirmed = comparison.begin_response();
+        assert_eq!(
+            comparison.observe_final(confirmed, Some("2"), Some(1_300))[0].at_ms,
+            900
+        );
+
+        let provisional_return = comparison.begin_response();
+        comparison.observe_provisional(provisional_return, Some("1"), Some(1_500));
+        let returned = comparison.begin_response();
+        assert!(comparison
+            .observe_final(returned, Some("2"), Some(1_600))
+            .is_empty());
+        let later_change = comparison.begin_response();
+        assert_eq!(
+            comparison.observe_final(later_change, Some("1"), Some(1_700))[0].at_ms,
+            1_700,
+            "a return to the finalized speaker must clear the stale provisional cut"
+        );
+    }
+
+    #[test]
+    fn speaker_boundary_direct_response_sequence_increments_once_per_parsed_upstream_message() {
+        let mut comparison = SonioxBoundaryComparison::default();
+        let response = comparison.begin_response();
+        comparison.observe_final(response, Some("1"), Some(1_000));
+        let batched_response = comparison.begin_response();
+        let mut observations = comparison.observe_final(batched_response, Some("2"), Some(4_000));
+        observations.extend(comparison.observe_final(batched_response, Some("3"), Some(8_000)));
+        assert_eq!(observations.len(), 2);
+        assert!(observations
+            .iter()
+            .all(|observation| observation.observation_sequence == batched_response));
+        assert_eq!(comparison.begin_response(), batched_response + 1);
+    }
+
+    #[test]
+    fn speaker_boundary_direct_final_precedes_same_response_provisional_and_matches_relay_plan() {
+        let mut comparison = SonioxBoundaryComparison::default();
+        let seed = comparison.begin_response();
+        comparison.observe_final(seed, Some("A"), Some(4_000));
+        let response = comparison.begin_response();
+        let tokens = vec![
+            json!({"text":"confirmed B ","is_final":true,"speaker":"B","start_ms":4_000,"end_ms":5_000}),
+            json!({"text":"continues", "is_final":false,"speaker":"B","start_ms":5_000,"end_ms":5_800}),
+        ];
+        let observations = observe_direct_response_boundaries(
+            &mut comparison,
+            response,
+            &tokens,
+            Some(4_000),
+            |time| (time >= 0).then_some(time),
+        );
+        assert_eq!(
+            observations,
+            vec![SonioxBoundaryObservation {
+                observation_sequence: response,
+                at_ms: 4_000,
+                stability: BoundaryStability::Final,
+            }],
+            "the finalized transition must establish B before its provisional continuation"
+        );
+
+        let build = |meeting: &str| {
+            let buffer = Arc::new(LiveTranscriptBuffer::new(meeting.into()));
+            buffer.set_local_first(true);
+            let tap = Arc::new(crate::speaker_engine::turn_audio::TurnAudioTap::new(
+                1_000, 30,
+            ));
+            buffer.attach_turn_tap(Arc::clone(&tap));
+            let (sender, jobs) = crate::speaker_engine::embedding_worker::test_job_channel();
+            buffer.attach_embedding_pipeline(sender);
+            let epoch = buffer.begin_vendor_epoch("soniox");
+            buffer.activate_soniox_boundary_epoch(&epoch);
+            tap.push(&vec![0; 10_000]);
+            (buffer, epoch, jobs)
+        };
+        let (direct, direct_epoch, direct_jobs) = build("m-direct-causal-plan");
+        for observation in observations {
+            assert!(direct.observe_soniox_boundary(
+                &direct_epoch,
+                observation.observation_sequence,
+                observation.at_ms,
+                observation.stability,
+            ));
+        }
+        let (relay, relay_epoch, relay_jobs) = build("m-relay-causal-plan");
+        crate::transcription::relay::handle_speaker_boundary(
+            Some(&relay),
+            Some(&relay_epoch),
+            &json!({
+                "t":"speaker_boundary",
+                "boundaryReason":"speaker_change",
+                "boundaryStability":"final",
+                "observationSequence":response,
+                "atMs":4_000,
+            }),
+        );
+        assert_eq!(
+            direct_jobs.drain_boundaries(),
+            relay_jobs.drain_boundaries()
+        );
+        assert_eq!(direct_jobs.drain_boundaries().len(), 0);
+    }
+
+    #[test]
+    fn speaker_boundary_endpoint_reset_final_change_matches_relay_safe_start_plan() {
+        let mut comparison = SonioxBoundaryComparison::default();
+        let seed = comparison.begin_response();
+        comparison.observe_final(seed, Some("A"), Some(4_000));
+        let response = comparison.begin_response();
+        let tokens = vec![
+            json!({"text":ENDPOINT_TOKEN,"is_final":true}),
+            json!({"text":"B begins ","is_final":true,"speaker":"B","start_ms":5_000,"end_ms":5_600}),
+            json!({"text":"continues", "is_final":false,"speaker":"B","start_ms":5_600,"end_ms":6_000}),
+        ];
+        let observations = observe_direct_response_boundaries(
+            &mut comparison,
+            response,
+            &tokens,
+            Some(4_000),
+            |time| (time >= 0).then_some(time),
+        );
+        assert_eq!(
+            observations,
+            vec![SonioxBoundaryObservation {
+                observation_sequence: response,
+                at_ms: 5_000,
+                stability: BoundaryStability::Final,
+            }]
+        );
+
+        let build = |meeting: &str| {
+            let buffer = Arc::new(LiveTranscriptBuffer::new(meeting.into()));
+            buffer.set_local_first(true);
+            let tap = Arc::new(crate::speaker_engine::turn_audio::TurnAudioTap::new(
+                1_000, 30,
+            ));
+            buffer.attach_turn_tap(Arc::clone(&tap));
+            let (sender, jobs) = crate::speaker_engine::embedding_worker::test_job_channel();
+            buffer.attach_embedding_pipeline(sender);
+            let epoch = buffer.begin_vendor_epoch("soniox");
+            buffer.activate_soniox_boundary_epoch(&epoch);
+            tap.push(&vec![0; 10_000]);
+            (buffer, epoch, jobs)
+        };
+        let (direct, direct_epoch, direct_jobs) = build("m-direct-endpoint-reset");
+        assert!(direct.observe_soniox_boundary(
+            &direct_epoch,
+            response,
+            5_000,
+            BoundaryStability::Final,
+        ));
+        let (relay, relay_epoch, relay_jobs) = build("m-relay-endpoint-reset");
+        crate::transcription::relay::handle_speaker_boundary(
+            Some(&relay),
+            Some(&relay_epoch),
+            &json!({
+                "t":"speaker_boundary",
+                "boundaryReason":"speaker_change",
+                "boundaryStability":"final",
+                "observationSequence":response,
+                "atMs":5_000,
+            }),
+        );
+        assert_eq!(
+            direct_jobs.drain_boundaries(),
+            relay_jobs.drain_boundaries()
+        );
+
+        let mut invalid = SonioxBoundaryComparison::default();
+        let seed = invalid.begin_response();
+        invalid.observe_final(seed, Some("A"), Some(4_000));
+        let missing = invalid.begin_response();
+        assert!(invalid.observe_final(missing, Some("B"), None).is_empty());
+        let valid = invalid.begin_response();
+        let recovered = invalid.observe_final(valid, Some("B"), Some(5_000));
+        assert_eq!(
+            recovered.len(),
+            1,
+            "an unsafe missing cut must not poison A→B state"
+        );
+        assert_eq!(recovered[0].at_ms, 5_000);
+    }
+
+    #[test]
+    fn speaker_boundary_direct_uses_only_latest_provisional_run_after_finals() {
+        let mut comparison = SonioxBoundaryComparison::default();
+        let seed = comparison.begin_response();
+        comparison.observe_final(seed, Some("A"), Some(4_000));
+        let response = comparison.begin_response();
+        let tokens = vec![
+            json!({"text":"historical A ","is_final":false,"speaker":"A","start_ms":4_000,"end_ms":4_400}),
+            json!({"text":"current B", "is_final":false,"speaker":"B","start_ms":4_400,"end_ms":5_000}),
+        ];
+        assert_eq!(
+            observe_direct_response_boundaries(
+                &mut comparison,
+                response,
+                &tokens,
+                Some(4_000),
+                |time| (time >= 0).then_some(time),
+            ),
+            vec![SonioxBoundaryObservation {
+                observation_sequence: response,
+                at_ms: 4_000,
+                stability: BoundaryStability::Provisional,
+            }],
+        );
+    }
+
+    #[test]
+    fn speaker_boundary_direct_and_relay_repeated_provisional_without_new_end_have_same_plan() {
+        let mut comparison = SonioxBoundaryComparison::default();
+        let seed = comparison.begin_response();
+        comparison.observe_final(seed, Some("A"), Some(4_000));
+        let provisional_tokens = vec![json!({"text":"brief B", "is_final":false,"speaker":"B"})];
+        let first = comparison.begin_response();
+        let first_observation = observe_direct_response_boundaries(
+            &mut comparison,
+            first,
+            &provisional_tokens,
+            Some(4_000),
+            |time| (time >= 0).then_some(time),
+        );
+        let repeated = comparison.begin_response();
+        let repeated_observation = observe_direct_response_boundaries(
+            &mut comparison,
+            repeated,
+            &provisional_tokens,
+            None,
+            |time| (time >= 0).then_some(time),
+        );
+        assert_eq!(first_observation[0].at_ms, 4_000);
+        assert_eq!(repeated_observation[0].at_ms, 4_000);
+
+        let build = |meeting: &str| {
+            let buffer = Arc::new(LiveTranscriptBuffer::new(meeting.into()));
+            buffer.set_local_first(true);
+            let tap = Arc::new(crate::speaker_engine::turn_audio::TurnAudioTap::new(
+                1_000, 30,
+            ));
+            buffer.attach_turn_tap(Arc::clone(&tap));
+            let (sender, jobs) = crate::speaker_engine::embedding_worker::test_job_channel();
+            buffer.attach_embedding_pipeline(sender);
+            let epoch = buffer.begin_vendor_epoch("soniox");
+            buffer.activate_soniox_boundary_epoch(&epoch);
+            tap.push(&vec![0; 10_000]);
+            (buffer, epoch, jobs)
+        };
+        let (direct, direct_epoch, direct_jobs) = build("m-direct-repeat-plan");
+        for observation in first_observation.into_iter().chain(repeated_observation) {
+            assert!(direct.observe_soniox_boundary(
+                &direct_epoch,
+                observation.observation_sequence,
+                observation.at_ms,
+                observation.stability,
+            ));
+        }
+
+        let (relay, relay_epoch, relay_jobs) = build("m-relay-repeat-plan");
+        for observation_sequence in [first, repeated] {
+            crate::transcription::relay::handle_speaker_boundary(
+                Some(&relay),
+                Some(&relay_epoch),
+                &json!({
+                    "t":"speaker_boundary",
+                    "boundaryReason":"speaker_change",
+                    "boundaryStability":"provisional",
+                    "observationSequence":observation_sequence,
+                    "atMs":4_000,
+                }),
+            );
+        }
+        assert_eq!(
+            direct_jobs.drain_boundaries(),
+            relay_jobs.drain_boundaries()
+        );
+    }
+
+    #[test]
+    fn speaker_boundary_direct_lifecycle_activates_after_config_and_retires_only_at_socket_terminal(
+    ) {
+        let buffer = LiveTranscriptBuffer::new("m-soniox-boundary-lifecycle".into());
+        let epoch = buffer.begin_vendor_epoch("soniox");
+        assert!(!buffer.is_soniox_boundary_epoch_active(&epoch));
+        assert!(buffer.activate_soniox_boundary_epoch(&epoch));
+        buffer.close_epoch_turns(&epoch, "soniox_endpoint");
+        buffer.close_epoch_turns(&epoch, "soniox_finalize");
+        buffer.close_epoch_turns(&epoch, "soniox_speaker_switch");
+        assert!(buffer.is_soniox_boundary_epoch_active(&epoch));
+        buffer.retire_soniox_boundary_epoch(&epoch);
+        assert!(!buffer.is_soniox_boundary_epoch_active(&epoch));
     }
 }
 
