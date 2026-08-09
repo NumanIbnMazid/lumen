@@ -19,6 +19,13 @@ import { type RelayTicketClaims, verifyRelayTicket } from '../providers/live-pro
 
 const RELAY_PATH = '/live-relay';
 const MAX_LEXICAL_EVIDENCE_UNITS_PER_SEGMENT = 512;
+const MAX_DESKTOP_CLIENT_MESSAGE_BYTES = 64 * 1024;
+const MAX_SONIOX_UPSTREAM_MESSAGE_BYTES = 1024 * 1024;
+
+const RELAY_FINAL_BOUNDARY_REASONS = ['storage', 'endpoint', 'speaker_change', 'finished'] as const;
+
+export type RelayFinalBoundaryReason = (typeof RELAY_FINAL_BOUNDARY_REASONS)[number];
+export type SonioxFinalFlushTrigger = 'duration_cap' | 'endpoint' | 'speaker_change' | 'finished';
 
 export interface RelayLexicalEvidence {
   text: string;
@@ -45,12 +52,50 @@ export type RelayDownFrame =
       language?: string;
       startMs: number;
       endMs: number;
+      boundaryReason: RelayFinalBoundaryReason;
       confidence?: number;
       lexicalEvidence?: RelayLexicalEvidence[];
       progress?: SonioxRelayProgress;
     }
   | { t: 'complete'; progress: SonioxRelayProgress }
   | { t: 'error'; message: string; code?: string };
+
+export function sonioxFinalBoundaryReason(
+  trigger: SonioxFinalFlushTrigger
+): RelayFinalBoundaryReason {
+  return trigger === 'duration_cap' ? 'storage' : trigger;
+}
+
+export function isRelayFinalBoundaryReason(value: unknown): value is RelayFinalBoundaryReason {
+  return RELAY_FINAL_BOUNDARY_REASONS.some((reason) => reason === value);
+}
+
+export function serializeRelayDownFrame(frame: RelayDownFrame): string {
+  if (frame.t === 'final' && !isRelayFinalBoundaryReason(frame.boundaryReason)) {
+    throw new TypeError('invalid relay final boundary');
+  }
+  return JSON.stringify(frame);
+}
+
+export function relayInboundPayloadLimits(): {
+  desktopClientBytes: number;
+  sonioxUpstreamBytes: number;
+} {
+  return {
+    desktopClientBytes: MAX_DESKTOP_CLIENT_MESSAGE_BYTES,
+    sonioxUpstreamBytes: MAX_SONIOX_UPSTREAM_MESSAGE_BYTES,
+  };
+}
+
+export function isRelayInboundPayloadAllowed(byteLength: number, limitBytes: number): boolean {
+  return (
+    Number.isSafeInteger(byteLength) &&
+    byteLength >= 0 &&
+    Number.isSafeInteger(limitBytes) &&
+    limitBytes >= 0 &&
+    byteLength <= limitBytes
+  );
+}
 
 /** A vendor upstream: holds the key, ingests PCM, emits normalized frames. */
 export interface RelayUpstream {
@@ -172,7 +217,10 @@ export class JtiGuard {
 }
 
 export function attachLiveRelay(server: Server, deps: LiveRelayDeps): void {
-  const wss = new WebSocketServer({ noServer: true });
+  const wss = new WebSocketServer({
+    noServer: true,
+    maxPayload: MAX_DESKTOP_CLIENT_MESSAGE_BYTES,
+  });
   const jtiGuard = new JtiGuard();
 
   server.on('upgrade', (req: IncomingMessage, socket: Duplex, head: Buffer) => {
@@ -197,7 +245,7 @@ export function attachLiveRelay(server: Server, deps: LiveRelayDeps): void {
 
 function handleConnection(ws: WebSocket, claims: RelayTicketClaims, deps: LiveRelayDeps): void {
   const send = (f: RelayDownFrame) => {
-    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(f));
+    if (ws.readyState === WebSocket.OPEN) ws.send(serializeRelayDownFrame(f));
   };
 
   const upstream = openUpstream(claims, deps, {
@@ -216,6 +264,11 @@ function handleConnection(ws: WebSocket, claims: RelayTicketClaims, deps: LiveRe
   }
 
   ws.on('message', (data: Buffer, isBinary: boolean) => {
+    if (!isRelayInboundPayloadAllowed(data.length, MAX_DESKTOP_CLIENT_MESSAGE_BYTES)) {
+      ws.close(1009, 'relay payload too large');
+      upstream.close();
+      return;
+    }
     // Desktop sends raw 16 kHz mono PCM as binary frames. Ignore any text.
     if (isBinary && data.length === 0) upstream.close();
     else if (isBinary) upstream.pushPcm(data);
@@ -420,7 +473,10 @@ function openSonioxUpstream(
   hooks: RelayUpstreamHooks,
   endpointing?: SonioxEndpointing
 ): RelayUpstream {
-  const up = new WebSocket(SONIOX_WS_URL, { handshakeTimeout: 8_000 });
+  const up = new WebSocket(SONIOX_WS_URL, {
+    handshakeTimeout: 8_000,
+    maxPayload: MAX_SONIOX_UPSTREAM_MESSAGE_BYTES,
+  });
   const audioQueue = new SonioxPcmQueue();
   let ready = false;
   let closed = false;
@@ -454,13 +510,37 @@ function openSonioxUpstream(
   // for one utterance) emitting the same segment twice.
   let lastFinalText = '';
   let lastFinalStart = -1;
+  let lastStorageFinal: Extract<RelayDownFrame, { t: 'final' }> | null = null;
 
-  const flush = () => {
+  const resetSegment = (keepSpeaker: boolean) => {
+    text = '';
+    startMs = endMs = null;
+    if (!keepSpeaker) {
+      speaker = undefined;
+      language = undefined;
+    }
+    confidence.reset();
+    lexicalEvidence = [];
+  };
+
+  const promoteStorageFinalBoundary = (reason: RelayFinalBoundaryReason): boolean => {
+    if (reason === 'storage' || !lastStorageFinal) return false;
+    const closingFrame = {
+      ...lastStorageFinal,
+      boundaryReason: reason,
+      progress: progressTracker.progress(Date.now(), audioQueue.queuedBytes),
+    };
+    hooks.onFrame(closingFrame);
+    lastStorageFinal = null;
+    return true;
+  };
+
+  const flush = (trigger: SonioxFinalFlushTrigger) => {
+    const boundaryReason = sonioxFinalBoundaryReason(trigger);
     const trimmed = text.trim();
     if (trimmed.length === 0) {
-      text = '';
-      startMs = endMs = null;
-      lexicalEvidence = [];
+      promoteStorageFinalBoundary(boundaryReason);
+      resetSegment(boundaryReason === 'storage');
       return;
     }
     const start = startMs ?? 0;
@@ -470,34 +550,28 @@ function openSonioxUpstream(
     // Compare case/punctuation-insensitively so "Feeling..." vs "feeling..." dedup.
     if (norm === lastFinalText && Math.abs(start - lastFinalStart) < 1500) {
       console.debug(`[relay:soniox] skipped duplicate final @${start}ms: ${trimmed.slice(0, 40)}`);
-      text = '';
-      startMs = endMs = null;
-      speaker = undefined;
-      language = undefined;
-      confidence.reset();
-      lexicalEvidence = [];
+      promoteStorageFinalBoundary(boundaryReason);
+      resetSegment(boundaryReason === 'storage');
       return;
     }
     lastFinalText = norm;
     lastFinalStart = start;
     const nativeConfidence = confidence.value();
-    hooks.onFrame({
+    const finalFrame: Extract<RelayDownFrame, { t: 'final' }> = {
       t: 'final',
       text: trimmed,
       startMs: start,
       endMs: endMs ?? start,
+      boundaryReason,
       progress: progressTracker.progress(Date.now(), audioQueue.queuedBytes),
       ...(speaker ? { speaker } : {}),
       ...(language ? { language } : {}),
       ...(nativeConfidence !== undefined ? { confidence: nativeConfidence } : {}),
       ...(lexicalEvidence.length > 0 ? { lexicalEvidence } : {}),
-    });
-    text = '';
-    startMs = endMs = null;
-    speaker = undefined;
-    language = undefined;
-    confidence.reset();
-    lexicalEvidence = [];
+    };
+    hooks.onFrame(finalFrame);
+    lastStorageFinal = boundaryReason === 'storage' ? finalFrame : null;
+    resetSegment(boundaryReason === 'storage');
   };
 
   const fail = (message: string, code?: string) => {
@@ -509,7 +583,7 @@ function openSonioxUpstream(
 
   const complete = () => {
     if (completionSent || closed) return;
-    flush();
+    flush('finished');
     completionSent = true;
     hooks.onFrame({
       t: 'complete',
@@ -619,6 +693,11 @@ function openSonioxUpstream(
   });
 
   up.on('message', (raw: Buffer) => {
+    if (!isRelayInboundPayloadAllowed(raw.length, MAX_SONIOX_UPSTREAM_MESSAGE_BYTES)) {
+      fail('soniox response exceeded relay payload limit', 'soniox:response_too_large');
+      up.close();
+      return;
+    }
     let msg: {
       tokens?: Array<{
         text?: string;
@@ -691,7 +770,7 @@ function openSonioxUpstream(
     for (const tok of msg.tokens ?? []) {
       const tokText = tok.text ?? '';
       if (tokText === ENDPOINT_TOKEN) {
-        flush();
+        flush('endpoint');
         continue;
       }
       if (tokText === FINALIZE_TOKEN) {
@@ -705,8 +784,8 @@ function openSonioxUpstream(
         // speakers become distinct lines (flush uses the OLD `speaker`, set
         // below). The dedup guard in flush() prevents any double-emit; two
         // speakers' segments differ in text so they are never deduped.
-        if (sp && speaker && sp !== speaker && text.trim().length > 0) {
-          flush();
+        if (sp && speaker && sp !== speaker) {
+          flush('speaker_change');
         }
         text += tokText;
         if (startMs === null && typeof tok.start_ms === 'number') startMs = tok.start_ms;
@@ -728,10 +807,10 @@ function openSonioxUpstream(
         if (tok.language) partialTailLanguage = tok.language;
       }
     }
-    if (partialCrossesSpeakerBoundary(speaker, partialTailSpeaker) && text.trim().length > 0) {
-      flush();
+    if (partialCrossesSpeakerBoundary(speaker, partialTailSpeaker)) {
+      flush('speaker_change');
     } else if (shouldFlushFinalRun(startMs, endMs, sawFinalToken)) {
-      flush();
+      flush('duration_cap');
     }
     const partial = `${text}${partialTail}`.trim();
     if (partial.length > 0) {
@@ -759,7 +838,7 @@ function openSonioxUpstream(
   up.on('close', () => {
     if (pumpTimer) clearTimeout(pumpTimer);
     if (!closed) {
-      flush();
+      flush('finished');
       closed = true;
       hooks.onClose();
     }

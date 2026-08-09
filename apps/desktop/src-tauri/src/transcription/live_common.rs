@@ -4,11 +4,13 @@
 //! backpressure math stay identical across vendors.
 
 use std::{
+    collections::VecDeque,
+    io::{self, Write},
     sync::{
         atomic::{AtomicUsize, Ordering},
-        mpsc, Arc, OnceLock,
+        mpsc, Arc, Condvar, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde::Serialize;
@@ -451,6 +453,13 @@ pub struct SegmentEvent {
     pub text: String,
     pub language: String,
     pub speaker_id: Option<String>,
+    pub turn_key: Option<String>,
+    pub owner_id: Option<String>,
+    pub owner_provenance: Option<String>,
+    pub assignment_reason: Option<String>,
+    pub provider_turn_token: Option<String>,
+    pub local_candidate_id: Option<String>,
+    pub local_candidate_result: Option<String>,
     pub server_emitted_at_ms: i64,
 }
 
@@ -463,6 +472,13 @@ pub struct PartialEvent {
     pub text: String,
     pub language: String,
     pub speaker_id: Option<String>,
+    pub turn_key: Option<String>,
+    pub owner_id: Option<String>,
+    pub owner_provenance: Option<String>,
+    pub assignment_reason: Option<String>,
+    pub provider_turn_token: Option<String>,
+    pub local_candidate_id: Option<String>,
+    pub local_candidate_result: Option<String>,
     pub server_emitted_at_ms: i64,
 }
 
@@ -471,6 +487,25 @@ pub fn wall_clock_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// Map internal mutable-owner reasons onto Unit A's bounded evidence contract.
+/// Provider-specific/raw reason strings never leave the product event.
+pub fn bounded_owner_provenance(speaker_id: Option<&str>, internal_reason: Option<&str>) -> String {
+    let Some(_speaker_id) = speaker_id else {
+        return "unresolved".to_string();
+    };
+    let reason = internal_reason.unwrap_or_default().to_ascii_lowercase();
+    if reason.contains("manual") {
+        "manual"
+    } else if reason.contains("profile") || reason.contains("recogn") {
+        "profile_match"
+    } else if reason.contains("local") || reason.contains("acoustic") {
+        "local"
+    } else {
+        "provider"
+    }
+    .to_string()
 }
 
 /// Accept a provider-native confidence value only when it is a finite
@@ -507,80 +542,444 @@ pub fn stable_stream_signal(provider: &str, raw_kind: Option<&str>) -> String {
     format!("{provider}:{kind}")
 }
 
-/// One queued emission. Type-erased so a single queue carries every payload
-/// shape the vendors emit.
-type EmitJob = Box<dyn FnOnce() + Send + 'static>;
+/// Maximum queued lossless/partial jobs and aggregate serialized payload.
+/// One worker may additionally be executing a job already counted here.
+pub const LIVE_EVENT_JOB_CAP: usize = 256;
+pub const LIVE_EVENT_BYTE_CAP: usize = 1024 * 1024;
+pub const LIVE_EVENT_PAYLOAD_CAP: usize = 64 * 1024;
+pub const LIVE_EVENT_SATURATION_WAIT: Duration = Duration::from_millis(250);
+/// Provider-owned WebSocket JSON is rejected before parsing/copying above this
+/// boundary. Transport configuration should apply the same cap where possible.
+pub const MAX_INBOUND_EVENT_BYTES: usize = 256 * 1024;
 
-/// The one thread every live event is posted from.
-///
-/// This was a `std::thread::spawn` per emission, which gave the WebView no
-/// order at all: `AppHandle::emit` off the main thread always falls through to
-/// `proxy.send_event`, so arrival order was decided by whichever detached
-/// thread reached the proxy first. The 2026-08-07 gap hunt measured that shape
-/// inverting a two-event burst in ~2% of trials and a three-event burst in ~14%
-/// on an idle machine — and back-to-back bursts are the ordinary case, because
-/// ElevenLabs' `commit_segment` emits one final per speaker-split turn in a
-/// tight loop and Soniox's receive loop flushes mid-token-loop on a speaker
-/// switch. The live transcript appends finals in arrival order and does not
-/// re-sort while recording, so an inversion is two speakers' rows swapped in
-/// front of the reader, until the meeting is persisted and refetched
-/// `ORDER BY start_ms` and the text visibly rewrites itself.
-///
-/// A single thread keeps the property the per-event spawn existed for — the
-/// caller never touches the WebView, so a stop-time worker join cannot deadlock
-/// it — and adds a total order on top.
-struct OrderedEmitter {
-    jobs: mpsc::Sender<EmitJob>,
+type EmitJobFn = Box<dyn FnOnce() + Send + 'static>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum EmitLane {
+    Partial(Option<String>),
+    Lossless,
 }
 
-impl OrderedEmitter {
-    fn new() -> Self {
-        let (jobs, queue) = mpsc::channel::<EmitJob>();
-        if let Err(e) = std::thread::Builder::new()
-            .name("lumen-live-emitter".into())
-            .spawn(move || {
-                for job in queue {
-                    job();
+struct EmitJob {
+    lane: EmitLane,
+    bytes: usize,
+    run: EmitJobFn,
+}
+
+#[derive(Default)]
+struct SessionQueue {
+    jobs: VecDeque<EmitJob>,
+    outstanding_jobs: usize,
+    outstanding_bytes: usize,
+    failed_closed: bool,
+    shutdown: bool,
+}
+
+struct SessionEmitterShared {
+    queue: Mutex<SessionQueue>,
+    work_ready: Condvar,
+    capacity_ready: Condvar,
+}
+
+/// One bounded FIFO owned by exactly one live transcript buffer/session.
+///
+/// Partials may coalesce inside the suffix after the most recent lossless job.
+/// Finals, speaker/heal events, and barriers never coalesce or drop. When that
+/// lane cannot acquire bounded capacity in time, this emitter fails closed and
+/// its owning buffer records incomplete evidence.
+pub(crate) struct SessionEmitter {
+    shared: Arc<SessionEmitterShared>,
+    worker_started: bool,
+}
+
+impl SessionEmitter {
+    pub(crate) fn new(session_label: &str) -> Self {
+        let shared = Arc::new(SessionEmitterShared {
+            queue: Mutex::new(SessionQueue::default()),
+            work_ready: Condvar::new(),
+            capacity_ready: Condvar::new(),
+        });
+        let worker = Arc::clone(&shared);
+        let bounded_label: String = session_label
+            .chars()
+            .filter(|character| character.is_ascii_alphanumeric() || *character == '-')
+            .take(24)
+            .collect();
+        let name = if bounded_label.is_empty() {
+            "lumen-live-emit".to_string()
+        } else {
+            format!("lumen-live-{bounded_label}")
+        };
+        let worker_started = std::thread::Builder::new()
+            .name(name)
+            .spawn(move || loop {
+                let job = {
+                    let mut state = worker
+                        .queue
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    while state.jobs.is_empty() && !state.shutdown {
+                        state = worker
+                            .work_ready
+                            .wait(state)
+                            .unwrap_or_else(|error| error.into_inner());
+                    }
+                    if state.jobs.is_empty() && state.shutdown {
+                        return;
+                    }
+                    state.jobs.pop_front()
+                };
+                let Some(job) = job else { continue };
+                let bytes = job.bytes;
+                // A panic inside Tauri delivery must close this session rather
+                // than killing the sole worker and tempting an unordered thread
+                // fallback. No fallback exists.
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job.run)).is_err() {
+                    let mut state = worker
+                        .queue
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    state.failed_closed = true;
+                    state.outstanding_jobs = state.outstanding_jobs.saturating_sub(1);
+                    state.outstanding_bytes = state.outstanding_bytes.saturating_sub(bytes);
+                    worker.capacity_ready.notify_all();
+                    continue;
                 }
+                let mut state = worker
+                    .queue
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                state.outstanding_jobs = state.outstanding_jobs.saturating_sub(1);
+                state.outstanding_bytes = state.outstanding_bytes.saturating_sub(bytes);
+                worker.capacity_ready.notify_all();
             })
-        {
-            // The receiver was dropped with the failed spawn, so every `submit`
-            // from here on takes the fallback arm below.
-            log::warn!("[live-emit] emitter thread failed to spawn: {e}");
+            .is_ok();
+        if !worker_started {
+            let mut state = shared
+                .queue
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            state.failed_closed = true;
         }
-        Self { jobs }
+        Self {
+            shared,
+            worker_started,
+        }
     }
 
-    /// Queue one emission. Never blocks: the queue is unbounded, so this
-    /// returns as soon as the job is handed over.
-    fn submit(&self, job: EmitJob) {
-        if let Err(mpsc::SendError(job)) = self.jobs.send(job) {
-            // No emitter thread — it failed to spawn, or it panicked inside an
-            // emit. An unordered event still beats a dropped one.
-            std::thread::spawn(job);
+    fn has_capacity(state: &SessionQueue, bytes: usize) -> bool {
+        state.outstanding_jobs < LIVE_EVENT_JOB_CAP
+            && state.outstanding_bytes.saturating_add(bytes) <= LIVE_EVENT_BYTE_CAP
+    }
+
+    fn submit_partial(&self, slot: Option<String>, job: EmitJobFn, bytes: usize) -> bool {
+        if !self.worker_started || bytes > LIVE_EVENT_PAYLOAD_CAP {
+            return false;
         }
+        let mut state = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if state.failed_closed || state.shutdown {
+            return false;
+        }
+        // Search only the partial suffix. A final/speaker/heal boundary is a
+        // hard ordering fence and a newer hypothesis must never cross it.
+        let mut replace_index = None;
+        for (index, pending) in state.jobs.iter().enumerate().rev() {
+            match &pending.lane {
+                EmitLane::Partial(pending_slot) if pending_slot == &slot => {
+                    replace_index = Some(index);
+                    break;
+                }
+                EmitLane::Partial(_) => {}
+                EmitLane::Lossless => break,
+            }
+        }
+        if let Some(index) = replace_index {
+            let prior_bytes = state.jobs[index].bytes;
+            let next_total = state
+                .outstanding_bytes
+                .saturating_sub(prior_bytes)
+                .saturating_add(bytes);
+            if next_total > LIVE_EVENT_BYTE_CAP {
+                return false;
+            }
+            state.outstanding_bytes = next_total;
+            state.jobs[index] = EmitJob {
+                lane: EmitLane::Partial(slot),
+                bytes,
+                run: job,
+            };
+            return true;
+        }
+        if !Self::has_capacity(&state, bytes) {
+            // Partials are intentionally lossy under pressure. They cannot make
+            // the lossless lane exceed either hard bound.
+            return false;
+        }
+        state.jobs.push_back(EmitJob {
+            lane: EmitLane::Partial(slot),
+            bytes,
+            run: job,
+        });
+        state.outstanding_jobs += 1;
+        state.outstanding_bytes += bytes;
+        self.shared.work_ready.notify_one();
+        true
+    }
+
+    fn submit_lossless(&self, job: EmitJobFn, bytes: usize, timeout: Duration) -> bool {
+        if !self.worker_started || bytes > LIVE_EVENT_PAYLOAD_CAP {
+            self.fail_closed();
+            return false;
+        }
+        let deadline = Instant::now() + timeout;
+        let mut state = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        while !state.failed_closed && !state.shutdown && !Self::has_capacity(&state, bytes) {
+            let now = Instant::now();
+            if now >= deadline {
+                state.failed_closed = true;
+                self.shared.capacity_ready.notify_all();
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (next, timed) = self
+                .shared
+                .capacity_ready
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|error| error.into_inner());
+            state = next;
+            if timed.timed_out() && !Self::has_capacity(&state, bytes) {
+                state.failed_closed = true;
+                self.shared.capacity_ready.notify_all();
+                return false;
+            }
+        }
+        if state.failed_closed || state.shutdown {
+            return false;
+        }
+        state.jobs.push_back(EmitJob {
+            lane: EmitLane::Lossless,
+            bytes,
+            run: job,
+        });
+        state.outstanding_jobs += 1;
+        state.outstanding_bytes += bytes;
+        self.shared.work_ready.notify_one();
+        true
+    }
+
+    fn fail_closed(&self) {
+        let mut state = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.failed_closed = true;
+        self.shared.capacity_ready.notify_all();
+    }
+
+    #[cfg(test)]
+    fn bounds(&self) -> (usize, usize, bool) {
+        let state = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        (
+            state.outstanding_jobs,
+            state.outstanding_bytes,
+            state.failed_closed,
+        )
+    }
+
+    fn drain(&self, timeout: Duration) -> bool {
+        let (acknowledged, acknowledgement) = mpsc::sync_channel(1);
+        if !self.submit_lossless(
+            Box::new(move || {
+                let _ = acknowledged.send(());
+            }),
+            1,
+            timeout.min(LIVE_EVENT_SATURATION_WAIT),
+        ) {
+            return false;
+        }
+        acknowledgement.recv_timeout(timeout).is_ok()
     }
 }
 
-/// Process-wide rather than per-session, because the order that matters is the
-/// one the WebView sees across event types: a `speaker-updated` overtaking the
-/// `transcript-segment` it renames is the same defect as two swapped rows.
-static LIVE_EMITTER: OnceLock<OrderedEmitter> = OnceLock::new();
+impl Drop for SessionEmitter {
+    fn drop(&mut self) {
+        let mut state = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.shutdown = true;
+        self.shared.work_ready.notify_all();
+        self.shared.capacity_ready.notify_all();
+    }
+}
 
-/// Emit off the async runtime so a stop-time worker join can never deadlock the
-/// WebView (the same guard the Speechmatics streamer uses for finals), and in
-/// submission order — see `OrderedEmitter`.
-pub fn emit_nonblocking<R: tauri::Runtime, S: Serialize + Send + 'static + Clone>(
+struct CappedJsonWriter {
+    bytes: Vec<u8>,
+    cap: usize,
+}
+
+impl Write for CappedJsonWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.bytes.len().saturating_add(buf.len()) > self.cap {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "event payload exceeds cap",
+            ));
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn bounded_event_value<S: Serialize>(
+    event: &str,
+    payload: &S,
+) -> Option<(serde_json::Value, usize)> {
+    let mut writer = CappedJsonWriter {
+        bytes: Vec::with_capacity(1024),
+        cap: LIVE_EVENT_PAYLOAD_CAP,
+    };
+    serde_json::to_writer(&mut writer, payload).ok()?;
+    let bytes = writer.bytes.len().saturating_add(event.len());
+    let value = serde_json::from_slice(&writer.bytes).ok()?;
+    Some((value, bytes))
+}
+
+pub fn parse_bounded_provider_json(text: &str) -> Result<serde_json::Value, &'static str> {
+    if text.len() > MAX_INBOUND_EVENT_BYTES {
+        return Err("provider_event_oversize");
+    }
+    serde_json::from_str(text).map_err(|_| "provider_event_invalid_json")
+}
+
+/// Legacy/non-session telemetry is delivered synchronously and never enters a
+/// process-global queue. Ordered transcript events must use the session APIs.
+pub fn emit_nonblocking<R: tauri::Runtime, S: Serialize + Clone>(
     app: &tauri::AppHandle<R>,
     event: &'static str,
     payload: S,
 ) {
+    let _ = app.emit(event, payload);
+}
+
+pub fn emit_session_partial<R: tauri::Runtime, S: Serialize + Send + 'static>(
+    app: &tauri::AppHandle<R>,
+    live_buffer: &LiveTranscriptBuffer,
+    event: &'static str,
+    turn_key: Option<&str>,
+    payload: S,
+) -> bool {
+    let Some((value, bytes)) = bounded_event_value(event, &payload) else {
+        live_buffer.mark_stream_incomplete("ordered_partial_payload_rejected");
+        return false;
+    };
     let app = app.clone();
-    LIVE_EMITTER
-        .get_or_init(OrderedEmitter::new)
-        .submit(Box::new(move || {
-            let _ = app.emit(event, payload);
-        }));
+    let accepted = live_buffer.ordered_emitter().submit_partial(
+        turn_key.map(str::to_string),
+        Box::new(move || {
+            let _ = app.emit(event, value);
+        }),
+        bytes,
+    );
+    if !accepted {
+        live_buffer.mark_stream_incomplete("ordered_partial_saturated");
+    }
+    accepted
+}
+
+pub fn emit_ordered_partial<R: tauri::Runtime, S: Serialize + Send + 'static + Clone>(
+    app: &tauri::AppHandle<R>,
+    live_buffer: Option<&LiveTranscriptBuffer>,
+    event: &'static str,
+    turn_key: Option<&str>,
+    payload: S,
+) -> bool {
+    if let Some(buffer) = live_buffer {
+        emit_session_partial(app, buffer, event, turn_key, payload)
+    } else {
+        let _ = app.emit(event, payload);
+        true
+    }
+}
+
+pub fn emit_session_lossless<R: tauri::Runtime, S: Serialize + Send + 'static>(
+    app: &tauri::AppHandle<R>,
+    live_buffer: &LiveTranscriptBuffer,
+    event: &'static str,
+    payload: S,
+) -> bool {
+    let Some((value, bytes)) = bounded_event_value(event, &payload) else {
+        live_buffer.mark_stream_incomplete("ordered_event_payload_rejected");
+        live_buffer.ordered_emitter().fail_closed();
+        return false;
+    };
+    let app = app.clone();
+    let accepted = live_buffer.ordered_emitter().submit_lossless(
+        Box::new(move || {
+            let _ = app.emit(event, value);
+        }),
+        bytes,
+        LIVE_EVENT_SATURATION_WAIT,
+    );
+    if !accepted {
+        live_buffer.mark_stream_incomplete("ordered_event_saturated");
+    }
+    accepted
+}
+
+pub fn emit_ordered_lossless<R: tauri::Runtime, S: Serialize + Send + 'static + Clone>(
+    app: &tauri::AppHandle<R>,
+    live_buffer: Option<&LiveTranscriptBuffer>,
+    event: &'static str,
+    payload: S,
+) -> bool {
+    if let Some(buffer) = live_buffer {
+        emit_session_lossless(app, buffer, event, payload)
+    } else {
+        let _ = app.emit(event, payload);
+        true
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn drain_ordered_events(live_buffer: &LiveTranscriptBuffer, timeout: Duration) -> bool {
+    live_buffer.ordered_emitter().drain(timeout)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn emit_ordered_barrier<R: tauri::Runtime, S: Serialize + Send + 'static>(
+    app: &tauri::AppHandle<R>,
+    live_buffer: &LiveTranscriptBuffer,
+    event: &'static str,
+    payload: S,
+    timeout: Duration,
+) -> bool {
+    if !emit_session_lossless(app, live_buffer, event, payload) {
+        return false;
+    }
+    let drained = live_buffer.ordered_emitter().drain(timeout);
+    if !drained {
+        live_buffer.mark_stream_incomplete("ordered_barrier_failed");
+    }
+    drained
 }
 
 pub fn seconds_to_frames(seconds: f64) -> usize {
@@ -827,18 +1226,22 @@ mod tests {
         // a three-event burst in ~14% of trials on an idle machine; making the
         // first job the slowest turns that 14% into a certainty, so the
         // assertion below is not a coin toss.
-        let emitter = OrderedEmitter::new();
+        let emitter = SessionEmitter::new("burst");
         let delivered = Arc::new(Mutex::new(Vec::new()));
         let (ran, finished) = mpsc::channel();
         let submission_started = std::time::Instant::now();
         for (index, work_ms) in [90u64, 60, 30].into_iter().enumerate() {
             let delivered = Arc::clone(&delivered);
             let ran = ran.clone();
-            emitter.submit(Box::new(move || {
-                std::thread::sleep(Duration::from_millis(work_ms));
-                delivered.lock().unwrap().push(index);
-                let _ = ran.send(());
-            }));
+            assert!(emitter.submit_lossless(
+                Box::new(move || {
+                    std::thread::sleep(Duration::from_millis(work_ms));
+                    delivered.lock().unwrap().push(index);
+                    let _ = ran.send(());
+                }),
+                16,
+                Duration::from_secs(1),
+            ));
         }
         // The deadlock guard the per-event spawn was written for: handing over
         // three emissions must not cost the caller even the first job's work.
@@ -852,6 +1255,238 @@ mod tests {
                 .expect("every submitted emission runs");
         }
         assert_eq!(*delivered.lock().unwrap(), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn final_partial_and_terminal_barrier_share_one_fifo() {
+        use std::sync::Mutex;
+
+        let emitter = SessionEmitter::new("fifo");
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        for (event, partial) in [("final", false), ("partial", true), ("barrier", false)] {
+            let delivered = Arc::clone(&delivered);
+            let job = Box::new(move || {
+                if event == "final" {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                delivered.lock().unwrap().push(event);
+            });
+            assert!(if partial {
+                emitter.submit_partial(Some("turn-a".to_string()), job, 16)
+            } else {
+                emitter.submit_lossless(job, 16, Duration::from_secs(1))
+            });
+        }
+
+        assert!(
+            emitter.drain(Duration::from_secs(2)),
+            "FIFO acknowledgement should arrive after the terminal marker"
+        );
+        assert_eq!(
+            *delivered.lock().unwrap(),
+            vec!["final", "partial", "barrier"]
+        );
+    }
+
+    #[test]
+    fn ordered_barrier_is_visible_after_the_preceding_event() {
+        use std::sync::Mutex;
+        use tauri::Listener;
+
+        let app = tauri::test::mock_app();
+        let buffer = LiveTranscriptBuffer::new("ordered-emitter-test".to_string());
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&delivered);
+        app.handle().listen("ordered-emitter-test", move |event| {
+            sink.lock().unwrap().push(event.payload().to_string());
+        });
+
+        assert!(emit_ordered_lossless(
+            app.handle(),
+            Some(&buffer),
+            "ordered-emitter-test",
+            "final",
+        ));
+        assert!(emit_ordered_barrier(
+            app.handle(),
+            &buffer,
+            "ordered-emitter-test",
+            "barrier",
+            Duration::from_secs(2),
+        ));
+
+        assert_eq!(
+            *delivered.lock().unwrap(),
+            vec!["\"final\"".to_string(), "\"barrier\"".to_string()]
+        );
+    }
+
+    #[test]
+    fn adjacent_partials_coalesce_latest_without_crossing_a_final() {
+        let emitter = SessionEmitter::new("partial-coalesce");
+        let (release, blocked) = mpsc::sync_channel(0);
+        assert!(emitter.submit_lossless(
+            Box::new(move || {
+                let _ = blocked.recv();
+            }),
+            1,
+            Duration::from_secs(1),
+        ));
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        for text in ["old", "new"] {
+            let delivered = Arc::clone(&delivered);
+            assert!(emitter.submit_partial(
+                Some("turn-a".to_string()),
+                Box::new(move || delivered.lock().unwrap().push(text)),
+                text.len(),
+            ));
+        }
+        let boundary = Arc::clone(&delivered);
+        assert!(emitter.submit_lossless(
+            Box::new(move || boundary.lock().unwrap().push("final")),
+            5,
+            Duration::from_secs(1),
+        ));
+        let after = Arc::clone(&delivered);
+        assert!(emitter.submit_partial(
+            Some("turn-a".to_string()),
+            Box::new(move || after.lock().unwrap().push("after-final")),
+            11,
+        ));
+        release.send(()).unwrap();
+        assert!(emitter.drain(Duration::from_secs(2)));
+        assert_eq!(
+            *delivered.lock().unwrap(),
+            vec!["new", "final", "after-final"]
+        );
+    }
+
+    #[test]
+    fn lossless_saturation_fails_closed_without_exceeding_count_or_bytes() {
+        let emitter = SessionEmitter::new("saturation");
+        let (release, blocked) = mpsc::sync_channel(0);
+        assert!(emitter.submit_lossless(
+            Box::new(move || {
+                let _ = blocked.recv();
+            }),
+            1,
+            Duration::from_secs(1),
+        ));
+        for _ in 1..LIVE_EVENT_JOB_CAP {
+            assert!(emitter.submit_lossless(Box::new(|| {}), 1, Duration::from_secs(1)));
+        }
+        assert!(!emitter.submit_lossless(Box::new(|| {}), 1, Duration::from_millis(5)));
+        let (jobs, bytes, failed) = emitter.bounds();
+        assert_eq!(jobs, LIVE_EVENT_JOB_CAP);
+        assert!(bytes <= LIVE_EVENT_BYTE_CAP);
+        assert!(failed);
+        release.send(()).unwrap();
+    }
+
+    #[test]
+    fn one_payload_cannot_exceed_the_byte_cap() {
+        let emitter = SessionEmitter::new("byte-cap");
+        assert!(!emitter.submit_lossless(
+            Box::new(|| {}),
+            LIVE_EVENT_PAYLOAD_CAP + 1,
+            Duration::from_millis(5),
+        ));
+        let (jobs, bytes, failed) = emitter.bounds();
+        assert_eq!((jobs, bytes, failed), (0, 0, true));
+    }
+
+    #[test]
+    fn saturated_session_barrier_fails_and_marks_evidence_incomplete() {
+        let app = tauri::test::mock_app();
+        let buffer = LiveTranscriptBuffer::new("barrier-saturation".to_string());
+        let (release, blocked) = mpsc::sync_channel(0);
+        assert!(buffer.ordered_emitter().submit_lossless(
+            Box::new(move || {
+                let _ = blocked.recv();
+            }),
+            1,
+            Duration::from_secs(1),
+        ));
+        for _ in 1..LIVE_EVENT_JOB_CAP {
+            assert!(buffer.ordered_emitter().submit_lossless(
+                Box::new(|| {}),
+                1,
+                Duration::from_secs(1),
+            ));
+        }
+        assert!(!buffer.ordered_emitter().submit_lossless(
+            Box::new(|| {}),
+            1,
+            Duration::from_millis(5),
+        ));
+        assert!(!emit_ordered_barrier(
+            app.handle(),
+            &buffer,
+            "barrier-saturation-test",
+            "terminal",
+            Duration::from_millis(20),
+        ));
+        assert_eq!(
+            buffer.stream_evidence_snapshot().completion_state,
+            "incomplete"
+        );
+        release.send(()).unwrap();
+    }
+
+    #[test]
+    fn provider_json_is_rejected_before_parse_above_the_transport_cap() {
+        assert_eq!(
+            parse_bounded_provider_json(&"x".repeat(MAX_INBOUND_EVENT_BYTES + 1)),
+            Err("provider_event_oversize")
+        );
+        assert_eq!(
+            parse_bounded_provider_json("{not-json}"),
+            Err("provider_event_invalid_json")
+        );
+        assert_eq!(
+            parse_bounded_provider_json("{\"ok\":true}").expect("small valid provider event")["ok"],
+            true
+        );
+    }
+
+    #[test]
+    fn a_stalled_noisy_session_cannot_block_or_satisfy_another_session() {
+        let noisy = SessionEmitter::new("noisy");
+        let quiet = SessionEmitter::new("quiet");
+        let (release, blocked) = mpsc::sync_channel(0);
+        assert!(noisy.submit_lossless(
+            Box::new(move || {
+                let _ = blocked.recv();
+            }),
+            1,
+            Duration::from_secs(1),
+        ));
+        for index in 0..64 {
+            assert!(noisy.submit_partial(
+                Some("turn-noisy".to_string()),
+                Box::new(move || {
+                    let _ = index;
+                }),
+                8,
+            ));
+        }
+        let ran = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&ran);
+        assert!(quiet.submit_lossless(
+            Box::new(move || {
+                observed.fetch_add(1, Ordering::SeqCst);
+            }),
+            1,
+            Duration::from_secs(1),
+        ));
+        assert!(quiet.drain(Duration::from_secs(1)));
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            noisy.bounds().0,
+            2,
+            "one running job plus one coalesced partial"
+        );
+        release.send(()).unwrap();
     }
 
     #[test]

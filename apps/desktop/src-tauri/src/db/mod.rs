@@ -250,6 +250,7 @@ CREATE TABLE IF NOT EXISTS transcript_segment (
     language                TEXT,
     confidence              REAL,
     speaker_id              TEXT,
+    turn_key                TEXT,
     speaker_updated_at      INTEGER,
     speaker_update_reason   TEXT,
     created_at              INTEGER NOT NULL,
@@ -1404,6 +1405,7 @@ pub struct TranscriptSegmentRow {
     pub language: Option<String>,
     pub confidence: Option<f64>,
     pub speaker_id: Option<String>,
+    pub turn_key: Option<String>,
     pub speaker_updated_at: Option<i64>,
     pub speaker_update_reason: Option<String>,
     pub created_at: i64,
@@ -1944,6 +1946,9 @@ impl DbHandle {
             "ALTER TABLE voice_profile ADD COLUMN encrypted_acoustic_embedding BLOB",
             "ALTER TABLE voice_profile ADD COLUMN dek_key_id TEXT",
             "ALTER TABLE voice_profile ADD COLUMN merged_ciphertext_sha256 TEXT",
+            // Immutable live-turn membership. Kept nullable so existing v101
+            // databases and batch/imported transcript rows remain readable.
+            "ALTER TABLE transcript_segment ADD COLUMN turn_key TEXT",
             // Generic conflict-row key (LUM-0084): scopes sync_conflict rows for
             // tables not keyed by a meeting. Backfilled below to meeting_id.
             "ALTER TABLE sync_conflict ADD COLUMN row_key TEXT",
@@ -6320,8 +6325,8 @@ impl DbHandle {
             let stored_text = long_text_codec::encode_for_sqlite_if_beneficial(text);
             conn.execute(
                 "INSERT INTO transcript_segment
-                 (id, meeting_id, start_ms, end_ms, text, language, confidence, speaker_id, speaker_updated_at, speaker_update_reason, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, NULL, ?8)",
+                 (id, meeting_id, start_ms, end_ms, text, language, confidence, speaker_id, turn_key, speaker_updated_at, speaker_update_reason, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, NULL, NULL, ?8)",
                 params![
                     id,
                     meeting_id,
@@ -6349,6 +6354,7 @@ impl DbHandle {
             language: language.map(|s| s.to_string()),
             confidence,
             speaker_id: None,
+            turn_key: None,
             speaker_updated_at: None,
             speaker_update_reason: None,
             created_at: now,
@@ -6428,7 +6434,7 @@ impl DbHandle {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, meeting_id, start_ms, end_ms, text, language, confidence, speaker_id,
-                    speaker_updated_at, speaker_update_reason, created_at
+                    turn_key, speaker_updated_at, speaker_update_reason, created_at
              FROM transcript_segment
              WHERE meeting_id = ?1
                AND (created_at > ?2 OR (speaker_updated_at IS NOT NULL AND speaker_updated_at > ?2))
@@ -6445,9 +6451,10 @@ impl DbHandle {
                 language: row.get(5)?,
                 confidence: row.get(6)?,
                 speaker_id: row.get(7)?,
-                speaker_updated_at: row.get(8)?,
-                speaker_update_reason: row.get(9)?,
-                created_at: row.get(10)?,
+                turn_key: transcript_document::validated_turn_key(row.get(8)?),
+                speaker_updated_at: row.get(9)?,
+                speaker_update_reason: row.get(10)?,
+                created_at: row.get(11)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
@@ -6549,7 +6556,7 @@ impl DbHandle {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, meeting_id, start_ms, end_ms, text, language, confidence, speaker_id,
-                    speaker_updated_at, speaker_update_reason, created_at
+                    turn_key, speaker_updated_at, speaker_update_reason, created_at
              FROM transcript_segment WHERE meeting_id = ?1 ORDER BY start_ms",
         )?;
         let rows = stmt.query_map(params![meeting_id], |row| {
@@ -6563,9 +6570,10 @@ impl DbHandle {
                 language: row.get(5)?,
                 confidence: row.get(6)?,
                 speaker_id: row.get(7)?,
-                speaker_updated_at: row.get(8)?,
-                speaker_update_reason: row.get(9)?,
-                created_at: row.get(10)?,
+                turn_key: transcript_document::validated_turn_key(row.get(8)?),
+                speaker_updated_at: row.get(9)?,
+                speaker_update_reason: row.get(10)?,
+                created_at: row.get(11)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
@@ -10647,6 +10655,7 @@ mod session_placeholder_title_tests {
 #[cfg(test)]
 mod overlapping_schema_migration_tests {
     use rusqlite::{params, Connection, OptionalExtension};
+    use uuid::Uuid;
 
     use super::{DbHandle, LUMEN_SCHEMA_VERSION, SCHEMA};
 
@@ -10936,6 +10945,7 @@ mod overlapping_schema_migration_tests {
             ("speaker", "pending_speechmatics_identifiers"),
             ("speaker", "row_version"),
             ("transcript_segment", "speaker_updated_at"),
+            ("transcript_segment", "turn_key"),
             ("summary_section", "end_time_s"),
             ("summary_section", "original_content"),
         ] {
@@ -10982,6 +10992,52 @@ mod overlapping_schema_migration_tests {
                 .unwrap();
             assert!(hit.is_some(), "document table {t} missing");
         }
+    }
+
+    #[test]
+    fn existing_v101_database_gains_nullable_turn_key_without_recreation() {
+        let dir = std::env::temp_dir().join(format!("lumen-turn-key-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create isolated database directory");
+        let path = dir.join("lumen.db");
+
+        {
+            let conn = Connection::open(&path).expect("create legacy v101 database");
+            let legacy_schema = SCHEMA.replace("    turn_key                TEXT,\n", "");
+            conn.execute_batch(&legacy_schema)
+                .expect("apply pre-turn-key v101 schema");
+            conn.execute_batch(&format!("PRAGMA user_version = {LUMEN_SCHEMA_VERSION};"))
+                .expect("stamp v101");
+            conn.execute(
+                "INSERT INTO meeting (id, created_at) VALUES ('meeting-existing', 1)",
+                [],
+            )
+            .expect("seed meeting");
+            conn.execute(
+                "INSERT INTO transcript_segment
+                 (id, meeting_id, start_ms, end_ms, text, created_at)
+                 VALUES ('segment-existing', 'meeting-existing', 0, 900, 'legacy words', 1)",
+                [],
+            )
+            .expect("seed legacy segment");
+        }
+
+        let db = DbHandle::open_at(path.clone()).expect("open existing v101 database");
+        let conn = db.conn.lock().unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        let turn_key: Option<String> = conn
+            .query_row(
+                "SELECT turn_key FROM transcript_segment WHERE id = 'segment-existing'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("legacy segment should survive in-place ALTER");
+        assert_eq!(version, LUMEN_SCHEMA_VERSION);
+        assert_eq!(turn_key, None);
+        drop(conn);
+        drop(db);
+        std::fs::remove_dir_all(&dir).expect("remove isolated database directory");
     }
 
     /// LUM-0081 (cloud-sync redesign phase 1): every content table the OCC-guard
@@ -13833,6 +13889,7 @@ mod streaming_insert_tests {
                 confidence: None,
                 lexical_evidence: Vec::new(),
                 speaker_id: Some(speaker_id.into()),
+                turn_key: None,
                 speaker_update_reason: None,
                 created_at: Some(1),
                 speaker_updated_at: None,
@@ -14522,6 +14579,72 @@ mod streaming_insert_tests {
     }
 
     #[test]
+    fn turn_key_round_trips_through_document_and_materialised_view() {
+        let (db, mid) = fresh_db_with_meeting();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO transcript_segment
+                 (id, meeting_id, start_ms, end_ms, text, turn_key, created_at)
+                 VALUES ('segment-turn-key', ?1, 100, 900, 'stable turn', 'turn-0123456789abcdef0123456789abcdef', 1)",
+                params![mid],
+            )
+            .expect("seed keyed relational segment");
+        }
+
+        db.sync_transcript_document_snapshot(&mid, "live_only")
+            .expect("build v4 transcript document");
+        let doc = db
+            .test_read_transcript_document_json(&mid)
+            .expect("read transcript document")
+            .expect("document present");
+        assert_eq!(doc.schema, transcript_document::TRANSCRIPT_DOC_SCHEMA);
+        assert_eq!(
+            doc.segments[0].turn_key.as_deref(),
+            Some("turn-0123456789abcdef0123456789abcdef")
+        );
+
+        db.apply_transcript_document_with_rebuild(&mid, &doc)
+            .expect("rebuild relational transcript from document");
+        let segments = db.get_transcript_segments(&mid).expect("read rebuilt rows");
+        assert_eq!(segments.len(), 1);
+        assert_eq!(
+            segments[0].turn_key.as_deref(),
+            Some("turn-0123456789abcdef0123456789abcdef")
+        );
+    }
+
+    #[test]
+    fn malformed_relational_turn_key_is_neutralized_before_document_or_read_model() {
+        let (db, mid) = fresh_db_with_meeting();
+        let raw = "turn-S1-private-provider-label";
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO transcript_segment
+                 (id, meeting_id, start_ms, end_ms, text, turn_key, created_at)
+                 VALUES ('segment-malformed-turn-key', ?1, 0, 900, 'stable turn', ?2, 1)",
+                params![mid, raw],
+            )
+            .expect("seed malformed relational segment");
+        }
+
+        let rows = db
+            .get_transcript_segments(&mid)
+            .expect("read relational rows");
+        assert_eq!(rows[0].turn_key, None);
+        db.sync_transcript_document_snapshot(&mid, "live_only")
+            .expect("build scrubbed document");
+        let doc = db
+            .test_read_transcript_document_json(&mid)
+            .expect("read document")
+            .expect("document present");
+        assert_eq!(doc.segments[0].turn_key, None);
+        let encoded = serde_json::to_string(&doc).expect("serialize document");
+        assert!(!encoded.contains(raw));
+    }
+
+    #[test]
     fn live_vendor_confidence_provenance_survives_document_rebuild() {
         let (db, mid) = fresh_db_with_meeting();
         let buf = crate::live_transcript_buffer::LiveTranscriptBuffer::new(mid.clone());
@@ -14602,7 +14725,7 @@ mod streaming_insert_tests {
             .test_read_transcript_document_json(&mid)
             .expect("read")
             .expect("present");
-        assert_eq!(first.schema, 3);
+        assert_eq!(first.schema, transcript_document::TRANSCRIPT_DOC_SCHEMA);
         assert_eq!(
             first.metadata.lexical_evidence_score_kind.as_deref(),
             Some("speechmatics_final_alternative_confidence")
@@ -15401,6 +15524,7 @@ mod speaker_pending_speechmatics_identifiers_tests {
                 confidence: None,
                 lexical_evidence: Vec::new(),
                 speaker_id: Some(speaker_id.into()),
+                turn_key: None,
                 speaker_update_reason: None,
                 created_at: Some(1),
                 speaker_updated_at: None,
@@ -15530,6 +15654,7 @@ mod speaker_pending_speechmatics_identifiers_tests {
                 confidence: None,
                 lexical_evidence: Vec::new(),
                 speaker_id: Some("spk".into()),
+                turn_key: None,
                 speaker_update_reason: None,
                 created_at: Some(1),
                 speaker_updated_at: None,
@@ -15612,6 +15737,7 @@ mod speaker_pending_speechmatics_identifiers_tests {
                 confidence: None,
                 lexical_evidence: Vec::new(),
                 speaker_id: Some("spk".into()),
+                turn_key: None,
                 speaker_update_reason: None,
                 created_at: Some(1),
                 speaker_updated_at: None,
@@ -15701,6 +15827,7 @@ mod speaker_pending_speechmatics_identifiers_tests {
                 confidence: None,
                 lexical_evidence: Vec::new(),
                 speaker_id: Some("spk".into()),
+                turn_key: None,
                 speaker_update_reason: None,
                 created_at: Some(1),
                 speaker_updated_at: None,

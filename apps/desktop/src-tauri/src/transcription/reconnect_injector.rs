@@ -186,6 +186,11 @@ async fn socket_drop_mid_stream_reminfs_once_and_captions_resume() {
     let ring = Arc::new(AudioRingBuffer::new());
     ring.push(&vec![0i16; 16_000]); // 1 s of silence so the uplink has work
     let live_buffer = Arc::new(LiveTranscriptBuffer::new("m-injector".into()));
+    let turn_tap = Arc::new(crate::speaker_engine::turn_audio::TurnAudioTap::new(
+        16_000, 30,
+    ));
+    ring.set_turn_tap(Arc::clone(&turn_tap));
+    live_buffer.attach_turn_tap(turn_tap);
     let app = tauri::test::mock_app();
     let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
 
@@ -266,5 +271,18 @@ async fn socket_drop_mid_stream_reminfs_once_and_captions_resume() {
         api_hits.load(Ordering::SeqCst),
         1,
         "exactly one re-grant for one drop"
+    );
+    let rows = live_buffer.snapshot_segments();
+    assert_eq!(rows.len(), 2, "both socket epochs must commit: {rows:?}");
+    assert_eq!((rows[0].start_ms, rows[0].end_ms), (0, 900));
+    assert_eq!(
+        (rows[1].start_ms, rows[1].end_ms),
+        (2_000, 2_900),
+        "the second socket's 1000..1900 clock must be normalized exactly once from the 1000ms drain origin"
+    );
+    assert!(rows.iter().all(|row| row.turn_key.is_some()));
+    assert_ne!(
+        rows[0].turn_key, rows[1].turn_key,
+        "a recycled raw provider label must not reuse membership across reconnect epochs"
     );
 }

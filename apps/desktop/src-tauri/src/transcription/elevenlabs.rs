@@ -34,21 +34,25 @@ use tokio_tungstenite::{
     tungstenite::{
         client::IntoClientRequest,
         http::header::{HeaderName, HeaderValue},
+        protocol::WebSocketConfig,
         Message,
     },
     MaybeTlsStream, WebSocketStream,
 };
 
 use super::live_common::{
-    acknowledge_pending_audio, emit_nonblocking, is_auth_error, new_pending_audio,
-    note_pending_audio, pcm16le_bytes, reconnect_backoff_ms, record_cancelled_pending_audio,
-    report_hard_limit_drops, report_terminal_audio_loss, should_shed_uplink,
-    uplink_ring_cap_seconds, uplink_ring_ceiling_seconds, wall_clock_ms, PartialEvent,
-    SegmentEvent, SAFETY_WAKE_MS, UPLINK_SHED_KEEP_FRACTION,
+    acknowledge_pending_audio, emit_nonblocking, emit_ordered_lossless, emit_ordered_partial,
+    is_auth_error, new_pending_audio, note_pending_audio, parse_bounded_provider_json,
+    pcm16le_bytes, reconnect_backoff_ms, record_cancelled_pending_audio, report_hard_limit_drops,
+    report_terminal_audio_loss, should_shed_uplink, uplink_ring_cap_seconds,
+    uplink_ring_ceiling_seconds, wall_clock_ms, PartialEvent, SegmentEvent, SAFETY_WAKE_MS,
+    UPLINK_SHED_KEEP_FRACTION,
 };
 use crate::{
-    audio::AudioRingBuffer, db::DbHandle, ipc::settings::LiveTranscriptUplinkSettings,
-    live_transcript_buffer::LiveTranscriptBuffer,
+    audio::AudioRingBuffer,
+    db::DbHandle,
+    ipc::settings::LiveTranscriptUplinkSettings,
+    live_transcript_buffer::{LiveTranscriptBuffer, LocalRangeEvidence, TurnEvidence, VendorEpoch},
 };
 
 type WsSink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
@@ -383,7 +387,15 @@ async fn stream_once<R: tauri::Runtime>(
 
     let connect = tokio::time::timeout(
         CONNECT_TIMEOUT,
-        connect_async_with_config(request, None, true),
+        connect_async_with_config(
+            request,
+            Some(WebSocketConfig {
+                max_message_size: Some(super::live_common::MAX_INBOUND_EVENT_BYTES),
+                max_frame_size: Some(super::live_common::MAX_INBOUND_EVENT_BYTES),
+                ..WebSocketConfig::default()
+            }),
+            true,
+        ),
     );
     tokio::pin!(connect);
     let (ws, _resp) = tokio::select! {
@@ -401,6 +413,9 @@ async fn stream_once<R: tauri::Runtime>(
     };
     let (ws_tx, ws_rx) = ws.split();
     let pending_audio = new_pending_audio();
+    let vendor_epoch = live_buffer
+        .as_ref()
+        .map(|buffer| buffer.begin_vendor_epoch("elevenlabs"));
 
     // The terminal drain is armed from here, not from `stop_signal`. Arming it
     // at Stop ran the deadline concurrently with the ring flush, so on a
@@ -421,6 +436,7 @@ async fn stream_once<R: tauri::Runtime>(
         app.clone(),
         meeting_id.clone(),
         live_buffer.clone(),
+        vendor_epoch.clone(),
         commit_sent_rx,
     ));
 
@@ -436,7 +452,7 @@ async fn stream_once<R: tauri::Runtime>(
     );
     tokio::pin!(send);
 
-    tokio::select! {
+    let result = tokio::select! {
         send_res = &mut send => {
             if send_res.is_err() && *stop_signal.borrow() {
                 if let Some(buffer) = live_buffer.as_ref() {
@@ -479,7 +495,11 @@ async fn stream_once<R: tauri::Runtime>(
                 Err(e) => Err(format!("elevenlabs recv join: {e}")),
             }
         }
+    };
+    if let (Some(buffer), Some(epoch)) = (live_buffer.as_ref(), vendor_epoch.as_ref()) {
+        buffer.close_epoch_turns(epoch, "elevenlabs_socket_terminal");
     }
+    result
 }
 
 /// Wrap a PCM frame as a base64 `input_audio_chunk` JSON message.
@@ -883,6 +903,7 @@ async fn receive_loop<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     meeting_id: String,
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
+    vendor_epoch: Option<VendorEpoch>,
     mut commit_sent: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
     // With timestamps enabled ElevenLabs sends a bare committed event followed
@@ -890,7 +911,10 @@ async fn receive_loop<R: tauri::Runtime>(
     // event briefly so the transcript gets one row with useful audio bounds.
     let mut commits = CommitAccumulator::default();
     let mut partials = ConsecutivePartialStabilizer::default();
-    let mut last_committed_end_ms = 0i64;
+    let mut last_committed_end_ms = vendor_epoch
+        .as_ref()
+        .map(|epoch| epoch.audio_origin_ms)
+        .unwrap_or(0);
     let mut drain_deadline = None;
     loop {
         let msg = if let Some(deadline) = drain_deadline {
@@ -899,7 +923,13 @@ async fn receive_loop<R: tauri::Runtime>(
                 m = ws_rx.next() => m,
                 _ = tokio::time::sleep_until(deadline) => {
                     for segment in commits.finish() {
-                        commit_segment(&app, &meeting_id, live_buffer.as_ref(), segment);
+                        commit_segment(
+                            &app,
+                            &meeting_id,
+                            live_buffer.as_ref(),
+                            vendor_epoch.as_ref(),
+                            segment,
+                        );
                     }
                     if let Some(buffer) = live_buffer.as_ref() {
                         buffer.note_stream_degradation("elevenlabs_completion_unverifiable");
@@ -927,7 +957,13 @@ async fn receive_loop<R: tauri::Runtime>(
 
         let Some(msg) = msg else {
             for segment in commits.finish() {
-                commit_segment(&app, &meeting_id, live_buffer.as_ref(), segment);
+                commit_segment(
+                    &app,
+                    &meeting_id,
+                    live_buffer.as_ref(),
+                    vendor_epoch.as_ref(),
+                    segment,
+                );
             }
             if let Some(buffer) = live_buffer.as_ref() {
                 if drain_deadline.is_some() {
@@ -944,6 +980,15 @@ async fn receive_loop<R: tauri::Runtime>(
                 if let Some(buffer) = live_buffer.as_ref() {
                     buffer.mark_stream_incomplete("elevenlabs_receive_error");
                 }
+                for segment in commits.finish() {
+                    commit_segment(
+                        &app,
+                        &meeting_id,
+                        live_buffer.as_ref(),
+                        vendor_epoch.as_ref(),
+                        segment,
+                    );
+                }
                 return Err(format!("elevenlabs recv: {error}"));
             }
         };
@@ -957,13 +1002,27 @@ async fn receive_loop<R: tauri::Runtime>(
                         buffer.note_stream_degradation("elevenlabs_socket_closed");
                     }
                 }
+                for segment in commits.finish() {
+                    commit_segment(
+                        &app,
+                        &meeting_id,
+                        live_buffer.as_ref(),
+                        vendor_epoch.as_ref(),
+                        segment,
+                    );
+                }
                 return Ok(());
             }
             _ => continue,
         };
-        let v: Value = match serde_json::from_str(&text) {
+        let v: Value = match parse_bounded_provider_json(&text) {
             Ok(v) => v,
-            Err(_) => continue,
+            Err(_) => {
+                if let Some(buffer) = live_buffer.as_ref() {
+                    buffer.mark_stream_incomplete("elevenlabs_provider_event_rejected");
+                }
+                continue;
+            }
         };
 
         let kind = v.get("message_type").and_then(|m| m.as_str()).unwrap_or("");
@@ -981,28 +1040,73 @@ async fn receive_loop<R: tauri::Runtime>(
                         .and_then(|l| l.as_str())
                         .unwrap_or("en")
                         .to_string();
-                    let (start_ms, end_ms, speaker_id) =
+                    let (start_ms, end_ms, speaker_id, local_evidence) =
                         partial_bounds_and_speaker(live_buffer.as_ref(), last_committed_end_ms);
-                    let _ = tauri::Emitter::emit(
-                        &app,
-                        "transcript-partial",
-                        PartialEvent {
-                            meeting_id: meeting_id.clone(),
+                    let binding = match (live_buffer.as_ref(), vendor_epoch.as_ref()) {
+                        (Some(buffer), Some(epoch)) => Some(buffer.observe_partial_turn(
+                            epoch,
                             start_ms,
                             end_ms,
-                            text: stable_text,
-                            language: lang,
-                            speaker_id,
-                            server_emitted_at_ms: wall_clock_ms(),
-                        },
+                            None,
+                            local_evidence.clone(),
+                        )),
+                        _ => None,
+                    };
+                    let owner_id = speaker_id.clone();
+                    let local_candidate_id = live_buffer.as_ref().and_then(|buffer| {
+                        buffer.local_candidate_evidence_token(local_evidence.candidate_id())
+                    });
+                    let turn_key = binding
+                        .as_ref()
+                        .and_then(|binding| binding.turn_key.clone());
+                    let assignment_reason = binding
+                        .as_ref()
+                        .map(|binding| binding.assignment_reason.as_str().to_string());
+                    let payload = PartialEvent {
+                        meeting_id: meeting_id.clone(),
+                        start_ms,
+                        end_ms,
+                        text: stable_text,
+                        language: lang,
+                        speaker_id,
+                        turn_key: turn_key.clone(),
+                        owner_id: owner_id.clone(),
+                        owner_provenance: Some(super::live_common::bounded_owner_provenance(
+                            owner_id.as_deref(),
+                            None,
+                        )),
+                        assignment_reason,
+                        provider_turn_token: None,
+                        local_candidate_id,
+                        local_candidate_result: Some(local_evidence.candidate_result().to_string()),
+                        server_emitted_at_ms: wall_clock_ms(),
+                    };
+                    let _ = emit_ordered_partial(
+                        &app,
+                        live_buffer.as_deref(),
+                        "transcript-partial",
+                        turn_key.as_deref(),
+                        payload,
                     );
                 }
             }
             "committed_transcript" | "committed_transcript_with_timestamps" => {
                 partials.reset();
                 for segment in commits.accept(&v) {
-                    last_committed_end_ms = last_committed_end_ms.max(segment.end_ms);
-                    commit_segment(&app, &meeting_id, live_buffer.as_ref(), segment);
+                    let normalized_end_ms = match (live_buffer.as_ref(), vendor_epoch.as_ref()) {
+                        (Some(buffer), Some(epoch)) => {
+                            buffer.normalize_provider_ms(epoch, segment.end_ms)
+                        }
+                        _ => segment.end_ms,
+                    };
+                    last_committed_end_ms = last_committed_end_ms.max(normalized_end_ms);
+                    commit_segment(
+                        &app,
+                        &meeting_id,
+                        live_buffer.as_ref(),
+                        vendor_epoch.as_ref(),
+                        segment,
+                    );
                 }
             }
             "error"
@@ -1023,6 +1127,15 @@ async fn receive_loop<R: tauri::Runtime>(
                         "elevenlabs",
                         Some(kind),
                     ));
+                }
+                for segment in commits.finish() {
+                    commit_segment(
+                        &app,
+                        &meeting_id,
+                        live_buffer.as_ref(),
+                        vendor_epoch.as_ref(),
+                        segment,
+                    );
                 }
                 let m = v
                     .get("message")
@@ -1056,8 +1169,9 @@ async fn receive_loop<R: tauri::Runtime>(
 fn partial_bounds_and_speaker(
     live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
     last_committed_end_ms: i64,
-) -> (i64, i64, Option<String>) {
-    const UNTIMED: (i64, i64, Option<String>) = (0, 0, None);
+) -> (i64, i64, Option<String>, LocalRangeEvidence) {
+    const UNTIMED: (i64, i64, Option<String>, LocalRangeEvidence) =
+        (0, 0, None, LocalRangeEvidence::None);
     let Some(buf) = live_buffer else {
         return UNTIMED;
     };
@@ -1069,17 +1183,14 @@ fn partial_bounds_and_speaker(
     else {
         return UNTIMED;
     };
-    // Only the newest acoustic window can speak for words that are still
-    // arriving. Asking about the whole hypothesis lets whoever has held the
-    // floor since the last commit out-overlap the person who just cut in, which
-    // is the wrong-name case itself. Nothing is recoverable in the first
-    // cadence after a voice changes — no context covers the new voice yet.
-    let scoped_start_ms = start_ms.max(end_ms - buf.local_context_advance_ms());
-    (
-        start_ms,
-        end_ms,
-        buf.local_speaker_at(scoped_start_ms, end_ms),
-    )
+    // A text-only partial has one hypothesis over this *whole* interval. If A
+    // and B both spoke inside it, attaching the latest cadence owner to all the
+    // text merely moves the contamination. Only one uncontradicted owner may
+    // name/reserve it; ambiguity stays neutral and keyless until timestamped
+    // finals can be split truthfully.
+    let evidence = buf.local_range_evidence(start_ms, end_ms);
+    let speaker_id = evidence.candidate_id().map(str::to_string);
+    (start_ms, end_ms, speaker_id, evidence)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1299,11 +1410,20 @@ fn commit_segment<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     meeting_id: &str,
     live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
-    segment: CommittedSegment,
+    vendor_epoch: Option<&VendorEpoch>,
+    mut segment: CommittedSegment,
 ) {
     let Some(buf) = live_buffer else {
         return;
     };
+    if let Some(epoch) = vendor_epoch {
+        segment.start_ms = buf.normalize_provider_ms(epoch, segment.start_ms);
+        segment.end_ms = buf.normalize_provider_ms(epoch, segment.end_ms);
+        for word in &mut segment.words {
+            word.start_ms = buf.normalize_provider_ms(epoch, word.start_ms);
+            word.end_ms = buf.normalize_provider_ms(epoch, word.end_ms);
+        }
+    }
     buf.record_provider_audio_progress(segment.end_ms, -1);
     let turns = split_committed_segment_by_speaker(segment, |start_ms, end_ms| {
         buf.local_speaker_at(start_ms, end_ms)
@@ -1312,7 +1432,17 @@ fn commit_segment<R: tauri::Runtime>(
         let segment = turn.segment;
         let confidence = segment.confidence();
         let lexical_evidence = segment.lexical_evidence();
-        let (row, _is_new) = buf.push_final_segment_with_lexical_evidence(
+        let local_evidence = turn
+            .speaker_id
+            .as_ref()
+            .map(|speaker| LocalRangeEvidence::Unique(speaker.clone()))
+            .unwrap_or_else(|| buf.local_range_evidence(segment.start_ms, segment.end_ms));
+        let turn_evidence = vendor_epoch.map(|epoch| TurnEvidence {
+            epoch: epoch.clone(),
+            provider_token: None,
+            local_evidence: local_evidence.clone(),
+        });
+        let (row, _is_new) = buf.push_final_segment_with_turn_evidence(
             segment.start_ms,
             segment.end_ms,
             segment.text.clone(),
@@ -1320,8 +1450,9 @@ fn commit_segment<R: tauri::Runtime>(
             confidence,
             None,
             lexical_evidence,
+            turn_evidence.as_ref(),
         );
-        let mut speaker_id = row.speaker_id;
+        let mut speaker_id = row.speaker_id.clone();
         if speaker_id.is_none() {
             if let Some(local_speaker_id) = turn.speaker_id {
                 if buf.assign_segment_speaker(
@@ -1333,8 +1464,20 @@ fn commit_segment<R: tauri::Runtime>(
                 }
             }
         }
-        emit_nonblocking(
+        let owner_id = speaker_id.clone();
+        let owner_provenance = Some(super::live_common::bounded_owner_provenance(
+            owner_id.as_deref(),
+            row.speaker_update_reason.as_deref().or(Some("local")),
+        ));
+        let assignment_reason = row
+            .turn_key
+            .as_deref()
+            .and_then(|key| buf.turn_assignment_reason_for_key(key))
+            .map(str::to_string);
+        let local_candidate_id = buf.local_candidate_evidence_token(local_evidence.candidate_id());
+        let _ = emit_ordered_lossless(
             app,
+            Some(buf.as_ref()),
             "transcript-segment",
             SegmentEvent {
                 id: row.id,
@@ -1344,6 +1487,13 @@ fn commit_segment<R: tauri::Runtime>(
                 text: segment.text,
                 language: segment.language.unwrap_or_else(|| "en".to_string()),
                 speaker_id,
+                turn_key: row.turn_key,
+                owner_id,
+                owner_provenance,
+                assignment_reason,
+                provider_turn_token: None,
+                local_candidate_id,
+                local_candidate_result: Some(local_evidence.candidate_result().to_string()),
                 server_emitted_at_ms: wall_clock_ms(),
             },
         );
@@ -1562,6 +1712,7 @@ mod tests {
             app.handle().clone(),
             "elevenlabs-stop-drain-order".to_string(),
             Some(Arc::clone(&buffer)),
+            None,
             commit_sent_rx,
         ));
         let flush = flush_and_commit(
@@ -1601,7 +1752,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_live_partial_carries_the_bounds_and_speaker_of_the_words_still_arriving() {
+    async fn multi_owner_live_partial_is_neutral_and_keyless_until_split_final() {
         let rate = 16_000_u32;
         let app = tauri::test::mock_app();
         let seen = Arc::new(TestMutex::new(Vec::<Value>::new()));
@@ -1619,18 +1770,13 @@ mod tests {
             rate, 30,
         ));
         buffer.attach_turn_tap(Arc::clone(&tap));
-        // 12 s of audio has reached the uplink; the acoustic timeline says a
-        // second voice took the floor at 9 s, three seconds before the commit
-        // that would otherwise be the first chance to say so.
-        //
-        // 9 s, not 8 s, and the difference is the whole test. At 8 s the
-        // unscoped query [4 000, 12 000] gives both speakers exactly 4 000 ms,
-        // and `local_speaker_evidence` breaks the tie towards the latest entry —
-        // so the scoped and unscoped answers agreed by construction and the
-        // scoping this test exists to pin could be deleted with it still green.
-        // At 9 s they disagree: scoped [8 000, 12 000] gives spk_a 1 000 ms
-        // against spk_b's 3 000 ms, while unscoped gives spk_a 5 000 ms and
-        // picks the wrong person — which is the defect.
+        let epoch = buffer.begin_vendor_epoch("elevenlabs");
+        // 12 s of audio has reached the uplink. The inferred partial spans the
+        // preceding commit at 4 s through the live drain clock at 12 s, and A
+        // then B both own part of that interval. ElevenLabs has no word timing
+        // or diarization on partials, so assigning all text to the latest owner
+        // would contaminate immutable membership. It must stay neutral/keyless
+        // until the timestamped final can split the two voices.
         tap.push(&super::super::socket_test_support::adverse_pcm(12, rate));
         buffer.record_local_speaker_segment(0, 9_000, "spk_a".into());
         buffer.record_local_speaker_segment(9_000, 12_000, "spk_b".into());
@@ -1654,32 +1800,173 @@ mod tests {
         .await;
         let (_ws_tx, ws_rx) = websocket.split();
         let (_commit_sent_tx, commit_sent_rx) = tokio::sync::watch::channel(false);
-
         receive_loop(
             ws_rx,
             app.handle().clone(),
             "elevenlabs-partial-speaker".to_string(),
             Some(Arc::clone(&buffer)),
+            Some(epoch),
             commit_sent_rx,
         )
         .await
         .expect("scripted vendor must close cleanly");
         vendor.abort();
+        assert!(
+            super::super::live_common::drain_ordered_events(&buffer, Duration::from_secs(2)),
+            "partial emission should drain through the shared FIFO"
+        );
 
         let partials = seen.lock().unwrap().clone();
         assert_eq!(partials.len(), 1, "{partials:?}");
         let partial = &partials[0];
         assert_eq!(partial["text"], "actually wait", "{partial}");
-        assert_eq!(
-            partial["speaker_id"], "spk_b",
-            "in-flight words must carry the voice the acoustic timeline heard, \
-             not sit under the previous row's name until the next commit: {partial}"
-        );
+        assert_eq!(partial["speaker_id"], Value::Null, "{partial}");
+        assert_eq!(partial["turn_key"], Value::Null, "{partial}");
+        assert_eq!(partial["local_candidate_result"], "ambiguous", "{partial}");
         assert_eq!(
             (partial["start_ms"].as_i64(), partial["end_ms"].as_i64()),
             (Some(4_000), Some(12_000)),
             "the hypothesis spans the last commit's end to the uplink's sent clock: {partial}"
         );
+    }
+
+    #[test]
+    fn single_owner_partial_and_final_reuse_one_turn_key() {
+        let rate = 16_000_u32;
+        let app = tauri::test::mock_app();
+        let buffer = Arc::new(LiveTranscriptBuffer::new(
+            "elevenlabs-single-owner-key".into(),
+        ));
+        let tap = Arc::new(crate::speaker_engine::turn_audio::TurnAudioTap::new(
+            rate, 30,
+        ));
+        buffer.attach_turn_tap(Arc::clone(&tap));
+        let epoch = buffer.begin_vendor_epoch("elevenlabs");
+        tap.push(&super::super::socket_test_support::adverse_pcm(4, rate));
+        buffer.record_local_speaker_segment(0, 4_000, "speaker-a".into());
+
+        let (start_ms, end_ms, speaker_id, evidence) =
+            partial_bounds_and_speaker(Some(&buffer), epoch.audio_origin_ms);
+        assert_eq!((start_ms, end_ms), (0, 4_000));
+        assert_eq!(speaker_id.as_deref(), Some("speaker-a"));
+        let partial = buffer.observe_partial_turn(&epoch, start_ms, end_ms, None, evidence.clone());
+        let partial_key = partial.turn_key.expect("single-owner partial key");
+
+        let segment = parse_committed_segment(&json!({
+            "message_type": "committed_transcript_with_timestamps",
+            "text": "one speaker keeps talking",
+            "language_code": "en",
+            "words": [
+                { "text": "one speaker ", "start": 0.0, "end": 2.0 },
+                { "text": "keeps talking", "start": 2.0, "end": 4.0 }
+            ]
+        }))
+        .expect("timestamped final");
+        commit_segment(
+            app.handle(),
+            "elevenlabs-single-owner-key",
+            Some(&buffer),
+            Some(&epoch),
+            segment,
+        );
+
+        let rows = buffer.snapshot_segments();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].turn_key.as_deref(), Some(partial_key.as_str()));
+        assert!(super::super::live_common::drain_ordered_events(
+            &buffer,
+            Duration::from_secs(2)
+        ));
+    }
+
+    #[test]
+    fn acoustically_split_final_receives_distinct_immutable_turn_keys() {
+        let app = tauri::test::mock_app();
+        let buffer = Arc::new(LiveTranscriptBuffer::new("elevenlabs-split-keys".into()));
+        let epoch = buffer.begin_vendor_epoch("elevenlabs");
+        buffer.record_local_speaker_segment(0, 2_000, "speaker-a".into());
+        buffer.record_local_speaker_segment(2_000, 4_000, "speaker-b".into());
+        let segment = parse_committed_segment(&json!({
+            "message_type": "committed_transcript_with_timestamps",
+            "text": "first speaker second speaker",
+            "language_code": "en",
+            "words": [
+                { "text": "first speaker ", "start": 0.0, "end": 2.0 },
+                { "text": "second speaker", "start": 2.0, "end": 4.0 }
+            ]
+        }))
+        .expect("timestamped split final");
+
+        commit_segment(
+            app.handle(),
+            "elevenlabs-split-keys",
+            Some(&buffer),
+            Some(&epoch),
+            segment,
+        );
+
+        let rows = buffer.snapshot_segments();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].speaker_id.as_deref(), Some("speaker-a"));
+        assert_eq!(rows[1].speaker_id.as_deref(), Some("speaker-b"));
+        assert!(rows.iter().all(|row| row.turn_key.is_some()));
+        assert_ne!(rows[0].turn_key, rows[1].turn_key);
+        assert!(super::super::live_common::drain_ordered_events(
+            &buffer,
+            Duration::from_secs(2)
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pending_bare_final_is_drained_on_close_and_provider_error() {
+        for provider_error in [false, true] {
+            let meeting_id = if provider_error {
+                "elevenlabs-error-drain"
+            } else {
+                "elevenlabs-close-drain"
+            };
+            let app = tauri::test::mock_app();
+            let buffer = Arc::new(LiveTranscriptBuffer::new(meeting_id.into()));
+            let epoch = buffer.begin_vendor_epoch("elevenlabs");
+            let mut script = vec![json!({
+                "message_type": "committed_transcript",
+                "text": "pending final survives",
+                "language_code": "en"
+            })
+            .to_string()];
+            if provider_error {
+                script.push(
+                    json!({
+                        "message_type": "transcriber_error",
+                        "message": "synthetic provider failure"
+                    })
+                    .to_string(),
+                );
+            }
+            let (websocket, vendor) = scripted_websocket(script).await;
+            let (_ws_tx, ws_rx) = websocket.split();
+            let (_commit_sent_tx, commit_sent_rx) = tokio::sync::watch::channel(false);
+            let result = receive_loop(
+                ws_rx,
+                app.handle().clone(),
+                meeting_id.to_string(),
+                Some(Arc::clone(&buffer)),
+                Some(epoch),
+                commit_sent_rx,
+            )
+            .await;
+            let _ = vendor.await;
+
+            assert_eq!(result.is_err(), provider_error, "{result:?}");
+            let rows = buffer.snapshot_segments();
+            assert_eq!(rows.len(), 1, "{provider_error}: {rows:?}");
+            assert_eq!(rows[0].text, "pending final survives");
+            assert!(rows[0].turn_key.is_some());
+            assert!(super::super::live_common::drain_ordered_events(
+                &buffer,
+                Duration::from_secs(2)
+            ));
+        }
     }
 
     #[test]

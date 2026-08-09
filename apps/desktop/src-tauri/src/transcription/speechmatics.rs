@@ -10,14 +10,13 @@ use futures_util::{
     stream::{SplitSink, SplitStream},
     SinkExt, StreamExt,
 };
-use serde::Serialize;
 use serde_json::{json, Value};
-use tauri::Emitter;
 use tokio::net::TcpStream;
 use tokio_tungstenite::{
     tungstenite::{
         client::IntoClientRequest,
         http::header::{HeaderValue, AUTHORIZATION},
+        protocol::WebSocketConfig,
         Message,
     },
     MaybeTlsStream, WebSocketStream,
@@ -27,7 +26,8 @@ type WsSink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
 type WsSource = SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>;
 
 use super::live_common::{
-    acknowledge_pending_audio, new_pending_audio, note_pending_audio,
+    acknowledge_pending_audio, emit_nonblocking, emit_ordered_lossless, emit_ordered_partial,
+    new_pending_audio, note_pending_audio, parse_bounded_provider_json,
     record_cancelled_pending_audio, report_hard_limit_drops, report_terminal_audio_loss,
     should_shed_uplink, uplink_ring_cap_seconds, uplink_ring_ceiling_seconds,
     UPLINK_SHED_KEEP_FRACTION,
@@ -37,27 +37,12 @@ use crate::{
     audio::AudioRingBuffer,
     db::{DbHandle, SpeakerRow},
     ipc::settings::LiveTranscriptUplinkSettings,
-    live_transcript_buffer::LiveTranscriptBuffer,
+    live_transcript_buffer::{LiveTranscriptBuffer, TurnEvidence, VendorEpoch},
     speaker_engine::{gates, RecognitionSource},
 };
 
 const UPLINK_WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 const FINAL_TRANSCRIPT_TIMEOUT: Duration = Duration::from_secs(6);
-
-/// Emit from the Speechmatics worker without blocking that thread on WebView2
-/// dispatch. Synchronous `Emitter::emit` can deadlock on Windows when the
-/// WebView is waiting on `stop_recording` while this thread still runs ASR
-/// teardown that tries to emit.
-fn emit_nonblocking<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
-    event: &'static str,
-    payload: impl Serialize + Clone + Send + 'static,
-) {
-    let app = app.clone();
-    std::mem::drop(tauri::async_runtime::spawn(async move {
-        let _ = app.emit(event, payload);
-    }));
-}
 
 /// Maps **batch** portal region (e.g. `eu1`, `us1`) to the **realtime** hostname.
 /// Batch uses `{region}.asr.api.speechmatics.com` but RT uses fixed hosts per Speechmatics docs
@@ -138,6 +123,13 @@ struct TranscriptPartialEvent {
     text: String,
     language: String,
     speaker_id: Option<String>,
+    turn_key: Option<String>,
+    owner_id: Option<String>,
+    owner_provenance: Option<String>,
+    assignment_reason: Option<String>,
+    provider_turn_token: Option<String>,
+    local_candidate_id: Option<String>,
+    local_candidate_result: Option<String>,
     server_emitted_at_ms: i64,
 }
 
@@ -480,7 +472,15 @@ async fn stream_once<R: tauri::Runtime>(
     // for the parameter semantics.
     let connect = tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
-        tokio_tungstenite::connect_async_with_config(request, None, true),
+        tokio_tungstenite::connect_async_with_config(
+            request,
+            Some(WebSocketConfig {
+                max_message_size: Some(super::live_common::MAX_INBOUND_EVENT_BYTES),
+                max_frame_size: Some(super::live_common::MAX_INBOUND_EVENT_BYTES),
+                ..WebSocketConfig::default()
+            }),
+            true,
+        ),
     );
     tokio::pin!(connect);
     let (ws, _) = tokio::select! {
@@ -623,7 +623,12 @@ async fn stream_once<R: tauri::Runtime>(
         loop {
             match ws_rx.next().await {
                 Some(Ok(Message::Text(t))) => {
-                    let v: Value = serde_json::from_str(&t).unwrap_or_default();
+                    let Ok(v) = parse_bounded_provider_json(&t) else {
+                        if let Some(buffer) = live_buffer.as_ref() {
+                            buffer.mark_stream_incomplete("speechmatics_provider_event_rejected");
+                        }
+                        continue;
+                    };
                     match v["message"].as_str() {
                         Some("RecognitionStarted") => return Ok::<(), String>(()),
                         Some("Error") => {
@@ -641,6 +646,7 @@ async fn stream_once<R: tauri::Runtime>(
             }
         }
     };
+
     tokio::pin!(wait_for_handshake);
     tokio::select! {
         handshake = tokio::time::timeout(HANDSHAKE_TIMEOUT, &mut wait_for_handshake) => {
@@ -656,6 +662,9 @@ async fn stream_once<R: tauri::Runtime>(
             return Ok(StreamExit::Reconnect);
         }
     };
+    let vendor_epoch = live_buffer
+        .as_ref()
+        .map(|buffer| buffer.begin_vendor_epoch("speechmatics"));
 
     // ── 2. Stream audio + receive transcripts ────────────────────────────────
     //
@@ -684,6 +693,7 @@ async fn stream_once<R: tauri::Runtime>(
         Arc::clone(&db),
         app.clone(),
         live_buffer.clone(),
+        vendor_epoch.clone(),
         stop_signal,
     );
     tokio::pin!(recv_messages);
@@ -739,6 +749,10 @@ async fn stream_once<R: tauri::Runtime>(
     if !send_handle.is_finished() {
         send_handle.abort();
         let _ = send_handle.await;
+    }
+
+    if let (Some(buffer), Some(epoch)) = (live_buffer.as_ref(), vendor_epoch.as_ref()) {
+        buffer.close_epoch_turns(epoch, "speechmatics_socket_terminal");
     }
 
     stream_result
@@ -1067,6 +1081,7 @@ async fn recv_messages_loop<R: tauri::Runtime>(
     db: Arc<DbHandle>,
     app: tauri::AppHandle<R>,
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
+    vendor_epoch: Option<VendorEpoch>,
     stop_signal: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<StreamExit, String> {
     // Last partial text we forwarded to the WebView. Speechmatics re-emits
@@ -1085,14 +1100,26 @@ async fn recv_messages_loop<R: tauri::Runtime>(
         let next_message = ws_rx.next().await;
         match next_message {
             Some(Ok(Message::Text(t))) => {
-                let v: Value = serde_json::from_str(&t).unwrap_or_default();
+                let Ok(v) = parse_bounded_provider_json(&t) else {
+                    if let Some(buffer) = live_buffer.as_ref() {
+                        buffer.mark_stream_incomplete("speechmatics_provider_event_rejected");
+                    }
+                    continue;
+                };
                 match v["message"].as_str() {
                     Some("AddTranscript") => {
                         // A final lands → reset partial-dedupe state. The next
                         // partial belongs to a new in-flight utterance.
                         last_partial_text.clear();
                         last_partial_speaker = None;
-                        emit_segment(&v, &meeting_id, &db, &app, live_buffer.as_ref());
+                        emit_segment(
+                            &v,
+                            &meeting_id,
+                            &db,
+                            &app,
+                            live_buffer.as_ref(),
+                            vendor_epoch.as_ref(),
+                        );
                     }
                     Some("AddPartialTranscript") => {
                         let text = v["metadata"]["transcript"]
@@ -1109,7 +1136,14 @@ async fn recv_messages_loop<R: tauri::Runtime>(
                         }
                         last_partial_text = text;
                         last_partial_speaker = speaker;
-                        emit_partial(&v, &meeting_id, &db, &app, live_buffer.as_ref());
+                        emit_partial(
+                            &v,
+                            &meeting_id,
+                            &db,
+                            &app,
+                            live_buffer.as_ref(),
+                            vendor_epoch.as_ref(),
+                        );
                     }
                     Some("SpeakersResult") => {
                         persist_speakers_result(
@@ -1333,7 +1367,12 @@ fn persist_speakers_result<R: tauri::Runtime>(
     }
     if ui_refresh {
         if let Some(app) = app {
-            emit_nonblocking(app, "speaker-updated", meeting_id.to_string());
+            let _ = emit_ordered_lossless(
+                app,
+                live_buffer.map(Arc::as_ref),
+                "speaker-updated",
+                meeting_id.to_string(),
+            );
             // A vendor-print recognition/consolidation merge reassigned
             // already-committed rows to a different speaker. `speaker-updated`
             // is a no-op while live (anti-flicker), so without a distinct
@@ -1342,7 +1381,12 @@ fn persist_speakers_result<R: tauri::Runtime>(
             // the acoustic-embedding path (embedding_worker.rs), not this
             // Speechmatics SpeakersResult path (LUM-0091/0101, iter62).
             if healed {
-                emit_nonblocking(app, "speaker-heal", meeting_id.to_string());
+                let _ = emit_ordered_lossless(
+                    app,
+                    live_buffer.map(Arc::as_ref),
+                    "speaker-heal",
+                    meeting_id.to_string(),
+                );
             }
         }
     }
@@ -1454,7 +1498,10 @@ fn apply_speakers_result_to_live_buffer(
     let mut changed = false;
     let mut healed = false;
     for item in items {
-        let Some(label) = item["label"].as_str() else {
+        let Some(label) = LiveTranscriptBuffer::validated_provider_label_for_vendor(
+            "speechmatics",
+            item["label"].as_str(),
+        ) else {
             continue;
         };
         let identifiers = speechmatics_item_identifiers(item);
@@ -1590,7 +1637,10 @@ fn persist_speakers_result_db(v: &Value, meeting_id: &str, db: &Arc<DbHandle>) -
     };
     let mut changed = false;
     for item in items {
-        let Some(label) = item["label"].as_str() else {
+        let Some(label) = LiveTranscriptBuffer::validated_provider_label_for_vendor(
+            "speechmatics",
+            item["label"].as_str(),
+        ) else {
             continue;
         };
         let identifiers = speechmatics_item_identifiers(item);
@@ -1727,6 +1777,7 @@ fn emit_segment<R: tauri::Runtime>(
     db: &Arc<DbHandle>,
     app: &tauri::AppHandle<R>,
     live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
+    vendor_epoch: Option<&VendorEpoch>,
 ) {
     let meta = &v["metadata"];
     let start_ms = (meta["start_time"].as_f64().unwrap_or(0.0) * 1000.0) as i64;
@@ -1780,6 +1831,7 @@ fn emit_segment<R: tauri::Runtime>(
                 db,
                 app,
                 live_buffer,
+                vendor_epoch,
             );
         }
         return;
@@ -1797,6 +1849,7 @@ fn emit_segment<R: tauri::Runtime>(
         db,
         app,
         live_buffer,
+        vendor_epoch,
     );
 }
 
@@ -1805,26 +1858,48 @@ fn emit_segment<R: tauri::Runtime>(
     reason = "the emit boundary carries one complete vendor transcript event plus app context"
 )]
 fn emit_segment_values<R: tauri::Runtime>(
-    start_ms: i64,
-    end_ms: i64,
+    mut start_ms: i64,
+    mut end_ms: i64,
     text: String,
     lang: String,
     confidence: Option<f64>,
-    lexical_evidence: Vec<crate::db::TranscriptLexicalEvidenceJson>,
+    mut lexical_evidence: Vec<crate::db::TranscriptLexicalEvidenceJson>,
     speaker_label: Option<String>,
     meeting_id: &str,
     db: &Arc<DbHandle>,
     app: &tauri::AppHandle<R>,
     live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
+    vendor_epoch: Option<&VendorEpoch>,
 ) {
+    let speaker_label = LiveTranscriptBuffer::validated_provider_label_for_vendor(
+        "speechmatics",
+        speaker_label.as_deref(),
+    )
+    .map(str::to_string);
     if let Some(buf) = live_buffer {
+        if let Some(epoch) = vendor_epoch {
+            start_ms = buf.normalize_provider_ms(epoch, start_ms);
+            end_ms = buf.normalize_provider_ms(epoch, end_ms);
+            for unit in &mut lexical_evidence {
+                unit.start_ms = buf.normalize_provider_ms(epoch, unit.start_ms);
+                unit.end_ms = buf.normalize_provider_ms(epoch, unit.end_ms);
+            }
+        }
+        let local_evidence = buf.local_range_evidence(start_ms, end_ms);
+        let local_candidate_id = buf.local_candidate_evidence_token(local_evidence.candidate_id());
+        let local_candidate_result = Some(local_evidence.candidate_result().to_string());
+        let turn_evidence = vendor_epoch.map(|epoch| TurnEvidence {
+            epoch: epoch.clone(),
+            provider_token: speaker_label.clone(),
+            local_evidence: local_evidence.clone(),
+        });
         // The engine resolves the diarization tag — native `S{n}` or the
         // enrollment wire label (`lumen-{pid}`) Speechmatics substitutes on
         // biometrically matched words — through its alias index, so one wire
         // label can never collapse multiple voices into a single row. It also
         // clears the active-partial marker: the in-flight utterance just
         // closed into a committed segment.
-        let (row, is_new_speaker) = buf.push_final_segment_with_lexical_evidence(
+        let (row, is_new_speaker) = buf.push_final_segment_with_turn_evidence(
             start_ms,
             end_ms,
             text.clone(),
@@ -1832,6 +1907,7 @@ fn emit_segment_values<R: tauri::Runtime>(
             confidence,
             speaker_label.as_deref(),
             lexical_evidence,
+            turn_evidence.as_ref(),
         );
         // Cross-session recognition: when Speechmatics echoes an enrollment
         // wire label on the word stream, apply the enrolled name. The engine
@@ -1845,16 +1921,39 @@ fn emit_segment_values<R: tauri::Runtime>(
             speaker_meta_changed = true;
         }
         if speaker_meta_changed {
-            emit_nonblocking(app, "speaker-updated", meeting_id.to_string());
+            let _ = emit_ordered_lossless(
+                app,
+                Some(buf.as_ref()),
+                "speaker-updated",
+                meeting_id.to_string(),
+            );
             // `speaker-updated` is suppressed while live; a recognition merge must
             // also fire `speaker-heal` so the mislabeled prior rows heal live and
             // not only after stop (LUM-0091/0101, iter62).
             if healed {
-                emit_nonblocking(app, "speaker-heal", meeting_id.to_string());
+                let _ = emit_ordered_lossless(
+                    app,
+                    Some(buf.as_ref()),
+                    "speaker-heal",
+                    meeting_id.to_string(),
+                );
             }
         }
-        emit_nonblocking(
+        let owner_id = row.speaker_id.clone();
+        let owner_provenance = Some(super::live_common::bounded_owner_provenance(
+            owner_id.as_deref(),
+            row.speaker_update_reason.as_deref(),
+        ));
+        let assignment_reason = row
+            .turn_key
+            .as_deref()
+            .and_then(|key| buf.turn_assignment_reason_for_key(key))
+            .map(str::to_string);
+        let provider_turn_token = vendor_epoch
+            .and_then(|epoch| buf.provider_turn_evidence_token(epoch, speaker_label.as_deref()));
+        let _ = emit_ordered_lossless(
             app,
+            Some(buf.as_ref()),
             "transcript-segment",
             TranscriptSegmentEvent {
                 id: row.id,
@@ -1864,6 +1963,13 @@ fn emit_segment_values<R: tauri::Runtime>(
                 text,
                 language: lang,
                 speaker_id: row.speaker_id,
+                turn_key: row.turn_key,
+                owner_id,
+                owner_provenance,
+                assignment_reason,
+                provider_turn_token,
+                local_candidate_id,
+                local_candidate_result,
                 server_emitted_at_ms: wall_clock_ms(),
             },
         );
@@ -1900,12 +2006,18 @@ fn emit_segment_values<R: tauri::Runtime>(
                     // re-rasterised the glass-wrapped transcript section
                     // and the user saw it as a periodic gray blink.
                     if is_new {
-                        emit_nonblocking(app, "speaker-updated", meeting_id.to_string());
+                        let _ = emit_ordered_lossless(
+                            app,
+                            None,
+                            "speaker-updated",
+                            meeting_id.to_string(),
+                        );
                     }
                 }
             }
-            emit_nonblocking(
+            let _ = emit_ordered_lossless(
                 app,
+                None,
                 "transcript-segment",
                 TranscriptSegmentEvent {
                     id: row.id,
@@ -1915,6 +2027,13 @@ fn emit_segment_values<R: tauri::Runtime>(
                     text,
                     language: lang,
                     speaker_id: row.speaker_id,
+                    turn_key: None,
+                    owner_id: None,
+                    owner_provenance: None,
+                    assignment_reason: None,
+                    provider_turn_token: None,
+                    local_candidate_id: None,
+                    local_candidate_result: None,
                     server_emitted_at_ms: wall_clock_ms(),
                 },
             );
@@ -2373,6 +2492,7 @@ fn emit_partial<R: tauri::Runtime>(
     db: &DbHandle,
     app: &tauri::AppHandle<R>,
     live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
+    vendor_epoch: Option<&VendorEpoch>,
 ) {
     let meta = &v["metadata"];
     let mut start_ms = (meta["start_time"].as_f64().unwrap_or(0.0) * 1000.0) as i64;
@@ -2406,35 +2526,92 @@ fn emit_partial<R: tauri::Runtime>(
             partial_label = Some(incoming.speaker_label.clone());
         }
     }
+    partial_label = LiveTranscriptBuffer::validated_provider_label_for_vendor(
+        "speechmatics",
+        partial_label.as_deref(),
+    )
+    .map(str::to_string);
+    if let (Some(buf), Some(epoch)) = (live_buffer, vendor_epoch) {
+        start_ms = buf.normalize_provider_ms(epoch, start_ms);
+        end_ms = buf.normalize_provider_ms(epoch, end_ms);
+    }
     let mut speaker_meta_changed = false;
-    let speaker_id = match (partial_label, live_buffer) {
+    let speaker_id = match (partial_label.as_deref(), live_buffer) {
         (Some(label), Some(buf)) => {
-            let (sid, changed) = resolve_live_partial_speaker_id(db, buf, &label);
+            let (sid, changed) = resolve_live_partial_speaker_id(db, buf, label);
             speaker_meta_changed = changed;
             sid
         }
         _ => None,
     };
     if speaker_meta_changed {
-        emit_nonblocking(app, "speaker-updated", meeting_id.to_string());
+        let _ = emit_ordered_lossless(
+            app,
+            live_buffer.map(Arc::as_ref),
+            "speaker-updated",
+            meeting_id.to_string(),
+        );
     }
-    // Direct emit (no async-runtime hop). The Windows stop-time deadlock that
-    // `emit_nonblocking` guards against only happens for events fired while
-    // the speechmatics worker is being joined inside `stop_recording`. By the
-    // time the user hits Stop the server stops sending `AddPartialTranscript`
-    // (it switches to final-only after `EndOfStream`), so partials can use
-    // synchronous emit and reach the WebView with no scheduling latency.
-    let _ = app.emit(
-        "transcript-partial",
-        TranscriptPartialEvent {
-            meeting_id: meeting_id.to_string(),
+    let local_evidence = live_buffer.map(|buf| buf.local_range_evidence(start_ms, end_ms));
+    let local_candidate_id = live_buffer.and_then(|buffer| {
+        buffer.local_candidate_evidence_token(
+            local_evidence
+                .as_ref()
+                .and_then(|evidence| evidence.candidate_id()),
+        )
+    });
+    let local_candidate_result = local_evidence
+        .as_ref()
+        .map(|evidence| evidence.candidate_result().to_string());
+    let binding = match (live_buffer, vendor_epoch, local_evidence) {
+        (Some(buf), Some(epoch), Some(evidence)) => Some(buf.observe_partial_turn(
+            epoch,
             start_ms,
             end_ms,
-            text,
-            language: lang,
-            speaker_id,
-            server_emitted_at_ms: wall_clock_ms(),
-        },
+            partial_label.as_deref(),
+            evidence,
+        )),
+        _ => None,
+    };
+    let owner_id = speaker_id.clone();
+    let owner_provenance = Some(super::live_common::bounded_owner_provenance(
+        owner_id.as_deref(),
+        None,
+    ));
+    let provider_turn_token = match (live_buffer, vendor_epoch) {
+        (Some(buffer), Some(epoch)) => {
+            buffer.provider_turn_evidence_token(epoch, partial_label.as_deref())
+        }
+        _ => None,
+    };
+    let turn_key = binding
+        .as_ref()
+        .and_then(|binding| binding.turn_key.clone());
+    let assignment_reason = binding
+        .as_ref()
+        .map(|binding| binding.assignment_reason.as_str().to_string());
+    let payload = TranscriptPartialEvent {
+        meeting_id: meeting_id.to_string(),
+        start_ms,
+        end_ms,
+        text,
+        language: lang,
+        speaker_id,
+        turn_key: turn_key.clone(),
+        owner_id,
+        owner_provenance,
+        assignment_reason,
+        provider_turn_token,
+        local_candidate_id,
+        local_candidate_result,
+        server_emitted_at_ms: wall_clock_ms(),
+    };
+    let _ = emit_ordered_partial(
+        app,
+        live_buffer.map(Arc::as_ref),
+        "transcript-partial",
+        turn_key.as_deref(),
+        payload,
     );
 }
 
@@ -2474,6 +2651,8 @@ fn pcm_i16_to_bytes(samples: &[i16]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex as TestMutex;
+    use tauri::Listener;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stalled_real_socket_is_bounded_and_records_drained_audio_loss() {
@@ -3793,6 +3972,81 @@ mod tests {
         assert_eq!(spans[1].speaker_label, "S3");
         assert_eq!(spans[1].text, "I've arrived.");
         assert_eq!(spans[1].start_ms, 6_600);
+    }
+
+    #[test]
+    fn incoming_mixed_partial_and_final_share_a_key_while_outgoing_span_stays_distinct() {
+        let app = tauri::test::mock_app();
+        let partials = Arc::new(TestMutex::new(Vec::<Value>::new()));
+        let partial_sink = Arc::clone(&partials);
+        app.handle().listen("transcript-partial", move |event| {
+            if let Ok(payload) = serde_json::from_str::<Value>(event.payload()) {
+                partial_sink.lock().unwrap().push(payload);
+            }
+        });
+        let db = Arc::new(DbHandle::open_in_memory().expect("in-memory db"));
+        let buffer = Arc::new(LiveTranscriptBuffer::new("m-mixed-turn-keys".into()));
+        buffer.set_local_first(true);
+        let epoch = buffer.begin_vendor_epoch("speechmatics");
+        let payload = serde_json::json!({
+            "metadata": {
+                "start_time": 6.0,
+                "end_time": 7.3,
+                "transcript": "abroad. I've arrived."
+            },
+            "results": [
+                {"type": "word", "start_time": 6.0, "end_time": 6.4, "alternatives": [{"speaker": "S2", "content": "abroad", "language": "en"}]},
+                {"type": "punctuation", "alternatives": [{"content": "."}]},
+                {"type": "word", "start_time": 6.6, "end_time": 7.0, "alternatives": [{"speaker": "S3", "content": "I've", "language": "en"}]},
+                {"type": "word", "start_time": 7.0, "end_time": 7.3, "alternatives": [{"speaker": "S3", "content": "arrived", "language": "en"}]},
+                {"type": "punctuation", "alternatives": [{"content": "."}]}
+            ]
+        });
+
+        emit_partial(
+            &payload,
+            "m-mixed-turn-keys",
+            &db,
+            app.handle(),
+            Some(&buffer),
+            Some(&epoch),
+        );
+        emit_segment(
+            &payload,
+            "m-mixed-turn-keys",
+            &db,
+            app.handle(),
+            Some(&buffer),
+            Some(&epoch),
+        );
+        assert!(super::super::live_common::drain_ordered_events(
+            &buffer,
+            Duration::from_secs(2)
+        ));
+
+        let partials = partials.lock().unwrap();
+        assert_eq!(partials.len(), 1, "{partials:?}");
+        assert_eq!(partials[0]["text"], "I've arrived.");
+        let provider_token = partials[0]["provider_turn_token"]
+            .as_str()
+            .expect("opaque provider evidence token");
+        assert!(provider_token.starts_with("provider-"), "{provider_token}");
+        assert_ne!(provider_token, "S3");
+        let partial_key = partials[0]["turn_key"]
+            .as_str()
+            .expect("incoming partial key");
+        let rows = buffer.snapshot_segments();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        let outgoing = rows
+            .iter()
+            .find(|row| row.text == "abroad.")
+            .expect("outgoing span");
+        let incoming = rows
+            .iter()
+            .find(|row| row.text == "I've arrived.")
+            .expect("incoming span");
+        assert_eq!(incoming.turn_key.as_deref(), Some(partial_key));
+        assert_ne!(outgoing.turn_key, incoming.turn_key);
     }
 
     #[test]
