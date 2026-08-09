@@ -3135,6 +3135,7 @@ fn speechmatics_meeting_attribution_of_turn_openings() {
         truth_speakers,
         &evidence,
         &fixture,
+        app.handle(),
     );
 }
 
@@ -3226,7 +3227,7 @@ fn write_meeting_capture(
 }
 
 /// The meeting-capture body shared by all three vendors.
-fn meeting_capture_after_start(
+fn meeting_capture_after_start<R: tauri::Runtime>(
     vendor: &str,
     handle: &Arc<super::TranscriptionHandle>,
     ring: &Arc<AudioRingBuffer>,
@@ -3235,6 +3236,7 @@ fn meeting_capture_after_start(
     truth_speakers: usize,
     evidence: &MeetingEvidenceRecorder,
     fixture: &MeetingFixtureAttestation,
+    app: &tauri::AppHandle<R>,
 ) {
     let frames: Arc<std::sync::Mutex<Vec<Vec<crate::db::TranscriptSegmentRow>>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -3267,6 +3269,19 @@ fn meeting_capture_after_start(
     });
     handle.stop_and_join();
     evidence.mark_stream_joined();
+    assert!(
+        super::live_common::emit_ordered_barrier(
+            app,
+            live_buffer,
+            EVIDENCE_BARRIER_EVENT,
+            serde_json::json!({
+                "meeting_id": format!("live-{vendor}-meeting"),
+                "sentinel": EVIDENCE_BARRIER_SENTINEL,
+            }),
+            Duration::from_secs(5),
+        ),
+        "{vendor} ordered transcript-event barrier timed out after stream join"
+    );
     let session_elapsed = started.elapsed();
     let acoustic_settled = settle_acoustic(live_buffer);
     let outcome = observe(live_buffer, session_elapsed, acoustic_settled);
@@ -3349,6 +3364,7 @@ fn soniox_meeting_attribution_of_turn_openings() {
         truth_speakers,
         &evidence,
         &fixture,
+        app.handle(),
     );
 }
 
@@ -3388,5 +3404,6 @@ fn elevenlabs_meeting_attribution_of_turn_openings() {
         truth_speakers,
         &evidence,
         &fixture,
+        app.handle(),
     );
 }

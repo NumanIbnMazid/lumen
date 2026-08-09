@@ -1,7 +1,8 @@
 //! Local `transcript_document` row — compressed JSON snapshot of a meeting transcript
 //! (brief 0015 phase 2 dual-write; phase 3 rebuilds relational tables from this document).
 //!
-//! Document schema v3 (LUM-0130): final segments may carry bounded
+//! Document schema v4: live final segments may carry immutable turn membership.
+//! Schema v3 (LUM-0130) added bounded
 //! provider-native lexical evidence for labelled-data calibration. v2 added
 //! speaker aliases; v1/v2 documents parse through the same structs via serde
 //! defaults.
@@ -57,7 +58,7 @@ pub struct TranscriptSpeakerJson {
 
 /// Current transcript document schema written by this build. Readers accept
 /// any version ≥ 1 (fields degrade through serde defaults).
-pub const TRANSCRIPT_DOC_SCHEMA: i32 = 3;
+pub const TRANSCRIPT_DOC_SCHEMA: i32 = 4;
 
 fn normalized_live_speaker_budget(configured_max_speakers: u32) -> usize {
     configured_max_speakers.clamp(2, 20) as usize
@@ -226,6 +227,14 @@ pub struct TranscriptSegmentJson {
     pub lexical_evidence: Vec<TranscriptLexicalEvidenceJson>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speaker_id: Option<String>,
+    /// Immutable live-turn membership. Absent from legacy and batch documents.
+    #[serde(
+        default,
+        skip_serializing_if = "turn_key_is_absent_or_invalid",
+        deserialize_with = "deserialize_turn_key",
+        serialize_with = "serialize_turn_key"
+    )]
+    pub turn_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speaker_update_reason: Option<String>,
     /// Omitted in older on-disk blobs; materialised view falls back to `now_ms` when absent.
@@ -233,6 +242,41 @@ pub struct TranscriptSegmentJson {
     pub created_at: Option<i64>,
     #[serde(default)]
     pub speaker_updated_at: Option<i64>,
+}
+
+pub fn is_valid_turn_key(value: &str) -> bool {
+    value.len() == 37
+        && value.starts_with("turn-")
+        && value[5..]
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+pub fn validated_turn_key(value: Option<String>) -> Option<String> {
+    value.filter(|key| is_valid_turn_key(key))
+}
+
+fn turn_key_is_absent_or_invalid(value: &Option<String>) -> bool {
+    value.as_deref().is_none_or(|key| !is_valid_turn_key(key))
+}
+
+fn deserialize_turn_key<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(validated_turn_key(Option::<String>::deserialize(
+        deserializer,
+    )?))
+}
+
+fn serialize_turn_key<S>(value: &Option<String>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    value
+        .as_deref()
+        .filter(|key| is_valid_turn_key(key))
+        .serialize(serializer)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -428,6 +472,7 @@ fn build_json_from_db(
                 .speaker_id
                 .as_ref()
                 .map(|id| redirects.get(id).cloned().unwrap_or_else(|| id.clone())),
+            turn_key: validated_turn_key(t.turn_key.clone()),
             speaker_update_reason: t.speaker_update_reason.clone(),
             created_at: Some(t.created_at),
             speaker_updated_at: t.speaker_updated_at,
@@ -585,6 +630,7 @@ pub(crate) fn transcript_json_from_live_buffer_with_budget(
                     None
                 }
             }),
+            turn_key: validated_turn_key(t.turn_key),
             speaker_update_reason: t.speaker_update_reason,
             created_at: Some(t.created_at),
             speaker_updated_at: t.speaker_updated_at,
@@ -1200,7 +1246,7 @@ mod tests {
         confidence_kind_for_source, document_manual_alias_redirects,
         lexical_evidence_score_kind_for_source, manual_alias_redirects,
         normalized_live_speaker_budget, transcript_json_from_live_buffer,
-        transcript_json_from_live_buffer_with_budget,
+        transcript_json_from_live_buffer_with_budget, TranscriptSegmentJson, TRANSCRIPT_DOC_SCHEMA,
     };
     use crate::db::SpeakerRow;
     use crate::live_transcript_buffer::LiveTranscriptBuffer;
@@ -1267,6 +1313,91 @@ mod tests {
             Some("elevenlabs_final_word_logprob")
         );
         assert_eq!(lexical_evidence_score_kind_for_source("live_only"), None);
+    }
+
+    #[test]
+    fn legacy_segment_without_turn_key_deserializes_as_none() {
+        let segment: TranscriptSegmentJson = serde_json::from_value(serde_json::json!({
+            "id": "legacy-segment",
+            "start_ms": 0,
+            "end_ms": 900,
+            "text": "legacy words"
+        }))
+        .expect("legacy transcript segment should remain readable");
+
+        assert_eq!(segment.turn_key, None);
+    }
+
+    #[test]
+    fn schema_v4_segment_round_trip_preserves_turn_key() {
+        assert_eq!(TRANSCRIPT_DOC_SCHEMA, 4);
+        let segment = TranscriptSegmentJson {
+            id: "segment-v4".into(),
+            start_ms: 1_000,
+            end_ms: 1_900,
+            text: "stable words".into(),
+            language: Some("en".into()),
+            confidence: Some(0.9),
+            lexical_evidence: Vec::new(),
+            speaker_id: Some("speaker-1".into()),
+            turn_key: Some("turn-0123456789abcdef0123456789abcdef".into()),
+            speaker_update_reason: Some("local_first_window".into()),
+            created_at: Some(1),
+            speaker_updated_at: Some(2),
+        };
+
+        let encoded = serde_json::to_vec(&segment).expect("serialize v4 segment");
+        let decoded: TranscriptSegmentJson =
+            serde_json::from_slice(&encoded).expect("deserialize v4 segment");
+        assert_eq!(
+            decoded.turn_key.as_deref(),
+            Some("turn-0123456789abcdef0123456789abcdef")
+        );
+    }
+
+    #[test]
+    fn malformed_turn_keys_never_deserialize_or_serialize_as_grouping_authority() {
+        for malformed in [
+            "turn-S1",
+            "turn-0123456789ABCDEF0123456789ABCDEF",
+            "turn-0123456789abcdef0123456789abcdeg",
+            "S1-private-provider-label",
+            "turn-0123456789abcdef0123456789abcdef-extra",
+        ] {
+            let decoded: TranscriptSegmentJson = serde_json::from_value(serde_json::json!({
+                "id": "malformed",
+                "start_ms": 0,
+                "end_ms": 900,
+                "text": "words",
+                "turn_key": malformed,
+            }))
+            .expect("malformed optional key must degrade safely");
+            assert_eq!(decoded.turn_key, None, "accepted malformed {malformed}");
+
+            let encoded = serde_json::to_string(&TranscriptSegmentJson {
+                id: "malformed".into(),
+                start_ms: 0,
+                end_ms: 900,
+                text: "words".into(),
+                language: None,
+                confidence: None,
+                lexical_evidence: Vec::new(),
+                speaker_id: None,
+                turn_key: Some(malformed.to_string()),
+                speaker_update_reason: None,
+                created_at: None,
+                speaker_updated_at: None,
+            })
+            .expect("serialize malformed optional key safely");
+            assert!(
+                !encoded.contains(malformed),
+                "raw malformed key leaked: {encoded}"
+            );
+            assert!(
+                !encoded.contains("turn_key"),
+                "invalid authority was serialized: {encoded}"
+            );
+        }
     }
 
     #[test]

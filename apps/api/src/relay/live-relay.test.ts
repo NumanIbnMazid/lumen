@@ -2,10 +2,16 @@ import { describe, expect, it } from 'vitest';
 import {
   JtiGuard,
   ProviderConfidenceAccumulator,
+  type RelayDownFrame,
+  type SonioxFinalFlushTrigger,
   SonioxPcmQueue,
   SonioxProgressTracker,
+  isRelayInboundPayloadAllowed,
   partialCrossesSpeakerBoundary,
+  relayInboundPayloadLimits,
+  serializeRelayDownFrame,
   shouldFlushFinalRun,
+  sonioxFinalBoundaryReason,
   sonioxFinalizeControlText,
   sonioxLexicalEvidenceFromFinalToken,
   sonioxMeetingConfig,
@@ -37,6 +43,38 @@ describe('JtiGuard — relay ticket single-use / replay defense', () => {
 });
 
 describe('Soniox relay final-run flushing', () => {
+  it.each<[SonioxFinalFlushTrigger, string]>([
+    ['duration_cap', 'storage'],
+    ['endpoint', 'endpoint'],
+    ['speaker_change', 'speaker_change'],
+    ['finished', 'finished'],
+  ])('serializes the %s trigger as the %s final boundary', (trigger, expectedReason) => {
+    const frame: RelayDownFrame = {
+      t: 'final',
+      text: 'Synthetic relay transcript',
+      startMs: 100,
+      endMs: 900,
+      boundaryReason: sonioxFinalBoundaryReason(trigger),
+    };
+
+    expect(JSON.parse(serializeRelayDownFrame(frame))).toMatchObject({
+      t: 'final',
+      boundaryReason: expectedReason,
+    });
+  });
+
+  it('refuses a final boundary reason outside the wire allowlist', () => {
+    const invalidFrame = {
+      t: 'final',
+      text: 'Synthetic relay transcript',
+      startMs: 100,
+      endMs: 900,
+      boundaryReason: 'provider_secret',
+    } as unknown as RelayDownFrame;
+
+    expect(() => serializeRelayDownFrame(invalidFrame)).toThrow('invalid relay final boundary');
+  });
+
   it('keeps missing confidence distinct from a genuine zero', () => {
     const confidence = new ProviderConfidenceAccumulator();
     confidence.observe(undefined);
@@ -120,6 +158,29 @@ describe('Soniox relay final-run flushing', () => {
     expect(partialCrossesSpeakerBoundary('1', '1')).toBe(false);
     expect(partialCrossesSpeakerBoundary('1', undefined)).toBe(false);
     expect(partialCrossesSpeakerBoundary(undefined, '2')).toBe(false);
+  });
+});
+
+describe('Relay inbound WebSocket payload limits', () => {
+  it('bounds desktop PCM and upstream vendor events before copy or JSON parsing', () => {
+    const limits = relayInboundPayloadLimits();
+
+    expect(limits).toEqual({
+      desktopClientBytes: 64 * 1024,
+      sonioxUpstreamBytes: 1024 * 1024,
+    });
+    expect(isRelayInboundPayloadAllowed(limits.desktopClientBytes, limits.desktopClientBytes)).toBe(
+      true
+    );
+    expect(
+      isRelayInboundPayloadAllowed(limits.desktopClientBytes + 1, limits.desktopClientBytes)
+    ).toBe(false);
+    expect(
+      isRelayInboundPayloadAllowed(limits.sonioxUpstreamBytes, limits.sonioxUpstreamBytes)
+    ).toBe(true);
+    expect(
+      isRelayInboundPayloadAllowed(limits.sonioxUpstreamBytes + 1, limits.sonioxUpstreamBytes)
+    ).toBe(false);
   });
 });
 

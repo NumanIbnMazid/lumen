@@ -63,6 +63,13 @@ pub struct TranscriptSegmentEvent {
     pub text: String,
     pub language: String,
     pub speaker_id: Option<String>,
+    pub turn_key: Option<String>,
+    pub owner_id: Option<String>,
+    pub owner_provenance: Option<String>,
+    pub assignment_reason: Option<String>,
+    pub provider_turn_token: Option<String>,
+    pub local_candidate_id: Option<String>,
+    pub local_candidate_result: Option<String>,
     /// Wall-clock ms since Unix epoch at emit — aligned to JS on receive.
     pub server_emitted_at_ms: i64,
 }

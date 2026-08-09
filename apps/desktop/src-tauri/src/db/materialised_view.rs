@@ -139,8 +139,8 @@ pub(crate) fn apply_transcript_document_in_transaction(
         let speaker_updated_at = seg.speaker_updated_at;
         tx.execute(
             "INSERT INTO transcript_segment
-             (id, meeting_id, start_ms, end_ms, text, language, confidence, speaker_id, speaker_updated_at, speaker_update_reason, created_at, user_id, updated_at, deleted_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, NULL, NULL)",
+             (id, meeting_id, start_ms, end_ms, text, language, confidence, speaker_id, turn_key, speaker_updated_at, speaker_update_reason, created_at, user_id, updated_at, deleted_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, NULL, NULL)",
             params![
                 seg.id,
                 meeting_id,
@@ -150,6 +150,7 @@ pub(crate) fn apply_transcript_document_in_transaction(
                 seg.language,
                 seg.confidence,
                 seg.speaker_id,
+                super::transcript_document::validated_turn_key(seg.turn_key.clone()),
                 speaker_updated_at,
                 seg.speaker_update_reason,
                 created_at,

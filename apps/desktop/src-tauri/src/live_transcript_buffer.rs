@@ -8,9 +8,10 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    hash::{DefaultHasher, Hash, Hasher},
     sync::{
         atomic::{AtomicBool, AtomicI64, Ordering},
-        Arc, RwLock,
+        Arc, OnceLock, RwLock,
     },
     time::Duration,
 };
@@ -275,8 +276,11 @@ struct LiveTranscriptSegment {
     language: Option<Arc<str>>,
     confidence: Option<f64>,
     lexical_evidence: Vec<TranscriptLexicalEvidenceJson>,
-    provider_speaker_label: Option<Arc<str>>,
+    turn_epoch: VendorEpoch,
+    provider_turn: Option<ScopedProviderTurn>,
     speaker_id: Option<String>,
+    turn_key: Option<Arc<str>>,
+    turn_assignment_reason: TurnAssignmentReason,
     speaker_updated_at: Option<i64>,
     speaker_update_reason: Option<String>,
     created_at: i64,
@@ -386,6 +390,10 @@ const LOCAL_SPEAKER_SETTLE_CADENCES: i64 = 2;
 /// and the oldest entries are pruned first (attribution only queries recent
 /// finals, which sit at the tail).
 const LOCAL_TIMELINE_CAP: usize = 8_192;
+/// Turn membership is retained only for the live attribution horizon. This
+/// matches the local acoustic timeline cap and prevents a long-running meeting
+/// from turning reconnect/provider bookkeeping into unbounded state.
+const LIVE_TURN_LEDGER_CAP: usize = LOCAL_TIMELINE_CAP;
 
 /// One locally-derived single-speaker segment: an absolute meeting time span and
 /// the LOCAL acoustic cluster that owns it (LUM-0073a1). Built by the embedding
@@ -398,11 +406,301 @@ struct LocalSpeakerSegment {
     cluster_id: String,
 }
 
+/// One provider socket's timestamp namespace. Provider times restart at zero
+/// after reconnect; `audio_origin_ms` anchors them to the meeting drain clock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VendorEpoch {
+    pub vendor: String,
+    pub sequence: u64,
+    pub audio_origin_ms: i64,
+}
+
+/// Provider diarization is boundary evidence, not participant identity. The
+/// same raw label may be recycled after reconnect, so it is never stored
+/// without its vendor epoch.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ScopedProviderTurn {
+    vendor: Arc<str>,
+    epoch_sequence: u64,
+    opaque_token: Arc<str>,
+}
+
+/// Truthful acoustic evidence for the complete text interval being bound.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalRangeEvidence {
+    None,
+    Unique(String),
+    Ambiguous,
+    SweepContradiction,
+}
+
+impl LocalRangeEvidence {
+    pub fn candidate_id(&self) -> Option<&str> {
+        match self {
+            Self::Unique(candidate) => Some(candidate),
+            _ => None,
+        }
+    }
+
+    pub fn candidate_result(&self) -> &'static str {
+        match self {
+            Self::Unique(_) => "supported",
+            Self::Ambiguous => "ambiguous",
+            Self::SweepContradiction => "rejected",
+            Self::None => "unavailable",
+        }
+    }
+}
+
+/// Bounded provenance for immutable turn membership. The mutable display
+/// owner keeps its separate `speaker_update_reason` history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnAssignmentReason {
+    Unresolved,
+    ProviderBoundary,
+    ProviderAcousticAgreement,
+    LocalStrictCoverage,
+    StableMembership,
+}
+
+impl TurnAssignmentReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unresolved => "unresolved",
+            Self::ProviderBoundary => "provider_boundary",
+            Self::ProviderAcousticAgreement => "provider_acoustic_agreement",
+            Self::LocalStrictCoverage => "local_strict_coverage",
+            Self::StableMembership => "stable_turn_membership",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnBinding {
+    pub turn_key: Option<String>,
+    pub assignment_reason: TurnAssignmentReason,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnEvidence {
+    pub epoch: VendorEpoch,
+    pub provider_token: Option<String>,
+    pub local_evidence: LocalRangeEvidence,
+}
+
+#[derive(Clone)]
+struct TurnMembership {
+    key: Arc<str>,
+    epoch_sequence: u64,
+    provider_turn: Option<ScopedProviderTurn>,
+    local_owner: Option<Arc<str>>,
+    start_ms: i64,
+    end_ms: i64,
+    closed: bool,
+}
+
+struct LiveTurnLedger {
+    next_epoch_sequence: u64,
+    evidence_salt: u64,
+    memberships: VecDeque<TurnMembership>,
+    active_by_epoch: HashMap<u64, Arc<str>>,
+}
+
+impl Default for LiveTurnLedger {
+    fn default() -> Self {
+        let uuid = Uuid::new_v4().as_u128();
+        Self {
+            next_epoch_sequence: 0,
+            evidence_salt: (uuid as u64) ^ ((uuid >> 64) as u64),
+            memberships: VecDeque::new(),
+            active_by_epoch: HashMap::new(),
+        }
+    }
+}
+
+impl LiveTurnLedger {
+    fn opaque_evidence_token(&self, namespace: &str, epoch_sequence: u64, value: &str) -> String {
+        let mut hasher = DefaultHasher::new();
+        self.evidence_salt.hash(&mut hasher);
+        namespace.hash(&mut hasher);
+        epoch_sequence.hash(&mut hasher);
+        value.hash(&mut hasher);
+        format!("{namespace}-{:016x}", hasher.finish())
+    }
+
+    fn scoped_provider_turn(
+        &self,
+        epoch: &VendorEpoch,
+        provider_label: Option<&str>,
+    ) -> Option<ScopedProviderTurn> {
+        let label = LiveTranscriptBuffer::validated_provider_label(epoch, provider_label)?;
+        Some(ScopedProviderTurn {
+            vendor: Arc::from(epoch.vendor.as_str()),
+            epoch_sequence: epoch.sequence,
+            opaque_token: Arc::from(self.opaque_evidence_token("provider", epoch.sequence, label)),
+        })
+    }
+
+    fn close_active(&mut self, epoch_sequence: u64) {
+        let Some(key) = self.active_by_epoch.remove(&epoch_sequence) else {
+            return;
+        };
+        if let Some(turn) =
+            self.memberships.iter_mut().rev().find(|turn| {
+                turn.epoch_sequence == epoch_sequence && turn.key.as_ref() == key.as_ref()
+            })
+        {
+            turn.closed = true;
+        }
+    }
+
+    fn active(&self, epoch_sequence: u64) -> Option<&TurnMembership> {
+        let key = self.active_by_epoch.get(&epoch_sequence)?;
+        self.memberships.iter().rev().find(|turn| {
+            !turn.closed
+                && turn.epoch_sequence == epoch_sequence
+                && turn.key.as_ref() == key.as_ref()
+        })
+    }
+
+    fn allocate(
+        &mut self,
+        epoch: &VendorEpoch,
+        provider_turn: Option<ScopedProviderTurn>,
+        local_owner: Option<&str>,
+        start_ms: i64,
+        end_ms: i64,
+        activate: bool,
+    ) -> TurnBinding {
+        let assignment_reason = match (provider_turn.is_some(), local_owner.is_some()) {
+            (true, true) => TurnAssignmentReason::ProviderAcousticAgreement,
+            (true, false) => TurnAssignmentReason::ProviderBoundary,
+            (false, true) => TurnAssignmentReason::LocalStrictCoverage,
+            (false, false) => TurnAssignmentReason::Unresolved,
+        };
+        let key: Arc<str> = Arc::from(format!("turn-{}", Uuid::new_v4().simple()));
+        self.memberships.push_back(TurnMembership {
+            key: Arc::clone(&key),
+            epoch_sequence: epoch.sequence,
+            provider_turn,
+            local_owner: local_owner.map(Arc::from),
+            start_ms,
+            end_ms,
+            closed: !activate,
+        });
+        if activate {
+            self.active_by_epoch
+                .insert(epoch.sequence, Arc::clone(&key));
+        }
+        while self.memberships.len() > LIVE_TURN_LEDGER_CAP {
+            if let Some(evicted) = self.memberships.pop_front() {
+                if self
+                    .active_by_epoch
+                    .get(&evicted.epoch_sequence)
+                    .is_some_and(|active| active.as_ref() == evicted.key.as_ref())
+                {
+                    self.active_by_epoch.remove(&evicted.epoch_sequence);
+                }
+            }
+        }
+        TurnBinding {
+            turn_key: Some(key.to_string()),
+            assignment_reason,
+        }
+    }
+
+    fn reserve(
+        &mut self,
+        epoch: &VendorEpoch,
+        provider_turn: Option<ScopedProviderTurn>,
+        local_evidence: &LocalRangeEvidence,
+        start_ms: i64,
+        end_ms: i64,
+        allow_unresolved: bool,
+    ) -> TurnBinding {
+        let local_owner = match local_evidence {
+            LocalRangeEvidence::Unique(owner) => Some(owner.as_str()),
+            LocalRangeEvidence::Ambiguous | LocalRangeEvidence::SweepContradiction => {
+                self.close_active(epoch.sequence);
+                if !allow_unresolved {
+                    return TurnBinding {
+                        turn_key: None,
+                        assignment_reason: TurnAssignmentReason::Unresolved,
+                    };
+                }
+                None
+            }
+            LocalRangeEvidence::None => None,
+        };
+        if !allow_unresolved && provider_turn.is_none() && local_owner.is_none() {
+            return TurnBinding {
+                turn_key: None,
+                assignment_reason: TurnAssignmentReason::Unresolved,
+            };
+        }
+
+        let active = self.active(epoch.sequence).cloned();
+        let can_reuse = active.as_ref().is_some_and(|active| {
+            let provider_compatible = match (&provider_turn, &active.provider_turn) {
+                (Some(incoming), Some(current)) => incoming == current,
+                (None, None) => true,
+                // A provider may omit a label on tokens inside an already
+                // labelled run; acoustic agreement is sufficient continuity.
+                (None, Some(_)) => local_owner.is_some(),
+                (Some(_), None) => false,
+            };
+            let acoustic_compatible = match (local_owner, active.local_owner.as_deref()) {
+                (Some(incoming), Some(current)) => incoming == current,
+                _ => true,
+            };
+            provider_compatible && acoustic_compatible
+        });
+
+        // Speechmatics can deliver one mixed final in chronological order
+        // after already emitting a narrowed partial for its incoming tail. The
+        // outgoing final therefore precedes the active partial on the audio
+        // clock. It needs its own completed key, but must not close or replace
+        // the future partial reservation before the matching incoming final is
+        // processed a few instructions later.
+        if allow_unresolved
+            && !can_reuse
+            && active
+                .as_ref()
+                .is_some_and(|current| end_ms <= current.start_ms)
+        {
+            return self.allocate(epoch, provider_turn, local_owner, start_ms, end_ms, false);
+        }
+
+        if can_reuse {
+            let key = self.active_by_epoch.get(&epoch.sequence).cloned().unwrap();
+            if let Some(active) = self.memberships.iter_mut().rev().find(|turn| {
+                turn.epoch_sequence == epoch.sequence && turn.key.as_ref() == key.as_ref()
+            }) {
+                active.start_ms = active.start_ms.min(start_ms);
+                active.end_ms = active.end_ms.max(end_ms);
+                if active.local_owner.is_none() {
+                    active.local_owner = local_owner.map(Arc::from);
+                }
+            }
+            return TurnBinding {
+                turn_key: Some(key.to_string()),
+                assignment_reason: TurnAssignmentReason::StableMembership,
+            };
+        }
+
+        self.close_active(epoch.sequence);
+        self.allocate(epoch, provider_turn, local_owner, start_ms, end_ms, true)
+    }
+}
+
 /// Live-capture transcript held in RAM until recording stop finalizes.
 pub struct LiveTranscriptBuffer {
     meeting_id: String,
+    ordered_emitter: OnceLock<crate::transcription::live_common::SessionEmitter>,
     engine: SpeakerEngine,
     segments: RwLock<VecDeque<LiveTranscriptSegment>>,
+    /// Immutable membership allocator. When nested, lock before `segments`.
+    turn_ledger: RwLock<LiveTurnLedger>,
     stream_evidence: RwLock<TranscriptStreamEvidence>,
     /// Optional handle to the acoustic embedding worker (LUM-0055). When
     /// attached, every sufficiently long final is enqueued for embedding.
@@ -474,7 +772,9 @@ impl LiveTranscriptBuffer {
         Self {
             engine: SpeakerEngine::with_threshold(meeting_id.clone(), match_threshold),
             meeting_id,
+            ordered_emitter: OnceLock::new(),
             segments: RwLock::new(VecDeque::new()),
+            turn_ledger: RwLock::new(LiveTurnLedger::default()),
             stream_evidence: RwLock::new(TranscriptStreamEvidence::default()),
             embedding_jobs: RwLock::new(None),
             acoustic_status: Arc::new(
@@ -493,12 +793,167 @@ impl LiveTranscriptBuffer {
         }
     }
 
+    pub(crate) fn ordered_emitter(&self) -> &crate::transcription::live_common::SessionEmitter {
+        self.ordered_emitter.get_or_init(|| {
+            crate::transcription::live_common::SessionEmitter::new(&self.meeting_id)
+        })
+    }
+
     /// Attach the stream clock used by the STT uplink. The audio ring feeds this
     /// tap exactly when samples are drained to the vendor, so
     /// `tap.stream_end_ms() - final.end_ms` at commit is the worker-independent
     /// final-arrival lag (LUM-0090).
     pub fn attach_turn_tap(&self, tap: Arc<TurnAudioTap>) {
         *self.turn_tap.write().unwrap_or_else(|e| e.into_inner()) = Some(tap);
+    }
+
+    /// Open a provider socket epoch anchored to the same drain-fed audio clock
+    /// used by the STT uplink. Read the tap before taking the ledger lock: the
+    /// canonical nested order is ledger -> segments -> local timeline.
+    pub fn begin_vendor_epoch(&self, vendor: &str) -> VendorEpoch {
+        let audio_origin_ms = self
+            .turn_tap
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .map(|tap| tap.stream_end_ms().max(0))
+            .unwrap_or(0);
+        let mut ledger = self
+            .turn_ledger
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        ledger.next_epoch_sequence = ledger.next_epoch_sequence.saturating_add(1);
+        VendorEpoch {
+            vendor: vendor.trim().to_ascii_lowercase(),
+            sequence: ledger.next_epoch_sequence,
+            audio_origin_ms,
+        }
+    }
+
+    /// Convert a socket-relative provider clock to the meeting drain clock.
+    pub fn normalize_provider_ms(&self, epoch: &VendorEpoch, provider_ms: i64) -> i64 {
+        epoch.audio_origin_ms.saturating_add(provider_ms.max(0))
+    }
+
+    pub fn validated_provider_label<'a>(
+        epoch: &VendorEpoch,
+        provider_label: Option<&'a str>,
+    ) -> Option<&'a str> {
+        Self::validated_provider_label_for_vendor(&epoch.vendor, provider_label)
+    }
+
+    pub fn validated_provider_label_for_vendor<'a>(
+        vendor: &str,
+        provider_label: Option<&'a str>,
+    ) -> Option<&'a str> {
+        let label = provider_label?.trim();
+        if label.is_empty() || label.len() > 64 || !label.is_ascii() {
+            return None;
+        }
+        let numeric = || label.len() <= 3 && label.bytes().all(|byte| byte.is_ascii_digit());
+        let speechmatics_native = || {
+            label.strip_prefix('S').is_some_and(|digits| {
+                !digits.is_empty()
+                    && digits.len() <= 3
+                    && digits.bytes().all(|b| b.is_ascii_digit())
+            })
+        };
+        let lumen_wire = || {
+            label.strip_prefix("lumen-").is_some_and(|opaque| {
+                !opaque.is_empty()
+                    && opaque.len() <= 58
+                    && opaque.bytes().all(|byte| {
+                        byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
+                    })
+            })
+        };
+        let valid = match vendor {
+            "soniox" | "relay" => numeric(),
+            "speechmatics" => speechmatics_native() || lumen_wire(),
+            "legacy" => label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')),
+            _ => numeric() || speechmatics_native(),
+        };
+        valid.then_some(label)
+    }
+
+    pub fn provider_turn_evidence_token(
+        &self,
+        epoch: &VendorEpoch,
+        provider_label: Option<&str>,
+    ) -> Option<String> {
+        self.turn_ledger
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .scoped_provider_turn(epoch, provider_label)
+            .map(|turn| turn.opaque_token.to_string())
+    }
+
+    pub fn local_candidate_evidence_token(&self, candidate_id: Option<&str>) -> Option<String> {
+        let candidate = candidate_id?.trim();
+        if candidate.is_empty() || candidate.len() > 128 {
+            return None;
+        }
+        let ledger = self
+            .turn_ledger
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        Some(ledger.opaque_evidence_token("candidate", 0, candidate))
+    }
+
+    /// Reserve immutable membership for a truthful partial hypothesis. An
+    /// interval with no provider boundary and no unique acoustic owner stays
+    /// neutral/keyless; ambiguous or sweeping evidence also closes any active
+    /// reservation so it cannot bleed across a brief interruption.
+    pub fn observe_partial_turn(
+        &self,
+        epoch: &VendorEpoch,
+        start_ms: i64,
+        end_ms: i64,
+        provider_token: Option<&str>,
+        local_evidence: LocalRangeEvidence,
+    ) -> TurnBinding {
+        let mut ledger = self
+            .turn_ledger
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        let provider_turn = ledger.scoped_provider_turn(epoch, provider_token);
+        ledger.reserve(
+            epoch,
+            provider_turn,
+            &local_evidence,
+            start_ms.max(0),
+            end_ms.max(start_ms.max(0)),
+            false,
+        )
+    }
+
+    /// Close every logical turn owned by one socket epoch. Reconnects always
+    /// open a new epoch even when the vendor recycles the same raw label.
+    pub fn close_epoch_turns(&self, epoch: &VendorEpoch, _reason: &str) {
+        let mut ledger = self
+            .turn_ledger
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        ledger.close_active(epoch.sequence);
+        for membership in ledger
+            .memberships
+            .iter_mut()
+            .filter(|membership| membership.epoch_sequence == epoch.sequence)
+        {
+            membership.closed = true;
+        }
+    }
+
+    pub fn turn_assignment_reason_for_key(&self, turn_key: &str) -> Option<&'static str> {
+        self.segments
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .rev()
+            .find(|segment| segment.turn_key.as_deref() == Some(turn_key))
+            .map(|segment| segment.turn_assignment_reason.as_str())
     }
 
     pub fn record_provider_audio_progress(&self, final_audio_ms: i64, total_audio_ms: i64) {
@@ -941,6 +1396,56 @@ impl LiveTranscriptBuffer {
         resolved
     }
 
+    /// Classify the complete interval without collapsing contradiction into a
+    /// generic miss. Turn membership and text-only partials need to distinguish
+    /// silence (`None`) from two voices (`Ambiguous`) and a long acoustic run
+    /// sweeping across a too-short row (`SweepContradiction`).
+    pub fn local_range_evidence(&self, start_ms: i64, end_ms: i64) -> LocalRangeEvidence {
+        let duration_ms = end_ms.saturating_sub(start_ms);
+        if duration_ms <= 0 {
+            return LocalRangeEvidence::None;
+        }
+        let timeline = self
+            .local_timeline
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        let too_brief_to_decide_itself = duration_ms < MIN_EMBED_TURN_MS;
+        let mut candidates: HashMap<&str, i64> = HashMap::new();
+        let mut swept = false;
+        for segment in timeline.iter() {
+            let overlap_ms = (end_ms.min(segment.end_ms) - start_ms.max(segment.start_ms)).max(0);
+            if overlap_ms == 0 {
+                continue;
+            }
+            let sweeps_across = too_brief_to_decide_itself
+                && start_ms.saturating_sub(segment.start_ms) >= MIN_EMBED_TURN_MS
+                && segment.end_ms.saturating_sub(end_ms) >= MIN_EMBED_TURN_MS;
+            if sweeps_across {
+                swept = true;
+                continue;
+            }
+            candidates
+                .entry(segment.cluster_id.as_str())
+                .and_modify(|coverage| *coverage = (*coverage).max(overlap_ms))
+                .or_insert(overlap_ms);
+        }
+        if candidates.len() > 1 {
+            return LocalRangeEvidence::Ambiguous;
+        }
+        if let Some((owner, coverage_ms)) = candidates.into_iter().next() {
+            return if coverage_ms.saturating_mul(2) >= duration_ms {
+                LocalRangeEvidence::Unique(owner.to_string())
+            } else {
+                LocalRangeEvidence::None
+            };
+        }
+        if swept {
+            LocalRangeEvidence::SweepContradiction
+        } else {
+            LocalRangeEvidence::None
+        }
+    }
+
     /// Find the strongest single overlapping observation, preferring recency
     /// on equal coverage, and report how many windows support its cluster.
     /// Counting observations is used only as rewrite hysteresis; summing their
@@ -1215,45 +1720,40 @@ impl LiveTranscriptBuffer {
         speaker_label: Option<&str>,
         lexical_evidence: Vec<TranscriptLexicalEvidenceJson>,
     ) -> (TranscriptSegmentRow, bool) {
-        // The row's own fields get the same treatment its lexical evidence has
-        // always had, a few lines down: a vendor is an untrusted source, and the
-        // sub-units were being validated while the segment carrying them was
-        // not (LUM-0198).
-        //
-        // Repair rather than reject. The words are the product; a line with a
-        // bad clock is still the line the user said, and dropping it would turn
-        // a cosmetic vendor bug into missing transcript.
+        self.push_final_segment_with_turn_evidence(
+            start_ms,
+            end_ms,
+            text,
+            language,
+            confidence,
+            speaker_label,
+            lexical_evidence,
+            None,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the buffer boundary mirrors the complete final transcript segment plus turn evidence"
+    )]
+    pub fn push_final_segment_with_turn_evidence(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        text: String,
+        language: Option<String>,
+        confidence: Option<f64>,
+        speaker_label: Option<&str>,
+        lexical_evidence: Vec<TranscriptLexicalEvidenceJson>,
+        turn_evidence: Option<&TurnEvidence>,
+    ) -> (TranscriptSegmentRow, bool) {
+        // Validate all untrusted provider data and compute acoustic evidence
+        // before taking either membership/segment lock.
+        let positioned = start_ms >= 0 && end_ms > start_ms;
         let start_ms = start_ms.max(0);
         let end_ms = end_ms.max(start_ms);
         let confidence =
             confidence.filter(|value| value.is_finite() && (0.0..=1.0).contains(value));
-
-        // A socket that retries after a reconnect replays finals it already
-        // sent, with their original positions. Recognising that keeps the
-        // caller's emit idempotent: the frontend keys rows by id, so returning
-        // the row already committed re-renders the one it has.
-        //
-        // Only a *positioned* span can be recognised this way, and the
-        // distinction is the whole safety of it. ElevenLabs leaves timestamps
-        // zeroed when a final carries no word timing, and Soniox and the relay
-        // both fall back to zero — so for those vendors every final is (0, 0)
-        // and exact text is the only discriminator left. "Yeah." said twice in a
-        // meeting would be silently dropped: real transcript lost in exchange
-        // for a cosmetic stutter that was never observed in production.
-        //
-        // Compared against what the caller submitted, before clamping, because
-        // clamping is lossy: two distinct negative spans both become (0, 0), and
-        // two distinct inverted spans both become (start, start).
-        let positioned = start_ms > 0 && end_ms > start_ms;
-        if positioned {
-            if let Some(existing) = self.already_committed(start_ms, end_ms, &text, speaker_label) {
-                return (self.snapshot_row(&existing), false);
-            }
-        }
-
-        let id = Uuid::new_v4().to_string();
-        let now = now_ms();
-        self.record_commit_latency_chain(end_ms);
         let lexical_evidence = lexical_evidence
             .into_iter()
             .filter(|unit| {
@@ -1270,65 +1770,119 @@ impl LiveTranscriptBuffer {
             })
             .take(MAX_LEXICAL_EVIDENCE_UNITS_PER_SEGMENT)
             .collect();
+
+        // Legacy/headless callers have no socket lifecycle to pass. Keep their
+        // historical one-session provider-label scope at epoch zero; every
+        // production adapter passes an explicit reconnect-scoped epoch.
+        let implicit_epoch;
+        let epoch = if let Some(evidence) = turn_evidence {
+            &evidence.epoch
+        } else {
+            implicit_epoch = VendorEpoch {
+                vendor: "legacy".to_string(),
+                sequence: 0,
+                audio_origin_ms: 0,
+            };
+            &implicit_epoch
+        };
+        let local_evidence = turn_evidence
+            .map(|evidence| evidence.local_evidence.clone())
+            .unwrap_or_else(|| self.local_range_evidence(start_ms, end_ms));
+        let provider_token = turn_evidence
+            .and_then(|evidence| evidence.provider_token.as_deref())
+            .or(speaker_label);
+
+        // The single critical section is ledger -> segments. Exact positioned
+        // replay is rejected before key/row UUID allocation and before any
+        // speaker-engine mutation or embedding job.
+        let now = now_ms();
+        let mut ledger = self
+            .turn_ledger
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        let provider_turn = ledger.scoped_provider_turn(epoch, provider_token);
+        let speaker_label = Self::validated_provider_label(epoch, speaker_label);
+        let mut segments = self.segments.write().expect("segments lock poisoned");
+        if positioned {
+            if let Some(existing) = Self::already_committed_in(
+                &segments,
+                start_ms,
+                end_ms,
+                &text,
+                epoch,
+                provider_turn.as_ref(),
+            ) {
+                return (self.snapshot_row(existing), false);
+            }
+        }
+        let binding = ledger.reserve(
+            epoch,
+            provider_turn.clone(),
+            &local_evidence,
+            start_ms,
+            end_ms,
+            true,
+        );
+        let turn_key: Arc<str> = Arc::from(
+            binding
+                .turn_key
+                .as_deref()
+                .expect("accepted final must receive immutable turn membership"),
+        );
         let mut row = LiveTranscriptSegment {
-            id,
+            id: Uuid::new_v4().to_string(),
             start_ms,
             end_ms,
             text: Arc::from(text),
             language: language.map(Arc::from),
             confidence,
             lexical_evidence,
-            provider_speaker_label: speaker_label
-                .map(str::trim)
-                .filter(|label| !label.is_empty())
-                .map(Arc::from),
+            turn_epoch: epoch.clone(),
+            provider_turn,
             speaker_id: None,
+            turn_key: Some(turn_key),
+            turn_assignment_reason: binding.assignment_reason,
             speaker_updated_at: None,
             speaker_update_reason: None,
             created_at: now,
         };
+        segments.push_back(row.clone());
+        while segments.len() > MAX_SEGMENTS_IN_MEMORY {
+            let _ = segments.pop_front();
+        }
+        drop(segments);
+        drop(ledger);
 
+        self.record_commit_latency_chain(end_ms);
+        let local_first = self.local_first();
         let mut new_speaker = false;
-        // Local-first means the provider is transcription-only authority. Do
-        // not even create a provisional provider cluster: uncovered rows stay
-        // in an explicit "identifying" state until acoustic evidence arrives.
-        // Persisting a guessed provider id here unions two independent identity
-        // namespaces and is the direct source of phantom speakers when local
-        // segmentation does not cover every short final.
-        if !self.local_first() {
-            if let Some(resolved) = speaker_label.and_then(|l| self.engine.observe_final(l)) {
+        if !local_first {
+            if let Some(resolved) = speaker_label.and_then(|label| self.engine.observe_final(label))
+            {
                 new_speaker = resolved.created;
                 row.speaker_id = Some(resolved.cluster_id);
                 row.speaker_updated_at = Some(now);
                 row.speaker_update_reason = Some("speechmatics_live".to_string());
             }
         } else if let Some(cluster_id) = self.local_speaker_at(start_ms, end_ms) {
-            // The audio-clock worker can finish an acoustic window before a
-            // provider sends the corresponding tiny text final. Waiting for a
-            // future window to revisit that row leaves it permanently
-            // `Identifying…` (there may be no future overlap at all). Reuse
-            // the already-established local timeline synchronously; this is a
-            // pure lookup and never creates a vendor-derived speaker.
+            // Preserve the existing live-owner policy (including its newest
+            // equal-overlap tie-break). Membership remains stricter: an
+            // ambiguous interval gets a new unresolved key even when legacy
+            // display ownership can still choose a provisional winner.
             row.speaker_id = Some(cluster_id);
             row.speaker_updated_at = Some(now);
-            row.speaker_update_reason = Some("local_first_window".to_string());
+            row.speaker_update_reason = Some(LOCAL_FIRST_WINDOW.to_string());
         }
-
-        // Acoustic evidence (LUM-0055/0066): in vendor mode, hand every
-        // long-enough turn to the embedding worker and refine the vendor label.
-        // In local-first mode EVERY final is a wake-up signal: the worker uses a
-        // rolling audio context, so even a 60 ms vendor fragment can cause a
-        // preceding 1.2 s+ physical-speaker span to be embedded. Crucially the
-        // vendor label is cleared in local-first mode — it may remain as a
-        // provisional live-caption label until acoustic evidence lands, but it
-        // must never seed local cluster identity.
-        let local_first = self.local_first();
-        let mut segments = self.segments.write().expect("segments lock poisoned");
-        segments.push_back(row.clone());
-        while segments.len() > MAX_SEGMENTS_IN_MEMORY {
-            let _ = segments.pop_front();
+        if row.speaker_id.is_some() {
+            let mut segments = self.segments.write().expect("segments lock poisoned");
+            if let Some(stored) = segments.iter_mut().find(|stored| stored.id == row.id) {
+                stored.speaker_id.clone_from(&row.speaker_id);
+                stored.speaker_updated_at = row.speaker_updated_at;
+                stored
+                    .speaker_update_reason
+                    .clone_from(&row.speaker_update_reason);
+            }
         }
-        drop(segments);
 
         // Store the final before signalling the worker. A warm model can
         // otherwise finish its rolling window before this row exists, leaving
@@ -1372,17 +1926,14 @@ impl LiveTranscriptBuffer {
     /// Bounded to the recent tail: a retry replays the frames it just sent, so
     /// looking further back would cost a full scan on every commit to catch a
     /// case that cannot happen.
-    fn already_committed(
-        &self,
+    fn already_committed_in<'a>(
+        segments: &'a VecDeque<LiveTranscriptSegment>,
         start_ms: i64,
         end_ms: i64,
         text: &str,
-        speaker_label: Option<&str>,
-    ) -> Option<LiveTranscriptSegment> {
-        let label = speaker_label
-            .map(str::trim)
-            .filter(|label| !label.is_empty());
-        let segments = self.segments.read().expect("segments lock poisoned");
+        epoch: &VendorEpoch,
+        provider_turn: Option<&ScopedProviderTurn>,
+    ) -> Option<&'a LiveTranscriptSegment> {
         segments
             .iter()
             .rev()
@@ -1391,13 +1942,11 @@ impl LiveTranscriptBuffer {
                 row.start_ms == start_ms
                     && row.end_ms == end_ms
                     && &*row.text == text
-                    // A replay carries the label it was sent with. Two speakers
-                    // saying the same words over the same span is not a replay,
-                    // and folding them would move one person's line onto the
-                    // other's row.
-                    && row.provider_speaker_label.as_deref() == label
+                    && ((row.turn_epoch.sequence == epoch.sequence
+                        && row.provider_turn.as_ref() == provider_turn)
+                        || (row.turn_epoch.vendor == epoch.vendor
+                            && row.turn_epoch.sequence.abs_diff(epoch.sequence) == 1))
             })
-            .cloned()
     }
 
     /// Atomically claim a local rolling context once its end has moved by the
@@ -1618,6 +2167,26 @@ impl LiveTranscriptBuffer {
     /// when close neighbours on both sides agree; one-sided adjacency may be a
     /// new speaker's first words and must remain explicitly unknown.
     pub fn finalize_provider_correlated_fragments(&self) -> usize {
+        self.reconcile_provider_correlated_fragments(None)
+    }
+
+    /// Repair provider-labelled fragments touched by one completed acoustic
+    /// window. Anchor evidence remains meeting-wide, but only rows overlapping
+    /// this half-open range may change owner. Turn membership is deliberately
+    /// absent from the repair list, so a late owner correction cannot move text
+    /// to another turn.
+    pub fn reconcile_provider_fragments_in_range(
+        &self,
+        context_start_ms: i64,
+        context_end_ms: i64,
+    ) -> usize {
+        if context_end_ms <= context_start_ms {
+            return 0;
+        }
+        self.reconcile_provider_correlated_fragments(Some((context_start_ms, context_end_ms)))
+    }
+
+    fn reconcile_provider_correlated_fragments(&self, scope: Option<(i64, i64)>) -> usize {
         if !self.local_first() {
             return 0;
         }
@@ -1650,10 +2219,12 @@ impl LiveTranscriptBuffer {
             .iter()
             .cloned()
             .collect();
-        let mut anchors: HashMap<String, HashMap<String, AnchorEvidence>> = HashMap::new();
-        let mut provider_labels_by_provisional: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut anchors: HashMap<ScopedProviderTurn, HashMap<String, AnchorEvidence>> =
+            HashMap::new();
+        let mut provider_labels_by_provisional: HashMap<String, HashSet<ScopedProviderTurn>> =
+            HashMap::new();
         for row in &snapshot {
-            let Some(provider_label) = row.provider_speaker_label.as_deref() else {
+            let Some(provider_turn) = row.provider_turn.as_ref() else {
                 continue;
             };
             let Some(speaker_id) = row.speaker_id.as_ref() else {
@@ -1661,7 +2232,7 @@ impl LiveTranscriptBuffer {
             };
             if durable_ids.contains(speaker_id) {
                 let evidence = anchors
-                    .entry(provider_label.to_string())
+                    .entry(provider_turn.clone())
                     .or_default()
                     .entry(speaker_id.clone())
                     .or_default();
@@ -1673,7 +2244,7 @@ impl LiveTranscriptBuffer {
                 provider_labels_by_provisional
                     .entry(speaker_id.clone())
                     .or_default()
-                    .insert(provider_label.to_string());
+                    .insert(provider_turn.clone());
             }
         }
 
@@ -1684,9 +2255,9 @@ impl LiveTranscriptBuffer {
         // evidence leaves every brief turn for that person permanently
         // unknown. Two substantial local owners still conflict and fail
         // closed.
-        let provider_to_durable: HashMap<String, String> = anchors
+        let provider_to_durable: HashMap<ScopedProviderTurn, String> = anchors
             .into_iter()
-            .filter_map(|(provider_label, candidates)| {
+            .filter_map(|(provider_turn, candidates)| {
                 let mut substantial = candidates.into_iter().filter(|(_, evidence)| {
                     evidence.duration_ms >= MIN_PROVIDER_CORRELATION_ANCHOR_MS
                         || evidence.finals >= MIN_PROVIDER_CORRELATION_ANCHOR_FINALS
@@ -1695,7 +2266,7 @@ impl LiveTranscriptBuffer {
                 substantial
                     .next()
                     .is_none()
-                    .then_some((provider_label, speaker_id))
+                    .then_some((provider_turn, speaker_id))
             })
             .collect();
         if provider_to_durable.is_empty() {
@@ -1704,10 +2275,15 @@ impl LiveTranscriptBuffer {
 
         let mut repairs = Vec::new();
         for row in &snapshot {
-            let Some(provider_label) = row.provider_speaker_label.as_deref() else {
+            if scope.is_some_and(|(start_ms, end_ms)| {
+                !overlaps_half_open(row.start_ms, row.end_ms, start_ms, end_ms)
+            }) {
+                continue;
+            }
+            let Some(provider_turn) = row.provider_turn.as_ref() else {
                 continue;
             };
-            let Some(target_id) = provider_to_durable.get(provider_label) else {
+            let Some(target_id) = provider_to_durable.get(provider_turn) else {
                 continue;
             };
             if row.speaker_id.as_deref() == Some(target_id.as_str()) {
@@ -2025,6 +2601,7 @@ impl LiveTranscriptBuffer {
             language: row.language.as_ref().map(ToString::to_string),
             confidence: row.confidence,
             speaker_id: row.speaker_id.clone(),
+            turn_key: row.turn_key.as_ref().map(ToString::to_string),
             speaker_updated_at: row.speaker_updated_at,
             speaker_update_reason: row.speaker_update_reason.clone(),
             created_at: row.created_at,
@@ -2623,6 +3200,307 @@ impl LiveTranscriptBuffer {
 mod tests {
     use super::*;
 
+    fn commit_with_turn(
+        buffer: &LiveTranscriptBuffer,
+        epoch: &VendorEpoch,
+        start_ms: i64,
+        end_ms: i64,
+        text: &str,
+        provider_token: Option<&str>,
+        local_evidence: LocalRangeEvidence,
+    ) -> TranscriptSegmentRow {
+        let evidence = TurnEvidence {
+            epoch: epoch.clone(),
+            provider_token: provider_token.map(str::to_string),
+            local_evidence,
+        };
+        buffer
+            .push_final_segment_with_turn_evidence(
+                start_ms,
+                end_ms,
+                text.to_string(),
+                Some("en".to_string()),
+                None,
+                provider_token,
+                Vec::new(),
+                Some(&evidence),
+            )
+            .0
+    }
+
+    #[test]
+    fn partial_and_matching_final_retain_one_immutable_key() {
+        let buffer = LiveTranscriptBuffer::new("m-turn-partial-final".into());
+        let epoch = buffer.begin_vendor_epoch("soniox");
+        let partial =
+            buffer.observe_partial_turn(&epoch, 1_000, 1_500, Some("1"), LocalRangeEvidence::None);
+        let final_row = commit_with_turn(
+            &buffer,
+            &epoch,
+            1_000,
+            1_900,
+            "stable words",
+            Some("1"),
+            LocalRangeEvidence::None,
+        );
+
+        assert_eq!(partial.turn_key, final_row.turn_key);
+        assert!(final_row.turn_key.is_some());
+    }
+
+    #[test]
+    fn same_scoped_token_continues_but_token_change_opens_another_turn() {
+        let buffer = LiveTranscriptBuffer::new("m-turn-token-change".into());
+        let epoch = buffer.begin_vendor_epoch("speechmatics");
+        let first = commit_with_turn(
+            &buffer,
+            &epoch,
+            1_000,
+            1_500,
+            "first",
+            Some("S1"),
+            LocalRangeEvidence::None,
+        );
+        let same = commit_with_turn(
+            &buffer,
+            &epoch,
+            1_500,
+            2_000,
+            "continued",
+            Some("S1"),
+            LocalRangeEvidence::None,
+        );
+        let changed = commit_with_turn(
+            &buffer,
+            &epoch,
+            2_000,
+            2_500,
+            "interruption",
+            Some("S2"),
+            LocalRangeEvidence::None,
+        );
+
+        assert_eq!(first.turn_key, same.turn_key);
+        assert_ne!(same.turn_key, changed.turn_key);
+    }
+
+    #[test]
+    fn reconnect_epoch_isolates_a_recycled_raw_provider_label() {
+        let buffer = LiveTranscriptBuffer::new("m-turn-reconnect".into());
+        let first_epoch = buffer.begin_vendor_epoch("soniox");
+        let first = commit_with_turn(
+            &buffer,
+            &first_epoch,
+            1_000,
+            1_500,
+            "before reconnect",
+            Some("1"),
+            LocalRangeEvidence::None,
+        );
+        buffer.close_epoch_turns(&first_epoch, "socket_error");
+        let second_epoch = buffer.begin_vendor_epoch("soniox");
+        let second = commit_with_turn(
+            &buffer,
+            &second_epoch,
+            2_000,
+            2_500,
+            "after reconnect",
+            Some("1"),
+            LocalRangeEvidence::None,
+        );
+
+        assert_ne!(first.turn_key, second.turn_key);
+    }
+
+    #[test]
+    fn late_owner_healing_never_changes_turn_membership() {
+        let buffer = LiveTranscriptBuffer::new("m-turn-owner-heal".into());
+        buffer.set_local_first(true);
+        let epoch = buffer.begin_vendor_epoch("elevenlabs");
+        let row = commit_with_turn(
+            &buffer,
+            &epoch,
+            1_000,
+            1_900,
+            "who owns this",
+            None,
+            LocalRangeEvidence::None,
+        );
+        let key = row.turn_key.clone();
+        assert!(buffer.assign_segment_speaker(&row.id, "speaker-a", "local_first"));
+        assert_eq!(buffer.snapshot_segments()[0].turn_key, key);
+        assert!(buffer.assign_segment_speaker(&row.id, "speaker-b", "late_repair"));
+        assert_eq!(buffer.snapshot_segments()[0].turn_key, key);
+    }
+
+    #[test]
+    fn positioned_duplicate_returns_existing_row_and_key_before_allocation() {
+        let buffer = LiveTranscriptBuffer::new("m-turn-duplicate".into());
+        let epoch = buffer.begin_vendor_epoch("speechmatics");
+        let first = commit_with_turn(
+            &buffer,
+            &epoch,
+            1_000,
+            1_900,
+            "replayed final",
+            Some("S1"),
+            LocalRangeEvidence::None,
+        );
+        let replay = commit_with_turn(
+            &buffer,
+            &epoch,
+            1_000,
+            1_900,
+            "replayed final",
+            Some("S1"),
+            LocalRangeEvidence::None,
+        );
+
+        assert_eq!(first.id, replay.id);
+        assert_eq!(first.turn_key, replay.turn_key);
+        assert_eq!(buffer.snapshot_segments().len(), 1);
+    }
+
+    #[test]
+    fn opening_zero_based_interval_deduplicates_before_row_key_and_acoustic_job() {
+        let buffer = LiveTranscriptBuffer::new("m-turn-opening-duplicate".into());
+        let (sender, scheduled) = crate::speaker_engine::embedding_worker::test_job_channel();
+        buffer.attach_embedding_pipeline(sender);
+        let epoch = buffer.begin_vendor_epoch("speechmatics");
+        let first = commit_with_turn(
+            &buffer,
+            &epoch,
+            0,
+            900,
+            "opening final",
+            Some("S1"),
+            LocalRangeEvidence::None,
+        );
+        let replay = commit_with_turn(
+            &buffer,
+            &epoch,
+            0,
+            900,
+            "opening final",
+            Some("S1"),
+            LocalRangeEvidence::None,
+        );
+
+        assert_eq!(first.id, replay.id);
+        assert_eq!(first.turn_key, replay.turn_key);
+        assert_eq!(buffer.snapshot_segments().len(), 1);
+        assert!(
+            scheduled.drain().is_empty(),
+            "a sub-embed opening replay must not schedule either an initial or duplicate job"
+        );
+    }
+
+    #[test]
+    fn unpositioned_repetition_is_never_deduplicated() {
+        let buffer = LiveTranscriptBuffer::new("m-turn-unpositioned".into());
+        let epoch = buffer.begin_vendor_epoch("elevenlabs");
+        let first = commit_with_turn(&buffer, &epoch, 0, 0, "yes", None, LocalRangeEvidence::None);
+        let repeated =
+            commit_with_turn(&buffer, &epoch, 0, 0, "yes", None, LocalRangeEvidence::None);
+
+        assert_ne!(first.id, repeated.id);
+        assert_eq!(buffer.snapshot_segments().len(), 2);
+    }
+
+    #[test]
+    fn provider_boundary_token_is_never_copied_into_participant_id() {
+        let buffer = LiveTranscriptBuffer::new("m-turn-provider-boundary".into());
+        let epoch = buffer.begin_vendor_epoch("relay");
+        let row = commit_with_turn(
+            &buffer,
+            &epoch,
+            1_000,
+            1_500,
+            "provider boundary",
+            Some("provider-speaker-7"),
+            LocalRangeEvidence::None,
+        );
+
+        assert_ne!(row.speaker_id.as_deref(), Some("provider-speaker-7"));
+        assert!(row.turn_key.is_some());
+    }
+
+    #[test]
+    fn provider_and_local_evidence_tokens_are_opaque_bounded_and_epoch_local() {
+        let buffer = LiveTranscriptBuffer::new("m-turn-opaque-evidence".into());
+        let first_epoch = buffer.begin_vendor_epoch("speechmatics");
+        let first = buffer
+            .provider_turn_evidence_token(&first_epoch, Some("S1"))
+            .expect("valid provider label");
+        let same = buffer
+            .provider_turn_evidence_token(&first_epoch, Some("S1"))
+            .expect("same valid provider label");
+        assert_eq!(first, same);
+        assert!(first.starts_with("provider-"));
+        assert!(!first.contains("S1"));
+
+        let second_epoch = buffer.begin_vendor_epoch("speechmatics");
+        let reconnected = buffer
+            .provider_turn_evidence_token(&second_epoch, Some("S1"))
+            .expect("valid recycled provider label");
+        assert_ne!(first, reconnected);
+
+        let local = buffer
+            .local_candidate_evidence_token(Some("cluster-private-uuid"))
+            .expect("opaque local evidence");
+        assert!(local.starts_with("candidate-"));
+        assert!(!local.contains("cluster-private-uuid"));
+    }
+
+    #[test]
+    fn invalid_name_profile_and_oversize_provider_labels_are_absent() {
+        let buffer = LiveTranscriptBuffer::new("m-turn-invalid-label".into());
+        let epoch = buffer.begin_vendor_epoch("speechmatics");
+        for invalid in [
+            "Alice Smith".to_string(),
+            "profile-alice".to_string(),
+            "S1234".to_string(),
+            "S1".repeat(40),
+        ] {
+            assert_eq!(
+                buffer.provider_turn_evidence_token(&epoch, Some(&invalid)),
+                None,
+                "invalid label escaped: {invalid}"
+            );
+            let row = commit_with_turn(
+                &buffer,
+                &epoch,
+                2_000,
+                2_500,
+                &format!("invalid {invalid}"),
+                Some(&invalid),
+                LocalRangeEvidence::None,
+            );
+            assert!(
+                row.speaker_id.is_none(),
+                "invalid label created an identity"
+            );
+        }
+    }
+
+    #[test]
+    fn range_evidence_distinguishes_ambiguity_and_sweep_contradiction() {
+        let buffer = LiveTranscriptBuffer::new("m-turn-range-evidence".into());
+        buffer.record_local_speaker_segment(0, 2_000, "speaker-a".into());
+        buffer.record_local_speaker_segment(2_000, 4_000, "speaker-b".into());
+        assert_eq!(
+            buffer.local_range_evidence(1_000, 3_000),
+            LocalRangeEvidence::Ambiguous
+        );
+
+        let swept = LiveTranscriptBuffer::new("m-turn-sweep".into());
+        swept.record_local_speaker_segment(0, 4_000, "speaker-a".into());
+        assert_eq!(
+            swept.local_range_evidence(1_500, 2_100),
+            LocalRangeEvidence::SweepContradiction
+        );
+    }
+
     #[test]
     fn stream_evidence_tracks_progress_recovery_and_irrecoverable_drop() {
         let buffer = LiveTranscriptBuffer::new("m-stream-evidence".into());
@@ -3181,6 +4059,68 @@ mod tests {
                 .and_then(|row| row.speaker_id),
             Some(outlier_speaker),
             "terminal correlation must never rewrite an already-durable row"
+        );
+    }
+
+    #[test]
+    fn live_provider_correlation_repairs_only_the_acoustic_range_without_changing_keys() {
+        let b = LiveTranscriptBuffer::new("m-live-provider-range".into());
+        b.set_local_first(true);
+        let durable = add_durable_provider_anchor(&b, &[1.0, 0.0, 0.0, 0.0], "provider-1", 0);
+        let provisional = b
+            .assign_turn_acoustically(&[0.0, 1.0, 0.0, 0.0])
+            .expect("provisional cluster");
+        let (inside, _) = b.push_final_segment(
+            9_000,
+            9_500,
+            "inside the completed acoustic range".into(),
+            None,
+            None,
+            Some("provider-1"),
+        );
+        let (outside, _) = b.push_final_segment(
+            13_000,
+            13_500,
+            "outside the completed acoustic range".into(),
+            None,
+            None,
+            Some("provider-1"),
+        );
+        assert!(b.assign_segment_speaker(&inside.id, &provisional, "local_first_window"));
+        assert!(b.assign_segment_speaker(&outside.id, &provisional, "local_first_window"));
+        let inside_key = inside.turn_key.clone().expect("inside turn key");
+        let outside_key = outside.turn_key.clone().expect("outside turn key");
+
+        assert_eq!(b.reconcile_provider_fragments_in_range(8_500, 10_000), 1);
+        let rows = b.snapshot_segments();
+        let repaired_inside = rows
+            .iter()
+            .find(|row| row.id == inside.id)
+            .expect("inside row");
+        let untouched_outside = rows
+            .iter()
+            .find(|row| row.id == outside.id)
+            .expect("outside row");
+        assert_eq!(
+            repaired_inside.speaker_id.as_deref(),
+            Some(durable.as_str())
+        );
+        assert_eq!(
+            repaired_inside.turn_key.as_deref(),
+            Some(inside_key.as_str())
+        );
+        assert_eq!(
+            untouched_outside.speaker_id.as_deref(),
+            Some(provisional.as_str())
+        );
+        assert_eq!(
+            untouched_outside.turn_key.as_deref(),
+            Some(outside_key.as_str())
+        );
+        assert_eq!(
+            b.reconcile_provider_fragments_in_range(8_500, 10_000),
+            0,
+            "a repeated pass emits no owner-heal signal when nothing changes"
         );
     }
 

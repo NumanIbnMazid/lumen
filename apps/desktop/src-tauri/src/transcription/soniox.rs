@@ -30,15 +30,17 @@ use futures_util::{
     SinkExt, StreamExt,
 };
 use serde_json::{json, Value};
-use tauri::Emitter;
 use tokio::net::TcpStream;
 use tokio_tungstenite::{
-    connect_async_with_config, tungstenite::Message, MaybeTlsStream, WebSocketStream,
+    connect_async_with_config,
+    tungstenite::{protocol::WebSocketConfig, Message},
+    MaybeTlsStream, WebSocketStream,
 };
 
 use super::live_common::{
-    acknowledge_pending_audio, emit_nonblocking, new_pending_audio, note_pending_audio,
-    pcm16le_bytes, reconnect_backoff_ms, record_cancelled_pending_audio, report_hard_limit_drops,
+    acknowledge_pending_audio, emit_nonblocking, emit_ordered_lossless, emit_ordered_partial,
+    new_pending_audio, note_pending_audio, parse_bounded_provider_json, pcm16le_bytes,
+    reconnect_backoff_ms, record_cancelled_pending_audio, report_hard_limit_drops,
     report_terminal_audio_loss, samples_to_ms, should_shed_uplink, uplink_ring_cap_seconds,
     uplink_ring_ceiling_seconds, wall_clock_ms, BacklogWarningGate, PartialEvent, SegmentEvent,
     UplinkDrainMeter, SAFETY_WAKE_MS, UPLINK_SHED_KEEP_FRACTION,
@@ -48,7 +50,7 @@ use crate::{
     cloud::types::{LiveCredentialRenewal, SonioxEndpointing},
     db::DbHandle,
     ipc::settings::LiveTranscriptUplinkSettings,
-    live_transcript_buffer::LiveTranscriptBuffer,
+    live_transcript_buffer::{LiveTranscriptBuffer, TurnEvidence, VendorEpoch},
 };
 
 type WsSink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
@@ -418,9 +420,17 @@ async fn connect_soniox_ws(
         return Ok(ws);
     }
 
-    let (ws, _) = connect_async_with_config(endpoint, None, true)
-        .await
-        .map_err(|e| format!("soniox connect: {e}"))?;
+    let (ws, _) = connect_async_with_config(
+        endpoint,
+        Some(WebSocketConfig {
+            max_message_size: Some(super::live_common::MAX_INBOUND_EVENT_BYTES),
+            max_frame_size: Some(super::live_common::MAX_INBOUND_EVENT_BYTES),
+            ..WebSocketConfig::default()
+        }),
+        true,
+    )
+    .await
+    .map_err(|e| format!("soniox connect: {e}"))?;
     Ok(ws)
 }
 
@@ -485,6 +495,10 @@ async fn stream_once<R: tauri::Runtime>(
         }
     }
 
+    let vendor_epoch = live_buffer
+        .as_ref()
+        .map(|buffer| buffer.begin_vendor_epoch("soniox"));
+
     // The `<fin>` barrier must start when the finalize control is actually on
     // the wire — NOT when Stop is pressed. Arming it at Stop ran the deadline
     // concurrently with the ring flush, so any backlog larger than the deadline
@@ -495,6 +509,7 @@ async fn stream_once<R: tauri::Runtime>(
         app.clone(),
         meeting_id.clone(),
         live_buffer.clone(),
+        vendor_epoch.clone(),
         finalize_sent_rx,
     ));
 
@@ -545,7 +560,7 @@ async fn stream_once<R: tauri::Runtime>(
     };
     tokio::pin!(hard_stop);
 
-    tokio::select! {
+    let result = tokio::select! {
         send_res = &mut send => {
             // At Stop, retain the receiver until Soniox acknowledges the
             // explicit finalization barrier or the bounded drain expires.
@@ -614,7 +629,11 @@ async fn stream_once<R: tauri::Runtime>(
             report_terminal_state(&app, live_buffer.as_ref());
             Ok(StreamExit::Stopped)
         }
+    };
+    if let (Some(buffer), Some(epoch)) = (live_buffer.as_ref(), vendor_epoch.as_ref()) {
+        buffer.close_epoch_turns(epoch, "soniox_socket_terminal");
     }
+    result
 }
 
 /// A send-loop iteration gap this large is a stall, not jitter, and is logged
@@ -1192,9 +1211,11 @@ async fn receive_loop<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     meeting_id: String,
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
+    vendor_epoch: Option<VendorEpoch>,
     mut finalize_sent: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
     let mut seg = SegmentAccum::default();
+    let mut active_provider_token: Option<String> = None;
     let mut drain_deadline = None;
 
     loop {
@@ -1207,7 +1228,14 @@ async fn receive_loop<R: tauri::Runtime>(
                     if let Some(buffer) = live_buffer.as_ref() {
                         buffer.mark_stream_incomplete("soniox_finalize_timeout");
                     }
-                    flush_segment(&app, &meeting_id, live_buffer.as_ref(), &mut seg);
+                    flush_segment(
+                        &app,
+                        &meeting_id,
+                        live_buffer.as_ref(),
+                        &mut seg,
+                        vendor_epoch.as_ref(),
+                        active_provider_token.as_deref(),
+                    );
                     return Ok(());
                 }
             }
@@ -1237,7 +1265,14 @@ async fn receive_loop<R: tauri::Runtime>(
                     buffer.note_stream_degradation("soniox_socket_closed");
                 }
             }
-            flush_segment(&app, &meeting_id, live_buffer.as_ref(), &mut seg);
+            flush_segment(
+                &app,
+                &meeting_id,
+                live_buffer.as_ref(),
+                &mut seg,
+                vendor_epoch.as_ref(),
+                active_provider_token.as_deref(),
+            );
             return Ok(());
         };
         let msg = match msg {
@@ -1246,6 +1281,14 @@ async fn receive_loop<R: tauri::Runtime>(
                 if let Some(buffer) = live_buffer.as_ref() {
                     buffer.mark_stream_incomplete("soniox_receive_error");
                 }
+                flush_segment(
+                    &app,
+                    &meeting_id,
+                    live_buffer.as_ref(),
+                    &mut seg,
+                    vendor_epoch.as_ref(),
+                    active_provider_token.as_deref(),
+                );
                 return Err(format!("soniox recv: {error}"));
             }
         };
@@ -1259,26 +1302,46 @@ async fn receive_loop<R: tauri::Runtime>(
                         buffer.note_stream_degradation("soniox_socket_closed");
                     }
                 }
-                flush_segment(&app, &meeting_id, live_buffer.as_ref(), &mut seg);
+                flush_segment(
+                    &app,
+                    &meeting_id,
+                    live_buffer.as_ref(),
+                    &mut seg,
+                    vendor_epoch.as_ref(),
+                    active_provider_token.as_deref(),
+                );
                 return Ok(());
             }
             _ => continue,
         };
 
-        let v: Value = match serde_json::from_str(&text) {
+        let v: Value = match parse_bounded_provider_json(&text) {
             Ok(v) => v,
-            Err(_) => continue,
+            Err(_) => {
+                if let Some(buffer) = live_buffer.as_ref() {
+                    buffer.mark_stream_incomplete("soniox_provider_event_rejected");
+                }
+                continue;
+            }
         };
 
         if let Some(buffer) = live_buffer.as_ref() {
-            let final_audio_ms = v
+            let mut final_audio_ms = v
                 .get("final_audio_proc_ms")
                 .and_then(Value::as_i64)
                 .unwrap_or(-1);
-            let total_audio_ms = v
+            let mut total_audio_ms = v
                 .get("total_audio_proc_ms")
                 .and_then(Value::as_i64)
                 .unwrap_or(-1);
+            if let Some(epoch) = vendor_epoch.as_ref() {
+                if final_audio_ms >= 0 {
+                    final_audio_ms = buffer.normalize_provider_ms(epoch, final_audio_ms);
+                }
+                if total_audio_ms >= 0 {
+                    total_audio_ms = buffer.normalize_provider_ms(epoch, total_audio_ms);
+                }
+            }
             if final_audio_ms >= 0 || total_audio_ms >= 0 {
                 buffer.record_provider_audio_progress(final_audio_ms, total_audio_ms);
             }
@@ -1307,16 +1370,34 @@ async fn receive_loop<R: tauri::Runtime>(
                     Some(&kind),
                 ));
             }
+            flush_segment(
+                &app,
+                &meeting_id,
+                live_buffer.as_ref(),
+                &mut seg,
+                vendor_epoch.as_ref(),
+                active_provider_token.as_deref(),
+            );
             return Err(format!("soniox error {kind}: {msg}"));
         }
 
         let tokens = v.get("tokens").and_then(|t| t.as_array());
         // Provisional (non-final) text for the live partial caption, cut into
         // one run per speaker.
-        let provisional_spans = match tokens {
+        let mut provisional_spans = match tokens {
             Some(tokens) => provisional_speaker_spans(tokens),
             None => Vec::new(),
         };
+        if let (Some(buffer), Some(epoch)) = (live_buffer.as_ref(), vendor_epoch.as_ref()) {
+            for span in &mut provisional_spans {
+                span.start_ms = span
+                    .start_ms
+                    .map(|time| buffer.normalize_provider_ms(epoch, time));
+                span.end_ms = span
+                    .end_ms
+                    .map(|time| buffer.normalize_provider_ms(epoch, time));
+            }
+        }
         let mut saw_final_token = false;
 
         if let Some(tokens) = tokens {
@@ -1336,11 +1417,37 @@ async fn receive_loop<R: tauri::Runtime>(
 
                 // Endpoint sentinel → close the current segment.
                 if tok_text == ENDPOINT_TOKEN {
-                    flush_segment(&app, &meeting_id, live_buffer.as_ref(), &mut seg);
+                    flush_segment(
+                        &app,
+                        &meeting_id,
+                        live_buffer.as_ref(),
+                        &mut seg,
+                        vendor_epoch.as_ref(),
+                        active_provider_token.as_deref(),
+                    );
+                    if let (Some(buffer), Some(epoch)) =
+                        (live_buffer.as_ref(), vendor_epoch.as_ref())
+                    {
+                        buffer.close_epoch_turns(epoch, "soniox_endpoint");
+                    }
+                    active_provider_token = None;
                     continue;
                 }
                 if tok_text == FINALIZE_TOKEN {
-                    flush_segment(&app, &meeting_id, live_buffer.as_ref(), &mut seg);
+                    flush_segment(
+                        &app,
+                        &meeting_id,
+                        live_buffer.as_ref(),
+                        &mut seg,
+                        vendor_epoch.as_ref(),
+                        active_provider_token.as_deref(),
+                    );
+                    if let (Some(buffer), Some(epoch)) =
+                        (live_buffer.as_ref(), vendor_epoch.as_ref())
+                    {
+                        buffer.close_epoch_turns(epoch, "soniox_finalize");
+                    }
+                    active_provider_token = None;
                     if drain_deadline.is_some() {
                         if let Some(buffer) = live_buffer.as_ref() {
                             buffer.mark_stream_complete("soniox_finalize_ack");
@@ -1356,17 +1463,40 @@ async fn receive_loop<R: tauri::Runtime>(
                     // voices never collapse into one row.
                     if let (Some(prev), Some(cur)) = (seg.speaker.as_ref(), speaker.as_ref()) {
                         if prev != cur && !seg.is_empty() {
-                            flush_segment(&app, &meeting_id, live_buffer.as_ref(), &mut seg);
+                            flush_segment(
+                                &app,
+                                &meeting_id,
+                                live_buffer.as_ref(),
+                                &mut seg,
+                                vendor_epoch.as_ref(),
+                                active_provider_token.as_deref(),
+                            );
+                            if let (Some(buffer), Some(epoch)) =
+                                (live_buffer.as_ref(), vendor_epoch.as_ref())
+                            {
+                                buffer.close_epoch_turns(epoch, "soniox_speaker_switch");
+                            }
                         }
                     }
                     seg.text.push_str(tok_text);
                     if seg.start_ms.is_none() {
-                        seg.start_ms = tok.get("start_ms").and_then(|m| m.as_i64());
+                        seg.start_ms = tok.get("start_ms").and_then(|m| m.as_i64()).map(|time| {
+                            match (live_buffer.as_ref(), vendor_epoch.as_ref()) {
+                                (Some(buffer), Some(epoch)) => {
+                                    buffer.normalize_provider_ms(epoch, time)
+                                }
+                                _ => time,
+                            }
+                        });
                     }
                     if let Some(end) = tok.get("end_ms").and_then(|m| m.as_i64()) {
-                        seg.end_ms = Some(end);
+                        seg.end_ms = Some(match (live_buffer.as_ref(), vendor_epoch.as_ref()) {
+                            (Some(buffer), Some(epoch)) => buffer.normalize_provider_ms(epoch, end),
+                            _ => end,
+                        });
                     }
                     if speaker.is_some() {
+                        active_provider_token.clone_from(&speaker);
                         seg.speaker = speaker;
                     }
                     if let Some(lang) = tok.get("language").and_then(|l| l.as_str()) {
@@ -1378,7 +1508,14 @@ async fn receive_loop<R: tauri::Runtime>(
                         seg.confidence_sum += confidence;
                         seg.confidence_count += 1;
                     }
-                    if let Some(evidence) = lexical_evidence_from_final_token(tok) {
+                    if let Some(mut evidence) = lexical_evidence_from_final_token(tok) {
+                        if let (Some(buffer), Some(epoch)) =
+                            (live_buffer.as_ref(), vendor_epoch.as_ref())
+                        {
+                            evidence.start_ms =
+                                buffer.normalize_provider_ms(epoch, evidence.start_ms);
+                            evidence.end_ms = buffer.normalize_provider_ms(epoch, evidence.end_ms);
+                        }
                         seg.lexical_evidence.push(evidence);
                     }
                 }
@@ -1386,37 +1523,115 @@ async fn receive_loop<R: tauri::Runtime>(
         }
 
         if should_flush_final_run(&seg, saw_final_token) {
-            flush_segment(&app, &meeting_id, live_buffer.as_ref(), &mut seg);
+            // Storage-only flush: keep the active provider token and ledger
+            // reservation so the following same-speaker fragment keeps one
+            // immutable logical turn.
+            flush_segment(
+                &app,
+                &meeting_id,
+                live_buffer.as_ref(),
+                &mut seg,
+                vendor_epoch.as_ref(),
+                active_provider_token.as_deref(),
+            );
         }
 
         // Emit a live partial = confirmed-but-unflushed text + provisional
         // tail, narrowed to the voice still talking when the window straddles a
         // handoff.
         if let Some(caption) = partial_caption(&seg, &provisional_spans) {
+            let provider_token = caption
+                .speaker
+                .as_deref()
+                .or(active_provider_token.as_deref());
+            let provider_token =
+                LiveTranscriptBuffer::validated_provider_label_for_vendor("soniox", provider_token);
             let speaker_id = resolve_partial_speaker(
                 live_buffer.as_ref(),
-                caption.speaker.as_deref(),
+                provider_token,
                 caption.start_ms,
                 caption.end_ms,
             );
-            let _ = app.emit(
+            let local_evidence = live_buffer
+                .as_ref()
+                .map(|buffer| buffer.local_range_evidence(caption.start_ms, caption.end_ms));
+            let binding = match (
+                live_buffer.as_ref(),
+                vendor_epoch.as_ref(),
+                local_evidence.as_ref(),
+            ) {
+                (Some(buffer), Some(epoch), Some(evidence)) => Some(buffer.observe_partial_turn(
+                    epoch,
+                    caption.start_ms,
+                    caption.end_ms,
+                    provider_token,
+                    evidence.clone(),
+                )),
+                _ => None,
+            };
+            let owner_id = speaker_id.clone();
+            let provider_turn_token = match (live_buffer.as_ref(), vendor_epoch.as_ref()) {
+                (Some(buffer), Some(epoch)) => {
+                    buffer.provider_turn_evidence_token(epoch, provider_token)
+                }
+                _ => None,
+            };
+            let local_candidate_id = live_buffer.as_ref().and_then(|buffer| {
+                buffer.local_candidate_evidence_token(
+                    local_evidence
+                        .as_ref()
+                        .and_then(|evidence| evidence.candidate_id()),
+                )
+            });
+            let turn_key = binding
+                .as_ref()
+                .and_then(|binding| binding.turn_key.clone());
+            let assignment_reason = binding
+                .as_ref()
+                .map(|binding| binding.assignment_reason.as_str().to_string());
+            let payload = PartialEvent {
+                meeting_id: meeting_id.clone(),
+                start_ms: caption.start_ms,
+                end_ms: caption.end_ms,
+                text: caption.text,
+                language: seg.language.clone().unwrap_or_else(|| "en".to_string()),
+                speaker_id,
+                turn_key: turn_key.clone(),
+                owner_id: owner_id.clone(),
+                owner_provenance: Some(super::live_common::bounded_owner_provenance(
+                    owner_id.as_deref(),
+                    None,
+                )),
+                assignment_reason,
+                provider_turn_token,
+                local_candidate_id,
+                local_candidate_result: local_evidence
+                    .map(|evidence| evidence.candidate_result().to_string()),
+                server_emitted_at_ms: wall_clock_ms(),
+            };
+            let _ = emit_ordered_partial(
+                &app,
+                live_buffer.as_deref(),
                 "transcript-partial",
-                PartialEvent {
-                    meeting_id: meeting_id.clone(),
-                    start_ms: caption.start_ms,
-                    end_ms: caption.end_ms,
-                    text: caption.text,
-                    language: seg.language.clone().unwrap_or_else(|| "en".to_string()),
-                    speaker_id,
-                    server_emitted_at_ms: wall_clock_ms(),
-                },
+                turn_key.as_deref(),
+                payload,
             );
         }
 
         if v.get("finished").and_then(|f| f.as_bool()).unwrap_or(false) {
-            flush_segment(&app, &meeting_id, live_buffer.as_ref(), &mut seg);
+            flush_segment(
+                &app,
+                &meeting_id,
+                live_buffer.as_ref(),
+                &mut seg,
+                vendor_epoch.as_ref(),
+                active_provider_token.as_deref(),
+            );
             if let Some(buffer) = live_buffer.as_ref() {
                 buffer.mark_stream_complete("soniox_finished");
+                if let Some(epoch) = vendor_epoch.as_ref() {
+                    buffer.close_epoch_turns(epoch, "soniox_finished");
+                }
             }
             return Ok(());
         }
@@ -1590,6 +1805,8 @@ fn flush_segment<R: tauri::Runtime>(
     meeting_id: &str,
     live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
     seg: &mut SegmentAccum,
+    vendor_epoch: Option<&VendorEpoch>,
+    active_provider_token: Option<&str>,
 ) {
     if seg.is_empty() {
         seg.reset();
@@ -1601,25 +1818,55 @@ fn flush_segment<R: tauri::Runtime>(
     let language = seg.language.clone();
     let confidence = seg.confidence();
     let lexical_evidence = std::mem::take(&mut seg.lexical_evidence);
+    let provider_token = LiveTranscriptBuffer::validated_provider_label_for_vendor(
+        "soniox",
+        seg.speaker.as_deref().or(active_provider_token),
+    );
 
     let Some(buf) = live_buffer else {
         seg.reset();
         return;
     };
-    let (row, is_new_speaker) = buf.push_final_segment_with_lexical_evidence(
+    let local_evidence = buf.local_range_evidence(start_ms, end_ms);
+    let turn_evidence = vendor_epoch.map(|epoch| TurnEvidence {
+        epoch: epoch.clone(),
+        provider_token: provider_token.map(str::to_string),
+        local_evidence: local_evidence.clone(),
+    });
+    let (row, is_new_speaker) = buf.push_final_segment_with_turn_evidence(
         start_ms,
         end_ms,
         text.clone(),
         language.clone(),
         confidence,
-        seg.speaker.as_deref(),
+        provider_token,
         lexical_evidence,
+        turn_evidence.as_ref(),
     );
     if is_new_speaker {
-        emit_nonblocking(app, "speaker-updated", meeting_id.to_string());
+        let _ = emit_ordered_lossless(
+            app,
+            Some(buf.as_ref()),
+            "speaker-updated",
+            meeting_id.to_string(),
+        );
     }
-    emit_nonblocking(
+    let owner_id = row.speaker_id.clone();
+    let owner_provenance = Some(super::live_common::bounded_owner_provenance(
+        owner_id.as_deref(),
+        row.speaker_update_reason.as_deref(),
+    ));
+    let assignment_reason = row
+        .turn_key
+        .as_deref()
+        .and_then(|key| buf.turn_assignment_reason_for_key(key))
+        .map(str::to_string);
+    let provider_turn_token =
+        vendor_epoch.and_then(|epoch| buf.provider_turn_evidence_token(epoch, provider_token));
+    let local_candidate_id = buf.local_candidate_evidence_token(local_evidence.candidate_id());
+    let _ = emit_ordered_lossless(
         app,
+        Some(buf.as_ref()),
         "transcript-segment",
         SegmentEvent {
             id: row.id,
@@ -1629,6 +1876,13 @@ fn flush_segment<R: tauri::Runtime>(
             text,
             language: language.unwrap_or_else(|| "en".to_string()),
             speaker_id: row.speaker_id,
+            turn_key: row.turn_key,
+            owner_id,
+            owner_provenance,
+            assignment_reason,
+            provider_turn_token,
+            local_candidate_id,
+            local_candidate_result: Some(local_evidence.candidate_result().to_string()),
             server_emitted_at_ms: wall_clock_ms(),
         },
     );
@@ -2475,6 +2729,63 @@ mod tests {
             !should_flush_final_run(&seg, false),
             "partials alone never force a final flush"
         );
+    }
+
+    #[test]
+    fn duration_storage_flush_keeps_the_active_logical_turn_key() {
+        let app = tauri::test::mock_app();
+        let buffer = Arc::new(LiveTranscriptBuffer::new("soniox-duration-turn".into()));
+        let epoch = buffer.begin_vendor_epoch("soniox");
+        let segment = |text: &str, start_ms: i64, end_ms: i64| SegmentAccum {
+            text: text.to_string(),
+            start_ms: Some(start_ms),
+            end_ms: Some(end_ms),
+            speaker: Some("1".to_string()),
+            language: Some("en".to_string()),
+            ..Default::default()
+        };
+
+        let mut first = segment("first storage chunk", 0, MAX_FINAL_RUN_MS_BEFORE_FLUSH);
+        assert!(should_flush_final_run(&first, true));
+        flush_segment(
+            app.handle(),
+            "soniox-duration-turn",
+            Some(&buffer),
+            &mut first,
+            Some(&epoch),
+            Some("1"),
+        );
+        let mut second = segment("second storage chunk", 1_200, 2_400);
+        flush_segment(
+            app.handle(),
+            "soniox-duration-turn",
+            Some(&buffer),
+            &mut second,
+            Some(&epoch),
+            Some("1"),
+        );
+
+        let rows = buffer.snapshot_segments();
+        assert_eq!(rows.len(), 2);
+        let active_key = rows[0].turn_key.as_deref().expect("first turn key");
+        assert_eq!(rows[1].turn_key.as_deref(), Some(active_key));
+
+        buffer.close_epoch_turns(&epoch, "soniox_endpoint");
+        let mut after_endpoint = segment("new logical turn", 2_400, 3_600);
+        flush_segment(
+            app.handle(),
+            "soniox-duration-turn",
+            Some(&buffer),
+            &mut after_endpoint,
+            Some(&epoch),
+            Some("1"),
+        );
+        let rows = buffer.snapshot_segments();
+        assert_ne!(rows[2].turn_key.as_deref(), Some(active_key));
+        assert!(super::super::live_common::drain_ordered_events(
+            &buffer,
+            Duration::from_secs(2)
+        ));
     }
 
     #[test]

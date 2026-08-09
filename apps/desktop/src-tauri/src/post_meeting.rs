@@ -1166,6 +1166,7 @@ mod tests {
             language: Some("en".into()),
             confidence: None,
             speaker_id: Some(speaker_id.into()),
+            turn_key: None,
             speaker_updated_at: None,
             speaker_update_reason: None,
             created_at: 0,

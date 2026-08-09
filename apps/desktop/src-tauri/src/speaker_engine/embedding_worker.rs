@@ -18,7 +18,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 
 use crate::live_transcript_buffer::LiveTranscriptBuffer;
 
@@ -179,9 +179,14 @@ pub fn register_speaker_event_emitter(app: AppHandle) {
     let _ = SPEAKER_EVENT_APP.set(app);
 }
 
-fn emit_speaker_updated(meeting_id: &str) {
+fn emit_speaker_updated(buffer: &LiveTranscriptBuffer) {
     if let Some(app) = SPEAKER_EVENT_APP.get() {
-        let _ = app.emit("speaker-updated", meeting_id.to_string());
+        let _ = crate::transcription::live_common::emit_ordered_lossless(
+            app,
+            Some(buffer),
+            "speaker-updated",
+            buffer.meeting_id().to_string(),
+        );
     }
 }
 
@@ -190,9 +195,14 @@ fn emit_speaker_updated(meeting_id: &str) {
 /// speaker: either two clusters merged or rolling local-first evidence replaced
 /// provisional vendor attribution. The frontend always polls on this event so
 /// already-rendered rows heal in place instead of staying wrong until stop.
-fn emit_speaker_heal(meeting_id: &str) {
+fn emit_speaker_heal(buffer: &LiveTranscriptBuffer) {
     if let Some(app) = SPEAKER_EVENT_APP.get() {
-        let _ = app.emit("speaker-heal", meeting_id.to_string());
+        let _ = crate::transcription::live_common::emit_ordered_lossless(
+            app,
+            Some(buffer),
+            "speaker-heal",
+            buffer.meeting_id().to_string(),
+        );
     }
 }
 
@@ -953,11 +963,13 @@ fn worker_loop(
         if buf.local_first() {
             let (local_clusters, reassigned) = buf
                 .attribute_segments_to_local_speakers_in_range(acoustic_start_ms, acoustic_end_ms);
-            if !local_clusters.is_empty() {
-                emit_speaker_updated(buf.meeting_id());
+            let provider_reassigned =
+                buf.reconcile_provider_fragments_in_range(acoustic_start_ms, acoustic_end_ms);
+            if !local_clusters.is_empty() || provider_reassigned > 0 {
+                emit_speaker_updated(&buf);
             }
-            if reassigned > 0 {
-                emit_speaker_heal(buf.meeting_id());
+            if reassigned > 0 || provider_reassigned > 0 {
+                emit_speaker_heal(&buf);
             }
             for local_cluster in local_clusters {
                 if let Some(rec) = buf.try_acoustic_recognition_for_cluster(&local_cluster) {
@@ -966,15 +978,15 @@ fn worker_loop(
                         rec.name,
                         rec.cosine
                     );
-                    emit_speaker_updated(buf.meeting_id());
+                    emit_speaker_updated(&buf);
                     if rec.merged.is_some() {
-                        emit_speaker_heal(buf.meeting_id());
+                        emit_speaker_heal(&buf);
                     }
                 }
             }
             if buf.consolidate_local_first_speaker_clusters() {
-                emit_speaker_updated(buf.meeting_id());
-                emit_speaker_heal(buf.meeting_id());
+                emit_speaker_updated(&buf);
+                emit_speaker_heal(&buf);
             }
             acknowledge_pending_drains(&mut pending_drain_acks);
             continue;
@@ -986,7 +998,7 @@ fn worker_loop(
             // acoustic cluster onto this transcript segment.
             if let Some((_, cluster_id)) = &dominant {
                 if buf.assign_segment_speaker(&job.segment_id, cluster_id, "acoustic_cluster") {
-                    emit_speaker_updated(buf.meeting_id());
+                    emit_speaker_updated(&buf);
                 }
                 buf.try_acoustic_recognition_for_cluster(cluster_id)
             } else {
@@ -1015,9 +1027,9 @@ fn worker_loop(
                     ""
                 }
             );
-            emit_speaker_updated(buf.meeting_id());
+            emit_speaker_updated(&buf);
             if rec.merged.is_some() {
-                emit_speaker_heal(buf.meeting_id());
+                emit_speaker_heal(&buf);
             }
         }
 
@@ -1027,8 +1039,8 @@ fn worker_loop(
         // fold together any clusters whose authority-grade centroids agree
         // they are one physical voice — the split heals as evidence lands.
         if buf.consolidate_speaker_clusters() {
-            emit_speaker_updated(buf.meeting_id());
-            emit_speaker_heal(buf.meeting_id());
+            emit_speaker_updated(&buf);
+            emit_speaker_heal(&buf);
         }
         acknowledge_pending_drains(&mut pending_drain_acks);
     }
