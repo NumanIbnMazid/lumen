@@ -99,71 +99,53 @@ pub fn export_summary(
 
 fn format_transcript_txt(
     segments: &[TranscriptSegmentRow],
-    speaker_map: &HashMap<String, String>,
+    speaker_map: &ExportSpeakerMap,
 ) -> String {
     let mut out = String::new();
-    let mut open_speaker: Option<String> = None;
-    let identities = resolve_turn_identities(segments);
-    for (index, seg) in segments.iter().enumerate() {
-        if seg.text.trim().is_empty() {
-            continue;
-        }
-        let identity = identities.get(index).cloned().flatten();
-        if let Some(speaker) = turn_heading(&identity, speaker_map, open_speaker.as_deref()) {
+    let mut open_owner: Option<String> = None;
+    for turn in export_turns(segments) {
+        let speaker = speaker_label(&turn.speaker_id, speaker_map);
+        let owner = speaker_continuation_owner(&turn.speaker_id, speaker_map);
+        let continues_owner = owner
+            .as_deref()
+            .is_some_and(|candidate| open_owner.as_deref() == Some(candidate));
+        if !continues_owner {
             if !out.is_empty() {
                 out.push('\n');
             }
             out.push_str(&speaker);
             out.push_str(":\n");
-            open_speaker = Some(speaker);
         }
-        out.push_str(seg.text.trim());
-        out.push('\n');
+        open_owner = owner;
+        for text in turn.texts {
+            out.push_str(&text);
+            out.push('\n');
+        }
     }
     out
 }
 
-/// One cue per non-empty final, each labelled with the same resolved identity
-/// the `.txt` and `.md` block over it carries.
-///
-/// This used to read `seg.speaker_id` directly, skipping
-/// [`resolve_turn_identities`], and the two answers are not the same answer:
-/// measured on the three committed captures, 23 / 5 / 12 cues carried the
-/// generic label where the pre-pass — and the screen — names a person. So a
-/// reader opening the `.srt` of a meeting they had just watched found 40 cues
-/// with the name taken off them, and the `.txt` of the same meeting had the name
-/// on. Under the seam rule the screen now ships, **no** cue of any of the three
-/// captures carries [`UNKNOWN_SPEAKER_LABEL`] (measured in this tree against
-/// `.qa-fixtures/live-sequence`, twice). What still reaches the generic label on
-/// a real meeting is a provisional cluster and a transcript that opens with a
-/// hole.
+/// One cue per stored turn, with the same owner and words as every other format.
 fn format_transcript_srt(
     segments: &[TranscriptSegmentRow],
-    speaker_map: &HashMap<String, String>,
+    speaker_map: &ExportSpeakerMap,
 ) -> String {
     let mut out = String::new();
-    let mut cue = 1u32;
-    let identities = resolve_turn_identities(segments);
-    for (index, seg) in segments.iter().enumerate() {
-        if seg.text.trim().is_empty() {
-            continue;
-        }
-        let start = ms_to_srt_timestamp(seg.start_ms);
-        let end = ms_to_srt_timestamp(seg.end_ms);
-        let identity = identities.get(index).cloned().flatten();
-        let speaker = speaker_label(&identity, speaker_map);
-        out.push_str(&cue.to_string());
+    for (index, turn) in export_turns(segments).into_iter().enumerate() {
+        let start = ms_to_srt_timestamp(turn.start_ms);
+        let end = ms_to_srt_timestamp(turn.end_ms);
+        let speaker = speaker_label(&turn.speaker_id, speaker_map);
+        out.push_str(&(index + 1).to_string());
         out.push('\n');
         out.push_str(&format!("{start} --> {end}\n"));
-        out.push_str(&format!("{speaker}: {}\n\n", seg.text.trim()));
-        cue += 1;
+        out.push_str(&format!("{speaker}: {}\n\n", turn.joined_text()));
     }
     out
 }
 
 fn format_transcript_md(
     segments: &[TranscriptSegmentRow],
-    speaker_map: &HashMap<String, String>,
+    speaker_map: &ExportSpeakerMap,
     db: &DbHandle,
     meeting_id: &str,
 ) -> String {
@@ -175,40 +157,40 @@ fn format_transcript_md(
         .unwrap_or_else(|| "Meeting Transcript".to_string());
 
     let mut out = format!("# {title}\n\n");
-    let mut open_speaker: Option<String> = None;
-    let identities = resolve_turn_identities(segments);
-
-    for (index, seg) in segments.iter().enumerate() {
-        if seg.text.trim().is_empty() {
-            continue;
-        }
-        let start_s = seg.start_ms / 1000;
+    let mut open_owner: Option<String> = None;
+    for turn in export_turns(segments) {
+        let start_s = turn.start_ms / 1000;
         let mm = start_s / 60;
         let ss = start_s % 60;
-
-        let identity = identities.get(index).cloned().flatten();
-        if let Some(speaker) = turn_heading(&identity, speaker_map, open_speaker.as_deref()) {
+        let speaker = speaker_label(&turn.speaker_id, speaker_map);
+        let owner = speaker_continuation_owner(&turn.speaker_id, speaker_map);
+        let continues_owner = owner
+            .as_deref()
+            .is_some_and(|candidate| open_owner.as_deref() == Some(candidate));
+        if !continues_owner {
             out.push_str(&format!("\n**{speaker}** `[{mm:02}:{ss:02}]`\n\n"));
-            open_speaker = Some(speaker);
         }
-        out.push_str(seg.text.trim());
-        out.push('\n');
+        open_owner = owner;
+        for text in turn.texts {
+            out.push_str(&text);
+            out.push('\n');
+        }
     }
     out
 }
 
 fn format_transcript_json(
     segments: &[TranscriptSegmentRow],
-    speaker_map: &HashMap<String, String>,
+    speaker_map: &ExportSpeakerMap,
     db: &DbHandle,
     meeting_id: &str,
 ) -> Result<String, String> {
     #[derive(Serialize)]
-    struct SegmentJson<'a> {
+    struct SegmentJson {
         speaker: String,
         start_ms: i64,
         end_ms: i64,
-        text: &'a str,
+        text: String,
         confidence: Option<f64>,
     }
 
@@ -217,7 +199,7 @@ fn format_transcript_json(
         meeting_id: &'a str,
         title: String,
         exported_at: String,
-        segments: Vec<SegmentJson<'a>>,
+        segments: Vec<SegmentJson>,
     }
 
     let title = db
@@ -243,19 +225,14 @@ fn format_transcript_json(
         format!("{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{s:02}Z")
     };
 
-    // Same resolved identity as every other format — see `format_transcript_srt`
-    // for the measurement of what reading the raw field cost here.
-    let identities = resolve_turn_identities(segments);
-    let seg_list: Vec<SegmentJson<'_>> = segments
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| !s.text.trim().is_empty())
-        .map(|(index, s)| SegmentJson {
-            speaker: speaker_label(&identities.get(index).cloned().flatten(), speaker_map),
-            start_ms: s.start_ms,
-            end_ms: s.end_ms,
-            text: s.text.trim(),
-            confidence: s.confidence,
+    let seg_list: Vec<SegmentJson> = export_turns(segments)
+        .into_iter()
+        .map(|turn| SegmentJson {
+            speaker: speaker_label(&turn.speaker_id, speaker_map),
+            start_ms: turn.start_ms,
+            end_ms: turn.end_ms,
+            text: turn.joined_text(),
+            confidence: turn.mean_confidence(),
         })
         .collect();
 
@@ -331,89 +308,82 @@ fn format_summary_txt(summary: &SummaryRow, title: &str) -> String {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Names for the people the reader actually saw, keyed by speaker id.
+/// Safe screen labels keyed by stored owner id.
 ///
-/// Same rule as `recap_safe_speaker_labels` (post_meeting.rs) and
-/// `assistant_speaker_labels` (session_chat_ai.rs): an acoustic cluster id
-/// never becomes a person's name. The export used to resolve each segment with
-/// `get_speaker` and fall back to `sp.label`, which is the raw engine token —
-/// `format!("A{}", …)` for local clusters, `S1`/`S2` for vendor forks — so a
-/// file sent to a colleague named people `A3:` and `S7:` while the page it was
-/// exported from said "Speaker 1" and "Speaker 2".
-///
-/// The ordinals come from position in the terminal-visible list, which
-/// `get_speakers` already sorts by first-seen, so they match
-/// `speakerCaptionName` over `stableSpeakerOrder` (speakerDisplay.ts) name for
-/// name. Named people occupy positions there too — numbering only the
-/// anonymous ones is the separate off-by-one this must not repeat.
-///
-/// Provisional clusters are absent by construction: they are hidden from the
-/// speaker rail, the voice count, the recap and the Assistant, and the export
-/// was the one surface still giving them a heading of their own.
-fn build_speaker_map(db: &DbHandle, meeting_id: &str) -> Result<HashMap<String, String>, String> {
+/// Durable anonymous speakers keep the screen's first-seen `Speaker N` order.
+/// Raw provider/acoustic labels are never exported. Every provisional cluster
+/// stays outside the map even when stale identity fields are present; only a
+/// production durable state such as `voice_library` may publish a known name.
+#[derive(Debug, Default)]
+struct ExportSpeakerMap {
+    labels: HashMap<String, String>,
+    /// Private display-continuity authority. Never serialized into an export.
+    continuation_owners: HashMap<String, String>,
+}
+
+impl ExportSpeakerMap {
+    #[cfg(test)]
+    fn from_labels(labels: HashMap<String, String>) -> Self {
+        let continuation_owners = labels
+            .keys()
+            .map(|id| (id.clone(), format!("speaker:{id}")))
+            .collect();
+        Self {
+            labels,
+            continuation_owners,
+        }
+    }
+
+    fn get(&self, id: &str) -> Option<&String> {
+        self.labels.get(id)
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, id: &str) -> bool {
+        self.labels.contains_key(id)
+    }
+}
+
+fn build_speaker_map(db: &DbHandle, meeting_id: &str) -> Result<ExportSpeakerMap, String> {
     let visible = db
         .get_terminal_visible_speakers(meeting_id)
         .map_err(|e| e.to_string())?;
-    Ok(visible
-        .into_iter()
-        .enumerate()
-        .map(|(position, sp)| {
-            let display = sp
-                .name
-                .as_deref()
-                .map(str::trim)
-                .filter(|n| !n.is_empty())
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| format!("Speaker {}", position + 1));
-            (sp.id, display)
-        })
-        .collect())
+    let mut map = ExportSpeakerMap::default();
+    for (position, sp) in visible.into_iter().enumerate() {
+        let raw_label = sp.label.trim();
+        let display = sp
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case(raw_label))
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Speaker {}", position + 1));
+        let profile_id = sp
+            .voice_profile_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let continuation_owner = profile_id
+            .map(|id| format!("profile:{id}"))
+            .unwrap_or_else(|| format!("speaker:{}", sp.id));
+        map.continuation_owners
+            .insert(sp.id.clone(), continuation_owner);
+        map.labels.insert(sp.id, display);
+    }
+    Ok(map)
 }
 
 /// What the screen calls a row it cannot name, character for character.
 ///
-/// It used to be `"Speaker"` here and `"Unknown speaker"` on screen, and that
-/// gap is measurable: on the three committed vendor captures the last frame
-/// renders 17 / 13 / 10 rows of which 4 / 1 / 2 read "Unknown speaker", and
-/// `.txt` / `.md` opened a block at exactly those spans under the heading
-/// `Speaker:` — **7 rows named differently from the screen** (measured in this
-/// tree against `.qa-fixtures/live-sequence`, twice; before the pre-pass landed
-/// a hole continued the open block, so the same count was 0). A colleague
-/// reading the file met a participant called "Speaker" sitting between
-/// "Speaker 2" and "Speaker 4", which reads as a person rather than as an
-/// absence.
-///
-/// One constant answers three questions here, and that is a borrowed decision
-/// rather than a shortcut. `speakerDisplay.ts` separates them —
-/// `SPEAKER_IDENTITY_GAP_LABELS` names `unattributed` (no id at all),
-/// `unpromoted` (a cluster the promotion gate has not cleared) and `unnumbered`
-/// (a cluster with no `Speaker N` slot) — and deliberately gives all three the
-/// same words. This export reaches all three: a resolved-`None` identity is
-/// `unattributed`, and [`build_speaker_map`] omits provisional clusters and
-/// speakers with no segment, which are the other two. The recap surface keeps a
-/// *different* vocabulary on purpose (`recap_safe_speaker_labels` in
-/// `post_meeting.rs` writes "Unidentified speaker" with an ordinal for a durable
-/// anonymous voice and without one for a provisional cluster), so do not unify
-/// the two: a model-facing label and a label a colleague reads are not the same
-/// artefact.
-///
-/// A literal is not enough to keep two languages together — the comment that
-/// claimed these files already agreed was itself wrong — so
-/// `the_generic_label_is_the_one_the_screen_shows` reads
-/// `apps/desktop/src/lib/speakerDisplay.ts` at test time and fails if any entry
-/// in that table stops matching this constant.
+/// `speakerDisplay.ts` keeps unattributed, unpromoted and unnumbered as separate
+/// states but currently gives them the same reader-facing text. The focused
+/// source-conformance test fails if that vocabulary diverges. Provisional
+/// owners remain on this fallback until production promotes them to a durable
+/// identity state.
 const UNKNOWN_SPEAKER_LABEL: &str = "Unknown speaker";
 
-/// The one place any format turns an identity into the words above a row.
-///
-/// All four formats call this, directly or through {@link turn_heading}, so
-/// they cannot disagree with each other about a name. Give it an identity that
-/// has been through [`resolve_turn_identities`]: the raw field answers a
-/// narrower question, and on the three committed captures the two answers differ
-/// on **40 finals** — 23 / 5 / 12 whose raw field is null and whose resolved
-/// identity is a person the reader was shown by name (measured in this tree,
-/// twice).
-fn speaker_label(speaker_id: &Option<String>, map: &HashMap<String, String>) -> String {
+/// The one place any format turns a stored owner into the words above a row.
+fn speaker_label(speaker_id: &Option<String>, map: &ExportSpeakerMap) -> String {
     speaker_id
         .as_ref()
         .and_then(|id| map.get(id))
@@ -421,47 +391,111 @@ fn speaker_label(speaker_id: &Option<String>, map: &HashMap<String, String>) -> 
         .unwrap_or_else(|| UNKNOWN_SPEAKER_LABEL.to_string())
 }
 
-/// How many words a hole at a seam may hold and still belong to the turn already
-/// open rather than to the one starting after it.
-///
-/// Mirror of `SEAM_FRAGMENT_MAX_WORDS` (transcriptTurns.ts) — read that
-/// declaration for what the two is fitted to and how much confidence that is
-/// worth. `the_seam_word_threshold_is_the_screens` fails if the two drift.
-const SEAM_FRAGMENT_MAX_WORDS: usize = 2;
+/// Canonical owner for readable paragraph continuity. Visible durable rows may
+/// share a saved profile; hidden/provisional rows fall back to distinct scoped
+/// owner ids. Null ownership never continues an Unknown paragraph.
+fn speaker_continuation_owner(
+    speaker_id: &Option<String>,
+    map: &ExportSpeakerMap,
+) -> Option<String> {
+    speaker_id.as_ref().map(|id| {
+        map.continuation_owners
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| format!("hidden:{id}"))
+    })
+}
+
+#[derive(Debug)]
+struct ExportTurn {
+    /// Present only for current-format live turns. The database read path has
+    /// already validated this value, and this projection validates it again so
+    /// direct callers cannot make an arbitrary string grouping authority.
+    turn_key: Option<String>,
+    /// Stored resolved owner. This may heal while `turn_key` never changes.
+    speaker_id: Option<String>,
+    speaker_updated_at: Option<i64>,
+    start_ms: i64,
+    end_ms: i64,
+    texts: Vec<String>,
+    confidence_total: f64,
+    confidence_count: usize,
+}
+
+impl ExportTurn {
+    fn from_segment(
+        segment: &TranscriptSegmentRow,
+        turn_key: Option<String>,
+        speaker_id: Option<String>,
+    ) -> Self {
+        let mut turn = Self {
+            turn_key,
+            speaker_id,
+            speaker_updated_at: segment.speaker_updated_at,
+            start_ms: segment.start_ms,
+            end_ms: segment.end_ms,
+            texts: vec![segment.text.trim().to_string()],
+            confidence_total: 0.0,
+            confidence_count: 0,
+        };
+        turn.push_confidence(segment.confidence);
+        turn
+    }
+
+    fn append_segment(&mut self, segment: &TranscriptSegmentRow, speaker_id: Option<String>) {
+        self.start_ms = self.start_ms.min(segment.start_ms);
+        self.end_ms = self.end_ms.max(segment.end_ms);
+        self.texts.push(segment.text.trim().to_string());
+        self.push_confidence(segment.confidence);
+
+        // This is the persisted equivalent of React's keyed-row chrome update:
+        // the most recent repair wins, while an initially unresolved row may be
+        // named even when old data omitted the repair timestamp. Membership is
+        // deliberately untouched.
+        let newer_repair = segment.speaker_updated_at.is_some_and(|updated| {
+            self.speaker_updated_at
+                .is_none_or(|current| updated >= current)
+        });
+        let first_resolved_owner = self.speaker_id.is_none() && speaker_id.is_some();
+        if newer_repair || first_resolved_owner {
+            self.speaker_id = speaker_id;
+            self.speaker_updated_at = segment.speaker_updated_at;
+        }
+    }
+
+    fn push_confidence(&mut self, confidence: Option<f64>) {
+        if let Some(confidence) = confidence.filter(|value| value.is_finite()) {
+            self.confidence_total += confidence;
+            self.confidence_count += 1;
+        }
+    }
+
+    fn joined_text(&self) -> String {
+        self.texts.join(" ")
+    }
+
+    fn mean_confidence(&self) -> Option<f64> {
+        (self.confidence_count > 0).then(|| self.confidence_total / self.confidence_count as f64)
+    }
+}
+
+/// Historical keyless transcripts predate stored turn membership. Their only
+/// available compatibility rule is the former two-word/neighbour resolver.
+/// Current-format keyed rows never enter this function.
+const LEGACY_SEAM_FRAGMENT_MAX_WORDS: usize = 2;
 
 /// Words in a stretch of transcript text, counting only tokens that hold a
 /// letter or a digit.
 ///
-/// Mirror of `countSpokenWords` (transcriptTurns.ts): vendors emit bare
-/// punctuation as its own final routinely, and a hole whose whole text is
-/// punctuation must not be counted as speech somebody produced.
-fn count_spoken_words(text: &str) -> usize {
+/// Legacy mirror of `countSpokenWords` (transcriptTurns.ts). Bare punctuation
+/// in an old document is not speech for its compatibility seam rule.
+fn count_legacy_spoken_words(text: &str) -> usize {
     text.split_whitespace()
         .filter(|token| token.chars().any(char::is_alphanumeric))
         .count()
 }
 
-/// Give a hole in attribution to the neighbour the size of the hole supports.
-/// Mirror of `resolveTurnIdentities` (transcriptTurns.ts); read that function's
-/// comment for the reasoning and the measurements, which are the screen's and
-/// are not restated here.
-///
-/// This has to exist here, and it has to be a pre-pass. `turn_heading` below is
-/// asked one segment at a time with only the heading already open, and the
-/// question "is this hole the tail of the turn on screen or the opening of the
-/// next one?" cannot be answered from the left alone. The saved transcript is
-/// the copy the reader keeps and re-reads, so it is the last place that should
-/// be guessing.
-///
-/// **This mirror had gone stale, twice, and that is the reason for the two guard
-/// tests below.** It shipped the arm the screen no longer uses — claim nobody at
-/// a seam — while a comment in `transcript.ts` asserted the two files agreed;
-/// measured against `.qa-fixtures/live-sequence`, `.txt` and `.md` opened
-/// 4 / 1 / 2 blocks under a heading the screen never showed. A comment cannot
-/// hold two languages together. The word threshold and the label are both read
-/// off the TypeScript at test time now, so a change on screen fails here instead
-/// of being discovered on a reader's saved file.
-fn resolve_turn_identities(segments: &[TranscriptSegmentRow]) -> Vec<Option<String>> {
+fn resolve_legacy_turn_identities(segments: &[TranscriptSegmentRow]) -> Vec<Option<String>> {
     let mut resolved: Vec<Option<String>> = vec![None; segments.len()];
     let mut before: Option<&str> = None;
     let mut index = 0;
@@ -485,7 +519,7 @@ fn resolve_turn_identities(segments: &[TranscriptSegmentRow]) -> Vec<Option<Stri
             .find_map(|seg| seg.speaker_id.as_deref());
         let words: usize = segments[index..=end]
             .iter()
-            .map(|seg| count_spoken_words(&seg.text))
+            .map(|seg| count_legacy_spoken_words(&seg.text))
             .sum();
 
         // Nothing named after it: the tail of the transcript, which continues the
@@ -498,7 +532,7 @@ fn resolve_turn_identities(segments: &[TranscriptSegmentRow]) -> Vec<Option<Stri
             (Some(ahead), Some(behind)) if ahead == behind => before,
             (Some(_), None) => None,
             (Some(ahead), Some(_)) => {
-                if words <= SEAM_FRAGMENT_MAX_WORDS {
+                if words <= LEGACY_SEAM_FRAGMENT_MAX_WORDS {
                     before
                 } else {
                     Some(ahead)
@@ -513,58 +547,80 @@ fn resolve_turn_identities(segments: &[TranscriptSegmentRow]) -> Vec<Option<Stri
     resolved
 }
 
-/// The heading this segment opens, or `None` when it belongs under the one
-/// already open.
-///
-/// Mirrors `opensNewTurn` (transcriptTurns.ts), and must be given an identity
-/// that has already been through {@link resolve_turn_identities} — the same
-/// contract the TypeScript rule carries. The txt and md formatters open a block
-/// whenever the label changes.
-///
-/// The distinction that matters is between **no id** and **an id the app hides**,
-/// and folding them together is a different bug wearing this one's clothes. A
-/// row carrying a provisional cluster is a voice the engine positively says is
-/// *not* the one currently open, and provisional is the weak-cluster bucket —
-/// exactly the short backchannel fragments. Appending those to the open block
-/// puts B's "yeah" inside A's paragraph, unmarked. Both cases draw
-/// [`UNKNOWN_SPEAKER_LABEL`], which is what the screen does with them too
-/// (`speakerCaptionName` returns its own sentinel for a null id, and
-/// `buildSpeakerNameMap` maps every provisional cluster onto it), so a block
-/// opens either way and the name over it is the name the reader saw.
-///
-/// **The `None` arm is reversed from what stood here, and it is deliberately
-/// almost unreachable now.** It used to be `open.is_none().then(...)`: a segment
-/// nobody had attributed continued the open block, under the previous person's
-/// name, on the reasoning that an unattributed final is attribution lagging
-/// rather than a new person (LUM-0205). That reasoning is right for the hole this
-/// engine mostly produces and it belongs one layer up, where both neighbours can
-/// be read — so [`resolve_turn_identities`] gives every hole with a named
-/// neighbour to one of them, and the identity reaching here is `None` only where
-/// the transcript *opens* with a hole. A run of holes before anybody has been
-/// named has no turn to continue: it takes the label, and consecutive holes share
-/// one block because the heading only opens when the label changes.
-///
-/// Measured after that layer landed: on the three committed vendor captures the
-/// last frame renders 13 / 12 / 8 rows with **no** row showing the sentinel, and
-/// `.txt` opens 13 / 12 / 8 blocks with none headed [`UNKNOWN_SPEAKER_LABEL`] —
-/// the same spans, the same names (measured in this tree against
-/// `.qa-fixtures/live-sequence`, twice). What still reaches this arm on a real
-/// meeting is a provisional cluster, which is a positive statement that the voice
-/// is not the one already open.
-///
-/// The three arms this used to have — a named id, an id the map has no entry
-/// for, and no id at all — were three ways of writing "open a block when the
-/// label changes", with the label spelled out twice. They are one call to
-/// [`speaker_label`] now, which is the only way this file can be kept from
-/// disagreeing with itself: a heading and a `.srt` cue for the same segment are
-/// the same string by construction rather than by two authors agreeing.
-fn turn_heading(
-    speaker_id: &Option<String>,
-    map: &HashMap<String, String>,
-    open: Option<&str>,
-) -> Option<String> {
-    let label = speaker_label(speaker_id, map);
-    (open != Some(label.as_str())).then_some(label)
+/// Resolve owners without letting a keyless compatibility run inspect a keyed
+/// neighbour. In a mixed document, each keyless island is a self-contained
+/// legacy fragment; current membership remains authoritative on both sides.
+fn export_segment_owners(segments: &[TranscriptSegmentRow]) -> Vec<Option<String>> {
+    let keys: Vec<Option<&str>> = segments
+        .iter()
+        .map(|segment| {
+            segment
+                .turn_key
+                .as_deref()
+                .filter(|key| crate::db::transcript_document::is_valid_turn_key(key))
+        })
+        .collect();
+    if keys.iter().all(Option::is_none) {
+        return resolve_legacy_turn_identities(segments);
+    }
+
+    let mut owners = segments
+        .iter()
+        .map(|segment| segment.speaker_id.clone())
+        .collect::<Vec<_>>();
+    let mut index = 0;
+    while index < segments.len() {
+        if keys[index].is_some() {
+            index += 1;
+            continue;
+        }
+        let mut end = index;
+        while end + 1 < segments.len() && keys[end + 1].is_none() {
+            end += 1;
+        }
+        let resolved = resolve_legacy_turn_identities(&segments[index..=end]);
+        owners[index..=end].clone_from_slice(&resolved);
+        index = end + 1;
+    }
+    owners
+}
+
+/// One projection feeds TXT, Markdown, SRT and JSON. Valid stored keys decide
+/// current-format membership; owner changes only repair the row's chrome. The
+/// legacy resolver is reached only for segments with no valid stored key.
+fn export_turns(segments: &[TranscriptSegmentRow]) -> Vec<ExportTurn> {
+    let owners = export_segment_owners(segments);
+    let mut turns = Vec::<ExportTurn>::new();
+
+    for (index, segment) in segments.iter().enumerate() {
+        if segment.text.trim().is_empty() {
+            continue;
+        }
+        let turn_key = segment
+            .turn_key
+            .as_deref()
+            .filter(|key| crate::db::transcript_document::is_valid_turn_key(key))
+            .map(str::to_string);
+        let speaker_id = owners.get(index).cloned().flatten();
+        let same_membership =
+            turns
+                .last()
+                .is_some_and(|current| match (&current.turn_key, &turn_key) {
+                    (Some(current), Some(next)) => current == next,
+                    (None, None) => current.speaker_id == speaker_id,
+                    _ => false,
+                });
+
+        if same_membership {
+            if let Some(current) = turns.last_mut() {
+                current.append_segment(segment, speaker_id);
+            }
+        } else {
+            turns.push(ExportTurn::from_segment(segment, turn_key, speaker_id));
+        }
+    }
+
+    turns
 }
 
 fn ms_to_srt_timestamp(ms: i64) -> String {
@@ -617,11 +673,31 @@ mod tests {
         }
     }
 
-    fn speakers() -> HashMap<String, String> {
-        HashMap::from([
+    fn keyed_seg(
+        start_ms: i64,
+        end_ms: i64,
+        text: &str,
+        speaker_id: Option<&str>,
+        turn_key: &str,
+        speaker_updated_at: Option<i64>,
+    ) -> TranscriptSegmentRow {
+        TranscriptSegmentRow {
+            turn_key: Some(turn_key.to_string()),
+            speaker_updated_at,
+            ..seg(start_ms, end_ms, text, speaker_id)
+        }
+    }
+
+    fn turn_key(index: u32) -> String {
+        format!("turn-{index:032x}")
+    }
+
+    fn speakers() -> ExportSpeakerMap {
+        ExportSpeakerMap::from_labels(HashMap::from([
             ("s1".to_string(), "Alice".to_string()),
             ("s2".to_string(), "Bob".to_string()),
-        ])
+            ("s3".to_string(), "Cara".to_string()),
+        ]))
     }
 
     #[test]
@@ -714,39 +790,190 @@ mod tests {
         );
     }
 
-    /// The heading over each block, against what the screen showed for the same
-    /// words — the whole of this test's purpose, and it has now been wrong twice
-    /// in two different directions.
-    ///
-    /// **First inversion.** It asserted
-    /// `"Alice:\nmorning all\nand then\n\nSpeaker 2:\nmorning\n…"` under the
-    /// comment "The unattributed row ('and then') continues Alice's turn, because
-    /// nobody has claimed it and attribution lagging is not a new person." That
-    /// was green throughout a release in which the screen had stopped agreeing
-    /// with it, because no `cargo test` runs in the gates of the unit that changed
-    /// the screen.
-    ///
-    /// **Second inversion, and the reason the expectation below is Alice's block
-    /// again.** The replacement gave `seg-b` its own `Speaker:` block, on the
-    /// reasoning that a hole between two named people can be claimed by nobody.
-    /// The screen's rule no longer says that, and the reason it no longer says it
-    /// is a measurement: all seven rows that answer left unnamed on the three
-    /// committed captures sat directly beside a row naming their own true speaker,
-    /// so "nobody" is not the cautious answer there. That scoring table lives in
-    /// `resolveTurnIdentities` (transcriptTurns.ts) and was measured by the unit
-    /// that changed the screen — it is not restated as this file's measurement.
-    /// What was measured here is the consequence: `and then` is two spoken words,
-    /// at or under `SEAM_FRAGMENT_MAX_WORDS`, so the screen reads it as the tail of
-    /// Alice's turn and so does this file.
-    ///
-    /// The `and then` line is therefore back where it started, and the sentence
-    /// that used to justify it is still the wrong one: it is Alice's because the
-    /// hole is two words long, not because nobody claimed it.
-    ///
-    /// The provisional row ("mm hm") keeps its own block, and for a reason none of
-    /// this touched: the engine has positively said that is a different voice, and
-    /// provisional is the weak-cluster bucket — exactly the short backchannel a
-    /// colleague must not read inside somebody else's paragraph.
+    #[test]
+    fn durable_name_echoing_raw_label_is_never_exported() {
+        let db = DbHandle::open_in_memory().unwrap();
+        let meeting_id = "m-export-echoed-engine-label";
+        db.insert_meeting(meeting_id).unwrap();
+        let doc: crate::db::TranscriptJson = serde_json::from_value(serde_json::json!({
+            "schema": 4,
+            "speakers": [{
+                "id": "durable-anonymous",
+                "label": "provider-speaker-7",
+                "name": " Provider-Speaker-7 ",
+                "match_source": "local_acoustic",
+                "created_at": 10,
+                "updated_at": 10
+            }],
+            "segments": [{
+                "id": "echoed-label-segment",
+                "start_ms": 0,
+                "end_ms": 1_000,
+                "text": "safe exported words",
+                "speaker_id": "durable-anonymous",
+                "turn_key": "turn-00000000000000000000000000000001"
+            }],
+            "metadata": { "source": "live_only" }
+        }))
+        .unwrap();
+        db.apply_transcript_document_with_rebuild(meeting_id, &doc)
+            .unwrap();
+        let segments = db.get_transcript_segments(meeting_id).unwrap();
+        let map = build_speaker_map(&db, meeting_id).unwrap();
+        assert_eq!(
+            map.get("durable-anonymous").map(String::as_str),
+            Some("Speaker 1")
+        );
+
+        let outputs = [
+            format_transcript_txt(&segments, &map),
+            format_transcript_srt(&segments, &map),
+            format_transcript_md(&segments, &map, &db, meeting_id),
+            format_transcript_json(&segments, &map, &db, meeting_id).unwrap(),
+        ];
+        for output in outputs {
+            assert!(!output.to_lowercase().contains("provider-speaker-7"));
+            assert!(output.contains("Speaker 1"));
+        }
+    }
+
+    #[test]
+    fn provisional_stays_unknown_until_the_reachable_voice_library_transition() {
+        let db = DbHandle::open_in_memory().unwrap();
+        let meeting_id = "m-export-returning-voice";
+        db.insert_meeting(meeting_id).unwrap();
+        let doc: crate::db::TranscriptJson = serde_json::from_value(serde_json::json!({
+            "schema": 4,
+            "speakers": [
+                {
+                    "id": "spk-provisional",
+                    "label": "A9",
+                    "name": "Dana",
+                    "voice_profile_id": "profile-known",
+                    "match_source": "provisional",
+                    "created_at": 10,
+                    "updated_at": 10
+                },
+                {
+                    "id": "spk-recognised",
+                    "label": "A10",
+                    "name": "Dana",
+                    "voice_profile_id": "profile-known",
+                    "match_source": "voice_library",
+                    "created_at": 20,
+                    "updated_at": 20
+                }
+            ],
+            "segments": [
+                {
+                    "id": "returning-provisional",
+                    "start_ms": 0,
+                    "end_ms": 1_000,
+                    "text": "not vouched for",
+                    "speaker_id": "spk-provisional",
+                    "turn_key": "turn-00000000000000000000000000000001"
+                },
+                {
+                    "id": "returning-recognised",
+                    "start_ms": 1_000,
+                    "end_ms": 2_000,
+                    "text": "production recognised",
+                    "speaker_id": "spk-recognised",
+                    "turn_key": "turn-00000000000000000000000000000002"
+                }
+            ],
+            "metadata": { "source": "live_only" }
+        }))
+        .unwrap();
+        db.apply_transcript_document_with_rebuild(meeting_id, &doc)
+            .unwrap();
+
+        let map = build_speaker_map(&db, meeting_id).unwrap();
+        assert!(!map.contains_key("spk-provisional"));
+        assert_eq!(
+            speaker_label(&Some("spk-provisional".into()), &map),
+            "Unknown speaker"
+        );
+        assert_eq!(map.get("spk-recognised").map(String::as_str), Some("Dana"));
+
+        let segments = db.get_transcript_segments(meeting_id).unwrap();
+        let expected = vec![
+            ("Unknown speaker".to_string(), "not vouched for".to_string()),
+            ("Dana".to_string(), "production recognised".to_string()),
+        ];
+        assert_eq!(
+            txt_ownership_rows(&format_transcript_txt(&segments, &map)),
+            expected
+        );
+        assert_eq!(
+            md_ownership_rows(&format_transcript_md(&segments, &map, &db, meeting_id)),
+            expected
+        );
+    }
+
+    #[test]
+    fn durable_rows_linked_to_one_profile_share_readable_export_paragraph() {
+        let db = DbHandle::open_in_memory().unwrap();
+        let meeting_id = "m-export-canonical-profile";
+        db.insert_meeting(meeting_id).unwrap();
+        let doc: crate::db::TranscriptJson = serde_json::from_value(serde_json::json!({
+            "schema": 4,
+            "speakers": [
+                { "id": "cluster-a", "label": "A1", "name": "Known person",
+                  "voice_profile_id": "profile-known", "match_source": "voice_library",
+                  "created_at": 10, "updated_at": 10 },
+                { "id": "cluster-b", "label": "A2", "name": "Known person",
+                  "voice_profile_id": "profile-known", "match_source": "voice_library",
+                  "created_at": 20, "updated_at": 20 }
+            ],
+            "segments": [
+                { "id": "canonical-a", "start_ms": 0, "end_ms": 1_000,
+                  "text": "first phrase", "speaker_id": "cluster-a",
+                  "turn_key": "turn-00000000000000000000000000000001" },
+                { "id": "canonical-b", "start_ms": 1_000, "end_ms": 2_000,
+                  "text": "same person continues", "speaker_id": "cluster-b",
+                  "turn_key": "turn-00000000000000000000000000000002" }
+            ],
+            "metadata": { "source": "live_only" }
+        }))
+        .unwrap();
+        db.apply_transcript_document_with_rebuild(meeting_id, &doc)
+            .unwrap();
+        let segments = db.get_transcript_segments(meeting_id).unwrap();
+        let map = build_speaker_map(&db, meeting_id).unwrap();
+        let readable = vec![(
+            "Known person".to_string(),
+            "first phrase same person continues".to_string(),
+        )];
+        assert_eq!(
+            txt_ownership_rows(&format_transcript_txt(&segments, &map)),
+            readable
+        );
+        assert_eq!(
+            md_ownership_rows(&format_transcript_md(&segments, &map, &db, meeting_id)),
+            readable
+        );
+
+        let timed = vec![
+            ("Known person".to_string(), "first phrase".to_string()),
+            (
+                "Known person".to_string(),
+                "same person continues".to_string(),
+            ),
+        ];
+        assert_eq!(
+            srt_ownership_rows(&format_transcript_srt(&segments, &map)),
+            timed
+        );
+        assert_eq!(
+            json_ownership_rows(&format_transcript_json(&segments, &map, &db, meeting_id).unwrap()),
+            timed
+        );
+    }
+
+    /// A schema-v3 document stays on the bounded keyless compatibility path.
+    /// Its provisional owner still opens a separate Unknown block rather than
+    /// being hidden inside the previous person's paragraph.
     #[test]
     fn txt_export_reproduces_the_blocks_the_reader_saw_on_screen() {
         let (db, mid) = db_with_mixed_speakers();
@@ -759,8 +986,7 @@ mod tests {
         );
     }
 
-    /// The same shape in Markdown, inverted twice for the same two reasons as the
-    /// txt case above.
+    /// The same keyless compatibility shape in Markdown.
     #[test]
     fn md_export_gives_a_provisional_row_its_own_heading() {
         let (db, mid) = db_with_mixed_speakers();
@@ -778,15 +1004,7 @@ mod tests {
         );
     }
 
-    /// The arm the two tests above cannot see, because their fixture has no hole
-    /// with the same speaker named on both sides of it.
-    ///
-    /// It is the arm that carries the most weight and the one a simplification
-    /// reaches for first: give every hole its own block and one speaker's turn
-    /// shatters into timestamped fragments, which is what the screen measured when
-    /// it tried — 13 / 12 / 8 rendered rows became 34 / 19 / 19 on the three
-    /// committed captures (`resolveTurnIdentities`, transcriptTurns.ts, records
-    /// that; measured there, not here).
+    /// Keyless documents retain their historical same-neighbour bridge.
     #[test]
     fn a_hole_inside_one_speakers_talk_stays_in_their_block() {
         let map = speakers();
@@ -819,21 +1037,8 @@ mod tests {
         );
     }
 
-    /// A run of holes is one decision, and which way it goes is the run's word
-    /// count.
-    ///
-    /// Both directions in one test so neither can be read as the whole rule.
-    /// Speechmatics finalizes word by word, so an unresolved stretch arrives as
-    /// several finals: the count has to be summed over the run, and a run may not
-    /// be split across two answers.
-    ///
-    /// Inverted from `"Alice:\nalice speaking\n\nUnknown speaker:\nyeah\nthe
-    /// main\n\nBob:\nbob speaking\n"`, which was chosen while a hole between two
-    /// named people belonged to nobody. `yeah the main` is three spoken words,
-    /// over `SEAM_FRAGMENT_MAX_WORDS`, so the screen reads it as Bob's opening
-    /// words — and it is Bob's own text on the capture this fixture is taken from
-    /// (speechmatics 15.00-16.00 s, truth B, the row after it Speaker 2, which is
-    /// B).
+    /// A keyless run is one compatibility decision, using the total spoken-word
+    /// count. Current keyed turns cannot reach this rule.
     #[test]
     fn a_run_of_holes_at_a_seam_goes_whole_to_one_side() {
         let map = speakers();
@@ -929,22 +1134,358 @@ mod tests {
             .iter()
             .map(|s| s["speaker"].as_str().unwrap())
             .collect();
-        assert_eq!(named, vec!["Alice", "Alice", "Alice", "Alice", "Speaker 2"]);
+        assert_eq!(named, vec!["Alice", "Speaker 2"]);
     }
 
-    /// Inverted. It asserted `"Speaker"` for both fallbacks, chosen when this
-    /// label only ever appeared inside a `.srt` cue line (`Speaker: …`), where a
-    /// bare noun reads as a placeholder rather than as a name.
-    ///
-    /// It is wrong now for two reasons, one of which was already true when it was
-    /// written. The label became a *heading* in `.txt` and `.md` when the `None`
-    /// arm of `turn_heading` reversed, and `Speaker:` on its own line between
-    /// `Speaker 2:` and `Speaker 4:` reads as a fourth participant — measured on
-    /// the committed captures, that happened on 7 rows. And the screen has never
-    /// said "Speaker" for either case: `speakerCaptionName` returns
-    /// `UNKNOWN_SPEAKER_LABEL` for a null id and for an id it cannot place, so the
-    /// file and the page it was exported from disagreed about the name on every one
-    /// of those rows.
+    fn txt_ownership_rows(output: &str) -> Vec<(String, String)> {
+        output
+            .trim_end()
+            .split("\n\n")
+            .map(|block| {
+                let mut lines = block.lines();
+                let speaker = lines
+                    .next()
+                    .expect("txt speaker heading")
+                    .strip_suffix(':')
+                    .expect("txt heading colon")
+                    .to_string();
+                (speaker, lines.collect::<Vec<_>>().join(" "))
+            })
+            .collect()
+    }
+
+    fn md_ownership_rows(output: &str) -> Vec<(String, String)> {
+        let mut rows = Vec::new();
+        let mut current: Option<(String, Vec<String>)> = None;
+        for line in output.lines().skip(1) {
+            if let Some(rest) = line.strip_prefix("**") {
+                if let Some((speaker, text)) = current.take() {
+                    rows.push((speaker, text.join(" ")));
+                }
+                let (speaker, _) = rest.split_once("**").expect("md speaker heading");
+                current = Some((speaker.to_string(), Vec::new()));
+            } else if !line.trim().is_empty() {
+                current
+                    .as_mut()
+                    .expect("md text follows a speaker heading")
+                    .1
+                    .push(line.trim().to_string());
+            }
+        }
+        if let Some((speaker, text)) = current {
+            rows.push((speaker, text.join(" ")));
+        }
+        rows
+    }
+
+    fn srt_ownership_rows(output: &str) -> Vec<(String, String)> {
+        output
+            .trim_end()
+            .split("\n\n")
+            .map(|cue| {
+                let line = cue.lines().nth(2).expect("srt labelled text");
+                let (speaker, text) = line.split_once(": ").expect("srt speaker separator");
+                (speaker.to_string(), text.to_string())
+            })
+            .collect()
+    }
+
+    fn json_ownership_rows(output: &str) -> Vec<(String, String)> {
+        let parsed: serde_json::Value = serde_json::from_str(output).expect("export json");
+        parsed["segments"]
+            .as_array()
+            .expect("json segments")
+            .iter()
+            .map(|segment| {
+                (
+                    segment["speaker"]
+                        .as_str()
+                        .expect("json speaker")
+                        .to_string(),
+                    segment["text"].as_str().expect("json text").to_string(),
+                )
+            })
+            .collect()
+    }
+
+    fn assert_all_formats_share_ownership(
+        case: &str,
+        segments: &[TranscriptSegmentRow],
+        expected: &[(&str, &str)],
+    ) {
+        let db = DbHandle::open_in_memory().unwrap();
+        let meeting_id = format!("m-export-vector-{case}");
+        db.insert_meeting(&meeting_id).unwrap();
+        let map = speakers();
+        let expected = expected
+            .iter()
+            .map(|(speaker, text)| ((*speaker).to_string(), (*text).to_string()))
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            txt_ownership_rows(&format_transcript_txt(segments, &map)),
+            expected,
+            "{case}: txt"
+        );
+        assert_eq!(
+            md_ownership_rows(&format_transcript_md(segments, &map, &db, &meeting_id)),
+            expected,
+            "{case}: md"
+        );
+        assert_eq!(
+            srt_ownership_rows(&format_transcript_srt(segments, &map)),
+            expected,
+            "{case}: srt"
+        );
+        assert_eq!(
+            json_ownership_rows(&format_transcript_json(segments, &map, &db, &meeting_id).unwrap()),
+            expected,
+            "{case}: json"
+        );
+    }
+
+    /// These are the same ownership shapes the screen consumes. One shared
+    /// vector is rendered through every exported format so a formatter cannot
+    /// quietly reintroduce its own boundary or neighbour rule.
+    #[test]
+    fn stored_membership_ownership_vectors_match_in_all_four_formats() {
+        let first = turn_key(1);
+        let second = turn_key(2);
+        let third = turn_key(3);
+
+        assert_all_formats_share_ownership(
+            "same-speaker-bridge",
+            &[
+                keyed_seg(0, 1_000, "first", Some("s1"), &first, None),
+                keyed_seg(1_000, 2_000, "second", Some("s1"), &first, None),
+            ],
+            &[("Alice", "first second")],
+        );
+
+        assert_all_formats_share_ownership(
+            "different-speaker-seam",
+            &[
+                keyed_seg(0, 1_000, "left", Some("s1"), &first, None),
+                keyed_seg(1_000, 2_000, "right", Some("s2"), &second, None),
+            ],
+            &[("Alice", "left"), ("Bob", "right")],
+        );
+
+        assert_all_formats_share_ownership(
+            "brief-third-person-interruption",
+            &[
+                keyed_seg(0, 2_000, "alice before", Some("s1"), &first, None),
+                keyed_seg(2_000, 2_400, "sorry", Some("s3"), &second, None),
+                keyed_seg(2_400, 4_000, "alice after", Some("s1"), &third, None),
+            ],
+            &[
+                ("Alice", "alice before"),
+                ("Cara", "sorry"),
+                ("Alice", "alice after"),
+            ],
+        );
+
+        assert_all_formats_share_ownership(
+            "unresolved-conflict",
+            &[
+                keyed_seg(0, 1_000, "alice before", Some("s1"), &first, None),
+                keyed_seg(1_000, 1_300, "yes", None, &second, None),
+                keyed_seg(1_300, 2_000, "alice after", Some("s1"), &third, None),
+            ],
+            &[
+                ("Alice", "alice before"),
+                ("Unknown speaker", "yes"),
+                ("Alice", "alice after"),
+            ],
+        );
+
+        assert_all_formats_share_ownership(
+            "late-owner-repair",
+            &[
+                keyed_seg(0, 1_000, "initial", Some("s1"), &first, Some(10)),
+                keyed_seg(1_000, 2_000, "repaired", Some("s2"), &first, Some(20)),
+            ],
+            &[("Bob", "initial repaired")],
+        );
+    }
+
+    #[test]
+    fn adjacent_same_speaker_keys_share_paragraph_but_timed_formats_keep_turns() {
+        let segments = [
+            keyed_seg(0, 1_000, "first paragraph", Some("s1"), &turn_key(1), None),
+            keyed_seg(1_000, 2_000, "still alice", Some("s1"), &turn_key(2), None),
+        ];
+        let db = DbHandle::open_in_memory().unwrap();
+        let meeting_id = "m-export-repeated-owner";
+        db.insert_meeting(meeting_id).unwrap();
+        let map = speakers();
+
+        let readable_block = vec![(
+            "Alice".to_string(),
+            "first paragraph still alice".to_string(),
+        )];
+        assert_eq!(
+            txt_ownership_rows(&format_transcript_txt(&segments, &map)),
+            readable_block
+        );
+        assert_eq!(
+            md_ownership_rows(&format_transcript_md(&segments, &map, &db, meeting_id)),
+            readable_block
+        );
+
+        let timed_turns = vec![
+            ("Alice".to_string(), "first paragraph".to_string()),
+            ("Alice".to_string(), "still alice".to_string()),
+        ];
+        assert_eq!(
+            srt_ownership_rows(&format_transcript_srt(&segments, &map)),
+            timed_turns
+        );
+        assert_eq!(
+            json_ownership_rows(&format_transcript_json(&segments, &map, &db, meeting_id).unwrap()),
+            timed_turns
+        );
+    }
+
+    #[test]
+    fn same_display_name_does_not_collapse_different_stored_owners() {
+        let segments = [
+            keyed_seg(0, 1_000, "first alex", Some("s1"), &turn_key(1), None),
+            keyed_seg(1_000, 2_500, "second alex", Some("s2"), &turn_key(2), None),
+        ];
+        let map = ExportSpeakerMap::from_labels(HashMap::from([
+            ("s1".to_string(), "Alex".to_string()),
+            ("s2".to_string(), "Alex".to_string()),
+        ]));
+        let db = DbHandle::open_in_memory().unwrap();
+        let meeting_id = "m-export-same-name-different-owner";
+        db.insert_meeting(meeting_id).unwrap();
+        let expected = vec![
+            ("Alex".to_string(), "first alex".to_string()),
+            ("Alex".to_string(), "second alex".to_string()),
+        ];
+
+        assert_eq!(
+            txt_ownership_rows(&format_transcript_txt(&segments, &map)),
+            expected
+        );
+        assert_eq!(
+            md_ownership_rows(&format_transcript_md(&segments, &map, &db, meeting_id)),
+            expected
+        );
+        let srt = format_transcript_srt(&segments, &map);
+        assert_eq!(srt_ownership_rows(&srt), expected);
+        assert!(srt.contains("00:00:00,000 --> 00:00:01,000"));
+        assert!(srt.contains("00:00:01,000 --> 00:00:02,500"));
+        let json = format_transcript_json(&segments, &map, &db, meeting_id).unwrap();
+        assert_eq!(json_ownership_rows(&json), expected);
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let ranges = parsed["segments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|segment| {
+                (
+                    segment["start_ms"].as_i64().unwrap(),
+                    segment["end_ms"].as_i64().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ranges, vec![(0, 1_000), (1_000, 2_500)]);
+    }
+
+    #[test]
+    fn distinct_unknown_owners_and_null_turns_each_reopen_unknown_paragraphs() {
+        let map = speakers();
+        for (case, segments) in [
+            (
+                "different-hidden-owner-ids",
+                [
+                    keyed_seg(0, 1_000, "hidden one", Some("hidden-1"), &turn_key(1), None),
+                    keyed_seg(
+                        1_000,
+                        2_000,
+                        "hidden two",
+                        Some("hidden-2"),
+                        &turn_key(2),
+                        None,
+                    ),
+                ],
+            ),
+            (
+                "distinct-null-owners",
+                [
+                    keyed_seg(0, 1_000, "unknown one", None, &turn_key(1), None),
+                    keyed_seg(1_000, 2_000, "unknown two", None, &turn_key(2), None),
+                ],
+            ),
+        ] {
+            let db = DbHandle::open_in_memory().unwrap();
+            let meeting_id = format!("m-export-{case}");
+            db.insert_meeting(&meeting_id).unwrap();
+            let expected = segments
+                .iter()
+                .map(|segment| ("Unknown speaker".to_string(), segment.text.clone()))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                txt_ownership_rows(&format_transcript_txt(&segments, &map)),
+                expected,
+                "{case}: txt"
+            );
+            assert_eq!(
+                md_ownership_rows(&format_transcript_md(&segments, &map, &db, &meeting_id)),
+                expected,
+                "{case}: md"
+            );
+            assert_eq!(
+                srt_ownership_rows(&format_transcript_srt(&segments, &map)),
+                expected,
+                "{case}: srt"
+            );
+            assert_eq!(
+                json_ownership_rows(
+                    &format_transcript_json(&segments, &map, &db, &meeting_id).unwrap()
+                ),
+                expected,
+                "{case}: json"
+            );
+        }
+    }
+
+    #[test]
+    fn keyed_conflict_cannot_be_mutated_back_to_the_legacy_neighbour_heuristic() {
+        let segments = [
+            keyed_seg(0, 1_000, "alice before", Some("s1"), &turn_key(1), None),
+            keyed_seg(1_000, 1_300, "yes", None, &turn_key(2), None),
+            keyed_seg(1_300, 2_000, "alice after", Some("s1"), &turn_key(3), None),
+        ];
+        let keyed = export_turns(&segments);
+        assert_eq!(keyed.len(), 3);
+        assert_eq!(keyed[1].speaker_id, None);
+
+        // The retired production rule absorbs this one-word third turn into
+        // Alice. Feeding keyed rows through it is the mutation this test guards.
+        assert_eq!(
+            resolve_legacy_turn_identities(&segments),
+            vec![Some("s1".into()), Some("s1".into()), Some("s1".into())]
+        );
+    }
+
+    #[test]
+    fn malformed_turn_key_is_not_grouping_authority() {
+        let segments = [
+            keyed_seg(0, 1_000, "alice", Some("s1"), &turn_key(1), None),
+            keyed_seg(1_000, 2_000, "unresolved", None, "turn-NOT-VALID", None),
+            keyed_seg(2_000, 3_000, "alice again", Some("s1"), &turn_key(2), None),
+        ];
+        let turns = export_turns(&segments);
+        assert_eq!(turns.len(), 3);
+        assert_eq!(turns[1].turn_key, None);
+        assert_eq!(turns[1].speaker_id, None);
+    }
+
+    /// Missing and safely-hidden owners use the screen's neutral label, never a
+    /// raw provider/acoustic token or a participant-like placeholder.
     #[test]
     fn unknown_or_missing_speaker_falls_back_to_the_screens_label() {
         assert_eq!(speaker_label(&None, &speakers()), "Unknown speaker");
@@ -955,33 +1496,8 @@ mod tests {
         assert_eq!(speaker_label(&Some("s1".to_string()), &speakers()), "Alice");
     }
 
-    /// The export's generic label against the screen's, read off the screen's own
-    /// source rather than copied into an expectation here.
-    ///
-    /// A comment is what this repository tried first, and it failed in both
-    /// directions: `transcript.ts` shipped a sentence asserting that this file
-    /// read the raw speaker field when it demonstrably read the resolved
-    /// identity, while this file shipped a different label from the screen for
-    /// seven rows of every measured capture and no test could see it. Reading the
-    /// declaration makes the drift a red test in the suite that is cheapest to
-    /// run, on the side that is a mirror.
-    ///
-    /// **What it pins is the collapse, not one string.** `speakerDisplay.ts`
-    /// names three reasons a row shows no person — `unattributed` (no id at all),
-    /// `unpromoted` (a cluster the promotion gate has not cleared) and
-    /// `unnumbered` (a cluster with no `Speaker N` slot) — and gives all three the
-    /// same words today. This export reaches all three: a resolved-`None`
-    /// identity is `unattributed`, and `build_speaker_map` omits provisional
-    /// clusters and speakers with no segment, which are the other two. It answers
-    /// them with one constant, which is only correct while that table holds one
-    /// string. So the assertion is over every entry: the moment the owner gives
-    /// one gap different words on screen, this goes red and the next owner decides
-    /// what the saved file should say — instead of the file quietly keeping the
-    /// old answer for two of the three.
-    ///
-    /// If `speakerDisplay.ts` moves or the table is renamed, this fails rather
-    /// than silently stopping guarding. That is the intended failure: re-point it,
-    /// do not delete it.
+    /// Read the label vocabulary from the screen source so the Rust mirror goes
+    /// red when any identity-gap copy changes.
     #[test]
     fn the_generic_label_is_the_one_the_screen_shows() {
         let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1006,17 +1522,7 @@ mod tests {
         }
     }
 
-    /// Every format answers "who spoke here?" with the same name.
-    ///
-    /// `.srt` and `.json` read `seg.speaker_id` and skipped
-    /// `resolve_turn_identities` entirely, so a hole was a person in `.txt` and
-    /// nobody in `.srt`. Measured on the committed captures before that changed:
-    /// 23 / 5 / 12 cues carried the generic label, 40 in all, and every one of
-    /// them sits where the `.txt` of the same meeting — and the screen — names a
-    /// person.
-    ///
-    /// The `.json` case is {@link json_export_reads_the_resolved_identity_too},
-    /// which needs a database.
+    /// The keyless compatibility projection is also shared by every format.
     #[test]
     fn every_format_names_a_hole_the_same_way() {
         let map = speakers();
@@ -1041,42 +1547,9 @@ mod tests {
         assert_eq!(
             cues,
             vec![
-                "Alice: alice speaking",
-                "Alice: um",
-                "Alice: and another thing",
-                "Alice: yeah",
+                "Alice: alice speaking um and another thing yeah",
                 "Bob: bob speaking",
             ]
-        );
-    }
-
-    /// The word threshold the seam rule turns on, read off the screen's own source.
-    ///
-    /// Same reason as {@link the_generic_label_is_the_one_the_screen_shows}, and it
-    /// is the guard this file most needed: while this unit was working, the screen's
-    /// rule changed from "a seam hole belongs to nobody" to "a seam hole belongs to
-    /// the side its word count supports", and nothing in the repository would have
-    /// told the next reader that the saved transcript was still answering the old
-    /// way. Measured before the mirror was updated: the export opened 4 / 1 / 2
-    /// blocks under a heading the screen no longer shows at all.
-    ///
-    /// This cannot catch a change to the *shape* of the rule — only to its number.
-    /// A reader changing `resolveTurnIdentities` still has to come here. That is
-    /// what the mirror note on {@link resolve_turn_identities} is for.
-    #[test]
-    fn the_seam_word_threshold_is_the_screens() {
-        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../src/lib/transcriptTurns.ts")
-            .canonicalize()
-            .expect("transcriptTurns.ts holds the screen's seam rule");
-        let text = std::fs::read_to_string(&source).expect("read transcriptTurns.ts");
-        assert!(
-            text.contains(&format!(
-                "export const SEAM_FRAGMENT_MAX_WORDS = {SEAM_FRAGMENT_MAX_WORDS};"
-            )),
-            "the screen's seam word threshold is no longer {SEAM_FRAGMENT_MAX_WORDS}, \
-             so the saved transcript splits turns where the screen does not — {}",
-            source.display()
         );
     }
 
