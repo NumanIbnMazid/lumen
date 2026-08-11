@@ -224,30 +224,58 @@ export function speakerListsEqual(a: Speaker[], b: Speaker[]): boolean {
   return true;
 }
 
+const EMPTY_SPEAKERS: Speaker[] = [];
+const SPEAKER_LISTENER_MAX_ATTEMPTS = 3;
+const SPEAKER_LISTENER_RETRY_MS = 25;
+
 export function useSpeakers(meetingId: string | null) {
-  const [rawSpeakers, setRawSpeakers] = useState<Speaker[]>([]);
+  const [speakerSnapshot, setSpeakerSnapshot] = useState<{
+    meetingId: string | null;
+    rows: Speaker[];
+  }>({ meetingId: null, rows: EMPTY_SPEAKERS });
 
   useEffect(() => {
     if (!meetingId) {
-      setRawSpeakers([]);
+      setSpeakerSnapshot((previous) =>
+        previous.meetingId === null && previous.rows.length === 0
+          ? previous
+          : { meetingId: null, rows: EMPTY_SPEAKERS }
+      );
       return;
     }
     let cancelled = false;
-    let unlisten: (() => void) | null = null;
+    const unlistens: Array<() => void> = [];
+    let observedRevision = 0;
+    let requestRevision = 0;
+    let listenersReady = false;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let resolveRetryWait: (() => void) | null = null;
 
     const load = () => {
+      const request = ++requestRevision;
+      const observedAtStart = observedRevision;
       invoke<Speaker[]>('speakers_list', { meeting_id: meetingId, meetingId })
         .then((rows) => {
           if (cancelled) return;
-          setRawSpeakers((prev) => (speakerListsEqual(prev, rows) ? prev : rows));
+          // A speaker event after this request began proves its response may
+          // predate a newer canonical profile link. Likewise, an older request
+          // resolving after a newer one must never put provisional ownership
+          // back on screen.
+          if (observedAtStart !== observedRevision || request !== requestRevision) return;
+          setSpeakerSnapshot((previous) =>
+            previous.meetingId === meetingId && speakerListsEqual(previous.rows, rows)
+              ? previous
+              : { meetingId, rows }
+          );
         })
         .catch(() => {});
     };
 
-    load();
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
-    listen<string>('speaker-updated', ({ payload }) => {
+    const scheduleLoad = (payload: string) => {
       if (cancelled || payload !== meetingId) return;
+      observedRevision += 1;
+      if (!listenersReady) return;
       if (debounceTimer) clearTimeout(debounceTimer);
       // Coalesce bursty speaker events during live diarization (S2, S3, … land
       // within milliseconds) into one `speakers_list` round-trip. Keep this
@@ -256,18 +284,69 @@ export function useSpeakers(meetingId: string | null) {
         debounceTimer = null;
         if (!cancelled) load();
       }, 80);
-    }).then((fn) => {
-      if (cancelled) fn();
-      else unlisten = fn;
-    });
+    };
+
+    const registerAttempt = async (): Promise<boolean> => {
+      const results = await Promise.allSettled(
+        (['speaker-updated', 'speaker-heal'] as const).map((event) =>
+          listen<string>(event, ({ payload }) => scheduleLoad(payload))
+        )
+      );
+      const successful = results.flatMap((result) =>
+        result.status === 'fulfilled' ? [result.value] : []
+      );
+      if (cancelled || results.some((result) => result.status === 'rejected')) {
+        for (const unlisten of successful) unlisten();
+        return false;
+      }
+      unlistens.push(...successful);
+      return true;
+    };
+
+    const waitForRetry = (): Promise<void> =>
+      new Promise((resolve) => {
+        if (cancelled) {
+          resolve();
+          return;
+        }
+        resolveRetryWait = resolve;
+        retryTimer = setTimeout(() => {
+          retryTimer = null;
+          resolveRetryWait = null;
+          resolve();
+        }, SPEAKER_LISTENER_RETRY_MS);
+      });
+
+    // Establish both event channels before taking the initial snapshot. An
+    // update emitted in the opposite order used to fall into the gap between
+    // `speakers_list` and `listen`, leaving the old profile link until another
+    // unrelated speaker event happened.
+    void (async () => {
+      for (let attempt = 0; attempt < SPEAKER_LISTENER_MAX_ATTEMPTS; attempt += 1) {
+        const registered = await registerAttempt();
+        if (cancelled) return;
+        if (registered) {
+          listenersReady = true;
+          load();
+          return;
+        }
+        if (attempt + 1 < SPEAKER_LISTENER_MAX_ATTEMPTS) await waitForRetry();
+      }
+    })();
 
     return () => {
       cancelled = true;
       if (debounceTimer) clearTimeout(debounceTimer);
-      unlisten?.();
-      unlisten = null;
+      if (retryTimer) clearTimeout(retryTimer);
+      retryTimer = null;
+      resolveRetryWait?.();
+      resolveRetryWait = null;
+      for (const unlisten of unlistens) unlisten();
+      unlistens.length = 0;
     };
   }, [meetingId]);
 
-  return useMemo(() => projectSpeakersForDisplay(rawSpeakers), [rawSpeakers]);
+  const currentRows =
+    speakerSnapshot.meetingId === meetingId ? speakerSnapshot.rows : EMPTY_SPEAKERS;
+  return useMemo(() => projectSpeakersForDisplay(currentRows), [currentRows]);
 }
