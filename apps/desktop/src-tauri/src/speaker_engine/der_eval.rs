@@ -2393,6 +2393,335 @@ fn headless_session_speaker_correctness() {
     println!("PASS: A stays one identity across turns; B is a distinct speaker.\n");
 }
 
+/// Shared audio layout for the LUM-0192-class short-turn scenario below: a
+/// long turn (A), a brief sub-1.2s interjection by a THIRD voice (C — the case
+/// the padded-turn fix targets), then a second long turn (B). Three DIFFERENT
+/// LibriSpeech `test-clean` readers, chosen so distinctness needs no acoustic
+/// assertion of its own (they are independently labelled by the corpus,
+/// unlike jfk.wav vs a `.qa-fixtures` clip). Committed under
+/// `fixtures/audio/librispeech/` — the same 20-reader set
+/// `scripts/speaker-harness.sh nspk` already drives — so this needs no vendor
+/// key, no network, and no `.qa-fixtures` decrypt.
+struct ShortTurnScenario {
+    pcm16: Vec<i16>,
+    a_end_ms: i64,
+    c_end_ms: i64,
+    b_end_ms: i64,
+}
+
+fn build_short_turn_scenario() -> ShortTurnScenario {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let a = load_16k(&root.join("fixtures/audio/librispeech/121.wav")).expect("reader 121 = A");
+    let c = load_16k(&root.join("fixtures/audio/librispeech/237.wav"))
+        .expect("reader 237 = C (the brief interjection)");
+    let b = load_16k(&root.join("fixtures/audio/librispeech/260.wav")).expect("reader 260 = B");
+    let to_i16 = |s: f32| (s.clamp(-1.0, 1.0) * 32_767.0) as i16;
+
+    const A_SECS: f32 = 4.0;
+    // Below segmentation.rs's private MIN_TURN_SAMPLES (1.2 s @ 16 kHz) — the
+    // segmenter must pad this run to embed it at all, which is the exact arm
+    // the free DER benchmarks never reach (checkpoint 2026-08-12 06:00 "THE
+    // FINDING THAT MATTERS MORE THAN THE UNIT"). Also above MIN_TURN_SAMPLES/3
+    // (0.4 s), below which `push_turn` drops a run outright instead of padding
+    // it.
+    const C_SECS: f32 = 0.8;
+    const B_SECS: f32 = 4.0;
+
+    let a_len = ((A_SECS * 16_000.0) as usize).min(a.len());
+    let c_len = ((C_SECS * 16_000.0) as usize).min(c.len());
+    let b_len = ((B_SECS * 16_000.0) as usize).min(b.len());
+
+    let mut pcm16: Vec<i16> = a[..a_len].iter().copied().map(to_i16).collect();
+    pcm16.extend(c[..c_len].iter().copied().map(to_i16));
+    pcm16.extend(b[..b_len].iter().copied().map(to_i16));
+
+    let ms = |samples: usize| (samples as i64) * 1000 / 16_000;
+    let a_end_ms = ms(a_len);
+    let c_end_ms = a_end_ms + ms(c_len);
+    let b_end_ms = c_end_ms + ms(b_len);
+    ShortTurnScenario {
+        pcm16,
+        a_end_ms,
+        c_end_ms,
+        b_end_ms,
+    }
+}
+
+/// Capability guard for `headless_short_turn_speaker_gets_own_identity` below.
+/// It has to be its own test, not a check embedded in that one: a scenario
+/// whose audio never reaches the padded arm and a scenario where the defect is
+/// actually fixed both make the assertion below read the same from outside —
+/// green either way, for opposite reasons. This repository has already
+/// reasoned about exactly that distinction and gotten it wrong once — see
+/// `apps/desktop/src/lib/meetingCaptionQuality.test.ts`'s history with
+/// `it.fails` and its own "has a capture that can express an unpromoted
+/// speaker" guard — before landing on: a plain assertion for the behaviour,
+/// plus an independent, separately-failing proof that the scenario can even
+/// show it.
+///
+/// Proves reach directly at the segmentation layer: builds the EXACT acoustic
+/// window the local-first worker would carve out for the context ending at
+/// C's final (mirrors `embedding_worker::local_context_start_ms`), runs the
+/// real production segmenter over it, and asserts it actually finds a padded
+/// sub-turn. `turn.is_padded() == true` is precisely the condition the worker
+/// branches on to call `attribute_turn_to_known_voice` instead of
+/// `assign_turn_acoustically` (`embedding_worker.rs`, the `if
+/// turn.is_padded()` arm) — so this is proof the scenario reaches that arm,
+/// not an inference about it.
+///   cargo test -p lumen --bin lumen speaker_engine::der_eval::headless_short_turn_scenario_reaches_the_padded_arm -- --ignored --nocapture
+#[test]
+#[ignore = "headless short-turn scenario — needs the on-disk ONNX segmentation model; run with --ignored"]
+fn headless_short_turn_scenario_reaches_the_padded_arm() {
+    use crate::speaker_engine::turn_audio::TurnAudioTap;
+    use std::collections::HashSet;
+
+    let seg_model = segmentation::segmentation_model_path().expect("no home dir for model path");
+    assert!(
+        seg_model.is_file(),
+        "segmentation model missing at {} — run the desktop app once so it downloads, then retry",
+        seg_model.display()
+    );
+    let segmenter = PyannoteSegmenter::load(&seg_model).expect("load segmentation model");
+
+    let scenario = build_short_turn_scenario();
+    let tap = TurnAudioTap::new(16_000, 120);
+    tap.push(&scenario.pcm16);
+
+    // Mirror `embedding_worker::local_context_start_ms`: the local-first
+    // worker's context for a final ending at `end_ms` spans back
+    // `DEFAULT_LOCAL_CONTEXT_ADVANCE_MS` from it.
+    let cadence_ms = crate::live_transcript_buffer::DEFAULT_LOCAL_CONTEXT_ADVANCE_MS;
+    let ctx_end_ms = scenario.c_end_ms;
+    let ctx_start_ms = (ctx_end_ms - cadence_ms).max(0);
+    let window_pcm = tap
+        .extract_range_ms(ctx_start_ms, ctx_end_ms)
+        .expect("tap holds the local-context window");
+    let window_16k = resample_to_16k(&window_pcm, tap.sample_rate());
+
+    let turns = segmenter
+        .speaker_turn_spans_with_origin(&window_16k)
+        .expect("segmentation inference");
+    println!("\n### does the short-turn scenario reach the padded arm? ###");
+    println!(
+        "worker context window {ctx_start_ms}..{ctx_end_ms}ms ({} samples) → {} sub-turn(s)",
+        window_16k.len(),
+        turns.len()
+    );
+    for segmented in &turns {
+        println!(
+            "  local_speaker={:03b} start={}ms end={}ms padded={} (embed {}ms..{}ms)",
+            segmented.origin.local_speaker,
+            (segmented.turn.start as i64) * 1000 / 16_000,
+            (segmented.turn.end as i64) * 1000 / 16_000,
+            segmented.turn.is_padded(),
+            (segmented.turn.embed_start as i64) * 1000 / 16_000,
+            (segmented.turn.embed_end as i64) * 1000 / 16_000,
+        );
+    }
+
+    let distinct_local_speakers: HashSet<u8> = turns
+        .iter()
+        .map(|segmented| segmented.origin.local_speaker)
+        .collect();
+    assert!(
+        distinct_local_speakers.len() >= 2,
+        "capability guard FAILED: the segmenter found only {} local speaker(s) in this window — \
+         it never separated the brief interjection from its neighbour, so this scenario cannot \
+         express the defect and `headless_short_turn_speaker_gets_own_identity` would be \
+         measuring nothing",
+        distinct_local_speakers.len()
+    );
+    let padded_count = turns
+        .iter()
+        .filter(|segmented| segmented.turn.is_padded())
+        .count();
+    assert!(
+        padded_count >= 1,
+        "capability guard FAILED: no sub-turn in this window needed padding — the interjection \
+         was either dropped outright or long enough to embed unpadded, so this scenario never \
+         reaches `attribute_turn_to_known_voice` and cannot express the defect"
+    );
+    println!(
+        "PASS (capability guard): {} local speaker(s), {} padded sub-turn(s) — this scenario \
+         reaches the worker's padded arm, which none of the four free DER benchmarks do.\n",
+        distinct_local_speakers.len(),
+        padded_count
+    );
+}
+
+/// LUM-0192-class short-turn scenario, sibling to `headless_session_speaker_
+/// correctness` above: a brief (sub-1.2 s) interjection by a THIRD voice
+/// between two longer turns by other speakers, driven through the REAL
+/// local-first buffer + embedding worker — not `threshold_eval`'s direct
+/// `assign_turn_acoustically` sweep, which is the non-padded arm every free
+/// DER benchmark (`der-shortturn-benchmark.sh`, `der-real-benchmark.sh`,
+/// `der-meeting-turn-benchmark.sh`, `speaker-harness.sh`) actually runs and so
+/// cannot see this defect (2026-08-12 06:00 checkpoint finding "THE FINDING
+/// THAT MATTERS MORE THAN THE UNIT").
+///
+/// `headless_short_turn_scenario_reaches_the_padded_arm` (above) proves this
+/// scenario's audio genuinely produces a padded sub-floor turn in the exact
+/// window the worker processes; this test reports what production THEN does
+/// with it.
+///
+/// THIS IS THE BEFORE-NUMBER FOR THE U1 → U2 → U3 FIX CHAIN, NOT A PASSING
+/// CHECK: a padded turn may recognise an EXISTING voice
+/// (`attribute_turn_to_known_voice`) but can never originate a new one
+/// (`assign_turn_acoustically` only runs for an UNPADDED turn) — so under
+/// today's code a speaker whose only turn is brief can never be named. The
+/// closing assertion states the REQUIRED end state and is expected to fail red
+/// until U2 half 2 / U3 land. That is deliberate: do not edit the assertion,
+/// the fixture, or this scenario to make it pass — fix the pipeline instead.
+///   cargo test -p lumen --bin lumen speaker_engine::der_eval::headless_short_turn_speaker_gets_own_identity -- --ignored --nocapture
+#[test]
+#[ignore = "headless short-turn scenario — needs the on-disk ONNX models; run with --ignored"]
+fn headless_short_turn_speaker_gets_own_identity() {
+    use crate::live_transcript_buffer::LiveTranscriptBuffer;
+    use crate::speaker_engine::embedding_worker::spawn_embedding_worker;
+    use crate::speaker_engine::turn_audio::TurnAudioTap;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let seg_model = segmentation::segmentation_model_path().expect("no home dir for model path");
+    assert!(
+        seg_model.is_file(),
+        "segmentation model missing at {} — run the desktop app once so it downloads, then retry",
+        seg_model.display()
+    );
+    let emb_model = embedder::embedding_model_path().expect("no home dir for model path");
+    assert!(
+        emb_model.is_file(),
+        "embedding model missing at {} — run the desktop app once so it downloads, then retry",
+        emb_model.display()
+    );
+
+    let scenario = build_short_turn_scenario();
+
+    let buffer = Arc::new(LiveTranscriptBuffer::with_settings(
+        "harness".into(),
+        gates::MIN_ACOUSTIC_COSINE_FOR_MATCH,
+        crate::live_transcript_buffer::DEFAULT_LOCAL_CONTEXT_ADVANCE_MS,
+    ));
+    // Local-first (LUM-0073a2) is what reaches the padded arm at all: in
+    // vendor-authority mode a sub-1.2s final never even gets a job
+    // (`final_acoustic_wakeup` gates on `MIN_EMBED_TURN_MS`), and every job
+    // that DOES run there carries the vendor's own label, which skips the
+    // padding branch entirely (`if job.label.is_empty()`). This is production
+    // local speaker id's own mode, not a mode picked to make the test reach
+    // further than the app does.
+    buffer.set_local_first(true);
+    let tap = Arc::new(TurnAudioTap::new(16_000, 120));
+    let sender = spawn_embedding_worker(Arc::downgrade(&buffer), Arc::clone(&tap));
+    buffer.attach_embedding_pipeline(sender);
+    tap.push(&scenario.pcm16);
+
+    // Finals are PACED (each drained before the next), matching `headless_
+    // session_speaker_correctness`: a real session's finals arrive seconds
+    // apart, and the embedding skip-to-live (LUM-0090) drops stale turns when
+    // several are queued at once.
+    let feed = |s: i64, e: i64, txt: &str, lbl: &str| {
+        buffer.push_final_segment(s, e, txt.into(), Some("en".into()), None, Some(lbl));
+        let n = buffer.acoustic_diagnostics().turns_embedded;
+        let start = Instant::now();
+        while buffer.acoustic_diagnostics().turns_embedded <= n
+            && start.elapsed() < Duration::from_secs(10)
+        {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+    // ONE final for A-then-C, not two. `LiveTranscriptBuffer::claim_local_
+    // context_end` throttles local-first contexts to at least
+    // `local_context_advance_ms` apart (measured live), so a SEPARATE final
+    // ending at `c_end_ms` only ~0.8s after `a_end_ms` would never be admitted
+    // at all — its context would silently never run, which is a different,
+    // uninteresting failure (no context ever inspects C's audio) rather than
+    // the one this scenario exists to show (a context inspects it, pads it,
+    // and still cannot name it). A vendor final legitimately CAN span several
+    // seconds including a brief interjection before it commits — that is
+    // exactly this final. Its own end (`c_end_ms`) is the FIRST context claim
+    // this session makes, so it always succeeds, with a window reaching back
+    // `DEFAULT_LOCAL_CONTEXT_ADVANCE_MS` — precisely the window
+    // `headless_short_turn_scenario_reaches_the_padded_arm` already proved
+    // contains A's tail (unpadded) and C (padded).
+    feed(
+        0,
+        scenario.c_end_ms,
+        "a speaks then c interjects briefly",
+        "S1",
+    );
+    // `segmenter_loaded` is set on the worker thread during its one-time model
+    // load, before it processes any job — checked here (after the first job
+    // has already landed, not right after spawning) so this cannot race the
+    // worker's startup. A segmenter that failed to load falls back to
+    // whole-turn embedding, which would still increment `turns_embedded`
+    // while silently skipping the split/pad logic this scenario exercises.
+    assert!(
+        buffer.acoustic_diagnostics().segmenter_loaded,
+        "pyannote segmentation model failed to load — production falls back to whole-turn \
+         embedding, so this scenario cannot separate the interjection from its neighbour and \
+         would silently measure nothing"
+    );
+    // B's final ends exactly `DEFAULT_LOCAL_CONTEXT_ADVANCE_MS` after the
+    // first claim, so its own context (a clean, single-speaker window) is
+    // admitted too.
+    feed(
+        scenario.c_end_ms,
+        scenario.b_end_ms,
+        "b speaks at length",
+        "S2",
+    );
+    std::thread::sleep(Duration::from_millis(300));
+
+    let diag = buffer.acoustic_diagnostics();
+    let segs = buffer.snapshot_segments();
+    let speakers = buffer.snapshot_speakers();
+    println!("\n### short-turn session (LUM-0192-class) ###");
+    println!(
+        "turns embedded: {} · extract misses: {}",
+        diag.turns_embedded, diag.extract_misses
+    );
+    for s in &segs {
+        println!("  seg '{}' → speaker {:?}", s.text, s.speaker_id);
+    }
+    println!("distinct speakers (engine-wide): {}", speakers.len());
+
+    // The two pushed rows each straddle a speaker change, so their OWN
+    // `speaker_id` (majority/newest-overlap owner of the whole row) cannot
+    // answer "what happened to C specifically". `local_speaker_at` is the
+    // lower-level query `push_final_segment` itself uses for row attribution
+    // — the local speaker timeline's own answer for an exact span — so it can
+    // be asked about C's narrow slice on its own. Recorded spans carry only a
+    // turn's OWNED interval (never the padded embedding window, LUM-0192), so
+    // a hit here means a real decision was recorded for that speaker, not an
+    // artifact of A's or B's neighbouring span reaching in.
+    let a_id = buffer.local_speaker_at(0, scenario.a_end_ms);
+    let c_id = buffer.local_speaker_at(scenario.a_end_ms, scenario.c_end_ms);
+    let b_id = buffer.local_speaker_at(scenario.c_end_ms, scenario.b_end_ms);
+    println!(
+        "BEFORE-FIX number for the U1→U2→U3 chain: A={a_id:?}  C(brief)={c_id:?}  B={b_id:?} \
+         (C=None means never named; C==A or C==B means misattributed to a neighbour)"
+    );
+
+    assert!(a_id.is_some(), "the long-turn speaker A must be attributed");
+    assert!(b_id.is_some(), "the long-turn speaker B must be attributed");
+    assert_ne!(
+        a_id, b_id,
+        "A and B are different voices and must not collapse into one"
+    );
+
+    assert!(
+        c_id.is_some() && c_id != a_id && c_id != b_id,
+        "a speaker whose only turn is a brief (sub-1.2s) interjection must still receive their \
+         OWN identity, distinct from both neighbours — got {c_id:?} (A={a_id:?}, B={b_id:?}). \
+         This is the RED-BEFORE for the U1 (segmenter cannot-link) → U2 (worker wiring) → U3 \
+         (buffer forwarding + unresolved span) fix chain; it is expected to fail until that \
+         chain lands. Do not edit this assertion or the fixture to make it pass."
+    );
+    println!(
+        "PASS: the brief interjection received its own identity, distinct from both neighbours.\n"
+    );
+}
+
 /// Drive the real live pipeline headlessly: push `pcm16` into a `TurnAudioTap`,
 /// spawn the real embedding worker, and feed `finals` (start_ms, end_ms, text,
 /// vendor_label) PACED (each turn drained before the next, so the skip-to-live
