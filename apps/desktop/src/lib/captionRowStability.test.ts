@@ -25,6 +25,7 @@ import {
   MEETING_FIXTURE_ID,
   MEETING_FIXTURE_PCM_SHA256,
   type MeetingEvidenceManifest,
+  type SonioxBoundaryPipelineSnapshot,
   artifactEvidence,
   capturedRowToTranscriptSegment,
   evidenceCapability,
@@ -496,6 +497,276 @@ function syntheticFreshCapture() {
     },
   };
 }
+
+function syntheticBoundaryPipelineV2Capture() {
+  const fixture = syntheticFreshCapture();
+  const manifest = fixture.manifest as unknown as Record<string, unknown>;
+  manifest.schema_version = 2;
+  manifest.boundary_pipeline = {
+    candidate_recorded: 2,
+    candidate_confirmed: 1,
+    candidate_expired: 1,
+    admission_rejected_rate: 1,
+    admitted: 1,
+    admitted_deferred: 0,
+    deferred_expired: 0,
+    queue_offered: 1,
+    queue_accepted: 1,
+    queue_dropped: 0,
+    jobs_consumed_current: 1,
+    jobs_consumed_stale: 0,
+    inference_entered: 1,
+    inference_with_embeddings: 1,
+    inference_empty: 0,
+    inference_error: 0,
+    plans_offered: 1,
+    plans_accepted: 1,
+    plans_rejected: 0,
+    plans_completed: 1,
+    plans_failed: 0,
+    commits_attempted: 1,
+    commits_succeeded: 1,
+    commit_stale_retries: 0,
+    commits_rejected: 0,
+    committed_row_swaps: 1,
+  };
+  (manifest.capabilities as Record<string, unknown>).boundary_pipeline_observability = {
+    measurable: true,
+    reason: 'synthetic fixed counters are terminally accounted',
+  };
+  return fixture;
+}
+
+it('boundary pipeline schema v2 accepts one exact terminal Soniox counter object', () => {
+  const fixture = syntheticBoundaryPipelineV2Capture();
+  expect(verifyMeetingEvidenceCaptureData('soniox', fixture.manifest, fixture.bytes).status).toBe(
+    'verified'
+  );
+});
+
+it('boundary pipeline review rejects an outstanding candidate as terminal', () => {
+  const fixture = syntheticBoundaryPipelineV2Capture();
+  const manifest = fixture.manifest as unknown as MeetingEvidenceManifest;
+  (manifest.boundary_pipeline as SonioxBoundaryPipelineSnapshot).candidate_recorded = 3;
+
+  expect(verifyMeetingEvidenceCaptureData('soniox', manifest, fixture.bytes).status).toBe(
+    'unmeasured'
+  );
+});
+
+it('boundary pipeline review rejects an outstanding deferred admission as terminal', () => {
+  const fixture = syntheticBoundaryPipelineV2Capture();
+  const manifest = fixture.manifest as unknown as MeetingEvidenceManifest;
+  Object.assign(manifest.boundary_pipeline as SonioxBoundaryPipelineSnapshot, {
+    admitted_deferred: 1,
+    queue_offered: 0,
+    queue_accepted: 0,
+    jobs_consumed_current: 0,
+    inference_entered: 0,
+    inference_with_embeddings: 0,
+    plans_offered: 0,
+    plans_accepted: 0,
+    plans_completed: 0,
+    commits_attempted: 0,
+    commits_succeeded: 0,
+    committed_row_swaps: 0,
+  });
+
+  expect(verifyMeetingEvidenceCaptureData('soniox', manifest, fixture.bytes).status).toBe(
+    'unmeasured'
+  );
+});
+
+it('boundary pipeline review accepts one inference with one stale retry', () => {
+  const fixture = syntheticBoundaryPipelineV2Capture();
+  const manifest = fixture.manifest as unknown as MeetingEvidenceManifest;
+  Object.assign(manifest.boundary_pipeline as SonioxBoundaryPipelineSnapshot, {
+    plans_offered: 2,
+    plans_accepted: 2,
+    plans_completed: 2,
+    commits_attempted: 2,
+    commit_stale_retries: 1,
+  });
+
+  expect(verifyMeetingEvidenceCaptureData('soniox', manifest, fixture.bytes).status).toBe(
+    'verified'
+  );
+});
+
+it('boundary pipeline observability stays consumer-unmeasured for schema v1', () => {
+  const fixture = syntheticFreshCapture();
+  const result = verifyMeetingEvidenceCaptureData('soniox', fixture.manifest, fixture.bytes);
+  expect(result.status).toBe('verified');
+  expect(
+    evidenceCapability(
+      result.status === 'verified' ? result.capture : null,
+      'boundary_pipeline_observability'
+    )
+  ).toEqual({
+    measurable: false,
+    reason: 'boundary_pipeline_observability capability is unmeasured by the producer',
+  });
+});
+
+it('boundary pipeline schema v2 accepts null only for a non-Soniox unmeasured lane', () => {
+  const fixture = syntheticBoundaryPipelineV2Capture();
+  const manifest = fixture.manifest as unknown as MeetingEvidenceManifest;
+  manifest.vendor = 'speechmatics';
+  manifest.boundary_pipeline = null;
+  manifest.capabilities.boundary_pipeline_observability = {
+    measurable: false,
+    reason: 'not a Soniox session',
+  };
+  const renamedBytes: Record<string, Uint8Array> = {};
+  for (const artifact of [
+    manifest.artifacts.rows,
+    manifest.artifacts.speaker_frames,
+    manifest.artifacts.speakers,
+  ]) {
+    const oldFile = artifact.file;
+    artifact.file = oldFile.replace('soniox-meeting-', 'speechmatics-meeting-');
+    renamedBytes[artifact.file] = fixture.bytes[oldFile] as Uint8Array;
+  }
+
+  const result = verifyMeetingEvidenceCaptureData('speechmatics', manifest, renamedBytes);
+  expect(result.status).toBe('verified');
+  expect(
+    evidenceCapability(
+      result.status === 'verified' ? result.capture : null,
+      'boundary_pipeline_observability'
+    ).measurable
+  ).toBe(false);
+});
+
+it('boundary pipeline schema v2 verifies but leaves outstanding accepted work unmeasured', () => {
+  const fixture = syntheticBoundaryPipelineV2Capture();
+  const manifest = fixture.manifest as unknown as MeetingEvidenceManifest;
+  Object.assign(manifest.boundary_pipeline as Record<string, unknown>, {
+    jobs_consumed_current: 0,
+    inference_entered: 0,
+    inference_with_embeddings: 0,
+    plans_offered: 0,
+    plans_accepted: 0,
+    plans_completed: 0,
+    commits_attempted: 0,
+    commits_succeeded: 0,
+    committed_row_swaps: 0,
+  });
+  manifest.capabilities.boundary_pipeline_observability = {
+    measurable: false,
+    reason: 'accepted work remains outstanding',
+  };
+
+  const result = verifyMeetingEvidenceCaptureData('soniox', manifest, fixture.bytes);
+  expect(result.status).toBe('verified');
+  expect(
+    evidenceCapability(
+      result.status === 'verified' ? result.capture : null,
+      'boundary_pipeline_observability'
+    ).measurable
+  ).toBe(false);
+});
+
+it.each([
+  [
+    'top-level key',
+    (manifest: Record<string, unknown>) => {
+      manifest.identity = 'forbidden';
+    },
+  ],
+  [
+    'capability key',
+    (manifest: Record<string, unknown>) => {
+      (manifest.capabilities as Record<string, unknown>).identity = 'forbidden';
+    },
+  ],
+  [
+    'event key',
+    (manifest: Record<string, unknown>) => {
+      ((manifest.events as Record<string, unknown>[])[0] as Record<string, unknown>).identity =
+        'forbidden';
+    },
+  ],
+])('boundary pipeline schema v2 rejects an unknown %s', (_label, mutate) => {
+  const fixture = syntheticBoundaryPipelineV2Capture();
+  mutate(fixture.manifest as unknown as Record<string, unknown>);
+  expect(verifyMeetingEvidenceCaptureData('soniox', fixture.manifest, fixture.bytes).status).toBe(
+    'unmeasured'
+  );
+});
+
+it.each([
+  [
+    'unknown counter',
+    (counts: Record<string, unknown>) => {
+      counts.identity = 'forbidden';
+    },
+  ],
+  [
+    'missing counter',
+    (counts: Record<string, unknown>) => {
+      Reflect.deleteProperty(counts, 'queue_dropped');
+    },
+  ],
+  [
+    'string counter',
+    (counts: Record<string, unknown>) => {
+      counts.queue_dropped = '0';
+    },
+  ],
+  [
+    'fraction counter',
+    (counts: Record<string, unknown>) => {
+      counts.queue_dropped = 0.5;
+    },
+  ],
+  [
+    'negative counter',
+    (counts: Record<string, unknown>) => {
+      counts.queue_dropped = -1;
+    },
+  ],
+  [
+    'over-limit counter',
+    (counts: Record<string, unknown>) => {
+      counts.queue_dropped = 2_000_001;
+    },
+  ],
+  [
+    'unsafe counter',
+    (counts: Record<string, unknown>) => {
+      counts.queue_dropped = Number.MAX_SAFE_INTEGER + 1;
+    },
+  ],
+])('boundary pipeline schema v2 rejects a %s', (_label, mutate) => {
+  const fixture = syntheticBoundaryPipelineV2Capture();
+  mutate(
+    (fixture.manifest as unknown as { boundary_pipeline: Record<string, unknown> })
+      .boundary_pipeline
+  );
+  expect(verifyMeetingEvidenceCaptureData('soniox', fixture.manifest, fixture.bytes).status).toBe(
+    'unmeasured'
+  );
+});
+
+it.each([
+  ['queue partition', { queue_dropped: 1 }],
+  ['consume subset', { jobs_consumed_stale: 1 }],
+  ['inference partition', { inference_empty: 1 }],
+  ['plan partition', { plans_rejected: 1 }],
+  ['commit partition', { commits_rejected: 1 }],
+  ['row-swap cap', { committed_row_swaps: 65 }],
+])('boundary pipeline schema v2 rejects impossible %s totals', (_label, mutation) => {
+  const fixture = syntheticBoundaryPipelineV2Capture();
+  Object.assign(
+    (fixture.manifest as unknown as { boundary_pipeline: Record<string, unknown> })
+      .boundary_pipeline,
+    mutation
+  );
+  expect(verifyMeetingEvidenceCaptureData('soniox', fixture.manifest, fixture.bytes).status).toBe(
+    'unmeasured'
+  );
+});
 
 it('a legacy row capture cannot masquerade as a verified fresh capture', () => {
   expect(evidenceCapability(null, 'partial_to_final_handoff')).toEqual({
