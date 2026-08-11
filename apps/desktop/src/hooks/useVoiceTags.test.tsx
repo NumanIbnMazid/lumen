@@ -17,7 +17,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { act } from 'react';
 import { type Root, createRoot } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Sentence } from '../lib/transcript.js';
 import { mergeVoiceTagOrder } from '../lib/voiceTag.js';
 import {
@@ -25,6 +25,71 @@ import {
   useVoiceTagResolver,
   voiceTagBudgetForSurface,
 } from './useVoiceTags.js';
+
+// Hoisted by vitest, so these apply to EVERY test in this file, not only the
+// LUM-0154 block at the foot that needs them. They live here so that scope is
+// visible: a test added above would otherwise inherit them without any hint.
+// `./useVoiceTags.js` is deliberately NOT mocked — it is what is under test.
+
+vi.mock('./useTranscript.js', () => ({
+  useTranscriptFinals: () => [],
+  useTranscriptPartial: () => null,
+}));
+
+vi.mock('./useIncrementalGroupedSentences.js', () => ({
+  // Two rows that BOTH resolve to "Unknown speaker": one carries a
+  // diarization id the resolver has heard before (so it earns a letter), the
+  // other carries none at all (`speakerId: null`, so the resolver returns no
+  // tag). Rendering both in one pass is what proves presence AND absence.
+  useIncrementalGroupedSentences: (): Sentence[] => [
+    {
+      id: 'saved-row-tagged',
+      turnKey: 'saved-row-tagged',
+      speakerId: 'spk-saved-row-eligible',
+      startMs: 0,
+      endMs: 1_000,
+      text: 'Provisional voice line.',
+      speakerUpdatedAt: null,
+      speakerUpdateReason: null,
+      isComplete: true,
+    },
+    {
+      id: 'saved-row-untagged',
+      turnKey: 'saved-row-untagged',
+      speakerId: null,
+      startMs: 2_000,
+      endMs: 3_000,
+      text: 'Unattributed voice line.',
+      speakerUpdatedAt: null,
+      speakerUpdateReason: null,
+      isComplete: true,
+    },
+  ],
+}));
+
+vi.mock('./useSpeakers.js', () => ({
+  useSpeakers: () => ({
+    speakers: [],
+    // Admits `spk-saved-row-eligible` into the voice-tag alphabet without
+    // giving it a name or a numbered slot — exactly an unpromoted cluster.
+    provisionalSpeakerIds: new Set(['spk-saved-row-eligible']),
+    speakerMap: new Map(),
+    speakerStatusMap: new Map(),
+    speakerContinuationMap: new Map(),
+  }),
+}));
+
+vi.mock('./useStickySpeakerNumbering.js', () => ({
+  useStickySpeakerNumbering: (_meetingId: string | null, order: string[]) => order,
+}));
+
+vi.mock('./useSettings.js', () => ({
+  useSettings: () => ({ settings: { maxSpeakers: 8 } }),
+}));
+
+vi.mock('./useCloudEntitlements.js', () => ({
+  useCloudEntitlements: () => ({ status: { managedMode: false, config: null } }),
+}));
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -382,8 +447,6 @@ describe('live surfaces feed the resolver raw grouped finals (F2 source lock)', 
   }
 });
 
-const moduleDir = dirname(fileURLToPath(import.meta.url));
-
 describe('voiceTagBudgetForSurface (LUM-0154)', () => {
   it('bounds the alphabet during live capture', () => {
     expect(voiceTagBudgetForSurface({ isLiveCapture: true, configuredMaxSpeakers: 20 })).toBe(20);
@@ -420,14 +483,67 @@ describe('voiceTagBudgetForSurface (LUM-0154)', () => {
   });
 });
 
+// Regression guard for the shipped defect: the saved/post-meeting row used to
+// omit `voiceTag` entirely, so every "Unknown speaker" line lost its only
+// differentiator the moment the meeting ended.
+//
+// Asserted through the DOM, not over the source text of the component. The
+// previous version matched a `const rowProps = { … }` shape in
+// `LiveTranscript.tsx` and silently stopped measuring anything when that call
+// site became a callback returning the literal directly. A passing assertion
+// that measures nothing is worse than a red one.
+const { LiveTranscript } = await import('../components/LiveTranscript.js');
+
 describe('LUM-0154: the saved transcript row path carries the voice tag', () => {
-  it('passes `voiceTag` on the playback/post-meeting rowProps, not only live captions', () => {
-    const source = readFileSync(join(moduleDir, '../components/LiveTranscript.tsx'), 'utf8');
-    // Regression guard for the shipped defect: `rowProps` used to omit
-    // `voiceTag` entirely, so every "Unknown speaker" line lost its only
-    // differentiator the moment the meeting ended.
-    expect(source).toMatch(
-      /const rowProps = \{[\s\S]*?voiceTag: transcriptVoiceTag\(s\.speakerId\)/
+  beforeEach(() => {
+    resetVoiceTagOrderForTests();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  it('renders the letter on an eligible unnamed row, and none where no id was ever heard', () => {
+    act(() => {
+      root.render(
+        <LiveTranscript
+          meetingId="m-saved-row"
+          isFollowingLiveRecording={false}
+          layout="column-fill"
+        />
+      );
+    });
+
+    const articles = Array.from(container.querySelectorAll('article'));
+    const taggedRow = articles.find((article) =>
+      article.textContent?.includes('Provisional voice line.')
     );
+    const untaggedRow = articles.find((article) =>
+      article.textContent?.includes('Unattributed voice line.')
+    );
+    expect(taggedRow, 'row for the eligible unnamed speaker must render').toBeTruthy();
+    expect(untaggedRow, 'row for the unattributed speaker must render').toBeTruthy();
+
+    // Both rows show the identical name — the name alone cannot tell them
+    // apart, which is the whole reason LUM-0134 added the marker.
+    expect(taggedRow?.querySelector('.lumen-transcript-speaker-name')?.textContent).toBe(
+      'Unknown speaker'
+    );
+    expect(untaggedRow?.querySelector('.lumen-transcript-speaker-name')?.textContent).toBe(
+      'Unknown speaker'
+    );
+
+    expect(
+      taggedRow?.querySelector('[data-voice-tag]')?.getAttribute('data-voice-tag'),
+      'a heard diarization id must reach the saved row as its letter'
+    ).toBe('A');
+    expect(
+      untaggedRow?.querySelector('[data-voice-tag]'),
+      'a row with no diarization id at all must not invent a letter'
+    ).toBeNull();
   });
 });

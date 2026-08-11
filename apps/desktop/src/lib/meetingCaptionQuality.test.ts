@@ -572,14 +572,18 @@ for (const vendor of MEETING_VENDORS) {
     );
 
     /**
-     * Capability guard for the `.fails` dwell test that follows.
+     * Capability guard for the dwell test that follows.
      *
-     * It has to be its own test. `it.fails` reports a **passing** test when its
-     * body throws, so a guard placed inside it cannot fail: a capture that
-     * could not express the defect would be indistinguishable from the defect
-     * reproducing. That is the fifth variant of the same mistake this run keeps
-     * making, and putting the guard outside `.fails` is the only way to tell the
-     * two apart.
+     * It has to be its own test regardless of what marker that test carries.
+     * While it ran as `it.fails`, a guard placed inside it could never fail on
+     * its own — `it.fails` reports a **passing** test when its body throws, so
+     * a capture that could not express the defect would be indistinguishable
+     * from the defect reproducing. That is the fifth variant of the same
+     * mistake this run keeps making. The reasoning outlives the marker: now
+     * that the test below runs as a plain assertion (see the note at its
+     * definition), a capture with no provisional cluster and a dwell test with
+     * nothing to report would still look identical from outside this file —
+     * "untested" and "no defect" render the same — so the guard stays separate.
      */
     it.skipIf(!speakerFrames)('has a capture that can express an unpromoted speaker', () => {
       const rosters = speakerFrames as Speaker[][];
@@ -624,8 +628,31 @@ for (const vendor of MEETING_VENDORS) {
      * than the promotion gate needs, resolved against the roster as it stood AT
      * each frame rather than with end-of-meeting knowledge.
      */
-    // `.fails` is the honest state: this is the acceptance criterion, running,
-    // against a defect that is not fixed. The budget stays at 5 000 ms —
+    // No longer `.fails`. One marker on one shared line cannot say "throws for
+    // two of these vendors and not the third", and that is now the situation:
+    // the body throws for speechmatics and soniox, and does not throw for
+    // elevenlabs. Under `.fails` that read exactly backwards — speechmatics and
+    // soniox reported **green** over 22 560 ms and 28 080 ms of real words sitting
+    // under "Unknown speaker", while elevenlabs reported
+    // `Error: Expect test to fail`. Two live defects hidden and one non-defect
+    // raised. Removed so each vendor reports its own state.
+    //
+    // Be precise about why elevenlabs does not throw, because it is not a fix.
+    // Its capture cannot express the defect: measured on the file this reads,
+    // 501 frames, 6 031 row-renders, 2 433 of them carrying `speaker_id: null`,
+    // and **every** roster entry at `match_source: "unknown"` — not one
+    // `provisional` cluster in the whole capture. So `speakerIsProvisional` never
+    // fires, the dwell measurement has nothing to measure, and `[]` equals `[]`.
+    // The elevenlabs pass here is **vacuous, and unmeasured is not fixed**. What
+    // stands between that and a lie is the capability guard above, which fails
+    // red on this same capture and says so in its own message. If that guard is
+    // ever weakened or skipped, this line starts lying immediately.
+    //
+    // Do not date these captures by file mtime — the manifest carries no date
+    // field. Identify them by generation id; the elevenlabs one read here is
+    // `7ac4ad075a7f4451bed1b514a61aa6ba`.
+    //
+    // The budget stays at 5 000 ms —
     // `MIN_CONFIRMED_LOCAL_SPEECH_MS`, what the durability gate needs to promote
     // a cluster, and already generous as a thing to read: five seconds of
     // somebody's words under "Unknown speaker" is the complaint, not the
@@ -644,7 +671,7 @@ for (const vendor of MEETING_VENDORS) {
     // and quietly buying 5 314 ms of tolerance while the 5 000 ms literal sat
     // untouched. Restating a bar in units taken from the data is the same move as
     // raising the bar, and it is worse because the literal still reads 5 000.
-    it.skipIf(!speakerFrames).fails('does not leave a row reading "Unknown speaker"', () => {
+    it.skipIf(!speakerFrames)('does not leave a row reading "Unknown speaker"', () => {
       const rosters = speakerFrames as Speaker[][];
       const rosterAt = (index: number) => rosters[Math.min(index, rosters.length - 1)] ?? [];
       const dwell = measureUnknownDwell(
