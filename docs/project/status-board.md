@@ -1,6 +1,6 @@
 # Lumen ticket status board
 
-**Updated:** 2026-08-11
+**Updated:** 2026-08-12
 
 This board is a compact status index. Detailed scope, acceptance criteria, and verification evidence live in each ticket. Repository evidence must use registered public-labelled or fully synthetic fixtures; private runtime data and raw agent handoffs are prohibited.
 
@@ -172,6 +172,9 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 | [LUM-0144](./tickets/cloud-platform/LUM-0144-unclean-shutdown-never-releases-live-session-slot.md) | Unclean shutdown can retain a live-session slot | cloud-platform | P0 | #185 |
 | [LUM-0150](./tickets/desktop-quality/LUM-0150-evaluate-sqlcipher-for-the-transcript-database.md) | Evaluate SQLCipher for transcript data at rest | desktop-quality | P1 | #191 |
 | [LUM-0180](./tickets/desktop-quality/LUM-0180-daybreak-speaker-palette-was-derived-against-a-background-the-app-never-paints.md) | The daybreak speaker palette was derived against a background the app never paints | desktop-quality | P2 | #238 |
+| [LUM-0219](./tickets/desktop-quality/LUM-0219-a-voice-tag-test-still-pattern-matches-source-text.md) | A voice-tag test still asserts by pattern-matching source text | desktop-quality | P2 | #281 |
+| [LUM-0220](./tickets/desktop-quality/LUM-0220-the-live-caption-voice-tag-has-no-test-coverage.md) | The live-caption voice tag has no test coverage | desktop-quality | P2 | #282 |
+| [LUM-0221](./tickets/desktop-quality/LUM-0221-elevenlabs-rows-with-no-speaker-render-as-somebody.md) | ElevenLabs rows with no speaker are rendered as somebody | desktop-quality | P1 | #283 |
 
 ## Ready
 
