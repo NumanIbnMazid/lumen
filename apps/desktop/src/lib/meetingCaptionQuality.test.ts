@@ -4,6 +4,11 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import type { Speaker } from '../hooks/useSpeakers.js';
 import { buildSpeakerNameMap, speakerIsProvisional } from '../hooks/useSpeakers.js';
+import {
+  CROSS_VENDOR_LIVE_ACCEPTANCE_VENDORS,
+  createCrossVendorAcceptanceFixture,
+  scoreCrossVendorAcceptance,
+} from './crossVendorLiveAcceptance.testSupport.js';
 import { EMPTY_GROUPING_CACHE, regroupIncrementally } from './incrementalGrouping.js';
 import {
   type CapturedTranscriptRow,
@@ -783,3 +788,101 @@ for (const vendor of MEETING_VENDORS) {
     });
   });
 }
+
+describe('cross-vendor paragraph acceptance', () => {
+  it.each(CROSS_VENDOR_LIVE_ACCEPTANCE_VENDORS)(
+    '%s keeps canonical paragraphs, privacy, export facts and lag capability honest',
+    (vendor) => {
+      const fixture = createCrossVendorAcceptanceFixture(vendor);
+      const score = scoreCrossVendorAcceptance(fixture);
+
+      expect(score.verdict).toBe('pass');
+      expect(score.checks.provider_shape.status).toBe('pass');
+      expect(score.checks.evidence_contract.status).toBe('pass');
+      expect(score.checks.raw_label_privacy.status).toBe('pass');
+      expect(score.checks.unknown_boundary.status).toBe('pass');
+      expect(score.checks.paragraph_projection.status).toBe('pass');
+      expect(score.checks.export_recap_parity.status).toBe('pass');
+      expect(score.checks.visible_lag_capability.status).toBe('unmeasured');
+      expect(score.checks.visible_lag_capability).not.toHaveProperty('numerator');
+      expect(score.checks.visible_lag_capability).not.toHaveProperty('denominator');
+    }
+  );
+
+  it.each(
+    CROSS_VENDOR_LIVE_ACCEPTANCE_VENDORS.flatMap(
+      (vendor) =>
+        [
+          [vendor, 'raw_label_leak', 'raw_label_privacy'],
+          [vendor, 'unknown_boundary_absorbed', 'unknown_boundary'],
+          [vendor, 'paragraph_projection_split', 'paragraph_projection'],
+          [vendor, 'paragraph_projection_name_merge', 'paragraph_projection'],
+          [vendor, 'export_recap_divergence', 'export_recap_parity'],
+          [vendor, 'lag_missing_as_zero', 'visible_lag_capability'],
+          [vendor, 'control_token_only_leak', 'raw_label_privacy'],
+          [vendor, 'credential_shaped_public_token', 'raw_label_privacy'],
+          [vendor, 'path_shaped_public_token', 'raw_label_privacy'],
+          [vendor, 'raw_error_public_token', 'raw_label_privacy'],
+          [vendor, 'out_of_grammar_public_token', 'raw_label_privacy'],
+          [vendor, 'public_extra_key', 'evidence_contract'],
+          [vendor, 'nan_time', 'evidence_contract'],
+          [vendor, 'unsafe_integer_time', 'evidence_contract'],
+          [vendor, 'negative_time', 'evidence_contract'],
+          [vendor, 'reversed_time', 'evidence_contract'],
+          [vendor, 'out_of_range_time', 'evidence_contract'],
+          [vendor, 'negative_count', 'evidence_contract'],
+          [vendor, 'unsafe_count', 'evidence_contract'],
+          [vendor, 'out_of_range_count', 'evidence_contract'],
+          [vendor, 'unmeasured_lag_has_measurements', 'visible_lag_capability'],
+        ] as const
+    )
+  )('%s rejects %s at %s', (vendor, defect, failedCheck) => {
+    const score = scoreCrossVendorAcceptance(
+      createCrossVendorAcceptanceFixture(vendor, { defect })
+    );
+
+    expect(score.verdict).toBe('fail');
+    expect(score.failedChecks).toContain(failedCheck);
+  });
+
+  it.each([
+    ['speechmatics', 'original_hostile_label_leak_after_source_change'],
+    ['soniox', 'original_hostile_label_leak_after_source_change'],
+    ['speechmatics', 'bad_speechmatics_shape'],
+    ['soniox', 'bad_soniox_shape'],
+    ['elevenlabs', 'bad_elevenlabs_shape'],
+  ] as const)('%s rejects %s through independent oracle truth', (vendor, defect) => {
+    const score = scoreCrossVendorAcceptance(
+      createCrossVendorAcceptanceFixture(vendor, { defect })
+    );
+
+    expect(score.verdict).toBe('fail');
+    expect(score.failedChecks).toContain(
+      defect.startsWith('bad_') ? 'provider_shape' : 'raw_label_privacy'
+    );
+  });
+
+  it.each(
+    CROSS_VENDOR_LIVE_ACCEPTANCE_VENDORS.flatMap(
+      (vendor) =>
+        [
+          [vendor, 'stable_reason_control'],
+          [vendor, 'stable_reason_raw_error'],
+          [vendor, 'visible_lag_reason_control'],
+          [vendor, 'visible_lag_reason_raw_error'],
+          [vendor, 'schema_reason_control'],
+          [vendor, 'schema_reason_raw_error'],
+        ] as const
+    )
+  )('%s rejects content-bearing %s evidence', (vendor, defect) => {
+    const score = scoreCrossVendorAcceptance(
+      createCrossVendorAcceptanceFixture(vendor, { defect })
+    );
+
+    expect(score.verdict).toBe('fail');
+    expect(score.failedChecks).toContain(
+      defect.startsWith('schema_') ? 'schema_compatibility' : 'evidence_contract'
+    );
+    expect(score.failedChecks).toContain('raw_label_privacy');
+  });
+});
