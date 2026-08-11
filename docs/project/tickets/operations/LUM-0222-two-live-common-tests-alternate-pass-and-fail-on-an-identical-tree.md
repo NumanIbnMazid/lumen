@@ -85,6 +85,35 @@ which had not been seen before.
 - The two loops in the acceptance criteria, with their output recorded on the ticket.
 - `cargo nextest run`, `cargo fmt --check`, `cargo clippy -- -D warnings`.
 
+## 2026-08-12 — the rate was measured, and a third test joined
+
+The original filing said "alternates". Measured properly since, the picture is worse.
+
+**Rate at HEAD `9277031d`, in a clean detached worktree with no in-flight work present**, five full
+`cargo nextest run --no-fail-fast` runs:
+
+```
+1250 passed  ·  1249 passed / 1 failed  ·  1249 passed / 1 failed  ·  1249 passed / 1 failed  ·  1250 passed
+```
+
+**It fails roughly three runs in five.** The same rate was observed on a working tree carrying
+unrelated changes, which is how that work was exonerated rather than blamed. A gate that fails more
+often than it passes is not a gate, and the first instinct on seeing it red is to assume a flake —
+which is exactly how a real regression gets waved through. That nearly happened once already this
+session.
+
+**A third test belongs here**, same shape, different module:
+`db::streaming_insert_tests::paged_name_sort_bounds_ten_thousand_maximum_expansion_titles`. It failed
+once during a heavily loaded run and passed 3/3 in isolation and in two subsequent full runs. It is a
+timing-bounded performance assertion over 10,000 titles, so it is load-sensitive by construction
+rather than nondeterministic in the same way as the two `live_common` tests. Fixing it may mean
+giving it headroom or making it measure work rather than wall-clock; it should not be fixed by
+raising the bound to whatever the machine happened to produce, which this repository has recorded
+as a mistake before.
+
+Three load-sensitive tests in the default gate is a gate problem, not three coincidences. Priority
+stays P1.
+
 ## Notes / updates
 
 - 2026-08-12 — Opened after the third and fourth independent observations. Skills selected: none
