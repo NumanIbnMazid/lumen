@@ -1,4 +1,7 @@
-import { describe, expect, it } from 'vitest';
+// @vitest-environment happy-dom
+import { act, createElement, useLayoutEffect } from 'react';
+import { type Root, createRoot } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   isUnknownSpeakerLabel,
   speakerCaptionName,
@@ -18,7 +21,57 @@ import {
   speakerIsProvisional,
   speakerListsEqual,
   speakerRecognitionStatus,
+  useSpeakers,
 } from './useSpeakers.js';
+
+(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+type SpeakerEventHandler = (event: { payload: string }) => void;
+type SpeakerRequest = {
+  meetingId: string;
+  resolve: (rows: Speaker[]) => void;
+  promise: Promise<Speaker[]>;
+};
+
+const speakerRequests: SpeakerRequest[] = [];
+const speakerHandlers = new Map<string, SpeakerEventHandler[]>();
+const speakerListenAttempts = new Map<string, number>();
+const speakerRejectRemaining = new Map<string, number>();
+
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: vi.fn((command: string, args?: Record<string, unknown>) => {
+    if (command !== 'speakers_list') return Promise.resolve(undefined);
+    let resolve!: (rows: Speaker[]) => void;
+    const promise = new Promise<Speaker[]>((next) => {
+      resolve = next;
+    });
+    speakerRequests.push({
+      meetingId: String(args?.meeting_id ?? args?.meetingId ?? ''),
+      resolve,
+      promise,
+    });
+    return promise;
+  }),
+}));
+
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn((event: string, handler: SpeakerEventHandler) => {
+    const attempt = (speakerListenAttempts.get(event) ?? 0) + 1;
+    speakerListenAttempts.set(event, attempt);
+    const remaining = speakerRejectRemaining.get(event) ?? 0;
+    if (remaining > 0) {
+      speakerRejectRemaining.set(event, remaining - 1);
+      return Promise.reject(new Error(`synthetic ${event} registration failure`));
+    }
+    const handlers = speakerHandlers.get(event) ?? [];
+    handlers.push(handler);
+    speakerHandlers.set(event, handlers);
+    return Promise.resolve(() => {
+      const index = handlers.indexOf(handler);
+      if (index >= 0) handlers.splice(index, 1);
+    });
+  }),
+}));
 
 function mk(
   id: string,
@@ -325,6 +378,28 @@ describe('projectSpeakersForDisplay', () => {
     expect(map.get('known-b')).toBe('profile:profile-known');
   });
 
+  it('keeps reconnect-scoped provisional owners separate when every raw identity field matches', () => {
+    const map = buildSpeakerContinuationMap([
+      mk('epoch-one:opaque-cluster', {
+        name: 'provider-speaker-7',
+        match: 'provisional',
+        voiceProfileId: 'provider-speaker-7',
+        label: 'provider-speaker-7',
+      }),
+      mk('epoch-two:opaque-cluster', {
+        name: 'provider-speaker-7',
+        match: 'provisional',
+        voiceProfileId: 'provider-speaker-7',
+        label: 'provider-speaker-7',
+      }),
+    ]);
+
+    expect(map.get('epoch-one:opaque-cluster')).toBe('speaker:epoch-one:opaque-cluster');
+    expect(map.get('epoch-two:opaque-cluster')).toBe('speaker:epoch-two:opaque-cluster');
+    expect(new Set(map.values()).size).toBe(2);
+    expect([...map.values()]).not.toContain('profile:provider-speaker-7');
+  });
+
   it('does not trust an unreachable profile-linked provisional shape as identity', () => {
     const projection = projectSpeakersForDisplay([
       mk('invalid-provisional-profile', {
@@ -418,5 +493,202 @@ describe('projectSpeakersForDisplay', () => {
       speakerIdentityGapLabel('unpromoted')
     );
     expect([...paddedProjection.speakerMap.values()]).not.toContain('provider-speaker-7');
+  });
+});
+
+type ProjectionObservation = {
+  meetingId: string;
+  durableNames: string[];
+  mappedNames: string[];
+};
+
+function SpeakerProjectionProbe({
+  meetingId,
+  observations,
+}: {
+  meetingId: string;
+  observations: ProjectionObservation[];
+}) {
+  const projection = useSpeakers(meetingId);
+  useLayoutEffect(() => {
+    observations.push({
+      meetingId,
+      durableNames: projection.speakers.map((entry) => entry.name ?? ''),
+      mappedNames: [...projection.speakerMap.values()],
+    });
+  }, [meetingId, observations, projection]);
+  return createElement(
+    'div',
+    { 'data-meeting-id': meetingId },
+    projection.speakers.map((entry) => entry.name).join('|')
+  );
+}
+
+function fireSpeakerEvent(event: string, meetingId: string): void {
+  for (const handler of speakerHandlers.get(event) ?? []) handler({ payload: meetingId });
+}
+
+async function flushSpeakerHarness(ms = 0): Promise<void> {
+  await act(async () => {
+    await new Promise<void>((resolve) => setTimeout(resolve, ms));
+  });
+}
+
+describe('useSpeakers listener and meeting isolation', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+  let mounted: boolean;
+
+  beforeEach(() => {
+    speakerRequests.length = 0;
+    speakerHandlers.clear();
+    speakerListenAttempts.clear();
+    speakerRejectRemaining.clear();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    mounted = true;
+  });
+
+  afterEach(async () => {
+    if (mounted) {
+      await act(async () => root.unmount());
+    }
+    container.remove();
+  });
+
+  it('never projects meeting A identity into meeting B and ignores late A/unmounted responses', async () => {
+    const observations: ProjectionObservation[] = [];
+    await act(async () => {
+      root.render(createElement(SpeakerProjectionProbe, { meetingId: 'meeting-a', observations }));
+    });
+    await flushSpeakerHarness();
+    expect(speakerRequests.map((request) => request.meetingId)).toEqual(['meeting-a']);
+
+    await act(async () => {
+      speakerRequests[0]?.resolve([
+        {
+          ...mk('cluster-a', {
+            name: 'Alice from meeting A',
+            match: 'voice_library',
+            voiceProfileId: 'profile-a',
+          }),
+          meeting_id: 'meeting-a',
+        },
+      ]);
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain('Alice from meeting A');
+
+    await act(async () => fireSpeakerEvent('speaker-updated', 'meeting-a'));
+    await flushSpeakerHarness(90);
+    expect(speakerRequests.map((request) => request.meetingId)).toEqual(['meeting-a', 'meeting-a']);
+
+    await act(async () => {
+      root.render(createElement(SpeakerProjectionProbe, { meetingId: 'meeting-b', observations }));
+    });
+    await flushSpeakerHarness();
+
+    expect(
+      observations
+        .filter((entry) => entry.meetingId === 'meeting-b')
+        .some(
+          (entry) =>
+            entry.durableNames.includes('Alice from meeting A') ||
+            entry.mappedNames.includes('Alice from meeting A')
+        )
+    ).toBe(false);
+    expect(container.textContent).not.toContain('Alice from meeting A');
+    expect(speakerRequests.at(-1)?.meetingId).toBe('meeting-b');
+
+    await act(async () => {
+      speakerRequests[1]?.resolve([
+        {
+          ...mk('late-a', { name: 'Late Alice', match: 'manual' }),
+          meeting_id: 'meeting-a',
+        },
+      ]);
+      await Promise.resolve();
+    });
+    expect(container.textContent).not.toContain('Late Alice');
+
+    const meetingBRequest = speakerRequests.find((request) => request.meetingId === 'meeting-b');
+    await act(async () => {
+      meetingBRequest?.resolve([
+        {
+          ...mk('cluster-b', {
+            name: 'Bob from meeting B',
+            match: 'voice_library',
+            voiceProfileId: 'profile-b',
+          }),
+          meeting_id: 'meeting-b',
+        },
+      ]);
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain('Bob from meeting B');
+    expect(container.textContent).not.toContain('Alice');
+
+    await act(async () => fireSpeakerEvent('speaker-heal', 'meeting-b'));
+    await flushSpeakerHarness(90);
+    const lateBRequest = speakerRequests.at(-1);
+    expect(lateBRequest?.meetingId).toBe('meeting-b');
+    await act(async () => root.unmount());
+    mounted = false;
+    await act(async () => {
+      lateBRequest?.resolve([
+        {
+          ...mk('late-b', { name: 'Late Bob', match: 'manual' }),
+          meeting_id: 'meeting-b',
+        },
+      ]);
+      await Promise.resolve();
+    });
+    expect(container.textContent).toBe('');
+    expect([...speakerHandlers.values()].flat()).toHaveLength(0);
+  });
+
+  it('keeps the initial snapshot behind a reject-once listener retry with no registration gap', async () => {
+    speakerRejectRemaining.set('speaker-heal', 1);
+    const observations: ProjectionObservation[] = [];
+    await act(async () => {
+      root.render(
+        createElement(SpeakerProjectionProbe, { meetingId: 'meeting-retry', observations })
+      );
+    });
+    await flushSpeakerHarness();
+
+    expect(speakerRequests).toHaveLength(0);
+    expect(speakerListenAttempts.get('speaker-heal')).toBe(1);
+    await flushSpeakerHarness(40);
+
+    expect(speakerListenAttempts.get('speaker-updated')).toBe(2);
+    expect(speakerListenAttempts.get('speaker-heal')).toBe(2);
+    expect(speakerHandlers.get('speaker-updated')).toHaveLength(1);
+    expect(speakerHandlers.get('speaker-heal')).toHaveLength(1);
+    expect(speakerRequests.map((request) => request.meetingId)).toEqual(['meeting-retry']);
+  });
+
+  it('bounds permanent listener rejection and cancels every successful peer on unmount', async () => {
+    speakerRejectRemaining.set('speaker-heal', 99);
+    const observations: ProjectionObservation[] = [];
+    await act(async () => {
+      root.render(
+        createElement(SpeakerProjectionProbe, { meetingId: 'meeting-permanent', observations })
+      );
+    });
+    await flushSpeakerHarness(150);
+
+    expect(speakerListenAttempts.get('speaker-updated')).toBe(3);
+    expect(speakerListenAttempts.get('speaker-heal')).toBe(3);
+    expect(speakerRequests).toHaveLength(0);
+    expect(speakerHandlers.get('speaker-updated') ?? []).toHaveLength(0);
+
+    await act(async () => root.unmount());
+    mounted = false;
+    const attemptsAtUnmount = speakerListenAttempts.get('speaker-heal');
+    await flushSpeakerHarness(60);
+    expect(speakerListenAttempts.get('speaker-heal')).toBe(attemptsAtUnmount);
+    expect([...speakerHandlers.values()].flat()).toHaveLength(0);
   });
 });
