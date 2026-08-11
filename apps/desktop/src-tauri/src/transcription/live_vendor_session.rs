@@ -34,7 +34,7 @@ use crate::audio::AudioRingBuffer;
 use crate::cloud::types::LiveCredentialRenewal;
 use crate::db::DbHandle;
 use crate::ipc::settings::LiveTranscriptUplinkSettings;
-use crate::live_transcript_buffer::LiveTranscriptBuffer;
+use crate::live_transcript_buffer::{LiveTranscriptBuffer, SonioxBoundaryPipelineSnapshot};
 
 pub(super) const RATE: u32 = 16_000;
 /// The whole labelled fixture: four readers of 8.000 s each. [`fixture_seconds`]
@@ -54,7 +54,7 @@ const ACOUSTIC_DRAIN_TIMEOUT: Duration = Duration::from_secs(45);
 /// readers consume them directly. The ledger is an additive manifest/event
 /// stream and is written last, so its presence means the other files from that
 /// generation were written first.
-const MEETING_EVIDENCE_SCHEMA_VERSION: u32 = 1;
+const MEETING_EVIDENCE_SCHEMA_VERSION: u32 = 2;
 const MEETING_FIXTURE_ID: &str = "ami-es2004a-720-840";
 const MEETING_FIXTURE_PCM_SHA256: &str =
     "e7bdcba69cb93fda0af8cbe38bdcb5738472efc3dd244837b5cf5e9affd881a3";
@@ -100,6 +100,7 @@ struct MeetingCaptureCapabilities {
     provider_boundary_evidence: CaptureCapability,
     local_acoustic_evidence: CaptureCapability,
     stable_turn_membership: CaptureCapability,
+    boundary_pipeline_observability: CaptureCapability,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -124,6 +125,7 @@ struct MeetingEvidenceLedger {
     artifacts: MeetingEvidenceArtifacts,
     counts: MeetingEvidenceCounts,
     capabilities: MeetingCaptureCapabilities,
+    boundary_pipeline: Option<SonioxBoundaryPipelineSnapshot>,
     #[serde(default)]
     row_memberships: Vec<RowMembershipEvidence>,
     events: Vec<MeetingEvidenceEvent>,
@@ -419,6 +421,8 @@ impl MeetingEvidenceRecorder {
         artifacts: MeetingEvidenceArtifacts,
         frames: &[Vec<crate::db::TranscriptSegmentRow>],
         speaker_frames: &[Vec<crate::db::SpeakerRow>],
+        boundary_pipeline: Option<SonioxBoundaryPipelineSnapshot>,
+        acoustic_settled: bool,
     ) -> MeetingEvidenceLedger {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         state.build_ledger(
@@ -428,6 +432,8 @@ impl MeetingEvidenceRecorder {
             artifacts,
             frames,
             speaker_frames,
+            boundary_pipeline,
+            acoustic_settled,
         )
     }
 
@@ -577,6 +583,8 @@ impl MeetingEvidenceState {
         artifacts: MeetingEvidenceArtifacts,
         frames: &[Vec<crate::db::TranscriptSegmentRow>],
         speaker_frames: &[Vec<crate::db::SpeakerRow>],
+        boundary_pipeline: Option<SonioxBoundaryPipelineSnapshot>,
+        acoustic_settled: bool,
     ) -> MeetingEvidenceLedger {
         let row_values = frames
             .iter()
@@ -603,6 +611,8 @@ impl MeetingEvidenceState {
             artifacts,
             &row_values,
             &speaker_values,
+            boundary_pipeline,
+            acoustic_settled,
         )
     }
 
@@ -614,7 +624,12 @@ impl MeetingEvidenceState {
         artifacts: MeetingEvidenceArtifacts,
         frames: &[Vec<Value>],
         speaker_frames: &[Vec<Value>],
+        boundary_pipeline: Option<SonioxBoundaryPipelineSnapshot>,
+        acoustic_settled: bool,
     ) -> MeetingEvidenceLedger {
+        let boundary_pipeline = (vendor == "soniox" && acoustic_settled)
+            .then_some(boundary_pipeline)
+            .flatten();
         let partials = self
             .events
             .iter()
@@ -821,6 +836,35 @@ impl MeetingEvidenceState {
                     "needs finals plus immutable row-id/turn-key membership and final row-token/turn-key agreement",
                 )
             },
+            boundary_pipeline_observability: if vendor != "soniox" {
+                CaptureCapability::unmeasured(
+                    "boundary pipeline counters apply only to settled Soniox sessions",
+                )
+            } else if let Some(reason) = &event_complete_reason {
+                CaptureCapability::unmeasured(reason.clone())
+            } else if !acoustic_settled {
+                CaptureCapability::unmeasured(
+                    "the acoustic settlement barrier did not complete",
+                )
+            } else if let Some(snapshot) = boundary_pipeline {
+                if snapshot.terminally_accounted() {
+                    CaptureCapability::measured(
+                        "all accepted Soniox boundary queue, inference, plan, and commit work is terminally accounted",
+                    )
+                } else if snapshot.valid() {
+                    CaptureCapability::unmeasured(
+                        "accepted Soniox boundary work remains outstanding at publication",
+                    )
+                } else {
+                    CaptureCapability::unmeasured(
+                        "Soniox boundary counter conservation is invalid",
+                    )
+                }
+            } else {
+                CaptureCapability::unmeasured(
+                    "no settled Soniox boundary counter snapshot was published",
+                )
+            },
             asr_recalled_short_interjection_ownership: CaptureCapability::unmeasured(format!(
                 "truth-backed TypeScript scorer must observe a nonzero ASR-recalled 1-3 s denominator; producer prerequisites: barrier={barrier_observed}, aligned_roster={aligned_roster}, stable_turns={stable_turns}, provenance={provenance}"
             )),
@@ -872,6 +916,7 @@ impl MeetingEvidenceState {
             },
             artifacts,
             capabilities,
+            boundary_pipeline,
             row_memberships,
             events: self.events.clone(),
         }
@@ -1249,6 +1294,26 @@ fn test_ledger(
         test_artifacts(frames.len()),
         frames,
         speaker_frames,
+        None,
+        false,
+    )
+}
+
+fn test_ledger_with_boundary(
+    state: &MeetingEvidenceState,
+    vendor: &str,
+    boundary_pipeline: Option<SonioxBoundaryPipelineSnapshot>,
+    acoustic_settled: bool,
+) -> MeetingEvidenceLedger {
+    state.build_ledger_values(
+        vendor,
+        "00000000000000000000000000000000",
+        &test_fixture_attestation(),
+        test_artifacts(0),
+        &[],
+        &[],
+        boundary_pipeline,
+        acoustic_settled,
     )
 }
 
@@ -1532,6 +1597,210 @@ fn meeting_evidence_terminal_capture_maps_stop_tail_finals_before_the_barrier() 
             .sequence
             .is_some_and(|sequence| sequence > terminal_frame_sequence),
         "the unique ordered barrier must follow the terminal row/roster frame"
+    );
+}
+
+#[test]
+fn meeting_evidence_boundary_pipeline_v2_rejects_hostile_or_impossible_totals() {
+    let valid = serde_json::to_value(SonioxBoundaryPipelineSnapshot::default())
+        .expect("serialize fixed boundary counters");
+    assert!(SonioxBoundaryPipelineSnapshot::from_json_value(&valid).is_some());
+    assert!(valid
+        .as_object()
+        .expect("fixed counter object")
+        .values()
+        .all(Value::is_u64));
+
+    let mut unknown = valid.clone();
+    unknown.as_object_mut().expect("counter object").insert(
+        "identity".to_string(),
+        Value::String("forbidden".to_string()),
+    );
+    assert!(SonioxBoundaryPipelineSnapshot::from_json_value(&unknown).is_none());
+
+    for hostile in [
+        Value::String("0".to_string()),
+        serde_json::json!(0.5),
+        serde_json::json!(-1),
+        serde_json::json!(2_000_001),
+        serde_json::json!([0]),
+    ] {
+        let mut mutation = valid.clone();
+        mutation["queue_dropped"] = hostile;
+        assert!(SonioxBoundaryPipelineSnapshot::from_json_value(&mutation).is_none());
+    }
+
+    let mut impossible_queue = valid.clone();
+    impossible_queue["queue_offered"] = serde_json::json!(1);
+    assert!(SonioxBoundaryPipelineSnapshot::from_json_value(&impossible_queue).is_none());
+
+    let mut impossible_commit = valid.clone();
+    impossible_commit["commits_attempted"] = serde_json::json!(1);
+    assert!(SonioxBoundaryPipelineSnapshot::from_json_value(&impossible_commit).is_none());
+
+    let mut impossible_swaps = valid;
+    for key in [
+        "admitted",
+        "queue_offered",
+        "queue_accepted",
+        "jobs_consumed_current",
+        "inference_entered",
+        "inference_with_embeddings",
+        "plans_offered",
+        "plans_accepted",
+        "plans_completed",
+        "commits_attempted",
+        "commits_succeeded",
+    ] {
+        impossible_swaps[key] = serde_json::json!(1);
+    }
+    impossible_swaps["committed_row_swaps"] = serde_json::json!(65);
+    assert!(SonioxBoundaryPipelineSnapshot::from_json_value(&impossible_swaps).is_none());
+}
+
+#[test]
+fn meeting_evidence_boundary_pipeline_requires_settled_terminal_soniox_accounting() {
+    let mut state = MeetingEvidenceState::default();
+    state.stream_joined = true;
+    state.record_wire_event(
+        "barrier",
+        &serde_json::json!({ "sentinel": EVIDENCE_BARRIER_SENTINEL }),
+        1,
+    );
+
+    let terminal = SonioxBoundaryPipelineSnapshot::default();
+    let measured = test_ledger_with_boundary(&state, "soniox", Some(terminal), true);
+    assert_eq!(measured.schema_version, 2);
+    assert_eq!(measured.boundary_pipeline, Some(terminal));
+    assert!(
+        measured
+            .capabilities
+            .boundary_pipeline_observability
+            .measurable
+    );
+
+    let mut outstanding = terminal;
+    outstanding.admitted = 1;
+    outstanding.queue_offered = 1;
+    outstanding.queue_accepted = 1;
+    assert!(outstanding.valid());
+    assert!(!outstanding.terminally_accounted());
+    let unmeasured = test_ledger_with_boundary(&state, "soniox", Some(outstanding), true);
+    assert_eq!(unmeasured.boundary_pipeline, Some(outstanding));
+    assert!(
+        !unmeasured
+            .capabilities
+            .boundary_pipeline_observability
+            .measurable
+    );
+
+    let unsettled = test_ledger_with_boundary(&state, "soniox", Some(terminal), false);
+    assert_eq!(unsettled.boundary_pipeline, None);
+    assert!(
+        !unsettled
+            .capabilities
+            .boundary_pipeline_observability
+            .measurable
+    );
+
+    let other_vendor = test_ledger_with_boundary(&state, "speechmatics", Some(terminal), true);
+    assert_eq!(other_vendor.boundary_pipeline, None);
+    assert!(
+        !other_vendor
+            .capabilities
+            .boundary_pipeline_observability
+            .measurable
+    );
+}
+
+#[test]
+fn meeting_evidence_boundary_pipeline_review_rejects_outstanding_candidate_as_terminal() {
+    let mut state = MeetingEvidenceState::default();
+    state.stream_joined = true;
+    state.record_wire_event(
+        "barrier",
+        &serde_json::json!({ "sentinel": EVIDENCE_BARRIER_SENTINEL }),
+        1,
+    );
+
+    let snapshot = SonioxBoundaryPipelineSnapshot {
+        candidate_recorded: 1,
+        ..SonioxBoundaryPipelineSnapshot::default()
+    };
+    assert!(snapshot.valid());
+    assert!(!snapshot.terminally_accounted());
+    let ledger = test_ledger_with_boundary(&state, "soniox", Some(snapshot), true);
+    assert_eq!(ledger.boundary_pipeline, Some(snapshot));
+    assert!(
+        !ledger
+            .capabilities
+            .boundary_pipeline_observability
+            .measurable
+    );
+}
+
+#[test]
+fn meeting_evidence_boundary_pipeline_review_rejects_outstanding_deferred_admission_as_terminal() {
+    let mut state = MeetingEvidenceState::default();
+    state.stream_joined = true;
+    state.record_wire_event(
+        "barrier",
+        &serde_json::json!({ "sentinel": EVIDENCE_BARRIER_SENTINEL }),
+        1,
+    );
+
+    let snapshot = SonioxBoundaryPipelineSnapshot {
+        admitted: 1,
+        admitted_deferred: 1,
+        ..SonioxBoundaryPipelineSnapshot::default()
+    };
+    assert!(snapshot.valid());
+    assert!(!snapshot.terminally_accounted());
+    let ledger = test_ledger_with_boundary(&state, "soniox", Some(snapshot), true);
+    assert_eq!(ledger.boundary_pipeline, Some(snapshot));
+    assert!(
+        !ledger
+            .capabilities
+            .boundary_pipeline_observability
+            .measurable
+    );
+}
+
+#[test]
+fn meeting_evidence_boundary_pipeline_review_accepts_one_inference_with_one_stale_retry() {
+    let mut state = MeetingEvidenceState::default();
+    state.stream_joined = true;
+    state.record_wire_event(
+        "barrier",
+        &serde_json::json!({ "sentinel": EVIDENCE_BARRIER_SENTINEL }),
+        1,
+    );
+
+    let snapshot = SonioxBoundaryPipelineSnapshot {
+        admitted: 1,
+        queue_offered: 1,
+        queue_accepted: 1,
+        jobs_consumed_current: 1,
+        inference_entered: 1,
+        inference_with_embeddings: 1,
+        plans_offered: 2,
+        plans_accepted: 2,
+        plans_completed: 2,
+        commits_attempted: 2,
+        commits_succeeded: 1,
+        commit_stale_retries: 1,
+        committed_row_swaps: 1,
+        ..SonioxBoundaryPipelineSnapshot::default()
+    };
+    assert!(snapshot.valid());
+    assert!(snapshot.terminally_accounted());
+    let ledger = test_ledger_with_boundary(&state, "soniox", Some(snapshot), true);
+    assert_eq!(ledger.boundary_pipeline, Some(snapshot));
+    assert!(
+        ledger
+            .capabilities
+            .boundary_pipeline_observability
+            .measurable
     );
 }
 
@@ -3284,6 +3553,8 @@ fn write_meeting_capture(
     speaker_frames: &[Vec<crate::db::SpeakerRow>],
     evidence: &MeetingEvidenceRecorder,
     fixture: &MeetingFixtureAttestation,
+    boundary_pipeline: Option<SonioxBoundaryPipelineSnapshot>,
+    acoustic_settled: bool,
 ) {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let dir = root.join(".qa-fixtures/live-sequence");
@@ -3312,6 +3583,8 @@ fn write_meeting_capture(
         artifacts,
         frames,
         speaker_frames,
+        boundary_pipeline,
+        acoustic_settled,
     );
     let ledger_bytes = serde_json::to_vec(&ledger).expect("serialize meeting evidence ledger");
     publish_generation_manifest(&dir, vendor, &generation_id, &ledger_bytes)
@@ -3496,7 +3769,17 @@ fn meeting_capture_after_start<R: tauri::Runtime>(
         "{vendor} produced no meeting transcript to measure"
     );
 
-    write_meeting_capture(vendor, &frames, &speaker_frames, evidence, fixture);
+    let boundary_pipeline = (vendor == "soniox" && acoustic_settled)
+        .then(|| live_buffer.soniox_boundary_pipeline_snapshot());
+    write_meeting_capture(
+        vendor,
+        &frames,
+        &speaker_frames,
+        evidence,
+        fixture,
+        boundary_pipeline,
+        acoustic_settled,
+    );
 }
 
 /// LUM-0206 on Soniox. The owner asked for all three vendors and only

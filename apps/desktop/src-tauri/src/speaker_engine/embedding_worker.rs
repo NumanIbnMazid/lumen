@@ -23,7 +23,9 @@ use std::sync::mpsc::TryRecvError;
 
 use tauri::{AppHandle, Emitter};
 
-use crate::live_transcript_buffer::{LiveTranscriptBuffer, PlannerBudget};
+use crate::live_transcript_buffer::{
+    LiveTranscriptBuffer, PlannerBudget, SonioxBoundaryPipelineCounter,
+};
 use crate::speaker_engine::FixedBoundaryEmbedding;
 
 /// Liveness telemetry for the acoustic engine (LUM-0073c), shared between the
@@ -885,8 +887,13 @@ fn worker_loop(
             };
             debug_assert!(result.plan.planner_bytes <= 8 * 1024 * 1024);
             debug_assert!(result.plan.primitive_visits <= 800_000);
+            record_boundary_commit_attempt(&buf);
             match buf.commit_soniox_boundary_plan(result.plan) {
                 Ok(receipt) => {
+                    record_boundary_commit_outcome(
+                        &buf,
+                        BoundaryCommitCounterOutcome::Succeeded(receipt.row_swaps),
+                    );
                     debug_assert!(receipt.operation_count <= 2);
                     debug_assert!(receipt.row_swaps <= 64);
                     debug_assert!(receipt.attempt <= 1);
@@ -913,6 +920,7 @@ fn worker_loop(
                 Err(crate::live_transcript_buffer::SonioxBoundaryCommitError::Stale)
                     if result.attempt == 0 =>
                 {
+                    record_boundary_commit_outcome(&buf, BoundaryCommitCounterOutcome::StaleRetry);
                     let _ = boundary_plan_tx.try_submit(BoundaryPlanningRequest {
                         job: result.job,
                         inferred: result.retry_inferred,
@@ -923,7 +931,9 @@ fn worker_loop(
                         planner_byte_limit: result.planner_byte_limit,
                     });
                 }
-                Err(_) => {}
+                Err(_) => {
+                    record_boundary_commit_outcome(&buf, BoundaryCommitCounterOutcome::Rejected);
+                }
             }
             continue;
         }
@@ -1493,10 +1503,18 @@ struct BoundaryPlanningResult {
 struct BoundaryPlannerSender {
     input: SyncSender<BoundaryPlanningRequest>,
     occupied: Arc<AtomicBool>,
+    observer: Weak<LiveTranscriptBuffer>,
 }
 
 impl BoundaryPlannerSender {
+    fn record(&self, counter: SonioxBoundaryPipelineCounter) {
+        if let Some(buffer) = self.observer.upgrade() {
+            buffer.record_soniox_boundary_pipeline(counter, 1);
+        }
+    }
+
     fn try_submit(&self, mut request: BoundaryPlanningRequest) -> bool {
+        self.record(SonioxBoundaryPipelineCounter::PlansOffered);
         #[cfg(test)]
         let limit = request.planner_byte_limit;
         #[cfg(not(test))]
@@ -1511,11 +1529,13 @@ impl BoundaryPlannerSender {
                 )
             })
         else {
+            self.record(SonioxBoundaryPipelineCounter::PlansRejected);
             return false;
         };
         let Ok(budget) =
             PlannerBudget::for_inputs(request.inferred.len(), limit, request_and_retry_bytes)
         else {
+            self.record(SonioxBoundaryPipelineCounter::PlansRejected);
             return false;
         };
         request.budget = Some(budget);
@@ -1524,12 +1544,15 @@ impl BoundaryPlannerSender {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
+            self.record(SonioxBoundaryPipelineCounter::PlansRejected);
             return false;
         }
         if self.input.try_send(request).is_err() {
             self.occupied.store(false, Ordering::Release);
+            self.record(SonioxBoundaryPipelineCounter::PlansRejected);
             return false;
         }
+        self.record(SonioxBoundaryPipelineCounter::PlansAccepted);
         true
     }
 
@@ -1587,6 +1610,8 @@ fn spawn_boundary_planner(
     let (result_tx, result_rx) = mpsc::sync_channel::<BoundaryPlanningResult>(1);
     let occupied = Arc::new(AtomicBool::new(false));
     let helper_occupied = Arc::clone(&occupied);
+    let sender_observer = buffer.clone();
+    let helper_observer = buffer.clone();
     let _ = std::thread::Builder::new()
         .name("lumen-boundary-plan".to_string())
         .spawn(move || {
@@ -1606,6 +1631,12 @@ fn spawn_boundary_planner(
                 };
                 let Ok(plan) = plan_result else {
                     helper_occupied.store(false, Ordering::Release);
+                    if let Some(session) = helper_observer.upgrade() {
+                        session.record_soniox_boundary_pipeline(
+                            SonioxBoundaryPipelineCounter::PlansFailed,
+                            1,
+                        );
+                    }
                     if buffer.strong_count() == 0 {
                         return;
                     }
@@ -1618,6 +1649,12 @@ fn spawn_boundary_planner(
                 // into a torn-down session.
                 let Some(session) = request.cancellation.upgrade_current() else {
                     helper_occupied.store(false, Ordering::Release);
+                    if let Some(session) = helper_observer.upgrade() {
+                        session.record_soniox_boundary_pipeline(
+                            SonioxBoundaryPipelineCounter::PlansFailed,
+                            1,
+                        );
+                    }
                     if buffer.strong_count() == 0 {
                         return;
                     }
@@ -1632,6 +1669,12 @@ fn spawn_boundary_planner(
                 drop(session);
                 if !still_current {
                     helper_occupied.store(false, Ordering::Release);
+                    if let Some(session) = helper_observer.upgrade() {
+                        session.record_soniox_boundary_pipeline(
+                            SonioxBoundaryPipelineCounter::PlansFailed,
+                            1,
+                        );
+                    }
                     if buffer.strong_count() == 0 {
                         return;
                     }
@@ -1654,7 +1697,19 @@ fn spawn_boundary_planner(
                 };
                 if result_tx.try_send(result).is_err() {
                     helper_occupied.store(false, Ordering::Release);
+                    if let Some(session) = helper_observer.upgrade() {
+                        session.record_soniox_boundary_pipeline(
+                            SonioxBoundaryPipelineCounter::PlansFailed,
+                            1,
+                        );
+                    }
                     continue;
+                }
+                if let Some(session) = helper_observer.upgrade() {
+                    session.record_soniox_boundary_pipeline(
+                        SonioxBoundaryPipelineCounter::PlansCompleted,
+                        1,
+                    );
                 }
             }
         });
@@ -1662,6 +1717,7 @@ fn spawn_boundary_planner(
         BoundaryPlannerSender {
             input: input_tx,
             occupied,
+            observer: sender_observer,
         },
         result_rx,
     )
@@ -1702,14 +1758,19 @@ fn process_local_boundary_job(
     status: Option<&AcousticEngineStatus>,
     boundary_plan_tx: &BoundaryPlannerSender,
 ) {
-    if !buffer.is_soniox_boundary_job_current(&job, tap.stream_end_ms()) {
+    let current = buffer.is_soniox_boundary_job_current(&job, tap.stream_end_ms());
+    record_boundary_job_consumption(buffer, current);
+    if !current {
         return;
     }
+    buffer.record_soniox_boundary_pipeline(SonioxBoundaryPipelineCounter::InferenceEntered, 1);
     if !buffer.begin_soniox_boundary_native_call(job.boundary_epoch, job.generation) {
+        buffer.record_soniox_boundary_pipeline(SonioxBoundaryPipelineCounter::InferenceError, 1);
         return;
     }
     let Some(pcm) = tap.extract_range_ms(job.start_ms, job.end_ms) else {
         buffer.end_soniox_boundary_native_call(job.boundary_epoch, job.generation);
+        buffer.record_soniox_boundary_pipeline(SonioxBoundaryPipelineCounter::InferenceError, 1);
         if let Some(status) = status {
             status.extract_misses.fetch_add(1, Ordering::Relaxed);
         }
@@ -1728,10 +1789,16 @@ fn process_local_boundary_job(
             local_speaker: 0,
         },
     };
+    let mut had_error = false;
     let ranges = match segmenter {
         Some(segmenter) => match segmenter.speaker_turn_spans_with_origin(&pcm_16k) {
             Ok(ranges) if !ranges.is_empty() => ranges,
-            _ => vec![whole_turn],
+            Ok(_) => vec![whole_turn],
+            Err(error) => {
+                had_error = true;
+                log::debug!("[speaker-embedder] local boundary segmentation failed: {error}");
+                vec![whole_turn]
+            }
         },
         None => vec![whole_turn],
     };
@@ -1746,6 +1813,7 @@ fn process_local_boundary_job(
     let mut inferred = BoundaryInputs::new();
     for range in ranges.into_iter().take(2) {
         if !buffer.begin_soniox_boundary_native_call(job.boundary_epoch, job.generation) {
+            record_boundary_inference_outcome(buffer, &inferred, true);
             return;
         }
         let embed_start = range.turn.embed_start.min(pcm_16k.len());
@@ -1763,14 +1831,18 @@ fn process_local_boundary_job(
                         turn: range.turn,
                         embedding,
                     });
+                } else {
+                    had_error = true;
                 }
             }
             Ok(None) => {}
             Err(error) => {
+                had_error = true;
                 log::debug!("[speaker-embedder] local boundary embedding failed: {error}");
             }
         }
     }
+    record_boundary_inference_outcome(buffer, &inferred, had_error);
     if inferred.is_empty() {
         return;
     }
@@ -1788,6 +1860,65 @@ fn process_local_boundary_job(
         #[cfg(test)]
         planner_byte_limit: 8 * 1024 * 1024,
     });
+}
+
+fn record_boundary_job_consumption(buffer: &LiveTranscriptBuffer, current: bool) {
+    buffer.record_soniox_boundary_pipeline(
+        if current {
+            SonioxBoundaryPipelineCounter::JobsConsumedCurrent
+        } else {
+            SonioxBoundaryPipelineCounter::JobsConsumedStale
+        },
+        1,
+    );
+}
+
+#[derive(Clone, Copy)]
+enum BoundaryCommitCounterOutcome {
+    Succeeded(usize),
+    StaleRetry,
+    Rejected,
+}
+
+fn record_boundary_commit_attempt(buffer: &LiveTranscriptBuffer) {
+    buffer.record_soniox_boundary_pipeline(SonioxBoundaryPipelineCounter::CommitsAttempted, 1);
+}
+
+fn record_boundary_commit_outcome(
+    buffer: &LiveTranscriptBuffer,
+    outcome: BoundaryCommitCounterOutcome,
+) {
+    match outcome {
+        BoundaryCommitCounterOutcome::Succeeded(row_swaps) => {
+            buffer.record_soniox_boundary_pipeline(
+                SonioxBoundaryPipelineCounter::CommitsSucceeded,
+                1,
+            );
+            buffer.record_soniox_boundary_pipeline(
+                SonioxBoundaryPipelineCounter::CommittedRowSwaps,
+                u64::try_from(row_swaps).unwrap_or(u64::MAX),
+            );
+        }
+        BoundaryCommitCounterOutcome::StaleRetry => buffer
+            .record_soniox_boundary_pipeline(SonioxBoundaryPipelineCounter::CommitStaleRetries, 1),
+        BoundaryCommitCounterOutcome::Rejected => buffer
+            .record_soniox_boundary_pipeline(SonioxBoundaryPipelineCounter::CommitsRejected, 1),
+    }
+}
+
+fn record_boundary_inference_outcome(
+    buffer: &LiveTranscriptBuffer,
+    inferred: &BoundaryInputs,
+    had_error: bool,
+) {
+    let counter = if !inferred.is_empty() {
+        SonioxBoundaryPipelineCounter::InferenceWithEmbeddings
+    } else if had_error {
+        SonioxBoundaryPipelineCounter::InferenceError
+    } else {
+        SonioxBoundaryPipelineCounter::InferenceEmpty
+    };
+    buffer.record_soniox_boundary_pipeline(counter, 1);
 }
 
 #[cfg(test)]
@@ -2042,8 +2173,10 @@ mod worker_tests {
     use super::{
         apply_and_publish_local_boundary_result, dominant_turn,
         install_boundary_apply_test_barrier, local_context_start_ms, pump_local_context_clock_once,
-        receive_next_work, select_boundary_ranges, test_job_channel, AcousticEngineStatus,
-        AcousticJob, EmbeddingJobSender, EmbeddingWorkerMessage, LocalBoundaryEmbedding,
+        receive_next_work, record_boundary_commit_attempt, record_boundary_commit_outcome,
+        record_boundary_inference_outcome, record_boundary_job_consumption, select_boundary_ranges,
+        test_job_channel, AcousticEngineStatus, AcousticJob, BoundaryCommitCounterOutcome,
+        BoundaryInputs, EmbeddingJobSender, EmbeddingWorkerMessage, LocalBoundaryEmbedding,
         LocalBoundaryJob, LocalContextClock, PriorityEmbeddingWorkerMessage, TurnJob, WorkerInput,
     };
     use crate::live_transcript_buffer::{BoundaryStability, LiveTranscriptBuffer};
@@ -2077,6 +2210,12 @@ mod worker_tests {
             !planner.try_submit(third),
             "occupied result keeps the single planner slot claimed"
         );
+        let counts = buffer.soniox_boundary_pipeline_snapshot_for_test();
+        assert_eq!(counts.plans_offered, 3);
+        assert_eq!(counts.plans_accepted, 1);
+        assert_eq!(counts.plans_rejected, 2);
+        assert_eq!(counts.plans_completed, 1);
+        assert_eq!(counts.plans_failed, 0);
         planner.release_result_slot();
         buffer.request_soniox_boundary_stop();
         assert_eq!(result.job.generation, 1);
@@ -2086,6 +2225,46 @@ mod worker_tests {
                 .turn_tap_stream_end_for_boundary_planner()
                 .expect("fixture clock"),
         ));
+    }
+
+    #[test]
+    fn boundary_pipeline_consumption_and_inference_outcomes_are_disjoint() {
+        let buffer = Arc::new(LiveTranscriptBuffer::new("boundary-outcomes".into()));
+        record_boundary_job_consumption(&buffer, true);
+        record_boundary_job_consumption(&buffer, false);
+
+        let empty = BoundaryInputs::new();
+        record_boundary_inference_outcome(&buffer, &empty, false);
+        record_boundary_inference_outcome(&buffer, &empty, true);
+        let with_embedding = super::boundary_planning_request_fixture(&buffer).inferred;
+        record_boundary_inference_outcome(&buffer, &with_embedding, true);
+
+        let counts = buffer.soniox_boundary_pipeline_snapshot_for_test();
+        assert_eq!(counts.jobs_consumed_current, 1);
+        assert_eq!(counts.jobs_consumed_stale, 1);
+        assert_eq!(counts.inference_with_embeddings, 1);
+        assert_eq!(counts.inference_empty, 1);
+        assert_eq!(counts.inference_error, 1);
+    }
+
+    #[test]
+    fn boundary_pipeline_commit_outcomes_partition_attempts_and_sum_row_swaps() {
+        let buffer = Arc::new(LiveTranscriptBuffer::new("boundary-commits".into()));
+        for outcome in [
+            BoundaryCommitCounterOutcome::Succeeded(3),
+            BoundaryCommitCounterOutcome::StaleRetry,
+            BoundaryCommitCounterOutcome::Rejected,
+        ] {
+            record_boundary_commit_attempt(&buffer);
+            record_boundary_commit_outcome(&buffer, outcome);
+        }
+
+        let counts = buffer.soniox_boundary_pipeline_snapshot_for_test();
+        assert_eq!(counts.commits_attempted, 3);
+        assert_eq!(counts.commits_succeeded, 1);
+        assert_eq!(counts.commit_stale_retries, 1);
+        assert_eq!(counts.commits_rejected, 1);
+        assert_eq!(counts.committed_row_swaps, 3);
     }
 
     #[test]

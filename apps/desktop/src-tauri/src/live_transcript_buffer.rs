@@ -744,6 +744,367 @@ const SONIOX_BOUNDARY_CONFIRM_HORIZON_MS: i64 = 2_000;
 pub(crate) const MAX_SONIOX_BOUNDARY_ROW_DELTAS: usize = 64;
 const MAX_SONIOX_BOUNDARY_PLANNER_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SONIOX_BOUNDARY_PLANNER_VISITS: usize = 800_000;
+const MAX_SONIOX_BOUNDARY_COUNTER: u64 = 2_000_000;
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SonioxBoundaryPipelineSnapshot {
+    pub(crate) candidate_recorded: u64,
+    pub(crate) candidate_confirmed: u64,
+    pub(crate) candidate_expired: u64,
+    pub(crate) admission_rejected_rate: u64,
+    pub(crate) admitted: u64,
+    pub(crate) admitted_deferred: u64,
+    pub(crate) deferred_expired: u64,
+    pub(crate) queue_offered: u64,
+    pub(crate) queue_accepted: u64,
+    pub(crate) queue_dropped: u64,
+    pub(crate) jobs_consumed_current: u64,
+    pub(crate) jobs_consumed_stale: u64,
+    pub(crate) inference_entered: u64,
+    pub(crate) inference_with_embeddings: u64,
+    pub(crate) inference_empty: u64,
+    pub(crate) inference_error: u64,
+    pub(crate) plans_offered: u64,
+    pub(crate) plans_accepted: u64,
+    pub(crate) plans_rejected: u64,
+    pub(crate) plans_completed: u64,
+    pub(crate) plans_failed: u64,
+    pub(crate) commits_attempted: u64,
+    pub(crate) commits_succeeded: u64,
+    pub(crate) commit_stale_retries: u64,
+    pub(crate) commits_rejected: u64,
+    pub(crate) committed_row_swaps: u64,
+}
+
+#[cfg(test)]
+impl SonioxBoundaryPipelineSnapshot {
+    fn checked_sum(values: &[u64]) -> Option<u64> {
+        values
+            .iter()
+            .try_fold(0_u64, |sum, value| sum.checked_add(*value))
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        let values = [
+            self.candidate_recorded,
+            self.candidate_confirmed,
+            self.candidate_expired,
+            self.admission_rejected_rate,
+            self.admitted,
+            self.admitted_deferred,
+            self.deferred_expired,
+            self.queue_offered,
+            self.queue_accepted,
+            self.queue_dropped,
+            self.jobs_consumed_current,
+            self.jobs_consumed_stale,
+            self.inference_entered,
+            self.inference_with_embeddings,
+            self.inference_empty,
+            self.inference_error,
+            self.plans_offered,
+            self.plans_accepted,
+            self.plans_rejected,
+            self.plans_completed,
+            self.plans_failed,
+            self.commits_attempted,
+            self.commits_succeeded,
+            self.commit_stale_retries,
+            self.commits_rejected,
+            self.committed_row_swaps,
+        ];
+        if values
+            .iter()
+            .any(|value| *value > MAX_SONIOX_BOUNDARY_COUNTER)
+        {
+            return false;
+        }
+        let Some(candidate_closed) =
+            Self::checked_sum(&[self.candidate_confirmed, self.candidate_expired])
+        else {
+            return false;
+        };
+        let Some(queue_classified) = Self::checked_sum(&[self.queue_accepted, self.queue_dropped])
+        else {
+            return false;
+        };
+        let Some(jobs_consumed) =
+            Self::checked_sum(&[self.jobs_consumed_current, self.jobs_consumed_stale])
+        else {
+            return false;
+        };
+        let Some(inference_classified) = Self::checked_sum(&[
+            self.inference_with_embeddings,
+            self.inference_empty,
+            self.inference_error,
+        ]) else {
+            return false;
+        };
+        let Some(plan_offer_sources) =
+            Self::checked_sum(&[self.inference_with_embeddings, self.commit_stale_retries])
+        else {
+            return false;
+        };
+        let Some(plans_classified) = Self::checked_sum(&[self.plans_accepted, self.plans_rejected])
+        else {
+            return false;
+        };
+        let Some(plan_results) = Self::checked_sum(&[self.plans_completed, self.plans_failed])
+        else {
+            return false;
+        };
+        let Some(commits_classified) = Self::checked_sum(&[
+            self.commits_succeeded,
+            self.commit_stale_retries,
+            self.commits_rejected,
+        ]) else {
+            return false;
+        };
+        let Some(max_row_swaps) = self
+            .commits_succeeded
+            .checked_mul(MAX_SONIOX_BOUNDARY_ROW_DELTAS as u64)
+        else {
+            return false;
+        };
+        candidate_closed <= self.candidate_recorded
+            && self.admitted_deferred <= self.admitted
+            && self.deferred_expired <= self.admitted_deferred
+            && self.queue_offered <= self.admitted
+            && self.queue_offered == queue_classified
+            && jobs_consumed <= self.queue_accepted
+            && self.inference_entered <= self.jobs_consumed_current
+            && inference_classified <= self.inference_entered
+            && self.plans_offered <= plan_offer_sources
+            && self.plans_offered == plans_classified
+            && plan_results <= self.plans_accepted
+            && self.commits_attempted <= self.plans_completed
+            && self.commits_attempted == commits_classified
+            && self.committed_row_swaps <= max_row_swaps
+    }
+
+    pub(crate) fn terminally_accounted(&self) -> bool {
+        self.valid()
+            && Self::checked_sum(&[self.candidate_confirmed, self.candidate_expired])
+                == Some(self.candidate_recorded)
+            && Self::checked_sum(&[self.queue_offered, self.deferred_expired])
+                == Some(self.admitted)
+            && Self::checked_sum(&[self.jobs_consumed_current, self.jobs_consumed_stale])
+                == Some(self.queue_accepted)
+            && self.inference_entered == self.jobs_consumed_current
+            && Self::checked_sum(&[
+                self.inference_with_embeddings,
+                self.inference_empty,
+                self.inference_error,
+            ]) == Some(self.inference_entered)
+            && Self::checked_sum(&[self.plans_completed, self.plans_failed])
+                == Some(self.plans_accepted)
+            && self.commits_attempted == self.plans_completed
+    }
+
+    pub(crate) fn from_json_value(value: &serde_json::Value) -> Option<Self> {
+        let snapshot = serde_json::from_value::<Self>(value.clone()).ok()?;
+        snapshot.valid().then_some(snapshot)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn checked_delta_from(self, before: Self) -> Option<Self> {
+        Some(Self {
+            candidate_recorded: self
+                .candidate_recorded
+                .checked_sub(before.candidate_recorded)?,
+            candidate_confirmed: self
+                .candidate_confirmed
+                .checked_sub(before.candidate_confirmed)?,
+            candidate_expired: self
+                .candidate_expired
+                .checked_sub(before.candidate_expired)?,
+            admission_rejected_rate: self
+                .admission_rejected_rate
+                .checked_sub(before.admission_rejected_rate)?,
+            admitted: self.admitted.checked_sub(before.admitted)?,
+            admitted_deferred: self
+                .admitted_deferred
+                .checked_sub(before.admitted_deferred)?,
+            deferred_expired: self.deferred_expired.checked_sub(before.deferred_expired)?,
+            queue_offered: self.queue_offered.checked_sub(before.queue_offered)?,
+            queue_accepted: self.queue_accepted.checked_sub(before.queue_accepted)?,
+            queue_dropped: self.queue_dropped.checked_sub(before.queue_dropped)?,
+            jobs_consumed_current: self
+                .jobs_consumed_current
+                .checked_sub(before.jobs_consumed_current)?,
+            jobs_consumed_stale: self
+                .jobs_consumed_stale
+                .checked_sub(before.jobs_consumed_stale)?,
+            inference_entered: self
+                .inference_entered
+                .checked_sub(before.inference_entered)?,
+            inference_with_embeddings: self
+                .inference_with_embeddings
+                .checked_sub(before.inference_with_embeddings)?,
+            inference_empty: self.inference_empty.checked_sub(before.inference_empty)?,
+            inference_error: self.inference_error.checked_sub(before.inference_error)?,
+            plans_offered: self.plans_offered.checked_sub(before.plans_offered)?,
+            plans_accepted: self.plans_accepted.checked_sub(before.plans_accepted)?,
+            plans_rejected: self.plans_rejected.checked_sub(before.plans_rejected)?,
+            plans_completed: self.plans_completed.checked_sub(before.plans_completed)?,
+            plans_failed: self.plans_failed.checked_sub(before.plans_failed)?,
+            commits_attempted: self
+                .commits_attempted
+                .checked_sub(before.commits_attempted)?,
+            commits_succeeded: self
+                .commits_succeeded
+                .checked_sub(before.commits_succeeded)?,
+            commit_stale_retries: self
+                .commit_stale_retries
+                .checked_sub(before.commit_stale_retries)?,
+            commits_rejected: self.commits_rejected.checked_sub(before.commits_rejected)?,
+            committed_row_swaps: self
+                .committed_row_swaps
+                .checked_sub(before.committed_row_swaps)?,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SonioxBoundaryPipelineCounter {
+    CandidateRecorded,
+    CandidateConfirmed,
+    CandidateExpired,
+    AdmissionRejectedRate,
+    Admitted,
+    AdmittedDeferred,
+    DeferredExpired,
+    QueueOffered,
+    QueueAccepted,
+    QueueDropped,
+    JobsConsumedCurrent,
+    JobsConsumedStale,
+    InferenceEntered,
+    InferenceWithEmbeddings,
+    InferenceEmpty,
+    InferenceError,
+    PlansOffered,
+    PlansAccepted,
+    PlansRejected,
+    PlansCompleted,
+    PlansFailed,
+    CommitsAttempted,
+    CommitsSucceeded,
+    CommitStaleRetries,
+    CommitsRejected,
+    CommittedRowSwaps,
+}
+
+#[derive(Default)]
+struct SonioxBoundaryPipelineCounts {
+    candidate_recorded: AtomicU64,
+    candidate_confirmed: AtomicU64,
+    candidate_expired: AtomicU64,
+    admission_rejected_rate: AtomicU64,
+    admitted: AtomicU64,
+    admitted_deferred: AtomicU64,
+    deferred_expired: AtomicU64,
+    queue_offered: AtomicU64,
+    queue_accepted: AtomicU64,
+    queue_dropped: AtomicU64,
+    jobs_consumed_current: AtomicU64,
+    jobs_consumed_stale: AtomicU64,
+    inference_entered: AtomicU64,
+    inference_with_embeddings: AtomicU64,
+    inference_empty: AtomicU64,
+    inference_error: AtomicU64,
+    plans_offered: AtomicU64,
+    plans_accepted: AtomicU64,
+    plans_rejected: AtomicU64,
+    plans_completed: AtomicU64,
+    plans_failed: AtomicU64,
+    commits_attempted: AtomicU64,
+    commits_succeeded: AtomicU64,
+    commit_stale_retries: AtomicU64,
+    commits_rejected: AtomicU64,
+    committed_row_swaps: AtomicU64,
+}
+
+impl SonioxBoundaryPipelineCounts {
+    fn increment(counter: &AtomicU64, amount: u64) {
+        let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            Some(
+                value
+                    .saturating_add(amount)
+                    .min(MAX_SONIOX_BOUNDARY_COUNTER),
+            )
+        });
+    }
+
+    fn record(&self, counter: SonioxBoundaryPipelineCounter, amount: u64) {
+        let target = match counter {
+            SonioxBoundaryPipelineCounter::CandidateRecorded => &self.candidate_recorded,
+            SonioxBoundaryPipelineCounter::CandidateConfirmed => &self.candidate_confirmed,
+            SonioxBoundaryPipelineCounter::CandidateExpired => &self.candidate_expired,
+            SonioxBoundaryPipelineCounter::AdmissionRejectedRate => &self.admission_rejected_rate,
+            SonioxBoundaryPipelineCounter::Admitted => &self.admitted,
+            SonioxBoundaryPipelineCounter::AdmittedDeferred => &self.admitted_deferred,
+            SonioxBoundaryPipelineCounter::DeferredExpired => &self.deferred_expired,
+            SonioxBoundaryPipelineCounter::QueueOffered => &self.queue_offered,
+            SonioxBoundaryPipelineCounter::QueueAccepted => &self.queue_accepted,
+            SonioxBoundaryPipelineCounter::QueueDropped => &self.queue_dropped,
+            SonioxBoundaryPipelineCounter::JobsConsumedCurrent => &self.jobs_consumed_current,
+            SonioxBoundaryPipelineCounter::JobsConsumedStale => &self.jobs_consumed_stale,
+            SonioxBoundaryPipelineCounter::InferenceEntered => &self.inference_entered,
+            SonioxBoundaryPipelineCounter::InferenceWithEmbeddings => {
+                &self.inference_with_embeddings
+            }
+            SonioxBoundaryPipelineCounter::InferenceEmpty => &self.inference_empty,
+            SonioxBoundaryPipelineCounter::InferenceError => &self.inference_error,
+            SonioxBoundaryPipelineCounter::PlansOffered => &self.plans_offered,
+            SonioxBoundaryPipelineCounter::PlansAccepted => &self.plans_accepted,
+            SonioxBoundaryPipelineCounter::PlansRejected => &self.plans_rejected,
+            SonioxBoundaryPipelineCounter::PlansCompleted => &self.plans_completed,
+            SonioxBoundaryPipelineCounter::PlansFailed => &self.plans_failed,
+            SonioxBoundaryPipelineCounter::CommitsAttempted => &self.commits_attempted,
+            SonioxBoundaryPipelineCounter::CommitsSucceeded => &self.commits_succeeded,
+            SonioxBoundaryPipelineCounter::CommitStaleRetries => &self.commit_stale_retries,
+            SonioxBoundaryPipelineCounter::CommitsRejected => &self.commits_rejected,
+            SonioxBoundaryPipelineCounter::CommittedRowSwaps => &self.committed_row_swaps,
+        };
+        Self::increment(target, amount);
+    }
+
+    #[cfg(test)]
+    fn snapshot(&self) -> SonioxBoundaryPipelineSnapshot {
+        let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        SonioxBoundaryPipelineSnapshot {
+            candidate_recorded: load(&self.candidate_recorded),
+            candidate_confirmed: load(&self.candidate_confirmed),
+            candidate_expired: load(&self.candidate_expired),
+            admission_rejected_rate: load(&self.admission_rejected_rate),
+            admitted: load(&self.admitted),
+            admitted_deferred: load(&self.admitted_deferred),
+            deferred_expired: load(&self.deferred_expired),
+            queue_offered: load(&self.queue_offered),
+            queue_accepted: load(&self.queue_accepted),
+            queue_dropped: load(&self.queue_dropped),
+            jobs_consumed_current: load(&self.jobs_consumed_current),
+            jobs_consumed_stale: load(&self.jobs_consumed_stale),
+            inference_entered: load(&self.inference_entered),
+            inference_with_embeddings: load(&self.inference_with_embeddings),
+            inference_empty: load(&self.inference_empty),
+            inference_error: load(&self.inference_error),
+            plans_offered: load(&self.plans_offered),
+            plans_accepted: load(&self.plans_accepted),
+            plans_rejected: load(&self.plans_rejected),
+            plans_completed: load(&self.plans_completed),
+            plans_failed: load(&self.plans_failed),
+            commits_attempted: load(&self.commits_attempted),
+            commits_succeeded: load(&self.commits_succeeded),
+            commit_stale_retries: load(&self.commit_stale_retries),
+            commits_rejected: load(&self.commits_rejected),
+            committed_row_swaps: load(&self.committed_row_swaps),
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct BoundaryPlannerReservation {
@@ -1357,6 +1718,7 @@ pub struct LiveTranscriptBuffer {
     /// before apply, allowing the priority tail to be queued immediately.
     soniox_boundary_stop_pending: AtomicBool,
     soniox_boundary_plan_generation: Arc<AtomicU64>,
+    soniox_boundary_pipeline: SonioxBoundaryPipelineCounts,
     #[cfg(test)]
     boundary_event_attempts: AtomicU64,
     /// Narrow cancellation/mutation gate. A boundary apply holds this only for
@@ -1444,6 +1806,7 @@ impl LiveTranscriptBuffer {
             soniox_boundaries: Mutex::new(SonioxBoundaryState::default()),
             soniox_boundary_stop_pending: AtomicBool::new(false),
             soniox_boundary_plan_generation: Arc::new(AtomicU64::new(0)),
+            soniox_boundary_pipeline: SonioxBoundaryPipelineCounts::default(),
             #[cfg(test)]
             boundary_event_attempts: AtomicU64::new(0),
             soniox_boundary_mutation_gate: Mutex::new(()),
@@ -1669,6 +2032,7 @@ impl LiveTranscriptBuffer {
         let Some(next_generation) = state.generation.checked_add(1) else {
             state.admission_open = false;
             state.active_epoch = None;
+            self.record_soniox_boundary_lifecycle_closure(&state.records);
             state.records.clear();
             self.soniox_boundary_plan_generation
                 .store(u64::MAX, Ordering::Release);
@@ -1682,6 +2046,7 @@ impl LiveTranscriptBuffer {
         state.greatest_sequence = 0;
         state.greatest_cut_ms = 0;
         state.last_admitted_cut_ms = None;
+        self.record_soniox_boundary_lifecycle_closure(&state.records);
         state.records.clear();
         let _mutation_gate = self
             .soniox_boundary_mutation_gate
@@ -1719,6 +2084,7 @@ impl LiveTranscriptBuffer {
                 self.soniox_boundary_plan_generation
                     .store(u64::MAX, Ordering::Release);
             }
+            self.record_soniox_boundary_lifecycle_closure(&state.records);
             state.records.clear();
         }
         drop(state);
@@ -1798,10 +2164,76 @@ impl LiveTranscriptBuffer {
         })
     }
 
-    fn sweep_soniox_boundary_records(state: &mut SonioxBoundaryState, now_ms: i64) {
-        state
-            .records
-            .retain(|record| record.expires_at_ms >= now_ms);
+    pub(crate) fn record_soniox_boundary_pipeline(
+        &self,
+        counter: SonioxBoundaryPipelineCounter,
+        amount: u64,
+    ) {
+        self.soniox_boundary_pipeline.record(counter, amount);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn soniox_boundary_pipeline_snapshot(&self) -> SonioxBoundaryPipelineSnapshot {
+        self.soniox_boundary_pipeline.snapshot()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn soniox_boundary_pipeline_snapshot_for_test(
+        &self,
+    ) -> SonioxBoundaryPipelineSnapshot {
+        self.soniox_boundary_pipeline_snapshot()
+    }
+
+    fn record_soniox_boundary_lifecycle_closure(&self, records: &VecDeque<SonioxBoundaryRecord>) {
+        let mut candidate_expired = 0_u64;
+        let mut deferred_expired = 0_u64;
+        for record in records {
+            match record.state {
+                SonioxBoundaryRecordState::Candidate { .. } => {
+                    candidate_expired = candidate_expired.saturating_add(1);
+                }
+                SonioxBoundaryRecordState::Admitted { dispatched: false } => {
+                    deferred_expired = deferred_expired.saturating_add(1);
+                }
+                SonioxBoundaryRecordState::Admitted { dispatched: true } => {}
+            }
+        }
+        self.record_soniox_boundary_pipeline(
+            SonioxBoundaryPipelineCounter::CandidateExpired,
+            candidate_expired,
+        );
+        self.record_soniox_boundary_pipeline(
+            SonioxBoundaryPipelineCounter::DeferredExpired,
+            deferred_expired,
+        );
+    }
+
+    fn sweep_soniox_boundary_records(&self, state: &mut SonioxBoundaryState, now_ms: i64) {
+        let mut candidate_expired = 0_u64;
+        let mut deferred_expired = 0_u64;
+        state.records.retain(|record| {
+            let retained = record.expires_at_ms >= now_ms;
+            if !retained {
+                match record.state {
+                    SonioxBoundaryRecordState::Candidate { .. } => {
+                        candidate_expired = candidate_expired.saturating_add(1);
+                    }
+                    SonioxBoundaryRecordState::Admitted { dispatched: false } => {
+                        deferred_expired = deferred_expired.saturating_add(1);
+                    }
+                    SonioxBoundaryRecordState::Admitted { dispatched: true } => {}
+                }
+            }
+            retained
+        });
+        self.record_soniox_boundary_pipeline(
+            SonioxBoundaryPipelineCounter::CandidateExpired,
+            candidate_expired,
+        );
+        self.record_soniox_boundary_pipeline(
+            SonioxBoundaryPipelineCounter::DeferredExpired,
+            deferred_expired,
+        );
     }
 
     fn enqueue_soniox_boundary_jobs(
@@ -1811,7 +2243,13 @@ impl LiveTranscriptBuffer {
         if jobs.is_empty() {
             return 0;
         }
+        let offered = u64::try_from(jobs.len()).unwrap_or(u64::MAX);
+        self.record_soniox_boundary_pipeline(SonioxBoundaryPipelineCounter::QueueOffered, offered);
         if self.soniox_boundary_stop_pending.load(Ordering::Acquire) {
+            self.record_soniox_boundary_pipeline(
+                SonioxBoundaryPipelineCounter::QueueDropped,
+                offered,
+            );
             return 0;
         }
         let sender = self
@@ -1820,20 +2258,37 @@ impl LiveTranscriptBuffer {
             .unwrap_or_else(|error| error.into_inner())
             .clone();
         let Some(sender) = sender else {
+            self.record_soniox_boundary_pipeline(
+                SonioxBoundaryPipelineCounter::QueueDropped,
+                offered,
+            );
             return 0;
         };
         let Some(now_ms) = self.soniox_boundary_audio_clock_ms() else {
+            self.record_soniox_boundary_pipeline(
+                SonioxBoundaryPipelineCounter::QueueDropped,
+                offered,
+            );
             return 0;
         };
-        jobs.into_iter()
-            .filter(|job| {
-                job.cut_ms > 0
-                    && job.end_ms > job.start_ms
-                    && job.cut_ms <= now_ms.saturating_add(SONIOX_BOUNDARY_MAX_LEAD_MS)
-                    && now_ms.saturating_sub(job.cut_ms) <= SONIOX_BOUNDARY_TTL_MS
-                    && sender.enqueue_boundary(job.clone())
-            })
-            .count()
+        let mut accepted = 0_usize;
+        for job in jobs {
+            let queued = job.cut_ms > 0
+                && job.end_ms > job.start_ms
+                && job.cut_ms <= now_ms.saturating_add(SONIOX_BOUNDARY_MAX_LEAD_MS)
+                && now_ms.saturating_sub(job.cut_ms) <= SONIOX_BOUNDARY_TTL_MS
+                && sender.enqueue_boundary(job);
+            self.record_soniox_boundary_pipeline(
+                if queued {
+                    SonioxBoundaryPipelineCounter::QueueAccepted
+                } else {
+                    SonioxBoundaryPipelineCounter::QueueDropped
+                },
+                1,
+            );
+            accepted = accepted.saturating_add(usize::from(queued));
+        }
+        accepted
     }
 
     /// Admit a label-free Soniox boundary observation. Sequence and time are
@@ -1868,7 +2323,7 @@ impl LiveTranscriptBuffer {
             if !state.admission_open || state.active_epoch != Some(epoch.sequence) {
                 return false;
             }
-            Self::sweep_soniox_boundary_records(&mut state, now_ms);
+            self.sweep_soniox_boundary_records(&mut state, now_ms);
             if observation_sequence < state.greatest_sequence
                 || cut_ms < state.greatest_cut_ms
                 || state.records.iter().any(|record| {
@@ -1922,16 +2377,30 @@ impl LiveTranscriptBuffer {
                     state.greatest_sequence = state.greatest_sequence.max(observation_sequence);
                     state.greatest_cut_ms = state.greatest_cut_ms.max(cut_ms);
                     state.pending_high_water = state.pending_high_water.max(state.records.len());
+                    self.record_soniox_boundary_pipeline(
+                        SonioxBoundaryPipelineCounter::CandidateRecorded,
+                        1,
+                    );
                     return true;
                 }
                 (BoundaryStability::Final, None) => (Some(cut_ms), None),
             };
 
             let admit_cut = admit_cut.expect("admitted boundary has a cut");
+            if confirmed_index.is_some() {
+                self.record_soniox_boundary_pipeline(
+                    SonioxBoundaryPipelineCounter::CandidateConfirmed,
+                    1,
+                );
+            }
             if state
                 .last_admitted_cut_ms
                 .is_some_and(|last| admit_cut.saturating_sub(last) < self.local_context_advance_ms)
             {
+                self.record_soniox_boundary_pipeline(
+                    SonioxBoundaryPipelineCounter::AdmissionRejectedRate,
+                    1,
+                );
                 if let Some(index) = confirmed_index {
                     let _ = state.records.remove(index);
                 }
@@ -1966,6 +2435,13 @@ impl LiveTranscriptBuffer {
             state.last_admitted_cut_ms = Some(admit_cut);
             state.accepted_total = state.accepted_total.saturating_add(1);
             state.pending_high_water = state.pending_high_water.max(state.records.len());
+            self.record_soniox_boundary_pipeline(SonioxBoundaryPipelineCounter::Admitted, 1);
+            if !dispatched {
+                self.record_soniox_boundary_pipeline(
+                    SonioxBoundaryPipelineCounter::AdmittedDeferred,
+                    1,
+                );
+            }
             if dispatched {
                 ready_jobs.push(job);
             }
@@ -1987,7 +2463,7 @@ impl LiveTranscriptBuffer {
                 .soniox_boundaries
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            Self::sweep_soniox_boundary_records(&mut state, now_ms);
+            self.sweep_soniox_boundary_records(&mut state, now_ms);
             if !state.admission_open {
                 return 0;
             }
@@ -2044,6 +2520,7 @@ impl LiveTranscriptBuffer {
             self.soniox_boundary_plan_generation
                 .store(u64::MAX, Ordering::Release);
         }
+        self.record_soniox_boundary_lifecycle_closure(&lifecycle.records);
         lifecycle.records.clear();
         let generation = lifecycle.generation;
         drop(_mutation_gate);
@@ -2072,6 +2549,7 @@ impl LiveTranscriptBuffer {
             self.soniox_boundary_plan_generation
                 .store(u64::MAX, Ordering::Release);
         }
+        self.record_soniox_boundary_lifecycle_closure(&state.records);
         state.records.clear();
         let generation = state.generation;
         drop(state);
@@ -7992,6 +8470,96 @@ mod tests {
             assert_eq!(jobs[0].cut_ms, 8_000);
             assert_eq!(jobs[0].observation_sequence, 2);
         }
+    }
+
+    #[test]
+    fn boundary_pipeline_candidate_defer_rate_queue_and_expiry_are_distinct() {
+        let (buffer, epoch, scheduled, tap) = boundary_test_buffer(4_000);
+        tap.push(&vec![0; 10_000]);
+
+        assert!(buffer.observe_soniox_boundary(&epoch, 1, 10_000, BoundaryStability::Provisional,));
+        assert!(buffer.observe_soniox_boundary(&epoch, 2, 10_050, BoundaryStability::Final,));
+        assert!(scheduled.drain_boundaries().is_empty());
+
+        tap.push(&vec![0; 2_000]);
+        assert_eq!(buffer.pump_ready_soniox_boundaries(tap.stream_end_ms()), 1);
+        assert_eq!(scheduled.drain_boundaries().len(), 1);
+        assert!(!buffer.observe_soniox_boundary(&epoch, 3, 12_000, BoundaryStability::Final,));
+        assert!(buffer.observe_soniox_boundary(&epoch, 4, 12_000, BoundaryStability::Provisional,));
+
+        tap.push(&vec![0; 12_001]);
+        assert_eq!(buffer.pump_ready_soniox_boundaries(tap.stream_end_ms()), 0);
+        let counts = buffer.soniox_boundary_pipeline_snapshot_for_test();
+        assert_eq!(counts.candidate_recorded, 2);
+        assert_eq!(counts.candidate_confirmed, 1);
+        assert_eq!(counts.candidate_expired, 1);
+        assert_eq!(counts.admission_rejected_rate, 1);
+        assert_eq!(counts.admitted, 1);
+        assert_eq!(counts.admitted_deferred, 1);
+        assert_eq!(counts.deferred_expired, 0);
+        assert_eq!(counts.queue_offered, 1);
+        assert_eq!(counts.queue_accepted, 1);
+        assert_eq!(counts.queue_dropped, 0);
+        assert!(counts.valid());
+    }
+
+    #[test]
+    fn boundary_pipeline_snapshot_delta_is_checked_and_fixed_width() {
+        let mut before = SonioxBoundaryPipelineSnapshot::default();
+        before.admitted = 2;
+        let mut after = before;
+        after.admitted = 5;
+        after.admitted_deferred = 1;
+
+        let delta = after
+            .checked_delta_from(before)
+            .expect("monotonic fixed counter snapshot");
+        assert_eq!(delta.admitted, 3);
+        assert_eq!(delta.admitted_deferred, 1);
+        assert_eq!(delta.queue_offered, 0);
+
+        before.admitted = 6;
+        assert!(after.checked_delta_from(before).is_none());
+    }
+
+    #[test]
+    fn boundary_pipeline_queue_saturation_partitions_every_admitted_offer() {
+        let (buffer, epoch, scheduled, tap) = boundary_test_buffer(2_000);
+        tap.push(&vec![0; 22_000]);
+        for (sequence, cut_ms) in [12_000, 14_000, 16_000, 18_000, 20_000]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(buffer.observe_soniox_boundary(
+                &epoch,
+                sequence as u64 + 1,
+                cut_ms,
+                BoundaryStability::Final,
+            ));
+        }
+
+        assert_eq!(scheduled.drain_boundaries().len(), 4);
+        let counts = buffer.soniox_boundary_pipeline_snapshot_for_test();
+        assert_eq!(counts.admitted, 5);
+        assert_eq!(counts.queue_offered, 5);
+        assert_eq!(counts.queue_accepted, 4);
+        assert_eq!(counts.queue_dropped, 1);
+        assert!(counts.valid());
+    }
+
+    #[test]
+    fn boundary_pipeline_lifecycle_closes_an_undispatched_admission() {
+        let (buffer, epoch, scheduled, tap) = boundary_test_buffer(4_000);
+        tap.push(&vec![0; 10_000]);
+        assert!(buffer.observe_soniox_boundary(&epoch, 1, 10_000, BoundaryStability::Final,));
+        assert!(scheduled.drain_boundaries().is_empty());
+
+        buffer.request_soniox_boundary_stop();
+        let counts = buffer.soniox_boundary_pipeline_snapshot_for_test();
+        assert_eq!(counts.admitted, 1);
+        assert_eq!(counts.admitted_deferred, 1);
+        assert_eq!(counts.deferred_expired, 1);
+        assert!(counts.valid());
     }
 
     #[test]

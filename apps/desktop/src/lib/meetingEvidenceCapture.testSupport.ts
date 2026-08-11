@@ -24,6 +24,34 @@ const MAX_COUNTER = 2_000_000;
 const MAX_REASON_BYTES = 1_024;
 const ARTIFACT_KEYS = ['rows', 'speaker_frames', 'speakers'] as const;
 const EVENT_KINDS = new Set(['partial', 'final', 'frame', 'barrier']);
+const BOUNDARY_PIPELINE_KEYS = [
+  'candidate_recorded',
+  'candidate_confirmed',
+  'candidate_expired',
+  'admission_rejected_rate',
+  'admitted',
+  'admitted_deferred',
+  'deferred_expired',
+  'queue_offered',
+  'queue_accepted',
+  'queue_dropped',
+  'jobs_consumed_current',
+  'jobs_consumed_stale',
+  'inference_entered',
+  'inference_with_embeddings',
+  'inference_empty',
+  'inference_error',
+  'plans_offered',
+  'plans_accepted',
+  'plans_rejected',
+  'plans_completed',
+  'plans_failed',
+  'commits_attempted',
+  'commits_succeeded',
+  'commit_stale_retries',
+  'commits_rejected',
+  'committed_row_swaps',
+] as const;
 
 export const MEETING_VENDORS = ['speechmatics', 'soniox', 'elevenlabs'] as const;
 export type MeetingVendor = (typeof MEETING_VENDORS)[number];
@@ -38,10 +66,25 @@ export interface MeetingEvidenceEvent {
   elapsed_ms: number;
   kind: string;
   frame_index?: number;
+  start_ms?: number;
+  end_ms?: number;
   text_tokens?: string[];
+  text_truncated?: boolean;
   row_token?: string;
+  speaker_token?: string;
   turn_key?: string;
+  owner_token?: string;
+  owner_provenance?: string;
+  provider_turn_token?: string;
+  local_candidate_token?: string;
+  local_candidate_result?: string;
+  assignment_reason?: string;
 }
+
+export type SonioxBoundaryPipelineSnapshot = Record<
+  (typeof BOUNDARY_PIPELINE_KEYS)[number],
+  number
+>;
 
 export interface ArtifactEvidence {
   file: string;
@@ -133,7 +176,9 @@ export interface MeetingEvidenceManifest {
     provider_boundary_evidence: EvidenceCapability;
     local_acoustic_evidence: EvidenceCapability;
     stable_turn_membership: EvidenceCapability;
+    boundary_pipeline_observability?: EvidenceCapability;
   };
+  boundary_pipeline?: SonioxBoundaryPipelineSnapshot | null;
   row_memberships: RowMembershipEvidence[];
   events: MeetingEvidenceEvent[];
 }
@@ -153,7 +198,8 @@ export type EvidenceLane =
   | 'partial_to_final_handoff'
   | 'late_attribution'
   | 'displayed_unknown_dwell'
-  | 'stable_turn_membership';
+  | 'stable_turn_membership'
+  | 'boundary_pipeline_observability';
 
 type ArtifactKey = (typeof ARTIFACT_KEYS)[number];
 type ArtifactBytes = Record<string, Uint8Array>;
@@ -179,6 +225,53 @@ function hasExactlyKeys(value: Record<string, unknown>, expected: readonly strin
   return actual.length === wanted.length && actual.every((key, index) => key === wanted[index]);
 }
 
+function hasOnlyKeys(
+  value: Record<string, unknown>,
+  allowed: readonly string[],
+  required: readonly string[]
+): boolean {
+  const keys = Object.keys(value);
+  const allowedSet = new Set(allowed);
+  return keys.every((key) => allowedSet.has(key)) && required.every((key) => key in value);
+}
+
+function validBoundaryPipeline(value: unknown): value is SonioxBoundaryPipelineSnapshot {
+  if (!isRecord(value) || !hasExactlyKeys(value, BOUNDARY_PIPELINE_KEYS)) return false;
+  if (!BOUNDARY_PIPELINE_KEYS.every((key) => isSafeInteger(value[key], MAX_COUNTER))) return false;
+  const counts = value as SonioxBoundaryPipelineSnapshot;
+  return (
+    counts.candidate_confirmed + counts.candidate_expired <= counts.candidate_recorded &&
+    counts.admitted_deferred <= counts.admitted &&
+    counts.deferred_expired <= counts.admitted_deferred &&
+    counts.queue_offered <= counts.admitted &&
+    counts.queue_offered === counts.queue_accepted + counts.queue_dropped &&
+    counts.jobs_consumed_current + counts.jobs_consumed_stale <= counts.queue_accepted &&
+    counts.inference_entered <= counts.jobs_consumed_current &&
+    counts.inference_with_embeddings + counts.inference_empty + counts.inference_error <=
+      counts.inference_entered &&
+    counts.plans_offered <= counts.inference_with_embeddings + counts.commit_stale_retries &&
+    counts.plans_offered === counts.plans_accepted + counts.plans_rejected &&
+    counts.plans_completed + counts.plans_failed <= counts.plans_accepted &&
+    counts.commits_attempted <= counts.plans_completed &&
+    counts.commits_attempted ===
+      counts.commits_succeeded + counts.commit_stale_retries + counts.commits_rejected &&
+    counts.committed_row_swaps <= 64 * counts.commits_succeeded
+  );
+}
+
+function boundaryPipelineTerminal(counts: SonioxBoundaryPipelineSnapshot): boolean {
+  return (
+    counts.candidate_confirmed + counts.candidate_expired === counts.candidate_recorded &&
+    counts.queue_offered + counts.deferred_expired === counts.admitted &&
+    counts.jobs_consumed_current + counts.jobs_consumed_stale === counts.queue_accepted &&
+    counts.inference_entered === counts.jobs_consumed_current &&
+    counts.inference_with_embeddings + counts.inference_empty + counts.inference_error ===
+      counts.inference_entered &&
+    counts.plans_completed + counts.plans_failed === counts.plans_accepted &&
+    counts.commits_attempted === counts.plans_completed
+  );
+}
+
 export function sha256Hex(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex');
 }
@@ -199,10 +292,12 @@ function validArtifact(
   artifact: unknown,
   expectedFile: string,
   maximumBytes: number,
-  maximumFrames: number
+  maximumFrames: number,
+  exact: boolean
 ): artifact is ArtifactEvidence {
   if (!isRecord(artifact)) return false;
   return (
+    (!exact || hasExactlyKeys(artifact, ['file', 'sha256', 'bytes', 'frame_count'])) &&
     artifact.file === expectedFile &&
     basename(expectedFile) === expectedFile &&
     typeof artifact.sha256 === 'string' &&
@@ -216,14 +311,43 @@ function validArtifact(
 function validCapability(value: unknown): value is EvidenceCapability {
   return (
     isRecord(value) &&
+    hasExactlyKeys(value, ['measurable', 'reason']) &&
     typeof value.measurable === 'boolean' &&
     typeof value.reason === 'string' &&
     Buffer.byteLength(value.reason) <= MAX_REASON_BYTES
   );
 }
 
-function validEvent(value: unknown): value is MeetingEvidenceEvent {
+function validEvent(value: unknown, exact: boolean): value is MeetingEvidenceEvent {
   if (!isRecord(value)) return false;
+  if (
+    exact &&
+    !hasOnlyKeys(
+      value,
+      [
+        'sequence',
+        'elapsed_ms',
+        'kind',
+        'frame_index',
+        'start_ms',
+        'end_ms',
+        'text_tokens',
+        'text_truncated',
+        'row_token',
+        'speaker_token',
+        'turn_key',
+        'owner_token',
+        'owner_provenance',
+        'provider_turn_token',
+        'local_candidate_token',
+        'local_candidate_result',
+        'assignment_reason',
+      ],
+      ['sequence', 'elapsed_ms', 'kind']
+    )
+  ) {
+    return false;
+  }
   if (
     !isSafeInteger(value.sequence, MAX_LEDGER_EVENTS) ||
     !isSafeInteger(value.elapsed_ms, MAX_COUNTER) ||
@@ -236,6 +360,10 @@ function validEvent(value: unknown): value is MeetingEvidenceEvent {
     return false;
   }
   if (value.kind === 'frame' && value.frame_index === undefined) return false;
+  for (const field of ['start_ms', 'end_ms'] as const) {
+    if (value[field] !== undefined && !isSafeInteger(value[field], MAX_COUNTER)) return false;
+  }
+  if (value.text_truncated !== undefined && typeof value.text_truncated !== 'boolean') return false;
   if (value.text_tokens !== undefined) {
     if (
       !Array.isArray(value.text_tokens) ||
@@ -247,10 +375,21 @@ function validEvent(value: unknown): value is MeetingEvidenceEvent {
   }
   for (const [field, pattern] of [
     ['row_token', /^r\d{4,8}$/],
+    ['speaker_token', /^s\d{4,8}$/],
     ['turn_key', /^t\d{4,8}$/],
+    ['owner_token', /^o\d{4,8}$/],
+    ['provider_turn_token', /^p\d{4,8}$/],
+    ['local_candidate_token', /^c\d{4,8}$/],
   ] as const) {
     const token = value[field];
     if (token !== undefined && (typeof token !== 'string' || !pattern.test(token))) return false;
+  }
+  for (const field of [
+    'owner_provenance',
+    'local_candidate_result',
+    'assignment_reason',
+  ] as const) {
+    if (value[field] !== undefined && !isBoundedString(value[field])) return false;
   }
   return true;
 }
@@ -268,7 +407,34 @@ function validRowMembership(value: unknown): value is RowMembershipEvidence {
 
 function envelope(vendor: MeetingVendor, value: unknown): EnvelopeResult {
   if (!isRecord(value)) return { status: 'invalid', reason: 'manifest shape is invalid' };
-  if (value.schema_version !== 1) return { status: 'invalid', reason: 'schema-v1 manifest absent' };
+  if (value.schema_version !== 1 && value.schema_version !== 2) {
+    return { status: 'invalid', reason: 'supported evidence schema absent' };
+  }
+  const schemaV2 = value.schema_version === 2;
+  if (
+    schemaV2 &&
+    !hasExactlyKeys(value, [
+      'schema_version',
+      'vendor',
+      'generation_id',
+      'fixture',
+      'events_truncated',
+      'dropped_events',
+      'invalid_payloads',
+      'event_delivery_barrier',
+      'artifacts',
+      'counts',
+      'capabilities',
+      'boundary_pipeline',
+      'row_memberships',
+      'events',
+    ])
+  ) {
+    return { status: 'invalid', reason: 'schema-v2 manifest key set is invalid' };
+  }
+  if (!schemaV2 && value.boundary_pipeline !== undefined) {
+    return { status: 'invalid', reason: 'schema-v1 boundary counters are invalid' };
+  }
   if (value.vendor !== vendor) return { status: 'invalid', reason: 'manifest vendor mismatch' };
   if (typeof value.generation_id !== 'string' || !/^[0-9a-f]{32}$/.test(value.generation_id)) {
     return { status: 'invalid', reason: 'unsafe generation id' };
@@ -277,6 +443,16 @@ function envelope(vendor: MeetingVendor, value: unknown): EnvelopeResult {
   const fixture = value.fixture;
   if (
     !isRecord(fixture) ||
+    (schemaV2 &&
+      !hasExactlyKeys(fixture, [
+        'id',
+        'pcm_sha256',
+        'sample_format',
+        'sample_rate_hz',
+        'channels',
+        'samples',
+        'duration_ms',
+      ])) ||
     fixture.id !== MEETING_FIXTURE_ID ||
     fixture.pcm_sha256 !== MEETING_FIXTURE_PCM_SHA256 ||
     fixture.sample_format !== 'pcm_s16le' ||
@@ -302,6 +478,8 @@ function envelope(vendor: MeetingVendor, value: unknown): EnvelopeResult {
   const counts = value.counts;
   if (
     !isRecord(counts) ||
+    (schemaV2 &&
+      !hasExactlyKeys(counts, ['events', 'partials', 'finals', 'frames', 'late_attributions'])) ||
     !isSafeInteger(counts.events, MAX_LEDGER_EVENTS) ||
     !isSafeInteger(counts.partials, MAX_LEDGER_EVENTS) ||
     !isSafeInteger(counts.finals, MAX_LEDGER_EVENTS) ||
@@ -314,6 +492,12 @@ function envelope(vendor: MeetingVendor, value: unknown): EnvelopeResult {
   const barrier = value.event_delivery_barrier;
   if (
     !isRecord(barrier) ||
+    (schemaV2 &&
+      !hasOnlyKeys(
+        barrier,
+        ['event', 'sentinel', 'stream_joined', 'observed_after_join', 'sequence'],
+        ['event', 'sentinel', 'stream_joined', 'observed_after_join']
+      )) ||
     typeof barrier.event !== 'string' ||
     typeof barrier.sentinel !== 'string' ||
     typeof barrier.stream_joined !== 'boolean' ||
@@ -343,7 +527,9 @@ function envelope(vendor: MeetingVendor, value: unknown): EnvelopeResult {
     speakers: 1,
   };
   for (const key of ARTIFACT_KEYS) {
-    if (!validArtifact(artifacts[key], expected[key], maximumBytes[key], maximumFrames[key])) {
+    if (
+      !validArtifact(artifacts[key], expected[key], maximumBytes[key], maximumFrames[key], schemaV2)
+    ) {
       return { status: 'invalid', reason: `${key} artifact metadata is invalid` };
     }
   }
@@ -358,11 +544,33 @@ function envelope(vendor: MeetingVendor, value: unknown): EnvelopeResult {
     'local_acoustic_evidence',
     'stable_turn_membership',
   ] as const;
+  const schemaV2CapabilityKeys = [...capabilityKeys, 'boundary_pipeline_observability'] as const;
   if (
     !isRecord(capabilities) ||
-    !capabilityKeys.every((key) => validCapability(capabilities[key]))
+    (schemaV2 && !hasExactlyKeys(capabilities, schemaV2CapabilityKeys)) ||
+    (!schemaV2 && capabilities.boundary_pipeline_observability !== undefined) ||
+    !(schemaV2 ? schemaV2CapabilityKeys : capabilityKeys).every((key) =>
+      validCapability(capabilities[key])
+    )
   ) {
     return { status: 'invalid', reason: 'manifest capability metadata is invalid' };
+  }
+
+  if (schemaV2) {
+    const boundary = value.boundary_pipeline;
+    const capability = capabilities.boundary_pipeline_observability as EvidenceCapability;
+    if (vendor !== 'soniox') {
+      if (boundary !== null || capability.measurable) {
+        return { status: 'invalid', reason: 'non-Soniox boundary counters are invalid' };
+      }
+    } else if (boundary !== null && !validBoundaryPipeline(boundary)) {
+      return { status: 'invalid', reason: 'Soniox boundary counters are invalid' };
+    } else if (
+      capability.measurable &&
+      (boundary === null || !boundaryPipelineTerminal(boundary as SonioxBoundaryPipelineSnapshot))
+    ) {
+      return { status: 'invalid', reason: 'measured boundary counters are not terminal' };
+    }
   }
 
   if (
@@ -375,7 +583,7 @@ function envelope(vendor: MeetingVendor, value: unknown): EnvelopeResult {
   if (
     !Array.isArray(value.events) ||
     value.events.length > MAX_LEDGER_EVENTS ||
-    !value.events.every(validEvent)
+    !value.events.every((event) => validEvent(event, schemaV2))
   ) {
     return { status: 'invalid', reason: 'event ledger shape is invalid' };
   }
@@ -735,13 +943,24 @@ export function evidenceCapability(
   if (!capture) return { measurable: false, reason: 'verified fresh capture absent' };
   const { manifest, rows, speakerFrames } = capture;
   const declared = manifest.capabilities[lane];
-  if (!declared.measurable) {
+  if (!declared?.measurable) {
     return { measurable: false, reason: `${lane} capability is unmeasured by the producer` };
   }
   if (manifest.events_truncated || manifest.dropped_events > 0 || manifest.invalid_payloads > 0) {
     return { measurable: false, reason: 'ledger is incomplete or rejected payload evidence' };
   }
-  if (lane === 'partial_to_final_handoff') {
+  if (lane === 'boundary_pipeline_observability') {
+    const counts = manifest.boundary_pipeline;
+    if (
+      manifest.schema_version !== 2 ||
+      manifest.vendor !== 'soniox' ||
+      !validBoundaryPipeline(counts) ||
+      !boundaryPipelineTerminal(counts) ||
+      !barrierMeasured(manifest)
+    ) {
+      return { measurable: false, reason: 'terminal Soniox boundary accounting is not proven' };
+    }
+  } else if (lane === 'partial_to_final_handoff') {
     if (!barrierMeasured(manifest))
       return { measurable: false, reason: 'event barrier unmeasured' };
     const handoff = manifest.events.some((partial, index) =>
