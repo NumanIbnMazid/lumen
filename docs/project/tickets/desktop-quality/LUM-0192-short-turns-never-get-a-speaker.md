@@ -5,7 +5,7 @@
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-31
-**Updated:** 2026-07-31
+**Updated:** 2026-08-09
 **Issue:** #253
 **Landed:**
 **Related:** LUM-0091 (a new speaker's first seconds go to the previous speaker), LUM-0119
@@ -305,3 +305,26 @@ implementation.
   speaker and a zero unknown-row rate, but there is no dedicated regression test yet for a short
   turn from an already-confirmed speaker, and no fixture where a participant speaks only briefly —
   which is the case the whole change is for.
+
+## 2026-08-09 — autonomous repair-forward resume
+
+This ticket is being resumed together with LUM-0191 and LUM-0193 because the current evidence says
+their remaining failures meet at row ownership: the engine or vendor may have evidence for a short
+interjection, but the caption path currently chooses a neighbour without consulting that evidence.
+
+The completion target is observable and cross-vendor: a short participant whose words are present
+in ASR gets a separate, correctly owned row when speaker evidence supports it; a truly unresolved
+fragment stays explicitly unresolved instead of silently taking another person's identity; a
+continuous speaker does not shatter into repeated headers; no phantom participant is promoted; and
+the result is verified on fresh Soniox, Speechmatics and ElevenLabs captures plus the registered
+brief-speaker and AMI fixtures. The prior experimental tree is not accepted: it left interjection
+row recall at 0/2, 0/2 and 0/1 and raised worst Unknown-speaker dwell from 1.68 s to 100.08 s.
+
+Scope and privacy assumptions match LUM-0191's 2026-08-09 brief. Private meeting stores remain
+read-only diagnostics; scored audio comes from the registered public fixture catalogue and each
+native replay uses a fresh disposable data root.
+
+Capabilities selected before implementation: `agentic-engineering`, `ai-regression-testing`,
+read-only exploration, a separate planner, scoped implementers, independent correctness and
+security/privacy review, and an independent verifier. `agent-eval` was inspected and rejected as
+irrelevant to product speech quality.

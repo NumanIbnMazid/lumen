@@ -9,10 +9,11 @@
 **Landed:** <not merged — committed as 267bc0d on `feat/phase1-app-hardening`; `main` is at 95b44b8 and is not a descendant>
 **Track:** desktop-quality
 **Priority:** P0
+**Type:** bug
 **Owner:** Unassigned
 **Created:** 2026-08-05
-**Updated:** 2026-08-07
-**Issue:**
+**Updated:** 2026-08-11
+**Issue:** #270
 **Related:** LUM-0191, LUM-0202 (both fixed a *different* half of this)
 
 ## Problem
@@ -149,3 +150,8 @@ counts in `speakerDisplaySyntheticRegression.test.ts`.
 before anyone knows they are theirs. The trade was chosen deliberately, but it should read as
 provisional rather than asserted, and today it does not.
 
+## 2026-08-11 — Tracker synchronization
+
+GitHub issue #270 and every required Project field are now synchronized. The implementation and
+review work selected `ai-regression-testing` to distinguish true row stability from false-green
+final-only evidence across all vendor-normalized schedules.

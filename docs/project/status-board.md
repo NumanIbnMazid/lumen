@@ -1,6 +1,6 @@
 # Lumen ticket status board
 
-**Updated:** 2026-08-08
+**Updated:** 2026-08-11
 
 This board is a compact status index. Detailed scope, acceptance criteria, and verification evidence live in each ticket. Repository evidence must use registered public-labelled or fully synthetic fixtures; private runtime data and raw agent handoffs are prohibited.
 
@@ -100,10 +100,12 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 | [LUM-0201](./tickets/operations/LUM-0201-the-vendor-probe-truncates-a-slow-settling-vendors-transcript.md) | The vendor probe truncates a slow-settling vendor's transcript | operations | P2 | #262 |
 | [LUM-0202](./tickets/desktop-quality/LUM-0202-attribution-arriving-late-moves-words-to-another-line.md) | Attribution arriving late moves words to another line | desktop-quality | P0 | #263 |
 | [LUM-0204](./tickets/desktop-quality/LUM-0204-room-tone-becomes-a-participant.md) | Room tone becomes a participant | desktop-quality | P1 | #265 |
-| [LUM-0205](./tickets/desktop-quality/LUM-0205-live-words-appear-under-unknown-speaker-then-move.md) | Live words appear under Unknown speaker, then move to the line above | desktop-quality | P0 | — |
-| [LUM-0207](./tickets/desktop-quality/LUM-0207-one-speakers-monologue-shatters-into-many-rows.md) | One speaker's monologue shatters into many rows | desktop-quality | P1 | — |
-| [LUM-0208](./tickets/desktop-quality/LUM-0208-correcting-one-speaker-row-relabels-its-neighbours.md) | Correcting one speaker row silently relabels the rows either side | desktop-quality | P0 | — |
-| [LUM-0209](./tickets/desktop-quality/LUM-0209-the-release-gate-scores-a-threshold-nobody-ships.md) | The speaker release gate scored a threshold nobody ships | desktop-quality | P1 | — |
+| [LUM-0205](./tickets/desktop-quality/LUM-0205-live-words-appear-under-unknown-speaker-then-move.md) | Live words appear under Unknown speaker, then move to the line above | desktop-quality | P0 | #270 |
+| [LUM-0206](./tickets/desktop-quality/LUM-0206-a-new-speakers-opening-words-stay-unknown-forever.md) | A new speaker's opening words stay Unknown speaker forever | desktop-quality | P0 | #271 |
+| [LUM-0207](./tickets/desktop-quality/LUM-0207-one-speakers-monologue-shatters-into-many-rows.md) | One speaker's monologue shatters into many rows | desktop-quality | P1 | #269 |
+| [LUM-0208](./tickets/desktop-quality/LUM-0208-correcting-one-speaker-row-relabels-its-neighbours.md) | Correcting one speaker row silently relabels the rows either side | desktop-quality | P0 | #272 |
+| [LUM-0209](./tickets/desktop-quality/LUM-0209-the-release-gate-scores-a-threshold-nobody-ships.md) | The speaker release gate scored a threshold nobody ships | desktop-quality | P1 | #273 |
+| [LUM-0211](./tickets/desktop-quality/LUM-0211-large-meeting-histories-stay-fast.md) | Large meeting histories stay fast and lightweight | desktop-quality | P0 | #268 |
 
 ## In Review
 
@@ -170,7 +172,19 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 | [LUM-0144](./tickets/cloud-platform/LUM-0144-unclean-shutdown-never-releases-live-session-slot.md) | Unclean shutdown can retain a live-session slot | cloud-platform | P0 | #185 |
 | [LUM-0150](./tickets/desktop-quality/LUM-0150-evaluate-sqlcipher-for-the-transcript-database.md) | Evaluate SQLCipher for transcript data at rest | desktop-quality | P1 | #191 |
 | [LUM-0180](./tickets/desktop-quality/LUM-0180-daybreak-speaker-palette-was-derived-against-a-background-the-app-never-paints.md) | The daybreak speaker palette was derived against a background the app never paints | desktop-quality | P2 | #238 |
-| [LUM-0210](./tickets/desktop-quality/LUM-0210-lumen-transcribes-with-no-vendor-and-no-network.md) | Lumen transcribes with no vendor and no network (on-device STT engine) | desktop-quality | P1 (Ready; Phase 0 spike gates the rest, and starts after LUM-0204–0209 merge) | #266 |
+
+## Ready
+
+| Ticket | Title | Track | Priority | Issue |
+| --- | --- | --- | --- | --- |
+| [LUM-0210](./tickets/desktop-quality/LUM-0210-lumen-transcribes-with-no-vendor-and-no-network.md) | Lumen transcribes with no vendor and no network (on-device STT engine) | desktop-quality | P1 (Phase 0 spike starts after LUM-0204–0209 merge) | #266 |
+| [LUM-0212](./tickets/desktop-quality/LUM-0212-long-audio-seek-highlight-and-tab-responsiveness.md) | Keep long-audio seeking and transcript highlighting responsive | desktop-quality | P0 | #274 |
+| [LUM-0213](./tickets/desktop-quality/LUM-0213-inline-live-and-saved-transcript-editing.md) | Edit saved and live transcripts inline | desktop-quality | P1 | #275 |
+| [LUM-0214](./tickets/desktop-quality/LUM-0214-cross-vendor-visible-partial-freshness.md) | Measure and bound visible live-caption freshness across vendors | desktop-quality | P0 | #276 |
+| [LUM-0215](./tickets/desktop-quality/LUM-0215-live-vendor-queue-and-task-teardown.md) | Bound live vendor queues and join receive tasks on stop or reconnect | desktop-quality | P0 | #277 |
+| [LUM-0216](./tickets/desktop-quality/LUM-0216-cross-vendor-route-and-reconnect-parity.md) | Make every live vendor route and reconnect path operationally equivalent | desktop-quality | P0 | #278 |
+| [LUM-0217](./tickets/desktop-quality/LUM-0217-downstream-transcript-truth-consistency.md) | Keep corrected transcript truth consistent in search, export, and recap | desktop-quality | P1 | #279 |
+| [LUM-0218](./tickets/operations/LUM-0218-final-cross-vendor-browser-native-acceptance.md) | Run final cross-vendor browser and native desktop acceptance | operations | P0 | #280 |
 
 ## Blocked
 

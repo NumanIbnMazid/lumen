@@ -5,7 +5,7 @@
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-08
-**Updated:** 2026-07-30
+**Updated:** 2026-08-09
 **Issue:** #96
 **Related:** LUM-0032, LUM-0055, LUM-0067, LUM-0068, LUM-0088
 
@@ -60,6 +60,12 @@ meeting style can silently regress another.
 - [ ] Held-out results are not used for threshold tuning.
 - [ ] Raw vendor outputs and reports contain no credentials or private data.
 - [ ] The bakeoff can run from a clean clone with documented cache setup.
+- [ ] The report records the exact production API/model and diarization capabilities for each
+      vendor before interpreting quality differences.
+- [ ] Vendor diarization is scored both raw and as bounded temporal evidence for Lumen's local
+      acoustic engine; vendor labels never become persistent cross-session identity.
+- [ ] Native replay scores visual paragraph/header repetition and partial motion as well as raw
+      transcript rows.
 
 ## Verification
 
@@ -80,3 +86,11 @@ cost; use a frozen manifest and record the pricing version.
 
 - **2026-07-30:** the private-recording ingestion path and derived measurements
   were removed. The public-fixture WER/CER all-vendor bakeoff remains open.
+- **2026-08-09:** the owner requested a fresh current-API audit, transcription-quality improvement,
+  and investigation of Soniox diarization as evidence for the vendor-neutral acoustic engine.
+  Initial primary-source/code audit confirms Lumen already selects Soniox `stt-rt-v5` with token
+  speaker labels and ElevenLabs `scribe_v2_realtime`; the latter exposes timestamps but not
+  realtime diarization. Soniox documents that low-latency endpointing/manual finalization can
+  reduce diarization accuracy, so the bakeoff must measure the shipped endpoint/flush policy rather
+  than assume more vendor labels are always better. `agentic-engineering` owns the cross-layer
+  discipline and `ai-regression-testing` owns labelled, held-out, and native replay evidence.

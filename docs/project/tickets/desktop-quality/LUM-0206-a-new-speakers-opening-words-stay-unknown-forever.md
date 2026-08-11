@@ -1,11 +1,13 @@
 # LUM-0206 — A new speaker's opening words stay "Unknown speaker" forever
 
 **Status:** In Progress
+**Issue:** #271
 **Track:** desktop-quality
 **Priority:** P0
+**Type:** bug
 **Owner:** Unassigned
 **Created:** 2026-08-05
-**Updated:** 2026-08-07
+**Updated:** 2026-08-11
 **Related:** LUM-0205 (fixed the moving), LUM-0192 (attribution latency), LUM-0134 (voice tags)
 
 ## Reopened 2026-08-07 — it was closed while its own gate was still failing
@@ -312,3 +314,8 @@ index, a number explicitly meaningless on its own, rather than by earliest start
 engine's identity decisions in an arbitrary order.
 
 Engine tests now cover the contract, including the two cases that failed against the first version.
+
+## 2026-08-11 — Tracker synchronization
+
+GitHub issue #271 and every required Project field are now synchronized. The work selected
+`ai-regression-testing` for short-turn, failed-embedding, ordering, and all-vendor mutations.

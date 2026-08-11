@@ -9,9 +9,11 @@
 **Landed:** <not merged — committed as 268876d on `feat/phase1-app-hardening`; `main` is at 95b44b8 and is not a descendant>
 **Track:** desktop-quality
 **Priority:** P1
+**Type:** test
 **Owner:** Unassigned
 **Created:** 2026-08-07
-**Updated:** 2026-08-07
+**Updated:** 2026-08-11
+**Issue:** #273
 **Related:** LUM-0119 (the gate), LUM-0206 (phantom clusters), LUM-0200 (the probe that scored unplayed audio)
 
 ## Problem
@@ -113,3 +115,5 @@ Soniox 15-reader replay must be re-run before it is believed.
   and committed on this branch, but it has not been merged into `main`, so it is not yet
   evidenced as landed. The owner decision on which threshold ships (acceptance criterion 4)
   is also still open.
+- 2026-08-11 — GitHub issue #273 and every required Project field were synchronized. The scorer
+  work selected `ai-regression-testing` for shipped-threshold and false-green sweep mutations.
