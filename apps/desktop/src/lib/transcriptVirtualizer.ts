@@ -1,3 +1,5 @@
+import type { TranscriptParagraphViewModel } from './transcriptParagraphs.js';
+
 /**
  * Lightweight, dependency-free virtualizer for the transcript sentence list.
  *
@@ -37,6 +39,285 @@ export const VIRTUALIZATION_THRESHOLD_ROWS = 200;
  * or deep seeks land tens of thousands of px short on long sessions.
  */
 export const TRANSCRIPT_INTER_ROW_GAP_PX = 12;
+
+/**
+ * Resolve an immutable line position to its indivisible paragraph row.
+ * Paragraphs and line source indexes are monotonic, so this stays logarithmic
+ * even for the 10k-final playback/deep-link path.
+ */
+export function paragraphIndexForLineIndex(
+  paragraphs: readonly TranscriptParagraphViewModel[],
+  lineIndex: number
+): number | null {
+  if (!Number.isFinite(lineIndex) || lineIndex < 0 || paragraphs.length === 0) return null;
+  let low = 0;
+  let high = paragraphs.length - 1;
+  while (low <= high) {
+    const middle = Math.floor((low + high) / 2);
+    const lines = paragraphs[middle]?.lines;
+    const first = lines?.[0]?.sourceIndex;
+    const last = lines?.at(-1)?.sourceIndex;
+    if (first === undefined || last === undefined) return null;
+    if (lineIndex < first) high = middle - 1;
+    else if (lineIndex > last) low = middle + 1;
+    else return middle;
+  }
+  return null;
+}
+
+/** Locate one immutable child inside an oversized semantic paragraph. */
+export function paragraphLineOffsetForSourceIndex(
+  paragraph: TranscriptParagraphViewModel,
+  sourceIndex: number | null | undefined
+): number | null {
+  if (sourceIndex === null || sourceIndex === undefined) return null;
+  let low = 0;
+  let high = paragraph.lines.length - 1;
+  while (low <= high) {
+    const middle = Math.floor((low + high) / 2);
+    const current = paragraph.lines[middle]?.sourceIndex;
+    if (current === undefined) return null;
+    if (sourceIndex < current) high = middle - 1;
+    else if (sourceIndex > current) low = middle + 1;
+    else return middle;
+  }
+  return null;
+}
+
+/**
+ * Sparse adaptive geometry for one oversized semantic paragraph.
+ *
+ * Measured children are retained exactly; unseen children use the current
+ * measured mean. The sorted measured deviations stay bounded by the mounted
+ * child window, so a 10k-line semantic paragraph does not allocate geometry
+ * proportional to its total child count.
+ */
+export class AdaptiveLineHeightIndex {
+  #length: number;
+  readonly #seedHeightPx: number;
+  readonly #measurementCapacity: number;
+  readonly #measurements = new Map<
+    number,
+    { heightPx: number; token: string | undefined; sequence: number }
+  >();
+  #sortedMeasuredIndexes: number[] = [];
+  #prefixMeasuredHeights: number[] = [0];
+  #measuredHeightTotal = 0;
+  #sequence = 0;
+  #version = 0;
+
+  constructor(length: number, seedHeightPx: number, measurementCapacity = 160) {
+    this.#length = Math.max(0, Math.floor(length));
+    this.#seedHeightPx = Math.max(1, seedHeightPx);
+    this.#measurementCapacity = Math.max(1, Math.floor(measurementCapacity));
+  }
+
+  get length(): number {
+    return this.#length;
+  }
+
+  get measuredCount(): number {
+    return this.#measurements.size;
+  }
+
+  get measurementCapacity(): number {
+    return this.#measurementCapacity;
+  }
+
+  get version(): number {
+    return this.#version;
+  }
+
+  get estimatedLineHeightPx(): number {
+    return this.measuredCount > 0
+      ? this.#measuredHeightTotal / this.measuredCount
+      : this.#seedHeightPx;
+  }
+
+  get totalHeightPx(): number {
+    return this.offsetForLine(this.length);
+  }
+
+  /**
+   * Create an isolated sparse snapshot for a render-time reprojection.
+   *
+   * React may abandon a render. Callers can reconcile this copy without
+   * mutating the index owned by the last committed paragraph window, then
+   * promote the copy only after the new window commits.
+   */
+  fork(): AdaptiveLineHeightIndex {
+    const fork = new AdaptiveLineHeightIndex(
+      this.#length,
+      this.#seedHeightPx,
+      this.#measurementCapacity
+    );
+    for (const [lineIndex, measurement] of this.#measurements) {
+      fork.#measurements.set(lineIndex, { ...measurement });
+    }
+    fork.#sortedMeasuredIndexes = [...this.#sortedMeasuredIndexes];
+    fork.#prefixMeasuredHeights = [...this.#prefixMeasuredHeights];
+    fork.#measuredHeightTotal = this.#measuredHeightTotal;
+    fork.#sequence = this.#sequence;
+    fork.#version = this.#version;
+    return fork;
+  }
+
+  updateHeight(lineIndex: number, heightPx: number, token?: string): boolean {
+    return this.updateHeights([{ lineIndex, heightPx, token }]);
+  }
+
+  updateHeights(
+    heights: readonly { lineIndex: number; heightPx: number; token: string | undefined }[]
+  ): boolean {
+    let changed = false;
+    for (const height of heights) {
+      const index = Math.floor(height.lineIndex);
+      if (
+        index < 0 ||
+        index >= this.length ||
+        !Number.isFinite(height.heightPx) ||
+        height.heightPx <= 0
+      ) {
+        continue;
+      }
+      const next = Math.max(1, height.heightPx);
+      const previous = this.#measurements.get(index);
+      if (previous && Math.abs(previous.heightPx - next) < 0.5 && previous.token === height.token) {
+        continue;
+      }
+      if (!previous && this.#measurements.size >= this.#measurementCapacity) {
+        let oldestIndex: number | null = null;
+        let oldestSequence = Number.POSITIVE_INFINITY;
+        for (const [measuredIndex, measurement] of this.#measurements) {
+          if (measurement.sequence < oldestSequence) {
+            oldestIndex = measuredIndex;
+            oldestSequence = measurement.sequence;
+          }
+        }
+        if (oldestIndex !== null) this.#measurements.delete(oldestIndex);
+      }
+      this.#measurements.set(index, {
+        heightPx: next,
+        token: height.token,
+        sequence: ++this.#sequence,
+      });
+      changed = true;
+    }
+    if (!changed) return false;
+    this.#rebuildPrefix();
+    this.#version++;
+    return true;
+  }
+
+  hasMeasurement(lineIndex: number, token?: string): boolean {
+    const measurement = this.#measurements.get(Math.floor(lineIndex));
+    return measurement !== undefined && (token === undefined || measurement.token === token);
+  }
+
+  /**
+   * Reserve a complete mounted window before any missing DOM height is read.
+   * Compatible measurements in the target survive regardless of insertion
+   * order; stale/outside entries are discarded in one bounded pass.
+   */
+  prepareMeasurementWindow(targetWindow: readonly { lineIndex: number; token: string }[]): boolean {
+    const protectedTokens = new Map<number, string>();
+    for (const target of targetWindow) {
+      const lineIndex = Math.floor(target.lineIndex);
+      if (lineIndex < 0 || lineIndex >= this.length) continue;
+      if (!protectedTokens.has(lineIndex) && protectedTokens.size >= this.#measurementCapacity) {
+        continue;
+      }
+      protectedTokens.set(lineIndex, target.token);
+    }
+    let changed = false;
+    for (const [lineIndex, measurement] of this.#measurements) {
+      const protectedToken = protectedTokens.get(lineIndex);
+      if (protectedToken === undefined || measurement.token !== protectedToken) {
+        this.#measurements.delete(lineIndex);
+        changed = true;
+      }
+    }
+    if (!changed) return false;
+    this.#rebuildPrefix();
+    this.#version++;
+    return true;
+  }
+
+  reconcile(length: number, tokenAtIndex?: (lineIndex: number) => string): boolean {
+    const nextLength = Math.max(0, Math.floor(length));
+    let changed = nextLength !== this.#length;
+    this.#length = nextLength;
+    for (const [lineIndex, measurement] of this.#measurements) {
+      if (
+        lineIndex >= nextLength ||
+        (tokenAtIndex !== undefined && measurement.token !== tokenAtIndex(lineIndex))
+      ) {
+        this.#measurements.delete(lineIndex);
+        changed = true;
+      }
+    }
+    if (!changed) return false;
+    this.#rebuildPrefix();
+    this.#version++;
+    return true;
+  }
+
+  offsetForLine(lineIndex: number): number {
+    const count = Math.max(0, Math.min(this.length, Math.floor(lineIndex)));
+    let low = 0;
+    let high = this.#sortedMeasuredIndexes.length;
+    while (low < high) {
+      const middle = Math.floor((low + high) / 2);
+      if ((this.#sortedMeasuredIndexes[middle] ?? this.length) < count) low = middle + 1;
+      else high = middle;
+    }
+    const measuredHeight = this.#prefixMeasuredHeights[low] ?? 0;
+    return measuredHeight + (count - low) * this.estimatedLineHeightPx;
+  }
+
+  lineIndexAtOffset(offsetPx: number): number | null {
+    if (this.length === 0) return null;
+    const target = Math.max(
+      0,
+      Math.min(Number.isFinite(offsetPx) ? offsetPx : 0, this.totalHeightPx)
+    );
+    let low = 0;
+    let high = this.length;
+    while (low < high) {
+      const middle = Math.floor((low + high + 1) / 2);
+      if (this.offsetForLine(middle) <= target) low = middle;
+      else high = middle - 1;
+    }
+    return Math.min(low, this.length - 1);
+  }
+
+  spacersForWindow(
+    firstIndex: number,
+    endIndex: number
+  ): { topSpacerPx: number; bottomSpacerPx: number } {
+    const first = Math.max(0, Math.min(this.length, Math.floor(firstIndex)));
+    const end = Math.max(first, Math.min(this.length, Math.floor(endIndex)));
+    return {
+      topSpacerPx: this.offsetForLine(first),
+      bottomSpacerPx: this.totalHeightPx - this.offsetForLine(end),
+    };
+  }
+
+  #rebuildPrefix(): void {
+    this.#sortedMeasuredIndexes = [...this.#measurements.keys()].sort((a, b) => a - b);
+    this.#prefixMeasuredHeights = [0];
+    this.#measuredHeightTotal = 0;
+    for (const lineIndex of this.#sortedMeasuredIndexes) {
+      const heightPx = this.#measurements.get(lineIndex)?.heightPx ?? 0;
+      this.#measuredHeightTotal += heightPx;
+      this.#prefixMeasuredHeights.push(this.#measuredHeightTotal);
+    }
+  }
+}
+
+export function needsAdaptiveLineHeightIndex(lineCount: number, maxMountedLines: number): boolean {
+  return Math.max(0, Math.floor(lineCount)) > Math.max(0, Math.floor(maxMountedLines));
+}
 
 function yOffsetBeforeRow(
   getRowHeight: (index: number) => number,

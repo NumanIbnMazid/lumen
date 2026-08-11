@@ -1,4 +1,12 @@
-import { type ReactNode, type RefObject, memo, useCallback, useMemo } from 'react';
+import {
+  type RefObject,
+  memo,
+  useCallback,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { useCloudEntitlements } from '../hooks/useCloudEntitlements.js';
 import { useIncrementalGroupedSentences } from '../hooks/useIncrementalGroupedSentences.js';
 import { useSettings } from '../hooks/useSettings.js';
@@ -12,9 +20,9 @@ import {
   useStableSpeakerChromeResolvers,
 } from '../lib/stableSpeakerChrome.js';
 import { speakerColor } from '../lib/transcript.js';
-import type { Sentence } from '../lib/transcript.js';
+import type { TranscriptParagraphLineViewModel } from '../lib/transcriptParagraphs.js';
 import { LiveTranscriptPartialLayer } from './LiveTranscriptPartialLayer.js';
-import { TranscriptSentenceRow } from './TranscriptSentenceRow.js';
+import type { TranscriptSentenceRowProps } from './TranscriptSentenceRow.js';
 import type { TranscriptSpeakerCorrectionUi } from './TranscriptSpeakerAssignMenu.js';
 
 const EMPTY_VIRTUAL_WINDOW = {
@@ -32,7 +40,6 @@ export interface LiveTranscriptCaptionCoreProps {
   isLiveTailFollowMode: boolean;
   suppressScrollHandlerUntilRef: RefObject<number>;
   formatTime: (ms: number) => string;
-  renderRow?: (sentence: Sentence, globalIndex: number) => ReactNode;
   rowSize?: 'sm' | 'md';
   speakerCorrection?: TranscriptSpeakerCorrectionUi;
   /**
@@ -63,7 +70,6 @@ export const LiveTranscriptCaptionCore = memo(function LiveTranscriptCaptionCore
   isLiveTailFollowMode,
   suppressScrollHandlerUntilRef,
   formatTime,
-  renderRow: renderRowProp,
   rowSize = 'md',
   speakerCorrection,
   stableSpeakerChrome = false,
@@ -80,6 +86,50 @@ export const LiveTranscriptCaptionCore = memo(function LiveTranscriptCaptionCore
   const { settings } = useSettings();
   const { status: cloudStatus } = useCloudEntitlements();
   const listIsEmpty = !assumeHasContent && finalSegments.length === 0 && partialStructure == null;
+  const [scrollWindow, setScrollWindow] = useState(() => ({
+    topPx: scrollRef.current?.scrollTop ?? 0,
+    atBottom: atBottomRef.current === true,
+    geometryRevision: 0,
+  }));
+  const scrollFrameRef = useRef<number | null>(null);
+
+  useLayoutEffect(() => {
+    const element = scrollRef.current;
+    if (!element) return;
+    const publishScroll = () => {
+      scrollFrameRef.current = null;
+      const distance = Math.max(0, element.scrollHeight - element.scrollTop - element.clientHeight);
+      setScrollWindow((previous) => {
+        let nextAtBottom = previous.atBottom;
+        if (distance <= 8) nextAtBottom = true;
+        else if (distance >= 96) nextAtBottom = false;
+        if (previous.topPx === element.scrollTop && previous.atBottom === nextAtBottom) {
+          return previous;
+        }
+        return { ...previous, topPx: element.scrollTop, atBottom: nextAtBottom };
+      });
+    };
+    const onScroll = () => {
+      if (scrollFrameRef.current !== null) return;
+      scrollFrameRef.current = -1;
+      const frameId = requestAnimationFrame(publishScroll);
+      if (scrollFrameRef.current === -1) scrollFrameRef.current = frameId;
+    };
+    const resizeObserver = new ResizeObserver(() => {
+      setScrollWindow((previous) => ({
+        ...previous,
+        geometryRevision: previous.geometryRevision + 1,
+      }));
+    });
+    element.addEventListener('scroll', onScroll, { passive: true });
+    resizeObserver.observe(element);
+    return () => {
+      element.removeEventListener('scroll', onScroll);
+      resizeObserver.disconnect();
+      if (scrollFrameRef.current !== null) cancelAnimationFrame(scrollFrameRef.current);
+      scrollFrameRef.current = null;
+    };
+  }, [scrollRef]);
 
   // Only the authoritative backend projection may reserve a Speaker N slot.
   // Transcript-only acoustic hypotheses remain `Identifying…` until they have
@@ -143,39 +193,42 @@ export const LiveTranscriptCaptionCore = memo(function LiveTranscriptCaptionCore
     ? stableChrome.speakerMetaTitle
     : liveSpeakerMetaTitle;
 
-  const defaultRenderRow = useCallback(
-    (s: Sentence) => (
-      <TranscriptSentenceRow
-        key={s.id}
-        sentence={s}
-        speakerName={speakerName(s.speakerId)}
-        color={color(s.speakerId)}
-        voiceTag={voiceTag(s.speakerId)}
-        displayMs={s.startMs}
-        formatTime={formatTime}
-        isLatest={false}
-        isSpeakingNow={false}
-        size={rowSize}
-        {...(stableSpeakerChrome ? { speakerLabelRevision: speakerLabelsRevision } : {})}
-        {...(speakerCorrection ? { speakerCorrection } : {})}
-      />
-    ),
+  const getLineProps = useCallback(
+    (line: TranscriptParagraphLineViewModel): TranscriptSentenceRowProps => {
+      const sentence = line.sentence;
+      return {
+        sentence,
+        speakerName: speakerName(sentence.speakerId),
+        color: color(sentence.speakerId),
+        voiceTag: voiceTag(sentence.speakerId),
+        displayMs: sentence.startMs,
+        formatTime,
+        isLatest: false,
+        isSpeakingNow: false,
+        speakerMetaTitle: speakerMetaTitle(sentence.speakerId),
+        size: rowSize,
+        ...(stableSpeakerChrome ? { speakerLabelRevision: speakerLabelsRevision } : {}),
+        ...(speakerCorrection ? { speakerCorrection } : {}),
+      };
+    },
     [
       formatTime,
       rowSize,
       speakerCorrection,
       speakerName,
+      speakerMetaTitle,
       color,
       voiceTag,
       stableSpeakerChrome,
       speakerLabelsRevision,
     ]
   );
-  const renderRow = renderRowProp ?? defaultRenderRow;
 
   if (listIsEmpty) {
     return null;
   }
+
+  const tailWindowPinned = isLiveTailFollowMode && scrollWindow.atBottom;
 
   return (
     <LiveTranscriptPartialLayer
@@ -195,13 +248,11 @@ export const LiveTranscriptCaptionCore = memo(function LiveTranscriptCaptionCore
       speakerContinuationMap={liveSpeakers.speakerContinuationMap}
       shouldVirtualize={false}
       virtualWindow={EMPTY_VIRTUAL_WINDOW}
-      renderRow={renderRow}
-      speakerName={speakerName}
-      color={color}
-      formatTime={formatTime}
-      speakerMetaTitle={speakerMetaTitle}
-      voiceTag={voiceTag}
-      {...(speakerCorrection ? { speakerCorrection } : {})}
+      getLineProps={getLineProps}
+      preferredLineIndex={tailWindowPinned ? finalSentences.length : null}
+      preferTail={tailWindowPinned}
+      scrollOffsetPx={scrollWindow.topPx}
+      geometryRevision={scrollWindow.geometryRevision}
     />
   );
 });
