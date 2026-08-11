@@ -21,8 +21,16 @@ use std::time::{Duration, Instant};
 #[cfg(test)]
 use std::sync::mpsc::TryRecvError;
 
+#[cfg(test)]
+use sha2::{Digest, Sha256};
+
 use tauri::{AppHandle, Emitter};
 
+#[cfg(test)]
+use crate::live_transcript_buffer::{
+    BoundaryStability, LocalRangeEvidence, SonioxBoundaryPipelineSnapshot, TurnEvidence,
+    VendorEpoch, DEFAULT_LOCAL_CONTEXT_ADVANCE_MS,
+};
 use crate::live_transcript_buffer::{
     LiveTranscriptBuffer, PlannerBudget, SonioxBoundaryPipelineCounter,
 };
@@ -763,7 +771,16 @@ pub fn spawn_embedding_worker(
     };
     std::thread::Builder::new()
         .name("lumen-speaker-embedder".into())
-        .spawn(move || worker_loop(buffer, tap, rx, priority_rx, boundary_rx))
+        .spawn(move || {
+            worker_loop(
+                buffer,
+                tap,
+                rx,
+                priority_rx,
+                boundary_rx,
+                WorkerModelSource::Production,
+            )
+        })
         .map(|_| ())
         .unwrap_or_else(|e| {
             log::warn!("[speaker-embedder] failed to spawn worker thread: {e}");
@@ -813,13 +830,41 @@ pub fn spawn_local_context_scheduler(buffer: Weak<LiveTranscriptBuffer>, tap: Ar
     }
 }
 
+enum WorkerModelSource {
+    Production,
+    #[cfg(test)]
+    Attested {
+        models: PublicBoundaryModelsAttested,
+        startup: SyncSender<Result<(), &'static str>>,
+        worker_exited: Arc<AtomicBool>,
+        planner_exited: Arc<AtomicBool>,
+    },
+}
+
+struct ThreadExitFlag(Option<Arc<AtomicBool>>);
+
+impl Drop for ThreadExitFlag {
+    fn drop(&mut self) {
+        if let Some(exited) = &self.0 {
+            exited.store(true, Ordering::Release);
+        }
+    }
+}
+
 fn worker_loop(
     buffer: Weak<LiveTranscriptBuffer>,
     tap: Arc<TurnAudioTap>,
     rx: Receiver<EmbeddingWorkerMessage>,
     priority_rx: Receiver<PriorityEmbeddingWorkerMessage>,
     boundary_rx: Receiver<LocalBoundaryJob>,
+    model_source: WorkerModelSource,
 ) {
+    let worker_exit = match &model_source {
+        WorkerModelSource::Production => None,
+        #[cfg(test)]
+        WorkerModelSource::Attested { worker_exited, .. } => Some(Arc::clone(worker_exited)),
+    };
+    let _worker_exit = ThreadExitFlag(worker_exit);
     // Liveness telemetry (LUM-0073c): grab the shared status once at start so
     // the UI can tell "acoustic engine active" from "never loaded" even when
     // model acquisition fails below and the worker exits early.
@@ -827,61 +872,97 @@ fn worker_loop(
     if let Some(s) = &status {
         s.worker_started.store(true, Ordering::Relaxed);
     }
-
-    // Model acquisition happens here, off every hot path. When it fails the
-    // worker exits and the session simply runs without acoustic evidence.
-    let model_path = match ensure_embedding_model_available() {
-        Ok(p) => p,
-        Err(e) => {
-            log::warn!(
-                "[speaker-embedder] embedding model unavailable — session continues \
-                 without acoustic speaker evidence: {e}"
-            );
-            return;
-        }
-    };
-    let embedder = match SpeakerEmbedder::load(&model_path) {
-        Ok(e) => e,
-        Err(e) => {
-            log::warn!("[speaker-embedder] failed to load embedding model: {e}");
-            return;
-        }
-    };
-    if let Some(s) = &status {
-        s.embedder_loaded.store(true, Ordering::Relaxed);
-    }
-    log::info!("[speaker-embedder] acoustic speaker engine active");
-
-    // Speaker-aware segmentation (LUM-0068): split each vendor turn into
-    // single-speaker sub-turns so every embedding is one voice (no speaker-change
-    // blending — the #1 DER lever). Degrade-not-fail: if the model is
-    // unavailable the worker embeds whole vendor turns exactly as before.
-    let segmenter = match segmentation::ensure_segmentation_model_available()
-        .and_then(|p| PyannoteSegmenter::load(&p))
-    {
-        Ok(s) => {
-            log::info!("[speaker-embedder] speaker-aware segmentation active");
-            if let Some(st) = &status {
-                st.segmenter_loaded.store(true, Ordering::Relaxed);
+    // Production retains its degrade-not-fail downloader path. The registered
+    // public/offline probe has a distinct cfg(test) branch that consumes a
+    // non-empty attestation token, rechecks it, and directly loads only those
+    // paths; that branch has no `ensure_*` or downloader callsite.
+    let (embedder, segmenter, boundary_planner) = match model_source {
+        WorkerModelSource::Production => {
+            let model_path = match ensure_embedding_model_available() {
+                Ok(p) => p,
+                Err(e) => {
+                    log::warn!(
+                        "[speaker-embedder] embedding model unavailable — session continues \
+                         without acoustic speaker evidence: {e}"
+                    );
+                    return;
+                }
+            };
+            let embedder = match SpeakerEmbedder::load(&model_path) {
+                Ok(e) => e,
+                Err(e) => {
+                    log::warn!("[speaker-embedder] failed to load embedding model: {e}");
+                    return;
+                }
+            };
+            if let Some(s) = &status {
+                s.embedder_loaded.store(true, Ordering::Relaxed);
             }
-            Some(s)
+            log::info!("[speaker-embedder] acoustic speaker engine active");
+
+            // Speaker-aware segmentation (LUM-0068): split each vendor turn
+            // into single-speaker sub-turns. Production continues to degrade
+            // to whole-turn embedding when segmentation is unavailable.
+            let segmenter = match segmentation::ensure_segmentation_model_available()
+                .and_then(|p| PyannoteSegmenter::load(&p))
+            {
+                Ok(s) => {
+                    log::info!("[speaker-embedder] speaker-aware segmentation active");
+                    if let Some(st) = &status {
+                        st.segmenter_loaded.store(true, Ordering::Relaxed);
+                    }
+                    Some(s)
+                }
+                Err(e) => {
+                    log::warn!(
+                        "[speaker-embedder] segmentation unavailable — embedding whole vendor \
+                         turns (vendor-boundary fallback): {e}"
+                    );
+                    None
+                }
+            };
+            let boundary_planner =
+                spawn_joinable_boundary_planner(buffer.clone(), None).without_join();
+            (embedder, segmenter, boundary_planner)
         }
-        Err(e) => {
-            log::warn!(
-                "[speaker-embedder] segmentation unavailable — embedding whole vendor \
-                 turns (vendor-boundary fallback): {e}"
+        #[cfg(test)]
+        WorkerModelSource::Attested {
+            models,
+            startup,
+            planner_exited,
+            ..
+        } => {
+            let boundary_planner =
+                spawn_joinable_boundary_planner(buffer.clone(), Some(planner_exited));
+            let acquired = acquire_attested_public_boundary_models_with(
+                models,
+                |embedding_path, segmentation_path| {
+                    let embedder = SpeakerEmbedder::load(embedding_path).map_err(|_| ())?;
+                    let segmenter = PyannoteSegmenter::load(segmentation_path).map_err(|_| ())?;
+                    Ok::<_, ()>((embedder, segmenter))
+                },
             );
-            None
+            let (embedder, segmenter) = match acquired {
+                Ok(models) => models,
+                Err(message) => {
+                    let _ = startup.send(Err(message));
+                    return;
+                }
+            };
+            if let Some(s) = &status {
+                s.embedder_loaded.store(true, Ordering::Release);
+                s.segmenter_loaded.store(true, Ordering::Release);
+            }
+            let _ = startup.send(Ok(()));
+            (embedder, Some(segmenter), boundary_planner)
         }
     };
-    let (boundary_plan_tx, boundary_plan_rx) = spawn_boundary_planner(buffer.clone());
-
     let mut consecutive_errors = 0u32;
     while let Some(input) =
-        receive_next_work_or_plan(&rx, &priority_rx, &boundary_rx, &boundary_plan_rx)
+        receive_next_work_or_plan(&rx, &priority_rx, &boundary_rx, boundary_planner.results())
     {
         if let WorkerInput::BoundaryPlan(result) = input {
-            boundary_plan_tx.release_result_slot();
+            boundary_planner.sender().release_result_slot();
             let Some(buf) = buffer.upgrade() else {
                 break;
             };
@@ -921,15 +1002,17 @@ fn worker_loop(
                     if result.attempt == 0 =>
                 {
                     record_boundary_commit_outcome(&buf, BoundaryCommitCounterOutcome::StaleRetry);
-                    let _ = boundary_plan_tx.try_submit(BoundaryPlanningRequest {
-                        job: result.job,
-                        inferred: result.retry_inferred,
-                        attempt: 1,
-                        cancellation: result.cancellation,
-                        budget: None,
-                        #[cfg(test)]
-                        planner_byte_limit: result.planner_byte_limit,
-                    });
+                    let _ = boundary_planner
+                        .sender()
+                        .try_submit(BoundaryPlanningRequest {
+                            job: result.job,
+                            inferred: result.retry_inferred,
+                            attempt: 1,
+                            cancellation: result.cancellation,
+                            budget: None,
+                            #[cfg(test)]
+                            planner_byte_limit: result.planner_byte_limit,
+                        });
                 }
                 Err(_) => {
                     record_boundary_commit_outcome(&buf, BoundaryCommitCounterOutcome::Rejected);
@@ -969,7 +1052,7 @@ fn worker_loop(
                 &embedder,
                 job,
                 status.as_deref(),
-                &boundary_plan_tx,
+                boundary_planner.sender(),
             );
             acknowledge_pending_drains(&mut pending_drain_acks);
             continue;
@@ -1603,18 +1686,66 @@ fn plan_boundary_request(
     )
 }
 
-fn spawn_boundary_planner(
+struct JoinableBoundaryPlanner {
+    sender: Option<BoundaryPlannerSender>,
+    results: Option<Receiver<BoundaryPlanningResult>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl JoinableBoundaryPlanner {
+    fn sender(&self) -> &BoundaryPlannerSender {
+        self.sender
+            .as_ref()
+            .expect("boundary planner sender present")
+    }
+
+    fn results(&self) -> &Receiver<BoundaryPlanningResult> {
+        self.results
+            .as_ref()
+            .expect("boundary planner result receiver present")
+    }
+
+    fn without_join(mut self) -> Self {
+        let _ = self.thread.take();
+        self
+    }
+
+    #[cfg(test)]
+    fn detach(mut self) -> (BoundaryPlannerSender, Receiver<BoundaryPlanningResult>) {
+        let sender = self.sender.take().expect("boundary planner sender present");
+        let results = self
+            .results
+            .take()
+            .expect("boundary planner result receiver present");
+        let _ = self.thread.take();
+        (sender, results)
+    }
+}
+
+impl Drop for JoinableBoundaryPlanner {
+    fn drop(&mut self) {
+        self.sender.take();
+        self.results.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn spawn_joinable_boundary_planner(
     buffer: Weak<LiveTranscriptBuffer>,
-) -> (BoundaryPlannerSender, Receiver<BoundaryPlanningResult>) {
+    exit: Option<Arc<AtomicBool>>,
+) -> JoinableBoundaryPlanner {
     let (input_tx, input_rx) = mpsc::sync_channel::<BoundaryPlanningRequest>(1);
     let (result_tx, result_rx) = mpsc::sync_channel::<BoundaryPlanningResult>(1);
     let occupied = Arc::new(AtomicBool::new(false));
     let helper_occupied = Arc::clone(&occupied);
     let sender_observer = buffer.clone();
     let helper_observer = buffer.clone();
-    let _ = std::thread::Builder::new()
+    let thread = std::thread::Builder::new()
         .name("lumen-boundary-plan".to_string())
         .spawn(move || {
+            let _exit = ThreadExitFlag(exit);
             while let Ok(request) = input_rx.recv() {
                 let job = request.job.clone();
                 #[cfg(test)]
@@ -1712,15 +1843,24 @@ fn spawn_boundary_planner(
                     );
                 }
             }
-        });
-    (
-        BoundaryPlannerSender {
+        })
+        .ok();
+    JoinableBoundaryPlanner {
+        sender: Some(BoundaryPlannerSender {
             input: input_tx,
             occupied,
             observer: sender_observer,
-        },
-        result_rx,
-    )
+        }),
+        results: Some(result_rx),
+        thread,
+    }
+}
+
+#[cfg(test)]
+fn spawn_boundary_planner(
+    buffer: Weak<LiveTranscriptBuffer>,
+) -> (BoundaryPlannerSender, Receiver<BoundaryPlanningResult>) {
+    spawn_joinable_boundary_planner(buffer, None).detach()
 }
 
 /// Keep only PCM-derived evidence closest to the hinted cut: one run crossing
@@ -2126,6 +2266,902 @@ fn exercise_paused_planner_with_real_worker_for_test(
     }
 }
 
+#[cfg(test)]
+static PUBLIC_BOUNDARY_SCRATCH_NONCE: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+const PUBLIC_BOUNDARY_MODEL_CHANGED: &str =
+    "public boundary attested model file changed before direct load";
+
+#[cfg(test)]
+const PUBLIC_BOUNDARY_MODEL_DIRECT_LOAD_FAILED: &str =
+    "public boundary attested models could not be loaded directly";
+
+#[cfg(test)]
+#[derive(Clone)]
+struct PublicBoundaryModelAttestation {
+    path: std::path::PathBuf,
+    sha256: String,
+}
+
+/// Proof that both public acoustic-model cache entries were verified before a
+/// public-PCM probe worker was allowed to start. Private fields bind the proof
+/// to the checked paths and digests instead of acting as an empty permission
+/// flag that could later fall through to a downloader.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct PublicBoundaryModelsAttested {
+    embedding: PublicBoundaryModelAttestation,
+    segmentation: PublicBoundaryModelAttestation,
+}
+
+#[cfg(test)]
+fn attest_public_boundary_model_file(
+    path: Option<std::path::PathBuf>,
+    expected_sha256: &str,
+    unavailable: &'static str,
+    not_regular: &'static str,
+    unreadable: &'static str,
+    mismatch: &'static str,
+) -> Result<PublicBoundaryModelAttestation, &'static str> {
+    use std::io::Read as _;
+
+    let path = path.ok_or(unavailable)?;
+    let metadata = std::fs::symlink_metadata(&path).map_err(|_| not_regular)?;
+    if !metadata.file_type().is_file() {
+        return Err(not_regular);
+    }
+    let mut file = std::fs::File::open(&path).map_err(|_| unreadable)?;
+    let mut digest = Sha256::new();
+    let mut chunk = [0_u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut chunk).map_err(|_| unreadable)?;
+        if read == 0 {
+            break;
+        }
+        digest.update(&chunk[..read]);
+    }
+    let actual = format!("{:x}", digest.finalize());
+    if actual != expected_sha256 {
+        return Err(mismatch);
+    }
+    Ok(PublicBoundaryModelAttestation {
+        path,
+        sha256: expected_sha256.to_string(),
+    })
+}
+
+#[cfg(test)]
+fn revalidate_public_boundary_model_file(
+    attestation: &PublicBoundaryModelAttestation,
+) -> Result<std::path::PathBuf, &'static str> {
+    attest_public_boundary_model_file(
+        Some(attestation.path.clone()),
+        &attestation.sha256,
+        PUBLIC_BOUNDARY_MODEL_CHANGED,
+        PUBLIC_BOUNDARY_MODEL_CHANGED,
+        PUBLIC_BOUNDARY_MODEL_CHANGED,
+        PUBLIC_BOUNDARY_MODEL_CHANGED,
+    )
+    .map(|checked| checked.path)
+}
+
+#[cfg(test)]
+fn acquire_attested_public_boundary_models_with<T, E>(
+    models: PublicBoundaryModelsAttested,
+    load: impl FnOnce(&std::path::Path, &std::path::Path) -> Result<T, E>,
+) -> Result<T, &'static str> {
+    let embedding = revalidate_public_boundary_model_file(&models.embedding)?;
+    let segmentation = revalidate_public_boundary_model_file(&models.segmentation)?;
+    let loaded =
+        load(&embedding, &segmentation).map_err(|_| PUBLIC_BOUNDARY_MODEL_DIRECT_LOAD_FAILED)?;
+    revalidate_public_boundary_model_file(&models.embedding)?;
+    revalidate_public_boundary_model_file(&models.segmentation)?;
+    Ok(loaded)
+}
+
+#[cfg(test)]
+fn attest_public_boundary_model_pair_for_test(
+    embedding: &std::path::Path,
+    embedding_sha256: &str,
+    segmentation: &std::path::Path,
+    segmentation_sha256: &str,
+) -> Result<PublicBoundaryModelsAttested, &'static str> {
+    Ok(PublicBoundaryModelsAttested {
+        embedding: attest_public_boundary_model_file(
+            Some(embedding.to_path_buf()),
+            embedding_sha256,
+            PUBLIC_BOUNDARY_MODEL_CHANGED,
+            PUBLIC_BOUNDARY_MODEL_CHANGED,
+            PUBLIC_BOUNDARY_MODEL_CHANGED,
+            PUBLIC_BOUNDARY_MODEL_CHANGED,
+        )?,
+        segmentation: attest_public_boundary_model_file(
+            Some(segmentation.to_path_buf()),
+            segmentation_sha256,
+            PUBLIC_BOUNDARY_MODEL_CHANGED,
+            PUBLIC_BOUNDARY_MODEL_CHANGED,
+            PUBLIC_BOUNDARY_MODEL_CHANGED,
+            PUBLIC_BOUNDARY_MODEL_CHANGED,
+        )?,
+    })
+}
+
+#[cfg(test)]
+fn acquire_attested_public_boundary_models_with_for_test<T, E>(
+    models: PublicBoundaryModelsAttested,
+    load: impl FnOnce(&std::path::Path, &std::path::Path) -> Result<T, E>,
+) -> Result<T, &'static str> {
+    acquire_attested_public_boundary_models_with(models, load)
+}
+
+#[cfg(test)]
+fn validate_public_boundary_probe_environment(
+    timeline_debug: Option<&std::ffi::OsStr>,
+    onnx_ep: Option<&std::ffi::OsStr>,
+) -> Result<(), &'static str> {
+    if timeline_debug == Some(std::ffi::OsStr::new("1")) {
+        return Err("public boundary probe requires speaker timeline debug logging disabled");
+    }
+    if onnx_ep.is_some() {
+        return Err("public boundary probe requires the default CPU execution path");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn validate_public_boundary_probe_environment_for_test(
+    timeline_debug: Option<&std::ffi::OsStr>,
+    onnx_ep: Option<&std::ffi::OsStr>,
+) -> Result<(), &'static str> {
+    validate_public_boundary_probe_environment(timeline_debug, onnx_ep)
+}
+
+/// Fail before fixture access, model attestation, or worker creation when an
+/// ambient process setting would disclose timeline internals or select a
+/// non-default execution provider. This reads but never mutates global state.
+#[cfg(test)]
+pub(crate) fn preflight_public_boundary_probe_environment_for_test() {
+    let timeline_debug = std::env::var_os("LUMEN_DEBUG_SPEAKER_TIMELINE");
+    let onnx_ep = std::env::var_os("LUMEN_ONNX_EP");
+    validate_public_boundary_probe_environment(timeline_debug.as_deref(), onnx_ep.as_deref())
+        .unwrap_or_else(|message| panic!("{message}"));
+}
+
+/// Attest the already-cached public WeSpeaker and pyannote models without
+/// invoking either production downloader. Failure text is deliberately fixed:
+/// no local path, digest, or I/O error may enter probe output.
+#[cfg(test)]
+pub(crate) fn attest_cached_public_boundary_models_for_test() -> PublicBoundaryModelsAttested {
+    preflight_public_boundary_probe_environment_for_test();
+    PublicBoundaryModelsAttested {
+        embedding: attest_public_boundary_model_file(
+            super::embedder::embedding_model_path(),
+            super::embedder::EMBEDDING_MODEL_SHA256,
+            "public boundary embedding model cache location unavailable",
+            "public boundary embedding model is not a regular cached file",
+            "public boundary embedding model cache is unreadable",
+            "public boundary embedding model checksum mismatch",
+        )
+        .unwrap_or_else(|message| panic!("{message}")),
+        segmentation: attest_public_boundary_model_file(
+            super::segmentation::segmentation_model_path(),
+            super::segmentation::SEG_MODEL_SHA256,
+            "public boundary segmentation model cache location unavailable",
+            "public boundary segmentation model is not a regular cached file",
+            "public boundary segmentation model cache is unreadable",
+            "public boundary segmentation model checksum mismatch",
+        )
+        .unwrap_or_else(|message| panic!("{message}")),
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+struct PublicAmiRowSpan {
+    start_ms: i64,
+    end_ms: i64,
+}
+
+/// One pre-registered public AMI turn triplet. Deliberately has no `Debug`
+/// implementation so fixture timestamps/cuts cannot accidentally enter test
+/// output.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) struct PublicAmiBoundaryTarget {
+    predecessor: PublicAmiRowSpan,
+    target: PublicAmiRowSpan,
+    successor: PublicAmiRowSpan,
+    entry_cut_ms: i64,
+    exit_cut_ms: i64,
+    horizon_ms: i64,
+}
+
+#[cfg(test)]
+pub(crate) fn public_ami_boundary_targets_for_test() -> [PublicAmiBoundaryTarget; 2] {
+    [
+        PublicAmiBoundaryTarget {
+            predecessor: PublicAmiRowSpan {
+                start_ms: 33_640,
+                end_ms: 35_340,
+            },
+            target: PublicAmiRowSpan {
+                start_ms: 35_640,
+                end_ms: 37_620,
+            },
+            successor: PublicAmiRowSpan {
+                start_ms: 37_740,
+                end_ms: 39_740,
+            },
+            entry_cut_ms: 35_640,
+            exit_cut_ms: 37_740,
+            horizon_ms: 43_181,
+        },
+        PublicAmiBoundaryTarget {
+            predecessor: PublicAmiRowSpan {
+                start_ms: 94_300,
+                end_ms: 96_240,
+            },
+            target: PublicAmiRowSpan {
+                start_ms: 96_300,
+                end_ms: 97_920,
+            },
+            successor: PublicAmiRowSpan {
+                start_ms: 97_980,
+                end_ms: 99_980,
+            },
+            entry_cut_ms: 96_300,
+            exit_cut_ms: 97_980,
+            horizon_ms: 104_366,
+        },
+    ]
+}
+
+/// Target ownership expressed only as a relation to the two neighbouring
+/// public rows. Raw row, turn and cluster identifiers never leave the driver.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TargetOwnerRelation {
+    Unresolved,
+    SameAsPredecessor,
+    SameAsSuccessor,
+    SameAsBoth,
+    DistinctFromBoth,
+}
+
+/// Privacy-safe result of one full public-PCM production-path repetition.
+/// Every numeric field is one of the 26 checked Unit B counters.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PublicAmiBoundaryOutcome {
+    pipeline_delta: SonioxBoundaryPipelineSnapshot,
+    boundary_admitted: [bool; 2],
+    relation_before: TargetOwnerRelation,
+    relation_after: TargetOwnerRelation,
+    immutable_keys_valid_distinct_unchanged: bool,
+    neighbours_established: bool,
+}
+
+#[cfg(test)]
+struct JoinablePublicBoundaryWorker {
+    sender: EmbeddingJobSender,
+    startup: Receiver<Result<(), &'static str>>,
+    worker: std::thread::JoinHandle<()>,
+    worker_exited: Arc<AtomicBool>,
+    planner_exited: Arc<AtomicBool>,
+}
+
+#[cfg(test)]
+struct PublicBoundaryProbeSession {
+    buffer: Option<Arc<LiveTranscriptBuffer>>,
+    worker: Option<JoinablePublicBoundaryWorker>,
+}
+
+#[cfg(test)]
+impl PublicBoundaryProbeSession {
+    fn new(buffer: Arc<LiveTranscriptBuffer>, worker: JoinablePublicBoundaryWorker) -> Self {
+        buffer.attach_embedding_pipeline(worker.sender.clone());
+        Self {
+            buffer: Some(buffer),
+            worker: Some(worker),
+        }
+    }
+
+    fn buffer(&self) -> &LiveTranscriptBuffer {
+        self.buffer
+            .as_deref()
+            .expect("public boundary buffer present")
+    }
+
+    fn sender(&self) -> &EmbeddingJobSender {
+        &self
+            .worker
+            .as_ref()
+            .expect("public boundary worker present")
+            .sender
+    }
+
+    fn wait_for_startup(&self) -> Result<(), &'static str> {
+        self.worker
+            .as_ref()
+            .expect("public boundary worker present")
+            .startup
+            .recv_timeout(Duration::from_secs(60))
+            .map_err(|_| "public boundary worker startup did not complete")?
+    }
+
+    fn shutdown(&mut self) -> (bool, bool) {
+        if let Some(buffer) = &self.buffer {
+            buffer.request_soniox_boundary_stop();
+            buffer.finish_soniox_boundary_stop();
+        }
+        let worker = self.worker.take();
+        self.buffer.take();
+        let Some(worker) = worker else {
+            return (true, true);
+        };
+        let JoinablePublicBoundaryWorker {
+            sender,
+            startup,
+            worker,
+            worker_exited,
+            planner_exited,
+        } = worker;
+        drop(sender);
+        drop(startup);
+        let joined = worker.join().is_ok();
+        (
+            joined && worker_exited.load(Ordering::Acquire),
+            planner_exited.load(Ordering::Acquire),
+        )
+    }
+}
+
+#[cfg(test)]
+impl Drop for PublicBoundaryProbeSession {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}
+
+/// Test-only ownership of the unchanged production worker loop. Capacities are
+/// exactly the shipped ones; the join handle makes teardown an observed event
+/// instead of a sleep-based guess.
+#[cfg(test)]
+fn spawn_joinable_public_boundary_worker(
+    buffer: Weak<LiveTranscriptBuffer>,
+    tap: Arc<TurnAudioTap>,
+    models: PublicBoundaryModelsAttested,
+) -> JoinablePublicBoundaryWorker {
+    let (tx, rx) = mpsc::sync_channel::<EmbeddingWorkerMessage>(JOB_QUEUE_CAP);
+    let (priority_tx, priority_rx) = mpsc::sync_channel::<PriorityEmbeddingWorkerMessage>(1);
+    let (boundary_tx, boundary_rx) = mpsc::sync_channel::<LocalBoundaryJob>(BOUNDARY_JOB_QUEUE_CAP);
+    let sender = EmbeddingJobSender {
+        tx,
+        priority_tx,
+        boundary_tx,
+    };
+    let (startup_tx, startup) = mpsc::sync_channel(1);
+    let worker_exited = Arc::new(AtomicBool::new(false));
+    let planner_exited = Arc::new(AtomicBool::new(false));
+    let worker_exit = Arc::clone(&worker_exited);
+    let planner_exit = Arc::clone(&planner_exited);
+    let worker = std::thread::Builder::new()
+        .name("lumen-public-boundary-probe".into())
+        .spawn(move || {
+            worker_loop(
+                buffer,
+                tap,
+                rx,
+                priority_rx,
+                boundary_rx,
+                WorkerModelSource::Attested {
+                    models,
+                    startup: startup_tx,
+                    worker_exited: worker_exit,
+                    planner_exited: planner_exit,
+                },
+            )
+        })
+        .expect("public boundary worker could not start");
+    JoinablePublicBoundaryWorker {
+        sender,
+        startup,
+        worker,
+        worker_exited,
+        planner_exited,
+    }
+}
+
+#[cfg(test)]
+fn exercise_public_boundary_post_spawn_failure_cleanup_for_test() -> (bool, bool) {
+    let buffer = Arc::new(LiveTranscriptBuffer::new(
+        "public-boundary-failure-cleanup".into(),
+    ));
+    let (tx, rx) = mpsc::sync_channel::<EmbeddingWorkerMessage>(JOB_QUEUE_CAP);
+    let (priority_tx, priority_rx) = mpsc::sync_channel::<PriorityEmbeddingWorkerMessage>(1);
+    let (boundary_tx, boundary_rx) = mpsc::sync_channel::<LocalBoundaryJob>(BOUNDARY_JOB_QUEUE_CAP);
+    let sender = EmbeddingJobSender {
+        tx,
+        priority_tx,
+        boundary_tx,
+    };
+    let (startup_tx, startup) = mpsc::sync_channel(1);
+    startup_tx
+        .send(Ok(()))
+        .expect("publish synthetic worker startup");
+    drop(startup_tx);
+    let worker_exited = Arc::new(AtomicBool::new(false));
+    let planner_exited = Arc::new(AtomicBool::new(false));
+    let worker_exit = Arc::clone(&worker_exited);
+    let planner_exit = Arc::clone(&planner_exited);
+    let weak = Arc::downgrade(&buffer);
+    let worker = std::thread::Builder::new()
+        .name("lumen-public-boundary-cleanup-mutation".into())
+        .spawn(move || {
+            let _worker_exit = ThreadExitFlag(Some(worker_exit));
+            let _planner = spawn_joinable_boundary_planner(weak, Some(planner_exit));
+            let _ = rx.recv();
+            drop(priority_rx);
+            drop(boundary_rx);
+        })
+        .expect("spawn synthetic cleanup worker");
+    let mut session = PublicBoundaryProbeSession::new(
+        buffer,
+        JoinablePublicBoundaryWorker {
+            sender,
+            startup,
+            worker,
+            worker_exited,
+            planner_exited,
+        },
+    );
+    let post_spawn_result: Result<(), &'static str> = Err("synthetic post-spawn failure");
+    if post_spawn_result.is_err() {
+        return session.shutdown();
+    }
+    unreachable!("failure cleanup mutation must stay on its error path")
+}
+
+#[cfg(test)]
+fn public_boundary_relation(
+    buffer: &LiveTranscriptBuffer,
+    keys: &[String; 3],
+) -> (TargetOwnerRelation, bool) {
+    let rows = buffer.snapshot_segments();
+    let owner = |key: &str| {
+        rows.iter()
+            .find(|row| row.turn_key.as_deref() == Some(key))
+            .and_then(|row| row.speaker_id.as_deref())
+    };
+    let predecessor = owner(&keys[0]);
+    let target = owner(&keys[1]);
+    let successor = owner(&keys[2]);
+    let neighbours_established = predecessor.is_some() && successor.is_some();
+    let relation = match (predecessor, target, successor) {
+        (_, None, _) | (None, _, _) | (_, _, None) => TargetOwnerRelation::Unresolved,
+        (Some(predecessor), Some(target), Some(successor)) => {
+            match (target == predecessor, target == successor) {
+                (true, true) => TargetOwnerRelation::SameAsBoth,
+                (true, false) => TargetOwnerRelation::SameAsPredecessor,
+                (false, true) => TargetOwnerRelation::SameAsSuccessor,
+                (false, false) => TargetOwnerRelation::DistinctFromBoth,
+            }
+        }
+    };
+    (relation, neighbours_established)
+}
+
+#[cfg(test)]
+fn public_boundary_turn_key_is_valid(key: &str) -> bool {
+    key.strip_prefix("turn-").is_some_and(|opaque| {
+        opaque.len() == 32 && opaque.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
+}
+
+#[cfg(test)]
+fn public_boundary_keys_unchanged(
+    buffer: &LiveTranscriptBuffer,
+    target: PublicAmiBoundaryTarget,
+    keys: &[String; 3],
+) -> bool {
+    let rows = buffer.snapshot_segments();
+    [target.predecessor, target.target, target.successor]
+        .into_iter()
+        .zip(keys)
+        .all(|(span, key)| {
+            rows.iter().any(|row| {
+                row.start_ms == span.start_ms
+                    && row.end_ms == span.end_ms
+                    && row.turn_key.as_deref() == Some(key)
+            })
+        })
+}
+
+#[cfg(test)]
+fn commit_public_boundary_rows_for_test(
+    buffer: &LiveTranscriptBuffer,
+    epoch: &VendorEpoch,
+    target: PublicAmiBoundaryTarget,
+) -> Result<[String; 3], &'static str> {
+    let commit = |span: PublicAmiRowSpan, token: &str| {
+        let evidence = TurnEvidence {
+            epoch: epoch.clone(),
+            provider_token: None,
+            local_evidence: LocalRangeEvidence::None,
+        };
+        buffer
+            .push_final_segment_with_turn_evidence(
+                span.start_ms,
+                span.end_ms,
+                token.to_string(),
+                None,
+                None,
+                None,
+                Vec::new(),
+                Some(&evidence),
+            )
+            .0
+            .turn_key
+            .ok_or("public boundary final did not receive a turn key")
+    };
+
+    let predecessor = commit(target.predecessor, "predecessor")?;
+    buffer.close_epoch_turns(epoch, "provider_boundary");
+    let target_row = commit(target.target, "target")?;
+    buffer.close_epoch_turns(epoch, "provider_boundary");
+    let successor = commit(target.successor, "successor")?;
+    Ok([predecessor, target_row, successor])
+}
+
+#[cfg(test)]
+fn assert_public_boundary_roster_has_no_authority(buffer: &LiveTranscriptBuffer) {
+    assert!(
+        public_boundary_roster_has_no_authority(buffer),
+        "public boundary probe unexpectedly acquired name or profile authority"
+    );
+}
+
+#[cfg(test)]
+fn public_boundary_roster_has_no_authority(buffer: &LiveTranscriptBuffer) -> bool {
+    buffer
+        .snapshot_speakers_for_ui()
+        .iter()
+        .all(|speaker| speaker.name.is_none() && speaker.voice_profile_id.is_none())
+}
+
+#[cfg(test)]
+fn public_boundary_probe_readiness_for_test(
+    delta: SonioxBoundaryPipelineSnapshot,
+    generation_current: bool,
+) -> Result<bool, &'static str> {
+    let expected_plan_offers = delta
+        .inference_with_embeddings
+        .checked_add(delta.commit_stale_retries);
+    let ready = delta.inference_entered > 0
+        && delta.terminally_accounted()
+        && expected_plan_offers.is_some_and(|expected| delta.plans_offered == expected);
+    if ready {
+        return Ok(true);
+    }
+    if !generation_current {
+        return Err("public boundary generation cancelled before pipeline completion");
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+fn wait_for_public_boundary_pipeline_for_test(
+    buffer: &LiveTranscriptBuffer,
+    epoch: &VendorEpoch,
+    generation: u64,
+    before: SonioxBoundaryPipelineSnapshot,
+) -> Result<SonioxBoundaryPipelineSnapshot, &'static str> {
+    wait_for_public_boundary_pipeline_with_policy_for_test(
+        buffer,
+        epoch,
+        generation,
+        before,
+        Duration::from_secs(120),
+        Duration::from_millis(5),
+    )
+    .0
+}
+
+#[cfg(test)]
+fn wait_for_public_boundary_pipeline_with_policy_for_test(
+    buffer: &LiveTranscriptBuffer,
+    epoch: &VendorEpoch,
+    generation: u64,
+    before: SonioxBoundaryPipelineSnapshot,
+    timeout: Duration,
+    sample_interval: Duration,
+) -> (Result<SonioxBoundaryPipelineSnapshot, &'static str>, usize) {
+    let deadline = Instant::now() + timeout;
+    let sample_interval = sample_interval.max(Duration::from_millis(1));
+    let mut samples = 0_usize;
+    loop {
+        samples = samples.saturating_add(1);
+        let after = buffer.soniox_boundary_pipeline_snapshot_for_test();
+        let Some(delta) = after.checked_delta_from(before) else {
+            return (Err("public boundary counter delta underflowed"), samples);
+        };
+        let generation_current =
+            buffer.active_soniox_boundary_generation(epoch) == Some(generation);
+        match public_boundary_probe_readiness_for_test(delta, generation_current) {
+            Ok(true) => return (Ok(delta), samples),
+            Ok(false) => {}
+            Err(message) => return (Err(message), samples),
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return (
+                Err("public boundary pipeline did not reach probe readiness"),
+                samples,
+            );
+        }
+        std::thread::sleep(sample_interval.min(deadline.saturating_duration_since(now)));
+    }
+}
+
+#[cfg(test)]
+fn drive_public_ami_boundary_after_spawn(
+    session: &PublicBoundaryProbeSession,
+    tap: &TurnAudioTap,
+    pcm: &[i16],
+    epoch: &VendorEpoch,
+    target: PublicAmiBoundaryTarget,
+    keys: &[String; 3],
+    keys_valid_distinct: bool,
+) -> Result<PublicAmiBoundaryOutcome, &'static str> {
+    session.wait_for_startup()?;
+    let buffer = session.buffer();
+    let status = buffer.acoustic_status_arc();
+    if !status.worker_started.load(Ordering::Acquire)
+        || !status.embedder_loaded.load(Ordering::Acquire)
+        || !status.segmenter_loaded.load(Ordering::Acquire)
+    {
+        return Err("public boundary worker did not load both attested models");
+    }
+
+    let prefix_samples = usize::try_from(target.horizon_ms)
+        .ok()
+        .and_then(|milliseconds| milliseconds.checked_mul(16))
+        .ok_or("public boundary horizon was invalid")?;
+    if prefix_samples > pcm.len() {
+        return Err("public boundary fixture was shorter than its registered horizon");
+    }
+    tap.push(&pcm[..prefix_samples]);
+    if tap.stream_end_ms() != target.horizon_ms {
+        return Err("public boundary audio clock did not reach its registered horizon");
+    }
+    buffer.activate_audio_clock_contexts();
+    let mut clock = LocalContextClock::new(DEFAULT_LOCAL_CONTEXT_ADVANCE_MS);
+    pump_local_context_clock_once(buffer, &mut clock, tap.stream_end_ms());
+    if !session.sender().drain(Duration::from_secs(180)) {
+        return Err("public boundary ordinary cadence FIFO did not drain");
+    }
+    if !public_boundary_roster_has_no_authority(buffer) {
+        return Err("public boundary probe unexpectedly acquired name or profile authority");
+    }
+
+    let (relation_before, neighbours_established) = public_boundary_relation(buffer, keys);
+    if !neighbours_established {
+        return Err("public boundary neighbouring owners were not established");
+    }
+    let before = buffer.soniox_boundary_pipeline_snapshot_for_test();
+    let boundary_generation = buffer
+        .active_soniox_boundary_generation(epoch)
+        .ok_or("public boundary generation was not current before observation")?;
+    let boundary_admitted = [
+        buffer.observe_soniox_boundary(epoch, 1, target.entry_cut_ms, BoundaryStability::Final),
+        buffer.observe_soniox_boundary(epoch, 2, target.exit_cut_ms, BoundaryStability::Final),
+    ];
+    if boundary_admitted != [true, false] {
+        return Err("public boundary paired-cut admission changed");
+    }
+
+    let pipeline_delta =
+        wait_for_public_boundary_pipeline_for_test(buffer, epoch, boundary_generation, before)?;
+
+    let (relation_after, neighbours_after) = public_boundary_relation(buffer, keys);
+    if !neighbours_after {
+        return Err("public boundary neighbouring owners were lost");
+    }
+    if !public_boundary_roster_has_no_authority(buffer) {
+        return Err("public boundary probe unexpectedly acquired name or profile authority");
+    }
+    Ok(PublicAmiBoundaryOutcome {
+        pipeline_delta,
+        boundary_admitted,
+        relation_before,
+        relation_after,
+        immutable_keys_valid_distinct_unchanged: keys_valid_distinct
+            && public_boundary_keys_unchanged(buffer, target, keys),
+        neighbours_established,
+    })
+}
+
+/// Drive one public target through the real audio-clock cadence lane and the
+/// real Soniox observe -> queue -> worker -> planner -> atomic-commit lane.
+/// This function never serializes evidence and never opens a database, socket,
+/// downloader, provider credential, or native UI path.
+#[cfg(test)]
+pub(crate) fn run_public_ami_boundary_target_for_test(
+    pcm: &[i16],
+    models: &PublicBoundaryModelsAttested,
+    target: PublicAmiBoundaryTarget,
+) -> PublicAmiBoundaryOutcome {
+    let buffer = Arc::new(LiveTranscriptBuffer::with_settings(
+        "public-ami-boundary-probe".into(),
+        crate::speaker_engine::gates::MIN_ACOUSTIC_COSINE_FOR_MATCH,
+        DEFAULT_LOCAL_CONTEXT_ADVANCE_MS,
+    ));
+    buffer.set_local_first(true);
+    let tap = Arc::new(TurnAudioTap::new(16_000, 120));
+    buffer.attach_turn_tap(Arc::clone(&tap));
+    assert!(
+        tap.stream_end_ms() == 0,
+        "public boundary tap was not fresh"
+    );
+    let epoch = buffer.begin_vendor_epoch("soniox");
+    assert!(
+        buffer.activate_soniox_boundary_epoch(&epoch),
+        "public boundary epoch activation failed"
+    );
+
+    let keys = commit_public_boundary_rows_for_test(&buffer, &epoch, target)
+        .unwrap_or_else(|message| panic!("{message}"));
+    let keys_valid_distinct = keys
+        .iter()
+        .all(|key| public_boundary_turn_key_is_valid(key))
+        && keys[0] != keys[1]
+        && keys[0] != keys[2]
+        && keys[1] != keys[2];
+    assert!(
+        keys_valid_distinct,
+        "public boundary final keys were invalid or non-distinct"
+    );
+    assert_public_boundary_roster_has_no_authority(&buffer);
+
+    let worker = spawn_joinable_public_boundary_worker(
+        Arc::downgrade(&buffer),
+        Arc::clone(&tap),
+        models.clone(),
+    );
+    let mut session = PublicBoundaryProbeSession::new(buffer, worker);
+    let result = drive_public_ami_boundary_after_spawn(
+        &session,
+        &tap,
+        pcm,
+        &epoch,
+        target,
+        &keys,
+        keys_valid_distinct,
+    );
+    let exits = session.shutdown();
+    assert_eq!(
+        exits,
+        (true, true),
+        "public boundary worker or boundary planner did not join"
+    );
+    result.unwrap_or_else(|message| panic!("{message}"))
+}
+
+#[cfg(test)]
+fn checked_public_boundary_sum(values: &[u64]) -> u64 {
+    values
+        .iter()
+        .try_fold(0_u64, |sum, value| sum.checked_add(*value))
+        .expect("public boundary counter sum overflowed")
+}
+
+/// Assert only the registered checked 26-counter contract plus normalized
+/// identifier-free ownership/key facts. Native inference may legitimately
+/// produce embeddings, an empty result, or an error; each branch must close
+/// its own downstream partition exactly.
+#[cfg(test)]
+pub(crate) fn assert_public_ami_boundary_outcome_for_test(outcome: &PublicAmiBoundaryOutcome) {
+    let delta = outcome.pipeline_delta;
+    assert!(delta.valid(), "public boundary counter delta was invalid");
+    assert!(
+        delta.terminally_accounted(),
+        "public boundary counter delta was not terminal"
+    );
+    assert_eq!(outcome.boundary_admitted, [true, false]);
+    assert!(outcome.immutable_keys_valid_distinct_unchanged);
+    assert!(outcome.neighbours_established);
+    assert_eq!(delta.candidate_recorded, 0);
+    assert_eq!(delta.candidate_confirmed, 0);
+    assert_eq!(delta.candidate_expired, 0);
+    assert_eq!(delta.admission_rejected_rate, 1);
+    assert_eq!(delta.admitted, 1);
+    assert_eq!(delta.admitted_deferred, 0);
+    assert_eq!(delta.deferred_expired, 0);
+    assert_eq!(delta.queue_offered, 1);
+    assert_eq!(delta.queue_accepted, 1);
+    assert_eq!(delta.queue_dropped, 0);
+    assert_eq!(delta.jobs_consumed_current, 1);
+    assert_eq!(delta.jobs_consumed_stale, 0);
+    assert_eq!(delta.inference_entered, 1);
+    assert_eq!(
+        checked_public_boundary_sum(&[
+            delta.inference_with_embeddings,
+            delta.inference_empty,
+            delta.inference_error,
+        ]),
+        1
+    );
+
+    if delta.inference_with_embeddings == 1 {
+        assert_eq!(delta.plans_offered, 1);
+        assert_eq!(
+            checked_public_boundary_sum(&[delta.plans_accepted, delta.plans_rejected]),
+            1
+        );
+        if delta.plans_accepted == 1 {
+            assert_eq!(
+                checked_public_boundary_sum(&[delta.plans_completed, delta.plans_failed]),
+                1
+            );
+            if delta.plans_completed == 1 {
+                assert_eq!(delta.commits_attempted, 1);
+                assert_eq!(
+                    checked_public_boundary_sum(&[
+                        delta.commits_succeeded,
+                        delta.commit_stale_retries,
+                        delta.commits_rejected,
+                    ]),
+                    1
+                );
+                assert_eq!(delta.commit_stale_retries, 0);
+                assert!(delta.committed_row_swaps <= 64);
+                if delta.commits_succeeded == 0 {
+                    assert_eq!(delta.committed_row_swaps, 0);
+                }
+            } else {
+                assert_eq!(delta.commits_attempted, 0);
+                assert_eq!(delta.commits_succeeded, 0);
+                assert_eq!(delta.commit_stale_retries, 0);
+                assert_eq!(delta.commits_rejected, 0);
+                assert_eq!(delta.committed_row_swaps, 0);
+            }
+        } else {
+            assert_eq!(delta.plans_completed, 0);
+            assert_eq!(delta.plans_failed, 0);
+            assert_eq!(delta.commits_attempted, 0);
+            assert_eq!(delta.commits_succeeded, 0);
+            assert_eq!(delta.commit_stale_retries, 0);
+            assert_eq!(delta.commits_rejected, 0);
+            assert_eq!(delta.committed_row_swaps, 0);
+        }
+    } else {
+        assert_eq!(delta.plans_offered, 0);
+        assert_eq!(delta.plans_accepted, 0);
+        assert_eq!(delta.plans_rejected, 0);
+        assert_eq!(delta.plans_completed, 0);
+        assert_eq!(delta.plans_failed, 0);
+        assert_eq!(delta.commits_attempted, 0);
+        assert_eq!(delta.commits_succeeded, 0);
+        assert_eq!(delta.commit_stale_retries, 0);
+        assert_eq!(delta.commits_rejected, 0);
+        assert_eq!(delta.committed_row_swaps, 0);
+    }
+}
+
+/// Emit only the identifier-free fields authorized for the public probe's
+/// `--nocapture` lane. Key/roster integrity remains an assertion, not output.
+#[cfg(test)]
+pub(crate) fn report_public_ami_boundary_outcome_for_test(outcome: &PublicAmiBoundaryOutcome) {
+    println!(
+        "[soniox-public-ami-boundary] relation_before={:?} relation_after={:?} admitted={:?} counters={:?}",
+        outcome.relation_before,
+        outcome.relation_after,
+        outcome.boundary_admitted,
+        outcome.pipeline_delta,
+    );
+}
+
 /// Write a job's local-speaker spans in time order, whatever order the identity
 /// decisions were taken in.
 ///
@@ -2166,6 +3202,7 @@ pub(crate) fn dominant_turn(
 #[cfg(test)]
 mod worker_tests {
     use std::{
+        ffi::OsStr,
         sync::{atomic::Ordering, mpsc, Arc, Mutex},
         time::{Duration, Instant},
     };
@@ -2179,9 +3216,294 @@ mod worker_tests {
         BoundaryInputs, EmbeddingJobSender, EmbeddingWorkerMessage, LocalBoundaryEmbedding,
         LocalBoundaryJob, LocalContextClock, PriorityEmbeddingWorkerMessage, TurnJob, WorkerInput,
     };
-    use crate::live_transcript_buffer::{BoundaryStability, LiveTranscriptBuffer};
+    use crate::live_transcript_buffer::{
+        BoundaryStability, LiveTranscriptBuffer, SonioxBoundaryPipelineCounter,
+    };
     use crate::speaker_engine::segmentation::SpeakerTurn;
     use crate::speaker_engine::turn_audio::TurnAudioTap;
+
+    #[test]
+    fn public_boundary_rows_use_active_soniox_epoch_and_keep_distinct_immutable_keys() {
+        let buffer = Arc::new(LiveTranscriptBuffer::new("public-boundary-row-keys".into()));
+        let epoch = buffer.begin_vendor_epoch("soniox");
+        assert!(buffer.activate_soniox_boundary_epoch(&epoch));
+        let target = super::public_ami_boundary_targets_for_test()[0];
+
+        let keys = super::commit_public_boundary_rows_for_test(&buffer, &epoch, target)
+            .expect("three active-epoch rows");
+        assert!(keys
+            .iter()
+            .all(|key| super::public_boundary_turn_key_is_valid(key)));
+        assert!(keys[0] != keys[1] && keys[0] != keys[2] && keys[1] != keys[2]);
+
+        let before = keys.clone();
+        buffer.close_epoch_turns(&epoch, "provider_boundary");
+        assert_eq!(keys, before, "closing an epoch must not rewrite row keys");
+        assert!(super::public_boundary_keys_unchanged(
+            &buffer, target, &keys
+        ));
+    }
+
+    #[test]
+    fn public_boundary_preflight_rejects_ambient_timeline_debug_with_fixed_text() {
+        assert_eq!(
+            super::validate_public_boundary_probe_environment_for_test(Some(OsStr::new("1")), None,),
+            Err("public boundary probe requires speaker timeline debug logging disabled")
+        );
+        assert_eq!(
+            super::validate_public_boundary_probe_environment_for_test(None, None),
+            Ok(())
+        );
+        assert_eq!(
+            super::validate_public_boundary_probe_environment_for_test(
+                None,
+                Some(OsStr::new("non-default")),
+            ),
+            Err("public boundary probe requires the default CPU execution path")
+        );
+    }
+
+    #[test]
+    fn public_boundary_attested_acquisition_fails_closed_after_missing_or_replaced_cache() {
+        use sha2::{Digest, Sha256};
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        let nonce = super::PUBLIC_BOUNDARY_SCRATCH_NONCE.fetch_add(1, AtomicOrdering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "lumen-public-boundary-attestation-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&root).expect("create isolated scratch directory");
+        let embedding = root.join("embedding.onnx");
+        let segmentation = root.join("segmentation.onnx");
+        std::fs::write(&embedding, b"attested-embedding").expect("write scratch embedding");
+        std::fs::write(&segmentation, b"attested-segmentation")
+            .expect("write scratch segmentation");
+        let hash = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        let missing_token = super::attest_public_boundary_model_pair_for_test(
+            &embedding,
+            &hash(b"attested-embedding"),
+            &segmentation,
+            &hash(b"attested-segmentation"),
+        )
+        .expect("synthetic attestation");
+        std::fs::remove_file(&embedding).expect("remove attested scratch embedding");
+        let direct_loads = AtomicUsize::new(0);
+        let missing_result =
+            super::acquire_attested_public_boundary_models_with_for_test(missing_token, |_, _| {
+                direct_loads.fetch_add(1, AtomicOrdering::Relaxed);
+                Ok::<(), ()>(())
+            });
+        assert_eq!(
+            missing_result,
+            Err("public boundary attested model file changed before direct load")
+        );
+
+        std::fs::write(&embedding, b"attested-embedding").expect("restore scratch embedding");
+        let replaced_token = super::attest_public_boundary_model_pair_for_test(
+            &embedding,
+            &hash(b"attested-embedding"),
+            &segmentation,
+            &hash(b"attested-segmentation"),
+        )
+        .expect("second synthetic attestation");
+        std::fs::write(&embedding, b"replaced-embedding").expect("replace scratch embedding");
+        let replaced_result =
+            super::acquire_attested_public_boundary_models_with_for_test(replaced_token, |_, _| {
+                direct_loads.fetch_add(1, AtomicOrdering::Relaxed);
+                Ok::<(), ()>(())
+            });
+        assert_eq!(
+            replaced_result,
+            Err("public boundary attested model file changed before direct load")
+        );
+        assert_eq!(direct_loads.load(AtomicOrdering::Relaxed), 0);
+
+        let source = include_str!("embedding_worker.rs");
+        let attested_arm = source
+            .split("WorkerModelSource::Attested {")
+            .nth(2)
+            .and_then(|tail| tail.split("let mut consecutive_errors").next())
+            .expect("attested worker acquisition arm");
+        assert!(!attested_arm.contains("ensure_embedding_model_available"));
+        assert!(!attested_arm.contains("ensure_segmentation_model_available"));
+        assert!(!attested_arm.contains("reqwest"));
+        std::fs::remove_dir_all(&root).expect("remove isolated scratch directory");
+    }
+
+    #[test]
+    fn public_boundary_post_spawn_failure_joins_worker_and_boundary_planner() {
+        let exits = super::exercise_public_boundary_post_spawn_failure_cleanup_for_test();
+        assert_eq!(exits, (true, true));
+    }
+
+    #[test]
+    fn public_boundary_readiness_waits_for_offer_and_classifies_generation_cancellation() {
+        use crate::live_transcript_buffer::SonioxBoundaryPipelineSnapshot;
+
+        let entered = SonioxBoundaryPipelineSnapshot {
+            admitted: 1,
+            queue_offered: 1,
+            queue_accepted: 1,
+            jobs_consumed_current: 1,
+            inference_entered: 1,
+            ..SonioxBoundaryPipelineSnapshot::default()
+        };
+        let post_inference_pre_offer = SonioxBoundaryPipelineSnapshot {
+            inference_with_embeddings: 1,
+            ..entered
+        };
+        assert!(post_inference_pre_offer.terminally_accounted());
+        assert_eq!(
+            super::public_boundary_probe_readiness_for_test(post_inference_pre_offer, true),
+            Ok(false),
+            "current embedding work must wait for its expected plan offer"
+        );
+
+        let non_embedding_terminal = SonioxBoundaryPipelineSnapshot {
+            inference_empty: 1,
+            ..entered
+        };
+        assert!(non_embedding_terminal.terminally_accounted());
+        assert_eq!(
+            super::public_boundary_probe_readiness_for_test(non_embedding_terminal, true),
+            Ok(true),
+            "empty inference is a closed non-embedding terminal"
+        );
+        let error_terminal = SonioxBoundaryPipelineSnapshot {
+            inference_error: 1,
+            ..entered
+        };
+        assert!(error_terminal.terminally_accounted());
+        assert_eq!(
+            super::public_boundary_probe_readiness_for_test(error_terminal, true),
+            Ok(true),
+            "failed inference is a closed non-embedding terminal"
+        );
+
+        let offered_and_closed = SonioxBoundaryPipelineSnapshot {
+            inference_with_embeddings: 1,
+            plans_offered: 1,
+            plans_accepted: 1,
+            plans_failed: 1,
+            ..entered
+        };
+        assert!(offered_and_closed.terminally_accounted());
+        assert_eq!(
+            super::public_boundary_probe_readiness_for_test(offered_and_closed, true),
+            Ok(true),
+            "the expected offer and every downstream partition are closed"
+        );
+
+        let buffer = LiveTranscriptBuffer::new("public-boundary-cancel-readiness".into());
+        let epoch = buffer.begin_vendor_epoch("soniox");
+        assert!(buffer.activate_soniox_boundary_epoch(&epoch));
+        let generation = buffer
+            .active_soniox_boundary_generation(&epoch)
+            .expect("active generation");
+        buffer.request_soniox_boundary_stop();
+        let generation_current =
+            buffer.active_soniox_boundary_generation(&epoch) == Some(generation);
+        assert!(!generation_current, "the real generation must be retired");
+        assert_eq!(
+            super::public_boundary_probe_readiness_for_test(
+                post_inference_pre_offer,
+                generation_current,
+            ),
+            Err("public boundary generation cancelled before pipeline completion")
+        );
+        buffer.finish_soniox_boundary_stop();
+    }
+
+    #[test]
+    fn public_boundary_wait_backoff_bounds_stalled_samples_and_observes_prompt_readiness() {
+        let stalled = Arc::new(LiveTranscriptBuffer::new(
+            "public-boundary-stalled-wait".into(),
+        ));
+        let stalled_epoch = stalled.begin_vendor_epoch("soniox");
+        assert!(stalled.activate_soniox_boundary_epoch(&stalled_epoch));
+        let stalled_generation = stalled
+            .active_soniox_boundary_generation(&stalled_epoch)
+            .expect("active stalled generation");
+        let stalled_before = stalled.soniox_boundary_pipeline_snapshot_for_test();
+        let stalled_started = Instant::now();
+        let (stalled_result, stalled_samples) =
+            super::wait_for_public_boundary_pipeline_with_policy_for_test(
+                &stalled,
+                &stalled_epoch,
+                stalled_generation,
+                stalled_before,
+                Duration::from_millis(25),
+                Duration::from_millis(5),
+            );
+        let stalled_elapsed = stalled_started.elapsed();
+        assert_eq!(
+            stalled_result,
+            Err("public boundary pipeline did not reach probe readiness")
+        );
+        assert!(
+            stalled_samples <= 8,
+            "stalled readiness exceeded its bounded samples/lock attempts"
+        );
+        assert!(
+            stalled_elapsed >= Duration::from_millis(20),
+            "stalled readiness returned without finite backoff"
+        );
+        stalled.request_soniox_boundary_stop();
+        stalled.finish_soniox_boundary_stop();
+
+        let ready = Arc::new(LiveTranscriptBuffer::new(
+            "public-boundary-prompt-wait".into(),
+        ));
+        let ready_epoch = ready.begin_vendor_epoch("soniox");
+        assert!(ready.activate_soniox_boundary_epoch(&ready_epoch));
+        let ready_generation = ready
+            .active_soniox_boundary_generation(&ready_epoch)
+            .expect("active prompt generation");
+        let ready_before = ready.soniox_boundary_pipeline_snapshot_for_test();
+        let producer_buffer = Arc::clone(&ready);
+        let producer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            for counter in [
+                SonioxBoundaryPipelineCounter::Admitted,
+                SonioxBoundaryPipelineCounter::QueueOffered,
+                SonioxBoundaryPipelineCounter::QueueAccepted,
+                SonioxBoundaryPipelineCounter::JobsConsumedCurrent,
+                SonioxBoundaryPipelineCounter::InferenceEntered,
+                SonioxBoundaryPipelineCounter::InferenceEmpty,
+            ] {
+                producer_buffer.record_soniox_boundary_pipeline(counter, 1);
+            }
+        });
+        let ready_started = Instant::now();
+        let (ready_result, ready_samples) =
+            super::wait_for_public_boundary_pipeline_with_policy_for_test(
+                &ready,
+                &ready_epoch,
+                ready_generation,
+                ready_before,
+                Duration::from_millis(250),
+                Duration::from_millis(5),
+            );
+        let ready_elapsed = ready_started.elapsed();
+        producer.join().expect("publish prompt terminal counters");
+        assert_eq!(
+            ready_result
+                .expect("prompt terminal snapshot")
+                .inference_empty,
+            1
+        );
+        assert!(
+            ready_samples <= 40,
+            "prompt readiness exceeded its bounded samples/lock attempts"
+        );
+        assert!(
+            ready_elapsed < Duration::from_millis(200),
+            "prompt terminal readiness was not observed within the finite backoff budget"
+        );
+        ready.request_soniox_boundary_stop();
+        ready.finish_soniox_boundary_stop();
+    }
 
     #[test]
     fn atomic_boundary_one_slot_input_and_result_are_bounded_and_generation_scoped() {
