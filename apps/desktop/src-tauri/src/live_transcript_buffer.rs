@@ -630,11 +630,44 @@ const LIVE_TURN_LEDGER_CAP: usize = LOCAL_TIMELINE_CAP;
 /// the LOCAL acoustic cluster that owns it (LUM-0073a1). Built by the embedding
 /// worker from pyannote-seg sub-turns so text finals can be attributed to the
 /// local speaker timeline (Track A) instead of the vendor's diarization label.
+///
+/// `cluster_id` is always a real cluster id (a UUID from
+/// [`crate::speaker_engine`]). A span the embedder and segmenter agree carries
+/// speech, but that named nobody, is never stored here — see
+/// [`UnresolvedLocalSpan`].
 #[derive(Clone)]
 struct LocalSpeakerSegment {
     start_ms: i64,
     end_ms: i64,
     cluster_id: String,
+}
+
+/// A span the embedder and segmenter agree carries speech, but that neither
+/// matched an existing voice nor could originate a new one — recorded by
+/// [`LiveTranscriptBuffer::record_unresolved_local_speaker_segment`] so the
+/// fact that someone spoke here is not silently lost the way it was before
+/// this type existed (`record_local_speaker_segment` no-ops on an empty
+/// `cluster_id`, so a reader query landing on unresolved speech used to be
+/// indistinguishable from one landing on silence).
+///
+/// Deliberately its own store — [`LiveTranscriptBuffer::unresolved_local_spans`]
+/// — and never an entry in [`LiveTranscriptBuffer::local_timeline`]. An
+/// earlier version used a sentinel `cluster_id` in `local_timeline` instead,
+/// and every present and future reader that scans that timeline for an owner
+/// had to remember to skip it: two independent reviews each found a different
+/// read site that did not (LUM-0206 review, 2026-08-12) — `local_timeline`'s
+/// own writer (this buffer) had already claimed both known readers were safe
+/// when a third, unfiltered one was quietly writing the sentinel into a
+/// transcript row's `speaker_id`. Keeping unresolved evidence out of
+/// `local_timeline` entirely makes that omission structurally impossible
+/// instead of a filter every reader must remember: nothing that selects an
+/// owner from `local_timeline` can ever see one, because none are ever
+/// written there. Nothing yet surfaces this evidence to the display layer
+/// (LUM-0206 U4, owner-gated).
+#[derive(Clone, Copy)]
+struct UnresolvedLocalSpan {
+    start_ms: i64,
+    end_ms: i64,
 }
 
 struct RevisionedWriteGuard<'a, T> {
@@ -1755,8 +1788,14 @@ pub struct LiveTranscriptBuffer {
     turn_tap: RwLock<Option<Arc<TurnAudioTap>>>,
     /// Locally-derived speaker timeline (LUM-0073a1): time span -> local cluster,
     /// one per embedded sub-turn. The foundation for local-first attribution.
+    /// Every entry names a real cluster — see [`UnresolvedLocalSpan`] for why
+    /// unresolved evidence is deliberately not stored here.
     local_timeline: RwLock<VecDeque<LocalSpeakerSegment>>,
     local_timeline_content_epoch: AtomicU64,
+    /// Spans that carried speech nobody could be named for — see
+    /// [`UnresolvedLocalSpan`] and [`Self::record_unresolved_local_speaker_segment`].
+    /// Bounded the same way as `local_timeline`, for the same reason (LUM-0073a1).
+    unresolved_local_spans: RwLock<VecDeque<UnresolvedLocalSpan>>,
     /// Even when quiescent, odd while an ordinary engine -> row/timeline
     /// causal mutation is between its component writes.
     speaker_state_transition_epoch: AtomicU64,
@@ -1792,6 +1831,13 @@ pub struct LiveTranscriptBuffer {
     /// never a median; this reservoir is what makes a real distribution possible
     /// (LUM-0090 / LUM-0157). Bounded by `MAX_LATENCY_SAMPLES`.
     latency_samples: RwLock<VecDeque<CommitLatencySample>>,
+    /// Cluster ids [`Self::attribute_turn_with_cannot_link`] minted or matched
+    /// on a genuine `Some(false)` verdict — see
+    /// [`Self::record_cannot_link_corroboration`] and
+    /// [`Self::cluster_is_acoustically_distinct`]. Bounded by construction: only
+    /// ever grows through session-capped cluster creation
+    /// (`MAX_AUTOMATIC_SESSION_CLUSTERS`), never independently.
+    cannot_link_corroborated: RwLock<HashSet<String>>,
 }
 
 impl LiveTranscriptBuffer {
@@ -1836,6 +1882,7 @@ impl LiveTranscriptBuffer {
             turn_tap: RwLock::new(None),
             local_timeline: RwLock::new(VecDeque::with_capacity(LOCAL_TIMELINE_CAP)),
             local_timeline_content_epoch: AtomicU64::new(0),
+            unresolved_local_spans: RwLock::new(VecDeque::with_capacity(LOCAL_TIMELINE_CAP)),
             speaker_state_transition_epoch: AtomicU64::new(0),
             local_first: AtomicBool::new(false),
             last_local_context_end_ms: AtomicI64::new(i64::MIN),
@@ -1845,6 +1892,7 @@ impl LiveTranscriptBuffer {
                 .clamp(MIN_LOCAL_CONTEXT_ADVANCE_MS, MAX_LOCAL_CONTEXT_ADVANCE_MS),
             uplink_backlog_ms: AtomicI64::new(-1),
             latency_samples: RwLock::new(VecDeque::new()),
+            cannot_link_corroborated: RwLock::new(HashSet::new()),
         }
     }
 
@@ -4018,6 +4066,59 @@ impl LiveTranscriptBuffer {
         }
     }
 
+    /// Record that speech happened here without recording who it belongs to
+    /// (see [`UnresolvedLocalSpan`]): the embedding worker calls this instead
+    /// of dropping the span outright when a padded turn cleared neither
+    /// [`Self::attribute_turn_to_known_voice`] nor
+    /// [`Self::attribute_turn_with_cannot_link`]. No-op for an empty span, the
+    /// same as [`Self::record_local_speaker_segment`]. Written to its own
+    /// store, never to [`Self::local_timeline`] — see [`UnresolvedLocalSpan`]
+    /// for why.
+    pub fn record_unresolved_local_speaker_segment(&self, start_ms: i64, end_ms: i64) {
+        if end_ms <= start_ms {
+            return;
+        }
+        if Self::speaker_timeline_debug() {
+            log::info!(
+                "[speaker-timeline] record unresolved span={start_ms}..{end_ms} ({}ms)",
+                end_ms - start_ms
+            );
+        }
+        let mut spans = self
+            .unresolved_local_spans
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        spans.push_back(UnresolvedLocalSpan { start_ms, end_ms });
+        while spans.len() > LOCAL_TIMELINE_CAP {
+            spans.pop_front();
+        }
+    }
+
+    /// Whether the unresolved-span store (see
+    /// [`Self::record_unresolved_local_speaker_segment`]) holds a span
+    /// overlapping `[start_ms, end_ms)`. Exists so evidence that somebody
+    /// spoke in an unresolved span is genuinely observable — proving a real
+    /// recording apart from a no-op — without that evidence ever being
+    /// eligible to answer an owner-selection query the way
+    /// [`Self::local_speaker_at`] and [`Self::local_range_evidence`] do.
+    /// [`Self::local_timeline`]'s readers never call this: only a caller
+    /// deliberately asking "was there evidence, not who" should.
+    ///
+    /// Not yet called from production: the display-layer consumer is a
+    /// separate, owner-gated unit (LUM-0206 U4). Exercised today by
+    /// `unresolved_local_speaker_segment_is_recorded_as_evidence_but_never_answers_as_an_identity`.
+    #[allow(dead_code)]
+    pub fn unresolved_local_speech_at(&self, start_ms: i64, end_ms: i64) -> bool {
+        if end_ms <= start_ms {
+            return false;
+        }
+        self.unresolved_local_spans
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|span| span.start_ms < end_ms && span.end_ms > start_ms)
+    }
+
     /// The LOCAL acoustic cluster with the greatest time-overlap of
     /// `[start_ms, end_ms]` (LUM-0073a1) — ties go to the newest observation,
     /// because it supersedes a stale rolling context at the same time range.
@@ -4672,6 +4773,25 @@ impl LiveTranscriptBuffer {
     /// see [`crate::speaker_engine::SpeakerEngine::attribute_turn_to_known_voice`].
     pub fn attribute_turn_to_known_voice(&self, embedding: &[f32]) -> Option<String> {
         self.engine.attribute_turn_to_known_voice(embedding)
+    }
+
+    /// [`Self::attribute_turn_to_known_voice`], plus the door pyannote's own
+    /// cannot-link verdict opens — see
+    /// [`crate::speaker_engine::SpeakerEngine::attribute_turn_with_cannot_link`]
+    /// for the full contract, including both "Known risk" paragraphs on its doc
+    /// comment. `cannot_link` must be a genuine
+    /// [`crate::speaker_engine::segmentation::TurnOrigin::same_speaker_as`]
+    /// result for THIS turn against another run in the SAME window, passed
+    /// straight through with no conversion — the caller is the only guard the
+    /// engine has against a `None` (no opinion) or `Some(true)` (must-link)
+    /// being spelled as a cannot-link.
+    pub fn attribute_turn_with_cannot_link(
+        &self,
+        embedding: &[f32],
+        cannot_link: Option<bool>,
+    ) -> Option<String> {
+        self.engine
+            .attribute_turn_with_cannot_link(embedding, cannot_link)
     }
 
     /// Bind a turn to a cluster the segmentation model already attributed it to
@@ -5523,6 +5643,28 @@ impl LiveTranscriptBuffer {
         protected
     }
 
+    /// Remember that `cluster_id` was reached through a genuine cannot-link
+    /// verdict (a [`Self::attribute_turn_with_cannot_link`] call with
+    /// `cannot_link == Some(false)`, its result surviving the caller's own
+    /// refusal check) rather than a second acoustic sighting.
+    /// [`Self::cluster_is_acoustically_distinct`] reads this in place of
+    /// `observations` for such a cluster: a padded window never teaches
+    /// (`attach_embedding_to_cluster`'s `teach` is always false for one, LUM-0192),
+    /// so a speaker who only ever speaks briefly can never accumulate a second
+    /// folded observation no matter how many times pyannote corroborates them.
+    ///
+    /// Callers must only pass an id a genuine `Some(false)` call actually
+    /// returned, never a guess and never a refused candidate — this method does
+    /// not re-check either condition, so a wrong caller here is a silent
+    /// LUM-0103 regression. Idempotent and one-way: nothing removes an id once
+    /// recorded, matching how `embedding_count` itself only ever grows.
+    pub fn record_cannot_link_corroboration(&self, cluster_id: &str) {
+        self.cannot_link_corroborated
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(cluster_id.to_string());
+    }
+
     /// True when this cluster's voice is unlike every other cluster's voice —
     /// below [`crate::speaker_engine::gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT`]
     /// against all of them (LUM-0193).
@@ -5543,8 +5685,22 @@ impl LiveTranscriptBuffer {
         }
         // Distinct once is a curiosity; distinct repeatedly is a person. This is
         // the same authority bar the engine uses elsewhere, and it is what keeps
-        // a single odd window from being promoted into a participant.
-        if observations < crate::speaker_engine::gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY {
+        // a single odd window from being promoted into a participant. A cluster
+        // the segmenter's own cannot-link verdict corroborated (see
+        // `record_cannot_link_corroboration`) already carries that repetition by
+        // a different, independent route — pyannote comparing this run against
+        // another one inside the SAME window — which is exactly the population
+        // `observations` can never count for (LUM-0206/LUM-0161): a brief
+        // speaker's only evidence is padded windows, and padded windows never
+        // fold. Everyone else's bar is unchanged.
+        let segmenter_corroborated = self
+            .cannot_link_corroborated
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(cluster_id);
+        if observations < crate::speaker_engine::gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY
+            && !segmenter_corroborated
+        {
             return false;
         }
         let mut compared = 0usize;
@@ -6957,6 +7113,46 @@ mod tests {
         assert!(b.snapshot_segments()[0].speaker_id.is_none());
     }
 
+    /// LUM-0206 review (2026-08-12), BLOCK 1 / the security review's probe:
+    /// before unresolved spans had their own store,
+    /// `unambiguous_local_speaker_at` had no sentinel filter and a row
+    /// overlapped only by unresolved evidence read as an unambiguous single
+    /// candidate — the sentinel itself — and got it written into
+    /// `row.speaker_id`. The save path (`db/transcript_document.rs`) then had
+    /// to null that out and log it as if it were a real dangling-speaker
+    /// defect.
+    #[test]
+    fn finalize_never_resolves_a_row_covered_only_by_unresolved_evidence() {
+        let b = LiveTranscriptBuffer::new("m-final-unresolved-only".into());
+        b.set_local_first(true);
+        let (row, _) = b.push_final_segment(
+            10_000,
+            11_140,
+            "unresolved coverage only".into(),
+            None,
+            None,
+            None,
+        );
+        assert!(row.speaker_id.is_none());
+
+        // A real, unrelated cluster elsewhere keeps `local_timeline`
+        // non-empty, so the loop below genuinely runs
+        // `unambiguous_local_speaker_at` against this row rather than
+        // short-circuiting on an empty timeline.
+        let elsewhere = b
+            .assign_turn_acoustically(&[1.0, 0.0, 0.0, 0.0])
+            .expect("unrelated cluster");
+        b.record_local_speaker_segment(0, 2_000, elsewhere);
+        b.record_unresolved_local_speaker_segment(9_500, 11_500);
+
+        assert_eq!(
+            b.finalize_adjacent_unattributed_fragments(),
+            0,
+            "unresolved evidence alone must never resolve a row to an identity"
+        );
+        assert!(b.snapshot_segments()[0].speaker_id.is_none());
+    }
+
     /// LUM-0193: a brief participant's interjection has exactly the shape this
     /// rule was built for — a short run between two turns by the same person —
     /// so without an acoustic veto their words are published under whoever they
@@ -7044,6 +7240,39 @@ mod tests {
 
         assert!(b.assign_segment_speaker(&before.id, "host", "local_first_window"));
         assert!(b.assign_segment_speaker(&after.id, "host", "local_first_window"));
+
+        assert_eq!(b.finalize_adjacent_unattributed_fragments(), 1);
+        let rows = b.snapshot_segments();
+        let repaired = rows
+            .iter()
+            .find(|row| row.id == filler.id)
+            .expect("filler row");
+        assert_eq!(repaired.speaker_id.as_deref(), Some("host"));
+    }
+
+    /// LUM-0206 review (2026-08-12), BLOCK 2 / PROBE-B: before unresolved
+    /// spans had their own store, this call site's own
+    /// `unambiguous_local_speaker_at` read the sentinel as an unambiguous —
+    /// and different — candidate, so evidence that only proves somebody
+    /// spoke vetoed a correct textual inheritance exactly like a real second
+    /// voice would. Identical fixture to the test above but for the one
+    /// added line: the outcome must not change.
+    #[test]
+    fn finalize_still_inherits_a_run_only_unresolved_evidence_covers() {
+        let b = LiveTranscriptBuffer::new("m-final-own-filler-unresolved".into());
+        b.set_local_first(true);
+
+        let (before, _) =
+            b.push_final_segment(0, 4_000, "the host talking".into(), None, None, None);
+        let (filler, _) = b.push_final_segment(4_200, 5_200, "mm hmm".into(), None, None, None);
+        let (after, _) =
+            b.push_final_segment(5_400, 9_000, "the host continuing".into(), None, None, None);
+
+        assert!(b.assign_segment_speaker(&before.id, "host", "local_first_window"));
+        assert!(b.assign_segment_speaker(&after.id, "host", "local_first_window"));
+        // Evidence that somebody spoke during the filler, without naming who,
+        // must not read as a contradicting second voice.
+        b.record_unresolved_local_speaker_segment(4_200, 5_200);
 
         assert_eq!(b.finalize_adjacent_unattributed_fragments(), 1);
         let rows = b.snapshot_segments();
@@ -7489,6 +7718,40 @@ mod tests {
         let (_, reassigned) = b.attribute_segments_to_local_speakers_in_range(8_000, 12_000);
 
         assert_eq!(reassigned, 1);
+        let stored = b
+            .snapshot_segments()
+            .into_iter()
+            .find(|segment| segment.id == row.id)
+            .expect("committed final");
+        assert_eq!(stored.speaker_id.as_deref(), Some("incoming"));
+    }
+
+    /// LUM-0206 review (2026-08-12), BLOCK 2 / PROBE-C: before unresolved
+    /// spans had their own store, this function's own two `.any()` scans read
+    /// the sentinel as a second, competing cluster fully covering the row,
+    /// which forced `safe_single_context_repair` false and vetoed exactly the
+    /// repair the test above proves must happen — the row kept its stale
+    /// speaker. Identical fixture to the test above but for the one added
+    /// line: the outcome must not change.
+    #[test]
+    fn local_first_repairs_a_fully_covered_handoff_even_when_unresolved_evidence_also_covers_it() {
+        let b = LiveTranscriptBuffer::new("m-local-non-overlap-unresolved".into());
+        b.set_local_first(true);
+        b.record_local_speaker_segment(0, 8_000, "outgoing".into());
+        let (row, _) = b.push_final_segment(8_200, 8_800, "new speaker".into(), None, None, None);
+        b.assign_segment_speaker(&row.id, "outgoing", "local_first_window");
+
+        b.record_local_speaker_segment(8_000, 12_000, "incoming".into());
+        // Unresolved evidence that also fully covers the row must not read as
+        // a second, competing owner and veto the single-context repair.
+        b.record_unresolved_local_speaker_segment(8_000, 12_000);
+        let (_, reassigned) = b.attribute_segments_to_local_speakers_in_range(8_000, 12_000);
+
+        assert_eq!(
+            reassigned, 1,
+            "unresolved evidence must not be read as a competing cluster that \
+             vetoes a safe single-context repair"
+        );
         let stored = b
             .snapshot_segments()
             .into_iter()
@@ -8132,6 +8395,117 @@ mod tests {
             .segments
             .iter()
             .all(|segment| segment.speaker_id.as_deref() == Some(sid.as_str())));
+    }
+
+    // --- LUM-0206/LUM-0161/LUM-0103 promotion-gate corroboration (U3): a
+    // cluster whose only evidence is padded windows can never reach
+    // `embedding_count >= MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY` (padded
+    // windows never teach, LUM-0192), so the escape hatch needs independent
+    // evidence in place of the second observation. See
+    // `record_cannot_link_corroboration` and `cluster_is_acoustically_distinct`.
+
+    #[test]
+    fn cluster_is_acoustically_distinct_requires_the_cannot_link_verdict_when_observations_stay_at_one(
+    ) {
+        // Two clusters, each minted from exactly ONE embedding and maximally
+        // distinct from each other (orthogonal, cosine 0 — well under
+        // MAX_ACOUSTIC_COSINE_FOR_DISTINCT). Identical acoustic evidence on
+        // both sides; the only difference between them is whether
+        // `record_cannot_link_corroboration` was called. If distinctness
+        // alone were enough, both would clear the gate — which is exactly the
+        // LUM-0103 over-detection this counter-check exists to catch.
+        let b = LiveTranscriptBuffer::new("m-cannot-link-vs-plain".into());
+
+        let (uncorroborated, _) =
+            b.push_final_segment(0, 400, "brief, no verdict".into(), None, None, None);
+        let uncorroborated_sid = b
+            .assign_turn_acoustically(&[1.0, 0.0, 0.0, 0.0])
+            .expect("uncorroborated cluster");
+        assert!(b.assign_segment_speaker(&uncorroborated.id, &uncorroborated_sid, "local_first"));
+
+        let (corroborated, _) = b.push_final_segment(
+            8_000,
+            8_400,
+            "brief, cannot-link verdict".into(),
+            None,
+            None,
+            None,
+        );
+        let corroborated_sid = b
+            .assign_turn_acoustically(&[0.0, 1.0, 0.0, 0.0])
+            .expect("corroborated cluster");
+        assert!(b.assign_segment_speaker(&corroborated.id, &corroborated_sid, "local_first"));
+        b.record_cannot_link_corroboration(&corroborated_sid);
+
+        let rows = b.snapshot_speakers_for_ui();
+        let find = |id: &str| {
+            rows.iter()
+                .find(|row| row.id == id)
+                .unwrap_or_else(|| panic!("row {id} present in {rows:?}"))
+        };
+        assert_eq!(
+            find(&uncorroborated_sid).match_source,
+            "provisional",
+            "one embedding and NO cannot-link verdict must stay provisional however \
+             acoustically distinct the single window looks — this is the LUM-0103 counter-check"
+        );
+        assert_ne!(
+            find(&corroborated_sid).match_source,
+            "provisional",
+            "a genuine cannot-link verdict must clear the gate on one embedding — the \
+             independent evidence `observations >= 2` was standing in for"
+        );
+    }
+
+    #[test]
+    fn unresolved_local_speaker_segment_is_recorded_as_evidence_but_never_answers_as_an_identity() {
+        // The embedding worker calls this instead of dropping a padded span
+        // outright when neither `attribute_turn_to_known_voice` nor
+        // `attribute_turn_with_cannot_link` could name the speaker.
+        let b = LiveTranscriptBuffer::new("m-unresolved-span".into());
+        let known_sid = b
+            .assign_turn_acoustically(&[1.0, 0.0, 0.0, 0.0])
+            .expect("known cluster");
+        b.record_local_speaker_segment(0, 2_000, known_sid.clone());
+        b.record_unresolved_local_speaker_segment(2_000, 2_800);
+        b.record_local_speaker_segment(2_800, 5_000, known_sid.clone());
+
+        // A no-op `record_unresolved_local_speaker_segment` would satisfy
+        // every assertion below this pair too (LUM-0206 review, 2026-08-12) —
+        // these two are the ones only a real recording can pass: the span
+        // must be observable as evidence somewhere, precisely where it was
+        // recorded and nowhere else, even though it must never answer an
+        // identity query.
+        assert!(
+            b.unresolved_local_speech_at(2_000, 2_800),
+            "the unresolved span itself must be observable as evidence, or \
+             nothing distinguishes a real recording from a no-op"
+        );
+        assert!(
+            !b.unresolved_local_speech_at(0, 2_000),
+            "the evidence store must not report a span where none was recorded"
+        );
+
+        assert_eq!(
+            b.local_speaker_at(0, 2_000),
+            Some(known_sid.clone()),
+            "a real span before the unresolved one must still resolve"
+        );
+        assert_eq!(
+            b.local_speaker_at(2_800, 5_000),
+            Some(known_sid.clone()),
+            "a real span after the unresolved one must still resolve"
+        );
+        assert_eq!(
+            b.local_speaker_at(2_000, 2_800),
+            None,
+            "an unresolved span must never be handed back as if it were a real identity"
+        );
+        assert_eq!(
+            b.local_range_evidence(2_000, 2_800),
+            LocalRangeEvidence::None,
+            "an unresolved span must not read as ambiguous, nor as a unique owner"
+        );
     }
 
     #[test]

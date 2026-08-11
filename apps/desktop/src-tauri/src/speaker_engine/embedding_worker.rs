@@ -1351,16 +1351,75 @@ fn worker_loop(
                                 // their cluster is what padding produces by
                                 // construction, not evidence about who this is.
                                 let candidate = buf.attribute_turn_to_known_voice(&embedding);
-                                refuse_match_bound_to_a_cannot_link_sibling(
+                                let refused = refuse_match_bound_to_a_cannot_link_sibling(
                                     candidate,
                                     segmented.origin,
                                     &group_cluster,
-                                )
+                                );
+                                // Recognition found nobody it may keep — either
+                                // no match at all, or only the sibling it must
+                                // not borrow. Try the ORIGINATION door instead of
+                                // giving up: when pyannote's own verdict for
+                                // THIS turn, against a sibling already decided in
+                                // this SAME window, is a genuine cannot-link,
+                                // that verdict stands in for the second acoustic
+                                // sighting `attribute_turn_to_known_voice` can
+                                // never demand on its own (see the two "Known
+                                // risk" paragraphs on `attribute_turn_with_
+                                // cannot_link`'s doc comment before touching
+                                // this). `cannot_link_verdict_from_group` can
+                                // only ever produce `Some(false)` or `None` —
+                                // never `Some(true)` — so this call site cannot
+                                // spell a must-link or an absent opinion as a
+                                // cannot-link.
+                                //
+                                // The retry re-runs the identical nearest-cluster
+                                // search against `st.clusters`, which nothing
+                                // between the two calls mutates, so a refused
+                                // match resurfaces unchanged and must be refused
+                                // again here — this is what stops a wrong
+                                // recognition from slipping back in through the
+                                // origination door rather than being redundant
+                                // with the refusal above.
+                                //
+                                // Cluster state only, though: whenever this retry
+                                // goes on to originate, `attribute_turn_to_
+                                // known_voice` above has already reached
+                                // `EngineState::corroborate_pending_voice` on
+                                // this same embedding (same `distinct` verdict,
+                                // its own `cannot_link` is hardcoded `false`) and
+                                // pushed it onto `pending_voices`. The retry then
+                                // originates through `cannot_link`, which
+                                // short-circuits past the second
+                                // `corroborate_pending_voice` call and never
+                                // drains that push — this caller hits the
+                                // "short-circuiting never drains the pending
+                                // sighting" Known risk on `attribute_turn_with_
+                                // cannot_link`'s doc comment on every cannot-link
+                                // origination, not only sometimes.
+                                refused.or_else(|| {
+                                    attribute_padded_turn_via_cannot_link_door(
+                                        &buf,
+                                        &embedding,
+                                        segmented.origin,
+                                        &group_cluster,
+                                    )
+                                })
                             } else {
                                 buf.assign_turn_acoustically(&embedding)
                             };
                             if let Some(id) = decided.clone() {
                                 group_cluster.push((segmented.origin, id));
+                            } else if turn.is_padded() {
+                                // Neither door named this speaker, but the
+                                // segmenter and the embedder agree someone
+                                // spoke here. Record that much rather than
+                                // dropping the span outright — see
+                                // `record_unresolved_local_speaker_segment`.
+                                buf.record_unresolved_local_speaker_segment(
+                                    acoustic_start_ms + (a as i64) / 16,
+                                    acoustic_start_ms + (b as i64) / 16,
+                                );
                             }
                             decided
                         }
@@ -3250,6 +3309,69 @@ fn refuse_match_bound_to_a_cannot_link_sibling(
     })
 }
 
+/// pyannote's own cannot-link verdict for `origin`, read as a positive signal
+/// from the same evidence [`refuse_match_bound_to_a_cannot_link_sibling`]
+/// reads as a refusal: a sibling already decided in this job's group, inside
+/// the SAME window, that `origin` is a DIFFERENT local speaker from.
+///
+/// Only ever returns `Some(false)` or `None` — never `Some(true)`. This is
+/// called exclusively from the branch where no sibling already decided for
+/// `origin`'s own local speaker (the `already` search earlier in the loop,
+/// keyed on `same_speaker_as() == Some(true)`); every sibling still reachable
+/// here has therefore already shown `same_speaker_as() != Some(true)`, so a
+/// must-link can never surface at this call site to be mistaken for a
+/// cannot-link. The result is passed straight through to
+/// [`crate::live_transcript_buffer::LiveTranscriptBuffer::
+/// attribute_turn_with_cannot_link`] with no conversion of its own, per that
+/// function's caller contract.
+///
+/// Same order-dependence as `refuse_match_bound_to_a_cannot_link_sibling`:
+/// `group_cluster` holds only siblings already decided by earliest-start
+/// order, so a conflicting sibling that has not been decided yet is invisible
+/// here. A missed corroboration is a miss, not a wrong answer — this can only
+/// ever return the segmenter's own verdict or abstain.
+fn cannot_link_verdict_from_group(
+    origin: segmentation::TurnOrigin,
+    group_cluster: &[(segmentation::TurnOrigin, String)],
+) -> Option<bool> {
+    group_cluster.iter().find_map(|(sibling_origin, _)| {
+        (origin.same_speaker_as(*sibling_origin) == Some(false)).then_some(false)
+    })
+}
+
+/// The padded arm's retry once recognition-or-refusal found nobody
+/// admissible: ask the ORIGINATION door for this window's own cannot-link
+/// verdict instead of giving up, then refuse a SECOND time in case that door
+/// re-admits the exact match the first refusal already excluded — recognition
+/// inside [`crate::live_transcript_buffer::LiveTranscriptBuffer::
+/// attribute_turn_with_cannot_link`] does not consult `cannot_link` at all, so
+/// a candidate strong enough to match outright resurfaces unchanged and would
+/// slip back in through this door if it were not refused again here.
+///
+/// Records the corroboration when a genuine origination survives both
+/// refusals, so [`crate::live_transcript_buffer::LiveTranscriptBuffer::
+/// cluster_is_acoustically_distinct`] can see it later — see
+/// `record_cannot_link_corroboration`. Pulled out of `worker_loop`'s padded
+/// arm so both refusal passes and the corroboration write have a call site a
+/// test can exercise directly, not only the pure helpers they are built from.
+fn attribute_padded_turn_via_cannot_link_door(
+    buf: &LiveTranscriptBuffer,
+    embedding: &[f32],
+    origin: segmentation::TurnOrigin,
+    group_cluster: &[(segmentation::TurnOrigin, String)],
+) -> Option<String> {
+    let cannot_link = cannot_link_verdict_from_group(origin, group_cluster);
+    let originated = refuse_match_bound_to_a_cannot_link_sibling(
+        buf.attribute_turn_with_cannot_link(embedding, cannot_link),
+        origin,
+        group_cluster,
+    );
+    if let Some(id) = &originated {
+        buf.record_cannot_link_corroboration(id);
+    }
+    originated
+}
+
 #[cfg(test)]
 mod worker_tests {
     use std::{
@@ -3259,9 +3381,10 @@ mod worker_tests {
     };
 
     use super::{
-        apply_and_publish_local_boundary_result, dominant_turn,
-        install_boundary_apply_test_barrier, local_context_start_ms, pump_local_context_clock_once,
-        receive_next_work, record_boundary_commit_attempt, record_boundary_commit_outcome,
+        apply_and_publish_local_boundary_result, attribute_padded_turn_via_cannot_link_door,
+        cannot_link_verdict_from_group, dominant_turn, install_boundary_apply_test_barrier,
+        local_context_start_ms, pump_local_context_clock_once, receive_next_work,
+        record_boundary_commit_attempt, record_boundary_commit_outcome,
         record_boundary_inference_outcome, record_boundary_job_consumption,
         refuse_match_bound_to_a_cannot_link_sibling, select_boundary_ranges, test_job_channel,
         AcousticEngineStatus, AcousticJob, BoundaryCommitCounterOutcome, BoundaryInputs,
@@ -3407,6 +3530,233 @@ mod worker_tests {
                 &group_cluster
             ),
             candidate
+        );
+    }
+
+    // --- LUM-0206/LUM-0161 cannot-link origination (U2 half 2): the same
+    // evidence `refuse_match_bound_to_a_cannot_link_sibling` reads as a
+    // refusal, read here as the positive signal that unlocks
+    // `attribute_turn_with_cannot_link`'s origination door.
+
+    #[test]
+    fn cannot_link_verdict_from_group_finds_a_genuine_same_window_cannot_link() {
+        let sibling_origin = TurnOrigin {
+            window: 0,
+            local_speaker: 0b001,
+        };
+        let this_origin = TurnOrigin {
+            window: 0,
+            local_speaker: 0b010,
+        };
+        assert_eq!(this_origin.same_speaker_as(sibling_origin), Some(false));
+        let group_cluster = vec![(sibling_origin, "cluster-x".to_string())];
+        assert_eq!(
+            cannot_link_verdict_from_group(this_origin, &group_cluster),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn cannot_link_verdict_from_group_never_reports_a_must_link_as_a_cannot_link() {
+        // Only a must-link sibling is present. If this ever returned
+        // `Some(false)` here it would be spelling "same speaker" as "cannot
+        // be the same speaker" — exactly the mistake the `Option<bool>`
+        // signature exists to make unspellable.
+        let sibling_origin = TurnOrigin {
+            window: 0,
+            local_speaker: 0b001,
+        };
+        let this_origin = TurnOrigin {
+            window: 0,
+            local_speaker: 0b001,
+        };
+        assert_eq!(this_origin.same_speaker_as(sibling_origin), Some(true));
+        let group_cluster = vec![(sibling_origin, "cluster-x".to_string())];
+        assert_eq!(
+            cannot_link_verdict_from_group(this_origin, &group_cluster),
+            None
+        );
+    }
+
+    #[test]
+    fn cannot_link_verdict_from_group_ignores_a_different_window_sibling() {
+        let sibling_origin = TurnOrigin {
+            window: 0,
+            local_speaker: 0b010,
+        };
+        let this_origin = TurnOrigin {
+            window: 1,
+            local_speaker: 0b001,
+        };
+        assert_eq!(this_origin.same_speaker_as(sibling_origin), None);
+        let group_cluster = vec![(sibling_origin, "cluster-x".to_string())];
+        assert_eq!(
+            cannot_link_verdict_from_group(this_origin, &group_cluster),
+            None
+        );
+    }
+
+    #[test]
+    fn cannot_link_verdict_from_group_returns_none_for_an_empty_group() {
+        let this_origin = TurnOrigin {
+            window: 0,
+            local_speaker: 0b001,
+        };
+        assert_eq!(cannot_link_verdict_from_group(this_origin, &[]), None);
+    }
+
+    #[test]
+    fn cannot_link_verdict_from_group_finds_the_cannot_link_sibling_regardless_of_order() {
+        // A must-link sibling (skipped) listed before the genuine cannot-link
+        // sibling must not shadow it.
+        let must_link_sibling = TurnOrigin {
+            window: 0,
+            local_speaker: 0b001,
+        };
+        let this_origin = TurnOrigin {
+            window: 0,
+            local_speaker: 0b001,
+        };
+        let cannot_link_sibling = TurnOrigin {
+            window: 0,
+            local_speaker: 0b010,
+        };
+        let group_cluster = vec![
+            (must_link_sibling, "cluster-same".to_string()),
+            (cannot_link_sibling, "cluster-other".to_string()),
+        ];
+        assert_eq!(
+            cannot_link_verdict_from_group(this_origin, &group_cluster),
+            Some(false)
+        );
+    }
+
+    // --- LUM-0206/LUM-0161 cannot-link origination (U3.1 repair): the
+    // worker's own retry — both refusal passes and the corroboration write —
+    // exercised through `attribute_padded_turn_via_cannot_link_door` rather
+    // than only through the pure helpers it is built from. LUM-0206 review
+    // (2026-08-12) found dropping either production line left the full suite
+    // and both headless gates green.
+
+    #[test]
+    fn cannot_link_door_refuses_a_match_the_origination_call_alone_would_readmit() {
+        // `attribute_turn_with_cannot_link` does not consult `cannot_link` at
+        // all when the embedding is close enough to match outright — it
+        // reaches the exact recognition path `attribute_turn_to_known_voice`
+        // already tried. Without the retry's own refusal, this door would
+        // silently readmit the match the first refusal excluded.
+        let neighbour_origin = TurnOrigin {
+            window: 0,
+            local_speaker: 0b001,
+        };
+        let this_origin = TurnOrigin {
+            window: 0,
+            local_speaker: 0b010,
+        };
+        assert_eq!(this_origin.same_speaker_as(neighbour_origin), Some(false));
+
+        let buffer = LiveTranscriptBuffer::new("m-cannot-link-door-refusal".into());
+        let neighbour_embedding = vec![0.0625_f32; 256];
+        let neighbour_cluster = buffer
+            .assign_turn_acoustically(&neighbour_embedding)
+            .expect("neighbour cluster");
+        let group_cluster = vec![(neighbour_origin, neighbour_cluster.clone())];
+
+        let padded_embedding = vec![0.0625_f32; 256];
+        assert_eq!(
+            buffer.attribute_turn_with_cannot_link(&padded_embedding, Some(false)),
+            Some(neighbour_cluster),
+            "the padded embedding must actually match the neighbour's cluster \
+             directly for this test to exercise the second refusal rather than \
+             something else"
+        );
+
+        assert_eq!(
+            attribute_padded_turn_via_cannot_link_door(
+                &buffer,
+                &padded_embedding,
+                this_origin,
+                &group_cluster,
+            ),
+            None,
+            "a cannot-link sibling already holding this cluster must be refused \
+             again on the retry, not only on the first attempt"
+        );
+    }
+
+    #[test]
+    fn cannot_link_door_corroboration_clears_the_promotion_gate_on_one_embedding() {
+        // A genuine origination through this door must leave the new cluster
+        // able to clear `cluster_is_acoustically_distinct` on a single
+        // embedding — the whole reason `record_cannot_link_corroboration`
+        // exists (LUM-0103/LUM-0206). Observed through the buffer's own
+        // public surface, the same way production would see it.
+        let neighbour_origin = TurnOrigin {
+            window: 0,
+            local_speaker: 0b001,
+        };
+        let this_origin = TurnOrigin {
+            window: 0,
+            local_speaker: 0b010,
+        };
+        assert_eq!(this_origin.same_speaker_as(neighbour_origin), Some(false));
+
+        let buffer = LiveTranscriptBuffer::new("m-cannot-link-door-corroboration".into());
+        let neighbour_cluster = buffer
+            .assign_turn_acoustically(&[1.0, 0.0, 0.0, 0.0])
+            .expect("neighbour cluster");
+        let group_cluster = vec![(neighbour_origin, neighbour_cluster.clone())];
+        // `cluster_is_acoustically_distinct` has nothing to compare against a
+        // cluster with no other cluster carrying evidence — give the
+        // neighbour a row too, so only the fresh cluster's own corroboration
+        // (or its absence) decides the outcome below.
+        let (neighbour_row, _) =
+            buffer.push_final_segment(0, 400, "neighbour, own cluster".into(), None, None, None);
+        assert!(buffer.assign_segment_speaker(
+            &neighbour_row.id,
+            &neighbour_cluster,
+            "local_first"
+        ));
+
+        // Orthogonal to the neighbour: unmatched (well under the 0.40 match
+        // floor) and acoustically distinct (well under the 0.30 distinctness
+        // ceiling), so this can only succeed through the cannot-link door.
+        let padded_embedding = vec![0.0_f32, 1.0, 0.0, 0.0];
+        let originated = attribute_padded_turn_via_cannot_link_door(
+            &buffer,
+            &padded_embedding,
+            this_origin,
+            &group_cluster,
+        );
+        let new_cluster = originated.expect(
+            "distinct evidence plus a genuine cannot-link verdict must originate \
+             a fresh cluster",
+        );
+        assert_ne!(
+            new_cluster, neighbour_cluster,
+            "this must be a fresh cluster, not a re-hit on the neighbour's"
+        );
+
+        let (row, _) = buffer.push_final_segment(
+            800,
+            1_200,
+            "brief, cannot-link door".into(),
+            None,
+            None,
+            None,
+        );
+        assert!(buffer.assign_segment_speaker(&row.id, &new_cluster, "local_first"));
+
+        let rows = buffer.snapshot_speakers_for_ui();
+        let found = rows
+            .iter()
+            .find(|speaker| speaker.id == new_cluster)
+            .unwrap_or_else(|| panic!("cluster {new_cluster} present in {rows:?}"));
+        assert_ne!(
+            found.match_source, "provisional",
+            "one embedding through the cannot-link door must clear the \
+             promotion gate — this is what `record_cannot_link_corroboration` \
+             is for"
         );
     }
 

@@ -1665,11 +1665,12 @@ impl SpeakerEngine {
     /// have allowed, because minting through this door does not spend it the
     /// way minting through the old door does.
     ///
-    /// Not yet called from production: the caller that computes `cannot_link`
-    /// from [`segmentation::TurnOrigin::same_speaker_as`] and threads it
-    /// through the embedding worker is a separate, dependent unit. Exercised
-    /// today only by `cannot_link_origination_tests` below.
-    #[allow(dead_code)]
+    /// Called from production by `embedding_worker`'s
+    /// `attribute_padded_turn_via_cannot_link_door`, which computes the verdict
+    /// from [`segmentation::TurnOrigin::same_speaker_as`] over the siblings
+    /// already decided in the same job. That caller is what turns a brief
+    /// speaker from "never named" into their own identity; the headless
+    /// short-turn gate in `der_eval` measures it end to end.
     pub fn attribute_turn_with_cannot_link(
         &self,
         embedding: &[f32],
