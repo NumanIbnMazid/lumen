@@ -734,20 +734,13 @@ export function speakerOrder(sentences: Sentence[]): string[] {
 }
 
 /**
- * Mark rows whose speaker is unchanged from the row above.
+ * Stable presentation owner for a diarized speaker id.
  *
- * Where the text breaks and where the speaker header repeats were the same
- * decision, and they should not be: one person talking for a minute rendered as
- * several rows each stamped with their name and avatar, which reads as several
- * turns (LUM-0207). The break still happens — an unbounded row is the wall of
- * text LUM-0203 was about — but the renderer can now tell a continuation from a
- * new turn and show the identity only once.
- *
- * Pure, and applied to the display list rather than during grouping, so the
- * incremental grouper's output is untouched and its equivalence with a full
- * regroup still holds.
+ * Saved-profile links take precedence over the vendor/engine cluster id. An
+ * unattributed line deliberately has no owner and therefore cannot be folded
+ * into either neighbour.
  */
-function speakerContinuationKey(
+export function canonicalSpeakerOwnerKey(
   speakerId: string | null,
   identities?: ReadonlyMap<string, string>
 ): string | null {
@@ -762,11 +755,25 @@ export function continuesCanonicalSpeaker(
   identities?: ReadonlyMap<string, string>
 ): boolean {
   if (!previous) return false;
-  const previousKey = speakerContinuationKey(previous.speakerId, identities);
-  const currentKey = speakerContinuationKey(current.speakerId, identities);
+  const previousKey = canonicalSpeakerOwnerKey(previous.speakerId, identities);
+  const currentKey = canonicalSpeakerOwnerKey(current.speakerId, identities);
   return previousKey !== null && currentKey !== null && previousKey === currentKey;
 }
 
+/**
+ * Mark rows whose speaker is unchanged from the row above.
+ *
+ * Where the text breaks and where the speaker header repeats were the same
+ * decision, and they should not be: one person talking for a minute rendered as
+ * several rows each stamped with their name and avatar, which reads as several
+ * turns (LUM-0207). The break still happens — an unbounded row is the wall of
+ * text LUM-0203 was about — but the renderer can now tell a continuation from a
+ * new turn and show the identity only once.
+ *
+ * Pure, and applied to the display list rather than during grouping, so the
+ * incremental grouper's output is untouched and its equivalence with a full
+ * regroup still holds.
+ */
 export function markSpeakerContinuations(
   sentences: Sentence[],
   identities?: ReadonlyMap<string, string>
