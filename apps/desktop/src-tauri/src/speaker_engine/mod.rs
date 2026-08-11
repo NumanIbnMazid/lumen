@@ -1568,7 +1568,7 @@ impl SpeakerEngine {
     /// quiet turns are already filtered upstream (the embedder returns `None`),
     /// so this only ever sees turns that carry a real voice signature.
     pub fn assign_turn_acoustically(&self, embedding: &[f32]) -> Option<String> {
-        self.assign_turn_acoustically_inner(embedding, false)
+        self.assign_turn_acoustically_inner(embedding, false, false)
     }
 
     /// Attribute a turn to an existing voice, but never originate a new one.
@@ -1601,7 +1601,81 @@ impl SpeakerEngine {
     /// and wants the cluster to learn from it says so through
     /// `attach_embedding_to_cluster`'s explicit `teach`.
     pub fn attribute_turn_to_known_voice(&self, embedding: &[f32]) -> Option<String> {
-        self.assign_turn_acoustically_inner(embedding, true)
+        self.assign_turn_acoustically_inner(embedding, true, false)
+    }
+
+    /// [`Self::attribute_turn_to_known_voice`], plus one more door: when the
+    /// caller already holds pyannote's own cannot-link verdict for this turn
+    /// ([`segmentation::TurnOrigin::same_speaker_as`] returning `Some(false)`
+    /// against another run in the same 10 s window), that verdict stands in
+    /// for the second sighting [`EngineState::corroborate_pending_voice`]
+    /// would otherwise demand.
+    ///
+    /// A speaker who only ever talks briefly cannot clear
+    /// `attribute_turn_to_known_voice`'s corroboration bar: every one of their
+    /// windows is padded, padded windows never teach
+    /// (`.filter(|_| !padded_window)` above), so `embedding_count` never
+    /// passes one and no acoustic second sighting can ever exist to compare
+    /// against. The segmenter already resolved this — it looked at the whole
+    /// window and said this run is a different local speaker than the one
+    /// beside it — and until now that verdict was computed and thrown away.
+    /// This is the visible mechanism behind the "Unknown speaker" rows
+    /// LUM-0206 tracks; it does not close that ticket, only the gap in the
+    /// engine underneath it.
+    ///
+    /// `cannot_link` takes the exact `Option<bool>` shape
+    /// [`segmentation::TurnOrigin::same_speaker_as`] returns, and a caller
+    /// should pass that value straight through with no conversion of its own
+    /// — that is the point of the type. Only `Some(false)` (a genuine
+    /// cannot-link verdict for THIS turn against another run in the SAME
+    /// window) changes anything; `Some(true)` (a must-link) and `None` (no
+    /// opinion — unrelated windows carry none, see `same_speaker_as`) both
+    /// behave exactly like `attribute_turn_to_known_voice`: unchanged
+    /// corroboration, unchanged refusal. A bare `bool` was tried first and
+    /// rejected: it let a caller fumble an absent verdict into a `true` by
+    /// picking the wrong default, a mistake this signature no longer has a
+    /// spelling for.
+    ///
+    /// Every other rule here is untouched. The distinctness floor
+    /// (`nearest < `[`gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT`]`) still gates
+    /// origination on both sides of `cannot_link` — a cannot-link verdict says
+    /// "not that turn", not "nobody known", so evidence that still resembles
+    /// an established voice must still be refused. And this still never
+    /// teaches: padded audio is still padded audio, and the argument at
+    /// [`Self::attribute_turn_to_known_voice`] for why it must not fold a
+    /// centroid does not depend on how the turn was corroborated.
+    ///
+    /// **Known risk, not mitigated here: the LUM-0204 0.90 acoustic-
+    /// corroboration ceiling is bypassed on this path.**
+    /// [`gates::MAX_ACOUSTIC_COSINE_FOR_CORROBORATION`] lives inside
+    /// [`EngineState::corroborate_pending_voice`], and `||` short-circuits
+    /// past it the moment `cannot_link` is `Some(false)` — that check simply
+    /// never runs. The 0.30 distinctness floor above still gates both paths,
+    /// but `nearest` is `-1.0` when no cluster yet has a comparable centroid
+    /// (see `best` below), so on a first turn that floor is vacuous and
+    /// caller discipline — passing a genuine `Some(false)` and nothing looser
+    /// — is the only guard left.
+    ///
+    /// **Known risk, not mitigated here: short-circuiting never drains the
+    /// pending sighting.** When `cannot_link` decides the corroboration,
+    /// `st.corroborate_pending_voice(&incoming)` never runs, so whatever
+    /// pending sighting this voice already had, if any, is left exactly as it
+    /// was — untouched, not consumed. That stale sighting can go on to
+    /// corroborate a LATER turn that acoustic corroboration alone would not
+    /// have allowed, because minting through this door does not spend it the
+    /// way minting through the old door does.
+    ///
+    /// Not yet called from production: the caller that computes `cannot_link`
+    /// from [`segmentation::TurnOrigin::same_speaker_as`] and threads it
+    /// through the embedding worker is a separate, dependent unit. Exercised
+    /// today only by `cannot_link_origination_tests` below.
+    #[allow(dead_code)]
+    pub fn attribute_turn_with_cannot_link(
+        &self,
+        embedding: &[f32],
+        cannot_link: Option<bool>,
+    ) -> Option<String> {
+        self.assign_turn_acoustically_inner(embedding, true, cannot_link == Some(false))
     }
 
     /// Bind a turn to a cluster somebody else already chose, and optionally let
@@ -1687,10 +1761,16 @@ impl SpeakerEngine {
     /// somebody else. Such evidence may match (a wrong match costs one row) but
     /// may neither originate a cluster nor teach one (either costs every later
     /// row).
+    ///
+    /// `cannot_link` only matters when `padded_window` is true — see
+    /// [`Self::attribute_turn_with_cannot_link`]. `assign_turn_acoustically`
+    /// and `attribute_turn_to_known_voice` always pass `false`, which keeps
+    /// this identical to the corroboration this function has always required.
     fn assign_turn_acoustically_inner(
         &self,
         embedding: &[f32],
         padded_window: bool,
+        cannot_link: bool,
     ) -> Option<String> {
         if self.legacy_cluster_state_over_capacity() || !is_usable_embedding(embedding) {
             return None;
@@ -1751,7 +1831,9 @@ impl SpeakerEngine {
         }
 
         // Padded evidence needs two things before it may assert a new person:
-        // to be clearly unlike everyone known, AND to have happened before.
+        // to be clearly unlike everyone known, AND to have happened before —
+        // OR to carry the segmenter's own word that it happened before,
+        // which is what `cannot_link` is.
         //
         // Distinctness alone is not enough. One padded window can come out odd
         // for reasons that have nothing to do with a new voice — a bad boundary,
@@ -1759,11 +1841,20 @@ impl SpeakerEngine {
         // who is really in the room speaks more than once, so a second unmatched
         // window that resembles the first is corroboration no single window can
         // fake. A brief participant clears this easily: they say four short
-        // things, not one.
+        // things, not one. `cannot_link` is the same corroboration by another
+        // route: pyannote already compared this run against a sibling in the
+        // same 10 s window and said they are different local speakers, which is
+        // independent evidence of a second voice without waiting for this exact
+        // vector to reappear (`||` short-circuits, so a true `cannot_link` never
+        // touches the pending-voice list — it neither pollutes it nor *drains*
+        // it, and the second half is the one to remember: a pending sighting
+        // left behind here survives to corroborate a later turn that minting
+        // today would not. See the "Known risk" paragraphs on
+        // `attribute_turn_with_cannot_link`).
         let nearest = best.as_ref().map(|(cosine, _)| *cosine).unwrap_or(-1.0);
         if padded_window {
             let distinct = nearest < gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT;
-            let corroborated = distinct && st.corroborate_pending_voice(&incoming);
+            let corroborated = distinct && (cannot_link || st.corroborate_pending_voice(&incoming));
             if !distinct || !corroborated {
                 #[cfg(test)]
                 record_assignment(AssignmentTrace {
@@ -3419,5 +3510,333 @@ impl EngineState {
         }
         self.pending_voices.push(incoming.to_vec());
         false
+    }
+}
+
+/// U1 (LUM-0206's mechanism) — an explicit cannot-link verdict from the
+/// segmenter may originate a cluster from a single padded sighting, standing
+/// in for the second acoustic sighting `corroborate_pending_voice` would
+/// otherwise demand. Lives in this file, not `tests.rs` / `degenerate_audio.rs`
+/// / `der_eval.rs`, because this unit's claim is exactly this one file.
+#[cfg(test)]
+mod cannot_link_origination_tests {
+    use super::*;
+
+    fn engine() -> SpeakerEngine {
+        SpeakerEngine::new("m-cannot-link-test".into())
+    }
+
+    /// The voice already established in the meeting, so "nearest" and
+    /// "distinct" mean something.
+    fn established_voice() -> Vec<f32> {
+        let mut v = vec![0.0f32; 8];
+        v[0] = 1.0;
+        v
+    }
+
+    /// A unit vector whose cosine similarity to [`established_voice`] is
+    /// exactly `cosine` (both vectors are already unit length, so
+    /// `gates::cosine_similarity` returns `cosine` up to float rounding —
+    /// nothing here depends on the engine's own normalisation).
+    fn embedding_at_cosine(cosine: f32) -> Vec<f32> {
+        let mut v = vec![0.0f32; 8];
+        v[0] = cosine;
+        v[1] = (1.0 - cosine * cosine).max(0.0).sqrt();
+        v
+    }
+
+    #[test]
+    fn cannot_link_lets_an_unrepeated_padded_sighting_originate() {
+        let e = engine();
+        assert!(e.assign_turn_acoustically(&established_voice()).is_some());
+
+        let incoming = embedding_at_cosine(0.26);
+        assert!(
+            gates::cosine_similarity(&established_voice(), &incoming)
+                < gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT,
+            "fixture must sit below the distinctness floor to prove anything"
+        );
+
+        // No prior sighting of `incoming` exists anywhere (pending_voices is
+        // empty for it) — only pyannote's own cannot-link verdict backs this.
+        let originated = e.attribute_turn_with_cannot_link(&incoming, Some(false));
+        assert!(
+            originated.is_some(),
+            "a cannot-link verdict must let a first, unrepeated sighting \
+             originate a cluster, however briefly the person spoke"
+        );
+        assert_eq!(
+            e.snapshot_rows().len(),
+            2,
+            "the brief speaker got their own row"
+        );
+    }
+
+    #[test]
+    fn without_cannot_link_the_identical_input_still_refuses() {
+        // Pins today's behaviour: same fixture as above, `cannot_link=None`
+        // (no verdict — the honest value when nothing computed one), one
+        // call — must refuse exactly as `attribute_turn_to_known_voice`
+        // already does, so the new door does not loosen the old one.
+        let e = engine();
+        assert!(e.assign_turn_acoustically(&established_voice()).is_some());
+
+        let incoming = embedding_at_cosine(0.26);
+        let refused = e.attribute_turn_with_cannot_link(&incoming, None);
+        assert!(
+            refused.is_none(),
+            "without a cannot-link verdict a single padded sighting must \
+             still be refused"
+        );
+        assert_eq!(
+            e.snapshot_rows().len(),
+            1,
+            "no phantom participant appeared"
+        );
+    }
+
+    #[test]
+    fn a_must_link_verdict_is_not_a_cannot_link_verdict() {
+        // `Some(true)` is the segmenter saying these two runs ARE the same
+        // person — the exact opposite of what may originate a cluster. The
+        // parameter is `Option<bool>` precisely so a caller cannot spell "no
+        // opinion" the same way as "different speaker"; this pins the other
+        // half of that, which the type alone does not enforce.
+        //
+        // It exists because an independent reviewer measured the gap: with
+        // only the three tests above, rewriting the collapse at
+        // `attribute_turn_with_cannot_link` from `cannot_link == Some(false)`
+        // to `cannot_link.is_some()` — which lets a MUST-link originate —
+        // left all of them green. The type had moved the hazard from the
+        // caller into the collapse and nothing pinned the collapse. Mutate
+        // that expression and this test is what goes red.
+        let e = engine();
+        assert!(e.assign_turn_acoustically(&established_voice()).is_some());
+
+        let incoming = embedding_at_cosine(0.26);
+        let refused = e.attribute_turn_with_cannot_link(&incoming, Some(true));
+        assert!(
+            refused.is_none(),
+            "a must-link verdict must refuse exactly as no verdict does — \
+             only Some(false) opens the door"
+        );
+        assert_eq!(
+            e.snapshot_rows().len(),
+            1,
+            "no phantom participant appeared"
+        );
+    }
+
+    /// LUM-0204 counter-test. `tone` / `barely_moved` reproduce the measured
+    /// self-similarity of stationary noise (0.968-0.984,
+    /// `degenerate_audio.rs`'s `room_tone_cannot_corroborate_itself_into_a_-
+    /// participant`) through the NEW entry point rather than the old one, to
+    /// prove the new door does not reopen LUM-0204. Both calls pass
+    /// `cannot_link=None` — the door stays closed, which is the honest value
+    /// for noise fed straight to the acoustic layer: a genuine `Some(false)`
+    /// requires two DIFFERENT single-speaker runs inside one segmentation
+    /// window, which this synthetic vector pair never went through a
+    /// segmenter to earn (measured against the real segmentation model,
+    /// separately, in `segmenter_produced_no_cannot_link_at_three_noise_amplitudes`
+    /// below).
+    #[test]
+    fn stationary_dither_still_originates_nothing_with_the_door_closed() {
+        let e = engine();
+        assert!(e.assign_turn_acoustically(&established_voice()).is_some());
+
+        let tone = {
+            let mut v = vec![0.0f32; 8];
+            for (index, value) in v.iter_mut().enumerate() {
+                *value = ((index as f32) * 37.0).sin();
+            }
+            v
+        };
+        let barely_moved: Vec<f32> = tone
+            .iter()
+            .enumerate()
+            .map(|(index, value)| value + if index == 3 { 0.01 } else { 0.0 })
+            .collect();
+        assert!(
+            gates::cosine_similarity(&tone, &barely_moved)
+                >= gates::MAX_ACOUSTIC_COSINE_FOR_CORROBORATION,
+            "fixture does not reproduce stationary noise's self-similarity"
+        );
+
+        assert!(e.attribute_turn_with_cannot_link(&tone, None).is_none());
+        assert!(
+            e.attribute_turn_with_cannot_link(&barely_moved, None)
+                .is_none(),
+            "a second sighting this alike is a constant signal, not corroboration"
+        );
+        assert_eq!(
+            e.snapshot_rows().len(),
+            1,
+            "no phantom participant appeared"
+        );
+    }
+
+    /// U1's premise, measured rather than assumed: a cannot-link verdict
+    /// ([`segmentation::TurnOrigin::same_speaker_as`] returning `Some(false)`)
+    /// is only safe to trust as a substitute for acoustic corroboration if
+    /// stationary noise can never produce one. That requires the real
+    /// segmentation model to place two turns with DIFFERENT local-speaker
+    /// labels in the SAME 10 s window — a materially different claim from the
+    /// one `room_tone_cannot_corroborate_itself_into_a_participant`
+    /// (`degenerate_audio.rs`) measures, which is about the acoustic
+    /// EMBEDDING of noise resembling itself. This one is about whether the
+    /// SEGMENTER'S OWN structural verdict can be fooled by noise into
+    /// reporting two different people.
+    ///
+    /// Carries its own positive control (real two-speaker audio, below): a
+    /// zero on noise means nothing unless this same mechanism, on this same
+    /// segmenter, CAN ALSO report a cannot-link when two different people
+    /// really are in one window — a segmenter that always returned `None`
+    /// (dead input wiring, a model that failed to warm) would make the noise
+    /// assertion pass by construction, having measured nothing.
+    ///
+    /// Never downloads the model — only reads the cache
+    /// `ensure_segmentation_model_available` already populated for every
+    /// other free benchmark in this repository (`scripts/speaker-harness.sh`,
+    /// `scripts/der-real-benchmark.sh`). `#[ignore]`d rather than returning
+    /// early, so a clean clone without the model shows up as SKIPPED — never
+    /// silently green — and `--ignored` on a machine that has it (this one,
+    /// verified before this test was written) is the real measurement.
+    #[test]
+    #[ignore = "audio-layer probe — needs the on-disk ONNX segmentation model; run with --ignored"]
+    fn segmenter_produced_no_cannot_link_at_three_noise_amplitudes() {
+        let model_path =
+            segmentation::segmentation_model_path().expect("no home dir for model path");
+        assert!(
+            model_path.is_file(),
+            "segmentation model missing at {} — run the desktop app once so it downloads, then retry",
+            model_path.display()
+        );
+        let segmenter =
+            segmentation::PyannoteSegmenter::load(&model_path).expect("load segmentation model");
+
+        // Positive control: two of the committed LibriSpeech reader excerpts
+        // `scripts/der-real-benchmark.sh` and `scripts/der-shortturn-
+        // benchmark.sh` already pin as free, checksummed, checked-in audio
+        // (`fixtures/audio/librispeech/*.wav`, one excerpt per reader —
+        // different reader ID means a genuinely different speaker,
+        // `ATTRIBUTION.md` in that directory) — 3 s of reader 121, a 1 s
+        // silence gap, 3 s of reader 4507, all inside window 0.
+        // `spikes/whisper_rs_metal/jfk.wav` — the control fixture
+        // `degenerate_audio.rs` uses elsewhere in this crate — is ONE
+        // speaker throughout an entire address and cannot produce a
+        // cannot-link at all, so it cannot serve this purpose.
+        //
+        // The pair matters and was chosen by measurement, not guessed: this
+        // same construction against readers 1089 and 1188 (the pair
+        // `der-real-benchmark.sh` itself uses) produced turns but never a
+        // cannot-link — pyannote's local-speaker slot for a single active
+        // voice is not guaranteed to change just because the voice did, and
+        // for that particular pair it never did, across five different
+        // splicings tried (a straight half/half split, short alternating
+        // turns, an additive overlap-then-solo-continuation, and this same
+        // silence-gap shape in both speaker orders). Readers 121 and 4507
+        // are the pair, of the 20 committed, found to make the segmenter's
+        // own local-speaker slot actually change — verified on this machine
+        // before this test was written. If this ever starts failing, that is
+        // real information (the model or the decode changed), not a fixture
+        // to swap back to 1089/1188 to make it pass again.
+        let fixtures_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let speaker_a =
+            der_eval::load_16k(&fixtures_root.join("fixtures/audio/librispeech/121.wav"))
+                .expect("load LibriSpeech speaker-A fixture");
+        let speaker_b =
+            der_eval::load_16k(&fixtures_root.join("fixtures/audio/librispeech/4507.wav"))
+                .expect("load LibriSpeech speaker-B fixture");
+        const SEG: usize = 3 * 16_000;
+        const GAP: usize = 16_000;
+        assert!(
+            speaker_a.len() >= SEG && speaker_b.len() >= SEG,
+            "LibriSpeech fixtures shorter than this control needs"
+        );
+        let mut two_speaker_window = Vec::with_capacity(SEG * 2 + GAP);
+        two_speaker_window.extend_from_slice(&speaker_a[0..SEG]);
+        two_speaker_window.extend(std::iter::repeat_n(0.0f32, GAP));
+        two_speaker_window.extend_from_slice(&speaker_b[0..SEG]);
+        let control_turns = segmenter
+            .speaker_turn_spans_with_origin(&two_speaker_window)
+            .expect("segmentation must not error on real two-speaker audio");
+        let mut control_cannot_link_pairs = 0usize;
+        for i in 0..control_turns.len() {
+            for j in (i + 1)..control_turns.len() {
+                if let Some(false) = control_turns[i]
+                    .origin
+                    .same_speaker_as(control_turns[j].origin)
+                {
+                    control_cannot_link_pairs += 1;
+                }
+            }
+        }
+        println!(
+            "positive control (two real speakers, one window): {} turns, \
+             {control_cannot_link_pairs} cannot-link",
+            control_turns.len()
+        );
+        assert!(
+            control_cannot_link_pairs > 0,
+            "positive control failed: the segmenter never reported a \
+             cannot-link on two genuinely different speakers sharing one \
+             window, so the zero asserted below on noise would prove \
+             nothing — this test cannot stand as written if this line fails"
+        );
+
+        // Deterministic pseudo-noise (fixed LCG, reproducible), several
+        // amplitudes spanning near-silent room tone through audible hiss —
+        // the range a live meeting's quiet stretches actually produce. 20 s
+        // per buffer covers two full 10 s segmentation windows each.
+        fn stationary_dither(seconds: f32, amplitude: f32, seed: u64) -> Vec<f32> {
+            let n = (seconds * 16_000.0) as usize;
+            let mut state = seed;
+            (0..n)
+                .map(|_| {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    let bits = (state >> 40) as f32 / 16_777_216.0; // [0,1)
+                    amplitude * (bits * 2.0 - 1.0)
+                })
+                .collect()
+        }
+
+        let mut same_window_pairs = 0usize;
+        let mut cannot_link_pairs = 0usize;
+        for (amplitude, seed) in [
+            (0.004, 0x2545_F491_4F6C_DD1D_u64),
+            (0.02, 0x9E37_79B9_7F4A_7C15_u64),
+            (0.08, 0x1234_5678_9ABC_DEF0_u64),
+        ] {
+            let pcm = stationary_dither(20.0, amplitude, seed);
+            let turns = segmenter
+                .speaker_turn_spans_with_origin(&pcm)
+                .expect("segmentation must not error on finite, in-range noise");
+            for i in 0..turns.len() {
+                for j in (i + 1)..turns.len() {
+                    if let Some(same) = turns[i].origin.same_speaker_as(turns[j].origin) {
+                        same_window_pairs += 1;
+                        if !same {
+                            cannot_link_pairs += 1;
+                            eprintln!(
+                                "CANNOT-LINK ON NOISE: amplitude={amplitude} {:?} vs {:?}",
+                                turns[i], turns[j]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        println!(
+            "stationary noise: {same_window_pairs} same-window turn pairs, \
+             {cannot_link_pairs} cannot-link"
+        );
+        assert_eq!(
+            cannot_link_pairs, 0,
+            "U1's premise is falsified: stationary noise made the segmenter \
+             report two different local speakers in one window — cannot_link \
+             is not safe to trust unconditionally"
+        );
     }
 }
