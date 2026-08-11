@@ -1344,7 +1344,18 @@ fn worker_loop(
                             // may recognise someone but must not declare a new person
                             // (LUM-0192).
                             let decided = if turn.is_padded() {
-                                buf.attribute_turn_to_known_voice(&embedding)
+                                // pyannote already told us, inside this same window,
+                                // that a sibling now bound to a different cluster is
+                                // NOT this speaker. A padded window borrows exactly
+                                // that sibling's audio, so acoustic resemblance to
+                                // their cluster is what padding produces by
+                                // construction, not evidence about who this is.
+                                let candidate = buf.attribute_turn_to_known_voice(&embedding);
+                                refuse_match_bound_to_a_cannot_link_sibling(
+                                    candidate,
+                                    segmented.origin,
+                                    &group_cluster,
+                                )
                             } else {
                                 buf.assign_turn_acoustically(&embedding)
                             };
@@ -3199,6 +3210,46 @@ pub(crate) fn dominant_turn(
         .max_by(|a, b| (a.end.saturating_sub(a.start)).cmp(&(b.end.saturating_sub(b.start))))
 }
 
+/// Refuse an acoustic candidate that is a cluster this same job already
+/// bound to a sibling turn pyannote says, inside this window, is a
+/// DIFFERENT local speaker from the one being decided now.
+///
+/// A padded window's embedding is partly borrowed from a neighbour's own
+/// audio (`segmentation::embedding_window`), so it can legitimately come out
+/// closest to that neighbour's centroid for reasons that have nothing to do
+/// with actually being them. `attribute_turn_to_known_voice` only sees a
+/// vector and cannot tell the difference; `group_cluster` already holds
+/// pyannote's own verdict for every sibling decided so far in this job, so a
+/// genuine `Some(false)` against the candidate's own binding outranks the
+/// resemblance.
+///
+/// Only ever removes a candidate, never invents one: with no conflicting
+/// sibling — including a `None` (unrelated window, no opinion) or a
+/// `Some(true)` (must-link, the opposite of what this checks for) — the
+/// candidate passes through unchanged.
+///
+/// **Known limit: this is order-dependent, and deliberately so for now.**
+/// `group_cluster` holds only siblings *already decided* in this job, and
+/// groups are processed by earliest start, so a cannot-link sibling that
+/// starts later is invisible when this turn is decided. Two turns pyannote
+/// says are different people therefore get this protection only in the
+/// direction later-turn-checks-earlier-turn. Making it symmetric means
+/// deciding a whole group before binding any of it, which is a larger change
+/// than the one this earns; a wrong name that survives because its conflicting
+/// sibling had not been decided yet is a miss, not a regression, and the
+/// refusal still cannot add one.
+fn refuse_match_bound_to_a_cannot_link_sibling(
+    candidate: Option<String>,
+    origin: segmentation::TurnOrigin,
+    group_cluster: &[(segmentation::TurnOrigin, String)],
+) -> Option<String> {
+    candidate.filter(|candidate| {
+        !group_cluster.iter().any(|(sibling_origin, sibling_id)| {
+            sibling_id == candidate && origin.same_speaker_as(*sibling_origin) == Some(false)
+        })
+    })
+}
+
 #[cfg(test)]
 mod worker_tests {
     use std::{
@@ -3211,16 +3262,153 @@ mod worker_tests {
         apply_and_publish_local_boundary_result, dominant_turn,
         install_boundary_apply_test_barrier, local_context_start_ms, pump_local_context_clock_once,
         receive_next_work, record_boundary_commit_attempt, record_boundary_commit_outcome,
-        record_boundary_inference_outcome, record_boundary_job_consumption, select_boundary_ranges,
-        test_job_channel, AcousticEngineStatus, AcousticJob, BoundaryCommitCounterOutcome,
-        BoundaryInputs, EmbeddingJobSender, EmbeddingWorkerMessage, LocalBoundaryEmbedding,
-        LocalBoundaryJob, LocalContextClock, PriorityEmbeddingWorkerMessage, TurnJob, WorkerInput,
+        record_boundary_inference_outcome, record_boundary_job_consumption,
+        refuse_match_bound_to_a_cannot_link_sibling, select_boundary_ranges, test_job_channel,
+        AcousticEngineStatus, AcousticJob, BoundaryCommitCounterOutcome, BoundaryInputs,
+        EmbeddingJobSender, EmbeddingWorkerMessage, LocalBoundaryEmbedding, LocalBoundaryJob,
+        LocalContextClock, PriorityEmbeddingWorkerMessage, TurnJob, WorkerInput,
     };
     use crate::live_transcript_buffer::{
         BoundaryStability, LiveTranscriptBuffer, SonioxBoundaryPipelineCounter,
     };
-    use crate::speaker_engine::segmentation::SpeakerTurn;
+    use crate::speaker_engine::segmentation::{SpeakerTurn, TurnOrigin};
     use crate::speaker_engine::turn_audio::TurnAudioTap;
+
+    // --- LUM-0206/LUM-0161 cannot-link refusal (worker-level, no ONNX model
+    // needed: `attribute_turn_to_known_voice` and `assign_turn_acoustically`
+    // take raw embedding vectors directly, so a hand-built vector stands in
+    // for a real embedder). See `refuse_match_bound_to_a_cannot_link_sibling`.
+
+    #[test]
+    fn padded_match_is_refused_when_a_cannot_link_sibling_holds_the_cluster() {
+        // pyannote's own verdict for this window: two different local
+        // speakers (`Some(false)`) — the exact evidence the refusal exists
+        // to use.
+        let neighbour_origin = TurnOrigin {
+            window: 0,
+            local_speaker: 0b001,
+        };
+        let this_origin = TurnOrigin {
+            window: 0,
+            local_speaker: 0b010,
+        };
+        assert_eq!(this_origin.same_speaker_as(neighbour_origin), Some(false));
+
+        let buffer = LiveTranscriptBuffer::new("m-cannot-link-refusal".into());
+        // The neighbour's own (unpadded) audio establishes their cluster.
+        let neighbour_embedding = vec![0.0625_f32; 256];
+        let neighbour_cluster = buffer
+            .assign_turn_acoustically(&neighbour_embedding)
+            .expect("neighbour cluster");
+        let group_cluster = vec![(neighbour_origin, neighbour_cluster.clone())];
+
+        // A short run whose padded embedding window borrowed the
+        // neighbour's audio, so it lands on the neighbour's centroid even
+        // though pyannote says it is a different person.
+        let padded_embedding = vec![0.0625_f32; 256];
+        let unrefused = buffer.attribute_turn_to_known_voice(&padded_embedding);
+        assert_eq!(
+            unrefused,
+            Some(neighbour_cluster),
+            "the padded embedding must actually be closest to the neighbour \
+             for this test to exercise the refusal rather than something else"
+        );
+
+        let decided =
+            refuse_match_bound_to_a_cannot_link_sibling(unrefused, this_origin, &group_cluster);
+        assert_eq!(
+            decided, None,
+            "a cannot-link sibling already holding this cluster must refuse the match"
+        );
+    }
+
+    #[test]
+    fn a_cannot_link_sibling_on_a_different_cluster_never_refuses_the_match() {
+        // The narrow case that decides whether the refusal is targeted or
+        // blunt: a genuine same-window cannot-link sibling exists, but it holds
+        // a DIFFERENT cluster. "Somebody else in this window is not me" says
+        // nothing about the cluster I matched, so the candidate must survive.
+        // Drop the `sibling_id == candidate` conjunct and this is what goes red.
+        //
+        // This replaces an assertion that passed an empty sibling slice. That
+        // one could not fail: `.any()` on an empty slice is false by Rust's
+        // semantics, not by anything this function does, so it certified the
+        // language rather than the code.
+        let candidate = Some("cluster-x".to_string());
+        let this_origin = TurnOrigin {
+            window: 0,
+            local_speaker: 0b001,
+        };
+        let cannot_link_sibling = TurnOrigin {
+            window: 0,
+            local_speaker: 0b010,
+        };
+        assert_eq!(
+            this_origin.same_speaker_as(cannot_link_sibling),
+            Some(false),
+            "fixture must be a genuine same-window cannot-link, or this proves nothing"
+        );
+        assert_eq!(
+            refuse_match_bound_to_a_cannot_link_sibling(
+                candidate.clone(),
+                this_origin,
+                &[(cannot_link_sibling, "cluster-y".to_string())],
+            ),
+            candidate,
+            "a cannot-link sibling bound to another cluster must not refuse this one"
+        );
+    }
+
+    #[test]
+    fn a_must_link_sibling_never_refuses_the_match() {
+        // Same local speaker in the same window is a MUST-link (`Some(true)`)
+        // — the opposite of what this refusal looks for. A caller bug that
+        // spelled must-link and cannot-link the same way would show up here.
+        let this_origin = TurnOrigin {
+            window: 0,
+            local_speaker: 0b001,
+        };
+        let sibling_origin = TurnOrigin {
+            window: 0,
+            local_speaker: 0b001,
+        };
+        assert_eq!(this_origin.same_speaker_as(sibling_origin), Some(true));
+        let candidate = Some("cluster-x".to_string());
+        let group_cluster = vec![(sibling_origin, "cluster-x".to_string())];
+        assert_eq!(
+            refuse_match_bound_to_a_cannot_link_sibling(
+                candidate.clone(),
+                this_origin,
+                &group_cluster
+            ),
+            candidate
+        );
+    }
+
+    #[test]
+    fn a_different_window_sibling_never_refuses_the_match() {
+        // Different windows carry no opinion (`None`) and must never be
+        // treated as a cannot-link.
+        let this_origin = TurnOrigin {
+            window: 1,
+            local_speaker: 0b001,
+        };
+        let sibling_origin = TurnOrigin {
+            window: 0,
+            local_speaker: 0b010,
+        };
+        assert_eq!(this_origin.same_speaker_as(sibling_origin), None);
+        let candidate = Some("cluster-x".to_string());
+        let group_cluster = vec![(sibling_origin, "cluster-x".to_string())];
+        assert_eq!(
+            refuse_match_bound_to_a_cannot_link_sibling(
+                candidate.clone(),
+                this_origin,
+                &group_cluster
+            ),
+            candidate
+        );
+    }
 
     #[test]
     fn public_boundary_rows_use_active_soniox_epoch_and_keep_distinct_immutable_keys() {
