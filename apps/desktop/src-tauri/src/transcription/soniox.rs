@@ -1942,6 +1942,16 @@ async fn receive_loop<R: tauri::Runtime>(
                     // voices never collapse into one row.
                     if let (Some(prev), Some(cur)) = (seg.speaker.as_ref(), speaker.as_ref()) {
                         if prev != cur && !seg.is_empty() {
+                            let speaker_cut_ms = tok
+                                .get("start_ms")
+                                .and_then(Value::as_i64)
+                                .filter(|time| *time >= 0)
+                                .map(|time| match (live_buffer.as_ref(), vendor_epoch.as_ref()) {
+                                    (Some(buffer), Some(epoch)) => {
+                                        buffer.normalize_provider_ms(epoch, time)
+                                    }
+                                    _ => time,
+                                });
                             flush_segment(
                                 &app,
                                 &meeting_id,
@@ -1953,7 +1963,15 @@ async fn receive_loop<R: tauri::Runtime>(
                             if let (Some(buffer), Some(epoch)) =
                                 (live_buffer.as_ref(), vendor_epoch.as_ref())
                             {
-                                buffer.close_epoch_turns(epoch, "soniox_speaker_switch");
+                                if let Some(cut_ms) = speaker_cut_ms {
+                                    buffer.close_epoch_turns_before(
+                                        epoch,
+                                        cut_ms,
+                                        "soniox_speaker_switch",
+                                    );
+                                } else {
+                                    buffer.close_epoch_turns(epoch, "soniox_speaker_switch");
+                                }
                             }
                         }
                     }
@@ -3021,6 +3039,8 @@ mod uplink_replay {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex as TestMutex;
+    use tauri::Listener;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stalled_real_socket_is_bounded_and_records_drained_audio_loss() {
@@ -3069,6 +3089,205 @@ mod tests {
                 .any(|signal| signal.starts_with("soniox_uplink_")),
             "{evidence:?}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cross_vendor_acceptance_soniox_raw_tokens_keep_aba_and_reconnect_truth() {
+        let app = tauri::test::mock_app();
+        let emitted = Arc::new(TestMutex::new(Vec::<Value>::new()));
+        for event_name in ["transcript-partial", "transcript-segment"] {
+            let sink = Arc::clone(&emitted);
+            app.handle().listen(event_name, move |event| {
+                if let Ok(payload) = serde_json::from_str::<Value>(event.payload()) {
+                    sink.lock().unwrap().push(payload);
+                }
+            });
+        }
+        let buffer = Arc::new(LiveTranscriptBuffer::new("cross-vendor-soniox".into()));
+        buffer.set_local_first(true);
+        buffer.record_local_speaker_segment(0, 3_000, "owner-a".into());
+        buffer.record_local_speaker_segment(3_000, 4_200, "owner-b".into());
+        buffer.record_local_speaker_segment(4_200, 7_200, "owner-a".into());
+        let epoch = buffer.begin_vendor_epoch("soniox");
+        let script = vec![
+            json!({
+                "tokens": [
+                    {"text": "old tail ", "is_final": false, "speaker": "7", "start_ms": 2_800, "end_ms": 3_000},
+                    {"text": "brief reply", "is_final": false, "speaker": "8", "start_ms": 3_000}
+                ]
+            }),
+            json!({
+                "tokens": [
+                    {"text": "opening ", "is_final": true, "speaker": "7", "start_ms": 0, "end_ms": 1_500, "confidence": 0.9},
+                    {"text": "words", "is_final": true, "speaker": "7", "start_ms": 1_500, "end_ms": 3_000, "confidence": 0.9},
+                    {"text": "brief ", "is_final": true, "speaker": "8", "start_ms": 3_000, "end_ms": 3_500, "confidence": 0.9},
+                    {"text": "reply", "is_final": true, "speaker": "8", "start_ms": 3_500, "end_ms": 4_200, "confidence": 0.9},
+                    {"text": "<end>", "is_final": true, "speaker": "../../hostile-raw-owner"}
+                ]
+            }),
+            json!({
+                "tokens": [
+                    {"text": "opening ", "is_final": true, "speaker": "7", "start_ms": 4_200, "end_ms": 5_700, "confidence": 0.9},
+                    {"text": "returns", "is_final": true, "speaker": "7", "start_ms": 5_700, "end_ms": 7_200, "confidence": 0.9},
+                    {"text": "<fin>", "is_final": true}
+                ]
+            }),
+        ];
+        let (websocket, vendor) =
+            super::super::socket_test_support::scripted_provider_websocket(script).await;
+        let (_ws_tx, ws_rx) = websocket.split();
+        let (finalize_tx, finalize_rx) = tokio::sync::watch::channel(false);
+        finalize_tx.send(true).expect("arm Soniox terminal drain");
+        receive_loop(
+            ws_rx,
+            app.handle().clone(),
+            "cross-vendor-soniox".to_string(),
+            Some(Arc::clone(&buffer)),
+            Some(epoch),
+            finalize_rx,
+        )
+        .await
+        .expect("Soniox raw replay");
+        let _ = vendor.await;
+        assert!(super::super::live_common::drain_ordered_events(
+            &buffer,
+            Duration::from_secs(2)
+        ));
+        let first_session = buffer.snapshot_segments();
+        super::super::socket_test_support::assert_cross_vendor_aba_rows(
+            &first_session,
+            &["opening words", "brief reply", "opening returns"],
+            ["owner-a", "owner-b", "owner-a"],
+        );
+        let partial_key = emitted
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|payload| payload.get("id").is_none() && payload["text"] == "brief reply")
+            .and_then(|payload| payload["turn_key"].as_str().map(str::to_string))
+            .expect("incoming Soniox partial membership");
+        assert_eq!(
+            first_session[1].turn_key.as_deref(),
+            Some(partial_key.as_str()),
+            "the Soniox partial and matching final changed rows"
+        );
+        assert_eq!(
+            buffer.stream_evidence_snapshot().completion_state,
+            "complete"
+        );
+
+        let previous_key = first_session[2].turn_key.clone();
+        let reconnect_epoch = buffer.begin_vendor_epoch("soniox");
+        let (websocket, vendor) = super::super::socket_test_support::scripted_provider_websocket(
+            vec![json!({
+                "tokens": [
+                    {"text": "reconnected voice", "is_final": true, "speaker": "7", "start_ms": 0, "end_ms": 3_000}
+                ],
+                "finished": true
+            })],
+        )
+        .await;
+        let (_ws_tx, ws_rx) = websocket.split();
+        let (_finalize_tx, finalize_rx) = tokio::sync::watch::channel(false);
+        receive_loop(
+            ws_rx,
+            app.handle().clone(),
+            "cross-vendor-soniox".to_string(),
+            Some(Arc::clone(&buffer)),
+            Some(reconnect_epoch),
+            finalize_rx,
+        )
+        .await
+        .expect("Soniox reconnect replay");
+        let _ = vendor.await;
+        assert!(super::super::live_common::drain_ordered_events(
+            &buffer,
+            Duration::from_secs(2)
+        ));
+        let rows = buffer.snapshot_segments();
+        assert_eq!(rows.len(), 4, "reconnect must add exactly one final");
+        assert_ne!(
+            rows[3].turn_key, previous_key,
+            "a recycled raw label in a new epoch cannot reuse membership"
+        );
+        let serialized = serde_json::to_string(&*emitted.lock().unwrap()).unwrap();
+        super::super::socket_test_support::assert_no_raw_provider_label(
+            &serialized,
+            &[
+                "\"speaker\":\"7\"",
+                "\"speaker\":\"8\"",
+                "../../hostile-raw-owner",
+            ],
+        );
+
+        for (case, invalid_start) in [("missing", None), ("negative", Some(-1))] {
+            let meeting_id = format!("cross-vendor-soniox-{case}-cut");
+            let fallback = Arc::new(LiveTranscriptBuffer::new(meeting_id.clone()));
+            let fallback_epoch = fallback.begin_vendor_epoch("soniox");
+            let mut incoming = json!({
+                "text": "future reply", "is_final": true, "speaker": "8", "end_ms": 4_200
+            });
+            if let Some(start_ms) = invalid_start {
+                incoming["start_ms"] = json!(start_ms);
+            }
+            let script = vec![
+                json!({
+                    "tokens": [
+                        {"text": "future reply", "is_final": false, "speaker": "8", "start_ms": 3_000}
+                    ]
+                }),
+                json!({
+                    "tokens": [
+                        {"text": "opening words", "is_final": true, "speaker": "7", "start_ms": 0, "end_ms": 3_000},
+                        incoming,
+                        {"text": "<fin>", "is_final": true}
+                    ]
+                }),
+            ];
+            let (websocket, vendor) =
+                super::super::socket_test_support::scripted_provider_websocket(script).await;
+            let (_ws_tx, ws_rx) = websocket.split();
+            let (finalize_tx, finalize_rx) = tokio::sync::watch::channel(false);
+            finalize_tx
+                .send(true)
+                .expect("arm invalid-cut Soniox drain");
+            receive_loop(
+                ws_rx,
+                app.handle().clone(),
+                meeting_id.clone(),
+                Some(Arc::clone(&fallback)),
+                Some(fallback_epoch),
+                finalize_rx,
+            )
+            .await
+            .expect("Soniox invalid-cut replay");
+            let _ = vendor.await;
+            assert!(super::super::live_common::drain_ordered_events(
+                &fallback,
+                Duration::from_secs(2)
+            ));
+            let rows = fallback.snapshot_segments();
+            assert_eq!(
+                rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(),
+                ["opening words", "future reply"],
+                "{case} cut changed or duplicated accepted words"
+            );
+            let events = emitted.lock().unwrap();
+            let partial_key = events
+                .iter()
+                .find(|payload| {
+                    payload.get("id").is_none()
+                        && payload["meeting_id"] == meeting_id
+                        && payload["text"] == "future reply"
+                })
+                .and_then(|payload| payload["turn_key"].as_str())
+                .expect("invalid-cut Soniox partial membership");
+            assert_ne!(
+                rows[1].turn_key.as_deref(),
+                Some(partial_key),
+                "{case} cut bypassed the coarse close fallback"
+            );
+        }
     }
 
     #[test]

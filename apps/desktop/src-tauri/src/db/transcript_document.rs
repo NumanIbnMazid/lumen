@@ -1249,7 +1249,7 @@ mod tests {
         transcript_json_from_live_buffer_with_budget, TranscriptSegmentJson, TRANSCRIPT_DOC_SCHEMA,
     };
     use crate::db::SpeakerRow;
-    use crate::live_transcript_buffer::LiveTranscriptBuffer;
+    use crate::live_transcript_buffer::{LiveTranscriptBuffer, LocalRangeEvidence, TurnEvidence};
     use std::collections::HashMap;
 
     /// Builds `clusters` distinct local acoustic clusters, cluster `i` owning
@@ -1396,6 +1396,70 @@ mod tests {
             assert!(
                 !encoded.contains("turn_key"),
                 "invalid authority was serialized: {encoded}"
+            );
+        }
+    }
+
+    #[test]
+    fn cross_vendor_acceptance_document_keeps_keys_and_never_serializes_provider_labels() {
+        let buffer = LiveTranscriptBuffer::new("cross-vendor-document".into());
+        buffer.set_local_first(true);
+        let owner_a = buffer
+            .assign_turn_acoustically(&[1.0, 0.0])
+            .expect("owner A cluster");
+        let owner_b = buffer
+            .assign_turn_acoustically(&[0.0, 1.0])
+            .expect("owner B cluster");
+        buffer.record_local_speaker_segment(0, 2_000, owner_a.clone());
+        buffer.record_local_speaker_segment(2_000, 3_500, owner_b.clone());
+        let epoch = buffer.begin_vendor_epoch("speechmatics");
+        let commit = |start_ms, end_ms, text: &str, raw_label: &str, owner: &str| {
+            buffer
+                .push_final_segment_with_turn_evidence(
+                    start_ms,
+                    end_ms,
+                    text.to_string(),
+                    Some("en".to_string()),
+                    Some(0.9),
+                    Some(raw_label),
+                    Vec::new(),
+                    Some(&TurnEvidence {
+                        epoch: epoch.clone(),
+                        provider_token: Some(raw_label.to_string()),
+                        local_evidence: LocalRangeEvidence::Unique(owner.to_string()),
+                    }),
+                )
+                .0
+        };
+        let first = commit(0, 2_000, "opening words", "S7", &owner_a);
+        buffer.close_epoch_turns(&epoch, "speaker_change");
+        let second = commit(2_000, 3_500, "brief reply", "S8", &owner_b);
+        let original_keys = vec![first.turn_key.clone(), second.turn_key.clone()];
+        assert!(buffer.assign_segment_speaker(&second.id, &owner_a, "late_repair"));
+
+        let document = transcript_json_from_live_buffer(&buffer, "live_speechmatics")
+            .expect("build live document")
+            .expect("non-empty live document");
+        assert_eq!(
+            document
+                .segments
+                .iter()
+                .map(|segment| segment.turn_key.clone())
+                .collect::<Vec<_>>(),
+            original_keys,
+            "late ownership repair changed immutable membership"
+        );
+        assert!(document.segments.iter().all(|segment| {
+            segment
+                .turn_key
+                .as_deref()
+                .is_some_and(super::is_valid_turn_key)
+        }));
+        let serialized = serde_json::to_string(&document).expect("serialize live document");
+        for forbidden in ["S7", "S8", "provider-"] {
+            assert!(
+                !serialized.contains(forbidden),
+                "raw provider identity escaped into persistence: {serialized}"
             );
         }
     }

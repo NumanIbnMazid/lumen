@@ -773,6 +773,14 @@ async fn receive_loop<R: tauri::Runtime>(
                 &v,
             ),
             "final" => {
+                let boundary_cut_ms = v
+                    .get("endMs")
+                    .and_then(Value::as_i64)
+                    .filter(|time| *time >= 0)
+                    .map(|time| match (live_buffer.as_ref(), vendor_epoch.as_ref()) {
+                        (Some(buffer), Some(epoch)) => buffer.normalize_provider_ms(epoch, time),
+                        _ => time,
+                    });
                 if let Some(reason) = commit_final(
                     &app,
                     &meeting_id,
@@ -784,7 +792,11 @@ async fn receive_loop<R: tauri::Runtime>(
                         if let (Some(buffer), Some(epoch)) =
                             (live_buffer.as_ref(), vendor_epoch.as_ref())
                         {
-                            buffer.close_epoch_turns(epoch, reason.as_str());
+                            if let Some(cut_ms) = boundary_cut_ms {
+                                buffer.close_epoch_turns_before(epoch, cut_ms, reason.as_str());
+                            } else {
+                                buffer.close_epoch_turns(epoch, reason.as_str());
+                            }
                         }
                     }
                 }
@@ -1246,8 +1258,9 @@ mod tests {
     use crate::live_transcript_buffer::LiveTranscriptBuffer;
     use futures_util::StreamExt;
     use serde_json::json;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex as TestMutex};
     use std::time::Duration;
+    use tauri::Listener;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stalled_real_socket_is_bounded_and_records_drained_audio_loss() {
@@ -1297,6 +1310,204 @@ mod tests {
                 .any(|signal| signal.starts_with("relay_uplink_")),
             "{evidence:?}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cross_vendor_acceptance_relay_normalized_boundaries_keep_aba_and_drop_truth() {
+        let app = tauri::test::mock_app();
+        let emitted = Arc::new(TestMutex::new(Vec::<Value>::new()));
+        for event_name in ["transcript-partial", "transcript-segment"] {
+            let sink = Arc::clone(&emitted);
+            app.handle().listen(event_name, move |event| {
+                if let Ok(payload) = serde_json::from_str::<Value>(event.payload()) {
+                    sink.lock().unwrap().push(payload);
+                }
+            });
+        }
+        let buffer = Arc::new(LiveTranscriptBuffer::new("cross-vendor-relay".into()));
+        buffer.set_local_first(true);
+        buffer.record_local_speaker_segment(0, 3_000, "owner-a".into());
+        buffer.record_local_speaker_segment(3_000, 4_200, "owner-b".into());
+        buffer.record_local_speaker_segment(4_200, 7_200, "owner-a".into());
+        let epoch = buffer.begin_vendor_epoch("soniox");
+        let script = vec![
+            json!({"t": "ready"}),
+            json!({
+                "t": "partial", "text": "brief reply", "startMs": 3_000,
+                "speaker": "8", "language": "en"
+            }),
+            json!({
+                "t": "speaker_boundary", "boundaryReason": "speaker_change",
+                "boundaryStability": "final", "observationSequence": 1, "atMs": 3_000
+            }),
+            json!({
+                "t": "final", "text": "opening words", "startMs": 0, "endMs": 3_000,
+                "speaker": "7", "language": "en", "boundaryReason": "speaker_change"
+            }),
+            json!({
+                "t": "final", "text": "brief reply", "startMs": 3_000, "endMs": 4_200,
+                "speaker": "8", "language": "en", "boundaryReason": "speaker_change"
+            }),
+            json!({
+                "t": "final", "text": "opening returns", "startMs": 4_200, "endMs": 7_200,
+                "speaker": "7", "language": "en", "boundaryReason": "finished"
+            }),
+            json!({
+                "t": "complete",
+                "progress": {"finalAudioProcMs": 7_200, "totalAudioProcMs": 7_200}
+            }),
+        ];
+        let (websocket, vendor) =
+            super::super::socket_test_support::scripted_provider_websocket(script).await;
+        let (_ws_tx, ws_rx) = websocket.split();
+        let (ready_tx, mut ready_rx) = tokio::sync::watch::channel(false);
+        receive_loop(
+            ws_rx,
+            app.handle().clone(),
+            "cross-vendor-relay".to_string(),
+            Some(Arc::clone(&buffer)),
+            Some(epoch),
+            ready_tx,
+        )
+        .await
+        .expect("relay normalized replay");
+        let _ = vendor.await;
+        assert!(*ready_rx.borrow_and_update(), "relay never reached ready");
+        assert!(super::super::live_common::drain_ordered_events(
+            &buffer,
+            Duration::from_secs(2)
+        ));
+        super::super::socket_test_support::assert_cross_vendor_aba_rows(
+            &buffer.snapshot_segments(),
+            &["opening words", "brief reply", "opening returns"],
+            ["owner-a", "owner-b", "owner-a"],
+        );
+        let partial_key = emitted
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|payload| payload.get("id").is_none() && payload["text"] == "brief reply")
+            .and_then(|payload| payload["turn_key"].as_str().map(str::to_string))
+            .expect("incoming relay partial membership");
+        assert_eq!(
+            buffer.snapshot_segments()[1].turn_key.as_deref(),
+            Some(partial_key.as_str()),
+            "the relay partial and matching final changed rows"
+        );
+        assert_eq!(
+            buffer.stream_evidence_snapshot().completion_state,
+            "complete"
+        );
+        let serialized = serde_json::to_string(&*emitted.lock().unwrap()).unwrap();
+        super::super::socket_test_support::assert_no_raw_provider_label(
+            &serialized,
+            &["\"speaker\":\"7\"", "\"speaker\":\"8\""],
+        );
+
+        let dropped = Arc::new(LiveTranscriptBuffer::new("cross-vendor-relay-drop".into()));
+        dropped.set_local_first(true);
+        dropped.record_local_speaker_segment(0, 1_500, "owner-a".into());
+        let dropped_epoch = dropped.begin_vendor_epoch("soniox");
+        let (websocket, vendor) =
+            super::super::socket_test_support::scripted_provider_websocket(vec![
+                json!({"t": "ready"}),
+                json!({
+                    "t": "final", "text": "accepted before drop", "startMs": 0, "endMs": 1_500,
+                    "speaker": "7", "boundaryReason": "storage"
+                }),
+            ])
+            .await;
+        let (_ws_tx, ws_rx) = websocket.split();
+        let (ready_tx, _ready_rx) = tokio::sync::watch::channel(false);
+        receive_loop(
+            ws_rx,
+            app.handle().clone(),
+            "cross-vendor-relay-drop".to_string(),
+            Some(Arc::clone(&dropped)),
+            Some(dropped_epoch),
+            ready_tx,
+        )
+        .await
+        .expect("relay drop replay");
+        let _ = vendor.await;
+        assert!(super::super::live_common::drain_ordered_events(
+            &dropped,
+            Duration::from_secs(2)
+        ));
+        let dropped_rows = dropped.snapshot_segments();
+        assert_eq!(dropped_rows.len(), 1, "drop duplicated an accepted final");
+        assert!(dropped_rows[0].turn_key.is_some());
+        assert_eq!(
+            dropped.stream_evidence_snapshot().completion_state,
+            "incomplete",
+            "a connected drop cannot masquerade as finished"
+        );
+
+        for (case, invalid_end) in [("missing", None), ("negative", Some(-1))] {
+            let meeting_id = format!("cross-vendor-relay-{case}-cut");
+            let fallback = Arc::new(LiveTranscriptBuffer::new(meeting_id.clone()));
+            let fallback_epoch = fallback.begin_vendor_epoch("soniox");
+            let mut outgoing = json!({
+                "t": "final", "text": "opening words", "startMs": 0,
+                "speaker": "7", "boundaryReason": "speaker_change"
+            });
+            if let Some(end_ms) = invalid_end {
+                outgoing["endMs"] = json!(end_ms);
+            }
+            let script = vec![
+                json!({"t": "ready"}),
+                json!({
+                    "t": "partial", "text": "future reply", "startMs": 3_000,
+                    "speaker": "8", "language": "en"
+                }),
+                outgoing,
+                json!({
+                    "t": "final", "text": "future reply", "startMs": 3_000, "endMs": 4_200,
+                    "speaker": "8", "boundaryReason": "finished"
+                }),
+                json!({"t": "complete"}),
+            ];
+            let (websocket, vendor) =
+                super::super::socket_test_support::scripted_provider_websocket(script).await;
+            let (_ws_tx, ws_rx) = websocket.split();
+            let (ready_tx, _ready_rx) = tokio::sync::watch::channel(false);
+            receive_loop(
+                ws_rx,
+                app.handle().clone(),
+                meeting_id.clone(),
+                Some(Arc::clone(&fallback)),
+                Some(fallback_epoch),
+                ready_tx,
+            )
+            .await
+            .expect("relay invalid-cut replay");
+            let _ = vendor.await;
+            assert!(super::super::live_common::drain_ordered_events(
+                &fallback,
+                Duration::from_secs(2)
+            ));
+            let rows = fallback.snapshot_segments();
+            assert_eq!(
+                rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(),
+                ["opening words", "future reply"],
+                "{case} cut changed or duplicated accepted words"
+            );
+            let events = emitted.lock().unwrap();
+            let partial_key = events
+                .iter()
+                .find(|payload| {
+                    payload.get("id").is_none()
+                        && payload["meeting_id"] == meeting_id
+                        && payload["text"] == "future reply"
+                })
+                .and_then(|payload| payload["turn_key"].as_str())
+                .expect("invalid-cut relay partial membership");
+            assert_ne!(
+                rows[1].turn_key.as_deref(),
+                Some(partial_key),
+                "{case} cut bypassed the coarse close fallback"
+            );
+        }
     }
 
     #[test]
