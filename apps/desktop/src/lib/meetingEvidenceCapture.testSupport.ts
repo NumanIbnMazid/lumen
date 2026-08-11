@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { constants, closeSync, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
+import type { TranscriptSegment } from '../hooks/useTranscript.js';
+import { backendTurnKey } from './transcriptTurns.js';
 
 export const MEETING_FIXTURE_ID = 'ami-es2004a-720-840';
 export const MEETING_FIXTURE_PCM_SHA256 =
@@ -51,6 +53,41 @@ export interface ArtifactEvidence {
 export interface RowMembershipEvidence {
   row_token: string;
   turn_key: string;
+}
+
+/** The persisted row fields shared by every public meeting-capture reader. */
+export interface CapturedTranscriptRow {
+  id: string;
+  meeting_id: string;
+  start_ms: number;
+  end_ms: number;
+  text: string;
+  language: string | null;
+  speaker_id: string | null;
+  speaker_updated_at: number | null;
+  speaker_update_reason: string | null;
+  turn_key?: string | null;
+  turnKey?: string | null;
+}
+
+/**
+ * Project one captured row through the same backend-membership validator as the
+ * live surface. Legacy rows stay keyless; malformed or conflicting aliases can
+ * never select row membership.
+ */
+export function capturedRowToTranscriptSegment(row: CapturedTranscriptRow): TranscriptSegment {
+  return {
+    id: row.id,
+    meeting_id: row.meeting_id,
+    start_ms: row.start_ms,
+    end_ms: row.end_ms,
+    text: row.text,
+    language: row.language,
+    speaker_id: row.speaker_id,
+    speaker_updated_at: row.speaker_updated_at,
+    speaker_update_reason: row.speaker_update_reason,
+    turn_key: backendTurnKey(row),
+  };
 }
 
 export interface MeetingEvidenceManifest {
