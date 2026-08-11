@@ -15,6 +15,11 @@ import { describe, expect, it } from 'vitest';
 import type { Speaker } from '../hooks/useSpeakers.js';
 import { buildSpeakerNameMap } from '../hooks/useSpeakers.js';
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
+import {
+  CROSS_VENDOR_LIVE_ACCEPTANCE_VENDORS,
+  createCrossVendorAcceptanceFixture,
+  scoreCrossVendorAcceptance,
+} from './crossVendorLiveAcceptance.testSupport.js';
 import { EMPTY_GROUPING_CACHE, regroupIncrementally } from './incrementalGrouping.js';
 import {
   type CapturedTranscriptRow,
@@ -1054,4 +1059,56 @@ it('private-looking invalid artifact JSON fails with a content-free reason', () 
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+describe('cross-vendor immutable membership acceptance', () => {
+  it.each(CROSS_VENDOR_LIVE_ACCEPTANCE_VENDORS)(
+    '%s preserves immutable membership and terminal ordering in schema v1 and v2',
+    (vendor) => {
+      const legacy = scoreCrossVendorAcceptance(
+        createCrossVendorAcceptanceFixture(vendor, { schemaVersion: 1 })
+      );
+      const current = scoreCrossVendorAcceptance(
+        createCrossVendorAcceptanceFixture(vendor, { schemaVersion: 2 })
+      );
+
+      expect(legacy.verdict).toBe('pass');
+      expect(legacy.checks.schema_compatibility.status).toBe('pass');
+      expect(current.verdict).toBe('pass');
+      expect(current.checks.schema_compatibility.status).toBe('pass');
+      expect(current.checks.evidence_contract.status).toBe('pass');
+      expect(current.checks.stable_membership.status).toBe('pass');
+      expect(current.checks.late_attribution.status).toBe('pass');
+      expect(current.checks.partial_final_terminal.status).toBe('pass');
+    }
+  );
+
+  it.each(
+    CROSS_VENDOR_LIVE_ACCEPTANCE_VENDORS.flatMap(
+      (vendor) =>
+        [
+          [vendor, 'stable_membership_unmeasured', 'stable_membership'],
+          [vendor, 'invalid_turn_key', 'stable_membership'],
+          [vendor, 'late_attribution_rekeys', 'late_attribution'],
+          [vendor, 'reconnect_scope_reused', 'reconnect_isolation'],
+          [vendor, 'partial_final_reflow', 'partial_final_terminal'],
+          [vendor, 'post_terminal_event', 'partial_final_terminal'],
+          [vendor, 'duplicate_final_omits_row', 'stable_membership'],
+          [vendor, 'final_text_drift', 'stable_membership'],
+          [vendor, 'final_order_swapped', 'stable_membership'],
+          [vendor, 'missing_attribution_event', 'late_attribution'],
+          [vendor, 'mismatched_attribution_event', 'late_attribution'],
+          [vendor, 'misordered_attribution_event', 'late_attribution'],
+          [vendor, 'schema_v3', 'schema_compatibility'],
+          [vendor, 'schema_extra_key', 'schema_compatibility'],
+        ] as const
+    )
+  )('%s rejects %s at %s', (vendor, defect, failedCheck) => {
+    const score = scoreCrossVendorAcceptance(
+      createCrossVendorAcceptanceFixture(vendor, { defect })
+    );
+
+    expect(score.verdict).toBe('fail');
+    expect(score.failedChecks).toContain(failedCheck);
+  });
 });

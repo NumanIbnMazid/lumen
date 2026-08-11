@@ -5,6 +5,11 @@ import { describe, expect, it } from 'vitest';
 import type { Speaker } from '../hooks/useSpeakers.js';
 import { buildSpeakerNameMap } from '../hooks/useSpeakers.js';
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
+import {
+  CROSS_VENDOR_LIVE_ACCEPTANCE_VENDORS,
+  createCrossVendorAcceptanceFixture,
+  scoreCrossVendorAcceptance,
+} from './crossVendorLiveAcceptance.testSupport.js';
 import { EMPTY_GROUPING_CACHE, regroupIncrementally } from './incrementalGrouping.js';
 import {
   type CapturedTranscriptRow,
@@ -1026,4 +1031,42 @@ it('at least one generation-bound capture can enter fresh D3/D4 acceptance', (ct
     return;
   }
   expect([...freshD4Capability.values()].every((asrDenominator) => asrDenominator > 0)).toBe(true);
+});
+
+describe('cross-vendor row-truth acceptance', () => {
+  it.each(CROSS_VENDOR_LIVE_ACCEPTANCE_VENDORS)(
+    '%s has pure rows and a non-vacuous owned-interjection denominator',
+    (vendor) => {
+      const score = scoreCrossVendorAcceptance(createCrossVendorAcceptanceFixture(vendor));
+      expect(score.verdict).toBe('pass');
+      expect(score.checks.row_purity).toMatchObject({
+        status: 'pass',
+        numerator: 8,
+        denominator: 8,
+      });
+      expect(score.checks.interjection_own_row).toMatchObject({
+        status: 'pass',
+        numerator: 1,
+        denominator: 1,
+      });
+    }
+  );
+
+  it.each(
+    CROSS_VENDOR_LIVE_ACCEPTANCE_VENDORS.flatMap(
+      (vendor) =>
+        [
+          [vendor, 'cross_speaker_row', 'row_purity'],
+          [vendor, 'interjection_absorbed', 'interjection_own_row'],
+          [vendor, 'interjection_denominator_missing', 'interjection_own_row'],
+        ] as const
+    )
+  )('%s rejects %s at %s', (vendor, defect, failedCheck) => {
+    const score = scoreCrossVendorAcceptance(
+      createCrossVendorAcceptanceFixture(vendor, { defect })
+    );
+
+    expect(score.verdict).toBe('fail');
+    expect(score.failedChecks).toContain(failedCheck);
+  });
 });
