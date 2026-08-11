@@ -161,6 +161,7 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
+| [LUM-0222](./tickets/operations/LUM-0222-two-live-common-tests-alternate-pass-and-fail-on-an-identical-tree.md) | Two `live_common` tests alternate pass and fail on an identical tree | operations | P1 | #284 |
 | [LUM-0190](./tickets/dashboard-landing/LUM-0190-dashboard-narrow-width-navigation-and-form-accessibility.md) | Dashboard narrow-width navigation and form accessibility | dashboard-landing | P1 | #251 |
 | [LUM-0039](./tickets/cloud-platform/LUM-0039-payment-gateway-and-global-subscription-review.md) | Payment gateway and global subscription review | cloud-platform | P0 | #79 |
 | [LUM-0057](./tickets/desktop-quality/LUM-0057-cross-device-voiceprint-sync-e2e.md) | Cross-device voiceprint sync (end-to-end encrypted, zero-knowledge) | desktop-quality | P1 (after LUM-0055 device-local matching lands) | #97 |
