@@ -41,6 +41,10 @@ import {
   sentenceIndexAtRecapJump,
   speakerColor,
 } from '../lib/transcript.js';
+import {
+  type TranscriptParagraphLineViewModel,
+  projectTranscriptParagraphs,
+} from '../lib/transcriptParagraphs.js';
 import { coalesceTrailingProvisionalTurn } from '../lib/transcriptTailView.js';
 import {
   DEFAULT_ESTIMATED_ROW_HEIGHT_PX,
@@ -48,12 +52,17 @@ import {
   VIRTUALIZATION_THRESHOLD_ROWS,
   computeVirtualWindowFromHeights,
   expandWindowToIncludeIndexWithHeights,
+  paragraphIndexForLineIndex,
   scrollTopToCenterRowIndex,
 } from '../lib/transcriptVirtualizer.js';
 import { LiveTranscriptAnnouncer } from './LiveTranscriptAnnouncer.js';
+import {
+  LiveTranscriptFinalsBlock,
+  type TranscriptParagraphLinePropsResolver,
+} from './LiveTranscriptLiveBody.js';
 import { LiveTranscriptPartialLayer } from './LiveTranscriptPartialLayer.js';
 import { SessionRecoveryAction } from './SessionRecoveryAction.js';
-import { TranscriptSentenceRow, TranscriptStreamingTailRow } from './TranscriptSentenceRow.js';
+import type { TranscriptSentenceRowProps } from './TranscriptSentenceRow.js';
 import {
   type SpeakerCorrectionAnchor,
   TranscriptSpeakerCorrectionPortal,
@@ -260,7 +269,7 @@ export function LiveTranscript({
   const scrollRef = useRef<HTMLDivElement>(null);
   const transcriptShellRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
-  const activeLineRef = useRef<HTMLDivElement>(null);
+  const activeLineRef = useRef<HTMLElement | null>(null);
   const lastAutoCenteredSentenceRef = useRef<string | null>(null);
   /** While `Date.now() < value`, ignore `onScroll` for stick-to-bottom (programmatic scroll noise). */
   const suppressScrollHandlerUntilRef = useRef(0);
@@ -370,6 +379,10 @@ export function LiveTranscript({
   }, [finalSentences, speakerContinuationMap, speakerMap, order]);
   // Playback / deep-link paths use finals only (no live partial in this pane).
   const sentences = visibleFinalSentences;
+  const paragraphs = useMemo(
+    () => projectTranscriptParagraphs(sentences, speakerContinuationMap),
+    [sentences, speakerContinuationMap]
+  );
 
   // `transcriptTailMs` is used for playback timeline math. Partials extend the
   // tail by at most a few hundred ms — well within the rounding playback uses —
@@ -470,6 +483,13 @@ export function LiveTranscript({
     playbackHighlightMsOverride,
     playbackUrlAnchorMs,
   ]);
+  const playbackHighlightParagraphIdx = useMemo(
+    () =>
+      playbackHighlightIdx === null
+        ? null
+        : paragraphIndexForLineIndex(paragraphs, playbackHighlightIdx),
+    [paragraphs, playbackHighlightIdx]
+  );
 
   const syncPlaybackScroll = inFilePlaybackSync || (activeMs != null && Number.isFinite(activeMs));
 
@@ -527,8 +547,8 @@ export function LiveTranscript({
       : sentences.length;
   }
 
-  const liveRowCount = isLiveCaptionMode ? visibleFinalSentences.length : sentences.length;
-  const shouldVirtualize = liveRowCount > VIRTUALIZATION_THRESHOLD_ROWS;
+  const paragraphRowCount = paragraphs.length;
+  const shouldVirtualize = sentences.length > VIRTUALIZATION_THRESHOLD_ROWS;
 
   // ── Virtualization state ─────────────────────────────────────────────────
   // Below the threshold we render the full list (no risk to active-line scroll
@@ -544,16 +564,27 @@ export function LiveTranscript({
   // perceives the scroll as glitchy or "snapping".
   const rowEstimatorRef = useRef(new RowHeightEstimator(DEFAULT_ESTIMATED_ROW_HEIGHT_PX));
   const rowHeightCacheRef = useRef<Map<string, number>>(new Map());
-  const sentencesRef = useRef<Sentence[]>(sentences);
+  const paragraphsRef = useRef(paragraphs);
   const [scrollTopPx, setScrollTopPx] = useState(0);
   const [viewportPx, setViewportPx] = useState(0);
   // Bumped whenever the cache is updated; included in `useMemo` deps so the
   // window recomputes against the latest measurements.
   const [heightCacheVersion, setHeightCacheVersion] = useState(0);
+  const correctionTargetLineIndex = useMemo(() => {
+    const sentenceId = speakerCorrectionTarget?.sentenceId;
+    if (!sentenceId) return null;
+    const index = sentences.findIndex((sentence) => sentence.id === sentenceId);
+    return index >= 0 ? index : null;
+  }, [sentences, speakerCorrectionTarget?.sentenceId]);
+  const tailWindowPinned = isLiveTailFollowMode && atBottom;
+  const preferredLineIndex =
+    playbackHighlightIdx ??
+    correctionTargetLineIndex ??
+    (tailWindowPinned ? Math.max(0, sentences.length - 1) : null);
 
   useLayoutEffect(() => {
-    sentencesRef.current = sentences;
-  }, [sentences]);
+    paragraphsRef.current = paragraphs;
+  }, [paragraphs]);
 
   // Reset per-row heights and the estimator when the underlying meeting
   // changes — the new meeting has different sentences and likely different
@@ -584,7 +615,7 @@ export function LiveTranscript({
   }, []);
 
   const getRowHeight = useCallback((index: number): number => {
-    const id = sentencesRef.current[index]?.id;
+    const id = paragraphsRef.current[index]?.key;
     const cached = id ? rowHeightCacheRef.current.get(id) : undefined;
     if (cached !== undefined) return cached;
     return rowEstimatorRef.current.current;
@@ -595,28 +626,35 @@ export function LiveTranscript({
     if (!shouldVirtualize) {
       return {
         firstIndex: 0,
-        endIndex: liveRowCount,
+        endIndex: paragraphRowCount,
         topSpacerPx: 0,
         bottomSpacerPx: 0,
       };
     }
     return computeVirtualWindowFromHeights({
-      totalRows: liveRowCount,
+      totalRows: paragraphRowCount,
       scrollTopPx,
       viewportPx,
       getRowHeight,
       overscanRows: 24,
     });
-  }, [shouldVirtualize, liveRowCount, scrollTopPx, viewportPx, getRowHeight, heightCacheVersion]);
+  }, [
+    shouldVirtualize,
+    paragraphRowCount,
+    scrollTopPx,
+    viewportPx,
+    getRowHeight,
+    heightCacheVersion,
+  ]);
 
   // Keep the playback-highlighted row inside the rendered window so
   // `scrollIntoView` always lands on a real DOM node.
-  if (shouldVirtualize && playbackHighlightIdx !== null) {
+  if (shouldVirtualize && playbackHighlightParagraphIdx !== null) {
     virtualWindow = expandWindowToIncludeIndexWithHeights(
       virtualWindow,
-      playbackHighlightIdx,
+      playbackHighlightParagraphIdx,
       getRowHeight,
-      sentences.length
+      paragraphs.length
     );
   }
 
@@ -625,14 +663,26 @@ export function LiveTranscript({
   // the rendered window so the bottom spacer collapses to 0. Without this the
   // virtual scroll height stays an *estimate* and a smooth `scrollIntoView`
   // lands a few hundred px short of the true end on long sessions.
-  if (shouldVirtualize && (isLiveTailFollowMode || atBottom) && liveRowCount > 0) {
+  if (shouldVirtualize && tailWindowPinned && paragraphRowCount > 0) {
     virtualWindow = expandWindowToIncludeIndexWithHeights(
       virtualWindow,
-      liveRowCount - 1,
+      paragraphRowCount - 1,
       getRowHeight,
-      liveRowCount
+      paragraphRowCount
     );
   }
+
+  const renderedParagraphStructureRevision = useMemo(() => {
+    const first = shouldVirtualize ? virtualWindow.firstIndex : 0;
+    const end = shouldVirtualize ? virtualWindow.endIndex : paragraphs.length;
+    return paragraphs
+      .slice(first, end)
+      .map((paragraph) => {
+        const lastLineKey = paragraph.lines.at(-1)?.key ?? '';
+        return `${paragraph.key}:${paragraph.lines.length}:${lastLineKey}`;
+      })
+      .join('|');
+  }, [paragraphs, shouldVirtualize, virtualWindow.firstIndex, virtualWindow.endIndex]);
 
   /**
    * Measure currently-rendered rows after each layout, updating the per-id
@@ -654,10 +704,11 @@ export function LiveTranscript({
    * during live captions that used to force a full layout flush each
    * partial, ~30 forced reflows per second on a long meeting; on Windows
    * WebView2 with 300+ rows that landed in the user-visible latency budget.
-   * The tail's height drift never affects the bottom spacer because the
-   * virtualizer expands the window to include the last index whenever the
-   * user is parked at the bottom (`isLiveTailFollowMode || atBottom`), so
-   * the spacer is 0 there regardless of the cached value.
+   * The tail's height drift never affects the bottom spacer while the user is
+   * both following live and still parked at the bottom: that state expands
+   * the window to the last index, so the spacer is 0 regardless of the cached
+   * value. Scrolling upward suspends the tail preference and lets the bounded
+   * child window follow the reader.
    */
   // biome-ignore lint/correctness/useExhaustiveDependencies: trigger conditions
   useLayoutEffect(() => {
@@ -677,7 +728,7 @@ export function LiveTranscript({
         continue;
       }
       const h = child.offsetHeight;
-      const id = sentences[renderedIdx]?.id;
+      const id = paragraphs[renderedIdx]?.key;
       renderedIdx++;
       if (!id || h <= 0) continue;
       const prev = cache.get(id);
@@ -694,7 +745,8 @@ export function LiveTranscript({
     shouldVirtualize,
     virtualWindow.firstIndex,
     virtualWindow.endIndex,
-    sentences.length,
+    paragraphs.length,
+    renderedParagraphStructureRevision,
     containerSizeVersion,
   ]);
 
@@ -733,9 +785,39 @@ export function LiveTranscript({
     setScrollTopPx(el.scrollTop);
   }, [shouldVirtualize, virtualWindow.firstIndex, virtualWindow.topSpacerPx]);
 
+  useLayoutEffect(() => {
+    // Window changes mount/unmount line DOM without changing paragraph VMs.
+    void virtualWindow.firstIndex;
+    void virtualWindow.endIndex;
+    if (playbackHighlightIdx === null || playbackHighlightParagraphIdx === null) {
+      activeLineRef.current = null;
+      return;
+    }
+    const line = paragraphs[playbackHighlightParagraphIdx]?.lines.find(
+      (candidate) => candidate.sourceIndex === playbackHighlightIdx
+    );
+    const element = line
+      ? transcriptShellRef.current?.querySelector<HTMLElement>(`#${line.domId}`)
+      : null;
+    activeLineRef.current = element ?? null;
+  }, [
+    paragraphs,
+    playbackHighlightIdx,
+    playbackHighlightParagraphIdx,
+    virtualWindow.firstIndex,
+    virtualWindow.endIndex,
+  ]);
+
   // biome-ignore lint/correctness/useExhaustiveDependencies: `heightCacheVersion` re-runs after virtual row measure so we can fine-tune scroll once real heights land.
   useLayoutEffect(() => {
-    if (!syncPlaybackScroll || !sentences.length || playbackHighlightIdx === null) return;
+    if (
+      !syncPlaybackScroll ||
+      !sentences.length ||
+      playbackHighlightIdx === null ||
+      playbackHighlightParagraphIdx === null
+    ) {
+      return;
+    }
 
     const activeSentence = sentences[playbackHighlightIdx];
     if (!activeSentence) return;
@@ -765,8 +847,8 @@ export function LiveTranscript({
           behavior: 'instant',
         });
         const nextTop = scrollTopToCenterRowIndex(
-          playbackHighlightIdx,
-          sentences.length,
+          playbackHighlightParagraphIdx,
+          paragraphs.length,
           viewH,
           getRowHeight
         );
@@ -819,6 +901,8 @@ export function LiveTranscript({
     syncPlaybackScroll,
     sentences,
     playbackHighlightIdx,
+    playbackHighlightParagraphIdx,
+    paragraphs.length,
     activeMs,
     inFilePlaybackSync,
     playbackHighlightMsOverride,
@@ -995,10 +1079,6 @@ export function LiveTranscript({
   const liveCaptionColor = stableLiveChrome.color;
   const speakerStatusMapRef = useRef(speakerStatusMap);
   speakerStatusMapRef.current = speakerStatusMap;
-  const liveCaptionSpeakerMetaTitle = useCallback((sid: string | null) => {
-    const speakerStatus = sid ? speakerStatusMapRef.current.get(sid) || 'unknown' : 'unknown';
-    return buildSpeakerMetaTitle(speakerStatus, null, null);
-  }, []);
   // The non-colour marker that survives the unnamed phase (LUM-0134).
   //
   // Fed the RAW grouped finals, not `visibleFinalSentences`: the coalesced view
@@ -1024,12 +1104,13 @@ export function LiveTranscript({
     voiceTagBudget
   );
 
-  const renderLiveCaptionRow = useCallback(
-    (s: Sentence, _idx: number) => {
+  const getLiveCaptionLineProps = useCallback<TranscriptParagraphLinePropsResolver>(
+    (line) => {
       // Deliberately invalidate only when visible speaker chrome changes. The
       // resolver functions themselves read through refs, so per-final map/order
       // allocations do not repaint the entire transcript prefix.
       void speakerChromeRevision;
+      const s = line.sentence;
       const speakerName = liveCaptionSpeakerName(s.speakerId);
       const speakerStatus = s.speakerId
         ? speakerStatusMapRef.current.get(s.speakerId) || 'unknown'
@@ -1039,22 +1120,19 @@ export function LiveTranscript({
         s.speakerUpdateReason,
         s.speakerUpdatedAt
       );
-      return (
-        <TranscriptSentenceRow
-          key={s.id}
-          sentence={s}
-          speakerName={speakerName}
-          color={liveCaptionColor(s.speakerId)}
-          voiceTag={transcriptVoiceTag(s.speakerId)}
-          displayMs={s.startMs}
-          formatTime={formatTime}
-          isLatest={false}
-          isSpeakingNow={false}
-          speakerMetaTitle={speakerMetaTitle}
-          isNewRow={false}
-          {...(speakerCorrection ? { speakerCorrection } : {})}
-        />
-      );
+      return {
+        sentence: s,
+        speakerName,
+        color: liveCaptionColor(s.speakerId),
+        voiceTag: transcriptVoiceTag(s.speakerId),
+        displayMs: s.startMs,
+        formatTime,
+        isLatest: false,
+        isSpeakingNow: false,
+        speakerMetaTitle,
+        isNewRow: false,
+        ...(speakerCorrection ? { speakerCorrection } : {}),
+      };
     },
     [
       speakerChromeRevision,
@@ -1062,6 +1140,76 @@ export function LiveTranscript({
       liveCaptionColor,
       transcriptVoiceTag,
       speakerCorrection,
+    ]
+  );
+
+  const getSavedLineProps = useCallback(
+    (line: TranscriptParagraphLineViewModel): TranscriptSentenceRowProps => {
+      const s = line.sentence;
+      const idx = line.sourceIndex;
+      const color = speakerColor(s.speakerId, order);
+      const isPlaybackHighlight =
+        playbackHighlightIdx !== null &&
+        idx === playbackHighlightIdx &&
+        (inFilePlaybackSync || (activeMs != null && Number.isFinite(activeMs)));
+      const isLatest = idx === sentences.length - 1;
+      const isLiveTailHighlight =
+        !inFilePlaybackSync &&
+        activeMs === null &&
+        isFollowingLiveRecording &&
+        !s.isComplete &&
+        isLatest;
+      const isSpeakingNow = isPlaybackHighlight || isLiveTailHighlight;
+      const isJumpFlash = isPlaybackHighlight && !inFilePlaybackSync && showJumpFlash;
+      const speakerName = speakerCaptionName(s.speakerId, speakerMap, order);
+      const speakerStatus = s.speakerId
+        ? speakerStatusMap.get(s.speakerId) || 'unknown'
+        : 'unknown';
+      const speakerMetaTitle = buildSpeakerMetaTitle(
+        speakerStatus,
+        s.speakerUpdateReason,
+        s.speakerUpdatedAt
+      );
+      const seekMs = useSyntheticTimeline ? (syntheticStartMs[idx] ?? s.startMs) : s.startMs;
+      const displayMs =
+        useSyntheticTimeline && s.startMs <= 0 && inFilePlaybackSync ? seekMs : s.startMs;
+      const isNewRow =
+        isFollowingLiveRecording && idx >= (mountSentenceCountRef.current ?? sentences.length);
+      return {
+        sentence: s,
+        speakerName,
+        color,
+        order,
+        voiceTag: transcriptVoiceTag(s.speakerId),
+        displayMs,
+        formatTime,
+        isLatest,
+        isSpeakingNow,
+        isPlaybackHighlight,
+        showJumpFlash: isJumpFlash,
+        speakerMetaTitle,
+        onSeek: onSeek ? () => onSeek(seekMs) : undefined,
+        isNewRow,
+        ...(speakerCorrection ? { speakerCorrection } : {}),
+        ...(onExportClip && s.isComplete ? { onExportClip } : {}),
+      };
+    },
+    [
+      activeMs,
+      inFilePlaybackSync,
+      isFollowingLiveRecording,
+      onExportClip,
+      onSeek,
+      order,
+      playbackHighlightIdx,
+      sentences.length,
+      showJumpFlash,
+      speakerCorrection,
+      speakerMap,
+      speakerStatusMap,
+      syntheticStartMs,
+      transcriptVoiceTag,
+      useSyntheticTimeline,
     ]
   );
 
@@ -1233,115 +1381,24 @@ export function LiveTranscript({
               speakerContinuationMap={speakerContinuationMap}
               shouldVirtualize={shouldVirtualize}
               virtualWindow={virtualWindow}
-              renderRow={renderLiveCaptionRow}
-              speakerName={liveCaptionSpeakerName}
-              color={liveCaptionColor}
-              formatTime={formatTime}
-              speakerMetaTitle={liveCaptionSpeakerMetaTitle}
-              voiceTag={transcriptVoiceTag}
-              {...(speakerCorrection ? { speakerCorrection } : {})}
+              getLineProps={getLiveCaptionLineProps}
+              preferredLineIndex={preferredLineIndex}
+              preferTail={tailWindowPinned}
+              scrollOffsetPx={scrollTopPx}
+              geometryRevision={containerSizeVersion}
             />
           ) : (
-            <>
-              {virtualWindow.topSpacerPx > 0 && (
-                <div
-                  style={{ height: virtualWindow.topSpacerPx }}
-                  aria-hidden="true"
-                  data-testid="transcript-top-spacer"
-                />
-              )}
-              {sentences
-                .slice(virtualWindow.firstIndex, virtualWindow.endIndex)
-                .map((s, sliceIdx) => {
-                  const idx = virtualWindow.firstIndex + sliceIdx;
-                  const color = speakerColor(s.speakerId, order);
-                  const isPlaybackHighlight =
-                    playbackHighlightIdx !== null &&
-                    idx === playbackHighlightIdx &&
-                    (inFilePlaybackSync || (activeMs != null && Number.isFinite(activeMs)));
-                  const isLatest = idx === sentences.length - 1;
-                  // The previous "wait until the recording clock has caught
-                  // up to the sentence's startMs" gate strobed the highlight
-                  // on/off at the heartbeat frequency (~10 Hz), because
-                  // Speechmatics partials regularly report a `startMs` a
-                  // few hundred ms ahead of the wall-clock heartbeat. By
-                  // definition, the last in-progress sentence is the one
-                  // being spoken **now** — no clock alignment is needed.
-                  // Dropping the gate also keeps heartbeat-only values
-                  // out of this render path, so the rows no longer reconcile
-                  // 10× per second during recording.
-                  const isLiveTailHighlight =
-                    !inFilePlaybackSync &&
-                    activeMs === null &&
-                    isFollowingLiveRecording &&
-                    !s.isComplete &&
-                    isLatest;
-                  const isSpeakingNow = isPlaybackHighlight || isLiveTailHighlight;
-                  // Flash only the row we just jumped to, and only while the
-                  // one-shot timer is live. The flash sits on the same `<span>`
-                  // as `.transcript-active`, so once `showJumpFlash` flips off
-                  // we're back to the calm pulse without a re-render of the
-                  // sentence's DOM identity.
-                  const isJumpFlash = isPlaybackHighlight && !inFilePlaybackSync && showJumpFlash;
-                  const speakerName = speakerCaptionName(s.speakerId, speakerMap, order);
-                  const speakerStatus = s.speakerId
-                    ? speakerStatusMap.get(s.speakerId) || 'unknown'
-                    : 'unknown';
-                  const speakerMetaTitle = buildSpeakerMetaTitle(
-                    speakerStatus,
-                    s.speakerUpdateReason,
-                    s.speakerUpdatedAt
-                  );
-                  const seekMs = useSyntheticTimeline
-                    ? (syntheticStartMs[idx] ?? s.startMs)
-                    : s.startMs;
-                  const displayMs =
-                    useSyntheticTimeline && s.startMs <= 0 && inFilePlaybackSync
-                      ? seekMs
-                      : s.startMs;
-                  const isNewRow =
-                    isFollowingLiveRecording &&
-                    idx >= (mountSentenceCountRef.current ?? sentences.length);
-                  const rowProps = {
-                    sentence: s,
-                    speakerName,
-                    color,
-                    order,
-                    // LUM-0154: the saved transcript used to omit this, so every
-                    // `Unknown speaker` line lost the only thing separating one
-                    // unpromoted voice from another the moment the meeting
-                    // ended. `TranscriptSentenceRow` shows the marker only when
-                    // the name is the shared sentinel, so named rows are
-                    // untouched. It distinguishes without naming: a letter can
-                    // never be mistaken for the `Speaker N` numbering that
-                    // LUM-0128/0129 reserve for promoted identities.
-                    voiceTag: transcriptVoiceTag(s.speakerId),
-                    displayMs,
-                    formatTime,
-                    isLatest,
-                    isSpeakingNow,
-                    isPlaybackHighlight,
-                    showJumpFlash: isJumpFlash,
-                    speakerMetaTitle,
-                    activeLineRef: isPlaybackHighlight ? activeLineRef : undefined,
-                    onSeek: onSeek ? () => onSeek(seekMs) : undefined,
-                    isNewRow,
-                    ...(speakerCorrection ? { speakerCorrection } : {}),
-                    ...(onExportClip && s.isComplete ? { onExportClip } : {}),
-                  };
-                  if (isLiveTailHighlight && !s.isComplete) {
-                    return <TranscriptStreamingTailRow key={s.id} {...rowProps} />;
-                  }
-                  return <TranscriptSentenceRow key={s.id} {...rowProps} />;
-                })}
-              {virtualWindow.bottomSpacerPx > 0 && (
-                <div
-                  style={{ height: virtualWindow.bottomSpacerPx }}
-                  aria-hidden="true"
-                  data-testid="transcript-bottom-spacer"
-                />
-              )}
-            </>
+            <LiveTranscriptFinalsBlock
+              meetingId={meetingId}
+              paragraphs={paragraphs}
+              shouldVirtualize={shouldVirtualize}
+              virtualWindow={virtualWindow}
+              getLineProps={getSavedLineProps}
+              preferredLineIndex={preferredLineIndex}
+              scrollOffsetPx={scrollTopPx}
+              scrollRef={scrollRef}
+              geometryRevision={containerSizeVersion}
+            />
           )}
           <div
             ref={bottomRef}

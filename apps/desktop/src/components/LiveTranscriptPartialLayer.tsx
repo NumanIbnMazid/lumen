@@ -2,16 +2,20 @@ import {
   type RefObject,
   createContext,
   memo,
+  useCallback,
   useContext,
   useLayoutEffect,
   useMemo,
-  useRef,
 } from 'react';
 import { useTranscriptPartial } from '../hooks/useTranscript.js';
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
-import { followLiveTail } from '../lib/liveTranscriptScroll.js';
 import { continuesCanonicalSpeaker, markSpeakerContinuations } from '../lib/transcript.js';
 import type { Sentence } from '../lib/transcript.js';
+import {
+  type TranscriptParagraphViewModel,
+  projectTranscriptParagraphs,
+  transcriptParagraphLineKey,
+} from '../lib/transcriptParagraphs.js';
 import {
   type TailViewState,
   resolveLiveTurnViewState,
@@ -21,16 +25,21 @@ import {
 } from '../lib/transcriptTailView.js';
 import {
   LiveTranscriptFinalsBlock,
-  type LiveTranscriptLiveBodyProps,
+  type TranscriptParagraphLinePropsResolver,
+  type VirtualParagraphWindowSlice,
 } from './LiveTranscriptLiveBody.js';
-import { LiveTranscriptPartialTail } from './LiveTranscriptPartialTail.js';
+import {
+  useCommittedTailFollow,
+  useLiveTranscriptPartialTailTextRef,
+} from './LiveTranscriptPartialTail.js';
+import type { TranscriptSpeakerCorrectionUi } from './TranscriptSpeakerAssignMenu.js';
 
 const EMPTY_TAIL: TailViewState = { kind: 'none' };
 
 interface LiveTranscriptPartialLayerContextValue {
   partialSegment: TranscriptSegment | null;
   tail: TailViewState;
-  /** Finals rows rendered in the stable prefix (excludes hidden trailing incomplete). */
+  /** Finals lines rendered before the mutable tail child. */
   prefixCount: number;
 }
 
@@ -47,56 +56,61 @@ export function useLiveTranscriptPartialLayer(): LiveTranscriptPartialLayerConte
   );
 }
 
-export interface LiveTranscriptPartialLayerProps extends LiveTranscriptLiveBodyProps {
+export interface LiveTranscriptPartialLayerProps {
   meetingId: string;
   isActive: boolean;
+  finalSentences: Sentence[];
+  commitBoundarySentences: Sentence[];
   scrollRef: RefObject<HTMLDivElement | null>;
-  /** Read through a ref so caption cores stay memoised without scroll-state churn. */
   atBottomRef: RefObject<boolean>;
   isLiveTailFollowMode: boolean;
-  /**
-   * When true, per-word partial growth uses overflow-anchor only (Pulse).
-   * Structural stick-to-bottom still runs when {@link isLiveTailFollowMode}.
-   */
   anchorOnlyScroll?: boolean;
-  /** Bumps tail speaker chrome when assigned names change (stable-speaker Pulse path). */
   tailSpeakerRevision?: string | undefined;
-  /**
-   * The finals as the COMMIT path sees them — the grouper's own output, in
-   * ingest order (LUM-0191).
-   *
-   * **Required at this boundary, and deliberately so.** It was optional, and
-   * both times this ticket regressed it was because a pane could quietly not
-   * pass it and fall back to the row on screen. A fallback here is
-   * indistinguishable from correct wiring until a user watches their words
-   * jump, so there is none: every pane states the list the commit path will
-   * judge against, even when that is the same list it renders.
-   *
-   * `resolveLiveTurnViewState` below still accepts the boundary as optional.
-   * That is not a contradiction — a caller that does not fold has no second
-   * list to name, and its composition tests use the two-argument form to show
-   * the differential. The obligation belongs to the pane, so it is enforced
-   * where panes are wired rather than where the rule is written.
-   *
-   * **Invariant, load-bearing and easy to break:** the last element of this
-   * list and the last element of `finalSentences` must be the *same utterance*.
-   * The lane decision is taken against this list while the row is rendered into
-   * `finalSentences`, so if they name different utterances the tail is decided
-   * for one row and drawn into another. The trailing coalesce preserves it — a
-   * merge consumes `previous + run + next`, so the merged row's tail is still
-   * the last raw utterance, and a relabel does not move rows. **A re-sort does
-   * not.** Pass the grouper's own output, never a reordered copy of it.
-   */
-  commitBoundarySentences: Sentence[];
   suppressScrollHandlerUntilRef: RefObject<number>;
-  /** Canonical profile identity used only to suppress repeated display chrome. */
   speakerContinuationMap: ReadonlyMap<string, string>;
+  shouldVirtualize: boolean;
+  virtualWindow: VirtualParagraphWindowSlice;
+  getLineProps: TranscriptParagraphLinePropsResolver;
+  preferredLineIndex?: number | null;
+  preferTail?: boolean;
+  scrollOffsetPx?: number | null;
+  geometryRevision?: number;
+  /** The remaining fields are kept at this seam for the correction contract. */
+  speakerCorrection?: TranscriptSpeakerCorrectionUi;
+}
+
+function withoutLastParagraphLine(
+  paragraphs: readonly TranscriptParagraphViewModel[]
+): TranscriptParagraphViewModel[] {
+  const last = paragraphs.at(-1);
+  if (!last) return [];
+  if (last.lines.length === 1) return paragraphs.slice(0, -1);
+  return [...paragraphs.slice(0, -1), { ...last, lines: last.lines.slice(0, -1) }];
+}
+
+function appendTailParagraph(
+  prefix: readonly TranscriptParagraphViewModel[],
+  sentence: Sentence,
+  sourceIndex: number,
+  identities: ReadonlyMap<string, string>
+): TranscriptParagraphViewModel[] {
+  const projected = projectTranscriptParagraphs([sentence], identities)[0];
+  const line = projected?.lines[0];
+  if (!projected || !line) return prefix.slice();
+  const indexedLine = { ...line, sourceIndex };
+  const previous = prefix.at(-1);
+  if (
+    projected.canonicalOwnerKey !== null &&
+    previous?.canonicalOwnerKey === projected.canonicalOwnerKey
+  ) {
+    return [...prefix.slice(0, -1), { ...previous, lines: [...previous.lines, indexedLine] }];
+  }
+  return [...prefix, { ...projected, lines: [indexedLine] }];
 }
 
 /**
- * Isolates live partial subscription + stick-to-bottom scroll from the rest of
- * `LiveTranscript`. Only this subtree re-renders on ~3 Hz partial events, so
- * the session shell, speaker strip, and virtualized finals prefix stay stable.
+ * Shared live paragraph lane for Home, Overlay and Pulse. Stable finals are
+ * projected only when finals change; partial text mutates one keyed child.
  */
 export const LiveTranscriptPartialLayer = memo(function LiveTranscriptPartialLayer({
   meetingId,
@@ -112,26 +126,23 @@ export const LiveTranscriptPartialLayer = memo(function LiveTranscriptPartialLay
   speakerContinuationMap,
   shouldVirtualize,
   virtualWindow,
-  renderRow,
-  speakerName,
-  color,
-  formatTime,
-  speakerMetaTitle,
-  voiceTag,
-  speakerCorrection,
+  getLineProps,
+  preferredLineIndex = null,
+  preferTail = false,
+  scrollOffsetPx = null,
+  geometryRevision = 0,
 }: LiveTranscriptPartialLayerProps) {
   const partialSegment = useTranscriptPartial(meetingId, { isActive });
   const displayFinalSentences = useMemo(() => {
-    // The callback can be stable while its name map changes in place.
-    // Reading the revision makes confirmed-attribution updates recompute.
     void tailSpeakerRevision;
-    // Backend membership already fixed row boundaries. This layer may refresh
-    // only pair-derived continuation chrome; it never coalesces neighbours.
     return markSpeakerContinuations(finalSentences, speakerContinuationMap);
   }, [finalSentences, tailSpeakerRevision, speakerContinuationMap]);
-  // Kept as an explicit pane contract for the keyless legacy path. Current
-  // keyed rows use their own immutable membership on both lists.
-  const commitBoundary = commitBoundarySentences[commitBoundarySentences.length - 1] ?? null;
+  const finalParagraphs = useMemo(
+    () => projectTranscriptParagraphs(displayFinalSentences, speakerContinuationMap),
+    [displayFinalSentences, speakerContinuationMap]
+  );
+
+  const commitBoundary = commitBoundarySentences.at(-1) ?? null;
   const unresolvedTail = useMemo(
     () =>
       isActive
@@ -141,8 +152,8 @@ export const LiveTranscriptPartialLayer = memo(function LiveTranscriptPartialLay
   );
   const tail = useMemo(() => {
     if (unresolvedTail.kind === 'none') return unresolvedTail;
-    const tailPrefix = tailPrefixCount(displayFinalSentences, unresolvedTail);
-    const previous = tailPrefix > 0 ? (displayFinalSentences[tailPrefix - 1] ?? null) : null;
+    const count = tailPrefixCount(displayFinalSentences, unresolvedTail);
+    const previous = count > 0 ? (displayFinalSentences[count - 1] ?? null) : null;
     const continues = continuesCanonicalSpeaker(
       previous,
       unresolvedTail.sentence,
@@ -154,50 +165,81 @@ export const LiveTranscriptPartialLayer = memo(function LiveTranscriptPartialLay
       sentence: { ...unresolvedTail.sentence, continuesSpeaker: continues },
     };
   }, [displayFinalSentences, speakerContinuationMap, unresolvedTail]);
-  // `prefixCount` is derived directly from `tail.kind`. The previous
-  // implementation re-ran `mergePartialIntoSentences` (O(N) array spread)
-  // here for the sole purpose of inspecting `merged.length` — on a long
-  // meeting with thousands of finals that copy ran at the partial cadence
-  // (3-10 Hz) and dominated the caption-rendering hot path.
   const prefixCount = tailPrefixCount(displayFinalSentences, tail);
-  const prefixSentences = useMemo(
-    () => displayFinalSentences.slice(0, prefixCount),
-    [displayFinalSentences, prefixCount]
+  const prefixParagraphs = useMemo(
+    () =>
+      prefixCount === displayFinalSentences.length
+        ? finalParagraphs
+        : withoutLastParagraphLine(finalParagraphs),
+    [displayFinalSentences.length, finalParagraphs, prefixCount]
+  );
+  const displayParagraphs = useMemo(() => {
+    if (tail.kind === 'none') return prefixParagraphs;
+    return appendTailParagraph(
+      prefixParagraphs,
+      { ...tail.sentence, isComplete: false },
+      prefixCount,
+      speakerContinuationMap
+    );
+  }, [prefixParagraphs, prefixCount, speakerContinuationMap, tail]);
+
+  const hasPartial = partialSegment !== null && partialSegment.text.trim().length > 0;
+  const tailSentenceKey = tail.kind === 'append' ? tail.sentence.id : null;
+  const tailLane = hasPartial ? 'partial' : 'settled';
+  const liveTextRef = useLiveTranscriptPartialTailTextRef({
+    tail,
+    hasPartial,
+    initialRawPartialText: partialSegment?.text ?? null,
+    meetingId,
+    scrollRef,
+    atBottomRef,
+    suppressScrollHandlerUntilRef,
+    pinPartialGrowth: anchorOnlyScroll,
+  });
+  const tailLineKey = tail.kind === 'append' ? transcriptParagraphLineKey(tail.sentence) : null;
+  const scheduleStructuralTailFollow = useCommittedTailFollow({
+    meetingId,
+    sentenceKey: tailSentenceKey,
+    lane: tailLane,
+    enabled: isLiveTailFollowMode,
+    scrollRef,
+    atBottomRef,
+    suppressScrollHandlerUntilRef,
+  });
+  const getLiveLineProps = useCallback<TranscriptParagraphLinePropsResolver>(
+    (line, paragraphLineIndex) => {
+      const props = getLineProps(line, paragraphLineIndex);
+      if (line.key !== tailLineKey) return props;
+      return {
+        ...props,
+        sentence: line.sentence,
+        isLatest: true,
+        isSpeakingNow: true,
+        liveTextRef,
+      };
+    },
+    [getLineProps, liveTextRef, tailLineKey]
   );
 
-  const tailFollowScheduledRef = useRef(false);
-  // Structural-change scroll follow: fires when tail kind/identity changes
-  // (new sentence appears, speaker swap, merge ↔ append). For text-only
-  // growth inside the same in-flight sentence we subscribe imperatively
-  // below — the React tree intentionally does *not* re-render at that
-  // cadence, so a deps-driven layout effect would miss those updates.
-  // Scroll follow on structural changes only — not per-word partial growth (CSS
-  // overflow-anchor handles that). Omit last-final text length so an in-flight
-  // final growing in the prefix does not queue redundant scrollTop writes.
-  const scrollFollowKey = useMemo(() => {
-    return tailScrollFollowKey(displayFinalSentences.length, prefixCount, tail);
-  }, [displayFinalSentences.length, prefixCount, tail]);
+  const paragraphWindow = useMemo(() => {
+    if (
+      !shouldVirtualize ||
+      displayParagraphs.length <= finalParagraphs.length ||
+      virtualWindow.endIndex < finalParagraphs.length
+    ) {
+      return virtualWindow;
+    }
+    return { ...virtualWindow, endIndex: displayParagraphs.length, bottomSpacerPx: 0 };
+  }, [displayParagraphs.length, finalParagraphs.length, shouldVirtualize, virtualWindow]);
 
-  const isLiveTailFollowModeRef = useRef(isLiveTailFollowMode);
-  isLiveTailFollowModeRef.current = isLiveTailFollowMode;
-
-  // Structural tail changes only — in-flight word growth uses overflow-anchor
-  // (and optional coalesced partial pin when anchorOnlyScroll is set).
-  // biome-ignore lint/correctness/useExhaustiveDependencies: scroll when tail structure changes
+  const scrollFollowKey = useMemo(
+    () => tailScrollFollowKey(displayFinalSentences.length, prefixCount, tail),
+    [displayFinalSentences.length, prefixCount, tail]
+  );
+  // biome-ignore lint/correctness/useExhaustiveDependencies: scroll on structural tail changes
   useLayoutEffect(() => {
-    if (!isLiveTailFollowModeRef.current || !atBottomRef.current) return;
-    followLiveTail(
-      scrollRef.current,
-      suppressScrollHandlerUntilRef as { current: number },
-      tailFollowScheduledRef
-    );
-  }, [
-    scrollFollowKey,
-    isLiveTailFollowMode,
-    scrollRef,
-    suppressScrollHandlerUntilRef,
-    atBottomRef,
-  ]);
+    scheduleStructuralTailFollow();
+  }, [scrollFollowKey, scheduleStructuralTailFollow]);
 
   const value = useMemo(
     () => ({ partialSegment, tail, prefixCount }),
@@ -207,24 +249,16 @@ export const LiveTranscriptPartialLayer = memo(function LiveTranscriptPartialLay
   return (
     <LiveTranscriptPartialLayerContext.Provider value={value}>
       <LiveTranscriptFinalsBlock
-        prefixSentences={prefixSentences}
-        shouldVirtualize={shouldVirtualize}
-        virtualWindow={virtualWindow}
-        renderRow={renderRow}
-      />
-      <LiveTranscriptPartialTail
         meetingId={meetingId}
+        paragraphs={displayParagraphs}
+        shouldVirtualize={shouldVirtualize}
+        virtualWindow={paragraphWindow}
+        getLineProps={getLiveLineProps}
+        preferredLineIndex={preferredLineIndex}
+        preferTail={preferTail}
+        scrollOffsetPx={scrollOffsetPx}
         scrollRef={scrollRef}
-        atBottomRef={atBottomRef}
-        suppressScrollHandlerUntilRef={suppressScrollHandlerUntilRef}
-        pinPartialGrowth={anchorOnlyScroll}
-        speakerName={speakerName}
-        color={color}
-        formatTime={formatTime}
-        speakerMetaTitle={speakerMetaTitle}
-        {...(voiceTag ? { voiceTag } : {})}
-        {...(tailSpeakerRevision ? { speakerLabelsRevision: tailSpeakerRevision } : {})}
-        {...(speakerCorrection ? { speakerCorrection } : {})}
+        geometryRevision={geometryRevision}
       />
     </LiveTranscriptPartialLayerContext.Provider>
   );

@@ -286,6 +286,12 @@ function articleWithText(container: HTMLElement, text: string): HTMLElement {
   return article;
 }
 
+function lineWithTurnKey(container: HTMLElement, key: string): HTMLElement {
+  const line = container.querySelector(`[data-transcript-line-key="${key}"]`);
+  if (!(line instanceof HTMLElement)) throw new Error(`missing synthetic transcript line: ${key}`);
+  return line;
+}
+
 describe('LiveTranscriptCaptionCore canonical-owner replay', () => {
   let container: HTMLDivElement;
   let root: Root;
@@ -370,14 +376,17 @@ describe('LiveTranscriptCaptionCore canonical-owner replay', () => {
       const epochOne = articleWithText(container, replay.canonicalTexts[6]);
       const epochTwo = articleWithText(container, replay.canonicalTexts[7]);
 
-      expect(opening.classList.contains('lumen-transcript-turn--continuation')).toBe(false);
-      expect(continuation.classList.contains('lumen-transcript-turn--continuation')).toBe(true);
-      expect(sameNameA.classList.contains('lumen-transcript-turn--continuation')).toBe(false);
-      expect(sameNameB.classList.contains('lumen-transcript-turn--continuation')).toBe(false);
-      expect(unknown.classList.contains('lumen-transcript-turn--continuation')).toBe(false);
-      expect(afterUnknown.classList.contains('lumen-transcript-turn--continuation')).toBe(false);
-      expect(epochOne.classList.contains('lumen-transcript-turn--continuation')).toBe(false);
-      expect(epochTwo.classList.contains('lumen-transcript-turn--continuation')).toBe(false);
+      expect(container.querySelectorAll('article')).toHaveLength(7);
+      expect(opening).toBe(continuation);
+      expect(opening.querySelectorAll('header')).toHaveLength(1);
+      expect(opening.querySelectorAll('p.lumen-transcript-semantic-paragraph')).toHaveLength(1);
+      expect(opening.querySelectorAll('[data-transcript-line-key]')).toHaveLength(2);
+      expect(opening.querySelectorAll('.lumen-transcript-speaker-name')).toHaveLength(1);
+      expect(sameNameA).not.toBe(sameNameB);
+      expect(unknown).not.toBe(opening);
+      expect(afterUnknown).not.toBe(unknown);
+      expect(afterUnknown).not.toBe(opening);
+      expect(epochOne).not.toBe(epochTwo);
       expect(container.textContent).not.toContain('provider-speaker-7');
       expect(container.textContent).not.toContain('hostile-profile-alias');
 
@@ -567,8 +576,12 @@ describe('LiveTranscriptCaptionCore canonical-owner replay', () => {
     await act(async () => speakerRequests[0]?.resolve(stale));
     await flush();
 
+    const opening = articleWithText(container, 'Shared profile opening.');
     const continuation = articleWithText(container, 'Shared profile continuation.');
-    expect(continuation.classList.contains('lumen-transcript-turn--continuation')).toBe(true);
+    expect(container.querySelectorAll('article')).toHaveLength(1);
+    expect(continuation).toBe(opening);
+    expect(opening.querySelectorAll('header')).toHaveLength(1);
+    expect(opening.querySelectorAll('[data-transcript-line-key]')).toHaveLength(2);
     expect(container.textContent).toContain('Known person');
   });
 
@@ -583,11 +596,10 @@ describe('LiveTranscriptCaptionCore canonical-owner replay', () => {
       .map((entry) => ({ ...entry, voice_profile_id: null, name: null, match_source: 'unknown' }));
     await act(async () => speakerRequests[0]?.resolve(before));
     await flush();
-    expect(
-      articleWithText(container, 'Shared profile continuation.').classList.contains(
-        'lumen-transcript-turn--continuation'
-      )
-    ).toBe(false);
+    const separateOpening = articleWithText(container, 'Shared profile opening.');
+    const separateContinuation = articleWithText(container, 'Shared profile continuation.');
+    expect(container.querySelectorAll('article')).toHaveLength(2);
+    expect(separateContinuation).not.toBe(separateOpening);
 
     await act(async () => fire('speaker-heal', meetingId));
     await flush(90);
@@ -595,9 +607,12 @@ describe('LiveTranscriptCaptionCore canonical-owner replay', () => {
     await act(async () => speakerRequests[1]?.resolve(canonicalSpeakers(meetingId).slice(0, 2)));
     await flush();
 
-    const rows = Array.from(container.querySelectorAll('article'));
-    expect(rows).toHaveLength(2);
-    expect(rows[1]?.classList.contains('lumen-transcript-turn--continuation')).toBe(true);
+    const paragraph = articleWithText(container, 'Shared profile opening.');
+    expect(container.querySelectorAll('article')).toHaveLength(1);
+    expect(articleWithText(container, 'Shared profile continuation.')).toBe(paragraph);
+    expect(paragraph.querySelectorAll('header')).toHaveLength(1);
+    expect(paragraph.querySelectorAll('.lumen-transcript-speaker-name')).toHaveLength(1);
+    expect(paragraph.querySelectorAll('[data-transcript-line-key]')).toHaveLength(2);
     const correctionButtons = Array.from(
       container.querySelectorAll<HTMLButtonElement>('button[title^="Change speaker"]')
     );
@@ -627,6 +642,7 @@ describe('LiveTranscriptCaptionCore canonical-owner replay', () => {
       await render(meetingId);
       await act(async () => speakerRequests[0]?.resolve(canonicalSpeakers(meetingId).slice(0, 2)));
       await flush();
+      const openingArticle = articleWithText(container, 'Stable opening line.');
 
       const partialStartMs = replay.timingOffsetMs + replay.timingStrideMs * 2;
       const matching = {
@@ -634,6 +650,8 @@ describe('LiveTranscriptCaptionCore canonical-owner replay', () => {
         start_ms: partialStartMs,
         end_ms: replay.partialRevisions.at(-1)?.endMs ?? partialStartMs,
       };
+      const firstPartial = replay.partialRevisions[0];
+      if (!firstPartial) throw new Error(`${vendor} replay requires an initial partial`);
       for (const revision of replay.partialRevisions) {
         await act(async () => {
           fire('transcript-partial', {
@@ -646,20 +664,31 @@ describe('LiveTranscriptCaptionCore canonical-owner replay', () => {
         });
         await flush();
         const currentTail = articleWithText(container, revision.text);
-        expect(container.querySelectorAll('article')).toHaveLength(2);
-        expect(currentTail.classList.contains('lumen-transcript-turn--continuation')).toBe(
-          revision.speakerId === 'cluster-b'
+        const sharesCanonicalOwner = revision.speakerId === 'cluster-b';
+        expect(container.querySelectorAll('article')).toHaveLength(sharesCanonicalOwner ? 1 : 2);
+        expect(currentTail === openingArticle).toBe(sharesCanonicalOwner);
+        expect(currentTail.querySelectorAll('header')).toHaveLength(1);
+        expect(currentTail.querySelectorAll('.lumen-transcript-speaker-name')).toHaveLength(1);
+        expect(currentTail.querySelectorAll('[data-transcript-line-key]')).toHaveLength(
+          sharesCanonicalOwner ? 2 : 1
         );
+        const currentLine = lineWithTurnKey(container, turnKey(2));
+        expect(currentLine.dataset.startMs).toBe(String(matching.start_ms));
+        expect(currentLine.dataset.endMs).toBe(String(firstPartial.endMs));
+        expect(currentLine.textContent).toContain(revision.text);
       }
 
       const partialArticle = articleWithText(container, replay.finalText);
-      expect(partialArticle.classList.contains('lumen-transcript-turn--continuation')).toBe(
-        replay.partialRevisions.at(-1)?.speakerId === 'cluster-b'
-      );
-      const partialControl = partialArticle.querySelector<HTMLButtonElement>(
-        'button[title^="Change speaker"]'
+      const partialSharesCanonicalOwner = replay.partialRevisions.at(-1)?.speakerId === 'cluster-b';
+      expect(partialArticle === openingArticle).toBe(partialSharesCanonicalOwner);
+      const partialLine = lineWithTurnKey(container, turnKey(2));
+      const partialLineId = partialLine.id;
+      const partialControl = partialLine.querySelector<HTMLButtonElement>(
+        '[data-transcript-line-correction]'
       );
       expect(partialControl).not.toBeNull();
+      const partialControlId = partialControl?.id;
+      expect(partialControl?.dataset.transcriptLineCorrection).toBe(turnKey(2));
       partialControl?.click();
 
       await act(async () => {
@@ -668,13 +697,23 @@ describe('LiveTranscriptCaptionCore canonical-owner replay', () => {
       await flush();
 
       const finalArticle = articleWithText(container, replay.finalText);
-      expect(finalArticle.classList.contains('lumen-transcript-turn--continuation')).toBe(true);
-      const finalControl = finalArticle.querySelector<HTMLButtonElement>(
-        'button[title^="Change speaker"]'
+      expect(container.querySelectorAll('article')).toHaveLength(1);
+      expect(finalArticle).toBe(openingArticle);
+      expect(finalArticle.querySelectorAll('header')).toHaveLength(1);
+      expect(finalArticle.querySelectorAll('.lumen-transcript-speaker-name')).toHaveLength(1);
+      expect(finalArticle.querySelectorAll('[data-transcript-line-key]')).toHaveLength(2);
+      const finalLine = lineWithTurnKey(container, turnKey(2));
+      expect(finalLine.id).toBe(partialLineId);
+      expect(finalLine.dataset.startMs).toBe(String(matching.start_ms));
+      expect(finalLine.dataset.endMs).toBe(String(matching.end_ms));
+      expect(finalLine.textContent).toContain(matching.text);
+      const finalControl = finalLine.querySelector<HTMLButtonElement>(
+        '[data-transcript-line-correction]'
       );
       expect(finalControl).not.toBeNull();
+      expect(finalControl?.id).toBe(partialControlId);
+      expect(finalControl?.dataset.transcriptLineCorrection).toBe(turnKey(2));
       finalControl?.click();
-      expect(container.querySelectorAll('article')).toHaveLength(2);
       expect(correctionTargets).toEqual([
         {
           id: turnKey(2),

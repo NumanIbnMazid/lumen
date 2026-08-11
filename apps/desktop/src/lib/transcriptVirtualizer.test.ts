@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import type { TranscriptParagraphViewModel } from './transcriptParagraphs.js';
 import {
+  AdaptiveLineHeightIndex,
   DEFAULT_ESTIMATED_ROW_HEIGHT_PX,
   ROW_HEIGHT_ESTIMATOR_MAX_OBSERVATIONS,
   RowHeightEstimator,
@@ -9,8 +11,43 @@ import {
   computeVirtualWindowFromHeights,
   expandWindowToIncludeIndex,
   expandWindowToIncludeIndexWithHeights,
+  needsAdaptiveLineHeightIndex,
+  paragraphIndexForLineIndex,
+  paragraphLineOffsetForSourceIndex,
   scrollTopToCenterRowIndex,
 } from './transcriptVirtualizer.js';
+
+function oneLineParagraph(index: number): TranscriptParagraphViewModel {
+  const key = `line-${index}`;
+  return {
+    key: `paragraph-${key}`,
+    canonicalOwnerKey: `profile-${index}`,
+    lines: [
+      {
+        key,
+        domId: `transcript-${key}`,
+        sourceIndex: index,
+        sentence: {
+          id: key,
+          turnKey: key,
+          speakerId: `speaker-${index}`,
+          startMs: index * 1_000,
+          endMs: index * 1_000 + 900,
+          text: `Line ${index}`,
+          speakerUpdatedAt: null,
+          speakerUpdateReason: null,
+          isComplete: true,
+        },
+      },
+    ],
+  };
+}
+
+function onlyLine(paragraph: TranscriptParagraphViewModel) {
+  const line = paragraph.lines[0];
+  if (!line) throw new Error('test paragraph requires one line');
+  return line;
+}
 
 function contentOffsetBeforeRow(heights: number[], rowIndex: number): number {
   const g = TRANSCRIPT_INTER_ROW_GAP_PX;
@@ -133,6 +170,168 @@ describe('computeVirtualWindow', () => {
   it('VIRTUALIZATION_THRESHOLD_ROWS is a sensible positive integer', () => {
     expect(Number.isInteger(VIRTUALIZATION_THRESHOLD_ROWS)).toBe(true);
     expect(VIRTUALIZATION_THRESHOLD_ROWS).toBeGreaterThan(0);
+  });
+});
+
+describe('paragraphIndexForLineIndex', () => {
+  it('maps every child line to its indivisible paragraph row', () => {
+    const first = oneLineParagraph(0);
+    const second = {
+      ...oneLineParagraph(1),
+      lines: [onlyLine(oneLineParagraph(1)), onlyLine(oneLineParagraph(2))],
+    };
+    const third = oneLineParagraph(3);
+    const paragraphs = [first, second, third];
+    expect(paragraphIndexForLineIndex(paragraphs, 0)).toBe(0);
+    expect(paragraphIndexForLineIndex(paragraphs, 1)).toBe(1);
+    expect(paragraphIndexForLineIndex(paragraphs, 2)).toBe(1);
+    expect(paragraphIndexForLineIndex(paragraphs, 3)).toBe(2);
+    expect(paragraphIndexForLineIndex(paragraphs, 4)).toBeNull();
+  });
+
+  it('keeps the 10k-final active-line lookup on the logarithmic fast path', () => {
+    const source = Array.from({ length: 10_000 }, (_, index) => oneLineParagraph(index));
+    let paragraphReads = 0;
+    const paragraphs = new Proxy(source, {
+      get(target, property, receiver) {
+        if (typeof property === 'string' && /^\d+$/.test(property)) paragraphReads++;
+        return Reflect.get(target, property, receiver);
+      },
+    });
+    expect(paragraphIndexForLineIndex(paragraphs, 9_999)).toBe(9_999);
+    expect(paragraphReads).toBeLessThanOrEqual(15);
+  });
+
+  it('finds one active child in a 10k-line paragraph with logarithmic reads', () => {
+    const source = Array.from({ length: 10_000 }, (_, index) => onlyLine(oneLineParagraph(index)));
+    let lineReads = 0;
+    const lines = new Proxy(source, {
+      get(target, property, receiver) {
+        if (typeof property === 'string' && /^\d+$/.test(property)) lineReads++;
+        return Reflect.get(target, property, receiver);
+      },
+    });
+    const paragraph = { ...oneLineParagraph(0), lines };
+    expect(paragraphLineOffsetForSourceIndex(paragraph, 9_000)).toBe(9_000);
+    expect(lineReads).toBeLessThanOrEqual(15);
+  });
+});
+
+describe('AdaptiveLineHeightIndex', () => {
+  it('maps variable measured lines to exact offsets and stable spacer geometry', () => {
+    const heights = [24, 48, 72, 96, 36, 60];
+    const index = new AdaptiveLineHeightIndex(heights.length, 32);
+    heights.forEach((height, lineIndex) => index.updateHeight(lineIndex, height));
+
+    expect(index.totalHeightPx).toBe(heights.reduce((sum, height) => sum + height, 0));
+    let offset = 0;
+    heights.forEach((height, lineIndex) => {
+      expect(index.offsetForLine(lineIndex)).toBe(offset);
+      expect(index.lineIndexAtOffset(offset + height / 2)).toBe(lineIndex);
+      offset += height;
+    });
+    expect(index.spacersForWindow(2, 5)).toEqual({
+      topSpacerPx: 24 + 48,
+      bottomSpacerPx: 60,
+    });
+  });
+
+  it('adapts unmeasured wrapped-line geometry and reaches distant windows without drift', () => {
+    const index = new AdaptiveLineHeightIndex(400, 32);
+    for (let lineIndex = 0; lineIndex < 160; lineIndex++) {
+      index.updateHeight(lineIndex, [24, 48, 72, 96][lineIndex % 4] ?? 32);
+    }
+
+    expect(index.estimatedLineHeightPx).toBe(60);
+    expect(index.spacersForWindow(0, 160)).toEqual({
+      topSpacerPx: 0,
+      bottomSpacerPx: 240 * 60,
+    });
+    expect(index.lineIndexAtOffset(260 * 60)).toBe(260);
+    expect(index.spacersForWindow(180, 340)).toEqual({
+      topSpacerPx: 180 * 60,
+      bottomSpacerPx: 60 * 60,
+    });
+    expect(index.lineIndexAtOffset(index.totalHeightPx - 1)).toBe(399);
+  });
+
+  it('keeps measured storage sparse and skips geometry below the child-window threshold', () => {
+    expect(needsAdaptiveLineHeightIndex(160, 160)).toBe(false);
+    expect(needsAdaptiveLineHeightIndex(161, 160)).toBe(true);
+    const index = new AdaptiveLineHeightIndex(10_000, 32, 160);
+    expect(index.measuredCount).toBe(0);
+    expect(index.measurementCapacity).toBe(160);
+    for (let lineIndex = 0; lineIndex < 500; lineIndex++) {
+      index.updateHeight(lineIndex, 24 + (lineIndex % 5) * 12, `line-${lineIndex}:v1`);
+    }
+    expect(index.measuredCount).toBe(160);
+    expect(index.measuredCount).toBeLessThan(index.length / 50);
+    expect(index.hasMeasurement(499)).toBe(true);
+    expect(index.hasMeasurement(0)).toBe(false);
+  });
+
+  it('retains compatible 10k measurements through reprojection, growth and safe shrink', () => {
+    const token = (lineIndex: number) => `line-${lineIndex}:v1`;
+    const index = new AdaptiveLineHeightIndex(10_000, 32, 160);
+    for (let lineIndex = 100; lineIndex < 260; lineIndex++) {
+      index.updateHeight(lineIndex, 30 + (lineIndex % 7) * 9, token(lineIndex));
+    }
+    const exactPrefixBefore = index.offsetForLine(260);
+    for (let append = 1; append <= 20; append++) {
+      index.reconcile(10_000 + append, token);
+      expect(index.measuredCount).toBe(160);
+      expect(index.offsetForLine(260)).toBe(exactPrefixBefore);
+    }
+
+    index.reconcile(index.length, (lineIndex) =>
+      lineIndex === 150 ? 'line-150:v2' : token(lineIndex)
+    );
+    expect(index.hasMeasurement(149)).toBe(true);
+    expect(index.hasMeasurement(150)).toBe(false);
+    expect(index.hasMeasurement(151)).toBe(true);
+    expect(index.measuredCount).toBe(159);
+    index.updateHeight(150, 111, 'line-150:v2');
+    expect(index.measuredCount).toBe(160);
+
+    index.reconcile(155, (lineIndex) => (lineIndex === 150 ? 'line-150:v2' : token(lineIndex)));
+    expect(index.length).toBe(155);
+    expect(index.hasMeasurement(154)).toBe(true);
+    expect(index.hasMeasurement(155)).toBe(false);
+    expect(index.lineIndexAtOffset(index.totalHeightPx - 1)).toBe(154);
+  });
+
+  it('batch-protects symmetric one-line window shifts at full measurement capacity', () => {
+    const token = (lineIndex: number) => `line-${lineIndex}:v1`;
+    const measureShift = (firstIndex: number) => {
+      const index = new AdaptiveLineHeightIndex(400, 60, 160);
+      for (let lineIndex = 100; lineIndex < 260; lineIndex++) {
+        index.updateHeight(lineIndex, 60, token(lineIndex));
+      }
+      const targetWindow = Array.from({ length: 160 }, (_, offset) => ({
+        lineIndex: firstIndex + offset,
+        token: token(firstIndex + offset),
+      }));
+      index.prepareMeasurementWindow(targetWindow);
+      let reads = 0;
+      for (const measurement of targetWindow) {
+        if (index.hasMeasurement(measurement.lineIndex, measurement.token)) continue;
+        reads++;
+        index.updateHeight(measurement.lineIndex, 60, measurement.token);
+      }
+      return { index, reads };
+    };
+
+    const downward = measureShift(101);
+    expect(downward.reads).toBe(1);
+    expect(downward.index.measuredCount).toBe(160);
+    expect(downward.index.hasMeasurement(100)).toBe(false);
+    expect(downward.index.hasMeasurement(260)).toBe(true);
+
+    const upward = measureShift(99);
+    expect(upward.reads).toBe(1);
+    expect(upward.index.measuredCount).toBe(160);
+    expect(upward.index.hasMeasurement(99)).toBe(true);
+    expect(upward.index.hasMeasurement(259)).toBe(false);
   });
 });
 
