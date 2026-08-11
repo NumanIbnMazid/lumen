@@ -1918,6 +1918,101 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cross_vendor_acceptance_elevenlabs_raw_pair_splits_aba_without_partial_guess() {
+        let app = tauri::test::mock_app();
+        let emitted = Arc::new(TestMutex::new(Vec::<Value>::new()));
+        for event_name in ["transcript-partial", "transcript-segment"] {
+            let sink = Arc::clone(&emitted);
+            app.handle().listen(event_name, move |event| {
+                if let Ok(payload) = serde_json::from_str::<Value>(event.payload()) {
+                    sink.lock().unwrap().push(payload);
+                }
+            });
+        }
+        let rate = 16_000_u32;
+        let buffer = Arc::new(LiveTranscriptBuffer::new("cross-vendor-elevenlabs".into()));
+        buffer.set_local_first(true);
+        let tap = Arc::new(crate::speaker_engine::turn_audio::TurnAudioTap::new(
+            rate, 30,
+        ));
+        buffer.attach_turn_tap(Arc::clone(&tap));
+        let epoch = buffer.begin_vendor_epoch("elevenlabs");
+        tap.push(&super::super::socket_test_support::adverse_pcm(8, rate));
+        buffer.record_local_speaker_segment(0, 3_000, "owner-a".into());
+        buffer.record_local_speaker_segment(3_000, 4_200, "owner-b".into());
+        buffer.record_local_speaker_segment(4_200, 7_200, "owner-a".into());
+
+        let script = vec![
+            json!({"message_type": "partial_transcript", "text": "opening words brief reply"}),
+            json!({"message_type": "partial_transcript", "text": "opening words brief reply"}),
+            json!({
+                "message_type": "committed_transcript",
+                "text": "opening words brief reply opening returns",
+                "language_code": "en"
+            }),
+            json!({
+                "message_type": "committed_transcript_with_timestamps",
+                "text": "opening words brief reply opening returns",
+                "language_code": "en",
+                "words": [
+                    {"text": "opening ", "type": "word", "start": 0.0, "end": 1.5},
+                    {"text": "words", "type": "word", "start": 1.5, "end": 3.0},
+                    {"text": "brief ", "type": "word", "start": 3.0, "end": 3.5},
+                    {"text": "reply", "type": "word", "start": 3.5, "end": 4.2},
+                    {"text": "opening ", "type": "word", "start": 4.2, "end": 5.7},
+                    {"text": "returns", "type": "word", "start": 5.7, "end": 7.2}
+                ]
+            }),
+        ];
+        let (websocket, vendor) =
+            super::super::socket_test_support::scripted_provider_websocket(script).await;
+        let (_ws_tx, ws_rx) = websocket.split();
+        let (commit_tx, commit_rx) = tokio::sync::watch::channel(false);
+        commit_tx.send(true).expect("arm ElevenLabs terminal drain");
+        receive_loop(
+            ws_rx,
+            app.handle().clone(),
+            "cross-vendor-elevenlabs".to_string(),
+            Some(Arc::clone(&buffer)),
+            Some(epoch),
+            commit_rx,
+        )
+        .await
+        .expect("ElevenLabs raw replay");
+        let _ = vendor.await;
+        assert!(super::super::live_common::drain_ordered_events(
+            &buffer,
+            Duration::from_secs(2)
+        ));
+        super::super::socket_test_support::assert_cross_vendor_aba_rows(
+            &buffer.snapshot_segments(),
+            &["opening words", "brief reply", "opening returns"],
+            ["owner-a", "owner-b", "owner-a"],
+        );
+        let emitted = emitted.lock().unwrap();
+        let partial = emitted
+            .iter()
+            .find(|payload| payload.get("id").is_none())
+            .expect("stable repeated partial");
+        assert!(
+            partial["speaker_id"].is_null(),
+            "ambiguous partial guessed an owner: {partial}"
+        );
+        assert!(
+            partial["turn_key"].is_null(),
+            "ambiguous partial guessed membership: {partial}"
+        );
+        assert_eq!(
+            emitted
+                .iter()
+                .filter(|payload| payload.get("id").is_some())
+                .count(),
+            3,
+            "the bare/timestamped pair must commit once"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pending_bare_final_is_drained_on_close_and_provider_error() {
         for provider_error in [false, true] {
             let meeting_id = if provider_error {

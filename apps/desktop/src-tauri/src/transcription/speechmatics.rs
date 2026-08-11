@@ -5004,6 +5004,131 @@ mod tests {
         assert_ne!(outgoing.turn_key, incoming.turn_key);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cross_vendor_acceptance_speechmatics_raw_handoff_is_pure_keyed_and_terminal() {
+        let app = tauri::test::mock_app();
+        let emitted = Arc::new(TestMutex::new(Vec::<Value>::new()));
+        for event_name in ["transcript-partial", "transcript-segment"] {
+            let sink = Arc::clone(&emitted);
+            app.handle().listen(event_name, move |event| {
+                if let Ok(payload) = serde_json::from_str::<Value>(event.payload()) {
+                    sink.lock().unwrap().push(payload);
+                }
+            });
+        }
+        let db = Arc::new(DbHandle::open_in_memory().expect("in-memory acceptance db"));
+        let buffer = Arc::new(LiveTranscriptBuffer::new(
+            "cross-vendor-speechmatics".into(),
+        ));
+        buffer.set_local_first(true);
+        buffer.record_local_speaker_segment(0, 3_000, "owner-a".into());
+        buffer.record_local_speaker_segment(3_000, 4_200, "owner-b".into());
+        buffer.record_local_speaker_segment(4_200, 7_200, "owner-a".into());
+        let epoch = buffer.begin_vendor_epoch("speechmatics");
+
+        let word = |content: &str, speaker: &str, start: f64, end: f64| {
+            json!({
+                "type": "word",
+                "start_time": start,
+                "end_time": end,
+                "alternatives": [{
+                    "content": content,
+                    "speaker": speaker,
+                    "language": "en",
+                    "confidence": 0.9
+                }]
+            })
+        };
+        let script = vec![
+            json!({
+                "message": "AddPartialTranscript",
+                "metadata": {"start_time": 3.0, "end_time": 4.2, "transcript": "brief reply"},
+                "results": [
+                    word("brief", "S8", 3.0, 3.5),
+                    word("reply", "S8", 3.5, 4.2)
+                ]
+            }),
+            json!({
+                "message": "AddTranscript",
+                "metadata": {"start_time": 0.0, "end_time": 4.2, "transcript": "opening words brief reply"},
+                "results": [
+                    word("opening", "S7", 0.0, 1.5),
+                    word("words", "S7", 1.5, 3.0),
+                    word("brief", "S8", 3.0, 3.5),
+                    word("reply", "S8", 3.5, 4.2)
+                ]
+            }),
+            json!({
+                "message": "SpeakersResult",
+                "speakers": [
+                    {"label": "S8", "speaker_identifiers": ["synthetic-print"]},
+                    {"label": "../../hostile-raw-owner", "speaker_identifiers": ["hostile-print"]}
+                ]
+            }),
+            json!({
+                "message": "AddTranscript",
+                "metadata": {"start_time": 4.2, "end_time": 7.2, "transcript": "opening returns"},
+                "results": [
+                    word("opening", "S7", 4.2, 5.7),
+                    word("returns", "S7", 5.7, 7.2)
+                ]
+            }),
+            json!({"message": "EndOfTranscript"}),
+        ];
+        let (websocket, vendor) =
+            super::super::socket_test_support::scripted_provider_websocket(script).await;
+        let (_ws_tx, ws_rx) = websocket.split();
+        let (_stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let outcome = recv_messages_loop(
+            ws_rx,
+            "cross-vendor-speechmatics".to_string(),
+            db,
+            app.handle().clone(),
+            Some(Arc::clone(&buffer)),
+            Some(epoch),
+            &mut stop_rx,
+        )
+        .await
+        .expect("Speechmatics raw replay");
+        let _ = vendor.await;
+
+        assert!(matches!(outcome, StreamExit::Stopped));
+        assert!(super::super::live_common::drain_ordered_events(
+            &buffer,
+            Duration::from_secs(2)
+        ));
+        super::super::socket_test_support::assert_cross_vendor_aba_rows(
+            &buffer.snapshot_segments(),
+            &["opening words", "brief reply", "opening returns"],
+            ["owner-a", "owner-b", "owner-a"],
+        );
+        let emitted_guard = emitted.lock().unwrap();
+        let partial = emitted_guard
+            .iter()
+            .find(|payload| payload.get("id").is_none())
+            .expect("incoming Speechmatics partial");
+        assert_eq!(
+            partial["turn_key"].as_str(),
+            buffer.snapshot_segments()[1].turn_key.as_deref(),
+            "the incoming partial and matching final changed rows"
+        );
+        assert_eq!(
+            buffer.stream_evidence_snapshot().completion_state,
+            "complete"
+        );
+        let serialized = serde_json::to_string(&*emitted_guard).unwrap();
+        super::super::socket_test_support::assert_no_raw_provider_label(
+            &serialized,
+            &[
+                "S7",
+                "S8",
+                "synthetic-print",
+                "../../hostile-raw-owner",
+                "hostile-print",
+            ],
+        );
+    }
+
     #[test]
     fn final_confidence_is_meaned_per_emitted_speaker_span() {
         let payload = serde_json::json!({

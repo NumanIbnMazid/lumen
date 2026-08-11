@@ -1558,6 +1558,20 @@ impl LiveTurnLedger {
         }
     }
 
+    fn close_before(&mut self, epoch_sequence: u64, cut_ms: i64) {
+        let closes_active = self
+            .active(epoch_sequence)
+            .is_some_and(|turn| turn.start_ms < cut_ms);
+        if closes_active {
+            self.close_active(epoch_sequence);
+        }
+        for membership in self.memberships.iter_mut().filter(|membership| {
+            membership.epoch_sequence == epoch_sequence && membership.start_ms < cut_ms
+        }) {
+            membership.closed = true;
+        }
+    }
+
     fn active(&self, epoch_sequence: u64) -> Option<&TurnMembership> {
         let key = self.active_by_epoch.get(&epoch_sequence)?;
         self.memberships.iter().rev().find(|turn| {
@@ -1655,7 +1669,13 @@ impl LiveTurnLedger {
             };
             let acoustic_compatible = match (local_owner, active.local_owner.as_deref()) {
                 (Some(incoming), Some(current)) => incoming == current,
-                _ => true,
+                (None, None) => true,
+                // A provider-scoped turn can bridge a momentary local
+                // acoustic gap without changing membership. A local-only
+                // stream (ElevenLabs) has no such boundary authority: losing
+                // or gaining an owner is an honestly unknown interruption and
+                // must close the active key rather than folding A/unknown/A.
+                _ => provider_turn.is_some() && active.provider_turn.is_some(),
             };
             provider_compatible && acoustic_compatible
         });
@@ -3560,6 +3580,22 @@ impl LiveTranscriptBuffer {
         {
             membership.closed = true;
         }
+    }
+
+    /// Close turns that begin before a truthful provider boundary without
+    /// invalidating a future partial already reserved at or after the cut.
+    /// Callers must fall back to `close_epoch_turns` when the raw boundary
+    /// does not provide a valid timestamp.
+    pub fn close_epoch_turns_before(&self, epoch: &VendorEpoch, cut_ms: i64, reason: &str) {
+        if cut_ms < 0 {
+            self.close_epoch_turns(epoch, reason);
+            return;
+        }
+        let mut ledger = self
+            .turn_ledger
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        ledger.close_before(epoch.sequence, cut_ms);
     }
 
     pub fn turn_assignment_reason_for_key(&self, turn_key: &str) -> Option<&'static str> {
@@ -6246,6 +6282,156 @@ mod tests {
         );
 
         assert_ne!(first.turn_key, second.turn_key);
+    }
+
+    #[test]
+    fn cross_vendor_acceptance_unknown_breaks_local_only_membership_and_late_heal_is_owner_only() {
+        fn assert_equal_cut_keeps_partial(start_ms: i64, end_ms: i64, cut_ms: i64) {
+            let buffer = LiveTranscriptBuffer::new(format!(
+                "cross-vendor-equal-cut-{start_ms}-{end_ms}-{cut_ms}"
+            ));
+            let epoch = buffer.begin_vendor_epoch("soniox");
+            let partial = buffer.observe_partial_turn(
+                &epoch,
+                start_ms,
+                end_ms,
+                Some("8"),
+                LocalRangeEvidence::None,
+            );
+            buffer.close_epoch_turns_before(&epoch, cut_ms, "speaker_change");
+            let final_row = commit_with_turn(
+                &buffer,
+                &epoch,
+                start_ms,
+                start_ms.saturating_add(300),
+                "future reply",
+                Some("8"),
+                LocalRangeEvidence::None,
+            );
+            assert_eq!(
+                final_row.turn_key, partial.turn_key,
+                "a future partial at the exact cut changed membership: \
+                 partial=[{start_ms},{end_ms}) cut={cut_ms}"
+            );
+        }
+
+        assert_equal_cut_keeps_partial(4_200, 4_200, 4_200);
+        assert_equal_cut_keeps_partial(4_200, 4_500, 4_200);
+        assert_equal_cut_keeps_partial(0, 0, 0);
+
+        let invalid_buffer = LiveTranscriptBuffer::new("cross-vendor-invalid-cut".into());
+        let invalid_epoch = invalid_buffer.begin_vendor_epoch("soniox");
+        let invalid_partial = invalid_buffer.observe_partial_turn(
+            &invalid_epoch,
+            100,
+            100,
+            Some("8"),
+            LocalRangeEvidence::None,
+        );
+        invalid_buffer.close_epoch_turns_before(&invalid_epoch, -1, "invalid_speaker_change");
+        let after_invalid_cut = commit_with_turn(
+            &invalid_buffer,
+            &invalid_epoch,
+            100,
+            400,
+            "fallback reply",
+            Some("8"),
+            LocalRangeEvidence::None,
+        );
+        assert_ne!(
+            after_invalid_cut.turn_key, invalid_partial.turn_key,
+            "a negative cut was silently clamped into a precise close instead of failing coarse"
+        );
+
+        let buffer = LiveTranscriptBuffer::new("cross-vendor-unknown-boundary".into());
+        buffer.set_local_first(true);
+        buffer.record_local_speaker_segment(0, 1_000, "owner-a".into());
+        buffer.record_local_speaker_segment(2_000, 3_000, "owner-a".into());
+        let epoch = buffer.begin_vendor_epoch("elevenlabs");
+        assert!(buffer
+            .provider_turn_evidence_token(&epoch, Some("../../hostile-raw-owner\ncredential"))
+            .is_none());
+        let first = commit_with_turn(
+            &buffer,
+            &epoch,
+            0,
+            1_000,
+            "before unknown",
+            None,
+            LocalRangeEvidence::Unique("owner-a".into()),
+        );
+        let unknown = commit_with_turn(
+            &buffer,
+            &epoch,
+            1_000,
+            2_000,
+            "honestly unknown",
+            None,
+            LocalRangeEvidence::None,
+        );
+        let returning = commit_with_turn(
+            &buffer,
+            &epoch,
+            2_000,
+            3_000,
+            "after unknown",
+            None,
+            LocalRangeEvidence::Unique("owner-a".into()),
+        );
+
+        assert_ne!(
+            first.turn_key, unknown.turn_key,
+            "unknown speech inherited A's membership"
+        );
+        assert_ne!(
+            unknown.turn_key, returning.turn_key,
+            "returning A inherited unknown membership"
+        );
+        assert_ne!(
+            first.turn_key, returning.turn_key,
+            "an unknown interruption must split A/A"
+        );
+        let rows_before_heal = buffer.snapshot_segments();
+        assert_eq!(
+            rows_before_heal
+                .iter()
+                .map(|row| row.speaker_id.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("owner-a"), None, Some("owner-a")]
+        );
+        let immutable = rows_before_heal
+            .iter()
+            .map(|row| {
+                (
+                    row.id.clone(),
+                    row.start_ms,
+                    row.end_ms,
+                    row.text.clone(),
+                    row.turn_key.clone(),
+                    row.created_at,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert!(buffer.assign_segment_speaker(&unknown.id, "owner-b", "late_repair"));
+        let rows_after_heal = buffer.snapshot_segments();
+        assert_eq!(
+            rows_after_heal
+                .iter()
+                .map(|row| {
+                    (
+                        row.id.clone(),
+                        row.start_ms,
+                        row.end_ms,
+                        row.text.clone(),
+                        row.turn_key.clone(),
+                        row.created_at,
+                    )
+                })
+                .collect::<Vec<_>>(),
+            immutable,
+            "late attribution changed immutable turn content or membership"
+        );
+        assert_eq!(rows_after_heal[1].speaker_id.as_deref(), Some("owner-b"));
     }
 
     #[test]

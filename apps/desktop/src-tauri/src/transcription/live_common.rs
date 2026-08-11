@@ -575,6 +575,7 @@ struct SessionQueue {
     outstanding_jobs: usize,
     outstanding_bytes: usize,
     failed_closed: bool,
+    terminal_sealed: bool,
     shutdown: bool,
 }
 
@@ -1230,7 +1231,7 @@ impl SessionEmitter {
             .queue
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if state.failed_closed || state.shutdown {
+        if state.failed_closed || state.terminal_sealed || state.shutdown {
             return false;
         }
         // Search only the partial suffix. A final/speaker/heal boundary is a
@@ -1290,7 +1291,11 @@ impl SessionEmitter {
             .queue
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        while !state.failed_closed && !state.shutdown && !Self::has_capacity(&state, bytes) {
+        while !state.failed_closed
+            && !state.terminal_sealed
+            && !state.shutdown
+            && !Self::has_capacity(&state, bytes)
+        {
             let now = Instant::now();
             if now >= deadline {
                 state.failed_closed = true;
@@ -1310,7 +1315,7 @@ impl SessionEmitter {
                 return false;
             }
         }
-        if state.failed_closed || state.shutdown {
+        if state.failed_closed || state.terminal_sealed || state.shutdown {
             return false;
         }
         state.jobs.push_back(EmitJob {
@@ -1322,6 +1327,98 @@ impl SessionEmitter {
         state.outstanding_bytes += bytes;
         self.shared.work_ready.notify_one();
         true
+    }
+
+    /// Enqueue the unique terminal marker and atomically close admission.
+    /// Waiting until after a normal drain leaves a race where another producer
+    /// can append a final behind the barrier that the reader already treated
+    /// as terminal.
+    fn submit_terminal_lossless(&self, job: EmitJobFn, bytes: usize, timeout: Duration) -> bool {
+        if !self.worker_started || bytes > LIVE_EVENT_PAYLOAD_CAP {
+            self.fail_closed();
+            return false;
+        }
+        let deadline = Instant::now() + timeout;
+        let mut state = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        while !state.failed_closed
+            && !state.terminal_sealed
+            && !state.shutdown
+            && !Self::has_capacity(&state, bytes)
+        {
+            let now = Instant::now();
+            if now >= deadline {
+                state.failed_closed = true;
+                self.shared.capacity_ready.notify_all();
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (next, timed) = self
+                .shared
+                .capacity_ready
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|error| error.into_inner());
+            state = next;
+            if timed.timed_out() && !Self::has_capacity(&state, bytes) {
+                state.failed_closed = true;
+                self.shared.capacity_ready.notify_all();
+                return false;
+            }
+        }
+        if state.failed_closed || state.terminal_sealed || state.shutdown {
+            return false;
+        }
+        state.jobs.push_back(EmitJob {
+            lane: EmitLane::Lossless,
+            bytes,
+            run: job,
+        });
+        state.outstanding_jobs += 1;
+        state.outstanding_bytes += bytes;
+        state.terminal_sealed = true;
+        self.shared.work_ready.notify_one();
+        true
+    }
+
+    fn wait_until_empty(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        while state.outstanding_jobs > 0 && !state.failed_closed {
+            let now = Instant::now();
+            if now >= deadline {
+                state.failed_closed = true;
+                self.shared.capacity_ready.notify_all();
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (next, timed) = self
+                .shared
+                .capacity_ready
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|error| error.into_inner());
+            state = next;
+            if timed.timed_out() && state.outstanding_jobs > 0 {
+                state.failed_closed = true;
+                self.shared.capacity_ready.notify_all();
+                return false;
+            }
+        }
+        state.terminal_sealed && !state.failed_closed && state.outstanding_jobs == 0
+    }
+
+    fn terminal_sealed(&self) -> bool {
+        self.shared
+            .queue
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .terminal_sealed
     }
 
     fn fail_closed(&self) {
@@ -1449,7 +1546,11 @@ pub fn emit_session_partial<R: tauri::Runtime, S: Serialize + Send + 'static>(
         bytes,
     );
     if !accepted {
-        live_buffer.mark_stream_incomplete("ordered_partial_saturated");
+        live_buffer.mark_stream_incomplete(if live_buffer.ordered_emitter().terminal_sealed() {
+            "ordered_event_after_barrier"
+        } else {
+            "ordered_partial_saturated"
+        });
     }
     accepted
 }
@@ -1489,7 +1590,11 @@ pub fn emit_session_lossless<R: tauri::Runtime, S: Serialize + Send + 'static>(
         LIVE_EVENT_SATURATION_WAIT,
     );
     if !accepted {
-        live_buffer.mark_stream_incomplete("ordered_event_saturated");
+        live_buffer.mark_stream_incomplete(if live_buffer.ordered_emitter().terminal_sealed() {
+            "ordered_event_after_barrier"
+        } else {
+            "ordered_event_saturated"
+        });
     }
     accepted
 }
@@ -1521,10 +1626,23 @@ pub fn emit_ordered_barrier<R: tauri::Runtime, S: Serialize + Send + 'static>(
     payload: S,
     timeout: Duration,
 ) -> bool {
-    if !emit_session_lossless(app, live_buffer, event, payload) {
+    let Some((value, bytes)) = bounded_event_value(event, &payload) else {
+        live_buffer.mark_stream_incomplete("ordered_barrier_payload_rejected");
+        live_buffer.ordered_emitter().fail_closed();
+        return false;
+    };
+    let app = app.clone();
+    if !live_buffer.ordered_emitter().submit_terminal_lossless(
+        Box::new(move || {
+            let _ = app.emit(event, value);
+        }),
+        bytes,
+        timeout.min(LIVE_EVENT_SATURATION_WAIT),
+    ) {
+        live_buffer.mark_stream_incomplete("ordered_barrier_failed");
         return false;
     }
-    let drained = live_buffer.ordered_emitter().drain(timeout);
+    let drained = live_buffer.ordered_emitter().wait_until_empty(timeout);
     if !drained {
         live_buffer.mark_stream_incomplete("ordered_barrier_failed");
     }
@@ -1864,6 +1982,68 @@ mod tests {
             Duration::from_secs(2),
         ));
 
+        assert_eq!(
+            *delivered.lock().unwrap(),
+            vec!["\"final\"".to_string(), "\"barrier\"".to_string()]
+        );
+    }
+
+    #[test]
+    fn cross_vendor_acceptance_ordered_barrier_seals_the_session_against_late_events() {
+        use std::sync::Mutex;
+        use tauri::Listener;
+
+        let app = tauri::test::mock_app();
+        let buffer = LiveTranscriptBuffer::new("cross-vendor-terminal".to_string());
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&delivered);
+        app.handle().listen("cross-vendor-terminal", move |event| {
+            sink.lock().unwrap().push(event.payload().to_string());
+        });
+
+        assert!(emit_ordered_lossless(
+            app.handle(),
+            Some(&buffer),
+            "cross-vendor-terminal",
+            "final",
+        ));
+        assert!(emit_ordered_barrier(
+            app.handle(),
+            &buffer,
+            "cross-vendor-terminal",
+            "barrier",
+            Duration::from_secs(2),
+        ));
+        assert!(
+            !emit_ordered_lossless(
+                app.handle(),
+                Some(&buffer),
+                "cross-vendor-terminal",
+                "late-final",
+            ),
+            "an event was accepted after the unique terminal barrier"
+        );
+        assert!(
+            !emit_ordered_partial(
+                app.handle(),
+                Some(&buffer),
+                "cross-vendor-terminal",
+                Some("turn-0123456789abcdef0123456789abcdef"),
+                "late-partial",
+            ),
+            "a partial was accepted after the unique terminal barrier"
+        );
+        assert!(
+            !emit_ordered_barrier(
+                app.handle(),
+                &buffer,
+                "cross-vendor-terminal",
+                "second-barrier",
+                Duration::from_millis(25),
+            ),
+            "the session accepted a second terminal barrier"
+        );
+        std::thread::sleep(Duration::from_millis(25));
         assert_eq!(
             *delivered.lock().unwrap(),
             vec!["\"final\"".to_string(), "\"barrier\"".to_string()]
