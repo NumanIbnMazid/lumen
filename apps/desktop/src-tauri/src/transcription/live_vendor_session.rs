@@ -1413,6 +1413,129 @@ fn meeting_evidence_capabilities_require_the_lane_they_claim() {
 }
 
 #[test]
+fn meeting_evidence_terminal_capture_maps_stop_tail_finals_before_the_barrier() {
+    use std::cell::RefCell;
+
+    let state = RefCell::new(MeetingEvidenceState::default());
+    let order = RefCell::new(Vec::new());
+    let terminal_rows = (0..62)
+        .map(|index| {
+            serde_json::json!({
+                "id": format!("row-{index:04}"),
+                "start_ms": index * 100,
+                "end_ms": index * 100 + 80,
+                "speaker_id": "speaker-a",
+                "turn_key": format!("turn-{index:032x}"),
+                "owner_id": "speaker-a",
+                "owner_provenance": "local_strict_coverage"
+            })
+        })
+        .collect::<Vec<_>>();
+    for index in 0..59 {
+        state.borrow_mut().record_wire_event(
+            "final",
+            &serde_json::json!({
+                "id": format!("row-{index:04}"),
+                "text": format!("word {index}"),
+                "turn_key": format!("turn-{index:032x}")
+            }),
+            index as u64,
+        );
+    }
+    state.borrow_mut().record_frame(100);
+    let mut row_frames = vec![terminal_rows[..59].to_vec()];
+    let terminal_roster = vec![serde_json::json!({
+        "id": "speaker-a",
+        "match_source": "local"
+    })];
+    let mut speaker_frames = vec![terminal_roster.clone()];
+
+    let settled = finalize_meeting_capture(
+        "soniox",
+        || {
+            order.borrow_mut().push("stop_and_join");
+            for index in 59..62 {
+                state.borrow_mut().record_wire_event(
+                    "final",
+                    &serde_json::json!({
+                        "id": format!("row-{index:04}"),
+                        "text": format!("word {index}"),
+                        "turn_key": format!("turn-{index:032x}")
+                    }),
+                    200 + index as u64,
+                );
+            }
+        },
+        || {
+            order.borrow_mut().push("settle_acoustic");
+            true
+        },
+        || {
+            order.borrow_mut().push("terminal_snapshot");
+            (terminal_rows.clone(), terminal_roster.clone())
+        },
+        |terminal_rows, terminal_speakers| {
+            order.borrow_mut().push("append_terminal_frame");
+            row_frames.push(terminal_rows);
+            speaker_frames.push(terminal_speakers);
+        },
+        || {
+            order.borrow_mut().push("record_frame");
+            state.borrow_mut().record_frame(300);
+        },
+        || {
+            order.borrow_mut().push("mark_stream_joined");
+            state.borrow_mut().stream_joined = true;
+        },
+        || {
+            order.borrow_mut().push("ordered_barrier");
+            state.borrow_mut().record_wire_event(
+                "barrier",
+                &serde_json::json!({ "sentinel": EVIDENCE_BARRIER_SENTINEL }),
+                400,
+            );
+            true
+        },
+    );
+
+    assert!(settled);
+    assert_eq!(
+        *order.borrow(),
+        [
+            "stop_and_join",
+            "settle_acoustic",
+            "terminal_snapshot",
+            "append_terminal_frame",
+            "record_frame",
+            "mark_stream_joined",
+            "ordered_barrier",
+        ]
+    );
+    assert_eq!(row_frames.len(), 2);
+    assert_eq!(speaker_frames.len(), 2);
+    assert_eq!(row_frames.last().map(Vec::len), Some(62));
+    assert_eq!(speaker_frames.last(), Some(&terminal_roster));
+
+    let ledger = test_ledger(&state.borrow(), &row_frames, &speaker_frames);
+    assert_eq!(ledger.counts.finals, 62);
+    assert_eq!(ledger.row_memberships.len(), 62);
+    assert!(ledger.capabilities.stable_turn_membership.measurable);
+    let terminal_frame_sequence = ledger
+        .events
+        .iter()
+        .find(|event| event.kind == "frame" && event.frame_index == Some(1))
+        .map(|event| event.sequence)
+        .expect("terminal frame reference");
+    assert!(
+        ledger
+            .event_delivery_barrier
+            .sequence
+            .is_some_and(|sequence| sequence > terminal_frame_sequence),
+        "the unique ordered barrier must follow the terminal row/roster frame"
+    );
+}
+
+#[test]
 fn meeting_evidence_unrelated_partial_and_final_events_do_not_measure_a_handoff() {
     let mut state = MeetingEvidenceState::default();
     state.record_wire_event(
@@ -3159,13 +3282,14 @@ fn write_meeting_capture(
     vendor: &str,
     frames: &[Vec<crate::db::TranscriptSegmentRow>],
     speaker_frames: &[Vec<crate::db::SpeakerRow>],
-    live_buffer: &Arc<LiveTranscriptBuffer>,
     evidence: &MeetingEvidenceRecorder,
     fixture: &MeetingFixtureAttestation,
 ) {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let dir = root.join(".qa-fixtures/live-sequence");
-    let speakers = live_buffer.snapshot_speakers_for_ui();
+    let speakers = speaker_frames
+        .last()
+        .expect("terminal meeting speaker roster frame");
     let rows_bytes = serde_json::to_vec(frames).expect("serialize meeting row frames");
     let speaker_frame_bytes =
         serde_json::to_vec(speaker_frames).expect("serialize meeting speaker frames");
@@ -3226,6 +3350,36 @@ fn write_meeting_capture(
     }
 }
 
+/// Close a paid meeting capture at one ordered, evidence-complete boundary.
+///
+/// Stop-tail finals are joined before the acoustic queue settles. The terminal
+/// row and roster snapshots are then appended as one logical frame and recorded
+/// in the ledger before the stream-joined mark allows the unique barrier. A
+/// caller may publish only after this helper returns.
+#[allow(clippy::too_many_arguments)]
+fn finalize_meeting_capture<TRow, TSpeaker>(
+    vendor: &str,
+    stop_and_join: impl FnOnce(),
+    settle_acoustic: impl FnOnce() -> bool,
+    terminal_snapshot: impl FnOnce() -> (Vec<TRow>, Vec<TSpeaker>),
+    append_terminal_frame: impl FnOnce(Vec<TRow>, Vec<TSpeaker>),
+    record_frame: impl FnOnce(),
+    mark_stream_joined: impl FnOnce(),
+    emit_ordered_barrier: impl FnOnce() -> bool,
+) -> bool {
+    stop_and_join();
+    let acoustic_settled = settle_acoustic();
+    let (terminal_rows, terminal_speakers) = terminal_snapshot();
+    append_terminal_frame(terminal_rows, terminal_speakers);
+    record_frame();
+    mark_stream_joined();
+    assert!(
+        emit_ordered_barrier(),
+        "{vendor} ordered transcript-event barrier timed out after terminal capture"
+    );
+    acoustic_settled
+}
+
 /// The meeting-capture body shared by all three vendors.
 fn meeting_capture_after_start<R: tauri::Runtime>(
     vendor: &str,
@@ -3267,30 +3421,56 @@ fn meeting_capture_after_start<R: tauri::Runtime>(
             .unwrap_or_else(|error| error.into_inner())
             .push(speaker_frame);
     });
-    handle.stop_and_join();
-    evidence.mark_stream_joined();
-    assert!(
-        super::live_common::emit_ordered_barrier(
-            app,
-            live_buffer,
-            EVIDENCE_BARRIER_EVENT,
-            serde_json::json!({
-                "meeting_id": format!("live-{vendor}-meeting"),
-                "sentinel": EVIDENCE_BARRIER_SENTINEL,
-            }),
-            Duration::from_secs(5),
-        ),
-        "{vendor} ordered transcript-event barrier timed out after stream join"
+    let mut session_elapsed = None;
+    let acoustic_settled = finalize_meeting_capture(
+        vendor,
+        || {
+            handle.stop_and_join();
+            session_elapsed = Some(started.elapsed());
+        },
+        || settle_acoustic(live_buffer),
+        || {
+            (
+                live_buffer.snapshot_segments(),
+                live_buffer.snapshot_speakers_for_ui(),
+            )
+        },
+        |terminal_rows, terminal_speakers| {
+            frames
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(terminal_rows);
+            speaker_frames
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(terminal_speakers);
+        },
+        || evidence.record_frame(),
+        || evidence.mark_stream_joined(),
+        || {
+            super::live_common::emit_ordered_barrier(
+                app,
+                live_buffer,
+                EVIDENCE_BARRIER_EVENT,
+                serde_json::json!({
+                    "meeting_id": format!("live-{vendor}-meeting"),
+                    "sentinel": EVIDENCE_BARRIER_SENTINEL,
+                }),
+                Duration::from_secs(5),
+            )
+        },
     );
-    let session_elapsed = started.elapsed();
-    let acoustic_settled = settle_acoustic(live_buffer);
+    let session_elapsed = session_elapsed.expect("meeting streamer stop timestamp");
     let outcome = observe(live_buffer, session_elapsed, acoustic_settled);
     let label = format!("{vendor}-meeting");
     report(&label, &outcome, truth_speakers);
     assert_acoustic_engine_was_alive(&label, &outcome);
 
     let frames = frames.lock().unwrap_or_else(|error| error.into_inner());
-    let final_rows = live_buffer.snapshot_segments();
+    let speaker_frames = speaker_frames
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let final_rows = frames.last().expect("terminal meeting row frame");
     let unattributed = final_rows
         .iter()
         .filter(|row| row.speaker_id.is_none())
@@ -3316,16 +3496,7 @@ fn meeting_capture_after_start<R: tauri::Runtime>(
         "{vendor} produced no meeting transcript to measure"
     );
 
-    write_meeting_capture(
-        vendor,
-        &frames,
-        &speaker_frames
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()),
-        live_buffer,
-        evidence,
-        fixture,
-    );
+    write_meeting_capture(vendor, &frames, &speaker_frames, evidence, fixture);
 }
 
 /// LUM-0206 on Soniox. The owner asked for all three vendors and only

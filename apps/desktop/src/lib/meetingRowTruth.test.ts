@@ -7,7 +7,9 @@ import { buildSpeakerNameMap } from '../hooks/useSpeakers.js';
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import { EMPTY_GROUPING_CACHE, regroupIncrementally } from './incrementalGrouping.js';
 import {
+  type CapturedTranscriptRow,
   MEETING_VENDORS,
+  capturedRowToTranscriptSegment,
   evidenceCapability,
   loadMeetingEvidenceCapture,
 } from './meetingEvidenceCapture.testSupport.js';
@@ -19,6 +21,7 @@ import {
 import type { Sentence } from './transcript.js';
 import { segmentsEqual } from './transcriptCursor.js';
 import { coalesceTrailingProvisionalTurn } from './transcriptTailView.js';
+import { backendTurnKey } from './transcriptTurns.js';
 
 /**
  * D3 and D4, scored against the AMI manual words layer: does a rendered row hold
@@ -158,17 +161,7 @@ const INTERJECTION_MAX_MS = 3_000;
  */
 const MIN_MINORITY_WORDS = 2;
 
-interface CapturedRow {
-  id: string;
-  meeting_id: string;
-  start_ms: number;
-  end_ms: number;
-  text: string;
-  language: string | null;
-  speaker_id: string | null;
-  speaker_updated_at: number | null;
-  speaker_update_reason: string | null;
-}
+type CapturedRow = CapturedTranscriptRow;
 
 /** `{speaker, start, end}` in seconds, absolute in the full 1049 s meeting. */
 interface TruthWord {
@@ -296,16 +289,51 @@ function majority(counts: Map<string, number>): string | null {
   return best;
 }
 
-const toSegment = (row: CapturedRow): TranscriptSegment => ({
-  id: row.id,
-  meeting_id: row.meeting_id,
-  start_ms: row.start_ms,
-  end_ms: row.end_ms,
-  text: row.text,
-  language: row.language,
-  speaker_id: row.speaker_id,
-  speaker_updated_at: row.speaker_updated_at,
-  speaker_update_reason: row.speaker_update_reason,
+const toSegment = capturedRowToTranscriptSegment;
+
+const syntheticCapturedRow = (
+  id: string,
+  turn_key: string | null,
+  turnKey?: string | null
+): CapturedRow => ({
+  id,
+  meeting_id: 'synthetic-meeting',
+  start_ms: id === 'row-a' ? 0 : 1_000,
+  end_ms: id === 'row-a' ? 1_000 : 2_000,
+  text: id === 'row-a' ? 'first' : 'second',
+  language: 'en',
+  speaker_id: 'speaker-a',
+  speaker_updated_at: null,
+  speaker_update_reason: null,
+  turn_key,
+  ...(turnKey === undefined ? {} : { turnKey }),
+});
+
+describe('meeting truth capture turn membership', () => {
+  it('keeps equal-speaker rows with distinct valid backend turn keys separate', () => {
+    const rows = [
+      syntheticCapturedRow('row-a', 'turn-00000000000000000000000000000001'),
+      syntheticCapturedRow('row-b', 'turn-00000000000000000000000000000002'),
+    ];
+
+    const grouped = regroupIncrementally(EMPTY_GROUPING_CACHE, rows.map(toSegment));
+
+    expect(grouped.sentences).toHaveLength(2);
+  });
+
+  it('keeps malformed and conflicting capture keys in the keyless compatibility lane', () => {
+    const segments = [
+      syntheticCapturedRow('row-a', 'turn-malformed'),
+      syntheticCapturedRow(
+        'row-b',
+        'turn-00000000000000000000000000000001',
+        'turn-00000000000000000000000000000002'
+      ),
+    ].map(toSegment);
+
+    expect(segments.map(backendTurnKey)).toEqual([null, null]);
+    expect(regroupIncrementally(EMPTY_GROUPING_CACHE, segments).sentences).toHaveLength(1);
+  });
 });
 
 /**

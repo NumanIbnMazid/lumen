@@ -4,10 +4,11 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import type { Speaker } from '../hooks/useSpeakers.js';
 import { buildSpeakerNameMap, speakerIsProvisional } from '../hooks/useSpeakers.js';
-import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import { EMPTY_GROUPING_CACHE, regroupIncrementally } from './incrementalGrouping.js';
 import {
+  type CapturedTranscriptRow,
   MEETING_VENDORS,
+  capturedRowToTranscriptSegment,
   evidenceCapability,
   loadMeetingEvidenceCapture,
 } from './meetingEvidenceCapture.testSupport.js';
@@ -19,6 +20,7 @@ import {
 } from './speakerDisplay.js';
 import type { Sentence } from './transcript.js';
 import { coalesceTrailingProvisionalTurn } from './transcriptTailView.js';
+import { backendTurnKey } from './transcriptTurns.js';
 
 /**
  * What a reader sees in a real meeting, on every vendor.
@@ -94,17 +96,7 @@ const CAPTURE_DIR = resolve(
 /** The dwell a promoted cluster is allowed to cost a reader, in audio ms. */
 const MAX_UNKNOWN_MS = 5_000;
 
-interface CapturedRow {
-  id: string;
-  meeting_id: string;
-  start_ms: number;
-  end_ms: number;
-  text: string;
-  language: string | null;
-  speaker_id: string | null;
-  speaker_updated_at: number | null;
-  speaker_update_reason: string | null;
-}
+type CapturedRow = CapturedTranscriptRow;
 
 function loadMeeting(vendor: string): CapturedRow[][] | null {
   const path = resolve(CAPTURE_DIR, `${vendor}-meeting-rows.json`);
@@ -153,16 +145,51 @@ function loadSpeakers(vendor: string): Speaker[] | null {
   }
 }
 
-const toSegment = (row: CapturedRow): TranscriptSegment => ({
-  id: row.id,
-  meeting_id: row.meeting_id,
-  start_ms: row.start_ms,
-  end_ms: row.end_ms,
-  text: row.text,
-  language: row.language,
-  speaker_id: row.speaker_id,
-  speaker_updated_at: row.speaker_updated_at,
-  speaker_update_reason: row.speaker_update_reason,
+const toSegment = capturedRowToTranscriptSegment;
+
+const syntheticCapturedRow = (
+  id: string,
+  turn_key: string | null,
+  turnKey?: string | null
+): CapturedRow => ({
+  id,
+  meeting_id: 'synthetic-meeting',
+  start_ms: id === 'row-a' ? 0 : 1_000,
+  end_ms: id === 'row-a' ? 1_000 : 2_000,
+  text: id === 'row-a' ? 'first' : 'second',
+  language: 'en',
+  speaker_id: 'speaker-a',
+  speaker_updated_at: null,
+  speaker_update_reason: null,
+  turn_key,
+  ...(turnKey === undefined ? {} : { turnKey }),
+});
+
+describe('meeting caption capture turn membership', () => {
+  it('keeps equal-speaker rows with distinct valid backend turn keys separate', () => {
+    const rows = [
+      syntheticCapturedRow('row-a', 'turn-00000000000000000000000000000001'),
+      syntheticCapturedRow('row-b', 'turn-00000000000000000000000000000002'),
+    ];
+
+    const grouped = regroupIncrementally(EMPTY_GROUPING_CACHE, rows.map(toSegment));
+
+    expect(grouped.sentences).toHaveLength(2);
+  });
+
+  it('keeps malformed and conflicting capture keys in the keyless compatibility lane', () => {
+    const segments = [
+      syntheticCapturedRow('row-a', 'turn-malformed'),
+      syntheticCapturedRow(
+        'row-b',
+        'turn-00000000000000000000000000000001',
+        'turn-00000000000000000000000000000002'
+      ),
+    ].map(toSegment);
+
+    expect(segments.map(backendTurnKey)).toEqual([null, null]);
+    expect(regroupIncrementally(EMPTY_GROUPING_CACHE, segments).sentences).toHaveLength(1);
+  });
 });
 
 /**
