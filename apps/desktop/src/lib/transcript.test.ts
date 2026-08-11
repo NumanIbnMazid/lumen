@@ -4,6 +4,7 @@ import {
   SPEAKER_PALETTE_SIZE,
   type Sentence,
   appendSegmentsToSentences,
+  canonicalSpeakerOwnerKey,
   groupIntoSentences,
   groupIntoSentencesWithSpans,
   isAutoHealedSentence,
@@ -1084,6 +1085,16 @@ describe('speakerColor', () => {
       'var(--lumen-speaker-line-3)',
     ]);
     expect(new Set(lineColors).size).toBe(4);
+  });
+});
+
+describe('canonicalSpeakerOwnerKey', () => {
+  it('uses a linked profile, otherwise a namespaced cluster, and never invents unknown ownership', () => {
+    const identities = new Map([['cluster-a', 'profile:known']]);
+
+    expect(canonicalSpeakerOwnerKey('cluster-a', identities)).toBe('profile:known');
+    expect(canonicalSpeakerOwnerKey('cluster-b', identities)).toBe('speaker:cluster-b');
+    expect(canonicalSpeakerOwnerKey(null, identities)).toBeNull();
   });
 });
 

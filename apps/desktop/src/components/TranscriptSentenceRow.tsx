@@ -1,6 +1,7 @@
 import { type Ref, memo, useLayoutEffect, useRef } from 'react';
 import { isUnknownSpeakerLabel } from '../lib/speakerDisplay.js';
 import { type Sentence, type SpeakerChrome, isAutoHealedSentence } from '../lib/transcript.js';
+import type { TranscriptParagraphLineViewModel } from '../lib/transcriptParagraphs.js';
 import { patchTailTextContent, transcriptSentenceTextClass } from '../lib/transcriptRowUi.js';
 import type { TailViewState } from '../lib/transcriptTailView.js';
 import { SpeakerAvatar } from './SpeakerAvatar.js';
@@ -284,6 +285,216 @@ function TranscriptSentenceRowInner({
         {textContent}
       </p>
     </article>
+  );
+}
+
+export interface TranscriptParagraphSpeakerIdentityProps {
+  sentence: Sentence;
+  speakerName: string;
+  color: SpeakerChrome;
+  order?: string[];
+  voiceTag?: string | null;
+  speakerMetaTitle?: string;
+}
+
+/** Speaker chrome rendered once for a canonical-owner paragraph. */
+export function TranscriptParagraphSpeakerIdentity({
+  sentence,
+  speakerName,
+  color,
+  order,
+  voiceTag,
+  speakerMetaTitle,
+}: TranscriptParagraphSpeakerIdentityProps) {
+  const accentColor =
+    typeof color.labelStyle.color === 'string'
+      ? color.labelStyle.color
+      : 'var(--lumen-text-secondary)';
+  const markerVoiceTag = voiceTag && isUnknownSpeakerLabel(speakerName) ? voiceTag : null;
+
+  return (
+    <>
+      {markerVoiceTag ? (
+        <SpeakerVoiceTag tag={markerVoiceTag} color={accentColor} />
+      ) : sentence.speakerId && order ? (
+        <SpeakerAvatar name={speakerName} speakerId={sentence.speakerId} order={order} size={18} />
+      ) : (
+        <span
+          className="lumen-transcript-turn-dot"
+          style={{ background: accentColor }}
+          aria-hidden
+        />
+      )}
+      <span
+        className="lumen-transcript-speaker-name pointer-events-none"
+        style={{ color: accentColor }}
+        title={speakerMetaTitle}
+      >
+        {speakerName}
+      </span>
+      <span className="lumen-transcript-turn-colon" style={{ color: accentColor }}>
+        :
+      </span>
+    </>
+  );
+}
+
+export interface TranscriptParagraphLineFragmentProps extends TranscriptSentenceRowProps {
+  line: TranscriptParagraphLineViewModel;
+}
+
+/**
+ * One immutable/correctable turn inside a semantic speaker paragraph. The
+ * surrounding paragraph may regroup; this fragment's key, id and control id do
+ * not depend on that grouping.
+ */
+export function TranscriptParagraphLineFragment({
+  line,
+  sentence,
+  speakerName,
+  color,
+  displayMs,
+  formatTime,
+  isSpeakingNow,
+  isPlaybackHighlight = false,
+  showJumpFlash = false,
+  size = 'md',
+  onSeek,
+  liveTextRef,
+  speakerCorrection,
+  isNewRow = false,
+  onExportClip,
+}: TranscriptParagraphLineFragmentProps) {
+  const accentColor =
+    typeof color.labelStyle.color === 'string'
+      ? color.labelStyle.color
+      : 'var(--lumen-text-secondary)';
+  const wasAutoHealed = isAutoHealedSentence(sentence);
+  const textClass = transcriptSentenceTextClass({
+    isComplete: sentence.isComplete,
+    isSpeakingNow,
+    isPlaybackHighlight,
+    isJumpFlash: showJumpFlash,
+  });
+  const bodyClass = size === 'sm' ? 'text-[13px] leading-[1.55]' : 'text-[15px] leading-[1.55]';
+  const formattedTime = formatTime(displayMs);
+
+  const correctionControl = speakerCorrection ? (
+    <button
+      id={`${line.domId}-speaker-correction`}
+      type="button"
+      aria-haspopup="menu"
+      aria-expanded={speakerCorrection.openSentenceId === sentence.id}
+      aria-label={`${speakerName}. Change speaker for transcript line ${line.sourceIndex + 1} at ${formattedTime}`}
+      title="Change speaker for this line"
+      data-transcript-line-correction={line.key}
+      onClick={(event) => {
+        event.stopPropagation();
+        speakerCorrection.onOpen(sentence, event.currentTarget.getBoundingClientRect());
+      }}
+      className="lumen-transcript-continuation-speaker-action lumen-interactive-hover"
+      style={{ color: accentColor, opacity: 1 }}
+    >
+      <svg
+        width="12"
+        height="12"
+        viewBox="0 0 16 16"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden
+      >
+        <title>Change speaker for this line</title>
+        <circle cx="6" cy="5" r="2.25" />
+        <path d="M2.5 12c.5-2 1.75-3 3.5-3 1.1 0 2 .35 2.7 1" />
+        <path d="m10 11 3-3m0 0v2.5M13 8h-2.5" />
+      </svg>
+    </button>
+  ) : null;
+
+  return (
+    <span
+      id={line.domId}
+      className={`lumen-transcript-paragraph-line${isNewRow ? ' transcript-row-enter' : ''}`}
+      data-transcript-line-key={line.key}
+      data-start-ms={sentence.startMs}
+      data-end-ms={sentence.endMs}
+      style={color.lineStyle}
+    >
+      <span className="lumen-transcript-paragraph-line-meta">
+        {onSeek ? (
+          <button
+            type="button"
+            onClick={() => onSeek()}
+            className="lumen-transcript-time lumen-transcript-time--clickable"
+            title="Jump to this moment"
+          >
+            {formattedTime}
+          </button>
+        ) : (
+          <span className="lumen-transcript-time">{formattedTime}</span>
+        )}
+        {onExportClip && sentence.isComplete ? (
+          <button
+            type="button"
+            className="lumen-transcript-paragraph-clip-action lumen-interactive-hover rounded px-1"
+            style={{ color: 'var(--lumen-text-muted)', lineHeight: 1 }}
+            title="Export an audio clip of this moment (±2s)"
+            aria-label={`Export audio clip for transcript line ${line.sourceIndex + 1}`}
+            onClick={() => onExportClip(sentence)}
+          >
+            <svg
+              width="11"
+              height="11"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.6"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M8 2v8m0 0 3-3m-3 3L5 7M3 13h10" />
+            </svg>
+          </button>
+        ) : null}
+        {correctionControl}
+        <span
+          className="lumen-transcript-corrected-slot"
+          data-visible={wasAutoHealed}
+          {...(wasAutoHealed
+            ? {
+                title:
+                  'Speaker was auto-corrected — the engine matched this voice to the right speaker',
+                'aria-label': `Speaker auto-corrected for transcript line ${line.sourceIndex + 1}`,
+              }
+            : { 'aria-hidden': true })}
+        >
+          <span className="lumen-transcript-corrected">
+            <svg viewBox="0 0 16 16" fill="none" className="h-3 w-3" aria-hidden>
+              <title>Auto-corrected</title>
+              <path
+                d="M13.5 4.5 6.5 11.5 3 8"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </span>
+        </span>
+        {isSpeakingNow ? <span className="lumen-pill lumen-pill-live text-[9px]">Live</span> : null}
+      </span>
+      <span className="sr-only">, </span>
+      <span className={`lumen-transcript-paragraph-line-text ${bodyClass} ${textClass}`}>
+        {liveTextRef ? <span ref={liveTextRef} /> : sentence.text}
+        {!sentence.isComplete ? (
+          <span className="transcript-cursor ml-0.5 inline-block align-middle" aria-hidden="true" />
+        ) : null}
+      </span>
+    </span>
   );
 }
 
