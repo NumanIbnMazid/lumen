@@ -5,7 +5,7 @@
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-31
-**Updated:** 2026-07-31
+**Updated:** 2026-08-09
 **Issue:** #254
 **Landed:**
 **Related:** LUM-0192 (short turns never get a speaker), LUM-0128/LUM-0129 (a provisional cluster
@@ -388,3 +388,31 @@ terminality above is the hypothesis it should test first.
   who sounds nothing like the others. A real brief participant who genuinely resembles someone else
   in the room may still be unrecoverable from acoustic evidence alone; the honest outcome there is
   an unknown row, which the veto now guarantees, rather than a confident wrong name.
+
+- 2026-08-09 — **Reopened against registered real-meeting vendor evidence; the synthetic replay is
+  necessary but not sufficient.** At published HEAD `73d453e6`, the focused AMI ES2004a meeting-row
+  gate was run twice and reproduced identically. Speechmatics heard both scoreable 1–3 s
+  interjections, Soniox heard both, and ElevenLabs heard one of two; the rendered row recall was
+  nevertheless **0/2, 0/2, and 0/1**. Every heard interjection remained inside a row whose majority
+  words belonged to another person. The final rendered rows mixing two people's words were
+  **5 / 2 / 1**, and one Speechmatics row also displayed the wrong named speaker.
+
+  This does not invalidate the four-link local replay repair above: that fixture still proves a
+  clearly distinct brief voice can become durable without inventing a participant on the balanced
+  control. It does invalidate treating that result as closure of the user-facing vendor path. The
+  current failure occurs after ASR has supplied the interjection's words and before the reader gets
+  a separate, correctly attributed row.
+
+  **Repair-forward scope.** Preserve the corroborated acoustic origination and promotion rules.
+  Replace the frontend's frozen-capture-fitted seam word-count guess with ownership established by
+  the Rust live path, where provider-label correlation, word timing, and the local acoustic timeline
+  are available. A brief turn may remain visibly unidentified while evidence settles, but its words
+  must not be silently printed under a neighbour's name or later migrate between rows. Fresh paid
+  captures for Speechmatics, Soniox, and ElevenLabs are required because stored row snapshots cannot
+  re-run changed Rust ownership logic.
+
+  **Current acceptance addition:** on each fresh registered AMI vendor capture, every scoreable
+  interjection whose words the vendor emitted has its own stable row with a non-null, truth-consistent
+  speaker identity; no regression to the balanced brief-speaker replay, the LibriSpeech/AMI speaker
+  harness floors, or settled-caption row stability. Private meeting recordings may inform read-only
+  aggregate diagnosis only and must not become fixtures or run artifacts.

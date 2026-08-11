@@ -11,18 +11,20 @@
 **Priority:** P1
 **Owner:** Unassigned
 **Created:** 2026-08-05
-**Updated:** 2026-08-07
+**Updated:** 2026-08-09
+**Issue:** #269
 **Related:** LUM-0203 (lowered the character limit — made this worse), LUM-0191 (the rule itself)
 
 ## Problem
 
-Reported with a real transcript. One person talking continuously renders as three rows, each
-repeating the speaker's name and avatar:
+Reported from a live meeting without retaining its content. One person talking continuously renders
+as many rows, each repeating the same visible speaker identity:
 
 ```
-00:00  GH  Gitlab Host:  Assignment is okay. We have committe coming up...
-00:16  GH  Gitlab Host:  What kind of announcements do we make? Um, at GitLab...
-00:41  GH  Gitlab Host:  So it takes a while. So if you look back over the past year...
+00:02  KP  Known person:  [opening phrase]
+00:05  KP  Known person:  [same uninterrupted monologue continues]
+00:18  KP  Known person:  [same uninterrupted monologue continues]
+00:24  KP  Known person:  [same uninterrupted monologue continues]
 ```
 
 The owner's question is the right one: *"wouldn't that be more user friendly if all comes in under
@@ -37,8 +39,7 @@ Two of the three clauses in `opensNewTurn` fire on a speaker who has not changed
 
 1. `LIVE_TURN_PAUSE_MS = 1500` — the same speaker resuming after 1.5 s starts a new row. A person
    thinking mid-sentence pauses longer than that routinely, so this fires constantly in real speech.
-   The 16 s and 25 s gaps above are not pauses between *turns*; they are the row boundaries this
-   rule created, and the timestamps are of the rows, not of silence.
+   The timestamps above are row starts, not evidence that a different person spoke.
 2. `LIVE_TURN_MAX_CHARS` — a long turn splits at a sentence boundary once it passes the limit.
 
 **LUM-0203 lowered that limit from 360 to 200 and made this materially worse**, roughly doubling how
@@ -73,6 +74,13 @@ repeats**. They are currently the same decision, and they should not be.
 3. A speaker change always starts a new row with a header.
 4. Live and committed agree, as LUM-0205 requires, so nothing moves.
 5. Verified against a real multi-speaker meeting capture (AMI), not a single-reader fixture.
+6. Consecutive immutable backend turns that resolve to the same canonical person render as one
+   visual paragraph with one speaker header, even when a vendor relabel or acoustic heal gave the
+   rows different internal cluster ids.
+7. A real intervening speaker or honestly unattributed interruption ends that visual paragraph;
+   the first speaker's return shows its header again.
+8. An isolated native desktop replay proves the rendered DOM and accessibility text do not repeat
+   the same speaker header on every provider final while that person continues talking.
 
 ## Notes / updates
 
@@ -81,6 +89,20 @@ repeats**. They are currently the same decision, and they should not be.
 - 2026-08-07 — Status corrected from In Review to In Progress: both fixes are written, tested, and
   committed on this branch, but neither has been merged into `main`, so they are not yet
   evidenced as landed.
+- 2026-08-09 — An owner live test reproduced the defect over a long uninterrupted monologue: every
+  provider final repeated the same visible speaker header. The immutable-turn repair keeps acoustic
+  boundaries correctly, but the presentation contract is now explicit: consecutive turns owned by
+  the same canonical displayed person form one visual paragraph. Comparing raw cluster ids is
+  insufficient because a vendor relabel can produce several ids that all resolve to one saved
+  voice. Skills remain `agentic-engineering` and `ai-regression-testing`; independent review and an
+  isolated native replay are required rather than component snapshots alone.
+- 2026-08-09 — Implemented the presentation half against the production speaker snapshot. Adjacent
+  rows linked to the same durable voice profile now retain their independent immutable turn keys,
+  timestamps, text, and clip controls while repeating the identity header only once. Unknown speech
+  and different profiles (including people with the same displayed name) remain hard boundaries.
+  A late acoustic/profile heal recomputes only continuation chrome and cannot move text or change row
+  identity. Focused component/policy tests pass 47/47, the adjacent live transcript lane passes
+  287/287, and desktop typecheck passes. Independent review and isolated native replay remain open.
 
 ## 2026-08-05 — first half landed; second half needs a different approach
 
@@ -126,3 +148,14 @@ grouping, not inside it.
 
 1109 desktop tests pass, gate green.
 
+## 2026-08-11 — semantic paragraph presentation implemented across surfaces
+
+Commit `1b7678c` replaces repeated same-owner articles with one semantic paragraph on Home,
+Overlay, Pulse, and saved transcripts. Every backend turn keeps its immutable child key, timing,
+text, correction, and playback control; a different or honestly unknown owner still hard-splits the
+paragraph. The large-monologue path mounts at most 160 children and uses bounded sparse geometry,
+so solving repeated chrome does not trade into an unbounded DOM.
+
+Independent correctness and security/resource/accessibility reviews approve the exact snapshot;
+focused and adjacent verification passes. The ticket remains In Progress until browser/native
+acceptance runs and the separate all-vendor row-truth failures are resolved.

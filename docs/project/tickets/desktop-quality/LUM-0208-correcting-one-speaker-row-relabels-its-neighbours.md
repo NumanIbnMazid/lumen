@@ -9,9 +9,11 @@
 **Landed:** <not merged — committed as 264ce76 on `feat/phase1-app-hardening`; `main` is at 95b44b8 and is not a descendant>
 **Track:** desktop-quality
 **Priority:** P0
+**Type:** bug
 **Owner:** Unassigned
 **Created:** 2026-08-07
-**Updated:** 2026-08-07
+**Updated:** 2026-08-11
+**Issue:** #272
 **Related:** LUM-0191 / LUM-0202 / LUM-0205 (words moving between lines), LUM-0207 (turn boundaries)
 
 ## Problem
@@ -101,3 +103,5 @@ Four call sites, all now on one rule:
 - 2026-08-07 — Status corrected from In Review to In Progress: the fix is written, tested, and
   committed on this branch, but it has not been merged into `main`, so it is not yet evidenced
   as landed.
+- 2026-08-11 — GitHub issue #272 and every required Project field were synchronized. The boundary
+  mutation work selected `ai-regression-testing`.

@@ -91,6 +91,15 @@ Voiceprint/cluster records gain an acoustic `embedding` (vector) + `embedding_mo
 
 ## Notes / updates
 
+- 2026-08-09 — Large voice-library latency is now an explicit performance gate. The owner reports
+  speaker assignment slowing as the saved voice library grows. The current exact matcher clones the
+  full normalized embedding candidate set before scanning it for the best and runner-up on repeated
+  live contexts. Preserve the precision-first gate and exact runner-up semantics, but benchmark
+  10/100/1,000/10,000-profile synthetic libraries, remove per-decision whole-library allocation,
+  and keep matching off caption/audio hot paths. Approximate search is not accepted without an exact
+  rerank and labelled recall proof. Skills remain `agentic-engineering` plus
+  `ai-regression-testing`; biometric/private embeddings are never publishable benchmark fixtures.
+
 - 2026-07-08 — Created from phase-2 gate resolution.
 - 2026-07-08 — **Root cause corrected after reading the code**: the engine has NO acoustic embeddings; it matches Speechmatics identifier strings by Jaccard. Ticket rewritten around local acoustic embeddings (sidecar) as the authority. Hosted pyannoteAI dropped (owner work-email blocker + off-device biometric) → local open models + free HF token.
 - 2026-07-09 — **Live-test evidence (owner, managed Soniox relay)**: with per-speaker segmentation working, Soniox's *raw* diarization quality is poor (speakers merged/mislabelled). Confirms the core thesis: passing a vendor's per-session diarization straight through is not good enough — this ticket's local acoustic engine (embeddings + cross-session voice library + confidence gate) is the fix, not a vendor swap. Also feeds LUM-0056: the bakeoff must score **DER (diarization error rate) per vendor**, not just WER/CER, so we route diarization to the best vendor AND measure the acoustic engine's lift over raw vendor output. This applies to every live vendor (Speechmatics/Soniox/ElevenLabs-none), since managed live now runs any of them (LUM-0062).

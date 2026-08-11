@@ -5,7 +5,7 @@
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-31
-**Updated:** 2026-08-05
+**Updated:** 2026-08-09
 **Issue:** #252
 **Landed:**
 **Related:** LUM-0134 (voice tags on unnamed live speakers), LUM-0164 (live-transcript
@@ -499,3 +499,53 @@ None.
   Lane: unit tests only. The reviewer did not operate a surface either, so this entry claims no
   live-surface evidence.
 
+## 2026-08-09 — autonomous repair-forward resume
+
+The owner resumed the cross-vendor quality run after commit `73d453e6`. The prior checkpoint's
+latest measurement is the baseline for this pass: the experimental caption policy increased
+reader-visible truncation from 10 events / 491 removed characters to 12 / 569, so it is not an
+acceptable endpoint even though it reduced some mixed-speaker rows.
+
+Structured brief for this resume:
+
+- **Goal:** live partials may correct their unfinished tail, but words already painted in a row do
+  not disappear from it or migrate to another row when attribution or a final arrives.
+- **Context:** the branch is clean and published; the last experiment is committed, so this pass
+  repairs forward rather than resetting history. The caption, saved-transcript and export paths
+  currently disagree on some unattributed rows.
+- **Scope:** evidence-based row ownership, stable live-tail identity, export/display agreement,
+  deterministic regressions, fresh Soniox/Speechmatics/ElevenLabs captures, and the guarded native
+  replay lane. Out of scope: vendor-specific presentation hacks, weakening an acceptance bound,
+  using private meeting audio as a fixture, and merging PR #242 without its normal gates.
+- **Acceptance:** no settled row loses or migrates text on the new captures; live and committed
+  grouping agree; a continuous speaker does not regain repeated headers; export uses the same
+  truthful label as the screen; all three vendor paths are measured rather than inferred.
+- **Verification:** focused Vitest caption-quality suites, the desktop package gates, fresh paid
+  vendor captures through the existing opt-in harness, registered-fixture native replay with a
+  disposable data root, then `pnpm verify` and the repository ticket/privacy guards.
+- **Budget:** M2, governed by `plumbline.config.json` (three-day horizon, 500 iterations, wind-down
+  at 85%); checkpoint after each unit and at least every 30 minutes.
+- **Assumptions:** registered public fixtures are the scored truth source. Private recorded sessions
+  remain read-only diagnostics and only scrubbed aggregate measurements may leave their local
+  store. A cross-vendor defect is fixed in the shared path unless measurement proves otherwise.
+
+Capabilities selected and recorded before implementation: `agentic-engineering` for eval-first,
+bounded units and model routing; `ai-regression-testing` for red-before-fix regression guards and
+cross-path parity; read-only explorers for independent path/capture reconstruction; a planner for
+disjoint ownership; implementers for scoped code-plus-test units; and independent correctness,
+security/privacy and verification roles before publication. `agent-eval` was inspected and rejected
+because it compares coding agents rather than speech-system behaviour.
+
+## 2026-08-11 — semantic paragraph and all-surface implementation checkpoint
+
+The shared cross-vendor presentation work is committed as `1b7678c`. Home, Overlay, Pulse, and
+saved transcripts now use the same semantic paragraph projection, keep immutable child-line keys,
+and preserve the live partial/final node while bounding a 10,000-line same-owner paragraph to 160
+mounted children. Tail-follow work is generation-scoped and cancelled across meeting/key/lane,
+user-away, ref replacement, and unmount.
+
+Independent correctness and security/resource/accessibility reviews approve the exact snapshot;
+focused/adjacent verification passes 122/122 and 247/247 with typecheck, Biome, and exact-scope
+privacy checks. This ticket remains In Progress: native/browser acceptance has not run and the
+configured repository gate still fails on eight separate all-vendor row-truth assertions outside
+this diff.
