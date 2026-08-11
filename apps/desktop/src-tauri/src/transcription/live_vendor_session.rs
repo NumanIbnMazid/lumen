@@ -3481,6 +3481,44 @@ pub(super) fn ami_meeting_fixture() -> (Vec<i16>, usize, MeetingFixtureAttestati
     (pcm, 4, attestation)
 }
 
+/// Provider-free public-audio probe for the Soniox advisory boundary lane.
+///
+/// This intentionally exercises only the label-free production boundary
+/// pipeline. It never opens a socket, reads a vendor key, or serializes meeting
+/// evidence. The public fixture and locally cached acoustic models are
+/// checksum-attested before any worker is started.
+#[test]
+#[ignore = "registered public AMI PCM + cached local ONNX models; provider-free explicit lane"]
+fn soniox_public_ami_pcm_boundary_probe() {
+    crate::speaker_engine::embedding_worker::preflight_public_boundary_probe_environment_for_test();
+    let (pcm, truth_speakers, _fixture_attestation) = ami_meeting_fixture();
+    assert!(truth_speakers == 4, "registered AMI speaker count changed");
+    let models =
+        crate::speaker_engine::embedding_worker::attest_cached_public_boundary_models_for_test();
+
+    let targets = crate::speaker_engine::embedding_worker::public_ami_boundary_targets_for_test();
+    let mut outcomes = [Vec::with_capacity(3), Vec::with_capacity(3)];
+    for _ in 0..3 {
+        for (index, target) in targets.into_iter().enumerate() {
+            let outcome =
+                crate::speaker_engine::embedding_worker::run_public_ami_boundary_target_for_test(
+                    &pcm, &models, target,
+                );
+            crate::speaker_engine::embedding_worker::assert_public_ami_boundary_outcome_for_test(
+                &outcome,
+            );
+            outcomes[index].push(outcome);
+        }
+    }
+    for outcomes in outcomes {
+        assert!(outcomes[0] == outcomes[1], "public AMI repetition diverged");
+        assert!(outcomes[0] == outcomes[2], "public AMI repetition diverged");
+        crate::speaker_engine::embedding_worker::report_public_ami_boundary_outcome_for_test(
+            &outcomes[0],
+        );
+    }
+}
+
 /// LUM-0206: what happens to a new speaker's opening words in a real meeting.
 ///
 /// Records the row list every ~250 ms while feeding the AMI slice, then reports
