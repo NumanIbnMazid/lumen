@@ -4,23 +4,43 @@ import { LiveTranscript } from './LiveTranscript.js';
 
 /**
  * Session-scoped memory for the disclosure. Deliberately `sessionStorage`, not
- * `localStorage`: the ticket asks for the choice to survive navigating away and
- * back inside one run of the app, and for the app to open collapsed again next
- * launch (LUM-0197).
+ * `localStorage`: the choice should survive navigating away and back inside
+ * one run of the app, and the app should open collapsed again next launch
+ * (LUM-0197).
+ *
+ * The value has to carry three states, not two. "The user has never touched
+ * this control" and "the user explicitly closed it" both used to read the
+ * same way: `getItem(EXPANDED_KEY) === '1'` treats a missing key and an
+ * explicit `'0'` identically, both `false`. That was fine while the default
+ * was a flat, unconditional "collapsed" (LUM-0197). It stops being fine once
+ * the default is conditional on recording (2026-08-12 decision): a recording
+ * starting later in the same session has to know whether it is still allowed
+ * to open itself on its own, and that is exactly the fact a two-valued read
+ * cannot carry. So the read below returns `boolean | null`: `null` means no
+ * explicit choice has been recorded yet this session, and the
+ * auto-open-while-recording behaviour in the component gets to decide;
+ * `true`/`false` means the user clicked, and that value is authoritative for
+ * the rest of the session no matter what recording does next — starts,
+ * stops, or starts again.
  */
 const EXPANDED_KEY = 'lumen.home.liveCaptions.expanded';
 
-function readStoredExpanded(): boolean {
+function readStoredChoice(): boolean | null {
   try {
-    return window.sessionStorage.getItem(EXPANDED_KEY) === '1';
+    const raw = window.sessionStorage.getItem(EXPANDED_KEY);
+    if (raw === '1') return true;
+    if (raw === '0') return false;
+    return null;
   } catch {
-    // Private-mode / disabled storage: fall back to the collapsed default
-    // rather than taking the whole landing surface down with it.
-    return false;
+    // Private-mode / disabled storage: treat it as no explicit choice, same
+    // as a fresh session, rather than taking the whole landing surface down
+    // with it. The auto-open-while-recording behaviour still works for this
+    // mount; it just cannot survive a remount without a working store.
+    return null;
   }
 }
 
-function writeStoredExpanded(expanded: boolean): void {
+function writeStoredChoice(expanded: boolean): void {
   try {
     window.sessionStorage.setItem(EXPANDED_KEY, expanded ? '1' : '0');
   } catch {
@@ -29,31 +49,53 @@ function writeStoredExpanded(expanded: boolean): void {
 }
 
 /**
- * Live captions on the main window, collapsed by default (LUM-0197).
+ * Live captions on the main window (LUM-0197): open automatically while a
+ * meeting is recording, collapsed the rest of the time.
  *
- * Before this existed, a meeting being recorded was visible in the main window
- * only as a timer: every word lived in the separate Pulse window, so a user who
- * had closed or lost Pulse had no way to watch their own transcript without
- * hunting for another window.
+ * LUM-0197 shipped this collapsed everywhere, on purpose: a calm landing
+ * surface, with Pulse kept as the one dedicated always-on transcript view.
+ * That reasoning is unchanged for every screen where nothing is being
+ * recorded — this component still renders nothing at all then (see the early
+ * return below), so the landing surface is exactly as calm as it was.
  *
- * Collapsed is the default on purpose. Pulse remains the dedicated always-on
- * view and the landing surface stays calm; this is the escape hatch, one click
- * away, not a second home for the transcript.
+ * What changed, decided by the owner on 2026-08-12 after testing the shipped
+ * behaviour and reporting the live experience as "not smooth and not user
+ * friendly": while a meeting is actually recording, needing an extra click to
+ * find your own live transcript was the friction. So the panel now opens
+ * itself the moment a recording starts, without touching Pulse's role or
+ * reopening any other case LUM-0197 already settled. This is deliberately
+ * *not* "always expanded" — that was tried and reverted the same day, because
+ * it reversed an owner decision on a guess rather than on this narrower,
+ * owner-approved scope.
+ *
+ * The rule that matters most: whatever the user does with the toggle is their
+ * answer for the rest of the session. Closing it mid-recording must not have
+ * it spring back open on the next render, the next transcript update, or a
+ * later recording in the same session — a panel that keeps reopening after
+ * being told to close is worse than one that never opens at all.
  */
 export function HomeLiveCaptions() {
   const { status, meetingId, liveCaptionsWarning } = useRecording();
-  const [expanded, setExpanded] = useState(readStoredExpanded);
+  const [explicitChoice, setExplicitChoice] = useState<boolean | null>(readStoredChoice);
 
   const toggle = useCallback(() => {
-    setExpanded((previous) => {
-      const next = !previous;
-      writeStoredExpanded(next);
+    setExplicitChoice((previousChoice) => {
+      const next = !(previousChoice ?? true);
+      writeStoredChoice(next);
       return next;
     });
   }, []);
 
   const capturing = status === 'recording' || status === 'paused';
   if (!capturing || !meetingId) return null;
+
+  // No explicit choice recorded yet this session: default to expanded. This
+  // line only runs while `capturing` is true — the early return above already
+  // ruled out the idle case — so "no opinion yet" plus "a recording is under
+  // way" together mean the panel opens itself. Once the user has clicked
+  // once, `explicitChoice` holds a real boolean and wins outright; recording
+  // stopping and starting again does not touch it again this session.
+  const expanded = explicitChoice ?? true;
 
   // The backend can refuse the stream outright — no plan, no minutes, no
   // vendor. Observed in the running app: with `subscription_inactive` returned
@@ -74,9 +116,9 @@ export function HomeLiveCaptions() {
         type="button"
         onClick={toggle}
         aria-expanded={expanded}
-        // Only while the panel exists. Collapsed is the default state, and the
-        // panel is not rendered then, so an unconditional aria-controls points
-        // at nothing for most of this control's life.
+        // Only while the panel exists — it is not rendered while collapsed
+        // (see below), so pointing aria-controls at it unconditionally would
+        // target nothing whenever the user has explicitly closed the panel.
         {...(expanded ? { 'aria-controls': 'home-live-captions-panel' } : {})}
         className="flex w-full items-center gap-3 px-5 py-3.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[color-mix(in_srgb,var(--lumen-accent-from)_55%,transparent)]"
       >
