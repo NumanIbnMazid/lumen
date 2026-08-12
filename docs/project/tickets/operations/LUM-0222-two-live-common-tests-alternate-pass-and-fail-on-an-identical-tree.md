@@ -193,7 +193,7 @@ send, or a `park`/`unpark` pair — and have the test block on it. Raising the t
 longer only moves the failure to a busier machine, and this ticket already forbids raising a bound to
 whatever the machine happened to produce.
 
-**Note on reproduction:** after `8887e8d8` removed the two sibling wall-clock assertions, this test
+**Note on reproduction:** after `8887e8d` removed the two sibling wall-clock assertions, this test
 went **11 consecutive runs green** (8 isolated at `-j 16`, 3 full-suite). That is consistent with the
 mechanism above rather than evidence of a fix — fewer failing tests means a shorter, less contended
 suite, which gives the worker a better chance inside its one second. It has not been fixed and should
