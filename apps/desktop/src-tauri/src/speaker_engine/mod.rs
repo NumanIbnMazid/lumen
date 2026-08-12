@@ -2942,15 +2942,46 @@ impl SpeakerEngine {
                 if !same_voice_prints && !same_voice_acoustic {
                     continue;
                 }
-                // Canonical side: manual beats auto beats anonymous; ties go
-                // to the earlier cluster.
+                // Canonical side: manual beats auto beats anonymous; on that
+                // tie, established (has a name or profile) beats not. Two
+                // ordinary Anonymous clusters — the normal state for two
+                // unnamed meeting participants — are tied on both of those,
+                // so without a further check the branch below never fires
+                // and `created_at` alone decides: the earlier-created
+                // cluster survives regardless of which side has actually
+                // accumulated more acoustic authority. Break that tie with
+                // `embedding_count`, the number of turn embeddings folded
+                // into the centroid — the engine's own evidence measure,
+                // already used a few lines above (`centroid_evidence`,
+                // `both_authority`) to decide whether these two clusters are
+                // even the same voice. Only a STRICT improvement moves the
+                // winner off the default; an equal count (including the
+                // common 0-vs-0 case for two brand-new clusters) still falls
+                // through to `created_at`, unchanged from before — this
+                // keeps the change narrow instead of silently flipping the
+                // default for every tie.
+                //
+                // This narrows how often a correctly identified, better-
+                // evidenced new speaker gets silently relabelled back onto
+                // whichever cluster merely existed first (the owner's
+                // report). It does NOT stop a merge between two clusters
+                // that are tied on embedding_count too (e.g. both freshly
+                // authority-grade at the same observation count) from
+                // keeping the earlier side, and it does not raise the bar
+                // for a merge firing at all — two genuinely distinct voices
+                // with close-but-tied evidence can still wrongly
+                // consolidate. See the LUM-0222 family finding
+                // (`heal-overwrites-correct-speaker`) for the root-cause
+                // option this deliberately does not attempt.
                 let rank = |c: &Cluster| match &c.identity {
                     Identity::Manual { .. } => 2,
                     Identity::Auto { .. } => 1,
                     Identity::Anonymous => 0,
                 };
+                let established_tie = rank(a) == rank(b) && a.established() == b.established();
                 let (dup, canonical) = if rank(b) > rank(a)
                     || (rank(b) == rank(a) && b.established() && !a.established())
+                    || (established_tie && b.embedding_count > a.embedding_count)
                 {
                     (a.id.clone(), b.id.clone())
                 } else {
