@@ -152,3 +152,35 @@ capture fixture belongs in the eventual fix ticket or a separate fixture-registr
 - 2026-08-12 — Capability discovery: this is a diagnosis-only ticket: no fix is proposed, so no
   implementation skill was selected. Once the reading is determined, the follow-up fix ticket should
   re-run capability discovery against the repair it actually needs.
+
+## 2026-08-12 — the under-clustering reading now has evidence
+
+The ticket recorded two readings and deliberately picked neither: an instrumentation gap, or genuine
+under-clustering. The free capture-replay lane (`b188600`) measured it.
+
+Replaying each vendor's already-captured finals through today's engine, on the same registered AMI
+slice, which has **four** participants:
+
+| vendor | finals recovered | speakers produced |
+| --- | --- | --- |
+| speechmatics | 264 | **4** |
+| soniox | 59 | **4** |
+| elevenlabs | 32 | **3** |
+
+Same audio, same engine, same clip. Speechmatics and Soniox both resolve four people; ElevenLabs
+resolves three. That is **under-clustering**, and it is not an instrumentation gap — the instrument
+is identical across all three rows of that table.
+
+Note also the finals column: 264 / 59 / 32 from the same two minutes. ElevenLabs commits roughly an
+eighth as many finals as Speechmatics, so the engine gets far fewer, longer segments to attribute,
+which is a plausible mechanism for collapsing two participants into one.
+
+Reproduce in about five seconds, no vendor key and no network:
+
+```bash
+LUMEN_MEETING_CAPTURE_VENDOR=elevenlabs \
+LUMEN_MEETING_CAPTURE_SOURCE_ROWS="$PWD/.qa-fixtures/live-sequence/elevenlabs-meeting-rows.json" \
+LUMEN_MEETING_CAPTURE_OUT_DIR=/tmp/out \
+cargo nextest run --manifest-path apps/desktop/src-tauri/Cargo.toml \
+  --run-ignored all -E 'test(meeting_evidence_capture_replay)' --no-capture
+```
