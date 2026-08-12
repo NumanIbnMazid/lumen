@@ -161,3 +161,40 @@ The third test, `boundary_heal_retries_three_times_and_generation_rollover_drops
 **not** reproduce in six consecutive two-test runs or in the first full run, and its assertion has
 still not been captured. It may be genuinely different in kind from these two. Do not assume one fix
 covers all three.
+
+## 2026-08-12 — the third test's nondeterminism, found. Step 3 of this plan, done.
+
+The plan's step 3 asked someone to read the test for shared mutable state, wall-clock timing and
+task-join order. Doing that finds it immediately, in
+`boundary_heal_retries_three_times_and_generation_rollover_drops_stale_retry`:
+
+```rust
+let dirty_deadline = Instant::now() + Duration::from_secs(1);
+while !sidecar.heal_dirty_for_test() && Instant::now() < dirty_deadline {
+    std::thread::yield_now();
+}
+assert!(sidecar.heal_dirty_for_test());
+```
+
+**A one-second busy-wait, then a hard assertion.** The test spins on `yield_now()` waiting for a
+background worker to set a flag, and asserts unconditionally when the deadline passes.
+
+That is nondeterministic by construction under CPU contention. Worse, `yield_now()` in a tight loop
+does not idle — it *competes* for the very CPU the worker it is waiting for needs. With sixteen test
+threads already running, the thread that must set `heal_dirty` may simply not be scheduled inside one
+second of another thread spinning.
+
+This is a different failure mode from its two siblings, exactly as suspected. They were wall-clock
+*budget* assertions on work this thread did. This is a wall-clock *deadline* on work another thread
+must do, and the waiting strategy actively starves it.
+
+**The fix is a real signal, not a longer deadline.** Have the sidecar notify — a `Condvar`, a channel
+send, or a `park`/`unpark` pair — and have the test block on it. Raising the timeout or spinning
+longer only moves the failure to a busier machine, and this ticket already forbids raising a bound to
+whatever the machine happened to produce.
+
+**Note on reproduction:** after `8887e8d8` removed the two sibling wall-clock assertions, this test
+went **11 consecutive runs green** (8 isolated at `-j 16`, 3 full-suite). That is consistent with the
+mechanism above rather than evidence of a fix — fewer failing tests means a shorter, less contended
+suite, which gives the worker a better chance inside its one second. It has not been fixed and should
+not be closed on a green streak.
