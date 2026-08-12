@@ -119,3 +119,45 @@ stays P1.
 - 2026-08-12 — Opened after the third and fourth independent observations. Skills selected: none
   beyond the repository rule surface; this is a focused Rust concurrency investigation and the
   `debugger` agent role fits it better than any packaged skill.
+
+## 2026-08-12 — the actual assertions, captured at last, and they are not nondeterminism
+
+The plan's step 2 asked for the assertion text from a red run, because every observation so far had
+recorded only *that* a test failed. Reproduced under full-suite load and captured:
+
+```
+db::streaming_insert_tests::paged_name_sort_bounds_ten_thousand_maximum_expansion_titles
+  panicked at db/mod.rs:14747:
+  10k maximum-expansion name page exceeded budget: 122.269708ms
+
+db::streaming_insert_tests::paged_meeting_search_bounds_a_ten_thousand_meeting_library
+  panicked at db/mod.rs:14404:
+  filtered 10k page exceeded the 100 ms offline interaction budget: 141.702709ms
+```
+
+**Two of the three are wall-clock budget assertions, not nondeterministic logic.** They assert a
+100 ms ceiling and measure the machine as much as the code. Under a loaded run they exceed it —
+122 ms and 142 ms here — and on an idle machine they pass. Nothing about the code under test varied.
+
+That reclassifies them. They are not flaky in the `live_common` sense of a shared timing or
+task-ordering assumption; they are **performance assertions with no headroom**, which on a busy
+developer machine or a shared CI runner will fail by construction.
+
+**The fix is already visible in the tests' own output.** They print deterministic quantities beside
+the timing:
+
+```
+meeting-library scale=10000: legacy_rows=10000 legacy=111.783583ms;
+                             bounded_rows=50   bounded=86.215916ms; payload=9752B
+```
+
+`bounded_rows=50` and `payload=9752B` do not vary with machine load. The property these tests exist
+to protect — that a 10,000-row library is paged rather than scanned — is fully expressed by those
+two numbers. **Assert on the work done, not the time taken**, and report the timing without asserting
+it. That keeps the guarantee, removes the false failures, and does not raise a bound to whatever the
+machine happened to produce, which this ticket already forbids.
+
+The third test, `boundary_heal_retries_three_times_and_generation_rollover_drops_stale_retry`, did
+**not** reproduce in six consecutive two-test runs or in the first full run, and its assertion has
+still not been captured. It may be genuinely different in kind from these two. Do not assume one fix
+covers all three.
