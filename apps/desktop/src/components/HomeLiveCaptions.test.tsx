@@ -28,6 +28,13 @@ vi.mock('./LiveTranscript.js', () => ({
 
 const { HomeLiveCaptions } = await import('./HomeLiveCaptions.js');
 
+/**
+ * Duplicated rather than imported: the component does not export this key,
+ * and it should not have to just to be testable. Its literal value is read
+ * from the component, not assumed.
+ */
+const EXPANDED_KEY = 'lumen.home.liveCaptions.expanded';
+
 let container: HTMLDivElement | null = null;
 let root: Root | null = null;
 
@@ -73,21 +80,56 @@ describe('HomeLiveCaptions (LUM-0197)', () => {
     expect(container?.querySelector('[data-testid="home-live-captions"]')).toBeNull();
   });
 
-  it('offers live captions while recording, collapsed by default', () => {
+  /**
+   * 2026-08-12: the owner tested the shipped (collapsed-by-default) surface
+   * and reported it as "not smooth and not user friendly" — finding your own
+   * live transcript took an extra click every time a recording started. The
+   * decision recorded that day narrows the fix to exactly this moment: a
+   * fresh session, a recording already under way, no explicit choice made
+   * yet. LUM-0197's "collapsed by default" text is now specific to the
+   * not-recording case; see `HomeLiveCaptions.tsx`'s doc comment and
+   * `readStoredChoice` for the full reasoning.
+   */
+  it('offers live captions already expanded when mounted mid-recording with no prior choice', () => {
     recordingState.status = 'recording';
     recordingState.meetingId = 'meeting-1';
     render();
 
     expect(container?.querySelector('[data-testid="home-live-captions"]')).not.toBeNull();
-    expect(toggleButton().getAttribute('aria-expanded')).toBe('false');
+    expect(toggleButton().getAttribute('aria-expanded')).toBe('true');
     expect(toggleButton().textContent).toContain('Live captions');
-    expect(toggleButton().textContent).toContain('Show');
-    // Collapsed means the transcript is not mounted at all, not merely hidden.
-    expect(container?.querySelector('[data-testid="live-transcript-stub"]')).toBeNull();
-    expect(container?.querySelector('#home-live-captions-panel')).toBeNull();
+    expect(toggleButton().textContent).toContain('Hide');
+    expect(container?.querySelector('[data-testid="live-transcript-stub"]')?.textContent).toBe(
+      'meeting-1'
+    );
+    expect(container?.querySelector('#home-live-captions-panel')).not.toBeNull();
+  });
+
+  /**
+   * The scenario the owner actually reported: the panel sits on the calm,
+   * collapsed landing surface, and a recording starts while the page stays
+   * mounted. `Home.tsx` renders `HomeLiveCaptions` unconditionally, so a real
+   * "record" click flips `status` under an already-mounted component — it
+   * does not remount it — which is why this re-renders the same root instead
+   * of creating a fresh one.
+   */
+  it('opens itself when a recording begins', () => {
+    render();
+    expect(container?.querySelector('[data-testid="home-live-captions"]')).toBeNull();
+
+    recordingState.status = 'recording';
+    recordingState.meetingId = 'meeting-1';
+    render();
+
+    expect(container?.querySelector('[data-testid="home-live-captions"]')).not.toBeNull();
+    expect(toggleButton().getAttribute('aria-expanded')).toBe('true');
+    expect(container?.querySelector('[data-testid="live-transcript-stub"]')?.textContent).toBe(
+      'meeting-1'
+    );
   });
 
   it('renders the live transcript for the active meeting once expanded', () => {
+    window.sessionStorage.setItem(EXPANDED_KEY, '0');
     recordingState.status = 'recording';
     recordingState.meetingId = 'meeting-1';
     render();
@@ -107,6 +149,7 @@ describe('HomeLiveCaptions (LUM-0197)', () => {
   });
 
   it('collapses again on a second click', () => {
+    window.sessionStorage.setItem(EXPANDED_KEY, '0');
     recordingState.status = 'recording';
     recordingState.meetingId = 'meeting-1';
     render();
@@ -119,6 +162,7 @@ describe('HomeLiveCaptions (LUM-0197)', () => {
   });
 
   it('remembers the expanded choice for the rest of the session', () => {
+    window.sessionStorage.setItem(EXPANDED_KEY, '0');
     recordingState.status = 'recording';
     recordingState.meetingId = 'meeting-1';
     render();
@@ -134,6 +178,57 @@ describe('HomeLiveCaptions (LUM-0197)', () => {
   });
 
   /**
+   * The half of the 2026-08-12 contract that is easy to get wrong: a panel
+   * that keeps reopening after the user shut it is worse than one that never
+   * opens. This exercises the hardest path — the same mounted instance living
+   * through a stop and a brand new recording, exactly how `Home.tsx` actually
+   * renders this component (unconditionally, never remounted just because a
+   * recording stopped).
+   */
+  it('stays closed for the rest of the session once the user closes it during a recording, including across a stop and a new start', () => {
+    recordingState.status = 'recording';
+    recordingState.meetingId = 'meeting-1';
+    render();
+    expect(toggleButton().getAttribute('aria-expanded')).toBe('true');
+
+    act(() => toggleButton().click());
+    expect(toggleButton().getAttribute('aria-expanded')).toBe('false');
+    expect(container?.querySelector('[data-testid="live-transcript-stub"]')).toBeNull();
+
+    // The recording ends. The section disappears (nothing to show), but the
+    // component itself is not unmounted.
+    recordingState.status = 'idle';
+    recordingState.meetingId = null;
+    render();
+    expect(container?.querySelector('[data-testid="home-live-captions"]')).toBeNull();
+
+    // A later recording starts in the same session.
+    recordingState.status = 'recording';
+    recordingState.meetingId = 'meeting-2';
+    render();
+
+    expect(toggleButton().getAttribute('aria-expanded')).toBe('false');
+    expect(container?.querySelector('[data-testid="live-transcript-stub"]')).toBeNull();
+  });
+
+  /**
+   * The other half: an explicit close has to survive not only staying
+   * mounted, but a real remount too — leaving and returning to the page, or
+   * relaunching straight into a meeting already in progress.
+   */
+  it('is still collapsed on a fresh mount when the session already recorded an explicit close', () => {
+    window.sessionStorage.setItem(EXPANDED_KEY, '0');
+    recordingState.status = 'recording';
+    recordingState.meetingId = 'meeting-1';
+    render();
+
+    expect(toggleButton().getAttribute('aria-expanded')).toBe('false');
+    expect(toggleButton().textContent).toContain('Show');
+    expect(container?.querySelector('[data-testid="live-transcript-stub"]')).toBeNull();
+    expect(container?.querySelector('#home-live-captions-panel')).toBeNull();
+  });
+
+  /**
    * Observed in the running app, not imagined: with the backend returning
    * `subscription_inactive` at second zero, this pane sat on "Listening… first
    * words appear after ~2 s of speech" for a whole meeting, while Pulse — the
@@ -142,6 +237,7 @@ describe('HomeLiveCaptions (LUM-0197)', () => {
    * optimism unless it is told otherwise.
    */
   it('says captions are off, and why, when the backend refused the stream', () => {
+    window.sessionStorage.setItem(EXPANDED_KEY, '0');
     recordingState.status = 'recording';
     recordingState.meetingId = 'meeting-1';
     recordingState.liveCaptionsWarning =
@@ -166,7 +262,6 @@ describe('HomeLiveCaptions (LUM-0197)', () => {
     recordingState.meetingId = 'meeting-1';
     recordingState.liveCaptionsWarning = 'Live captions need an active Lumen plan.';
     render();
-    act(() => toggleButton().click());
     expect(container?.querySelector('[data-testid="live-transcript-stub"]')).toBeNull();
 
     recordingState.liveCaptionsWarning = null;
@@ -187,16 +282,17 @@ describe('HomeLiveCaptions (LUM-0197)', () => {
     recordingState.status = 'recording';
     recordingState.meetingId = 'meeting-1';
     render();
-    expect(toggleButton().textContent).not.toContain('Live captionsShow');
-    expect(toggleButton().textContent).toContain('Live captions, Show');
+    expect(toggleButton().textContent).not.toContain('Live captionsHide');
+    expect(toggleButton().textContent).toContain('Live captions, Hide');
   });
 
   it('does not point aria-controls at a panel that is not rendered', () => {
+    window.sessionStorage.setItem(EXPANDED_KEY, '0');
     recordingState.status = 'recording';
     recordingState.meetingId = 'meeting-1';
     render();
 
-    // Collapsed is the default, and the panel does not exist then.
+    // Explicitly collapsed, and the panel does not exist then.
     expect(toggleButton().getAttribute('aria-controls')).toBeNull();
     expect(container?.querySelector('#home-live-captions-panel')).toBeNull();
 
@@ -233,6 +329,6 @@ describe('HomeLiveCaptions (LUM-0197)', () => {
     recordingState.meetingId = 'meeting-1';
     render();
     expect(container?.querySelector('[data-testid="home-live-captions"]')).not.toBeNull();
-    expect(toggleButton().getAttribute('aria-expanded')).toBe('false');
+    expect(toggleButton().getAttribute('aria-expanded')).toBe('true');
   });
 });
