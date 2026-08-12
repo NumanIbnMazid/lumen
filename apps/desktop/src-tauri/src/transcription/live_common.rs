@@ -617,6 +617,16 @@ struct BoundaryAdvisoryShared {
     ready: Condvar,
     generation: AtomicU64,
     pending_heal_generation: AtomicU64,
+    /// Highest heal generation ever armed, and never cleared.
+    ///
+    /// `pending_heal_generation` is transient by design: the worker claims it
+    /// and zeroes it. A test that polls it is not waiting for a state to
+    /// arrive, it is racing to catch one before it is cleared — which is why
+    /// polling faster passed and polling slower failed 5/5 (LUM-0222). This
+    /// latch records that the arming happened at all, so a test can ask the
+    /// question after the fact instead of mid-flight. Written once beside the
+    /// arming store and read nowhere in production.
+    ever_pending_heal_generation: AtomicU64,
     #[cfg(test)]
     pause: AtomicBool,
     #[cfg(test)]
@@ -655,6 +665,7 @@ impl BoundaryAdvisorySidecar {
             ready: Condvar::new(),
             generation: AtomicU64::new(generation),
             pending_heal_generation: AtomicU64::new(0),
+            ever_pending_heal_generation: AtomicU64::new(0),
             #[cfg(test)]
             pause: AtomicBool::new(false),
             #[cfg(test)]
@@ -899,6 +910,9 @@ impl BoundaryAdvisorySidecar {
             self.shared
                 .pending_heal_generation
                 .fetch_max(generation, Ordering::AcqRel);
+            self.shared
+                .ever_pending_heal_generation
+                .fetch_max(generation, Ordering::AcqRel);
             if self.shared.generation.load(Ordering::Acquire) != generation {
                 let _ = self.shared.pending_heal_generation.compare_exchange(
                     generation,
@@ -1016,6 +1030,16 @@ impl BoundaryAdvisorySidecar {
         while self.shared.attempts.load(Ordering::Acquire) < count && Instant::now() < deadline {
             std::thread::yield_now();
         }
+    }
+
+    /// Was a heal ever armed? Unlike `heal_dirty_for_test` this cannot be
+    /// missed by polling too slowly, because nothing clears it.
+    #[cfg(test)]
+    fn heal_was_armed_for_test(&self) -> bool {
+        self.shared
+            .ever_pending_heal_generation
+            .load(Ordering::Acquire)
+            != 0
     }
 
     #[cfg(test)]
@@ -2190,11 +2214,16 @@ mod tests {
         sidecar.fail_next_emits_for_test(4);
         assert!(sidecar.try_submit(BoundaryAdvisory::SpeakerHeal, 9, Arc::downgrade(&buffer),));
         sidecar.wait_for_attempts_for_test(4);
+        // Ask whether the heal was ever armed, not whether it happens to be
+        // armed at the instant we look. `pending_heal_generation` is claimed and
+        // zeroed by the worker, so polling it is a race: spinning won it,
+        // sleeping 1 ms lost it 5 times out of 5, and neither is a test
+        // (LUM-0222). The latch cannot be missed.
         let dirty_deadline = Instant::now() + Duration::from_secs(1);
-        while !sidecar.heal_dirty_for_test() && Instant::now() < dirty_deadline {
-            std::thread::yield_now();
+        while !sidecar.heal_was_armed_for_test() && Instant::now() < dirty_deadline {
+            std::thread::sleep(Duration::from_millis(1));
         }
-        assert!(sidecar.heal_dirty_for_test());
+        assert!(sidecar.heal_was_armed_for_test());
         sidecar.advance_generation(10);
         assert!(!sidecar.heal_dirty_for_test());
         assert_eq!(
