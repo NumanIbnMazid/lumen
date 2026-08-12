@@ -5406,6 +5406,33 @@ impl LiveTranscriptBuffer {
     /// Apply an engine merge effect to the segment store: the orphan's
     /// segments now belong to the canonical cluster.
     fn apply_merge_effect(&self, effect: &MergeEffect) {
+        // A merge moves the orphan's rows onto the survivor, so it must move the
+        // orphan's *standing* too. Without this, a cluster whose name a reader
+        // has already seen loses it the moment it loses a merge: its rows land
+        // on a survivor that never qualified, `match_source` recomputes to
+        // `provisional`, and the row reads "Unknown speaker" again — the exact
+        // defect the one-way promotion rule exists to prevent, arriving by a
+        // different door.
+        //
+        // Found by independent review, not by us: the evidence tie-break added
+        // alongside that rule is what first allows an already-promoted cluster
+        // to lose a merge at all, so this door was opened by the same change
+        // that closed the other one.
+        //
+        // Deliberately one-directional in effect but written as a union: the
+        // survivor keeps its own promotion, and inherits the orphan's. Speech
+        // that has ever earned a name keeps one, whichever side of the merge it
+        // was on. The corroboration set moves for the same reason — it is the
+        // evidence behind a promotion, and stranding it on a dead id would let
+        // the survivor be demoted for want of proof the merge just absorbed.
+        if self.cluster_was_promoted(&effect.orphan_id) {
+            self.mark_cluster_promoted(&effect.canonical_id);
+        }
+        if let Ok(mut corroborated) = self.cannot_link_corroborated.write() {
+            if corroborated.contains(&effect.orphan_id) {
+                corroborated.insert(effect.canonical_id.clone());
+            }
+        }
         let _ = self.reassign_all_segments_from_speaker(
             &effect.orphan_id,
             &effect.canonical_id,
@@ -9704,6 +9731,88 @@ mod tests {
     // Test 1: the mechanism using ONLY code that predates 65bbcef7 by weeks
     // (ordinary two-observation promotion via `assign_turn_acoustically`).
     #[test]
+    fn a_name_survives_the_merge_that_takes_its_cluster_away() {
+        // The one-way promotion rule stops a name being withdrawn while a
+        // cluster lives. This pins the other door, found by independent review:
+        // a merge moves the rows onto a different cluster, so if the standing
+        // does not travel with them the reader watches a named speaker become
+        // "Unknown speaker" again.
+        //
+        // Red before the fix: the row lands on a survivor that never qualified,
+        // `match_source` recomputes to "provisional", and the caption reads
+        // Unknown. Delete either carry-over in `apply_merge_effect` and this
+        // goes red again.
+        let b = LiveTranscriptBuffer::new("m-promotion-survives-merge".into());
+
+        let other = b
+            .assign_turn_acoustically(&[0.0, 1.0, 0.0])
+            .expect("other cluster");
+        let (other_seg, _) =
+            b.push_final_segment(0, 6_000, "other speaker".into(), None, None, None);
+        assert!(b.assign_segment_speaker(&other_seg.id, &other, "local_first"));
+
+        let named = b
+            .assign_turn_acoustically(&[1.0, 0.0, 0.0])
+            .expect("named cluster");
+        assert_eq!(
+            b.assign_turn_acoustically(&[1.0, 0.0, 0.0]),
+            Some(named.clone()),
+            "second identical observation folds in, so this cluster earns a name"
+        );
+        let (row, _) = b.push_final_segment(
+            35_000,
+            36_800,
+            "these words were named".into(),
+            None,
+            None,
+            None,
+        );
+        assert!(b.assign_segment_speaker(&row.id, &named, "local_first"));
+
+        let before = b.snapshot_speakers_for_ui();
+        let before_named = before
+            .iter()
+            .find(|r| r.id == named)
+            .unwrap_or_else(|| panic!("named row present in {before:?}"));
+        assert_eq!(
+            before_named.match_source, "unknown",
+            "precondition: this cluster is promoted and reads as a real speaker"
+        );
+
+        // The merge the review found: the promoted cluster is the orphan, and a
+        // cluster that never qualified is the survivor.
+        let survivor = b
+            .assign_turn_acoustically(&[0.0, 0.0, 1.0])
+            .expect("survivor cluster");
+        b.apply_merge_effect(&MergeEffect {
+            orphan_id: named.clone(),
+            canonical_id: survivor.clone(),
+            reason: "acoustic_relabel_heal".into(),
+        });
+
+        let after = b.snapshot_segments();
+        let moved = after
+            .iter()
+            .find(|r| r.id == row.id)
+            .unwrap_or_else(|| panic!("row still present in {after:?}"));
+        assert_eq!(
+            moved.speaker_id.as_deref(),
+            Some(survivor.as_str()),
+            "precondition: the merge really did move the row to the survivor"
+        );
+
+        let speakers = b.snapshot_speakers_for_ui();
+        let survivor_row = speakers
+            .iter()
+            .find(|r| r.id == survivor)
+            .unwrap_or_else(|| panic!("survivor present in {speakers:?}"));
+        assert_ne!(
+            survivor_row.match_source, "provisional",
+            "words that have already been shown under a name must never go back to \
+             \"Unknown speaker\" just because a merge moved them to another cluster"
+        );
+    }
+
     fn a_named_speaker_keeps_its_name_when_a_later_cluster_lands_in_the_gray_zone() {
         let b = LiveTranscriptBuffer::new("m-scratch-promotion-revocation".into());
 
