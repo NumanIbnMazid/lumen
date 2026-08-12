@@ -3242,6 +3242,381 @@ fn captured_live_local_first_replay() {
     }
 }
 
+/// One row from an already-captured vendor session's row-snapshot family —
+/// the same file the desktop TypeScript scorers read
+/// (`.qa-fixtures/live-sequence/<vendor>-meeting-rows.json`). Only the fields
+/// the U0 replay design (checkpoint 2026-08-12) carries through unchanged are
+/// parsed here; `speaker_id` and every other attribution field on the source
+/// capture is read by nothing below, because production's OWN engine
+/// re-decides attribution during the replay rather than inheriting the
+/// capture's.
+#[derive(serde::Deserialize, Clone)]
+struct SourceCaptureRow {
+    id: String,
+    start_ms: i64,
+    end_ms: i64,
+    text: String,
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    confidence: Option<f64>,
+}
+
+/// A vendor final recovered from an already-captured session by diffing
+/// consecutive row-snapshot frames: the frame a row's `id` first appears in
+/// is the moment the vendor committed it. Verified against the committed
+/// captures before this replay was built: across 264 rows / 501 frames /
+/// 65 412 sightings on the speechmatics capture, `text`, `start_ms`,
+/// `end_ms`, `language`, `confidence` and `created_at` never change after a
+/// row's first sighting, and no row ever leaves the frame set once it has
+/// entered it — so "first frame a row is seen in" is a lossless recovery of
+/// the vendor's own commit order, not an approximation of it.
+struct RecoveredFinal {
+    arrival_frame: usize,
+    row: SourceCaptureRow,
+}
+
+/// Recover each row's arrival order from a captured `<vendor>-meeting-
+/// rows.json`'s frame-by-frame snapshots. See [`RecoveredFinal`] for why this
+/// is lossless rather than an approximation.
+fn recover_finals_by_arrival(frames: &[Vec<SourceCaptureRow>]) -> Vec<RecoveredFinal> {
+    let mut first_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut finals = Vec::new();
+    for (frame_index, frame) in frames.iter().enumerate() {
+        for row in frame {
+            if !first_seen.insert(row.id.clone()) {
+                continue;
+            }
+            finals.push(RecoveredFinal {
+                arrival_frame: frame_index,
+                row: row.clone(),
+            });
+        }
+    }
+    finals.sort_by_key(|recovered| (recovered.arrival_frame, recovered.row.start_ms));
+    finals
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn write_capture_json<T: serde::Serialize>(path: &Path, value: &T) {
+    let bytes = serde_json::to_vec(value).expect("serialize capture artifact");
+    std::fs::write(path, &bytes).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
+}
+
+/// Feed one recovered final into the buffer with a synthetic, session-unique
+/// vendor label. The source capture never persisted the vendor's own
+/// diarization tag (only Lumen's post-hoc resolved `speaker_id`, which this
+/// replay deliberately never reads — see [`SourceCaptureRow`]), so a distinct
+/// label per final is the honest input: it hands the engine no
+/// vendor-correlation crutch, matching how `captured_live_local_first_replay`
+/// above already replays a DB-sourced session with no label at all.
+fn push_recovered_final(
+    buffer: &crate::live_transcript_buffer::LiveTranscriptBuffer,
+    cursor: usize,
+    recovered: &RecoveredFinal,
+) {
+    let provider_label = format!("provider-{cursor}");
+    buffer.push_final_segment(
+        recovered.row.start_ms,
+        recovered.row.end_ms,
+        recovered.row.text.clone(),
+        recovered.row.language.clone(),
+        recovered.row.confidence,
+        Some(&provider_label),
+    );
+}
+
+/// U0 (checkpoint 2026-08-12): replay a vendor session ALREADY PAID FOR
+/// against TODAY's production `LiveTranscriptBuffer` + `SpeakerEngine`, and
+/// re-emit the row / speaker-frame / speaker-roster family the desktop
+/// TypeScript scorers read (`captionRowStability.test.ts`,
+/// `meetingRowTruth.test.ts`, `meetingCaptionQuality.test.ts`).
+///
+/// ## Why replay, not resynthesize
+///
+/// The AMI corpus carries ground-truth "who spoke when" (RTTM). Synthesising
+/// finals from it was considered and rejected (explorer finding §4, this
+/// run): a final built on a truth boundary arrives on a boundary the engine
+/// did not have to infer, which is the exact thing under test — clustering
+/// scores 1.000 given ideal segments and 0.769 given real ones in this run's
+/// own measurements. A fixture built that way could go green with no product
+/// improvement, and it would stop being a per-vendor test. So the vendor's
+/// OWN commit cadence — its real fragmentation, its real timing, its real
+/// per-vendor batching — has to survive into the replay unchanged, and only
+/// the identity decision may move.
+///
+/// ## What is carried through unchanged, and what is re-decided
+///
+/// From the source capture: `start_ms`, `end_ms`, `text`, `language`,
+/// `confidence`, and the frame-by-frame arrival order (see
+/// [`recover_finals_by_arrival`]). Discarded on purpose: every attribution
+/// field the source capture carries (`speaker_id`, `speaker_updated_at`,
+/// `speaker_update_reason`) and the roster it shipped with — those are
+/// exactly what this replay asks TODAY's engine to decide again, through the
+/// same `push_final_segment` → local-first acoustic pipeline the real app
+/// uses (see [`push_recovered_final`]).
+///
+/// ## Cadence
+///
+/// Snapshots are taken on a fixed 240 ms grid (`CAPTURE_FRAME_MS`, cited in
+/// `meetingCaptionQuality.test.ts` as the real writer's constant —
+/// `live_vendor_session.rs`'s `RATE/50` tick times every 12th chunk) over the
+/// registered 120 000 ms AMI slice, for the same 501-frame shape every
+/// committed capture has. The acoustic engine itself still only advances on
+/// its OWN cadence (`DEFAULT_LOCAL_CONTEXT_ADVANCE_MS`, 4 s) — the 240 ms grid
+/// only decides when a snapshot is taken, exactly as production separates
+/// "how often the row list is captured" from "how often the acoustic engine
+/// reconsiders it". The final frame additionally runs the same finalize-on-
+/// stop sequence `captured_live_local_first_replay` above uses (full drain,
+/// provider-correlated + adjacent-unattributed finalization), matching the
+/// "meeting has ended" state the last frame of every committed capture
+/// already represents.
+///
+/// ## What this does not do
+///
+/// It does not score anything — no DER, no word-truth recall; that is the
+/// TypeScript scorers' job on whatever this writes. It writes nothing under
+/// `.qa-fixtures/` by default — the caller names
+/// `LUMEN_MEETING_CAPTURE_OUT_DIR` — so it cannot silently clobber a paid
+/// capture another suite still depends on.
+///
+/// ```text
+/// LUMEN_MEETING_CAPTURE_VENDOR=speechmatics \
+/// LUMEN_MEETING_CAPTURE_SOURCE_ROWS=/path/to/speechmatics-meeting-rows.json \
+/// LUMEN_MEETING_CAPTURE_OUT_DIR=/tmp/regenerated \
+///   cargo test -p lumen --bin lumen \
+///   speaker_engine::der_eval::meeting_evidence_capture_replay \
+///   -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "meeting evidence capture replay — needs an already-captured vendor rows file, the \
+            registered AMI slice, and on-disk ONNX models; run with --ignored"]
+fn meeting_evidence_capture_replay() {
+    use crate::live_transcript_buffer::{LiveTranscriptBuffer, DEFAULT_LOCAL_CONTEXT_ADVANCE_MS};
+    use crate::speaker_engine::embedding_worker::spawn_embedding_worker;
+    use crate::speaker_engine::turn_audio::TurnAudioTap;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let vendor = std::env::var("LUMEN_MEETING_CAPTURE_VENDOR")
+        .expect("LUMEN_MEETING_CAPTURE_VENDOR is required (speechmatics|soniox|elevenlabs)");
+    let source_path = PathBuf::from(std::env::var("LUMEN_MEETING_CAPTURE_SOURCE_ROWS").expect(
+        "LUMEN_MEETING_CAPTURE_SOURCE_ROWS is required: path to an already-captured \
+         <vendor>-meeting-rows.json to replay",
+    ));
+    let out_dir = PathBuf::from(
+        std::env::var("LUMEN_MEETING_CAPTURE_OUT_DIR")
+            .expect("LUMEN_MEETING_CAPTURE_OUT_DIR is required"),
+    );
+    std::fs::create_dir_all(&out_dir)
+        .unwrap_or_else(|e| panic!("create {}: {e}", out_dir.display()));
+
+    // Fail loudly rather than silently degrade: without these, the worker
+    // falls back to whole-turn embedding and this replay would measure a
+    // different, weaker pipeline than production ships.
+    let seg_model = segmentation::segmentation_model_path().expect("no home dir for model path");
+    assert!(
+        seg_model.is_file(),
+        "segmentation model missing at {} — run the desktop app once so it downloads, then retry",
+        seg_model.display()
+    );
+    let emb_model = embedder::embedding_model_path().expect("no home dir for model path");
+    assert!(
+        emb_model.is_file(),
+        "embedding model missing at {} — run the desktop app once so it downloads, then retry",
+        emb_model.display()
+    );
+
+    // --- Acoustic side: the same registered public 120 s AMI slice every
+    // paid vendor capture in this repository was scored against. ---
+    let wav_path = std::env::temp_dir()
+        .join("lumen-speaker-harness")
+        .join("ami-es2004a-720-840.wav");
+    assert!(
+        wav_path.is_file(),
+        "the registered AMI meeting slice is missing at {} — run `bash scripts/speaker-harness.sh \
+         ami` once to build it. This replay deliberately refuses to substitute a different \
+         recording.",
+        wav_path.display()
+    );
+    let (pcm16, native_rate, channels) =
+        read_wav_pcm16_tolerant(&wav_path).expect("read AMI fixture PCM");
+    assert_eq!(
+        native_rate, 16_000,
+        "registered AMI fixture sample rate changed"
+    );
+    assert_eq!(channels, 1, "registered AMI fixture channel count changed");
+    assert_eq!(
+        pcm16.len(),
+        1_920_000,
+        "registered AMI fixture sample count changed"
+    );
+    let mut pcm_bytes = Vec::with_capacity(pcm16.len() * 2);
+    for sample in &pcm16 {
+        pcm_bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    assert_eq!(
+        sha256_hex(&pcm_bytes),
+        "e7bdcba69cb93fda0af8cbe38bdcb5738472efc3dd244837b5cf5e9affd881a3",
+        "registered AMI fixture content changed; refusing to score against an unattested recording"
+    );
+
+    // --- Vendor side: the finals already paid for. ---
+    let source_bytes = std::fs::read(&source_path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", source_path.display()));
+    let source_frames: Vec<Vec<SourceCaptureRow>> = serde_json::from_slice(&source_bytes)
+        .unwrap_or_else(|e| {
+            panic!(
+                "parse {} as an array of row-snapshot frames: {e}",
+                source_path.display()
+            )
+        });
+    assert!(
+        !source_frames.is_empty(),
+        "{} holds no frames to replay",
+        source_path.display()
+    );
+    let finals = recover_finals_by_arrival(&source_frames);
+    assert!(
+        !finals.is_empty(),
+        "{} holds frames but no row ever appears in them",
+        source_path.display()
+    );
+    const TOTAL_AUDIO_MS: i64 = 120_000;
+    assert!(
+        finals
+            .iter()
+            .all(|recovered| recovered.row.end_ms <= TOTAL_AUDIO_MS),
+        "a recovered final ends past the registered {TOTAL_AUDIO_MS}ms AMI slice — {} is not a \
+         capture of the registered fixture",
+        source_path.display()
+    );
+    println!(
+        "[{vendor}] recovered {} already-captured finals from {} frames of {}",
+        finals.len(),
+        source_frames.len(),
+        source_path.display()
+    );
+
+    // --- Replay through TODAY's production pipeline. ---
+    let buffer = Arc::new(LiveTranscriptBuffer::with_settings(
+        format!("{vendor}-meeting-replay"),
+        gates::MIN_ACOUSTIC_COSINE_FOR_MATCH,
+        DEFAULT_LOCAL_CONTEXT_ADVANCE_MS,
+    ));
+    buffer.set_local_first(true);
+    buffer.activate_audio_clock_contexts();
+    let tap = Arc::new(TurnAudioTap::new(16_000, 180));
+    buffer.attach_turn_tap(Arc::clone(&tap));
+    let sender = spawn_embedding_worker(Arc::downgrade(&buffer), Arc::clone(&tap));
+    buffer.attach_embedding_pipeline(sender.clone());
+
+    const CAPTURE_FRAME_MS: i64 = 240; // meetingCaptionQuality.test.ts's cited writer cadence
+    let frame_count = (TOTAL_AUDIO_MS / CAPTURE_FRAME_MS) as usize + 1; // 501, matching every committed capture
+
+    let mut rows_out: Vec<Vec<crate::db::TranscriptSegmentRow>> = Vec::with_capacity(frame_count);
+    let mut speaker_frames_out: Vec<Vec<crate::db::SpeakerRow>> = Vec::with_capacity(frame_count);
+    let mut audio_cursor = 0usize;
+    let mut final_cursor = 0usize;
+    let mut next_context_end_ms = DEFAULT_LOCAL_CONTEXT_ADVANCE_MS;
+
+    for frame_index in 0..frame_count {
+        let target_ms = (frame_index as i64) * CAPTURE_FRAME_MS;
+        let last_frame = frame_index + 1 == frame_count;
+        let target_samples = if last_frame {
+            pcm16.len()
+        } else {
+            ((target_ms as usize) * 16_000 / 1000).min(pcm16.len())
+        };
+        if target_samples > audio_cursor {
+            tap.push(&pcm16[audio_cursor..target_samples]);
+            audio_cursor = target_samples;
+        }
+        while final_cursor < finals.len() && finals[final_cursor].arrival_frame <= frame_index {
+            push_recovered_final(&buffer, final_cursor, &finals[final_cursor]);
+            final_cursor += 1;
+        }
+        while next_context_end_ms <= target_ms {
+            if buffer.enqueue_local_context_at(next_context_end_ms) {
+                assert!(
+                    sender.drain(Duration::from_secs(5)),
+                    "audio-clock context {next_context_end_ms}ms did not finish within the \
+                     bounded replay window"
+                );
+            }
+            next_context_end_ms =
+                next_context_end_ms.saturating_add(DEFAULT_LOCAL_CONTEXT_ADVANCE_MS);
+        }
+
+        if last_frame {
+            // Same "meeting stop" sequence `captured_live_local_first_replay`
+            // runs above: whatever the arrival diff placed past this point
+            // (should be nothing, per the assertion above, but not assumed)
+            // is still pushed rather than silently dropped, then the
+            // pipeline is fully settled before the closing snapshot —
+            // matching what the last frame of every committed capture
+            // already represents.
+            while final_cursor < finals.len() {
+                push_recovered_final(&buffer, final_cursor, &finals[final_cursor]);
+                final_cursor += 1;
+            }
+            assert!(
+                buffer.drain_embedding_pipeline(Duration::from_secs(20)),
+                "closing drain must finish before the meeting-stop snapshot"
+            );
+            std::thread::sleep(Duration::from_millis(300));
+            let _ = buffer.finalize_provider_correlated_fragments();
+            let _ = buffer.finalize_adjacent_unattributed_fragments();
+        }
+
+        rows_out.push(buffer.snapshot_segments());
+        speaker_frames_out.push(buffer.snapshot_speakers_for_ui());
+    }
+
+    assert_eq!(
+        rows_out.len(),
+        frame_count,
+        "row frame count must match the AMI-slice grid"
+    );
+    assert_eq!(
+        speaker_frames_out.len(),
+        frame_count,
+        "speaker-frame count must match the AMI-slice grid"
+    );
+    let speakers_out = speaker_frames_out.last().cloned().unwrap_or_default();
+
+    let rows_path = out_dir.join(format!("{vendor}-meeting-rows.json"));
+    let speaker_frames_path = out_dir.join(format!("{vendor}-meeting-speaker-frames.json"));
+    let speakers_path = out_dir.join(format!("{vendor}-meeting-speakers.json"));
+    write_capture_json(&rows_path, &rows_out);
+    write_capture_json(&speaker_frames_path, &speaker_frames_out);
+    write_capture_json(&speakers_path, &speakers_out);
+
+    println!(
+        "[{vendor}] wrote {} row frames, {} speaker-roster frames, {} final speaker(s) to {}",
+        rows_out.len(),
+        speaker_frames_out.len(),
+        speakers_out.len(),
+        out_dir.display()
+    );
+    for speaker in &speakers_out {
+        println!(
+            "  {} label={:?} match_source={}",
+            speaker.id, speaker.label, speaker.match_source
+        );
+    }
+}
+
 /// Cross-vendor identity heal (LUM-0089, the owner's #1 bug) on the headless
 /// harness: the SAME voice (jfk) speaks three turns, but the "vendor" labels the
 /// third turn DIFFERENTLY (S1, S1, then X9) — exactly what a second vendor, or a
