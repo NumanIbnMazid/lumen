@@ -1534,6 +1534,13 @@ struct TurnMembership {
     start_ms: i64,
     end_ms: i64,
     closed: bool,
+    /// Has a committed final already joined this membership?
+    ///
+    /// This is the one fact that separates "a partial is finalizing" from "new
+    /// speech arrived under the same vendor label", and without it the ledger
+    /// cannot tell them apart. See the mixed case in `reserve`'s
+    /// `acoustic_compatible`.
+    has_committed_final: bool,
 }
 
 struct LiveTurnLedger {
@@ -1622,6 +1629,7 @@ impl LiveTurnLedger {
         start_ms: i64,
         end_ms: i64,
         activate: bool,
+        from_final: bool,
     ) -> TurnBinding {
         let assignment_reason = match (provider_turn.is_some(), local_owner.is_some()) {
             (true, true) => TurnAssignmentReason::ProviderAcousticAgreement,
@@ -1638,6 +1646,7 @@ impl LiveTurnLedger {
             start_ms,
             end_ms,
             closed: !activate,
+            has_committed_final: from_final,
         });
         if activate {
             self.active_by_epoch
@@ -1708,7 +1717,34 @@ impl LiveTurnLedger {
                 // stream (ElevenLabs) has no such boundary authority: losing
                 // or gaining an owner is an honestly unknown interruption and
                 // must close the active key rather than folding A/unknown/A.
-                _ => provider_turn.is_some() && active.provider_turn.is_some(),
+                // Gaining an owner the open turn never had is two different
+                // situations, and the ledger could not tell them apart until
+                // `has_committed_final` existed:
+                //
+                //   * the membership holds only partials of this same speech,
+                //     now finalizing — attribution simply caught up, and
+                //     splitting here tears a partial from its own final. That
+                //     is reflow, worse than the defect, and it is exactly what
+                //     `cross_vendor_acceptance_soniox_raw_tokens_keep_aba_and_reconnect_truth`
+                //     catches. Reuse.
+                //
+                //   * the membership already accepted a committed final whose
+                //     owner was never resolved, and this is new speech with a
+                //     known and different owner. The vendor's label did not
+                //     change, but the room did. Split.
+                //
+                // Without this, a vendor label that does not change at a speaker
+                // boundary produced 19.2 s and 25.4 s rows on a slice with 23
+                // speaker changes, and one row wearing one cluster is read as
+                // four separate defects.
+                (Some(_), None) => {
+                    !active.has_committed_final
+                        && provider_turn.is_some()
+                        && active.provider_turn.is_some()
+                }
+                // Losing an owner is ordinary attribution lag inside one
+                // person's speech. Unchanged — splitting on it is LUM-0207.
+                (None, Some(_)) => provider_turn.is_some() && active.provider_turn.is_some(),
             };
             provider_compatible && acoustic_compatible
         });
@@ -1725,7 +1761,15 @@ impl LiveTurnLedger {
                 .as_ref()
                 .is_some_and(|current| end_ms <= current.start_ms)
         {
-            return self.allocate(epoch, provider_turn, local_owner, start_ms, end_ms, false);
+            return self.allocate(
+                epoch,
+                provider_turn,
+                local_owner,
+                start_ms,
+                end_ms,
+                false,
+                allow_unresolved,
+            );
         }
 
         if can_reuse {
@@ -1738,6 +1782,7 @@ impl LiveTurnLedger {
                 if active.local_owner.is_none() {
                     active.local_owner = local_owner.map(Arc::from);
                 }
+                active.has_committed_final |= allow_unresolved;
             }
             return TurnBinding {
                 turn_key: Some(key.to_string()),
@@ -1746,7 +1791,15 @@ impl LiveTurnLedger {
         }
 
         self.close_active(epoch.sequence);
-        self.allocate(epoch, provider_turn, local_owner, start_ms, end_ms, true)
+        self.allocate(
+            epoch,
+            provider_turn,
+            local_owner,
+            start_ms,
+            end_ms,
+            true,
+            allow_unresolved,
+        )
     }
 }
 
