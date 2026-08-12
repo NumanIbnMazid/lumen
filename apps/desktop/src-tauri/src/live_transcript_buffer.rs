@@ -9728,7 +9728,7 @@ mod tests {
         assert!(!buffer.activate_soniox_boundary_epoch(&replay));
     }
 
-    // Test 1: the mechanism using ONLY code that predates 65bbcef7 by weeks
+    // Test 1: the mechanism using ONLY code that predates 65bbcef by weeks
     // (ordinary two-observation promotion via `assign_turn_acoustically`).
     #[test]
     fn a_name_survives_the_merge_that_takes_its_cluster_away() {
@@ -9878,8 +9878,8 @@ mod tests {
     }
 
     // Test 2: the SAME revocation reaching a population that could not have
-    // been promoted at all before 65bbcef7 (single observation, minted
-    // through the cannot-link door 4907eb3f opened).
+    // been promoted at all before 65bbcef (single observation, minted
+    // through the cannot-link door 4907eb3 opened).
     #[test]
     fn a_brief_speakers_name_also_survives_a_later_gray_zone_cluster() {
         let b = LiveTranscriptBuffer::new("m-scratch-promotion-revocation-cannot-link".into());
@@ -9906,7 +9906,7 @@ mod tests {
             .unwrap_or_else(|| panic!("target row present in {first:?}"));
         assert_ne!(
             first_target.match_source, "provisional",
-            "segmenter corroboration alone must promote a one-observation cluster (65bbcef7)"
+            "segmenter corroboration alone must promote a one-observation cluster (65bbcef)"
         );
 
         let later = b
@@ -9926,7 +9926,7 @@ mod tests {
         assert_ne!(
             second_target.match_source, "provisional",
             "the exact same revocation now also reaches a class of cluster that, before \
-             65bbcef7, could never have been promoted in the first place"
+             65bbcef, could never have been promoted in the first place"
         );
     }
 
