@@ -249,8 +249,8 @@ use crate::speaker_engine::turn_audio::TurnAudioTap;
 use crate::speaker_engine::{
     BoundaryAcousticCandidate, BoundaryCommitError as EngineBoundaryCommitError,
     BoundaryEmbeddingInput, BoundaryEngineCommitOutput, BoundaryEnginePlan, BoundaryPlanError,
-    FixedBoundaryEmbedding, FixedBoundaryKey, MergeEffect, PrintsOutcome, RecognitionOutcome,
-    RecognitionSource, SpeakerEngine, MAX_ENGINE_KEY_BYTES, MAX_PENDING_VOICES,
+    ClusterRowEvidence, FixedBoundaryEmbedding, FixedBoundaryKey, MergeEffect, PrintsOutcome,
+    RecognitionOutcome, RecognitionSource, SpeakerEngine, MAX_ENGINE_KEY_BYTES, MAX_PENDING_VOICES,
     MAX_SESSION_CLUSTERS,
 };
 
@@ -5979,15 +5979,42 @@ impl LiveTranscriptBuffer {
     /// Fold together clusters whose accumulated voice-prints say they are
     /// the same physical voice; reassigns the orphans' segments. Returns
     /// `true` when at least one merge happened.
+    ///
+    /// Measures each cluster's row-level evidence from this buffer's own
+    /// segment store and hands it to the engine's survivor tie-break
+    /// (LUM-0222 `heal-overwrites-correct-speaker`): the engine holds no
+    /// segments of its own, so without this it cannot tell a correctly
+    /// identified new speaker with more finalized rows from one that merely
+    /// existed first.
     pub fn consolidate_speaker_clusters(&self) -> bool {
         let Some(_transition) = self.begin_speaker_state_transition() else {
             return false;
         };
-        let effects = self.engine.consolidate();
+        let row_evidence = self.cluster_row_evidence();
+        let effects = self.engine.consolidate_with_row_evidence(&row_evidence);
         for effect in &effects {
             self.apply_merge_effect(effect);
         }
         !effects.is_empty()
+    }
+
+    /// Finalized row count and total spoken duration currently attributed to
+    /// each speaker, keyed by cluster id. Built fresh from the live segment
+    /// store immediately before every consolidation call — see
+    /// [`Self::consolidate_speaker_clusters`] and
+    /// [`crate::speaker_engine::ClusterRowEvidence`].
+    fn cluster_row_evidence(&self) -> HashMap<String, ClusterRowEvidence> {
+        let mut evidence: HashMap<String, ClusterRowEvidence> = HashMap::new();
+        let segments = self.segments.read().unwrap_or_else(|e| e.into_inner());
+        for row in segments.iter() {
+            let Some(speaker_id) = row.speaker_id.as_deref() else {
+                continue;
+            };
+            let entry = evidence.entry(speaker_id.to_string()).or_default();
+            entry.finalized_rows += 1;
+            entry.duration_ms += (row.end_ms - row.start_ms).max(0);
+        }
+        evidence
     }
 
     /// Local-first acoustic capture has no provider identity namespace to

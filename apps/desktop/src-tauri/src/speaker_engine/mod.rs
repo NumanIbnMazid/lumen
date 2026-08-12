@@ -159,6 +159,22 @@ pub struct MergeEffect {
     pub reason: String,
 }
 
+/// How much a cluster already owns on screen: finalized transcript rows and
+/// their total spoken duration. The engine keeps no segments of its own (see
+/// the module doc), so it cannot compute this — the caller (`LiveTranscriptBuffer`,
+/// which owns the segment store) measures it and passes it in. Used only to
+/// break a consolidation survivor tie in [`SpeakerEngine::find_consolidation_candidate`]
+/// once identity rank, `established()`, and `embedding_count` have already
+/// tied; it never decides whether two clusters match, only which of two
+/// already-agreed-same-voice clusters keeps its rows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClusterRowEvidence {
+    /// Finalized transcript rows currently attributed to this cluster.
+    pub finalized_rows: usize,
+    /// Sum of `end_ms - start_ms` across those rows.
+    pub duration_ms: i64,
+}
+
 /// Outcome of feeding a turn embedding to a label (LUM-0055).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnEmbeddingOutcome {
@@ -2766,9 +2782,39 @@ impl SpeakerEngine {
     /// - never folds a manual cluster into an automatic one;
     /// - skips clusters detached by a per-line correction;
     /// - the established (named/profiled) side is canonical; two anonymous
-    ///   clusters merge into the earlier one.
+    ///   clusters merge into whichever has more evidence (embedding count,
+    ///   then caller-supplied row evidence — see
+    ///   [`Self::consolidate_with_row_evidence`]), falling back to the
+    ///   earlier one only once evidence also ties.
+    ///
+    /// Row-evidence-blind: the live path calls
+    /// [`Self::consolidate_with_row_evidence`] instead so a correctly
+    /// identified new speaker with more finalized rows isn't relabelled onto
+    /// whichever cluster merely existed first. This entry point now only
+    /// backs the engine's own unit tests, which exercise the tie-break
+    /// without a segment store to measure evidence from.
+    #[cfg(test)]
     pub fn consolidate(&self) -> Vec<MergeEffect> {
-        self.consolidate_with_single_observation_heal(true)
+        self.consolidate_with_single_observation_heal(true, None)
+    }
+
+    /// Same merge as the engine's `consolidate` test entry point, but with
+    /// row-level evidence for the survivor tie-break (LUM-0222
+    /// `heal-overwrites-correct-speaker`): when
+    /// two clusters are tied on identity rank, `established()`, and
+    /// `embedding_count`, the side with more finalized rows (then more
+    /// spoken duration) survives instead of unconditionally the earlier
+    /// `created_at`. `row_evidence` is keyed by cluster id; a cluster absent
+    /// from the map is treated as owning nothing, which reproduces the old
+    /// unconditional-`created_at` behavior for that side. This is the entry
+    /// point the live path (`LiveTranscriptBuffer::consolidate_speaker_clusters`)
+    /// uses; `consolidate()` stays evidence-blind for callers with no segment
+    /// store to measure from.
+    pub fn consolidate_with_row_evidence(
+        &self,
+        row_evidence: &HashMap<String, ClusterRowEvidence>,
+    ) -> Vec<MergeEffect> {
+        self.consolidate_with_single_observation_heal(true, Some(row_evidence))
     }
 
     /// Local-first attribution deliberately has a stricter consolidation
@@ -2777,7 +2823,8 @@ impl SpeakerEngine {
     /// outgoing speaker in one short or mixed context.  Requiring authority
     /// on both sides prevents that one-off similarity from permanently
     /// swallowing the new speaker.  Cross-vendor and named-library healing
-    /// still go through recognition or the normal [`Self::consolidate`] path.
+    /// still go through recognition or the normal
+    /// [`Self::consolidate_with_row_evidence`] path.
     pub fn consolidate_local_first(&self) -> Vec<MergeEffect> {
         // `assign_turn_acoustically` is already the local-first cluster
         // decision: it compares each context with the current centroids at the
@@ -2795,6 +2842,7 @@ impl SpeakerEngine {
     fn consolidate_with_single_observation_heal(
         &self,
         allow_single_observation_heal: bool,
+        row_evidence: Option<&HashMap<String, ClusterRowEvidence>>,
     ) -> Vec<MergeEffect> {
         if self.legacy_cluster_state_over_capacity() {
             return Vec::new();
@@ -2808,6 +2856,7 @@ impl SpeakerEngine {
                 &st,
                 self.match_threshold,
                 allow_single_observation_heal,
+                row_evidence,
             ) else {
                 break;
             };
@@ -2835,6 +2884,7 @@ impl SpeakerEngine {
         st: &EngineState,
         merge_threshold: f32,
         allow_single_observation_heal: bool,
+        row_evidence: Option<&HashMap<String, ClusterRowEvidence>>,
     ) -> Option<(String, String)> {
         let mut rows: Vec<&Cluster> = st
             .clusters
@@ -2961,27 +3011,51 @@ impl SpeakerEngine {
                 // keeps the change narrow instead of silently flipping the
                 // default for every tie.
                 //
-                // This narrows how often a correctly identified, better-
-                // evidenced new speaker gets silently relabelled back onto
-                // whichever cluster merely existed first (the owner's
-                // report). It does NOT stop a merge between two clusters
-                // that are tied on embedding_count too (e.g. both freshly
-                // authority-grade at the same observation count) from
-                // keeping the earlier side, and it does not raise the bar
-                // for a merge firing at all — two genuinely distinct voices
-                // with close-but-tied evidence can still wrongly
+                // Two clusters can still tie on embedding_count too — the
+                // common case is exactly two fresh, equally-authority-grade
+                // clusters (e.g. 2 folded observations each), which is the
+                // normal shape of two ordinary mid-meeting participants and
+                // does not by itself say anything about which one is the
+                // better-evidenced identification. For that residual tie,
+                // break it with row-level evidence — finalized transcript
+                // rows, then total spoken duration — that the CALLER
+                // measures from its segment store and passes in via
+                // `row_evidence`; the engine holds no segments of its own
+                // (see the module doc) so it cannot compute this itself. A
+                // cluster missing from the map (or no map at all, e.g. the
+                // plain `consolidate()` entry point) counts as owning
+                // nothing, which reproduces the pre-existing behavior for
+                // that side. As with embedding_count, only a STRICT
+                // improvement moves the winner off the default; equal
+                // evidence on every rung — including the common case of two
+                // clusters with no rows at all — still falls through to
+                // `created_at`, unchanged from before. This does not raise
+                // the bar for a merge firing at all — two genuinely distinct
+                // voices with close-but-tied evidence can still wrongly
                 // consolidate. See the LUM-0222 family finding
                 // (`heal-overwrites-correct-speaker`) for the root-cause
-                // option this deliberately does not attempt.
+                // framing this row-evidence tie-break implements.
                 let rank = |c: &Cluster| match &c.identity {
                     Identity::Manual { .. } => 2,
                     Identity::Auto { .. } => 1,
                     Identity::Anonymous => 0,
                 };
+                let evidence_for = |c: &Cluster| -> ClusterRowEvidence {
+                    row_evidence
+                        .and_then(|m| m.get(&c.id))
+                        .copied()
+                        .unwrap_or_default()
+                };
                 let established_tie = rank(a) == rank(b) && a.established() == b.established();
+                let embedding_tie = established_tie && a.embedding_count == b.embedding_count;
+                let (ev_a, ev_b) = (evidence_for(a), evidence_for(b));
                 let (dup, canonical) = if rank(b) > rank(a)
                     || (rank(b) == rank(a) && b.established() && !a.established())
                     || (established_tie && b.embedding_count > a.embedding_count)
+                    || (embedding_tie && ev_b.finalized_rows > ev_a.finalized_rows)
+                    || (embedding_tie
+                        && ev_b.finalized_rows == ev_a.finalized_rows
+                        && ev_b.duration_ms > ev_a.duration_ms)
                 {
                     (a.id.clone(), b.id.clone())
                 } else {
