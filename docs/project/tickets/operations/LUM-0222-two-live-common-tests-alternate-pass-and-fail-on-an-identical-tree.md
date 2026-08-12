@@ -198,3 +198,31 @@ went **11 consecutive runs green** (8 isolated at `-j 16`, 3 full-suite). That i
 mechanism above rather than evidence of a fix — fewer failing tests means a shorter, less contended
 suite, which gives the worker a better chance inside its one second. It has not been fixed and should
 not be closed on a green streak.
+
+## 2026-08-12 (later) — the third test is racing to OBSERVE a transient, not waiting for a flag
+
+My earlier reading here was wrong and is corrected. I proposed that the busy-wait starved the worker
+and that sleeping instead of spinning would fix it. Measured: replacing `std::thread::yield_now()`
+with a 1 ms `sleep`, deadline unchanged, makes the test fail **5 runs out of 5** — deterministically,
+where before it was intermittent.
+
+That inverts the diagnosis. If the loop were waiting for a flag to be *set*, sleeping would help,
+because it hands the core to the worker. Failing every time when the poll gets slower means the test
+is not waiting for a state to arrive — **it is racing to catch a state before something clears it
+again.** Spinning wins that race by polling constantly; a 1 ms sleep misses the window.
+
+So `heal_dirty` is transient by design, and the assertion at
+`live_common.rs:2208` succeeds only if the poll happens to land inside a brief interval. That is
+inherently racy and no amount of deadline tuning fixes it — the reverted attempt is the proof, in
+both directions.
+
+**The fix must remove the observation race, not adjust the waiting.** The sidecar needs to record
+that a heal became dirty — a latch, a counter, or a completion signal the test can read after the
+fact — rather than the test trying to catch the flag mid-flight. That is a small production change
+(`BoundaryAdvisorySidecar` already exposes `heal_dirty_for_test` and `force_emit_success_for_test`,
+so the seam exists) and it is the honest fix.
+
+**Reverted**; nothing shipped. The test is back to its intermittent self and the suite is green.
+
+This also supersedes the "11 consecutive green runs" note above as evidence of anything: a race that
+is won more often on a quiet machine is exactly what that streak shows.
