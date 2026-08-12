@@ -31,6 +31,27 @@ function capturedCorrectionFocus(): CapturedCorrectionFocus | null {
 }
 
 /**
+ * Header-level time range for a multi-line paragraph, so a reader scrolled to
+ * the middle of a long same-speaker stretch can still place it in the
+ * recording (LUM-0207 design review, cause 3: the header renders once, and a
+ * reader mid-paragraph otherwise sees only that one line's own timestamp).
+ * Built only from the `displayMs`/`formatTime` each line already carries —
+ * no new field. A single-line paragraph already shows that one timestamp on
+ * the line itself, so a repeated range there would just be noise, and two
+ * lines close enough to format identically collapse to one time rather than
+ * an empty-looking "00:08–00:08".
+ */
+function paragraphTimeSpanLabel(
+  first: TranscriptSentenceRowProps,
+  last: TranscriptSentenceRowProps | undefined
+): string | null {
+  if (!last) return null;
+  const start = first.formatTime(first.displayMs);
+  const end = last.formatTime(last.displayMs);
+  return start === end ? null : `${start}–${end}`;
+}
+
+/**
  * Structural transcript paragraph: one canonical-owner article and one real
  * paragraph, with immutable/correctable child turns retained as keyed spans.
  */
@@ -42,6 +63,7 @@ export function TranscriptParagraph({ paragraph, getLineProps }: TranscriptParag
   const capturedFocus = capturedCorrectionFocus();
   const lineProps = paragraph.lines.map((line, index) => getLineProps(line, index));
   const first = lineProps[0];
+  const last = paragraph.lines.length > 1 ? lineProps.at(-1) : undefined;
 
   useLayoutEffect(() => {
     if (!capturedFocus || capturedFocus.target.isConnected) return;
@@ -77,6 +99,7 @@ export function TranscriptParagraph({ paragraph, getLineProps }: TranscriptParag
     .filter(Boolean)
     .join(' ');
   const ownerId = `${paragraph.lines[0]?.domId ?? paragraph.key}-owner`;
+  const timeSpan = paragraphTimeSpanLabel(first, last);
 
   return (
     <article ref={articleRef} className={rowClass} aria-labelledby={ownerId}>
@@ -89,6 +112,11 @@ export function TranscriptParagraph({ paragraph, getLineProps }: TranscriptParag
           {...(first.voiceTag !== undefined ? { voiceTag: first.voiceTag } : {})}
           {...(first.speakerMetaTitle ? { speakerMetaTitle: first.speakerMetaTitle } : {})}
         />
+        {timeSpan ? (
+          <span className="lumen-transcript-paragraph-time-span lumen-transcript-time">
+            {timeSpan}
+          </span>
+        ) : null}
       </header>
       <p className="lumen-transcript-semantic-paragraph">
         {paragraph.lines.map((line, index) => {

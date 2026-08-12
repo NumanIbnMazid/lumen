@@ -122,7 +122,12 @@ describe('caption row accessible name (LUM-0194)', () => {
     const article = container.querySelector('article');
     const header = container.querySelector('header');
     expect(article?.getAttribute('aria-labelledby')).toBe(header?.id);
-    expect((header?.textContent ?? '').trim()).toBe('Unknown speaker:');
+    // Two lines, so the header also carries the paragraph's time span
+    // (LUM-0207 follow-up: a reader mid-paragraph could see only the line
+    // they scrolled to, never the whole stretch). The identity and colon
+    // stay exactly as before; this asserts the added text is appended after
+    // them rather than replacing part of the accessible name.
+    expect((header?.textContent ?? '').trim()).toBe('Unknown speaker:00:08–00:12');
     expect(container.querySelectorAll('.lumen-transcript-speaker-name')).toHaveLength(1);
     expect(container.querySelectorAll('.lumen-transcript-turn-colon')).toHaveLength(1);
     expect(container.querySelectorAll('.lumen-transcript-semantic-paragraph')).toHaveLength(1);
