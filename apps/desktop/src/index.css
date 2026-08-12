@@ -875,8 +875,32 @@ textarea:focus-visible,
   min-width: 0;
 }
 
-.lumen-transcript-paragraph-line + .lumen-transcript-paragraph-line {
-  margin-top: 0.08rem;
+/*
+ * LUM-0207 shipped one header per same-speaker stretch but left the lines
+ * inside it touching (0.08rem — visually no gap). The owner's complaint
+ * ("same speaker paragraph lines are not intuitive") is that half-finished
+ * design: `LIVE_TURN_MAX_CHARS` deliberately breaks a long turn at sentence
+ * boundaries, and that rhythm needs *some* visual presentation even though
+ * the header must not repeat. A hairline plus real spacing gives each line a
+ * breath without the avatar/name/colon that would make it read as a new
+ * speaker turn — only the header carries that meaning.
+ *
+ * General sibling (`~`), not adjacent (`+`): every line but the first is
+ * preceded by an invisible `.sr-only` separator span (LUM-0194, so the
+ * accessible name doesn't run lines together), which sits directly between
+ * two `.lumen-transcript-paragraph-line` elements and breaks `+` entirely —
+ * confirmed live, this made the original 0.08rem rule dead CSS with zero
+ * effect, not just a small gap. `~` matches on any earlier sibling, so it
+ * survives that separator.
+ */
+.lumen-transcript-paragraph-line ~ .lumen-transcript-paragraph-line {
+  margin-top: 0.4rem;
+  padding-top: 0.35rem;
+  border-top: 1px solid var(--lumen-glass-border);
+}
+
+.lumen-transcript-paragraph-time-span {
+  white-space: nowrap;
 }
 
 .lumen-transcript-paragraph-line-meta {
