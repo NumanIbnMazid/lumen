@@ -1525,6 +1525,15 @@ pub struct TurnEvidence {
     pub local_evidence: LocalRangeEvidence,
 }
 
+/// Why a membership is being allocated: whether it becomes the epoch's active
+/// turn, and whether the thing allocating it is a committed final rather than a
+/// partial. Two booleans in a row read badly at the call site and pushed
+/// `allocate` past clippy's argument limit; naming them removes both problems.
+struct AllocationIntent {
+    activate: bool,
+    from_final: bool,
+}
+
 #[derive(Clone)]
 struct TurnMembership {
     key: Arc<str>,
@@ -1628,9 +1637,12 @@ impl LiveTurnLedger {
         local_owner: Option<&str>,
         start_ms: i64,
         end_ms: i64,
-        activate: bool,
-        from_final: bool,
+        intent: AllocationIntent,
     ) -> TurnBinding {
+        let AllocationIntent {
+            activate,
+            from_final,
+        } = intent;
         let assignment_reason = match (provider_turn.is_some(), local_owner.is_some()) {
             (true, true) => TurnAssignmentReason::ProviderAcousticAgreement,
             (true, false) => TurnAssignmentReason::ProviderBoundary,
@@ -1767,8 +1779,10 @@ impl LiveTurnLedger {
                 local_owner,
                 start_ms,
                 end_ms,
-                false,
-                allow_unresolved,
+                AllocationIntent {
+                    activate: false,
+                    from_final: allow_unresolved,
+                },
             );
         }
 
@@ -1797,8 +1811,10 @@ impl LiveTurnLedger {
             local_owner,
             start_ms,
             end_ms,
-            true,
-            allow_unresolved,
+            AllocationIntent {
+                activate: true,
+                from_final: allow_unresolved,
+            },
         )
     }
 }
