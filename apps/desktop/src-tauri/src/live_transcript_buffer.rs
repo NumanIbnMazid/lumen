@@ -1838,6 +1838,23 @@ pub struct LiveTranscriptBuffer {
     /// ever grows through session-capped cluster creation
     /// (`MAX_AUTOMATIC_SESSION_CLUSTERS`), never independently.
     cannot_link_corroborated: RwLock<HashSet<String>>,
+    /// Cluster ids [`Self::snapshot_speakers_for_ui_limited`] has, on some
+    /// earlier call, genuinely resolved to a non-`"provisional"` verdict
+    /// (evidence-confirmed or acoustically distinct — see
+    /// [`Self::mark_cluster_promoted`], never inserted for the grandfather
+    /// check itself). `match_source` is not a stored property of a cluster;
+    /// it is recomputed from scratch on every snapshot, and
+    /// [`Self::cluster_is_acoustically_distinct`] compares against the FULL
+    /// current cluster roster, which only grows through a meeting — so a
+    /// later, unrelated cluster landing in the acoustic gray zone could flip
+    /// an already-promoted cluster's distinctness verdict with no change to
+    /// its own evidence, un-naming a row already on screen. This set makes
+    /// that verdict monotonic: a name may still be CORRECTED (rename,
+    /// voice-library recognition, consolidation) but never WITHDRAWN to
+    /// Unknown speaker. Bounded the same way as `cannot_link_corroborated`:
+    /// only ever grows through session-capped cluster creation, never
+    /// independently, and is dropped with the buffer at meeting end.
+    promoted_clusters: RwLock<HashSet<String>>,
 }
 
 impl LiveTranscriptBuffer {
@@ -1893,6 +1910,7 @@ impl LiveTranscriptBuffer {
             uplink_backlog_ms: AtomicI64::new(-1),
             latency_samples: RwLock::new(VecDeque::new()),
             cannot_link_corroborated: RwLock::new(HashSet::new()),
+            promoted_clusters: RwLock::new(HashSet::new()),
         }
     }
 
@@ -5595,7 +5613,24 @@ impl LiveTranscriptBuffer {
             let acoustically_distinct = insufficient_evidence
                 && local_hypothesis
                 && self.cluster_is_acoustically_distinct(&row.id, &row_ids);
-            if local_hypothesis && insufficient_evidence && !acoustically_distinct {
+            let would_be_provisional =
+                local_hypothesis && insufficient_evidence && !acoustically_distinct;
+            // Promotion is recomputed from scratch every call, but the
+            // verdict must not be: `cluster_is_acoustically_distinct` compares
+            // against the full, ever-growing current cluster roster, so a
+            // later, unrelated cluster landing in the gray zone can flip
+            // `acoustically_distinct` for a row whose own evidence never
+            // changed. Remember every genuine non-provisional verdict this
+            // gate reaches — never for the grandfather check just below,
+            // only for a row that actually cleared it this round — and once
+            // remembered, never demote that id again for the life of the
+            // meeting. A name may still be corrected elsewhere (rename,
+            // voice-library recognition, consolidation); it may not be
+            // withdrawn to Unknown speaker.
+            if local_hypothesis && !would_be_provisional {
+                self.mark_cluster_promoted(&row.id);
+            }
+            if would_be_provisional && !self.cluster_was_promoted(&row.id) {
                 row.match_source = "provisional".to_string();
             }
         }
@@ -5663,6 +5698,33 @@ impl LiveTranscriptBuffer {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(cluster_id.to_string());
+    }
+
+    /// Record that `cluster_id` just cleared [`Self::snapshot_speakers_for_ui_limited`]'s
+    /// evidence/distinctness gate on its own merits — never called for the
+    /// grandfather branch itself, only for a row the untouched gate genuinely
+    /// resolved to non-`"provisional"` on this call. Idempotent and one-way,
+    /// matching [`Self::record_cannot_link_corroboration`]: nothing ever
+    /// removes an id once recorded, so a name once earned cannot later be
+    /// un-earned by a change elsewhere in the meeting.
+    fn mark_cluster_promoted(&self, cluster_id: &str) {
+        self.promoted_clusters
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(cluster_id.to_string());
+    }
+
+    /// True once [`Self::mark_cluster_promoted`] has recorded this cluster —
+    /// i.e. some earlier snapshot found it genuinely evidence-confirmed or
+    /// acoustically distinct. [`Self::snapshot_speakers_for_ui_limited`]
+    /// consults this to keep that verdict monotonic for the rest of the
+    /// meeting: it can only ever suppress a demotion this id already earned
+    /// its way out of, never grant one it never reached.
+    fn cluster_was_promoted(&self, cluster_id: &str) -> bool {
+        self.promoted_clusters
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(cluster_id)
     }
 
     /// True when this cluster's voice is unlike every other cluster's voice —
@@ -8261,6 +8323,220 @@ mod tests {
         assert_eq!(b.snapshot_speakers().len(), 1);
     }
 
+    /// Reproduces the owner's live report (2026-08-12): "Speaker firstly
+    /// identified correctly but then it auto corrected and puts under
+    /// previous speaker instead of the correct / actual newly identified
+    /// one."
+    ///
+    /// `find_consolidation_candidate` (speaker_engine/mod.rs) ranks two
+    /// Anonymous clusters as tied and then keeps whichever has the EARLIER
+    /// `created_at` as canonical, unconditionally — the tie-break never
+    /// looks at which side has more finalized rows, more spoken duration, or
+    /// more embedding observations. So when two distinct, already-correctly
+    /// -attributed speakers' acoustic centroids drift across the match
+    /// threshold (the ordinary false-positive risk `MIN_ACOUSTIC_COSINE_FOR_MATCH`'s
+    /// own calibration doc describes), the speaker who talked SECOND is the
+    /// one erased, even when they have STRICTLY MORE evidence on screen than
+    /// the speaker who talked first: every one of their already-correct rows
+    /// is silently rewritten to the first speaker's id and stamped with an
+    /// auto-heal `speaker_update_reason`, which is exactly the reason the
+    /// frontend's "auto-corrected" marker (`AUTO_HEAL_REASONS` in
+    /// apps/desktop/src/lib/transcript.ts) fires on.
+    #[test]
+    fn consolidation_relabels_a_correctly_identified_new_speaker_to_the_previous_one() {
+        let b = LiveTranscriptBuffer::new("m-heal-overwrites-correct".into());
+
+        // Speaker 1 (becomes the "previous speaker"): one short final, and
+        // just enough acoustic authority (2 folded observations) to
+        // participate in consolidation at all.
+        let (r1, _) = b.push_final_segment(0, 1_000, "hi".into(), None, None, Some("S1"));
+        let s1 = r1.speaker_id.expect("s1 cluster");
+        assert!(b
+            .observe_turn_embedding_for_label("S1", &[1.0, 0.0, 0.0, 0.0])
+            .is_some());
+        assert!(b
+            .observe_turn_embedding_for_label("S1", &[1.0, 0.0, 0.0, 0.0])
+            .is_some());
+
+        // Speaker 2 (the "actual newly identified" speaker): a new label, so
+        // a fresh, distinct cluster from turn one — correctly attributed —
+        // and given MORE evidence than speaker 1: three finals covering more
+        // speech than speaker 1 ever produced.
+        let (r2, _) = b.push_final_segment(
+            1_000,
+            3_500,
+            "actually here is my point".into(),
+            None,
+            None,
+            Some("S2"),
+        );
+        let s2 = r2.speaker_id.expect("s2 cluster");
+        assert_ne!(s1, s2, "a new label must originate its own cluster");
+        let _ = b.push_final_segment(
+            3_500,
+            6_000,
+            "continuing at some length".into(),
+            None,
+            None,
+            Some("S2"),
+        );
+        let _ = b.push_final_segment(
+            6_000,
+            8_500,
+            "and finishing the thought".into(),
+            None,
+            None,
+            Some("S2"),
+        );
+
+        // cosine([1,0,0,0], [0.6,0.8,0,0]) == 0.6: above the 0.40 match
+        // threshold and above the 0.30 distinct floor, modelling two
+        // centroids that drift into an acoustic false-positive match without
+        // needing real audio to demonstrate the tie-break defect below.
+        assert!(b
+            .observe_turn_embedding_for_label("S2", &[0.6, 0.8, 0.0, 0.0])
+            .is_some());
+        assert!(b
+            .observe_turn_embedding_for_label("S2", &[0.6, 0.8, 0.0, 0.0])
+            .is_some());
+
+        // Before consolidation: attribution is correct. Speaker 2's three
+        // rows carry their own identity, distinct from speaker 1.
+        let before = b.snapshot_segments();
+        assert_eq!(before[1].speaker_id.as_deref(), Some(s2.as_str()));
+        assert_eq!(before[2].speaker_id.as_deref(), Some(s2.as_str()));
+        assert_eq!(before[3].speaker_id.as_deref(), Some(s2.as_str()));
+        assert_eq!(
+            b.snapshot_speakers().len(),
+            2,
+            "two distinct, correctly-attributed speakers before consolidation"
+        );
+
+        // The live embedding worker calls this after every turn
+        // (embedding_worker.rs, "Acoustic consolidation (LUM-0070)"), so this
+        // models an ordinary mid-meeting tick, not an artificial trigger.
+        assert!(
+            b.consolidate_speaker_clusters(),
+            "the acoustic match above threshold must fire a consolidation"
+        );
+
+        let after = b.snapshot_segments();
+
+        // EXPECTED (correct) behaviour: a merge between two already-correct
+        // identities must not erase the side with as much or more evidence.
+        // Speaker 2 had 3 rows / more spoken duration to speaker 1's 1 row,
+        // and identical embedding authority (2 observations each), so if
+        // anyone's rows move, it should be speaker 1's single "hi" — not
+        // speaker 2's three already-correct rows.
+        //
+        // ACTUAL (defect): `find_consolidation_candidate`'s tie-break
+        // (speaker_engine/mod.rs) keeps whichever Anonymous cluster has the
+        // EARLIER `created_at` as canonical, full stop — it never consults
+        // row count, duration, or embedding strength. Speaker 1 spoke first,
+        // so speaker 1 wins regardless of speaker 2's stronger evidence, and
+        // `reassign_all_segments_from_speaker` (live_transcript_buffer.rs)
+        // then unconditionally rewrites every one of speaker 2's rows. This
+        // assertion fails on that code today: row 2 ("actually here is my
+        // point"), correctly speaker 2 before the call, comes back as
+        // speaker 1 — the previous speaker — after it.
+        assert_eq!(
+            after[1].speaker_id.as_deref(),
+            Some(s2.as_str()),
+            "row 2 (\"actually here is my point\") was correctly attributed to the NEW \
+             speaker {s2} and had MORE evidence than speaker {s1} (3 rows vs. 1, more \
+             duration), yet after consolidate_speaker_clusters() it became {:?} — the \
+             PREVIOUS speaker, whose only advantage was speaking first. This is the \
+             owner's report: a speaker identified correctly gets auto-corrected onto the \
+             previous speaker instead of staying the correct, newly identified one.",
+            after[1].speaker_id.as_deref()
+        );
+        assert_eq!(
+            after[2].speaker_id.as_deref(),
+            Some(s2.as_str()),
+            "row 3 (\"continuing at some length\") was correctly speaker {s2} and should \
+             stay speaker {s2}; it became {:?} instead",
+            after[2].speaker_id.as_deref()
+        );
+        assert_eq!(
+            after[3].speaker_id.as_deref(),
+            Some(s2.as_str()),
+            "row 4 (\"and finishing the thought\") was correctly speaker {s2} and should \
+             stay speaker {s2}; it became {:?} instead",
+            after[3].speaker_id.as_deref()
+        );
+    }
+
+    /// Narrower companion to the reproduction above, isolating the exact
+    /// case the `find_consolidation_candidate` evidence-aware tie-break
+    /// fix (speaker_engine/mod.rs) actually resolves. The test above
+    /// deliberately holds both sides at IDENTICAL embedding authority (2
+    /// observations each) to document the row-count/duration gap the fix
+    /// does not close; this fixture instead gives the later-created,
+    /// correctly-identified speaker STRICTLY MORE folded embedding
+    /// observations than the earlier one — the one signal
+    /// `embedding_count` can actually see — so a passing run here is real
+    /// evidence the fix works, not just that the other test's assertions
+    /// happen to already hold.
+    #[test]
+    fn consolidation_keeps_the_better_evidenced_speaker_on_an_embedding_count_tie() {
+        let b = LiveTranscriptBuffer::new("m-heal-evidence-tiebreak".into());
+
+        // Speaker 1 (previous): bare minimum acoustic authority (2 folded
+        // observations, the floor for `both_authority`).
+        let (r1, _) = b.push_final_segment(0, 1_000, "hi".into(), None, None, Some("S1"));
+        let s1 = r1.speaker_id.expect("s1 cluster");
+        assert!(b
+            .observe_turn_embedding_for_label("S1", &[1.0, 0.0, 0.0, 0.0])
+            .is_some());
+        assert!(b
+            .observe_turn_embedding_for_label("S1", &[1.0, 0.0, 0.0, 0.0])
+            .is_some());
+
+        // Speaker 2 (the newly identified speaker): a fresh cluster from
+        // turn one, correctly attributed, and given MORE folded embedding
+        // observations than speaker 1 (4 vs 2).
+        let (r2, _) = b.push_final_segment(
+            1_000,
+            2_000,
+            "actually here is my point".into(),
+            None,
+            None,
+            Some("S2"),
+        );
+        let s2 = r2.speaker_id.expect("s2 cluster");
+        assert_ne!(s1, s2, "a new label must originate its own cluster");
+        for _ in 0..4 {
+            assert!(b
+                .observe_turn_embedding_for_label("S2", &[0.6, 0.8, 0.0, 0.0])
+                .is_some());
+        }
+
+        // cosine([1,0,0,0], [0.6,0.8,0,0]) == 0.6: same acoustic near-miss
+        // as the reproduction above, above the 0.40 match threshold.
+        let before = b.snapshot_segments();
+        assert_eq!(before[0].speaker_id.as_deref(), Some(s1.as_str()));
+        assert_eq!(before[1].speaker_id.as_deref(), Some(s2.as_str()));
+
+        assert!(
+            b.consolidate_speaker_clusters(),
+            "the acoustic match above threshold must fire a consolidation"
+        );
+
+        let after = b.snapshot_segments();
+        assert_eq!(
+            after[1].speaker_id.as_deref(),
+            Some(s2.as_str()),
+            "speaker 2 had strictly more folded embedding observations (4 vs 2) than \
+             speaker 1, so the evidence-aware tie-break must keep speaker 2 canonical \
+             instead of defaulting to whichever cluster merely existed first"
+        );
+        assert_eq!(
+            after[0].speaker_id.as_deref(),
+            Some(s2.as_str()),
+            "speaker 1's single, less-evidenced row should fold into speaker 2 instead"
+        );
+    }
+
     #[test]
     fn ui_snapshot_hides_ghosts_and_shows_active_partial() {
         let b = LiveTranscriptBuffer::new("m-ui".into());
@@ -9396,5 +9672,194 @@ mod tests {
         let replay = buffer.begin_vendor_epoch("soniox");
         assert_eq!(replay.sequence, u64::MAX);
         assert!(!buffer.activate_soniox_boundary_epoch(&replay));
+    }
+
+    // Test 1: the mechanism using ONLY code that predates 65bbcef7 by weeks
+    // (ordinary two-observation promotion via `assign_turn_acoustically`).
+    #[test]
+    fn a_named_speaker_keeps_its_name_when_a_later_cluster_lands_in_the_gray_zone() {
+        let b = LiveTranscriptBuffer::new("m-scratch-promotion-revocation".into());
+
+        let other = b
+            .assign_turn_acoustically(&[0.0, 1.0, 0.0])
+            .expect("other cluster");
+        let (other_seg, _) =
+            b.push_final_segment(0, 6_000, "other speaker".into(), None, None, None);
+        assert!(b.assign_segment_speaker(&other_seg.id, &other, "local_first"));
+
+        let target = b
+            .assign_turn_acoustically(&[1.0, 0.0, 0.0])
+            .expect("target cluster");
+        assert_eq!(
+            b.assign_turn_acoustically(&[1.0, 0.0, 0.0]),
+            Some(target.clone()),
+            "second identical observation folds into the same cluster (authority-grade)"
+        );
+        let (row, _) = b.push_final_segment(
+            35_000,
+            36_800,
+            "Simplification of symbols you could think of.".into(),
+            None,
+            None,
+            None,
+        );
+        assert!(b.assign_segment_speaker(&row.id, &target, "local_first"));
+
+        let first = b.snapshot_speakers_for_ui();
+        let first_target = first
+            .iter()
+            .find(|r| r.id == target)
+            .unwrap_or_else(|| panic!("target row present in {first:?}"));
+        assert_eq!(
+            first_target.match_source, "unknown",
+            "distinct from the only other voice so far -> promoted, rendered as Speaker N"
+        );
+
+        // gates.rs's own gray-zone fixture (merge_veto_silent_in_the_unsure_band):
+        // cosine to `target` ~0.38 — above MAX_ACOUSTIC_COSINE_FOR_DISTINCT (0.30)
+        // so it destroys distinctness, below MIN_ACOUSTIC_COSINE_FOR_MATCH (0.40)
+        // so it does NOT fold into `target` — it originates its own new cluster.
+        let later = b
+            .assign_turn_acoustically(&[0.38, 0.0, 0.92496])
+            .expect("later unrelated cluster");
+        assert_ne!(later, target);
+        assert_ne!(later, other);
+        let (later_seg, _) =
+            b.push_final_segment(60_000, 61_000, "a third voice".into(), None, None, None);
+        assert!(b.assign_segment_speaker(&later_seg.id, &later, "local_first"));
+
+        let second = b.snapshot_speakers_for_ui();
+        let second_target = second
+            .iter()
+            .find(|r| r.id == target)
+            .unwrap_or_else(|| panic!("target row present in {second:?}"));
+        assert_ne!(
+            second_target.match_source, "provisional",
+            "target's OWN evidence never changed; only a later, unrelated cluster appeared \
+             elsewhere in the meeting; a name already rendered on screen must not be revoked \
+             to Unknown speaker"
+        );
+    }
+
+    // Test 2: the SAME revocation reaching a population that could not have
+    // been promoted at all before 65bbcef7 (single observation, minted
+    // through the cannot-link door 4907eb3f opened).
+    #[test]
+    fn a_brief_speakers_name_also_survives_a_later_gray_zone_cluster() {
+        let b = LiveTranscriptBuffer::new("m-scratch-promotion-revocation-cannot-link".into());
+
+        let other = b
+            .assign_turn_acoustically(&[0.0, 1.0, 0.0])
+            .expect("other cluster");
+        let (other_seg, _) =
+            b.push_final_segment(0, 6_000, "other speaker".into(), None, None, None);
+        assert!(b.assign_segment_speaker(&other_seg.id, &other, "local_first"));
+
+        let target = b
+            .attribute_turn_with_cannot_link(&[1.0, 0.0, 0.0], Some(false))
+            .expect("cannot-link cluster");
+        b.record_cannot_link_corroboration(&target);
+        let (row, _) =
+            b.push_final_segment(35_000, 36_800, "brief remark".into(), None, None, None);
+        assert!(b.assign_segment_speaker(&row.id, &target, "local_first"));
+
+        let first = b.snapshot_speakers_for_ui();
+        let first_target = first
+            .iter()
+            .find(|r| r.id == target)
+            .unwrap_or_else(|| panic!("target row present in {first:?}"));
+        assert_ne!(
+            first_target.match_source, "provisional",
+            "segmenter corroboration alone must promote a one-observation cluster (65bbcef7)"
+        );
+
+        let later = b
+            .assign_turn_acoustically(&[0.38, 0.0, 0.92496])
+            .expect("later unrelated cluster");
+        assert_ne!(later, target);
+        assert_ne!(later, other);
+        let (later_seg, _) =
+            b.push_final_segment(60_000, 61_000, "a third voice".into(), None, None, None);
+        assert!(b.assign_segment_speaker(&later_seg.id, &later, "local_first"));
+
+        let second = b.snapshot_speakers_for_ui();
+        let second_target = second
+            .iter()
+            .find(|r| r.id == target)
+            .unwrap_or_else(|| panic!("target row present in {second:?}"));
+        assert_ne!(
+            second_target.match_source, "provisional",
+            "the exact same revocation now also reaches a class of cluster that, before \
+             65bbcef7, could never have been promoted in the first place"
+        );
+    }
+
+    // Test 3: the one-way promoted set must never manufacture a promotion
+    // for a cluster that has not, on any snapshot, genuinely cleared the
+    // (untouched) evidence/distinctness gate. Complement to the two
+    // reproductions above — monotonic promotion must never regress into
+    // "every local hypothesis becomes permanent the moment it is observed
+    // once"; only a real qualification may ever be remembered.
+    #[test]
+    fn one_way_promotion_never_grants_a_verdict_that_was_never_earned() {
+        let b = LiveTranscriptBuffer::new("m-scratch-promotion-never-earned".into());
+
+        let other = b
+            .assign_turn_acoustically(&[0.0, 1.0, 0.0])
+            .expect("other cluster");
+        let (other_seg, _) =
+            b.push_final_segment(0, 6_000, "other speaker".into(), None, None, None);
+        assert!(b.assign_segment_speaker(&other_seg.id, &other, "local_first"));
+
+        // Same gray-zone fixture the reproductions above use, but relative to
+        // `other` from the very first observation: cosine ~0.38 is above
+        // MAX_ACOUSTIC_COSINE_FOR_DISTINCT (0.30), so `weak` is never
+        // acoustically distinct, and below MIN_ACOUSTIC_COSINE_FOR_MATCH
+        // (0.40), so it still originates its own cluster instead of folding
+        // into `other`.
+        let weak = b
+            .assign_turn_acoustically(&[0.92496, 0.38, 0.0])
+            .expect("weak cluster");
+        assert_ne!(weak, other);
+        // One short final: never enough duration or repeat-final evidence to
+        // confirm this cluster on its own merits either.
+        let (weak_seg, _) = b.push_final_segment(10_000, 10_500, "hi".into(), None, None, None);
+        assert!(b.assign_segment_speaker(&weak_seg.id, &weak, "local_first"));
+
+        let first = b.snapshot_speakers_for_ui();
+        let first_weak = first
+            .iter()
+            .find(|r| r.id == weak)
+            .unwrap_or_else(|| panic!("weak row present in {first:?}"));
+        assert_eq!(
+            first_weak.match_source, "provisional",
+            "weak has neither duration/repeat evidence nor acoustic distinctness -> \
+             correctly Unknown speaker on its very first snapshot"
+        );
+
+        // A later, unrelated cluster and a second snapshot: exactly the
+        // conditions the promotion-revocation defect exploits for a cluster
+        // that WAS genuinely promoted. `weak` never was, so none of this may
+        // grant it a promotion it did not earn.
+        let later = b
+            .assign_turn_acoustically(&[0.0, 0.0, 1.0])
+            .expect("later unrelated cluster");
+        assert_ne!(later, weak);
+        assert_ne!(later, other);
+        let (later_seg, _) =
+            b.push_final_segment(60_000, 61_000, "a third voice".into(), None, None, None);
+        assert!(b.assign_segment_speaker(&later_seg.id, &later, "local_first"));
+
+        let second = b.snapshot_speakers_for_ui();
+        let second_weak = second
+            .iter()
+            .find(|r| r.id == weak)
+            .unwrap_or_else(|| panic!("weak row present in {second:?}"));
+        assert_eq!(
+            second_weak.match_source, "provisional",
+            "the one-way promoted set must never manufacture a promotion for a cluster \
+             that has not, on any snapshot, genuinely cleared the evidence or distinctness \
+             gate — this only prevents LOSING a qualification, it must never GRANT one"
+        );
     }
 }
