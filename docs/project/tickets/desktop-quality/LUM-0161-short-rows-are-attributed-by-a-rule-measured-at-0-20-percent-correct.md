@@ -80,3 +80,19 @@ side by side; do not optimize a single metric.
 
 - **2026-07-30:** private-corpus figures and raw handoff references were
   removed. Severity remains P1 pending public production-faithful measurement.
+
+## 2026-08-12 — the owner tested the shipped product, and this is what changed
+
+The owner ran the real desktop app and reported five symptoms. Work landed the same day, verified in
+the native interactive lane and by red-before/green-after tests. Commits on
+`feat/phase1-app-hardening`:
+
+- `65bbcef` a brief speaker gets their own name
+- `02beacc` live captions open themselves while recording
+- `408ca52` a speaker's name is never taken away once shown
+- `b4bc843` a merge keeps the speaker with more evidence, not the earlier one
+- `eb7c128` a long same-speaker paragraph has room to breathe
+- `a8531f5` a name survives the merge that takes its cluster away
+
+Measured in the native lane on the registered AMI clip: **the live-caption lag is the vendor, not
+Lumen** — every final took 4.8–5.6 s at Soniox against a 0.0–0.1 s Lumen uplink, 13 of 13.
