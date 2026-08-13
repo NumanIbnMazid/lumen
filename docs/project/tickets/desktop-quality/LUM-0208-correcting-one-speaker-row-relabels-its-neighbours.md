@@ -45,10 +45,9 @@ Replayed against `.qa-fixtures/live-sequence/`:
 
 Every leak was an exact boundary touch, never a real overlap.
 
-Concretely, on ElevenLabs: clicking the two-word row **"Um, when"** (1.8 s, speaker
-`5058b1ea`) also relabelled the next row's **14.3-second** segment — *"they're, when
+Concretely, on ElevenLabs: clicking the two-word row **"Um, when"** (1.8 s, one speaker) also relabelled the next row's **14.3-second** segment — *"they're, when
 you've got the main things on the front of it and a section opens up…"* — which belongs
-to speaker `7f1e410e`. No confirmation, no undo.
+to a different speaker. No confirmation, no undo.
 
 On Speechmatics, correcting row #4 `[37840..55880]` pulled the word "When" out of the
 previous speaker's row and "at." out of the next speaker's row into the corrected row. On
