@@ -63,7 +63,7 @@ something real when skipped.
 - Automation yields to a person. If the machine is in use, stop issuing input at
   the first pointer, keystroke or app switch, and reacquire state from scratch
   before resuming. Verify the intended window is frontmost *immediately* before
-  each action — a click aimed at Lumen has landed in the owner's chat window
+  each action — a click aimed at Lumen has landed in the the user's chat window
   because focus moved between the observation and the click.
 
 ## An agent driving the app

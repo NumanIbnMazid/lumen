@@ -265,7 +265,7 @@ export function opensNewTurn(
  *   here asserted more: it said the hole sits inside one continuous stretch of
  *   one person talking "with nothing else in between, so it is attribution lag".
  *   That is false where it matters most, and the counter-example is the
- *   interjection the owner reported. Measured in this tree: A's 96.27-98.96 s
+ *   interjection reported by a reader. Measured in this tree: A's 96.27-98.96 s
  *   turn lands in a hole the engine brackets with B on all three vendors
  *   (speechmatics 96.40-98.00 s, soniox 96.30-97.92 s, elevenlabs
  *   96.26-98.40 s; `before` and `after` both B), so this arm bridges it and A's

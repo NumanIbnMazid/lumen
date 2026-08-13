@@ -84,7 +84,7 @@ repeats**. They are currently the same decision, and they should not be.
 
 ## Notes / updates
 
-- 2026-08-05 — Filed from the owner's transcript. The lesson worth keeping: LUM-0203's fixture could
+- 2026-08-05 — Filed from a reported transcript. The lesson worth keeping: LUM-0203's fixture could
   not have shown this defect, and the number was tuned on it anyway.
 - 2026-08-07 — Status corrected from In Review to In Progress: both fixes are written, tested, and
   committed on this branch, but neither has been merged into `main`, so they are not yet
