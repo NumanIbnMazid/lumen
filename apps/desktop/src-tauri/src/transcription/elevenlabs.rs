@@ -1917,6 +1917,83 @@ mod tests {
         ));
     }
 
+    /// The live caption must not jump to a new turn while the same person is
+    /// still talking — on the one vendor that has no diarization token to hold
+    /// the turn together.
+    ///
+    /// This is the reachable half of the parity gap on ElevenLabs. Committed
+    /// finals here are split word by word through `local_speaker_at`, whose
+    /// max-overlap lookup has no coverage bar and so usually still names a thin
+    /// stretch. A partial has no words to split: `partial_bounds_and_speaker`
+    /// asks `local_range_evidence` about the whole interval from the last commit
+    /// to the sent clock, and that DOES apply the coverage bar. One person
+    /// talking into a stretch the embedding windows have only half covered
+    /// therefore produces `LocalRangeEvidence::None` on a live partial while the
+    /// membership still holds their name.
+    ///
+    /// With no provider token on either side, the `(None, Some(_))` ledger arm
+    /// used to be unreachable here and the partial was pushed into a fresh
+    /// membership — the caption re-keying itself mid-sentence, under a speaker
+    /// nobody had heard leave.
+    #[test]
+    fn a_partial_inside_a_half_covered_stretch_keeps_the_speakers_turn() {
+        let rate = 16_000_u32;
+        let app = tauri::test::mock_app();
+        let buffer = Arc::new(LiveTranscriptBuffer::new("elevenlabs-partial-lapse".into()));
+        buffer.set_local_first(true);
+        let tap = Arc::new(crate::speaker_engine::turn_audio::TurnAudioTap::new(
+            rate, 30,
+        ));
+        buffer.attach_turn_tap(Arc::clone(&tap));
+        let epoch = buffer.begin_vendor_epoch("elevenlabs");
+        tap.push(&super::super::socket_test_support::adverse_pcm(10, rate));
+
+        buffer.record_local_speaker_segment(0, 4_000, "host".into());
+        let segment = parse_committed_segment(&json!({
+            "message_type": "committed_transcript_with_timestamps",
+            "text": "So the first half of a sentence that keeps going",
+            "language_code": "en",
+            "words": [{ "text": "So the first half of a sentence that keeps going", "type": "word",
+                        "start": 0.0, "end": 4.0 }],
+        }))
+        .expect("timestamped final");
+        commit_segment(
+            app.handle(),
+            "elevenlabs-partial-lapse",
+            Some(&buffer),
+            Some(&epoch),
+            segment,
+        );
+        let committed_key = buffer.snapshot_segments()[0]
+            .turn_key
+            .clone()
+            .expect("committed final holds a membership");
+
+        // The windows keep landing behind the words: 2 500 ms of the 6 000 ms
+        // the partial covers. Nobody but the host is heard anywhere in it.
+        buffer.record_local_speaker_segment(4_000, 6_500, "host".into());
+        let (start_ms, end_ms, speaker_id, evidence) =
+            partial_bounds_and_speaker(Some(&buffer), 4_000);
+        assert_eq!(
+            (start_ms, end_ms, speaker_id.as_deref(), evidence.clone()),
+            (4_000, 10_000, None, LocalRangeEvidence::None),
+            "the fixture must reproduce the real lapse: thin coverage, no name"
+        );
+
+        let partial = buffer.observe_partial_turn(&epoch, start_ms, end_ms, None, evidence);
+        assert_eq!(
+            partial.turn_key.as_deref(),
+            Some(committed_key.as_str()),
+            "the caption re-keyed itself mid-sentence: the only voice heard \
+             anywhere inside this stretch was the one already holding the turn, \
+             and this vendor sends no token to say so"
+        );
+        assert!(super::super::live_common::drain_ordered_events(
+            &buffer,
+            Duration::from_secs(2)
+        ));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cross_vendor_acceptance_elevenlabs_raw_pair_splits_aba_without_partial_guess() {
         let app = tauri::test::mock_app();

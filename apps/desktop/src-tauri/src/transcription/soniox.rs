@@ -3494,6 +3494,71 @@ mod tests {
         ));
     }
 
+    /// A handoff Soniox did not label must still open a new row.
+    ///
+    /// `receive_loop` flushes and cuts the turn whenever the token changes, so
+    /// the dangerous handoff is the one where it does NOT change — Soniox keeps
+    /// `"1"` across a short interruption often enough that it produced 19.2 s
+    /// and 25.4 s rows on a slice with 23 real speaker changes.
+    ///
+    /// The incoming voice's first final is exactly the one whose embedding
+    /// coverage is thinnest: 2 500 ms of the 6 000 ms the final spans, which is
+    /// under the half-coverage bar `local_range_evidence` needs to name a span.
+    /// The ledger therefore saw `(None, Some(host))` and, with a token matching
+    /// on both sides, filed the guest's words under the host's name. Hearing a
+    /// different person outranks a label that did not move.
+    #[test]
+    fn an_unlabelled_handoff_still_opens_a_row() {
+        let app = tauri::test::mock_app();
+        let buffer = Arc::new(LiveTranscriptBuffer::new(
+            "soniox-unlabelled-handoff".into(),
+        ));
+        buffer.set_local_first(true);
+        let epoch = buffer.begin_vendor_epoch("soniox");
+        let segment = |text: &str, start_ms: i64, end_ms: i64| SegmentAccum {
+            text: text.to_string(),
+            start_ms: Some(start_ms),
+            end_ms: Some(end_ms),
+            speaker: Some("1".to_string()),
+            language: Some("en".to_string()),
+            ..Default::default()
+        };
+
+        buffer.record_local_speaker_segment(0, 4_000, "host".into());
+        let mut held_floor = segment("so that is where we landed.", 0, 4_000);
+        flush_segment(
+            app.handle(),
+            "soniox-unlabelled-handoff",
+            Some(&buffer),
+            &mut held_floor,
+            Some(&epoch),
+            Some("1"),
+        );
+
+        buffer.record_local_speaker_segment(4_000, 6_500, "guest".into());
+        let mut took_over = segment("Actually, can I jump in there?", 4_000, 10_000);
+        flush_segment(
+            app.handle(),
+            "soniox-unlabelled-handoff",
+            Some(&buffer),
+            &mut took_over,
+            Some(&epoch),
+            Some("1"),
+        );
+
+        let rows = buffer.snapshot_segments();
+        assert_eq!(rows.len(), 2);
+        assert_ne!(
+            rows[1].turn_key, rows[0].turn_key,
+            "the only voice heard inside the second final was somebody else, \
+             and an unchanged vendor token buried them in the first speaker's row"
+        );
+        assert!(super::super::live_common::drain_ordered_events(
+            &buffer,
+            Duration::from_secs(2)
+        ));
+    }
+
     #[test]
     fn provisional_tail_keeps_live_timing_after_final_flush() {
         let seg = SegmentAccum::default();
