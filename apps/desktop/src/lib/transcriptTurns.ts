@@ -12,6 +12,93 @@
  * Current live and persisted data carry an immutable backend `turn_key`; that
  * key is the row boundary. The speaker/neighbour rules below remain only for
  * old documents and explicitly keyless hypotheses.
+ *
+ * ---
+ *
+ * # READ THIS BEFORE CHANGING ANYTHING IN THIS FILE (LUM-0225)
+ *
+ * ## Nothing here runs on current data
+ *
+ * `resolveTurnIdentities`, `opensNewTurn`, the seam arm and
+ * {@link SEAM_FRAGMENT_MAX_WORDS} are reached only when *every* segment in the
+ * batch is keyless (`transcript.ts`, `legacyTurnIdentities`). Measured on the
+ * three committed captures, every final carries a valid key — 264 / 59 / 61 of
+ * 264 / 59 / 61 — and distinct keys equal rendered rows, 15 / 39 / 19. So this
+ * file decides no boundary a reader has ever seen on current data, and a change
+ * here cannot move the row-truth gate. If you are about to move
+ * `SEAM_FRAGMENT_MAX_WORDS` to make a number move, that number moved for some
+ * other reason. Reproduce the keylessness first:
+ *
+ * ```
+ * node -e "const fs=require('fs');const fr=JSON.parse(fs.readFileSync(
+ *   '.qa-fixtures/live-sequence/<capture>-rows.json','utf8'));const last=fr.at(-1);
+ *   console.log(last.length, last.filter(r=>/^turn-[0-9a-f]{32}$/.test(r.turn_key??'')).length)"
+ * ```
+ *
+ * A run reporting zero valid keys means the rules below really are under test.
+ * Anything else means they are not.
+ *
+ * ## The contract the rows are actually judged against
+ *
+ * A rendered row is a claim that one named participant spoke every word in it,
+ * and only evidence about who spoke may create, keep, or change that claim.
+ * Four things follow, and they are what nobody had written down:
+ *
+ * 1. A final the engine did not attribute is not evidence about anybody. It may
+ *    never rename a row and may never be claimed by a name that positive
+ *    evidence contradicts.
+ * 2. The default for an unattributed stretch is therefore to stay inside the row
+ *    already open — not because it is known to be that speaker's, but because
+ *    the reader is already reading that claim, nothing new is asserted and
+ *    nothing moves on screen.
+ * 3. That default is overridden, and the stretch gets a row of its own, exactly
+ *    when there is positive evidence it is *not* the open speaker's speech —
+ *    and "positive evidence" means the acoustic timeline, not the identity of
+ *    the neighbours and not how many words the hole holds. Neighbour identity is
+ *    provably blind to the case that matters: the engine labels the
+ *    *interrupted* speaker on both sides of an interruption (A's 96.27-98.96 s
+ *    turn is bracketed by B on all three vendors). Word count is fitted to four
+ *    measured moments and says so below.
+ * 4. Such a row says who spoke, from that same evidence. If the evidence
+ *    separates but cannot name, the row may show a transient "still identifying"
+ *    state — and that state is a deadline, not an answer. It resolves into a
+ *    name or folds back into its neighbour within `MIN_CONFIRMED_LOCAL_SPEECH_MS`
+ *    (5 000 ms), and it is never what a reader is left with when the meeting ends.
+ *
+ * Corollary, and it is the half this repository had never stated: a row's name
+ * is a property of the turn, not of its newest member. A single late-attributed
+ * final may never rename the row it sits in, and if a final's own identity
+ * contradicts the row's, the answer is a new row, never a new name on the old
+ * one. That half is now enforced where the keyed rows are actually named —
+ * `applyKeyedSpeakerChrome` in `transcript.ts`.
+ *
+ * ## Why the lever below has not been pulled a third time
+ *
+ * Both shipped rules violate the contract in the same place: they decide from a
+ * layer holding no evidence about who spoke. Continuing the open row claims the
+ * hole for the open speaker with nothing supporting it (LUM-0205). Giving the
+ * hole its own identity denies it to the open speaker with nothing supporting it
+ * (LUM-0207). Each shipped, each drew an owner complaint, and each was measured
+ * only at the end it was fixing.
+ *
+ * The two candidates that could satisfy clause 3 both need evidence that stops
+ * inside `live_transcript_buffer.rs` and never reaches this process:
+ * `LocalRangeEvidence` / `candidate_result()`, `local_speaker_at`, and
+ * `unresolved_local_speech_at` (explicitly `#[allow(dead_code)]`, "the
+ * display-layer consumer is a separate, owner-gated unit"). Neither can be
+ * scored here, because the committed captures carry no acoustic field at all —
+ * so implementing either means shipping a rule this tree cannot measure.
+ *
+ * And moving the split decision into the ledger is not a free win either: it is
+ * the same lever one layer down, and the captures show both ends of it live at
+ * once. Speechmatics is under-split — 15 rows over 264 finals, 7 of them holding
+ * two named clusters, the longest 25.4 s. Soniox is over-split — 39 rows over 59
+ * finals, and its rows-per-monologue-span gate is *already red*
+ * ("86.0-92.2 s A talking without stopping, 5 rows, 3 headers"). Any single
+ * threshold that helps one vendor there hurts the other, measured, today. So
+ * whoever opens that lane owes the run both M1 (interjection recall) and M4
+ * (rows per monologue span) from the same command, and a fresh capture that can
+ * express the acoustic fields — not one of the two numbers again.
  */
 
 /**

@@ -26,7 +26,11 @@ const row = (id: string, speakerId: string | null): Sentence => ({
 
 describe('marking rows that continue the same speaker', () => {
   it("marks every row after the first in one speaker's run", () => {
-    const marked = markSpeakerContinuations([row('a', 'spk-a'), row('b', 'spk-a'), row('c', 'spk-a')]);
+    const marked = markSpeakerContinuations([
+      row('a', 'spk-a'),
+      row('b', 'spk-a'),
+      row('c', 'spk-a'),
+    ]);
     expect(marked.map((r) => !!r.continuesSpeaker)).toEqual([false, true, true]);
   });
 
