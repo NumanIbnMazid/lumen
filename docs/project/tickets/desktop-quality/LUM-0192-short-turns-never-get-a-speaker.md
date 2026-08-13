@@ -673,3 +673,363 @@ alternating run — the worst shape available — measures **39 embedder calls**
   earlier today is necessary and not sufficient for this class of change.
 - **`scripts/der-real-benchmark.sh` and `scripts/diarization-benchmark.sh` were not run**, and are
   still owed by any segmentation change believed to work. This one does not.
+
+## 2026-08-13 — second splitter attempt, and where the code went
+
+A second change-point splitter was written under an explicit constraint meant to
+remove the first one's cost: a cut may join a voice that already exists, but may
+never originate a new one. On the meeting fixture it produced **41 turns and 5
+clusters against a roster of 4** — the same numbers as the unconstrained attempt.
+Reverted, uncommitted, and therefore gone from the tree.
+
+**What is and is not established by that.** The benchmark result is a fact: 5
+against 4, caught automatically by the over-split gate landed alongside this entry,
+which is the first time this failure was detected by a test rather than by
+reading a per-turn trace. What is NOT established is whether the constraint was
+implemented correctly, because the code was reverted before anyone reviewed it —
+the review agents for that run never executed. Two readings survive, and this
+ticket should not pretend to choose between them:
+
+- the constraint is sound and its implementation was wrong, in which case a
+  third attempt is worth making;
+- the constraint cannot work here, because the harness scores an offline batch
+  with no growing voice roster, so "a voice that already exists" has no meaning
+  at the moment a cut is judged — and the live engine, which does have a roster,
+  is not what the benchmarks measure.
+
+The second reading is the more likely one and it names the real gap: **there is
+no lane that measures a segmentation change against a growing voice roster.**
+Every benchmark here embeds all turns and clusters them at the end. A constraint
+phrased in terms of what the engine already knows cannot be scored by a harness
+that knows everything at once. Building that lane is the prerequisite for a third
+attempt, not the attempt itself.
+
+**Recovering the code.** Neither splitter was committed. Both are recoverable from
+this machine's local session scratch under `~/.claude/projects/<project>/`, which
+is outside the repository and is not part of the record. Do not start a third
+attempt from scratch; start from this ticket's tables, which carry every number
+either attempt produced.
+
+**What the next attempt must clear**, all of it now measurable:
+1. the 2.0 s alternation row must improve on 3 of 10 turns recovered;
+2. `LUMEN_EVAL_ASSERT_NO_OVERSPLIT=1` must stay green on both benchmark profiles
+   — this is the gate the last two attempts failed;
+3. `scripts/speaker-harness.sh` must PASS on both legs, and the AMI B³-F1 margin
+   is 0.005, so it cannot absorb a regression;
+4. rows-per-continuous-turn must not rise, or the fix has traded LUM-0207 for
+   LUM-0192 rather than fixing either.
+
+## 2026-08-14 — the roster lane exists, and it reproduces every recorded number
+
+> **Superseded — the lane is no longer in the tree.** It served its purpose (the entry below it
+> measures the third splitter against it) and was reverted with that splitter. Read this entry as the
+> record of what the lane was and what it proved, not as a description of the current tree.
+
+**Verdict: the prerequisite named in the entry above is built and proved inert.** There is now a
+benchmark lane that judges segmentation against a voice roster that GROWS as the audio is walked,
+instead of one that knows everybody at once. It writes no splitter and keeps no cut. That is the
+point: with nothing to judge, it must reproduce today's numbers exactly, and it does — on all four
+fixtures, digit for digit, including the sweep tables.
+
+### What was built
+
+`speaker_engine/segmentation.rs` gained the `KnownVoices` trait a splitter has to ask, and
+`judge_runs` — the single choke point that walks the segmenter's runs in **start-time order** and
+offers each to the caller's roster. `matching_voice` answers WHICH roster voice an embedding is, or
+none; that is the method the sharpened rule needs, because the rule is *a cut may be kept only where
+it separates two voices the engine can ALREADY tell apart* — same voice both sides means refuse.
+`is_known_voice` remains, as a default over `matching_voice`. `accept_turn` is the one call that may
+grow the roster, and only a run the segmenter emitted whole may be passed to it.
+
+`der_eval.rs` gained `RosterVoices`, the harness's implementation. It folds admissions together with
+`fold_into_clusters` at `SHIPPED_THRESHOLD` (0.40) — the *same* function the scoring sweep uses,
+factored out of `cluster` for this purpose — so a roster entry is a person by the product's own
+definition, and "two different voices" is the product's own claim rather than a restatement of the
+cosine that proposed a cut. Turn embeddings are cached by sample range, so the roster admits the very
+vectors the sweep later clusters rather than a second opinion about them.
+
+The lane is behind `LUMEN_EVAL_ROSTER=1`. Off by default, so every recorded number stays reproducible
+by the path that recorded it.
+
+### Faithfulness: the lane changes nothing
+
+Both lanes, same tree, same fixtures. Every row of every sweep table matched; the shipped-threshold
+row is quoted here.
+
+| fixture | turns | clusters @0.40 | B³-F1 @0.40 | DER @0.40 | gate |
+| --- | --- | --- | --- | --- | --- |
+| meeting `PROFILE=balanced` | 38 | 4 | 1.000 | 14.87% | over-split PASS (4 ≤ 4) |
+| short-turn 2.0 s × 10 | 3 | 1 | 0.714 | 52.24% | over-split PASS (1 ≤ 2) |
+| harness leg `librispeech-20spk` | 41 | 18 | 0.944 | 17.94% | DER gate PASS (0.20 / 0.93) |
+| harness leg `ami-es2004a-720-840` | 35 | 6 | 0.905 | 27.65% | DER gate PASS (0.38 / 0.90) |
+
+Three runs were compared, not two: HEAD before the change, the default lane after it, and the roster
+lane. The middle one matters because `cluster` was refactored to share its fold with the roster — the
+default lane's output after that refactor is byte-identical to HEAD's. Against the roster lane the
+only textual difference anywhere is the label `seg=pyannote` → `seg=pyannote+roster`.
+
+### What the lane reports about itself
+
+Roster depth is printed at the moment each run is judged, so a roster that was not really growing
+would be visible rather than assumed: on the AMI slice it runs `[0, 1, 1, 2, 2, 2] … [5, 6, 6]`, zero
+at the first run because nothing exists yet to join. And a parity line compares the final roster
+against the sweep's cluster count at 0.40 — they agree on all four fixtures (4/4, 1/1, 18/18, 6/6),
+which is the check that the roster and the score mean the same thing by "a voice".
+
+The short-turn row is the defect stated in roster terms: three runs, and a roster of **one** voice
+for two speakers. The segmenter handed the roster merged runs, so the roster cannot hold the person
+who was merged away. That is the thing a splitter would have to move.
+
+### Honest limits
+
+- The trait and the choke point are `#[cfg(test)]`. The only caller today is this harness; the live
+  worker still enters through `speaker_turn_spans_with_origin`, untouched. A splitter is what turns
+  these into the production entry, and until then dead production code would be worse than a gate.
+- **The lane has never judged a cut.** It proves it does not disturb the measurement and that the
+  roster is causal and is the product's own notion of a voice. Whether the sharpened rule survives
+  contact with real audio is the next phase's question, and nothing here forecasts it.
+- Roster admission is per RUN, at whole-run granularity. Within one 10 s pyannote window the runs are
+  still admitted in start order, but the segmentation of that window was decided before any of them
+  were admitted. That is a real difference from the live path, where a chunk is segmented with
+  everything before it already in hand, and it will matter to a splitter whose candidate boundaries
+  come from inside a single window.
+
+## 2026-08-14 — the third splitter: measured against the roster, and it fails the release gate
+
+The roster lane above was built so a rule phrased as "a voice the engine already knows" would finally
+have a referent. This is that rule, implemented at the choke point the lane created, and measured.
+
+### The rule
+
+Passes 1 and 2 are the two rejected splitters, unchanged, because they were never the problem: slide
+a 1.2 s probe at a 0.6 s hop, embed each once, propose a boundary where the two adjacent probes are
+at least 0.60 apart in cosine distance, then re-score every proposal on the *whole* pieces either
+side and drop the weakest that no longer clears the bar, one at a time.
+
+Pass 3 is new and is the whole difference. Both earlier splitters ended at pass 2 with a threshold,
+and both invented a participant. So a surviving boundary now has to answer a question no distance
+can: ask the roster `matching_voice` about the whole piece either side, and **keep the cut only when
+both sides answer, and answer with two different voices.** Same voice both sides — one person's
+monologue — refuses the cut. A side nobody recognises refuses it too, because keeping it would
+originate a participant out of a disagreement with pyannote.
+
+The cost is stated rather than hidden: the first time two people are merged into one run, neither may
+be on the roster yet, so that run stays merged. That is a deliberate under-cut.
+
+### What it did on real audio
+
+Every row below was produced on this machine, on this tree, by the commands listed at the end of this
+entry. The "before" column is the default lane; it was checked against a stashed clean tree at commit `837fb410`
+tree and every one of the seven benchmark logs is **byte-identical**, so "before" is HEAD and the
+`cluster` refactor underneath the roster lane is inert.
+
+| fixture | proposed | judged | kept | turns before → after | clusters @0.40 | B³-F1 @0.40 before → after | DER @0.40 before → after | gate |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| short-turn 1.5 s × 10 | 2 | 1 | **0** | 5 → 5 | 1 → 1 | 0.810 → 0.810 | 53.22% → 53.22% | over-split PASS |
+| short-turn 2.0 s × 10 | 7 | 7 | **0** | 3 → 3 | 1 → 1 | 0.714 → 0.714 | 52.24% → 52.24% | over-split PASS |
+| short-turn 3.0 s × 10 | 0 | 0 | **0** | 13 → 13 | 2 → 2 | 1.000 → 1.000 | 25.17% → 25.17% | over-split PASS |
+| short-turn 5.0 s × 10 | 0 | 0 | **0** | 25 → 25 | 2 → 2 | 1.000 → 1.000 | 21.19% → 21.19% | over-split PASS |
+| meeting `PROFILE=balanced` | 3 | 3 | **0** | 38 → 38 | 4 → 4 | 1.000 → 1.000 | 14.87% → 14.87% | over-split PASS |
+| meeting `PROFILE=brief-speaker` | 3 | 1 | **1** | 32 → 33 | 4 → 4 | 1.000 → 1.000 | 18.10% → **17.89%** | over-split PASS |
+| harness `librispeech-20spk` | 8 | 3 | **1** | 41 → 42 | 18 → 18 | 0.944 → **0.914** | 17.94% → 17.94% | **DER gate FAIL** |
+| harness `ami-es2004a-720-840` | 9 | 2 | **0** | 35 → 35 | 6 → 6 | 0.905 → 0.905 | 27.65% → 27.65% | DER gate PASS |
+
+"judged" is the count that reached pass 3 — every one of those is a cut the two rejected splitters
+would have made. On the meeting `balanced` fixture the rule refused all three, which is precisely the
+mechanism that reported five participants in a four-person call.
+
+**Two cuts survived in total, on eight fixture runs.** One of them, on `brief-speaker`, is the only
+unambiguously good outcome anywhere in this run: a cut at 81.200 s between roster voices #0 and #1
+that split one merged run into two, moved DER 18.10% → 17.89%, and left B³-F1 at 1.000 and the
+cluster count at 4. The other, on `librispeech-20spk`, is dissected below and is what fails the gate.
+
+**No cut ever originated a cluster.** Cluster counts are identical in both lanes on all eight runs,
+and roster/sweep parity agrees everywhere (1/1, 1/1, 2/2, 2/2, 4/4, 4/4, 18/18, 6/6). The AMI leg's
+`spurious 2` is pre-existing and unchanged; the over-split gate is not armed on that leg.
+
+**The fixture that states the defect recovered nothing.** Short-turn 2.0 s × 10 proposed seven
+boundaries, confirmed all seven, and kept none — all three of its runs are merged blends of the two
+speakers, so the roster never holds more than one voice and no cut can ever stand on two. It stays at
+3 of 10 turns recovered, exactly as at HEAD.
+
+### The one cut it kept, and why the gate still fails
+
+On `librispeech-20spk` the splitter cut the run at 124.421–129.939 s in two:
+
+```
+before   turn 124.421..129.939s  ref=reader-3575  overlaps=[reader-3575:3.58s, reader-3729:1.94s]
+after    turn 124.421..128.621s  ref=reader-3575  overlaps=[reader-3575:3.58s, reader-3729:0.62s]
+         turn 128.621..129.939s  ref=reader-3729  overlaps=[reader-3729:1.32s]
+```
+
+**The cut is right.** pyannote really did merge two readers into that run, and the pieces land one
+reader each. This is the defect this ticket is about, found and taken apart.
+
+Two things go wrong anyway.
+
+1. **The licence was false.** The lane prints the evidence for every surviving cut: `voice #13 before,
+   voice #3 after`. But reader-3729's first speech in the whole recording *is* this fragment — the
+   next turn, 130.000–136.041 s, is its second. So at judgement time reader-3729 was not on the
+   roster, and voice #3 is an unrelated reader established long before. The two sides really were
+   two different roster voices, and the second answer was a wrong match. The accept test is only as
+   strong as `matching_voice` on 1.32 s of audio at cosine 0.40, and there it is not strong.
+
+2. **Better segmentation scored worse.** B³-F1 at the shipped threshold falls 0.944 → 0.914 and the
+   gate's `min_b3_f1=0.93` fails. DER is unchanged at 17.94% and confusion is unchanged at 10.43%,
+   which says the 1.32 s piece kept the same wrong label it had inside the parent turn. Before the
+   cut that error was hidden: one turn, labelled reader-3575 by majority overlap, counted as one
+   correct element. After the cut it is one correct element plus one wrong one. Splitting exposed an
+   attribution error that the metric had been rounding away.
+
+The gate bound was not touched. `LUMEN_EVAL_ASSERT_NO_OVERSPLIT` was on for both benchmark scripts
+throughout and was not weakened.
+
+### Verdict against the landing criteria — three of four fail, so it is reverted
+
+| # | criterion | result |
+| --- | --- | --- |
+| 1 | the 2.0 s row improves on 3 of 10 turns recovered | **FAIL** — 3 turns before, 3 turns after; 7 boundaries proposed, 0 kept |
+| 2 | zero spurious clusters everywhere, over-split gate green | PASS — every armed fixture green, cluster counts identical in both lanes |
+| 3 | speaker-harness passes both legs | **FAIL** — `librispeech-20spk` panics: B³-F1 0.914 is below the 0.930 bound |
+| 4 | no other fixture's B³-F1 falls and no other fixture's DER rises | **FAIL** — `librispeech-20spk` B³-F1 falls 0.030 |
+
+The rule does what it was designed to do — it refuses 21 of the 23 cuts the rejected splitters would
+have made, and it never invents a participant — and it is still not shippable. It buys 0.21 points of
+DER on one meeting profile and pays 0.030 of B³-F1 on the release gate, and it does nothing at all
+for the fixture that states the defect. That is the same trade the two earlier attempts made, priced
+differently: this is the third time a segmentation change under this ticket has moved one reported
+number by making another worse.
+
+Recovering merged runs needs the piece to be *attributed* correctly as well as *found*, and a
+1.2–1.3 s fragment of a voice the meeting has not heard is too little audio for either the roster or
+the clustering to place.
+
+**Reverted.** `git checkout --` on `speaker_engine/segmentation.rs` and `speaker_engine/der_eval.rs`
+returns both to commit `837fb410`; nothing but this ticket entry is left in the working tree, and nothing was
+committed. The roster lane goes with it — it was scaffolding for this measurement, it has no
+production caller, and keeping dead `#[cfg(test)]` machinery for a rule that failed would only make
+the fourth attempt read like the third had half-landed. What survives is this record.
+
+### What the next attempt has to beat
+
+The accept test was not too weak in the ordinary sense — it refused nearly everything. It failed at
+one specific thing, and any fourth attempt has to answer it before writing any code:
+
+- **A correct cut can lower B³-F1**, because the metric was rounding a hidden attribution error away.
+  On `librispeech-20spk` the split found a genuine two-reader run and separated it correctly, and the
+  score dropped because the 1.32 s piece kept the parent's wrong label. So "did the cut land on a
+  real boundary?" and "did the numbers improve?" are different questions here, and no splitter alone
+  can make them the same one. Splitting and attribution have to move together, or the gate will keep
+  reading a real improvement as a regression.
+- **`matching_voice` at cosine 0.40 on ~1.3 s is not trustworthy**, and the accept test is exactly as
+  strong as it is. The kept cut's licence — "voice #13 before, voice #3 after" — was a wrong match on
+  the second side; reader-3729 had never spoken before that fragment.
+- **The short-turn fixture is unreachable by any roster rule.** Every one of its runs is a blend, so
+  the roster never holds two voices and there is no first clean run to learn the second speaker from.
+  A rule phrased as "two voices the engine already knows" cannot in principle move that fixture.
+
+### Honest limits
+
+- **Two kept cuts are two data points.** Eight fixture runs produced two surviving cuts, so nothing
+  here supports a claim about the rule's precision or recall in general — only that it refuses
+  aggressively and that both of the cuts it allowed landed on real boundaries.
+- **No rescue threshold was fitted.** A minimum piece duration, or a margin on the roster match,
+  would very likely turn this gate green — and would be a constant fitted to one observation, which
+  is the pattern that has now failed twice under this ticket. Left undone deliberately.
+- **`SPLIT_MIN_CUTS` was dropped.** The rejected splitter refused any lone cut; that heuristic was
+  propping up a weak accept test and is not carried forward. On these fixtures it would have refused
+  the one kept cut and turned the gate green for the wrong reason.
+- **The synthetic tests cannot see the failure mode.** Their embedder has no notion of one person's
+  phonetic variation inside 1.2 s, so they prove the rule refuses what it is meant to refuse and
+  prove nothing about real audio. The benchmarks are the only evidence on that.
+- **Per-window granularity is still wrong**, exactly as recorded for the lane above: a candidate
+  boundary inside one 10 s window is judged against a roster that the same window's other runs have
+  not yet joined. The live path differs.
+- **Timings were not measured.** The splitter adds probe and piece embeddings per run; the range
+  cache makes each range cost one call, but no wall-clock comparison was taken.
+
+### What was run, and what it said
+
+All from the repository root on `feat/phase1-app-hardening` at commit `837fb410`. Each benchmark was run
+twice: once with `LUMEN_EVAL_ROSTER` unset (before) and once with `LUMEN_EVAL_ROSTER=1` (after).
+`LUMEN_EVAL_ASSERT_NO_OVERSPLIT=1` is set by the two benchmark scripts themselves and was not touched.
+
+- `scripts/der-shortturn-benchmark.sh` at 1.5, 2.0, 3.0, 5.0 — exit 0 in both lanes.
+- `scripts/der-meeting-turn-benchmark.sh` at `PROFILE=balanced` and `PROFILE=brief-speaker` — exit 0
+  in both lanes.
+- `scripts/speaker-harness.sh` — exit 0 in the default lane (`speaker harness PASS`, both legs);
+  **exit 1 in the roster lane**, panicking in `der_eval.rs` with `DER gate REGRESSION: B3-F1 0.914 at
+  the shipped threshold 0.40 is below the bound 0.930`. The AMI leg was then run alone under the
+  roster lane and passed unchanged.
+- The same seven benchmark runs on a stashed clean tree — all seven logs byte-identical to the
+  default lane on the modified tree.
+- `cargo test --bin lumen -- --test-threads=1` — **1309 passed, 0 failed, 39 ignored**. The
+  `embedding_worker::worker_tests` flakiness recorded earlier under this ticket did not reproduce at
+  one thread.
+- `cd apps/desktop && pnpm exec vitest run` — 18 failed, 1577 passed, 13 skipped. **Pre-existing and
+  unrelated**: the identical 18 failures, in the same 2 files, reproduce on the stashed clean tree.
+  Nothing in this work touched TypeScript.
+- `node scripts/check-repository-privacy.mjs`, `node scripts/check-repository-rules.mjs`,
+  `node scripts/check-ticket-issues.mjs` — all OK.
+
+## 2026-08-14 — the roster lane, and the third attempt it made judgeable
+
+### The lane exists and is faithful
+
+The gap named above is closed. A benchmark mode (`LUMEN_EVAL_ROSTER=1`) now walks
+the segmenter's runs in start-time order and grows a voice roster as it goes,
+folding at the shipped clustering threshold, so "a roster voice" and "a sweep
+cluster" are the same object rather than two estimates.
+
+It reproduces every recorded number exactly. Three runs were compared, not two —
+HEAD, the modified tree with the lane inactive, and the roster lane — and every
+sweep table is byte-identical apart from the lane's own label and diagnostics.
+Two independent signals show the roster is real rather than merely harmless:
+depth is 0 at the first run and grows monotonically, and final roster size equals
+clusters at the shipped threshold on all four fixtures (4/4, 1/1, 18/18, 6/6).
+
+### The third rule, and why it still does not land
+
+The rule: keep a cut only where the two sides match **different** voices already
+on the roster. Distance alone is what invented a participant twice; this asks the
+product's own notion of identity instead.
+
+**It solves the over-split.** Zero spurious clusters on every fixture, the
+over-split gate green everywhere. That is the failure that killed both previous
+attempts, and it is genuinely fixed.
+
+**It does not fix the target, and it breaks the release gate.**
+
+| fixture | proposed | judged | kept | B³-F1 before → after | verdict |
+| --- | --- | --- | --- | --- | --- |
+| short-turn 2.0 s | 7 | 7 | **0** | 0.714 → 0.714 | no change |
+| meeting balanced | 3 | 3 | 0 | 1.000 → 1.000 | no change |
+| meeting brief-speaker | 3 | 1 | 1 | 1.000 → 1.000 | DER 18.10% → 17.89% |
+| harness librispeech-20spk | 8 | 3 | 1 | 0.944 → **0.914** | **gate FAIL**, bound 0.930 |
+| harness AMI | 9 | 2 | 0 | 0.905 → 0.905 | pass |
+
+Reverted.
+
+### The result that matters, and it is a proof rather than a measurement
+
+Seven boundaries were proposed on the 2.0 s fixture and **none survived**. The
+reason is structural, and the lane is what made it visible: on that fixture the
+roster holds **one voice for two speakers**, because the segmenter handed it
+merged runs and the merged-away speaker was never learned.
+
+So the rule cannot fire on the case it was written for. Requiring both sides of a
+cut to match different *known* voices is self-defeating when the whole defect is
+that one of those voices was never learned. It can only repair a **later** merge
+between two people who have each already spoken alone.
+
+That is not a tuning failure. It rules out the entire family of "split a merged
+run using identity the engine already has", which is the third and last family
+that looked plausible from above the segmenter.
+
+### What is left
+
+Only approaches that do not depend on the engine already knowing both voices:
+a segmenter that does not merge short alternations in the first place, or a
+second pass that revisits merged runs at the END of a meeting, when every voice
+has been learned, and rewrites the affected rows. The second is compatible with
+LUM-0224's re-derivation action and should be considered together with it.
