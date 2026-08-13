@@ -71,6 +71,11 @@ echo "=== short-turn DER (seg=pyannote, ${N_TURNS}×${TURN_S}s alternating A/B, 
 echo "    (LUM-0091 guard — compare B3-F1 before/after a segmentation change; normal-turn"
 echo "     der-real-benchmark.sh must stay 1.000)"
 cd "$TAURI"
+# LUM-0192 over-split gate is ON here: the file is cut from exactly two pinned
+# readers, so any third cluster at the shipped threshold is a person who is not
+# in the room. Recovering merged turns is the point of this benchmark, and the
+# cheapest wrong way to move its numbers is to cut more; this refuses that.
 LUMEN_EVAL_WAV="$OUT/shortturn.wav" LUMEN_EVAL_RTTM="$OUT/segments.json" LUMEN_EVAL_SEG=pyannote \
+  LUMEN_EVAL_ASSERT_NO_OVERSPLIT=1 \
   cargo test --bin lumen speaker_engine::der_eval::threshold_eval -- --ignored --nocapture 2>/dev/null \
-  | grep -iE "###|ref speakers|B3-F1|purity|clusters|PIPELINE|=> best"
+  | grep -iE "###|ref speakers|B3-F1|purity|clusters|PIPELINE|=> best|OVER-SPLIT|over-split gate"

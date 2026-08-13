@@ -175,7 +175,13 @@ echo "=== meeting-shaped DER (profile=$PROFILE, seg=$SEG_MODE, ${#TURNS[@]} turn
 echo "    $short of ${#TURNS[@]} turns are under 2 s — these are the rows that read"
 echo "    \"Unknown speaker\" in the app. miss% is that rate; conf% is wrong-speaker."
 cd "$TAURI"
+# LUM-0192 over-split gate is ON here: this fixture is built turn by turn from
+# exactly four pinned readers, so its reference lists every voice in the audio
+# and "more clusters than people" is unambiguously a defect. A fifth participant
+# in a four-person call is what the rejected 2026-08-13 change-point splitter
+# produced, and no assertion in this repository caught it.
 LUMEN_EVAL_WAV="$OUT/meeting.wav" LUMEN_EVAL_RTTM="$OUT/segments.json" LUMEN_EVAL_SEG="$SEG_MODE" \
+  LUMEN_EVAL_ASSERT_NO_OVERSPLIT=1 \
   cargo test --bin lumen speaker_engine::der_eval::threshold_eval -- --ignored --nocapture 2>/dev/null \
-  | grep -iE "###|ref speakers|B3-F1|purity|clusters|PIPELINE|=> best|^ +[0-9]"
+  | grep -iE "###|ref speakers|B3-F1|purity|clusters|PIPELINE|=> best|OVER-SPLIT|over-split gate|^ +[0-9]"
 echo "=== done — meeting-shaped DER ==="
