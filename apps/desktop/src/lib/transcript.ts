@@ -95,19 +95,123 @@ function opensMembershipRow(
   return opensNewTurn(current, speakerId, startMs);
 }
 
+/**
+ * How many finals in each keyed row carry each speaker, so the row can be named
+ * for the one most of them carry (LUM-0225).
+ *
+ * ## Why the name is a vote and not the newest final
+ *
+ * A rendered row is the Rust turn ledger's row. Measured on the three committed
+ * captures, every final carries a valid `turn_key` (264 / 59 / 61 of
+ * 264 / 59 / 61) and distinct keys equal rendered rows (15 / 39 / 19), so
+ * nothing in `transcriptTurns.ts` decides a single boundary on current data —
+ * see the note at the top of that file. What this layer still decides is the
+ * name, and it used to hand that to whichever member final carried the newest
+ * `speaker_updated_at`.
+ *
+ * One final then outvoted every other one in the row. Row 0.0-19.2 s of the
+ * speechmatics capture holds 41 finals, 30 of them one cluster; the forty-first
+ * is "don't" at 18.92-19.16 s and belongs to a second cluster — the next person
+ * starting to talk — and because its timestamp was newest the whole nineteen
+ * seconds printed that second person's name. Four speechmatics rows and one
+ * elevenlabs row were named by a minority final that way, and over the
+ * 501-frame replay a reader watched a row change whose name it printed 8 times.
+ *
+ * ## What it is not
+ *
+ * This decides who to name, never where a row starts or ends. It cannot absorb
+ * one person's words into another's row (LUM-0205) and it cannot shatter one
+ * person's turn (LUM-0207), because it moves no boundary — the captures confirm
+ * it, with rendered rows 15 / 39 / 19 and rows-per-monologue-span 1.36 / 1.95 /
+ * 2.71 unchanged either side of the change. It does not fix either defect
+ * either: the row that swallows A's 96.27-98.96 s interjection is one turn key
+ * by the ledger's own decision, and no name printed on it separates those words.
+ *
+ * ## The alternative the contract asks for, and why it lost
+ *
+ * "A row's name is fixed when the turn opens" would be the newest final's
+ * opposite, and it is the right instinct: it is the only rule under which a
+ * name a reader has read never changes. It loses on the captures because turns
+ * routinely open on a stray final belonging to the *previous* speaker.
+ * Speechmatics 74.8-83.6 s opens with a single final of the outgoing speaker
+ * and then holds 17 of the incoming one; 83.6-86.0 s opens with two against
+ * four. Both would print the wrong name for good. Scored end to end it also took
+ * interjection row-recall from 2/2 to 1/2 on speechmatics, because a row whose
+ * neighbour now shares its name stops reading as a separate turn at all.
+ *
+ * Plurality pays for that with the thing the fixed rule buys: a row's name can
+ * still change as finals land. Measured, it changes twice in the speechmatics
+ * meeting against the shipped rule's eight, and both times it is a row
+ * correcting a stray opening final within a second or two.
+ *
+ * ## Why a WeakMap and not a field on {@link Sentence}
+ *
+ * The newest-timestamp rule needed no memory: `speakerUpdatedAt` already rides
+ * on the row, which is exactly why it was reachable. A vote needs the counts,
+ * and both grouping paths have to reach the same verdict or the live transcript
+ * and the reloaded one disagree about who spoke (LUM-0191). Keeping the counts
+ * beside the row rather than inside it means every existing caller, snapshot
+ * and equality assertion still sees the same object shape.
+ */
+const keyedRowAttributions = new WeakMap<Sentence, Map<string, number>>();
+
+/** The row's tally, created on first use. */
+function attributionsOf(sentence: Sentence): Map<string, number> {
+  let tally = keyedRowAttributions.get(sentence);
+  if (!tally) {
+    tally = new Map();
+    keyedRowAttributions.set(sentence, tally);
+  }
+  return tally;
+}
+
+/**
+ * Count one more final for `speakerId` and return who the row is now named for,
+ * or `null` while no member has been attributed at all.
+ *
+ * Ties go to the speaker that reached the count first, which is the order the
+ * finals arrived in. Both grouping paths walk a turn's finals in that same
+ * order — a turn's members are contiguous, and the incremental path resumes at
+ * a row boundary, which is a turn boundary — so both settle a tie the same way.
+ */
+function tallyAttribution(sentence: Sentence, speakerId: string | null): string | null {
+  const tally = attributionsOf(sentence);
+  if (speakerId !== null) tally.set(speakerId, (tally.get(speakerId) ?? 0) + 1);
+  let leader: string | null = null;
+  let leading = 0;
+  for (const [id, count] of tally) {
+    if (count > leading) {
+      leading = count;
+      leader = id;
+    }
+  }
+  return leader;
+}
+
+/** Carry a row's tally onto the clone that replaces it, so the count survives. */
+function inheritAttributions(clone: Sentence, original: Sentence): void {
+  const tally = keyedRowAttributions.get(original);
+  if (tally) keyedRowAttributions.set(clone, new Map(tally));
+}
+
 function applyKeyedSpeakerChrome(
   sentence: Sentence,
   segment: TranscriptSegment,
   segmentSpeakerId: string | null
 ): void {
   if (backendTurnKey(sentence) === null) return;
+  const named = tallyAttribution(sentence, segmentSpeakerId);
+  if (named !== null) sentence.speakerId = named;
+  // The chrome still tracks the newest attribution event in the row, because
+  // that is what it reports: when this row was last spoken about, and why. It
+  // no longer decides *who*. A row whose name did not move can still carry the
+  // reason a member final was re-attributed, which is what the auto-heal marker
+  // reads (`isAutoHealedSentence`).
   const updatedAt = segment.speaker_updated_at ?? segment.speakerUpdatedAt ?? null;
   if (
-    (updatedAt != null &&
-      (sentence.speakerUpdatedAt == null || updatedAt >= sentence.speakerUpdatedAt)) ||
-    (sentence.speakerId === null && segmentSpeakerId !== null)
+    updatedAt != null &&
+    (sentence.speakerUpdatedAt == null || updatedAt >= sentence.speakerUpdatedAt)
   ) {
-    sentence.speakerId = segmentSpeakerId;
     sentence.speakerUpdatedAt = updatedAt;
     sentence.speakerUpdateReason =
       segment.speaker_update_reason ?? segment.speakerUpdateReason ?? sentence.speakerUpdateReason;
@@ -239,6 +343,7 @@ export function appendSegmentsToSentences(
         speakerUpdateReason: seg.speaker_update_reason ?? null,
         isComplete: SENTENCE_END.test(text),
       };
+      if (turnKey !== null) tallyAttribution(current, turnSpeakerId);
       out.push(current);
     } else {
       // current is non-null when shouldStartNew is false. The tail object is
@@ -246,6 +351,7 @@ export function appendSegmentsToSentences(
       // do not retroactively edit the caller's previous-render snapshot.
       const tailIdx = out.length - 1;
       const c = { ...(current as Sentence) };
+      inheritAttributions(c, current as Sentence);
       const sep = /[.,!?:;]$/.test(c.text) ? ' ' : ' ';
       c.text = `${c.text}${sep}${text}`;
       c.endMs = endMsSafe;
@@ -508,6 +614,7 @@ export function groupIntoSentencesWithSpans(
         speakerUpdateReason: seg.speaker_update_reason ?? null,
         isComplete: SENTENCE_END.test(text),
       };
+      if (turnKey !== null) tallyAttribution(current, turnSpeakerId);
       sentences.push(current);
       firstSegmentIndex.push(index);
     } else {

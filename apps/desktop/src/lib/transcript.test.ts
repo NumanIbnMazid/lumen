@@ -1098,6 +1098,208 @@ describe('canonicalSpeakerOwnerKey', () => {
   });
 });
 
+/**
+ * Who a keyed row is named for (LUM-0225).
+ *
+ * A rendered row is the Rust turn ledger's row: membership is the immutable
+ * `turn_key`, and no rule in `transcriptTurns.ts` is consulted for any of it —
+ * measured on the three committed captures, every final carries a valid key
+ * (264 / 59 / 61 of 264 / 59 / 61), and distinct keys equal rendered rows
+ * (15 / 39 / 19). So the only question this layer still answers about a keyed
+ * row is what name to print on it, and until now the answer was "whichever
+ * member final carries the newest `speaker_updated_at`".
+ *
+ * That is one final outvoting all the others. Measured on the speechmatics
+ * capture, row 0.0-19.2 s holds 41 finals: 30 attributed to one cluster and one
+ * — "don't", at 18.92-19.16 s, the next person starting to talk — attributed to
+ * a second. That one's timestamp is the newest, so nineteen seconds of one
+ * person's speech printed the other person's name. Four rows on
+ * speechmatics and one on elevenlabs were named by a minority final that way,
+ * and across the 501-frame replay a reader watched a row change whose name it
+ * printed 8 times.
+ *
+ * The rule below is the plurality of the row's own attributed finals. It is
+ * about *who to name*, never about where a row starts or ends, so it cannot
+ * move a boundary: absorption (LUM-0205) and shattering (LUM-0207) are both
+ * out of its reach by construction, and the captures confirm it — rendered rows
+ * 15 / 39 / 19 and rows-per-monologue-span unchanged to the decimal.
+ *
+ * Two alternatives were measured on the same captures and both are worse.
+ * Keeping the name the turn opened with ("first named member") is what the
+ * contract literally asks for, and it is wrong wherever a turn opens on a stray
+ * final of the previous speaker: speechmatics 74.8-83.6 s opens with a single
+ * final of the outgoing speaker and then holds 17 of the incoming one, so it
+ * would print the wrong name permanently. Scored end to end it took row-recall from
+ * 2/2 to 1/2 on speechmatics — a regression on the metric this whole run
+ * exists to move. Leaving the newest-timestamp rule alone is the shipped
+ * defect. Plurality regressed nothing measured.
+ */
+describe('a keyed row is named for the speaker most of its finals carry', () => {
+  const keyed = (suffix: string) => `turn-${suffix.repeat(32).slice(0, 32)}`;
+
+  it('does not let one late final rename the whole turn it landed in', () => {
+    const turn = keyed('a');
+    const segments = [
+      P({
+        id: 's1',
+        text: 'One.',
+        speaker_id: 'sp-majority',
+        turn_key: turn,
+        start_ms: 0,
+        end_ms: 6_000,
+        speaker_updated_at: 100,
+      }),
+      P({
+        id: 's2',
+        text: 'Two.',
+        speaker_id: 'sp-majority',
+        turn_key: turn,
+        start_ms: 6_000,
+        end_ms: 12_000,
+        speaker_updated_at: 200,
+      }),
+      P({
+        id: 's3',
+        text: "Don't.",
+        speaker_id: 'sp-interrupter',
+        turn_key: turn,
+        start_ms: 12_000,
+        end_ms: 12_300,
+        speaker_updated_at: 300,
+      }),
+    ];
+
+    const rows = groupIntoSentences(segments);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.speakerId).toBe('sp-majority');
+  });
+
+  it('names the turn for its plurality even when the majority arrives last', () => {
+    const turn = keyed('b');
+    const rows = groupIntoSentences([
+      P({
+        id: 's1',
+        text: 'Stray.',
+        speaker_id: 'sp-stray',
+        turn_key: turn,
+        start_ms: 0,
+        end_ms: 400,
+        speaker_updated_at: 100,
+      }),
+      P({
+        id: 's2',
+        text: 'I was thinking',
+        speaker_id: 'sp-owner',
+        turn_key: turn,
+        start_ms: 400,
+        end_ms: 3_000,
+        speaker_updated_at: 200,
+      }),
+      P({
+        id: 's3',
+        text: 'on the same lines.',
+        speaker_id: 'sp-owner',
+        turn_key: turn,
+        start_ms: 3_000,
+        end_ms: 6_000,
+        speaker_updated_at: 300,
+      }),
+    ]);
+
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.speakerId).toBe('sp-owner');
+  });
+
+  it('still gives an unattributed turn its first name, which is not a rename', () => {
+    const turn = keyed('c');
+    const rows = groupIntoSentences([
+      P({ id: 's1', text: 'Words', turn_key: turn, start_ms: 0, end_ms: 500 }),
+      P({
+        id: 's2',
+        text: 'nobody had claimed.',
+        speaker_id: 'sp-late',
+        turn_key: turn,
+        start_ms: 500,
+        end_ms: 1_000,
+        speaker_updated_at: 400,
+      }),
+    ]);
+
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.speakerId).toBe('sp-late');
+  });
+
+  it('follows a manual correction, which restamps every final in the row', () => {
+    const turn = keyed('d');
+    const rows = groupIntoSentences([
+      P({
+        id: 's1',
+        text: 'One.',
+        speaker_id: 'sp-corrected',
+        turn_key: turn,
+        start_ms: 0,
+        end_ms: 500,
+        speaker_updated_at: 900,
+        speaker_update_reason: 'manual_sentence_assign',
+      }),
+      P({
+        id: 's2',
+        text: 'Two.',
+        speaker_id: 'sp-corrected',
+        turn_key: turn,
+        start_ms: 500,
+        end_ms: 1_000,
+        speaker_updated_at: 900,
+        speaker_update_reason: 'manual_sentence_assign',
+      }),
+    ]);
+
+    expect(rows[0]?.speakerId).toBe('sp-corrected');
+    expect(rows[0]?.speakerUpdateReason).toBe('manual_sentence_assign');
+  });
+
+  it('names a row the same way arriving one final at a time as regrouped whole', () => {
+    const turn = keyed('e');
+    const segments = [
+      P({
+        id: 's1',
+        text: 'Stray.',
+        speaker_id: 'sp-stray',
+        turn_key: turn,
+        start_ms: 0,
+        end_ms: 400,
+        speaker_updated_at: 100,
+      }),
+      P({
+        id: 's2',
+        text: 'I was thinking',
+        speaker_id: 'sp-owner',
+        turn_key: turn,
+        start_ms: 400,
+        end_ms: 3_000,
+        speaker_updated_at: 200,
+      }),
+      P({
+        id: 's3',
+        text: 'on the same lines.',
+        speaker_id: 'sp-owner',
+        turn_key: turn,
+        start_ms: 3_000,
+        end_ms: 6_000,
+        speaker_updated_at: 300,
+      }),
+    ];
+
+    let live: Sentence[] = [];
+    for (const segment of segments) live = appendSegmentsToSentences(live, [segment]);
+
+    expect(live.map((row) => row.speakerId)).toEqual(
+      groupIntoSentences(segments).map((row) => row.speakerId)
+    );
+    expect(live[0]?.speakerId).toBe('sp-owner');
+  });
+});
+
 describe('isAutoHealedSentence (LUM-0101 G2)', () => {
   it('flags every automatic engine-heal reason', () => {
     for (const reason of [
