@@ -875,7 +875,7 @@ describe('resolveLiveTurnViewState', () => {
       speakerId: 'speaker-2',
       startMs: 70_000,
       endMs: 75_000,
-      text: 'I thought we had farmed each one out.',
+      text: 'A whole sentence from the first speaker.',
       isComplete: true,
     });
     const unresolved = S({
