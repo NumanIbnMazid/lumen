@@ -26,17 +26,17 @@ const row = (id: string, speakerId: string | null): Sentence => ({
 
 describe('marking rows that continue the same speaker', () => {
   it("marks every row after the first in one speaker's run", () => {
-    const marked = markSpeakerContinuations([row('a', 'gh'), row('b', 'gh'), row('c', 'gh')]);
+    const marked = markSpeakerContinuations([row('a', 'spk-a'), row('b', 'spk-a'), row('c', 'spk-a')]);
     expect(marked.map((r) => !!r.continuesSpeaker)).toEqual([false, true, true]);
   });
 
   it('never marks the row where the speaker changes', () => {
     const marked = markSpeakerContinuations([
-      row('a', 'gh'),
-      row('b', 'gh'),
-      row('c', 'old-lady'),
-      row('d', 'old-lady'),
-      row('e', 'gh'),
+      row('a', 'spk-a'),
+      row('b', 'spk-a'),
+      row('c', 'spk-b'),
+      row('d', 'spk-b'),
+      row('e', 'spk-a'),
     ]);
     expect(marked.map((r) => !!r.continuesSpeaker)).toEqual([false, true, false, true, false]);
   });
@@ -107,12 +107,12 @@ describe('marking rows that continue the same speaker', () => {
   it('never marks an unattributed row, which continues nobody', () => {
     // Saying an unattributed row continues the speaker above would assert an
     // identity nothing established — the defect LUM-0205 and LUM-0206 are about.
-    const marked = markSpeakerContinuations([row('a', 'gh'), row('b', null), row('c', null)]);
+    const marked = markSpeakerContinuations([row('a', 'spk-a'), row('b', null), row('c', null)]);
     expect(marked.map((r) => !!r.continuesSpeaker)).toEqual([false, false, false]);
   });
 
   it('returns the same array when nothing needs marking', () => {
-    const rows = [row('a', 'gh'), row('b', 'other')];
+    const rows = [row('a', 'spk-a'), row('b', 'other')];
     expect(markSpeakerContinuations(rows)).toBe(rows);
   });
 });
