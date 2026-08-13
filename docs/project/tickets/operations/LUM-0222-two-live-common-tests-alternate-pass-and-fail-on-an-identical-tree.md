@@ -226,3 +226,42 @@ so the seam exists) and it is the honest fix.
 
 This also supersedes the "11 consecutive green runs" note above as evidence of anything: a race that
 is won more often on a quiet machine is exactly what that streak shows.
+
+## 2026-08-13 — two more members of this class, measured
+
+Found while verifying an unrelated branch. Both are in
+`speaker_engine::embedding_worker::worker_tests`:
+
+- `paused_boundary_planner_releases_session_and_exits_after_teardown`
+- `paused_engine_row_and_timeline_planning_do_not_delay_real_tail_or_fifo`
+
+Measured behaviour:
+
+| condition | result |
+| --- | --- |
+| `cargo test --bin lumen -- --test-threads=1` | passes, 3 runs of 3 |
+| full parallel suite, idle machine | 1 failure in 4 runs, alternating between the two |
+| full parallel suite, load average ≈ 5.7 | fails 3 runs of 3 |
+
+Proved pre-existing by stashing the branch's changes and running the full suite
+on the clean tree: same failures, same alternation.
+
+The failure is `recv_timeout(...).expect("production planner reached the bounded
+pause")` returning **`Disconnected`, not `Timeout`**
+(`embedding_worker.rs:4241`). That distinction matters: the planner thread ended
+before it reached the test barrier, rather than being slow to get there. So this
+is not a timeout that a longer deadline would fix — raising it would only hide
+the race.
+
+A third member of the same family, found in the same session:
+`sealed_boundary_commit_is_zero_allocation_and_fixed_operation_bounded` flakes
+1 run in 4 in parallel and passes 3 of 3 serially. Its allocation counters are
+thread-local, so the interference is cross-thread measurement rather than shared
+state — a different mechanism from the two above, same symptom.
+
+Not fixed here, deliberately. Diagnosing a race needs a quiet machine and a
+measurement loop; patching a timing-sensitive concurrency test while the machine
+is loaded is how a fake fix lands. What the next session needs: why the planner
+thread exits before the barrier under load, starting from whether
+`spawn_boundary_planner` can drain and exit between `try_submit` returning true
+and the barrier being reached.
