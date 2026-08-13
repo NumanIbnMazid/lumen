@@ -1,0 +1,228 @@
+# LUM-0223 — One relabel rule, not two, and turn boundaries that hold on every vendor
+
+**Status:** In Review
+**Issue:** #285
+**Track:** desktop-quality
+**Priority:** P0
+**Type:** bug
+**Owner:** Unassigned
+**Created:** 2026-08-13
+**Updated:** 2026-08-13
+**Related:** LUM-0191 (live captions must not reflow), LUM-0192 (short turns never get a
+speaker), LUM-0202 (attribution arriving late moves words to another line), LUM-0205 (live
+words appear under unknown speaker then move), LUM-0206 (a new speaker's opening words stay
+unknown), LUM-0207 (one speaker's monologue shatters into many rows), LUM-0208 (correcting one
+speaker row relabels its neighbours), LUM-0221 (ElevenLabs rows with no speaker render as
+somebody), LUM-0222 (tests alternate pass and fail on an identical tree)
+
+## Problem
+
+The owner reported the same two transcript defects four times over two days. Three rounds of
+fixes were landed and the report did not change. This ticket exists because the reason it did
+not change is structural, not a matter of tuning.
+
+### What the owner sees
+
+A 93-second meeting rendered as one speaker's block. Inside it, at 01:09:
+
+> a short interjection inside the host's turn
+
+That line belongs to a second participant. The app showed it under the right name and then
+moved it under the meeting host's name while the owner was reading it.
+
+Measured on the reported capture, on a binary linked one minute before it that contained every fix in the tree at that moment:
+
+| speaker | rows owned |
+| --- | --- |
+| the meeting host | 28 |
+| the interrupting speaker | **0** |
+
+The interjection row carries the host's speaker id and
+`speaker_update_reason = local_first_relabel`. That reason string is only reachable when a name
+already visible to a reader is replaced, so the owner's account — right first, wrong after — is
+exactly what the stored data says happened.
+
+Application log for the same run:
+
+```
+acoustic-first cluster 'A1' created
+first cluster recognised against an enrolled profile   (cosine 0.898)
+acoustic-first cluster 'A2' created
+second cluster recognised against an enrolled profile  (cosine 0.851)
+```
+
+Her cluster was created roughly 72 s into the capture — inside that row's
+own span. The engine hears her, embeds her, recognises her against an enrolled voice profile,
+names her, and then gives away the only row she ever owned.
+
+### Why three rounds of fixes did not change it
+
+**The relabel rule is implemented twice and only one copy was guarded.**
+
+1. `live_transcript_buffer.rs` `attribute_segments_to_local_speakers_in_range` — carries the
+   guards added this week: a veto when the visible name is still observed inside the row, and a
+   coverage comparison against the incumbent.
+2. `live_transcript_buffer.rs`, the bounded boundary planner — its own max-overlap winner
+   selection, its own hysteresis, its own `LOCAL_FIRST_RELABEL` write. **No guards at all.**
+
+Path 2 is production code: the embedding worker's main loop calls
+`commit_soniox_boundary_plan` for every `WorkerInput::BoundaryPlan`
+(`speaker_engine/embedding_worker.rs:971-1020`). Every protection added this week sits on the
+other path.
+
+Path 2 is a zero-allocation, fixed-operation implementation with contracts asserted by
+`sealed_boundary_commit_is_zero_allocation_and_fixed_operation_bounded`, so the guards cannot
+simply be copied across. That constraint is why the duplication existed in the first place, and
+it is the real work of this ticket.
+
+### The second defect, and what it cost
+
+The owner also reported one sentence rendered as two rows. That was a same-day regression:
+a commit the same afternoon replaced the ledger's mixed acoustic arm predicate with
+`!active.has_committed_final && …`, which is false at the ordinary opening of every turn,
+because the acoustic window has not run when a turn's first words commit. It landed on a
+mechanism argument with no measurement — **no test in this repository counts rows per continuous
+same-speaker turn** — and shipped into the build the owner recorded on 43 minutes later.
+
+That defect is now fixed and the owner has confirmed it on their own recording:
+
+```
+before   00:03  "one sentence spoken without a pause"
+         00:06  "the second half of the same sentence"
+after    00:00  "one sentence spoken without a pause"
+```
+
+### Vendor reach
+
+The turn-ledger arm for "the acoustic owner disappears" still requires a provider token on both
+sides. ElevenLabs never sends one (`transcription/elevenlabs.rs:1442`), so that arm is dead
+there and a row splits unconditionally whenever attribution lapses mid-turn. The row fix
+therefore does not reach that vendor at all.
+
+## Scope
+
+- One relabel rule with one implementation, called by both writers, inside the bounded planner's
+  allocation and operation contract.
+- Turn-boundary behaviour correct on all three vendors: speechmatics, soniox, elevenlabs.
+- The missing instrument: rows per continuous same-speaker turn, as a gate.
+- A cross-path equivalence gate, so the two writers cannot drift apart again.
+- The frontend bulk speaker-reassignment control, with the confirmation and announcement it
+  currently lacks.
+- Two cwd-relative assertions in `TranscriptParagraph.test.tsx` that report phantom failures.
+
+### Out of scope
+
+- Re-deriving speaker identity for meetings already recorded. Tracked separately; see
+  "Known gap" below.
+- Merging to `main`. Hosted CI cannot run (billing), so any merge is owner-authorized under
+  `.rules/blocked-verification.mdc`.
+
+## Acceptance criteria
+
+1. On a fresh recording of the reported audio, the interrupting speaker owns the row at
+   her interjection, and no named speaker ends the meeting owning zero rows.
+2. One person speaking continuously renders as one row on speechmatics, soniox and elevenlabs.
+   A genuine speaker change opens a new row on all three.
+3. Both relabel writers reach the same decision on the same evidence, asserted by a test.
+4. A gate counts rows per continuous same-speaker turn and fails if a monologue fragments.
+5. Every new behaviour has a test that was demonstrated to fail before the change.
+6. Full local gates pass, with pre-existing failures named as pre-existing.
+
+## Verification plan
+
+Hosted CI is billing-blocked — runs complete as failed in seconds and the API returns 404 for
+their logs. Under `.rules/blocked-verification.mdc` the evidence obligation moves to recorded
+local runs:
+
+- `cargo test --bin lumen live_transcript_buffer`, `cargo test`, `cargo fmt --check`,
+  `cargo clippy --all-targets`
+- `pnpm exec vitest run` from both the repository root and `apps/desktop`
+- `pnpm verify`, then `pnpm ci:parity --commit <sha>`
+- Independent review by an agent that did not write the change, plus a privacy review
+
+## Known gap, not fixed here
+
+**A saved meeting is frozen.** Where rows break and who owns them are written into
+`transcript_segment` at capture time, and nothing re-derives them: no migration, no backfill, no
+regrouping on load, and `ipc/transcription.rs:1063-1070` skips the live buffer entirely for a
+meeting that is not recording. Every engine improvement is therefore invisible for every meeting
+already recorded, and the interface gives no hint of it — which is why three rounds of fixes
+were reported as "still same issue" while being, in one case, already fixed.
+
+That needs either a "re-run speaker identification on this meeting" action or an interface that
+says plainly a saved transcript is a historical record. It is an owner decision and a separate
+ticket.
+
+## Notes on process
+
+Three of this week's own fixes were caught by independent review before landing, two of them
+regressions introduced by the fix itself — including one where the row-merging change could put
+two speakers in a single row, and one where the new bulk-rename control reached
+`speaker_rename` with no collision confirmation, silently merging two voice identities across
+the whole library. Two separate fixture reconstructions for the reported row were also built and
+both were proved to be guesses. Nothing in this ticket should be treated as verified unless a
+command was run in the tree and its output recorded.
+
+## Landed, 2026-08-13
+
+Five commits on `feat/phase1-app-hardening`. Local gates, all run in this tree:
+1 286 Rust tests pass, `cargo fmt --check` clean, `cargo clippy --all-targets`
+zero errors, desktop typecheck clean, Biome clean on every touched file, and
+`node scripts/check-repository-privacy.mjs` reports exactly the six findings that
+pre-exist on this branch and none added.
+
+Desktop vitest is 18 failures against a pre-existing baseline of 17. The extra
+one is the new gate below, deliberately red.
+
+### What changed
+
+- **One relabel rule.** `RowRelabelEvidence` is shared by both writers and is
+  allocation-free, so the bounded planner's sealed zero-allocation contract still
+  measures zero. The planner's private hysteresis and its four ad-hoc arrays are
+  gone.
+- **Ledger arms rewritten around one question** — who did the engine actually
+  hear — so all three vendors behave the same instead of depending on whether a
+  vendor sends a diarization token.
+- **Two guards against folding two speakers into one row.** The lag window is
+  measured from the incoming final back to the membership start, never from the
+  membership's extent, because a live partial pushes that extent to the wall
+  clock and made an earlier bound unreachable in production. A different voice
+  heard in the run-up splits regardless. Both were found by review after the
+  first shape passed its own tests.
+
+### Open, and deliberately so
+
+1. **The soniox turn-continuity gate is red.** One span: a one-word vendor final
+   whose truth is one word from each of two speakers, a backchannel over another
+   speaker's drawn-out final word. The backend declined to name it because it is
+   genuinely overlapped, and the caption is correct. The span rule credits a dead
+   heat alphabetically and merges across it. Two candidate fixes, neither taken
+   here: (a) attribute the overlapped backchannel to its real speaker in the
+   backend — the acoustic evidence exists and the final's bounds match to within
+   50 ms — which needs a re-run of the paid capture; (b) end a span at a tied
+   row, which was tried and reverted because it moved another vendor's span
+   distribution without fixing this one. Landing a half-understood change to a
+   brand-new gate is how this defect class already collected four unmeasured
+   fixes.
+2. **Merged-run residual risk.** When the segmenter folds a short alternation
+   into one labelled run there is no boundary in the evidence, and the lag arm
+   folds the outgoing speaker in. Every test at that layer is blind to it by
+   construction. Closing it needs better segmentation (LUM-0192), not a better
+   ledger rule. Recorded in the code beside the arm.
+3. **The reported row is still not reproduced end to end.** The headless replay
+   fires zero relabels because `der_eval` never constructs a vendor epoch, so the
+   boundary-planner path is unreachable from the harness — which is why every
+   earlier replay looked correct while the live app was wrong. The tests reach
+   that writer by calling its decision function directly. Repairing the harness
+   is its own piece of work.
+4. **`LUMEN_DEBUG_SPEAKER_TIMELINE` prints nothing under `cargo test`.** It emits
+   through `log::info!` and the test binary installs no log sink, so the
+   documented way to observe the acoustic timeline is silent in the harness meant
+   to use it.
+5. **15 of the 17 pre-existing desktop failures are real product defects**, not
+   stale fixtures — established by re-driving each capture's finals through
+   today's engine and getting identical failures. They measure this same defect
+   class. Separately: `build-meeting-evidence-capture.sh` regenerates with no
+   vendor spend but does not write the evidence manifest the tests attest, so
+   running it appears to change nothing unless the manifests are moved aside
+   first.
