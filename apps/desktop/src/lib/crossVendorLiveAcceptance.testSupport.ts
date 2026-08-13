@@ -14,6 +14,15 @@ export const CROSS_VENDOR_LIVE_ACCEPTANCE_FLOORS = Object.freeze({
   recalledInterjectionOwnRow: 1,
   stableFinalMembership: 1,
   terminalBarriers: 1,
+  /// Rows per continuous same-speaker turn. One, exactly.
+  ///
+  /// Row purity is the other direction of this and does not imply it: two rows
+  /// that each contain nothing but Alice are both perfectly pure, and together
+  /// they are one sentence of Alice's torn in half. No gate in this repository
+  /// counted this until now, which is how a change that split one turn into two
+  /// rows shipped and had to be reported by the owner reading their own
+  /// transcript.
+  rowsPerContinuousTurn: 1,
 });
 
 export type CrossVendorAcceptanceDefect =
@@ -28,6 +37,7 @@ export type CrossVendorAcceptanceDefect =
   | 'unknown_boundary_absorbed'
   | 'partial_final_reflow'
   | 'post_terminal_event'
+  | 'continuous_turn_split'
   | 'paragraph_projection_split'
   | 'paragraph_projection_name_merge'
   | 'export_recap_divergence'
@@ -312,6 +322,7 @@ export type AcceptanceCheckName =
   | 'row_purity'
   | 'interjection_own_row'
   | 'stable_membership'
+  | 'turn_continuity'
   | 'late_attribution'
   | 'raw_label_privacy'
   | 'reconnect_isolation'
@@ -617,6 +628,50 @@ function applyDefect(
         textTokens: [wordToken(9)],
       });
       break;
+    // One person's unbroken turn arriving as two rows — the defect the owner
+    // has reported twice and no gate here could see. Both halves stay perfectly
+    // pure and the whole projection is rebuilt from them, so every other check
+    // still passes: that is the point. Only a check that counts rows per turn
+    // can fail this fixture.
+    case 'continuous_turn_split': {
+      const projection = fixture.publicProjection;
+      const lines = projection.lines;
+      const whole = lines[1] as AcceptanceLine;
+      // Every settled row keeps the row token, key, span and text it already
+      // had, so no snapshot, bijection, paragraph or export comparison notices
+      // anything. The turn is simply on screen twice.
+      const second: AcceptanceLine = {
+        ...whole,
+        rowToken: rowToken(90),
+        turnKey: turnKey(90),
+        textTokens: [...whole.textTokens],
+        truthTurnTokens: [...whole.truthTurnTokens],
+      };
+      lines.splice(2, 0, second);
+      const events = projection.events;
+      const firstHalf = events.findIndex(
+        (event) => event.kind === 'final' && event.rowToken === whole.rowToken
+      );
+      const template = events[firstHalf] as AcceptanceLedgerEvent;
+      events.splice(firstHalf + 1, 0, {
+        ...template,
+        rowToken: second.rowToken,
+        turnKey: second.turnKey,
+        textTokens: [...(template.textTokens ?? [])],
+      });
+      events.forEach((event, index) => {
+        event.sequence = index;
+      });
+      projection.paragraphs = paragraphProjection(lines);
+      projection.txt = paragraphProjection(lines);
+      projection.markdown = paragraphProjection(lines);
+      projection.screen = turnProjection(lines);
+      projection.saved = turnProjection(lines);
+      projection.srt = turnProjection(lines);
+      projection.json = turnProjection(lines);
+      projection.recap = turnProjection(lines);
+      break;
+    }
     case 'paragraph_projection_split': {
       const first = fixture.publicProjection.paragraphs[0] as AcceptanceParagraphProjection;
       const split = first.turnKeys.pop() as string;
@@ -1355,6 +1410,38 @@ function scoreStableMembership(fixture: CrossVendorAcceptanceFixture): CrossVend
     : fail('ordered final row, key, owner or text is not an exact terminal bijection');
 }
 
+/**
+ * How many rows one continuous stretch of one person's speech is rendered as.
+ *
+ * The answer must be one, on every vendor. This is the instrument the RC4 audit
+ * found missing: `scoreRowPurity` asks whether a row contains two people, and
+ * that question is silent about the opposite failure — one person's unbroken
+ * turn arriving as two rows, each of them immaculately pure. The owner has
+ * reported that failure twice, from their own transcript, because nothing here
+ * could report it first.
+ *
+ * The denominator is truth turns that reached the screen at all. A turn the ASR
+ * never recalled is not a turn this check has an opinion about; a turn that
+ * reached the screen twice is exactly what it exists to catch.
+ */
+function scoreTurnContinuity(fixture: CrossVendorAcceptanceFixture): CrossVendorAcceptanceCheck {
+  const rowsPerTurn = new Map<string, number>();
+  for (const line of fixture.publicProjection.lines) {
+    for (const token of new Set(line.truthTurnTokens)) {
+      rowsPerTurn.set(token, (rowsPerTurn.get(token) ?? 0) + 1);
+    }
+  }
+  const rendered = fixture.truthTurns.filter((turn) => rowsPerTurn.has(turn.turnToken));
+  if (rendered.length === 0) {
+    return fail('rows-per-continuous-turn denominator is missing', 0, 0);
+  }
+  const whole = rendered.filter((turn) => rowsPerTurn.get(turn.turnToken) === 1);
+  const ratio = whole.length / rendered.length;
+  return ratio >= CROSS_VENDOR_LIVE_ACCEPTANCE_FLOORS.rowsPerContinuousTurn
+    ? pass('every displayed turn is exactly one row', whole.length, rendered.length)
+    : fail('one continuous turn was rendered as more than one row', whole.length, rendered.length);
+}
+
 function scoreLateAttribution(fixture: CrossVendorAcceptanceFixture): CrossVendorAcceptanceCheck {
   const before = fixture.membershipSnapshots.find(
     (snapshot) => snapshot.phase === 'before_late_attribution'
@@ -1574,6 +1661,7 @@ export function scoreCrossVendorAcceptance(
       row_purity: refused,
       interjection_own_row: refused,
       stable_membership: refused,
+      turn_continuity: refused,
       late_attribution: refused,
       raw_label_privacy: privacyCheck,
       reconnect_isolation: refused,
@@ -1595,6 +1683,7 @@ export function scoreCrossVendorAcceptance(
     row_purity: scoreRowPurity(fixture),
     interjection_own_row: scoreInterjection(fixture),
     stable_membership: scoreStableMembership(fixture),
+    turn_continuity: scoreTurnContinuity(fixture),
     late_attribution: scoreLateAttribution(fixture),
     raw_label_privacy: privacyCheck,
     reconnect_isolation: scoreReconnect(fixture),

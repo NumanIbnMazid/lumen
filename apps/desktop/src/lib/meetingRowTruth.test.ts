@@ -23,7 +23,7 @@ import {
   speakerCaptionName,
   stableSpeakerOrder,
 } from './speakerDisplay.js';
-import type { Sentence } from './transcript.js';
+import { type Sentence, markSpeakerContinuations } from './transcript.js';
 import { segmentsEqual } from './transcriptCursor.js';
 import { coalesceTrailingProvisionalTurn } from './transcriptTailView.js';
 import { backendTurnKey } from './transcriptTurns.js';
@@ -542,6 +542,69 @@ function score(frames: CapturedRow[][], roster: Speaker[], words: Span[]): Score
   return { rows, clusterTruth, scoredFinals };
 }
 
+interface MonologueSpan {
+  /** The one truth speaker holding the floor for the whole span. */
+  truth: string;
+  startMs: number;
+  endMs: number;
+  /** The rendered rows the span is made of, in reading order. */
+  rows: ScoredRow[];
+  /** How many of those rows print a speaker header the reader can see. */
+  headers: number;
+}
+
+/**
+ * Consecutive rendered rows that are one person talking without stopping.
+ *
+ * This is the instrument nothing in this repository had. `meetingCaptionQuality`
+ * counts rows and names; the purity gate above asks whether one row holds two
+ * people. Neither asks the opposite question — whether one person's continuous
+ * speech was rendered as several turns — which is why LUM-0207 shipped twice and
+ * why commit 4d4aed6 split a sentence with every existing gate green.
+ *
+ * A span extends across the row boundary only when both halves are the same
+ * truth speaker *and* the acoustic gap between them is under `TURN_GAP_MS`, the
+ * same 0.5 s silence the truth turn layer itself breaks on. A pause longer than
+ * that is a real turn boundary in the room, and printing the name again after
+ * one is not a defect — so those breaks start a new span rather than being
+ * counted against the caption.
+ *
+ * Rows with no truth speaker (nothing in the AMI words layer overlaps them) end
+ * the current span and belong to none: crediting them either way would be a
+ * statement about a stretch that was never scored.
+ */
+function monologueSpans(scored: Scored): MonologueSpan[] {
+  // Production applies this to the folded display list and nowhere else
+  // (`LiveTranscript.tsx:378`, `LiveTranscriptPartialLayer.tsx:138`), which is
+  // what suppresses the repeated header the reader would otherwise see.
+  const marked = markSpeakerContinuations(scored.rows.map((row) => row.row));
+  const spans: MonologueSpan[] = [];
+  let current: MonologueSpan | null = null;
+  for (const [index, scoredRow] of scored.rows.entries()) {
+    const row = marked[index];
+    const previous = marked[index - 1];
+    const truth = scoredRow.truth;
+    if (!row || !truth) {
+      current = null;
+      continue;
+    }
+    const continues =
+      current !== null &&
+      previous !== undefined &&
+      scored.rows[index - 1]?.truth === truth &&
+      row.startMs - previous.endMs < TURN_GAP_MS;
+    if (!continues || current === null) {
+      current = { truth, startMs: row.startMs, endMs: row.endMs, rows: [], headers: 0 };
+      spans.push(current);
+    }
+    const span = current;
+    span.endMs = Math.max(span.endMs, row.endMs);
+    span.rows.push(scoredRow);
+    if (!row.continuesSpeaker) span.headers++;
+  }
+  return spans;
+}
+
 /** Speakers other than the row's own majority contributing at least two words. */
 function minorityIn(row: ScoredRow): { speaker: string; words: number }[] {
   return [...row.words.entries()]
@@ -952,6 +1015,105 @@ for (const vendor of VENDORS) {
         `interjections ${vendor} separated into a row with no speaker id — a row, not an attribution`
       ).toEqual([]);
     }, 180_000);
+
+    /**
+     * D2, and the gate this repository never had.
+     *
+     * The audit's RC4 finding, stated plainly: no test here counts rows against
+     * one person's *continuous* speech, so commit 4d4aed6 shipped a change that
+     * cut a sentence in half with every existing gate green. Row purity cannot
+     * see it — two rows that each hold nothing but A's words are both perfectly
+     * pure and together are one sentence torn apart. The name gate cannot see it
+     * either — both halves can carry the right name.
+     *
+     * What the reader sees is the header. `markSpeakerContinuations`
+     * (`transcript.ts:777`) exists so that a monologue broken into several rows
+     * prints its owner's name once; the break is allowed, the repeat is not,
+     * because a name repeated mid-sentence reads as a second turn (LUM-0207).
+     * That is the invariant asserted here, over real vendor captures, for the
+     * first time.
+     *
+     * ## What is asserted, and what is only watched
+     *
+     * Asserted: at most one header inside one continuous same-speaker stretch.
+     * Watched and printed, never asserted: rows per span. A monologue legitimately
+     * breaks into several rows — an unbroken one is the wall of text LUM-0203 was
+     * about — and every one of these captures does it, so a gate on the count
+     * would be unsatisfiable by any correct change. The count is the number that
+     * moves when a ledger change starts minting extra turns, which is what 4d4aed6
+     * did, so it is recorded on every run.
+     *
+     * ## The one exclusion, and why it is not a loophole
+     *
+     * A span holding a row attributed to a *different named* cluster is left out.
+     * That row re-prints a header because it says somebody else spoke, which is
+     * the defect the name gate above already owns; counting it twice would make
+     * this gate a second, blurrier copy of that one. Spans whose only variation
+     * is an *unattributed* row stay in scope on purpose — that is exactly
+     * 4d4aed6's shape, one person's speech split at the seam where attribution
+     * had not landed yet, and excluding it would let the regression back through.
+     * The excluded spans are printed, not hidden.
+     *
+     * ## Identity map
+     *
+     * Production passes `speakerContinuationMap` so two ids that are one person
+     * count as a continuation. Nothing here does, which can only ever count *more*
+     * headers, never fewer — so a green on this fixture is a green in the app.
+     */
+    it('prints one speaker header per continuous same-speaker turn', () => {
+      const scoring = rendering();
+      const spans = monologueSpans(scoring);
+
+      // A capture with no continuous stretch rendered as several rows cannot
+      // express D2 at all, and a green over it would be a fact about the fixture.
+      const multiRow = spans.filter((span) => span.rows.length > 1);
+      expect(
+        multiRow.length,
+        `no ${vendor} monologue is rendered as more than one row, so nothing here can be split`
+      ).toBeGreaterThan(0);
+
+      const otherName = (span: MonologueSpan) => {
+        const named = span.rows.map((row) => row.row.speakerId).filter((id): id is string => !!id);
+        return new Set(named).size > 1;
+      };
+      const contested = spans.filter(otherName);
+      const inScope = spans.filter((span) => !otherName(span));
+
+      const rowsPerSpan = spans.map((span) => span.rows.length);
+      console.info(
+        `[${vendor}] turnContinuity spans=${spans.length} multiRowSpans=${multiRow.length} ` +
+          `rowsPerSpan max=${Math.max(...rowsPerSpan)} ` +
+          `mean=${(rowsPerSpan.reduce((sum, n) => sum + n, 0) / spans.length).toFixed(2)} ` +
+          `distribution=${JSON.stringify(
+            rowsPerSpan.reduce<Record<number, number>>((acc, n) => {
+              acc[n] = (acc[n] ?? 0) + 1;
+              return acc;
+            }, {})
+          )} ` +
+          `spansWithARowNamedForSomebodyElse=${contested.length} (excluded, the name gate owns those)`
+      );
+      for (const span of contested) {
+        console.info(
+          `[${vendor}]   excluded ${sec(span.startMs)}-${sec(span.endMs)}s truth=${span.truth} ` +
+            `labels=${span.rows.map((row) => row.label).join('|')}`
+        );
+      }
+
+      expect(
+        inScope
+          .filter((span) => span.headers > 1)
+          .map((span) => {
+            const read = span.rows
+              .map((row) => `"${row.label}" ${JSON.stringify(row.row.text.slice(0, 30))}`)
+              .join(' / ');
+            return (
+              `${sec(span.startMs)}-${sec(span.endMs)}s ${span.truth} talking without stopping, ` +
+              `${span.rows.length} rows, ${span.headers} headers: ${read}`
+            );
+          }),
+        'one person talking without stopping, rendered with their name printed more than once'
+      ).toEqual([]);
+    }, 180_000);
   });
 
   describe.skipIf(!fresh || TRUTH_WORDS.length === 0)(
@@ -1031,6 +1193,121 @@ it('at least one generation-bound capture can enter fresh D3/D4 acceptance', (ct
     return;
   }
   expect([...freshD4Capability.values()].every((asrDenominator) => asrDenominator > 0)).toBe(true);
+});
+
+/**
+ * The turn-continuity gate, measured against the defect it exists to catch.
+ *
+ * The gate above scores captures, and a capture is a fixed file: reverting a
+ * Rust change cannot turn it red, so "it fails without the fix" cannot be shown
+ * there. It is shown here instead, on the scorer itself, with the two renderings
+ * of one sentence side by side — the one the owner has now, and the one commit
+ * 4d4aed6 gave them.
+ *
+ * These need no fixtures and run on a fresh clone, which is also the point: the
+ * instrument stays honest where the captures are absent.
+ */
+describe('rows per continuous same-speaker turn', () => {
+  const scoredRow = (
+    startMs: number,
+    endMs: number,
+    text: string,
+    speakerId: string | null,
+    label: string
+  ): ScoredRow => ({
+    row: {
+      id: `row-${startMs}`,
+      turnKey: `turn-${startMs}`,
+      speakerId,
+      startMs,
+      endMs,
+      text,
+      speakerUpdatedAt: null,
+      speakerUpdateReason: null,
+      isComplete: true,
+    },
+    finals: [],
+    words: new Map([['A', text.split(' ').length]]),
+    truth: 'A',
+    label,
+  });
+
+  const scoring = (rows: ScoredRow[]): Scored => ({
+    rows,
+    clusterTruth: new Map([['sp-a', 'A']]),
+    scoredFinals: rows.length,
+  });
+
+  it('reads one sentence across several rows as one turn with one header', () => {
+    const spans = monologueSpans(
+      scoring([
+        scoredRow(
+          0,
+          4_000,
+          'So the first half of a sentence that keeps going,',
+          'sp-a',
+          'Speaker 1'
+        ),
+        scoredRow(4_100, 8_000, 'which never paused,', 'sp-a', 'Speaker 1'),
+        scoredRow(8_050, 10_000, 'and simply continued.', 'sp-a', 'Speaker 1'),
+      ])
+    );
+
+    expect(
+      spans.map((span) => span.rows.length),
+      'one continuous turn'
+    ).toEqual([3]);
+    expect(spans[0]?.headers, 'the reader is told once who is speaking').toBe(1);
+  });
+
+  it('counts the header again when a turn is split at a seam attribution had not reached', () => {
+    // 4d4aed6's shape exactly: the split lands where the owner was still
+    // unresolved, so the row above says nobody and the name is printed twice
+    // inside one breath. Row purity is perfect here — every row holds only A's
+    // words — which is why the gates that existed could not see it.
+    const spans = monologueSpans(
+      scoring([
+        scoredRow(
+          0,
+          4_000,
+          'So the first half of a sentence that keeps going,',
+          'sp-a',
+          'Speaker 1'
+        ),
+        scoredRow(4_100, 5_000, 'uh,', null, 'Unknown speaker'),
+        scoredRow(
+          5_050,
+          10_000,
+          'and I might be able to do one that might be fun.',
+          'sp-a',
+          'Speaker 1'
+        ),
+      ])
+    );
+
+    expect(
+      spans.map((span) => span.rows.length),
+      'still one continuous turn'
+    ).toEqual([3]);
+    expect(spans[0]?.headers, 'three names printed over one uninterrupted sentence').toBe(3);
+  });
+
+  it('lets a real pause start a new turn without counting it as a split', () => {
+    // A gap at or over the truth layer's own 0.5 s turn break is a boundary in
+    // the room, not in the caption. Printing the name again after one is
+    // correct, and a gate that called it a defect would be unsatisfiable.
+    const spans = monologueSpans(
+      scoring([
+        scoredRow(0, 4_000, 'First thing.', 'sp-a', 'Speaker 1'),
+        scoredRow(4_000 + TURN_GAP_MS, 8_000, 'Second thing.', 'sp-a', 'Speaker 1'),
+      ])
+    );
+
+    expect(
+      spans.map((span) => span.rows.length),
+      'two turns, not one split turn'
+    ).toEqual([1, 1]);
+  });
 });
 
 describe('cross-vendor row-truth acceptance', () => {

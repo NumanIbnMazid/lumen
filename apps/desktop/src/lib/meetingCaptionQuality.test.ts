@@ -828,6 +828,7 @@ describe('cross-vendor paragraph acceptance', () => {
       expect(score.checks.evidence_contract.status).toBe('pass');
       expect(score.checks.raw_label_privacy.status).toBe('pass');
       expect(score.checks.unknown_boundary.status).toBe('pass');
+      expect(score.checks.turn_continuity.status).toBe('pass');
       expect(score.checks.paragraph_projection.status).toBe('pass');
       expect(score.checks.export_recap_parity.status).toBe('pass');
       expect(score.checks.visible_lag_capability.status).toBe('unmeasured');
@@ -842,6 +843,7 @@ describe('cross-vendor paragraph acceptance', () => {
         [
           [vendor, 'raw_label_leak', 'raw_label_privacy'],
           [vendor, 'unknown_boundary_absorbed', 'unknown_boundary'],
+          [vendor, 'continuous_turn_split', 'turn_continuity'],
           [vendor, 'paragraph_projection_split', 'paragraph_projection'],
           [vendor, 'paragraph_projection_name_merge', 'paragraph_projection'],
           [vendor, 'export_recap_divergence', 'export_recap_parity'],
