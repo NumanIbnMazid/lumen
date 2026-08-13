@@ -1,6 +1,6 @@
 # LUM-0223 — One relabel rule, not two, and turn boundaries that hold on every vendor
 
-**Status:** In Review
+**Status:** In Progress
 **Issue:** #285
 **Track:** desktop-quality
 **Priority:** P0
@@ -163,9 +163,11 @@ the whole library. Two separate fixture reconstructions for the reported row wer
 both were proved to be guesses. Nothing in this ticket should be treated as verified unless a
 command was run in the tree and its output recorded.
 
-## Landed, 2026-08-13
+## Committed on the branch, 2026-08-13 (not merged)
 
-Five commits on `feat/phase1-app-hardening`. Local gates, all run in this tree:
+Five commits on `feat/phase1-app-hardening`. Status stays In Progress until they
+reach the integration branch — `check-ticket-status.mjs` is right that a branch
+commit is not a landing. Local gates, all run in this tree:
 1 286 Rust tests pass, `cargo fmt --check` clean, `cargo clippy --all-targets`
 zero errors, desktop typecheck clean, Biome clean on every touched file, and
 `node scripts/check-repository-privacy.mjs` reports exactly the six findings that
