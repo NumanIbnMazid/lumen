@@ -442,3 +442,234 @@ benchmark's cluster count is currently the only thing that caught this.
   21.19% recorded above under the 2026-07-31 entry. The other three rows match that entry exactly.
   Nobody has explained the difference, so treat the 5.0 s row as an unreliable regression anchor
   until someone does.
+
+## 2026-08-13 — the over-split gate: a machine now fails on a phantom participant
+
+**What was missing.** Nothing in this repository asserted that the pipeline reports no more people
+than are in the room. The rejected splitter above cost a fifth participant in a four-person call,
+and finding that cost took a hand-read per-turn trace: DER moved 0.20 points, B³-F1 0.022, and no
+bound was watching either. A regression that split every sentence reached a reader earlier this
+week for the same reason — it shipped on an argument with nothing measuring it.
+
+**What was built.** `apps/desktop/src-tauri/src/speaker_engine/der_eval.rs`:
+
+- Every pipeline sweep now prints one watched line at the shipped clustering threshold:
+  `=> OVER-SPLIT WATCH: clusters N vs truth roster M => spurious K`, with a trailing marker when
+  `N > M`. This is a report, printed on every run, in every harness, including the release gate.
+- `oversplit_gate_verdict` turns that number into a failure when `N > M`, and names both counts and
+  the difference in the message. It is opt-in via `LUMEN_EVAL_ASSERT_NO_OVERSPLIT=1`, because it is
+  only honest where the reference lists every voice in the audio. Requested-but-unscoreable is a
+  loud failure, matching the DER gate's rule, not a quiet pass.
+- Fewer clusters than people is deliberately **not** asserted. That is the opposite failure, DER's
+  confusion term already punishes it, and it is what the rest of this ticket is trying to fix; a
+  gate that pushed against it would pressure the next change toward cutting more.
+
+**Where it is wired.** `scripts/der-meeting-turn-benchmark.sh` and `scripts/der-shortturn-benchmark.sh`
+set the assertion — both build their audio turn by turn from a fixed set of checksum-pinned
+readers, so their roster is complete by construction. `scripts/speaker-harness.sh` is untouched:
+its bounds are owner-set, and its AMI leg scores a window of a natural meeting whose truth cannot
+promise to name everyone audible in it. It gains the watched line and nothing else.
+
+**Green on the current tree** (the splitter is reverted, so no over-split exists today):
+
+| run | turns → embedded | clusters @0.40 | truth roster | spurious | verdict |
+| --- | --- | --- | --- | --- | --- |
+| meeting-turn, `balanced` | 38 → 38 | 4 | 4 | 0 | gate PASS |
+| meeting-turn, `brief-speaker` | 32 → 32 | 4 | 4 | 0 | gate PASS |
+| shortturn 1.5 s × 10 | 5 → 5 | 1 | 2 | 0 | gate PASS |
+| shortturn 2.0 s × 10 | 3 → 3 | 1 | 2 | 0 | gate PASS |
+| shortturn 3.0 s × 10 | 13 → 13 | 2 | 2 | 0 | gate PASS |
+| shortturn 5.0 s × 10 | 25 → 25 | 2 | 2 | 0 | gate PASS |
+| harness leg `nspk` (watch only) | 41 → 41 | 18 | 20 | 0 | leg PASS, unchanged |
+
+DER and B³-F1 on those runs are unchanged from the entries above: meeting `balanced` 14.87% /
+1.000, `brief-speaker` 18.10% / 1.000, shortturn 1.5 s 53.22% / 0.810, 2.0 s 52.24% / 0.714, 3.0 s
+25.17% / 1.000, 5.0 s 21.19% / 1.000. The LibriSpeech harness leg is 14.37% / 0.967 at its
+sweep-best and PASSes its recorded bounds exactly as before.
+
+**The red proof, stated for what it is.** The rejected splitter's code is gone, so it cannot be
+re-run against this gate. The failure was demonstrated two other ways instead:
+
+1. *Unit level, through the real clustering.* A fixture of embeddings shaped like the trace
+   described — two speakers, plus one piece carved out of one speaker's own speech that does not
+   resemble them closely enough to rejoin — is clustered by the production `cluster()` at the
+   shipped threshold and yields three clusters for two people. The gate returns an error naming
+   both counts. The paired case, where the carved-out piece does rejoin its speaker, yields two
+   clusters and passes. Four tests in `gate_tests` cover this, the 5-versus-4 shape measured on the
+   balanced fixture, the disabled path, and the no-scores path.
+2. *Script level, through the wiring.* The benchmark command was re-run on the built meeting audio
+   against a deliberately understated roster. The pipeline reported 4 clusters, the gate printed
+   `OVER-SPLIT GATE FAILED: the pipeline reported 4 speakers at the shipped threshold 0.40 but the
+   fixture contains 1 — 3 spurious participant(s)`, that line survived the script's `grep` on
+   stdout, and the command exited 101, which fails the script under `set -euo pipefail`. This
+   proves the env var, the message routing and the exit code, not the splitter.
+
+What neither proof shows is that the gate would have caught *that specific splitter* on *that
+fixture*. The claim it does support is exact: on the balanced fixture the splitter produced 5
+clusters against a roster of 4, and this gate fails on 5-against-4.
+
+**One measurement that does not match the entry above.** The 5.0 s alternation row reads 25 turns /
+DER 21.19% here, matching the 2026-07-31 entry rather than the 36 turns / 20.35% recorded on the
+splitter tree. That narrows the open question — the 36-turn reading came from a tree carrying the
+splitter — but it does not close it, since that row was recorded as a splitter-disabled "before".
+
+## 2026-08-13 — the splitter rebuilt under "a cut may never originate a speaker": prediction falsified
+
+**Verdict: the refinement does not work, on either half of the prediction it was built to test.**
+The over-split it was supposed to prevent is unchanged, down to the last digit, and the 2.0 s win it
+was supposed to preserve is gone. Nothing here is proposed for merge. The code is left in the
+working tree, uncommitted, so the traces below can be re-read; `scripts/der-meeting-turn-benchmark.sh
+PROFILE=balanced` **fails** on that tree, by design of the over-split gate.
+
+### What was built
+
+The splitter of the entry above, rebuilt from its record: 1.2 s probes on a 0.6 s grid, candidate
+boundaries scored by cosine distance between the probe ending there and the probe starting there,
+non-maximum suppression at one probe width, the same fitted `SPLIT_MIN_DISTANCE = 0.60` and
+`SPLIT_MIN_CUTS = 2`, then a confirm pass that re-embeds whole pieces and drops the weakest boundary
+under threshold one at a time. It hangs off one choke point in
+`speaker_engine/segmentation.rs::speaker_turn_spans_with_origin_judged`, so the live worker, the
+vendor boundary job and every benchmark run the same code.
+
+Then the new constraint, in two parts.
+
+1. **A cut piece may never originate.** `SpeakerTurn` gained `from_cut`, and `may_originate()` is
+   now the single predicate the embedding worker uses to pick a door — it was `is_padded()` before.
+   A piece therefore reaches `attribute_turn_to_known_voice` and never `assign_turn_acoustically`,
+   exactly as a padded window does. The `attribute_turn_with_cannot_link` back door is closed to a
+   piece as well: a piece inherits its parent run's origin, so the cannot-link verdict it would
+   present is evidence about the *parent*, not about the piece.
+2. **A cut with no support is undone.** If neither the piece before a boundary nor the piece after
+   it is recognisable as a voice that already exists, the boundary is removed — weakest first, one
+   at a time, because merging two pieces can make a fragment recognisable that was not. If fewer
+   than `SPLIT_MIN_CUTS` survive, the run is restored as the exact `SegmentedTurn` the segmenter
+   emitted, not a reconstruction of its bounds.
+
+"A voice that already exists" is answered by the caller through a new `KnownVoices` trait, plus the
+whole runs earlier in the same audio that the splitter keeps for itself. On the live path the
+caller's answer is the engine's own clusters, through a new read-only
+`SpeakerEngine::recognises_known_voice` — read-only because `attribute_turn_to_known_voice` files a
+pending sighting when it refuses, and a speculative probe must not spend that. In the DER harness
+there is no engine at segmentation time, so the caller answers a truthful no and the roster is the
+earlier whole runs alone. A piece produced by a cut never enters either roster.
+
+### The ordering choice, stated because it decided the result
+
+The roster is **causal**: when a run is being judged, the voices that exist are the ones established
+before it. That is the faithful analogue of the live path, where the engine holds what the meeting
+has heard so far. It has an obvious consequence — the first run of a recording has nothing to join —
+and that consequence was measured rather than argued. It costs the whole 2.0 s win. See below.
+
+### Half one of the prediction: the over-split is completely unchanged
+
+`scripts/der-meeting-turn-benchmark.sh PROFILE=balanced`, shipped threshold 0.40.
+
+| | turns | clusters | B³-F1 | purity | DER% | miss% | FA% | conf% |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| baseline (no splitter) | 38 | 4 | 1.000 | 1.000 | 14.87 | 11.71 | 2.08 | 1.08 |
+| rejected splitter (recorded above) | 41 | **5** | 0.978 | 1.000 | 15.07 | 11.71 | 2.08 | 1.29 |
+| this splitter + the constraint | 41 | **5** | 0.978 | 1.000 | 15.07 | 11.71 | 2.08 | 1.29 |
+
+Every figure matches the rejected splitter. The over-split gate fails and the script exits 101.
+
+The trace says exactly why the constraint never fired. One run, three surviving boundaries, and the
+four pieces judged against the roster:
+
+```
+run 80.000..86.379s  cuts=[81.2, 82.4, 83.6]  known=[true, false, true, true]  doomed=None
+```
+
+`doomed=None` means no boundary had an unrecognisable piece on *both* sides, so nothing was undone.
+Three of the four pieces clear the 0.40 match bar against a voice that already exists — which is
+what the prediction said would happen — and that recognition is what keeps the cuts alive rather
+than what folds them back in.
+
+**The mechanism the prediction missed.** The constraint acts where identity is *attributed*. This
+fixture never attributes: it embeds every turn and runs agglomerative clustering over the lot at
+each threshold, with no `attribute_turn_to_known_voice` anywhere in the path. So marking a piece
+"may not originate" is invisible to it, and the undo rule is the only lever the constraint has —
+and the undo rule is disarmed by the very recognition the prediction relied on. Recognition and
+clustering are not the same question about the same vectors: a fragment can sit within 0.40 of its
+parent voice's centroid and still be closer to the other fragment than either is to the parent, at
+which point linkage joins the two fragments first and the pair never reaches the parent. **"May join
+an existing voice" does not imply "will be clustered with it."**
+
+That distinction cuts both ways, and the honest reading is not that the constraint is worthless. On
+the **live** path there is no clustering step — the worker asks the engine, and a piece that
+recognises voice X is bound to X. A fifth participant genuinely cannot appear there. But nothing in
+this repository measures that path on this fixture, so the claim is unverified, and the free
+benchmark that found the defect cannot see the fix by construction.
+
+### Half two of the prediction: the 2.0 s win is gone
+
+`scripts/der-shortturn-benchmark.sh 2.0 10`, shipped threshold 0.40.
+
+| | turns → embedded | clusters | B³-F1 | purity | DER% | miss% | FA% | conf% |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| baseline (no splitter) | 3 → 3 | 1 | 0.714 | 0.667 | 52.24 | 8.03 | 0.00 | 44.21 |
+| rejected splitter (recorded above) | 9 → 9 | **2** | 0.822 | 0.889 | **25.90** | 8.03 | 0.00 | **17.87** |
+| this splitter + the constraint | 5 → 5 | 1 | 0.810 | 0.800 | 52.24 | 8.03 | 0.00 | 44.21 |
+
+Wrong-speaker time does not move at all. The trace shows the whole win being dismantled:
+
+```
+run 0.388..9.939s  cuts=[2.19, 3.99, 6.39, 8.19]  known=[false,false,false,false,false]  doomed=Some(3)
+run 0.388..9.939s  cuts=[2.19, 3.99, 6.39]        known=[false,false,false,false]        doomed=Some(2)
+run 0.388..9.939s  cuts=[2.19, 3.99]              known=[false,false,false]              doomed=Some(0)
+run 15.231..19.939s cuts=[16.43, 18.23]           known=[true,true,true]                 doomed=None
+```
+
+The first run is the 9.55 s merged run that carried the entire win — four boundaries, five pieces,
+the same five the rejected splitter produced. It is **the first run of the file**, so the roster is
+empty, every piece is unrecognisable, and the boundaries are removed one by one until fewer than two
+remain and the run is restored whole. The two extra turns in the row come from a later merged run
+whose pieces do have voices to join. They buy 0.096 of B³-F1 and nothing else.
+
+So the ordering problem is not a footnote — on this fixture it *is* the result. The evidence the
+constraint demands arrives only after the audio it is needed for.
+
+### Everything else measured, all on this tree
+
+| run | turns | clusters @0.40 | B³-F1 @0.40 | DER% @0.40 | verdict |
+| --- | --- | --- | --- | --- | --- |
+| shortturn 1.5 | 5 | 1 | 0.810 | 53.22 | unchanged from baseline, gate PASS |
+| shortturn 2.0 | 5 | 1 | 0.810 | 52.24 | turns +2, DER unchanged, gate PASS |
+| shortturn 3.0 | 13 | 2 | 1.000 | 25.17 | unchanged from baseline, gate PASS |
+| shortturn 5.0 | 25 | 2 | 1.000 | 21.19 | unchanged from baseline, gate PASS |
+| meeting-turn brief-speaker | 32 | 4 | 1.000 | 18.10 | unchanged from baseline, gate PASS |
+| meeting-turn balanced | 41 | 5 | 0.978 | 15.07 | **gate FAILS, exit 101** |
+| speaker-harness nspk (release gate) | 41 | — | 0.967 @0.50 | 14.37 @0.50 | PASS, identical to baseline |
+
+The release gate's LibriSpeech leg is untouched for the same reason it was last time: no cut
+survives there.
+
+| suite | result |
+| --- | --- |
+| `cargo test --bin lumen -- --test-threads=1` | 1297 passed, 0 failed, 39 ignored |
+| `cargo fmt -- --check` | clean |
+| `cargo clippy --bin lumen --tests` | 13 warnings, unchanged, none in the changed files |
+| `node scripts/check-repository-privacy.mjs` | OK — no prohibited repository artifacts found |
+
+**Embedder cost, measured not asserted in prose.** A run under 2.4 s costs zero — it cannot hold two
+probes. The ceiling per run is 30 probe embeddings plus at most one piece embedding per confirm /
+known-voice iteration, with one cache shared by both passes; the roster costs at most 24 whole-run
+embeddings once per call, lazily, so audio that yields no candidate pays nothing for it. A 24 s
+alternating run — the worst shape available — measures **39 embedder calls**, unit-asserted.
+
+### What the next attempt should take from this
+
+- **The rule as specified is the wrong rule for this defect, and the trace says which stronger rule
+  would have fired.** On the balanced run one of the four pieces is unrecognisable
+  (`known=[true, false, true, true]`). "Every piece must join an existing voice" would have removed
+  the two boundaries touching it; "neither piece" removed nothing. That is a one-line change and it
+  was deliberately not made here, because it is a different rule from the one this run existed to
+  test and changing it after seeing the number is fitting to the fixture.
+- **A causal roster cannot help the beginning of a recording, and the beginning is where the target
+  case lives.** Any successor either accepts that the first run is never cut, or finds evidence that
+  does not depend on having heard the speaker before.
+- **The free benchmarks cannot see an attribution-level fix.** They cluster; they do not attribute.
+  A constraint enforced through `attribute_turn_to_known_voice` needs a gate that runs the worker,
+  the way `headless_short_turn_speaker_gets_own_identity` does — the cluster-count gate added
+  earlier today is necessary and not sufficient for this class of change.
+- **`scripts/der-real-benchmark.sh` and `scripts/diarization-benchmark.sh` were not run**, and are
+  still owed by any segmentation change believed to work. This one does not.

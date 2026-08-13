@@ -1713,6 +1713,7 @@ fn evaluate_pipeline_der_with_spans(
     let mut best: Option<(f32, f32)> = None;
     let mut best_der: Option<(f64, f32)> = None;
     let mut shipped: Option<(f64, f32)> = None;
+    let mut shipped_clusters: Option<usize> = None;
     for &t in SWEEP {
         let (_c, labels) = cluster(&embeddings, t);
         let (paired_hyp, paired_ref): (Vec<usize>, Vec<usize>) = labels
@@ -1749,6 +1750,7 @@ fn evaluate_pipeline_der_with_spans(
         // The one row in this table that is a claim about the product.
         if (t - SHIPPED_THRESHOLD).abs() < f32::EPSILON {
             shipped = Some((der.der, f1));
+            shipped_clusters = Some(ncl);
         }
         println!(
             "  {:>6.2}  {:>8}  {:>6.3}  {:>7.3}  {:>7.2}  {:>7.2}  {:>7.2}  {:>7.2}",
@@ -1788,11 +1790,31 @@ fn evaluate_pipeline_der_with_spans(
                 der * 100.0,
                 b3_f1
             );
+            let clusters_at_shipped = shipped_clusters.unwrap_or(0);
+            let truth_speakers = ref_speakers.len();
+            // Watched on every run, asserted only where the roster is known to
+            // be complete (see `oversplit_gate_verdict`). A change that starts
+            // reporting a person who is not in the room moves this line, so the
+            // cost shows up in the log instead of in a per-turn trace nobody
+            // reads.
+            println!(
+                "  => OVER-SPLIT WATCH: clusters {} vs truth roster {} => spurious {}{}",
+                clusters_at_shipped,
+                truth_speakers,
+                clusters_at_shipped.saturating_sub(truth_speakers),
+                if clusters_at_shipped > truth_speakers {
+                    "  <- MORE speakers reported than the fixture contains"
+                } else {
+                    ""
+                }
+            );
             Some(PipelineSweepBest {
                 der,
                 b3_f1,
                 best_der: best_der.map(|(value, _)| value),
                 best_b3_f1: best.map(|(value, _)| value),
+                clusters_at_shipped,
+                truth_speakers,
             })
         }
         // SWEEP not containing the shipped threshold is a harness bug, not an
@@ -1844,6 +1866,59 @@ struct PipelineSweepBest {
     best_der: Option<f64>,
     /// Best B-cubed F1 anywhere in the sweep. Reported, never asserted.
     best_b3_f1: Option<f32>,
+    /// Distinct clusters the pipeline reported at [`SHIPPED_THRESHOLD`] — i.e.
+    /// how many people the product would show for this audio.
+    clusters_at_shipped: usize,
+    /// Distinct speakers the reference says are in this audio.
+    truth_speakers: usize,
+}
+
+/// LUM-0192 over-split gate: the pipeline must never report MORE speakers than
+/// the fixture contains, at the shipped clustering threshold.
+///
+/// **Why this exists.** A phantom extra participant is a user-visible defect in
+/// its own right — a fifth name in a four-person call — and until now nothing
+/// in this repository measured it. The change-point splitter rejected on
+/// 2026-08-13 cost exactly that, and the cost had to be found by reading a
+/// per-turn trace by hand; DER moved by two tenths of a point and B-cubed F1 by
+/// 0.022, which no bound was watching. Splitting is cheap to add and its damage
+/// is quiet, so it needs its own assertion rather than a hope that an aggregate
+/// score notices.
+///
+/// **Why it is opt-in.** The assertion is only honest where the reference
+/// roster is the whole roster: the two synthetic benchmark fixtures build every
+/// second of their audio from a known set of readers. A windowed slice of a
+/// natural meeting has no such guarantee — a voice can be present in the audio
+/// and absent from the window's truth — so callers with a partial roster leave
+/// this off and keep the watched number as a report. The count is printed
+/// either way.
+///
+/// Under-merging is deliberately not covered here: fewer clusters than people
+/// is the opposite failure, it is what DER's confusion term already punishes,
+/// and it is what the rest of this ticket is about.
+fn oversplit_gate_verdict(best: Option<PipelineSweepBest>, enabled: bool) -> Result<(), String> {
+    if !enabled {
+        return Ok(());
+    }
+    let Some(best) = best else {
+        return Err(
+            "over-split gate: the pipeline sweep produced no scores (segmentation or embedding \
+             failed) but LUMEN_EVAL_ASSERT_NO_OVERSPLIT was requested"
+                .to_string(),
+        );
+    };
+    if best.clusters_at_shipped > best.truth_speakers {
+        return Err(format!(
+            "OVER-SPLIT GATE FAILED: the pipeline reported {} speakers at the shipped threshold \
+             {:.2} but the fixture contains {} — {} spurious participant(s). One person's speech \
+             was cut into pieces that did not rejoin their own voice.",
+            best.clusters_at_shipped,
+            SHIPPED_THRESHOLD,
+            best.truth_speakers,
+            best.clusters_at_shipped - best.truth_speakers
+        ));
+    }
+    Ok(())
 }
 
 /// LUM-0119: the machine-asserted regression gate. Bounds come from the
@@ -3959,6 +4034,29 @@ fn threshold_eval() {
         if max_der.is_some() || min_b3_f1.is_some() {
             println!("  DER gate PASS (bounds: max_der={max_der:?} min_b3_f1={min_b3_f1:?})");
         }
+        // LUM-0192 over-split gate. Only fixtures whose reference lists every
+        // speaker in the audio may switch this on.
+        let assert_no_oversplit = std::env::var("LUMEN_EVAL_ASSERT_NO_OVERSPLIT")
+            .map(|value| value != "0" && !value.is_empty())
+            .unwrap_or(false);
+        match oversplit_gate_verdict(pipeline_best, assert_no_oversplit) {
+            // Printed to stdout as well as panicked: the benchmark scripts pipe
+            // stdout through grep and discard stderr, so a bare panic would fail
+            // the run with no reason on screen.
+            Err(message) => {
+                println!("  {message}");
+                panic!("{message}");
+            }
+            Ok(()) => {
+                if assert_no_oversplit {
+                    println!(
+                        "  over-split gate PASS ({} clusters <= {} truth speakers)",
+                        pipeline_best.map(|b| b.clusters_at_shipped).unwrap_or(0),
+                        pipeline_best.map(|b| b.truth_speakers).unwrap_or(0)
+                    );
+                }
+            }
+        }
         println!("\n### done — DER/purity ###");
         return;
     }
@@ -4058,8 +4156,9 @@ fn threshold_eval() {
 #[cfg(test)]
 mod gate_tests {
     use super::{
-        bcubed, der_gate_verdict, label_turns_by_segments, local_first_gate, purity,
-        time_weighted_der, PipelineSweepBest, RefSeg,
+        bcubed, cluster, der_gate_verdict, label_turns_by_segments, local_first_gate,
+        oversplit_gate_verdict, purity, time_weighted_der, PipelineSweepBest, RefSeg,
+        SHIPPED_THRESHOLD,
     };
 
     fn approx(a: f32, b: f32) {
@@ -4172,6 +4271,8 @@ mod gate_tests {
             b3_f1,
             best_der: Some(der - 0.05),
             best_b3_f1: Some(b3_f1 + 0.05),
+            clusters_at_shipped: 2,
+            truth_speakers: 2,
         })
     }
 
@@ -4211,6 +4312,8 @@ mod gate_tests {
             b3_f1: 0.86,
             best_der: Some(0.14),
             best_b3_f1: Some(0.94),
+            clusters_at_shipped: 2,
+            truth_speakers: 2,
         });
 
         let der_error = der_gate_verdict(best, Some(0.16), None).unwrap_err();
@@ -4226,6 +4329,128 @@ mod gate_tests {
             f1_error.contains("0.940") && f1_error.contains("not what ships"),
             "same for the F1 side: {f1_error}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // LUM-0192 over-split gate. The rejected 2026-08-13 change-point splitter
+    // turned a four-person fixture into five reported speakers, and every
+    // aggregate the harnesses assert stayed inside its bound; the cost was only
+    // visible by hand-reading a per-turn trace. These tests pin the assertion
+    // that would have failed it.
+    // -----------------------------------------------------------------------
+
+    /// A pipeline result carrying a chosen cluster count against a chosen roster.
+    fn roster(clusters_at_shipped: usize, truth_speakers: usize) -> Option<PipelineSweepBest> {
+        Some(PipelineSweepBest {
+            der: 0.15,
+            b3_f1: 0.98,
+            best_der: Some(0.14),
+            best_b3_f1: Some(0.99),
+            clusters_at_shipped,
+            truth_speakers,
+        })
+    }
+
+    #[test]
+    fn oversplit_gate_passes_when_clusters_match_or_undercount_the_roster() {
+        // Exactly right.
+        assert!(oversplit_gate_verdict(roster(4, 4), true).is_ok());
+        // Fewer clusters than people is the OPPOSITE failure — two voices merged
+        // into one. DER's confusion term already punishes it and the rest of
+        // LUM-0192 is about fixing it, so this gate must stay silent here rather
+        // than pressure a future change toward splitting.
+        assert!(oversplit_gate_verdict(roster(1, 4), true).is_ok());
+    }
+
+    #[test]
+    fn oversplit_gate_fails_with_both_counts_when_a_phantom_participant_appears() {
+        // The measured shape of the rejected splitter: five reported speakers in
+        // a four-person call.
+        let error = oversplit_gate_verdict(roster(5, 4), true).unwrap_err();
+        assert!(
+            error.contains("reported 5 speakers"),
+            "the reported count is in the message: {error}"
+        );
+        assert!(
+            error.contains("contains 4"),
+            "the truth roster is in the message: {error}"
+        );
+        assert!(
+            error.contains("1 spurious"),
+            "the difference is stated, not left to the reader: {error}"
+        );
+    }
+
+    #[test]
+    fn oversplit_gate_is_silent_when_not_requested_and_loud_when_it_has_nothing_to_judge() {
+        // Off by default. The release gate (scripts/speaker-harness.sh) scores a
+        // windowed slice of a natural meeting, whose reference roster is not
+        // guaranteed to list everyone audible, so it must not inherit this
+        // assertion by accident.
+        assert!(oversplit_gate_verdict(roster(5, 4), false).is_ok());
+        assert!(oversplit_gate_verdict(None, false).is_ok());
+        // Requested but unscoreable is a failure, not a quiet pass — the same
+        // rule the DER gate follows.
+        assert!(oversplit_gate_verdict(None, true).is_err());
+    }
+
+    /// End-to-end through the real clustering, at the real shipped threshold.
+    ///
+    /// This is the red proof the rejected splitter itself can no longer give:
+    /// its code is gone, so instead the embeddings are shaped the way its
+    /// per-turn trace described. Speaker A speaks twice, speaker B speaks twice,
+    /// and one further piece is carved out of A's own continuous speech but does
+    /// not resemble A closely enough to rejoin them. Two people are in the room;
+    /// the pipeline reports three.
+    #[test]
+    fn oversplit_gate_fires_on_a_fragment_that_originates_a_cluster_instead_of_joining_one() {
+        let a = vec![1.0, 0.0, 0.0];
+        let b = vec![0.0, 1.0, 0.0];
+        // cos(fragment, A) = 0.30 — under the shipped 0.40 match bar, so this
+        // piece of A's speech starts a cluster of its own.
+        let stray_fragment = vec![0.30, 0.0, 0.954];
+        let (_clusters, labels) = cluster(
+            &[
+                a.clone(),
+                a.clone(),
+                b.clone(),
+                b.clone(),
+                stray_fragment.clone(),
+            ],
+            SHIPPED_THRESHOLD,
+        );
+        let distinct = labels
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        assert_eq!(distinct, 3, "labels: {labels:?}");
+
+        let over_split = Some(PipelineSweepBest {
+            der: 0.15,
+            b3_f1: 0.98,
+            best_der: None,
+            best_b3_f1: None,
+            clusters_at_shipped: distinct,
+            truth_speakers: 2,
+        });
+        let error = oversplit_gate_verdict(over_split, true).unwrap_err();
+        assert!(error.contains("reported 3 speakers"), "{error}");
+        assert!(error.contains("contains 2"), "{error}");
+
+        // Same fixture, same gate: when the carved-out piece resembles A enough
+        // to rejoin them (cos 0.80), two people produce two clusters and the
+        // gate passes. The gate reacts to the extra identity, not to the cut.
+        let rejoining_fragment = vec![0.80, 0.0, 0.60];
+        let (_c2, labels2) = cluster(
+            &[a.clone(), a, b.clone(), b, rejoining_fragment],
+            SHIPPED_THRESHOLD,
+        );
+        let distinct2 = labels2
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        assert_eq!(distinct2, 2, "labels: {labels2:?}");
+        assert!(oversplit_gate_verdict(roster(distinct2, 2), true).is_ok());
     }
 
     #[test]
