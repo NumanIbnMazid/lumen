@@ -328,3 +328,117 @@ Capabilities selected before implementation: `agentic-engineering`, `ai-regressi
 read-only exploration, a separate planner, scoped implementers, independent correctness and
 security/privacy review, and an independent verifier. `agent-eval` was inspected and rejected as
 irrelevant to product speech quality.
+
+## 2026-08-13 — a change-point splitter for merged runs: measured, rejected, reverted
+
+**Verdict: it trades. It did not land, and the product code was reverted.** The measurements are
+kept here so nobody re-treads the same ground, and because the approach is close enough to right
+that the next attempt should start from these numbers rather than from scratch.
+
+### What was tried
+
+The 2.0 s alternation failure is merged turns, not dropped ones: pyannote returns a run it calls
+single-speaker that in fact holds two people, and every layer above segmentation then has one
+audio span, one embedding and one identity to work with. Nothing above the engine can undo that.
+
+The experiment inserted a change-point splitter between `turns_from_masks` and the `Ok(turns)`
+return in `speaker_engine/segmentation.rs`, so it applied to the live worker, the vendor boundary
+job and all three benchmark scripts identically. It slid 1.2 s probes across each run at a 0.6 s
+hop, scored each candidate boundary as the cosine distance between the 1.2 s ending there and the
+1.2 s starting there, took the strongest candidates, then re-confirmed them against the whole
+pieces. Two fitted constants: minimum distance 0.60, minimum cuts 2 (a lone cut was refused).
+
+### It does exactly what it claims on the target case
+
+`scripts/der-shortturn-benchmark.sh 2.0 10`, at the shipped clustering threshold 0.40. "Before" is
+the same binary with the splitter disabled, re-measured here rather than quoted.
+
+| | turns → embedded | B³-F1 | DER% | miss% | FA% | conf% | purity | clusters |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| before | 3 → 3 | 0.714 | 52.24 | 8.03 | 0.00 | 44.21 | 0.667 | 1 |
+| after | 9 → 9 | 0.822 | 25.90 | 8.03 | 0.00 | 17.87 | 0.889 | 2 |
+
+Wrong-speaker time — one participant's words rendered under another participant's name, which is
+the reported defect — falls from 44.21% to 17.87%. Miss stays at 8.03% and false alarm at 0.00%,
+so nothing was dropped and no speech was invented. The 9.55 s run that had held two voices across
+four true speaker changes came apart into five pieces, each dominated by one voice. A second
+merged run, holding roughly two seconds of each speaker, was left whole because it yielded only
+one candidate cut and the minimum-cuts rule refused it.
+
+The other three alternation rows did not move at all: 1.5 s stayed 5 turns / 0.810 / 53.22%,
+3.0 s stayed 13 turns / 1.000 / 25.17%, 5.0 s stayed 36 turns / 1.000 / 20.35%.
+
+### The release gate is untouched — not "within tolerance", identical
+
+`scripts/speaker-harness.sh` **PASS** on both legs, and every figure is the same before and after,
+because zero cuts survived on either leg.
+
+| leg | turns before → after | best B³-F1 before → after | best DER% before → after | bound | verdict |
+| --- | --- | --- | --- | --- | --- |
+| LibriSpeech 20-speaker | 41 → 41 | 0.967 → 0.967 @ 0.50 | 14.37 → 14.37 @ 0.50 | B³-F1 ≥ 0.93, DER ≤ 0.20 | PASS |
+| AMI ES2004a 720–840 s | 35 → 35 | 0.905 → 0.905 @ 0.40 | 27.65 → 27.65 @ 0.40 | B³-F1 ≥ 0.90, DER ≤ 0.38 | PASS |
+
+The thin 0.005 AMI margin was not spent. That is the one genuinely good result here.
+
+### And this is why it does not land: it over-splits a single speaker
+
+`scripts/der-meeting-turn-benchmark.sh`, profile `balanced` — 30 turns, four speakers, 108.3 s,
+ten turns under two seconds. At the shipped threshold 0.40:
+
+| | turns | clusters | B³-F1 | purity | DER% | miss% | FA% | conf% |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| before | 38 | 4 | 1.000 | 1.000 | 14.87 | 11.71 | 2.08 | 1.08 |
+| after | 41 | **5** | **0.978** | 1.000 | **15.07** | 11.71 | 2.08 | **1.29** |
+
+Profile `brief-speaker` is identical before and after: 32 turns, B³-F1 1.000, DER 18.10%.
+
+The per-turn trace names the fault precisely. One run in the balanced fixture spans about six and
+a half seconds and genuinely holds two people — the second speaker's contribution inside it is
+0.80 s. The splitter cut that run into four pieces. The third piece is the short contribution,
+isolated to within 0.2 s of truth, which is the behaviour the whole change is for. The first two
+pieces are 1.2 s each and both lie **entirely inside the other speaker's own continuous speech**.
+Those two spurious cuts are what produced the fifth cluster in a four-person call.
+
+The cost is not theoretical and it is not only B-cubed: wrong-speaker time went **up**, 1.08% to
+1.29%. On this fixture the splitter's extra cuts did not buy correct attribution, they spent it.
+A phantom fifth participant in a four-person call is the *other* failure this ticket family is
+chartered against, and it is the second thing the reader has reported. Fixing the merge by
+introducing a split is not a fix; it is a swap.
+
+### Everything else that was measured
+
+| suite | before | after |
+| --- | --- | --- |
+| Rust, `cargo test --bin lumen -- --test-threads=1` | 1286 passed, 0 failed, 39 ignored | 1299 passed, 0 failed, 39 ignored |
+| Desktop, `pnpm exec vitest run` | 18 failed, 1577 passed, 13 skipped (1608) | 18 failed, 1577 passed, 13 skipped (1608) |
+| Rendered-row gate, `src/lib/meetingRowTruth.test.ts` | 9 failed, 21 passed, 4 skipped (34) | 9 failed, 21 passed, 4 skipped (34) |
+
+The rendered-row gate is worth a sentence of its own, because it is the natural place to look for
+over-splitting and it cannot see this one. It replays committed vendor captures through the
+TypeScript row-building path and never runs the Rust segmenter, so it returns byte-identical
+results with and without the splitter — the same rendered row counts (15, 39 and 19 across the
+three vendors), the same impure-row counts (5, 0 and 3) and the same nine pre-existing failures.
+It was already red before this experiment and is red in exactly the same way after. Any future
+segmentation change needs an over-split gate that actually runs the segmenter; the meeting-turn
+benchmark's cluster count is currently the only thing that caught this.
+
+### Notes for whoever picks this up next
+
+- **The idea is sound; the discriminator is not.** The splitter finds real handovers. What it
+  cannot do is tell a real handover from one speaker's own phonetic variation over 1.2 s of audio.
+  The minimum-cuts rule was a proxy for that discrimination and it is fitted to two observations.
+- **Permissive settings are tempting and unshippable.** Allowing lone cuts fixes the 2.0 s row
+  completely (B³-F1 1.000, DER 16.90%) and costs the LibriSpeech gate leg 0.050 B³-F1, which is a
+  fail. Lowering the distance threshold to 0.50 also fails that leg. Both edges are measured.
+- **A global before/after mean cannot see this defect.** The merged runs are alternation, so the
+  mean of everything before a candidate boundary and the mean of everything after it are the same
+  mixture of the same two voices, and the distance is near zero at every candidate.
+- **`scripts/der-real-benchmark.sh` and `scripts/diarization-benchmark.sh` were never run** on this
+  experiment. The shortturn script's own header requires both before any segmentation change is
+  believed. They are still owed by any successor attempt.
+- **Real-time cost was never measured.** The per-run bound was derived and unit-asserted at most
+  30 extra embedder calls per run, zero for a run under 2.4 s, but no throughput run was done.
+- The 5.0 s alternation row measures 36 turns / DER 20.35% on this tree, against the 25 turns /
+  21.19% recorded above under the 2026-07-31 entry. The other three rows match that entry exactly.
+  Nobody has explained the difference, so treat the 5.0 s row as an unreliable regression anchor
+  until someone does.
