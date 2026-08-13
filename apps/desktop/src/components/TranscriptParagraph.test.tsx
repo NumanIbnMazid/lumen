@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { act } from 'react';
 import { type Root, createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -10,6 +11,21 @@ import { TranscriptParagraph } from './TranscriptParagraph.js';
 import type { TranscriptSpeakerCorrectionUi } from './TranscriptSpeakerAssignMenu.js';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+/**
+ * Resolved from THIS file, never from `process.cwd()`.
+ *
+ * The two CSS assertions below used `resolve(process.cwd(), 'src/index.css')`,
+ * which only exists when vitest is started from `apps/desktop`. Running the
+ * same suite from the repo root made both throw ENOENT, so the workspace run
+ * reported two accessibility failures that are not defects — an audit counted
+ * 19 where there were 17. The path a test reads must not depend on which
+ * directory the runner was launched from.
+ */
+const INDEX_CSS = readFileSync(
+  resolve(dirname(fileURLToPath(import.meta.url)), '../index.css'),
+  'utf8'
+);
 
 let container: HTMLDivElement;
 let root: Root;
@@ -215,8 +231,7 @@ describe('TranscriptParagraph', () => {
   });
 
   it('ships at least 24px targets for time, clip, and correction controls', () => {
-    const css = readFileSync(resolve(process.cwd(), 'src/index.css'), 'utf8');
-    const targetRule = css.match(
+    const targetRule = INDEX_CSS.match(
       /\.lumen-transcript-paragraph-line-meta \.lumen-transcript-time--clickable,[\s\S]*?\.lumen-transcript-paragraph-line-meta \.lumen-transcript-paragraph-clip-action,[\s\S]*?\.lumen-transcript-paragraph-line-meta \.lumen-transcript-continuation-speaker-action\s*\{([^}]*)\}/
     )?.[1];
     expect(targetRule).toBeDefined();
@@ -226,9 +241,8 @@ describe('TranscriptParagraph', () => {
   });
 
   it('ships wrapping and single-column narrow rules for 400% zoom reflow', () => {
-    const css = readFileSync(resolve(process.cwd(), 'src/index.css'), 'utf8');
-    expect(css).toMatch(/\.lumen-transcript-paragraph-line-meta\s*\{[^}]*flex-wrap:\s*wrap/);
-    expect(css).toMatch(
+    expect(INDEX_CSS).toMatch(/\.lumen-transcript-paragraph-line-meta\s*\{[^}]*flex-wrap:\s*wrap/);
+    expect(INDEX_CSS).toMatch(
       /@media\s*\(max-width:\s*30rem\)\s*\{[\s\S]*?\.lumen-transcript-paragraph-line\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/
     );
   });
