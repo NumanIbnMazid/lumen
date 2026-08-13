@@ -1,7 +1,7 @@
 # LUM-0225 — One late final renames the whole row it landed in
 
 **Status:** In Progress
-**Issue:** #285
+**Issue:** #287
 **Track:** desktop-quality
 **Priority:** P1
 **Type:** bug
