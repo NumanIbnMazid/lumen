@@ -1033,3 +1033,134 @@ a segmenter that does not merge short alternations in the first place, or a
 second pass that revisits merged runs at the END of a meeting, when every voice
 has been learned, and rewrites the affected rows. The second is compatible with
 LUM-0224's re-derivation action and should be considered together with it.
+
+## 2026-08-14 — a COMPLETE roster keeps no cut a growing one refuses
+
+The previous entry closed with a live hypothesis: the growing-roster splitter
+was self-defeating **in that order**, because each run was judged while the
+roster still held one voice for two speakers. A pass that runs at stop time,
+when every voice is already known, should not have that problem — in the real
+reported meeting the second speaker *was* on the roster by the end, recognised
+against an enrolled profile at cosine 0.851, and her interjection was absorbed
+anyway because the merge decision was made early and never revisited.
+
+That hypothesis has now been measured, and it is wrong.
+
+### What was built to test it
+
+One knob on the existing lane: `RosterOrder { Growing, Complete }`.
+
+- **Growing** is the prior order. Each run is judged against the runs before it,
+  then admitted to the roster.
+- **Complete** adds a pass 0 that admits **every** run first, then judges every
+  boundary against the finished roster and admits nothing more. This is the
+  order a stop-time second pass would have.
+
+Pieces of a kept cut are never admitted under either order. The splitter's probe
+mechanics are untouched. `SplitTally` gained `refused_same_voice` and
+`refused_unknown_side` so the two failure shapes can be told apart, which is the
+only way to see whether a fuller roster is actually doing anything.
+
+### Every fixture, three modes, all measured on this tree at commit `41b15234`
+
+Metrics are at the shipped threshold 0.40. `prop/judged/kept` is boundaries
+proposed, cuts judged against the roster, cuts kept.
+
+| fixture | mode | prop/judged/kept | turns | clusters | B3-F1 | DER% | miss% | FA% | conf% | over-split |
+|---|---|---|---|---|---|---|---|---|---|---|
+| short-turn 1.5 s | baseline | — | 5 | 1 | 0.810 | 53.22 | 21.03 | 0.00 | 32.19 | PASS (1≤2) |
+| short-turn 1.5 s | growing | 2/1/**0** | 5 | 1 | 0.810 | 53.22 | 21.03 | 0.00 | 32.19 | PASS |
+| short-turn 1.5 s | complete | 2/1/**0** | 5 | 1 | 0.810 | 53.22 | 21.03 | 0.00 | 32.19 | PASS |
+| short-turn 2.0 s | baseline | — | 3 | 1 | 0.714 | 52.24 | 8.03 | 0.00 | 44.21 | PASS (1≤2) |
+| short-turn 2.0 s | growing | 7/7/**0** | 3 | 1 | 0.714 | 52.24 | 8.03 | 0.00 | 44.21 | PASS |
+| short-turn 2.0 s | complete | 7/7/**0** | 3 | 1 | 0.714 | 52.24 | 8.03 | 0.00 | 44.21 | PASS |
+| short-turn 3.0 s | baseline | — | 13 | 2 | 1.000 | 25.17 | 18.61 | 0.00 | 6.56 | PASS (2≤2) |
+| short-turn 3.0 s | growing | 0/0/0 | 13 | 2 | 1.000 | 25.17 | 18.61 | 0.00 | 6.56 | PASS |
+| short-turn 3.0 s | complete | 0/0/0 | 13 | 2 | 1.000 | 25.17 | 18.61 | 0.00 | 6.56 | PASS |
+| short-turn 5.0 s | baseline | — | 25 | 2 | 1.000 | 21.19 | 21.19 | 0.00 | 0.00 | PASS (2≤2) |
+| short-turn 5.0 s | growing | 0/0/0 | 25 | 2 | 1.000 | 21.19 | 21.19 | 0.00 | 0.00 | PASS |
+| short-turn 5.0 s | complete | 0/0/0 | 25 | 2 | 1.000 | 21.19 | 21.19 | 0.00 | 0.00 | PASS |
+| meeting balanced | baseline | — | 38 | 4 | 1.000 | 14.87 | 11.71 | 2.08 | 1.08 | PASS (4≤4) |
+| meeting balanced | growing | 3/3/**0** | 38 | 4 | 1.000 | 14.87 | 11.71 | 2.08 | 1.08 | PASS |
+| meeting balanced | complete | 3/3/**0** | 38 | 4 | 1.000 | 14.87 | 11.71 | 2.08 | 1.08 | PASS |
+| meeting brief-speaker | baseline | — | 32 | 4 | 1.000 | 18.10 | 14.27 | 2.71 | 1.12 | PASS (4≤4) |
+| meeting brief-speaker | growing | 3/1/**1** | 33 | 4 | 1.000 | **17.89** | 14.27 | 2.71 | **0.91** | PASS |
+| meeting brief-speaker | complete | 3/1/**1** | 33 | 4 | 1.000 | **17.89** | 14.27 | 2.71 | **0.91** | PASS |
+| harness librispeech-20spk | baseline | — | 41 | 18 | 0.944 | 17.94 | 7.50 | 0.00 | 10.43 | 18≤20, gate PASS |
+| harness librispeech-20spk | growing | 8/3/**1** | 42 | 18 | **0.914** | 17.94 | 7.50 | 0.00 | 10.43 | 18≤20, **gate FAIL** |
+| harness librispeech-20spk | complete | 8/3/**1** | 42 | 18 | **0.914** | 17.94 | 7.50 | 0.00 | 10.43 | 18≤20, **gate FAIL** |
+| harness AMI 720–840 | baseline | — | 35 | 6 | 0.905 | 27.65 | 25.49 | 0.60 | 1.56 | 6 vs 4, spurious 2 |
+| harness AMI 720–840 | growing | 9/2/**0** | 35 | 6 | 0.905 | 27.65 | 25.49 | 0.60 | 1.56 | spurious 2 |
+| harness AMI 720–840 | complete | 9/2/**0** | 35 | 6 | 0.905 | 27.65 | 25.49 | 0.60 | 1.56 | spurious 2 |
+
+The AMI `spurious 2` is present in the **baseline** too, identically. It is a
+property of that fixture on this tree, not something either roster order caused,
+and `speaker-harness.sh` does not gate on it. It is recorded so the column is not
+read as a regression.
+
+### The answer to the question this run asked
+
+**A complete roster keeps exactly the cuts a growing one keeps. Every fixture,
+every length, no exception.** Not one cut changes hands. The kept-cut set is
+identical: zero everywhere except brief-speaker (1, at 81.200 s) and
+librispeech-20spk (1, at 128.621 s), and both orders keep those same two.
+
+The roster genuinely is fuller — the refusal breakdown proves the mechanism is
+working, it just does not license anything new:
+
+| fixture | growing (same-voice / unknown-side) | complete (same-voice / unknown-side) |
+|---|---|---|
+| short-turn 1.5 s | 0 / 1 | 1 / 0 |
+| short-turn 2.0 s | 3 / 4 | **7 / 0** |
+| meeting balanced | 1 / 2 | 2 / 1 |
+| harness librispeech-20spk | 1 / 1 | 2 / 0 |
+| harness AMI | 1 / 1 | 2 / 0 |
+
+Under `complete`, refusals of the kind "a side matched NOBODY on the roster" go
+to zero: every side is now recognised. The refusals convert into "both sides were
+the SAME voice" — the rule looks at both halves of the merged run and sees one
+person. On the 2.0 s fixture all 7 flip that way. Same verdict, better informed.
+
+The one cut on librispeech-20spk is the same cut under both orders; only the
+label of the second side changes (voice #3 under growing, voice #14 under
+complete). Two roster voices licensed it, and the reference says it was wrong.
+
+### Verdict against the landing criteria
+
+1. **A meeting fixture improves, nothing worse — HOLDS.** brief-speaker recovers
+   a turn (32 → 33), confusion drops 1.12% → 0.91%, DER drops 18.10% → 17.89%,
+   B3-F1 stays 1.000, miss and FA are unchanged. Real, and reproducible through
+   `PROFILE=brief-speaker scripts/der-meeting-turn-benchmark.sh`.
+2. **Zero spurious clusters, over-split gate green — HOLDS** on every fixture
+   that gates. `LUMEN_EVAL_ASSERT_NO_OVERSPLIT=1` passes in all three modes.
+3. **speaker-harness passes both legs — FAILS.** `scripts/speaker-harness.sh`
+   under either roster order aborts on the first leg:
+   `DER gate REGRESSION: B3-F1 0.914 at the shipped threshold 0.40 is below the
+   bound 0.930`. It never reaches AMI. Baseline prints `speaker harness PASS`.
+   The bound was not touched. The AMI numbers in the table above come from
+   running the same gate command directly against the harness-built fixture.
+4. **Short-turn rows do not regress — HOLDS.** Byte-identical in all three modes
+   at 1.5, 2.0, 3.0 and 5.0 s. No improvement at 2.0 s, as predicted: every run
+   there is merged, so neither speaker is ever heard alone and the roster holds
+   one voice for two people however late it is built. That is the expected
+   result, not a failure.
+
+Three of four hold; criterion 3 fails, so this does not land. **Reverted — the
+tree is clean at commit `41b15234` and nothing was committed.**
+
+### What this retires
+
+"Revisit merged runs at the end of the meeting, when every voice is known" is
+now closed as a route, and it was the strongest remaining one.
+
+The meeting fixtures are the case it was supposed to win. There the roster is
+complete and correct — 4 voices for 4 people, roster parity agrees with the
+sweep's cluster count on every fixture (4/4 meeting, 1/1 short-turn, 18/18 nspk,
+6/6 AMI), so "a voice" and "a cluster" are the same object. Only 3 boundaries are
+proposed across 38 runs at balanced, and the accept test says all three sit
+inside one person's speech. **Order was not what was blocking the fourth attempt.
+Removing the excuse changed no result.**
+
+What remains is the same short list as before, minus the stop-time pass: a
+segmenter that does not merge short alternations in the first place. Everything
+built above the segmenter has now been measured and rejected.
