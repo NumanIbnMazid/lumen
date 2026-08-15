@@ -463,3 +463,31 @@ It must not be attempted without the two guards built this week — over-split a
 and it must be measured against the monologue case first, because every splitting rule tried here
 has failed there. Seven routes are now closed by measurement; the value of each was narrowing the
 question, and it is now narrow.
+
+### Correction, same day: the "next question" above is already implemented
+
+Checked before spending anything on it, and it does not survive reading the code.
+
+`local_range_evidence` already returns `Ambiguous` the moment more than one
+cluster is named inside a span — `if candidates.len() > 1 { return Ambiguous }`,
+before any coverage test. And `reserve` already calls `close_active` on
+`Ambiguous`, which is exactly "treat it as a boundary rather than no opinion".
+Both halves of the proposed change are in the code today.
+
+The coverage rule that returns `None` is reached only when there is exactly ONE
+candidate whose coverage falls under half. Two named clusters never reach it.
+
+So the finding recorded above conflated two vendors' cases. The vendor whose
+interjection carries two named clusters is the one that **already splits** — three
+distinct turn keys, boundary reason recorded, which is precisely what the earlier
+per-final measurement showed. The vendor whose interjection is genuinely absorbed
+carries `None`, meaning at most one cluster overlapped its span with under-half
+coverage. That is a fact about what the engine heard on that audio, not a missing
+rule.
+
+**Eight routes are now closed.** Seven by measurement, this one by reading the
+code before writing any. What remains for the absorbed case is not a boundary
+rule: it is that on that vendor's audio the engine produced no second named
+cluster over the interjection's span at all. Any further work belongs upstream of
+the ledger, and LUM-0192 already records that the fixture family used to measure
+short turns cannot express the question.
