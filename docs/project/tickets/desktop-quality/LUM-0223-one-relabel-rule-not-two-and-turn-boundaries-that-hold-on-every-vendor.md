@@ -354,3 +354,59 @@ The reported defect's mechanism is fixed and the fix is exercised on the audio i
 was reported from. Confirming it end to end still wants one ordinary recording on
 the current build, checked for two things: whether any named speaker ends owning
 zero rows, and how many rows carry `local_first_relabel`.
+
+## 2026-08-15 — the three remaining interjection failures are not one defect
+
+An attempt to split the turn using the acoustic evidence the ledger already
+receives was stopped by its own go/no-go phase, before any code was written. Two
+findings came out of that, and both redirect the work.
+
+### The rule already exists
+
+The candidate — "open a new turn when the incoming final's evidence names a
+speaker other than the open turn's owner" — is already implemented.
+`reserve`'s `acoustic_compatible` opens with
+`(Some(incoming), Some(current)) => incoming == current`, so a different unique
+owner already fails reuse and already allocates a new membership, and the
+`Ambiguous | SweepContradiction` arm already closes the active turn first.
+Writing it again would have been a no-op. That it was recorded as an
+unimplemented candidate is a documentation failure, now corrected.
+
+### And the evidence it needs is absent anyway
+
+Per-final verdicts across the three captures, read from the same value the ledger
+receives (the manifest field is that value, stringified through
+`candidate_result()`):
+
+- the absorbed interjection on the first vendor arrives with **no acoustic
+  candidate at all** — `None`, recorded as `unavailable` — and all ten
+  overlapping partials read `ambiguous`. There is no other speaker named, so
+  there is nothing to compare against;
+- every one of the eight overlapping finals on the second vendor reads
+  `unavailable` too.
+
+So the premise "Unique(X) where X is not the open turn's owner" is never
+satisfied at these moments.
+
+### The decomposition that matters
+
+The three failing assertions are **not the same defect**, and treating them as
+one is why they have resisted six attempts:
+
+| failure | what actually happened |
+| --- | --- |
+| first vendor, later interjection | genuinely absorbed — one turn key, middle final unattributed, folded into the neighbour's row |
+| second vendor, earlier interjection | **the ledger already split it.** Three distinct turn keys; the interjection has its own membership under `provider_boundary`. It fails because its rendered row carries the **same speaker id as the row after it** |
+| two vendors, later interjection | **already get their own row.** They fail the *unnamed* assertion — the row exists and carries no speaker id |
+
+Only the first is a boundary defect. The second is a labelling defect on a row
+that already exists. The third is the open question of what a row nobody can name
+should say, which is an owner decision recorded elsewhere and not a bug to fix.
+
+### What this redirects
+
+Stop attempting boundary rules for these failures. Two of the three are
+downstream of a boundary that is already correct. The tractable one is the
+second: a row with its own turn key that is nevertheless labelled the same as its
+neighbour — that is the naming path, where a measured improvement already landed
+this week (mislabelled rows 6/1/2 to 2/1/1), not the ledger.
