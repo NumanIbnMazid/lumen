@@ -28,6 +28,7 @@ mod recording_cleanup;
 mod runtime_paths;
 mod session_chat_ai;
 mod speaker_engine;
+mod speaker_rederivation;
 mod speechmatics_batch;
 mod sync;
 mod sync_util;
@@ -85,6 +86,7 @@ use ipc::{
         set_capture_system_audio_live, start_recording, stop_recording,
     },
     recovery::{meeting_recovery_status, retranscribe_meeting},
+    rederive::{rederive_speakers, rederive_speakers_cancel, rederive_speakers_status},
     settings::{get_settings, get_settings_boot, save_settings},
     supabase_auth::{
         get_supabase_auth_status, supabase_delete_my_account, supabase_request_password_reset,
@@ -713,6 +715,9 @@ fn main() {
             run_meeting_followup,
             meeting_recovery_status,
             retranscribe_meeting,
+            rederive_speakers,
+            rederive_speakers_cancel,
+            rederive_speakers_status,
             update_summary_section,
             sync_summary_document,
             get_summary,

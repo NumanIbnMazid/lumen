@@ -930,6 +930,17 @@ textarea:focus-visible,
   }
 }
 
+/* LUM-0224 — "Work out the speakers again" on a saved transcript.
+ * The strip is 11px chrome, so the button's own text does not reach a
+ * comfortable target on its own. WCAG 2.5.8 (Target Size, Minimum) wants 24px
+ * in both directions; 1.5rem is that at the default root size, and it grows
+ * with the reader's own text scaling rather than pinning to device pixels.
+ * The strip itself wraps (see the component), which is the 1.4.10 half. */
+.lumen-rederive-action {
+  min-width: 1.5rem;
+  min-height: 1.5rem;
+}
+
 .lumen-transcript-turn--live .lumen-transcript-turn-text {
   border-radius: 0.5rem;
   padding: 0.15rem 0.35rem;
