@@ -2222,6 +2222,23 @@ pub struct LiveTranscriptBuffer {
     soniox_boundary_pipeline: SonioxBoundaryPipelineCounts,
     #[cfg(test)]
     boundary_event_attempts: AtomicU64,
+    /// Rows on which the **rolling local-window writer**
+    /// ([`Self::attribute_segments_to_local_speakers_in_range`]) replaced a
+    /// speaker name a reader could already see.
+    ///
+    /// Both relabel writers stamp the same [`LOCAL_FIRST_RELABEL`] reason, so a
+    /// finished transcript cannot say which one moved a row. Counting the two
+    /// separately is the only way an offline replay can show it reached the
+    /// second writer at all rather than exercising the first one twice. Test
+    /// builds only; production carries neither the field nor the increment.
+    #[cfg(test)]
+    local_window_writer_relabels: AtomicU64,
+    /// Rows on which the **bounded boundary planner's writer**
+    /// ([`Self::plan_boundary_row_deltas`], applied in
+    /// [`Self::commit_soniox_boundary_plan`]) replaced a visible speaker name.
+    /// The counterpart of [`Self::local_window_writer_relabels`]; see there.
+    #[cfg(test)]
+    boundary_writer_relabels: AtomicU64,
     /// Narrow cancellation/mutation gate. A boundary apply holds this only for
     /// one bounded in-memory mutation at a time; stop uses it to make the
     /// cancellation store mutually ordered with the next mutation without
@@ -2340,6 +2357,10 @@ impl LiveTranscriptBuffer {
             soniox_boundary_pipeline: SonioxBoundaryPipelineCounts::default(),
             #[cfg(test)]
             boundary_event_attempts: AtomicU64::new(0),
+            #[cfg(test)]
+            local_window_writer_relabels: AtomicU64::new(0),
+            #[cfg(test)]
+            boundary_writer_relabels: AtomicU64::new(0),
             soniox_boundary_mutation_gate: Mutex::new(()),
             acoustic_status: Arc::new(
                 crate::speaker_engine::embedding_worker::AcousticEngineStatus::default(),
@@ -3252,6 +3273,16 @@ impl LiveTranscriptBuffer {
         self.boundary_event_attempts.load(Ordering::Relaxed)
     }
 
+    /// `(rolling local window, bounded boundary planner)` — rows on which each
+    /// relabel writer replaced an already-visible speaker name this session.
+    #[cfg(test)]
+    pub(crate) fn relabel_writer_counts_for_test(&self) -> (u64, u64) {
+        (
+            self.local_window_writer_relabels.load(Ordering::Relaxed),
+            self.boundary_writer_relabels.load(Ordering::Relaxed),
+        )
+    }
+
     #[cfg(test)]
     fn exhaust_vendor_epoch_sequence_for_test(&self) {
         self.turn_ledger
@@ -3987,6 +4018,13 @@ impl LiveTranscriptBuffer {
                 continue;
             };
             let row = &mut segments[delta.index];
+            // Same distinction the plan itself drew when it chose between
+            // LOCAL_FIRST_RELABEL and LOCAL_FIRST_WINDOW: replacing a name a
+            // reader could already see is not the same event as naming a row
+            // for the first time. Allocation-free, so the sealed commit's
+            // zero-allocation contract still measures zero.
+            #[cfg(test)]
+            let replaced_a_visible_name = row.speaker_id.is_some();
             let old_speaker =
                 std::mem::replace(&mut row.speaker_id, delta.replacement_speaker_id.take());
             let old_reason = std::mem::replace(
@@ -4000,6 +4038,11 @@ impl LiveTranscriptBuffer {
                 _speaker_update_reason: old_reason,
             });
             row_swaps += 1;
+            #[cfg(test)]
+            if replaced_a_visible_name {
+                self.boundary_writer_relabels
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             pause_atomic_commit_for_test(3 + row_swaps - 1);
         }
         self.acoustic_status
@@ -5624,6 +5667,11 @@ impl LiveTranscriptBuffer {
                 let corrects_a_visible_name = row.speaker_id.is_some();
                 if !Self::advance_row_speaker_revision(row) {
                     continue;
+                }
+                #[cfg(test)]
+                if corrects_a_visible_name {
+                    self.local_window_writer_relabels
+                        .fetch_add(1, Ordering::Relaxed);
                 }
                 row.speaker_id = Some(cluster_id);
                 row.speaker_updated_at = Some(now);
