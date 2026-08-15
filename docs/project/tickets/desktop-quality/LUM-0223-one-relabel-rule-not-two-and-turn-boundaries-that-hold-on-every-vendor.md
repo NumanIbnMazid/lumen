@@ -410,3 +410,56 @@ downstream of a boundary that is already correct. The tractable one is the
 second: a row with its own turn key that is nevertheless labelled the same as its
 neighbour — that is the naming path, where a measured improvement already landed
 this week (mislabelled rows 6/1/2 to 2/1/1), not the ledger.
+
+## 2026-08-15 — unresolved-speech evidence: the route is closed, and the real cause is named
+
+The last remaining hypothesis was that `LocalRangeEvidence::None` conflates two states —
+nobody spoke, and somebody spoke and we could not name them — and that the second is what the
+ledger sees at an absorbed interjection. `unresolved_local_speech_at` records exactly that second
+state and had no production consumer. It was wired to the ledger and measured.
+
+### It fires on nothing, and it is dangerous where it does
+
+**Zero unresolved spans exist on any of the three vendor captures.** Counted directly with the
+timeline debug switch over the full scored window: `unresolved=0 named=48` on all three. The
+store is empty for the entire meeting, so the state the rule reads never occurs on this audio and
+every metric moved by exactly nothing — both interjection assertions, row recall, named and
+unnamed row counts, mislabelled rows, and the header-gate failure lists, all identical span for
+span.
+
+Independent review then found it is not merely inert, it is wrong. The producer writes an
+unresolved span whenever a **padded** turn fails recognition *and* the cannot-link check — which
+includes the turn owner's own short window being too weak to match their own cluster. That is
+ordinary attribution lag inside one person's speech, not evidence of a second speaker, so the
+rule splits a monologue on exactly the input the reader already reported once. The geometric
+guard meant to prevent that is vacuous precisely when the rule fires.
+
+It also contradicts a contract established in this same file three weeks earlier, with the same
+fixture geometry: `finalize_still_inherits_a_run_only_unresolved_evidence_covers` asserts the
+opposite behaviour. Neither the implementation nor the measurement noticed. Reverted.
+
+### The real cause, which neither hypothesis named
+
+Measuring it produced the answer the six earlier routes were missing. At the absorbed
+interjection the timeline **does** name the speech — twice, with two different clusters: a named
+run, a gap of roughly half a second, then a second named run under a different cluster.
+
+So the ledger's `None` there is not absent evidence and not unnamed speech. It is
+`local_range_evidence`'s **coverage rule** declining to name a span that no single cluster covers
+half of. The engine heard two people and said so; the coverage rule collapsed that into "no
+opinion" before the boundary decision ever saw it.
+
+That is a third state, and it is the one that matters. It is already visible to the ledger
+through `sole_voice_heard_in`, which is already consulted — which is why adding another reader of
+the same store changed nothing.
+
+### What the next attempt should do, and what it must not
+
+The tractable question is now specific: **when two different clusters are each named inside one
+final's span, should the ledger treat that as a boundary rather than as no opinion?** That is a
+change to how coverage is interpreted, not another reader of another store.
+
+It must not be attempted without the two guards built this week — over-split and rows-per-turn —
+and it must be measured against the monologue case first, because every splitting rule tried here
+has failed there. Seven routes are now closed by measurement; the value of each was narrowing the
+question, and it is now narrow.
