@@ -1164,3 +1164,79 @@ Removing the excuse changed no result.**
 What remains is the same short list as before, minus the stop-time pass: a
 segmenter that does not merge short alternations in the first place. Everything
 built above the segmenter has now been measured and rejected.
+
+## 2026-08-15 — the model never emits the change, and the fixture never measured one
+
+Five attempts to recover merged turns had all failed downstream, so this one went
+to the source and dumped what the segmentation model actually emits, frame by
+frame, across a fixture whose ground truth is sample-exact.
+
+### The model assigns both readers to one local speaker
+
+On the 2 s alternation fixture — 20.000 s, ten 2.000 s turns, nine true handovers
+at exact sample offsets — the argmax over all 1 178 frames is:
+
+| class | frames |
+| --- | --- |
+| `{s1}` | 1 095 |
+| `{}` (silence) | 83 |
+| `{s0}`, `{s2}`, and every overlap class | **0** |
+
+Every boundary the pipeline recovers is speech/silence. **Zero of nine speaker
+changes appear.** At the instant a different person starts speaking (4.000 s) the
+model is 99.7 % confident it is the same local speaker, and its second choice is
+silence at 0.25 %.
+
+This is not a decoding artifact, and that matters because a decoding artifact
+would be fixable. Summed to soft per-speaker activations, the model's belief that
+a second speaker is active **peaks at 0.0040** across twenty seconds containing
+nine real handovers. No threshold, hysteresis, top-k or temperature change can
+recover a boundary from that. Only 37 of 1 178 frames have a top-two margin under
+0.10, and the top two are an `{s0}` vs `{s1}` contest in **exactly zero** frames.
+
+`turns_from_masks`, `push_turn`'s minimum-turn recovery and the non-overlapping
+windowing are all exonerated by the raw data: every surviving run is 4.1 s or
+longer, so nothing is padded or dropped, and the 10.000 s window seam coincides
+with a true handover and did not lose it. An overlapping-window experiment
+(5 s hop, permutation-aligned) produced one new boundary in the whole file — a
+0.101 s silence, 0.524 s from the nearest handover — and recovered none of the
+nine.
+
+### Two controls make this falsifiable rather than a null result
+
+**The instrument works.** The identical dump on the AMI slice the release gate
+uses returns 83 runs across 120 s, reads all three local speakers, and emits
+overlap classes (`{s1,s2}` at 14.978–15.046 s, and others). So a flat `{s1}` on
+the synthetic fixture is a real reading, not a broken probe.
+
+**And the fixture never measured what it is taken to measure.** The same dump on
+the 3.0 s fixture — the one this repository records as *working*, B³-F1 1.000,
+2 clusters, 13 turns recovered — also emits **zero speaker changes**. Its 13
+recovered turns are the silence gaps between the spliced pieces.
+
+### What that means for every number this ticket has recorded
+
+On this fixture family, `pyannote-segmentation-3.0` is behaving as a
+voice-activity detector and nothing more, **at every turn length tested**. The
+short-turn benchmark has been measuring how well the pipeline finds silence
+between concatenated clean read speech, not how well it separates speakers.
+
+So "3 turns recovered at 2.0 s" — the number that motivated five attempts,
+including two that produced working splitters — was never evidence about speaker
+separation. The rows in this ticket's earlier tables stand as measurements of what
+the scripts compute; they do not stand as measurements of the defect.
+
+### Consequences, in order
+
+1. **Do not attempt a sixth downstream fix against this fixture.** Four families
+   are already closed by measurement; this explains why all four failed, because
+   there was never a boundary downstream to recover.
+2. **The short-turn fixture needs replacing before it is trusted again.**
+   Concatenated single-speaker read speech does not give the model the
+   conditions it separates speakers under. The AMI control shows what a fixture
+   that does look like. Anything built by splicing clean mono reads will
+   reproduce this.
+3. **The release gate is unaffected.** It scores AMI, where the model reads three
+   speakers and overlap correctly, and its bounds were never touched.
+4. Nothing here says the product is correct. It says this fixture cannot tell us
+   whether it is.
