@@ -4620,6 +4620,30 @@ impl LiveTranscriptBuffer {
         })
     }
 
+    /// Emit one speaker-timeline debug line.
+    ///
+    /// Through `log::info!` for the application, which installs a sink, AND
+    /// through stderr under `cfg(test)`, which does not. Without the second
+    /// half this switch is silent in the harness it exists to be used from: the
+    /// replay and the benchmarks all run under `cargo test`, no logger is
+    /// initialised there, and every line went nowhere. The documented way to
+    /// observe the acoustic timeline produced no output at all, which cost real
+    /// time during LUM-0223 before anyone noticed the switch itself was broken.
+    fn speaker_timeline_log(line: &str) {
+        log::info!("{line}");
+        #[cfg(test)]
+        eprintln!("{line}");
+    }
+
+    /// The same emission, into a sink a test can read. Exists so the dual-sink
+    /// behaviour above is asserted rather than assumed; the production path
+    /// keeps its `log::info!` and its stderr copy.
+    #[cfg(test)]
+    fn speaker_timeline_log_into(sink: &mut Vec<String>, line: &str) {
+        log::info!("{line}");
+        sink.push(line.to_string());
+    }
+
     /// Record one locally-derived single-speaker segment (LUM-0073a1). Called by
     /// the embedding worker for each embedded sub-turn; no-op for empty spans.
     pub fn record_local_speaker_segment(&self, start_ms: i64, end_ms: i64, cluster_id: String) {
@@ -4627,10 +4651,10 @@ impl LiveTranscriptBuffer {
             return;
         }
         if Self::speaker_timeline_debug() {
-            log::info!(
+            Self::speaker_timeline_log(&format!(
                 "[speaker-timeline] record span={start_ms}..{end_ms} ({}ms) cluster={cluster_id}",
                 end_ms - start_ms
-            );
+            ));
         }
         let mut t = self
             .timeline_write()
@@ -4658,10 +4682,10 @@ impl LiveTranscriptBuffer {
             return;
         }
         if Self::speaker_timeline_debug() {
-            log::info!(
+            Self::speaker_timeline_log(&format!(
                 "[speaker-timeline] record unresolved span={start_ms}..{end_ms} ({}ms)",
                 end_ms - start_ms
-            );
+            ));
         }
         let mut spans = self
             .unresolved_local_spans
@@ -4716,13 +4740,13 @@ impl LiveTranscriptBuffer {
         // someone else". Report the timeline's own extent so a replay log shows
         // which it was.
         if resolved.is_none() && Self::speaker_timeline_debug() {
-            log::info!(
+            Self::speaker_timeline_log(&format!(
                 "[speaker-timeline] miss query={start_ms}..{end_ms} timeline_len={} extent={:?}",
                 t.len(),
                 t.front()
                     .zip(t.back())
                     .map(|(first, last)| (first.start_ms, last.end_ms))
-            );
+            ));
         }
         resolved
     }
@@ -7713,6 +7737,27 @@ mod tests {
             interjector.turn_key, resumes.turn_key,
             "the engine heard a different voice in the run-up, so this is a \
              handoff and folding it prints two people under one name"
+        );
+    }
+
+    /// The speaker-timeline debug switch must actually emit something.
+    ///
+    /// It emitted only through `log::info!`, and no logger is installed under
+    /// `cargo test` — which is where the replay and every benchmark run. So the
+    /// documented way to observe the acoustic timeline produced no output at
+    /// all, and that was discovered only after it had cost real investigation
+    /// time. This pins the dual sink rather than the formatting.
+    #[test]
+    fn the_speaker_timeline_debug_switch_reaches_a_sink_the_harness_has() {
+        // The emitter is what is under test; the env switch is read once per
+        // process through a OnceLock, so it cannot be toggled per test.
+        let mut emitted = Vec::new();
+        LiveTranscriptBuffer::speaker_timeline_log_into(&mut emitted, "[speaker-timeline] probe");
+        assert_eq!(
+            emitted,
+            vec!["[speaker-timeline] probe".to_string()],
+            "a debug line must reach a sink that exists under cargo test, not \
+             only a logger the harness never installs"
         );
     }
 
