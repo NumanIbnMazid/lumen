@@ -491,3 +491,62 @@ rule: it is that on that vendor's audio the engine produced no second named
 cluster over the interjection's span at all. Any further work belongs upstream of
 the ledger, and LUM-0192 already records that the fixture family used to measure
 short turns cannot express the question.
+
+## 2026-08-15 — the remaining failures are a decision, not a defect
+
+Established from the code and from a single test run, at no cost, after eight
+routes had been closed by measurement.
+
+### The policy is deliberate and written down
+
+`push_final_segment_with_turn_evidence` names a row from `local_speaker_at`'s
+max-overlap winner even when `local_range_evidence` called the same interval
+ambiguous. The comment beside it states the split intentionally:
+
+> Membership remains stricter: an ambiguous interval gets a new unresolved key
+> even when legacy display ownership can still choose a provisional winner.
+
+So an interjection the engine cannot resolve gets its **own row** — strict
+membership — and is **displayed with the neighbour's name** — lenient ownership.
+That is not a bug. It is the answer this codebase currently gives to "what should
+a reader see when Lumen cannot tell?"
+
+### The two remaining assertions demand opposite answers
+
+One test run, one reference interjection, all three vendors:
+
+| vendor | outcome | assertion it fails |
+| --- | --- | --- |
+| first | own row, **no name** | the *unnamed* assertion |
+| second, later interjection | own row, **no name** | the *unnamed* assertion |
+| second, earlier interjection | absorbed, **named as the neighbour** | the *missed* assertion |
+| third | absorbed, **named as the neighbour** | the *missed* assertion |
+
+Both policies are already running, side by side, in the same suite. Naming an
+uncertain row fails one assertion; leaving it unnamed fails the other. **No single
+policy satisfies both**, because the tests encode two mutually exclusive
+requirements about the same situation.
+
+### What that means
+
+These are not unfixed defects. They are the parked owner question — *when Lumen
+genuinely cannot tell who spoke, what should the reader see?* — showing up as red
+tests, and the suite has already priced both answers.
+
+The engineering work is done and the decision is not an engineering one:
+
+- **Name it after the most likely speaker.** Every row reads as somebody. A reader
+  is sometimes told the wrong person said something, with no signal that it was a
+  guess. The *missed* assertions pass; the *unnamed* ones fail.
+- **Leave it unnamed.** No row ever claims the wrong person. Some rows read
+  "Unknown speaker" and stay that way. The *unnamed* assertions pass; the *missed*
+  ones fail.
+
+The contract written into `transcriptTurns.ts` this week leans to the second —
+"a row asserts the identity of the speech in it", and a wrong name is worse than
+no name — but that was written about a different case and is not a decision made
+for this one.
+
+Whichever is chosen, the test that encodes the other must be changed to match, or
+the suite keeps demanding a contradiction and this defect class keeps reading as
+open forever. That, and not another rule, is what closes it.
