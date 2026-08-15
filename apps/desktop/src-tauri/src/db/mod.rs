@@ -1692,6 +1692,25 @@ pub struct TranscriptSegmentRow {
     pub created_at: i64,
 }
 
+/// One row a speaker re-derivation intends to rewrite (LUM-0224).
+///
+/// Deliberately carries only the four columns a re-derivation is allowed to
+/// touch. `text`, timings, language, confidence and every sync column are absent
+/// from this struct because they are absent from the statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpeakerRederivationRewrite {
+    pub segment_id: String,
+    pub speaker_id: Option<String>,
+    pub turn_key: String,
+}
+
+/// What a committed re-derivation actually changed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpeakerRederivationApplied {
+    pub rows_updated: usize,
+    pub speakers_created: usize,
+}
+
 #[derive(Debug, Serialize, Clone)]
 pub struct SpeakerRow {
     pub id: String,
@@ -2137,6 +2156,16 @@ pub struct DbHandle {
 }
 
 impl DbHandle {
+    /// Borrow the connection for a single closure, tests only.
+    ///
+    /// Sibling test modules need to seed rows and read columns back without
+    /// making the connection itself reachable from production code.
+    #[cfg(test)]
+    pub(crate) fn with_test_conn<T>(&self, body: impl FnOnce(&Connection) -> T) -> T {
+        let conn = self.conn.lock().unwrap();
+        body(&conn)
+    }
+
     pub fn open() -> Result<Self, DbError> {
         Self::open_at(db_path()?)
     }
@@ -8949,6 +8978,112 @@ impl DbHandle {
         }
         self.sync_transcript_document_snapshot(meeting_id, "speaker_cluster_merge")?;
         Ok(())
+    }
+
+    /// LUM-0224 — apply one whole speaker re-derivation, or none of it.
+    ///
+    /// Same shape as [`Self::clear_and_apply_transcript_document_with_rebuild`]:
+    /// one `conn.transaction()` under the single connection mutex, every write
+    /// for the meeting inside it, the FTS refresh inside it, one commit. A
+    /// crash, a kill, or a rollback at any point before the commit leaves SQLite
+    /// at the pre-run transcript — there is no half-rewritten state to observe.
+    ///
+    /// Unlike that function this does **not** delete and re-insert rows. A
+    /// re-derivation is only re-labelling; deleting rows it is re-labelling
+    /// would take `private_note.transcript_segment_id` and every unrelated
+    /// column with it.
+    ///
+    /// Two guards, deliberately redundant:
+    ///
+    /// 1. Every target row's `speaker_update_reason` is re-read *inside* the
+    ///    transaction. If any of them turned `manual_*` while the replay was
+    ///    working, the whole run rolls back and `Ok(None)` says so — a
+    ///    correction made during the run wins.
+    /// 2. Every `UPDATE` still carries the `manual_` guard in SQL
+    ///    ([`crate::speaker_rederivation::NOT_MANUAL_REASON_SQL`]), so a bug in
+    ///    the planner cannot overwrite a correction either.
+    ///
+    /// `Ok(None)` means nothing was written. `Err` means nothing was written.
+    pub fn apply_speaker_rederivation(
+        &self,
+        meeting_id: &str,
+        new_speakers: &[(String, String)],
+        rewrites: &[SpeakerRederivationRewrite],
+    ) -> Result<Option<SpeakerRederivationApplied>, DbError> {
+        if rewrites.is_empty() && new_speakers.is_empty() {
+            return Ok(Some(SpeakerRederivationApplied::default()));
+        }
+        let now = now_ms();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+
+        // Guard 1 — re-read intent inside the transaction.
+        for rewrite in rewrites {
+            let current: Option<(String, Option<String>)> = tx
+                .query_row(
+                    "SELECT meeting_id, speaker_update_reason FROM transcript_segment
+                     WHERE id = ?1",
+                    params![rewrite.segment_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((row_meeting_id, reason)) = current else {
+                // The row vanished mid-run. Rewriting the rest would leave the
+                // meeting partly re-derived against a transcript that moved.
+                tx.rollback()?;
+                return Ok(None);
+            };
+            if row_meeting_id != meeting_id
+                || crate::speaker_rederivation::is_manual_reason(reason.as_deref())
+            {
+                tx.rollback()?;
+                return Ok(None);
+            }
+        }
+
+        let mut speakers_created = 0usize;
+        for (speaker_id, label) in new_speakers {
+            speakers_created += tx.execute(
+                "INSERT OR IGNORE INTO speaker
+                 (id, meeting_id, label, name, voice_profile_id, match_source, created_at)
+                 VALUES (?1, ?2, ?3, NULL, NULL, 'unknown', ?4)",
+                params![speaker_id, meeting_id, label, now],
+            )?;
+        }
+
+        // Guard 2 — the manual clause travels with every single UPDATE.
+        let update_sql = format!(
+            "UPDATE transcript_segment
+                SET speaker_id = ?1,
+                    turn_key = ?2,
+                    speaker_updated_at = ?3,
+                    speaker_update_reason = ?4
+              WHERE id = ?5
+                AND meeting_id = ?6
+                AND {}",
+            crate::speaker_rederivation::NOT_MANUAL_REASON_SQL
+        );
+        let mut rows_updated = 0usize;
+        {
+            let mut statement = tx.prepare(&update_sql)?;
+            for rewrite in rewrites {
+                rows_updated += statement.execute(params![
+                    rewrite.speaker_id,
+                    rewrite.turn_key,
+                    now,
+                    crate::speaker_rederivation::REDERIVED_SPEAKER_REASON,
+                    rewrite.segment_id,
+                    meeting_id,
+                ])?;
+            }
+        }
+
+        refresh_meeting_search_row(&tx, meeting_id)?;
+        tx.commit()?;
+        Ok(Some(SpeakerRederivationApplied {
+            rows_updated,
+            speakers_created,
+        }))
     }
 
     pub fn list_voice_library_profiles(&self) -> Result<Vec<VoiceLibraryProfileRow>, DbError> {

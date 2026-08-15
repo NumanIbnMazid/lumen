@@ -668,30 +668,48 @@ Open **Meetings**, select the saved meeting, then **Transcript**.
    trigger. Check that unchanged transcript rows retain visual identity rather
    than repainting the whole meeting.
 
-**A saved transcript is a historical record, and the surface now says so
-(LUM-0224).** Above the first line of any saved meeting that has rows, both the
-Transcript and Audio Playback panes carry one muted line: the recording is not
-listened to again, so which voice each line belongs to was decided during
-capture and later speaker improvements do not change it, while corrections and
-names you set yourself still apply.
+**A saved transcript can be worked out again (LUM-0224).** Above the first line
+of any saved meeting that has rows, both the Transcript and Audio Playback panes
+carry one muted strip: it says who said each line was decided while the meeting
+was recorded, and offers **Work out the speakers again**. That action replays
+the meeting's own saved audio through the engine in the current binary and
+rewrites `speaker_id` and `turn_key` for that meeting only.
 
-Treat that as a scoring rule, not decoration. Reopening a meeting recorded
-before a speaker fix can only ever show the pre-fix result, so it is not
-evidence about the fix — a fix must be scored against a meeting recorded after
-the binary that contains it. Three rounds of debugging were lost to this exact
-mistake before the statement existed.
+This strip replaced an earlier statement that said Lumen never listens to the
+recording again. That sentence was true until this action existed; if you see it
+anywhere, you are on an old build.
+
+Treat the pre-run half as a scoring rule, not decoration. Reopening a meeting
+recorded before a speaker fix can only ever show the pre-fix result **until the
+action has been run on it**, so a reopened old meeting is not evidence about a
+fix. Score a fix against a meeting recorded after the binary that contains it,
+or against an old meeting you have re-derived on purpose. Three rounds of
+debugging were lost to this exact mistake.
 
 Check during a run:
 
-1. On a saved meeting with transcript rows, the statement is present above the
-   first line on both the **Transcript** tab and the **Audio Playback**
-   transcript pane.
+1. On a saved meeting with transcript rows, the strip is present above the first
+   line on both the **Transcript** tab and the **Audio Playback** transcript
+   pane.
 2. While recording, it is absent everywhere — the live transcript really is
    live, and Pulse, the caption overlay, and Home captions never carry it.
-3. It is announced once when a screen reader reaches it and never re-announced
-   as new content arrives. It is not focusable and takes no focus.
-4. It stays legible at 400% zoom without squeezing the line count in the header
-   row beside it, in `daybreak` and at least one dark theme.
+3. On a meeting whose recording was cleaned up, the strip states that reason in
+   place of the button, rather than offering an action that can only fail.
+4. Press it on a meeting you corrected by hand first. Every line you corrected
+   must read exactly as you left it afterwards, and the outcome must say how
+   many were kept. This is the requirement that destroys trust if it is wrong,
+   so check the actual lines, not only the count.
+5. Press it twice. The second run must report that nothing changed, and the
+   meeting's position in the session list must not move.
+6. Press **Stop** midway. The transcript must be exactly what it was, and the
+   outcome must say the run was stopped — which is a different sentence from
+   "nothing changed".
+7. The outcome is announced once, when the run ends. Nothing is announced while
+   it is working. Focus stays on the control across the whole run, so a keyboard
+   user is never dropped back at the top of the document.
+8. The strip stays legible at 400% zoom, wrapping to stacked lines rather than
+   scrolling the transcript sideways, in `daybreak` and at least one dark theme.
+   Check the button's focus ring in both.
 
 For learning/matching:
 

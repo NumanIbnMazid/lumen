@@ -61,7 +61,7 @@ import {
   type TranscriptParagraphLinePropsResolver,
 } from './LiveTranscriptLiveBody.js';
 import { LiveTranscriptPartialLayer } from './LiveTranscriptPartialLayer.js';
-import { SavedTranscriptEngineNote } from './SavedTranscriptEngineNote.js';
+import { SavedTranscriptRederiveAction } from './SavedTranscriptRederiveAction.js';
 import { SessionRecoveryAction } from './SessionRecoveryAction.js';
 import type { TranscriptSentenceRowProps } from './TranscriptSentenceRow.js';
 import {
@@ -1304,10 +1304,17 @@ export function LiveTranscript({
         recording where the transcript really is live.
 
         Gated on rows existing so an empty or unrecoverable transcript is not
-        also handed a note about attribution when there is nothing attributed;
-        that state offers `SessionRecoveryAction` instead.
+        also offered a re-attribution of nothing; that state offers
+        `SessionRecoveryAction` instead, which transcribes from the audio first.
+
+        This slot used to hold `SavedTranscriptEngineNote`, whose sentence began
+        "Lumen does not listen to this recording again". The action below is
+        exactly that sentence becoming false, so the note was deleted rather
+        than reworded.
       */}
-      {!isFollowingLiveRecording && sentenceCount > 0 ? <SavedTranscriptEngineNote /> : null}
+      {!isFollowingLiveRecording && sentenceCount > 0 && meetingId ? (
+        <SavedTranscriptRederiveAction meetingId={meetingId} />
+      ) : null}
 
       <div
         className={['relative flex-1 overflow-hidden', scrollTopPx > 8 ? 'transcript-scrolled' : '']
