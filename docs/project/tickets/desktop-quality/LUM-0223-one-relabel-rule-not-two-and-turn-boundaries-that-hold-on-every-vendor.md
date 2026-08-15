@@ -550,3 +550,107 @@ for this one.
 Whichever is chosen, the test that encodes the other must be changed to match, or
 the suite keeps demanding a contradiction and this defect class keeps reading as
 open forever. That, and not another rule, is what closes it.
+
+## 2026-08-15 — "leave it unnamed" was built and measured, and it is rejected
+
+The second option in the section above is no longer hypothetical. It was built,
+run end to end on all three captures, and reverted. Nothing from it remains in
+the tree. What follows is the measurement, so nobody builds it a second time.
+
+### The change
+
+One branch, one condition. In `push_final_segment_with_turn_evidence`, the
+local-first display-owner arm withheld the name when — and only when — the
+row's `local_range_evidence` was `Ambiguous`. `None`, `SweepContradiction` and
+every `Unique` case kept today's behaviour byte for byte. Membership, the turn
+ledger and both relabel writers were untouched: a withheld row still reserved
+its own turn key exactly as it does now.
+
+A unit test proved the defect first, at the commit path:
+
+```
+assertion `left == right` failed: a span two voices overlap must not print one
+of them as fact
+  left: Some("speaker-b")
+ right: None
+```
+
+`speaker-b` there is the neighbour, on a span the two clusters split evenly.
+That is the reported defect reproduced in a unit test in four lines of fixture,
+and the change made it pass.
+
+### It moves no gate at all
+
+Both revisions were replayed through `scripts/build-meeting-evidence-capture.sh`
+from the same already-paid captures — the free lane, no vendor key, no network —
+into separate output directories, and the desktop scorers were run against each.
+
+| measurement | before | after |
+| --- | --- | --- |
+| desktop suite | 18 failed / 1603 passed | 18 failed / 1603 passed |
+| the failing test names | — | **identical set** |
+| interjection row recall, first vendor | 2/2, 1 unnamed | 2/2, 1 unnamed |
+| interjection row recall, second vendor | 1/2, 1 unnamed | 1/2, 1 unnamed |
+| interjection row recall, third vendor | 0/1, 0 unnamed | 0/1, 0 unnamed |
+| named / mislabelled / unnamed rows, all three | 14/2/1, 34/1/5, 19/1/0 | 14/2/1, 34/1/5, 19/1/0 |
+
+Not one number moves. The reason is the frontend, not the engine:
+`resolveTurnIdentities` reads the two-sided evidence and gives a hole a name
+anyway — the same pre-pass whose own comment records that it took the screen
+from 4 / 1 / 2 rows with no speaker down to zero. Withholding the name in Rust
+is therefore undone one layer up, and the reader still sees the neighbour's
+name on the interjection. **The engine is not where this defect is decided.**
+
+### And it is expensive where nothing was watching
+
+The name is withheld in the stored row, which is what the export writes and what
+LUM-0154 — the P0 — is about. Measured as the share of transcript time carrying
+no speaker id:
+
+| vendor | before | after |
+| --- | --- | --- |
+| speechmatics | 3.6 % | 3.6 % |
+| soniox | 2.1 % | 5.4 % |
+| elevenlabs | 4.2 % | **38.1 %** |
+
+Deterministic: the third vendor's run was repeated and returned 9 unnamed finals
+of 32 both times.
+
+### Why the rarity argument was wrong
+
+The case for this change was that `Ambiguous` is rare — three finals in 395 on
+the evidence manifests. That number is real and it does not generalise, because
+**how often a final is ambiguous is a property of how long the vendor's finals
+are, not of how often two people talk over each other.** A vendor that commits
+in 9–15 second finals puts two clusters inside almost every final it sends, so
+the same rule that touches three rows on one vendor swallows a third of the
+transcript on another. Any future rule keyed on "more than one cluster overlaps
+this span" inherits that, and must be measured on the vendor with the longest
+finals before its rarity is believed.
+
+### It also costs a standing assertion
+
+`local_first_prefers_newest_equal_overlap_evidence` (LUM-0103) fails under the
+change. Its fixture is an older acoustic window and a newer one over the same
+speech, which is two candidates and therefore `Ambiguous`, so the row goes
+unnamed and the assertion that the *newer* observation reaches the persisted
+transcript can no longer hold. That assertion was not weakened or edited: it is
+recorded here as a cost of the rejected design. It is worth noting the rule
+cannot tell "two people overlapped this span" from "the engine revised its own
+opinion about one person", and treats both as a contest.
+
+### Verdict
+
+Rejected on its own terms. The asymmetric bar for this work was that unnamed
+rows must not grow beyond the interjections thereby separated; the interjections
+separated is **zero** and the growth is a third of one vendor's transcript. It
+is a regression against a P0 buying nothing for the P1.
+
+The tree is back at its baseline: Rust 1314 passing, desktop 18 failed / 1603
+passed, repository-privacy OK. The paid captures were restored from a byte-for-byte
+backup and verified with `cmp` after the substitution experiment.
+
+This closes the second option above by measurement. The owner question the
+previous section names is unchanged and still open — but it should now be asked
+about `resolveTurnIdentities`, which is the code that actually decides what a
+reader sees, and not about the commit path.
