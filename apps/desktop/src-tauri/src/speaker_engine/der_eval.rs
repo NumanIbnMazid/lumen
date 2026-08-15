@@ -2845,10 +2845,234 @@ struct LiveReplayFinal {
     language: String,
     #[serde(default)]
     speaker_label: Option<String>,
+    /// The capture's own immutable turn membership, when the source is a
+    /// persisted database rather than a captured finals file. See
+    /// [`ReplayTurnTokens`] for why it is read and what it is not.
+    #[serde(default)]
+    turn_key: Option<String>,
 }
 
 fn default_replay_language() -> String {
     "en".to_string()
+}
+
+/// Where a replay's per-final turn token came from, in the order the harness
+/// prefers them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplayTurnSource {
+    /// The capture carried the provider's own diarization label per final.
+    /// Only a captured finals file can supply this.
+    ProviderLabel,
+    /// No provider label survives on disk, so the capture's own immutable turn
+    /// membership stands in for it.
+    CaptureTurnKey,
+    /// Neither exists. Every final gets one constant label.
+    None,
+}
+
+impl ReplayTurnSource {
+    fn describe(self) -> &'static str {
+        match self {
+            Self::ProviderLabel => "provider diarization label from the capture",
+            Self::CaptureTurnKey => "capture turn membership (no provider label on disk)",
+            Self::None => "none — one constant label for the whole session",
+        }
+    }
+}
+
+/// Turns each captured final into the provider label the live buffer would
+/// have seen, and into the label-free change positions a vendor socket would
+/// have reported.
+///
+/// **Why this exists.** The replay used to mint a unique synthetic label per
+/// final (`provider-0`, `provider-1`, …). That is not a cheap approximation of
+/// a vendor's behaviour, it is the opposite of one: the turn ledger never sees
+/// the same token twice, so every final opens its own turn and the merge arms
+/// that production actually takes are never entered. A vendor repeats its
+/// label for as long as one person holds the floor; that repetition is the
+/// signal, and inventing a fresh token destroys it.
+///
+/// **What is on disk, honestly.** Nothing in the persisted schema stores the
+/// vendor's raw diarization label — not `transcript_segment`, not the
+/// transcript document blob. A capture replayed from the database therefore
+/// genuinely has no provider label to reuse. What it does have is `turn_key`:
+/// the immutable turn membership the *capturing* run's own ledger allocated,
+/// which by construction is constant across consecutive finals of one turn and
+/// changes when that run saw the turn change. Substituting it keeps the one
+/// property the ledger reads — repetition within a turn — instead of
+/// destroying it.
+///
+/// Two limits are worth stating plainly rather than burying. First, `turn_key`
+/// is the capturing run's output, so a turn *it* got wrong is replayed as
+/// though the vendor had said so; this reproduces turn shape, not ground
+/// truth. Second, attribution is never fed back: `speaker_id` and every other
+/// decided-owner field on the capture is deliberately not read here, so the
+/// engine under replay still re-decides who spoke from audio alone.
+///
+/// **Label form.** Tokens are mapped to their first-appearance index rendered
+/// as a decimal string, because a Soniox-scoped epoch accepts numeric labels of
+/// at most three digits and nothing else. This also means no captured
+/// identifier is carried into the buffer or into any printed line.
+struct ReplayTurnTokens {
+    /// Per-final label, positionally aligned with the finals list.
+    labels: Vec<String>,
+    /// `(final index, cut_ms)` for every final that opens a different turn
+    /// from its predecessor — the change positions a vendor socket reports.
+    changes: Vec<(usize, i64)>,
+    source: ReplayTurnSource,
+    distinct: usize,
+}
+
+impl ReplayTurnTokens {
+    /// Soniox-style labels are numeric and at most three digits, so a capture
+    /// with more than a thousand turns wraps. Wrapping repeats a label that a
+    /// far earlier turn used, which is exactly what a vendor recycling its
+    /// small label space does, and the ledger is epoch-scoped against it.
+    const LABEL_SPACE: usize = 1_000;
+
+    fn resolve(finals: &[LiveReplayFinal]) -> Self {
+        use std::collections::HashMap;
+
+        let source = if finals.iter().any(|f| f.speaker_label.is_some()) {
+            ReplayTurnSource::ProviderLabel
+        } else if finals.iter().any(|f| f.turn_key.is_some()) {
+            ReplayTurnSource::CaptureTurnKey
+        } else {
+            ReplayTurnSource::None
+        };
+        let mut assigned: HashMap<String, usize> = HashMap::new();
+        let mut labels = Vec::with_capacity(finals.len());
+        let mut changes = Vec::new();
+        let mut previous: Option<String> = None;
+        for (index, final_row) in finals.iter().enumerate() {
+            let token = match source {
+                ReplayTurnSource::ProviderLabel => final_row.speaker_label.clone(),
+                ReplayTurnSource::CaptureTurnKey => final_row.turn_key.clone(),
+                ReplayTurnSource::None => None,
+            };
+            // A final with no token of its own continues whatever turn is open,
+            // which is the stable reading: an absent label is not evidence that
+            // the floor changed hands.
+            let token = token.or_else(|| previous.clone()).unwrap_or_default();
+            let next_index = assigned.len();
+            let slot = *assigned
+                .entry(token.clone())
+                .or_insert(next_index % Self::LABEL_SPACE);
+            labels.push(slot.to_string());
+            if previous.as_deref().is_some_and(|last| last != token) {
+                changes.push((index, final_row.start_ms));
+            }
+            previous = Some(token);
+        }
+        let distinct = assigned.len();
+        Self {
+            labels,
+            changes,
+            source,
+            distinct,
+        }
+    }
+
+    fn is_change_at(&self, index: usize) -> bool {
+        self.changes
+            .binary_search_by_key(&index, |(at, _)| *at)
+            .is_ok()
+    }
+}
+
+/// Running state of the replay's stand-in vendor socket: the monotonic
+/// observation sequence a real adapter carries, and what the admission gate
+/// did with each offered change position.
+#[derive(Default)]
+struct ReplayVendorLane {
+    observation_sequence: u64,
+    offered: u64,
+    admitted: u64,
+}
+
+/// Push one captured final the way the live path does.
+///
+/// With the vendor lane on, the final is pushed under the same epoch that owns
+/// the boundary lane and carries a `TurnEvidence` — the shape
+/// `transcription/soniox.rs` uses — so the turn ledger scopes the provider
+/// token to that epoch instead of falling back to the legacy one-session
+/// scope. With the lane off, nothing about the old path changes, including its
+/// unique-per-final synthetic label.
+fn push_replay_final(
+    buffer: &crate::live_transcript_buffer::LiveTranscriptBuffer,
+    final_row: &LiveReplayFinal,
+    index: usize,
+    tokens: Option<&ReplayTurnTokens>,
+    epoch: Option<&crate::live_transcript_buffer::VendorEpoch>,
+) {
+    let label = match tokens {
+        Some(tokens) => tokens.labels[index].clone(),
+        None => final_row
+            .speaker_label
+            .clone()
+            .unwrap_or_else(|| format!("provider-{index}")),
+    };
+    let Some(epoch) = epoch else {
+        buffer.push_final_segment(
+            final_row.start_ms,
+            final_row.end_ms,
+            final_row.text.clone(),
+            Some(final_row.language.clone()),
+            None,
+            Some(&label),
+        );
+        return;
+    };
+    let turn_evidence = crate::live_transcript_buffer::TurnEvidence {
+        epoch: epoch.clone(),
+        provider_token: Some(label.clone()),
+        local_evidence: buffer.local_range_evidence(final_row.start_ms, final_row.end_ms),
+    };
+    buffer.push_final_segment_with_turn_evidence(
+        final_row.start_ms,
+        final_row.end_ms,
+        final_row.text.clone(),
+        Some(final_row.language.clone()),
+        None,
+        Some(&label),
+        Vec::new(),
+        Some(&turn_evidence),
+    );
+}
+
+/// Offer one label-free change position to the boundary admission gate, the
+/// way `soniox.rs::submit_boundary_observations` does: monotonic observation
+/// sequence, provider clock normalised onto the meeting clock, `Final`
+/// stability (the adapter's own direct final-label-change path). The gate's
+/// own rate, monotonicity and time-to-live rules stay in force, so a rejection
+/// here is production behaviour rather than a harness bug.
+fn submit_replay_boundary(
+    buffer: &crate::live_transcript_buffer::LiveTranscriptBuffer,
+    lane: &mut ReplayVendorLane,
+    tokens: Option<&ReplayTurnTokens>,
+    epoch: Option<&crate::live_transcript_buffer::VendorEpoch>,
+    index: usize,
+    cut_ms: i64,
+) {
+    use crate::live_transcript_buffer::BoundaryStability;
+
+    let (Some(tokens), Some(epoch)) = (tokens, epoch) else {
+        return;
+    };
+    if !tokens.is_change_at(index) {
+        return;
+    }
+    lane.observation_sequence = lane.observation_sequence.saturating_add(1);
+    lane.offered = lane.offered.saturating_add(1);
+    let normalized_cut_ms = buffer.normalize_provider_ms(epoch, cut_ms);
+    if buffer.observe_soniox_boundary(
+        epoch,
+        lane.observation_sequence,
+        normalized_cut_ms,
+        BoundaryStability::Final,
+    ) {
+        lane.admitted = lane.admitted.saturating_add(1);
+    }
 }
 
 /// Replays a captured live session through the production local-first worker.
@@ -2870,6 +3094,36 @@ fn default_replay_language() -> String {
 /// `LUMEN_LIVE_REPLAY_MATCH_THRESHOLD` make a single candidate tunable without
 /// changing the shipping defaults. This gives the live speaker fix a bounded,
 /// no-vendor-cost replay loop after one instrumented desktop run.
+///
+/// # Reaching the second relabel writer
+///
+/// By default this replay drives one of the two writers that can replace a
+/// visible speaker name. `LUMEN_LIVE_REPLAY_VENDOR_BOUNDARIES=1` adds the
+/// other: it opens a vendor epoch, activates the boundary lane and submits one
+/// label-free change position per observed turn change, the way
+/// `transcription/soniox.rs` does on a live socket, so the bounded boundary
+/// planner plans and commits during the replay. See [`ReplayTurnTokens`] for
+/// where the change positions come from and what that substitution costs.
+///
+/// **Pair it with `LUMEN_LIVE_REPLAY_REALTIME=1`.** The default fast mode
+/// drains every acoustic context back to back, so the buffer is mutating
+/// continuously and each plan is stale by the time it returns from the planner
+/// thread — measured on a 192 s capture as 17 commit attempts, 15 stale
+/// retries and zero commits. Under real-time pacing the same capture committed
+/// all 24. Fast mode is not wrong, it simply cannot hold a plan's snapshot
+/// still long enough to commit one, which is a property of the harness rather
+/// than of the writer.
+///
+/// `LUMEN_LIVE_REPLAY_ASSERT_SECOND_WRITER=1` turns that coverage into a gate:
+/// the run fails unless at least one boundary plan actually committed.
+///
+/// LUMEN_LIVE_REPLAY_VENDOR_BOUNDARIES=1 LUMEN_LIVE_REPLAY_REALTIME=1 \
+/// LUMEN_LIVE_REPLAY_ASSERT_SECOND_WRITER=1 \
+/// LUMEN_LIVE_REPLAY_WAV=... LUMEN_LIVE_REPLAY_DB=... \
+/// LUMEN_LIVE_REPLAY_MEETING_ID=... LUMEN_LIVE_REPLAY_TRUTH=5 \
+///   cargo test -p lumen --bin lumen \
+///   speaker_engine::der_eval::captured_live_local_first_replay \
+///   -- --ignored --nocapture --exact
 #[test]
 #[ignore = "captured live replay — needs external audio/finals and on-disk ONNX models"]
 fn captured_live_local_first_replay() {
@@ -2878,7 +3132,7 @@ fn captured_live_local_first_replay() {
     use crate::speaker_engine::turn_audio::TurnAudioTap;
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     let wav = PathBuf::from(
         std::env::var("LUMEN_LIVE_REPLAY_WAV").expect("LUMEN_LIVE_REPLAY_WAV is required"),
@@ -2912,7 +3166,7 @@ fn captured_live_local_first_replay() {
             );
             let mut statement = db
                 .prepare(
-                    "SELECT start_ms, end_ms, text, COALESCE(language, 'en') \
+                    "SELECT start_ms, end_ms, text, COALESCE(language, 'en'), turn_key \
                      FROM transcript_segment \
                      WHERE deleted_at IS NULL AND (?1 IS NULL OR meeting_id = ?1) \
                      ORDER BY start_ms, end_ms, id",
@@ -2925,7 +3179,11 @@ fn captured_live_local_first_replay() {
                         end_ms: row.get(1)?,
                         text: row.get(2)?,
                         language: row.get(3)?,
+                        // No persisted column anywhere holds the vendor's raw
+                        // diarization label; `turn_key` is the substitute and
+                        // [`ReplayTurnTokens`] documents what that costs.
                         speaker_label: None,
+                        turn_key: row.get(4)?,
                     })
                 })
                 .expect("iterate captured transcript finals")
@@ -3021,6 +3279,54 @@ fn captured_live_local_first_replay() {
     let sender = spawn_embedding_worker(Arc::downgrade(&buffer), Arc::clone(&tap));
     buffer.attach_embedding_pipeline(sender.clone());
 
+    // ---- vendor-socket lane (opt-in) -------------------------------------
+    //
+    // Without this the replay never opens a vendor epoch, so `boundary_rx`
+    // stays empty for the whole session and the bounded boundary planner —
+    // the second of the two writers that can replace a visible speaker name —
+    // is never entered. Every replay before this flag existed was measuring
+    // one writer twice.
+    //
+    // What follows is the shape `transcription/soniox.rs` uses on a live
+    // socket, with nothing invented: open an epoch on the same drain-fed audio
+    // clock, activate the boundary lane for it, submit one label-free change
+    // position per observed turn change, and let the same worker consume, plan
+    // and commit. Default off, so a run recorded before this flag existed
+    // replays exactly as it did.
+    let vendor_boundaries = matches!(
+        std::env::var("LUMEN_LIVE_REPLAY_VENDOR_BOUNDARIES")
+            .ok()
+            .as_deref(),
+        Some("1" | "true" | "TRUE")
+    );
+    let turn_tokens = vendor_boundaries.then(|| ReplayTurnTokens::resolve(&finals));
+    // `begin_vendor_epoch` anchors the epoch to the tap's stream clock, so it
+    // must be opened after the tap is attached and before any audio is pushed
+    // — exactly where the socket adapter opens it.
+    let vendor_epoch = vendor_boundaries.then(|| {
+        let epoch = buffer.begin_vendor_epoch("soniox");
+        assert!(
+            buffer.activate_soniox_boundary_epoch(&epoch),
+            "vendor boundary lane must activate for the replay epoch"
+        );
+        epoch
+    });
+    if let Some(tokens) = turn_tokens.as_ref() {
+        println!(
+            "vendor boundary lane: on — turn source: {} ({} distinct turns, {} change positions)",
+            tokens.source.describe(),
+            tokens.distinct,
+            tokens.changes.len(),
+        );
+        if tokens.source == ReplayTurnSource::None {
+            println!(
+                "  no turn signal survives on this capture, so no change position can be \
+                 derived; the substitute label is constant rather than unique per final"
+            );
+        }
+    }
+    let mut vendor_lane = ReplayVendorLane::default();
+
     // Drive the same audio-clock contexts that the native file-as-mic path
     // schedules, one cadence at a time. Pushing the entire WAV and waiting per
     // vendor final is not equivalent: it either fills the bounded worker queue
@@ -3048,17 +3354,25 @@ fn captured_live_local_first_replay() {
             .is_some_and(|final_row| final_row.end_ms <= context_end_ms)
         {
             let final_row = &finals[final_cursor];
-            let provider_label = final_row
-                .speaker_label
-                .clone()
-                .unwrap_or_else(|| format!("provider-{final_cursor}"));
-            buffer.push_final_segment(
+            push_replay_final(
+                &buffer,
+                final_row,
+                final_cursor,
+                turn_tokens.as_ref(),
+                vendor_epoch.as_ref(),
+            );
+            // A vendor reports the change at the moment it commits the final
+            // that opens the new turn, so the offer goes in here — with the
+            // audio clock standing exactly where the socket would have left
+            // it, which is what the admission gate's lead and time-to-live
+            // checks are measured against.
+            submit_replay_boundary(
+                &buffer,
+                &mut vendor_lane,
+                turn_tokens.as_ref(),
+                vendor_epoch.as_ref(),
+                final_cursor,
                 final_row.start_ms,
-                final_row.end_ms,
-                final_row.text.clone(),
-                Some(final_row.language.clone()),
-                None,
-                Some(&provider_label),
             );
             final_cursor += 1;
         }
@@ -3079,6 +3393,14 @@ fn captured_live_local_first_replay() {
             }
             next_context_end_ms = next_context_end_ms.saturating_add(cadence_ms);
         }
+        // Mirrors `embedding_worker::pump_local_context_clock_once`: every due
+        // cadence endpoint is offered first, then the same clock tick wakes the
+        // lower-priority boundary lane so a job whose right edge was still in
+        // the future when it was admitted is dispatched once the audio reaches
+        // it. Without this, every deferred boundary job expires unheard.
+        if vendor_boundaries {
+            let _ = buffer.pump_ready_soniox_boundaries(tap.stream_end_ms());
+        }
         if realtime_paced {
             let delay_ms = if native_frame_paced {
                 10
@@ -3090,17 +3412,20 @@ fn captured_live_local_first_replay() {
         audio_cursor = next_cursor;
     }
     while let Some(final_row) = finals.get(final_cursor) {
-        let provider_label = final_row
-            .speaker_label
-            .clone()
-            .unwrap_or_else(|| format!("provider-{final_cursor}"));
-        buffer.push_final_segment(
+        push_replay_final(
+            &buffer,
+            final_row,
+            final_cursor,
+            turn_tokens.as_ref(),
+            vendor_epoch.as_ref(),
+        );
+        submit_replay_boundary(
+            &buffer,
+            &mut vendor_lane,
+            turn_tokens.as_ref(),
+            vendor_epoch.as_ref(),
+            final_cursor,
             final_row.start_ms,
-            final_row.end_ms,
-            final_row.text.clone(),
-            Some(final_row.language.clone()),
-            None,
-            Some(&provider_label),
         );
         final_cursor += 1;
     }
@@ -3109,6 +3434,30 @@ fn captured_live_local_first_replay() {
         "captured audio-clock replay must drain every accepted context"
     );
     std::thread::sleep(Duration::from_millis(300));
+    // The boundary lane is asynchronous end to end — admit, dispatch, infer,
+    // plan on a second thread, commit back on the worker — and none of it is
+    // covered by the embedding drain, which only waits on the normal queue.
+    // Wait for the commit counter to go quiet before reading any of the
+    // numbers below, otherwise a run can under-report its own work.
+    if vendor_boundaries {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut last_attempts = u64::MAX;
+        while Instant::now() < deadline {
+            let _ = buffer.pump_ready_soniox_boundaries(tap.stream_end_ms());
+            let attempts = buffer.soniox_boundary_pipeline_snapshot().commits_attempted;
+            if attempts == last_attempts {
+                break;
+            }
+            last_attempts = attempts;
+            std::thread::sleep(Duration::from_millis(400));
+        }
+    }
+    // Retire the socket epoch the way a terminal stop does, and only after the
+    // lane is quiet: retirement bumps the generation, which makes any plan
+    // still in flight stale on arrival.
+    if let Some(epoch) = vendor_epoch.as_ref() {
+        buffer.retire_soniox_boundary_epoch(epoch);
+    }
     let provider_correlated = buffer.finalize_provider_correlated_fragments();
     let _ = buffer.finalize_adjacent_unattributed_fragments();
 
@@ -3156,6 +3505,74 @@ fn captured_live_local_first_replay() {
         diagnostics.extract_misses,
         cadence_ms,
     );
+    // The counters this replay exists to produce. A run reporting zero plans
+    // committed has not exercised the second relabel writer, whatever else it
+    // asserts — say so in the output rather than letting a green test imply
+    // coverage it does not have.
+    let (window_writer_relabels, boundary_writer_relabels) =
+        buffer.relabel_writer_counts_for_test();
+    if vendor_boundaries {
+        let pipeline = buffer.soniox_boundary_pipeline_snapshot();
+        println!(
+            "boundary lane: offered={} admitted={} jobs_queued={} jobs_consumed={} \
+             plans_completed={} commits_attempted={} plans_committed={} rows_swapped={}",
+            vendor_lane.offered,
+            vendor_lane.admitted,
+            pipeline.queue_accepted,
+            pipeline.jobs_consumed_current + pipeline.jobs_consumed_stale,
+            pipeline.plans_completed,
+            pipeline.commits_attempted,
+            pipeline.commits_succeeded,
+            pipeline.committed_row_swaps,
+        );
+        println!(
+            "  lane detail: jobs_stale={} plans_rejected={} plans_failed={} \
+             inference_empty={} inference_error={} commit_stale_retries={} commits_rejected={}",
+            pipeline.jobs_consumed_stale,
+            pipeline.plans_rejected,
+            pipeline.plans_failed,
+            pipeline.inference_empty,
+            pipeline.inference_error,
+            pipeline.commit_stale_retries,
+            pipeline.commits_rejected,
+        );
+    }
+    println!(
+        "relabel writers: rolling local window={window_writer_relabels} \
+         bounded boundary planner={boundary_writer_relabels} \
+         (both stamp {}, so only these counters can tell them apart)",
+        crate::live_transcript_buffer::LOCAL_FIRST_RELABEL,
+    );
+    // Coverage is a claim, so make it fail like one. A replay that commits no
+    // plan has not entered the second writer, and every assertion below it is
+    // then about the first writer alone — which is exactly the blind spot this
+    // lane was added to close.
+    if matches!(
+        std::env::var("LUMEN_LIVE_REPLAY_ASSERT_SECOND_WRITER")
+            .ok()
+            .as_deref(),
+        Some("1" | "true" | "TRUE")
+    ) {
+        assert!(
+            vendor_boundaries,
+            "LUMEN_LIVE_REPLAY_ASSERT_SECOND_WRITER needs \
+             LUMEN_LIVE_REPLAY_VENDOR_BOUNDARIES=1"
+        );
+        let pipeline = buffer.soniox_boundary_pipeline_snapshot();
+        assert!(
+            pipeline.commits_succeeded > 0,
+            "the bounded boundary planner never committed a plan, so this replay did not \
+             reach the second relabel writer (offered={} admitted={} jobs={} plans={} \
+             attempts={} stale_retries={} rejected={})",
+            vendor_lane.offered,
+            vendor_lane.admitted,
+            pipeline.queue_accepted,
+            pipeline.plans_completed,
+            pipeline.commits_attempted,
+            pipeline.commit_stale_retries,
+            pipeline.commits_rejected,
+        );
+    }
     // LUM-0193: the number the whole argument turns on — how close each turn was
     // to the centroid that claimed it. A live path that finds fewer speakers than
     // the offline pipeline is either merging things it should not (matches barely
