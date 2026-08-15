@@ -668,6 +668,31 @@ Open **Meetings**, select the saved meeting, then **Transcript**.
    trigger. Check that unchanged transcript rows retain visual identity rather
    than repainting the whole meeting.
 
+**A saved transcript is a historical record, and the surface now says so
+(LUM-0224).** Above the first line of any saved meeting that has rows, both the
+Transcript and Audio Playback panes carry one muted line: the recording is not
+listened to again, so which voice each line belongs to was decided during
+capture and later speaker improvements do not change it, while corrections and
+names you set yourself still apply.
+
+Treat that as a scoring rule, not decoration. Reopening a meeting recorded
+before a speaker fix can only ever show the pre-fix result, so it is not
+evidence about the fix — a fix must be scored against a meeting recorded after
+the binary that contains it. Three rounds of debugging were lost to this exact
+mistake before the statement existed.
+
+Check during a run:
+
+1. On a saved meeting with transcript rows, the statement is present above the
+   first line on both the **Transcript** tab and the **Audio Playback**
+   transcript pane.
+2. While recording, it is absent everywhere — the live transcript really is
+   live, and Pulse, the caption overlay, and Home captions never carry it.
+3. It is announced once when a screen reader reaches it and never re-announced
+   as new content arrives. It is not focusable and takes no focus.
+4. It stays legible at 400% zoom without squeezing the line count in the header
+   row beside it, in `daybreak` and at least one dark theme.
+
 For learning/matching:
 
 1. Use only synthetic voices you control or corpus uses explicitly permitted by

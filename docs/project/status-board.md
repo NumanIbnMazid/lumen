@@ -10,6 +10,7 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
+| [LUM-0224](./tickets/desktop-quality/LUM-0224-a-saved-meeting-never-benefits-from-a-later-speaker-fix.md) | A saved meeting never benefits from a later speaker fix (option B landed in branch: the saved transcript now says so; option A still the owner's call) | desktop-quality | P1 | #286 |
 | [LUM-0013](./tickets/dashboard-landing/LUM-0013-dashboard-performance-and-data-loading.md) | Dashboard performance and data loading | dashboard-landing | P1 | #53 |
 | [LUM-0019](./tickets/desktop-quality/LUM-0019-ui-ux-consistency-pass.md) | UI/UX consistency pass | desktop-quality | P1 | #59 |
 | [LUM-0028](./tickets/dashboard-landing/LUM-0028-api-call-observability-and-vendor-channels.md) | API call observability & vendor channel breakdown | dashboard-landing | P0 | #68 |

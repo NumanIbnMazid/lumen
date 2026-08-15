@@ -61,6 +61,7 @@ import {
   type TranscriptParagraphLinePropsResolver,
 } from './LiveTranscriptLiveBody.js';
 import { LiveTranscriptPartialLayer } from './LiveTranscriptPartialLayer.js';
+import { SavedTranscriptEngineNote } from './SavedTranscriptEngineNote.js';
 import { SessionRecoveryAction } from './SessionRecoveryAction.js';
 import type { TranscriptSentenceRowProps } from './TranscriptSentenceRow.js';
 import {
@@ -1294,6 +1295,19 @@ export function LiveTranscript({
           ) : null}
         </div>
       ) : null}
+
+      {/*
+        LUM-0224. `isFollowingLiveRecording` is the same flag that chooses the
+        streaming lane over the stored-rows lane below, so "saved" here is
+        decided by the switch that already decides which renderer runs — never
+        by a heuristic like "has an end time", which would put this on a live
+        recording where the transcript really is live.
+
+        Gated on rows existing so an empty or unrecoverable transcript is not
+        also handed a note about attribution when there is nothing attributed;
+        that state offers `SessionRecoveryAction` instead.
+      */}
+      {!isFollowingLiveRecording && sentenceCount > 0 ? <SavedTranscriptEngineNote /> : null}
 
       <div
         className={['relative flex-1 overflow-hidden', scrollTopPx > 8 ? 'transcript-scrolled' : '']
