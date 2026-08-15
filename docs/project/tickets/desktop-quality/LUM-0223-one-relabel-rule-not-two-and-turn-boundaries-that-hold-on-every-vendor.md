@@ -30,7 +30,8 @@ A 93-second meeting rendered as one speaker's block. Inside it, at 01:09:
 That line belongs to a second participant. The app showed it under the right name and then
 moved it under the meeting host's name while the owner was reading it.
 
-Measured on the reported capture, on a binary linked one minute before it that contained every fix in the tree at that moment:
+Measured on the reported capture, on a binary linked one minute before it that
+contained every fix in the tree at that moment:
 
 | speaker | rows owned |
 | --- | --- |
@@ -228,3 +229,128 @@ one is the new gate below, deliberately red.
    vendor spend but does not write the evidence manifest the tests attest, so
    running it appears to change nothing unless the manifests are moved aside
    first.
+
+## 2026-08-15 — CORRECTION: the interjection defect has never been tested against the fix
+
+This ticket, and several reports made from it, said the interjection defect
+"still reproduces on a binary containing every fix". That statement was true when
+it was made and is no longer true, and the distinction was missed for two days.
+
+### The ordering, from the recording database and the git log
+
+Stated as an order rather than a schedule, because the times a reader's meetings
+were recorded are not this repository's to publish:
+
+1. the capture the defect was reported from;
+2. two later captures, one of 1 169 rows carrying 7 `local_first_relabel` rows,
+   one of 438 rows carrying 1;
+3. **the two-writer relabel unification was committed**;
+4. one further capture, which produced **zero** transcript rows.
+
+**Every capture that demonstrates the defect predates the fix.** The only one made
+afterwards captured nothing, so it can show nothing. No transcript in that
+database had been produced by a build carrying the unified rule, though the
+development binary contains it.
+
+### Why this matters more than the individual claim
+
+This is the same error the ticket already documents, at a different scale.
+LUM-0224 records three rounds of debugging lost to re-reading a *saved meeting*
+recorded before a fix. This is the fourth: a *live* recording made before a fix,
+read afterwards as evidence about it.
+
+The correct status of the interjection defect is **unknown**, not "still
+reproduces". It has one measured reproduction, on a build that lacked the change
+now believed to address it.
+
+### What would settle it, and it is small
+
+One recording of ordinary conversation with an interruption in it, on the current
+build. Then two queries:
+
+- does any named speaker end the meeting owning zero rows?
+- how many rows carry `speaker_update_reason = 'local_first_relabel'`?
+
+The pre-fix comparison points already exist in the database: 7 relabels in
+1 169 rows, and 1 in 438. The unified rule adds guards to the writer that had
+none, so the expected direction is fewer relabels and no named speaker at zero
+rows. If those numbers do not move, the defect is confirmed still live and the
+segmentation finding in LUM-0192 becomes the whole story.
+
+### What does NOT change
+
+The LUM-0192 finding stands on its own evidence and is unaffected: the
+segmentation model emits no speaker change on the synthetic short-turn fixture,
+and that fixture measures silence rather than speaker separation. That is a fact
+about the model and the fixture, established by a frame-level dump with two
+controls, not by any recording.
+
+## 2026-08-15 — SETTLED: the unification removes the relabel, measured on real audio
+
+The correction above said the defect's status was unknown because no transcript
+had been produced by a build carrying the fix. That is now answered without
+needing a new recording, by removing the blindness that made the question hard.
+
+### The replay could never reach the writer that does the damage
+
+`observe_soniox_boundary` had exactly two callers repo-wide, both live socket
+code, and the offline replay referenced neither. So `boundary_rx` stayed empty,
+no plan was ever committed, and every replay ever run had exercised only the
+guarded copy of the relabel rule. That is why offline runs looked correct while
+the live app was wrong — a fact that invalidated two days of replay evidence.
+
+The replay now opens a vendor epoch and submits boundary jobs the way the adapter
+does, behind `LUMEN_LIVE_REPLAY_VENDOR_BOUNDARIES=1`, with counters reporting
+jobs submitted, plans committed, and relabels **per writer** — necessary because
+both writers stamp the same reason string, so a finished transcript cannot say
+which one moved a row.
+
+### The before/after, same audio, same harness, both revisions
+
+The capture used is the one the fix was written from: a single row carrying
+`local_first_relabel`, two speakers both recognised against the voice library,
+and one of them owning zero rows. Its row length matches the geometry quoted in
+the fix commit exactly.
+
+Binary provenance was checked by symbol rather than trust — `nm -C` counts
+`RowRelabelEvidence` 0 in the parent binary and 6 in the HEAD binary.
+
+| measure | parent | HEAD |
+| --- | --- | --- |
+| change positions offered / admitted | 13 / 12 | 13 / 12 |
+| boundary jobs queued / consumed | 12 / 12 | 12 / 12 |
+| plans completed / committed | 12 / 12 | 12 / 12 |
+| **rows swapped by the boundary commit** | **1** | **0** |
+| relabels by the rolling local window | 0 | 0 |
+| relabels by the bounded boundary planner | **1** | **0** |
+
+**The distinction that matters.** A relabel can be absent because the guard
+refused it or because nothing proposed it, and those look identical in a row
+count. Here the boundary lane is *identical* on both sides — same positions
+offered, same admitted, same jobs, same plans committed — and only the swap
+differs. The plan was proposed at HEAD and the rule declined it. That is the fix
+working, not the harness going quiet.
+
+### What this does not say
+
+- It does not reproduce a named speaker being emptied and then not emptied; it
+  shows the single relabel that emptied her being refused.
+- Fast replay mode still commits nothing: the buffer mutates continuously and
+  every plan is stale by the time the planner returns (17 attempts, 15 stale
+  retries, 0 commits). Real-time pacing is required, and a run reporting
+  "plans committed: 0" must not be read as the writer being unreachable.
+- No vendor label survives on disk, so the replay substitutes the capturing run's
+  own `turn_key` for the diarization token. That reproduces turn *shape*, not
+  ground truth. Attribution is never fed back — the engine re-decides who spoke
+  from audio alone.
+- Roughly a third of offered change positions are refused by the production
+  admission gate, so the replay exercises the writer at lower density than a live
+  vendor stream.
+- Headless native core only. Not the desktop interface.
+
+### Status
+
+The reported defect's mechanism is fixed and the fix is exercised on the audio it
+was reported from. Confirming it end to end still wants one ordinary recording on
+the current build, checked for two things: whether any named speaker ends owning
+zero rows, and how many rows carry `local_first_relabel`.
