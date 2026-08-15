@@ -654,3 +654,24 @@ This closes the second option above by measurement. The owner question the
 previous section names is unchanged and still open — but it should now be asked
 about `resolveTurnIdentities`, which is the code that actually decides what a
 reader sees, and not about the commit path.
+
+### And the last bucket, checked the same way
+
+The scope data left one untried bucket: the affected vendor's uncertain spans are
+`rejected` (a run sweeping across them) and `unavailable`, not `ambiguous`. So the
+obvious follow-up was to withhold the name on `rejected` too.
+
+It does not hold up, and reading the code says so before building anything.
+`local_range_evidence` only ever returns `SweepContradiction` when the span is
+shorter than the embedding floor — the `sweeps_across` test is gated on
+`too_brief_to_decide_itself`. And `local_speaker_at` delegates to
+`local_speaker_evidence`, which applies **the same gate on the same condition**
+and skips a sweeping run for exactly those spans.
+
+So on a swept span the two functions already agree: neither will let the sweeping
+cluster name the row. There is no inconsistency to close. A row in that bucket is
+named only when some *other*, non-sweeping observation overlaps it — which is a
+real observation, not a sweep.
+
+That closes the last bucket the scope data pointed at, at the cost of two
+commands rather than a build-and-measure cycle.
