@@ -47,14 +47,14 @@ Application log for the same run:
 
 ```
 acoustic-first cluster 'A1' created
-first cluster recognised against an enrolled profile   (cosine 0.898)
+first cluster recognised against an enrolled profile
 acoustic-first cluster 'A2' created
-second cluster recognised against an enrolled profile  (cosine 0.851)
+second cluster recognised against an enrolled profile
 ```
 
-Her cluster was created roughly 72 s into the capture — inside that row's
-own span. The engine hears her, embeds her, recognises her against an enrolled voice profile,
-names her, and then gives away the only row she ever owned.
+That cluster was created roughly 72 s into the capture — inside that row's
+own span. The engine hears the second speaker, embeds them, recognises them against an
+enrolled voice profile, names them, and then gives away the only row they ever owned.
 
 ### Why three rounds of fixes did not change it
 
@@ -121,7 +121,7 @@ therefore does not reach that vendor at all.
 ## Acceptance criteria
 
 1. On a fresh recording of the reported audio, the interrupting speaker owns the row at
-   her interjection, and no named speaker ends the meeting owning zero rows.
+   the interjection, and no named speaker ends the meeting owning zero rows.
 2. One person speaking continuously renders as one row on speechmatics, soniox and elevenlabs.
    A genuine speaker change opens a new row on all three.
 3. Both relabel writers reach the same decision on the same evidence, asserted by a test.
@@ -334,7 +334,7 @@ working, not the harness going quiet.
 ### What this does not say
 
 - It does not reproduce a named speaker being emptied and then not emptied; it
-  shows the single relabel that emptied her being refused.
+  shows the single relabel that emptied that speaker being refused.
 - Fast replay mode still commits nothing: the buffer mutates continuously and
   every plan is stale by the time the planner returns (17 attempts, 15 stale
   retries, 0 commits). Real-time pacing is required, and a run reporting
