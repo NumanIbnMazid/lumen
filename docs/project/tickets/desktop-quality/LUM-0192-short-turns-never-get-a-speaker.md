@@ -5,7 +5,7 @@
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-31
-**Updated:** 2026-08-09
+**Updated:** 2026-08-18
 **Issue:** #253
 **Landed:**
 **Related:** LUM-0091 (a new speaker's first seconds go to the previous speaker), LUM-0119
@@ -1041,7 +1041,7 @@ was self-defeating **in that order**, because each run was judged while the
 roster still held one voice for two speakers. A pass that runs at stop time,
 when every voice is already known, should not have that problem — in the real
 reported meeting the second speaker *was* on the roster by the end, recognised
-against an enrolled profile at cosine 0.851, and her interjection was absorbed
+against an enrolled profile, and that speaker's interjection was absorbed
 anyway because the merge decision was made early and never revisited.
 
 That hypothesis has now been measured, and it is wrong.
@@ -1338,3 +1338,158 @@ whether it says anything.
 That inconsistency is real and is not what the reader reported. It should be
 settled deliberately — one rule about what coverage means — rather than folded
 into this ticket.
+
+## 2026-08-18 — the coverage bar, both ways, measured: neither direction dominates
+
+The inconsistency recorded directly above was put to the instruments instead of
+argued about. In `apps/desktop/src-tauri/src/live_transcript_buffer.rs`,
+`local_range_evidence` applies a coverage bar (a single overlapping cluster must
+cover at least half the span, or the verdict is `unavailable`), while
+`local_speaker_at` → `local_speaker_evidence` takes greatest overlap with no bar
+at all, and that is what names the row. Two ways to make them agree:
+
+- **(A) naming adopts the bar** — `local_speaker_evidence` refuses a winner that
+  covers under half the row.
+- **(B) evidence drops the bar** — `local_range_evidence` returns `Unique` for the
+  greatest overlap regardless of coverage.
+
+Both were implemented behind one temporary environment switch so baseline, A and B
+could be scored in a single pass, and both were reverted afterwards. **No product
+code changed.** No bound, assertion or gate was weakened to move a number.
+
+### What each direction costs, in one line
+
+- **(A) buys four fewer mislabelled speechmatics rows, one fewer on elevenlabs, and
+  one interjection recovered — and pays with more unnamed rows on every vendor at
+  once (speechmatics 9 → 19, soniox 3 → 9, elevenlabs 3 → 9), a worse unknown-speaker
+  dwell everywhere, one whole elevenlabs speaker left with no named row at all, one
+  extra row-truth failure and three Rust test failures.**
+- **(B) buys nothing measurable anywhere — every row-truth figure, every dwell
+  figure, both DER benchmarks and both harness legs return identical to baseline, to
+  the digit — and costs one pinned Rust test.**
+
+A is the unknown-rows-for-wrong-names swap this repository has already made twice.
+B is strictly worse than baseline. Under the standing rule (a direction lands only
+if it is at least as good on every metric and strictly better on at least one),
+neither lands.
+
+### Read this before you measure anything in this file again
+
+`meetingRowTruth.test.ts` and `meetingCaptionQuality.test.ts` load the per-vendor
+evidence capture first. When `<vendor>-meeting-evidence.json` is present and its
+sha256 matches, the tests score the artifacts that manifest names — a frozen past
+capture — and never open the freshly replayed `<vendor>-meeting-rows.json`. **On the
+repository as it stands, baseline, A and B score exactly the same on both files: all
+18 failures and every printed metric identical.** That is not a tie between the arms;
+those two gates are blind to this Rust code on the pinned path.
+
+Every A/B number below therefore comes from the replay path: the three manifests were
+moved aside so the same tests fall back to the rows that
+`scripts/build-meeting-evidence-capture.sh` writes (the tests label this "LEGACY
+DIAGNOSTIC"), and the baseline was replayed from the same tree the same way. Two
+independent baseline replays produced byte-identical metrics on every line. The
+manifests and every replayed fixture were restored byte-for-byte afterwards, verified
+by checksum.
+
+Anyone scoring a future change to `local_range_evidence` or `local_speaker_evidence`
+against these two files has the same problem, and the pinned path will report a false
+tie.
+
+### Gate 1 — `meetingRowTruth.test.ts`, replay path
+
+File result: baseline 11 failed / 19 passed; (A) 12 / 18; (B) 11 / 19. No test that
+fails at baseline passes under either direction. The one extra failure under A is
+`soniox > prints one speaker header per continuous same-speaker turn`.
+
+| metric | vendor | baseline | (A) naming takes the bar | (B) evidence drops the bar |
+| --- | --- | --- | --- | --- |
+| named rows | speechmatics | 246 | 236 | 246 |
+| mislabelled rows | speechmatics | 21 | **17** | 21 |
+| unnamed rows | speechmatics | 9 | **19** | 9 |
+| interjection row recall | speechmatics | 0/2 | **1/2** (1 unnamed) | 0/2 |
+| 0.3–3.0 s band row recall | speechmatics | 0/4 | **1/4** (1 unnamed) | 0/4 |
+| named rows | soniox | 54 | 48 | 54 |
+| mislabelled rows | soniox | 1 | 1 | 1 |
+| unnamed rows | soniox | 3 | **9** | 3 |
+| interjection row recall | soniox | 1/2 | 1/2 | 1/2 |
+| named rows | elevenlabs | 28 | 23 | 28 |
+| mislabelled rows | elevenlabs | 2 | **1** | 2 |
+| unnamed rows | elevenlabs | 3 | **9** | 3 |
+| clusters that still hold a named row | elevenlabs | 3 of 3 | **2 of 3** | 3 of 3 |
+| interjection row recall | elevenlabs | 1/1 | 1/1 | 1/1 |
+
+Turn continuity is untouched by both directions: span counts (38 / 24 / 18), rows-per-span
+max and mean (30 / 6.71, 7 / 2.33, 5 / 1.72) and the full rows-per-span distributions are
+identical in all three arms on all three vendors.
+
+`impureRows` is **not measurable on the replay path** — the test aborts first because every
+replayed row holds at most one scoreable final, so no row can mix two people. It is produced
+only on the pinned path (5 / 0 / 3), where all three arms tie by construction. It is not
+estimated here.
+
+### Gate 2 — `meetingCaptionQuality.test.ts`, replay path (the LUM-0154 dwell)
+
+File result: 13 failed / 102 passed in all three arms.
+
+| unknown-speaker dwell | baseline | (A) | (B) |
+| --- | --- | --- | --- |
+| speechmatics runs | 205 | 214 | 205 |
+| speechmatics median | 2 400 ms | 2 640 ms | 2 400 ms |
+| speechmatics p90 | 63 120 ms | **76 560 ms** | 63 120 ms |
+| speechmatics unknown row frames | 13 471 | **17 591** | 13 471 |
+| soniox runs | 11 | 17 | 11 |
+| soniox median | 5 760 ms | **15 840 ms** | 5 760 ms |
+| soniox p90 | 21 840 ms | **81 120 ms** | 21 840 ms |
+| soniox worst | 27 840 ms | **87 120 ms** | 27 840 ms |
+| soniox unknown row frames | 432 | **1 988** | 432 |
+| elevenlabs runs | 13 | 17 | 13 |
+| elevenlabs median / p90 / worst | 48 480 / 83 760 / 83 760 ms | unchanged | unchanged |
+| elevenlabs unknown row frames | 2 075 | **2 738** | 2 075 |
+
+Rows carrying no speaker at all move the same way: speechmatics 191 → 201 runs, soniox
+5 → 11 runs with p90 28 080 ms → 81 120 ms, under (A); unchanged under (B).
+
+### Gates 3–6 — unchanged in every arm
+
+- `scripts/der-meeting-turn-benchmark.sh` with `LUMEN_EVAL_ASSERT_NO_OVERSPLIT=1`: exit 0 in
+  all three arms, same line — DER 14.87%, B³-F1 1.000, clusters 4 vs roster 4, spurious 0,
+  over-split gate PASS.
+- `scripts/der-shortturn-benchmark.sh` with the same flag: exit 0 in all three arms — DER
+  52.24%, B³-F1 0.714, clusters 1 vs roster 2, spurious 0, over-split gate PASS.
+- `scripts/speaker-harness.sh`, both legs: PASS in all three arms, bounds untouched —
+  librispeech-20spk best DER 14.37%, pipeline B³-F1 0.967; ami-es2004a slice DER 27.65%,
+  pipeline B³-F1 0.905.
+- `cargo test --bin lumen -- --test-threads=1`: baseline 1 314 passed / 0 failed / 40 ignored.
+  (A) 1 311 passed / 3 failed — `live_transcript_buffer::tests::`
+  `a_better_supported_challenger_still_takes_a_row_that_is_mostly_pause`,
+  `both_relabel_writers_reach_the_same_verdict_on_the_same_evidence`,
+  `the_relabel_bar_leaves_one_sentence_across_three_finals_on_one_turn`.
+  (B) 1 313 passed / 1 failed — `transcription::elevenlabs::tests::`
+  `a_partial_inside_a_half_covered_stretch_keeps_the_speakers_turn`.
+
+The first of A's three failures is named for the exact invariant A violates.
+
+### Desktop pre-existing failure count
+
+| path | baseline | (A) | (B) |
+| --- | --- | --- | --- |
+| pinned (repo as it stands) | 18 (9 + 9) | 18 | 18 |
+| replay (manifests moved aside) | 24 (11 + 13) | 25 (12 + 13) | 24 (11 + 13) |
+
+After the revert, both files were re-run on the restored fixtures and returned 9 + 9 = 18,
+back to baseline.
+
+### What this leaves behind
+
+1. **The inconsistency is real and stays open.** The counts hold: 11 speechmatics finals and
+   6 soniox finals carry a name while the boundary layer recorded `unavailable`; elevenlabs
+   none.
+2. **A's refusals land on real but thin text.** The rows A declines to name are mid-sentence
+   fragments that today inherit a neighbour's name, not confident wrong attributions of whole
+   turns. That is why A's mislabel win is small and its unknown-row loss is large.
+3. **Neither rule is the answer on its own.** Making the two readers agree by moving one of
+   them to the other's rule trades one visible failure for another. A rule that dominates would
+   have to distinguish "a sliver of observation, inherited from a neighbour" from "a sliver of
+   observation, standing alone", which neither direction attempts.
+4. **Do not re-measure this against the two desktop gates on the pinned path.** They cannot see
+   it, and they will report a tie.
