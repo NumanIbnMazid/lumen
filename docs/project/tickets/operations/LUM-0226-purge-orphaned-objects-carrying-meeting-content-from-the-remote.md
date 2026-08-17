@@ -3,7 +3,7 @@
 **Status:** Blocked
 **Issue:** #288
 **Track:** operations
-**Priority:** P1
+**Priority:** P3
 **Type:** chore
 **Owner:** Repository owner — this cannot be done by an agent
 **Created:** 2026-08-15
@@ -95,3 +95,61 @@ The repository privacy gate now reports **zero** findings, down from six that ha
 it was written. The gate is pattern-based and cannot see free text — every leak in this
 incident was free text — so the durable prevention is the review step that reads added prose
 with human judgement before a push, which is what caught this.
+
+## 2026-08-15 — CORRECTED SEVERITY: measured, not assumed
+
+This ticket was filed at P1 on the claim that the orphaned commits are "retrievable
+by anyone who knows the hash". **That claim was wrong**, and the earlier probe that
+appeared to confirm it was flawed. Downgraded to P3, hygiene.
+
+### What the flawed probe did
+
+It fetched the orphaned commit into an empty bare repository over SSH and over
+HTTPS and got a commit object back, which was read as "anonymously reachable".
+It was not anonymous: git silently used the credential helper on this machine,
+which holds an authenticated token. The probe proved only that *an authenticated
+owner* can fetch it.
+
+### The corrected test, and its result
+
+Re-run with every credential path disabled:
+
+    git init --bare anon.git && cd anon.git
+    GIT_TERMINAL_PROMPT=0 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+      git -c credential.helper= fetch https://github.com/<owner>/<repo>.git <sha>
+
+    fatal: could not read Username for 'https://github.com': terminal prompts disabled
+
+The fetch **fails**. The objects are not anonymously reachable.
+
+### Exposure, measured
+
+| property | value |
+| --- | --- |
+| repository visibility | private |
+| collaborators | 1 (the owner) |
+| forks | 0 |
+| network members | 0 |
+
+A fork can retain an upstream's unreachable objects and expose them; there are
+none. So the content is reachable only by the single account that already owns
+the meetings the content came from.
+
+### What this means
+
+The remediation that mattered — rewriting the branch so no reachable commit
+carries the content, and stopping it from being written again — is done and
+verified. What remains is that unreachable objects linger until GitHub's own
+garbage collection removes them, in a private repository with one collaborator.
+
+That is worth doing for tidiness and worth **not** treating as an incident. If the
+owner wants it cleaned immediately, the Support request text below still applies.
+Otherwise this can simply be closed: there is no exposure to anyone who does not
+already own the data.
+
+### The correction that matters more than the ticket
+
+The original claim was stated to the owner as fact across several messages before
+it was measured properly. A privacy claim asserted at P1 without disabling the
+credential helper is not evidence, and the same probe design would mis-measure any
+private repository. Recorded here so the mistake is not repeated.
