@@ -675,3 +675,37 @@ real observation, not a sweep.
 
 That closes the last bucket the scope data pointed at, at the cost of two
 commands rather than a build-and-measure cycle.
+
+## 2026-08-15 — CORRECTION: there is no naming decision to make
+
+Earlier entries in this ticket, and several handoffs, said the two interjection
+assertions encode competing tickets (LUM-0154 P0 against LUM-0221 P1) and that an
+owner must choose between them. **That is wrong.** Re-reading the assertions
+against a live run shows they are not in conflict at all.
+
+Both want the same outcome. `recall.missed` fires when an interjection is absorbed
+into a neighbour's row; `recall.unnamed` fires when it gets its own row but that
+row carries no speaker id. The target is one thing: **an interjection gets its own
+row AND that row says who spoke.** Current state:
+
+| vendor | outcome |
+| --- | --- |
+| speechmatics | own row, no name |
+| soniox | one absorbed, one own-row-no-name |
+| elevenlabs | absorbed |
+
+Nothing here asks anyone to trade fewer unknown rows against fewer wrong names.
+Both failures are the same unfinished capability seen from two sides.
+
+Why the rows are unnamed is already measured and is not a policy question: at that
+window every overlapping final carries no acoustic candidate at all —
+`unavailable` on all eight of them on one vendor. The row is unnamed because the
+engine has no opinion. Naming it anyway would be guessing, which is precisely the
+defect LUM-0221 records. So the assertion is right to demand a real opinion, and
+the engine cannot yet supply one.
+
+**Consequence:** the item recorded as awaiting an owner decision is withdrawn.
+There is nothing to decide. What remains is an engine limitation, already
+characterised across ten closed routes and summarised in LUM-0192: the
+segmentation model produces no second-speaker signal at these moments, and no
+layer above it can invent one.
