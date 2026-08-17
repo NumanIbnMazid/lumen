@@ -1240,3 +1240,56 @@ the scripts compute; they do not stand as measurements of the defect.
    speakers and overlap correctly, and its bounds were never touched.
 4. Nothing here says the product is correct. It says this fixture cannot tell us
    whether it is.
+
+## 2026-08-15 — the interjection windows, measured on the AMI captures
+
+An earlier entry concluded the segmenter emits no second-speaker signal, from a
+dump of the **synthetic** short-turn fixture. That fixture was then shown to be
+unfit — the model behaves as a voice-activity detector on concatenated read
+speech. So the conclusion was right about that fixture and had no standing over
+the AMI captures, where the model reads three speakers and overlap correctly.
+
+Measured directly on the three AMI-derived capture manifests, at the two windows
+whose assertions fail. `local_candidate_result` is the ledger's own
+`LocalRangeEvidence`, stringified.
+
+### Window A — the interjection that fails on all three vendors
+
+| vendor | finals overlapping | verdicts |
+| --- | --- | --- |
+| speechmatics | 8 | **every one `unavailable`**, no candidate |
+| soniox | 2 | the covering final `unavailable` |
+| elevenlabs | 2 | the covering final `unavailable` |
+
+`unavailable` is `LocalRangeEvidence::None`: either nothing overlaps or no cluster
+covers half the span, and in every case here the candidate token is absent
+entirely. **On real meeting audio, across all three vendors, the engine has no
+opinion at this moment.** No boundary rule and no naming rule can act on that, and
+naming it anyway is the defect LUM-0221 records. That is the same conclusion the
+synthetic dump reached, now supported by evidence that actually bears on it.
+
+### Window B — and a second cause that is not ours
+
+The other failing interjection has a different shape per vendor:
+
+- soniox delivers it as its own final, verdict `ambiguous` — two clusters named
+  inside one span, neither covering half;
+- elevenlabs delivers **one final spanning 35 979–41 219 ms**, more than five
+  seconds, swallowing the interjection and the speech after it, verdict
+  `supported` for the surrounding speaker.
+
+The elevenlabs case cannot be fixed at any layer this repository owns. The vendor
+returned one text unit with one time range; there is no seam inside it to split
+on, and inventing one would mean cutting somebody's transcribed words at a guess.
+That failure belongs to vendor segmentation, and it is worth recording separately
+from ours.
+
+### Status
+
+The interjection defect is closed to further attempts at the boundary and naming
+layers, now on the right evidence. What could still move it, in order of honesty:
+
+1. an acoustic pass that produces an opinion where there is currently none — a
+   different segmentation or embedding regime, scoped as its own project;
+2. for the vendor that returns multi-second finals, nothing at all until the
+   vendor's own segmentation improves or the adapter requests finer granularity.
