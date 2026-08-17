@@ -1293,3 +1293,48 @@ layers, now on the right evidence. What could still move it, in order of honesty
    different segmentation or embedding regime, scoped as its own project;
 2. for the vendor that returns multi-second finals, nothing at all until the
    vendor's own segmentation improves or the adapter requests finer granularity.
+
+### `unavailable` conflates two states, and the split decides whether a fix exists
+
+`LocalRangeEvidence::None` is returned both when **nothing** overlaps the span and
+when **one cluster overlaps but covers less than half of it**. `candidate_id()`
+returns `Some` only for `Unique`, so the manifest's candidate field cannot tell
+them apart. The `speaker_token` field can: `local_speaker_at` uses greatest
+overlap with **no coverage bar**, so a row that carries a name while its verdict is
+`unavailable` is one where an observation existed and the coverage rule discarded
+it.
+
+Split that way across the captures:
+
+| vendor | `unavailable` finals | an observation existed | nothing at all |
+| --- | --- | --- | --- |
+| speechmatics | 211 | 11 (5%) | 200 |
+| soniox | 11 | 6 (55%) | 5 |
+| elevenlabs | 16 | 0 | 16 |
+
+**At the window that fails on all three vendors**, the answer is unambiguous:
+8 / 1 / 1 `unavailable` finals respectively, and **1, 0 and 0 of them had any
+observation at all**. On the vendor with eight overlapping finals, seven have
+nothing and one has an observation the bar rejected. On the other two, nothing.
+
+So for the defect the reader reported, this is not a coverage-threshold problem
+that a better rule could rescue. There is no acoustic observation to rescue. The
+embedder produced nothing across that span, on every vendor, on real meeting
+audio. That is the measurement that closes the boundary and naming layers for
+good — and it is the one that should have been taken first.
+
+It also names, precisely, the only thing that could change it: an acoustic pass
+that produces an observation where the current one produces none. Not a rule, not
+a threshold, and not a layer above.
+
+### A separate, smaller finding worth its own work
+
+Away from that window, **11 speechmatics finals and 6 soniox finals carry a name
+while their verdict is `unavailable`** — an observation existed and the coverage
+bar rejected it for the boundary decision, while the display named the row from it
+anyway. Two functions reading the same timeline reach opposite conclusions about
+whether it says anything.
+
+That inconsistency is real and is not what the reader reported. It should be
+settled deliberately — one rule about what coverage means — rather than folded
+into this ticket.
