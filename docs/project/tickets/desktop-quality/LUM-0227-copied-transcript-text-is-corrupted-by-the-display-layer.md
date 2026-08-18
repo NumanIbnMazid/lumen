@@ -220,7 +220,29 @@ now holding the retreat, and everything downstream is already built and tested.
 - `token_shape_ignores_control_tokens_and_empties` — sentinels do not bias the count.
 - `cargo test --bin lumen -- --test-threads=1` — 1326 passed, 0 failed.
 
+### Routes to the answer that do not exist — checked, 2026-08-19
+
+Before asking for a live session, every place the convention could already be sitting was
+checked. All are closed, with numbers, so nobody spends a day re-checking them:
+
+- **`transcript_segment.text`** — 0 of 108,991 rows carry leading or trailing whitespace.
+- **`transcript_document.content`** — the gzipped documents are a *separate* store, read
+  independently: 279 of 279 documents parsed, 108,991 segments, **0** carrying leading or
+  trailing whitespace. The document's segments carry the same fields as the table and no
+  token-level data.
+- **No token or lexical-evidence table exists.** `TranscriptLexicalEvidenceJson` travels through
+  the buffer but no column in the schema stores it.
+- **The application log** (`logs/bootstrap.log`) contains no Soniox frames and no token text.
+- **`.qa-fixtures/compare-cache/*__soniox.json`** — 10 captures, all at turn level
+  (`speaker`, `startMs`, `endMs`), no text at all.
+- **`.qa-fixtures/live-sequence/*-rows.json`** — already rows, post-trim.
+- **The synthetic fixtures in `soniox.rs`** disagree with each other and are evidence about the
+  tests, not the vendor.
+
+So the answer genuinely is not anywhere in this repository or in the local data. That is why the
+probe above was added rather than another search.
+
 ### Still open
 
 The reader still sees "inc lined". What is left is one recorded session: run a meeting on Soniox,
-read the line above out of the log, and switch the adapter on.
+read the shape line out of the log, and switch the adapter on.
