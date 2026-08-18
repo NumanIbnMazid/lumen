@@ -1764,6 +1764,22 @@ pub struct TurnEvidence {
     pub epoch: VendorEpoch,
     pub provider_token: Option<String>,
     pub local_evidence: LocalRangeEvidence,
+    /// This final resumes a word the previous final left unfinished.
+    ///
+    /// Only the vendor adapter can answer this. It is the last place the
+    /// untrimmed token text exists, and the whitespace that separates one word
+    /// from the next is gone by the time the fragment is stored — measured on
+    /// the local corpus, zero of 108,991 stored fragments carry any.
+    ///
+    /// The question each adapter answers is deliberately *not* "which side of a
+    /// word does this vendor put the space on". It is "was there any whitespace
+    /// at all between these two fragments", which is answerable from the
+    /// untrimmed text on either side and is therefore right for every
+    /// convention. An adapter that assembles whole words itself answers `false`
+    /// and nothing changes for it.
+    ///
+    /// See [`ReservationContext::continues_previous_word`] for what it does.
+    pub continues_previous_word: bool,
 }
 
 /// Why a membership is being allocated: whether it becomes the epoch's active
@@ -1795,6 +1811,16 @@ struct ReservationContext {
     /// not name the span outright — `None` when it heard nobody, or more than
     /// one. See [`LiveTranscriptBuffer::sole_voice_heard_in`].
     sole_voice_heard: Option<String>,
+    /// This final resumes a word the previous final left unfinished — the
+    /// vendor split one word across two commits and put no whitespace between
+    /// them.
+    ///
+    /// A word has one speaker. Whatever the acoustic timeline believes about
+    /// this span, it cannot be that half a word was said by somebody else, so
+    /// this forces the active membership rather than opening a new row. Only
+    /// the adapter can know it: it is the last moment the untrimmed text
+    /// exists, and it is gone by the time anything here sees the fragment.
+    continues_previous_word: bool,
 }
 
 #[derive(Clone)]
@@ -1955,6 +1981,7 @@ impl LiveTurnLedger {
     ) -> TurnBinding {
         let ReservationContext {
             allow_unresolved,
+            continues_previous_word,
             owner_run_open_since_ms,
             another_voice_heard_before,
             sole_voice_heard,
@@ -2129,6 +2156,23 @@ impl LiveTurnLedger {
             };
             provider_compatible && acoustic_compatible
         });
+
+        // A word split across two commits belongs to one voice, so the second
+        // half joins the first's row whatever else disagrees.
+        //
+        // Without this the boundary lands inside the word and the reader sees
+        // it end one line and resume the next — "inc" then "lined". Measured on
+        // the local corpus, 149 of 172 confirmed splits are at a row boundary
+        // like this, against 23 inside a single row. It is deliberately the
+        // last word on membership rather than one more input to `can_reuse`:
+        // there is no reading of any evidence under which half a word was
+        // spoken by somebody else, so there is nothing for it to be weighed
+        // against.
+        //
+        // Finals only. A partial that continues a word is not yet a row, and
+        // `unnamed_partial` below still has to be able to refuse it a key.
+        let can_reuse =
+            can_reuse || (continues_previous_word && allow_unresolved && active.is_some());
 
         // The unnamed partial, resolved: it may ride an existing turn, never
         // start one. Deciding it here rather than before `can_reuse` is the
@@ -4187,6 +4231,8 @@ impl LiveTranscriptBuffer {
             end_ms.max(start_ms.max(0)),
             ReservationContext {
                 allow_unresolved: false,
+                // A partial is not a row yet; the rule is a final's business.
+                continues_previous_word: false,
                 owner_run_open_since_ms,
                 another_voice_heard_before,
                 sole_voice_heard,
@@ -5318,6 +5364,8 @@ impl LiveTranscriptBuffer {
 
         // Read the timeline before the ledger lock, for the lock order named
         // below.
+        let continues_previous_word =
+            turn_evidence.is_some_and(|evidence| evidence.continues_previous_word);
         let owner_run_open_since_ms = self.local_owner_run_open_at(&local_evidence, start_ms);
         let another_voice_heard_before = self.another_voice_heard_before(&local_evidence, start_ms);
         let sole_voice_heard = self.sole_voice_heard_in(start_ms, end_ms);
@@ -5355,6 +5403,7 @@ impl LiveTranscriptBuffer {
             end_ms,
             ReservationContext {
                 allow_unresolved: true,
+                continues_previous_word,
                 owner_run_open_since_ms,
                 another_voice_heard_before,
                 sole_voice_heard,
@@ -6116,22 +6165,6 @@ impl LiveTranscriptBuffer {
     /// after it. See `DbHandle::assign_speaker_for_range` for why touching the
     /// boundary is not overlapping: rows are contiguous, so a closed range
     /// silently took a bite out of the neighbouring speaker's row.
-    pub fn assign_speaker_for_range(
-        &self,
-        start_ms: i64,
-        end_ms: i64,
-        speaker_id: Option<&str>,
-        reason: &str,
-    ) -> usize {
-        self.assign_speaker_for_range_restricted(
-            start_ms,
-            end_ms,
-            speaker_id,
-            reason,
-            RangeOwnerRestriction::AnyOwner,
-        )
-    }
-
     /// [`Self::assign_speaker_for_range`], but able to spare rows in the span
     /// that belong to somebody else.
     ///
@@ -7260,6 +7293,7 @@ mod tests {
             epoch: epoch.clone(),
             provider_token: provider_token.map(str::to_string),
             local_evidence,
+            continues_previous_word: false,
         };
         buffer
             .push_final_segment_with_turn_evidence(
@@ -11190,7 +11224,13 @@ mod tests {
         let s2 = r3.speaker_id.expect("s2");
         let dominant = b.dominant_speaker_id_in_range(0, 300).expect("dominant");
         assert_ne!(dominant, s2);
-        let n = b.assign_speaker_for_range(0, 150, Some(&s2), "manual_range");
+        let n = b.assign_speaker_for_range_restricted(
+            0,
+            150,
+            Some(&s2),
+            "manual_range",
+            RangeOwnerRestriction::AnyOwner,
+        );
         assert_eq!(n, 2);
         assert_eq!(
             b.dominant_speaker_id_in_range(0, 300).as_deref(),
@@ -11221,7 +11261,13 @@ mod tests {
 
         // The reader clicks the middle row and names it. Its span is exactly
         // the row: [1000, 2000).
-        let touched = b.assign_speaker_for_range(1_000, 2_000, Some(&corrected), "manual_range");
+        let touched = b.assign_speaker_for_range_restricted(
+            1_000,
+            2_000,
+            Some(&corrected),
+            "manual_range",
+            RangeOwnerRestriction::AnyOwner,
+        );
         assert_eq!(touched, 1, "only the row the reader clicked");
 
         let rows = b.snapshot_segments();

@@ -8895,24 +8895,6 @@ impl DbHandle {
     /// else. Words then jumped between lines on the next regroup, which is the
     /// exact failure LUM-0191/0202/0205 were about, arriving through the one
     /// door that is supposed to be a correction.
-    pub fn assign_speaker_for_range(
-        &self,
-        meeting_id: &str,
-        start_ms: i64,
-        end_ms: i64,
-        speaker_id: Option<&str>,
-        reason: &str,
-    ) -> Result<(), DbError> {
-        self.assign_speaker_for_range_restricted(
-            meeting_id,
-            start_ms,
-            end_ms,
-            speaker_id,
-            reason,
-            RangeOwnerRestriction::AnyOwner,
-        )
-    }
-
     /// [`Self::assign_speaker_for_range`], but able to spare rows in the span
     /// that belong to somebody else.
     ///
@@ -11377,8 +11359,15 @@ mod overlapping_schema_migration_tests {
             Some(clicked.id.clone()),
         );
 
-        db.assign_speaker_for_range(mid, 1_000, 2_000, Some(&chosen.id), "manual_range")
-            .unwrap();
+        db.assign_speaker_for_range_restricted(
+            mid,
+            1_000,
+            2_000,
+            Some(&chosen.id),
+            "manual_range",
+            crate::db::RangeOwnerRestriction::AnyOwner,
+        )
+        .unwrap();
 
         let owner = |segment_id: &str| -> Option<String> {
             db.conn

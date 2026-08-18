@@ -3027,6 +3027,7 @@ fn push_replay_final(
         epoch: epoch.clone(),
         provider_token: Some(label.clone()),
         local_evidence: buffer.local_range_evidence(final_row.start_ms, final_row.end_ms),
+        continues_previous_word: false,
     };
     buffer.push_final_segment_with_turn_evidence(
         final_row.start_ms,

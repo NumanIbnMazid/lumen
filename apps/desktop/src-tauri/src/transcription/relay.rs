@@ -1094,6 +1094,11 @@ fn commit_final<R: tauri::Runtime>(
         epoch: epoch.clone(),
         provider_token: speaker.map(str::to_string),
         local_evidence: local_evidence.clone(),
+        // The relay forwards whole assembled finals rather than sub-word
+        // tokens, so a word does not straddle two of them. If a relayed vendor
+        // is ever added that does stream sub-word tokens, this is the line that
+        // has to start telling the truth.
+        continues_previous_word: false,
     });
     let (row, is_new) = buf.push_final_segment_with_turn_evidence(
         start_ms,

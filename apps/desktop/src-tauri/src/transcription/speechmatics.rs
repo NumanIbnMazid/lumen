@@ -2121,6 +2121,15 @@ fn emit_segment_values<R: tauri::Runtime>(
             epoch: epoch.clone(),
             provider_token: speaker_label.clone(),
             local_evidence: local_evidence.clone(),
+            // Speechmatics is asked the same question and answers no, for a
+            // reason in this file rather than a guess: `append_speechmatics_token`
+            // assembles the segment itself, trimming each token and pushing a
+            // space before every non-punctuation one. A word therefore never
+            // leaves one of these finals half-written — if the vendor ever
+            // splits one, this adapter glues it with a space at ingest, which is
+            // a defect on the other side of the same problem and is tracked in
+            // LUM-0227 rather than papered over here.
+            continues_previous_word: false,
         });
         // The engine resolves the diarization tag — native `S{n}` or the
         // enrollment wire label (`lumen-{pid}`) Speechmatics substitutes on

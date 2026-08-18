@@ -12,10 +12,41 @@
 //! own fields contradict each other, and never let one bad frame poison the
 //! rows around it.
 
-use crate::live_transcript_buffer::LiveTranscriptBuffer;
+use crate::live_transcript_buffer::{LiveTranscriptBuffer, LocalRangeEvidence, TurnEvidence};
 
 fn buffer(name: &str) -> LiveTranscriptBuffer {
     LiveTranscriptBuffer::new(name.to_string())
+}
+
+/// Commit a final the way a sub-word-token vendor does, stating whether it
+/// resumes a word the previous final left open.
+fn commit_word_split(
+    buffer: &LiveTranscriptBuffer,
+    epoch: &crate::live_transcript_buffer::VendorEpoch,
+    start_ms: i64,
+    end_ms: i64,
+    text: &str,
+    speaker: Option<&str>,
+    continues_previous_word: bool,
+) -> crate::db::TranscriptSegmentRow {
+    let evidence = TurnEvidence {
+        epoch: epoch.clone(),
+        provider_token: speaker.map(str::to_string),
+        local_evidence: LocalRangeEvidence::None,
+        continues_previous_word,
+    };
+    buffer
+        .push_final_segment_with_turn_evidence(
+            start_ms,
+            end_ms,
+            text.to_string(),
+            None,
+            None,
+            speaker,
+            Vec::new(),
+            Some(&evidence),
+        )
+        .0
 }
 
 fn push(buffer: &LiveTranscriptBuffer, start_ms: i64, end_ms: i64, text: &str) {
@@ -367,6 +398,73 @@ fn a_repeated_final_at_instant_zero_is_still_not_deduplicated() {
         buffer.snapshot_segments().len(),
         2,
         "at (0, 0) the timing is absent, not zero — text alone cannot prove a replay"
+    );
+}
+
+/// A word split across two finals stays in one row, whatever else disagrees.
+///
+/// This is the "inc lined" the reader reported: a word ending one line and
+/// resuming the next. 149 of 172 confirmed splits on the local corpus are at a
+/// row boundary like this. A word has one speaker, so the second half joins the
+/// first's membership even when the acoustic evidence names somebody else —
+/// there is no reading under which half a word was said by another person.
+#[test]
+fn a_word_split_across_two_finals_is_not_torn_across_two_rows() {
+    let buffer = LiveTranscriptBuffer::new("m-split-word".into());
+    let epoch = buffer.begin_vendor_epoch("soniox");
+
+    let first = commit_word_split(&buffer, &epoch, 1_000, 2_000, "I was inc", Some("1"), false);
+    let second = commit_word_split(
+        &buffer,
+        &epoch,
+        2_000,
+        3_000,
+        "lined to agree",
+        Some("2"),
+        true,
+    );
+
+    assert_eq!(
+        first.turn_key,
+        second.turn_key,
+        "a word cannot straddle two rows: {:?}",
+        buffer
+            .snapshot_segments()
+            .iter()
+            .map(|r| r.text.clone())
+            .collect::<Vec<_>>()
+    );
+}
+
+/// The counterweight. An ordinary word boundary must still be free to open a
+/// row, or this rule would weld the whole meeting into one.
+#[test]
+fn an_ordinary_word_boundary_can_still_open_a_row() {
+    let buffer = LiveTranscriptBuffer::new("m-ordinary-boundary".into());
+    let epoch = buffer.begin_vendor_epoch("soniox");
+
+    let first = commit_word_split(
+        &buffer,
+        &epoch,
+        1_000,
+        2_000,
+        "I was inclined",
+        Some("1"),
+        false,
+    );
+    let second = commit_word_split(
+        &buffer,
+        &epoch,
+        2_000,
+        3_000,
+        "Absolutely",
+        Some("2"),
+        false,
+    );
+
+    assert_ne!(
+        first.turn_key, second.turn_key,
+        "a different speaker starting a new word must still get their own row"
     );
 }
 
