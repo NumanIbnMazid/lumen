@@ -6,6 +6,22 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 
 **Rule:** Update the ticket, GitHub issue, Project fields, and this board together whenever status changes.
 
+## Why 157 tickets are open — measured 2026-08-19
+
+`main` last moved on **2026-07-25**. The integration branch is **171 commits ahead** of it, and
+one PR (#242) carries them. Hosted GitHub Actions cannot start a job on this repository — a
+billing block — so that PR cannot merge (LUM-0181, issue #237).
+
+Of the 157 open tickets (131 In Progress, 15 In Review, 11 Blocked), 28 were demoted from In
+Review on 2026-08-19 for exactly one reason: no `**Landed:**` field naming a commit reachable
+from `main`, which `scripts/check-ticket-status.mjs` requires. Their work is real and sits in
+those 171 commits.
+
+The board is therefore accurate, not untidy, and closing tickets to shorten it would make it
+lie — a ticket cannot truthfully claim In Review while nothing a reviewer could read has reached
+the integration branch. One owner action (restore Actions billing, merge #242) turns most of
+this queue true at once.
+
 ## In Progress
 
 | Ticket | Title | Track | Priority | Issue |

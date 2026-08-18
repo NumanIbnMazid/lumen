@@ -1,6 +1,6 @@
 # LUM-0181 — Harden repository rules, skill routing, and project-board synchronization
 
-**Status:** Blocked — hosted GitHub Actions cannot start any job on this repository. The account annotation reads: a recent payment failed or the Actions spending limit needs to be increased. Re-confirmed 2026-08-19 against the most recent PR Checks and Speaker harness runs, in which all ten jobs completed as failures with zero steps executed. Owner action: restore Actions billing capacity under Settings then Billing and plans. Once runners allocate, re-run the required checks on the branch head and merge PR #161.
+**Status:** Blocked — hosted GitHub Actions cannot start any job on this repository. The account annotation reads: a recent payment failed or the Actions spending limit needs to be increased. Re-confirmed 2026-08-19 against the most recent PR Checks and Speaker harness runs, in which all ten jobs completed as failures with zero steps executed. Owner action: restore Actions billing capacity under Settings then Billing and plans. Once runners allocate, re-run the required checks on the branch head and merge PR #242. (This field named PR #161 until 2026-08-19; that PR is closed and belonged to a different branch, so anyone following it was sent to the wrong place.)
 **Track:** operations
 **Priority:** P1
 **Owner:** Unassigned
@@ -194,3 +194,22 @@ required hosted checks.
   below. Both are now stated in the status itself, so the board no longer needs a reader to go
   looking. The block is real and current, not stale: the most recent hosted runs still report every
   job as started-with-zero-steps under the billing annotation.
+
+## Why the board looks the way it does — 2026-08-19
+
+The owner asked why so many tickets sit at In Progress, Blocked and In Review. Measured rather
+than guessed, and the answer is this ticket:
+
+- `main` last moved on **2026-07-25** — 24 days.
+- The integration branch is **171 commits ahead** of it.
+- **157 tickets** are open (131 In Progress, 15 In Review, 11 Blocked).
+- 28 of those were demoted from In Review during the 2026-08-19 audit, for one reason: no
+  `**Landed:**` field naming a commit reachable from `main`, which `check-ticket-status.mjs`
+  requires. Their work is real and sits in those 171 commits.
+
+So the board is not disorganised, and tidying it would be dishonest: a ticket cannot truthfully
+claim In Review while nothing a reviewer could read has reached the integration branch. It is
+one queue behind one owner action. Restore Actions billing, let PR #242 merge, and those
+statuses become true — at which point they can move together rather than one at a time.
+
+Nothing here should be closed to make the count smaller.
