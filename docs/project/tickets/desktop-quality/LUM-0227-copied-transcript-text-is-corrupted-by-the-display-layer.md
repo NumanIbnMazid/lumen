@@ -62,21 +62,40 @@ At the confirmed splits the gap between fragments is *larger* than at ordinary b
 (median 120 ms against 0 ms; 78% of ordinary boundaries have no gap at all). A pause heuristic
 would be backwards.
 
-### What is NOT yet established
+### The wire format does not actually need to be known
 
-Which side of a word the separating space sits on, per vendor.
+An earlier revision of this ticket recorded the repair as blocked on a question: which side of a
+word does the vendor put the separating space on? That was stated as known, then corrected to
+"inference, not measurement" — nothing here proves it, the stored corpus is post-trim, the
+committed captures are at row level, and the synthetic token fixtures in `soniox.rs` contradict
+each other (most carry a trailing space, one a leading space).
 
-This matters, because the repair depends on it. The claim that Soniox puts the space on the
-first token of a new word is **inference, not measurement** — nothing in this repository proves
-it. The stored corpus is post-trim. The committed captures are already at row level. The
-synthetic token fixtures in `soniox.rs` are inconsistent with each other: most carry a trailing
-space (`"opening "`, `"brief "`), one carries a leading space (`" Alice"`), and being synthetic
-they are evidence about the tests, not about the vendor.
+The question does not need answering. The repair needs only:
 
-**Before implementing anything at ingest, capture a raw token stream from a live session per
-vendor and record where the whitespace falls.** Building the repair on the wrong side of that
-answer would glue words together instead of splitting them, which is a worse defect than the one
-being fixed.
+> **was there any whitespace at all between these two fragments?**
+
+which is answerable from the untrimmed text on *either* side — `seg.text` still has its
+whitespace at the moment `flush_segment` runs, and whether the previous fragment ended in
+whitespace is knowable by remembering one flag across flushes. If neither side carried
+whitespace, the second fragment continues the first one's word. That holds whether the vendor
+puts the space before the new word or after the old one, so it is correct for every convention
+and needs no per-vendor capture to establish.
+
+This is what unblocks the ticket. It was recorded as blocked; it is not.
+
+### Where the repair goes
+
+149 of the 172 splits are at a **row boundary**, so the primary fix is not a join at all: a row
+boundary must not be minted in the middle of a word. When a fragment continues the previous
+word, the ledger keeps the current turn open instead of opening a new one, and the word stays
+whole with no display or export change and no schema change.
+
+The remaining 23 are inside one row, where the fix is the join: use the same signal instead of
+an unconditional space, in both grouping paths and in `joined_text`.
+
+Speechmatics needs the mirror-image fix. `append_speechmatics_token` trims each token and pushes
+a space before every non-punctuation one, so it manufactures the break at ingest rather than
+inheriting it.
 
 ## Scope
 
@@ -113,8 +132,8 @@ paragraph rhythm that was added separately at the reader's request. The two requ
 while the boundaries themselves are wrong. The honest fix is to stop splitting mid-sentence, not
 to hide it. The measurement is recorded in the stylesheet beside the rule.
 
-**Not landed:** the ingest fix. It is the larger half and it is blocked on the wire-format
-question above, not on effort. It needs, per vendor: a recorded raw token stream showing where
-the separating whitespace falls; a way to carry that signal past ingest; a row boundary that
-refuses to open mid-word (which is 149 of the 172 cases); and a join that uses the signal in both
-the display paths and `export.rs`.
+**Not landed:** the ingest fix. It is the larger half. It is no longer blocked on the wire
+format — see above — but it is a real change across every vendor adapter, the buffer signature
+and the turn ledger, and it deserves its own pass rather than being tacked onto the clipboard
+fix. The shape is settled: carry "was there whitespace between these two fragments" out of
+ingest, refuse a row boundary when the answer is no, and join on the same signal.
