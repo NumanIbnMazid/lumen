@@ -26,36 +26,57 @@ one run-together word.
 
 ## Why the first one happens
 
-The vendor streams sub-word tokens, and the space that separates two words belongs to the
-*first token of the next word*. So a word split across two tokens arrives as a fragment with no
-leading space, and a new word arrives as a fragment that has one. The app appends those tokens
-verbatim, which is right, and then **trims the assembled fragment before storing it**. That trim
-deletes the only signal distinguishing "this continues the previous word" from "this starts a
-new one".
+The app appends vendor tokens verbatim, which is right, and then **trims the assembled fragment
+before storing it**. Whatever whitespace the vendor used to separate one word from the next is
+gone at that point.
 
 Measured on the local corpus: **zero of 108,991 stored fragments carry leading or trailing
-whitespace.** The signal is gone at rest, for every meeting already recorded.
+whitespace.** Whatever the signal was, it does not survive to storage, for every meeting already
+recorded.
 
-The display then re-joins adjacent fragments with an unconditional space, so a continuation
-becomes a visible break. Three places apply that rule: both grouping paths in `transcript.ts`
-and `joined_text` in `export.rs`, so exported files carry it too.
+The display then re-joins adjacent fragments with an unconditional space, so a fragment that
+continued a word becomes a visible break. Three places apply that rule: both grouping paths in
+`transcript.ts` and `joined_text` in `export.rs`, so exported files carry it too.
 
 One of those join sites read `const sep = /[.,!?:;]$/.test(c.text) ? ' ' : ' ';` — a test whose
 two branches return the same value. It looks like it answers exactly this question and answers
 nothing.
 
-### Scale, and why the cheap fix does not exist
+Speechmatics reaches the same place from the other direction: `append_speechmatics_token` trims
+each token and pushes a space before every non-punctuation one, so a word arriving in two pieces
+is glued with a space at ingest rather than at display.
 
-A conservative count — both halves are non-words, the join is a word — finds **144 splits across
-51 meetings**. That rule cannot see acronyms, contractions or numbers, so it undercounts.
-Loosened to "a fragment ending in a lowercase non-word", **1,852 boundaries across 178 meetings**.
+### Scale, measured
 
-Timing cannot substitute for the lost signal. At the 144 confirmed mid-word splits the gap
-between fragments is larger than at ordinary boundaries (median 120 ms against 0 ms; 78% of
-ordinary boundaries have no gap at all). A pause heuristic would be backwards.
+Counted by dictionary — neither half is a word on its own, the concatenation is — there are
+**172 confirmed splits**: **149 across a row boundary** and **23 inside one row**. So this is
+mostly not a joining bug at all. The row boundary itself is landing in the middle of a word, and
+the reader sees a word end one line and resume the next.
 
-**So the repair belongs at ingest, where the signal still exists — not at display, which cannot
-invent it.**
+That count is a floor. The rule cannot see acronyms, contractions, proper nouns or numbers, and
+it only inspects adjacent pairs.
+
+### Why timing cannot stand in for the lost signal
+
+At the confirmed splits the gap between fragments is *larger* than at ordinary boundaries
+(median 120 ms against 0 ms; 78% of ordinary boundaries have no gap at all). A pause heuristic
+would be backwards.
+
+### What is NOT yet established
+
+Which side of a word the separating space sits on, per vendor.
+
+This matters, because the repair depends on it. The claim that Soniox puts the space on the
+first token of a new word is **inference, not measurement** — nothing in this repository proves
+it. The stored corpus is post-trim. The committed captures are already at row level. The
+synthetic token fixtures in `soniox.rs` are inconsistent with each other: most carry a trailing
+space (`"opening "`, `"brief "`), one carries a leading space (`" Alice"`), and being synthetic
+they are evidence about the tests, not about the vendor.
+
+**Before implementing anything at ingest, capture a raw token stream from a live session per
+vendor and record where the whitespace falls.** Building the repair on the wrong side of that
+answer would glue words together instead of splitting them, which is a worse defect than the one
+being fixed.
 
 ## Scope
 
@@ -92,5 +113,8 @@ paragraph rhythm that was added separately at the reader's request. The two requ
 while the boundaries themselves are wrong. The honest fix is to stop splitting mid-sentence, not
 to hide it. The measurement is recorded in the stylesheet beside the rule.
 
-**Not landed:** the ingest fix. It is the larger half and needs its own change, per vendor, with
-a test that a split word survives storage.
+**Not landed:** the ingest fix. It is the larger half and it is blocked on the wire-format
+question above, not on effort. It needs, per vendor: a recorded raw token stream showing where
+the separating whitespace falls; a way to carry that signal past ingest; a row boundary that
+refuses to open mid-word (which is 149 of the 172 cases); and a join that uses the signal in both
+the display paths and `export.rs`.
