@@ -1493,3 +1493,216 @@ back to baseline.
    observation, standing alone", which neither direction attempts.
 4. **Do not re-measure this against the two desktop gates on the pinned path.** They cannot see
    it, and they will report a tie.
+
+## 2026-08-18 — (C) the bar only where the coverage is contested: measured, does not dominate, reverted
+
+Point 3 directly above names the rule a dominating direction would need: tell "a
+sliver of observation, inherited from a neighbour" apart from "a sliver standing
+alone". **(C)** is the cheapest rule that tries. `local_speaker_evidence` drops
+the greatest-overlap winner when
+
+    winner_overlap * 2 < row_ms          (thin, exactly A's bar)
+    AND some other cluster overlaps       (contested)
+
+so uncontested-thin keeps its name and only contested-thin goes unnamed — which
+is honest, because two clusters overlap and neither covers half, so the engine
+has no settled answer to withhold.
+
+The prediction under test was that mislabelled rows would fall roughly as far as
+under (A) — a wrong name needs a competing right answer to be wrong against —
+while unnamed rows would rise far less than A's doubling. **The first half is
+false and the second half is true, and the first half is the one that decides
+it.**
+
+"Contested" was read literally: any other cluster with non-zero overlap of the
+row, counted before the sweeping-run exclusion. The narrower reading (ignore a
+run that merely sweeps across a brief row) refuses a subset of these rows; it was
+not separately measured, and on speechmatics and soniox it cannot do better,
+because (C) already moves no figure there at all.
+
+### What it costs, in one line
+
+**(C) buys one fewer mislabelled elevenlabs row — the same single row (A) buys
+there — and pays for it on the same vendor with unnamed rows 3 → 7, one whole
+elevenlabs speaker left holding no named row, and a worse unknown-speaker dwell.
+On speechmatics and soniox it changes nothing whatsoever, so none of (A)'s
+four-row speechmatics mislabel win is recovered.**
+
+Against the four conditions the arm had to meet to land:
+
+1. mislabelled rows fall on at least one vendor — **pass** (elevenlabs 2 → 1).
+2. unnamed rows rise on no vendor — **fail** (elevenlabs 3 → 7).
+3. no dwell number worsens — **fail** (elevenlabs unknown-speaker runs 13 → 16,
+   unknown row frames 2 075 → 2 534, and the same on rows with no speaker at all).
+4. rows-per-turn distributions unchanged and both harness legs hold — **pass**
+   (distributions identical on all three vendors in all three arms; both legs and
+   both over-split gates PASS on the recorded numbers).
+
+Two of four fail, so it is reverted. **No product code changed.** No bound,
+assertion or gate was weakened to move a number.
+
+### Why the prediction failed, which is the finding worth keeping
+
+(A)'s speechmatics mislabel win is **entirely uncontested-thin**. The four wrong
+names it removes sit on rows where the thin sliver is the *only* cluster
+overlapping the row — a fragment inheriting a neighbour's identity with nothing
+arguing against it. The contest test therefore preserves exactly the rows (A)'s
+win came from. "Wrong" and "contested" are very nearly disjoint on this capture,
+not correlated, which is the opposite of the assumption behind (C).
+
+That also retires the shape of rule point 3 was reaching for. Contest is not the
+discriminator between an inherited sliver and a standing-alone sliver; on this
+evidence an inherited sliver usually *is* alone.
+
+### Method (identical to the (A)/(B) pass, so the columns are comparable)
+
+All three arms sat behind one temporary environment switch
+(`LUMEN_LOCAL_EVIDENCE_EXPERIMENT`, unset | `A` | `B` | `C`), unset being
+byte-for-byte today's behaviour and the switch additionally inert unless
+`debug_assertions` is on, so no shipped build could reach another arm. Verified
+before measuring: unset gives `1 314 passed / 0 failed / 40 ignored`, the recorded
+baseline exactly.
+
+The two desktop gates are blind to this Rust code on the pinned path, as recorded
+above, so the three per-vendor evidence manifests were moved aside, every arm was
+replayed from this tree through `scripts/build-meeting-evidence-capture.sh`, and
+the tests scored the replayed rows ("LEGACY DIAGNOSTIC"). Every replay read its
+finals from an untouched copy of the source captures, never from the previous
+arm's output. **Control:** two independent baseline replays produced identical
+metrics on every extracted line. Afterwards the capture directory was restored
+and all 31 top-level files verified byte-identical by sha256 to the pre-run
+snapshot, and both gates re-run on the restored pinned path returned 9 + 9 = 18,
+back to baseline.
+
+**(A) below is re-measured in this session, not copied from the table above. It
+reproduces the recorded (A) column on every line.**
+
+### Gate 1 — `meetingRowTruth.test.ts`, replay path
+
+File result: baseline 11 failed / 19 passed; (A) 12 / 18; (C) 11 / 19. **(C)'s
+failing set is identical to baseline's, test name for test name** — it neither
+adds nor fixes a failure. (A)'s extra failure is
+`soniox > prints one speaker header per continuous same-speaker turn`.
+
+| metric | vendor | baseline | (A) naming takes the bar | (C) bar only when contested |
+| --- | --- | --- | --- | --- |
+| named rows | speechmatics | 246 | 236 | 246 |
+| mislabelled rows | speechmatics | 21 | **17** | 21 |
+| unnamed rows | speechmatics | 9 | **19** | 9 |
+| interjection row recall | speechmatics | 0/2 | **1/2** (1 unnamed) | 0/2 |
+| 0.3–3.0 s band row recall | speechmatics | 0/4 | **1/4** (1 unnamed) | 0/4 |
+| named rows | soniox | 54 | 48 | 54 |
+| mislabelled rows | soniox | 1 | 1 | 1 |
+| unnamed rows | soniox | 3 | **9** | 3 |
+| interjection row recall | soniox | 1/2 (1 unnamed) | 1/2 | 1/2 |
+| named rows | elevenlabs | 28 | 23 | **24** |
+| mislabelled rows | elevenlabs | 2 | **1** | **1** |
+| unnamed rows | elevenlabs | 3 | **9** | **7** |
+| clusters that still hold a named row | elevenlabs | 3 of 3 | **2 of 3** | **2 of 3** |
+| interjection row recall | elevenlabs | 1/1 | 1/1 | 1/1 |
+
+Turn continuity is untouched by all three arms: span counts (38 / 24 / 18),
+rows-per-span max and mean (30 / 6.71, 7 / 2.33, 5 / 1.72) and the full
+rows-per-span distributions are identical everywhere. Multi-row spans 25 / 13 / 6.
+The distributions, rows-per-span → span count, the same in all three arms:
+speechmatics `{1:13, 2:3, 3:1, 4:4, 5:3, 6:3, 9:1, 11:1, 12:2, 13:1, 14:1, 18:1,
+20:1, 21:1, 24:1, 30:1}`, soniox `{1:11, 2:5, 3:3, 4:1, 5:3, 7:1}`, elevenlabs
+`{1:12, 2:2, 3:2, 4:1, 5:1}`. Spans excluded for holding a row named for somebody
+else: speechmatics 3 at baseline and under (C), 2 under (A); soniox and elevenlabs
+0 in every arm. The soniox 0.3–3.0 s band row recall is 1/2 (1 unnamed) at
+baseline and 1/2 in both arms — the one band metric neither arm moves.
+
+`impureRows` is still **not measurable on the replay path** — the test aborts
+first because every replayed row holds at most one scoreable final. Unchanged
+from the previous pass; it is not estimated here.
+
+### Gate 2 — `meetingCaptionQuality.test.ts`, replay path (the LUM-0154 dwell)
+
+File result: 13 failed / 102 passed in all three arms.
+
+| unknown-speaker dwell | baseline | (A) | (C) |
+| --- | --- | --- | --- |
+| speechmatics runs | 205 | 214 | 205 |
+| speechmatics median | 2 400 ms | 2 640 ms | 2 400 ms |
+| speechmatics p90 | 63 120 ms | **76 560 ms** | 63 120 ms |
+| speechmatics worst | 116 640 ms | 116 640 ms | 116 640 ms |
+| speechmatics unknown row frames | 13 471 | **17 591** | 13 471 |
+| soniox runs | 11 | 17 | 11 |
+| soniox median | 5 760 ms | **15 840 ms** | 5 760 ms |
+| soniox p90 | 21 840 ms | **81 120 ms** | 21 840 ms |
+| soniox worst | 27 840 ms | **87 120 ms** | 27 840 ms |
+| soniox unknown row frames | 432 | **1 988** | 432 |
+| elevenlabs runs | 13 | 17 | **16** |
+| elevenlabs median / p90 / worst | 48 480 / 83 760 / 83 760 ms | unchanged | unchanged |
+| elevenlabs unknown row frames | 2 075 | **2 738** | **2 534** |
+
+Rows carrying no speaker at all move the same way, and they are the reason the
+dwell condition fails. Runs / median / p90 / unknown row frames:
+
+| rows with no speaker at all | baseline | (A) | (C) |
+| --- | --- | --- | --- |
+| speechmatics | 191 / 2 160 ms / 65 040 ms / 12 628 | 201 / 2 400 / 76 800 / 16 760 | 191 / 2 160 / 65 040 / 12 628 |
+| soniox | 5 / 15 840 ms / 28 080 ms / 307 | 11 / 42 240 / 81 120 / 1 863 | 5 / 15 840 / 28 080 / 307 |
+| elevenlabs | 13 / 48 480 ms / 83 760 ms / 2 075 | 17 / 48 480 / 83 760 / **2 738** | **16** / 48 480 / 83 760 / **2 534** |
+
+(C) is inert on speechmatics and soniox here too; the only movement is the
+elevenlabs column, and it moves the wrong way.
+
+### Gates 3–6 — unchanged under (C)
+
+- `scripts/der-meeting-turn-benchmark.sh` with `LUMEN_EVAL_ASSERT_NO_OVERSPLIT=1`:
+  exit 0 at baseline and under (C), same line — DER 14.87 %, B³-F1 1.000, clusters
+  4 vs roster 4, spurious 0, over-split gate PASS.
+- `scripts/der-shortturn-benchmark.sh` with the same flag: exit 0 both — DER
+  52.24 %, B³-F1 0.714, clusters 1 vs roster 2, spurious 0, over-split gate PASS.
+- `scripts/speaker-harness.sh`, both legs under (C): PASS, bounds untouched —
+  librispeech-20spk best DER 14.37 %, pipeline B³-F1 0.967; ami-es2004a slice DER
+  27.65 %, pipeline B³-F1 0.905.
+- `cargo test --bin lumen -- --test-threads=1`: baseline 1 314 passed / 0 failed /
+  40 ignored. (A) 1 311 / 3. **(C) 1 312 / 2** — `live_transcript_buffer::tests::`
+  `a_better_supported_challenger_still_takes_a_row_that_is_mostly_pause` and
+  `both_relabel_writers_reach_the_same_verdict_on_the_same_evidence`. (A)'s third
+  failure, `the_relabel_bar_leaves_one_sentence_across_three_finals_on_one_turn`,
+  passes under (C): that pinned row is uncontested-thin, which is precisely the
+  case (C) was built to keep.
+- `cargo fmt --check`: clean. `node scripts/check-repository-privacy.mjs`: OK.
+  `cargo clippy --bin lumen --all-targets -- -D warnings`: **fails, 13 errors,
+  all pre-existing debt** — 15 citations in `transcription/live_vendor_session.rs`,
+  1 in `db/mod.rs`, 3 in `live_transcript_buffer.rs` test helpers (an unused test
+  function and two `Default::default()` field assignments). The citation set is
+  identical before and after the revert — the same three helper citations, shifted
+  only by the line count of the removed switch — so none of it belongs to this arm.
+  It fails the same way on a clean tree at this commit.
+
+### Desktop pre-existing failure count
+
+| path | baseline | (A) | (C) |
+| --- | --- | --- | --- |
+| pinned (repo as it stands) | 18 (9 + 9) | 18 | 18 |
+| replay (manifests moved aside) | 24 (11 + 13) | 25 (12 + 13) | 24 (11 + 13) |
+
+### What this leaves behind
+
+1. **(C) is a smaller (A), on one vendor only.** It reproduces (A)'s single
+   elevenlabs mislabel win and roughly two thirds of (A)'s elevenlabs unnamed-row
+   loss, and is inert on the two vendors where (A)'s mislabel win actually lived.
+   It is the same unknown-rows-for-wrong-names swap at reduced scale, which is
+   still a swap.
+2. **Contest is the wrong discriminator, and that is now measured rather than
+   argued.** The wrong names on this capture are overwhelmingly uncontested — one
+   thin observation, no competing account — so any rule keyed on "another cluster
+   disagrees" cannot reach them.
+3. **A dominating rule has to look at where the sliver came from, not at how many
+   clusters touch the row.** The distinguishing signal (A)'s refusals actually
+   carry is inheritance from an adjacent row, not contest inside the row. Nothing
+   measured so far tests that directly.
+4. The measurement caveat in the previous section stands unchanged and was
+   re-confirmed here: on the pinned path all three arms tie, and the tie is an
+   artifact.
+5. **One honest limit on the two inert columns.** These gates score outcomes, not
+   refusals. On speechmatics and soniox (C) is identical to baseline on every
+   extracted figure, and the instruments cannot tell that apart from "(C) refused
+   some names and every refusal was repaired back to the same name downstream".
+   The claim that contest cannot reach (A)'s win does not depend on that: it
+   follows from (C) reproducing none of (A)'s speechmatics movement, whichever of
+   the two stories produced the identical column.
