@@ -62,40 +62,32 @@ At the confirmed splits the gap between fragments is *larger* than at ordinary b
 (median 120 ms against 0 ms; 78% of ordinary boundaries have no gap at all). A pause heuristic
 would be backwards.
 
-### The wire format does not actually need to be known
+### The wire format does need to be known — a claim, and the test that disproved it
 
-An earlier revision of this ticket recorded the repair as blocked on a question: which side of a
-word does the vendor put the separating space on? That was stated as known, then corrected to
-"inference, not measurement" — nothing here proves it, the stored corpus is post-trim, the
-committed captures are at row level, and the synthetic token fixtures in `soniox.rs` contradict
-each other (most carry a trailing space, one a leading space).
+This ticket has now said three things about the same question. The last one is the measured one.
 
-The question does not need answering. The repair needs only:
+1. *"Soniox puts the space on the first token of a new word."* Stated as fact. It was inference.
+2. *"The convention does not need to be known — just ask whether there was any whitespace
+   between the two fragments."* That looked convention-independent and was written into the
+   ticket, the issue and a commit message.
+3. **It is not sound, and an existing acceptance test proved it.**
 
-> **was there any whitespace at all between these two fragments?**
+`cross_vendor_acceptance_soniox_raw_tokens_keep_aba_and_reconnect_truth` failed with one row
+reading `"opening wordsbrief replyopening returns"` — three speakers' turns welded together.
 
-which is answerable from the untrimmed text on *either* side — `seg.text` still has its
-whitespace at the moment `flush_segment` runs, and whether the previous fragment ended in
-whitespace is knowable by remembering one flag across flushes. If neither side carried
-whitespace, the second fragment continues the first one's word. That holds whether the vendor
-puts the space before the new word or after the old one, so it is correct for every convention
-and needs no per-vendor capture to establish.
+The reason is simple once seen. A segment's last token has no trailing whitespace when the
+segment ended **for some other reason**: a speaker switch, an endpoint, a finalize. So "no
+whitespace at the seam" is ambiguous between *this word continues* and *the vendor stopped here
+and does not trail its last token with a space*. At a speaker change it reliably means the
+second.
 
-This is what unblocks the ticket. It was recorded as blocked; it is not.
+Nothing here can tell the two apart. The stored corpus is trimmed. The committed captures are at
+row level. The synthetic fixtures in `soniox.rs` mostly use a trailing-space convention while one
+uses a leading space, and being synthetic they are evidence about the tests.
 
-### Where the repair goes
-
-149 of the 172 splits are at a **row boundary**, so the primary fix is not a join at all: a row
-boundary must not be minted in the middle of a word. When a fragment continues the previous
-word, the ledger keeps the current turn open instead of opening a new one, and the word stays
-whole with no display or export change and no schema change.
-
-The remaining 23 are inside one row, where the fix is the join: use the same signal instead of
-an unconditional space, in both grouping paths and in `joined_text`.
-
-Speechmatics needs the mirror-image fix. `append_speechmatics_token` trims each token and pushes
-a space before every non-punctuation one, so it manufactures the break at ingest rather than
-inheriting it.
+**So the blocking step stands: capture a raw token stream from a live session, per vendor, and
+record where the whitespace falls.** The intermediate claim that this was unnecessary is
+withdrawn.
 
 ## Scope
 
@@ -132,96 +124,67 @@ paragraph rhythm that was added separately at the reader's request. The two requ
 while the boundaries themselves are wrong. The honest fix is to stop splitting mid-sentence, not
 to hide it. The measurement is recorded in the stylesheet beside the rule.
 
-## Row-boundary half implemented — 2026-08-19
+## Rejoin machinery implemented, and left switched off — 2026-08-19
 
-The larger half — 149 of the 172 splits — is done. A row boundary is no longer minted inside a
-word.
+The mechanism that puts a split word back together is built, tested and in place. It is not
+enabled, because no adapter can yet answer truthfully when a word is split.
 
-### How
+### What is built
 
-`TurnEvidence` gained a required `continues_previous_word`. Required, not defaulted, so the
-compiler names every vendor adapter and none can skip the question by omission — it named all
+`TurnEvidence` carries a required `continues_previous_word`. Required rather than defaulted, so
+the compiler names every vendor adapter and none can skip the question by omission — it named all
 four the moment the field appeared.
 
-Each adapter answers for its own token model:
+When it is `true`, the live buffer joins the fragment onto the previous segment with **no
+separator**, extends that segment's span, and returns it. Two guards: same socket epoch only, so
+a half-word before a reconnect does not absorb text after it; and the previous segment must be
+non-empty.
 
-- **Soniox** computes it. It streams sub-word tokens, so a word can straddle two finals. The
-  accumulator carries one bit across `reset` — did the previous final leave a word open — and
-  `flush_segment` reads the untrimmed text before trimming it away.
-- **Speechmatics** answers no, for a reason in its own file: `append_speechmatics_token`
-  assembles the segment itself, so a word never leaves a final half-written.
-- **ElevenLabs** answers no — it commits whole words.
-- **The relay** answers no — it forwards assembled finals, not sub-word tokens.
+Merging in the buffer rather than persisting a flag keeps this out of the schema entirely. The
+transcript document is built from these segments and `transcript_segment` is materialised from
+that document, so a merged buffer is a merged transcript, a merged export and a merged search
+index with nothing else to change.
 
-In the ledger, a final that continues a word joins the active membership whatever else
-disagrees. It is deliberately the last word on membership rather than one more input to
-`can_reuse`: there is no reading of any evidence under which half a word was spoken by somebody
-else, so there is nothing to weigh it against. Finals only — a partial is not a row yet, and the
-unnamed-partial rule still has to be able to refuse it a key.
+The caller re-emits the previous row's id with longer text, so the live store had to stop
+dropping it. `appendLiveFinalSegment` now replaces a held row when the incoming one is a strict
+extension of it, and still ignores every other repeat — that guard is what stops a retried socket
+printing a line twice, and it keeps doing that job.
 
-### What the adapters are asked
+### What every adapter currently answers
 
-Not "which side of a word does this vendor put the space on". That question is unanswerable from
-anything in this repository and does not need answering. They are asked whether there was **any**
-whitespace between the two fragments, which both sides can see and which is right whichever
-convention the vendor uses.
+`false`, all four.
 
-### Acceptance criteria
+- **Soniox** — the honest retreat. The heuristic described above was implemented here and
+  reverted when the acceptance test caught it. The reasoning is recorded at the site so the next
+  person does not re-derive the same wrong rule.
+- **Speechmatics** — `append_speechmatics_token` assembles the segment itself, so a word never
+  leaves a final half-written.
+- **ElevenLabs** and **the relay** — they commit whole words.
 
-1. ✅ `a_word_split_across_two_finals_is_not_torn_across_two_rows`
-2. ✅ `an_ordinary_word_boundary_can_still_open_a_row` — the counterweight, without which this
-   rule would weld a meeting into one row
-5. ✅ existing meetings are untouched; nothing re-derives stored rows
+So behaviour is unchanged from what shipped. Nothing regresses, and nothing is fixed yet either.
+
+### What it will take to switch on
+
+One recorded raw token stream per vendor showing where the separating whitespace falls. With
+that, Soniox's answer becomes a two-line computation at the site now holding the retreat, and
+everything downstream already works — including the tests below, which drive the mechanism
+directly rather than through the heuristic.
 
 ### Verification
 
-- `cargo test --bin lumen -- --test-threads=1` — 1321 passed, 0 failed.
-- Proved failing first by disabling the rule with the tests kept: the split test fails with
-  `["I was inc", "lined to agree"]` in two different turns — the reported symptom, reproduced.
-  The counterweight passes in both states, which is what makes it a counterweight.
-- One full-suite run showed `stalled_real_socket_is_bounded_and_records_drained_audio_loss`
-  failing. It passes 3/3 in isolation and the change to that file is one inert struct field, so
-  it is the load-related flake family in LUM-0222, not a regression. The following full run was
-  1321/0.
-- `cargo fmt --check`, `cargo clippy --all-targets`, `npx biome check`, privacy — clean. Three
-  clippy warnings introduced by LUM-0228 (two wrappers left unused, one argument count) were
-  cleaned up here rather than left behind.
-- Desktop suite — 18 failures, unchanged against the recorded pre-existing baseline.
+- `cargo test --bin lumen -- --test-threads=1` — 1323 passed, 0 failed.
+- `a_word_split_across_two_finals_is_rejoined_into_one` — the two halves come back as one word.
+- `a_rejoined_word_keeps_the_first_halfs_row_and_extends_its_span` — identity and span.
+- `a_word_is_not_rejoined_across_a_reconnect` — the epoch guard.
+- `an_ordinary_word_boundary_can_still_open_a_row` — the counterweight; without it the rule would
+  weld a meeting into one row.
+- `replaces a final that came back longer, so a rejoined word is not lost` and `still ignores a
+  replayed final that did not grow` — the store, both directions. Proved failing first: with the
+  growth path disabled the first fails and the replay guard still passes.
+- `cargo fmt --check`, `cargo clippy --all-targets`, `npx tsc --noEmit`, `npx biome check`,
+  privacy — clean. Desktop suite unchanged against the 18-failure pre-existing baseline.
 
-### Still not landed, and a correction to what landed
+### Still open
 
-**Correction.** An earlier draft of this section said the remaining work was "the 23 splits
-inside one row". That is wrong, and wrong in the direction that matters.
-
-Keeping a continuing fragment in the active turn moves it into the *same row* as the fragment it
-continues — and segments inside a row are joined with an unconditional space
-(`c.text = \`${c.text} ${text}\`` in `transcript.ts`, `texts.join(" ")` in `export.rs`). So after
-this change **all 172 splits are within-row**, not 23.
-
-What that means for a reader:
-
-- **Fixed:** the word no longer ends one line and resumes the next. That was finding 1, and the
-  more disorienting of the two symptoms.
-- **Not fixed:** the space inside the word. "inc lined" now appears on one line instead of
-  across two. That is finding 4, and it is still visible.
-
-This is a strict improvement — two visible defects became one — but it is not the whole repair,
-and calling it done would be false.
-
-**What the rest needs.** The join must know which fragments continue a word, which means the bit
-has to survive to the renderer and the export. Two cheaper routes were checked and both fail:
-
-- *Merge the fragment into the previous segment in the buffer and re-emit it.* The live store
-  drops a repeated id outright — `if (store.seenIds.has(payload.id)) return;` in
-  `useTranscript.ts` — so the continuation text would vanish during capture.
-- *Stop trimming, and join on the stored whitespace.* Every one of the 108,991 rows already
-  stored is trimmed, so joining on absent whitespace would glue their words together. Telling
-  new rows from old needs a stored flag, which is the same flag.
-
-So it is a persisted column on `transcript_segment`, threaded to the row struct, the live buffer,
-the frontend segment type, both grouping paths and `joined_text`. Mechanical, but it is a schema
-migration and it deserves its own pass rather than being rushed onto the end of this one.
-
-Speechmatics' mirror-image defect is also still open: it trims each token and pushes a space
-before every non-punctuation one, so if that vendor ever splits a word it manufactures the break
-at ingest. Not observed in the corpus.
+The reader still sees "inc lined". Everything needed to stop it exists except the one fact no
+capture in this repository contains.

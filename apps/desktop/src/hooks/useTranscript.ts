@@ -222,7 +222,36 @@ function emitLiveFinalCommit(store: TranscriptStore): void {
  * which flashed the Pulse caption pane on WebView2.
  */
 function appendLiveFinalSegment(store: TranscriptStore, payload: TranscriptSegment): void {
-  if (store.seenIds.has(payload.id)) return;
+  if (store.seenIds.has(payload.id)) {
+    // A row we already have, sent again. Almost always a replay — the backend
+    // recognises an identical final and hands back the row it already
+    // committed — and dropping it is what keeps a retried socket from printing
+    // the line twice.
+    //
+    // One case is not a replay. When a vendor splits a word across two finals,
+    // the backend joins the second half onto the first half's row and re-emits
+    // that row, longer. Dropping it there loses the rest of the word for the
+    // whole of live capture; it would reappear only on the next full read. So
+    // a row that came back *longer* replaces the one we hold, and anything
+    // else is still ignored.
+    const index = store.finalSegments.findIndex((seg) => seg.id === payload.id);
+    const held = index >= 0 ? store.finalSegments[index] : undefined;
+    const grew =
+      held !== undefined &&
+      typeof payload.text === 'string' &&
+      typeof held.text === 'string' &&
+      payload.text.length > held.text.length &&
+      payload.text.startsWith(held.text);
+    if (!grew || index < 0) return;
+    const next = store.finalSegments.slice();
+    next[index] = payload;
+    store.finalSegments = next;
+    const grownCursor = rowCursorMs(payload);
+    if (grownCursor > store.cursorMs) store.cursorMs = grownCursor;
+    bumpCombinedSnapshot(store);
+    emitLiveFinalCommit(store);
+    return;
+  }
   store.seenIds.add(payload.id);
   const cursor = rowCursorMs(payload);
   if (cursor > store.cursorMs) store.cursorMs = cursor;

@@ -1129,15 +1129,6 @@ struct SegmentAccum {
     confidence_sum: f64,
     confidence_count: usize,
     lexical_evidence: Vec<crate::db::TranscriptLexicalEvidenceJson>,
-    /// Did the final we flushed last leave a word open — ending on a word
-    /// character with no trailing whitespace?
-    ///
-    /// Soniox streams sub-word tokens, so a word can straddle two finals. This
-    /// is half the evidence that it did; the other half is whether the *next*
-    /// final opens without whitespace. Deliberately carried across
-    /// [`SegmentAccum::reset`], since it is the one thing about the previous
-    /// final that the next one needs.
-    prev_final_left_word_open: bool,
 }
 
 impl SegmentAccum {
@@ -1151,11 +1142,7 @@ impl SegmentAccum {
         }
     }
     fn reset(&mut self) {
-        // Everything about the finished segment goes, except the one fact the
-        // next segment needs to know about it.
-        let left_word_open = self.prev_final_left_word_open;
         *self = SegmentAccum::default();
-        self.prev_final_left_word_open = left_word_open;
     }
     fn confidence(&self) -> Option<f64> {
         super::live_common::mean_provider_confidence(self.confidence_sum, self.confidence_count)
@@ -2333,21 +2320,31 @@ fn flush_segment<R: tauri::Runtime>(
     let start_ms = seg.start_ms.unwrap_or(0);
     let end_ms = seg.end_ms.unwrap_or(start_ms);
 
-    // Read the untrimmed text before it is trimmed away. This is the last place
-    // the vendor's own word spacing exists: zero of 108,991 stored fragments in
-    // the local corpus carry any whitespace, so nothing downstream can recover
-    // it.
+    // Whether this final resumes a word the previous one left unfinished.
     //
-    // The question is not which side of a word Soniox puts the space on — the
-    // captures here cannot settle that, and the synthetic fixtures in this file
-    // disagree with each other. It is whether there was *any* whitespace
-    // between the two fragments, which both sides can answer and which is right
-    // whichever convention the vendor uses.
-    let opens_mid_word = !seg.text.starts_with(char::is_whitespace)
-        && seg.text.starts_with(|c: char| c.is_alphanumeric());
-    let continues_previous_word = seg.prev_final_left_word_open && opens_mid_word;
-    seg.prev_final_left_word_open = !seg.text.ends_with(char::is_whitespace)
-        && seg.text.ends_with(|c: char| c.is_alphanumeric());
+    // Answered `false`, and that is a measured retreat rather than an
+    // oversight. The rule tried here was "no whitespace on either side of the
+    // seam, so the word continues", chosen because it looked independent of
+    // which side the vendor puts its separating space on.
+    //
+    // It is not sound, and `cross_vendor_acceptance_soniox_raw_tokens_keep_aba_and_reconnect_truth`
+    // proved it: a segment's last token has no trailing whitespace when the
+    // segment ended for some *other* reason — a speaker switch, an endpoint —
+    // so every boundary looked like an open word. Three speakers' turns merged
+    // into one row reading "opening wordsbrief replyopening returns".
+    //
+    // The absence of whitespace at a seam is therefore ambiguous between "this
+    // word continues" and "the vendor stopped here and does not trail its last
+    // token with a space", and nothing in this repository can tell the two
+    // apart: the stored corpus is trimmed, the committed captures are at row
+    // level, and the synthetic fixtures in this file use the trailing-space
+    // convention while one uses a leading space.
+    //
+    // Answering it needs a recorded raw token stream from a live session. Until
+    // then this stays `false`, which is exactly the behaviour that shipped.
+    // The rejoin machinery downstream is built, tested and waiting for a
+    // truthful answer here — see LUM-0227.
+    let continues_previous_word = false;
 
     let text = seg.text.trim().to_string();
     let language = seg.language.clone();

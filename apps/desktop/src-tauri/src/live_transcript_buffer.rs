@@ -1811,16 +1811,6 @@ struct ReservationContext {
     /// not name the span outright — `None` when it heard nobody, or more than
     /// one. See [`LiveTranscriptBuffer::sole_voice_heard_in`].
     sole_voice_heard: Option<String>,
-    /// This final resumes a word the previous final left unfinished — the
-    /// vendor split one word across two commits and put no whitespace between
-    /// them.
-    ///
-    /// A word has one speaker. Whatever the acoustic timeline believes about
-    /// this span, it cannot be that half a word was said by somebody else, so
-    /// this forces the active membership rather than opening a new row. Only
-    /// the adapter can know it: it is the last moment the untrimmed text
-    /// exists, and it is gone by the time anything here sees the fragment.
-    continues_previous_word: bool,
 }
 
 #[derive(Clone)]
@@ -1981,7 +1971,6 @@ impl LiveTurnLedger {
     ) -> TurnBinding {
         let ReservationContext {
             allow_unresolved,
-            continues_previous_word,
             owner_run_open_since_ms,
             another_voice_heard_before,
             sole_voice_heard,
@@ -2156,23 +2145,6 @@ impl LiveTurnLedger {
             };
             provider_compatible && acoustic_compatible
         });
-
-        // A word split across two commits belongs to one voice, so the second
-        // half joins the first's row whatever else disagrees.
-        //
-        // Without this the boundary lands inside the word and the reader sees
-        // it end one line and resume the next — "inc" then "lined". Measured on
-        // the local corpus, 149 of 172 confirmed splits are at a row boundary
-        // like this, against 23 inside a single row. It is deliberately the
-        // last word on membership rather than one more input to `can_reuse`:
-        // there is no reading of any evidence under which half a word was
-        // spoken by somebody else, so there is nothing for it to be weighed
-        // against.
-        //
-        // Finals only. A partial that continues a word is not yet a row, and
-        // `unnamed_partial` below still has to be able to refuse it a key.
-        let can_reuse =
-            can_reuse || (continues_previous_word && allow_unresolved && active.is_some());
 
         // The unnamed partial, resolved: it may ride an existing turn, never
         // start one. Deciding it here rather than before `can_reuse` is the
@@ -4231,8 +4203,6 @@ impl LiveTranscriptBuffer {
             end_ms.max(start_ms.max(0)),
             ReservationContext {
                 allow_unresolved: false,
-                // A partial is not a row yet; the rule is a final's business.
-                continues_previous_word: false,
                 owner_run_open_since_ms,
                 another_voice_heard_before,
                 sole_voice_heard,
@@ -5395,6 +5365,43 @@ impl LiveTranscriptBuffer {
                 return (self.snapshot_row(existing), false);
             }
         }
+
+        // A final that resumes the previous final's word is not a new row and
+        // not even a new segment — it is the rest of a word. Joining it here,
+        // with no separator, is the only place the two halves can be put back
+        // together: everything downstream joins segments with an unconditional
+        // space, so a fragment left on its own reappears as "inc lined"
+        // whichever row it lands in.
+        //
+        // Merging into the previous segment rather than persisting a flag keeps
+        // this out of the schema entirely. The transcript document is built
+        // from these segments and the `transcript_segment` table is
+        // materialised from that document, so a merged buffer is a merged
+        // transcript, a merged export and a merged search index with nothing
+        // else to change.
+        //
+        // The caller re-emits the previous row's id with the longer text. The
+        // live store recognises that as a growth of a row it already has; see
+        // `appendLiveFinalSegment`.
+        if continues_previous_word {
+            // Same socket session only. Across a reconnect the vendor restarts
+            // its token stream, so a half-word left open before the break is
+            // not continued by the first fragment after it.
+            let same_session = segments.back().is_some_and(|previous| {
+                previous.turn_epoch.vendor == epoch.vendor
+                    && previous.turn_epoch.sequence == epoch.sequence
+                    && !previous.text.is_empty()
+            });
+            if let Some(previous) = segments.back_mut().filter(|_| same_session) {
+                let joined = format!("{}{}", previous.text, text);
+                previous.text = Arc::from(joined.as_str());
+                previous.end_ms = previous.end_ms.max(end_ms);
+                let merged = previous.clone();
+                drop(segments);
+                drop(ledger);
+                return (self.snapshot_row(&merged), false);
+            }
+        }
         let binding = ledger.reserve(
             epoch,
             provider_turn.clone(),
@@ -5403,7 +5410,6 @@ impl LiveTranscriptBuffer {
             end_ms,
             ReservationContext {
                 allow_unresolved: true,
-                continues_previous_word,
                 owner_run_open_since_ms,
                 another_voice_heard_before,
                 sole_voice_heard,

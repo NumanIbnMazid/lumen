@@ -401,20 +401,21 @@ fn a_repeated_final_at_instant_zero_is_still_not_deduplicated() {
     );
 }
 
-/// A word split across two finals stays in one row, whatever else disagrees.
+/// A word split across two finals is put back together, not printed with a
+/// space in the middle.
 ///
-/// This is the "inc lined" the reader reported: a word ending one line and
-/// resuming the next. 149 of 172 confirmed splits on the local corpus are at a
-/// row boundary like this. A word has one speaker, so the second half joins the
-/// first's membership even when the acoustic evidence names somebody else —
-/// there is no reading under which half a word was said by another person.
+/// This is the "inc lined" the reader reported. 172 confirmed splits on the
+/// local corpus. Keeping the two halves in one row is not enough on its own:
+/// everything downstream joins segments with an unconditional space, so a
+/// fragment left on its own reappears as "inc lined" whichever row it lands in.
+/// The halves have to become one segment.
 #[test]
-fn a_word_split_across_two_finals_is_not_torn_across_two_rows() {
+fn a_word_split_across_two_finals_is_rejoined_into_one() {
     let buffer = LiveTranscriptBuffer::new("m-split-word".into());
     let epoch = buffer.begin_vendor_epoch("soniox");
 
-    let first = commit_word_split(&buffer, &epoch, 1_000, 2_000, "I was inc", Some("1"), false);
-    let second = commit_word_split(
+    commit_word_split(&buffer, &epoch, 1_000, 2_000, "I was inc", Some("1"), false);
+    commit_word_split(
         &buffer,
         &epoch,
         2_000,
@@ -424,16 +425,32 @@ fn a_word_split_across_two_finals_is_not_torn_across_two_rows() {
         true,
     );
 
+    let texts: Vec<String> = buffer
+        .snapshot_segments()
+        .iter()
+        .map(|r| r.text.clone())
+        .collect();
     assert_eq!(
-        first.turn_key,
-        second.turn_key,
-        "a word cannot straddle two rows: {:?}",
-        buffer
-            .snapshot_segments()
-            .iter()
-            .map(|r| r.text.clone())
-            .collect::<Vec<_>>()
+        texts,
+        vec!["I was inclined to agree".to_string()],
+        "the two halves of a word must come back as one word"
     );
+}
+
+/// The merged row keeps the first half's identity and grows to cover both
+/// spans, because the caller re-emits it and the live store has to recognise it
+/// as the row it already has.
+#[test]
+fn a_rejoined_word_keeps_the_first_halfs_row_and_extends_its_span() {
+    let buffer = LiveTranscriptBuffer::new("m-split-span".into());
+    let epoch = buffer.begin_vendor_epoch("soniox");
+
+    let first = commit_word_split(&buffer, &epoch, 1_000, 2_000, "I was inc", Some("1"), false);
+    let merged = commit_word_split(&buffer, &epoch, 2_000, 3_000, "lined", Some("1"), true);
+
+    assert_eq!(merged.id, first.id, "the rest of a word is not a new row");
+    assert_eq!(merged.start_ms, 1_000);
+    assert_eq!(merged.end_ms, 3_000, "the row covers both halves");
 }
 
 /// The counterweight. An ordinary word boundary must still be free to open a
@@ -465,6 +482,40 @@ fn an_ordinary_word_boundary_can_still_open_a_row() {
     assert_ne!(
         first.turn_key, second.turn_key,
         "a different speaker starting a new word must still get their own row"
+    );
+}
+
+/// A reconnect restarts the vendor's token stream, so a half-word left open
+/// before the break is not continued by the first fragment after it.
+#[test]
+fn a_word_is_not_rejoined_across_a_reconnect() {
+    let buffer = LiveTranscriptBuffer::new("m-split-reconnect".into());
+    let first_epoch = buffer.begin_vendor_epoch("soniox");
+    commit_word_split(
+        &buffer,
+        &first_epoch,
+        1_000,
+        2_000,
+        "I was inc",
+        Some("1"),
+        false,
+    );
+
+    let second_epoch = buffer.begin_vendor_epoch("soniox");
+    commit_word_split(
+        &buffer,
+        &second_epoch,
+        2_000,
+        3_000,
+        "lined",
+        Some("1"),
+        true,
+    );
+
+    assert_eq!(
+        buffer.snapshot_segments().len(),
+        2,
+        "text from before a reconnect must not absorb text from after it"
     );
 }
 
