@@ -106,6 +106,7 @@ function Probe({ id, cloudStamp }: { id: string; cloudStamp?: number | null }) {
       data-segments={segments.length}
       data-meeting={id}
       data-partial-text={partialSegment?.text ?? ''}
+      data-final-text={segments.map((seg) => seg.text).join('|')}
     />
   );
 }
@@ -129,6 +130,10 @@ function countFetches(meetingId: string): number {
 
 function emitEvent(eventName: string, payload: unknown): void {
   for (const callback of eventListeners.get(eventName) ?? []) callback({ payload });
+}
+
+function finalText(container: HTMLDivElement, id: string): string {
+  return container.querySelector(`[data-meeting="${id}"]`)?.getAttribute('data-final-text') ?? '';
 }
 
 function partialText(container: HTMLDivElement, id: string): string {
@@ -245,6 +250,85 @@ describe('useTranscript shared store', () => {
     await flush();
     expect(countFetches('m-race')).toBeGreaterThanOrEqual(2);
     expect(readSegmentCount(container, 'm-race')).toBe(1);
+  });
+
+  /**
+   * A vendor can split one word across two finals. The backend joins the
+   * second half onto the first half's row and re-emits that row, longer.
+   *
+   * The store used to drop anything whose id it had already seen, so the rest
+   * of the word vanished for the whole of live capture and came back only on
+   * the next full read — the reader watched "inc" sit there while somebody
+   * said "inclined".
+   */
+  it('replaces a final that came back longer, so a rejoined word is not lost', async () => {
+    tauriRuntime = true;
+    snapshotReplies.set('m-grow', [[]]);
+    await act(async () => {
+      root.render(<Probe id="m-grow" />);
+    });
+    await flush();
+
+    await act(async () => {
+      emitEvent('transcript-segment', {
+        id: 'final-grow',
+        meeting_id: 'm-grow',
+        start_ms: 1_000,
+        end_ms: 2_000,
+        text: 'I was inc',
+        language: 'en',
+        turn_key: TURN_A,
+        created_at: 100,
+      });
+    });
+    expect(finalText(container, 'm-grow')).toBe('I was inc');
+
+    await act(async () => {
+      emitEvent('transcript-segment', {
+        id: 'final-grow',
+        meeting_id: 'm-grow',
+        start_ms: 1_000,
+        end_ms: 3_000,
+        text: 'I was inclined to agree',
+        language: 'en',
+        turn_key: TURN_A,
+        created_at: 100,
+      });
+    });
+    expect(finalText(container, 'm-grow')).toBe('I was inclined to agree');
+    expect(readSegmentCount(container, 'm-grow')).toBe(1);
+  });
+
+  /**
+   * The counterweight, and the reason the check is "grew" rather than "differs".
+   * A retried socket re-sends an identical final, and printing it twice is the
+   * defect the id guard exists to stop.
+   */
+  it('still ignores a replayed final that did not grow', async () => {
+    tauriRuntime = true;
+    snapshotReplies.set('m-replay', [[]]);
+    await act(async () => {
+      root.render(<Probe id="m-replay" />);
+    });
+    await flush();
+
+    const replayed = {
+      id: 'final-replay',
+      meeting_id: 'm-replay',
+      start_ms: 1_000,
+      end_ms: 2_000,
+      text: 'the socket retried this line',
+      language: 'en',
+      turn_key: TURN_A,
+      created_at: 100,
+    };
+    await act(async () => {
+      emitEvent('transcript-segment', replayed);
+      emitEvent('transcript-segment', replayed);
+    });
+
+    expect(readSegmentCount(container, 'm-replay')).toBe(1);
+    expect(finalText(container, 'm-replay')).toBe('the socket retried this line');
   });
 
   it('cannot resurrect a matching pending partial after its final commits', async () => {
