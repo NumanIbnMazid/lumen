@@ -1114,6 +1114,68 @@ async fn drain_then_finalize(
     Ok(())
 }
 
+/// Counts the *shape* of a vendor's token stream, never its content.
+///
+/// LUM-0227 is blocked on one fact nothing in this repository records: which
+/// side of a word this vendor puts its separating whitespace on. The stored
+/// corpus is trimmed, the committed captures are at row level, and the
+/// synthetic fixtures disagree with each other. Guessing produced a rule that
+/// welded three speakers into one row before a test caught it.
+///
+/// Answering it needs a live session — but it does not need a single word of
+/// what anybody said. Whether a token *begins* or *ends* with whitespace is the
+/// whole question, and that is four counters. This deliberately records nothing
+/// else: no text, no lengths, no timings, no speaker labels. There is nothing
+/// here to leak, which is why it can be left switched on.
+///
+/// Reading the result: `leading` far exceeding `trailing` means the space
+/// belongs to the first token of a new word; the reverse means it trails the
+/// last token of the old one. `neither` counts the tokens that continue a word
+/// under whichever convention wins — the ones this ticket exists to rejoin.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct TokenShapeCounts {
+    total: u64,
+    leading: u64,
+    trailing: u64,
+    both: u64,
+    neither: u64,
+}
+
+impl TokenShapeCounts {
+    fn observe(&mut self, token: &str) {
+        // Control tokens are the vendor's punctuation for the protocol, not
+        // speech, and counting them would bias the answer.
+        if token.is_empty() || token == ENDPOINT_TOKEN || token == FINALIZE_TOKEN {
+            return;
+        }
+        let leads = token.starts_with(char::is_whitespace);
+        let trails = token.ends_with(char::is_whitespace);
+        self.total += 1;
+        match (leads, trails) {
+            (true, true) => self.both += 1,
+            (true, false) => self.leading += 1,
+            (false, true) => self.trailing += 1,
+            (false, false) => self.neither += 1,
+        }
+    }
+
+    /// Emitted once when a stream ends, so a session leaves one line behind
+    /// instead of a per-token trickle.
+    fn report(&self) {
+        if self.total == 0 {
+            return;
+        }
+        log::info!(
+            "[soniox] token whitespace shape (LUM-0227): total={} leading={} trailing={} both={} neither={}",
+            self.total,
+            self.leading,
+            self.trailing,
+            self.both,
+            self.neither
+        );
+    }
+}
+
 /// In-flight segment accumulated from Soniox final tokens until an endpoint
 /// (`<end>`), a speaker change, or a long-enough already-final run closes it.
 #[derive(Default)]
@@ -1664,6 +1726,9 @@ async fn receive_loop<R: tauri::Runtime>(
     let mut active_provider_token: Option<String> = None;
     let mut drain_deadline = None;
     let mut boundary_comparison = SonioxBoundaryComparison::default();
+    // Shape only, never content — see `TokenShapeCounts`. Reported once when
+    // this stream ends.
+    let mut token_shape = TokenShapeCounts::default();
 
     loop {
         let msg = if let Some(deadline) = drain_deadline {
@@ -1683,6 +1748,7 @@ async fn receive_loop<R: tauri::Runtime>(
                         vendor_epoch.as_ref(),
                         active_provider_token.as_deref(),
                     );
+                    token_shape.report();
                     return Ok(());
                 }
             }
@@ -1720,6 +1786,7 @@ async fn receive_loop<R: tauri::Runtime>(
                 vendor_epoch.as_ref(),
                 active_provider_token.as_deref(),
             );
+            token_shape.report();
             return Ok(());
         };
         let msg = match msg {
@@ -1757,6 +1824,7 @@ async fn receive_loop<R: tauri::Runtime>(
                     vendor_epoch.as_ref(),
                     active_provider_token.as_deref(),
                 );
+                token_shape.report();
                 return Ok(());
             }
             _ => continue,
@@ -1931,6 +1999,7 @@ async fn receive_loop<R: tauri::Runtime>(
                         if let Some(buffer) = live_buffer.as_ref() {
                             buffer.mark_stream_complete("soniox_finalize_ack");
                         }
+                        token_shape.report();
                         return Ok(());
                     }
                     continue;
@@ -1975,6 +2044,7 @@ async fn receive_loop<R: tauri::Runtime>(
                             }
                         }
                     }
+                    token_shape.observe(tok_text);
                     seg.text.push_str(tok_text);
                     if seg.start_ms.is_none() {
                         seg.start_ms = tok.get("start_ms").and_then(|m| m.as_i64()).map(|time| {
@@ -2138,6 +2208,7 @@ async fn receive_loop<R: tauri::Runtime>(
                     buffer.close_epoch_turns(epoch, "soniox_finished");
                 }
             }
+            token_shape.report();
             return Ok(());
         }
     }
@@ -3117,6 +3188,51 @@ mod tests {
                 .any(|signal| signal.starts_with("soniox_uplink_")),
             "{evidence:?}"
         );
+    }
+
+    /// The probe has to be able to tell the two conventions apart, or it is not
+    /// worth running. These are the two shapes the same sentence takes.
+    #[test]
+    fn token_shape_separates_the_two_whitespace_conventions() {
+        let mut leading = TokenShapeCounts::default();
+        for token in [" the", " quick", " brown"] {
+            leading.observe(token);
+        }
+        assert_eq!(leading.leading, 3);
+        assert_eq!(leading.trailing, 0);
+
+        let mut trailing = TokenShapeCounts::default();
+        for token in ["the ", "quick ", "brown"] {
+            trailing.observe(token);
+        }
+        assert_eq!(trailing.trailing, 2);
+        assert_eq!(trailing.leading, 0);
+        assert_eq!(
+            trailing.neither, 1,
+            "the last token before a boundary trails nothing, which is the \
+             ambiguity that made the earlier heuristic unsound"
+        );
+    }
+
+    /// A word split into two tokens is the thing being counted, under either
+    /// convention: neither half carries whitespace at the seam.
+    #[test]
+    fn token_shape_counts_a_split_word_as_neither() {
+        let mut counts = TokenShapeCounts::default();
+        counts.observe(" inc");
+        counts.observe("lined");
+        assert_eq!(counts.leading, 1);
+        assert_eq!(counts.neither, 1);
+    }
+
+    /// Protocol sentinels are not speech and would bias the answer.
+    #[test]
+    fn token_shape_ignores_control_tokens_and_empties() {
+        let mut counts = TokenShapeCounts::default();
+        counts.observe(ENDPOINT_TOKEN);
+        counts.observe(FINALIZE_TOKEN);
+        counts.observe("");
+        assert_eq!(counts, TokenShapeCounts::default());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
