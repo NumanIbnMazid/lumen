@@ -316,6 +316,60 @@ fn a_line_repeated_by_a_vendor_that_does_not_timestamp_is_not_dropped() {
     );
 }
 
+/// A zero-length span at a real instant is positioned, and a replay of one is a
+/// replay.
+///
+/// This is the "Ok, Ok" the reader reported: a short word printed twice on two
+/// lines. Requiring a span to have *width* classed every instant-stamped final
+/// as "no timing", so the replay check never ran on them — 1,383 rows in the
+/// local corpus are zero-length at a real instant, and eleven are exact
+/// adjacent repeats.
+#[test]
+fn a_repeated_final_at_the_same_real_instant_is_recognised_as_a_replay() {
+    let buffer = buffer("m-instant-replay");
+    push(&buffer, 3_058_920, 3_058_920, "Ok");
+    push(&buffer, 3_058_920, 3_058_920, "Ok");
+
+    let rows = buffer.snapshot_segments();
+    assert_eq!(
+        rows.len(),
+        1,
+        "the same word at the same named instant is one final sent twice: {:?}",
+        rows.iter().map(|r| r.text.as_str()).collect::<Vec<_>>()
+    );
+}
+
+/// The word repeated at a *different* instant is a person saying it twice, and
+/// must survive. Without this the fix above would silently eat real speech.
+#[test]
+fn the_same_short_word_at_two_real_instants_is_two_utterances() {
+    let buffer = buffer("m-instant-distinct");
+    push(&buffer, 3_058_920, 3_058_920, "Ok");
+    push(&buffer, 3_059_100, 3_059_100, "Ok");
+
+    assert_eq!(
+        buffer.snapshot_segments().len(),
+        2,
+        "somebody said it twice; both belong in the transcript"
+    );
+}
+
+/// The boundary between "the vendor named the moment" and "the vendor sent
+/// nothing". Instant zero is the fallback every untimed vendor lands on, so it
+/// stays unpositioned even though it looks like a real instant.
+#[test]
+fn a_repeated_final_at_instant_zero_is_still_not_deduplicated() {
+    let buffer = buffer("m-instant-zero");
+    push(&buffer, 0, 0, "Ok");
+    push(&buffer, 0, 0, "Ok");
+
+    assert_eq!(
+        buffer.snapshot_segments().len(),
+        2,
+        "at (0, 0) the timing is absent, not zero — text alone cannot prove a replay"
+    );
+}
+
 /// Clamping runs before the duplicate check, so two spans that were distinct on
 /// the wire can collapse onto each other and the second is discarded.
 #[test]
