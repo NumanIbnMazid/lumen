@@ -1,6 +1,6 @@
 # LUM-0079 — Track B/4: opt-in + recovery-passphrase UI + new-device onboarding
 
-**Status:** In Review
+**Status:** In Progress (demoted from In Review by the 2026-08-19 tracker audit: no commit implementing it is reachable from the integration branch, which this repository's status guard requires before In Review)
 **Track:** desktop-quality
 **Priority:** P1
 **Owner:** Unassigned
@@ -103,3 +103,10 @@ risk and a data-loss footgun.
   errors); 4 interaction tests updated. **Owner smoke remaining:** real two-device restore
   (enable + passphrase on device A → restore on device B) once the owner arms the dark egress
   flag — recorded on the owner checklist. Egress default stays OFF.
+
+## Status audit — 2026-08-19
+
+- Status corrected from `In Review` to `In Progress`. `main` sits at `95b44b8` and has not moved
+  since 2026-07-25; no commit implementing this ticket is reachable from it, so there is nothing
+  for a reviewer to review and `scripts/check-ticket-status.mjs` would refuse the claim. The work
+  itself was not re-scoped — only the status was made checkable.

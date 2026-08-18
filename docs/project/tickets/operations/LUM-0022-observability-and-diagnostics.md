@@ -5,8 +5,9 @@
 **Priority:** P1  
 **Owner:** Unassigned  
 **Created:** 2026-06-27  
-**Updated:** 2026-06-27  
+**Updated:** 2026-08-19
 **Issue:** #62
+**Landed:** commits 09925c3, 69ca238, 4de837d, f3d6771 (merged to `main`)
 **Related:** docs/audits/cloud-monetization-platform-branch-audit-2026-06-27.md
 
 ## Problem
@@ -87,3 +88,10 @@ Potential future metrics table or external telemetry; none yet.
 - 2026-07-12 — **Desktop support-bundle speaker fields landed (4de837d).** `get_diagnostic_info` + the copyable Help report now include a `speakerEngine` section: embedding model tag, embedder + segmentation model **presence on disk**, and the compiled acoustic gate defaults. This directly answers the first triage question on any "speakers over-split / not recognised" report — *are the acoustic models even present on this device?* (a missing embedder = no acoustic identity, which presents exactly like over-splitting — the open on-device hypothesis for the blocked speaker cluster). No secrets. Rust test asserts tag + gates match source of truth; tsc + biome + desktop tests green. **Remaining:** dashboard health surface (API request-id + structured access log + desktop support bundle are now all in place).
 - 2026-07-12 — **`/health` readiness endpoint landed (69ca238).** Distinct from the always-ok `/healthz` liveness probe: `GET /health` exercises the control-plane store and reports per-component status (store, signing key, speechmatics, assemblyai), returning **503 when a hard dependency is down** (store read fails / signing key missing) and 200 otherwise; missing vendor keys degrade gracefully. Carries the request id; no secrets. Tests: healthy 200/ok + degraded 503 when the store throws. api 208 green. This is the **data source for the dashboard health surface**. **Remaining:** a dashboard widget that renders `/health` (the API observability primitives — request ids, structured access logs, `/health`, desktop support bundle — are all now in place; only the dashboard-side rendering remains).
 - 2026-07-12 — **Dashboard API-health widget landed (09925c3) → moving to In Review.** The admin Overview now renders the `/health` readiness endpoint (overall status + per-component config as tone-coded Badges) via a self-contained `ApiHealthCard` + unit-tested `health-view` tone mapping + a public `fetchHealth`. dashboard vitest + tsc + biome + production build green. **All four observability primitives are now in place** — request-id correlation, structured access logs, `/health` readiness + dashboard widget, desktop speaker/support bundle (plus the pre-existing Prometheus `/metrics` + MetricsRegistry). **In Review:** the only unverified bit is the live dashboard render, which needs the full cloud stack (API + admin auth) running — an owner/QA confirmation, not more AI code. Deeper cloud tracing (spans/OTel) is a separate future ticket if wanted.
+
+## Status audit — 2026-08-19
+
+- `**Landed:**` filled in with the commits that carry this ticket's implementation and are
+  ancestors of `main`, so the `In Review` status is now backed by merged code rather than by
+  assertion. Status left at `In Review` because the ticket still records an outstanding
+  review or owner-verification step.

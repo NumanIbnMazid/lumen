@@ -1,11 +1,11 @@
 # LUM-0030 — Lumen 2.0 redesign program command center
 
-**Status:** In Review
+**Status:** In Progress (demoted from In Review by the 2026-08-19 tracker audit: no commit implementing it is reachable from the integration branch, which this repository's status guard requires before In Review)
 **Track:** operations  
 **Priority:** P0  
 **Owner:** Unassigned  
 **Created:** 2026-07-05  
-**Updated:** 2026-07-05  
+**Updated:** 2026-08-19
 **Issue:** #70
 **Related:** `docs/project/redesign/2026-lumen-ai-meeting-platform-redesign.md`
 
@@ -89,3 +89,10 @@ None for planning. Any implementation ticket that changes data shapes must updat
   - `docs/project/redesign/gstack-workflow.md`
   - `docs/project/status-board.md` updated with LUM-0030 through LUM-0042
   - `docs/project/ROADMAP.md` updated with Phase F
+
+## Status audit — 2026-08-19
+
+- Status corrected from `In Review` to `In Progress`. `main` sits at `95b44b8` and has not moved
+  since 2026-07-25; no commit implementing this ticket is reachable from it, so there is nothing
+  for a reviewer to review and `scripts/check-ticket-status.mjs` would refuse the claim. The work
+  itself was not re-scoped — only the status was made checkable.

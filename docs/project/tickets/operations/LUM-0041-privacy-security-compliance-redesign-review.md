@@ -5,8 +5,9 @@
 **Priority:** P0  
 **Owner:** Unassigned  
 **Created:** 2026-07-05  
-**Updated:** 2026-07-05  
+**Updated:** 2026-08-19
 **Issue:** #81
+**Landed:** commits a86f318, 1b1f779, d9274fe, e5a3f02 (merged to `main`)
 **Related:** `docs/project/redesign/2026-lumen-ai-meeting-platform-redesign.md`
 
 ## Problem
@@ -85,3 +86,10 @@ None for planning. Any implementation ticket that changes data shapes must updat
 - 2026-07-12 — **Retention-status operator view (1b1f779)** — the retention feature is now end-to-end: a `RetentionStatusCard` on the managed-config page fetches `GET /admin/retention-status` and shows each category's window + past-retention count, badged amber for debt. Read-only (deletion stays owner-gated). Pure `retention-view.ts` formatters unit-tested; 3 tests + dashboard 50 green, build. Retention **visibility** is complete (policy module → endpoint → operator UI); enforcement (deletion jobs) + erasure remain owner-initiated.
 - 2026-07-12 — **Retention-status now counts `api_call_log` too (d9274fe)** — the shortest-window (90d) category, most likely to carry debt; `countApiCallLogsBefore` added (memory + postgres), endpoint resolves counters via a key→fn map. 2/3 categories counted; **`audit_log` stays policy-only** because `appendAudit` uses a non-injectable clock (making an expired-audit count untestable) — a small follow-up (thread the store clock through `appendAudit`). api 230 green.
 - 2026-07-12 — **Retention counting complete for all 3 categories (e5a3f02)** — added `countAuditLogsBefore`; `audit_log` now reports a real count (was policy-only). The non-injectable `appendAudit` clock isn't a blocker — the count is tested directly with explicit cutoffs. Retention **visibility is now complete** (policy → endpoint counts all 3 categories → operator card). api 231 green. Remaining owner-gated: enforcement (deletion) jobs + erasure endpoint + biometric consent/DPA.
+
+## Status audit — 2026-08-19
+
+- `**Landed:**` filled in with the commits that carry this ticket's implementation and are
+  ancestors of `main`, so the `In Review` status is now backed by merged code rather than by
+  assertion. Status left at `In Review` because the ticket still records an outstanding
+  review or owner-verification step.

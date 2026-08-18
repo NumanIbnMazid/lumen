@@ -1,6 +1,6 @@
 # LUM-0078 — Track B/3: voiceprint sync push/pull + count-weighted merge
 
-**Status:** In Review
+**Status:** In Progress (demoted from In Review by the 2026-08-19 tracker audit: no commit implementing it is reachable from the integration branch, which this repository's status guard requires before In Review)
 **Track:** cloud-platform
 **Priority:** P1
 **Owner:** Unassigned
@@ -107,3 +107,10 @@ in-session, and pull-time merge should reuse that math.
   re-pull, inflated-count clamp, cross-tag refusal, foreign-DEK matrix, tamper/wrong-key).
   Rust 730/730; clippy clean. **Remaining outside this ticket:** LUM-0122 remote wipe (hard
   blocker of LUM-0079 UI), LUM-0079 opt-in surface, C4/C5 at GA.
+
+## Status audit — 2026-08-19
+
+- Status corrected from `In Review` to `In Progress`. `main` sits at `95b44b8` and has not moved
+  since 2026-07-25; no commit implementing this ticket is reachable from it, so there is nothing
+  for a reviewer to review and `scripts/check-ticket-status.mjs` would refuse the claim. The work
+  itself was not re-scoped — only the status was made checkable.

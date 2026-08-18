@@ -352,8 +352,28 @@ export function appendSegmentsToSentences(
       const tailIdx = out.length - 1;
       const c = { ...(current as Sentence) };
       inheritAttributions(c, current as Sentence);
-      const sep = /[.,!?:;]$/.test(c.text) ? ' ' : ' ';
-      c.text = `${c.text}${sep}${text}`;
+      // One space, unconditionally — the same rule as
+      // `groupIntoSentencesWithSpans` and as `export.rs`'s `joined_text`.
+      //
+      // This used to read `const sep = /[.,!?:;]$/.test(c.text) ? ' ' : ' ';`,
+      // which returns a space in both branches. It looks like it decides
+      // something and decides nothing, and the question it looks like it is
+      // asking is a real one: whether the next fragment starts a new word or
+      // resumes the previous one. A space is wrong for a fragment that resumes:
+      // where one row ends on the first syllables of a word and the next begins
+      // with the rest, a space between them splits that word on screen.
+      //
+      // It is hardcoded rather than guessed because the answer is not available
+      // here. Soniox streams sub-word tokens where the space belongs to the
+      // first token of a new word, and that leading space is the only signal
+      // that distinguishes the two cases — it is trimmed off before the row is
+      // persisted, so every stored row is byte-identical in shape whichever it
+      // was. Timing cannot stand in for it: measured on the local corpus, a
+      // mid-word boundary has a *larger* inter-row gap than an ordinary one, so
+      // a pause heuristic is backwards. Repairing this belongs at ingest, not
+      // here; no display rule can invent the bit without gluing legitimate
+      // words together.
+      c.text = `${c.text} ${text}`;
       c.endMs = endMsSafe;
       applyKeyedSpeakerChrome(c, seg, turnSpeakerId);
       const segUpdatedAt = seg.speaker_updated_at ?? null;

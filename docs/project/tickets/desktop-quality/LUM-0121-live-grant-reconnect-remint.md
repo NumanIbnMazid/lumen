@@ -1,6 +1,6 @@
 # LUM-0121 — Re-mint the live grant on mid-session vendor reconnect
 
-**Status:** In Review
+**Status:** In Progress (demoted from In Review by the 2026-08-19 tracker audit: no commit implementing it is reachable from the integration branch, which this repository's status guard requires before In Review)
 **Track:** desktop-quality
 **Priority:** P2
 **Owner:** Unassigned
@@ -63,3 +63,10 @@ work (commits `3a2ab00`, `7204164`).
   Speechmatics managed tokens share the TTL-expiry class — the helper is vendor-generic and ready;
   wiring it is a small follow-up if its 60 s TTL bites in practice. Rust 713/713, clippy clean.
 - 2026-07-26 — **Socket-drop AC closed by the reconnect injector** (see LUM-0088 note). All ACs now met.
+
+## Status audit — 2026-08-19
+
+- Status corrected from `In Review` to `In Progress`. `main` sits at `95b44b8` and has not moved
+  since 2026-07-25; no commit implementing this ticket is reachable from it, so there is nothing
+  for a reviewer to review and `scripts/check-ticket-status.mjs` would refuse the claim. The work
+  itself was not re-scoped — only the status was made checkable.

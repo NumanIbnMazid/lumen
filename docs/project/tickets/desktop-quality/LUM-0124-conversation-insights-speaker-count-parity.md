@@ -1,11 +1,11 @@
 # LUM-0124 — Conversation-insights speaker-count parity
 
-**Status:** In Review
+**Status:** In Progress (demoted from In Review by the 2026-08-19 tracker audit: no commit implementing it is reachable from the integration branch, which this repository's status guard requires before In Review)
 **Track:** desktop-quality
 **Priority:** P1
 **Owner:** Unassigned
 **Created:** 2026-07-26
-**Updated:** 2026-07-26
+**Updated:** 2026-08-19
 **Issue:** #165
 **Related:** LUM-0118; `docs/project/audits/core-feature-all-vendor-hardening-run-2026-07-26.md`
 
@@ -102,3 +102,10 @@ None.
   skipped normally), desktop typecheck and formatting pass, and a freshly
   rebuilt bundle reports `3 voices` on Home, `3 speakers` in detail, 3 speaker
   chips, and `3 speakers` in Conversation insights.
+
+## Status audit — 2026-08-19
+
+- Status corrected from `In Review` to `In Progress`. `main` sits at `95b44b8` and has not moved
+  since 2026-07-25; no commit implementing this ticket is reachable from it, so there is nothing
+  for a reviewer to review and `scripts/check-ticket-status.mjs` would refuse the claim. The work
+  itself was not re-scoped — only the status was made checkable.

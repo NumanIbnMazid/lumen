@@ -1,11 +1,11 @@
 # LUM-0182 — Autonomous agentic operations: cross-tool harness, budget, resume, and owner-attention protocol
 
-**Status:** Blocked
+**Status:** Blocked — hosted GitHub Actions cannot start any job on this repository. The account annotation reads: a recent payment failed or the Actions spending limit needs to be increased. Re-confirmed 2026-08-19 against the most recent PR Checks and Speaker harness runs, in which all ten jobs completed as failures with zero steps executed. Owner action: restore Actions billing capacity under Settings then Billing and plans. Once runners allocate, merge PR #161 first and then PR #240, which is stacked on it.
 **Track:** operations
 **Priority:** P1
 **Owner:** Numan Ibn Mazid
 **Created:** 2026-07-30
-**Updated:** 2026-07-30
+**Updated:** 2026-08-19
 **Issue:** #239
 **Landed:**
 **Related:** LUM-0024, LUM-0044, LUM-0147, LUM-0181, `.rules/`
@@ -170,3 +170,9 @@ and behavior varies by tool and by session.
   orchestration audited as largely non-functional (adopt file checkpoints and
   cost-ledger ideas only); awesome-claude-code and the AGENTS.md standard
   surveyed for auto-resume and cross-tool discovery practice.
+
+## Status audit — 2026-08-19
+
+- The status field said only `Blocked`. The blocker (hosted CI cannot allocate a runner) and the
+  owner action (restore Actions billing, then merge PR #161 followed by PR #240) are now named in
+  the status itself. Verified still blocking on 2026-08-19.

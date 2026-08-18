@@ -1,11 +1,11 @@
 # LUM-0126 — Assistant safe-abstention canonicalization
 
-**Status:** In Review
+**Status:** In Progress (demoted from In Review by the 2026-08-19 tracker audit: no commit implementing it is reachable from the integration branch, which this repository's status guard requires before In Review)
 **Track:** desktop-quality
 **Priority:** P1
 **Owner:** Desktop & AI
 **Created:** 2026-07-26
-**Updated:** 2026-07-26
+**Updated:** 2026-08-19
 **Issue:** #167
 **Related:** LUM-0115; `docs/project/audits/core-feature-all-vendor-hardening-run-2026-07-26.md`
 
@@ -126,3 +126,10 @@ None. Existing chat history remains readable.
   evidence ranges in one 3.544-second provider call. Full Rust passed 776/776
   with 10 ignored; JS/TS passed 1,519 with one expected skip; typecheck passed
   14/14.
+
+## Status audit — 2026-08-19
+
+- Status corrected from `In Review` to `In Progress`. `main` sits at `95b44b8` and has not moved
+  since 2026-07-25; no commit implementing this ticket is reachable from it, so there is nothing
+  for a reviewer to review and `scripts/check-ticket-status.mjs` would refuse the claim. The work
+  itself was not re-scoped — only the status was made checkable.

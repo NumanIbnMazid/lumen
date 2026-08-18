@@ -1,6 +1,6 @@
 # LUM-0122 — Voiceprint consent withdrawal: remote wipe of ciphertext + escrow
 
-**Status:** In Review
+**Status:** In Progress (demoted from In Review by the 2026-08-19 tracker audit: no commit implementing it is reachable from the integration branch, which this repository's status guard requires before In Review)
 **Track:** cloud-platform
 **Priority:** P1
 **Owner:** Unassigned
@@ -47,3 +47,10 @@ makes this wipe implementable as an explicit operation.
   Plaintext embeddings deliberately untouched (device-local recognition state; D1 scopes
   withdrawal to the cloud copy). 4 new tests; Rust 734/734; clippy clean. LUM-0079 will call
   `withdraw_voiceprint_sync` from its Settings toggle.
+
+## Status audit — 2026-08-19
+
+- Status corrected from `In Review` to `In Progress`. `main` sits at `95b44b8` and has not moved
+  since 2026-07-25; no commit implementing this ticket is reachable from it, so there is nothing
+  for a reviewer to review and `scripts/check-ticket-status.mjs` would refuse the claim. The work
+  itself was not re-scoped — only the status was made checkable.

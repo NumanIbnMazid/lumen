@@ -1,11 +1,11 @@
 # LUM-0138 — A mid-meeting reconnect is blocked by the concurrency slot it already holds
 
-**Status:** In Review
+**Status:** In Progress (demoted from In Review by the 2026-08-19 tracker audit: no commit implementing it is reachable from the integration branch, which this repository's status guard requires before In Review)
 **Track:** cloud-platform
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-26
-**Updated:** 2026-07-26
+**Updated:** 2026-08-19
 **Issue:** #179
 **Related:** LUM-0013, LUM-0060, LUM-0121, LUM-0130, LUM-0137,
 `docs/project/audits/core-feature-all-vendor-hardening-run-2026-07-26.md`
@@ -154,3 +154,10 @@ None.
   covered from both directions and only the live composition is untested. That
   is a materially smaller gap than "the fix is unverified", and it is recorded
   precisely so nobody either over-trusts or over-fears it.
+
+## Status audit — 2026-08-19
+
+- Status corrected from `In Review` to `In Progress`. `main` sits at `95b44b8` and has not moved
+  since 2026-07-25; no commit implementing this ticket is reachable from it, so there is nothing
+  for a reviewer to review and `scripts/check-ticket-status.mjs` would refuse the claim. The work
+  itself was not re-scoped — only the status was made checkable.

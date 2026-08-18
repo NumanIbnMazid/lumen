@@ -1,11 +1,11 @@
 # LUM — Transcription quality and latency
 
-**Status:** In Review
+**Status:** In Progress (demoted from In Review by the 2026-08-19 tracker audit: no commit implementing it is reachable from the integration branch, which this repository's status guard requires before In Review)
 **Track:** desktop-quality  
 **Priority:** P0  
 **Owner:** Unassigned  
 **Created:** 2026-06-27  
-**Updated:** 2026-07-05
+**Updated:** 2026-08-19
 **Issue:** #58
 **Related:** briefs/0016-live-transcription-latency.md; docs/audits/cloud-monetization-platform-branch-audit-2026-06-27.md
 
@@ -107,3 +107,10 @@ No schema changes.
 - 2026-06-27 — Added meeting mute privacy mode: when system audio capture is enabled, Lumen starts its local mic muted by default so Google Meet/Zoom mute does not still record private local speech. Users can explicitly unmute Lumen or disable the privacy setting to record themselves while meeting-muted.
 
 - 2026-06-27 — Automatic post-meeting batch STT is now default-off and gated by signed admin config in managed mode or a local BYOK setting. This avoids surprise post-stop batch work/cost.
+
+## Status audit — 2026-08-19
+
+- Status corrected from `In Review` to `In Progress`. `main` sits at `95b44b8` and has not moved
+  since 2026-07-25; no commit implementing this ticket is reachable from it, so there is nothing
+  for a reviewer to review and `scripts/check-ticket-status.mjs` would refuse the claim. The work
+  itself was not re-scoped — only the status was made checkable.

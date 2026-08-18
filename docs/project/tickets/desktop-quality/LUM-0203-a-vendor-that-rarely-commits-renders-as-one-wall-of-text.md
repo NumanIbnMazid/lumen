@@ -1,11 +1,11 @@
 # LUM-0203 — A vendor that rarely commits renders as one wall of text
 
-**Status:** Blocked
+**Status:** In Progress — nothing external blocks this. The splitting rule and its unit tests are committed but unreferenced; the wiring was reverted on 2026-08-04 after independent review found four defects.
 **Track:** desktop-quality
 **Priority:** P1
 **Owner:** Unassigned
 **Created:** 2026-07-31
-**Updated:** 2026-07-31
+**Updated:** 2026-08-19
 **Issue:** #264
 **Landed:**
 **Related:** LUM-0191 (live caption reflow), LUM-0202 (late attribution moves words)
@@ -167,3 +167,11 @@ input where one of them delegates.
 the segment — and `firstSegmentIndex` needs to stop being a per-row parallel array before a row can
 exist that does not begin a segment.
 
+
+## Status audit — 2026-08-19
+
+- Status corrected from `Blocked` to `In Progress`. The ticket named no blocker and no action
+  needing anyone outside this repository. What it actually records is engineering work that was
+  reverted and has a known next step, already written down above: make both splitters operate on
+  the accumulated turn rather than on the segment, and stop `firstSegmentIndex` being a per-row
+  parallel array before a row can exist that does not begin a segment. That is In Progress.

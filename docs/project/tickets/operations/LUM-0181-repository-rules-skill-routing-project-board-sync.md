@@ -1,11 +1,11 @@
 # LUM-0181 — Harden repository rules, skill routing, and project-board synchronization
 
-**Status:** Blocked
+**Status:** Blocked — hosted GitHub Actions cannot start any job on this repository. The account annotation reads: a recent payment failed or the Actions spending limit needs to be increased. Re-confirmed 2026-08-19 against the most recent PR Checks and Speaker harness runs, in which all ten jobs completed as failures with zero steps executed. Owner action: restore Actions billing capacity under Settings then Billing and plans. Once runners allocate, re-run the required checks on the branch head and merge PR #161.
 **Track:** operations
 **Priority:** P1
 **Owner:** Unassigned
 **Created:** 2026-07-30
-**Updated:** 2026-07-30
+**Updated:** 2026-08-19
 **Issue:** #237
 **Landed:**
 **Related:** LUM-0024, LUM-0044, LUM-0147, LUM-0177, `.rules/`
@@ -187,3 +187,10 @@ required hosted checks.
   contain zero steps, so these are billing/startup failures rather than test
   failures. GitGuardian passed. The owner action and safe next step are stated
   above.
+
+## Status audit — 2026-08-19
+
+- The status field said only `Blocked`; the blocker and the owner action were buried in the history
+  below. Both are now stated in the status itself, so the board no longer needs a reader to go
+  looking. The block is real and current, not stale: the most recent hosted runs still report every
+  job as started-with-zero-steps under the billing annotation.

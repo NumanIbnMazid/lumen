@@ -879,11 +879,28 @@ textarea:focus-visible,
  * LUM-0207 shipped one header per same-speaker stretch but left the lines
  * inside it touching (0.08rem — visually no gap). The owner's complaint
  * ("same speaker paragraph lines are not intuitive") is that half-finished
- * design: `LIVE_TURN_MAX_CHARS` deliberately breaks a long turn at sentence
- * boundaries, and that rhythm needs *some* visual presentation even though
- * the header must not repeat. A hairline plus real spacing gives each line a
- * breath without the avatar/name/colon that would make it read as a new
- * speaker turn — only the header carries that meaning.
+ * design: a stretch of one person's speech needs *some* rhythm even though the
+ * header must not repeat. A hairline plus real spacing gives each line a breath
+ * without the avatar/name/colon that would make it read as a new speaker turn —
+ * only the header carries that meaning.
+ *
+ * KNOWN COST, measured and left in place deliberately. The paragraph above used
+ * to justify this by saying `LIVE_TURN_MAX_CHARS` "deliberately breaks a long
+ * turn at sentence boundaries", so every boundary was a sentence end. That is no
+ * longer true: `transcriptTurns.ts` now documents that constant as no longer
+ * ending a turn, and the live turn ledger errs toward splitting mid-utterance on
+ * purpose. Measured on the committed vendor captures, 81-92% of
+ * paragraph-internal boundaries fall mid-sentence, so most of the time this rule
+ * draws "a new unit of speech begins here" through the middle of somebody's
+ * sentence — which is one half of the reader's complaint that sentences read as
+ * two separate things.
+ *
+ * Suppressing the treatment on those boundaries was tried and reverted: at 81-92%
+ * it removes nearly all of the rhythm this rule exists to provide, which the
+ * reader asked for separately. The two requests genuinely conflict while the
+ * boundaries themselves are wrong, so the honest fix is upstream — stop splitting
+ * mid-sentence — not a display rule that hides it. Do not re-add a `--continues`
+ * variant without measuring what fraction it would silence.
  *
  * General sibling (`~`), not adjacent (`+`): every line but the first is
  * preceded by an invisible `.sr-only` separator span (LUM-0194, so the
@@ -897,6 +914,20 @@ textarea:focus-visible,
   margin-top: 0.4rem;
   padding-top: 0.35rem;
   border-top: 1px solid var(--lumen-glass-border);
+}
+
+/*
+ * The separators that keep a screen reader from hearing "00:08?Unknown speaker"
+ * as one word (LUM-0194) are `.sr-only`: clipped, but still laid out and still
+ * selectable. So a reader who selects a stretch of transcript and copies it got
+ * a stray "," or ";" between every field and every line. `user-select: none`
+ * takes them out of the selection without taking them out of the accessibility
+ * tree, so they are still announced. Scoped to the separators on purpose —
+ * `.sr-only` live regions and announcers elsewhere are left alone.
+ */
+.lumen-sr-separator {
+  -webkit-user-select: none;
+  user-select: none;
 }
 
 .lumen-transcript-paragraph-time-span {

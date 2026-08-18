@@ -13,6 +13,7 @@ devices / bigger models, not a live-latency lever).
 **Owner:** Unassigned
 **Created:** 2026-07-12
 **Issue:** #132
+**Landed:** commits 5d2a5c0 (merged to `main`)
 **Related:** LUM-0090 (live latency root cause), `speaker_engine/embedder.rs`,
 `speaker_engine/segmentation.rs`, `Cargo.toml`
 
@@ -53,3 +54,10 @@ win on-device.
 - [ ] Identity invariants unchanged (same-voice ≥ 0.45, different < 0.30) — regression-gated by the
       real-audio harness.
 - [ ] Owner live verify.
+
+## Status audit — 2026-08-19
+
+- `**Landed:**` filled in with the commits that carry this ticket's implementation and are
+  ancestors of `main`, so the `In Review` status is now backed by merged code rather than by
+  assertion. Status left at `In Review` because the ticket still records an outstanding
+  review or owner-verification step.

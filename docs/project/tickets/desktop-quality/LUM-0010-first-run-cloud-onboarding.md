@@ -1,11 +1,11 @@
 # LUM — First-run cloud onboarding
 
-**Status:** In Review
+**Status:** In Progress (demoted from In Review by the 2026-08-19 tracker audit: no commit implementing it is reachable from the integration branch, which this repository's status guard requires before In Review)
 **Track:** desktop-quality  
 **Priority:** P0  
 **Owner:** Unassigned  
 **Created:** 2026-06-27  
-**Updated:** 2026-07-05
+**Updated:** 2026-08-19
 **Issue:** #50
 **Related:** docs/audits/cloud-monetization-platform-branch-audit-2026-06-27.md#high-6
 
@@ -90,3 +90,10 @@ No schema changes.
   - Blockers: none for local implementation.
 
 - 2026-06-27 — Partially implemented. The remaining tasks below must be finished before the ticket can move to Done.
+
+## Status audit — 2026-08-19
+
+- Status corrected from `In Review` to `In Progress`. `main` sits at `95b44b8` and has not moved
+  since 2026-07-25; no commit implementing this ticket is reachable from it, so there is nothing
+  for a reviewer to review and `scripts/check-ticket-status.mjs` would refuse the claim. The work
+  itself was not re-scoped — only the status was made checkable.

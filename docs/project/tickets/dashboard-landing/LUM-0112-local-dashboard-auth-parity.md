@@ -1,11 +1,11 @@
 # LUM-0112 — Local dashboard admin-auth parity
 
-**Status:** In Review
+**Status:** In Progress (demoted from In Review by the 2026-08-19 tracker audit: no commit implementing it is reachable from the integration branch, which this repository's status guard requires before In Review)
 **Track:** dashboard-landing
 **Priority:** P0
 **Owner:** Lumen engineering
 **Created:** 2026-07-17
-**Updated:** 2026-07-17
+**Updated:** 2026-08-19
 **Issue:** #224
 **Related:** [LUM-0105](LUM-0105-localhost-dashboard-cors.md), [LUM-0043](../cloud-platform/LUM-0043-vendor-abstraction-and-routing-platform.md)
 
@@ -74,3 +74,10 @@ None.
   explicit development token only for loopback API URLs; cloud URLs continue
   to prefer Supabase admin authentication. Focused tests, typecheck, Biome,
   and the production dashboard build pass.
+
+## Status audit — 2026-08-19
+
+- Status corrected from `In Review` to `In Progress`. `main` sits at `95b44b8` and has not moved
+  since 2026-07-25; no commit implementing this ticket is reachable from it, so there is nothing
+  for a reviewer to review and `scripts/check-ticket-status.mjs` would refuse the claim. The work
+  itself was not re-scoped — only the status was made checkable.

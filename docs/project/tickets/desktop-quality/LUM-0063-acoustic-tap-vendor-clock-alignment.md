@@ -5,8 +5,9 @@
 **Priority:** P1
 **Owner:** Unassigned
 **Created:** 2026-07-09
-**Updated:** 2026-07-09
+**Updated:** 2026-08-19
 **Issue:** #103
+**Landed:** commits 44287a1 (merged to `main`)
 **Related:** LUM-0055 (acoustic speaker engine), LUM-0056 (quality scorer + DER bakeoff — validation gate)
 
 ## Problem
@@ -54,3 +55,10 @@ Alternative considered (rejected): keep the mixer feed and notify the tap of eve
 
 ## Risk
 Touches the live-transcription hot path (4 streamers + dispatch). Must land as its own slice with the DER validation above before it is trusted — do not co-mingle with unrelated changes.
+
+## Status audit — 2026-08-19
+
+- `**Landed:**` filled in with the commits that carry this ticket's implementation and are
+  ancestors of `main`, so the `In Review` status is now backed by merged code rather than by
+  assertion. Status left at `In Review` because the ticket still records an outstanding
+  review or owner-verification step.

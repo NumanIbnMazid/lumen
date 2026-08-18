@@ -6,6 +6,7 @@
 **Owner:** Unassigned
 **Created:** 2026-07-12
 **Issue:** #128
+**Landed:** commits 5353d6d, 041bde1, 17c8f1d (merged to `main`)
 **Related:** LUM-0055 (acoustic engine), LUM-0064 (vendor-agnostic acoustic recognition),
 LUM-0071 (threshold recalibration), LUM-0088 (live-session test harness — REQUIRED to verify),
 `live_transcript_buffer.rs`, `speaker_engine/embedding_worker.rs`, `ipc/pipeline.rs`
@@ -208,3 +209,10 @@ The earlier replay evidence is withdrawn because its audio provenance was not
 authoritative and reproducible. The automated cross-vendor acceptance gate must
 be rerun with the registered AMI fixture and synthetic named-speaker profiles.
 Owner microphone verification remains open.
+
+## Status audit — 2026-08-19
+
+- `**Landed:**` filled in with the commits that carry this ticket's implementation and are
+  ancestors of `main`, so the `In Review` status is now backed by merged code rather than by
+  assertion. Status left at `In Review` because the ticket still records an outstanding
+  review or owner-verification step.
