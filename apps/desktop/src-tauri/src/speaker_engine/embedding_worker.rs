@@ -2859,6 +2859,7 @@ fn commit_public_boundary_rows_for_test(
             epoch: epoch.clone(),
             provider_token: None,
             local_evidence: LocalRangeEvidence::None,
+            continues_previous_word: false,
         };
         buffer
             .push_final_segment_with_turn_evidence(

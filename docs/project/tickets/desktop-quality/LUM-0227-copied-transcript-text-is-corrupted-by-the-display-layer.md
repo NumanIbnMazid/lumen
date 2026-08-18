@@ -132,8 +132,68 @@ paragraph rhythm that was added separately at the reader's request. The two requ
 while the boundaries themselves are wrong. The honest fix is to stop splitting mid-sentence, not
 to hide it. The measurement is recorded in the stylesheet beside the rule.
 
-**Not landed:** the ingest fix. It is the larger half. It is no longer blocked on the wire
-format — see above — but it is a real change across every vendor adapter, the buffer signature
-and the turn ledger, and it deserves its own pass rather than being tacked onto the clipboard
-fix. The shape is settled: carry "was there whitespace between these two fragments" out of
-ingest, refuse a row boundary when the answer is no, and join on the same signal.
+## Row-boundary half implemented — 2026-08-19
+
+The larger half — 149 of the 172 splits — is done. A row boundary is no longer minted inside a
+word.
+
+### How
+
+`TurnEvidence` gained a required `continues_previous_word`. Required, not defaulted, so the
+compiler names every vendor adapter and none can skip the question by omission — it named all
+four the moment the field appeared.
+
+Each adapter answers for its own token model:
+
+- **Soniox** computes it. It streams sub-word tokens, so a word can straddle two finals. The
+  accumulator carries one bit across `reset` — did the previous final leave a word open — and
+  `flush_segment` reads the untrimmed text before trimming it away.
+- **Speechmatics** answers no, for a reason in its own file: `append_speechmatics_token`
+  assembles the segment itself, so a word never leaves a final half-written.
+- **ElevenLabs** answers no — it commits whole words.
+- **The relay** answers no — it forwards assembled finals, not sub-word tokens.
+
+In the ledger, a final that continues a word joins the active membership whatever else
+disagrees. It is deliberately the last word on membership rather than one more input to
+`can_reuse`: there is no reading of any evidence under which half a word was spoken by somebody
+else, so there is nothing to weigh it against. Finals only — a partial is not a row yet, and the
+unnamed-partial rule still has to be able to refuse it a key.
+
+### What the adapters are asked
+
+Not "which side of a word does this vendor put the space on". That question is unanswerable from
+anything in this repository and does not need answering. They are asked whether there was **any**
+whitespace between the two fragments, which both sides can see and which is right whichever
+convention the vendor uses.
+
+### Acceptance criteria
+
+1. ✅ `a_word_split_across_two_finals_is_not_torn_across_two_rows`
+2. ✅ `an_ordinary_word_boundary_can_still_open_a_row` — the counterweight, without which this
+   rule would weld a meeting into one row
+5. ✅ existing meetings are untouched; nothing re-derives stored rows
+
+### Verification
+
+- `cargo test --bin lumen -- --test-threads=1` — 1321 passed, 0 failed.
+- Proved failing first by disabling the rule with the tests kept: the split test fails with
+  `["I was inc", "lined to agree"]` in two different turns — the reported symptom, reproduced.
+  The counterweight passes in both states, which is what makes it a counterweight.
+- One full-suite run showed `stalled_real_socket_is_bounded_and_records_drained_audio_loss`
+  failing. It passes 3/3 in isolation and the change to that file is one inert struct field, so
+  it is the load-related flake family in LUM-0222, not a regression. The following full run was
+  1321/0.
+- `cargo fmt --check`, `cargo clippy --all-targets`, `npx biome check`, privacy — clean. Three
+  clippy warnings introduced by LUM-0228 (two wrappers left unused, one argument count) were
+  cleaned up here rather than left behind.
+- Desktop suite — 18 failures, unchanged against the recorded pre-existing baseline.
+
+### Still not landed
+
+The 23 splits **inside** one row. Those need the join to use the same signal, in both grouping
+paths and in `joined_text`, which means carrying the bit as far as the renderer and the export.
+Smaller than what landed, and independent of it.
+
+Speechmatics' mirror-image defect: it trims each token and pushes a space before every
+non-punctuation one, so if that vendor ever splits a word it manufactures the break at ingest.
+Not observed in the corpus, and not fixed.

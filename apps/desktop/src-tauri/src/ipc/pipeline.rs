@@ -1036,6 +1036,10 @@ fn correct_lines_to_display_name_impl(
 /// Updates only transcript lines overlapping `[start_ms, end_ms]` — does not
 /// redirect the whole diarization cluster. The Speakers strip uses
 /// [`speaker_merge`] when the user intends to fix an entire cluster.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one range correction: the span, what it becomes, why, which rows may move, and both stores it has to keep in step"
+)]
 fn apply_sentence_speaker_range_only(
     meeting_id: &str,
     start_ms: i64,
@@ -2980,8 +2984,15 @@ mod reembed_past_session_tests {
             .expect("seg1");
         db.insert_transcript_segment("m1", 4000, 7500, "synthetic segment two", Some("en"), None)
             .expect("seg2");
-        db.assign_speaker_for_range("m1", 0, 8_000, Some(&speaker.id), "test")
-            .expect("assign");
+        db.assign_speaker_for_range_restricted(
+            "m1",
+            0,
+            8_000,
+            Some(&speaker.id),
+            "test",
+            crate::db::RangeOwnerRestriction::AnyOwner,
+        )
+        .expect("assign");
 
         // Sanity: the segment-range query resolves the speaker's turns.
         let ranges = db

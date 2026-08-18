@@ -1427,6 +1427,7 @@ mod tests {
                         epoch: epoch.clone(),
                         provider_token: Some(raw_label.to_string()),
                         local_evidence: LocalRangeEvidence::Unique(owner.to_string()),
+                        continues_previous_word: false,
                     }),
                 )
                 .0

@@ -1441,6 +1441,9 @@ fn commit_segment<R: tauri::Runtime>(
             epoch: epoch.clone(),
             provider_token: None,
             local_evidence: local_evidence.clone(),
+            // ElevenLabs commits whole words; a final never ends mid-word, so
+            // there is no word for the next one to resume.
+            continues_previous_word: false,
         });
         let (row, _is_new) = buf.push_final_segment_with_turn_evidence(
             segment.start_ms,
