@@ -1741,3 +1741,37 @@ tested from stored data at all; that evidence would have to be captured live.
 
 Neither finding changes this ticket's scope. Both change what a fix has to be measured against,
 which is why they are recorded here rather than acted on.
+
+### The 607 long rows: three explanations tested, three disconfirmed
+
+The 607 unattributed rows that were **long enough to embed** are the group this ticket's premise
+does not cover. Three plausible causes were tested against the corpus. None survives.
+
+**Not a cold start.** If the cause were "no speaker exists yet", they would cluster at the
+opening of a meeting. They do not: **560 of 607 occur later than the first minute**, 34 inside
+the first minute, 13 in the first ten seconds. By then the meeting has speakers.
+
+**Not crowding.** If the cause were too many candidate voices, the rate would climb with the
+number of speakers. It is flat:
+
+| speakers in meeting | long-unattributed rows | rate |
+| --- | ---: | ---: |
+| 2–3 | 26 / 6,511 | 0.40% |
+| 4–6 | 235 / 41,951 | 0.56% |
+| 7–9 | 173 / 34,447 | 0.50% |
+| 10+ | 168 / 25,845 | 0.65% |
+
+A ten-speaker meeting is 1.6× a three-speaker one, and the middle is not monotonic. The apparent
+signal — affected meetings have a median of 7 speakers against 5 overall — is a selection
+artifact: longer meetings hold more rows and so more chances to contain at least one.
+
+**Not duration.** Established above: 94% of short rows do get a speaker.
+
+So the obvious three fixes — lower the embedding floor, seed speakers earlier, disambiguate
+crowded rooms — would each be built against a cause the data does not support. What is left is
+per-row: something about these particular 607 rows, which the stored data cannot show because
+`acoustic_verdict`, `acoustic_owner` and `acoustic_overlap_ms` are NULL on every row and have no
+writer in the source. Answering it needs live capture of the attribution decision, not more
+queries.
+
+Recorded so the next person spends their day on the fourth hypothesis rather than the first three.
