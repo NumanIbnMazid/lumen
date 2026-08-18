@@ -184,7 +184,43 @@ directly rather than through the heuristic.
 - `cargo fmt --check`, `cargo clippy --all-targets`, `npx tsc --noEmit`, `npx biome check`,
   privacy — clean. Desktop suite unchanged against the 18-failure pre-existing baseline.
 
+## The blocker is now self-answering — 2026-08-19
+
+The missing fact needs a live session, but it does **not** need a single word of what anybody
+said. Whether a token *begins* or *ends* with whitespace is the whole question, and that is four
+counters.
+
+`TokenShapeCounts` in `soniox.rs` counts exactly that and nothing else: no text, no lengths, no
+timings, no speaker labels, no meeting identifiers. There is nothing in it to leak, which is why
+it is always on rather than hidden behind a switch somebody has to remember to set. Protocol
+sentinels are excluded — they are the vendor's punctuation for the wire, not speech, and counting
+them would bias the answer.
+
+One line lands in the log when a stream ends:
+
+```
+[soniox] token whitespace shape (LUM-0227): total=… leading=… trailing=… both=… neither=…
+```
+
+**Reading it.** `leading` far exceeding `trailing` means the space belongs to the first token of
+a new word. The reverse means it trails the last token of the old one. `neither` counts the
+tokens that continue a word under whichever convention wins — the ones this ticket exists to
+rejoin.
+
+**With that answer**, Soniox's `continues_previous_word` becomes a short computation at the site
+now holding the retreat, and everything downstream is already built and tested.
+
+### Verification
+
+- `token_shape_separates_the_two_whitespace_conventions` — the probe distinguishes the two
+  conventions, which is the only thing it has to do. It also pins the ambiguity that broke the
+  earlier heuristic: under a trailing-space convention the last token before a boundary trails
+  nothing.
+- `token_shape_counts_a_split_word_as_neither` — a split word registers under either convention.
+- `token_shape_ignores_control_tokens_and_empties` — sentinels do not bias the count.
+- `cargo test --bin lumen -- --test-threads=1` — 1326 passed, 0 failed.
+
 ### Still open
 
-The reader still sees "inc lined". Everything needed to stop it exists except the one fact no
-capture in this repository contains.
+The reader still sees "inc lined". What is left is one recorded session: run a meeting on Soniox,
+read the line above out of the log, and switch the adapter on.
