@@ -295,9 +295,25 @@ export interface TranscriptParagraphSpeakerIdentityProps {
   order?: string[];
   voiceTag?: string | null;
   speakerMetaTitle?: string;
+  /** End of the block's span — the last line's end, not the first's. */
+  blockEndMs?: number;
+  /** Rows under this header, as the reader sees them. */
+  blockLineCount?: number;
+  speakerCorrection?: TranscriptSpeakerCorrectionUi;
 }
 
-/** Speaker chrome rendered once for a canonical-owner paragraph. */
+/**
+ * Speaker chrome rendered once for a canonical-owner paragraph.
+ *
+ * The name here is the block's root: it stands for every line beneath it, and
+ * a reader who wants the whole block reassigned reaches for it first. It used
+ * to be an inert `<span>` with `pointer-events-none` while each line below
+ * carried its own picker, so that reader clicked the name, got nothing, and
+ * had to correct the block one row at a time (owner report, finding 5).
+ *
+ * It becomes a button only when the surface passes `onOpenBlock`. Without it
+ * the header stays exactly as it shipped rather than offering a dead control.
+ */
 export function TranscriptParagraphSpeakerIdentity({
   sentence,
   speakerName,
@@ -305,12 +321,17 @@ export function TranscriptParagraphSpeakerIdentity({
   order,
   voiceTag,
   speakerMetaTitle,
+  blockEndMs,
+  blockLineCount,
+  speakerCorrection,
 }: TranscriptParagraphSpeakerIdentityProps) {
   const accentColor =
     typeof color.labelStyle.color === 'string'
       ? color.labelStyle.color
       : 'var(--lumen-text-secondary)';
   const markerVoiceTag = voiceTag && isUnknownSpeakerLabel(speakerName) ? voiceTag : null;
+  const openBlock = speakerCorrection?.onOpenBlock;
+  const lineCount = Math.max(1, blockLineCount ?? 1);
 
   return (
     <>
@@ -325,13 +346,31 @@ export function TranscriptParagraphSpeakerIdentity({
           aria-hidden
         />
       )}
-      <span
-        className="lumen-transcript-speaker-name pointer-events-none"
-        style={{ color: accentColor }}
-        title={speakerMetaTitle}
-      >
-        {speakerName}
-      </span>
+      {openBlock ? (
+        <TranscriptSpeakerCorrectionBadge
+          currentLabel={speakerName}
+          labelStyle={color.labelStyle}
+          isOpen={speakerCorrection?.openBlockSentenceId === sentence.id}
+          actionLabel={
+            lineCount > 1
+              ? `Change speaker for all ${lineCount} lines here`
+              : 'Change speaker for this line'
+          }
+          {...(speakerMetaTitle ? { metaTitle: speakerMetaTitle } : {})}
+          actionAsDescription
+          onOpen={(anchorRect) =>
+            openBlock({ sentence, endMs: blockEndMs ?? sentence.endMs, lineCount }, anchorRect)
+          }
+        />
+      ) : (
+        <span
+          className="lumen-transcript-speaker-name pointer-events-none"
+          style={{ color: accentColor }}
+          title={speakerMetaTitle}
+        >
+          {speakerName}
+        </span>
+      )}
       <span className="lumen-transcript-turn-colon" style={{ color: accentColor }}>
         :
       </span>

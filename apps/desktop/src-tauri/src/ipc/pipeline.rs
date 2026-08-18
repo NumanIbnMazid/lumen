@@ -10,7 +10,7 @@ use tauri::AppHandle;
 use tauri::Emitter;
 
 use crate::{
-    db::{DbHandle, SpeakerRow, SummaryRow, SummaryVersionRow},
+    db::{DbHandle, RangeOwnerRestriction, SpeakerRow, SummaryRow, SummaryVersionRow},
     ipc::settings::{load_settings_from_disk, merge_settings_from_db},
     meeting_abort::POST_PROCESSING_ABORTED_MSG,
     post_meeting::capture_failure,
@@ -780,17 +780,37 @@ pub enum LineCorrectionTarget {
 /// In the live engine the correction is manual authority: the detached
 /// cluster is protected from consolidation and the corrected label is never
 /// forked.
+///
+/// `restrict_to_current_owner` narrows that further, to the rows in the span
+/// that currently belong to `from_speaker_id` (absent = the rows attributed to
+/// nobody). A span covering one row does not need it — the half-open bounds
+/// already spare the touching neighbours. A span covering a whole on-screen
+/// block does: a genuinely overlapping row from another speaker sits inside
+/// those bounds, and moving it would be the exact defect a correction exists
+/// to repair. Absent, it defaults false and the command behaves as before.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub fn speaker_correct_lines(
     meeting_id: String,
     start_ms: i64,
     end_ms: i64,
     target: LineCorrectionTarget,
+    restrict_to_current_owner: Option<bool>,
+    from_speaker_id: Option<String>,
     db: tauri::State<'_, Arc<DbHandle>>,
     audio: tauri::State<'_, Arc<crate::audio::RecordingHandle>>,
     app: AppHandle,
 ) -> Result<(), String> {
     crate::ipc::validation::validate_meeting_id(&meeting_id)?;
+    let from_speaker_id = from_speaker_id.filter(|id| !id.trim().is_empty());
+    if let Some(id) = from_speaker_id.as_deref() {
+        crate::ipc::validation::validate_speaker_id(id)?;
+    }
+    let restriction = if restrict_to_current_owner.unwrap_or(false) {
+        RangeOwnerRestriction::CurrentOwner(from_speaker_id.as_deref())
+    } else {
+        RangeOwnerRestriction::AnyOwner
+    };
     match target {
         LineCorrectionTarget::Speaker { speaker_id } => {
             crate::ipc::validation::validate_speaker_id(&speaker_id)?;
@@ -799,6 +819,7 @@ pub fn speaker_correct_lines(
                 start_ms,
                 end_ms,
                 &speaker_id,
+                restriction,
                 &db,
                 &audio,
             )?;
@@ -810,6 +831,7 @@ pub fn speaker_correct_lines(
                 start_ms,
                 end_ms,
                 &voice_profile_id,
+                restriction,
                 &db,
                 &audio,
             )?;
@@ -820,6 +842,7 @@ pub fn speaker_correct_lines(
                 start_ms,
                 end_ms,
                 &display_name,
+                restriction,
                 &db,
                 &audio,
             )?;
@@ -831,6 +854,7 @@ pub fn speaker_correct_lines(
                 end_ms,
                 None,
                 "manual_sentence_reset",
+                restriction,
                 &db,
                 &audio,
             )?;
@@ -845,6 +869,7 @@ fn correct_lines_to_existing_speaker_impl(
     start_ms: i64,
     end_ms: i64,
     target_speaker_id: &str,
+    restriction: RangeOwnerRestriction<'_>,
     db: &DbHandle,
     audio: &crate::audio::RecordingHandle,
 ) -> Result<(), String> {
@@ -870,6 +895,7 @@ fn correct_lines_to_existing_speaker_impl(
         end_ms,
         Some(target_speaker_id),
         "manual_sentence_assign",
+        restriction,
         db,
         audio,
     )?;
@@ -903,6 +929,7 @@ fn correct_lines_to_voice_profile_impl(
     start_ms: i64,
     end_ms: i64,
     voice_profile_id: &str,
+    restriction: RangeOwnerRestriction<'_>,
     db: &DbHandle,
     audio: &crate::audio::RecordingHandle,
 ) -> Result<(), String> {
@@ -930,6 +957,7 @@ fn correct_lines_to_voice_profile_impl(
         end_ms,
         Some(&row.id),
         REASON,
+        restriction,
         db,
         audio,
     )?;
@@ -958,6 +986,7 @@ fn correct_lines_to_display_name_impl(
     start_ms: i64,
     end_ms: i64,
     display_name: &str,
+    restriction: RangeOwnerRestriction<'_>,
     db: &DbHandle,
     audio: &crate::audio::RecordingHandle,
 ) -> Result<(), String> {
@@ -979,6 +1008,7 @@ fn correct_lines_to_display_name_impl(
         end_ms,
         Some(&row.id),
         "manual_sentence_assign_new_name",
+        restriction,
         db,
         audio,
     )?;
@@ -1012,13 +1042,21 @@ fn apply_sentence_speaker_range_only(
     end_ms: i64,
     speaker_id: Option<&str>,
     reason: &str,
+    restriction: RangeOwnerRestriction<'_>,
     db: &DbHandle,
     audio: &crate::audio::RecordingHandle,
 ) -> Result<(), String> {
-    db.assign_speaker_for_range(meeting_id, start_ms, end_ms, speaker_id, reason)
-        .map_err(|e| e.to_string())?;
+    db.assign_speaker_for_range_restricted(
+        meeting_id,
+        start_ms,
+        end_ms,
+        speaker_id,
+        reason,
+        restriction,
+    )
+    .map_err(|e| e.to_string())?;
     if let Some(buf) = audio.live_transcript_if_matches(meeting_id) {
-        buf.assign_speaker_for_range(start_ms, end_ms, speaker_id, reason);
+        buf.assign_speaker_for_range_restricted(start_ms, end_ms, speaker_id, reason, restriction);
     }
     Ok(())
 }
@@ -2667,6 +2705,7 @@ mod line_correction_target_tests {
             1_000,
             2_000,
             &target.id,
+            crate::db::RangeOwnerRestriction::AnyOwner,
             &db,
             &audio,
         )
@@ -2699,6 +2738,146 @@ mod line_correction_target_tests {
             1,
             "existing speaker target's profile must learn the corrected print"
         );
+    }
+
+    /// A block-wide correction must move the block, and nothing else that
+    /// happens to overlap it in time.
+    ///
+    /// Half-open bounds already spare the rows that merely *touch* the span.
+    /// They do nothing for a row that genuinely overlaps, and a span covering a
+    /// whole on-screen block is wide enough to contain one — measured on the
+    /// local corpus, 141 stored rows overlap a row with a different owner. Rare
+    /// (1 meeting of 278), and exactly the damage a correction exists to undo,
+    /// so the restricted call names the owner it means to move.
+    #[test]
+    fn block_correction_restricted_to_its_owner_spares_an_overlapping_row() {
+        let db = DbHandle::open_in_memory().expect("open in-memory DB");
+        db.insert_meeting("m-block").expect("meeting");
+        let owner = db
+            .insert_speaker_streaming("m-block", "S1")
+            .expect("block owner");
+        let bystander = db
+            .insert_speaker_streaming("m-block", "S2")
+            .expect("overlapping speaker");
+        let target = db
+            .insert_speaker_streaming("m-block", "S3")
+            .expect("correction target");
+
+        // Two rows of the block, and one row of somebody else straddling them.
+        let first = db
+            .insert_transcript_segment_streaming("m-block", 0, 4_000, "block one", Some("en"), None)
+            .expect("first");
+        let second = db
+            .insert_transcript_segment_streaming(
+                "m-block",
+                4_000,
+                8_000,
+                "block two",
+                Some("en"),
+                None,
+            )
+            .expect("second");
+        let overlapping = db
+            .insert_transcript_segment_streaming(
+                "m-block",
+                3_000,
+                5_000,
+                "crosstalk",
+                Some("en"),
+                None,
+            )
+            .expect("overlapping");
+        db.assign_speaker_to_segment(&first.id, &owner.id, "precondition")
+            .expect("assign first");
+        db.assign_speaker_to_segment(&second.id, &owner.id, "precondition")
+            .expect("assign second");
+        db.assign_speaker_to_segment(&overlapping.id, &bystander.id, "precondition")
+            .expect("assign overlapping");
+        let audio = RecordingHandle::new();
+
+        correct_lines_to_existing_speaker_impl(
+            "m-block",
+            0,
+            8_000,
+            &target.id,
+            crate::db::RangeOwnerRestriction::CurrentOwner(Some(owner.id.as_str())),
+            &db,
+            &audio,
+        )
+        .expect("block correction");
+
+        let rows = db.get_transcript_segments("m-block").expect("segments");
+        let owned_by = |id: &str| {
+            rows.iter()
+                .find(|row| row.id == id)
+                .expect("row")
+                .speaker_id
+                .clone()
+        };
+        assert_eq!(
+            owned_by(&first.id).as_deref(),
+            Some(target.id.as_str()),
+            "every row of the block moves"
+        );
+        assert_eq!(
+            owned_by(&second.id).as_deref(),
+            Some(target.id.as_str()),
+            "every row of the block moves"
+        );
+        assert_eq!(
+            owned_by(&overlapping.id).as_deref(),
+            Some(bystander.id.as_str()),
+            "a row belonging to somebody else stays where it is"
+        );
+    }
+
+    /// The unrestricted call is what the single-row picker still sends, so its
+    /// behaviour is pinned rather than left to drift: it moves whatever the
+    /// span covers.
+    #[test]
+    fn unrestricted_correction_still_moves_every_row_in_the_span() {
+        let db = DbHandle::open_in_memory().expect("open in-memory DB");
+        db.insert_meeting("m-any").expect("meeting");
+        let owner = db.insert_speaker_streaming("m-any", "S1").expect("owner");
+        let bystander = db
+            .insert_speaker_streaming("m-any", "S2")
+            .expect("bystander");
+        let target = db.insert_speaker_streaming("m-any", "S3").expect("target");
+        let mine = db
+            .insert_transcript_segment_streaming("m-any", 0, 4_000, "mine", Some("en"), None)
+            .expect("mine");
+        let theirs = db
+            .insert_transcript_segment_streaming("m-any", 3_000, 5_000, "theirs", Some("en"), None)
+            .expect("theirs");
+        db.assign_speaker_to_segment(&mine.id, &owner.id, "precondition")
+            .expect("assign mine");
+        db.assign_speaker_to_segment(&theirs.id, &bystander.id, "precondition")
+            .expect("assign theirs");
+        let audio = RecordingHandle::new();
+
+        correct_lines_to_existing_speaker_impl(
+            "m-any",
+            0,
+            4_000,
+            &target.id,
+            crate::db::RangeOwnerRestriction::AnyOwner,
+            &db,
+            &audio,
+        )
+        .expect("correction");
+
+        let rows = db.get_transcript_segments("m-any").expect("segments");
+        for id in [&mine.id, &theirs.id] {
+            assert_eq!(
+                rows.iter()
+                    .find(|row| &row.id == id)
+                    .expect("row")
+                    .speaker_id
+                    .as_deref(),
+                Some(target.id.as_str()),
+                "unrestricted correction moves everything the span overlaps"
+            );
+        }
     }
 }
 

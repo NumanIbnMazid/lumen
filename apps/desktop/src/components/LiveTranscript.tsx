@@ -249,20 +249,51 @@ export function LiveTranscript({
       endMs: sentence.endMs,
       currentSpeakerId: sentence.speakerId,
       anchorRect,
+      scope: 'line',
+      lineCount: 1,
     });
   }, []);
+  /**
+   * Opened from a paragraph header, so the span runs from the block's first
+   * line to its last and the correction moves the whole block at once.
+   */
+  const openBlockSpeakerCorrection = useCallback(
+    (block: { sentence: Sentence; endMs: number; lineCount: number }, anchorRect: DOMRect) => {
+      setSpeakerCorrectionTarget({
+        sentenceId: block.sentence.id,
+        startMs: block.sentence.startMs,
+        endMs: block.endMs,
+        currentSpeakerId: block.sentence.speakerId,
+        anchorRect,
+        scope: 'block',
+        lineCount: block.lineCount,
+      });
+    },
+    []
+  );
   const speakerCorrection = useMemo(
     () =>
       enableLineSpeakerCorrection && meetingId
         ? {
             onOpen: openSpeakerCorrection,
-            openSentenceId: speakerCorrectionTarget?.sentenceId ?? null,
+            onOpenBlock: openBlockSpeakerCorrection,
+            // A block picker is anchored to the block's first line, so these
+            // two must stay mutually exclusive — sharing one id would light up
+            // that line's own badge as expanded at the same time.
+            openSentenceId:
+              speakerCorrectionTarget?.scope === 'line' ? speakerCorrectionTarget.sentenceId : null,
+            openBlockSentenceId:
+              speakerCorrectionTarget?.scope === 'block'
+                ? speakerCorrectionTarget.sentenceId
+                : null,
           }
         : undefined,
     [
       enableLineSpeakerCorrection,
       meetingId,
+      openBlockSpeakerCorrection,
       openSpeakerCorrection,
+      speakerCorrectionTarget?.scope,
       speakerCorrectionTarget?.sentenceId,
     ]
   );

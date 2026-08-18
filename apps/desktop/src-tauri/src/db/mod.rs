@@ -1697,6 +1697,19 @@ pub struct TranscriptSegmentRow {
 /// Deliberately carries only the four columns a re-derivation is allowed to
 /// touch. `text`, timings, language, confidence and every sync column are absent
 /// from this struct because they are absent from the statement.
+/// Which rows a manual range correction is allowed to move.
+///
+/// See [`DbHandle::assign_speaker_for_range_restricted`] for why a wide span
+/// needs this and a single-row span historically did not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RangeOwnerRestriction<'a> {
+    /// Every row overlapping the span, whoever it currently belongs to.
+    AnyOwner,
+    /// Only rows that currently belong to this owner. `None` means the rows
+    /// the engine attributed to nobody.
+    CurrentOwner(Option<&'a str>),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpeakerRederivationRewrite {
     pub segment_id: String,
@@ -8890,16 +8903,68 @@ impl DbHandle {
         speaker_id: Option<&str>,
         reason: &str,
     ) -> Result<(), DbError> {
+        self.assign_speaker_for_range_restricted(
+            meeting_id,
+            start_ms,
+            end_ms,
+            speaker_id,
+            reason,
+            RangeOwnerRestriction::AnyOwner,
+        )
+    }
+
+    /// [`Self::assign_speaker_for_range`], but able to spare rows in the span
+    /// that belong to somebody else.
+    ///
+    /// Half-open spans stop a correction biting into the *touching* neighbour.
+    /// They do nothing about a row that genuinely **overlaps** in time, and a
+    /// span covering a whole on-screen block is wide enough to contain one.
+    /// Measured on the local corpus: of 108,991 stored rows, 141 overlap a row
+    /// with a different owner — confined to 1 meeting of 278, at two repeated
+    /// overlap widths, so it reads as one degenerate capture rather than
+    /// ordinary crosstalk. Rare, then, but the damage is precisely the
+    /// complaint this whole area exists to fix: somebody's words silently
+    /// changing owner. A block-wide correction therefore names the owner it
+    /// means to move, and rows belonging to anyone else stay put.
+    ///
+    /// `speaker_id IS ?` rather than `=` because the restriction has to be able
+    /// to say "the rows nobody owns": a block of unattributed rows is exactly
+    /// the block a reader most wants to name, and `= NULL` matches nothing.
+    pub fn assign_speaker_for_range_restricted(
+        &self,
+        meeting_id: &str,
+        start_ms: i64,
+        end_ms: i64,
+        speaker_id: Option<&str>,
+        reason: &str,
+        restriction: RangeOwnerRestriction<'_>,
+    ) -> Result<(), DbError> {
         let now = now_ms();
-        self.conn.lock().unwrap().execute(
-            "UPDATE transcript_segment
-             SET speaker_id = ?1,
-                 speaker_updated_at = ?2,
-                 speaker_update_reason = ?3
-             WHERE meeting_id = ?4
-               AND NOT (end_ms <= ?5 OR start_ms >= ?6)",
-            params![speaker_id, now, reason, meeting_id, start_ms, end_ms],
-        )?;
+        match restriction {
+            RangeOwnerRestriction::AnyOwner => {
+                self.conn.lock().unwrap().execute(
+                    "UPDATE transcript_segment
+                     SET speaker_id = ?1,
+                         speaker_updated_at = ?2,
+                         speaker_update_reason = ?3
+                     WHERE meeting_id = ?4
+                       AND NOT (end_ms <= ?5 OR start_ms >= ?6)",
+                    params![speaker_id, now, reason, meeting_id, start_ms, end_ms],
+                )?;
+            }
+            RangeOwnerRestriction::CurrentOwner(owner) => {
+                self.conn.lock().unwrap().execute(
+                    "UPDATE transcript_segment
+                     SET speaker_id = ?1,
+                         speaker_updated_at = ?2,
+                         speaker_update_reason = ?3
+                     WHERE meeting_id = ?4
+                       AND NOT (end_ms <= ?5 OR start_ms >= ?6)
+                       AND speaker_id IS ?7",
+                    params![speaker_id, now, reason, meeting_id, start_ms, end_ms, owner],
+                )?;
+            }
+        }
         self.sync_transcript_document_snapshot(meeting_id, "manual_range_assign")?;
         Ok(())
     }
