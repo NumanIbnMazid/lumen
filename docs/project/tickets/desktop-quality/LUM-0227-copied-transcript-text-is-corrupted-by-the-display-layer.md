@@ -188,12 +188,40 @@ convention the vendor uses.
   cleaned up here rather than left behind.
 - Desktop suite — 18 failures, unchanged against the recorded pre-existing baseline.
 
-### Still not landed
+### Still not landed, and a correction to what landed
 
-The 23 splits **inside** one row. Those need the join to use the same signal, in both grouping
-paths and in `joined_text`, which means carrying the bit as far as the renderer and the export.
-Smaller than what landed, and independent of it.
+**Correction.** An earlier draft of this section said the remaining work was "the 23 splits
+inside one row". That is wrong, and wrong in the direction that matters.
 
-Speechmatics' mirror-image defect: it trims each token and pushes a space before every
-non-punctuation one, so if that vendor ever splits a word it manufactures the break at ingest.
-Not observed in the corpus, and not fixed.
+Keeping a continuing fragment in the active turn moves it into the *same row* as the fragment it
+continues — and segments inside a row are joined with an unconditional space
+(`c.text = \`${c.text} ${text}\`` in `transcript.ts`, `texts.join(" ")` in `export.rs`). So after
+this change **all 172 splits are within-row**, not 23.
+
+What that means for a reader:
+
+- **Fixed:** the word no longer ends one line and resumes the next. That was finding 1, and the
+  more disorienting of the two symptoms.
+- **Not fixed:** the space inside the word. "inc lined" now appears on one line instead of
+  across two. That is finding 4, and it is still visible.
+
+This is a strict improvement — two visible defects became one — but it is not the whole repair,
+and calling it done would be false.
+
+**What the rest needs.** The join must know which fragments continue a word, which means the bit
+has to survive to the renderer and the export. Two cheaper routes were checked and both fail:
+
+- *Merge the fragment into the previous segment in the buffer and re-emit it.* The live store
+  drops a repeated id outright — `if (store.seenIds.has(payload.id)) return;` in
+  `useTranscript.ts` — so the continuation text would vanish during capture.
+- *Stop trimming, and join on the stored whitespace.* Every one of the 108,991 rows already
+  stored is trimmed, so joining on absent whitespace would glue their words together. Telling
+  new rows from old needs a stored flag, which is the same flag.
+
+So it is a persisted column on `transcript_segment`, threaded to the row struct, the live buffer,
+the frontend segment type, both grouping paths and `joined_text`. Mechanical, but it is a schema
+migration and it deserves its own pass rather than being rushed onto the end of this one.
+
+Speechmatics' mirror-image defect is also still open: it trims each token and pushes a space
+before every non-punctuation one, so if that vendor ever splits a word it manufactures the break
+at ingest. Not observed in the corpus.
