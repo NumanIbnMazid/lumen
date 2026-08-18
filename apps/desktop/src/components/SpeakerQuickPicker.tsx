@@ -12,6 +12,7 @@ import type { Speaker } from '../hooks/useSpeakers.js';
 import { useStickySpeakerNumbering } from '../hooks/useStickySpeakerNumbering.js';
 import type { VoiceLibraryProfile } from '../hooks/useVoiceLibrary.js';
 import {
+  type LineAssignOwnerRestriction,
   type SpeakerAssignTarget,
   applyClusterAssignTarget,
   applyLineAssignTarget,
@@ -48,6 +49,22 @@ type LineProps = {
   speakers: Speaker[];
   voiceLibraryProfiles: VoiceLibraryProfile[];
   onClose: () => void;
+  /**
+   * How many rows `[startMs, endMs)` covers **as the reader sees them**,
+   * counted by the surface that opened this picker. One when opened from a
+   * line; the block's length when opened from a paragraph header.
+   *
+   * It has to be counted up there. This component can reach a segment count,
+   * but the grouper folds several segments into one visible row, so that
+   * number contradicts the transcript — and copy whose number the screen
+   * disagrees with is worse than copy with no number at all.
+   */
+  lineCount?: number;
+  /**
+   * Set when the span is wide enough to contain a row belonging to somebody
+   * else — a whole block, not one line. See `LineAssignOwnerRestriction`.
+   */
+  restrictToOwner?: boolean;
 };
 
 export type SpeakerQuickPickerProps = ClusterProps | LineProps;
@@ -338,6 +355,21 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
    */
   const [applyToWholeSpeaker, setApplyToWholeSpeaker] = useState(false);
   const wholeSpeakerAvailable = scope === 'line' && props.currentSpeakerId !== null;
+  // How many visible rows this correction moves before the bulk box widens it.
+  const lineCount = props.scope === 'line' ? Math.max(1, props.lineCount ?? 1) : 1;
+  /**
+   * Which rows in the span may move. Computed once because there are two ways
+   * out of this picker — picking an option and typing a name — and a guard
+   * that only one of them applies is not a guard.
+   *
+   * A block span can contain another speaker's overlapping row, so it names
+   * its owner. A one-row span cannot reach past its half-open bounds, and
+   * restricting it would change shipped behaviour with no defect to point at.
+   */
+  const ownerRestriction: LineAssignOwnerRestriction | undefined =
+    props.scope === 'line' && props.restrictToOwner
+      ? { currentOwnerId: props.currentSpeakerId }
+      : undefined;
   const currentSpeakerLabel = useMemo(() => {
     if (!wholeSpeakerAvailable || props.scope !== 'line') return '';
     const current = speakers.find((s) => s.id === props.currentSpeakerId);
@@ -406,12 +438,17 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
         announceSpeakerCorrectionOutcome(
           movedEveryLine
             ? `Speaker corrected on every line from ${currentSpeakerLabel}.`
-            : 'Speaker corrected.'
+            : // Opened from a block header, one click moves several rows. A
+              // screen-reader user has no other way to tell that from a
+              // one-line fix, which is the same reason `movedEveryLine` exists.
+              lineCount > 1
+              ? `Speaker corrected on ${lineCount} lines.`
+              : 'Speaker corrected.'
         );
         onClose();
       }
     },
-    [currentSpeakerLabel, onClose, props]
+    [currentSpeakerLabel, lineCount, onClose, props]
   );
 
   const applyTarget = useCallback(
@@ -448,11 +485,17 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
         // no-op — no change, no error, picker still open. There is no backend
         // bulk-unidentify to call instead, so the action stays honest about
         // its reach and the button below renames itself to match.
-        ok = await applyLineAssignTarget(meetingId, props.startMs, props.endMs, target);
+        ok = await applyLineAssignTarget(
+          meetingId,
+          props.startMs,
+          props.endMs,
+          target,
+          ownerRestriction
+        );
       }
       finish(ok, movedEveryLine);
     },
-    [everyLine, finish, meetingId, props, scope]
+    [everyLine, finish, meetingId, ownerRestriction, props, scope]
   );
 
   /**
@@ -511,10 +554,13 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
       inFlightRef.current = true;
       setBusy(true);
       finish(
-        await applyLineAssignTarget(meetingId, props.startMs, props.endMs, {
-          kind: 'new_name',
-          displayName: trimmed,
-        }),
+        await applyLineAssignTarget(
+          meetingId,
+          props.startMs,
+          props.endMs,
+          { kind: 'new_name', displayName: trimmed },
+          ownerRestriction
+        ),
         false
       );
       return;
@@ -553,6 +599,7 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
     everyLine,
     finish,
     meetingId,
+    ownerRestriction,
     props,
     renameTargetId,
     requestTarget,
@@ -567,7 +614,9 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
     scope === 'cluster' ? speakers.find((s) => s.id === props.fromSpeakerId) : undefined;
   const menuLabel =
     scope === 'line'
-      ? 'Who spoke this line?'
+      ? lineCount > 1
+        ? `Who spoke these ${lineCount} lines?`
+        : 'Who spoke this line?'
       : clusterSpeaker && speakerIsUnidentified(clusterSpeaker)
         ? `Who is ${speakerChipLabel(clusterSpeaker, speakerOrder)}?`
         : 'Change speaker for all their lines';
@@ -734,7 +783,11 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
           >
             {/* Says what it will actually do: there is no bulk unidentify
                 behind this, so with the box ticked it still touches one line. */}
-            {everyLine !== null ? 'Mark this line unidentified' : 'Mark unidentified'}
+            {lineCount > 1
+              ? `Mark ${lineCount === 2 ? 'both lines' : 'these lines'} unidentified`
+              : everyLine !== null
+                ? 'Mark this line unidentified'
+                : 'Mark unidentified'}
           </button>
         ) : null}
       </div>

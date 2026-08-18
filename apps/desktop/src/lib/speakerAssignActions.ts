@@ -103,11 +103,25 @@ export async function applyClusterAssignTarget(
   return r.ok;
 }
 
+/**
+ * The rows in `[startMs, endMs)` a correction is allowed to move.
+ *
+ * `undefined` moves whatever the span overlaps — right for a one-row span,
+ * whose half-open bounds already spare the touching neighbours. A span
+ * covering a whole on-screen block passes the owner instead: a genuinely
+ * overlapping row from another speaker sits inside those bounds, and moving it
+ * would be the exact defect a correction exists to repair. `null` names the
+ * rows the engine attributed to nobody, which is a block a reader often does
+ * want to name.
+ */
+export type LineAssignOwnerRestriction = { currentOwnerId: string | null };
+
 export async function applyLineAssignTarget(
   meetingId: string,
   startMs: number,
   endMs: number,
-  target: SpeakerAssignTarget
+  target: SpeakerAssignTarget,
+  restriction?: LineAssignOwnerRestriction
 ): Promise<boolean> {
   const wire = toLineCorrectionWire(target);
   const r = await invokeWithFeedback<void>('speaker_correct_lines', {
@@ -118,6 +132,10 @@ export async function applyLineAssignTarget(
     end_ms: endMs,
     endMs,
     target: wire,
+    restrict_to_current_owner: restriction !== undefined,
+    restrictToCurrentOwner: restriction !== undefined,
+    from_speaker_id: restriction?.currentOwnerId ?? null,
+    fromSpeakerId: restriction?.currentOwnerId ?? null,
   });
   if (r.ok) refreshTranscriptDelta(meetingId);
   return r.ok;

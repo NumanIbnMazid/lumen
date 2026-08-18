@@ -244,7 +244,9 @@ pub(crate) mod boundary_planner_test_metrics {
     }
 }
 
-use crate::db::{now_ms, SpeakerRow, TranscriptLexicalEvidenceJson, TranscriptSegmentRow};
+use crate::db::{
+    now_ms, RangeOwnerRestriction, SpeakerRow, TranscriptLexicalEvidenceJson, TranscriptSegmentRow,
+};
 use crate::speaker_engine::turn_audio::TurnAudioTap;
 use crate::speaker_engine::{
     BoundaryAcousticCandidate, BoundaryCommitError as EngineBoundaryCommitError,
@@ -6096,6 +6098,31 @@ impl LiveTranscriptBuffer {
         speaker_id: Option<&str>,
         reason: &str,
     ) -> usize {
+        self.assign_speaker_for_range_restricted(
+            start_ms,
+            end_ms,
+            speaker_id,
+            reason,
+            RangeOwnerRestriction::AnyOwner,
+        )
+    }
+
+    /// [`Self::assign_speaker_for_range`], but able to spare rows in the span
+    /// that belong to somebody else.
+    ///
+    /// The live buffer has to answer this exactly as the database does, or a
+    /// block correction means one thing while the meeting is running and a
+    /// different thing once it is saved. See
+    /// `DbHandle::assign_speaker_for_range_restricted` for why a block-wide
+    /// span needs an owner and a single-row span did not.
+    pub fn assign_speaker_for_range_restricted(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        speaker_id: Option<&str>,
+        reason: &str,
+        restriction: RangeOwnerRestriction<'_>,
+    ) -> usize {
         let now = now_ms();
         let mut count = 0usize;
         let mut segments = self
@@ -6104,6 +6131,11 @@ impl LiveTranscriptBuffer {
         for row in segments.iter_mut() {
             if !overlaps_half_open(row.start_ms, row.end_ms, start_ms, end_ms) {
                 continue;
+            }
+            if let RangeOwnerRestriction::CurrentOwner(owner) = restriction {
+                if row.speaker_id.as_deref() != owner {
+                    continue;
+                }
             }
             if !Self::advance_row_speaker_revision(row) {
                 continue;

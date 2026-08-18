@@ -99,6 +99,138 @@ function renderParagraphs(
   });
 }
 
+describe('TranscriptParagraph header speaker', () => {
+  /**
+   * Finding 5, owner report: "Speaker changeable only line-by-line; should be
+   * changeable from the root."
+   *
+   * The name at the top of a block is that root — it stands for every line
+   * under it. It rendered as an inert `<span>` with `pointer-events-none`
+   * while each line below carried its own picker, so a reader who clicked it
+   * got nothing and had to fix the block one row at a time.
+   */
+  it('opens one correction for the whole block, spanning first line to last', () => {
+    const rows = [
+      sentence('turn-a', 'cluster-a', 'First line.', 2_000),
+      sentence('turn-b', 'cluster-a', 'Second line.', 5_000),
+      sentence('turn-c', 'cluster-a', 'Third line.', 8_000),
+    ];
+    const onOpenBlock = vi.fn();
+    renderParagraphs(rows, undefined, {
+      openSentenceId: null,
+      openBlockSentenceId: null,
+      onOpen: vi.fn(),
+      onOpenBlock,
+    });
+
+    const header = container.querySelector('header');
+    const control = header?.querySelector<HTMLButtonElement>('button');
+    expect(control, 'the block header speaker name must be operable').toBeTruthy();
+    expect(control?.textContent).toBe('Known person');
+    expect(control?.getAttribute('title')).toBe('Change speaker for all 3 lines here');
+
+    act(() => control?.click());
+    expect(onOpenBlock).toHaveBeenCalledTimes(1);
+    const [block] = onOpenBlock.mock.calls[0] as [
+      { sentence: Sentence; endMs: number; lineCount: number },
+    ];
+    expect(block.sentence.id).toBe('turn-a');
+    expect(block.sentence.startMs).toBe(2_000);
+    // The block ends where its LAST line ends, not its first.
+    expect(block.endMs).toBe(10_000);
+    expect(block.lineCount).toBe(3);
+  });
+
+  it('counts only the lines under this header, not the whole transcript', () => {
+    const rows = [
+      sentence('turn-a', 'cluster-a', 'Mine.', 2_000),
+      sentence('turn-b', 'cluster-b', 'Theirs.', 5_000),
+      sentence('turn-c', 'cluster-b', 'Theirs again.', 8_000),
+    ];
+    const onOpenBlock = vi.fn();
+    renderParagraphs(rows, undefined, {
+      openSentenceId: null,
+      openBlockSentenceId: null,
+      onOpen: vi.fn(),
+      onOpenBlock,
+    });
+
+    const headers = container.querySelectorAll('header');
+    expect(headers).toHaveLength(2);
+    expect(headers[0]?.querySelector('button')?.getAttribute('title')).toBe(
+      'Change speaker for this line'
+    );
+    expect(headers[1]?.querySelector('button')?.getAttribute('title')).toBe(
+      'Change speaker for all 2 lines here'
+    );
+  });
+
+  /**
+   * The block picker is anchored to the block's first line. If both controls
+   * read the same id, that line's own badge would also report itself expanded
+   * and a screen reader would announce two open menus where there is one.
+   */
+  it("does not mark the first line's own control expanded when the block picker is open", () => {
+    const rows = [
+      sentence('turn-a', 'cluster-a', 'First line.', 2_000),
+      sentence('turn-b', 'cluster-a', 'Second line.', 5_000),
+    ];
+    renderParagraphs(rows, undefined, {
+      openSentenceId: null,
+      openBlockSentenceId: 'turn-a',
+      onOpen: vi.fn(),
+      onOpenBlock: vi.fn(),
+    });
+
+    const header = container.querySelector('header');
+    expect(header?.querySelector('button')?.getAttribute('aria-expanded')).toBe('true');
+    const lineControl = container.querySelector<HTMLButtonElement>(
+      '[data-transcript-line-correction="turn-a"]'
+    );
+    expect(lineControl?.getAttribute('aria-expanded')).toBe('false');
+  });
+
+  /**
+   * The block is still named by its header (LUM-0194), and that name is
+   * computed by walking the header's subtree — where a descendant's own
+   * `aria-label` wins. So the control in there must not carry one, or every
+   * block in the transcript would announce "… Change speaker for all 2 lines
+   * here" as part of its name.
+   */
+  it('names the block by speaker and time, not by what its controls do', () => {
+    const rows = [
+      sentence('turn-a', 'cluster-a', 'First line.', 2_000),
+      sentence('turn-b', 'cluster-a', 'Second line.', 5_000),
+    ];
+    renderParagraphs(rows, undefined, {
+      openSentenceId: null,
+      openBlockSentenceId: null,
+      onOpen: vi.fn(),
+      onOpenBlock: vi.fn(),
+    });
+
+    const article = container.querySelector('article');
+    const header = container.querySelector('header');
+    expect(article?.getAttribute('aria-labelledby')).toBe(header?.id);
+    // Nothing inside the header may override that name with its own.
+    for (const el of header?.querySelectorAll('[aria-label]') ?? []) {
+      expect(el.getAttribute('aria-label')).not.toContain('Change speaker');
+    }
+    // "KP" is the avatar's initials, which the header already rendered.
+    expect((header?.textContent ?? '').trim()).toBe('KPKnown person:00:02–00:05');
+  });
+
+  /**
+   * A surface that has not wired the block handler keeps the header exactly as
+   * it shipped, rather than showing a control that does nothing.
+   */
+  it('leaves the header inert when the surface offers no block handler', () => {
+    const rows = [sentence('turn-a', 'cluster-a', 'Only line.', 2_000)];
+    renderParagraphs(rows, undefined, { openSentenceId: null, onOpen: vi.fn() });
+    expect(container.querySelector('header')?.querySelector('button')).toBeNull();
+  });
+});
+
 describe('TranscriptParagraph', () => {
   it('preserves the focused immutable correction target through a late profile-link regroup', () => {
     const rows = [

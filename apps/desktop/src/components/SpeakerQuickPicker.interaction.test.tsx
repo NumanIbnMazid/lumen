@@ -94,7 +94,14 @@ function renderCluster(over: Record<string, unknown> = {}) {
   });
 }
 
-function renderLine(over: { currentSpeakerId?: string | null; speakers?: Speaker[] } = {}) {
+function renderLine(
+  over: {
+    currentSpeakerId?: string | null;
+    speakers?: Speaker[];
+    lineCount?: number;
+    restrictToOwner?: boolean;
+  } = {}
+) {
   root = createRoot(host);
   act(() => {
     root?.render(
@@ -107,11 +114,22 @@ function renderLine(over: { currentSpeakerId?: string | null; speakers?: Speaker
         anchorRect={RECT}
         speakers={over.speakers ?? [speaker('s1'), speaker('s2', { name: 'Rahim' })]}
         voiceLibraryProfiles={[{ id: 'vp1', name: 'Mina' }]}
+        {...(over.lineCount !== undefined ? { lineCount: over.lineCount } : {})}
+        {...(over.restrictToOwner !== undefined ? { restrictToOwner: over.restrictToOwner } : {})}
         onClose={() => {
           closed += 1;
         }}
       />
     );
+  });
+}
+
+/** Opened from a paragraph header: the whole block's span, and its row count. */
+function renderBlock(over: { currentSpeakerId?: string | null; lineCount?: number } = {}) {
+  renderLine({
+    ...over,
+    lineCount: over.lineCount ?? 3,
+    restrictToOwner: true,
   });
 }
 
@@ -223,7 +241,10 @@ describe('SpeakerQuickPicker dispatch', () => {
     expect(calls).toEqual([
       {
         fn: 'applyLineAssignTarget',
-        args: ['m1', 5_000, 9_000, { kind: 'meeting_speaker', speakerId: 's2' }],
+        // A one-row span passes no owner restriction: its half-open bounds
+        // already spare the touching neighbours, and restricting it would
+        // change behaviour that shipped with no defect to point at.
+        args: ['m1', 5_000, 9_000, { kind: 'meeting_speaker', speakerId: 's2' }, undefined],
       },
     ]);
     expect(closed).toBe(1);
@@ -235,7 +256,7 @@ describe('SpeakerQuickPicker dispatch', () => {
     expect(calls).toEqual([
       {
         fn: 'applyLineAssignTarget',
-        args: ['m1', 5_000, 9_000, { kind: 'new_name', displayName: 'Karim' }],
+        args: ['m1', 5_000, 9_000, { kind: 'new_name', displayName: 'Karim' }, undefined],
       },
     ]);
   });
@@ -654,7 +675,64 @@ describe('SpeakerQuickPicker bulk speaker change (audit RC6)', () => {
     expect(reset?.textContent).toContain('this line');
     await click(reset);
     expect(calls).toEqual([
-      { fn: 'applyLineAssignTarget', args: ['m1', 5_000, 9_000, { kind: 'reset' }] },
+      { fn: 'applyLineAssignTarget', args: ['m1', 5_000, 9_000, { kind: 'reset' }, undefined] },
     ]);
+  });
+
+  /**
+   * Finding 5: the speaker name at the top of a block was inert, so a reader
+   * who wanted the whole block moved had to correct it one row at a time.
+   * Opened from there, the picker speaks for the block and the correction is
+   * confined to the block's owner.
+   */
+  it('block: names the number of lines it will move', () => {
+    renderBlock({ lineCount: 4 });
+    const menu = document.querySelector('[role="menu"]');
+    expect(menu?.getAttribute('aria-label')).toBe('Who spoke these 4 lines?');
+  });
+
+  it('block: a single-line block still speaks in the singular', () => {
+    renderBlock({ lineCount: 1 });
+    const menu = document.querySelector('[role="menu"]');
+    expect(menu?.getAttribute('aria-label')).toBe('Who spoke this line?');
+  });
+
+  it('block: picking a speaker moves the span but only its current owner', async () => {
+    renderBlock();
+    await click(itemByLabel('Rahim'));
+    expect(calls).toEqual([
+      {
+        fn: 'applyLineAssignTarget',
+        args: [
+          'm1',
+          5_000,
+          9_000,
+          { kind: 'meeting_speaker', speakerId: 's2' },
+          { currentOwnerId: 's1' },
+        ],
+      },
+    ]);
+  });
+
+  it('block: an unattributed block restricts to the rows nobody owns', async () => {
+    renderBlock({ currentSpeakerId: null });
+    await click(itemByLabel('Rahim'));
+    expect(calls).toEqual([
+      {
+        fn: 'applyLineAssignTarget',
+        args: [
+          'm1',
+          5_000,
+          9_000,
+          { kind: 'meeting_speaker', speakerId: 's2' },
+          { currentOwnerId: null },
+        ],
+      },
+    ]);
+  });
+
+  it('block: the unidentify action says it covers the block, not one line', () => {
+    renderBlock({ lineCount: 3 });
+    expect(itemByLabel('unidentified')?.textContent).toContain('these lines');
   });
 });

@@ -10,11 +10,31 @@ export type SpeakerCorrectionAnchor = {
   endMs: number;
   currentSpeakerId: string | null;
   anchorRect: DOMRect;
+  /**
+   * `'block'` when the reader opened this from a paragraph header, so the span
+   * covers every row under that header instead of one line.
+   */
+  scope: 'line' | 'block';
+  /** Visible rows the span covers, counted by the transcript surface. */
+  lineCount: number;
 };
 
 export type TranscriptSpeakerCorrectionUi = {
   onOpen: (sentence: Sentence, anchorRect: DOMRect) => void;
+  /**
+   * Opened from a paragraph header — the "root" of a block of one speaker's
+   * lines. One correction for every row under that header.
+   *
+   * Optional: a surface that has not wired it keeps the header inert, which is
+   * what shipped, rather than rendering a control that does nothing.
+   */
+  onOpenBlock?: (
+    block: { sentence: Sentence; endMs: number; lineCount: number },
+    anchorRect: DOMRect
+  ) => void;
   openSentenceId: string | null;
+  /** First line's id of the block whose header picker is open, if any. */
+  openBlockSentenceId?: string | null;
 };
 
 type BadgeProps = {
@@ -22,14 +42,34 @@ type BadgeProps = {
   labelStyle: CSSProperties;
   isOpen: boolean;
   onOpen: (anchorRect: DOMRect) => void;
+  /** What the tap will do, for the accessible name and the tooltip. */
+  actionLabel?: string;
+  /** Extra hover detail the surface already showed on the name itself. */
+  metaTitle?: string;
+  /**
+   * Name this control from its visible text and carry `actionLabel` as the
+   * *description* instead.
+   *
+   * Set it where the control sits inside an element that names something else.
+   * A transcript block is named by its header via `aria-labelledby`, and that
+   * name is computed by walking the header's subtree — where a descendant's
+   * own `aria-label` wins. So an `aria-label` here would make every block in
+   * the transcript announce "… Change speaker for all 3 lines here" as part of
+   * its name. As a description the wording is still announced on the control
+   * itself, after its name and role, which is where it belongs.
+   */
+  actionAsDescription?: boolean;
 };
 
-/** Speaker name on a line — one tap opens the quick picker. */
+/** Speaker name on a line or a block header — one tap opens the quick picker. */
 export function TranscriptSpeakerCorrectionBadge({
   currentLabel,
   labelStyle,
   isOpen,
   onOpen,
+  actionLabel = 'Change speaker',
+  metaTitle,
+  actionAsDescription = false,
 }: BadgeProps) {
   const accent =
     typeof labelStyle.color === 'string' ? labelStyle.color : 'var(--lumen-text-secondary)';
@@ -39,8 +79,8 @@ export function TranscriptSpeakerCorrectionBadge({
       type="button"
       aria-haspopup="menu"
       aria-expanded={isOpen}
-      aria-label={`${currentLabel}. Change speaker`}
-      title="Change speaker"
+      {...(actionAsDescription ? {} : { 'aria-label': `${currentLabel}. ${actionLabel}` })}
+      title={metaTitle ? `${metaTitle} — ${actionLabel}` : actionLabel}
       onClick={(e) => {
         e.stopPropagation();
         onOpen(e.currentTarget.getBoundingClientRect());
@@ -83,6 +123,10 @@ export function TranscriptSpeakerCorrectionPortal({
       anchorRect={target.anchorRect}
       speakers={speakers}
       voiceLibraryProfiles={voiceLibraryProfiles}
+      lineCount={target.lineCount}
+      // Only a block span is wide enough to contain somebody else's
+      // overlapping row; a one-row span cannot reach past its own bounds.
+      restrictToOwner={target.scope === 'block'}
       onClose={onClose}
     />
   );

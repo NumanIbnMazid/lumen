@@ -100,8 +100,23 @@ export function TranscriptParagraph({ paragraph, getLineProps }: TranscriptParag
     .join(' ');
   const ownerId = `${paragraph.lines[0]?.domId ?? paragraph.key}-owner`;
   const timeSpan = paragraphTimeSpanLabel(first, last);
+  // The block ends where its LAST line ends. A single-line block ends at its
+  // own line, which is what `first` already carries.
+  //
+  // This span and `paragraph.lines.length` are handed down to the header
+  // because only this component knows them. The picker can reach a segment
+  // count, but the grouper folds segments into rows, so that number would
+  // contradict the transcript the reader is looking at.
+  const blockEndMs = (lineProps.at(-1) ?? first).sentence.endMs;
 
   return (
+    /*
+      Still named by its header (LUM-0194). That name is computed by walking the
+      header's subtree, where a descendant's own `aria-label` wins — so the
+      speaker-name button in there carries what it does as a description
+      instead, or every block would announce "… Change speaker for all 3 lines
+      here" as part of its name. See `actionAsDescription`.
+    */
     <article ref={articleRef} className={rowClass} aria-labelledby={ownerId}>
       <header id={ownerId} className="lumen-transcript-turn-meta lumen-transcript-paragraph-owner">
         <TranscriptParagraphSpeakerIdentity
@@ -111,6 +126,9 @@ export function TranscriptParagraph({ paragraph, getLineProps }: TranscriptParag
           {...(first.order ? { order: first.order } : {})}
           {...(first.voiceTag !== undefined ? { voiceTag: first.voiceTag } : {})}
           {...(first.speakerMetaTitle ? { speakerMetaTitle: first.speakerMetaTitle } : {})}
+          blockEndMs={blockEndMs}
+          blockLineCount={paragraph.lines.length}
+          {...(first.speakerCorrection ? { speakerCorrection: first.speakerCorrection } : {})}
         />
         {timeSpan ? (
           <span className="lumen-transcript-paragraph-time-span lumen-transcript-time">
