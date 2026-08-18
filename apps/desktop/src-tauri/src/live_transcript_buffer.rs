@@ -5248,7 +5248,32 @@ impl LiveTranscriptBuffer {
     ) -> (TranscriptSegmentRow, bool) {
         // Validate all untrusted provider data and compute acoustic evidence
         // before taking either membership/segment lock.
-        let positioned = start_ms >= 0 && end_ms > start_ms;
+        // Whether the vendor told us *where* this final sits, which is what makes
+        // an exact replay recognisable as one.
+        //
+        // A vendor that sends no timing at all arrives here as `(0, 0)`:
+        // ElevenLabs zeroes the stamps when a final carries no word timing, and
+        // Soniox and the relay both fall back to `0`. There, the only
+        // discriminator left is the text, so a genuinely repeated short line
+        // would be dropped — real transcript loss for a cosmetic stutter. That
+        // is what `a_line_repeated_by_a_vendor_that_does_not_timestamp_is_not_dropped`
+        // and `unpositioned_repetition_is_never_deduplicated` protect, and it
+        // still holds: both use `(0, 0)`.
+        //
+        // A zero-length span at a NON-ZERO instant is a different thing. The
+        // vendor named the moment — 3,058,920 ms is not a fallback — so two
+        // finals claiming the same instant AND the same text are the same
+        // final, arriving twice. Requiring `end_ms > start_ms` classed all of
+        // those as "no timing" and skipped the replay check entirely: 1,383
+        // rows in the local corpus are zero-length at a real instant, against
+        // 5 rows at `(0, 0)`. Eleven of them are exact adjacent repeats — a
+        // short word printed twice, which is what a reader sees as "Ok, Ok".
+        //
+        // Computed before the clamps below, so a negative span stays
+        // unpositioned rather than being clamped onto `(0, 0)` and colliding
+        // with an unrelated one.
+        let positioned =
+            (start_ms >= 0 && end_ms > start_ms) || (start_ms > 0 && end_ms == start_ms);
         let start_ms = start_ms.max(0);
         let end_ms = end_ms.max(start_ms);
         let confidence =
