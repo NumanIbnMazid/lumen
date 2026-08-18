@@ -232,7 +232,7 @@ function TranscriptSentenceRowInner({
         {timeEl}
         {sentence.continuesSpeaker ? (
           <>
-            <span className="sr-only">, </span>
+            <span className="sr-only lumen-sr-separator">, </span>
             {clipControl}
             {continuationCorrection}
             {correctedStatus}
@@ -250,7 +250,7 @@ function TranscriptSentenceRowInner({
           exist only so the timestamp, the speaker and any marker are heard as
           the distinct things they look like.
         */}
-            <span className="sr-only">, </span>
+            <span className="sr-only lumen-sr-separator">, </span>
             {clipControl}
             {/* Speaker identity appears once at the start of a visual paragraph. */}
             {markerVoiceTag ? (
@@ -270,7 +270,7 @@ function TranscriptSentenceRowInner({
               />
             )}
             {speakerControl}
-            <span className="sr-only">, </span>
+            <span className="sr-only lumen-sr-separator">, </span>
             {correctedStatus}
             <span className="lumen-transcript-turn-colon" style={{ color: accentColor }}>
               :
@@ -487,7 +487,7 @@ export function TranscriptParagraphLineFragment({
         </span>
         {isSpeakingNow ? <span className="lumen-pill lumen-pill-live text-[9px]">Live</span> : null}
       </span>
-      <span className="sr-only">, </span>
+      <span className="sr-only lumen-sr-separator">, </span>
       <span className={`lumen-transcript-paragraph-line-text ${bodyClass} ${textClass}`}>
         {liveTextRef ? <span ref={liveTextRef} /> : sentence.text}
         {!sentence.isComplete ? (

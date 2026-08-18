@@ -123,7 +123,7 @@ export function TranscriptParagraph({ paragraph, getLineProps }: TranscriptParag
           const props = lineProps[index];
           return props ? (
             <Fragment key={line.key}>
-              {index > 0 ? <span className="sr-only">; </span> : null}
+              {index > 0 ? <span className="sr-only lumen-sr-separator">; </span> : null}
               <TranscriptParagraphLineFragment {...props} line={line} />
             </Fragment>
           ) : null;

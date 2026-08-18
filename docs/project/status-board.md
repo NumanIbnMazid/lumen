@@ -1,6 +1,6 @@
 # Lumen ticket status board
 
-**Updated:** 2026-08-12
+**Updated:** 2026-08-19
 
 This board is a compact status index. Detailed scope, acceptance criteria, and verification evidence live in each ticket. Repository evidence must use registered public-labelled or fully synthetic fixtures; private runtime data and raw agent handoffs are prohibited.
 
@@ -107,39 +107,17 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 | [LUM-0208](./tickets/desktop-quality/LUM-0208-correcting-one-speaker-row-relabels-its-neighbours.md) | Correcting one speaker row silently relabels the rows either side | desktop-quality | P0 | #272 |
 | [LUM-0209](./tickets/desktop-quality/LUM-0209-the-release-gate-scores-a-threshold-nobody-ships.md) | The speaker release gate scored a threshold nobody ships | desktop-quality | P1 | #273 |
 | [LUM-0211](./tickets/desktop-quality/LUM-0211-large-meeting-histories-stay-fast.md) | Large meeting histories stay fast and lightweight | desktop-quality | P0 | #268 |
-
-## In Review
-
-| Ticket | Title | Track | Priority | Issue |
-| --- | --- | --- | --- | --- |
 | [LUM-0010](./tickets/desktop-quality/LUM-0010-first-run-cloud-onboarding.md) | First-run cloud onboarding | desktop-quality | P0 | #50 |
 | [LUM-0017](./tickets/desktop-quality/LUM-0017-speaker-identification-quality.md) | Speaker identification quality | desktop-quality | P0 | #57 |
 | [LUM-0018](./tickets/desktop-quality/LUM-0018-transcription-quality-and-latency.md) | Transcription quality and latency | desktop-quality | P0 | #58 |
 | [LUM-0021](./tickets/operations/LUM-0021-launch-qa-and-release-readiness.md) | Launch QA and release readiness | operations | P0 | #61 |
-| [LUM-0022](./tickets/operations/LUM-0022-observability-and-diagnostics.md) | Observability and diagnostics | operations | P1 | #62 |
-| [LUM-0025](./tickets/desktop-quality/LUM-0025-speaker-correction-negative-learning.md) | Speaker correction: negative learning (un-teach wrong matches) | desktop-quality | P0 | #65 |
 | [LUM-0030](./tickets/operations/LUM-0030-lumen-2-redesign-program-command-center.md) | Lumen 2.0 redesign program command center | operations | P0 | #70 |
-| [LUM-0041](./tickets/operations/LUM-0041-privacy-security-compliance-redesign-review.md) | Privacy, security, and compliance redesign review | operations | P0 | #81 |
-| [LUM-0043](./tickets/cloud-platform/LUM-0043-vendor-abstraction-and-routing-platform.md) | Vendor abstraction, capability routing, and hot-swap side-effect propagation | cloud-platform | P0 | #83 |
-| [LUM-0044](./tickets/operations/LUM-0044-github-board-and-pr-automation.md) | GitHub board + PR automation (free, agent-driven) | operations | P1 | #84 |
-| [LUM-0050](./tickets/cloud-platform/LUM-0050-speechmatics-diarization-adapter.md) | Speechmatics diarization capability adapter | cloud-platform | P1 | #90 |
-| [LUM-0054](./tickets/desktop-quality/LUM-0054-persist-per-meeting-language.md) | Persist per-meeting transcription + detected language | desktop-quality | P1 | #94 |
 | [LUM-0058](./tickets/cloud-platform/LUM-0058-cloud-sync-redesign-from-scratch.md) | Cloud sync + data platform: redesign from scratch | cloud-platform | P0 | #98 |
-| [LUM-0060](./tickets/operations/LUM-0060-error-handling-reporting-logging.md) | Error handling, safe error reporting, and structured logging (app + dashboard + landing) | operations | P0 | #100 |
-| [LUM-0063](./tickets/desktop-quality/LUM-0063-acoustic-tap-vendor-clock-alignment.md) | Acoustic tap ↔ vendor clock alignment (fix wrong-window turn embeddings) | desktop-quality | P1 | #103 |
-| [LUM-0064](./tickets/desktop-quality/LUM-0064-wire-acoustic-library-match-recognition.md) | Wire acoustic library-match into recognition (vendor-agnostic voice recognition) | desktop-quality | P1 | #104 |
 | [LUM-0065](./tickets/cloud-platform/LUM-0065-live-session-slot-self-heal.md) | Live-session concurrency slot self-heal (fix permanent `concurrency_limit` lockout) | cloud-platform | P0 | #105 |
-| [LUM-0072](./tickets/desktop-quality/LUM-0072-load-voice-library-into-live-engine.md) | Load the enrolled voice library into the live acoustic engine | desktop-quality | P0 | #112 |
 | [LUM-0078](./tickets/cloud-platform/LUM-0078-voiceprint-sync-merge.md) | Track B/3: voiceprint sync push/pull + count-weighted merge | cloud-platform | P1 | #117 |
 | [LUM-0079](./tickets/desktop-quality/LUM-0079-voiceprint-optin-recovery-onboarding.md) | Track B/4: opt-in + recovery-passphrase UI + new-device onboarding | desktop-quality | P1 | #118 |
-| [LUM-0082](./tickets/cloud-platform/LUM-0082-sync-composite-cursor-generalize.md) | Cloud sync: generalize `meeting`'s composite pull cursor to the other 11 tables (fixes F2) | cloud-platform | P1 | #121 |
-| [LUM-0085](./tickets/desktop-quality/LUM-0085-sync-conflict-ui-per-table.md) | Cloud sync: extend conflict-resolution UI to non-transcript conflicts | desktop-quality | P2 | #124 |
-| [LUM-0089](./tickets/desktop-quality/LUM-0089-cross-vendor-speaker-identity.md) | One named voice must resolve to the SAME identity across all vendors | desktop-quality | P0 | #128 |
-| [LUM-0093](./tickets/desktop-quality/LUM-0093-onnx-coreml-execution-provider.md) | CoreML execution provider for on-device ONNX (cut speaker-ID inference latency) | desktop-quality | P3 | #132 |
-| [LUM-0099](./tickets/cloud/LUM-0099-admin-users-500-and-error-observability.md) | `/admin/users` HTTP 500 + un-logged 500 causes (error observability) | cloud (apps/api) | P1 | #216 |
 | [LUM-0104](./tickets/cloud-platform/LUM-0104-backfill-provider-rate-cards-on-startup.md) | Backfill provider rate cards on existing databases | cloud-platform | P0 | #220 |
 | [LUM-0105](./tickets/dashboard-landing/LUM-0105-localhost-dashboard-cors.md) | Support dashboard access through localhost in local development | dashboard-landing | P1 | #221 |
-| [LUM-0106](./tickets/desktop-quality/LUM-0106-pulse-window-compact-responsive-redesign.md) | Pulse window compact responsive redesign | desktop-quality | P1 | #139 |
 | [LUM-0109](./tickets/cloud-platform/LUM-0109-local-cloud-live-vendor-environment-parity.md) | Local cloud stack must pass configured live-vendor credentials | Unspecified | P0 | #142 |
 | [LUM-0112](./tickets/dashboard-landing/LUM-0112-local-dashboard-auth-parity.md) | Local dashboard admin-auth parity | dashboard-landing | P0 | #224 |
 | [LUM-0118](./tickets/desktop-quality/LUM-0118-speaker-attribution-terminal-convergence.md) | Speaker attribution terminal convergence | desktop-quality | P0 | #163 |
@@ -157,6 +135,27 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 | [LUM-0135](./tickets/desktop-quality/LUM-0135-assistant-exposes-internal-cluster-ids.md) | Assistant shows users internal speaker cluster ids | desktop-quality | P2 | #176 |
 | [LUM-0138](./tickets/cloud-platform/LUM-0138-reconnect-blocked-by-own-concurrency-slot.md) | A mid-meeting reconnect is blocked by the concurrency slot it already holds | cloud-platform | P0 | #179 |
 | [LUM-0142](./tickets/dashboard-landing/LUM-0142-admin-table-false-row-interaction-hint.md) | Admin tables advertise unavailable row interaction | dashboard-landing | P2 | #183 |
+| [LUM-0203](./tickets/desktop-quality/LUM-0203-a-vendor-that-rarely-commits-renders-as-one-wall-of-text.md) | A vendor that rarely commits renders as one wall of text | desktop-quality | P1 | #264 |
+
+## In Review
+
+| Ticket | Title | Track | Priority | Issue |
+| --- | --- | --- | --- | --- |
+| [LUM-0022](./tickets/operations/LUM-0022-observability-and-diagnostics.md) | Observability and diagnostics | operations | P1 | #62 |
+| [LUM-0025](./tickets/desktop-quality/LUM-0025-speaker-correction-negative-learning.md) | Speaker correction: negative learning (un-teach wrong matches) | desktop-quality | P0 | #65 |
+| [LUM-0041](./tickets/operations/LUM-0041-privacy-security-compliance-redesign-review.md) | Privacy, security, and compliance redesign review | operations | P0 | #81 |
+| [LUM-0043](./tickets/cloud-platform/LUM-0043-vendor-abstraction-and-routing-platform.md) | Vendor abstraction, capability routing, and hot-swap side-effect propagation | cloud-platform | P0 | #83 |
+| [LUM-0050](./tickets/cloud-platform/LUM-0050-speechmatics-diarization-adapter.md) | Speechmatics diarization capability adapter | cloud-platform | P1 | #90 |
+| [LUM-0054](./tickets/desktop-quality/LUM-0054-persist-per-meeting-language.md) | Persist per-meeting transcription + detected language | desktop-quality | P1 | #94 |
+| [LUM-0060](./tickets/operations/LUM-0060-error-handling-reporting-logging.md) | Error handling, safe error reporting, and structured logging (app + dashboard + landing) | operations | P0 | #100 |
+| [LUM-0063](./tickets/desktop-quality/LUM-0063-acoustic-tap-vendor-clock-alignment.md) | Acoustic tap ↔ vendor clock alignment (fix wrong-window turn embeddings) | desktop-quality | P1 | #103 |
+| [LUM-0064](./tickets/desktop-quality/LUM-0064-wire-acoustic-library-match-recognition.md) | Wire acoustic library-match into recognition (vendor-agnostic voice recognition) | desktop-quality | P1 | #104 |
+| [LUM-0072](./tickets/desktop-quality/LUM-0072-load-voice-library-into-live-engine.md) | Load the enrolled voice library into the live acoustic engine | desktop-quality | P0 | #112 |
+| [LUM-0082](./tickets/cloud-platform/LUM-0082-sync-composite-cursor-generalize.md) | Cloud sync: generalize `meeting`'s composite pull cursor to the other 11 tables (fixes F2) | cloud-platform | P1 | #121 |
+| [LUM-0085](./tickets/desktop-quality/LUM-0085-sync-conflict-ui-per-table.md) | Cloud sync: extend conflict-resolution UI to non-transcript conflicts | desktop-quality | P2 | #124 |
+| [LUM-0089](./tickets/desktop-quality/LUM-0089-cross-vendor-speaker-identity.md) | One named voice must resolve to the SAME identity across all vendors | desktop-quality | P0 | #128 |
+| [LUM-0093](./tickets/desktop-quality/LUM-0093-onnx-coreml-execution-provider.md) | CoreML execution provider for on-device ONNX (cut speaker-ID inference latency) | desktop-quality | P3 | #132 |
+| [LUM-0099](./tickets/cloud/LUM-0099-admin-users-500-and-error-observability.md) | `/admin/users` HTTP 500 + un-logged 500 causes (error observability) | cloud (apps/api) | P1 | #216 |
 
 ## Todo
 
@@ -206,7 +205,6 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 | [LUM-0181](./tickets/operations/LUM-0181-repository-rules-skill-routing-project-board-sync.md) | Harden repository rules, skill routing, and project-board synchronization | operations | P1 | #237 |
 | [LUM-0182](./tickets/operations/LUM-0182-autonomous-agentic-operations-harness.md) | Autonomous agentic operations: cross-tool harness, budget, resume, and owner-attention protocol | operations | P1 | #239 |
 | [LUM-0187](./tickets/operations/LUM-0187-rerun-hosted-verification-after-billing-recovery.md) | Re-run hosted verification after GitHub Actions billing recovery | operations | P0 | #247 |
-| [LUM-0203](./tickets/desktop-quality/LUM-0203-a-vendor-that-rarely-commits-renders-as-one-wall-of-text.md) | A vendor that rarely commits renders as one wall of text | desktop-quality | P1 | #264 |
 
 ## Done
 
@@ -249,6 +247,8 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 | [LUM-0116](./tickets/cloud-platform/LUM-0116-sync-non-meeting-tombstone-purge.md) | Cloud sync: extend tombstone purge to non-meeting tables | cloud-platform | P3 | #147 |
 | [LUM-0117](./tickets/cloud-platform/LUM-0117-durable-admin-bonus-allowances.md) | Make admin bonus grants persist with development admin auth | cloud-platform | P0 | #227 |
 | [LUM-0120](./tickets/desktop-quality/LUM-0120-clip-export-c1.md) | Meeting clips C1: local clip export | desktop-quality | P2 | #157 |
+| [LUM-0044](./tickets/operations/LUM-0044-github-board-and-pr-automation.md) | GitHub board + PR automation (free, agent-driven) | operations | P1 | #84 |
+| [LUM-0106](./tickets/desktop-quality/LUM-0106-pulse-window-compact-responsive-redesign.md) | Pulse window compact responsive redesign | desktop-quality | P1 | #139 |
 
 ## Deferred
 

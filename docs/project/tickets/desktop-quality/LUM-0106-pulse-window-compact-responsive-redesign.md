@@ -1,12 +1,13 @@
 # LUM-0106 — Pulse window compact responsive redesign
 
-**Status:** In Review
+**Status:** Done
 **Track:** desktop-quality
 **Priority:** P1
 **Owner:** Unassigned
 **Created:** 2026-07-14
-**Updated:** 2026-07-14
+**Updated:** 2026-08-19
 **Issue:** #139
+**Landed:** commits cc2349d, a098fd2, ac28852 (merged to `main`)
 **Related:** LUM-0034, LUM-0042, LUM-0098
 
 ## Problem
@@ -104,3 +105,10 @@ None.
   native-title-bar allowance. Pure regression tests cover measured and platform-minimum conversion. A
   freshly packaged debug app was exercised through compact → Details → Details+Captions plus pause/resume;
   all four transport controls and both disclosure labels remained visible without clipping.
+
+## Status audit — 2026-08-19
+
+- Closed. All six acceptance criteria and all four verification lines are checked, and the three
+  implementation commits are ancestors of `main`. The one criterion later revised by LUM-0196
+  concerns the first-paint height only; the reported defects — clipped transport controls and a
+  reset window width — are fixed on `main`.

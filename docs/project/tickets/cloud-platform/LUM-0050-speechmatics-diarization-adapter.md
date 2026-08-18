@@ -7,6 +7,7 @@
 **Type:** Feature
 **Created:** 2026-07-05
 **Issue:** #90
+**Landed:** commits 5ccc2ec (merged to `main`)
 **Related:** `LUM-0043`, `packages/ai-providers/src/index.ts`, `apps/api/src/providers/registry.ts`, `apps/api/src/providers/batch.ts`
 
 ## Problem
@@ -47,3 +48,10 @@ The vendor capability registry (LUM-0043) has adapters for `stt.batch` and `llm.
   - Executable form: `SpeechmaticsDiarizer (LUM-0050 executable spec)` block in `apps/api/src/providers/registry.test.ts` — 6 tests, currently failing by design. `SpeechmaticsDiarizer` exists in `registry.ts` as a typed throwing stub so `pnpm --filter @lumen/api typecheck` and lint stay green and the 7 pre-existing tests still pass.
   - Spec decisions beyond the ticket text: timestamps read from `alternatives[0].time/.end_time` with fallback to result-level `start_time`/`end_time` (real Speechmatics json-v2 puts them on the result item; `FakeBatchTranscriber` puts them in the alternative — the adapter must handle both); malformed transcript throws, empty `results` returns `[]`; job defaults mirror `SpeechmaticsBatchAdapter` (accuracy `enhanced`, region `opts → context → eu2`, language `context.language → auto`).
   - Next loop: implement `diarize()` + the `buildProviderRegistry` registration to turn the 6 spec tests green. No contract changes needed — `Diarizer`/`SpeakerTurn`/`diarization` already exist in `@lumen/ai-providers` and `shared-contracts`.
+
+## Status audit — 2026-08-19
+
+- `**Landed:**` filled in with the commits that carry this ticket's implementation and are
+  ancestors of `main`, so the `In Review` status is now backed by merged code rather than by
+  assertion. Status left at `In Review` because the ticket still records an outstanding
+  review or owner-verification step.

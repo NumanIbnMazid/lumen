@@ -1,12 +1,13 @@
 # LUM-0044 — GitHub board + PR automation (free, agent-driven)
 
-**Status:** In Review
+**Status:** Done
 **Track:** operations  
 **Priority:** P1  
 **Owner:** Unassigned  
 **Created:** 2026-07-05  
-**Updated:** 2026-07-05  
+**Updated:** 2026-08-19
 **Issue:** #84
+**Landed:** commits 29d5476, 508d722 (merged to `main`)
 **Related:** `docs/project/redesign/project-board-automation.md`, `LUM-0040`
 
 ## Problem
@@ -90,3 +91,10 @@ None.
 - 2026-07-05 — GitHub auth refreshed and project sync started. Created/reused GitHub Project **Lumen Redesign** (#2) and mirrored at least `LUM-0001` (issue #41). Live sync hit GitHub GraphQL API rate limit after project reached 35 items. Rate limit later reset to full (`5000/5000`). Script was updated to cache issues/project items, add retry/backoff, link project to repo, parse all legacy tickets (`LUM-0001` onward), and expose `pnpm loop:github-sync:live`. Next session should run `pnpm loop:github-sync:live` to finish remaining tickets, then verify project has 44 items.
 
 - 2026-07-05 — Resumed after rate-limit handoff. `pnpm loop:github-sync:live` completed all 44 tickets. Verified GitHub Project #2 has 44 LUM items and the repo has 44 LUM issues. Added a local/manual PR status updater (`scripts/ai-loop/github-pr-status.mjs`) plus an opt-in GitHub Actions workflow (`.github/workflows/project-automation.yml`) that only runs when `LUMEN_PROJECT_TOKEN` is configured, so GitHub Free/Actions limits or missing secrets do not block manual progress.
+
+## Status audit — 2026-08-19
+
+- Closed. Every acceptance criterion and every verification line is checked, the implementation
+  commits are ancestors of `main`, and the result is observable today: all 224 local tickets name
+  a GitHub issue, `node scripts/check-ticket-issues.mjs` passes, and no ticket in a terminal state
+  has a stale open issue. Nothing a reader would still see is outstanding.

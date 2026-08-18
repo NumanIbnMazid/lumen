@@ -5,8 +5,9 @@
 **Priority:** P0  
 **Owner:** Unassigned  
 **Created:** 2026-07-01  
-**Updated:** 2026-07-05
+**Updated:** 2026-08-19
 **Issue:** #65
+**Landed:** commits ce68c61, a7567c2, e519622, 2be8509, 25978a9 (merged to `main`)
 **Related:** briefs/0024-speaker-engine-rewrite.md; briefs/0019-speaker-misidentification-analysis.md; docs/audits/speaker-identification-feature-audit-2026-06-11.md; docs/project/tickets/desktop-quality/LUM-0017-speaker-identification-quality.md
 
 ## Problem
@@ -166,3 +167,10 @@ table already registered for `VoiceProfileIdentifier`.
   test. Manual correction paths (rename, merge/assign-voice, per-line) wired.
   `speakerRecognitionStatus` maps `voice_library` → `auto`. Automated verification
   green; live multi-speaker QA remains before closing the ticket.
+
+## Status audit — 2026-08-19
+
+- `**Landed:**` filled in with the commits that carry this ticket's implementation and are
+  ancestors of `main`, so the `In Review` status is now backed by merged code rather than by
+  assertion. Status left at `In Review` because the ticket still records an outstanding
+  review or owner-verification step.

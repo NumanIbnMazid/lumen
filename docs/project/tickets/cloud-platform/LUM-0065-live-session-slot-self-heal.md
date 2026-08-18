@@ -1,11 +1,11 @@
 # LUM-0065 — Live-session concurrency slot self-heal (fix permanent `concurrency_limit` lockout)
 
-**Status:** In Review (fix landed + api suite green; awaiting owner redeploy + confirm)
+**Status:** In Progress (demoted from In Review by the 2026-08-19 tracker audit: no commit implementing it is reachable from the integration branch, which this repository's status guard requires before In Review)
 **Track:** cloud-platform
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-09
-**Updated:** 2026-07-09
+**Updated:** 2026-08-19
 **Issue:** #105
 **Related:** LUM-0062 (managed vendor selection / session token minting)
 
@@ -39,3 +39,10 @@ Track per-session liveness and reap dead slots before enforcing the cap:
 
 ## Follow-up
 - Consider a periodic server-side sweep (cron) to close ancient stale rows even without an open attempt (housekeeping; not required for correctness).
+
+## Status audit — 2026-08-19
+
+- Status corrected from `In Review` to `In Progress`. `main` sits at `95b44b8` and has not moved
+  since 2026-07-25; no commit implementing this ticket is reachable from it, so there is nothing
+  for a reviewer to review and `scripts/check-ticket-status.mjs` would refuse the claim. The work
+  itself was not re-scoped — only the status was made checkable.

@@ -5,8 +5,9 @@
 **Priority:** P1
 **Owner:** Unassigned
 **Created:** 2026-07-09
-**Updated:** 2026-07-09
+**Updated:** 2026-08-19
 **Issue:** #104
+**Landed:** commits ce28ecd (merged to `main`)
 **Related:** LUM-0055 (acoustic engine — built the matcher), LUM-0025 (negative learning), LUM-0056 (DER validation gate)
 
 ## Problem
@@ -50,3 +51,10 @@ Precision guardrails already exist and must be kept: `MIN_ACOUSTIC_COSINE_FOR_MA
 
 ## Risk
 Adds a new recognition source on the live path. Bounded by the precision gate (worst case = no name), but still a behavior change — land as its own slice with the DER validation above.
+
+## Status audit — 2026-08-19
+
+- `**Landed:**` filled in with the commits that carry this ticket's implementation and are
+  ancestors of `main`, so the `In Review` status is now backed by merged code rather than by
+  assertion. Status left at `In Review` because the ticket still records an outstanding
+  review or owner-verification step.

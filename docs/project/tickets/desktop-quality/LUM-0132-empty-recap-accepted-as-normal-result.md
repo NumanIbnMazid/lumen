@@ -1,11 +1,11 @@
 # LUM-0132 — A recap with no supported content is shown as a normal result
 
-**Status:** In Review
+**Status:** In Progress (demoted from In Review by the 2026-08-19 tracker audit: no commit implementing it is reachable from the integration branch, which this repository's status guard requires before In Review)
 **Track:** desktop-quality
 **Priority:** P1
 **Owner:** Unassigned
 **Created:** 2026-07-26
-**Updated:** 2026-07-26
+**Updated:** 2026-08-19
 **Issue:** #173
 **Related:** LUM-0115, LUM-0125, LUM-0129, LUM-0130,
 `docs/project/audits/core-feature-all-vendor-hardening-run-2026-07-26.md`
@@ -170,3 +170,10 @@ None.
   `Risks & open questions` stayed correctly empty for a source with none. This
   confirms partial emptiness remains legal and the new rule does not false-fire;
   it does not by itself exercise the rejection path, which the unit tests own.
+
+## Status audit — 2026-08-19
+
+- Status corrected from `In Review` to `In Progress`. `main` sits at `95b44b8` and has not moved
+  since 2026-07-25; no commit implementing this ticket is reachable from it, so there is nothing
+  for a reviewer to review and `scripts/check-ticket-status.mjs` would refuse the claim. The work
+  itself was not re-scoped — only the status was made checkable.

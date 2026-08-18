@@ -1,11 +1,11 @@
 # LUM-0187 — Re-run hosted verification after GitHub Actions billing recovery
 
-**Status:** Blocked
+**Status:** Blocked — hosted GitHub Actions cannot start any job on this repository. The account annotation reads: a recent payment failed or the Actions spending limit needs to be increased. Re-confirmed 2026-08-19 against the most recent PR Checks and Speaker harness runs, in which all ten jobs completed as failures with zero steps executed. Owner action: restore Actions billing capacity under Settings then Billing and plans. Once runners allocate, re-run PR Checks and Speaker harness against the exact replacement commit and reconcile any divergence from the local parity report.
 **Track:** operations
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-30
-**Updated:** 2026-07-30
+**Updated:** 2026-08-19
 **Issue:** #247
 **Landed:**
 **Related:** LUM-0186, canonical draft PR #242
@@ -148,3 +148,9 @@ reviews, coverage gaps, and public speaker-gate result.
   exact-head hosted PR Checks and Speaker Harness again failed with empty step
   arrays. Exact URLs and SHA are recorded on issue #247 and the PR; no merge
   exception or hosted pass is claimed.
+
+## Status audit — 2026-08-19
+
+- The status field said only `Blocked`. It now names the blocker and the owner action. The block
+  was re-verified on 2026-08-19 rather than taken on trust: the newest hosted runs are still
+  failing before any step executes, with the billing annotation attached.

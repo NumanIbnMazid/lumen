@@ -1,11 +1,11 @@
 # LUM — Speaker identification quality
 
-**Status:** In Review
+**Status:** In Progress (demoted from In Review by the 2026-08-19 tracker audit: no commit implementing it is reachable from the integration branch, which this repository's status guard requires before In Review)
 **Track:** desktop-quality  
 **Priority:** P0  
 **Owner:** Unassigned  
 **Created:** 2026-06-27  
-**Updated:** 2026-07-05
+**Updated:** 2026-08-19
 **Issue:** #57
 **Related:** briefs/0010-speaker-identification.md; briefs/0019-speaker-misidentification-analysis.md
 
@@ -93,3 +93,10 @@ No new schema planned unless fixtures expose missing audit fields.
 
 - 2026-06-27 — Added over-detection mitigation: non-Team managed plans cap visible speakers to 8, Speechmatics generic max subtracts enrolled profiles, and live UI/document flush suppresses weak anonymous artifact clusters beyond the budget.
 - 2026-07-04 — Reduced live garbage-speaker rows at turn boundaries: committed Speechmatics finals now use the dominant per-word speaker label instead of the last word's label, while partials still use the latest word for responsive handoff preview. Added regression tests for trailing speaker blips and dominant incoming speakers. Verification: `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --bin lumen speechmatics::tests`, `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --bin lumen live_transcript_buffer::tests`, and `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --bin lumen speaker_engine`.
+
+## Status audit — 2026-08-19
+
+- Status corrected from `In Review` to `In Progress`. `main` sits at `95b44b8` and has not moved
+  since 2026-07-25; no commit implementing this ticket is reachable from it, so there is nothing
+  for a reviewer to review and `scripts/check-ticket-status.mjs` would refuse the claim. The work
+  itself was not re-scoped — only the status was made checkable.

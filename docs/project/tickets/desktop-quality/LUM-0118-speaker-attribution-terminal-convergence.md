@@ -1,11 +1,11 @@
 # LUM-0118 — Speaker attribution terminal convergence
 
-**Status:** In Review
+**Status:** In Progress (demoted from In Review by the 2026-08-19 tracker audit: no commit implementing it is reachable from the integration branch, which this repository's status guard requires before In Review)
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-22
-**Updated:** 2026-07-30
+**Updated:** 2026-08-19
 **Issue:** #163
 **Related:** LUM-0091, LUM-0103, LUM-0089, LUM-0146
 
@@ -77,3 +77,10 @@ and retain an audit-safe distinction between unknown and named speech.
 - **2026-07-30:** private-derived fixture references were removed. In Review
   means the implementation is awaiting clean-history independent review and
   final all-vendor evidence; it does not claim merge readiness.
+
+## Status audit — 2026-08-19
+
+- Status corrected from `In Review` to `In Progress`. `main` sits at `95b44b8` and has not moved
+  since 2026-07-25; no commit implementing this ticket is reachable from it, so there is nothing
+  for a reviewer to review and `scripts/check-ticket-status.mjs` would refuse the claim. The work
+  itself was not re-scoped — only the status was made checkable.
