@@ -1706,3 +1706,38 @@ elevenlabs column, and it moves the wrong way.
    The claim that contest cannot reach (A)'s win does not depend on that: it
    follows from (C) reproducing none of (A)'s speechmatics movement, whichever of
    the two stories produced the identical column.
+
+## Corpus measurement — 2026-08-19
+
+The owner reported rows reading `Unknown speaker` from a live meeting (finding 8). Measured on
+the local corpus rather than reasoned about, and the result disconfirms the obvious explanation.
+
+**How many.** 5,850 of 108,991 rows (**5.4%**) carry no speaker at all — the `unattributed` case
+in `speakerDisplay.ts`, the one that genuinely has no cluster id and therefore cannot be bulk
+corrected either. They appear in 151 of 278 meetings, so this is ordinary, not one bad capture.
+
+**"Too short to embed" does not explain it.** `MIN_EMBED_TURN_MS` is 1,200 ms, so the natural
+story is that these rows are simply too short for the embedder. Split by duration:
+
+| row length | unattributed | attributed | unattributed rate |
+| --- | ---: | ---: | ---: |
+| under 1,200 ms | 5,243 | 81,975 | **6.0%** |
+| 1,200 ms or more | 607 | 21,166 | **2.8%** |
+
+Being short roughly **doubles** the risk — a real effect, and it is this ticket's subject. But
+**94% of short rows do get a speaker**, so shortness is a risk factor and not the cause. A fix
+aimed only at "rows below the embedding floor" would leave most of the 5,850 exactly where they
+are, and would be measured as a success against the wrong denominator.
+
+It also means the 607 unattributed rows that are *long enough to embed* are the more interesting
+group: they had the duration and still got nobody.
+
+**No acoustic evidence survives to check against.** `transcript_segment` carries
+`acoustic_verdict`, `acoustic_owner` and `acoustic_overlap_ms`, which would have said whether the
+engine knew the owner and failed to apply it. All three are **NULL on all 108,991 rows**, and the
+three column names appear **nowhere in the Rust source** — no reader, no writer. They are dead
+columns from a version no longer in the tree. So "the engine knew and did not use it" cannot be
+tested from stored data at all; that evidence would have to be captured live.
+
+Neither finding changes this ticket's scope. Both change what a fix has to be measured against,
+which is why they are recorded here rather than acted on.
