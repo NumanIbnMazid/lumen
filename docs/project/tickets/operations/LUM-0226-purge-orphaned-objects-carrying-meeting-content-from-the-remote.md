@@ -1,11 +1,11 @@
 # LUM-0226 — Purge orphaned objects carrying meeting content from the remote
 
-**Status:** Blocked
+**Status:** Todo
 **Issue:** #288
 **Track:** operations
 **Priority:** P3
 **Type:** chore
-**Owner:** Repository owner — this cannot be done by an agent
+**Owner:** Repository owner — optional tidy-up, not a blocker
 **Created:** 2026-08-15
 **Updated:** 2026-08-15
 **Related:** LUM-0223 (the work during which the content was added and removed)
@@ -153,3 +153,16 @@ The original claim was stated to the owner as fact across several messages befor
 it was measured properly. A privacy claim asserted at P1 without disabling the
 credential helper is not evidence, and the same probe design would mis-measure any
 private repository. Recorded here so the mistake is not repeated.
+
+## 2026-08-15 — status corrected from Blocked to Todo
+
+`Blocked` was carried over from when this was believed to be an exposure requiring
+escalation. It is not blocked: nothing is waiting on anything, and no work is
+prevented. After the severity correction above, what is left is an optional
+tidy-up of unreachable objects inside a private repository with a single
+collaborator and no forks — worth doing if the owner wants it, and equally
+reasonable to close unactioned.
+
+Recorded because a status of `Blocked` on the board implies something is stuck and
+someone should unstick it, which would misrepresent this and pull attention it
+does not need.
