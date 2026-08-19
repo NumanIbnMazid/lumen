@@ -1,7 +1,7 @@
 # LUM-0232 — Vendor diarization is evidence the speaker engine never sees
 
 **Status:** In Progress
-**Landed:** <not merged — committed as 2bcd02a4 (the bridge), f51fff45 (Soniox label shape covered) on `feat/phase1-app-hardening`; `main` is not a descendant, so the status guard keeps this In Progress>
+**Landed:** <not merged — at commit 2bcd02a4 (the bridge) and commit f51fff45 (Soniox label shape covered) on `feat/phase1-app-hardening`; `main` is not a descendant, so the status guard keeps this In Progress>
 **Track:** desktop-quality
 **Priority:** P0
 **Type:** bug

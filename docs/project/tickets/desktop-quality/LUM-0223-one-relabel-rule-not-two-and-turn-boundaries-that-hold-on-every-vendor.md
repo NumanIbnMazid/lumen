@@ -709,3 +709,41 @@ There is nothing to decide. What remains is an engine limitation, already
 characterised across ten closed routes and summarised in LUM-0192: the
 segmentation model produces no second-speaker signal at these moments, and no
 layer above it can invent one.
+
+## The measurement rule this ticket must be worked under (2026-08-19)
+
+A change bounding the turn ledger's vendor-token fallback was shipped and reverted the same day
+(commit `daf8598b`, reverted by commit `b94f201a`). It is worth reading before attempting this again, because the
+trap is not obvious and it has now caught three separate attempts on this ticket.
+
+**Row-level purity metrics are monotonically purchasable.** `impureRows` and `crossSpeakerFinals`
+both fall as rows get shorter, whatever causes the shortening. Measured: a speaker-blind rule that
+starts a new row every 4.5 s — no acoustic evidence, no vendor token, no speaker id — reproduces
+the shipped fix's numbers exactly (`impureRows=3`, `crossSpeakerFinals=17`). At 2 s it reaches
+`impureRows=1`, beating any real fix, at 64 rows.
+
+Two guards that look protective are not:
+
+- **Unattributed count.** `meetingCaptionQuality.test.ts:533` counts unattributed *finals*, which is
+  invariant under any regrouping. Its flatness is what the shortening hypothesis predicts.
+- **Wrong-name count.** Holding constant while row count rises is dilution, not correction — the
+  rate fell 23% → 14% purely by minting rows.
+
+**The boundary-invariant numbers are the honest ones:**
+
+| metric | where | why it cannot be bought |
+| --- | --- | --- |
+| finals whose `speaker_id` changed | diff two captures' final-by-final attribution | regrouping never changes a final's owner |
+| `insideFinals minorityWords` | the suite already computes it (`meetingRowTruth.test.ts:878-880`) | measured inside a final, below the row |
+| `finalsWithAnyMinority` | same | same |
+
+`meetingRowTruth.test.ts:878-880` already says it: *"a green row-purity number arriving with that
+count unchanged means the words are still mixed, one layer down."*
+
+**Acceptance for any future attempt on this ticket:** it must move at least one boundary-invariant
+number, and it must be compared against a speaker-blind chop of matching row count as a control.
+A change that improves no attribution is not an attribution fix, whatever the row metrics say.
+
+**Also check turn continuity.** The reverted change cut cross-speaker finals while making one
+person's continuous speech span more rows (multi-row spans 5 → 8, worst case 6 → 7). That is
+LUM-0207's defect, and trading into it is not progress.
