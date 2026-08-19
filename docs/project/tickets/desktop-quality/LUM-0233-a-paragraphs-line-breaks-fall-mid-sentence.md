@@ -1,6 +1,7 @@
 # LUM-0233 — A paragraph's line breaks fall mid-sentence
 
 **Status:** In Progress
+**Landed:** <not merged — committed as a60a912f (sentence-aligned re-flow, and the block identity fix it needed) on `feat/phase1-app-hardening`; `main` is not a descendant, so the status guard keeps this In Progress>
 **Track:** desktop-quality
 **Priority:** P1
 **Type:** bug
