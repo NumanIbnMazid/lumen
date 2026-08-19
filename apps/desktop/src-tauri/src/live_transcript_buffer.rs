@@ -442,6 +442,25 @@ pub(crate) const LOCAL_FIRST_WINDOW: &str = "local_first_window";
 /// ignore it.
 pub(crate) const LOCAL_FIRST_RELABEL: &str = "local_first_relabel";
 
+/// The stop-time acoustic replay named a row the live rolling window never
+/// covered.
+///
+/// Same "first attribution, not a correction" status as [`LOCAL_FIRST_WINDOW`]
+/// -- both apply only to a row that had no speaker yet.
+pub(crate) const FINALIZE_LOCAL_TIMELINE_REASON: &str = "finalize_local_timeline";
+
+/// LUM-0232: a row the local acoustic timeline had no opinion about at all
+/// (`LocalRangeEvidence::None`) inherited its owner from another span in the
+/// SAME vendor epoch that the vendor's own diarization labelled identically,
+/// and that local acoustics separately attributed with confidence.
+///
+/// This is a bridge across an acoustic gap, never a name: nothing here reads,
+/// stores, or displays the vendor's raw label (LUM-0055), only the relational
+/// fact "same token, same epoch, so the same mouth produced both spans". Like
+/// [`LOCAL_FIRST_WINDOW`], this only ever fires on a row with no existing
+/// speaker, so it is a first attribution, never a correction.
+pub(crate) const VENDOR_EPOCH_BRIDGE: &str = "vendor_epoch_bridge";
+
 /// Does a segment `[row_start, row_end)` fall inside the span `[start, end)`?
 ///
 /// One definition, used by every range operation, because the two that existed
@@ -4920,18 +4939,35 @@ impl LiveTranscriptBuffer {
     }
 
     pub fn local_range_evidence(&self, start_ms: i64, end_ms: i64) -> LocalRangeEvidence {
-        let duration_ms = end_ms.saturating_sub(start_ms);
-        if duration_ms <= 0 {
-            return LocalRangeEvidence::None;
-        }
         let timeline = self
             .local_timeline
             .read()
             .unwrap_or_else(|error| error.into_inner());
+        Self::local_range_evidence_over(timeline.iter(), start_ms, end_ms)
+    }
+
+    /// Same rule as [`Self::local_range_evidence`], evaluated against an
+    /// already-acquired timeline iterator instead of taking the lock itself.
+    ///
+    /// Exists for callers that must keep the documented timeline-before-
+    /// segments lock order and already hold a timeline snapshot for another
+    /// reason -- `finalize_adjacent_unattributed_fragments` snapshots the
+    /// timeline before it takes `segments_write()`, and its LUM-0232
+    /// vendor-epoch-bridge pass needs this exact classification while that
+    /// write lock is held, so it must not re-enter the timeline lock.
+    fn local_range_evidence_over<'a>(
+        timeline: impl Iterator<Item = &'a LocalSpeakerSegment>,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> LocalRangeEvidence {
+        let duration_ms = end_ms.saturating_sub(start_ms);
+        if duration_ms <= 0 {
+            return LocalRangeEvidence::None;
+        }
         let too_brief_to_decide_itself = duration_ms < MIN_EMBED_TURN_MS;
         let mut candidates: HashMap<&str, i64> = HashMap::new();
         let mut swept = false;
-        for segment in timeline.iter() {
+        for segment in timeline {
             let overlap_ms = (end_ms.min(segment.end_ms) - start_ms.max(segment.start_ms)).max(0);
             if overlap_ms == 0 {
                 continue;
@@ -5485,6 +5521,35 @@ impl LiveTranscriptBuffer {
             row.speaker_id = Some(cluster_id);
             row.speaker_updated_at = Some(now);
             row.speaker_update_reason = Some(LOCAL_FIRST_WINDOW.to_string());
+        } else if local_evidence == LocalRangeEvidence::None {
+            // LUM-0232: the local acoustic timeline has no opinion at all
+            // about this span (not ambiguous, not swept -- silent). Before
+            // rendering it unattributed, ask whether the vendor's own
+            // diarization -- independent evidence about this exact span, not
+            // a guess from its neighbours -- ties it, within this same
+            // vendor epoch, to a span local acoustics already attributed
+            // with confidence.
+            if let Some(provider_turn) = row.provider_turn.as_ref() {
+                // Timeline before segments, matching the documented lock
+                // order used throughout this buffer.
+                let local_timeline = self
+                    .local_timeline
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                let donors = self.segments.read().unwrap_or_else(|e| e.into_inner());
+                if let Some(cluster_id) = Self::vendor_epoch_bridge_owner(
+                    donors.iter(),
+                    local_timeline.iter(),
+                    provider_turn,
+                    &row.id,
+                ) {
+                    drop(donors);
+                    drop(local_timeline);
+                    row.speaker_id = Some(cluster_id);
+                    row.speaker_updated_at = Some(now);
+                    row.speaker_update_reason = Some(VENDOR_EPOCH_BRIDGE.to_string());
+                }
+            }
         }
         if row.speaker_id.is_some() {
             let mut segments = self
@@ -5565,6 +5630,101 @@ impl LiveTranscriptBuffer {
                         || (row.turn_epoch.vendor == epoch.vendor
                             && row.turn_epoch.sequence.abs_diff(epoch.sequence) == 1))
             })
+    }
+
+    /// Whether `reason` names an attribution the LOCAL acoustic timeline made
+    /// with confidence about this exact span -- as opposed to a textual guess
+    /// from a neighbouring row (`finalize_adjacent`), the vendor-label engine
+    /// path used only when local-first is off (`speechmatics_live`), the
+    /// separate meeting-wide durability repair
+    /// (`reconcile_provider_correlated_fragments`'s `finalize_provider_correlation`,
+    /// which reasons about a cluster's overall durability rather than this
+    /// span), or the vendor-epoch bridge itself.
+    ///
+    /// This is the donor eligibility test for [`Self::vendor_epoch_bridge_owner`]
+    /// (LUM-0232). Restricting donors to this whitelist, rather than excluding
+    /// [`VENDOR_EPOCH_BRIDGE`] alone, is what makes "no transitive chains"
+    /// hold regardless of call order: a bridged row's own reason is never in
+    /// this list, so it can never itself become a donor, in this call or any
+    /// later one.
+    fn is_confident_local_attribution(reason: Option<&str>) -> bool {
+        matches!(
+            reason,
+            Some(LOCAL_FIRST_WINDOW)
+                | Some(LOCAL_FIRST_RELABEL)
+                | Some(FINALIZE_LOCAL_TIMELINE_REASON)
+        )
+    }
+
+    /// LUM-0232 vendor-epoch bridge: find the owner for a span the local
+    /// acoustic timeline is silent about, by looking for another row that
+    /// shares its `ScopedProviderTurn` -- same vendor, same epoch, same
+    /// vendor diarization token -- and that local acoustics attributed with
+    /// confidence.
+    ///
+    /// A donor must clear two independent bars, both about THIS specific
+    /// donor row, never about its neighbours:
+    ///
+    /// * Its stored reason names a real local-acoustic attribution (see
+    ///   [`Self::is_confident_local_attribution`]) -- never the vendor-label
+    ///   engine path, never a textual guess, and never the bridge itself
+    ///   (this is what keeps a bridge from ever donating through another
+    ///   bridge -- no transitive chains).
+    /// * The CURRENT local timeline still independently names the donor's
+    ///   own span the same owner, at the same strict bar
+    ///   [`Self::local_range_evidence`] uses to name a row outright. A
+    ///   reason string alone is provenance, not standing evidence -- a
+    ///   cluster merge or a correction could leave a stale reason behind,
+    ///   and only a live check catches that.
+    ///
+    /// `ScopedProviderTurn` already carries the vendor's raw label only as an
+    /// opaque, epoch-scoped hash (`opaque_evidence_token`), never the label
+    /// itself, so this compares tokens for equality and never reads one
+    /// (LUM-0055). Equality also means this can never cross an epoch
+    /// boundary: `ScopedProviderTurn` embeds `epoch_sequence`, so a token
+    /// reused after a reconnect scopes to a distinct value and simply never
+    /// matches.
+    ///
+    /// Returns `None` -- refusing to attribute -- when no eligible donor
+    /// shares this provider turn, or when donors that do disagree with each
+    /// other. Contested evidence is not a bridge.
+    fn vendor_epoch_bridge_owner<'a, T>(
+        segments: impl Iterator<Item = &'a LiveTranscriptSegment>,
+        local_timeline: T,
+        provider_turn: &ScopedProviderTurn,
+        exclude_segment_id: &str,
+    ) -> Option<String>
+    where
+        T: Iterator<Item = &'a LocalSpeakerSegment> + Clone,
+    {
+        let mut owner: Option<&str> = None;
+        for row in segments {
+            if row.id == exclude_segment_id {
+                continue;
+            }
+            if row.provider_turn.as_ref() != Some(provider_turn) {
+                continue;
+            }
+            if !Self::is_confident_local_attribution(row.speaker_update_reason.as_deref()) {
+                continue;
+            }
+            let Some(candidate) = row.speaker_id.as_deref() else {
+                continue;
+            };
+            let still_corroborated = matches!(
+                Self::local_range_evidence_over(local_timeline.clone(), row.start_ms, row.end_ms),
+                LocalRangeEvidence::Unique(owner_id) if owner_id == candidate
+            );
+            if !still_corroborated {
+                continue;
+            }
+            match owner {
+                Some(existing) if existing != candidate => return None,
+                Some(_) => {}
+                None => owner = Some(candidate),
+            }
+        }
+        owner.map(str::to_string)
     }
 
     /// Atomically claim a local rolling context once its end has moved by the
@@ -6049,7 +6209,52 @@ impl LiveTranscriptBuffer {
                 }
                 row.speaker_id = Some(speaker_id);
                 row.speaker_updated_at = Some(now);
-                row.speaker_update_reason = Some("finalize_local_timeline".to_string());
+                row.speaker_update_reason = Some(FINALIZE_LOCAL_TIMELINE_REASON.to_string());
+                resolved += 1;
+            }
+        }
+
+        // LUM-0232: the vendor-epoch bridge. A row the strict acoustic replay
+        // just above still could not name -- `LocalRangeEvidence::None`, the
+        // local timeline has NO opinion about this exact span, not a
+        // contradicted or ambiguous one -- may still share a vendor
+        // diarization token, within this same vendor epoch, with a row local
+        // acoustics DID attribute with confidence. That is the vendor
+        // asserting "same mouth" about a span independent of its neighbours,
+        // which is why this is not the adjacency guess below: it reads the
+        // row's own vendor evidence, never a neighbouring row's owner.
+        //
+        // Snapshot first: `vendor_epoch_bridge_owner` needs read access to
+        // every row's `provider_turn`/`speaker_id`/`speaker_update_reason`
+        // while the loop below holds `row` mutably, and a snapshot also
+        // freezes the pool of eligible donors before any row in it can be
+        // bridged itself -- which is what keeps a bridge from ever donating
+        // through another bridge (no transitive chains).
+        if self.local_first() {
+            let donor_snapshot: Vec<LiveTranscriptSegment> = segments.iter().cloned().collect();
+            for row in segments.iter_mut().filter(|row| row.speaker_id.is_none()) {
+                if Self::local_range_evidence_over(timeline.iter(), row.start_ms, row.end_ms)
+                    != LocalRangeEvidence::None
+                {
+                    continue;
+                }
+                let Some(provider_turn) = row.provider_turn.as_ref() else {
+                    continue;
+                };
+                let Some(owner) = Self::vendor_epoch_bridge_owner(
+                    donor_snapshot.iter(),
+                    timeline.iter(),
+                    provider_turn,
+                    &row.id,
+                ) else {
+                    continue;
+                };
+                if !Self::advance_row_speaker_revision(row) {
+                    continue;
+                }
+                row.speaker_id = Some(owner);
+                row.speaker_updated_at = Some(now);
+                row.speaker_update_reason = Some(VENDOR_EPOCH_BRIDGE.to_string());
                 resolved += 1;
             }
         }
@@ -8722,6 +8927,334 @@ mod tests {
 
         assert_eq!(b.finalize_adjacent_unattributed_fragments(), 0);
         assert!(b.snapshot_segments()[0].speaker_id.is_none());
+    }
+
+    /// LUM-0232: the local acoustic timeline is completely silent about a
+    /// span, but the vendor labelled it with the SAME token, in the SAME
+    /// epoch, as a span local acoustics already attributed with confidence.
+    /// That is the vendor's own independent statement about this exact span
+    /// -- not a guess from its neighbours -- and it fires on the live path,
+    /// the moment the final commits.
+    #[test]
+    fn vendor_epoch_bridge_attributes_a_span_the_local_timeline_never_covered() {
+        let buffer = LiveTranscriptBuffer::new("m-vendor-bridge-basic".into());
+        buffer.set_local_first(true);
+        let epoch = buffer.begin_vendor_epoch("speechmatics");
+
+        buffer.record_local_speaker_segment(0, 2_000, "host".into());
+        let donor = commit_with_turn(
+            &buffer,
+            &epoch,
+            0,
+            2_000,
+            "the confidently attributed half",
+            Some("S1"),
+            LocalRangeEvidence::Unique("host".into()),
+        );
+        assert_eq!(donor.speaker_id.as_deref(), Some("host"));
+        assert_eq!(
+            donor.speaker_update_reason.as_deref(),
+            Some(LOCAL_FIRST_WINDOW)
+        );
+
+        // A brief interjection the acoustic timeline never covers at all --
+        // pure silence in the local record -- but the vendor carries the
+        // SAME diarization token for it, in the SAME epoch.
+        let recipient = commit_with_turn(
+            &buffer,
+            &epoch,
+            5_000,
+            5_400,
+            "Yeah.",
+            Some("S1"),
+            LocalRangeEvidence::None,
+        );
+
+        assert_eq!(
+            recipient.speaker_id.as_deref(),
+            Some("host"),
+            "the same vendor token in the same epoch bridges the acoustic gap"
+        );
+        assert_eq!(
+            recipient.speaker_update_reason.as_deref(),
+            Some(VENDOR_EPOCH_BRIDGE)
+        );
+    }
+
+    /// A vendor label is only meaningful within the epoch that issued it —
+    /// across a reconnect the vendor may renumber and reissue the same raw
+    /// token for somebody else entirely. `ScopedProviderTurn` embeds the
+    /// epoch sequence for exactly this reason.
+    #[test]
+    fn vendor_epoch_bridge_does_not_cross_an_epoch_boundary() {
+        let buffer = LiveTranscriptBuffer::new("m-vendor-bridge-epoch".into());
+        buffer.set_local_first(true);
+        let epoch_one = buffer.begin_vendor_epoch("speechmatics");
+
+        buffer.record_local_speaker_segment(0, 2_000, "host".into());
+        let donor = commit_with_turn(
+            &buffer,
+            &epoch_one,
+            0,
+            2_000,
+            "before the reconnect",
+            Some("S1"),
+            LocalRangeEvidence::Unique("host".into()),
+        );
+        assert_eq!(donor.speaker_id.as_deref(), Some("host"));
+
+        // Reconnect: a new epoch begins and may reuse token "S1" for a
+        // different speaker altogether.
+        let epoch_two = buffer.begin_vendor_epoch("speechmatics");
+        let recipient = commit_with_turn(
+            &buffer,
+            &epoch_two,
+            10_000,
+            10_400,
+            "Yeah.",
+            Some("S1"),
+            LocalRangeEvidence::None,
+        );
+
+        assert!(
+            recipient.speaker_id.is_none(),
+            "the same raw token in a NEW epoch must not bridge across the reconnect"
+        );
+    }
+
+    /// `SweepContradiction` means the acoustic timeline actively disagrees
+    /// with this span (a long run sweeps clean across a too-short row), not
+    /// that it is silent about it. The bridge exists to fill a genuine gap,
+    /// never to overrule contradicting acoustic evidence, so it must refuse
+    /// here even though the vendor label matches a confidently attributed
+    /// donor.
+    #[test]
+    fn vendor_epoch_bridge_refuses_a_sweep_contradiction() {
+        let buffer = LiveTranscriptBuffer::new("m-vendor-bridge-sweep".into());
+        buffer.set_local_first(true);
+        let epoch = buffer.begin_vendor_epoch("speechmatics");
+
+        buffer.record_local_speaker_segment(0, 2_000, "host".into());
+        let donor = commit_with_turn(
+            &buffer,
+            &epoch,
+            0,
+            2_000,
+            "confidently attributed",
+            Some("S1"),
+            LocalRangeEvidence::Unique("host".into()),
+        );
+        assert_eq!(donor.speaker_id.as_deref(), Some("host"));
+
+        let recipient = commit_with_turn(
+            &buffer,
+            &epoch,
+            5_000,
+            5_100,
+            "Mm.",
+            Some("S1"),
+            LocalRangeEvidence::SweepContradiction,
+        );
+
+        assert!(
+            recipient.speaker_id.is_none(),
+            "a sweep contradiction is disagreement, not silence, and must not be bridged"
+        );
+    }
+
+    /// No transitive chains: a row that itself got its owner from the bridge
+    /// must never become a donor for a second one. Whitelisting the donor
+    /// reasons rather than excluding [`VENDOR_EPOCH_BRIDGE`] alone is what
+    /// makes this hold — `assign_segment_speaker` stages the earlier row's
+    /// reason directly, the same way the rest of this suite pins a row's
+    /// attribution without driving the full acoustic pipeline.
+    #[test]
+    fn a_bridged_span_cannot_become_a_donor_for_a_second_bridge() {
+        let buffer = LiveTranscriptBuffer::new("m-vendor-bridge-no-chain".into());
+        buffer.set_local_first(true);
+        let epoch = buffer.begin_vendor_epoch("speechmatics");
+
+        let bridged_donor = commit_with_turn(
+            &buffer,
+            &epoch,
+            0,
+            2_000,
+            "already bridged once",
+            Some("S1"),
+            LocalRangeEvidence::None,
+        );
+        assert!(
+            bridged_donor.speaker_id.is_none(),
+            "precondition: no acoustic owner yet"
+        );
+        assert!(buffer.assign_segment_speaker(&bridged_donor.id, "host", VENDOR_EPOCH_BRIDGE));
+
+        // A second span shares the SAME token, in the SAME epoch, with the
+        // local timeline equally silent about it.
+        let recipient = commit_with_turn(
+            &buffer,
+            &epoch,
+            5_000,
+            5_400,
+            "Yeah.",
+            Some("S1"),
+            LocalRangeEvidence::None,
+        );
+
+        assert!(
+            recipient.speaker_id.is_none(),
+            "a row attributed by the bridge itself must never become a donor"
+        );
+    }
+
+    /// LUM-0055 mirrors `assert_no_raw_provider_label`: the bridge only ever
+    /// compares `ScopedProviderTurn`s (an epoch-scoped hash of the vendor's
+    /// label) for equality, and it only ever writes `speaker_id` (an
+    /// internal cluster id) and the constant [`VENDOR_EPOCH_BRIDGE`] reason.
+    /// The raw label itself must never reach a serialized row.
+    #[test]
+    fn vendor_epoch_bridge_never_leaks_the_raw_provider_label() {
+        let buffer = LiveTranscriptBuffer::new("m-vendor-bridge-no-leak".into());
+        buffer.set_local_first(true);
+        let epoch = buffer.begin_vendor_epoch("speechmatics");
+        let raw_label = "lumen-supersecretdiarizationtoken7";
+
+        buffer.record_local_speaker_segment(0, 2_000, "host".into());
+        let _donor = commit_with_turn(
+            &buffer,
+            &epoch,
+            0,
+            2_000,
+            "confidently attributed",
+            Some(raw_label),
+            LocalRangeEvidence::Unique("host".into()),
+        );
+        let recipient = commit_with_turn(
+            &buffer,
+            &epoch,
+            5_000,
+            5_400,
+            "Yeah.",
+            Some(raw_label),
+            LocalRangeEvidence::None,
+        );
+        assert_eq!(
+            recipient.speaker_id.as_deref(),
+            Some("host"),
+            "precondition: the bridge fired"
+        );
+        assert_eq!(
+            recipient.speaker_update_reason.as_deref(),
+            Some(VENDOR_EPOCH_BRIDGE)
+        );
+
+        let serialized =
+            serde_json::to_string(&buffer.snapshot_segments()).expect("serialize transcript rows");
+        assert!(
+            !serialized.contains(raw_label),
+            "raw provider label escaped the epoch-scoped evidence boundary via the vendor-epoch \
+             bridge: {serialized}"
+        );
+    }
+
+    /// ElevenLabs realtime sends no diarization label at all — every final
+    /// arrives with `provider_token: None` (`transcription/elevenlabs.rs`).
+    /// With no vendor label there is no relational evidence to bridge on, so
+    /// a span the local timeline is silent about stays exactly as
+    /// unattributed as it always has.
+    #[test]
+    fn vendor_epoch_bridge_does_nothing_without_a_vendor_label_like_elevenlabs_realtime() {
+        let buffer = LiveTranscriptBuffer::new("m-vendor-bridge-no-label".into());
+        buffer.set_local_first(true);
+        let epoch = buffer.begin_vendor_epoch("elevenlabs");
+
+        buffer.record_local_speaker_segment(0, 2_000, "host".into());
+        let donor = commit_with_turn(
+            &buffer,
+            &epoch,
+            0,
+            2_000,
+            "confidently attributed",
+            None,
+            LocalRangeEvidence::Unique("host".into()),
+        );
+        assert_eq!(donor.speaker_id.as_deref(), Some("host"));
+
+        let recipient = commit_with_turn(
+            &buffer,
+            &epoch,
+            5_000,
+            5_400,
+            "Yeah.",
+            None,
+            LocalRangeEvidence::None,
+        );
+
+        assert!(
+            recipient.speaker_id.is_none(),
+            "no vendor label means no bridge -- ElevenLabs realtime must be unaffected"
+        );
+    }
+
+    /// The end-of-meeting repair path must run the same bridge, not just the
+    /// live path. Row A commits before its covering acoustic context has
+    /// embedded (the ordinary "attribution lags the vendor final" shape), so
+    /// only the finalize pass -- first `finalize_local_timeline`, then the
+    /// vendor-epoch bridge -- can name either row.
+    #[test]
+    fn finalize_bridges_a_late_span_after_the_local_timeline_repair_names_its_donor() {
+        let b = LiveTranscriptBuffer::new("m-vendor-bridge-finalize".into());
+        b.set_local_first(true);
+        let epoch = b.begin_vendor_epoch("speechmatics");
+
+        let donor = commit_with_turn(
+            &b,
+            &epoch,
+            0,
+            2_000,
+            "the late-acoustic half",
+            Some("S1"),
+            LocalRangeEvidence::None,
+        );
+        assert!(
+            donor.speaker_id.is_none(),
+            "precondition: no acoustic owner at commit time"
+        );
+        let recipient = commit_with_turn(
+            &b,
+            &epoch,
+            5_000,
+            5_400,
+            "Yeah.",
+            Some("S1"),
+            LocalRangeEvidence::None,
+        );
+        assert!(recipient.speaker_id.is_none());
+
+        // The acoustic window for row A's span finishes only after both
+        // finals have already committed.
+        b.record_local_speaker_segment(0, 2_000, "host".into());
+
+        assert_eq!(
+            b.finalize_adjacent_unattributed_fragments(),
+            2,
+            "one row from the strict acoustic replay, one from the vendor-epoch bridge"
+        );
+        let rows = b.snapshot_segments();
+        assert_eq!(rows[0].speaker_id.as_deref(), Some("host"));
+        assert_eq!(
+            rows[0].speaker_update_reason.as_deref(),
+            Some("finalize_local_timeline")
+        );
+        assert_eq!(
+            rows[1].speaker_id.as_deref(),
+            Some("host"),
+            "the finalize pass must also run the vendor-epoch bridge, not only the strict replay"
+        );
+        assert_eq!(
+            rows[1].speaker_update_reason.as_deref(),
+            Some(VENDOR_EPOCH_BRIDGE)
+        );
     }
 
     /// LUM-0206 review (2026-08-12), BLOCK 1 / the security review's probe:
