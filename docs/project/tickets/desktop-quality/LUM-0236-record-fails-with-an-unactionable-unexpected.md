@@ -87,3 +87,43 @@ covers the app, survives restarting, and names no cause.
   content.
 - Its dismiss controls work, and `Escape` closes it.
 - It does not outlive the session that produced it, and never reappears on a fresh data root.
+
+## Correction, and what is actually established (2026-08-20)
+
+**A claim in the investigation of this ticket was wrong and is withdrawn.** It was reported that
+`themes.css` has 16 theme blocks with `--lumen-glass-fill-strong` missing from 10 and
+`--lumen-glass-border-strong` / `--lumen-glass-shadow-strong` missing from 12. That came from
+splitting the file on every `:root` selector, which counts the `data-glass` and `data-accent`
+blocks — which legitimately override only a few tokens each — as if they were themes.
+
+There are **four** themes (`midnight`, `eclipse`, `daybreak`, `aurora`, per `ThemeKey` in
+`documentTheme.ts`), and **all four define all three tokens**, each derived from its own palette.
+`themes.css` was correctly left untouched.
+
+### What was fixed anyway, and why it stands on its own
+
+The panel styled its background, border and shadow from those tokens with **no fallbacks**, while
+the scrim directly above it already had one. An undefined custom property invalidates the whole
+declaration. For this surface that is not hypothetical: the global handler is installed at boot and
+can fire **before stylesheets finish loading**, which is exactly when a legible error matters most.
+Every `var()` in the panel subtree now carries a literal fallback (commit `4a117587`), with five
+regression tests.
+
+### Dismissal — not a code defect
+
+The close, backdrop and `Escape` paths were read and exercised, in jsdom and in a real Chromium
+via Playwright, in both themes: a real pointer click on **OK** closes the dialog. The observed
+non-dismissal is best explained by an invisible panel — no visible edges to aim at, and a
+legitimate full-screen click-catching backdrop around it. Fixing the rendering fixes the practical
+symptom.
+
+### Still unexplained, and worth saying so
+
+**Why the panel rendered invisible in that session is not established.** The tokens were defined,
+and the page behind it was fully styled — so "stylesheets had not loaded" does not obviously fit
+what was seen. The scrim did not appear to render either, though it has a fallback. No write path
+was found that would explain the report reappearing on a fresh data root with a byte-identical
+timestamp and reference.
+
+The fallbacks make the surface robust regardless, but **the root cause of the original observation
+remains open**, and this ticket should not be closed on the strength of the hardening alone.
