@@ -8983,6 +8983,57 @@ mod tests {
         );
     }
 
+    /// The same bridge, on Soniox's label shape rather than Speechmatics'.
+    ///
+    /// Worth its own test because the two vendors' tokens are validated by
+    /// different rules — `validated_provider_label_for_vendor` accepts bare
+    /// digits for `soniox` and an `S`-prefix for `speechmatics`, and a label
+    /// that fails validation arrives as `None`, which silently disables the
+    /// bridge rather than failing loudly.
+    ///
+    /// A live Soniox meeting produced zero bridges while Speechmatics produced
+    /// 23, and the two candidate explanations — no donor was available, versus
+    /// the Soniox label never reaching the bridge — are indistinguishable from
+    /// the capture, which carries no provider token. This settles it.
+    #[test]
+    fn vendor_epoch_bridge_works_on_soniox_numeric_labels_too() {
+        let buffer = LiveTranscriptBuffer::new("m-vendor-bridge-soniox".into());
+        buffer.set_local_first(true);
+        let epoch = buffer.begin_vendor_epoch("soniox");
+
+        buffer.record_local_speaker_segment(0, 2_000, "host".into());
+        let donor = commit_with_turn(
+            &buffer,
+            &epoch,
+            0,
+            2_000,
+            "the confidently attributed half",
+            Some("1"),
+            LocalRangeEvidence::Unique("host".into()),
+        );
+        assert_eq!(donor.speaker_id.as_deref(), Some("host"));
+
+        let recipient = commit_with_turn(
+            &buffer,
+            &epoch,
+            5_000,
+            5_400,
+            "Yeah.",
+            Some("1"),
+            LocalRangeEvidence::None,
+        );
+
+        assert_eq!(
+            recipient.speaker_id.as_deref(),
+            Some("host"),
+            "a bare numeric Soniox token bridges the same way an S-prefixed one does"
+        );
+        assert_eq!(
+            recipient.speaker_update_reason.as_deref(),
+            Some(VENDOR_EPOCH_BRIDGE)
+        );
+    }
+
     /// A vendor label is only meaningful within the epoch that issued it —
     /// across a reconnect the vendor may renumber and reissue the same raw
     /// token for somebody else entirely. `ScopedProviderTurn` embeds the
