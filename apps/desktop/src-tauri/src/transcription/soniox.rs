@@ -1191,6 +1191,16 @@ struct SegmentAccum {
     confidence_sum: f64,
     confidence_count: usize,
     lexical_evidence: Vec<crate::db::TranscriptLexicalEvidenceJson>,
+    /// Whitespace shape of the first and last final token pushed into `text`,
+    /// `None` until a real (non-empty, non-control) token has been seen.
+    ///
+    /// LUM-0227: this is the raw fact `TokenShapeCounts` deliberately does not
+    /// keep per-boundary — whether *this specific* seam carries whitespace on
+    /// either side, which is what decides whether a duration-cap flush landed
+    /// mid-word. `text` is already trimmed by the time a segment is flushed,
+    /// so without these the shape is gone before `flush_segment` ever runs.
+    first_token_leading_whitespace: Option<bool>,
+    last_token_trailing_whitespace: Option<bool>,
 }
 
 impl SegmentAccum {
@@ -1209,6 +1219,82 @@ impl SegmentAccum {
     fn confidence(&self) -> Option<f64> {
         super::live_common::mean_provider_confidence(self.confidence_sum, self.confidence_count)
     }
+    /// Record one final token's whitespace shape, keeping only the first and
+    /// last seen since those are the two edges of this segment's eventual
+    /// seams. Mirrors `TokenShapeCounts::observe`'s control/empty filtering so
+    /// the two stay in agreement about what counts as a real token.
+    fn observe_token_shape(&mut self, token: &str) {
+        if token.is_empty() || token == ENDPOINT_TOKEN || token == FINALIZE_TOKEN {
+            return;
+        }
+        if self.first_token_leading_whitespace.is_none() {
+            self.first_token_leading_whitespace = Some(token.starts_with(char::is_whitespace));
+        }
+        self.last_token_trailing_whitespace = Some(token.ends_with(char::is_whitespace));
+    }
+}
+
+/// Why `flush_segment` is closing the in-flight run right now.
+///
+/// LUM-0227's mid-word rejoin hinges entirely on this: exactly one of these
+/// reasons is a boundary Lumen invented rather than one the vendor or the
+/// stream itself declared, and only an invented boundary can fall inside a
+/// word. Soniox says a word ended at an `<end>` endpoint, at the `<fin>`
+/// handshake, and at a speaker switch (a different mouth); the stream saying
+/// it is ending is stronger evidence still. `DurationCap` — the
+/// `MAX_FINAL_RUN_MS_BEFORE_FLUSH` storage-only flush — is the only one of
+/// these Lumen chose, and it is chosen by a clock, not by anything the vendor
+/// or the speaker said about the word underneath it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SonioxFlushReason {
+    /// The `MAX_FINAL_RUN_MS_BEFORE_FLUSH` storage-only flush. The only
+    /// boundary this file invents, and the only one eligible to have landed
+    /// mid-word.
+    DurationCap,
+    /// Soniox's `<end>` endpoint token: the vendor said a sentence ended.
+    Endpoint,
+    /// Soniox's `<fin>` finalize token: the terminal handshake.
+    Finalize,
+    /// A different speaker token arrived inside a final.
+    SpeakerSwitch,
+    /// The stream itself is ending or being torn down: drain timeout, socket
+    /// close, a receive or provider error, or the vendor's `finished` flag.
+    StreamEnd,
+}
+
+impl SonioxFlushReason {
+    /// True only for the one boundary Lumen invents. Every other reason is a
+    /// vendor- or stream-signalled close, and a word certainly ended there.
+    fn may_land_mid_word(self) -> bool {
+        matches!(self, SonioxFlushReason::DurationCap)
+    }
+}
+
+/// The one bit of state a mid-word judgement needs that neither `SegmentAccum`
+/// (reset on every flush) nor any single call to `flush_segment` can hold on
+/// its own: whether the *previous* flush left its seam open for the next
+/// segment to resume.
+///
+/// Lives for the lifetime of one `receive_loop` call — i.e. one socket
+/// connection — so it starts closed on every reconnect without needing to
+/// know anything about vendor epochs itself; `push_final_segment_with_turn_evidence`
+/// enforces the same same-session rule independently, from the epoch, as a
+/// second check.
+#[derive(Default)]
+struct WordSeam {
+    /// Set by `flush_segment` right before it resets `seg`, from *that*
+    /// flush's reason and the segment's own last token. Consumed by the next
+    /// `flush_segment` call to decide whether it continues a word.
+    open: bool,
+}
+
+/// The two LUM-0227 inputs `flush_segment` needs beyond its existing
+/// parameters, bundled into one so the function does not cross clippy's
+/// argument limit — the same reason `AllocationIntent` and
+/// `ReservationContext` exist elsewhere in this crate.
+struct SonioxFlushSeam<'a> {
+    reason: SonioxFlushReason,
+    seam: &'a mut WordSeam,
 }
 
 fn should_flush_final_run(seg: &SegmentAccum, saw_final_token: bool) -> bool {
@@ -1729,6 +1815,10 @@ async fn receive_loop<R: tauri::Runtime>(
     // Shape only, never content — see `TokenShapeCounts`. Reported once when
     // this stream ends.
     let mut token_shape = TokenShapeCounts::default();
+    // LUM-0227: whether the seam left behind by the most recent flush is open
+    // for the next segment to resume. Lives for this one connection, so a
+    // reconnect always starts closed — see `WordSeam`.
+    let mut word_seam = WordSeam::default();
 
     loop {
         let msg = if let Some(deadline) = drain_deadline {
@@ -1747,6 +1837,10 @@ async fn receive_loop<R: tauri::Runtime>(
                         &mut seg,
                         vendor_epoch.as_ref(),
                         active_provider_token.as_deref(),
+                        SonioxFlushSeam {
+                            reason: SonioxFlushReason::StreamEnd,
+                            seam: &mut word_seam,
+                        },
                     );
                     token_shape.report();
                     return Ok(());
@@ -1785,6 +1879,10 @@ async fn receive_loop<R: tauri::Runtime>(
                 &mut seg,
                 vendor_epoch.as_ref(),
                 active_provider_token.as_deref(),
+                SonioxFlushSeam {
+                    reason: SonioxFlushReason::StreamEnd,
+                    seam: &mut word_seam,
+                },
             );
             token_shape.report();
             return Ok(());
@@ -1802,6 +1900,10 @@ async fn receive_loop<R: tauri::Runtime>(
                     &mut seg,
                     vendor_epoch.as_ref(),
                     active_provider_token.as_deref(),
+                    SonioxFlushSeam {
+                        reason: SonioxFlushReason::StreamEnd,
+                        seam: &mut word_seam,
+                    },
                 );
                 return Err(format!("soniox recv: {error}"));
             }
@@ -1823,6 +1925,10 @@ async fn receive_loop<R: tauri::Runtime>(
                     &mut seg,
                     vendor_epoch.as_ref(),
                     active_provider_token.as_deref(),
+                    SonioxFlushSeam {
+                        reason: SonioxFlushReason::StreamEnd,
+                        seam: &mut word_seam,
+                    },
                 );
                 token_shape.report();
                 return Ok(());
@@ -1898,6 +2004,10 @@ async fn receive_loop<R: tauri::Runtime>(
                 &mut seg,
                 vendor_epoch.as_ref(),
                 active_provider_token.as_deref(),
+                SonioxFlushSeam {
+                    reason: SonioxFlushReason::StreamEnd,
+                    seam: &mut word_seam,
+                },
             );
             return Err(format!("soniox error {kind}: {msg}"));
         }
@@ -1971,6 +2081,10 @@ async fn receive_loop<R: tauri::Runtime>(
                         &mut seg,
                         vendor_epoch.as_ref(),
                         active_provider_token.as_deref(),
+                        SonioxFlushSeam {
+                            reason: SonioxFlushReason::Endpoint,
+                            seam: &mut word_seam,
+                        },
                     );
                     if let (Some(buffer), Some(epoch)) =
                         (live_buffer.as_ref(), vendor_epoch.as_ref())
@@ -1988,6 +2102,10 @@ async fn receive_loop<R: tauri::Runtime>(
                         &mut seg,
                         vendor_epoch.as_ref(),
                         active_provider_token.as_deref(),
+                        SonioxFlushSeam {
+                            reason: SonioxFlushReason::Finalize,
+                            seam: &mut word_seam,
+                        },
                     );
                     if let (Some(buffer), Some(epoch)) =
                         (live_buffer.as_ref(), vendor_epoch.as_ref())
@@ -2028,6 +2146,10 @@ async fn receive_loop<R: tauri::Runtime>(
                                 &mut seg,
                                 vendor_epoch.as_ref(),
                                 active_provider_token.as_deref(),
+                                SonioxFlushSeam {
+                                    reason: SonioxFlushReason::SpeakerSwitch,
+                                    seam: &mut word_seam,
+                                },
                             );
                             if let (Some(buffer), Some(epoch)) =
                                 (live_buffer.as_ref(), vendor_epoch.as_ref())
@@ -2045,6 +2167,7 @@ async fn receive_loop<R: tauri::Runtime>(
                         }
                     }
                     token_shape.observe(tok_text);
+                    seg.observe_token_shape(tok_text);
                     seg.text.push_str(tok_text);
                     if seg.start_ms.is_none() {
                         seg.start_ms = tok.get("start_ms").and_then(|m| m.as_i64()).map(|time| {
@@ -2100,7 +2223,10 @@ async fn receive_loop<R: tauri::Runtime>(
         if should_flush_final_run(&seg, saw_final_token) {
             // Storage-only flush: keep the active provider token and ledger
             // reservation so the following same-speaker fragment keeps one
-            // immutable logical turn.
+            // immutable logical turn. This is the one boundary Lumen invents
+            // rather than the vendor or the stream declaring it — see
+            // `SonioxFlushReason::DurationCap` — so it is the only flush
+            // reason eligible to leave `word_seam` open for LUM-0227.
             flush_segment(
                 &app,
                 &meeting_id,
@@ -2108,6 +2234,10 @@ async fn receive_loop<R: tauri::Runtime>(
                 &mut seg,
                 vendor_epoch.as_ref(),
                 active_provider_token.as_deref(),
+                SonioxFlushSeam {
+                    reason: SonioxFlushReason::DurationCap,
+                    seam: &mut word_seam,
+                },
             );
         }
 
@@ -2201,6 +2331,10 @@ async fn receive_loop<R: tauri::Runtime>(
                 &mut seg,
                 vendor_epoch.as_ref(),
                 active_provider_token.as_deref(),
+                SonioxFlushSeam {
+                    reason: SonioxFlushReason::StreamEnd,
+                    seam: &mut word_seam,
+                },
             );
             if let Some(buffer) = live_buffer.as_ref() {
                 buffer.mark_stream_complete("soniox_finished");
@@ -2383,39 +2517,54 @@ fn flush_segment<R: tauri::Runtime>(
     seg: &mut SegmentAccum,
     vendor_epoch: Option<&VendorEpoch>,
     active_provider_token: Option<&str>,
+    flush_seam: SonioxFlushSeam<'_>,
 ) {
+    let SonioxFlushSeam {
+        reason: flush_reason,
+        seam: word_seam,
+    } = flush_seam;
+
+    // Whether this final resumes a word the previous final left unfinished.
+    //
+    // True only when every one of these holds: the seam behind this segment
+    // was left open by `word_seam` — meaning the *previous* flush was
+    // `SonioxFlushReason::DurationCap`, the only boundary this file invents,
+    // and that segment's own last token carried no trailing whitespace — and
+    // this segment's own first token carries no leading whitespace either.
+    // Every vendor- or stream-signalled flush (`Endpoint`, `Finalize`,
+    // `SpeakerSwitch`, `StreamEnd`) always closes the seam instead, because a
+    // word certainly ended there.
+    //
+    // This replaces an earlier rule that answered `false` unconditionally.
+    // That rule was "no whitespace on either side of the seam, so the word
+    // continues", chosen because it looked independent of which side the
+    // vendor puts its separating space on. It was not sound, and
+    // `cross_vendor_acceptance_soniox_raw_tokens_keep_aba_and_reconnect_truth`
+    // proved it: a segment's last token has no trailing whitespace whenever
+    // the segment ended for some *other* reason too — a speaker switch, an
+    // endpoint — so every boundary looked like an open word, and three
+    // speakers' turns welded into one row reading
+    // "opening wordsbrief replyopening returns". Gating on *why* the previous
+    // flush happened removes that ambiguity: only a boundary Lumen invented,
+    // never one the vendor or the stream declared, can fall inside a word.
+    let continues_previous_word =
+        word_seam.open && seg.first_token_leading_whitespace == Some(false);
+
+    // What this flush leaves behind for whichever segment comes next: open
+    // only when this flush was itself `DurationCap` and this segment's own
+    // last token carried no trailing whitespace. Computed — and `word_seam`
+    // updated — before the empty-segment early return below, so a flush that
+    // closes an empty accumulator (nothing pushed) still closes the seam
+    // rather than leaving a stale `true` behind for whatever flushes next.
+    word_seam.open =
+        flush_reason.may_land_mid_word() && seg.last_token_trailing_whitespace == Some(false);
+
     if seg.is_empty() {
         seg.reset();
         return;
     }
     let start_ms = seg.start_ms.unwrap_or(0);
     let end_ms = seg.end_ms.unwrap_or(start_ms);
-
-    // Whether this final resumes a word the previous one left unfinished.
-    //
-    // Answered `false`, and that is a measured retreat rather than an
-    // oversight. The rule tried here was "no whitespace on either side of the
-    // seam, so the word continues", chosen because it looked independent of
-    // which side the vendor puts its separating space on.
-    //
-    // It is not sound, and `cross_vendor_acceptance_soniox_raw_tokens_keep_aba_and_reconnect_truth`
-    // proved it: a segment's last token has no trailing whitespace when the
-    // segment ended for some *other* reason — a speaker switch, an endpoint —
-    // so every boundary looked like an open word. Three speakers' turns merged
-    // into one row reading "opening wordsbrief replyopening returns".
-    //
-    // The absence of whitespace at a seam is therefore ambiguous between "this
-    // word continues" and "the vendor stopped here and does not trail its last
-    // token with a space", and nothing in this repository can tell the two
-    // apart: the stored corpus is trimmed, the committed captures are at row
-    // level, and the synthetic fixtures in this file use the trailing-space
-    // convention while one uses a leading space.
-    //
-    // Answering it needs a recorded raw token stream from a live session. Until
-    // then this stays `false`, which is exactly the behaviour that shipped.
-    // The rejoin machinery downstream is built, tested and waiting for a
-    // truthful answer here — see LUM-0227.
-    let continues_previous_word = false;
 
     let text = seg.text.trim().to_string();
     let language = seg.language.clone();
@@ -2440,7 +2589,7 @@ fn flush_segment<R: tauri::Runtime>(
     let (row, is_new_speaker) = buf.push_final_segment_with_turn_evidence(
         start_ms,
         end_ms,
-        text.clone(),
+        text,
         language.clone(),
         confidence,
         provider_token,
@@ -2477,7 +2626,16 @@ fn flush_segment<R: tauri::Runtime>(
             meeting_id: meeting_id.to_string(),
             start_ms,
             end_ms,
-            text,
+            // The row's own text, not the fragment this call flushed: when
+            // `continues_previous_word` merged that fragment onto the
+            // previous row inside `push_final_segment_with_turn_evidence`,
+            // the fragment alone is shorter than the row already held, and
+            // `appendLiveFinalSegment` on the frontend drops anything that
+            // does not grow the row it already has (LUM-0227). Emitting the
+            // row's text — always the fragment's own text in the normal,
+            // non-merging case — is what lets a mid-word rejoin actually
+            // reach the live caption instead of only the eventual DB read.
+            text: row.text,
             language: language.unwrap_or_else(|| "en".to_string()),
             speaker_id: row.speaker_id,
             turn_key: row.turn_key,
@@ -3609,6 +3767,7 @@ mod tests {
             ..Default::default()
         };
 
+        let mut word_seam = WordSeam::default();
         let mut first = segment("first storage chunk", 0, MAX_FINAL_RUN_MS_BEFORE_FLUSH);
         assert!(should_flush_final_run(&first, true));
         flush_segment(
@@ -3618,6 +3777,10 @@ mod tests {
             &mut first,
             Some(&epoch),
             Some("1"),
+            SonioxFlushSeam {
+                reason: SonioxFlushReason::DurationCap,
+                seam: &mut word_seam,
+            },
         );
         let mut second = segment("second storage chunk", 1_200, 2_400);
         flush_segment(
@@ -3627,6 +3790,10 @@ mod tests {
             &mut second,
             Some(&epoch),
             Some("1"),
+            SonioxFlushSeam {
+                reason: SonioxFlushReason::DurationCap,
+                seam: &mut word_seam,
+            },
         );
 
         let rows = buffer.snapshot_segments();
@@ -3643,6 +3810,10 @@ mod tests {
             &mut after_endpoint,
             Some(&epoch),
             Some("1"),
+            SonioxFlushSeam {
+                reason: SonioxFlushReason::Endpoint,
+                seam: &mut word_seam,
+            },
         );
         let rows = buffer.snapshot_segments();
         assert_ne!(rows[2].turn_key.as_deref(), Some(active_key));
@@ -3650,6 +3821,352 @@ mod tests {
             &buffer,
             Duration::from_secs(2)
         ));
+    }
+
+    /// LUM-0227. A word split across the duration cap — the one boundary this
+    /// file invents rather than the vendor or the stream declaring it — must
+    /// rejoin with no space, because a duration-cap flush is the only kind
+    /// eligible to have landed mid-word.
+    #[test]
+    fn a_duration_cap_split_word_rejoins_without_a_space() {
+        let app = tauri::test::mock_app();
+        let buffer = Arc::new(LiveTranscriptBuffer::new("soniox-midword-rejoin".into()));
+        let epoch = buffer.begin_vendor_epoch("soniox");
+        let mut word_seam = WordSeam::default();
+
+        let mut first = SegmentAccum {
+            text: "lik".into(),
+            start_ms: Some(0),
+            end_ms: Some(MAX_FINAL_RUN_MS_BEFORE_FLUSH),
+            speaker: Some("1".into()),
+            language: Some("en".into()),
+            last_token_trailing_whitespace: Some(false),
+            ..Default::default()
+        };
+        flush_segment(
+            app.handle(),
+            "soniox-midword-rejoin",
+            Some(&buffer),
+            &mut first,
+            Some(&epoch),
+            Some("1"),
+            SonioxFlushSeam {
+                reason: SonioxFlushReason::DurationCap,
+                seam: &mut word_seam,
+            },
+        );
+
+        let mut second = SegmentAccum {
+            text: "e".into(),
+            start_ms: Some(MAX_FINAL_RUN_MS_BEFORE_FLUSH),
+            end_ms: Some(MAX_FINAL_RUN_MS_BEFORE_FLUSH + 200),
+            speaker: Some("1".into()),
+            language: Some("en".into()),
+            first_token_leading_whitespace: Some(false),
+            ..Default::default()
+        };
+        flush_segment(
+            app.handle(),
+            "soniox-midword-rejoin",
+            Some(&buffer),
+            &mut second,
+            Some(&epoch),
+            Some("1"),
+            SonioxFlushSeam {
+                reason: SonioxFlushReason::Endpoint,
+                seam: &mut word_seam,
+            },
+        );
+
+        let rows = buffer.snapshot_segments();
+        assert_eq!(
+            rows.len(),
+            1,
+            "the second fragment must merge into the first row, not open its own"
+        );
+        assert_eq!(rows[0].text, "like");
+        assert!(super::super::live_common::drain_ordered_events(
+            &buffer,
+            Duration::from_secs(2)
+        ));
+    }
+
+    /// A speaker switch is a vendor-observed boundary, not one Lumen invented
+    /// — a word certainly ended there, so the next fragment must never rejoin
+    /// even when neither side happens to carry whitespace.
+    #[test]
+    fn a_speaker_switch_boundary_does_not_rejoin() {
+        let app = tauri::test::mock_app();
+        let buffer = Arc::new(LiveTranscriptBuffer::new(
+            "soniox-speaker-switch-seam".into(),
+        ));
+        let epoch = buffer.begin_vendor_epoch("soniox");
+        let mut word_seam = WordSeam::default();
+
+        let mut first = SegmentAccum {
+            text: "lik".into(),
+            start_ms: Some(0),
+            end_ms: Some(600),
+            speaker: Some("1".into()),
+            language: Some("en".into()),
+            last_token_trailing_whitespace: Some(false),
+            ..Default::default()
+        };
+        flush_segment(
+            app.handle(),
+            "soniox-speaker-switch-seam",
+            Some(&buffer),
+            &mut first,
+            Some(&epoch),
+            Some("1"),
+            SonioxFlushSeam {
+                reason: SonioxFlushReason::SpeakerSwitch,
+                seam: &mut word_seam,
+            },
+        );
+
+        let mut second = SegmentAccum {
+            text: "e".into(),
+            start_ms: Some(600),
+            end_ms: Some(800),
+            speaker: Some("2".into()),
+            language: Some("en".into()),
+            first_token_leading_whitespace: Some(false),
+            ..Default::default()
+        };
+        flush_segment(
+            app.handle(),
+            "soniox-speaker-switch-seam",
+            Some(&buffer),
+            &mut second,
+            Some(&epoch),
+            Some("2"),
+            SonioxFlushSeam {
+                reason: SonioxFlushReason::Endpoint,
+                seam: &mut word_seam,
+            },
+        );
+
+        let rows = buffer.snapshot_segments();
+        assert_eq!(
+            rows.len(),
+            2,
+            "a speaker switch closed the seam; the fragments must stay two rows"
+        );
+        assert_eq!(rows[0].text, "lik");
+        assert_eq!(rows[1].text, "e");
+        assert!(super::super::live_common::drain_ordered_events(
+            &buffer,
+            Duration::from_secs(2)
+        ));
+    }
+
+    /// An `<end>` endpoint is Soniox itself declaring a sentence over — a
+    /// vendor-signalled boundary, never Lumen's invented one — so it must
+    /// never rejoin either, the same as a speaker switch.
+    #[test]
+    fn an_endpoint_boundary_does_not_rejoin() {
+        let app = tauri::test::mock_app();
+        let buffer = Arc::new(LiveTranscriptBuffer::new("soniox-endpoint-seam".into()));
+        let epoch = buffer.begin_vendor_epoch("soniox");
+        let mut word_seam = WordSeam::default();
+
+        let mut first = SegmentAccum {
+            text: "lik".into(),
+            start_ms: Some(0),
+            end_ms: Some(600),
+            speaker: Some("1".into()),
+            language: Some("en".into()),
+            last_token_trailing_whitespace: Some(false),
+            ..Default::default()
+        };
+        flush_segment(
+            app.handle(),
+            "soniox-endpoint-seam",
+            Some(&buffer),
+            &mut first,
+            Some(&epoch),
+            Some("1"),
+            SonioxFlushSeam {
+                reason: SonioxFlushReason::Endpoint,
+                seam: &mut word_seam,
+            },
+        );
+
+        let mut second = SegmentAccum {
+            text: "e".into(),
+            start_ms: Some(600),
+            end_ms: Some(800),
+            speaker: Some("1".into()),
+            language: Some("en".into()),
+            first_token_leading_whitespace: Some(false),
+            ..Default::default()
+        };
+        flush_segment(
+            app.handle(),
+            "soniox-endpoint-seam",
+            Some(&buffer),
+            &mut second,
+            Some(&epoch),
+            Some("1"),
+            SonioxFlushSeam {
+                reason: SonioxFlushReason::Endpoint,
+                seam: &mut word_seam,
+            },
+        );
+
+        let rows = buffer.snapshot_segments();
+        assert_eq!(
+            rows.len(),
+            2,
+            "an endpoint closed the seam; the fragments must stay two rows"
+        );
+        assert_eq!(rows[0].text, "lik");
+        assert_eq!(rows[1].text, "e");
+        assert!(super::super::live_common::drain_ordered_events(
+            &buffer,
+            Duration::from_secs(2)
+        ));
+    }
+
+    /// A duration-cap flush whose last token genuinely trails whitespace is an
+    /// ordinary word boundary that merely happened to also hit the cap — the
+    /// space must survive, not be swallowed because the reason matched.
+    #[test]
+    fn a_normal_word_boundary_still_gets_its_space() {
+        let app = tauri::test::mock_app();
+        let buffer = Arc::new(LiveTranscriptBuffer::new("soniox-ordinary-boundary".into()));
+        let epoch = buffer.begin_vendor_epoch("soniox");
+        let mut word_seam = WordSeam::default();
+
+        let mut first = SegmentAccum {
+            text: "quick ".into(),
+            start_ms: Some(0),
+            end_ms: Some(MAX_FINAL_RUN_MS_BEFORE_FLUSH),
+            speaker: Some("1".into()),
+            language: Some("en".into()),
+            // A real trailing space: this run hit the cap on an ordinary word
+            // boundary, not mid-word.
+            last_token_trailing_whitespace: Some(true),
+            ..Default::default()
+        };
+        flush_segment(
+            app.handle(),
+            "soniox-ordinary-boundary",
+            Some(&buffer),
+            &mut first,
+            Some(&epoch),
+            Some("1"),
+            SonioxFlushSeam {
+                reason: SonioxFlushReason::DurationCap,
+                seam: &mut word_seam,
+            },
+        );
+
+        let mut second = SegmentAccum {
+            text: "brown".into(),
+            start_ms: Some(MAX_FINAL_RUN_MS_BEFORE_FLUSH),
+            end_ms: Some(MAX_FINAL_RUN_MS_BEFORE_FLUSH + 400),
+            speaker: Some("1".into()),
+            language: Some("en".into()),
+            first_token_leading_whitespace: Some(false),
+            ..Default::default()
+        };
+        flush_segment(
+            app.handle(),
+            "soniox-ordinary-boundary",
+            Some(&buffer),
+            &mut second,
+            Some(&epoch),
+            Some("1"),
+            SonioxFlushSeam {
+                reason: SonioxFlushReason::Endpoint,
+                seam: &mut word_seam,
+            },
+        );
+
+        let rows = buffer.snapshot_segments();
+        assert_eq!(
+            rows.len(),
+            2,
+            "a real trailing space at the seam means two whole words, not a split one"
+        );
+        assert_eq!(rows[0].text, "quick");
+        assert_eq!(rows[1].text, "brown");
+        assert!(super::super::live_common::drain_ordered_events(
+            &buffer,
+            Duration::from_secs(2)
+        ));
+    }
+
+    /// End-to-end through `receive_loop`: a real duration-cap split — "lik"
+    /// capped mid-word, "e" arriving in the next vendor message — must both
+    /// merge in the persisted row *and* reach the live `transcript-segment`
+    /// event with the merged text, not just the fragment. The event carrying
+    /// only the fragment is exactly the bug that left the rejoin machinery
+    /// unreachable: `appendLiveFinalSegment` on the frontend drops anything
+    /// that does not grow the row it already holds (see `flush_segment`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn duration_cap_split_word_reaches_the_live_caption_merged() {
+        let app = tauri::test::mock_app();
+        let emitted = Arc::new(TestMutex::new(Vec::<Value>::new()));
+        let sink = Arc::clone(&emitted);
+        app.handle().listen("transcript-segment", move |event| {
+            if let Ok(payload) = serde_json::from_str::<Value>(event.payload()) {
+                sink.lock().unwrap().push(payload);
+            }
+        });
+        let buffer = Arc::new(LiveTranscriptBuffer::new("soniox-live-midword".into()));
+        let epoch = buffer.begin_vendor_epoch("soniox");
+        let script = vec![
+            json!({
+                "tokens": [
+                    {"text": "lik", "is_final": true, "speaker": "1", "start_ms": 0, "end_ms": MAX_FINAL_RUN_MS_BEFORE_FLUSH, "confidence": 0.9}
+                ]
+            }),
+            json!({
+                "tokens": [
+                    {"text": "e", "is_final": true, "speaker": "1", "start_ms": MAX_FINAL_RUN_MS_BEFORE_FLUSH, "end_ms": MAX_FINAL_RUN_MS_BEFORE_FLUSH + 200, "confidence": 0.9},
+                    {"text": "<fin>", "is_final": true}
+                ]
+            }),
+        ];
+        let (websocket, vendor) =
+            super::super::socket_test_support::scripted_provider_websocket(script).await;
+        let (_ws_tx, ws_rx) = websocket.split();
+        let (finalize_tx, finalize_rx) = tokio::sync::watch::channel(false);
+        finalize_tx.send(true).expect("arm Soniox terminal drain");
+        receive_loop(
+            ws_rx,
+            app.handle().clone(),
+            "soniox-live-midword".to_string(),
+            Some(Arc::clone(&buffer)),
+            Some(epoch),
+            finalize_rx,
+        )
+        .await
+        .expect("Soniox mid-word replay");
+        let _ = vendor.await;
+        assert!(super::super::live_common::drain_ordered_events(
+            &buffer,
+            Duration::from_secs(2)
+        ));
+
+        let rows = buffer.snapshot_segments();
+        assert_eq!(rows.len(), 1, "the split word must merge into one row");
+        assert_eq!(rows[0].text, "like");
+
+        let events = emitted.lock().unwrap();
+        let texts: Vec<String> = events
+            .iter()
+            .map(|payload| payload["text"].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(
+            texts.last().map(String::as_str),
+            Some("like"),
+            "the live event for the merged row must carry the merged text, \
+             not just the fragment it flushed — got {texts:?}"
+        );
     }
 
     /// A handoff Soniox did not label must still open a new row.
@@ -3682,6 +4199,7 @@ mod tests {
             ..Default::default()
         };
 
+        let mut word_seam = WordSeam::default();
         buffer.record_local_speaker_segment(0, 4_000, "host".into());
         let mut held_floor = segment("so that is where we landed.", 0, 4_000);
         flush_segment(
@@ -3691,6 +4209,10 @@ mod tests {
             &mut held_floor,
             Some(&epoch),
             Some("1"),
+            SonioxFlushSeam {
+                reason: SonioxFlushReason::SpeakerSwitch,
+                seam: &mut word_seam,
+            },
         );
 
         buffer.record_local_speaker_segment(4_000, 6_500, "guest".into());
@@ -3702,6 +4224,10 @@ mod tests {
             &mut took_over,
             Some(&epoch),
             Some("1"),
+            SonioxFlushSeam {
+                reason: SonioxFlushReason::SpeakerSwitch,
+                seam: &mut word_seam,
+            },
         );
 
         let rows = buffer.snapshot_segments();
