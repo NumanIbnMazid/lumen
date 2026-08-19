@@ -1778,7 +1778,14 @@ pub struct TurnEvidence {
     /// convention. An adapter that assembles whole words itself answers `false`
     /// and nothing changes for it.
     ///
-    /// See [`ReservationContext::continues_previous_word`] for what it does.
+    /// Soniox is the first adapter to answer this truthfully rather than always
+    /// `false` — see `SonioxFlushReason` and `WordSeam` in `soniox.rs`, which
+    /// gate it on *why* the previous segment boundary closed, not merely on
+    /// whitespace shape alone (LUM-0227).
+    ///
+    /// See [`Self::push_final_segment_with_turn_evidence`] below for what a
+    /// `true` value does: the incoming final is merged onto the previous row
+    /// with no separator instead of becoming a new row.
     pub continues_previous_word: bool,
 }
 
@@ -6459,14 +6466,25 @@ impl LiveTranscriptBuffer {
         let row_ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
         for row in &mut rows {
             let stat = stats.get(&row.id).copied().unwrap_or_default();
-            let anonymous = row.name.as_ref().is_none_or(|n| n.trim().is_empty())
+            let unattributed = row.name.as_ref().is_none_or(|n| n.trim().is_empty())
                 && row
                     .voice_profile_id
                     .as_ref()
                     .is_none_or(|p| p.trim().is_empty())
                 && row.match_source == "unknown";
             let embedding_count = self.engine.embedding_count_for_cluster(&row.id);
-            let local_hypothesis = anonymous
+            // A library name attached while the cluster was still below
+            // acoustic authority is a hypothesis, not a confirmed identity
+            // (LUM-0231): the single-observation shortcut (LUM-0073) can name
+            // a real enrolled person off one short, noisy embedding, which
+            // must not outrank the evidence a bare "Speaker N" placeholder
+            // has to earn. Once the match reaches authority (or was always
+            // at/above it) the name keeps showing immediately — this only
+            // gates the below-authority window `apply_acoustic_recognition`
+            // tracks on the cluster.
+            let thin_library_match = row.match_source == "voice_library"
+                && self.engine.acoustic_match_is_below_authority(&row.id);
+            let local_hypothesis = (unattributed || thin_library_match)
                 // Only local acoustic hypotheses get this treatment. A vendor
                 // row with no embedding evidence must not disappear merely
                 // because its first final was short.
@@ -6492,8 +6510,17 @@ impl LiveTranscriptBuffer {
             // meeting is a different person, however little they said. A
             // marginal one still needs the duration evidence, because that is
             // where a spurious cluster would hide.
+            //
+            // This escape hatch is scoped to the genuinely unattributed case
+            // only. It proves this cluster's voice is unlike every OTHER
+            // cluster in the meeting, which says nothing about whether a thin
+            // library match picked the RIGHT enrolled profile — that
+            // precision question is exactly what the evidence budget below
+            // exists to answer, so a below-authority library name gets no
+            // shortcut around it.
             let acoustically_distinct = insufficient_evidence
-                && local_hypothesis
+                && unattributed
+                && embedding_count > 0
                 && self.cluster_is_acoustically_distinct(&row.id, &row_ids);
             let would_be_provisional =
                 local_hypothesis && insufficient_evidence && !acoustically_distinct;
@@ -10734,6 +10761,76 @@ mod tests {
         assert!(b.assign_segment_speaker(&third.id, &sid, "local_first"));
         let confirmed = b.snapshot_speakers_for_ui();
         assert_eq!(confirmed[0].match_source, "unknown");
+    }
+
+    #[test]
+    fn library_match_below_authority_stays_provisional_until_evidence_budget_is_met() {
+        // LUM-0231: it used to take LESS evidence to print a real enrolled
+        // person's name than a bare "Speaker N" placeholder — the LUM-0073
+        // single-observation shortcut names a cluster off one short, noisy
+        // embedding, and the printing gate let it straight through because
+        // the row already carried a name. A below-authority library match
+        // must earn the SAME evidence budget a placeholder earns before it
+        // is shown, and until then it renders unattributed (provisional).
+        let b = LiveTranscriptBuffer::new("m-thin-library".into());
+        b.load_profile_embeddings(vec![("vp-host".into(), vec![1.0, 0.0, 0.0, 0.0])]);
+        b.load_profile_names(vec![("vp-host".into(), "Gitlab Host".into())]);
+        let (segment, _) =
+            b.push_final_segment(0, 1_200, "hi there".into(), None, None, Some("S1"));
+        assert!(segment.speaker_id.is_some());
+
+        // ONE observation, confidently matching vp-host (cos ~1.0) — clears
+        // the LUM-0073 single-obs bar and names immediately at the engine
+        // layer, same as before this fix.
+        let _ = b.observe_turn_embedding_for_label("S1", &[1.0, 0.0, 0.0, 0.0]);
+        let rec = b
+            .try_acoustic_recognition_for_label("S1")
+            .expect("named on the thin single observation");
+        assert_eq!(rec.name, "Gitlab Host");
+
+        // But it must not PRINT yet: 1.2 s / one final is nowhere near the
+        // evidence budget (5 s across 3 finals, or 8 s sustained).
+        let ui = b.snapshot_speakers_for_ui();
+        assert_eq!(ui.len(), 1);
+        assert_eq!(
+            ui[0].match_source, "provisional",
+            "a below-authority library name must render as unattributed until \
+             the evidence budget a placeholder would need is met"
+        );
+    }
+
+    #[test]
+    fn library_match_at_authority_prints_immediately_no_lag_regression() {
+        // The regression LUM-0073 fixed, and LUM-0231 must not reintroduce:
+        // once a cluster's acoustic match is at or above authority
+        // (embedding_count >= 2 by the time it is named), the library name
+        // keeps showing immediately — no waiting on the same evidence budget
+        // a genuine placeholder needs. The below-authority provisional gate
+        // is scoped to the LUM-0073 single-observation window only.
+        let b = LiveTranscriptBuffer::new("m-authority-library".into());
+        b.load_profile_embeddings(vec![("vp-host".into(), vec![1.0, 0.0, 0.0, 0.0])]);
+        b.load_profile_names(vec![("vp-host".into(), "Gitlab Host".into())]);
+        let (segment, _) =
+            b.push_final_segment(0, 1_200, "hi there".into(), None, None, Some("S1"));
+        assert!(segment.speaker_id.is_some());
+
+        // TWO observations land before the first recognition attempt, so the
+        // cluster is already authority-grade (not the single-obs shortcut)
+        // the moment it is named — same one short final as the thin case.
+        let _ = b.observe_turn_embedding_for_label("S1", &[1.0, 0.0, 0.0, 0.0]);
+        let _ = b.observe_turn_embedding_for_label("S1", &[0.98, 0.05, 0.1, 0.05]);
+        let rec = b
+            .try_acoustic_recognition_for_label("S1")
+            .expect("named at authority");
+        assert_eq!(rec.name, "Gitlab Host");
+
+        let ui = b.snapshot_speakers_for_ui();
+        assert_eq!(ui.len(), 1);
+        assert_eq!(
+            ui[0].match_source, "voice_library",
+            "a match already at authority must print immediately, exactly as before this fix"
+        );
+        assert_eq!(ui[0].name.as_deref(), Some("Gitlab Host"));
     }
 
     #[test]
