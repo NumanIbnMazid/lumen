@@ -72,40 +72,62 @@ row, which is ordinary segmentation of a word said twice, not the reported defec
 4. A negative span is still unpositioned, and two distinct negative spans do not collapse.
 5. A positioned span with width, sent twice, still collapses as before.
 
-## Implemented — 2026-08-19
+## Withdrawn — 2026-08-19
 
-One condition, in `push_final_segment_with_turn_evidence`:
+**The fix was wrong and is reverted.** An adversarial review of this session's own changes found
+it, and the reasoning is worth keeping because the mistake was in the measurement, not the code.
 
-```rust
-let positioned =
-    (start_ms >= 0 && end_ms > start_ms) || (start_ms > 0 && end_ms == start_ms);
-```
+### What was shipped, briefly
 
-It is computed before the clamps, so a negative span stays unpositioned rather than being
-clamped onto `(0, 0)` and colliding with an unrelated final.
+`positioned` was widened to admit a zero-length span at a **non-zero** instant, on the reasoning
+that `(0, 0)` means "the vendor sent no timing" while `(3058920, 3058920)` means "the vendor named
+the moment". Both pre-existing `(0, 0)` guards passed, so it looked safe.
 
-### Acceptance criteria
+### Why it was wrong
 
-1. ✅ `a_repeated_final_at_the_same_real_instant_is_recognised_as_a_replay`
-2. ✅ `the_same_short_word_at_two_real_instants_is_two_utterances`
-3. ✅ `a_repeated_final_at_instant_zero_is_still_not_deduplicated`, and the two pre-existing
-   guards `a_line_repeated_by_a_vendor_that_does_not_timestamp_is_not_dropped` and
-   `unpositioned_repetition_is_never_deduplicated` pass unchanged
-4. ✅ `two_distinct_negative_spans_are_not_collapsed_into_one` passes unchanged
-5. ✅ `a_positioned_span_sent_twice_is_still_recognised_as_a_replay` passes unchanged
+`normalize_provider_ms` adds the epoch's `audio_origin_ms` to every provider stamp. An untimed
+vendor's `(0, 0)` therefore reaches the buffer as `(300000, 300000)` five minutes into a meeting,
+or after any reconnect.
+
+So "non-zero instant" does **not** mean the vendor named the moment. It means the vendor said
+nothing and the clock had moved. Two distinct "Yeah."s from an untimed vendor collapsed into one
+— the exact transcript loss the guard was cut back to prevent, arriving through the door built to
+protect it.
+
+The two existing guards passed only because they push raw `(0, 0)` without normalization, which
+is not what any adapter does.
+
+### The measurement was not evidence
+
+The 11 exact adjacent repeats at zero-length non-zero instants, counted on the corpus, cannot be
+distinguished from exactly this: genuine repeated utterances from an untimed vendor, normalized
+off zero. They were read as duplicates because duplication was the hypothesis. They are equally
+consistent with two people saying "Okay" a second apart.
+
+The 1,383 rows "zero-length at a real instant" are the same story — that is what an untimed
+vendor's whole output looks like after normalization, not a rare timing quirk.
+
+### Where that leaves the reported defect
+
+Unfixed, and correctly so at this cost. A visible stutter is worth strictly less than a line
+nobody said twice disappearing, which is the trade the earlier review made and this ticket
+overturned on evidence that could not support it.
+
+A real fix needs adapters to say **"this final is untimed"** explicitly, rather than encoding it
+as `0` and letting normalization erase the distinction. That is a per-vendor change of the same
+shape as LUM-0227's `continues_previous_word`, and it should be built there rather than guessed
+at here.
+
+### What remains in the tree
+
+`an_untimed_final_normalized_off_zero_is_still_not_a_replay` — it builds the epoch with real
+audio behind it, asserts the precondition that normalization moves the stamp off zero, and then
+requires both utterances to survive. It fails against the reverted widening, so this cannot be
+re-introduced quietly.
 
 ### Verification
 
-Local runs, per `.rules/blocked-verification.mdc`:
-
-- `cargo test --bin lumen -- --test-threads=1` — 1319 passed, 0 failed (1316 before; the three
-  new tests are the difference).
-- Proved failing first: with the one-line change reverted and the tests kept, the replay test
-  fails with `["Ok", "Ok"]` — the reported symptom, reproduced.
-- The three tests bracket the change from both sides: one asserts the new collapse, one asserts
-  a genuine repeat survives, one asserts `(0, 0)` is still exempt. The fix cannot pass all three
-  by being too aggressive or too timid.
-- `cargo fmt --check` — clean.
-
-An earlier attempt at this widened `positioned` without the non-zero condition and broke the two
-`(0, 0)` guards. The distinction between "instant zero" and "a real instant" is the whole fix.
+- `cargo test --bin lumen -- --test-threads=1` — 1326 passed, 0 failed.
+- The four pre-existing guards pass unchanged.
+- `cargo fmt --check`, `cargo clippy --all-targets`, `npx biome check`, privacy — clean. Desktop
+  suite unchanged against the 18-failure pre-existing baseline.
