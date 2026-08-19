@@ -1,0 +1,80 @@
+# LUM-0233 — A paragraph's line breaks fall mid-sentence
+
+**Status:** In Progress
+**Track:** desktop-quality
+**Priority:** P1
+**Type:** bug
+**Owner:** Unassigned
+**Created:** 2026-08-19
+**Updated:** 2026-08-19
+**Related:** LUM-0207, LUM-0223, LUM-0228, LUM-0230, LUM-0232
+
+## What the owner sees
+
+> Sentence making are not correct.
+> Also the speaker trancription paragraph is not userfriendly and good.
+
+## Measured
+
+Running the real `regroupIncrementally` → `projectTranscriptParagraphs` path over the regenerated
+captures (rows carrying real `turn_key`, so this is the production grouping):
+
+| vendor | display lines | paragraphs | internal breaks | **mid-sentence** | line chars med/max |
+| --- | --- | --- | --- | --- | --- |
+| speechmatics | 44 | 10 | 34 | **29 (85%)** | 47 / 161 |
+| soniox | 21 | 15 | 6 | **2 (33%)** | 63 / 384 |
+| elevenlabs | 28 | 13 | 15 | **13 (87%)** | 28 / 257 |
+
+85–87% of the line breaks inside one speaker's paragraph land in the middle of a sentence. The
+hairline-and-spacing rule at `index.css:912-916` then draws "a new unit of speech begins here"
+through them.
+
+The committed captures return 0 internal breaks for every vendor because keyless rows collapse to
+one line per paragraph, which is why this was previously read as not reproducing.
+
+## Why it happens, and what is not wrong
+
+The turn ledger errs toward splitting deliberately, and says so
+(`live_transcript_buffer.rs`, `reserve`): *"A split sentence is cosmetic and self-corrects as the
+reader reads; two people folded into one row under one name cannot be corrected at all."*
+
+That trade is correct for attribution and this ticket does not touch it. The cosmetic half was
+left unrepaired, and 85% is not "cosmetic" at the reading end.
+
+`index.css:877-903` already records the measurement and that the obvious fix failed:
+
+> Suppressing the treatment on those boundaries was tried and reverted: at 81-92% it removes
+> nearly all of the rhythm this rule exists to provide.
+
+## Scope — merge, do not suppress
+
+Suppressing hides 29 dividers and keeps 44 ragged lines. **Merging** joins adjacent lines in one
+paragraph whose boundary is mid-sentence, so 44 lines become roughly 15, every one ending on a
+sentence. The rhythm survives and every surviving divider is true.
+
+Preconditions, all required:
+
+- both sides share the same **canonical owner** — this can never fold two people together;
+- the earlier line does not end on terminal punctuation;
+- display only. Stored rows, `turn_key`s, attribution and export truth are unchanged.
+
+## Out of scope
+
+- The turn ledger's splitting decision (LUM-0223, LUM-0232).
+- Suppressing or restyling the divider — the divider is fine once the boundaries are true.
+- Merging across an owner change or an unattributed line.
+
+## Acceptance
+
+- Mid-sentence internal breaks fall to ~0% on all three vendors; total lines drop; no line is cut
+  mid-sentence.
+- Attribution, `turn_key`s and exported text are byte-identical to before.
+- A per-line correction acts on **every** turn the merged line covers, and that is tested
+  alongside LUM-0228's block-header correction.
+- No regression on either scorer lane (committed and regenerated).
+
+## Verification plan
+
+The measurement probe above, re-run after the change; the three meeting scorers on both capture
+directories; `transcript.test.ts`, `transcriptParagraphs` and correction tests; then live desktop
+observation of a real monologue per `docs/guides/11-LIVE-DESKTOP-TESTING.md`.
