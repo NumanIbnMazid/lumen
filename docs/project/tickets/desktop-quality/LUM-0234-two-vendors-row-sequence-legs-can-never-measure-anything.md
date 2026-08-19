@@ -1,0 +1,66 @@
+# LUM-0234 — Two vendors' row-sequence legs can never measure anything
+
+**Status:** Todo
+**Track:** desktop-quality
+**Priority:** P2
+**Type:** bug
+**Owner:** Unassigned
+**Created:** 2026-08-19
+**Updated:** 2026-08-19
+**Related:** LUM-0227, LUM-0230, LUM-0232
+
+## What happens
+
+`transcription::live_vendor_session::{soniox,elevenlabs}_row_sequence_never_rewrites_a_committed_row`
+spend real vendor money and then fail on their own precondition:
+
+```
+soniox: the capture holds 11 row(s) and 0 speaker resolution(s), so it cannot contain the
+reported jump and a clean replay of it would certify nothing.
+```
+
+```
+elevenlabs: the capture holds 18 row(s) and 0 speaker resolution(s), …
+```
+
+Speechmatics is fine — 61 rows, 14 speaker resolutions.
+
+## Why it is not a product defect
+
+`assert_capture_can_answer_the_question` (`live_vendor_session.rs:3292`) requires the capture to
+contain at least one row whose **speaker resolved after the row was drawn**. Its reasoning is
+sound: a clean sequence proves nothing unless it contains the event the defect is about.
+
+But on this fixture:
+
+- **Soniox** attributes every row at draw time (`unattributed=0` in the sequence leg), so there is
+  no later resolution to observe. The leg fails *because the engine did well.*
+- **ElevenLabs** commits only on a detected pause, so near-continuous read speech yields too few
+  rows. The runbook already predicts this: *"ElevenLabs commits on detected pauses … near-continuous
+  fixtures need a separate naturally paused leg; do not turn a row-count limitation into a false
+  speaker verdict."*
+
+## Why it was invisible until now
+
+`assert_no_committed_row_was_rewritten` runs **first** (`live_vendor_session.rs:3257`). Until
+2026-08-19 the Soniox leg always panicked there, so the precondition below it was never reached.
+Fixing the rewrite defect is what surfaced this.
+
+## Scope
+
+- Give ElevenLabs a naturally paused registered fixture, which the minimum all-vendor matrix
+  already lists as leg 6.
+- Decide what the Soniox leg should assert when the engine resolves everything immediately.
+  Failing a paid leg because attribution was *too good* is the wrong signal; "no late attribution
+  occurred, and none was needed" is a pass, not an unmeasurable.
+
+## Out of scope
+
+- Weakening `assert_no_committed_row_was_rewritten`. That invariant is correct and caught a real
+  regression the same day this was written.
+
+## Acceptance
+
+- All three vendors' row-sequence legs either pass or fail for a product reason, never because the
+  fixture cannot express the question.
+- A leg that measured nothing still says so loudly rather than passing quietly.
