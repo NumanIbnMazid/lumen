@@ -2002,3 +2002,32 @@ and `TranscriptSegmentRow` — what the capture writer serialises — has no lab
 
 That is the whole blocker for findings 1 and 3, and it is why these assertions have failed for so
 long without moving.
+
+### The interjection failure is boundary precision, not a missing row — 2026-08-19
+
+With membership no longer manufactured by the harness, the failing assertion can finally be read
+for what it is. Speechmatics around the labelled interjection (truth: speaker A, 35.18–38.06 s):
+
+```
+27600-35080  spk=1e8a1b71  '…searching for the teletext button or something. And symbols'
+35080-36240  spk=f296f3b9  "don't. Simplification"
+36240-38240  spk=1e8a1b71  "of symbols. You could think of. When they're"
+```
+
+The engine **does** detect the interjection and **does** give it a row of its own with a different
+speaker. `gives every interjection it heard a row of its own` still scores 0 of 2, because the
+row closes at 36.24 s while the speaker keeps talking until 38.06 s — so most of the interjection's
+words fall into the *following* row, whose majority owner is the surrounding speaker. That is what
+the scorer reports as "absorbed into a row whose majority is D".
+
+**So the defect is a boundary landing ~1.8 s early, not a turn that was never opened.** Those are
+different problems with different fixes, and the previous reading — that short turns are folded
+into their neighbours — described the symptom rather than the mechanism. A fix that makes the
+engine *more willing* to open a row for a short turn would not help here; it already opens one.
+
+Boundary positions in that stretch are 27600, 35080, 36240, 38240, 40040, 44240 — gaps of 7.5, 1.2,
+2.0, 1.8 and 4.2 s. They are not quantised to `DEFAULT_LOCAL_CONTEXT_ADVANCE_MS`, so a coarse
+context grid is not the immediate explanation either.
+
+This is the live subject for findings 1 and 3, and it is now measurable on real data through the
+free lane.
