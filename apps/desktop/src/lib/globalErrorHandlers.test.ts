@@ -98,6 +98,81 @@ describe('presentAppError', () => {
       }
     }
   });
+
+  // LUM-0236: a QA pass reported the dialog as undismissable (OK, the banner's
+  // ×, and repeated attempts all failed to clear it). Read alongside the panel
+  // CSS defect fixed in this same patch, the far more likely explanation is
+  // that a human aiming at an invisible, unbordered panel kept missing its
+  // small hit targets while landing on inert panel padding (which stops the
+  // click reaching the backdrop's own dismiss handler) — not a broken handler.
+  // These lock down that every dismiss path actually works at the DOM level.
+  it('OK button click closes the overlay', () => {
+    presentAppError(new Error('boom'));
+    const overlay = document.getElementById('lumen-ge-overlay');
+    expect(overlay?.style.display).toBe('flex');
+
+    document
+      .querySelector('#lumen-ge-close')
+      ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+
+    expect(overlay?.style.display).toBe('none');
+  });
+
+  it('clicking the backdrop outside the panel closes the overlay', () => {
+    presentAppError(new Error('boom'));
+    const overlay = document.getElementById('lumen-ge-overlay');
+    expect(overlay?.style.display).toBe('flex');
+
+    // Dispatched on the overlay itself (the full-screen scrim), not on the
+    // panel — this is the click-outside-to-dismiss path.
+    overlay?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+
+    expect(overlay?.style.display).toBe('none');
+  });
+
+  it('clicking inside the panel body (not a control) does not close the overlay', () => {
+    // Documents the intentional stopPropagation on the panel: a modal must not
+    // dismiss itself just because a click landed somewhere inside its own
+    // bounds. This is the behaviour that, combined with an invisible panel a
+    // human cannot see the edges of, produces the "won't dismiss" symptom —
+    // without the click handling itself being wrong.
+    presentAppError(new Error('boom'));
+    const overlay = document.getElementById('lumen-ge-overlay');
+    const panel = document.getElementById('lumen-ge-panel');
+
+    panel?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+
+    expect(overlay?.style.display).toBe('flex');
+  });
+
+  it('Escape closes the overlay', () => {
+    presentAppError(new Error('boom'));
+    const overlay = document.getElementById('lumen-ge-overlay');
+    expect(overlay?.style.display).toBe('flex');
+
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+
+    expect(overlay?.style.display).toBe('none');
+  });
+
+  it('panel container gives every var() a literal, legible fallback (LUM-0236)', () => {
+    // The panel previously styled itself with background/box-shadow/border
+    // custom properties that had no fallback, so a theme block missing one of
+    // them (or the stylesheet not yet loaded when the handler first fires)
+    // rendered an invisible panel: heading, body and buttons drawn directly
+    // over the page with no card and no backdrop separation. Every var() the
+    // panel container declares must carry a literal fallback so that can never
+    // recur, regardless of what themes.css does or does not define.
+    presentAppError(new Error('boom'));
+    const panel = document.getElementById('lumen-ge-panel');
+    const style = panel?.getAttribute('style') ?? '';
+
+    expect(style).toMatch(/background:var\(--lumen-glass-fill-strong,\s*#/);
+    expect(style).toMatch(/color:var\(--lumen-text-primary,\s*rgba\(/);
+    expect(style).toMatch(/box-shadow:var\(--lumen-glass-shadow-strong,\s*0/);
+    expect(style).toMatch(/border:1px solid var\(--lumen-glass-border-strong,\s*rgba\(/);
+    expect(style).toMatch(/backdrop-filter:blur\(var\(--lumen-glass-blur,\s*\d+px\)\)/);
+  });
 });
 
 describe('installGlobalErrorHandlers', () => {
