@@ -747,3 +747,42 @@ A change that improves no attribution is not an attribution fix, whatever the ro
 **Also check turn continuity.** The reverted change cut cross-speaker finals while making one
 person's continuous speech span more rows (multi-row spans 5 → 8, worst case 6 → 7). That is
 LUM-0207's defect, and trading into it is not progress.
+
+## The vendor-diarization avenue is now measured and spent (2026-08-19)
+
+Four changes have been built against this defect. None survived on evidence, and all three that
+reached code failed the same way: correct mechanism, no production effect.
+
+1. **Clock-bounded token fallback** — shipped as commit `daf8598b`, reverted by commit `b94f201a`.
+   A speaker-blind 4.5 s chop reproduced its numbers exactly; final-by-final comparison of the two
+   paid captures showed **zero** finals changed attribution.
+2. **Floor-change boundary** via `another_voice_heard_before` — discarded before commit. That
+   signal returns `false` unless the current final's evidence is `Unique`, and the arm it would
+   gate is only reached when the evidence is `None`. It is `false` by construction there.
+3. **Ambiguous-bridge extension** — discarded before commit. Measured on a paid live Speechmatics
+   leg: `vendor_epoch_bridge` attributions stayed at **23**, unattributed finals stayed at **37**.
+   Zero additional spans bridged.
+
+### What attempt 3 proves, which is the useful part
+
+The finalize pass runs every 10 s and again at stop, so the rule had 37 candidate spans and
+repeated chances, and declined every one. For each, either the vendor gave no token, or no
+same-epoch span carries that token with a confident corroborated owner, or that owner was not
+among the voices the timeline heard there.
+
+**The vendor's diarization has nothing left to say about the remaining rows.** Combined with the
+`None` bridge already attributing 23 rows on a live session (commit `2bcd02a4`), that is the whole
+of what the vendor knows, extracted.
+
+### Where this ticket's residue actually lives
+
+Not in the turn ledger. What remains is **diarization accuracy under overlapping speech** — the
+segmentation and embedding models. The interjection at 35.18–38.06 s is the worked example: AMI
+truth shows A speaking across D's tail and through two of B's turns, three people inside three
+seconds, which is why the same failure appears at the same timestamp on all three vendors.
+
+Work it as a model-quality problem against the speaker gates (`scripts/speaker-harness.sh` and its
+published DER/F1 floors), not as another ledger rule. **A fifth ledger attempt should not be
+started without first naming the lane that could show its effect** — see the lane map recorded in
+the run directory, and note that anything consulting `provider_turn` is invisible to the free
+replay lane because captured rows carry no vendor token.
