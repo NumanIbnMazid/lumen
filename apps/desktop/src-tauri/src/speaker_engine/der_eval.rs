@@ -3806,26 +3806,43 @@ fn write_capture_json<T: serde::Serialize>(path: &Path, value: &T) {
     std::fs::write(path, &bytes).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
 }
 
-/// Feed one recovered final into the buffer with a synthetic, session-unique
-/// vendor label. The source capture never persisted the vendor's own
-/// diarization tag (only Lumen's post-hoc resolved `speaker_id`, which this
-/// replay deliberately never reads — see [`SourceCaptureRow`]), so a distinct
-/// label per final is the honest input: it hands the engine no
-/// vendor-correlation crutch, matching how `captured_live_local_first_replay`
-/// above already replays a DB-sourced session with no label at all.
+/// Feed one recovered final into the buffer with **no** vendor label.
+///
+/// The source capture never persisted the vendor's own diarization tag (only
+/// Lumen's post-hoc resolved `speaker_id`, which this replay deliberately never
+/// reads — see [`SourceCaptureRow`]), so the engine must be given no
+/// vendor-correlation crutch.
+///
+/// This passed a session-unique `provider-{cursor}` label until 2026-08-19, on
+/// the reasoning that a distinct label per final hands the engine nothing. It
+/// does the opposite. A label that *changes at every final* is the strongest
+/// available assertion that the floor changed hands every time, so the turn
+/// ledger refused to continue a turn at every boundary and every final became
+/// its own row: 264 segments across 264 turn_keys on speechmatics, a
+/// 17.7-second continuous turn rendered as 48 rows of a word or two.
+///
+/// `None` is the neutral input the old comment was reaching for, and it is what
+/// `captured_live_local_first_replay` above already does. With it the same
+/// captures replay as 44 / 21 / 28 rows across the three vendors — 9 to 18
+/// words each, which is what a transcript looks like.
+///
+/// This does **not** move the row-truth scorers: they count speaker headers,
+/// which depend on attribution rather than membership. It matters because any
+/// test that does read membership was, until now, reading a structure this
+/// function invented.
 fn push_recovered_final(
     buffer: &crate::live_transcript_buffer::LiveTranscriptBuffer,
     cursor: usize,
     recovered: &RecoveredFinal,
 ) {
-    let provider_label = format!("provider-{cursor}");
+    let _ = cursor;
     buffer.push_final_segment(
         recovered.row.start_ms,
         recovered.row.end_ms,
         recovered.row.text.clone(),
         recovered.row.language.clone(),
         recovered.row.confidence,
-        Some(&provider_label),
+        None,
     );
 }
 

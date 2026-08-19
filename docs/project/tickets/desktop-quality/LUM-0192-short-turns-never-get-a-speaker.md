@@ -1974,8 +1974,28 @@ read from a regenerated capture — turn continuity, rows per span, interjection
 describes a structure the replay manufactured. Attribution (`speaker_id`) *is* genuinely
 re-derived and those numbers stand.
 
-**What would make it measurable.** The replay must carry a vendor speaker label that is stable
-across a speaker's consecutive finals. `LiveReplayFinal` already has `speaker_label` and
+**Fixed, and it was simpler than that — 2026-08-19.** `push_recovered_final` passed a
+session-unique `provider-{cursor}` label, documented as "the honest input: it hands the engine no
+vendor-correlation crutch". It does the opposite: a label that changes at every final is the
+strongest available assertion that the floor changed hands every time. Passing `None` — the
+neutral input the comment was reaching for, and what the sibling DB-sourced replay already does —
+replays the same captures as **44 / 21 / 28 rows** across the three vendors at 9 to 18 words each,
+instead of 264 / 59 / 32 at 1.5 to 10. Rust suite unchanged at 1327 passing.
+
+**It does not move the row-truth scorers**, and that corrects the framing above. Those metrics
+count speaker *headers*, which depend on attribution, not membership — which is why the numbers
+are identical either way. So the harness label was never the blocker for the failing assertions;
+it was a fidelity defect in what the capture looked like, and any future test that does read
+membership was until now reading a structure the replay invented.
+
+**What is still blocking findings 1 and 3** is therefore not the capture. The failing assertions
+are `never renders a row mixing finals attributed to two different people`, `gives every
+interjection it heard a row of its own` (0 of 2 on all three vendors), and one mislabelled row on
+speechmatics. Those are attribution and vendor-final composition, measured on real data, and they
+are the live subject.
+
+**What would additionally make membership measurable.** A capture carrying a vendor speaker label
+stable across a speaker's consecutive finals. `LiveReplayFinal` already has `speaker_label` and
 `turn_key` fields and `ReplayTurnTokens::resolve` already prefers them, so the receiving half
 exists; what is missing is a capture that records one. `SourceCaptureRow` parses neither field,
 and `TranscriptSegmentRow` — what the capture writer serialises — has no label to give it.
