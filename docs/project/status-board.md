@@ -62,8 +62,34 @@ pipeline and scoring that instead:
 | speechmatics turns split across rows | 2 | **1** |
 | elevenlabs rows named for the wrong person | 1 | **0** |
 
-So findings 3 and 8 are **materially better in current code** than the failing suite suggested.
-The suite could not see the improvement, and equally could not have seen a regression.
+So the **end state** of a meeting is materially better in current code than the failing suite
+suggested. The suite could not see that, and equally could not have seen a regression.
+
+**But the live experience is worse, and that is what the reader actually watches.** The same
+replay, scored by the caption-quality suite, measures how long a row *sits* reading
+`Unknown speaker` frame by frame rather than what it says at the end:
+
+| dwell metric | committed capture | today's engine |
+| --- | ---: | ---: |
+| speechmatics runs | 12 | **205** |
+| speechmatics unknown row-frames | 272 | **13,471** |
+| speechmatics worst single row | 22.6 s | **116.6 s of 120 s** |
+| soniox runs | 8 | 11 |
+| soniox unknown row-frames | 355 | 432 |
+| elevenlabs runs | 0 | **13** |
+| elevenlabs unknown row-frames | 0 | **2,075** |
+
+A row that ends up correctly named, having read `Unknown speaker` for most of the meeting, scores
+as a pass on the end-state metric and is exactly the defect the reader reported. So the two
+suites disagree about the same engine, and the disagreement is the finding: **attribution
+converges well and arrives late.**
+
+**Read that table with care before acting on it.** The two capture kinds are not obviously
+frame-comparable. The committed capture recorded frames as they happened live; the regeneration
+reconstructs 501 frames by replaying 59 finals, so *when* attribution lands in the replay is a
+property of the replay harness as much as of the engine. The end-state counts do not depend on
+frame timing and are the safer of the two comparisons. Establishing whether the dwell regression
+is real is the next piece of work, and it is now cheap to do.
 
 **It still cannot certify the result.** `safeCaptureDirectory` requires the capture directory to
 be exactly `.qa-fixtures/live-sequence`, a deliberate path-confinement guard. The regeneration
