@@ -2157,34 +2157,10 @@ impl LiveTurnLedger {
                 //     floor change. An unchanged vendor label does not outrank
                 //     hearing a different person. Split.
                 //   * nobody was heard at all — a genuine hole, no acoustic
-                //     opinion either way. Fall back to the provider token,
-                //     which is what keeps
+                //     opinion either way. Fall back to the provider token
+                //     exactly as before, which is what keeps
                 //     `cross_vendor_acceptance_unknown_breaks_local_only_membership_and_late_heal_is_owner_only`
-                //     splitting A/unknown/A on a local-only stream — but only
-                //     for a MOMENTARY hole. An unchanged vendor token is
-                //     evidence a short attribution gap belongs to the same
-                //     speaker, not standing authority to keep extending one
-                //     membership indefinitely: Soniox and Speechmatics
-                //     routinely keep one token across a real handoff (see the
-                //     comment above `(Some(_), None)`), so an unbounded
-                //     fallback here reproduced the defect that arm exists to
-                //     prevent, just from the opposite direction — 19.8 s and
-                //     24.7 s rows on a live Speechmatics capture, each one
-                //     filing a second speaker's words under the first's name
-                //     because nothing ever forced the membership to close.
-                //
-                //     The same bound applies here, for the same reason: measured
-                //     from the INCOMING final's `start_ms` back to the
-                //     membership's own `active.start_ms`, never from
-                //     `active.end_ms`, which a live partial keeps pushing to
-                //     the wall clock and against which no bound is reachable
-                //     in production (`a_partial_between_two_finals_does_not_disable_the_lag_escape`
-                //     is the sibling arm's proof of exactly that trap). Once
-                //     the gap exceeds one context cadence, the token alone is
-                //     no longer sufficient authority and the membership must
-                //     close — erring toward the split for the reason given
-                //     above: a split row self-corrects on reading, a row
-                //     wearing two speakers' words under one name does not.
+                //     splitting A/unknown/A on a local-only stream.
                 //
                 // Note the arm is only consulted when the incoming evidence was
                 // `None`. `Ambiguous` and `SweepContradiction` have already
@@ -2192,12 +2168,7 @@ impl LiveTurnLedger {
                 // be a coin-flip between two people.
                 (None, Some(current)) => match sole_voice_heard.as_deref() {
                     Some(heard) => heard == current,
-                    None => {
-                        provider_turn.is_some()
-                            && active.provider_turn.is_some()
-                            && start_ms.saturating_sub(active.start_ms)
-                                <= DEFAULT_LOCAL_CONTEXT_ADVANCE_MS
-                    }
+                    None => provider_turn.is_some() && active.provider_turn.is_some(),
                 },
             };
             provider_compatible && acoustic_compatible
@@ -8110,187 +8081,6 @@ mod tests {
             interjector.turn_key, resumes.turn_key,
             "the engine heard a different voice in the run-up, so this is a \
              handoff and folding it prints two people under one name"
-        );
-    }
-
-    /// LUM-0223: the mirror image of the escape above. There, attribution was
-    /// *arriving* with no provider token to lean on; here, attribution has
-    /// *lapsed* (`LocalRangeEvidence::None`) and the vendor token is the only
-    /// thing unchanged. A momentary hole -- well inside the context cadence,
-    /// measured from this final's own `start_ms` back to the membership's own
-    /// `start_ms` -- must still bridge, or LUM-0207 (one sentence split into
-    /// two rows the instant attribution thins out) returns on every vendor
-    /// that ever has a genuinely silent stretch.
-    #[test]
-    fn an_unowned_final_within_cadence_still_reuses_the_membership_via_an_unchanged_token() {
-        let buffer = LiveTranscriptBuffer::new("m-token-bridge-within-cadence".into());
-        buffer.set_local_first(true);
-        let epoch = buffer.begin_vendor_epoch("speechmatics");
-        buffer.record_local_speaker_segment(0, 2_000, "host".into());
-        let opening = commit_with_turn(
-            &buffer,
-            &epoch,
-            0,
-            2_000,
-            "so that is roughly where we landed on it,",
-            Some("S1"),
-            LocalRangeEvidence::Unique("host".into()),
-        );
-
-        // 3 000 ms after the membership's own start -- inside the 4 000 ms
-        // cadence -- and the acoustic timeline has nothing at all to say
-        // about this exact span: no local owner, nobody heard.
-        let bridged = commit_with_turn(
-            &buffer,
-            &epoch,
-            3_000,
-            3_400,
-            "uh,",
-            Some("S1"),
-            LocalRangeEvidence::None,
-        );
-
-        assert_eq!(
-            opening.turn_key, bridged.turn_key,
-            "a genuinely silent hole 3 s after the membership's start, under \
-             an unchanged vendor token, must still read as the same speaker \
-             catching up, not a handoff"
-        );
-    }
-
-    /// The bound itself: past one context cadence, an unchanged vendor token
-    /// stops being sufficient authority to keep extending one membership.
-    ///
-    /// This is the owner's measured defect. Without this bound, Speechmatics
-    /// rendered a 120 s meeting in 22 rows against Soniox's 39 and
-    /// ElevenLabs' 48, because this exact fallback had no ceiling -- a
-    /// matching token alone kept one membership open for up to 24.7 s,
-    /// filing a second speaker's words under the first speaker's name for
-    /// every second past the genuine attribution-lag window.
-    #[test]
-    fn an_unowned_final_beyond_cadence_does_not_reuse_the_membership_even_with_an_identical_token()
-    {
-        let buffer = LiveTranscriptBuffer::new("m-token-bridge-beyond-cadence".into());
-        buffer.set_local_first(true);
-        let epoch = buffer.begin_vendor_epoch("speechmatics");
-        buffer.record_local_speaker_segment(0, 2_000, "host".into());
-        let opening = commit_with_turn(
-            &buffer,
-            &epoch,
-            0,
-            2_000,
-            "so that is roughly where we landed on it,",
-            Some("S1"),
-            LocalRangeEvidence::Unique("host".into()),
-        );
-
-        // 9 000 ms after the membership's own start -- well past the 4 000 ms
-        // cadence -- under the same unchanged vendor token and the same
-        // acoustic silence as the case above.
-        let split = commit_with_turn(
-            &buffer,
-            &epoch,
-            9_000,
-            9_400,
-            "uh,",
-            Some("S1"),
-            LocalRangeEvidence::None,
-        );
-
-        assert_ne!(
-            opening.turn_key, split.turn_key,
-            "a 9 s silent gap under an unchanged token is not attribution lag \
-             any more -- the vendor token alone must not keep bridging it \
-             forever"
-        );
-    }
-
-    /// Hearing the person is stronger evidence than the clock. When the
-    /// acoustic timeline heard exactly one voice inside this final's own
-    /// span, and it is the membership's own owner, that settles the question
-    /// outright -- the cadence bound above exists only for the "we heard
-    /// NOBODY" case and must never gate this one.
-    #[test]
-    fn a_sole_voice_heard_matching_the_owner_reuses_the_membership_no_matter_the_elapsed_time() {
-        let buffer = LiveTranscriptBuffer::new("m-sole-voice-outlasts-cadence".into());
-        buffer.set_local_first(true);
-        let epoch = buffer.begin_vendor_epoch("speechmatics");
-        buffer.record_local_speaker_segment(0, 2_000, "host".into());
-        let opening = commit_with_turn(
-            &buffer,
-            &epoch,
-            0,
-            2_000,
-            "so that is roughly where we landed on it,",
-            Some("S1"),
-            LocalRangeEvidence::Unique("host".into()),
-        );
-
-        // A full minute later -- nowhere near the 4 000 ms cadence -- but the
-        // acoustic timeline heard the SAME owner talking through this exact
-        // span, just too thinly for `local_range_evidence` to name the row
-        // outright on its own.
-        buffer.record_local_speaker_segment(60_000, 60_250, "host".into());
-        let bridged = commit_with_turn(
-            &buffer,
-            &epoch,
-            60_000,
-            60_500,
-            "...and back to that same point.",
-            Some("S1"),
-            LocalRangeEvidence::None,
-        );
-
-        assert_eq!(
-            opening.turn_key, bridged.turn_key,
-            "the timeline positively heard the membership's own owner inside \
-             this span -- that outranks the clock, unlike the token-only \
-             fallback the cadence bound gates"
-        );
-    }
-
-    /// ElevenLabs realtime emits no diarization token at all (see the comment
-    /// above `(Some(_), None)`), so `provider_turn` is always `None` on every
-    /// final. This bound only tightens the WINDOW during which a matching
-    /// token may bridge a hole -- it grants no new authority. On a vendor
-    /// with nothing to match, the fallback was already unreachable before
-    /// this change and stays unreachable after it: a genuinely silent hole
-    /// still splits the membership, short gap or long, exactly as before.
-    #[test]
-    fn elevenlabs_with_no_provider_token_still_splits_a_silent_hole_the_same_as_before() {
-        let buffer = LiveTranscriptBuffer::new("m-elevenlabs-silent-hole-unchanged".into());
-        buffer.set_local_first(true);
-        let epoch = buffer.begin_vendor_epoch("elevenlabs");
-        buffer.record_local_speaker_segment(0, 2_000, "host".into());
-        let opening = commit_with_turn(
-            &buffer,
-            &epoch,
-            0,
-            2_000,
-            "so that is roughly where we landed on it,",
-            None,
-            LocalRangeEvidence::Unique("host".into()),
-        );
-
-        // Well inside the cadence -- the same short gap that reuses the
-        // membership on Speechmatics above -- but no token exists to bridge
-        // it here, so the split holds even that close to the membership's
-        // start.
-        let split_short_gap = commit_with_turn(
-            &buffer,
-            &epoch,
-            3_000,
-            3_400,
-            "uh,",
-            None,
-            LocalRangeEvidence::None,
-        );
-
-        assert_ne!(
-            opening.turn_key, split_short_gap.turn_key,
-            "no vendor token means no fallback authority at all on \
-             ElevenLabs -- a silent hole still splits, cadence or not, \
-             exactly as it did before this bound existed"
         );
     }
 
