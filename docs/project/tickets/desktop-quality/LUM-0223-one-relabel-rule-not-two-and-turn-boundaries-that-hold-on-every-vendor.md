@@ -807,3 +807,48 @@ timeline purposes, so `local_speaker_at` knows A was speaking even where B was t
 acoustic-core work and must be scored with `bash scripts/speaker-harness.sh` against the published
 DER/F1 floors — not with the row scorers, and not as another ledger rule. `embedder.rs:50-52`
 records what happens when these constants are moved without that instrument.
+
+## Verdict on the rule-shaped fixes: a coin flip, eliminated with evidence (2026-08-20)
+
+Six attempts. The root cause is correctly diagnosed and stands — `segmentation.rs` ends a turn on
+two-speaker overlap, so overlapped audio becomes nobody's turn and is discarded, while pyannote is
+already reporting who overlaps. Crediting it back moves the acoustic gate materially: overlap-aware
+DER 27.65% → 18.34% unconditional, → 22.97% gated, with B3-F1 and turn counts unmoved.
+
+**It still must not ship.** Three independent gate designs, each on its own paid Speechmatics
+capture against the same baseline, scored by `meetingAttributionDeltaTruth`:
+
+| design | gained | correct | wrong | precision |
+| --- | --- | --- | --- | --- |
+| unconditional | 13 | 6 | 7 | 46% |
+| contiguity gate | 12 | 7 | 5 | **58%** |
+| + row-coverage share | 11 | 6 | 5 | 55% |
+
+At n ≈ 12 the standard error is roughly 14 points, so all three are statistically indistinguishable
+from ~53%. Two carefully derived gates — one from instrumented failure analysis, one reusing this
+codebase's own majority rule — moved precision by less than the noise. LUM-0230's rule decides it:
+at a coin flip Lumen genuinely cannot tell, so the row stays unattributed.
+
+### Eliminated, with evidence — do not retry these
+
+- **Magnitude of the clean run** — in the clearest failing incident the *wrong* speaker's run had
+  the larger ratio, 8.08x against 5.53x.
+- **Slot-exhaustion refusal** — the reuse is real (two same-slot stretches at −0.075 cosine) but
+  the contiguity gate already refuses all of that window's bad credits, and a window-wide rule
+  additionally deletes a correct one.
+- **Row-coverage share** — 58% → 55%, inside the noise.
+- **Short-clip embedding similarity as a signal** — two clips from the *same* person scored 0.014
+  cosine. Any design leaning on it inherits that false-positive rate.
+
+### Where the residue actually lives
+
+Every credit the contiguity gate keeps was cross-checked against AMI truth and **all 7 are
+correct**. The finals go wrong because the credit is narrow and the row is wide — and the overlap
+is precisely where two people genuinely are both speaking, while a transcript row is not divisible
+below the vendor's own final.
+
+So this is **diarization accuracy under overlap**: the segmentation and embedding models, scored by
+`scripts/speaker-harness.sh` against its published DER/F1 floors. Not another rule in the turn
+ledger or the timeline. The rule-shaped alternatives are now eliminated by measurement rather than
+opinion, and branch `spike/overlap-precision-gate` preserves both gated versions (1366 tests
+passing, harness PASS) so they can be re-tested cheaply once model precision changes.
