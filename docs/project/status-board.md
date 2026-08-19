@@ -136,6 +136,21 @@ It also means the "18-failure baseline" phrasing used throughout this session's 
 misleading and should not be repeated: a suite that measures the open defects is not a baseline to
 be preserved, it is the target.
 
+## Board reconciliation, verified by read-back — 2026-08-19
+
+- **198 items, zero status drift** against the local tickets, checked field by field.
+- **Four tickets had no Project item at all**, including **LUM-0223 at P0** — the ticket that owns
+  the reader's "one speaker's words in another speaker's row". They were created earlier the same
+  day with issues #285–#288 and the Project step was missed, so the most important open defect was
+  invisible on the board it is meant to be tracked on. Added, with Status, Lumen Status, Priority,
+  Track, Type and Ticket ID populated and read back.
+- **35 local tickets have no visible item**, of which 31 are `Done` or `Deferred` and are archived
+  on the Project rather than missing. The four active ones were the gap above.
+- A **LUM-0211 id collision** — two different tickets on two branches — is recorded on issue #267
+  with a reserved replacement id.
+- The blocker ticket pointed at **PR #161, which is closed and on a different branch**; corrected
+  to #242.
+
 ## Why 157 tickets are open — measured 2026-08-19
 
 `main` last moved on **2026-07-25**. The integration branch is **171 commits ahead** of it, and
