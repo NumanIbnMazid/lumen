@@ -286,6 +286,11 @@ export function LiveTranscript({
               speakerCorrectionTarget?.scope === 'block'
                 ? speakerCorrectionTarget.sentenceId
                 : null,
+            // Paired with the id above: a merged line's block and its
+            // paragraph's header block can share a first line, and only the
+            // span's end tells them apart (LUM-0233).
+            openBlockEndMs:
+              speakerCorrectionTarget?.scope === 'block' ? speakerCorrectionTarget.endMs : null,
           }
         : undefined,
     [
@@ -295,6 +300,7 @@ export function LiveTranscript({
       openSpeakerCorrection,
       speakerCorrectionTarget?.scope,
       speakerCorrectionTarget?.sentenceId,
+      speakerCorrectionTarget?.endMs,
     ]
   );
   const [atBottom, setAtBottom] = useState(isLiveTailFollowMode);
