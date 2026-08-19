@@ -39,12 +39,31 @@ person's row`:
 **Finding 8, "Speaker 8" for a known speaker.** speechmatics `truth=A labels=Speaker 1|Speaker 2`
 — one true speaker rendered under two different numbered names.
 
-### Why this matters for planning
+### What the suite can and cannot prove — corrected
 
-No live meeting is required to work on 1, 3 or 8. The measurement exists, runs locally in seconds,
-covers all three vendors, and fails today with numbers a fix can be held against. Any future work
-on those findings should move these numbers and be judged on them, rather than on a re-read of a
-transcript.
+An earlier version of this note said no live meeting is required to work on findings 1, 3 or 8.
+That is half right, and the half it gets wrong matters.
+
+These are **TypeScript** tests. They replay frozen vendor captures through the display layer and
+never execute the Rust engine. Tested directly: removing the coverage bar in
+`local_range_evidence` — the rule that decides whether a row gets a speaker at all — changed the
+reported numbers **not at all** (`namedRows=34 mislabelledRows=1 unnamedRows=5` before and after,
+on soniox). The engine's decisions are baked into the captures.
+
+The file says so itself: *"The captures are paid vendor runs"*, and `.qa-fixtures/` is gitignored.
+
+So the split is:
+
+- **Display-layer defects are measurable and fixable today.** The grouping runs live over the
+  captured rows, so the header duplication in finding 1 — one turn rendered under three names —
+  would move if the grouper changed. That number is real feedback.
+- **Attribution defects are frozen.** Findings 3 and 8 live in the engine, and no engine change
+  can be proven against this suite without regenerating the captures, which costs vendor spend.
+
+That second point is not new. It is the owner question standing since 2026-08-12 in
+`.plumbline/runs/20260731-speaker-id-live-transcription-perfection`: *the failing scorers read
+frozen paid captures, so no engine fix can be proven without either spending or building a free
+capture lane — which do you want?* It is still open, and it gates findings 3 and 8.
 
 It also means the "18-failure baseline" phrasing used throughout this session's tickets is
 misleading and should not be repeated: a suite that measures the open defects is not a baseline to
