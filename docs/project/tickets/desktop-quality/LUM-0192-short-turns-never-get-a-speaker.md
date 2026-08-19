@@ -1896,8 +1896,23 @@ unattributed rather than be guessed at. The heartbeat change does not decide any
 does not violate that answer — but it does surface the existing guesses sooner, and if the
 absorption above is judged a guess, the right fix is to stop making it, not to delay showing it.
 
-**The next piece of work is therefore narrower than "improve attribution".** It is: should the
-two-sided adjacency repair name a row whose acoustic evidence disagrees with both neighbours? On
-this fixture it names two rows that ground truth says belong to a third speaker. A repair that
-checked the row's own evidence before accepting its neighbours' would score 2 of 2 here without
-reintroducing unknown rows.
+**A proposed next step, withdrawn after tracing it.** The obvious narrow fix looked like: make the
+two-sided adjacency repair check a row's own acoustic evidence before accepting its neighbours'
+name. That targets the wrong stage.
+
+`finalize_adjacent_unattributed_fragments` names rows. The scorer says the interjections are
+**absorbed into** a neighbouring row — their words are part of speaker D's row, not sitting in a
+row of their own that was then mislabelled. Naming is downstream of that; by the time the repair
+runs there is no separate row left to name differently. On the older capture soniox reported
+`A 96.27-98.96s got a row of its own, and that row carries no speaker id`, and today it reports
+`absorbed into a row whose majority is D`. The thing that changed is **membership**, not naming.
+
+So the defect lives in the turn ledger's reuse decision — whether a short turn by another voice
+may join the open membership — which is LUM-0223's subject and the area where ten prior routes
+were already closed by measurement. It is not a one-condition change to the repair, and anyone
+starting from the repair will spend a day proving that.
+
+**What the scorer is worth here.** It distinguishes the two failure modes by name — "got a row of
+its own, and that row carries no speaker id" versus "absorbed into a row whose majority is D" —
+so a membership change can be judged directly rather than inferred from a count. That is the
+starting position this problem did not have before.
