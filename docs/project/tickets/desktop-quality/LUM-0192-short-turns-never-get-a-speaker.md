@@ -1861,3 +1861,43 @@ measurement above plus the idempotence test, not a moved scorer number.
 
 - `cargo test --bin lumen -- --test-threads=1` — 1327 passed, 0 failed.
 - `cargo fmt --check`, `cargo clippy --all-targets` (warning count unchanged), privacy — clean.
+
+### The trade this exposes, stated plainly — 2026-08-19
+
+Scoring today's engine surfaces something the end-state counts hide, and it qualifies the fix
+above rather than confirming it.
+
+Interjection recall, all three vendors: **0 of 2, with 0 unnamed rows.** Both labelled
+interjections are absorbed into a *neighbouring speaker's* row:
+
+```
+A 35.18-38.06s absorbed into a row whose majority is D labelled "Speaker 1"
+A 96.27-98.96s absorbed into a row whose majority is B labelled "Speaker 2"
+```
+
+On the committed capture soniox scored 1 of 2 with one row unnamed. So the engine has moved from
+*"this short turn gets its own row, and we do not know whose it is"* to *"this short turn is
+folded into whoever is talking around it"*. Zero unknown rows, and speaker A's words printed
+under speaker D's name.
+
+**That is finding 3 bought with finding 8.** The reader reported both. Trading one for the other
+is not progress, and the end-state metric scores it as an improvement because it counts unknowns
+and not wrong names.
+
+**What this means for the heartbeat change above.** The end state is identical either way — the
+replay applies the repair at the end regardless — so running it earlier does not create a wrong
+name that was not already going to appear. It makes the *correct* names arrive during the meeting
+instead of at stop, and it makes the *incorrect* ones arrive sooner too. For a row the repair gets
+right that is a clear win; for one it gets wrong the reader now sees a confident wrong name for
+longer instead of an honest unknown.
+
+That is in tension with the owner's answer that a genuinely unknown row should stay visibly
+unattributed rather than be guessed at. The heartbeat change does not decide anything new, so it
+does not violate that answer — but it does surface the existing guesses sooner, and if the
+absorption above is judged a guess, the right fix is to stop making it, not to delay showing it.
+
+**The next piece of work is therefore narrower than "improve attribution".** It is: should the
+two-sided adjacency repair name a row whose acoustic evidence disagrees with both neighbours? On
+this fixture it names two rows that ground truth says belong to a third speaker. A repair that
+checked the row's own evidence before accepting its neighbours' would score 2 of 2 here without
+reintroducing unknown rows.
