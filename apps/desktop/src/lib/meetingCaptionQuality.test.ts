@@ -93,9 +93,38 @@ import { backendTurnKey } from './transcriptTurns.js';
  * loud instead of letting the sameness read as agreement.
  */
 
-const CAPTURE_DIR = resolve(
-  dirname(fileURLToPath(import.meta.url)),
-  '../../../../.qa-fixtures/live-sequence'
+/**
+ * Where the vendor captures are read from.
+ *
+ * Defaults to the paid captures, and `LUMEN_CAPTURE_DIR` points it somewhere
+ * else. That override is what makes an engine fix provable.
+ *
+ * These captures record the speaker ids the engine assigned *at the moment the
+ * vendor session was paid for*, so this suite scores whatever engine was
+ * running then, not the one in the tree. Measured 2026-08-19: replaying the
+ * same soniox finals through today's pipeline leaves **3** rows unattributed
+ * where the committed capture has **5**. The suite could not see that
+ * improvement, and equally could not have seen a regression.
+ *
+ * `scripts/build-meeting-evidence-capture.sh` regenerates the files by
+ * replaying the captured finals through today's Rust engine — no vendor key,
+ * no network, seconds to run. It writes to a sibling directory on purpose, so
+ * it can never overwrite the paid captures it reads; this variable is how the
+ * result gets scored:
+ *
+ *   scripts/build-meeting-evidence-capture.sh
+ *   LUMEN_CAPTURE_DIR=.qa-fixtures/live-sequence/regenerated pnpm test
+ *
+ * Absolute or relative to the repository root.
+ */
+const capturesFrom = (fallback: string) => {
+  const override = process.env.LUMEN_CAPTURE_DIR;
+  if (!override) return fallback;
+  return resolve(dirname(fileURLToPath(import.meta.url)), '../../../../', override);
+};
+
+const CAPTURE_DIR = capturesFrom(
+  resolve(dirname(fileURLToPath(import.meta.url)), '../../../../.qa-fixtures/live-sequence')
 );
 
 /** The dwell a promoted cluster is allowed to cost a reader, in audio ms. */

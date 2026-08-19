@@ -39,6 +39,51 @@ person's row`:
 **Finding 8, "Speaker 8" for a known speaker.** speechmatics `truth=A labels=Speaker 1|Speaker 2`
 — one true speaker rendered under two different numbered names.
 
+## A free capture lane already exists, and today's engine is much better than the scorers show — 2026-08-19
+
+The largest finding of this work, and it overturns two earlier conclusions in this same file.
+
+**The free lane exists.** `scripts/build-meeting-evidence-capture.sh`, dated 2026-08-12, replays
+already-captured vendor finals through **today's** Rust engine. Its own header: *"Free lane only:
+no vendor key, no network call."* It runs in seconds. The owner question standing since that same
+date — *spend on new captures, or build a free capture lane?* — was answered by the repository on
+the day it was asked. Nobody needs to spend anything.
+
+**The scorers have been grading an old engine.** The committed captures record the speaker ids
+assigned *at the paid-capture moment*. Replaying the same soniox finals through the current
+pipeline and scoring that instead:
+
+| metric | committed capture | today's engine |
+| --- | ---: | ---: |
+| soniox rows with no speaker | 5 | **0** |
+| soniox rows named for the wrong person | 1 | **0** |
+| speechmatics rows with no speaker | 1 | **0** |
+| speechmatics rows named for the wrong person | 2 | **1** |
+| speechmatics turns split across rows | 2 | **1** |
+| elevenlabs rows named for the wrong person | 1 | **0** |
+
+So findings 3 and 8 are **materially better in current code** than the failing suite suggested.
+The suite could not see the improvement, and equally could not have seen a regression.
+
+**It still cannot certify the result.** `safeCaptureDirectory` requires the capture directory to
+be exactly `.qa-fixtures/live-sequence`, a deliberate path-confinement guard. The regeneration
+script writes to a sibling directory on purpose, so it can never overwrite the paid captures it
+reads. So a regenerated run scores as `LEGACY DIAGNOSTIC`, not `fresh verified`: the numbers are
+real and comparable, but the suite will not treat them as acceptance evidence.
+
+Both halves of that are correct as designed and neither should be quietly loosened — not the
+confinement guard, and not the refusal to overwrite paid evidence. Closing the gap is a real
+piece of work: a verified regeneration path that produces a manifest the loader trusts, in a
+location the guard admits.
+
+**What landed here:** `LUMEN_CAPTURE_DIR` on both scorers, defaulting to the paid captures. It is
+how the table above was produced:
+
+```
+scripts/build-meeting-evidence-capture.sh
+LUMEN_CAPTURE_DIR=.qa-fixtures/live-sequence/regenerated pnpm test
+```
+
 ### What the suite can and cannot prove — corrected
 
 An earlier version of this note said no live meeting is required to work on findings 1, 3 or 8.
