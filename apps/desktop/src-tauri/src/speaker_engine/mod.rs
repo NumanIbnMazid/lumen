@@ -131,6 +131,22 @@ pub struct Cluster {
     /// How many turn embeddings were folded into `embedding`. Authority
     /// requires `gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY`.
     pub embedding_count: u32,
+    /// Set when [`SpeakerEngine::apply_acoustic_recognition`] attaches an
+    /// `Identity::Auto` name via the single-observation shortcut (LUM-0073)
+    /// while `embedding_count` was still below
+    /// `gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY` — a real person's
+    /// name asserted on thinner evidence than the bar a placeholder must
+    /// clear (LUM-0231). While set, the cluster stays eligible for acoustic
+    /// re-evaluation on every later turn instead of being treated as settled:
+    /// the caller may confirm the same profile, switch to a better-matching
+    /// one, or withdraw to `Anonymous` when nothing clears the bar any more.
+    /// Cleared the moment a re-evaluation lands with `embedding_count` at or
+    /// above authority, whatever the outcome — from then on the cluster is
+    /// exactly as settled as it is today. Only `apply_acoustic_recognition`
+    /// sets or clears this; it is never touched by the print/wire-echo
+    /// recognition path (`recognize`), and never by `Identity::Manual` (a
+    /// user assertion is terminal and this flag is meaningless on it).
+    pub auto_named_below_authority: bool,
     pub created_at: i64,
     pub updated_at: Option<i64>,
 }
@@ -1011,6 +1027,7 @@ impl SpeakerEngine {
                 prints: Vec::new(),
                 embedding: Some(input.embedding.as_slice().to_vec()),
                 embedding_count: 1,
+                auto_named_below_authority: false,
                 created_at: now_ms(),
                 updated_at: None,
             };
@@ -1280,6 +1297,7 @@ impl SpeakerEngine {
                 prints: Vec::new(),
                 embedding: None,
                 embedding_count: 0,
+                auto_named_below_authority: false,
                 created_at: now_ms(),
                 updated_at: None,
             },
@@ -2081,47 +2099,103 @@ impl SpeakerEngine {
         }
     }
 
+    /// A cluster is eligible for [`Self::apply_acoustic_recognition`] to
+    /// (re-)decide its identity: `Anonymous` (never named), or an `Auto`
+    /// identity that was attached below acoustic authority and has not yet
+    /// been confirmed (LUM-0231, [`Cluster::auto_named_below_authority`]).
+    /// `Manual` — a user assertion — is never eligible; neither is an `Auto`
+    /// identity that already reached authority when it was named, which
+    /// keeps today's one-shot behaviour for the common case.
+    fn eligible_for_acoustic_naming(c: &Cluster) -> bool {
+        match c.identity {
+            Identity::Anonymous => true,
+            Identity::Auto { .. } => c.auto_named_below_authority,
+            Identity::Manual { .. } => false,
+        }
+    }
+
+    /// A cluster's library name was attached below acoustic authority
+    /// (LUM-0231) and a later re-evaluation found nothing that clears the
+    /// match bar any more — withdraw the tentative name instead of letting it
+    /// stick. No-op (and no lock taken beyond this check) once the cluster
+    /// isn't actually a still-thin `Auto` identity. Returns `None` always:
+    /// withdrawing is not a naming event.
+    fn withdraw_thin_acoustic_name(&self, cluster_id: &str) -> Option<AcousticRecognition> {
+        let mut st = self.write_assignment()?;
+        let c = st.clusters.get_mut(cluster_id)?;
+        if !c.auto_named_below_authority || !matches!(c.identity, Identity::Auto { .. }) {
+            return None;
+        }
+        let withdrawn_name = c.identity.name().unwrap_or("").to_string();
+        c.identity = Identity::Anonymous;
+        c.auto_named_below_authority = false;
+        c.updated_at = Some(now_ms());
+        log::info!(
+            "[speaker-engine] withdrew below-authority library name '{withdrawn_name}' from \
+             cluster {cluster_id}: later acoustic evidence no longer clears the match bar \
+             (LUM-0231)",
+        );
+        None
+    }
+
     /// Vendor-agnostic acoustic recognition (LUM-0064): when a cluster's own
     /// acoustic centroid confidently matches ONE enrolled profile, attach that
     /// profile's name — regardless of vendor. This is what gives Soniox /
     /// ElevenLabs / relay (which have no wire-echo recognition path) a way to
     /// name known voices at all. Precision-first, and deliberately conservative:
     ///
-    /// - only upgrades an **Anonymous** cluster (never overrides an Auto name
-    ///   or a Manual/user assertion);
+    /// - only upgrades an eligible cluster ([`Self::eligible_for_acoustic_naming`]:
+    ///   `Anonymous`, or an `Auto` name still below authority — never a
+    ///   confirmed `Auto` name or a Manual/user assertion);
     /// - only when the acoustic gate returns a confident `Match` (clears the
     ///   cosine threshold, beats the runner-up, not blocked by negatives);
     /// - respects one-profile-one-cluster (skips if the profile already lives
     ///   on another cluster).
     ///
-    /// Returns the attached identity when it fired (so the caller can refresh
-    /// the UI), else `None`.
+    /// A name attached while the cluster was still below
+    /// `gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY` (LUM-0073's
+    /// single-observation shortcut) stays revisable: this function is called
+    /// again on the next turn's embedding and may confirm the same profile,
+    /// switch to a better-matching one, or withdraw to `Anonymous` when the
+    /// evidence no longer supports it (LUM-0231) — see
+    /// [`Cluster::auto_named_below_authority`].
+    ///
+    /// Returns the attached identity when a name was attached or changed (so
+    /// the caller can refresh the UI), else `None` — including when a thin
+    /// name was withdrawn, which is a removal, not an attachment.
     pub fn apply_acoustic_recognition(&self, cluster_id: &str) -> Option<AcousticRecognition> {
         if self.legacy_cluster_state_over_capacity() {
             return None;
         }
-        // Cheap pre-check: only anonymous clusters are eligible.
-        if !self
-            .read()
-            .clusters
-            .get(cluster_id)
-            .is_some_and(|c| matches!(c.identity, Identity::Anonymous))
-        {
-            return None;
-        }
+        // Cheap pre-check, and remember whether this is a re-evaluation of an
+        // existing (still-thin) `Auto` name rather than a first naming — an
+        // Unknown verdict means different things for the two cases below.
+        let revisiting_thin_match = match self.read().clusters.get(cluster_id) {
+            Some(c) if Self::eligible_for_acoustic_naming(c) => {
+                matches!(c.identity, Identity::Auto { .. })
+            }
+            _ => return None,
+        };
         let (profile_id, cosine) = match self.seeded_acoustic_library_match(cluster_id) {
             LibraryMatchVerdict::Match { profile_id, cosine } => (profile_id, cosine),
-            _ => return None,
+            LibraryMatchVerdict::Unknown | LibraryMatchVerdict::NoEvidence => {
+                return if revisiting_thin_match {
+                    self.withdraw_thin_acoustic_name(cluster_id)
+                } else {
+                    None
+                };
+            }
         };
         let mut st = self.write_assignment()?;
         // A name is required to display the recognition.
         let name = st.profile_names.get(&profile_id)?.clone();
-        // Re-verify under the write lock (the cluster may have been named or
-        // the profile may have landed on another cluster since the read).
+        // Re-verify under the write lock (the cluster may have changed
+        // identity, been confirmed, or the profile may have landed on
+        // another cluster since the read).
         if !st
             .clusters
             .get(cluster_id)
-            .is_some_and(|c| matches!(c.identity, Identity::Anonymous))
+            .is_some_and(Self::eligible_for_acoustic_naming)
         {
             return None;
         }
@@ -2175,14 +2249,26 @@ impl SpeakerEngine {
             });
         }
         let c = st.clusters.get_mut(cluster_id)?;
+        // Below authority: LUM-0073's single-observation shortcut named (or
+        // is re-confirming/switching) this cluster on thinner evidence than
+        // authority requires. Keep it revisable until a later turn's
+        // embedding pushes it to authority (LUM-0231) — from then on this
+        // behaves exactly like an ordinary confirmed match.
+        let below_authority = c.embedding_count < gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY;
         c.identity = Identity::Auto {
             profile_id: profile_id.clone(),
             name: name.clone(),
         };
+        c.auto_named_below_authority = below_authority;
         c.updated_at = Some(now_ms());
         log::info!(
             "[speaker-engine] acoustic recognition: cluster {cluster_id} named '{name}' \
-             (profile {profile_id}, cosine {cosine:.3}) — vendor-agnostic",
+             (profile {profile_id}, cosine {cosine:.3}){} — vendor-agnostic",
+            if below_authority {
+                " [below authority — still revisable]"
+            } else {
+                ""
+            },
         );
         Some(AcousticRecognition {
             cluster_id: cluster_id.to_string(),
@@ -2597,6 +2683,7 @@ impl SpeakerEngine {
                         prints: Vec::new(),
                         embedding: None,
                         embedding_count: 0,
+                        auto_named_below_authority: false,
                         created_at: now_ms(),
                         updated_at: None,
                     },
@@ -3148,6 +3235,20 @@ impl SpeakerEngine {
             .unwrap_or(0)
     }
 
+    /// True when `cluster_id` carries a library (`voice_library`) name that
+    /// was attached below acoustic authority and has not yet been confirmed
+    /// (LUM-0231, [`Cluster::auto_named_below_authority`]). Presentation code
+    /// uses this to hold a real person's name to the same evidence budget a
+    /// bare placeholder must earn, instead of printing it on the strength of
+    /// one short observation. `false` for an unknown cluster, an `Anonymous`
+    /// one, a confirmed `Auto` match, or a `Manual` (user) identity.
+    pub fn acoustic_match_is_below_authority(&self, cluster_id: &str) -> bool {
+        self.read()
+            .clusters
+            .get(cluster_id)
+            .is_some_and(|c| c.auto_named_below_authority)
+    }
+
     /// Every label currently resolving to `cluster_id` through the alias
     /// index (primary label included when it still points here), sorted for
     /// stable persistence. This is the `aliases` column / document field of
@@ -3249,6 +3350,7 @@ impl SpeakerEngine {
                     prints: Vec::new(),
                     embedding: None,
                     embedding_count: 0,
+                    auto_named_below_authority: false,
                     created_at: 0,
                     updated_at: None,
                 },
@@ -3275,6 +3377,7 @@ impl SpeakerEngine {
                     prints: Vec::new(),
                     embedding: Some(embedding),
                     embedding_count: 1,
+                    auto_named_below_authority: false,
                     created_at: 0,
                     updated_at: None,
                 },

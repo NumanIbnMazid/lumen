@@ -1267,6 +1267,119 @@ fn borderline_single_observation_waits_for_second_turn() {
 }
 
 #[test]
+fn single_observation_names_immediately_but_stays_revisable_below_authority() {
+    // LUM-0231, part 1 of the fix: the LUM-0073 shortcut still names a
+    // confident 1-observation cluster immediately (no lag regression) — but
+    // the name it attaches on that thin evidence must be flagged revisable,
+    // not treated as settled the way a 2+-observation match already is.
+    let e = engine();
+    e.load_profile_embeddings(vec![("vp-host".into(), voice_a())]);
+    e.load_profile_names(vec![("vp-host".into(), "Gitlab Host".into())]);
+    let s1 = e.observe_final("S1").unwrap().cluster_id;
+    let _ = e.observe_turn_embedding("S1", &voice_a()); // ONE observation, cos ~1.0
+    let rec = e
+        .apply_acoustic_recognition(&s1)
+        .expect("named on the first turn");
+    assert_eq!(rec.name, "Gitlab Host");
+    assert!(
+        e.acoustic_match_is_below_authority(&s1),
+        "a name attached at 1 observation must stay revisable until authority"
+    );
+
+    // A second observation of the SAME voice reaches authority and re-runs
+    // the decision: it confirms the same profile and the flag clears — from
+    // here the cluster behaves exactly like an ordinary confirmed match.
+    let _ = e.observe_turn_embedding("S1", &voice_a_take2());
+    let rec = e
+        .apply_acoustic_recognition(&s1)
+        .expect("reconfirmed at authority");
+    assert_eq!(rec.name, "Gitlab Host");
+    assert!(
+        !e.acoustic_match_is_below_authority(&s1),
+        "once authority-grade the match is confirmed and no longer revisable"
+    );
+}
+
+#[test]
+fn thin_single_observation_match_is_corrected_by_contradicting_second_turn() {
+    // LUM-0231, part 1's whole point: a first utterance that thinly (but
+    // confidently enough to clear the 0.60 single-obs bar) matches the WRONG
+    // enrolled voice must not stick. A second observation that pulls the
+    // cluster's centroid toward a different enrolled voice — the kind of
+    // contradiction real conversation produces — corrects the name instead
+    // of leaving the first guess printed for the rest of the meeting.
+    let e = engine();
+    e.load_profile_embeddings(vec![
+        ("vp-alice".into(), voice_a()),
+        ("vp-bob".into(), voice_b()),
+    ]);
+    e.load_profile_names(vec![
+        ("vp-alice".into(), "Alice".into()),
+        ("vp-bob".into(), "Bob".into()),
+    ]);
+    let s1 = e.observe_final("S1").unwrap().cluster_id;
+
+    // Thin first observation: 0.75 cosine to Alice, 0.30 to Bob — clears the
+    // 0.60 single-obs bar with margin to spare, but is nowhere near the ~1.0
+    // a genuine same-voice match sits at (see voice_a_take2 at ~0.99).
+    let thin_first = vec![0.75f32, 0.3, 0.3, 0.507_444_6];
+    let _ = e.observe_turn_embedding("S1", &thin_first);
+    let rec = e
+        .apply_acoustic_recognition(&s1)
+        .expect("named on the thin first observation");
+    assert_eq!(rec.name, "Alice", "thin match still names immediately");
+    assert!(
+        e.acoustic_match_is_below_authority(&s1),
+        "named below authority — must stay revisable"
+    );
+
+    // Contradicting second observation: Bob's own voiceprint. The folded
+    // centroid now sits far closer to Bob than to Alice.
+    let _ = e.observe_turn_embedding("S1", &voice_b());
+    let rec = e
+        .apply_acoustic_recognition(&s1)
+        .expect("re-evaluated at authority and matched Bob");
+    assert_eq!(
+        rec.name, "Bob",
+        "contradicting evidence must correct the name, not keep the first guess"
+    );
+    assert!(
+        !e.acoustic_match_is_below_authority(&s1),
+        "confirmed at authority — no longer revisable"
+    );
+    assert_eq!(e.row_for_cluster(&s1).unwrap().name.as_deref(), Some("Bob"));
+}
+
+#[test]
+fn manual_identity_is_never_touched_by_acoustic_recognition() {
+    // A user assertion is terminal (LUM-0231's revisability is for a
+    // below-authority `Auto` name only). Even when a Manual cluster's
+    // acoustic centroid confidently clears the match bar against an enrolled
+    // profile it doesn't carry, apply_acoustic_recognition must refuse to
+    // rename, revise, or clear it.
+    let e = engine();
+    e.load_profile_embeddings(vec![("vp-host".into(), voice_a())]);
+    e.load_profile_names(vec![("vp-host".into(), "Gitlab Host".into())]);
+    assert!(e.register_manual_cluster("sp-x", "M1", Some("Someone Else"), None));
+    assert!(e.route_label_to_cluster("S1", "sp-x"));
+    let _ = e.observe_turn_embedding("S1", &voice_a()); // cos ~1.0 to vp-host
+    assert!(
+        e.apply_acoustic_recognition("sp-x").is_none(),
+        "a Manual identity must never be touched by acoustic recognition"
+    );
+    assert!(
+        !e.acoustic_match_is_below_authority("sp-x"),
+        "the below-authority flag is meaningless (and must stay false) on a Manual cluster"
+    );
+    let row = e.row_for_cluster("sp-x").expect("manual row survives");
+    assert_eq!(row.name.as_deref(), Some("Someone Else"));
+    assert!(
+        row.voice_profile_id.is_none(),
+        "the enrolled profile must not have been attached to the manual cluster"
+    );
+}
+
+#[test]
 fn recognition_refuses_heal_when_user_separated_the_clusters() {
     // A per-line correction detached the cluster — the user asserted these
     // are different attributions. The heal must never override that.
