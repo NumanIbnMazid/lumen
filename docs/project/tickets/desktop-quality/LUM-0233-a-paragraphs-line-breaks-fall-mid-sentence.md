@@ -58,6 +58,25 @@ Preconditions, all required:
 - the earlier line does not end on terminal punctuation;
 - display only. Stored rows, `turn_key`s, attribution and export truth are unchanged.
 
+## The other half — lines that are far too long
+
+The same measurement shows the opposite failure on the other vendors. Soniox's longest display
+line is **384 characters** and ElevenLabs' is **257**, with Soniox showing only 3 multi-line
+paragraphs out of 15 — most of its paragraphs are one long unbroken block.
+
+`splitOverlongTurnText` (`transcriptTurns.ts:502`) already exists to cut a long run, cuts **only**
+at terminal punctuation, and is currently used only by `playbackTranscriptHighlight.ts` — never by
+the transcript view.
+
+So the complete rule is one re-flow, not two features:
+
+> Within a paragraph, re-flow the text into sentence-aligned display lines: merge a line into the
+> next when the break is mid-sentence, and split a line that runs long at a sentence end. Cut only
+> at terminal punctuation; never cut a sentence.
+
+That fixes both ends — Speechmatics' 4-character fragments and Soniox's 384-character wall — with
+one predicate, and every surviving divider marks a real sentence boundary.
+
 ## Out of scope
 
 - The turn ledger's splitting decision (LUM-0223, LUM-0232).
@@ -66,8 +85,10 @@ Preconditions, all required:
 
 ## Acceptance
 
-- Mid-sentence internal breaks fall to ~0% on all three vendors; total lines drop; no line is cut
+- Mid-sentence internal breaks fall to ~0% on all three vendors, and no display line is cut
   mid-sentence.
+- No display line exceeds the readable band where a sentence boundary exists to cut at; the 384
+  and 257 character lines are gone.
 - Attribution, `turn_key`s and exported text are byte-identical to before.
 - A per-line correction acts on **every** turn the merged line covers, and that is tested
   alongside LUM-0228's block-header correction.
