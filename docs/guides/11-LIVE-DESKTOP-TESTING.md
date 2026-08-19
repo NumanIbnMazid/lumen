@@ -932,6 +932,26 @@ osascript -e "tell application \"System Events\" to set frontmost of \
 and confirm the window is the intended instance by its content before any
 click. Better still, have the operator quit the installed app for the duration.
 
+**Activation by process id is not enough, and a screenshot will not tell you.**
+Measured 2026-08-20: with a replay instance running and fronted by its own pid,
+screenshots still captured the installed app's window, and three defects were
+written up against the wrong instance before `ps` revealed both were running.
+The installed build was older, so it showed a stale error the code under test
+had already fixed — the observations looked like real regressions and were not.
+
+Before trusting any screenshot in this lane, prove which instance you are
+looking at:
+
+```bash
+ps aux | grep -E "[t]arget/debug/lumen$|[L]umen.app/Contents/MacOS"
+```
+
+If both appear, **stop and have the operator quit the installed app.** No amount
+of care with activation substitutes for there being only one. If that is not
+possible, confirm every observation against something only the instance under
+test can show — a session count on a fresh data root, or a string your build
+changed.
+
 ### 4. Headless real-vendor desktop core
 
 Two files, both `#[ignore]`d, both spending real vendor money on every run:

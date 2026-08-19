@@ -127,3 +127,37 @@ timestamp and reference.
 
 The fallbacks make the surface robust regardless, but **the root cause of the original observation
 remains open**, and this ticket should not be closed on the strength of the hardening alone.
+
+## Second correction: the observations were of a different app instance (2026-08-20)
+
+**Withdrawn: "renders without its panel", "does not dismiss", and "survives a relaunch onto a
+brand-new data root".** All three were observed in a window belonging to
+`/Applications/Lumen.app` — the **installed** build — not the dev replay instance under test.
+
+How it was established: with a replay instance running as pid 27813 and its isolation confirmed by
+`lsof`, `ps` showed `/Applications/Lumen.app/Contents/MacOS/lumen` also running as pid 16754. The
+two share the bundle id `app.lumen.desktop`, so activating by process id does not guarantee the
+*screenshot* captures the intended one. Meanwhile Vite was serving the corrected source (7 fallback
+literals present), so the unstyled render could not have come from the code under test.
+
+That also explains the byte-identical `Time: 2026-08-19T22:18:07.131Z` and `Reference` across what
+looked like fresh launches: it was one long-running instance holding one old error, never a
+persistence bug. **There is no origin-scoped persistence defect.** The earlier "Extra acceptance"
+items derived from it are withdrawn.
+
+### What survives, and it is the original report
+
+**Start recording fails with an unactionable `UNEXPECTED`.** That was observed on the replay
+instance itself, with `lumen.log` silent. It stands, and so does the scope above: distinguish not
+signed in, no entitlement, no microphone permission, and vendor unreachable, and log the cause.
+
+The fallback hardening (commit `4a117587`) also stands on its own reasoning — the global handler is
+installed at boot and can fire before stylesheets load — but it is **not** evidenced by anything in
+this ticket, and no rendering defect in the current source has been demonstrated.
+
+### The operational lesson, now in the runbook
+
+Two Lumen instances sharing a bundle id cannot be told apart by activation alone. **Identify the
+window by its content before trusting a screenshot** — or have the operator quit the installed app
+for the duration, which is the only reliable separation. This mis-attribution happened twice in one
+session before it was caught.
