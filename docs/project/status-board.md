@@ -84,12 +84,34 @@ as a pass on the end-state metric and is exactly the defect the reader reported.
 suites disagree about the same engine, and the disagreement is the finding: **attribution
 converges well and arrives late.**
 
-**Read that table with care before acting on it.** The two capture kinds are not obviously
-frame-comparable. The committed capture recorded frames as they happened live; the regeneration
-reconstructs 501 frames by replaying 59 finals, so *when* attribution lands in the replay is a
-property of the replay harness as much as of the engine. The end-state counts do not depend on
-frame timing and are the safer of the two comparisons. Establishing whether the dwell regression
-is real is the next piece of work, and it is now cheap to do.
+**Checked, rather than left as a caveat.** The worry was that the replay reconstructs frames and
+so invents its own timing. It does not: both capture kinds carry the *same rows in the same
+frames* — 264 for speechmatics, 59 for soniox, identical either way. What changed is the shape of
+the attribution lag, measured as frames between a row first appearing and first carrying a
+speaker:
+
+| | committed capture | today's engine |
+| --- | ---: | ---: |
+| speechmatics rows never named | 23 | **9** |
+| speechmatics median lag | 3 frames (0.7 s) | 5 frames (1.2 s) |
+| speechmatics **worst** lag | 13 frames (3 s) | **487 frames (117 s)** |
+| soniox rows never named | 5 | **3** |
+| soniox median lag | 0 | 0 |
+| soniox worst lag | 0 | **117 frames (28 s)** |
+
+So the engine now names rows it used to abandon — 23 permanent unknowns down to 9 — and pays for
+it with a long tail where a few rows take most of the meeting to resolve. The median reader
+experience is unchanged. The dwell totals blow up because they weight that tail heavily.
+
+**This is the precise statement of finding 8.** It is not "rows never get a speaker". It is
+*a small number of rows sit unattributed for a very long time and then flip*, which is both the
+`Unknown speaker` the reader sees and, when it lands, a visible relabel of text they have already
+read. Converting a permanent unknown into a 117-second unknown is close to a wash for somebody
+watching live.
+
+**The target that follows is a bound, not a count.** Something has to decide sooner — or say so —
+rather than leaving a row open for two minutes. That is a different fix from "attribute more
+rows", which is what the end-state metric would have led anyone to build.
 
 **It still cannot certify the result.** `safeCaptureDirectory` requires the capture directory to
 be exactly `.qa-fixtures/live-sequence`, a deliberate path-confinement guard. The regeneration
