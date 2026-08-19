@@ -1170,20 +1170,12 @@ fn worker_loop(
                 local_speaker: 0,
             },
         };
-        // `overlaps` are the two-speaker runs the single-speaker rule above
-        // ends a turn on and discards (LUM-0223) — never embedded, only ever
-        // used below to credit the LOCAL TIMELINE once this job's clean runs
-        // have decided a cluster for one or both of the overlapping bits.
-        let (ranges, overlaps): (
-            Vec<crate::speaker_engine::segmentation::SegmentedTurn>,
-            Vec<crate::speaker_engine::segmentation::OverlapRun>,
-        ) = match &segmenter {
-            Some(seg) => match seg.speaker_turn_spans_with_origin_and_overlaps(&pcm_16k) {
-                Ok((t, o)) if !t.is_empty() => (t, o),
-                Ok((_, o)) => (vec![whole_turn], o),
-                Err(_) => (vec![whole_turn], Vec::new()),
+        let ranges: Vec<crate::speaker_engine::segmentation::SegmentedTurn> = match &segmenter {
+            Some(seg) => match seg.speaker_turn_spans_with_origin(&pcm_16k) {
+                Ok(t) if !t.is_empty() => t,
+                _ => vec![whole_turn],
             },
-            None => (vec![whole_turn], Vec::new()),
+            None => vec![whole_turn],
         };
         // For a LABELLED vendor turn, only the dominant sub-turn may speak for
         // the label. When the segmenter finds several sub-turns it has, by
@@ -1488,20 +1480,6 @@ fn worker_loop(
                     }
                 }
             }
-        }
-
-        // Credit genuinely overlapping speech to the local timeline (LUM-0223).
-        // `group_cluster` now holds, for every local speaker bit this job
-        // decided from a CLEAN run, the cluster that bit's own audio earned —
-        // never a guess and never a new embedding. An overlap run whose bit
-        // has no entry here stays unresolved and contributes nothing, exactly
-        // as it did before this loop existed.
-        for overlap in &overlaps {
-            pending_spans.extend(overlap_run_timeline_credit(
-                overlap,
-                acoustic_start_ms,
-                &group_cluster,
-            ));
         }
 
         flush_spans(&buf, &mut pending_spans);
@@ -3274,47 +3252,6 @@ fn flush_spans(buf: &Arc<LiveTranscriptBuffer>, spans: &mut Vec<(i64, i64, Strin
     }
 }
 
-/// The local-timeline spans one [`segmentation::OverlapRun`] earns, for
-/// whichever of its two active bits already has a decision in `group_cluster`
-/// (LUM-0223) — never a new embedding, and never a guess for a bit with no
-/// clean run in this SAME window.
-///
-/// pyannote's own bitmask names every speaker active on an overlapped frame.
-/// `group_cluster` already holds, for a local speaker bit this job decided
-/// from that bit's own CLEAN audio, the cluster it earned. So a bit that also
-/// appears in this overlap run's mask may be credited with that same cluster
-/// over the overlap's full span — the model's own assertion, spent for free.
-/// A bit absent from `group_cluster` (no clean run in this window, or its
-/// clean run never resolved to a cluster) stays unresolved and contributes
-/// nothing: this function can only ever look up a decision already made from
-/// audio that really was that speaker's.
-///
-/// Pure and independent of the embedder/ONNX runtime — `group_cluster` is
-/// already-decided `(origin, cluster_id)` pairs — so it is directly
-/// unit-testable from synthetic origins without loading a model.
-fn overlap_run_timeline_credit(
-    overlap: &crate::speaker_engine::segmentation::OverlapRun,
-    acoustic_start_ms: i64,
-    group_cluster: &[(crate::speaker_engine::segmentation::TurnOrigin, String)],
-) -> Vec<(i64, i64, String)> {
-    overlap
-        .local_speakers()
-        .into_iter()
-        .filter_map(|bit_origin| {
-            group_cluster
-                .iter()
-                .find(|(origin, _)| bit_origin.same_speaker_as(*origin) == Some(true))
-                .map(|(_, cluster_id)| {
-                    (
-                        acoustic_start_ms + (overlap.start as i64) / 16,
-                        acoustic_start_ms + (overlap.end as i64) / 16,
-                        cluster_id.clone(),
-                    )
-                })
-        })
-        .collect()
-}
-
 /// Longest sub-turn — the segment that carries the labelled talker's voice.
 /// Ties break toward the earlier range (stable, deterministic).
 /// Ranked by the speech a turn actually owns, never by its embedding window:
@@ -3447,8 +3384,8 @@ mod worker_tests {
     use super::{
         apply_and_publish_local_boundary_result, attribute_padded_turn_via_cannot_link_door,
         cannot_link_verdict_from_group, dominant_turn, install_boundary_apply_test_barrier,
-        local_context_start_ms, overlap_run_timeline_credit, pump_local_context_clock_once,
-        receive_next_work, record_boundary_commit_attempt, record_boundary_commit_outcome,
+        local_context_start_ms, pump_local_context_clock_once, receive_next_work,
+        record_boundary_commit_attempt, record_boundary_commit_outcome,
         record_boundary_inference_outcome, record_boundary_job_consumption,
         refuse_match_bound_to_a_cannot_link_sibling, select_boundary_ranges, test_job_channel,
         AcousticEngineStatus, AcousticJob, BoundaryCommitCounterOutcome, BoundaryInputs,
@@ -3456,9 +3393,9 @@ mod worker_tests {
         LocalContextClock, PriorityEmbeddingWorkerMessage, TurnJob, WorkerInput,
     };
     use crate::live_transcript_buffer::{
-        BoundaryStability, LiveTranscriptBuffer, LocalRangeEvidence, SonioxBoundaryPipelineCounter,
+        BoundaryStability, LiveTranscriptBuffer, SonioxBoundaryPipelineCounter,
     };
-    use crate::speaker_engine::segmentation::{OverlapRun, SpeakerTurn, TurnOrigin};
+    use crate::speaker_engine::segmentation::{SpeakerTurn, TurnOrigin};
     use crate::speaker_engine::turn_audio::TurnAudioTap;
 
     // --- LUM-0206/LUM-0161 cannot-link refusal (worker-level, no ONNX model
@@ -3822,139 +3759,6 @@ mod worker_tests {
              promotion gate — this is what `record_cannot_link_corroboration` \
              is for"
         );
-    }
-
-    // --- LUM-0223 overlap timeline coverage: pyannote's own bitmask names
-    // every speaker active on an overlapped frame, and `turns_from_masks`
-    // discards that frame instead of crediting anybody. `overlap_run_
-    // timeline_credit` is the pure lookup — no ONNX model needed, the same
-    // way the cannot-link tests above stand in for a real embedder with hand-
-    // built origins and cluster ids.
-
-    fn overlap_ab(window: usize) -> OverlapRun {
-        OverlapRun {
-            window,
-            mask: 0b011,
-            start: 0,
-            // 2 s @ 16 kHz — comfortably above the coverage floor so a single
-            // candidate spanning the whole query interval reads `Unique`.
-            end: 32_000,
-        }
-    }
-
-    #[test]
-    fn overlap_run_credits_both_bits_when_both_have_a_clean_run_in_the_same_window() {
-        let window = 0;
-        let group_cluster = vec![
-            (
-                TurnOrigin {
-                    window,
-                    local_speaker: 0b001,
-                },
-                "cluster-a".to_string(),
-            ),
-            (
-                TurnOrigin {
-                    window,
-                    local_speaker: 0b010,
-                },
-                "cluster-b".to_string(),
-            ),
-        ];
-
-        let credited = overlap_run_timeline_credit(&overlap_ab(window), 0, &group_cluster);
-        let mut clusters: Vec<&str> = credited.iter().map(|(_, _, id)| id.as_str()).collect();
-        clusters.sort_unstable();
-        assert_eq!(
-            clusters,
-            vec!["cluster-a", "cluster-b"],
-            "both A and B had a clean run in this window, so the overlapped \
-             span must credit both"
-        );
-        for (start_ms, end_ms, _) in &credited {
-            assert_eq!((*start_ms, *end_ms), (0, 2_000));
-        }
-
-        // The same pure lookup feeds the real timeline consumers directly:
-        // `local_range_evidence` must read this exactly as genuine overlap.
-        let buffer = LiveTranscriptBuffer::new("m-overlap-credit-both".into());
-        for (start_ms, end_ms, cluster_id) in credited {
-            buffer.record_local_speaker_segment(start_ms, end_ms, cluster_id);
-        }
-        assert_eq!(
-            buffer.local_range_evidence(0, 2_000),
-            LocalRangeEvidence::Ambiguous,
-            "two different clusters covering the same interval must read as \
-             ambiguous, not silently pick one"
-        );
-    }
-
-    #[test]
-    fn overlap_run_credits_only_the_bit_with_a_clean_run_in_the_same_window() {
-        let window = 0;
-        // Only A has a clean run in this window; B never resolved to a
-        // cluster (e.g. its padded fragment matched nobody).
-        let group_cluster = vec![(
-            TurnOrigin {
-                window,
-                local_speaker: 0b001,
-            },
-            "cluster-a".to_string(),
-        )];
-
-        let credited = overlap_run_timeline_credit(&overlap_ab(window), 0, &group_cluster);
-        assert_eq!(
-            credited,
-            vec![(0, 2_000, "cluster-a".to_string())],
-            "only A had a clean run in this window, so only A may be credited"
-        );
-
-        let buffer = LiveTranscriptBuffer::new("m-overlap-credit-one".into());
-        for (start_ms, end_ms, cluster_id) in credited {
-            buffer.record_local_speaker_segment(start_ms, end_ms, cluster_id);
-        }
-        assert_eq!(
-            buffer.local_range_evidence(0, 2_000),
-            LocalRangeEvidence::Unique("cluster-a".to_string())
-        );
-    }
-
-    #[test]
-    fn overlap_run_with_no_clean_runs_in_the_window_produces_no_phantom_coverage() {
-        let window = 0;
-        let group_cluster: Vec<(TurnOrigin, String)> = Vec::new();
-
-        let credited = overlap_run_timeline_credit(&overlap_ab(window), 0, &group_cluster);
-        assert!(
-            credited.is_empty(),
-            "neither bit has a clean run in this window, so nothing may be credited"
-        );
-
-        let buffer = LiveTranscriptBuffer::new("m-overlap-credit-none".into());
-        for (start_ms, end_ms, cluster_id) in credited {
-            buffer.record_local_speaker_segment(start_ms, end_ms, cluster_id);
-        }
-        assert_eq!(
-            buffer.local_range_evidence(0, 2_000),
-            LocalRangeEvidence::None
-        );
-    }
-
-    #[test]
-    fn overlap_run_never_credits_a_clean_run_from_a_different_window() {
-        // A clean run decided in window 1 must not answer for an overlap run
-        // in window 0, even with the identical local-speaker bit — pyannote
-        // renumbers speakers freely between windows, so the two are
-        // unrelated (`TurnOrigin::same_speaker_as` returns `None` here).
-        let group_cluster = vec![(
-            TurnOrigin {
-                window: 1,
-                local_speaker: 0b001,
-            },
-            "cluster-a".to_string(),
-        )];
-        let credited = overlap_run_timeline_credit(&overlap_ab(0), 0, &group_cluster);
-        assert!(credited.is_empty());
     }
 
     #[test]
