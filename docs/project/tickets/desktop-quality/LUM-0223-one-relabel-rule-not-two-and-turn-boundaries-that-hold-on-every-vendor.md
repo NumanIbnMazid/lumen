@@ -903,3 +903,58 @@ So the remaining options are a **segmentation/embedding model with genuinely bet
 resolution** than pyannote-3.0 + wespeaker-resnet34, evaluated against the published floors — or
 accepting the residue and rendering it honestly, which is what ships today. An eighth attempt at
 this layer should not be started without new evidence that contradicts the table above.
+
+## Concluded: the floor is the vendor's own final, and our timeline is coarser than a word (2026-08-20)
+
+An eighth attempt gave Speechmatics and Soniox the acoustic word-level final split ElevenLabs
+already has. It ended by correcting its own premise, which is the useful part.
+
+**`insideFinals` is not ours to move.** The scorer labels it: *"minorityWords=42 …
+finalsWithAnyMinority=39 (the vendor's mixing, not ours — never asserted)"*. Those 39 finals are
+ones **Speechmatics emitted** spanning two speakers. It is an input, not an output, and no rule
+here can change it. Per vendor: speechmatics 42/39, soniox 35/24, elevenlabs 50/20.
+
+### The complete chain, every link measured
+
+1. A row cannot be divided below the vendor's own final unless we split the final ourselves.
+2. Splitting requires naming each piece — asking the acoustic timeline about **one word**.
+3. The timeline's resolution is bounded by the embedding floor, **1.2 s** (`embedder.rs:53`;
+   `:50-52` records that 0.8 s regressed short-turn DER 0.800→0.723 and normal-turn 1.000→0.919).
+4. A word is typically **0.23 s** (word truth: median 0.23 s, p95 1.06 s).
+
+**Our finest speaker evidence is ~5x coarser than the unit we would have to label.**
+`local_speaker_at` already refuses queries narrower than the floor; attempt 8 reproduced what
+happens when that refusal is bypassed — one clean sentence fragmented into three rows, the middle
+unnamed.
+
+### Prior art this ticket did not record
+
+`speechmatics.rs` carries a standing comment: this exact idea was tried **2026-07-26 (LUM-0133)
+and reverted** — WER quadrupled, 10 words silently dropped, turns fragmented. Attempt 8 avoided the
+word-dropping cause and hit the resolution cause instead. And the decisive prior data point:
+**ElevenLabs already runs this mechanism in production and its `minorityWords` is 50** — higher
+than Speechmatics' 42. It does not zero the metric even where it is a vendor's only signal.
+
+### The eight attempts
+
+| layer | attempt | result |
+| --- | --- | --- |
+| turn ledger | clock-bounded token fallback | reverted — a speaker-blind chop reproduced it |
+| turn ledger | floor-change boundary | discarded — signal `false` by construction |
+| turn ledger | ambiguous-bridge extension | discarded — zero additional attributions |
+| timeline | overlap crediting | reverted — 46% precision |
+| timeline | + contiguity gate | held on a branch — 58%, inside noise |
+| timeline | + row-coverage share | held on a branch — 55%, inside noise |
+| model | sliding-window inference | reverted — no reader-visible change |
+| adapter | acoustic word-level final split | reverted — target metric is the vendor's |
+
+### What would actually move it — neither is a rule
+
+1. **A speaker embedder accurate well below 1.2 s**, so a word can be labelled. A model swap
+   evaluated against the published floors.
+2. **Vendor finals that do not span handoffs** — vendor-side segmentation, or a vendor whose finals
+   are tighter. Soniox already emits 24 mixed finals to Speechmatics' 39.
+
+**Do not open a ninth attempt at this layer without evidence contradicting the table above.** Until
+a model or a vendor changes, the honest behaviour is what ships: attribute what the evidence
+supports and leave the rest visibly unattributed, which is the owner's own recorded preference.
