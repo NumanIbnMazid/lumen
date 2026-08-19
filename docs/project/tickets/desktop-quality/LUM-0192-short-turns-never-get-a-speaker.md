@@ -1937,3 +1937,48 @@ starting from the repair will spend a day proving that.
 its own, and that row carries no speaker id" versus "absorbed into a row whose majority is D" —
 so a membership change can be judged directly rather than inferred from a count. That is the
 starting position this problem did not have before.
+
+### Why the membership assertions cannot pass: traced to the harness — 2026-08-19
+
+Instrumented rather than reasoned about. `LUMEN_TURN_DEBUG` on the reservation decision, over the
+meeting-capture replay:
+
+```
+TURNDBG start=1000 prov_ok=false ac_ok=true local_owner=None active_owner=None
+  prov_turn=Some(ScopedProviderTurn { vendor: "legacy", opaque_token: "provider-99673bfa50c9d480" })
+  active_prov=Some(ScopedProviderTurn { vendor: "legacy", opaque_token: "provider-a1b9246e6ed41232" })
+```
+
+`prov_ok=false` at **every** boundary, with a **different `opaque_token` on every final**, while
+`ac_ok=true` throughout. The replay hands the ledger a distinct vendor speaker per final, so the
+ledger correctly refuses to continue the turn — and every final becomes its own visible row.
+
+On pristine code, all three vendors: **264/264, 59/59, 32/32 segments per turn_key.** One visible
+row per vendor final. A 17.7-second continuous turn renders as 48 rows of a word or two.
+
+Note `vendor: "legacy"` — this path never reaches the vendor-epoch lane at all, so the
+provider-turn scoping the real adapters use is not exercised either.
+
+**Two candidate causes tested and ruled out**, so nobody repeats them:
+
+1. *The `provider-{index}` fallback in `push_replay_final`.* Replaced with a stable, validator-
+   accepted label (`"0"`). Turn count unchanged at 264. The distinct tokens come from some other
+   path — `ReplayTurnTokens::resolve` collapses absent labels to one slot correctly, so the
+   remaining suspect is how finals are recovered from the capture frames.
+2. *`LocalRangeEvidence::SweepContradiction` calling `close_active`.* A short final inside a long
+   acoustic run looked like a plausible turn-closer. Made it behave as `None`; turn count
+   unchanged at 264. The sweep rule is not implicated.
+
+**What this means.** Turn membership is not measurable by this harness. Every membership number
+read from a regenerated capture — turn continuity, rows per span, interjection row ownership —
+describes a structure the replay manufactured. Attribution (`speaker_id`) *is* genuinely
+re-derived and those numbers stand.
+
+**What would make it measurable.** The replay must carry a vendor speaker label that is stable
+across a speaker's consecutive finals. `LiveReplayFinal` already has `speaker_label` and
+`turn_key` fields and `ReplayTurnTokens::resolve` already prefers them, so the receiving half
+exists; what is missing is a capture that records one. `SourceCaptureRow` parses neither field,
+and `TranscriptSegmentRow` — what the capture writer serialises — has no label to give it.
+
+That is the whole blocker for findings 1 and 3, and it is why these assertions have failed for so
+long without moving.
