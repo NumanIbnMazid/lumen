@@ -61,3 +61,29 @@ copyable report carries no cause either, so it does not help whoever receives it
 
 Native interactive lane, `docs/guides/11-LIVE-DESKTOP-TESTING.md`. Reproduce by launching the
 replay build without an authenticated session and pressing Start recording.
+
+## A second defect on the same surface: the error blocks the app
+
+Observed on the next launch, native interactive lane:
+
+- **It renders without its panel.** The heading, body, `Details` disclosure and buttons draw
+  directly over the page content behind them — no backdrop, no card, overlapping text. The
+  screenshot reads as two interfaces on top of each other.
+- **It does not dismiss.** Neither the banner's `×` nor the dialog's own `Copy details` / `OK`
+  controls cleared it across repeated attempts, and the app stayed unusable behind it — a click on
+  the sidebar's Settings never reached Settings.
+- **It survives a relaunch onto a brand-new data root.** The same report reappeared with a byte-
+  identical `Time: 2026-08-19T22:18:07.131Z` and the same `Reference` uuid on a fresh
+  `LUMEN_TEST_DATA_DIR`. So it is persisted in webview storage keyed by origin
+  (`http://localhost:1420`), not in the app database — which means a disposable data root does not
+  clear it, and in a packaged build it would follow the user across restarts.
+
+Taken together: a user who hits one unexplained failure is left with an undismissable overlay that
+covers the app, survives restarting, and names no cause.
+
+## Extra acceptance for the above
+
+- The error surface renders as a contained dialog with its own backdrop, never drawn over page
+  content.
+- Its dismiss controls work, and `Escape` closes it.
+- It does not outlive the session that produced it, and never reappears on a fresh data root.
