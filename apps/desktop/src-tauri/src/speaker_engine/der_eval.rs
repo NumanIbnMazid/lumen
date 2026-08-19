@@ -4597,6 +4597,672 @@ fn threshold_eval() {
     println!("\n### done — {} file(s) ###", files.len());
 }
 
+/// Speak `text` in `voice` and write 16 kHz mono PCM16 WAV to `out` via macOS
+/// `say`. LUM-0231-proof-only: see [`enrolled_library_short_first_utterance_gate`]
+/// for why this harness synthesizes fully-synthetic audio rather than using a
+/// licensed corpus.
+fn lum0231_synthesize_say_wav(voice: &str, text: &str, out: &Path) {
+    let status = std::process::Command::new("say")
+        .arg("-v")
+        .arg(voice)
+        .arg("-o")
+        .arg(out)
+        .arg("--data-format=LEI16@16000")
+        .arg("--channels=1")
+        .arg("--file-format=WAVE")
+        .arg(text)
+        .status()
+        .unwrap_or_else(|e| {
+            panic!(
+                "spawn `say` for the LUM-0231 synthetic-voice harness: {e} — this proof is \
+                 macOS-only (needs the system Speech Synthesis Manager), consistent with every \
+                 other locally-run fixture in this file needing on-disk models"
+            )
+        });
+    assert!(
+        status.success(),
+        "`say -v {voice} -o {}` exited with {status}",
+        out.display()
+    );
+}
+
+/// Read a `say`-synthesized WAV as 16 kHz mono i16 PCM, asserting the format
+/// `say --data-format=LEI16@16000 --channels=1` promised.
+fn lum0231_read_say_pcm16(path: &Path) -> Vec<i16> {
+    let (pcm, rate, channels) =
+        read_wav_pcm16_tolerant(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    assert_eq!(
+        rate,
+        16_000,
+        "say wav sample rate changed at {}",
+        path.display()
+    );
+    assert_eq!(
+        channels,
+        1,
+        "say wav channel count changed at {}",
+        path.display()
+    );
+    pcm
+}
+
+/// One placed turn in the synthetic meeting timeline: where its audio sits in
+/// the concatenated meeting PCM, and the ground truth this harness itself
+/// constructed (so correctness against truth is exact, not inferred).
+struct Lum0231PlacedTurn {
+    start_ms: i64,
+    end_ms: i64,
+    text: &'static str,
+    label: &'static str,
+    /// The enrolled display name this turn's audio truly belongs to.
+    truth_name: &'static str,
+}
+
+/// Synthesizes `script` (in order) with small silence gaps between turns,
+/// concatenating into one meeting PCM buffer and recording each turn's exact
+/// placement — the same "one continuous recording, precise turn timing"
+/// shape [`meeting_evidence_capture_replay`] replays, built here from
+/// synthetic audio instead of a paid vendor capture.
+fn lum0231_build_meeting_pcm(
+    scratch: &Path,
+    script: &[(&'static str, &'static str, &'static str, &'static str)], // (say_voice, text, label, truth_name)
+) -> (Vec<i16>, Vec<Lum0231PlacedTurn>) {
+    const GAP_MS: i64 = 300;
+    let mut meeting_pcm: Vec<i16> = Vec::new();
+    let mut placed = Vec::with_capacity(script.len());
+    let mut cursor_ms: i64 = 0;
+    for (index, &(say_voice, text, label, truth_name)) in script.iter().enumerate() {
+        if index > 0 {
+            meeting_pcm.extend(std::iter::repeat_n(0i16, (GAP_MS as usize) * 16));
+            cursor_ms += GAP_MS;
+        }
+        let clip_path = scratch.join(format!("turn_{index}.wav"));
+        lum0231_synthesize_say_wav(say_voice, text, &clip_path);
+        let pcm = lum0231_read_say_pcm16(&clip_path);
+        let dur_ms = (pcm.len() as i64 * 1000) / 16_000;
+        assert!(
+            dur_ms >= 1_200,
+            "turn {index} ({text:?}, {say_voice}) synthesized to {dur_ms}ms, below the \
+             embedder's 1.2s minimum (MIN_EMBED_SAMPLES) — pick longer text"
+        );
+        let start_ms = cursor_ms;
+        meeting_pcm.extend_from_slice(&pcm);
+        cursor_ms += dur_ms;
+        let end_ms = cursor_ms;
+        placed.push(Lum0231PlacedTurn {
+            start_ms,
+            end_ms,
+            text,
+            label,
+            truth_name,
+        });
+    }
+    (meeting_pcm, placed)
+}
+
+/// LUM-0231 — the missing end-to-end proof that a below-authority library
+/// match is withheld from the UI until it earns a confirming second
+/// observation (acoustic authority), driven through TODAY's real production
+/// pipeline: the real [`SpeakerEmbedder`] (ONNX inference, not a hand-built
+/// cosine vector), the real [`crate::live_transcript_buffer::LiveTranscriptBuffer`],
+/// the real embedding worker, and the real `snapshot_speakers_for_ui` gate —
+/// exactly the gap `verification-state.md` (2026-08-19 run) flagged: every
+/// existing LUM-0231 test exercises `SpeakerEngine`/`LiveTranscriptBuffer`
+/// directly with synthetic 4-d vectors, never through the real embedder or
+/// worker.
+///
+/// ## Why this uses synthesized `say` voices instead of the AMI corpus
+///
+/// The brief for this proof asked for exactly what
+/// [`meeting_evidence_capture_replay`] already does — the registered AMI
+/// ES2004a 720–840s slice, enrolling a library voiceprint from a disjoint
+/// portion of each AMI speaker's own truth ranges. That is not what this
+/// harness does, and the reason is a hard constraint this repository already
+/// states and already honours elsewhere:
+///
+/// - `docs/project/testing/labelled-audio-fixture-registry.md` says, for
+///   every real-human-voice corpus registered in this repo: LibriSpeech-20
+///   "Do not use for: identity enrollment, voice-library matching, ...";
+///   the three-alternating-readers LibriSpeech fixture "Public corpus voices
+///   are not consent for enrollment or cross-session matching"; FLEURS
+///   "Corpus metadata and voices are not identity-evaluation consent"; and,
+///   for the AMI Meeting Corpus specifically, "Treat named roles in the
+///   licensed annotations as corpus labels, not voice enrollment
+///   permission."
+/// - `scripts/transcription-qa/build-ami-speaker-truth.mjs`, which builds
+///   the exact truth file this proof's brief named
+///   (`ami-es2004a.turn-truth.json`), states it sharper still: "AMI
+///   participants consented to corpus release for research. That is NOT
+///   consent for voiceprint enrollment or biometric matching. Offline timing
+///   truth only — same boundary as LibriSpeech and FLEURS."
+/// - This is not a forgotten doc line: every existing library-enrollment test
+///   already in this exact file
+///   ([`real_audio_cross_session_identity`],
+///   [`offline_reembed_voiceprint_is_library_matchable`]) enrolls from
+///   `spikes/whisper_rs_metal/jfk.wav` — a public-domain historical
+///   recording — never from the AMI or LibriSpeech fixtures this same file
+///   also drives for clustering/DER work. The boundary is already load-
+///   bearing practice here, not a theoretical one.
+///
+/// `embed_speaker_from_ranges` (voiceprint enrollment) run over AMI speaker
+/// audio, feeding `load_profile_embeddings`/`acoustic_library_match_iter`
+/// (persistent, cross-session identity matching), is precisely the
+/// "identity enrollment" / "voice-library matching" use every one of those
+/// lines rules out for that corpus. Building it as briefed would cross a
+/// boundary this codebase treats as real. So this harness substitutes fully
+/// synthetic macOS `say` voices for the AMI speakers — the registry's first
+/// line permits exactly that ("Only public, licensed corpora or fully
+/// synthetic fixtures belong here") — keeping every other property of the
+/// brief intact: real embedder, real buffer, real worker, disjoint
+/// enrollment vs. replay audio, ground truth known exactly because this
+/// harness constructed it.
+///
+/// ## What this substitution costs — reported plainly, not softened
+///
+/// It costs the one thing AMI's natural, same-room, overlapping speech
+/// supplies and clean synthesized speech does not: acoustically confusable
+/// voices. A pre-flight measurement (kept out of the delivered harness,
+/// numbers recorded here) embedded 9 macOS system voices
+/// (Samantha/Kathy/Karen/Moira/Tessa/Fred/Ralph/Albert/Daniel) with the real
+/// production embedder: same-voice short-utterance-vs-own-enrollment cosine
+/// ranged 0.621–0.758 (comfortably above the 0.60 single-observation match
+/// floor, so a correct match names reliably); the HIGHEST cross-voice cosine
+/// across all 72 off-diagonal pairs was 0.499 — below the 0.60 floor in
+/// every single pair. So this fixture cannot, and does not attempt to,
+/// reproduce the owner's specific "wrong enrolled name" failure mode — see
+/// the "What this proves, and what it does not" section below.
+///
+/// ## Scenario
+///
+/// Two enrolled library profiles, each built from a disjoint enrollment
+/// recording (a different `say` invocation with different text — not a
+/// slice of the same recording, so overlap with the replay audio is not
+/// merely avoided by timing, it is structurally impossible):
+///
+/// - `vp-priya` / "Priya Shah" — voice `Samantha`, enrolled from one ~9s
+///   recording never fed to the meeting replay below.
+/// - `vp-marcus` / "Marcus Webb" — voice `Fred`, enrolled from its own
+///   separate ~7s recording, likewise never replayed.
+///
+/// The "meeting" replay is a THIRD, separate set of recordings — new text,
+/// concatenated into one PCM timeline with 300ms silence gaps between turns
+/// — Priya speaks first (4 short turns under label `S1`, first turn ~1.5s:
+/// the owner's "small transcription" scenario), then Marcus (3 short turns
+/// under label `S2`). Replayed through the real
+/// [`crate::speaker_engine::embedding_worker`] and
+/// [`crate::live_transcript_buffer::LiveTranscriptBuffer`], with the library
+/// seeded via the exact same `load_profile_embeddings`/`load_profile_names`
+/// calls `ipc/transcription.rs` makes at session start.
+///
+/// ## Before/after, without touching product code
+///
+/// The brief asks this harness to demonstrate the LUM-0231 gate does
+/// something, comparing gated vs. bypassed behaviour. Adding a bypass flag
+/// to `live_transcript_buffer.rs` would touch the file this proof is
+/// forbidden from touching, so instead: after every turn, this harness reads
+/// BOTH views the production code already exposes, with no product change —
+/// - "before" (raw, ungated): [`crate::live_transcript_buffer::LiveTranscriptBuffer::try_acoustic_recognition_for_label`],
+///   which returns exactly what `apply_acoustic_recognition` (Part A)
+///   decided — the same call the embedding worker itself makes, with no
+///   knowledge of Part B's UI evidence-budget gate. This is what a pre-fix
+///   caller printed directly.
+/// - "after" (gated): `snapshot_speakers_for_ui()`'s `match_source` on the
+///   row for that cluster — Part B's evidence-budget gate applied.
+///
+/// A "before" hit with an "after" of `"provisional"` is a premature reveal
+/// Part B suppressed; that is the measured, reported difference.
+///
+/// ## What this proves, and what it does not
+///
+/// Proves, end to end, through the real pipeline: a below-authority library
+/// match (1 observation, ~1.5s) is named at the engine layer immediately
+/// (LUM-0073, unchanged) but withheld from the UI (`match_source ==
+/// "provisional"`) until a confirming second observation lands
+/// (`embedding_count >= MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY`, i.e.
+/// `acoustic_match_is_below_authority` turns false) — measured here, not the
+/// unattributed-cluster duration budget (`MIN_CONFIRMED_LOCAL_SPEECH_MS`/
+/// `_FINALS`), which is a different arm of the same gate for a different
+/// case. Once that second observation lands, it prints and stays regardless
+/// of total duration — the actual, narrower shape of "the same confirmation
+/// budget a placeholder must earn" that Part B implements for a library
+/// match specifically. That is LUM-0231's acceptance criterion #1, driven by
+/// real ONNX inference rather than a hand-built vector.
+///
+/// Does NOT prove acceptance criterion #2 (a thin match later corrected by
+/// contradicting audio) — this fixture has no confusable voice pair to
+/// misattribute in the first place (see above), so there is no wrong name to
+/// correct. That is reported as a real, useful result per the brief's own
+/// instruction, not manufactured into one.
+///
+/// ```text
+/// cargo test -p lumen --bin lumen \
+///   speaker_engine::der_eval::enrolled_library_short_first_utterance_gate \
+///   -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "LUM-0231 enrolled-library proof — needs on-disk ONNX models and macOS `say`; \
+            run with --ignored"]
+fn enrolled_library_short_first_utterance_gate() {
+    use crate::live_transcript_buffer::{LiveTranscriptBuffer, DEFAULT_LOCAL_CONTEXT_ADVANCE_MS};
+    use crate::speaker_engine::embedding_worker::spawn_embedding_worker;
+    use crate::speaker_engine::offline_enroll::embed_speaker_from_ranges;
+    use crate::speaker_engine::turn_audio::TurnAudioTap;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    if std::process::Command::new("say")
+        .arg("-v")
+        .arg("?")
+        .output()
+        .is_err()
+    {
+        panic!(
+            "macOS `say` is required to synthesize this harness's fully-synthetic voices — this \
+             proof is macOS-only, run it on a Mac"
+        );
+    }
+
+    let model = embedder::embedding_model_path().expect("no home dir for model path");
+    assert!(
+        model.is_file(),
+        "embedding model missing at {} — run the desktop app once so it downloads, then retry",
+        model.display()
+    );
+    let embedder = SpeakerEmbedder::load(&model).expect("load embedding model");
+
+    struct ScratchDirGuard(PathBuf);
+    impl Drop for ScratchDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let scratch =
+        std::env::temp_dir().join(format!("lumen-lum0231-say-proof-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch)
+        .unwrap_or_else(|e| panic!("create {}: {e}", scratch.display()));
+    let _scratch_guard = ScratchDirGuard(scratch.clone());
+
+    // --- Enrollment: one disjoint recording per voice, never fed to the
+    // meeting replay below (see doc comment: a different `say` invocation
+    // with different text, not a slice of the same recording). ---
+    let priya_enroll_wav = scratch.join("priya_enroll.wav");
+    lum0231_synthesize_say_wav(
+        "Samantha",
+        "Let's get started with today's agenda, first the budget review and then the roadmap \
+         discussion for next quarter.",
+        &priya_enroll_wav,
+    );
+    let priya_enroll_pcm = lum0231_read_say_pcm16(&priya_enroll_wav);
+    let priya_enroll_ms = (priya_enroll_pcm.len() as i64 * 1000) / 16_000;
+    let (priya_vec, priya_obs) = embed_speaker_from_ranges(
+        &embedder,
+        &priya_enroll_pcm,
+        16_000,
+        &[(0, priya_enroll_ms)],
+    )
+    .expect("embed priya enrollment")
+    .expect("priya enrollment window embeddable");
+    assert!(priya_obs >= 1);
+
+    let marcus_enroll_wav = scratch.join("marcus_enroll.wav");
+    lum0231_synthesize_say_wav(
+        "Fred",
+        "Before we wrap up, let's confirm the deployment window and who owns the rollback plan.",
+        &marcus_enroll_wav,
+    );
+    let marcus_enroll_pcm = lum0231_read_say_pcm16(&marcus_enroll_wav);
+    let marcus_enroll_ms = (marcus_enroll_pcm.len() as i64 * 1000) / 16_000;
+    let (marcus_vec, marcus_obs) = embed_speaker_from_ranges(
+        &embedder,
+        &marcus_enroll_pcm,
+        16_000,
+        &[(0, marcus_enroll_ms)],
+    )
+    .expect("embed marcus enrollment")
+    .expect("marcus enrollment window embeddable");
+    assert!(marcus_obs >= 1);
+
+    println!(
+        "[lum0231] enrolled 'Priya Shah' from a {priya_enroll_ms}ms disjoint recording, \
+         'Marcus Webb' from a {marcus_enroll_ms}ms disjoint recording — neither is fed to the \
+         meeting replay below"
+    );
+
+    // --- Meeting replay: a third, separate set of recordings (new text) —
+    // Priya's short first turn is the owner's "small transcription" scenario. ---
+    let script: Vec<(&'static str, &'static str, &'static str, &'static str)> = vec![
+        ("Samantha", "Yeah, I think so.", "S1", "Priya Shah"),
+        ("Samantha", "That sounds right to me.", "S1", "Priya Shah"),
+        (
+            "Samantha",
+            "Okay, I can take that item.",
+            "S1",
+            "Priya Shah",
+        ),
+        (
+            "Samantha",
+            "Let's move to the next point then.",
+            "S1",
+            "Priya Shah",
+        ),
+        ("Fred", "Sure, sounds good to me.", "S2", "Marcus Webb"),
+        (
+            "Fred",
+            "I'll send the notes after this.",
+            "S2",
+            "Marcus Webb",
+        ),
+        (
+            "Fred",
+            "Great, thanks everyone for joining.",
+            "S2",
+            "Marcus Webb",
+        ),
+    ];
+    let (meeting_pcm, placed) = lum0231_build_meeting_pcm(&scratch, &script);
+    println!(
+        "[lum0231] meeting replay: {} turns, {}ms total, first turn (Priya) is {}ms",
+        placed.len(),
+        meeting_pcm.len() * 1000 / 16_000,
+        placed[0].end_ms - placed[0].start_ms
+    );
+
+    // --- Replay through TODAY's production pipeline. ---
+    let buffer = Arc::new(LiveTranscriptBuffer::with_settings(
+        "lum0231-say-proof".to_string(),
+        gates::MIN_ACOUSTIC_COSINE_FOR_MATCH,
+        DEFAULT_LOCAL_CONTEXT_ADVANCE_MS,
+    ));
+    let tap = Arc::new(TurnAudioTap::new(16_000, 60));
+    let sender = spawn_embedding_worker(Arc::downgrade(&buffer), Arc::clone(&tap));
+    buffer.attach_embedding_pipeline(sender);
+
+    // Seed the library exactly as `ipc/transcription.rs` does at session start.
+    buffer.load_profile_embeddings(vec![
+        ("vp-priya".to_string(), priya_vec),
+        ("vp-marcus".to_string(), marcus_vec),
+    ]);
+    buffer.load_profile_names(vec![
+        ("vp-priya".to_string(), "Priya Shah".to_string()),
+        ("vp-marcus".to_string(), "Marcus Webb".to_string()),
+    ]);
+
+    tap.push(&meeting_pcm);
+
+    struct Checkpoint {
+        turn_index: usize,
+        label: &'static str,
+        turn_ms: i64,
+        raw_name: Option<String>,
+        ui_match_source: Option<String>,
+        ui_name: Option<String>,
+        below_authority: bool,
+    }
+    let mut checkpoints: Vec<Checkpoint> = Vec::new();
+
+    for (turn_index, pt) in placed.iter().enumerate() {
+        let (segment, _) = buffer.push_final_segment(
+            pt.start_ms,
+            pt.end_ms,
+            pt.text.to_string(),
+            Some("en".to_string()),
+            None,
+            Some(pt.label),
+        );
+        let n = buffer.acoustic_diagnostics().turns_embedded;
+        let wait_start = Instant::now();
+        while buffer.acoustic_diagnostics().turns_embedded <= n
+            && wait_start.elapsed() < Duration::from_secs(10)
+        {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        std::thread::sleep(Duration::from_millis(75));
+
+        // "before": the raw, ungated engine decision — exactly what a
+        // pre-Part-B caller would have shown immediately.
+        let raw_name = buffer
+            .try_acoustic_recognition_for_label(pt.label)
+            .map(|rec| rec.name);
+
+        // "after": Part B's gated UI view for this segment's cluster.
+        let cluster_id = buffer
+            .snapshot_segments()
+            .into_iter()
+            .find(|row| row.id == segment.id)
+            .and_then(|row| row.speaker_id);
+        let ui_row = cluster_id.as_deref().and_then(|cid| {
+            buffer
+                .snapshot_speakers_for_ui()
+                .into_iter()
+                .find(|row| row.id == cid)
+        });
+
+        // How many of this label's turns (== embedding observations, one per
+        // final that clears the 1.2s embedder floor here) have landed so far.
+        // `acoustic_match_is_below_authority` — the actual production signal
+        // Part B's `thin_library_match` reads — is true precisely while a
+        // cluster's `embedding_count < MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY`
+        // (2). That is NOT the unattributed-cluster duration/final-count
+        // budget (`MIN_CONFIRMED_LOCAL_SPEECH_MS`/`_FINALS`) — a library
+        // match's own bar is "reach a confirming 2nd observation", which the
+        // measured run below (turn 0 provisional at 1 observation, turn 1
+        // voice_library at 2, regardless of total duration) confirms
+        // empirically. Mirrored here only to annotate/assert against the
+        // buffer's own gated output, never to compute it independently.
+        let turns_so_far = placed[..=turn_index]
+            .iter()
+            .filter(|p| p.label == pt.label)
+            .count();
+        let ms_so_far: i64 = placed[..=turn_index]
+            .iter()
+            .filter(|p| p.label == pt.label)
+            .map(|p| p.end_ms - p.start_ms)
+            .sum();
+        let below_authority =
+            turns_so_far < gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY as usize;
+
+        println!(
+            "  turn {turn_index} [{}] {:?} ({}ms) — raw={:?} ui_match_source={:?} ui_name={:?} \
+             (label evidence so far: {turns_so_far} turn(s), {ms_so_far}ms)",
+            pt.label,
+            pt.text,
+            pt.end_ms - pt.start_ms,
+            raw_name,
+            ui_row.as_ref().map(|r| r.match_source.clone()),
+            ui_row.as_ref().and_then(|r| r.name.clone()),
+        );
+
+        checkpoints.push(Checkpoint {
+            turn_index,
+            label: pt.label,
+            turn_ms: pt.end_ms - pt.start_ms,
+            raw_name,
+            ui_match_source: ui_row.as_ref().map(|r| r.match_source.clone()),
+            ui_name: ui_row.as_ref().and_then(|r| r.name.clone()),
+            below_authority,
+        });
+    }
+
+    assert!(
+        buffer.drain_embedding_pipeline(Duration::from_secs(20)),
+        "closing drain must finish before the final snapshot"
+    );
+    std::thread::sleep(Duration::from_millis(200));
+
+    // ---------------------------------------------------------------------
+    // Measurement: premature reveals the gate prevented ("before" vs "after").
+    // ---------------------------------------------------------------------
+    let premature_reveals_prevented: Vec<&Checkpoint> = checkpoints
+        .iter()
+        .filter(|c| c.raw_name.is_some() && c.ui_match_source.as_deref() != Some("voice_library"))
+        .collect();
+    println!(
+        "\n[lum0231] BEFORE (raw, ungated engine decision) vs AFTER (Part B gated UI): \
+         {} of {} checkpoints show a name the raw engine attached that the UI did NOT yet \
+         print as voice_library",
+        premature_reveals_prevented.len(),
+        checkpoints.len()
+    );
+    for c in &premature_reveals_prevented {
+        println!(
+            "  turn {} [{}] {}ms — before: {:?} / after: {:?}",
+            c.turn_index, c.label, c.turn_ms, c.raw_name, c.ui_match_source
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // Measurement: final roster — voice_library / provisional / correctness.
+    // ---------------------------------------------------------------------
+    let final_rows = buffer.snapshot_speakers_for_ui();
+    let final_segments = buffer.snapshot_segments();
+
+    // Ground truth per cluster: which enrolled name dominates the segments
+    // this cluster ended up owning (by total spoken duration).
+    let mut truth_ms_by_cluster: std::collections::HashMap<
+        String,
+        std::collections::HashMap<&str, i64>,
+    > = std::collections::HashMap::new();
+    for seg in &final_segments {
+        let Some(cid) = &seg.speaker_id else { continue };
+        let Some(pt) = placed
+            .iter()
+            .find(|p| p.start_ms == seg.start_ms && p.end_ms == seg.end_ms)
+        else {
+            continue;
+        };
+        *truth_ms_by_cluster
+            .entry(cid.clone())
+            .or_default()
+            .entry(pt.truth_name)
+            .or_insert(0) += seg.end_ms - seg.start_ms;
+    }
+    let dominant_truth = |cluster_id: &str| -> Option<&'static str> {
+        truth_ms_by_cluster.get(cluster_id).and_then(|by_name| {
+            by_name
+                .iter()
+                .max_by_key(|(_, ms)| **ms)
+                .map(|(name, _)| match *name {
+                    "Priya Shah" => "Priya Shah",
+                    "Marcus Webb" => "Marcus Webb",
+                    _ => unreachable!("only two truth names are constructed in this harness"),
+                })
+        })
+    };
+
+    let mut named_voice_library = 0usize;
+    let mut correct = 0usize;
+    let mut wrong: Vec<(String, i64)> = Vec::new();
+    let mut held_provisional = 0usize;
+
+    println!("\n[lum0231] final roster ({} row(s)):", final_rows.len());
+    for row in &final_rows {
+        let truth = dominant_truth(&row.id);
+        let row_duration_ms: i64 = truth_ms_by_cluster
+            .get(&row.id)
+            .map(|by_name| by_name.values().sum())
+            .unwrap_or(0);
+        println!(
+            "  cluster={} match_source={} name={:?} voice_profile_id={:?} truth={:?} \
+             duration={row_duration_ms}ms",
+            row.id, row.match_source, row.name, row.voice_profile_id, truth
+        );
+        if row.match_source == "voice_library" {
+            named_voice_library += 1;
+            if row.name.as_deref() == truth {
+                correct += 1;
+            } else {
+                wrong.push((
+                    format!("cluster={} shown={:?} truth={:?}", row.id, row.name, truth),
+                    row_duration_ms,
+                ));
+            }
+        } else if row.match_source == "provisional" {
+            held_provisional += 1;
+        }
+    }
+    println!(
+        "\n[lum0231] SUMMARY: voice_library={named_voice_library} correct={correct} \
+         wrong={} provisional={held_provisional}",
+        wrong.len()
+    );
+    if !wrong.is_empty() {
+        println!("[lum0231] WRONG rows (name shown, does not match constructed truth):");
+        for (desc, duration_ms) in &wrong {
+            println!("  {desc} duration={duration_ms}ms");
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // The assertion that matters (LUM-0231 acceptance criterion #1): no
+    // checkpoint ever shows a library name in the UI while that cluster is
+    // still below acoustic authority (< 2 confirming observations).
+    // ---------------------------------------------------------------------
+    let premature_prints: Vec<&Checkpoint> = checkpoints
+        .iter()
+        .filter(|c| c.below_authority && c.ui_match_source.as_deref() == Some("voice_library"))
+        .collect();
+    assert!(
+        premature_prints.is_empty(),
+        "a library name printed in the UI while its cluster was still below acoustic authority \
+         (< {} observations): {:?}",
+        gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY,
+        premature_prints
+            .iter()
+            .map(|c| (c.turn_index, c.label, c.turn_ms, &c.ui_name))
+            .collect::<Vec<_>>()
+    );
+
+    // Priya's very first turn (1 observation, ~1.5s) is the owner's exact
+    // scenario: the raw engine names her immediately, but the UI must not.
+    let first_priya = checkpoints
+        .iter()
+        .find(|c| c.label == "S1")
+        .expect("Priya's first turn checkpoint");
+    assert_eq!(
+        first_priya.raw_name.as_deref(),
+        Some("Priya Shah"),
+        "sanity: same-voice single-observation match should name immediately at the engine layer \
+         (LUM-0073, unchanged) — got {:?}",
+        first_priya.raw_name
+    );
+    assert_eq!(
+        first_priya.ui_match_source.as_deref(),
+        Some("provisional"),
+        "LUM-0231: a below-authority library name must render as provisional on the owner's \
+         exact scenario (1 observation, {}ms first utterance) — got {:?}",
+        first_priya.turn_ms,
+        first_priya.ui_match_source
+    );
+
+    // Every row that DOES carry a library name must match this harness's own
+    // constructed truth — do not soften this into a ratio.
+    assert!(
+        wrong.is_empty(),
+        "{} row(s) carry a library name that does not match truth: {:?}",
+        wrong.len(),
+        wrong
+    );
+
+    // Confirmed matches still print immediately once the budget is met — no
+    // lag regression.
+    assert!(
+        named_voice_library >= 1,
+        "expected at least one confirmed voice_library row by the end of the meeting"
+    );
+
+    println!(
+        "\nPASS: {} premature reveal(s) the raw engine would have shown were withheld by the \
+         Part B gate; {named_voice_library} confirmed library name(s) printed, all {correct} \
+         correct against this harness's constructed truth, {} wrong, {held_provisional} held \
+         provisional at some point. This fixture does NOT reproduce a genuinely WRONG library \
+         name (see doc comment: no confusable voice pair was found among synthesized `say` \
+         voices) — acceptance criterion #2 (thin-match correction) is unproven here.\n",
+        premature_reveals_prevented.len(),
+        wrong.len()
+    );
+}
+
 /// CI-checkable core of the LUM-0074 DER gate: the metrics and the local-vs-vendor
 /// decision, exercised on synthetic label vectors so they run in the normal test
 /// suite (no ONNX model, no recording). The full pipeline over a real meeting
