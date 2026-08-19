@@ -1603,14 +1603,14 @@ fn evaluate_pipeline_der(
     pcm: &[f32],
     ref_segs: &[RefSeg],
 ) -> Option<PipelineSweepBest> {
-    let turns = match segmenter.speaker_turn_spans(pcm) {
+    let (turns, overlaps) = match segmenter.speaker_turn_spans_with_origin_and_overlaps(pcm) {
         Ok(t) => t,
         Err(e) => {
             println!("  [{label}] SKIP — segmentation failed: {e}");
             return None;
         }
     };
-    evaluate_pipeline_der_with_spans(label, turns, embed, pcm, ref_segs)
+    evaluate_pipeline_der_with_spans(label, turns, &overlaps, embed, pcm, ref_segs)
 }
 
 fn evaluate_pipeline_der_with_turns(
@@ -1622,14 +1622,23 @@ fn evaluate_pipeline_der_with_turns(
 ) -> Option<PipelineSweepBest> {
     let spans = turns
         .into_iter()
-        .map(|(start, end)| segmentation::SpeakerTurn {
-            start,
-            end,
-            embed_start: start,
-            embed_end: end,
+        .map(|(start, end)| segmentation::SegmentedTurn {
+            turn: segmentation::SpeakerTurn {
+                start,
+                end,
+                embed_start: start,
+                embed_end: end,
+            },
+            // No origin available from a plain (start, end) candidate list
+            // (the padded/dense eval modes that call this drop it already),
+            // so this mode never participates in overlap crediting below.
+            origin: segmentation::TurnOrigin {
+                window: 0,
+                local_speaker: 0,
+            },
         })
         .collect();
-    evaluate_pipeline_der_with_spans(label, spans, embed, pcm, ref_segs)
+    evaluate_pipeline_der_with_spans(label, spans, &[], embed, pcm, ref_segs)
 }
 
 /// Score what the product **attributes**, embed what the product **embeds**.
@@ -1640,9 +1649,19 @@ fn evaluate_pipeline_der_with_turns(
 /// for time it never claims, and would label a padded interjection by whichever
 /// neighbour dominates its window — marking as correct exactly the turns that
 /// are wrong on screen.
+///
+/// `overlaps` (LUM-0223) are two-speaker runs that never became a turn at
+/// all — see [`segmentation::OverlapRun`]. Never embedded here either: each
+/// overlap run instead borrows the cluster label(s) already decided, at each
+/// swept threshold, for whichever of its two local-speaker bits has a clean
+/// run from the SAME window among `turns`. This mirrors the production
+/// crediting in `embedding_worker::overlap_run_timeline_credit` closely
+/// enough to measure its effect on DER, without duplicating production's
+/// group/label bookkeeping the offline harness doesn't have.
 fn evaluate_pipeline_der_with_spans(
     label: &str,
-    turns: Vec<segmentation::SpeakerTurn>,
+    turns: Vec<segmentation::SegmentedTurn>,
+    overlaps: &[segmentation::OverlapRun],
     embed: &dyn Fn(&[f32]) -> Option<Vec<f32>>,
     pcm: &[f32],
     ref_segs: &[RefSeg],
@@ -1657,9 +1676,14 @@ fn evaluate_pipeline_der_with_spans(
     let mut embeddings: Vec<Vec<f32>> = Vec::new();
     let mut embedded_turns: Vec<(f64, f64)> = Vec::new();
     let mut embedded_refs: Vec<Option<usize>> = Vec::new();
+    // First embedded turn's index for each (window, local_speaker bit) —
+    // mirrors production's earliest-decided-wins lookup in `group_cluster`,
+    // so an overlap run below credits the same clean run production would.
+    let mut origin_first_index: HashMap<(usize, u8), usize> = HashMap::new();
     let mut unlabelled = 0usize;
     let trace_turns = std::env::var("LUMEN_EVAL_TRACE_TURNS").is_ok();
-    for turn in &turns {
+    for segmented in &turns {
+        let turn = &segmented.turn;
         let (a, b) = (turn.start, turn.end.min(pcm.len()));
         let embed_end = turn.embed_end.min(pcm.len());
         if b <= a || embed_end <= turn.embed_start {
@@ -1690,17 +1714,23 @@ fn evaluate_pipeline_der_with_spans(
             unlabelled += 1;
         }
         if let Some(e) = embed(&pcm[turn.embed_start..embed_end]) {
+            let index = embeddings.len();
             embeddings.push(e);
             embedded_turns.push((start_sec, end_sec));
             embedded_refs.push(ref_label.and_then(|speaker| ref_ids.get(speaker).copied()));
+            origin_first_index
+                .entry((segmented.origin.window, segmented.origin.local_speaker))
+                .or_insert(index);
         }
     }
     println!(
-        "\n  [{label}] full pipeline: {} turns → {} embedded, {} ref speakers ({} turns in ref gaps)",
+        "\n  [{label}] full pipeline: {} turns → {} embedded, {} ref speakers ({} turns in ref gaps), \
+         {} overlap run(s) found",
         turns.len(),
         embeddings.len(),
         ref_speakers.len(),
-        unlabelled
+        unlabelled,
+        overlaps.len(),
     );
     if embeddings.len() < 2 {
         println!("  too few — skip");
@@ -1714,6 +1744,7 @@ fn evaluate_pipeline_der_with_spans(
     let mut best_der: Option<(f64, f32)> = None;
     let mut shipped: Option<(f64, f32)> = None;
     let mut shipped_clusters: Option<usize> = None;
+    let mut shipped_overlap_credits: Option<usize> = None;
     for &t in SWEEP {
         let (_c, labels) = cluster(&embeddings, t);
         let (paired_hyp, paired_ref): (Vec<usize>, Vec<usize>) = labels
@@ -1726,7 +1757,7 @@ fn evaluate_pipeline_der_with_spans(
             .unzip();
         let (_p, _r, f1) = bcubed(&paired_hyp, &paired_ref);
         let pur = purity(&paired_hyp, &paired_ref);
-        let hypothesis: Vec<RefSeg> = embedded_turns
+        let mut hypothesis: Vec<RefSeg> = embedded_turns
             .iter()
             .zip(labels.iter())
             .map(|(&(start, end), cluster)| RefSeg {
@@ -1735,6 +1766,25 @@ fn evaluate_pipeline_der_with_spans(
                 speaker: format!("cluster-{cluster}"),
             })
             .collect();
+        // LUM-0223: credit each overlap run to whichever of its two local
+        // speaker bits already has a clean, embedded run in the SAME window
+        // — at this SAME threshold's cluster assignment. A bit with no clean
+        // run here contributes nothing, same as production.
+        let mut overlap_credits = 0usize;
+        for overlap in overlaps {
+            for bit_origin in overlap.local_speakers() {
+                if let Some(&index) =
+                    origin_first_index.get(&(bit_origin.window, bit_origin.local_speaker))
+                {
+                    overlap_credits += 1;
+                    hypothesis.push(RefSeg {
+                        start: overlap.start as f64 / 16_000.0,
+                        end: overlap.end as f64 / 16_000.0,
+                        speaker: format!("cluster-{}", labels[index]),
+                    });
+                }
+            }
+        }
         let der = time_weighted_der(ref_segs, &hypothesis);
         let denominator = der.reference_speaker_seconds.max(f64::EPSILON);
         let ncl = labels
@@ -1751,6 +1801,7 @@ fn evaluate_pipeline_der_with_spans(
         if (t - SHIPPED_THRESHOLD).abs() < f32::EPSILON {
             shipped = Some((der.der, f1));
             shipped_clusters = Some(ncl);
+            shipped_overlap_credits = Some(overlap_credits);
         }
         println!(
             "  {:>6.2}  {:>8}  {:>6.3}  {:>7.3}  {:>7.2}  {:>7.2}  {:>7.2}  {:>7.2}",
@@ -1789,6 +1840,13 @@ fn evaluate_pipeline_der_with_spans(
                 SHIPPED_THRESHOLD,
                 der * 100.0,
                 b3_f1
+            );
+            println!(
+                "  => OVERLAP CREDIT (LUM-0223): {} overlap run(s) found, {}/{} bit-side(s) \
+                 credited to a clean-run cluster at the shipped threshold",
+                overlaps.len(),
+                shipped_overlap_credits.unwrap_or(0),
+                overlaps.len() * 2,
             );
             let clusters_at_shipped = shipped_clusters.unwrap_or(0);
             let truth_speakers = ref_speakers.len();

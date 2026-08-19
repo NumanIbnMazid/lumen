@@ -136,6 +136,53 @@ pub struct SegmentedTurn {
     pub origin: TurnOrigin,
 }
 
+/// A maximal run of frames pyannote marked as exactly two LOCAL speakers
+/// active at once (POWERSET popcount==2) — the run [`turns_from_masks`] ends
+/// a single-speaker turn on and then discards (LUM-0223): *"Overlap
+/// (popcount==2) and silence (0) end the run"*, and neither one ever became a
+/// turn for anybody.
+///
+/// Recovered here for the LOCAL TIMELINE only. A caller may credit this span
+/// to a cluster it already knows — from a clean, single-speaker run embedded
+/// in the SAME window — for either or both of the two active bits, but must
+/// never embed this run's own audio: there is deliberately no `embed_start` /
+/// `embed_end` on this type. Mixing two voices into one embedding is exactly
+/// the pollution a single-speaker turn exists to avoid (`embedder.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverlapRun {
+    /// 0-based ordinal of the 10 s window this run was cut from — see
+    /// [`TurnOrigin`] for why the window must travel with the mask.
+    pub window: usize,
+    /// The two-bit [`POWERSET`] mask (0b011 / 0b101 / 0b110) pyannote gave
+    /// every frame of this run. Always popcount 2 — the model's powerset has
+    /// no 3-way overlap class (see [`POWERSET`]).
+    pub mask: u8,
+    /// What this run may credit on the timeline. Never audio to embed.
+    pub start: usize,
+    pub end: usize,
+}
+
+impl OverlapRun {
+    /// The two single-speaker [`TurnOrigin`]s active during this run, so a
+    /// caller can ask [`TurnOrigin::same_speaker_as`] against whatever it
+    /// already decided about clean runs in this SAME window.
+    pub fn local_speakers(&self) -> [TurnOrigin; 2] {
+        let mut bits = (0u8..3).filter(|bit| self.mask & (1 << bit) != 0);
+        let first = bits.next().unwrap_or(0);
+        let second = bits.next().unwrap_or(first);
+        [
+            TurnOrigin {
+                window: self.window,
+                local_speaker: 1 << first,
+            },
+            TurnOrigin {
+                window: self.window,
+                local_speaker: 1 << second,
+            },
+        ]
+    }
+}
+
 pub fn segmentation_model_path() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".lumen").join("models").join(SEG_MODEL_FILE))
 }
@@ -292,11 +339,30 @@ impl PyannoteSegmenter {
 
     /// The same turns, each still carrying the local speaker pyannote assigned
     /// it — see [`TurnOrigin`] for why the window ordinal comes with it.
+    ///
+    /// Drops [`OverlapRun`]s on the floor, same as [`Self::speaker_turn_spans`]
+    /// drops [`TurnOrigin`]s. Call
+    /// [`Self::speaker_turn_spans_with_origin_and_overlaps`] instead when a
+    /// caller needs to credit genuinely overlapping speech to the local
+    /// timeline (LUM-0223).
     pub fn speaker_turn_spans_with_origin(
         &self,
         pcm16k: &[f32],
     ) -> Result<Vec<SegmentedTurn>, String> {
+        Ok(self.speaker_turn_spans_with_origin_and_overlaps(pcm16k)?.0)
+    }
+
+    /// The same turns as [`Self::speaker_turn_spans_with_origin`], plus every
+    /// two-speaker [`OverlapRun`] in the same windows — audio that never
+    /// became anybody's turn (LUM-0223) but that pyannote has already named
+    /// both active speakers of. Never a candidate for embedding: see
+    /// [`OverlapRun`]'s own doc comment for why.
+    pub fn speaker_turn_spans_with_origin_and_overlaps(
+        &self,
+        pcm16k: &[f32],
+    ) -> Result<(Vec<SegmentedTurn>, Vec<OverlapRun>), String> {
         let mut turns = Vec::new();
+        let mut overlaps = Vec::new();
         let mut win_start = 0usize;
         while win_start < pcm16k.len() {
             // Build a full-length window, zero-padding the tail.
@@ -307,9 +373,15 @@ impl PyannoteSegmenter {
 
             let valid_frames = ((end - win_start) / FRAME_SHIFT).min(masks.len());
             turns_from_masks(&mut turns, win_start, &masks[..valid_frames], pcm16k.len());
+            overlap_runs_from_masks(
+                &mut overlaps,
+                win_start,
+                &masks[..valid_frames],
+                pcm16k.len(),
+            );
             win_start += WINDOW_SAMPLES;
         }
-        Ok(turns)
+        Ok((turns, overlaps))
     }
 
     /// The spans a turn may **own** — what the product writes to the local
@@ -407,6 +479,71 @@ fn turns_from_masks(turns: &mut Vec<SegmentedTurn>, win_start: usize, masks: &[u
             run_mask,
         );
     }
+}
+
+/// Cut one window's per-frame masks into [`OverlapRun`]s: every maximal run
+/// of the same two-speaker mask (popcount==2) — exactly the runs
+/// [`turns_from_masks`] ends a single-speaker turn on and folds into silence.
+///
+/// A fully independent pass over the same `masks` slice, so
+/// [`turns_from_masks`]'s own output is untouched by this existing
+/// (LUM-0223) — a no-overlap mask sequence produces identical turns whether
+/// or not this function also runs over it.
+fn overlap_runs_from_masks(
+    overlaps: &mut Vec<OverlapRun>,
+    win_start: usize,
+    masks: &[u8],
+    total: usize,
+) {
+    let is_overlap = |m: u8| m.count_ones() == 2;
+    let mut run_mask = 0u8;
+    let mut run_start_frame = 0usize;
+    for (f, &m) in masks.iter().enumerate() {
+        if is_overlap(m) && m == run_mask {
+            continue; // extend current run
+        }
+        if is_overlap(run_mask) {
+            push_overlap_run(overlaps, win_start, run_start_frame, f, total, run_mask);
+        }
+        run_mask = if is_overlap(m) { m } else { 0 };
+        run_start_frame = f;
+    }
+    if is_overlap(run_mask) {
+        push_overlap_run(
+            overlaps,
+            win_start,
+            run_start_frame,
+            masks.len(),
+            total,
+            run_mask,
+        );
+    }
+}
+
+/// Convert a frame run [f_start, f_end) in the window starting at `win_start`
+/// into an [`OverlapRun`]. Unlike [`push_turn`], there is no floor and no
+/// padding: this run is never embedded, so there is nothing to recover it
+/// for — it either credits a cluster a clean run already named, or it
+/// doesn't.
+fn push_overlap_run(
+    overlaps: &mut Vec<OverlapRun>,
+    win_start: usize,
+    f_start: usize,
+    f_end: usize,
+    total: usize,
+    mask: u8,
+) {
+    let a = win_start + f_start * FRAME_SHIFT;
+    let b = (win_start + f_end * FRAME_SHIFT).min(total);
+    if b <= a {
+        return;
+    }
+    overlaps.push(OverlapRun {
+        window: win_start / WINDOW_SAMPLES,
+        mask,
+        start: a,
+        end: b,
+    });
 }
 
 /// Convert a frame run [f_start, f_end) in the window starting at `win_start`
@@ -730,5 +867,103 @@ mod tests {
         assert_eq!(turns.len(), 1);
         assert!(turns[0].turn.is_padded());
         assert_eq!(turns[0].origin.local_speaker, 0b001);
+    }
+
+    #[test]
+    fn overlap_run_is_cut_from_a_two_speaker_mask_run() {
+        // [A][A|B][B]: A alone, then A and B overlapping, then B alone.
+        let mut masks = vec![0b001u8; 100];
+        masks.extend(std::iter::repeat_n(0b011u8, 40));
+        masks.extend(std::iter::repeat_n(0b010u8, 100));
+        let mut overlaps = Vec::new();
+        overlap_runs_from_masks(&mut overlaps, 0, &masks, masks.len() * FRAME_SHIFT);
+
+        assert_eq!(
+            overlaps.len(),
+            1,
+            "exactly one two-speaker run in this sequence"
+        );
+        let run = overlaps[0];
+        assert_eq!(run.window, 0);
+        assert_eq!(run.mask, 0b011);
+        assert_eq!(run.start, 100 * FRAME_SHIFT);
+        assert_eq!(run.end, 140 * FRAME_SHIFT);
+        assert_eq!(
+            run.local_speakers(),
+            [
+                TurnOrigin {
+                    window: 0,
+                    local_speaker: 0b001
+                },
+                TurnOrigin {
+                    window: 0,
+                    local_speaker: 0b010
+                },
+            ],
+            "the overlap run must decompose to the SAME two bits pyannote marked active"
+        );
+    }
+
+    #[test]
+    fn a_turn_and_an_overlap_run_never_share_a_frame_so_nothing_overlapped_can_ever_be_embedded() {
+        // Same [A][A|B][B] shape as above, run through BOTH trackers over the
+        // identical masks. Proves the hard constraint structurally: a turn's
+        // own frames (start..end) AND its padded embedding window
+        // (embed_start..embed_end, the only range ever handed to the
+        // embedder) never intersect an overlap run's frames.
+        let mut masks = vec![0b001u8; 100];
+        masks.extend(std::iter::repeat_n(0b011u8, 40));
+        masks.extend(std::iter::repeat_n(0b010u8, 100));
+        let total = masks.len() * FRAME_SHIFT;
+
+        let mut turns = Vec::new();
+        turns_from_masks(&mut turns, 0, &masks, total);
+        let mut overlaps = Vec::new();
+        overlap_runs_from_masks(&mut overlaps, 0, &masks, total);
+
+        assert!(!turns.is_empty());
+        assert!(!overlaps.is_empty());
+        for turn in &turns {
+            for overlap in &overlaps {
+                assert!(
+                    turn.turn.end <= overlap.start || overlap.end <= turn.turn.start,
+                    "a turn's own frames must never include an overlapped frame: \
+                     turn {:?} overlap {:?}",
+                    turn.turn,
+                    overlap
+                );
+                assert!(
+                    turn.turn.embed_end <= overlap.start || overlap.end <= turn.turn.embed_start,
+                    "a turn's embedding window must never reach into an overlapped run: \
+                     turn {:?} overlap {:?}",
+                    turn.turn,
+                    overlap
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn overlap_tracking_leaves_turns_from_masks_byte_identical_when_there_is_no_overlap() {
+        let masks = vec![0b001u8; 200];
+        let total = masks.len() * FRAME_SHIFT;
+
+        let mut turns_alone = Vec::new();
+        turns_from_masks(&mut turns_alone, 0, &masks, total);
+
+        let mut turns_with_overlap_tracking = Vec::new();
+        let mut overlaps = Vec::new();
+        turns_from_masks(&mut turns_with_overlap_tracking, 0, &masks, total);
+        overlap_runs_from_masks(&mut overlaps, 0, &masks, total);
+
+        assert_eq!(
+            turns_alone, turns_with_overlap_tracking,
+            "turns_from_masks's own output must not change because the overlap \
+             tracker also ran over the same masks"
+        );
+        assert!(
+            overlaps.is_empty(),
+            "a mask sequence with no overlap must produce no overlap runs"
+        );
     }
 }
