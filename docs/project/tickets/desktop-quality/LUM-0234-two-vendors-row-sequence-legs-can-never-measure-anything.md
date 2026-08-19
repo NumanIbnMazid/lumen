@@ -46,6 +46,19 @@ But on this fixture:
 2026-08-19 the Soniox leg always panicked there, so the precondition below it was never reached.
 Fixing the rewrite defect is what surfaced this.
 
+## It is not only the paid legs
+
+The same precondition fails in TypeScript once a fresh capture is present:
+
+```
+realVendorReflow.test.ts > a real soniox session … > never moves a settled row's words to another line
+  no speaker ever resolved in the soniox capture: expected 0 to be greater than 0
+```
+
+Identical on ElevenLabs; Speechmatics passes. So this blocks the **reflow regression guard** too —
+the test that would catch a settled row's words moving. Four of that file's six tests pass, and
+the assertion itself is fine; two vendors simply cannot reach it.
+
 ## Scope
 
 - Give ElevenLabs a naturally paused registered fixture, which the minimum all-vendor matrix
