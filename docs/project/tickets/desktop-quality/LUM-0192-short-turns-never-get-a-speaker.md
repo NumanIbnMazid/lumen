@@ -2104,3 +2104,36 @@ preference behind it, not a tuning question, and it should be made as one.
 The change itself. It alters the rule that names most rows in a meeting, at the end of a long
 session, in the subsystem where this work has been least reliable. The evidence above is
 reproducible in seconds; the change deserves its own pass with both scorers read before and after.
+
+### The remaining cases are diarization accuracy, not an attribution rule — 2026-08-19
+
+The hole measured above turned out to be **temporal**, and that changes the conclusion.
+
+`local_range_evidence` reports no candidates for 36.24–38.24 s *at commit time*. By the time the
+bounded boundary planner runs, the timeline has caught up and does cover that stretch — and it
+attributes it to the **surrounding** speaker. So the rows are not named from absent evidence.
+They are named from evidence that arrived late and disagrees with the labelled truth.
+
+Tested rather than assumed. `may_replace_visible_speaker` returns `true` unconditionally for a
+first attribution — *"a row with no speaker is a first attribution, not a correction, and this
+rule never blocks one"* — so a guard was added requiring the challenger to have actually been
+heard inside the row (`challenger.windows > 0`, using fields the evidence already carries, so the
+planner's zero-allocation contract holds). Every scorer number was **identical**: `unnamedRows=0`,
+`rowRecall=0/2`, `mislabelledRows` unchanged on all three vendors. The guard never fires, because
+the challenger does cover the row by then.
+
+**Reverted**, per the standing rule that a behaviour change with no measured benefit does not
+ship — even a defensible one.
+
+So what is left of findings 1 and 3 on this fixture is the **segmenter's own accuracy during
+overlapping speech**: it hands the floor back ~1.8 s before the interjecting speaker stops, and
+the transcript faithfully renders that. No rule in the transcript buffer is misreading the
+evidence; the evidence itself is wrong for that stretch.
+
+That is the honest end of this line of investigation, and it explains why the ten routes closed
+before this one all failed: they were all looking for a rule that mis-weighs good evidence, and
+the evidence is not good.
+
+**What would actually move it** is diarization quality on overlapping speech — a different kind of
+work from anything in this ticket, and one whose first step is deciding whether Lumen's on-device
+segmenter can be improved or should defer to a vendor's diarization where one is available.
