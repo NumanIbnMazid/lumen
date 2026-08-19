@@ -65,72 +65,46 @@ pipeline and scoring that instead:
 So the **end state** of a meeting is materially better in current code than the failing suite
 suggested. The suite could not see that, and equally could not have seen a regression.
 
-**But the live experience is worse, and that is what the reader actually watches.** The same
-replay, scored by the caption-quality suite, measures how long a row *sits* reading
-`Unknown speaker` frame by frame rather than what it says at the end:
+**The lane re-derives attribution, not membership — and two conclusions drawn from it are
+withdrawn.**
 
-| dwell metric | committed capture | today's engine |
-| --- | ---: | ---: |
-| speechmatics runs | 12 | **205** |
-| speechmatics unknown row-frames | 272 | **13,471** |
-| speechmatics worst single row | 22.6 s | **116.6 s of 120 s** |
-| soniox runs | 8 | 11 |
-| soniox unknown row-frames | 355 | 432 |
-| elevenlabs runs | 0 | **13** |
-| elevenlabs unknown row-frames | 0 | **2,075** |
+`push_replay_final` in `der_eval.rs` labels each captured final `provider-{index}` when the
+capture carries no vendor label, and the committed captures carry none — `speaker_label` is not a
+field on `TranscriptSegmentRow`, so the writer never recorded it. Its own doc says so: *"including
+its unique-per-final synthetic label."*
 
-A row that ends up correctly named, having read `Unknown speaker` for most of the meeting, scores
-as a pass on the end-state metric and is exactly the defect the reader reported. So the two
-suites disagree about the same engine, and the disagreement is the finding: **attribution
-converges well and arrives late.**
+A distinct vendor speaker per final means `provider_compatible` is false at every boundary, so
+**every final opens its own turn**. Measured: 264 segments across 264 turn_keys, and one
+continuous 17.7-second turn rendered as 48 rows of one or two words. The committed captures sit at
+the opposite extreme — `turn_key` is `null` on every row, so they carry no membership either.
 
-**Checked, rather than left as a caveat.** The worry was that the replay reconstructs frames and
-so invents its own timing. It does not: both capture kinds carry the *same rows in the same
-frames* — 264 for speechmatics, 59 for soniox, identical either way. What changed is the shape of
-the attribution lag, measured as frames between a row first appearing and first carrying a
-speaker:
+So:
 
-| | committed capture | today's engine |
-| --- | ---: | ---: |
-| speechmatics rows never named | 23 | **9** |
-| speechmatics median lag | 3 frames (0.7 s) | 5 frames (1.2 s) |
-| speechmatics **worst** lag | 13 frames (3 s) | **487 frames (117 s)** |
-| soniox rows never named | 5 | **3** |
-| soniox median lag | 0 | 0 |
-| soniox worst lag | 0 | **117 frames (28 s)** |
+- **Attribution numbers are meaningful.** `speaker_id` is genuinely re-derived by today's engine,
+  which is what the lane was built for. The unattributed and mislabelled counts above stand.
+- **Membership numbers are not.** `turnContinuity`, rows-per-span, and interjection row ownership
+  all read a turn structure the harness manufactured.
 
-So the engine now names rows it used to abandon — 23 permanent unknowns down to 9 — and pays for
-it with a long tail where a few rows take most of the meeting to resolve. The median reader
-experience is unchanged. The dwell totals blow up because they weight that tail heavily.
+**Withdrawn on that basis:**
 
-**This is the precise statement of finding 8.** It is not "rows never get a speaker". It is
-*a small number of rows sit unattributed for a very long time and then flip*, which is both the
-`Unknown speaker` the reader sees and, when it lands, a visible relabel of text they have already
-read. Converting a permanent unknown into a 117-second unknown is close to a wash for somebody
-watching live.
+1. *"speechmatics turns split across rows: 2 → 1"* — comparing one meaningless number with
+   another.
+2. *"the engine reaches zero unknown rows by folding short turns into whoever is speaking around
+   them, so finding 8 was bought with finding 3."* The evidence was interjection row ownership.
+   With one final per row, "absorbed into a row whose majority is D" describes a **vendor final
+   that mixes two speakers' words** — the vendor's mixing, which this suite explicitly never
+   asserts on — not a membership decision Lumen made. There is no measured trade.
 
-**The target that follows is a bound, not a count.** Something has to decide sooner — or say so —
-rather than leaving a row open for two minutes. That is a different fix from "attribute more
-rows", which is what the end-state metric would have led anyone to build.
+**What this means for findings 1 and 3.** Their membership half is *not currently measurable at
+all*, by either capture. That is why these assertions have failed for so long without moving: the
+input they need has never existed. Attribution is measurable and has genuinely improved.
 
-**It still cannot certify the result.** `safeCaptureDirectory` requires the capture directory to
-be exactly `.qa-fixtures/live-sequence`, a deliberate path-confinement guard. The regeneration
-script writes to a sibling directory on purpose, so it can never overwrite the paid captures it
-reads. So a regenerated run scores as `LEGACY DIAGNOSTIC`, not `fresh verified`: the numbers are
-real and comparable, but the suite will not treat them as acceptance evidence.
-
-Both halves of that are correct as designed and neither should be quietly loosened — not the
-confinement guard, and not the refusal to overwrite paid evidence. Closing the gap is a real
-piece of work: a verified regeneration path that produces a manifest the loader trusts, in a
-location the guard admits.
-
-**What landed here:** `LUMEN_CAPTURE_DIR` on both scorers, defaulting to the paid captures. It is
-how the table above was produced:
-
-```
-scripts/build-meeting-evidence-capture.sh
-LUMEN_CAPTURE_DIR=.qa-fixtures/live-sequence/regenerated pnpm test
-```
+**What would unblock them.** A capture that records the vendor's speaker label per final. That is
+a small change to the capture writer plus a sidecar, but it only helps *new* captures — the
+existing ones cannot be retrofitted, because the label was never written down. So this does need a
+fresh capture run, from either a paid vendor session or the on-device vendor in LUM-0210. The
+earlier advice here — "nobody needs to spend anything" — holds for attribution and is wrong for
+membership.
 
 ### What the suite can and cannot prove — corrected
 
