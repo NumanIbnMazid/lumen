@@ -2056,3 +2056,51 @@ the sixth.
 What remains is the acoustic segmenter's boundary placement itself: the interjecting speaker keeps
 talking for 1.8 s after the engine hands the floor back. That is diarization resolution rather
 than a rule in this buffer, and nothing in the five routes above reaches it.
+
+### The mechanism, measured: rows get a confident name where there is no evidence — 2026-08-19
+
+Instrumented `local_range_evidence` over the replay and printed the acoustic candidates for every
+span in the failing stretch. The result names the defect precisely.
+
+```
+span=35080-35400  dur=320   candidates=[(<other>, 320)]     <- full coverage
+span=35400-36240  dur=840   candidates=[(<other>, 76)]      <- 76ms of 840ms, below the half bar
+span=36240-36320  dur=80    candidates=[]
+span=36320-36880  dur=560   candidates=[]
+span=36880-37360  dur=480   candidates=[]
+span=37360-37520  dur=160   candidates=[]
+span=37520-37840  dur=320   candidates=[]
+span=37840-38240  dur=400   candidates=[]
+span=38240-39520  dur=1280  candidates=[(<surrounding>, 1280)]  <- full coverage again
+```
+
+**The acoustic timeline has a two-second hole**, 36.24 s to 38.24 s — exactly the stretch where the
+labelled truth says the interjecting speaker is still talking. Not a wrong answer: *no answer*.
+That is what overlapping speech does to a diarizer.
+
+And yet every row inside that hole is committed with a speaker and
+`speaker_update_reason = local_first_window` — named for the **surrounding** speaker, whose only
+acoustic support begins at 38.24 s, after the hole ends.
+
+So the defect is not that the engine mis-weighs evidence. It is that a row with **no acoustic
+evidence of its own** still receives a confident name, borrowed from a window that does not cover
+it. That is finding 3 in one sentence, and it is the coverage-bar asymmetry this file has recorded
+before: `local_range_evidence` applies a half-span bar, and the path that actually names the row
+does not.
+
+### Why this is now a decision rather than a puzzle
+
+The owner was asked what a reader should see when Lumen genuinely cannot tell who spoke, and
+chose: **keep it visibly unattributed rather than guess**. A two-second hole in the timeline is
+exactly that case, and the current behaviour is the guess.
+
+Honouring that answer means a row whose own span has no acoustic coverage should not inherit a
+name. The cost is more `Unknown speaker` rows — finding 8 — so the change must be measured on both
+scorers together, which is now possible for free. It is a deliberate trade with a stated
+preference behind it, not a tuning question, and it should be made as one.
+
+### What was deliberately not done here
+
+The change itself. It alters the rule that names most rows in a meeting, at the end of a long
+session, in the subsystem where this work has been least reliable. The evidence above is
+reproducible in seconds; the change deserves its own pass with both scorers read before and after.
