@@ -1812,3 +1812,52 @@ be judged against.
 The order is settled by the data: fix attribution for these interrupting rows, and the header
 duplication resolves with it. Do not start at the display layer — the header count is downstream
 of the attribution, and a display fix would score against a test whose subject is the attribution.
+
+## Fixed: unknown rows now resolve during the meeting — 2026-08-19
+
+The measurement finally named a cause, and it was not the attribution logic.
+
+`finalize_adjacent_unattributed_fragments` — the conservative two-sided repair that names a row
+sitting between two rows of the same speaker — ran in exactly **one** place:
+`flush_live_transcript_buffer`, which only `stop_recording` calls. So a row this repair *could*
+name sat unattributed for the entire session and resolved when the reader pressed stop.
+
+Measured on the labelled replay, speechmatics: **35 rows named at the final frame**, 30 of them by
+this repair and 5 by `finalize_adjacent`. The worst had read `Unknown speaker` for **117 of 120
+seconds**. Soniox showed the same shape with a 28-second worst case.
+
+That is the reader's finding 8, exactly: an unknown row that never resolves while they are
+watching, and then a relabel of text they have already read.
+
+### The fix
+
+The heartbeat already ticks every 100 ms and already has a 10-second branch for quota checks. The
+same repair now runs there. It is the identical call stop makes — conservative, two-sided, never
+promoting a weak cluster or guessing across a speaker boundary — so running it earlier does not
+change *what* it decides, only *when* the reader is told. When it resolves anything it emits
+`speaker-updated` so the surface refreshes.
+
+On the 10-second branch rather than every tick, because it walks the segment list and a long
+meeting has a lot of segments.
+
+### Why this is safe to run repeatedly
+
+Idempotence is the load-bearing property: on a 10-second tick, a repair that kept finding work
+would rewrite rows for the length of a meeting, and every rewrite is text moving under somebody
+reading it. `the_adjacency_repair_is_idempotent_so_it_can_run_on_a_heartbeat` pins it — the first
+pass resolves the row, five further passes resolve nothing and change nothing.
+
+### What this does not do
+
+It does not attribute rows the repair cannot reach: a one-sided tail still gets no guess
+(`finalize_does_not_guess_a_one_sided_unattributed_tail` still holds), which matches the owner's
+answer that a genuinely unknown row should stay visibly unattributed rather than be guessed at.
+
+It also cannot be scored by the replay suites, because they call the repair once at the end
+regardless — the harness cannot express "mid-session". The evidence for this change is the cause
+measurement above plus the idempotence test, not a moved scorer number.
+
+### Verification
+
+- `cargo test --bin lumen -- --test-threads=1` — 1327 passed, 0 failed.
+- `cargo fmt --check`, `cargo clippy --all-targets` (warning count unchanged), privacy — clean.

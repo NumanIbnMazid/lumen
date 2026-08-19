@@ -275,6 +275,39 @@ pub async fn start_recording(
                     crate::cloud::usage::set_active_session_billable_seconds(billable_seconds);
                     crate::cloud::usage::notify_usage_display_changed();
                     maybe_stop_live_for_quota(&app_clone, &meeting_hb, &trx_hb, recording_billable);
+
+                    // Resolve `Unknown speaker` rows *during* the meeting, not
+                    // only when the reader stops.
+                    //
+                    // `finalize_adjacent_unattributed_fragments` used to run in
+                    // exactly one place: `flush_live_transcript_buffer`, which
+                    // `stop_recording` calls. So a row the two-sided adjacency
+                    // repair could name sat unattributed for the whole session
+                    // and resolved at the end. Measured on the labelled replay:
+                    // 35 speechmatics rows named at the final frame, 30 of them
+                    // by this repair, the worst having read `Unknown speaker`
+                    // for 117 of 120 seconds. That is the reader's report — an
+                    // unknown row that never resolves while they are watching,
+                    // then a relabel of text they have already read.
+                    //
+                    // Safe to run early because it is the same call stop makes:
+                    // conservative and two-sided, it never promotes a weak
+                    // cluster or guesses across a speaker boundary, and it is
+                    // idempotent — a second pass over settled rows resolves
+                    // nothing. Running it sooner does not change *what* it
+                    // decides, only *when* the reader is told.
+                    //
+                    // On the 10 s branch rather than every tick: it walks the
+                    // segment list, and a long meeting has a lot of segments.
+                    if let Some(buffer) = rh.live_transcript_if_matches(&meeting_hb) {
+                        let healed = buffer.finalize_adjacent_unattributed_fragments();
+                        if healed > 0 {
+                            log::info!(
+                                "[live-heal] resolved {healed} adjacent unattributed fragment(s) mid-session for {meeting_hb}"
+                            );
+                            let _ = app_clone.emit("speaker-updated", meeting_hb.clone());
+                        }
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }

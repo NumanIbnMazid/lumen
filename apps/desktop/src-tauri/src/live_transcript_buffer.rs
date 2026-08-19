@@ -8605,6 +8605,54 @@ mod tests {
         assert!(rows[2].speaker_id.is_none());
     }
 
+    /// The adjacency repair is safe to run repeatedly, mid-meeting.
+    ///
+    /// It used to run in exactly one place — the flush `stop_recording` calls —
+    /// so a row it could name sat unattributed for the whole session. On the
+    /// labelled replay that was 30 speechmatics rows named at the final frame,
+    /// the worst having read `Unknown speaker` for 117 of 120 seconds: the
+    /// reader's report, exactly.
+    ///
+    /// Running it on the heartbeat instead is only safe if a second pass is a
+    /// no-op — otherwise a 10-second tick would keep rewriting rows for the
+    /// length of a meeting, and every rewrite is text moving under somebody who
+    /// is reading it. This pins that.
+    #[test]
+    fn the_adjacency_repair_is_idempotent_so_it_can_run_on_a_heartbeat() {
+        let b = LiveTranscriptBuffer::new("m-heal-idempotent".into());
+        b.set_local_first(true);
+        b.record_local_speaker_segment(0, 6_000, "cX".into());
+
+        // The shape the two-sided repair exists for: a row the live path
+        // refuses to name because the run only sweeps across it.
+        let (row, _) = b.push_final_segment(2_800, 3_200, "brief".into(), None, None, None);
+        assert!(row.speaker_id.is_none(), "precondition: live refuses it");
+
+        assert_eq!(b.finalize_adjacent_unattributed_fragments(), 1);
+        let settled: Vec<Option<String>> = b
+            .snapshot_segments()
+            .iter()
+            .map(|row| row.speaker_id.clone())
+            .collect();
+
+        for _ in 0..5 {
+            assert_eq!(
+                b.finalize_adjacent_unattributed_fragments(),
+                0,
+                "a repeated pass must resolve nothing, or a heartbeat would \
+                 rewrite rows under a reader for the length of a meeting"
+            );
+        }
+        assert_eq!(
+            b.snapshot_segments()
+                .iter()
+                .map(|row| row.speaker_id.clone())
+                .collect::<Vec<_>>(),
+            settled,
+            "repeated passes must not change what the first one decided"
+        );
+    }
+
     #[test]
     fn finalize_uses_acoustic_evidence_that_landed_after_the_vendor_final() {
         // Soniox/ElevenLabs can commit a short final before the rolling local
