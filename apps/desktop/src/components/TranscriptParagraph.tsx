@@ -1,4 +1,6 @@
 import { Fragment, useLayoutEffect, useRef } from 'react';
+import { reflowParagraphDisplayLines } from '../lib/transcriptParagraphReflow.js';
+import type { TranscriptParagraphDisplayLine } from '../lib/transcriptParagraphReflow.js';
 import type {
   TranscriptParagraphLineViewModel,
   TranscriptParagraphViewModel,
@@ -64,6 +66,39 @@ export function TranscriptParagraph({ paragraph, getLineProps }: TranscriptParag
   const lineProps = paragraph.lines.map((line, index) => getLineProps(line, index));
   const first = lineProps[0];
   const last = paragraph.lines.length > 1 ? lineProps.at(-1) : undefined;
+
+  // The still-streaming tail owns a DOM-patched text node (`liveTextRef`);
+  // re-flowing text into it would leave that patch target holding stitched
+  // text the patcher never wrote (`transcriptRowUi.ts:patchTailTextContent`
+  // only ever replaces this turn's own raw text). It is always the
+  // paragraph's own last line when present (`appendTailParagraph`) — the
+  // trailing check is defensive, not load-bearing, so an unexpected shape
+  // simply skips the special case rather than silently dropping content.
+  const liveLineIndex = paragraph.lines.findIndex(
+    (_, index) => lineProps[index]?.liveTextRef !== undefined
+  );
+  const liveLineIsTrailing = liveLineIndex !== -1 && liveLineIndex === paragraph.lines.length - 1;
+  const reflowSource = liveLineIsTrailing
+    ? paragraph.lines.slice(0, liveLineIndex)
+    : paragraph.lines;
+  const displayLines: TranscriptParagraphDisplayLine[] = reflowParagraphDisplayLines(reflowSource);
+  if (liveLineIsTrailing) {
+    const liveLine = paragraph.lines[liveLineIndex];
+    if (liveLine) {
+      displayLines.push({
+        key: liveLine.key,
+        domId: liveLine.domId,
+        sourceIndex: liveLine.sourceIndex,
+        text: liveLine.sentence.text,
+        lines: [liveLine],
+        isFirstChunkOfGroup: true,
+        isFinalChunkOfGroup: true,
+      });
+    }
+  }
+  const linePropsByLine = new Map(
+    paragraph.lines.map((line, index) => [line, lineProps[index]] as const)
+  );
 
   useLayoutEffect(() => {
     if (!capturedFocus || capturedFocus.target.isConnected) return;
@@ -137,12 +172,13 @@ export function TranscriptParagraph({ paragraph, getLineProps }: TranscriptParag
         ) : null}
       </header>
       <p className="lumen-transcript-semantic-paragraph">
-        {paragraph.lines.map((line, index) => {
-          const props = lineProps[index];
+        {displayLines.map((displayLine, index) => {
+          const primaryLine = displayLine.lines[0];
+          const props = primaryLine ? linePropsByLine.get(primaryLine) : undefined;
           return props ? (
-            <Fragment key={line.key}>
+            <Fragment key={displayLine.key}>
               {index > 0 ? <span className="sr-only lumen-sr-separator">; </span> : null}
-              <TranscriptParagraphLineFragment {...props} line={line} />
+              <TranscriptParagraphLineFragment {...props} displayLine={displayLine} />
             </Fragment>
           ) : null;
         })}

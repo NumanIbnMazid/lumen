@@ -178,6 +178,10 @@ describe('TranscriptParagraph header speaker', () => {
     renderParagraphs(rows, undefined, {
       openSentenceId: null,
       openBlockSentenceId: 'turn-a',
+      // A block is identified by its first line AND the end of its span, so a
+      // merged line cannot be mistaken for its own paragraph's header
+      // (LUM-0233). The header's block covers the whole paragraph.
+      openBlockEndMs: rows[1]?.endMs ?? null,
       onOpen: vi.fn(),
       onOpenBlock: vi.fn(),
     });
@@ -377,5 +381,120 @@ describe('TranscriptParagraph', () => {
     expect(INDEX_CSS).toMatch(
       /@media\s*\(max-width:\s*30rem\)\s*\{[\s\S]*?\.lumen-transcript-paragraph-line\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/
     );
+  });
+});
+
+describe('TranscriptParagraph re-flow — LUM-0233', () => {
+  /**
+   * A merged display line spans more than one immutable turn, so the one
+   * correction control it shows must move every turn it covers — the same
+   * contract LUM-0228 already gives the paragraph header, reused here at line
+   * granularity via the same `onOpenBlock` callback.
+   */
+  it('opens a block-scoped correction covering every turn a merged line covers', () => {
+    const rows = [
+      sentence('turn-a', 'cluster-a', 'Sentence making are not', 2_000, false),
+      sentence('turn-b', 'cluster-a', 'correct.', 5_000),
+      sentence('turn-c', 'cluster-a', 'A fresh sentence follows.', 8_000),
+    ];
+    const onOpenBlock = vi.fn();
+    renderParagraphs(rows, undefined, {
+      openSentenceId: null,
+      openBlockSentenceId: null,
+      onOpen: vi.fn(),
+      onOpenBlock,
+    });
+
+    // The mid-sentence pair prints as one row; the third line, which ends on
+    // its own sentence, stays separate.
+    const lines = container.querySelectorAll('[data-transcript-line-key]');
+    expect(lines).toHaveLength(2);
+    expect(lines[0]?.textContent).toContain('Sentence making are not correct.');
+
+    const mergedControl = lines[0]?.querySelector<HTMLButtonElement>(
+      '[data-transcript-line-correction]'
+    );
+    expect(mergedControl?.getAttribute('title')).toBe('Change speaker for these 2 lines');
+
+    act(() => mergedControl?.click());
+
+    expect(onOpenBlock).toHaveBeenCalledTimes(1);
+    const [block] = onOpenBlock.mock.calls[0] as [
+      { sentence: Sentence; endMs: number; lineCount: number },
+    ];
+    // The first covered turn anchors the picker's "who is this now" state...
+    expect(block.sentence.id).toBe('turn-a');
+    // ...and the span reaches exactly the merged pair's own end, not the
+    // separate third line's.
+    expect(block.endMs).toBe(rows[1]?.endMs);
+    expect(block.lineCount).toBe(2);
+  });
+
+  /**
+   * A block used to be identified by its first line's id alone. Once a
+   * paragraph's lines could merge (LUM-0233), a merge group that starts on the
+   * paragraph's own first line shares that id with the header, and both
+   * controls announced themselves as expanded while only one menu was open.
+   * The span's end separates them: the header covers the whole paragraph, the
+   * merged line only its own group.
+   */
+  it('marks only one control expanded when a merge group starts the paragraph', () => {
+    const rows = [
+      sentence('turn-a', 'cluster-a', 'Sentence making are not', 2_000, false),
+      sentence('turn-b', 'cluster-a', 'correct.', 5_000),
+      sentence('turn-c', 'cluster-a', 'A fresh sentence follows.', 8_000),
+    ];
+    // The header's block picker is open: same first line, but the span reaches
+    // the paragraph's end rather than the merged pair's.
+    renderParagraphs(rows, undefined, {
+      openSentenceId: null,
+      openBlockSentenceId: 'turn-a',
+      openBlockEndMs: rows[2]?.endMs ?? null,
+      onOpen: vi.fn(),
+      onOpenBlock: vi.fn(),
+    });
+
+    const expanded = container.querySelectorAll('[aria-expanded="true"]');
+    expect(expanded).toHaveLength(1);
+    // ...and it is the header's control, not the merged line's.
+    const mergedControl = container
+      .querySelectorAll('[data-transcript-line-key]')[0]
+      ?.querySelector<HTMLButtonElement>('[data-transcript-line-correction]');
+    expect(mergedControl?.getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it('leaves two sentence-terminated lines separate, each with its own line-scoped control', () => {
+    const rows = [
+      sentence('turn-a', 'cluster-a', 'First line.', 2_000),
+      sentence('turn-b', 'cluster-a', 'Second line.', 5_000),
+    ];
+    const onOpen = vi.fn();
+    renderParagraphs(rows, undefined, { openSentenceId: null, onOpen });
+
+    const lines = container.querySelectorAll('[data-transcript-line-key]');
+    expect(lines).toHaveLength(2);
+    const secondControl = lines[1]?.querySelector<HTMLButtonElement>(
+      '[data-transcript-line-correction]'
+    );
+    expect(secondControl?.getAttribute('title')).toBe('Change speaker for this line');
+    act(() => secondControl?.click());
+    expect(onOpen).toHaveBeenCalledWith(rows[1], expect.any(DOMRect));
+  });
+
+  /**
+   * A surface that has not wired `onOpenBlock` cannot correct only the first
+   * of several merged turns and call it done — that would silently misfire
+   * on the rest. It keeps this row exactly as inert as an unwired header.
+   */
+  it('renders no correction control on a merged line when the surface has not wired onOpenBlock', () => {
+    const rows = [
+      sentence('turn-a', 'cluster-a', 'Unfinished', 2_000, false),
+      sentence('turn-b', 'cluster-a', 'closed.', 5_000),
+    ];
+    renderParagraphs(rows, undefined, { openSentenceId: null, onOpen: vi.fn() });
+
+    const lines = container.querySelectorAll('[data-transcript-line-key]');
+    expect(lines).toHaveLength(1);
+    expect(lines[0]?.querySelector('[data-transcript-line-correction]')).toBeNull();
   });
 });

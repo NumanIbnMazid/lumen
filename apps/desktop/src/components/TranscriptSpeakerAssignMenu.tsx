@@ -35,6 +35,18 @@ export type TranscriptSpeakerCorrectionUi = {
   openSentenceId: string | null;
   /** First line's id of the block whose header picker is open, if any. */
   openBlockSentenceId?: string | null;
+  /**
+   * End of that open block's span.
+   *
+   * The first line's id alone stopped identifying a block once a paragraph's
+   * lines could be merged (LUM-0233): a merge group starting on the
+   * paragraph's own first line shares `openBlockSentenceId` with the header,
+   * so both controls reported `aria-expanded="true"` while only one menu was
+   * open. The two spans always differ at the end — the header covers the whole
+   * paragraph, the merged line only its own group — so the pair identifies the
+   * block exactly.
+   */
+  openBlockEndMs?: number | null;
 };
 
 type BadgeProps = {
