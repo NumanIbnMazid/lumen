@@ -2137,3 +2137,43 @@ the evidence is not good.
 **What would actually move it** is diarization quality on overlapping speech — a different kind of
 work from anything in this ticket, and one whose first step is deciding whether Lumen's on-device
 segmenter can be improved or should defer to a vendor's diarization where one is available.
+
+## The heartbeat fix, now measured — 2026-08-19
+
+The mid-session repair shipped earlier today could not be scored: the replay called
+`finalize_adjacent_unattributed_fragments` **only at stop**, so it stopped modelling the app the
+moment production started calling it on the recording heartbeat. And it is the frame-by-frame
+snapshots, not the closing one, that the dwell scorers read — so every row the repair can name
+read `Unknown speaker` for the whole replay and resolved in the final frame, which is exactly the
+defect the change exists to remove.
+
+The replay now runs the same repair every 42 frames, which is the heartbeat's 10 s branch at the
+capture's 240 ms frame cadence. `"Unknown speaker"` dwell over the same 120 s of audio:
+
+| | repair at stop only | heartbeat modelled |
+| --- | ---: | ---: |
+| speechmatics runs | 205 | **29** |
+| speechmatics unknown row-frames | 13,471 | **467** |
+| speechmatics worst single row | 116.6 s | **13.7 s** |
+| soniox runs | 11 | **6** |
+| soniox unknown row-frames | 432 | **176** |
+| soniox worst single row | 27.8 s | **15.8 s** |
+| elevenlabs unknown row-frames | 2,075 | **914** |
+
+So the reader's finding 8 — a row that reads `Unknown speaker` for most of a meeting and then
+flips — is measurably fixed, not merely argued. Speechmatics loses 96% of its unknown row-frames
+and its worst case falls from most of the meeting to under fourteen seconds.
+
+**One case is unchanged and correctly so.** ElevenLabs still has a single row unattributed for
+83.8 s. The repair is two-sided and refuses a one-sided tail
+(`finalize_does_not_guess_a_one_sided_unattributed_tail`), which matches the owner's decision that
+a row Lumen genuinely cannot place stays visibly unattributed rather than being guessed at. That
+row is not a bug being missed; it is the policy working.
+
+**Why the harness change is a correctness fix rather than tuning.** A replay whose repair cadence
+does not match production measures an app that does not exist. This one now matches, and the
+number it reports moved by two orders of magnitude — which is also a warning about how much any
+earlier dwell reading was worth.
+
+Verified: `cargo test --bin lumen -- --test-threads=1` 1327 passed, 0 failed; fmt and privacy
+clean.

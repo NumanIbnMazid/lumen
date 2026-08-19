@@ -3830,6 +3830,10 @@ fn write_capture_json<T: serde::Serialize>(path: &Path, value: &T) {
 /// which depend on attribution rather than membership. It matters because any
 /// test that does read membership was, until now, reading a structure this
 /// function invented.
+/// Frames between mid-session repair passes in the replay, matching the
+/// recording heartbeat's 10 s branch at the capture's 240 ms frame cadence.
+const HEARTBEAT_REPAIR_FRAMES: usize = 42;
+
 fn push_recovered_final(
     buffer: &crate::live_transcript_buffer::LiveTranscriptBuffer,
     cursor: usize,
@@ -4086,6 +4090,16 @@ fn meeting_evidence_capture_replay() {
             );
             std::thread::sleep(Duration::from_millis(300));
             let _ = buffer.finalize_provider_correlated_fragments();
+            let _ = buffer.finalize_adjacent_unattributed_fragments();
+        } else if frame_index % HEARTBEAT_REPAIR_FRAMES == HEARTBEAT_REPAIR_FRAMES - 1 {
+            // Production runs this repair on the recording heartbeat's 10 s
+            // branch (`ipc/recording.rs`), not only at stop. A replay that
+            // only ran it at stop stopped modelling the app the moment that
+            // landed, and it is the frame-by-frame snapshots — not the closing
+            // one — that the dwell scorers read. Without this, every row the
+            // repair can name reads `Unknown speaker` for the whole replay and
+            // resolves in the final frame, which is the defect the heartbeat
+            // change exists to remove.
             let _ = buffer.finalize_adjacent_unattributed_fragments();
         }
 
