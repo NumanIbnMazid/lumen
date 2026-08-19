@@ -786,3 +786,24 @@ published DER/F1 floors), not as another ledger rule. **A fifth ledger attempt s
 started without first naming the lane that could show its effect** — see the lane map recorded in
 the run directory, and note that anything consulting `provider_turn` is invisible to the free
 replay lane because captured rows carry no vendor token.
+
+### Traced one layer deeper: overlapped frames never become anybody's turn
+
+`speaker_engine/segmentation.rs:377-378` — *"every maximal run of the same **single** active
+speaker. **Overlap (popcount==2) and silence (0) end the run.**"* A frame where two people are
+simultaneously active produces **no turn for either of them**; the audio is discarded.
+
+Pyannote is telling us who overlaps — `segmentation.rs:13` reads *"per-frame POWERSET logits over
+up to 3 LOCAL speakers"*, and line 254 takes the argmax into an active-speaker **bitmask**. The
+overlap is computed, represented, then thrown away by the single-speaker run rule.
+
+On the failing interjection, roughly a third of speaker A's 2.88 s is dropped this way, and what
+survives is a sub-floor 0.39 s fragment plus one usable 1.51 s piece. That is why the same failure
+appears at the same timestamp on all three vendors: it is upstream of every adapter, and no rule
+consuming the segmenter's output can recover audio that never became a turn.
+
+**The change worth making** is to let overlapped frames credit every speaker active in them for
+timeline purposes, so `local_speaker_at` knows A was speaking even where B was too. That is
+acoustic-core work and must be scored with `bash scripts/speaker-harness.sh` against the published
+DER/F1 floors — not with the row scorers, and not as another ledger rule. `embedder.rs:50-52`
+records what happens when these constants are moved without that instrument.
