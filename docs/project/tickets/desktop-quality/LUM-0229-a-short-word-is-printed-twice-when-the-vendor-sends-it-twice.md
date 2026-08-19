@@ -107,6 +107,35 @@ consistent with two people saying "Okay" a second apart.
 The 1,383 rows "zero-length at a real instant" are the same story — that is what an untimed
 vendor's whole output looks like after normalization, not a rare timing quirk.
 
+### One more measurement, which closes the timing route entirely
+
+After the revert, one hypothesis was left standing: perhaps zero-width finals are simply what an
+untimed *vendor* produces, so they could be recognised per-meeting and handled. Measured across
+the 279 meetings, by the share of each meeting's rows that are zero-width:
+
+| meeting | meetings | zero-width rows |
+| --- | ---: | ---: |
+| no zero-width rows at all | 245 | 0 |
+| under 10% zero-width | 31 | 1,383 |
+| 10–90% | 1 | 4 |
+| over 90% | 1 | 1 |
+
+So zero-width rows are **not** a vendor signature. They are a small minority *inside meetings that
+are otherwise timed* — a few percent of rows in 31 meetings where the rest carry real spans. The
+gap is per-final, not per-vendor: an individual final arrives without timing and falls back to
+`unwrap_or(0)`, in a stream that is timing everything else.
+
+That closes the route. There is no per-meeting or per-vendor switch that would let the replay
+guard treat these safely, and within a final there is nothing left to distinguish "the vendor
+sent this twice" from "somebody said it twice". Recognising a true retransmission would need
+vendor-level message identity — something that says *this is the same message*, not *this is the
+same words at the same clock reading* — and no adapter carries one today.
+
+Also worth recording, because it is the load-bearing detail: `normalize_provider_ms` adds a
+constant offset to both endpoints, so `end_ms > start_ms` is **invariant** under normalization
+while `start_ms > 0` is not. The original guard was normalization-safe for exactly that reason,
+and the clause added here was the only part that was not.
+
 ### Where that leaves the reported defect
 
 Unfixed, and correctly so at this cost. A visible stutter is worth strictly less than a line
