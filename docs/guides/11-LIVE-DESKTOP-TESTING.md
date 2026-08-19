@@ -898,6 +898,40 @@ If any pre-existing meeting or voice appears, reject the run and create a new
 root. Isolation from the normal profile does not make a reused test database
 clean.
 
+**A new root does not by itself give a clean slate, and this preflight as
+written cannot be satisfied by creating one.** Measured 2026-08-20: a replay
+instance launched on a freshly created `mktemp -d` root, with
+`LUMEN_TEST_REPLAY=1` active and the guard line
+`debug live replay: cloud library sync disabled` in the log, still presented 32
+voice profiles, 374 sessions and 14h57m of speech on the Live surface. The
+account's session history arrives from the control plane; the disabled sync is
+the *voice library*, which is a different thing.
+
+Isolation of the local database was verified and is sound — `lsof` on the
+replay process showed it holding only the disposable root's `lumen.db`, never
+`~/.lumen/lumen.db`. A 4 KB main file is not evidence of an empty database
+either: SQLite in WAL mode keeps the content in `lumen.db-wal` until checkpoint,
+which was 1.68 MB.
+
+So before recording, establish **whose** sessions those are. If the replay
+credentials authenticate as a personal account, stop and fix the account rather
+than the root — recording will write real usage against it. If they are the test
+account's accumulated fixture runs, the preflight's intent is met and the run
+may proceed. Either way, record which it was in the evidence.
+
+**Bringing the right window forward.** A dev replay build and an installed
+`/Applications/Lumen.app` share the bundle id `app.lumen.desktop`, so activating
+by bundle id can front the wrong one — and the wrong one is the operator's real
+database. Front the replay instance by its process id instead:
+
+```bash
+osascript -e "tell application \"System Events\" to set frontmost of \
+  (first process whose unix id is $REPLAY_PID) to true"
+```
+
+and confirm the window is the intended instance by its content before any
+click. Better still, have the operator quit the installed app for the duration.
+
 ### 4. Headless real-vendor desktop core
 
 Two files, both `#[ignore]`d, both spending real vendor money on every run:
