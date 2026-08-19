@@ -2031,3 +2031,28 @@ context grid is not the immediate explanation either.
 
 This is the live subject for findings 1 and 3, and it is now measurable on real data through the
 free lane.
+
+### Routes eliminated for the boundary-precision defect — 2026-08-19
+
+Five candidate fixes were considered for the ~1.8 s early boundary above. All are closed, four by
+measurement and one by reading what the code already does. Recorded so the next attempt starts at
+the sixth.
+
+1. **The harness's per-final vendor label.** Real, and fixed — it was manufacturing one row per
+   final. But the row-truth scorers count speaker headers, not memberships, so their numbers are
+   identical either way. It was a fidelity defect, not this defect.
+2. **`SweepContradiction` closing the active turn.** A short final inside a long acoustic run
+   looked like a plausible turn-closer. Made it behave as `None`; turn count unchanged. Not
+   implicated.
+3. **The two-sided adjacency repair naming the row from its neighbours.** Wrong stage. The repair
+   names rows; by the time it runs the boundary has already been placed.
+4. **A finer acoustic context cadence.** `DEFAULT_LOCAL_CONTEXT_ADVANCE_MS` is 4 s, and the
+   constant's own doc records the experiment: *"The captured 20-reader audio-clock gate resolves
+   20/20 at 4 s; 2 s resolved 18/20 while increasing work."* A shorter cadence is measurably
+   worse, not better. Closed before it was tried.
+5. **Making the ledger more willing to open a row for a short turn.** It already opens one — see
+   the boundary trace above. The row exists; it ends too early.
+
+What remains is the acoustic segmenter's boundary placement itself: the interjecting speaker keeps
+talking for 1.8 s after the engine hands the floor back. That is diarization resolution rather
+than a rule in this buffer, and nothing in the five routes above reaches it.
