@@ -112,6 +112,40 @@ freshness, and the right answer differs between a recorded meeting somebody will
 live conversation somebody is following now. Worth noting that "low hardware resources" and "slow
 internet" pull the same lever here — both show up as the uplink failing to drain in real time.
 
+### Correction: the ring floor is not the cause, and lowering it was tried and reverted
+
+The section above named the 4 s floor as the knob finding 2 is asking about, and offered it to
+the owner as a tradeoff. The owner chose to make it a reader setting. Implementing that surfaced
+the constant's own derivation, which refutes the premise:
+
+> **Liveness.** Soniox holds ≈4.1 s of provisional context before a stable final. Capping the
+> uplink at 4 s keeps this link at most equal to the vendor's own irreducible term, so the uplink
+> stops being the dominant contributor.
+
+The ring was **already** sized so it is not the dominant source of lag. A reader who dropped it
+to 1 s would shed audio on every jitter and still watch captions arrive ≈4.1 s late, because the
+vendor's own context window sets that floor. "Reads as faster, behaves as broken."
+
+The recovery half is equally load-bearing: at a conservative 1.16× recovery rate a backlog of C
+seconds needs `C / (rate − 1)` to clear, and 4 s was chosen because it clears in 25–46 s — inside
+a meeting. It is a bound on how far behind the uplink may fall, not a preference.
+
+The change was implemented, the suite failed
+(`ring_cap_floors_at_the_measured_recovery_bound_and_honours_a_larger_request`, whose comment says
+plainly *the cap exists to keep the stop-time barrier solvent, not to express a preference*), and
+it is reverted. Nothing about the transport changed.
+
+**So finding 2 does not live here.** The lag a reader sees on a slow link is dominated by the
+vendor's provisional-context window, and shortening Lumen's own buffer cannot move it. Anything
+that does move it has to act on when a *provisional* caption is shown, not on how much audio is
+retained — which is this ticket's actual subject, visible-partial freshness.
+
+**One real defect was found and kept.** `default_live_transcript_uplink_max_seconds` returned
+`2.0` while `uplink_ring_cap_seconds` raised anything below `4.0` to `4.0`, so the stated default
+was fiction — no session ever ran at two seconds, and a comment in `speechmatics.rs` repeated the
+wrong number. The default now says 4.0, which is what sessions have always done. Behaviour is
+unchanged; the documentation stopped lying.
+
 **The measurement already exists.** `UplinkDrainMeter` tracks audio seconds delivered per wall
 second, both over the last interval and since the stream opened (`UplinkDrainReading`), which is
 exactly the "am I keeping up" signal this ticket wants to bound. What is missing is not

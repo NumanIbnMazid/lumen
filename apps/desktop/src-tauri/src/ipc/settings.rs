@@ -791,8 +791,17 @@ fn default_live_transcript_skip_to_live_enabled() -> bool {
     false
 }
 
+/// Four seconds, matching what a session has actually run at.
+///
+/// This said `2.0` until 2026-08-19 while the transport clamped anything below
+/// four up to four, so the stated default was fiction: no session ever ran at
+/// two. Now that a reader may genuinely choose a smaller ring
+/// (`uplink_ring_cap_seconds`), leaving this at two would have quietly halved
+/// everybody's buffer as a side effect of making the setting work. The number
+/// moves to where behaviour already was, so nobody's meeting changes unless
+/// they ask for it.
 fn default_live_transcript_uplink_max_seconds() -> f64 {
-    2.0
+    4.0
 }
 
 fn default_live_transcript_skip_to_live_after_seconds() -> f64 {

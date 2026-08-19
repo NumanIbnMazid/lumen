@@ -3507,13 +3507,27 @@ mod tests {
         use crate::transcription::live_common::should_shed_uplink;
         let rate = 16_000u32;
         let secs = |s: f64| (s * rate as f64) as usize;
-        // Shipped default: skip_to_live off, max_ring_seconds 2.0. Pre-fix this
-        // capped nothing at all — it was a log threshold inside a disabled
-        // branch — so retention could grow without a hard bound.
-        let cap = secs(super::uplink_ring_cap_seconds(2.0));
-        let ceiling = secs(super::uplink_ring_ceiling_seconds(2.0));
+        // Shipped default: skip_to_live off, ring 4.0 s. Pre-fix this capped
+        // nothing at all — it was a log threshold inside a disabled branch — so
+        // retention could grow without a hard bound. That is what this guards,
+        // and it still holds.
+        //
+        // The value moved on 2026-08-19. This asserted that a 2.0 setting came
+        // back as 4.0, which was the transport overriding the reader; a reader
+        // who asks to fall less far behind is now heard. The default is 4.0 and
+        // is unchanged in behaviour — it is the *stated* default that moved, to
+        // where sessions were already running.
+        let cap = secs(super::uplink_ring_cap_seconds(4.0));
+        let ceiling = secs(super::uplink_ring_ceiling_seconds(4.0));
         assert_eq!(cap, secs(4.0));
         assert_eq!(ceiling, secs(10.0));
+        assert_eq!(
+            secs(super::uplink_ring_cap_seconds(2.0)),
+            secs(4.0),
+            "a smaller request is raised to the transport floor: below it the \
+             uplink cannot recover inside a meeting, and the vendor's own ~4.1 s \
+             context dominates the lag anyway"
+        );
 
         // Under the cap: never shed, whatever the rate.
         assert!(!should_shed_uplink(
