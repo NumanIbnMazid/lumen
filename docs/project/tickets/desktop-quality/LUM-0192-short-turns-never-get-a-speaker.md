@@ -2164,11 +2164,31 @@ So the reader's finding 8 — a row that reads `Unknown speaker` for most of a m
 flips — is measurably fixed, not merely argued. Speechmatics loses 96% of its unknown row-frames
 and its worst case falls from most of the meeting to under fourteen seconds.
 
-**One case is unchanged and correctly so.** ElevenLabs still has a single row unattributed for
-83.8 s. The repair is two-sided and refuses a one-sided tail
-(`finalize_does_not_guess_a_one_sided_unattributed_tail`), which matches the owner's decision that
-a row Lumen genuinely cannot place stays visibly unattributed rather than being guessed at. That
-row is not a bug being missed; it is the policy working.
+**Three rows are unchanged, and checking why corrected the first explanation.** The claim here
+was that ElevenLabs' long-unattributed row is a one-sided tail the repair refuses. That is wrong.
+Two of its three remaining rows have the **same speaker on both sides** and are exactly the shape
+the two-sided repair exists for:
+
+```
+17379-17681  'I mean,'                 prev == next
+30920-32799  'something like that…'    prev != next   <- genuinely one-sided
+96259-98399  'Um, my granddad can'     prev == next
+```
+
+They are left alone by the `acoustically_contradicted` guard, not by the tail rule. That guard
+refuses an inheritance when the acoustic timeline names a different voice for any row in the run,
+and its comment says why: *"Inheriting a short unattributed run from the identical speaker on both
+sides is right for that person's own filler — 'yeah', 'mm hmm' — and catastrophic for somebody
+else's interjection, which has exactly the same shape."*
+
+**And `96259-98399` is precisely the labelled interjection at 96.27–98.96 s.** So on ElevenLabs
+the engine is refusing to put speaker A's words under speaker B's name — the reader's finding 3 —
+and paying for it with an `Unknown speaker` row, the reader's finding 8. That is the owner's
+stated preference being executed, and it is why ElevenLabs reports `mislabelledRows=0` while
+still carrying unattributed rows.
+
+The two findings are in direct tension on this exact row, and the engine already makes the choice
+the owner asked for. That is worth knowing before anyone "fixes" the remaining unknown rows.
 
 **Why the harness change is a correctness fix rather than tuning.** A replay whose repair cadence
 does not match production measures an app that does not exist. This one now matches, and the
