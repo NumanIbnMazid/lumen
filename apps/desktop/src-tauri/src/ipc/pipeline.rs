@@ -864,6 +864,42 @@ pub fn speaker_correct_lines(
     Ok(())
 }
 
+/// Which speaker a correction is moving *away from*, for the voiceprint and
+/// cluster-routing side effects that follow it.
+///
+/// This has to agree with the restriction, and the first version did not.
+/// `dominant_speaker_id_in_range_before_assign` votes over **every** row in the
+/// span. Under `CurrentOwner` most of those rows are deliberately not being
+/// moved, so the vote could name a bystander — and
+/// `promote_speechmatics_identifiers_after_line_correction` would then enrol
+/// that bystander's voiceprint into the target's profile.
+///
+/// Their transcript row was spared and their voice was reassigned anyway, which
+/// is worse than the defect the restriction exists to prevent: a biometric
+/// identity moving between people, following them into every later meeting,
+/// with the transcript showing nothing wrong.
+///
+/// Under a restriction there is nothing to vote on. The caller already named
+/// the owner whose rows move, so that owner *is* the source.
+/// `CurrentOwner(None)` — a block the engine attributed to nobody — correctly
+/// yields no source and promotes nothing: rows nobody owns have no voice to
+/// give away.
+fn source_speaker_for(
+    meeting_id: &str,
+    start_ms: i64,
+    end_ms: i64,
+    restriction: RangeOwnerRestriction<'_>,
+    db: &DbHandle,
+    audio: &crate::audio::RecordingHandle,
+) -> Option<String> {
+    match restriction {
+        RangeOwnerRestriction::CurrentOwner(owner) => owner.map(str::to_string),
+        RangeOwnerRestriction::AnyOwner => {
+            dominant_speaker_id_in_range_before_assign(meeting_id, start_ms, end_ms, db, audio)
+        }
+    }
+}
+
 fn correct_lines_to_existing_speaker_impl(
     meeting_id: &str,
     start_ms: i64,
@@ -874,7 +910,7 @@ fn correct_lines_to_existing_speaker_impl(
     audio: &crate::audio::RecordingHandle,
 ) -> Result<(), String> {
     let source_speaker_id =
-        dominant_speaker_id_in_range_before_assign(meeting_id, start_ms, end_ms, db, audio);
+        source_speaker_for(meeting_id, start_ms, end_ms, restriction, db, audio);
     let target = db
         .get_speaker(target_speaker_id)
         .map_err(|e| e.to_string())?
@@ -939,7 +975,7 @@ fn correct_lines_to_voice_profile_impl(
         .filter(|n| !n.trim().is_empty())
         .ok_or_else(|| "Voice profile has no display name.".to_string())?;
     let source_speaker_id =
-        dominant_speaker_id_in_range_before_assign(meeting_id, start_ms, end_ms, db, audio);
+        source_speaker_for(meeting_id, start_ms, end_ms, restriction, db, audio);
     let row = db
         .find_or_reuse_speaker_for_line_correction(
             meeting_id,
@@ -995,7 +1031,7 @@ fn correct_lines_to_display_name_impl(
         return Err("Display name must not be empty.".into());
     }
     let source_speaker_id =
-        dominant_speaker_id_in_range_before_assign(meeting_id, start_ms, end_ms, db, audio);
+        source_speaker_for(meeting_id, start_ms, end_ms, restriction, db, audio);
     let row = db
         .find_or_reuse_speaker_for_line_correction(meeting_id, trimmed, None)
         .map_err(|e| e.to_string())?;
@@ -2832,6 +2868,97 @@ mod line_correction_target_tests {
             owned_by(&overlapping.id).as_deref(),
             Some(bystander.id.as_str()),
             "a row belonging to somebody else stays where it is"
+        );
+    }
+
+    /// A correction that spares somebody's row must also spare their voice.
+    ///
+    /// The restriction keeps the bystander's transcript row where it is. The
+    /// side effects that follow a correction — voiceprint promotion, cluster
+    /// routing — ran off a vote taken over *every* row in the span, so they
+    /// could still name that bystander as the source and enrol their voiceprint
+    /// into the target's profile.
+    ///
+    /// That is worse than the defect the restriction exists to prevent: a
+    /// biometric identity moving between people, following them into every
+    /// later meeting, with the transcript showing nothing wrong. Found by an
+    /// adversarial review of the change that introduced the restriction.
+    #[test]
+    fn a_spared_bystander_does_not_lose_their_voiceprint_to_the_target() {
+        let db = DbHandle::open_in_memory().expect("open in-memory DB");
+        db.insert_meeting("m-spare-voice").expect("meeting");
+        let target_profile = db
+            .upsert_voice_profile_by_name("Target")
+            .expect("target profile");
+        let bystander = db
+            .insert_speaker_streaming("m-spare-voice", "S1")
+            .expect("bystander");
+        let target = db
+            .insert_speaker_streaming("m-spare-voice", "S2")
+            .expect("target");
+        db.link_speaker_to_voice_profile(&target.id, &target_profile)
+            .expect("link target");
+        db.merge_pending_speechmatics_identifiers_for_speaker(
+            &bystander.id,
+            &["print-bystander".into()],
+        )
+        .expect("pending bystander print");
+
+        // Two rows the engine attributed to nobody — the block being named —
+        // and one overlapping row that belongs to the bystander.
+        for (start, end, text) in [(0, 4_000, "block one"), (4_000, 8_000, "block two")] {
+            db.insert_transcript_segment_streaming(
+                "m-spare-voice",
+                start,
+                end,
+                text,
+                Some("en"),
+                None,
+            )
+            .expect("block row");
+        }
+        let overlapping = db
+            .insert_transcript_segment_streaming(
+                "m-spare-voice",
+                3_000,
+                5_000,
+                "crosstalk",
+                Some("en"),
+                None,
+            )
+            .expect("overlapping");
+        db.assign_speaker_to_segment(&overlapping.id, &bystander.id, "precondition")
+            .expect("assign overlapping");
+        let audio = RecordingHandle::new();
+
+        correct_lines_to_existing_speaker_impl(
+            "m-spare-voice",
+            0,
+            8_000,
+            &target.id,
+            crate::db::RangeOwnerRestriction::CurrentOwner(None),
+            &db,
+            &audio,
+        )
+        .expect("block correction");
+
+        let rows = db
+            .get_transcript_segments("m-spare-voice")
+            .expect("segments");
+        assert_eq!(
+            rows.iter()
+                .find(|row| row.id == overlapping.id)
+                .expect("row")
+                .speaker_id
+                .as_deref(),
+            Some(bystander.id.as_str()),
+            "the restriction must spare the bystander's row"
+        );
+        assert_eq!(
+            db.count_speechmatics_identifiers_for_profile(&target_profile)
+                .expect("count"),
+            0,
+            "a spared row's owner must not have their voiceprint enrolled into the target"
         );
     }
 

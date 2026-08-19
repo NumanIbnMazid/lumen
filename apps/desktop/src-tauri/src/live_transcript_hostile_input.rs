@@ -49,6 +49,48 @@ fn commit_word_split(
         .0
 }
 
+fn lexical_unit(
+    text: &str,
+    start_ms: i64,
+    end_ms: i64,
+) -> crate::db::TranscriptLexicalEvidenceJson {
+    crate::db::TranscriptLexicalEvidenceJson {
+        text: text.to_string(),
+        start_ms,
+        end_ms,
+        score: None,
+    }
+}
+
+fn commit_word_split_with_evidence(
+    buffer: &LiveTranscriptBuffer,
+    epoch: &crate::live_transcript_buffer::VendorEpoch,
+    start_ms: i64,
+    end_ms: i64,
+    text: &str,
+    continues_previous_word: bool,
+    lexical_evidence: Vec<crate::db::TranscriptLexicalEvidenceJson>,
+) -> crate::db::TranscriptSegmentRow {
+    let evidence = TurnEvidence {
+        epoch: epoch.clone(),
+        provider_token: Some("1".to_string()),
+        local_evidence: LocalRangeEvidence::None,
+        continues_previous_word,
+    };
+    buffer
+        .push_final_segment_with_turn_evidence(
+            start_ms,
+            end_ms,
+            text.to_string(),
+            None,
+            None,
+            Some("1"),
+            lexical_evidence,
+            Some(&evidence),
+        )
+        .0
+}
+
 fn push(buffer: &LiveTranscriptBuffer, start_ms: i64, end_ms: i64, text: &str) {
     buffer.push_final_segment(start_ms, end_ms, text.to_string(), None, None, None);
 }
@@ -347,57 +389,63 @@ fn a_line_repeated_by_a_vendor_that_does_not_timestamp_is_not_dropped() {
     );
 }
 
-/// A zero-length span at a real instant is positioned, and a replay of one is a
+/// An untimed final whose stamps were normalized off zero is still not a
 /// replay.
 ///
-/// This is the "Ok, Ok" the reader reported: a short word printed twice on two
-/// lines. Requiring a span to have *width* classed every instant-stamped final
-/// as "no timing", so the replay check never ran on them — 1,383 rows in the
-/// local corpus are zero-length at a real instant, and eleven are exact
-/// adjacent repeats.
+/// This is the line that a "duplicate short word" fix crossed and had to be
+/// walked back. `normalize_provider_ms` adds the epoch's `audio_origin_ms` to
+/// every provider stamp, so a vendor that sends no timing at all — `(0, 0)` —
+/// reaches the buffer as `(300000, 300000)` five minutes in, or after any
+/// reconnect. Treating a zero-length span at a non-zero instant as "the vendor
+/// named the moment" therefore silently collapsed two distinct utterances.
+///
+/// A visible stutter is worth strictly less than a line nobody said twice
+/// disappearing.
 #[test]
-fn a_repeated_final_at_the_same_real_instant_is_recognised_as_a_replay() {
-    let buffer = buffer("m-instant-replay");
-    push(&buffer, 3_058_920, 3_058_920, "Ok");
-    push(&buffer, 3_058_920, 3_058_920, "Ok");
+fn an_untimed_final_normalized_off_zero_is_still_not_a_replay() {
+    use std::sync::Arc;
+    let buffer = LiveTranscriptBuffer::new("m-untimed-normalized".to_string());
+    let tap = Arc::new(crate::speaker_engine::turn_audio::TurnAudioTap::new(
+        1_000, 10,
+    ));
+    tap.push(&vec![0i16; 300_000]);
+    buffer.attach_turn_tap(Arc::clone(&tap));
+    let epoch = buffer.begin_vendor_epoch("elevenlabs");
 
-    let rows = buffer.snapshot_segments();
-    assert_eq!(
-        rows.len(),
-        1,
-        "the same word at the same named instant is one final sent twice: {:?}",
-        rows.iter().map(|r| r.text.as_str()).collect::<Vec<_>>()
+    // What an untimed vendor actually sends, through the normalization every
+    // adapter applies.
+    let start = buffer.normalize_provider_ms(&epoch, 0);
+    let end = buffer.normalize_provider_ms(&epoch, 0);
+    assert_ne!(
+        start, 0,
+        "precondition: normalization must move an untimed stamp off zero, or \
+         this test proves nothing"
     );
-}
+    assert_eq!(start, end, "precondition: an untimed final is zero-length");
 
-/// The word repeated at a *different* instant is a person saying it twice, and
-/// must survive. Without this the fix above would silently eat real speech.
-#[test]
-fn the_same_short_word_at_two_real_instants_is_two_utterances() {
-    let buffer = buffer("m-instant-distinct");
-    push(&buffer, 3_058_920, 3_058_920, "Ok");
-    push(&buffer, 3_059_100, 3_059_100, "Ok");
+    let evidence = TurnEvidence {
+        epoch: epoch.clone(),
+        provider_token: None,
+        local_evidence: LocalRangeEvidence::None,
+        continues_previous_word: false,
+    };
+    for _ in 0..2 {
+        buffer.push_final_segment_with_turn_evidence(
+            start,
+            end,
+            "Yeah.".to_string(),
+            None,
+            None,
+            None,
+            Vec::new(),
+            Some(&evidence),
+        );
+    }
 
     assert_eq!(
         buffer.snapshot_segments().len(),
         2,
-        "somebody said it twice; both belong in the transcript"
-    );
-}
-
-/// The boundary between "the vendor named the moment" and "the vendor sent
-/// nothing". Instant zero is the fallback every untimed vendor lands on, so it
-/// stays unpositioned even though it looks like a real instant.
-#[test]
-fn a_repeated_final_at_instant_zero_is_still_not_deduplicated() {
-    let buffer = buffer("m-instant-zero");
-    push(&buffer, 0, 0, "Ok");
-    push(&buffer, 0, 0, "Ok");
-
-    assert_eq!(
-        buffer.snapshot_segments().len(),
-        2,
-        "at (0, 0) the timing is absent, not zero — text alone cannot prove a replay"
+        "somebody said it twice and the vendor gave no timing to prove otherwise"
     );
 }
 
@@ -451,6 +499,50 @@ fn a_rejoined_word_keeps_the_first_halfs_row_and_extends_its_span() {
     assert_eq!(merged.id, first.id, "the rest of a word is not a new row");
     assert_eq!(merged.start_ms, 1_000);
     assert_eq!(merged.end_ms, 3_000, "the row covers both halves");
+}
+
+/// The rejoin must not quietly drop the evidence that came with the second
+/// half.
+///
+/// The normal commit path attaches `lexical_evidence` to the segment it
+/// creates. The rejoin path creates no segment, so without carrying it across
+/// the evidence for half a word is computed and then discarded — silently, and
+/// only for the fragments this rule touches, which is the hardest kind of loss
+/// to notice later.
+#[test]
+fn a_rejoined_word_keeps_the_lexical_evidence_of_both_halves() {
+    let buffer = LiveTranscriptBuffer::new("m-split-evidence".into());
+    let epoch = buffer.begin_vendor_epoch("soniox");
+
+    let first = commit_word_split_with_evidence(
+        &buffer,
+        &epoch,
+        1_000,
+        2_000,
+        "I was inc",
+        false,
+        vec![lexical_unit("inc", 1_800, 2_000)],
+    );
+    commit_word_split_with_evidence(
+        &buffer,
+        &epoch,
+        2_000,
+        3_000,
+        "lined",
+        true,
+        vec![lexical_unit("lined", 2_000, 2_400)],
+    );
+
+    let evidence = buffer.snapshot_lexical_evidence();
+    let carried = evidence
+        .iter()
+        .find(|(id, _)| id.as_str() == first.id.as_str())
+        .map(|(_, units)| units.len())
+        .unwrap_or(0);
+    assert_eq!(
+        carried, 2,
+        "the row that absorbed the word must hold the evidence for both halves"
+    );
 }
 
 /// The counterweight. An ordinary word boundary must still be free to open a

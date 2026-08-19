@@ -242,6 +242,25 @@ checked. All are closed, with numbers, so nobody spends a day re-checking them:
 So the answer genuinely is not anywhere in this repository or in the local data. That is why the
 probe above was added rather than another search.
 
+### A defect found in the rejoin itself, before it ever ran
+
+A review of this session's own changes found one, and it is worth recording because of *where*
+it was: in the fix, not in the code the fix touched.
+
+The normal commit path attaches `lexical_evidence` to the segment it creates. The rejoin path
+creates no segment — it grows the previous one — so the continuation's evidence was computed,
+filtered, bounded, and then dropped on the floor. Silently, and only for the fragments this rule
+touches, which is the hardest kind of loss to notice later.
+
+It is now carried onto the row that absorbed the words, bounded the same way as the normal path.
+`a_rejoined_word_keeps_the_lexical_evidence_of_both_halves` pins it, and fails with 1 unit
+instead of 2 when the carry is removed.
+
+Worth being plain about the timing: every adapter currently answers `false`, so this path has
+never executed in production and the defect was latent. That is exactly why it was worth finding
+now — it would have arrived as a mysterious evidence gap the day somebody switched the adapter on,
+long after this change stopped being the obvious suspect.
+
 ### Still open
 
 The reader still sees "inc lined". What is left is one recorded session: run a meeting on Soniox,
