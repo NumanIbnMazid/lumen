@@ -104,3 +104,42 @@ metric scores it as an improvement because it counts unknowns and not wrong name
 ## Out of scope
 
 Everything. This file is an index. Work belongs in the linked tickets.
+
+
+## Final measured state — 2026-08-19
+
+Re-verified at the end of the session, with numbers rather than recollection.
+
+| # | finding | state | evidence |
+| --- | --- | --- | --- |
+| 1 | sentences break across lines | **part fixed** | mid-word row boundary fixed; the reprinted name is downstream of 3 |
+| 2 | slow-connection lag | **closed** | the vendor holds ≈4.1 s of context; our 4 s ring is capped so as not to exceed it |
+| 3 | words in another speaker's row | **traced, not fixed** | the segmenter hands the floor back ~1.8 s early; seven routes eliminated |
+| 4 | broken words / misheard word | **part fixed** | clipboard fixed; rejoin built and switched off pending one vendor fact |
+| 5 | change speaker for a whole section | **fixed** | 62 tests across four surfaces, re-run at session end |
+| 6 | short word printed twice | **closed** | fix shipped then reverted — it dropped genuinely distinct speech |
+| 7 | faster transcription and speaker detection | **part fixed** | speaker half measured: 13,471 → 467 unknown row-frames |
+| 8 | "Unknown speaker" / wrong Speaker N | **largely fixed** | worst row 116.6 s → 13.7 s; the remainder is the 3-vs-8 trade below |
+
+### The one thing to read before touching this again
+
+**Findings 3 and 8 are two ends of one trade, not two bugs.** On the labelled slice, ElevenLabs
+leaves the interjection at 96.27–98.96 s unattributed *because* naming it from its neighbours
+would put one speaker's words under another's name. That is why ElevenLabs reports
+`mislabelledRows=0` while still carrying `Unknown speaker` rows.
+
+Removing the remaining unknown rows reintroduces the wrong-name defect. The owner has already
+chosen which way to err — keep it visibly unattributed — and the engine executes that choice.
+
+### What is genuinely still open
+
+- **4's second half.** Needs one live Soniox session's `token whitespace shape` log line. Every
+  other route to that fact was checked and closed.
+- **3's residue.** Diarization accuracy during overlapping speech. Not a rule in this repository.
+- **2 and 7's transcription half.** Bounded by the vendor's own provisional-context window.
+
+### Tracker
+
+198 Project items at zero drift, verified field by field. Four tickets that had no Project item at
+all — including LUM-0223 at P0, which owns finding 3 — were found and added. A LUM-0211 id
+collision and a blocker pointing at a closed PR were both corrected.
