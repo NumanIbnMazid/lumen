@@ -852,3 +852,54 @@ So this is **diarization accuracy under overlap**: the segmentation and embeddin
 ledger or the timeline. The rule-shaped alternatives are now eliminated by measurement rather than
 opinion, and branch `spike/overlap-precision-gate` preserves both gated versions (1366 tests
 passing, harness PASS) so they can be re-tested cheaply once model precision changes.
+
+## The model layer was tried too, and it is not the cause either (2026-08-20)
+
+The seventh attempt, and the first below the rule layer: replace the segmenter's **non-overlapping**
+10 s window walk with sliding-window inference at hop = window/2, aligning pyannote's arbitrary
+per-window local speaker indices by exhaustively searching all 6 relabelings of 3 speakers and
+folding overlapping predictions together.
+
+The hypothesis was well-founded — boundary damage, slot pressure and missing aggregation are all
+real properties of the non-overlapping walk, and slot reuse inside a single window had been
+*measured* (two same-slot stretches at −0.075 cosine).
+
+| leg | metric | before | after |
+| --- | --- | --- | --- |
+| AMI (binding) | B3-F1 | 0.905 | 0.905 |
+| AMI | overlap-aware DER | 27.65% | **25.59%** |
+| LibriSpeech | B3-F1 | 0.967 | **0.943** |
+| LibriSpeech | DER | 14.37% | **18.46%** |
+
+Both gates still pass, but the control leg degrades on both metrics and its B3-F1 margin falls
+from 0.037 to 0.013.
+
+**And on a fresh paid Speechmatics capture, nothing a reader sees moved:** unattributed finals 37 →
+37, mislabelled rows ~5 → 5, cross-speaker finals 34 → 34, impure rows 5 → 5. Reverted.
+
+The hop was measured, not guessed — window/4 costs ~4x and *fails* LibriSpeech's B3-F1 gate at
+0.922, so smaller is worse rather than merely dearer.
+
+### The search space, now largely eliminated by measurement
+
+| layer | attempt | result |
+| --- | --- | --- |
+| turn ledger | clock-bounded token fallback | reverted — a speaker-blind chop reproduced it exactly |
+| turn ledger | floor-change boundary | discarded — the signal is `false` by construction in that arm |
+| turn ledger | ambiguous-bridge extension | discarded — zero additional attributions on a paid capture |
+| timeline | overlap crediting, unconditional | reverted — 46% precision |
+| timeline | + contiguity gate | held on a branch — 58%, inside the noise |
+| timeline | + row-coverage share | held on a branch — 55%, inside the noise |
+| model | sliding-window inference | reverted — no reader-visible change |
+
+### What that leaves
+
+Every overlap credit the contiguity gate keeps is **correct** against truth. The finals go wrong
+because a transcript row cannot be divided below the vendor's own final, and the overlap is exactly
+where two people are both speaking inside one final. Neither a rule nor this model's windowing can
+divide it.
+
+So the remaining options are a **segmentation/embedding model with genuinely better overlap
+resolution** than pyannote-3.0 + wespeaker-resnet34, evaluated against the published floors — or
+accepting the residue and rendering it honestly, which is what ships today. An eighth attempt at
+this layer should not be started without new evidence that contradicts the table above.
