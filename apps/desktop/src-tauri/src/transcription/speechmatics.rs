@@ -1038,7 +1038,7 @@ async fn send_audio_loop(
     let mut seq_no = 0u64;
     // Do not apply the normal stale-audio cap before the first uplink frame.
     // WebSocket/auth/StartRecognition setup routinely takes longer than the
-    // user's steady-state ring limit (2 s by default). Trimming here used to
+    // user's steady-state ring limit (4 s by default). Trimming here used to
     // discard the beginning of a meeting, shift the local acoustic clock by
     // that amount, and turn exact speaker handoffs into mixed windows. Once
     // one frame has left the process, the configured cap again protects live
@@ -5344,7 +5344,9 @@ mod tests {
         let uplink = crate::ipc::settings::LiveTranscriptUplinkSettings::from_settings(
             &crate::ipc::settings::Settings::default(),
         );
-        assert!((uplink.max_ring_seconds - 2.0).abs() < f64::EPSILON);
+        // 4.0 since 2026-08-19: the stated default moved to where behaviour
+        // already was, because the transport had been raising 2.0 to 4.0.
+        assert!((uplink.max_ring_seconds - 4.0).abs() < f64::EPSILON);
         assert!((uplink.skip_after_seconds - 1.0).abs() < f64::EPSILON);
         assert_eq!(uplink.skip_keep_ms, 300);
     }
