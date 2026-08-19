@@ -6,6 +6,50 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 
 **Rule:** Update the ticket, GitHub issue, Project fields, and this board together whenever status changes.
 
+## The reader's live-meeting findings are already measured here — 2026-08-19
+
+A correction to a claim made earlier in this work: findings 3 and 8 were described as needing a
+live capture before anything could be said about them. They do not. `pnpm ci:parity` runs two
+suites against **real labelled audio**, and they measure the reader's findings directly. They are
+failing, and have been — recorded as "the 18-failure pre-existing baseline", which undersold what
+they are. They are not noise. They are the acceptance criteria for exactly what the reader
+reported.
+
+What they read today, per vendor, on 120 s of labelled AMI audio:
+
+**Finding 1 — one turn split across several rows.** `prints one speaker header per continuous
+same-speaker turn`:
+- soniox: 19 continuous spans, **10 of them split across rows**, up to **5 rows for one turn**,
+  mean 1.95.
+- speechmatics: 11 spans, 2 split, max 4.
+
+**Finding 3 — one speaker's words in another's row.** `never prints one person's name on another
+person's row`:
+- soniox: 34 named rows, **1 mislabelled**. `A 35.18-38.06s absorbed into a row whose majority is
+  D, labelled "Speaker 1"` — the reader's "Absolutely. Yeah." case, in a test.
+- speechmatics: 14 named rows, **2 mislabelled**.
+
+**Finding 8 — rows reading "Unknown speaker".** `does not leave a row reading "Unknown speaker"`:
+- soniox: 8 runs, median dwell **9.4 s**, worst **28.1 s** on one row.
+- speechmatics: 12 runs, median 3.4 s, worst 22.6 s.
+- elevenlabs: 0 — but the suite records *why*, and it is not a clean pass: unattributed fragments
+  inherit the open row's speaker rather than showing as unknown, which hides the same defect
+  behind a confident wrong name.
+
+**Finding 8, "Speaker 8" for a known speaker.** speechmatics `truth=A labels=Speaker 1|Speaker 2`
+— one true speaker rendered under two different numbered names.
+
+### Why this matters for planning
+
+No live meeting is required to work on 1, 3 or 8. The measurement exists, runs locally in seconds,
+covers all three vendors, and fails today with numbers a fix can be held against. Any future work
+on those findings should move these numbers and be judged on them, rather than on a re-read of a
+transcript.
+
+It also means the "18-failure baseline" phrasing used throughout this session's tickets is
+misleading and should not be repeated: a suite that measures the open defects is not a baseline to
+be preserved, it is the target.
+
 ## Why 157 tickets are open — measured 2026-08-19
 
 `main` last moved on **2026-07-25**. The integration branch is **171 commits ahead** of it, and
