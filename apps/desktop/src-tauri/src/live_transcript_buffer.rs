@@ -1785,22 +1785,24 @@ pub struct TurnEvidence {
     pub local_evidence: LocalRangeEvidence,
     /// This final resumes a word the previous final left unfinished.
     ///
-    /// Only the vendor adapter can answer this. It is the last place the
-    /// untrimmed token text exists, and the whitespace that separates one word
-    /// from the next is gone by the time the fragment is stored — measured on
-    /// the local corpus, zero of 108,991 stored fragments carry any.
+    /// Always `false` today, from every adapter. Soniox briefly answered this
+    /// truthfully (LUM-0227, `SonioxFlushReason` and `WordSeam` in
+    /// `soniox.rs`), gated on *why* the previous segment boundary closed. A
+    /// live session then proved the merge below unsound: it rewrites an
+    /// already-committed row's text in place, which
+    /// `assert_no_committed_row_was_rewritten`
+    /// (`transcription/live_vendor_session.rs`) forbids regardless of how
+    /// correct the rejoin itself is. The fix was to stop Soniox from ever
+    /// creating the split it was repairing — `soniox.rs`'s duration-cap flush
+    /// now defers, bounded, until the seam is a real word boundary — so
+    /// Soniox now always passes `false` here too, and the field is
+    /// unreachable-as-true from that path (see
+    /// `soniox::the_deferral_ceiling_never_lets_soniox_signal_a_word_continuation`).
     ///
-    /// The question each adapter answers is deliberately *not* "which side of a
-    /// word does this vendor put the space on". It is "was there any whitespace
-    /// at all between these two fragments", which is answerable from the
-    /// untrimmed text on either side and is therefore right for every
-    /// convention. An adapter that assembles whole words itself answers `false`
-    /// and nothing changes for it.
-    ///
-    /// Soniox is the first adapter to answer this truthfully rather than always
-    /// `false` — see `SonioxFlushReason` and `WordSeam` in `soniox.rs`, which
-    /// gate it on *why* the previous segment boundary closed, not merely on
-    /// whitespace shape alone (LUM-0227).
+    /// The field and the merge branch below are kept rather than deleted:
+    /// every current caller already passes `false` unconditionally, including
+    /// two inside `speaker_engine/`, which this change does not touch. Delete
+    /// both together only when removing every such call site is in scope.
     ///
     /// See [`Self::push_final_segment_with_turn_evidence`] below for what a
     /// `true` value does: the incoming final is merged onto the previous row
