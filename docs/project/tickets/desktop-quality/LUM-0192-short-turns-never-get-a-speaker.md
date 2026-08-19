@@ -1862,7 +1862,28 @@ measurement above plus the idempotence test, not a moved scorer number.
 - `cargo test --bin lumen -- --test-threads=1` — 1327 passed, 0 failed.
 - `cargo fmt --check`, `cargo clippy --all-targets` (warning count unchanged), privacy — clean.
 
-### The trade this exposes, stated plainly — 2026-08-19
+### The trade was not real — withdrawn 2026-08-19
+
+The section below claimed the engine trades unknown rows for wrong names, on the strength of
+interjection row ownership going from 1-of-2 to 0-of-2. That evidence does not support it, and the
+section is kept only so nobody re-derives the same wrong reading.
+
+`push_replay_final` labels each captured final `provider-{index}` when the capture carries no
+vendor label, and no capture carries one — `speaker_label` is not a field on
+`TranscriptSegmentRow`. A distinct vendor speaker per final makes `provider_compatible` false at
+every boundary, so every final opens its own turn: 264 segments, 264 turn_keys, one 17.7-second
+turn rendered as 48 rows of a word or two.
+
+With one final per row, *"absorbed into a row whose majority is D"* describes a **vendor final
+that mixes two speakers' words** — which this suite explicitly never asserts on, calling it "the
+vendor's mixing, not ours" — not a membership decision Lumen made.
+
+So there is no measured trade, and this ticket's membership half is not currently measurable by
+either capture. That is why these assertions have failed for so long without moving: the input
+they need has never been written down. What would unblock them is a capture that records the
+vendor's speaker label per final, which only helps new captures.
+
+### The reading that produced it, kept as a warning — 2026-08-19
 
 Scoring today's engine surfaces something the end-state counts hide, and it qualifies the fix
 above rather than confirming it.
