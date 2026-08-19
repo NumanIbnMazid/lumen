@@ -1775,3 +1775,40 @@ writer in the source. Answering it needs live capture of the attribution decisio
 queries.
 
 Recorded so the next person spends their day on the fourth hypothesis rather than the first three.
+
+### Finding 1 is a symptom of this ticket, not a separate defect — 2026-08-19
+
+The labelled-audio suite prints the failing span, and it settles how two of the reader's findings
+relate. `prints one speaker header per continuous same-speaker turn`, elevenlabs:
+
+```
+86.0-92.2s A talking without stopping, 5 rows, 3 headers:
+  "Speaker 3"       "And if it's somewhat similar t"
+  "Speaker 3"       "what you have on mobile phone,"
+  "Speaker 3"       "ier to browse and navigate als"
+  "Unknown speaker" "Yeah."
+  "Speaker 3"       "Maybe."
+```
+
+One person talks without stopping for six seconds. Five rows is fine — the grouper folds
+consecutive same-owner rows under one header. **Three headers is not**, and the reason is the
+single `Unknown speaker` row sitting in the middle of the run. It ends the paragraph, and the
+speaker's name is printed again after it.
+
+So the reader's finding 1 — "sentences breaking into two or more lines", the name reappearing
+mid-thought — is here **caused by** finding 8, an unattributed row interrupting a same-speaker
+run. Attributing that row correctly fixes both. Suppressing the header without attributing it
+would only hide one of them, and would print somebody else's name over the interjection whenever
+the row genuinely belongs to another voice, which is the LUM-0192 hazard this ticket exists to
+respect.
+
+Worth noting a second defect visible in the same span: the third row begins `"ier to browse"` —
+the tail of a word whose head is on the previous row. That is LUM-0227, reproduced here in the
+suite rather than only in corpus queries, which means that ticket also has a local measurement to
+be judged against.
+
+### What this changes for anyone picking this up
+
+The order is settled by the data: fix attribution for these interrupting rows, and the header
+duplication resolves with it. Do not start at the display layer — the header count is downstream
+of the attribution, and a display fix would score against a test whose subject is the attribution.
