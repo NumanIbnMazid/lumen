@@ -29,8 +29,8 @@ Every leg proved it was measurable first: `worker_started=true`, `embedder_loade
 
 ## Confirmed pre-existing
 
-Verified by running the same paid leg in a detached worktree at `ab0254b8`, the commit before this
-session's work: **identical `engine_speakers=1` and the same assertion failure.** Nothing in
+Verified by running the same paid leg in a detached worktree at commit `ab0254b8`, immediately
+before this session's work: **identical `engine_speakers=1` and the same assertion failure.** Nothing in
 LUM-0227, LUM-0231, LUM-0232 or LUM-0233 causes it.
 
 ## Why it matters even though the user sees nobody
