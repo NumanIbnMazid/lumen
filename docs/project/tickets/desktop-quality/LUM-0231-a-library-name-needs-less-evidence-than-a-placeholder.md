@@ -1,6 +1,7 @@
 # LUM-0231 — A library name needs less evidence than a placeholder
 
 **Status:** In Progress
+**Landed:** <not merged — committed as 544fed6b (the gate), ef9df060 (the enrolled-library proof) on `feat/phase1-app-hardening`; `main` is not a descendant, so the status guard keeps this In Progress>
 **Track:** desktop-quality
 **Priority:** P1
 **Type:** bug
