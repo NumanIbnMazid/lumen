@@ -2009,9 +2009,9 @@ With membership no longer manufactured by the harness, the failing assertion can
 for what it is. Speechmatics around the labelled interjection (truth: speaker A, 35.18–38.06 s):
 
 ```
-27600-35080  spk=1e8a1b71  '…searching for the teletext button or something. And symbols'
-35080-36240  spk=f296f3b9  "don't. Simplification"
-36240-38240  spk=1e8a1b71  "of symbols. You could think of. When they're"
+27600-35080  spk=<surrounding>  16 segments
+35080-36240  spk=<other>         2 segments   <- the interjection, its own row
+36240-38240  spk=<surrounding>   6 segments
 ```
 
 The engine **does** detect the interjection and **does** give it a row of its own with a different
