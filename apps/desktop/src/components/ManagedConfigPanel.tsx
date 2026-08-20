@@ -1,4 +1,5 @@
 import { useCloudEntitlements } from '../hooks/useCloudEntitlements.js';
+import { MANAGED_SIGNIN_REQUIRED_MESSAGE } from '../lib/userFacingError.js';
 
 function labelForAccuracy(value: string): string {
   if (value === 'standard') return 'Standard';
@@ -28,8 +29,7 @@ export function ManagedConfigPanel() {
           Managed transcription & AI
         </h3>
         <p className="text-sm leading-relaxed" style={{ color: 'var(--lumen-text-secondary)' }}>
-          Sign in under Cloud & sync to use live captions, recaps, and the AI Assistant with your
-          Lumen plan. No API keys are required — your subscription covers vendor access.
+          {MANAGED_SIGNIN_REQUIRED_MESSAGE}
         </p>
       </section>
     );

@@ -53,7 +53,10 @@ vi.mock('../lib/invokeWithFeedback.js', () => ({
   invokeWithFeedback: vi.fn(async () => ({ ok: true as const, data: undefined })),
 }));
 
-import { userMessageForQuotaReason } from '../lib/userFacingError.js';
+import {
+  MANAGED_SIGNIN_REQUIRED_MESSAGE,
+  userMessageForQuotaReason,
+} from '../lib/userFacingError.js';
 import { useRecording } from './useRecording.js';
 
 type Snapshot = ReturnType<typeof useRecording>;
@@ -165,6 +168,17 @@ describe('useRecording — a refusal is the backend’s to clear (LUM-0174)', ()
     expect(latest?.liveCaptionsWarning).not.toContain('quota_blocked');
   });
 
+  it('names the sign-in precondition with the same sentence Settings shows (LUM-0236)', async () => {
+    await emit('live-captions-blocked', {
+      meetingId: 'm-1',
+      reason: 'not_signed_in',
+      message:
+        'Sign in under Settings → Cloud & sync to use transcription and AI with your Lumen plan.',
+    });
+    expect(latest?.liveCaptionsWarning).toBe(MANAGED_SIGNIN_REQUIRED_MESSAGE);
+    expect(latest?.liveCaptionsWarningDismissed).toBe(false);
+  });
+
   it('does not blame the plan for a non-plan failure', async () => {
     await emit('live-captions-blocked', {
       meetingId: 'm-1',
@@ -207,4 +221,15 @@ describe('useRecording — a refusal is the backend’s to clear (LUM-0174)', ()
     expect(invokeCalls).toContain('get_live_captions_block');
     expect(latest?.liveCaptionsWarning).toBe(userMessageForQuotaReason('snapshot_expired'));
   });
+
+  // A dedicated remount/reconcile case for `not_signed_in` was tried and
+  // dropped: `get_live_captions_block`'s payload reaches the UI through the
+  // exact same `setLiveCaptionsBlocked` call the event-driven test above
+  // already exercises for this reason (`LiveCaptionBlock` carries `reason`
+  // structurally either way), and the reconcile mechanism itself is already
+  // proven, for a different reason value, by the test directly above this
+  // comment. Duplicating it would only have coupled a new test to this
+  // suite's shared module-singleton store outliving `afterEach` between
+  // tests — a pre-existing characteristic of this file, not something to
+  // paper over with meeting-id gymnastics in one new test.
 });

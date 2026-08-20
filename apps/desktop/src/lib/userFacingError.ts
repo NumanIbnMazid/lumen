@@ -16,6 +16,21 @@ const C_SIGNIN_CLOUD = 'SIGNIN_CLOUD';
 const C_SIGNIN_CREDENTIALS = 'SIGNIN_CREDENTIALS';
 const C_DEVICE_SETTINGS = 'DEVICE_SETTINGS';
 const C_PLAN = 'PLAN_LIMIT';
+/** Managed cloud is configured but no session is active — distinct from
+ *  `C_SIGNIN_CLOUD`, which is the OAuth/loopback flow itself failing. */
+const C_SIGNIN_REQUIRED = 'SIGNIN_REQUIRED';
+
+/**
+ * The Managed transcription & AI panel's own explanation (Settings →
+ * Transcription, `ManagedConfigPanel.tsx`) for why there is no live caption
+ * backend when Cloud & sync is configured but the reader has not signed in —
+ * the same precondition that panel reports as `Live caption backend: None
+ * (idle)`. Exported as one constant, imported by that panel and by every
+ * other surface that needs to say the same thing (LUM-0236), so the wording
+ * cannot drift between "one tab away" and the Record path.
+ */
+export const MANAGED_SIGNIN_REQUIRED_MESSAGE =
+  'Sign in under Cloud & sync to use live captions, recaps, and the AI Assistant with your Lumen plan. No API keys are required — your subscription covers vendor access.';
 
 function compact(s: string): string {
   return s.replace(/\s+/g, ' ').trim();
@@ -169,6 +184,28 @@ export function describeUnknownError(reason: unknown): UserFacingError {
 
   const raw = redactPaths(compact(stringifyReason(reason)));
   const lower = raw.toLowerCase();
+
+  // LUM-0236: managed cloud is configured but no session is active. Rust's
+  // `require_managed_cloud_session` (and the reused Settings → Transcription
+  // sentence) both read "sign in under … cloud & sync … lumen plan" — matching
+  // that combination, rather than a single generic word like "sign", keeps this
+  // from swallowing an unrelated failure that happens to mention signing in.
+  // The live-captions kick-off itself never reaches this function — it is
+  // refused gracefully and typed as `not_signed_in` for `liveCaptionsWarning`
+  // (`useRecording.ts`) instead of throwing. This is the backstop for any other
+  // cloud-gated command on the record-start path that *does* throw the raw
+  // sentence, so it is classified instead of falling through to `UNEXPECTED`.
+  if (lower.includes('sign in under') && lower.includes('cloud & sync')) {
+    return {
+      title: 'Sign in required',
+      userMessage: MANAGED_SIGNIN_REQUIRED_MESSAGE,
+      code: C_SIGNIN_REQUIRED,
+      copyReportText: buildCopyBlock(
+        C_SIGNIN_REQUIRED,
+        'Action needs a signed-in Lumen account — managed cloud is configured but no session is active.'
+      ),
+    };
+  }
 
   if (lower.includes('speechmatics_unconfigured') || lower.includes('lumen_speechmatics_api_key')) {
     return {

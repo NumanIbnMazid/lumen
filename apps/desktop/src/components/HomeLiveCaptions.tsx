@@ -1,5 +1,7 @@
 import { useCallback, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { useRecording } from '../hooks/useRecording.js';
+import { MANAGED_SIGNIN_REQUIRED_MESSAGE } from '../lib/userFacingError.js';
 import { LiveTranscript } from './LiveTranscript.js';
 
 /**
@@ -205,12 +207,29 @@ export function HomeLiveCaptions() {
           style={{ borderColor: 'var(--lumen-glass-border)' }}
         >
           {blockedReason ? (
-            <p
-              className="m-auto max-w-md px-4 py-6 text-center text-sm leading-relaxed"
-              style={{ color: 'var(--lumen-status-warn-text)' }}
-            >
-              {blockedReason}
-            </p>
+            <div className="m-auto flex max-w-md flex-col items-center gap-3 px-4 py-6 text-center">
+              <p
+                className="text-sm leading-relaxed"
+                style={{ color: 'var(--lumen-status-warn-text)' }}
+              >
+                {blockedReason}
+              </p>
+              {/* LUM-0236: the one precondition this refusal can currently name —
+                  managed cloud configured, no session active — gets a route to
+                  the tab that already explains it, not just the sentence. */}
+              {blockedReason === MANAGED_SIGNIN_REQUIRED_MESSAGE && (
+                <Link
+                  to={{ pathname: '/settings', search: '?tab=cloudSync' }}
+                  className="lumen-interactive-hover rounded-lg px-3 py-1.5 text-sm font-medium"
+                  style={{
+                    color: 'var(--lumen-text-primary)',
+                    border: '1px solid var(--lumen-glass-border)',
+                  }}
+                >
+                  Go to Cloud & sync
+                </Link>
+              )}
+            </div>
           ) : (
             <LiveTranscript
               meetingId={meetingId}
