@@ -234,8 +234,8 @@ dismiss control, over an unobscured page. That is the same code path that appear
 undismissable in earlier observations, which is now explained — those were the installed
 `/Applications/Lumen.app`, a build predating the current source.
 
-**Withdrawn for good:** the panel-rendering, non-dismissal and persistence claims. Commit
-`4a117587`'s fallbacks remain justified on their own reasoning (the handler is installed at boot
+**Withdrawn for good:** the panel-rendering, non-dismissal and persistence claims. The
+fallbacks at commit `4a117587` remain justified on their own reasoning (the handler is installed at boot
 and can fire before stylesheets load) but were never evidenced by this ticket, and nothing here
 should be read as a rendering regression.
 
