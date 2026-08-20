@@ -2346,3 +2346,36 @@ that looked exactly like it. Patch preserved as
 the field-standard metric by 16% relative with attribution quality flat, and is blocked by
 a local purity heuristic that is sensitive to turn length. Weakening a gate is not an
 agent's call.
+
+### 2026-08-20 — shipped, and verified on live paid vendor sessions
+
+Shipped in `15c2432a`: a run survives brief overlap that still contains its own speaker,
+bounded at `MIN_TURN_SAMPLES / 11`. Harness: AMI DER **27.65% → 26.46%**, B3-F1 0.902
+(time-weighted 0.973 → 0.970), LibriSpeech **unchanged** at 17.94% / 0.944 / 18 clusters.
+1359 Rust tests pass, clippy and fmt clean.
+
+**Live verification** — `speechmatics_meeting_attribution_of_turn_openings`, real paid
+Speechmatics sessions on the registered AMI ES2004a 720–840 s fixture (PCM SHA-256 attested
+against the registry before sending). Two runs per commit, same worktree, one commit apart:
+
+| commit | rows | unattributed rows | durable speakers |
+| --- | ---: | ---: | ---: |
+| `3bd62731` (before) | 267 | 37 | **3 / 4** |
+| `3bd62731` (before) | 265 | 36 | **3 / 4** |
+| `15c2432a` (after) | 267 | 35 | **4 / 4** |
+| `15c2432a` (after) | 266 | 34 | **4 / 4** |
+
+**A speaker who was never durably identified now is, on both runs.** That is the owner's
+"some speakers are not identifying correctly and showing as unknown", moved on the lane
+that renders what they actually see. Unattributed rows fall by 2–3; `distinct_clusters`
+is 4 in every run, before and after, and `dropped_audio_ms=0` throughout.
+
+Honest limits: n=2 per commit on one 120 s slice with one vendor, and Speechmatics varies
+run to run (rows 265–267). The unattributed delta is inside that variation; the
+**3/4 → 4/4 change is not**, and it reproduced on both pairs.
+
+A note on a false signal: the first before-run exited non-zero, which looked like the fix
+turning a red test green. It was not — the panic is `unsafe meeting evidence storage
+boundary`, the capture writer refusing to stage from a git worktree. Environmental, not
+diarization. The numbers print before it and are unaffected. Re-run in a matched
+environment for the comparison above.
