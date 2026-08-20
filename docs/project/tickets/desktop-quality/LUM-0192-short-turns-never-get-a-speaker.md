@@ -2293,3 +2293,56 @@ Instrumentation is parked as an unapplied patch (`measure-miss-decomposition.pat
 additions `#[cfg(test)]`-only) rather than committed, because another unit had in-flight
 work in the same files. Harness numbers before and after are identical: AMI 27.65% / 0.905
 / 6 clusters, LibriSpeech 17.94% / 0.944 / 18 clusters, both PASS.
+
+### 2026-08-20 — a real 4.4-point DER gain that the B3-F1 gate blocks
+
+`turns_from_masks` ends a run on any overlapped frame. So when B says "yeah" over A
+mid-sentence, **A's turn ends even though A never stopped talking.** That costs twice: the
+overlapped frames become nobody's turn, and A's sentence is embedded as two short
+fragments instead of one, which is how one person becomes two clusters.
+
+Fix built and measured: a run survives overlap **that still contains its own speaker**,
+bounded so a long two-voice stretch (a handover, not an interjection) still closes it. This
+does **not** emit two speakers at once — the interjector still gets no turn from those
+frames, and the pipeline still names at most one speaker per instant.
+
+Measured on `bash scripts/speaker-harness.sh`. LibriSpeech is **unchanged at
+17.94% / 0.944 / 18 clusters at every setting** (it has no overlap), so this is an AMI-only
+trade:
+
+| tolerated overlap | AMI DER | B3-F1 | miss% | conf% | turns | gates |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| baseline | 27.65% | 0.905 | 25.49 | 1.56 | 35 | pass |
+| 0.1 s (`/12`) | 26.63% | 0.902 | — | — | — | **pass** |
+| 0.15 s (`/8`) | 25.86% | 0.899 | — | — | — | fail |
+| 0.2 s (`/6`) | 25.08% | 0.897 | — | — | — | fail |
+| **0.4 s (`/3`)** | **23.25%** | 0.888 | **21.05** | **1.57** | 32 | fail |
+| unbounded | 20.49% | 0.849 | 18.11 | 3.21 | 23 | fail |
+
+**The decisive row is 0.4 s: DER improves 4.4 points — 16% relative — while confusion is
+1.57% against a baseline of 1.56%.** Attribution does not get worse. The entire gain is
+recovered missed speech. Only B3-F1 falls, and it falls because turns got longer: B3-F1
+weights by segment, so a turn that spans an interjection is scored impure even when every
+word in it is credited to the right person. B3-F1 at 32 turns is not comparable to B3-F1
+at 35.
+
+Unbounded is genuinely bad and is correctly rejected — confusion doubles to 3.21%, which is
+real misattribution from extending through handovers. The bound is what separates the two.
+
+**Not shipped, and the `/12` row is why not.** It is the only setting that passes, and it
+clears the 0.90 floor by 0.002 for 1 point of DER on a single 120 s fixture. That is a
+number tuned to a gate, not a fix; this ticket's own history has three reverted commits
+that looked exactly like it. Patch preserved as
+`candidate-run-survives-brief-overlap.patch`.
+
+**Two variants measured and rejected:**
+- Embedding only the longest solo stretch of an extended run: DER 21.95%, B3-F1 0.811.
+  Shorter-but-clean loses to longer-but-mixed — consistent with the embedder's known
+  duration sensitivity.
+- Letting `embedding_window` borrow frames where this speaker talks through another:
+  **byte-identical to baseline on both legs.** No effect, so it does not ship.
+
+**This needs an owner decision** (see `STATE-diarization-accuracy.md`): the change improves
+the field-standard metric by 16% relative with attribution quality flat, and is blocked by
+a local purity heuristic that is sensitive to turn length. Weakening a gate is not an
+agent's call.
