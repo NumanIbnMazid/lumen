@@ -36,7 +36,7 @@ use super::live_common::{
 use super::TranscriptSegmentEvent;
 use crate::{
     audio::AudioRingBuffer,
-    db::{DbHandle, SpeakerRow},
+    db::{DbHandle, SpeakerRow, VoiceProfileLinkDecision},
     ipc::settings::LiveTranscriptUplinkSettings,
     live_transcript_buffer::{LiveTranscriptBuffer, TurnEvidence, VendorEpoch},
     speaker_engine::{gates, RecognitionSource},
@@ -1930,6 +1930,7 @@ fn persist_speakers_result_db(v: &Value, meeting_id: &str, db: &Arc<DbHandle>) -
         // benefits without waiting for another user action. Anonymous speakers fall
         // through with their identifiers safely stashed for `speaker_rename` to
         // consume later.
+        let speaker_had_no_prior_link = speaker.voice_profile_id.is_none();
         let profile_id = if let Some(existing) = speaker.voice_profile_id.clone() {
             existing
         } else if let Some(name) = speaker.name.clone() {
@@ -1944,9 +1945,29 @@ fn persist_speakers_result_db(v: &Value, meeting_id: &str, db: &Arc<DbHandle>) -
             .meeting_voice_profile_claimed_by_other_speaker(meeting_id, &profile_id, &speaker.id)
             .unwrap_or(false)
         {
-            log::warn!(
-                "[speechmatics] skipped identity link: another meeting cluster already holds the candidate profile"
-            );
+            // Only a link this call is about to CREATE (the row had no
+            // voice_profile_id before this iteration) can safely become a
+            // consolidation or have its name cleared — see
+            // `DbHandle::resolve_voice_profile_collision`. A row that
+            // already carried a link reached the guard through state this
+            // function never wrote, so it is left exactly as the guard has
+            // always left it: refused, untouched.
+            let consolidated = speaker_had_no_prior_link
+                && matches!(
+                    db.resolve_voice_profile_collision(meeting_id, &speaker.id, &profile_id),
+                    Ok(VoiceProfileLinkDecision::Consolidated { .. })
+                );
+            if consolidated {
+                log::info!(
+                    "[speechmatics] consolidated speaker into the existing claimant of the \
+                     candidate profile — stored prints confidently agree it is the same voice"
+                );
+                changed = true;
+            } else {
+                log::warn!(
+                    "[speechmatics] skipped identity link: another meeting cluster already holds the candidate profile"
+                );
+            }
             continue;
         }
         let _ = db.link_speaker_to_voice_profile(&speaker.id, &profile_id);
@@ -3959,6 +3980,169 @@ mod tests {
             s2_row.voice_profile_id.is_none(),
             "guard must block linking S2 to Alice even when S1's match_source is 'manual'"
         );
+    }
+
+    #[test]
+    fn persist_speakers_result_db_consolidates_returning_speaker_with_confident_print_evidence() {
+        // Same physical voice, two diarization clusters: S1 already holds
+        // the "Alice" profile with a real enrollment. S2 is a later cluster
+        // for the same returning speaker — named "Alice" but never durably
+        // linked, the exact "named on screen, never linked" row shape this
+        // ticket describes. Its incoming SpeakersResult prints confidently
+        // match S1's enrollment, so the guard must consolidate S2 into S1
+        // rather than flatly refuse.
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        db.insert_meeting("m-consolidate").unwrap();
+        let s1 = db.insert_speaker_streaming("m-consolidate", "S1").unwrap();
+        let s2 = db.insert_speaker_streaming("m-consolidate", "S2").unwrap();
+        let vp = db.upsert_voice_profile_by_name("Alice").unwrap();
+        for print in ["alice-1", "alice-2", "alice-3"] {
+            db.insert_voice_profile_identifier(&vp, "speechmatics", print)
+                .unwrap();
+        }
+        db.link_speaker_to_voice_profile(&s1.id, &vp).unwrap();
+
+        // S2 is auto-named (not a manual rename) but never durably linked.
+        let mut s2_snapshot = s2.clone();
+        s2_snapshot.name = Some("Alice".to_string());
+        s2_snapshot.match_source = "unknown".to_string();
+        db.upsert_speaker_row_for_enrollment(&s2_snapshot, &[])
+            .unwrap();
+
+        let seg = db
+            .insert_transcript_segment("m-consolidate", 2_000, 2_500, "it's me again", None, None)
+            .unwrap();
+        db.assign_speaker_for_range_restricted(
+            "m-consolidate",
+            seg.start_ms,
+            seg.end_ms,
+            Some(&s2.id),
+            "test_setup",
+            crate::db::RangeOwnerRestriction::AnyOwner,
+        )
+        .unwrap();
+
+        let payload = serde_json::json!({
+            "speakers": [{
+                "label": "S2",
+                "speaker_identifiers": ["alice-1", "alice-2", "alice-3"]
+            }]
+        });
+        let changed = persist_speakers_result_db(&payload, "m-consolidate", &db);
+        assert!(
+            changed,
+            "consolidation must report a change so the UI refreshes"
+        );
+
+        assert!(
+            db.get_speaker(&s2.id).unwrap().is_none(),
+            "the duplicate cluster must be folded away, not left refused"
+        );
+        let segs = db.get_transcript_segments("m-consolidate").unwrap();
+        let seg_after = segs
+            .iter()
+            .find(|row| row.id == seg.id)
+            .expect("segment still present");
+        assert_eq!(
+            seg_after.speaker_id.as_deref(),
+            Some(s1.id.as_str()),
+            "consolidation must reassign the duplicate's rows onto the surviving identity \
+             so the transcript paragraph merges under one speaker"
+        );
+    }
+
+    #[test]
+    fn persist_speakers_result_db_refuses_and_clears_borrowed_name_when_prints_disagree() {
+        // Same shape as the confident-match case, but S2's incoming
+        // SpeakersResult prints share nothing with the profile S1 already
+        // holds — the evidence cannot confidently say these are the same
+        // voice. The link must stay refused, AND the name S2 was about to
+        // borrow must not stay on screen: that is precisely the "two
+        // distinct voices share a display name" outcome GUARD 1 exists to
+        // prevent.
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        db.insert_meeting("m-refuse-clear").unwrap();
+        let s1 = db.insert_speaker_streaming("m-refuse-clear", "S1").unwrap();
+        let s2 = db.insert_speaker_streaming("m-refuse-clear", "S2").unwrap();
+        let vp = db.upsert_voice_profile_by_name("Alice").unwrap();
+        for print in ["alice-1", "alice-2", "alice-3"] {
+            db.insert_voice_profile_identifier(&vp, "speechmatics", print)
+                .unwrap();
+        }
+        db.link_speaker_to_voice_profile(&s1.id, &vp).unwrap();
+
+        let mut s2_snapshot = s2.clone();
+        s2_snapshot.name = Some("Alice".to_string());
+        s2_snapshot.match_source = "unknown".to_string();
+        db.upsert_speaker_row_for_enrollment(&s2_snapshot, &[])
+            .unwrap();
+
+        let payload = serde_json::json!({
+            "speakers": [{
+                "label": "S2",
+                "speaker_identifiers": ["unrelated-1", "unrelated-2"]
+            }]
+        });
+        persist_speakers_result_db(&payload, "m-refuse-clear", &db);
+
+        let s2_row = db.get_speaker(&s2.id).unwrap().expect("S2 row survives");
+        assert!(
+            s2_row.voice_profile_id.is_none(),
+            "cross-cluster guard must still refuse the link"
+        );
+        assert!(
+            s2_row.name.is_none(),
+            "a refused link must not leave the claimed profile's name on screen"
+        );
+        assert_eq!(
+            s2_row.match_source, "unknown",
+            "match_source resets alongside the cleared name"
+        );
+    }
+
+    #[test]
+    fn persist_speakers_result_db_leaves_a_manually_named_candidate_untouched() {
+        // S2's name is the user's own assertion (`update_speaker_name`,
+        // match_source = "manual") — even with SpeakersResult prints that
+        // would otherwise confidently match S1's profile, a manual identity
+        // is never folded away or silently un-named. The user's own merge
+        // action is the supported path for "these are actually the same
+        // person".
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        db.insert_meeting("m-manual-untouched").unwrap();
+        let s1 = db
+            .insert_speaker_streaming("m-manual-untouched", "S1")
+            .unwrap();
+        let s2 = db
+            .insert_speaker_streaming("m-manual-untouched", "S2")
+            .unwrap();
+        let vp = db.upsert_voice_profile_by_name("Alice").unwrap();
+        for print in ["alice-1", "alice-2", "alice-3"] {
+            db.insert_voice_profile_identifier(&vp, "speechmatics", print)
+                .unwrap();
+        }
+        db.link_speaker_to_voice_profile(&s1.id, &vp).unwrap();
+        db.update_speaker_name(&s2.id, "Alice").unwrap();
+
+        let payload = serde_json::json!({
+            "speakers": [{
+                "label": "S2",
+                "speaker_identifiers": ["alice-1", "alice-2", "alice-3"]
+            }]
+        });
+        persist_speakers_result_db(&payload, "m-manual-untouched", &db);
+
+        let s2_row = db.get_speaker(&s2.id).unwrap().expect("S2 row survives");
+        assert!(
+            s2_row.voice_profile_id.is_none(),
+            "guard must still refuse the automatic link"
+        );
+        assert_eq!(
+            s2_row.name.as_deref(),
+            Some("Alice"),
+            "a name the user typed is never auto-cleared, even when unlinked"
+        );
+        assert_eq!(s2_row.match_source, "manual");
     }
 
     #[test]
