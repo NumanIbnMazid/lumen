@@ -7,7 +7,7 @@
 **Type:** bug
 **Owner:** Unassigned
 **Created:** 2026-08-13
-**Updated:** 2026-08-13
+**Updated:** 2026-08-20
 **Related:** LUM-0191 (live captions must not reflow), LUM-0192 (short turns never get a
 speaker), LUM-0202 (attribution arriving late moves words to another line), LUM-0205 (live
 words appear under unknown speaker then move), LUM-0206 (a new speaker's opening words stay
@@ -958,3 +958,57 @@ than Speechmatics' 42. It does not zero the metric even where it is a vendor's o
 **Do not open a ninth attempt at this layer without evidence contradicting the table above.** Until
 a model or a vendor changes, the honest behaviour is what ships: attribute what the evidence
 supports and leave the rest visibly unattributed, which is the owner's own recorded preference.
+
+## 2026-08-20 — the sweep only ever looked upward from the shipped threshold
+
+`SWEEP` in `der_eval.rs` was `0.40 … 0.90`. The shipped threshold was the **floor of its
+own sweep**, so no value below it had ever been measured. The standing note that "0.40 is
+the only value in the sweep clearing both published floors" was true and one-sided.
+
+Measured in a detached worktree at HEAD `2c4ff2fd` with the sweep extended downward — a
+diagnostic edit, never committed. Both legs reproduce the shipped numbers exactly at 0.40,
+which is what validates the run.
+
+**AMI ES2004a 720–840 s (4 real speakers):**
+
+```
+thresh  clusters   B3-F1     DER%    conf%
+  0.28         4   0.900    26.70     0.61
+  0.30         5   0.925    26.72     0.63
+  0.34         5   0.925    26.72     0.63
+  0.38         5   0.925    26.72     0.63
+  0.40         6   0.905    27.65     1.56   <- shipped
+  0.45         7   0.876    28.79     2.70
+```
+
+A five-value plateau from 0.30 to 0.38 **strictly dominates the shipped 0.40** — B3-F1
+0.905→0.925, DER 27.65→26.72, confusion 1.56→0.63, clusters 6→5. A plateau, not a spike,
+so it is a stable region rather than one lucky value. Note 0.28 reaches the exact roster
+of 4 yet scores *worse* (0.900): matching the speaker count is not the objective.
+
+**LibriSpeech 20-speaker, same build:** 0.36–0.38 give B3-F1 0.923 and DER 21.69%, and
+0.30 gives 0.866 / 35.54%. Every value below 0.40 **fails both floors** (≥0.93, ≤0.20).
+
+### The reason they disagree, which was never written down
+
+LibriSpeech is 20 readers spliced together and its optimum is 0.50, where the cluster
+count reaches exactly 20. AMI is 4 people in a real meeting and its optimum is 0.30, at 5
+clusters. **A single global cosine threshold is standing in for "how many distinct voices
+should I expect", and it cannot.** 0.40 is not best for either fixture — it is the
+compromise that clears both floors, and the product's real workload is the AMI shape.
+
+### What this licenses, and what it does not
+
+It does **not** license lowering the threshold. That buys AMI and breaks the LibriSpeech
+gate. `gates.rs` stays untouched.
+
+It sets a concrete, now demonstrably reachable target for the constrained-clustering work
+(the pyannote must-link / cannot-link evidence that `9b9fda55` carried into the code and
+left unconsumed): **AMI at 4–5 clusters with B3-F1 ≥0.925, LibriSpeech unchanged at 18
+clusters / 0.944 / 17.94%.** Constraints can merge AMI's spurious clusters without
+loosening the global threshold LibriSpeech depends on — which is the whole reason to
+prefer evidence over retuning.
+
+**Caveat:** AMI here is one 120 s window, 35 turns. Sub-one-point DER differences rest on
+a few seconds of audio. The cluster counts and the *direction* of the two legs'
+disagreement are the robust findings; the exact decimals are not.
