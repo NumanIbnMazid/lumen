@@ -244,3 +244,37 @@ should be read as a rendering regression.
 Whether sign-in is the actual cause. The window shows **Sign in**, and managed vendor routing needs
 an authenticated account — but that is inference, and the whole point of this ticket is that the
 product should say so rather than leave anyone inferring. Confirm by signing in and retrying.
+
+## The cause is confirmed, and the app already writes the right message one tab away
+
+Settings → Transcription, on the same signed-out session that fails to record, says:
+
+> **Managed transcription & AI** — Sign in under Cloud & sync to use live captions, recaps, and the
+> AI Assistant with your Lumen plan. No API keys are required — your subscription covers vendor
+> access.
+
+and reports **`Live caption backend: None (idle)`**.
+
+So the product **knows** why recording cannot start, states it clearly, and offers the remedy — in
+a different tab. Pressing Record produces `Code: UNEXPECTED` instead, with the backend log silent.
+
+That reduces this ticket to something small and concrete: the precondition is already modelled and
+already has copy. **Record should surface the same sentence and route to Cloud & sync**, rather
+than reporting an unclassified failure.
+
+Two further facts from the same screen:
+
+- **There is no local on-device vendor option exposed here.** `zipformer-en-v1` and
+  `moonshine/en-medium_streaming` are present under `~/.lumen/models/`, but Settings offers no way
+  to route live captions to them — so a signed-out desktop session cannot transcribe at all, and
+  the native interactive recording matrix genuinely requires sign-in. That is a product fact, not
+  an inference, and it is worth knowing before planning any offline test lane.
+- `Live caption backend: None (idle)` is a precise, already-computed state. It is exactly what the
+  failure message should carry.
+
+## Revised acceptance
+
+- Pressing Record while the live caption backend is `None (idle)` shows the Cloud & sync sentence
+  and a route to that tab — not `UNEXPECTED`.
+- The backend logs the refusal with its typed reason.
+- `UNEXPECTED` is reserved for genuinely unclassified failures.
