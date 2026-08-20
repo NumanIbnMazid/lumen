@@ -146,6 +146,63 @@ pub fn get_acoustic_diagnostics(
     handle.acoustic_diagnostics()
 }
 
+/// The pre-capture critical section of [`start_recording`]: create the
+/// meeting row and start audio capture. Extracted so it is directly
+/// unit-testable without a full Tauri app/runtime (`start_recording` takes
+/// the concrete, non-generic `tauri::AppHandle`, which `tauri::test::mock_app`
+/// cannot supply) — see `start_recording_logging_tests` below.
+///
+/// LUM-0236: this used to be the silent stretch. Every early exit here
+/// returned `Err` straight to the frontend with no preceding `log::` call
+/// anywhere in this function or in `RecordingHandle::start`, so a failure
+/// left `lumen.log` with no trace that Start recording had even been
+/// pressed — "Code: UNEXPECTED" on screen, nothing in the log. The entry
+/// line below means an attempt is never invisible again; the `log::error!`
+/// calls on each branch say which specific step failed and why.
+fn begin_recording(handle: &Arc<RecordingHandle>, db: &Arc<DbHandle>) -> Result<String, String> {
+    let settings = crate::ipc::settings::load_settings_from_disk();
+    let meeting_id = Uuid::new_v4().to_string();
+    log::info!("[recording] start_recording requested (meeting {meeting_id})");
+    if let Err(e) = crate::ipc::validation::validate_meeting_id(&meeting_id) {
+        log::error!("[recording] start_recording refused: {e}");
+        return Err(e);
+    }
+    if let Err(e) = db.insert_meeting(&meeting_id) {
+        log::error!(
+            "[recording] start_recording failed: could not create meeting {meeting_id}: {e}"
+        );
+        return Err(e.to_string());
+    }
+    // Record the language the user selected for this meeting (a code or "auto"), so the session
+    // shows the language it was actually recorded in rather than whatever the setting is later
+    // (LUM-0054). `detected_language` stays null until post-meeting auto-detection resolves it.
+    if let Err(e) =
+        db.set_meeting_languages(&meeting_id, Some(&settings.transcription_language), None)
+    {
+        log::warn!("[lumen] persist declared language for {meeting_id} failed: {e}");
+    }
+    if let Err(e) = db.insert_recording(&meeting_id, &meeting_id) {
+        log::error!(
+            "[recording] start_recording failed: could not create recording row for {meeting_id}: {e}"
+        );
+        return Err(e.to_string());
+    }
+    if let Err(e) = handle.start(
+        meeting_id.clone(),
+        crate::ipc::settings::resolved_recordings_directory(),
+        settings.mic_device,
+        settings.capture_system_audio,
+        settings.capture_system_audio && settings.meeting_mute_privacy_enabled,
+    ) {
+        log::error!(
+            "[recording] start_recording failed: audio capture could not start for meeting {meeting_id}: {e}"
+        );
+        let _ = db.permanently_delete_meeting(&meeting_id);
+        return Err(e.to_string());
+    }
+    Ok(meeting_id)
+}
+
 #[tauri::command]
 pub async fn start_recording(
     app: tauri::AppHandle,
@@ -173,30 +230,7 @@ pub async fn start_recording(
             Ok(Ok(_)) => {}
         }
     }
-    let settings = crate::ipc::settings::load_settings_from_disk();
-    let meeting_id = Uuid::new_v4().to_string();
-    crate::ipc::validation::validate_meeting_id(&meeting_id)?;
-    db.insert_meeting(&meeting_id).map_err(|e| e.to_string())?;
-    // Record the language the user selected for this meeting (a code or "auto"), so the session
-    // shows the language it was actually recorded in rather than whatever the setting is later
-    // (LUM-0054). `detected_language` stays null until post-meeting auto-detection resolves it.
-    if let Err(e) =
-        db.set_meeting_languages(&meeting_id, Some(&settings.transcription_language), None)
-    {
-        log::warn!("[lumen] persist declared language for {meeting_id} failed: {e}");
-    }
-    db.insert_recording(&meeting_id, &meeting_id)
-        .map_err(|e| e.to_string())?;
-    if let Err(e) = handle.start(
-        meeting_id.clone(),
-        crate::ipc::settings::resolved_recordings_directory(),
-        settings.mic_device,
-        settings.capture_system_audio,
-        settings.capture_system_audio && settings.meeting_mute_privacy_enabled,
-    ) {
-        let _ = db.permanently_delete_meeting(&meeting_id);
-        return Err(e.to_string());
-    }
+    let meeting_id = begin_recording(&handle, &db)?;
 
     // Seed the enrolled voice library into the live acoustic engine (LUM-0072)
     // so vendor-agnostic recognition can name known voices from turn one. This
@@ -784,5 +818,180 @@ mod pulse_layout_tests {
         assert_eq!(pulse_outer_dimension(380.0, 380.0, 380.0, 0.0), 380.0);
         assert_eq!(pulse_outer_dimension(380.0, 400.0, 380.0, 0.0), 380.0);
         assert_eq!(pulse_outer_dimension(320.0, 320.0, 320.0, 28.0), 348.0);
+    }
+}
+
+#[cfg(test)]
+mod start_recording_logging_tests {
+    //! LUM-0236: `start_recording`'s critical section used to return `Err`
+    //! through several early exits with no `log::` call anywhere on the way —
+    //! the reader saw "Code: UNEXPECTED" and `lumen.log` stayed silent, with
+    //! no trace an attempt had even been made. This reproduces that failure
+    //! shape headlessly (no mic hardware, no GUI): the debug-only file-as-mic
+    //! swap (`RecordingHandle::start`, `audio/mod.rs:199-216`) engages
+    //! whenever `isolated_debug_replay_active()` is true and
+    //! `LUMEN_TEST_AUDIO_FILE` is non-empty — regardless of whether the
+    //! reader is signed in, because that gate is a pure env-var check
+    //! re-read on every call, independent of the in-memory Supabase session
+    //! `sign_out()` clears (`sync::supabase_auth::sign_out`,
+    //! `isolated_debug_replay_active`). A `LUMEN_TEST_AUDIO_FILE` that can't
+    //! be opened — the state left behind by a missing/moved fixture, or a
+    //! path baked in from the wrong shell `$PWD` — fails
+    //! `RecordingHandle::start` synchronously with text that (unlike a
+    //! permission or DB error) matches none of the frontend's specific
+    //! classifiers, so it reproduces the exact "UNEXPECTED" shape end to end.
+    //!
+    //! Before the fix in this change, this test's error assertions passed
+    //! but the log assertions failed: `begin_recording` returned the right
+    //! `Err`, and nothing at all was captured in the log.
+    //!
+    //! Targets `begin_recording` directly rather than the `#[tauri::command]`
+    //! `start_recording`: that command's signature takes the concrete,
+    //! non-generic `tauri::AppHandle` (the Wry runtime), which
+    //! `tauri::test::mock_app()`'s `AppHandle<MockRuntime>` cannot satisfy —
+    //! confirmed by trying it, not assumed. `begin_recording` is the whole
+    //! critical section this fix touches, with no Tauri types in its
+    //! signature, so it is both the precise unit under test and something
+    //! this harness can actually call.
+
+    use super::*;
+    use std::sync::{Mutex, Once};
+
+    // ---- minimal capturing logger (nothing in this crate installs one for tests) ----
+
+    struct CapturingLogger;
+    static CAPTURED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static LOGGER_INIT: Once = Once::new();
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    impl log::Log for CapturingLogger {
+        fn enabled(&self, metadata: &log::Metadata) -> bool {
+            metadata.level() <= log::Level::Info
+        }
+        fn log(&self, record: &log::Record) {
+            if self.enabled(record.metadata()) {
+                CAPTURED
+                    .lock()
+                    .unwrap()
+                    .push(format!("{}: {}", record.level(), record.args()));
+            }
+        }
+        fn flush(&self) {}
+    }
+
+    fn install_capturing_logger() {
+        LOGGER_INIT.call_once(|| {
+            log::set_boxed_logger(Box::new(CapturingLogger)).expect("install test logger");
+            log::set_max_level(log::LevelFilter::Info);
+        });
+    }
+
+    struct EnvVarGuard(Vec<(&'static str, Option<String>)>);
+    impl EnvVarGuard {
+        fn set(pairs: &[(&'static str, &str)]) -> Self {
+            let saved = pairs
+                .iter()
+                .map(|(k, v)| {
+                    let prev = std::env::var(k).ok();
+                    std::env::set_var(k, v);
+                    (*k, prev)
+                })
+                .collect();
+            EnvVarGuard(saved)
+        }
+    }
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            for (k, prev) in &self.0 {
+                match prev {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_bad_replay_audio_file_fails_start_recording_and_now_logs_it() {
+        install_capturing_logger();
+        let _serial = TEST_LOCK.lock().unwrap();
+        CAPTURED.lock().unwrap().clear();
+
+        let data_root = std::env::temp_dir().join(format!(
+            "lumen-lum0236-{}-{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&data_root).expect("scratch data root");
+        let bogus_audio = data_root.join("missing-fixture-lum-0236.wav");
+
+        let _env = EnvVarGuard::set(&[
+            ("LUMEN_TEST_REPLAY", "1"),
+            ("LUMEN_TEST_DATA_DIR", data_root.to_str().unwrap()),
+            ("LUMEN_TEST_API_TOKEN", "lum-0236-test-token"),
+            ("LUMEN_TEST_API_USER_ID", "lum-0236-test-user"),
+            ("LUMEN_TEST_AUDIO_FILE", bogus_audio.to_str().unwrap()),
+        ]);
+
+        // The precondition this test actually exercises: replay is genuinely
+        // active by the same check `RecordingHandle::start` uses, independent
+        // of whether a Supabase session is signed in — see the module doc.
+        assert!(
+            crate::sync::supabase_auth::isolated_debug_replay_active(),
+            "test env should satisfy isolated_debug_replay_active()"
+        );
+        assert!(
+            !crate::sync::supabase_auth::cloud_session_active(),
+            "this test never seeds a debug session — it asserts the swap engages \
+             regardless of whether one exists"
+        );
+
+        let handle = Arc::new(RecordingHandle::new());
+        let db = Arc::new(DbHandle::open_in_memory().expect("in-memory db"));
+
+        let result = begin_recording(&handle, &db);
+
+        let err = result.expect_err(
+            "a LUMEN_TEST_AUDIO_FILE that cannot be opened must fail start_recording, \
+             not silently fall back to a real microphone",
+        );
+        assert!(
+            err.contains("missing-fixture-lum-0236.wav"),
+            "error should name the file that could not be opened, got: {err}"
+        );
+        // The same shape the ticket reports: generic enough that the
+        // frontend's classifier falls through to UNEXPECTED rather than
+        // "File access problem" or "Could not save changes".
+        let lower = err.to_lowercase();
+        for banned in [
+            "permission",
+            "access denied",
+            "database",
+            "sqlite",
+            "network",
+        ] {
+            assert!(
+                !lower.contains(banned),
+                "error text unexpectedly matches a specific frontend classifier \
+                 ({banned}), so this is no longer the UNEXPECTED shape: {err}"
+            );
+        }
+
+        // The actual fix: the failure is no longer invisible in the log.
+        let captured = CAPTURED.lock().unwrap();
+        assert!(
+            captured
+                .iter()
+                .any(|line| line.starts_with("ERROR") && line.contains("start_recording failed")),
+            "expected an ERROR log line naming the start_recording failure; captured: {captured:?}"
+        );
+        assert!(
+            captured
+                .iter()
+                .any(|line| line.contains("start_recording requested")),
+            "expected the entry log line so an attempt is never silently invisible; captured: {captured:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&data_root);
     }
 }
