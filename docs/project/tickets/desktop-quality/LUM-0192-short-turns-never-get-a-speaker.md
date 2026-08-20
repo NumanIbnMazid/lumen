@@ -2233,3 +2233,63 @@ cluster is a candidate "Unknown speaker" row. That half stays on LUM-0223.
 This is the contradicting evidence LUM-0223's "no ninth approach" clause requires. The
 eight eliminated attempts were all scored on row purity and attribution precision — both
 confusion-side. None was scored against miss.
+
+### 2026-08-20 — the 25.49% decomposed, with zero residual
+
+Measured against the same AMI ES2004a 720–840 s fixture, in an isolated worktree pinned at
+HEAD `b6e4b365`. Reference speaker time in the window is 139.45 s; missed speech is 35.54 s.
+
+| cause | seconds | % of ref speaker-secs | share of miss |
+| --- | ---: | ---: | ---: |
+| overlap frames zeroed (`popcount>=2` → `run_mask = 0`) | 19.13 | 13.72% | 54% |
+| pyannote found 1 speaker where truth has 2+ | 11.39 | 8.17% | 32% |
+| pyannote said silence, truth says speech | 2.42 | 1.74% | 7% |
+| single-speaker run dropped under the embed floor | 1.71 | 1.23% | 5% |
+| 10 s window tail pyannote never framed | 0.83 | 0.59% | 2% |
+| reference speech past the last frame | 0.06 | 0.04% | 0.2% |
+| **total** | **35.54** | **25.49%** | |
+| **residual** | **0.00** | **0.00%** | |
+
+**Overlapping speech, in two different forms, is 30.52 s of 35.54 s — 86% of all missed
+speech.** The two forms are separate defects with separate fixes: 54% is us discarding
+frames pyannote correctly flagged as overlap; 32% is pyannote itself reporting one speaker
+where two or more were talking.
+
+#### This ticket's own premise is now measured, and it was wrong
+
+"Short turns never get a speaker" costs **1.71 s, 5% of miss**. Every one of the 46 runs
+took one of two branches: 35 were attributed, 11 were dropped below 0.40 s
+(`MIN_TURN_SAMPLES / 3`). **Zero** runs fell in the 0.40–1.20 s band, and **zero** turns
+were refused by the embedder. The padding added for this ticket already recovers the whole
+backchannel band, and the 1.2 s `MIN_EMBED_SAMPLES` floor — long treated as the binding
+constraint on this ticket and on LUM-0223 — **costs essentially nothing**. Raising or
+lowering it is not where the error is.
+
+#### Ceilings
+
+Zeroing out cause 1 alone would put DER at **13.93%**; the realisable bound is **14.15%**,
+since pyannote's 7-class powerset can name at most two simultaneous speakers and this
+window has moments with three or four. Emitting only the dominant speaker on those frames
+reaches 20.34%. Two independent checks agree: the earlier overlap-crediting experiment
+moved DER 27.65 → 18.34, i.e. 9.31 of the 13.50 points available, and the recovered
+one-speaker time (10.19 s) matches wall-clock overlap (10.21 s) to 0.02 s.
+
+**Architectural floor:** because the pipeline emits at most one speaker per instant,
+21.57 s of concurrent reference speech is unreachable no matter how good segmentation and
+clustering get — a **17.63% DER floor for any one-speaker-at-a-time design** on this
+fixture. Current 27.65%, so ~10 points are genuinely available without changing that
+design.
+
+#### Why this does not simply reopen overlap crediting
+
+Crediting overlap was measured three times and rejected on attribution precision
+(46% / 58% / 55%), not on DER. The new reading of that result: with **six clusters for
+four real people**, a credited overlap frame has a good chance of landing on a spurious
+cluster and printing the wrong name. Honest cluster counts are plausibly the prerequisite
+for overlap crediting rather than a competing approach — which puts LUM-0223's constrained
+clustering first in the order, and re-tests crediting only after it lands.
+
+Instrumentation is parked as an unapplied patch (`measure-miss-decomposition.patch`, both
+additions `#[cfg(test)]`-only) rather than committed, because another unit had in-flight
+work in the same files. Harness numbers before and after are identical: AMI 27.65% / 0.905
+/ 6 clusters, LibriSpeech 17.94% / 0.944 / 18 clusters, both PASS.
