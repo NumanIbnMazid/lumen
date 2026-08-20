@@ -387,9 +387,14 @@ impl PyannoteSegmenter {
 ///
 /// Beyond this, two voices together are more likely a handover than an
 /// interjection, and extending through a handover credits the wrong speaker.
+/// The budget is **per interjection**: it refills when the speaker resumes
+/// alone, because "brief" describes each interruption, not the sum of every
+/// interruption across the run's lifetime — a cumulative budget silently
+/// closed the turn on the second "yeah" of a long monologue.
 /// Measured on AMI ES2004a: unbounded, confusion doubles (1.56% -> 3.21%) and
-/// time-weighted B3-F1 falls 0.973 -> 0.954. At this bound confusion is flat
-/// and time-weighted B3-F1 is 0.970, while DER improves 27.65% -> 26.46%.
+/// time-weighted B3-F1 falls 0.973 -> 0.954. At this bound, cumulative,
+/// confusion is flat and time-weighted B3-F1 is 0.970 at DER 26.46%; per
+/// interjection it is confusion 1.64%, time-weighted B3-F1 0.969, DER 26.00%.
 /// Larger bounds recover more speech still (0.4 s reaches DER 23.25% with
 /// confusion flat at 1.57%) but fail the turn-counted B3-F1 floor, which
 /// LUM-0192 records as a metric artefact rather than a quality loss.
@@ -402,6 +407,9 @@ fn turns_from_masks(turns: &mut Vec<SegmentedTurn>, win_start: usize, masks: &[u
     let is_single = |m: u8| m.count_ones() == 1;
     for (f, &m) in masks.iter().enumerate() {
         if is_single(m) && m == run_mask {
+            // The speaker is alone again: the interjection (if any) is over,
+            // so the next one starts with a full survival budget.
+            overlap_frames = 0;
             continue; // extend current run
         }
         // Brief overlap in which this speaker is still active extends the run:
@@ -705,6 +713,51 @@ mod tests {
         assert_eq!(
             turns[0].origin.same_speaker_as(turns[1].origin),
             Some(false)
+        );
+    }
+
+    #[test]
+    fn each_brief_interjection_gets_its_own_survival_budget() {
+        // A monologue with two separate brief interjections, each within the
+        // bound. A cumulative budget spends itself on the first one and closes
+        // the turn on the second; per-interjection, the run survives both.
+        let mut masks = vec![0b001u8; 300];
+        for m in masks.iter_mut().take(105).skip(100) {
+            *m = 0b011;
+        }
+        for m in masks.iter_mut().take(205).skip(200) {
+            *m = 0b011;
+        }
+        let mut turns = Vec::new();
+        turns_from_masks(&mut turns, 0, &masks, 300 * FRAME_SHIFT);
+        assert_eq!(
+            turns.len(),
+            1,
+            "two brief interjections must not end the speaker's turn"
+        );
+        assert_eq!(turns[0].turn.start, 0);
+        assert_eq!(turns[0].turn.end, 300 * FRAME_SHIFT);
+    }
+
+    #[test]
+    fn a_long_overlap_still_closes_the_run() {
+        // The bound still binds per interjection: a stretch of two voices
+        // longer than the budget is a handover, and extending through it
+        // would credit the wrong speaker.
+        let mut masks = vec![0b001u8; 300];
+        for m in masks
+            .iter_mut()
+            .take(100 + MAX_SURVIVED_OVERLAP_FRAMES + 9)
+            .skip(100)
+        {
+            *m = 0b011;
+        }
+        let mut turns = Vec::new();
+        turns_from_masks(&mut turns, 0, &masks, 300 * FRAME_SHIFT);
+        assert_eq!(
+            turns.len(),
+            2,
+            "a handover-length overlap closes the run and the voice re-opens after it"
         );
     }
 
