@@ -7,7 +7,8 @@
 **Type:** bug
 **Owner:** Unassigned
 **Created:** 2026-08-19
-**Updated:** 2026-08-20
+**Updated:** 2026-08-21
+**Issue:** #298
 **Related:** LUM-0223, LUM-0192, LUM-0230, LUM-0055
 
 ## What the owner sees

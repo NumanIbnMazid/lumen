@@ -6,7 +6,8 @@
 **Type:** bug
 **Owner:** Unassigned
 **Created:** 2026-08-19
-**Updated:** 2026-08-19
+**Updated:** 2026-08-21
+**Issue:** #295
 **Related:** LUM-0227, LUM-0230, LUM-0232
 
 ## What happens
