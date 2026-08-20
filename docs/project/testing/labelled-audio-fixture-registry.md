@@ -74,8 +74,13 @@ and runs the production speaker pipeline with machine thresholds.
   SHA-256
   `e7bdcba69cb93fda0af8cbe38bdcb5738472efc3dd244837b5cf5e9affd881a3`.
   Live-vendor tests must attest this contract before sending audio.
-- **Baseline/gate:** 32.78% zero-collar overlap-aware DER (maximum 38%);
-  pipeline B3-F1 0.934 (minimum 0.90).
+- **Baseline/gate:** gate is a maximum 38% zero-collar overlap-aware DER and a
+  minimum pipeline B3-F1 of 0.90. Measured at HEAD `3e5437bf` on 2026-08-20:
+  **27.65% DER, B3-F1 0.905, 6 clusters against a roster of 4.** The earlier
+  figures recorded here (32.78% / 0.934) predate the match threshold moving
+  0.45 -> 0.40 and are a *different operating point*, not a better one: that
+  change traded B3-F1 for DER deliberately. Read 0.905 as the current baseline,
+  not as a regression against 0.934.
 - **Use:** zero-collar DER on natural multi-speaker conversation.
 
 Run:
