@@ -127,3 +127,26 @@ comparable to real meeting speech.
 
 These percentages come from an ad-hoc probe rather than the rendering component; confirm against
 `TranscriptParagraph` before quoting them as a gate. The direction and the Soniox result are solid.
+
+## Read the absolute counts, not the percentages (2026-08-20)
+
+The percentages above sit on denominators of 3 to 14, where one break moves the figure by 7 to 33
+points. The absolute counts are the honest comparison:
+
+| vendor | mid-sentence breaks **before** | **after** | reduction |
+| --- | --- | --- | --- |
+| speechmatics | **29** (of 34) | **4** (of 10) | −86% |
+| elevenlabs | **13** (of 15) | **1** (of 3) | −92% |
+| soniox | **2** (of 6) | **0** (of 14) | −100% |
+
+**Five bad breaks remain across three two-minute transcripts, down from 44.** Reporting that as
+"40% on Speechmatics" makes a 29 → 4 improvement sound like a partial failure.
+
+The five that remain are all the same shape: a stretch the recogniser never punctuated, where
+`splitOverlongTurnText` correctly declines to cut. Fixing them means cutting at a comma, which
+starts the next line mid-sentence by construction — it would *raise* the mid-sentence count while
+lowering line length. The file already weighed that and chose the current behaviour: *"an over-long
+row is worse than a readable one, and a row starting mid-clause is worse than both."*
+
+**This ticket is done.** The remaining five breaks are bounded by the vendor's punctuation, and the
+available lever trades one defect for the other.
