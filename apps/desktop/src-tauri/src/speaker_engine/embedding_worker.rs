@@ -1313,7 +1313,7 @@ fn worker_loop(
                             // group answer for it.
                             //
                             // Either way the cluster learns only from audio that is
-                            // really this speaker's: a padded window is partly the
+                            // mostly this speaker's: a padded window is partly the
                             // neighbours' voices, and folding it would trade one
                             // mislabelled row for a permanently dragged centroid
                             // (LUM-0192). That is why recognition and learning are
@@ -1322,6 +1322,16 @@ fn worker_loop(
                             // match — so an unmatched padded fragment was protected
                             // while a *matched* one, the same borrowed audio, was
                             // folded into whoever it resembled.
+                            //
+                            // "Mostly", not "only": a non-padded turn may have
+                            // survived brief interjections, so up to a bounded
+                            // share of its frames (each stretch ≤ ~0.1 s, aggregate
+                            // under a third even adversarially — segmentation.rs,
+                            // MAX_SURVIVED_OVERLAP_FRAMES) can carry a second
+                            // voice. Measured on AMI the centroid effect is nil
+                            // (confusion flat); if that ever moves, the lever is
+                            // carrying the overlapped share on the turn and
+                            // refusing to teach above a threshold, not padding.
                             let bind = |cluster: String| {
                                 // `false` means the embedding was unusable or the
                                 // cluster was merged away on another thread since
