@@ -80,7 +80,10 @@ run_gate() { # wav rttm der_max b3f1_min label
     ${b3f1_min:+LUMEN_EVAL_ASSERT_MIN_B3F1="$b3f1_min"} \
     cargo test --bin lumen speaker_engine::der_eval::threshold_eval -- --ignored --nocapture ) \
     > "$log" 2>&1; then
-    grep -E "###|ref speakers|=> best|DER gate" "$log" || true
+    # OVER-SPLIT WATCH and SHIPPED carry the two numbers that track the
+    # reported symptom — how many speakers we invent, and what the gate asserts.
+    # They were being filtered out of the summary and read only from the raw log.
+    grep -E "###|ref speakers|=> best|=> SHIPPED|OVER-SPLIT|DER gate" "$log" || true
   else
     tail -40 "$log"
     echo "!! DER gate FAILED [$label] — full log: $log"
