@@ -100,3 +100,30 @@ one predicate, and every surviving divider marks a real sentence boundary.
 The measurement probe above, re-run after the change; the three meeting scorers on both capture
 directories; `transcript.test.ts`, `transcriptParagraphs` and correction tests; then live desktop
 observation of a real monologue per `docs/guides/11-LIVE-DESKTOP-TESTING.md`.
+
+## Refinement to the result (2026-08-20)
+
+The "85% / 87% / 33% → 0%" figure was measured on the **regenerated** captures. Re-probed over the
+newest **live paid** captures, a residual remains:
+
+| vendor | internal breaks | mid-sentence | line chars med / max |
+| --- | --- | --- | --- |
+| speechmatics | 10 | **4 (40%)** | 208 / 410 |
+| soniox | 14 | **0 (0%)** | 65 / 338 |
+| elevenlabs | 3 | **1 (33%)** | 72 / 277 |
+
+So: **eliminated on Soniox, roughly a third remaining on the other two** — a large improvement from
+85–87%, but not zero everywhere, and it should be described that way.
+
+The residual is where a paragraph's turns carry **no terminal punctuation** for
+`splitOverlongTurnText` to cut at. It only ever cuts at terminal punctuation, deliberately — an
+over-long row beats a row starting mid-clause — so a stretch the recogniser never punctuated is
+returned whole. The 410-character line is that case, and it is the vendor's punctuation rather than
+this rule that bounds it.
+
+Also worth separating: the browser design-QA figure (median line **85 characters**, zero internal
+breaks) measured the **synthetic simulator**, whose turns are one sentence each. It is not
+comparable to real meeting speech.
+
+These percentages come from an ad-hoc probe rather than the rendering component; confirm against
+`TranscriptParagraph` before quoting them as a gate. The direction and the Soniox result are solid.
