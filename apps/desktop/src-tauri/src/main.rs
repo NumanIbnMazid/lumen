@@ -281,6 +281,42 @@ fn main() {
             // scoring and invalidate labelled-fixture results.
             let isolated_debug_replay =
                 crate::sync::supabase_auth::isolated_debug_replay_active();
+
+            // LUM-0237: a background replay runs while a person may be working
+            // on this machine. Accessory policy removes the Dock icon, and
+            // every later focus/front call is guarded — but tao still
+            // activates the app programmatically ONCE when the event loop
+            // launches (its `applicationDidFinishLaunching` calls
+            // `activateIgnoringOtherApps`, which Accessory policy permits and
+            // Tauri does not expose a switch for). So the honest contract is:
+            // one activation at launch, then never again — the launch recipe's
+            // idle gate covers that single moment. The main window is parked
+            // small in the corner of ITS OWN monitor's work area (multi-display
+            // Macs put the global origin on the primary display, so bare
+            // monitor-size math would park it on whichever display the owner
+            // is using). Debug builds only, and only with the full replay
+            // tuple plus the explicit opt-in — a watched replay keeps today's
+            // behavior.
+            #[cfg(target_os = "macos")]
+            if crate::sync::supabase_auth::background_replay_active() {
+                app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.unmaximize();
+                    let _ = w.set_size(tauri::LogicalSize::new(960.0, 640.0));
+                    if let Ok(Some(monitor)) = w.current_monitor() {
+                        let scale = monitor.scale_factor();
+                        let area = monitor.work_area();
+                        let width_px = (1000.0 * scale) as i32;
+                        let height_px = (700.0 * scale) as i32;
+                        let x = area.position.x + (area.size.width as i32 - width_px).max(0);
+                        let y = area.position.y + (area.size.height as i32 - height_px).max(0);
+                        let _ = w.set_position(tauri::PhysicalPosition::new(x, y));
+                    }
+                }
+                log::info!(
+                    "[lumen] background replay: activation policy Accessory, main window parked without focus"
+                );
+            }
             let db = match DbHandle::open() {
                 Ok(d) => d,
                 Err(e) => {

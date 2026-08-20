@@ -199,6 +199,42 @@ tabs may throttle timers, and the Lumen simulator can deliberately skip work
 while hidden. A hidden-tab timing result is not native-background evidence and
 must not be reported as caption latency.
 
+#### 3a. No-focus mechanics for the background lane
+
+The background replay variant (Part III §1) is driven without any synthetic
+pointer or keyboard event, so the "typed into the wrong window" class is
+structurally impossible rather than guarded:
+
+- **Input** is accessibility-action only:
+  `swift scripts/agents/native-lane/ax-press.swift <pid> press "<label>"`
+  resolves the button from the target pid's own accessibility tree and
+  performs `AXPress` — no coordinates, no focus, no z-order dependence. Always
+  run the read-only `swift …/ax-press.swift <pid> dump` first; WKWebView
+  exposes its tree lazily and the script wakes it (`AXManualAccessibility`).
+  If the dump shows no `AXWebArea` after the wake-up, stop — do not fall back
+  to coordinate clicks. The scripts run via `swift <file>`; they are not
+  executables.
+- **Windows still order to the front, without taking focus.** `show()` orders
+  the Pulse (and overlay) window above the operator's windows even from an
+  inactive app — it will not take a keystroke, but it can cover what they are
+  reading. Corner placement mitigates; say so in the evidence when it matters.
+- **The main window's "Open Recording Window" affordance lies in this lane.**
+  It appears when Pulse is not focused — and in background mode Pulse is never
+  focused, so the affordance shows while Pulse is open and recording. Do not
+  file that as a defect from this lane.
+- **Observation** is window-id only: enumerate with
+  `swift scripts/agents/native-lane/winlist.swift <pid>`, capture with
+  `scripts/agents/native-lane/shot-window.sh <wid> <out.png>`. Never a
+  whole-screen capture on a machine somebody is working on.
+- **Pixels are advisory in this lane.** An occluded or fully hidden WebView may
+  stop painting while audio capture and database writes continue, so a stale
+  screenshot is not evidence of a stall. The disposable root's database and the
+  launch terminal's log stream are the ground truth; never report
+  pixel-derived latency from an occluded window.
+- Both permissions (Accessibility for the automation host, Screen Recording
+  for `screencapture`) must already be granted; preflight them and never let a
+  scored run trigger a permission prompt.
+
 ### 4. Keyboard and accessibility pass
 
 Run the main workflow once without a pointer:
@@ -535,6 +571,47 @@ the shell from the approved local secret environment. Do not inline them in the
 command. Replay activation requires a debug build, `LUMEN_TEST_REPLAY=1`, the
 complete account tuple, a fresh data root, and a WAV path. It cannot compile
 into a release build.
+
+#### Background replay variant (LUM-0237)
+
+When a person may be working on this machine, add `LUMEN_TEST_BACKGROUND=1` to
+the replay environment above. With the full replay tuple present, the app then:
+
+- sets macOS activation policy **Accessory** at setup — no Dock icon;
+- parks the main window small (960×640) in the bottom-right corner of its own
+  monitor's work area instead of the config's maximized front-and-center;
+- skips `set_focus()` in `open_pulse_window`, `focus_main_window` (reached on
+  every stop, not only on clicks), and `show_overlay_window` (windows still
+  `show()` so window-id screenshots keep an observation surface).
+
+**The app still activates exactly once, at launch.** The windowing layer
+activates the process programmatically when the event loop starts, Accessory
+policy permits that, and the framework exposes no switch for it. Everything
+after launch is focus-free. Gate the launch itself on the idle check below;
+after launch no further idle gating is needed for app-caused focus.
+
+The variable is meaningless without the replay tuple, and release builds cannot
+contain the behavior. Two consequences to know before using it:
+
+- **The instance cannot be fronted by clicking a Dock icon** (there is none).
+  Front it deliberately with the pid-addressed System Events command in
+  Part IV §3 if an operator needs to look — that is not a hang.
+- Drive and observe it only with the no-focus mechanics in Part I §3a:
+  pid-scoped AXPress for Start/Stop and `screencapture -l<windowid>` for
+  observation. This lane emits **no pointer or keyboard events at all**.
+
+For the control plane, the replay bearer mapping (`LUMEN_DEV_LIVE_TEST_USER_ID`)
+lives only in the API process environment and dies with it (the verifier map is
+built once at server start). If the running API rejects the bearer with 401 and
+you must not restart it, start a **dedicated second API instance on its own
+port** — never through `scripts/dev-cloud.sh`, which rewrites the desktop,
+dashboard, and landing `.env` files and would silently repoint the owner's
+normal apps. Start the API package directly with `PORT=<free port>`, the replay
+mapping, and the persisted `.dev/cloud` signing keys, then point the replay
+desktop at it via `LUMEN_TEST_API_URL`. Accept the instance only when an
+entitlements read with the replay bearer returns 200 **with a plan**; an
+in-memory instance leaves the test account planless and the run stops there
+honestly.
 
 ### 2. First-run and sign-in
 
@@ -951,6 +1028,11 @@ of care with activation substitutes for there being only one. If that is not
 possible, confirm every observation against something only the instance under
 test can show — a session count on a fresh data root, or a string your build
 changed.
+
+Run the single-instance proof **before every observation batch**, not only at
+launch — an installed app can start at any time. In the background lane, pair
+it with `winlist.swift <pid>` so every screenshot is taken from a window id
+that belongs to the proven replay pid.
 
 ### 4. Headless real-vendor desktop core
 
