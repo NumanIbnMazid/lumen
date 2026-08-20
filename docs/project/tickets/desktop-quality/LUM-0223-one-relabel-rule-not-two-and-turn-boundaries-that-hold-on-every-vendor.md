@@ -1012,3 +1012,50 @@ prefer evidence over retuning.
 **Caveat:** AMI here is one 120 s window, 35 turns. Sub-one-point DER differences rest on
 a few seconds of audio. The cluster counts and the *direction* of the two legs'
 disagreement are the robust findings; the exact decimals are not.
+
+### 2026-08-20 — approach 9 eliminated: pyannote's local slots are not trustworthy linkage
+
+Built and measured, then reverted. The unapplied diff is kept as
+`rejected-constrained-clustering.patch` in the run directory; the full trace is in
+`work-constrained-clustering.md`.
+
+The idea was the one `9b9fda55` set up and left unconsumed: inside a 10 s window pyannote
+already assigns each run a local speaker slot, so two runs in different slots are
+*different people at that moment* (cannot-link) and two runs in the same slot are
+*probably one person* (must-link). Feeding that to clustering costs nothing extra.
+
+**Measured on `bash scripts/speaker-harness.sh`, verified independently in this tree after
+the agent reported it — both legs get worse, and both gates fail:**
+
+| leg | metric | before | after |
+| --- | --- | ---: | ---: |
+| AMI ES2004a | B3-F1 | 0.905 | **0.876** (floor 0.90) |
+| | DER | 27.65% | 28.75% |
+| | clusters vs roster 4 | 6 | **7** |
+| LibriSpeech 20-spk | B3-F1 | 0.944 | **0.912** (floor 0.93) |
+| | DER | 17.94% | **20.19%** (bound 20.00%) |
+| | clusters vs roster 20 | 18 | 20 |
+
+**The instructive detail:** on LibriSpeech the constrained run reaches *exactly* 20 clusters
+for 20 readers — the perfect count — and B3-F1 still falls 0.944 → 0.912. Right number,
+wrong grouping. This is the same lesson the threshold sweep gave at 0.28, and it is worth
+stating as a rule: **cluster count is a diagnostic, never the objective.** A change that
+fixes the count while shuffling membership is not a fix.
+
+**Why it fails, traced rather than guessed.** The brief asserted that cannot-link could be
+trusted absolutely — pyannote saying two slots are simultaneously active ought to be
+unarguable. That assumption is false. Tracing every clustering decision on both fixtures
+found pyannote assigning the *same* slot to two different physical people twice, and
+*different* slots to one person once. On AMI, a cannot-link edge blocked a correct match
+and pushed speaker B's words into speaker A's row — **the exact defect this ticket
+exists to fix, caused by the fix.** On LibriSpeech, one reader's continuous speech was
+split into two invented speakers.
+
+Slot reuse under speaker pressure was already on record (two same-slot stretches at −0.075
+cosine). What is new is that the *cannot*-link direction is unreliable too, so neither
+direction of this evidence source is safe, and the asymmetric design that was supposed to
+contain the known failure does not contain the unknown one.
+
+**Consequence for the ticket:** the local-slot evidence carried by `9b9fda55` should stay
+unconsumed. It is not a missing wire; it is a signal too noisy to use. No tenth approach on
+this evidence source.
