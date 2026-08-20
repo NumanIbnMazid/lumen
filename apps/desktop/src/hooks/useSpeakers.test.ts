@@ -12,6 +12,8 @@ import {
   speakerLabelsFingerprint,
   stableSpeakerChromeForOrder,
 } from '../lib/stableSpeakerChrome.js';
+import { type Sentence, markSpeakerContinuations } from '../lib/transcript.js';
+import { projectTranscriptParagraphs } from '../lib/transcriptParagraphs.js';
 import { mergeVoiceTagOrder, voiceTagForSpeaker } from '../lib/voiceTag.js';
 import {
   type Speaker,
@@ -358,6 +360,95 @@ describe('projectSpeakersForDisplay', () => {
     ]);
 
     expect(new Set(map.values()).size).toBe(3);
+  });
+
+  /**
+   * Models the real shape behind the saved-meeting "repeated header" report
+   * (native observation, 2026-08-19: a 12-minute, 10-speaker session where one
+   * continuous speaker's name repeated on every row instead of merging into
+   * one paragraph). The backend's own cross-cluster guard
+   * (`db/mod.rs::meeting_voice_profile_claimed_by_other_speaker`, "GUARD 1")
+   * deliberately refuses to link a second diarization cluster to a
+   * `voice_profile_id` another cluster in the same meeting already holds — its
+   * own comment names the result: "two distinct voices share a display name."
+   * That is a real, reachable row shape, not a hypothetical one.
+   *
+   * `speakerMap` (what the reader sees) shows one name for both clusters here.
+   * `speakerContinuationMap` (what paragraph grouping trusts) must not, because
+   * nothing in this snapshot proves the second cluster is the first one's
+   * owner — only that the two rows happen to render the same string. Folding
+   * them together would be exactly the welding this map exists to prevent, so
+   * this pins today's correct, conservative answer rather than papering over
+   * the visible repeat with a name comparison.
+   */
+  it('keeps two clusters the backend never linked apart, even though both display the same recognised name', () => {
+    const rows = [
+      mk('cluster-gh-1', {
+        name: 'Gitlab Host',
+        match: 'voice_library',
+        voiceProfileId: 'profile-gitlab-host',
+      }),
+      // Re-identified later in the same meeting and named from the same
+      // acoustic match, but the link was refused because cluster-gh-1
+      // already claims profile-gitlab-host in this meeting (GUARD 1) — so
+      // this row carries the name without the identity link.
+      mk('cluster-gh-2', { name: 'Gitlab Host', match: 'manual', voiceProfileId: null }),
+    ];
+    const projection = projectSpeakersForDisplay(rows);
+
+    expect(projection.speakerMap.get('cluster-gh-1')).toBe('Gitlab Host');
+    expect(projection.speakerMap.get('cluster-gh-2')).toBe('Gitlab Host');
+    expect(projection.speakerContinuationMap.get('cluster-gh-1')).toBe(
+      'profile:profile-gitlab-host'
+    );
+    expect(projection.speakerContinuationMap.get('cluster-gh-2')).toBe('speaker:cluster-gh-2');
+    expect(projection.speakerContinuationMap.get('cluster-gh-1')).not.toBe(
+      projection.speakerContinuationMap.get('cluster-gh-2')
+    );
+  });
+
+  it('reproduces the saved-tab symptom end to end: same rendered name, four rows, two headers', () => {
+    const rows = [
+      mk('cluster-gh-1', {
+        name: 'Gitlab Host',
+        match: 'voice_library',
+        voiceProfileId: 'profile-gitlab-host',
+      }),
+      mk('cluster-gh-2', { name: 'Gitlab Host', match: 'manual', voiceProfileId: null }),
+    ];
+    const { speakerContinuationMap } = projectSpeakersForDisplay(rows);
+
+    const row = (id: string, speakerId: string, startMs: number): Sentence => ({
+      id,
+      turnKey: id,
+      speakerId,
+      startMs,
+      endMs: startMs + 4_000,
+      text: `${id} text.`,
+      speakerUpdatedAt: null,
+      speakerUpdateReason: null,
+      isComplete: true,
+    });
+    // Mirrors the native observation's timestamps: 00:34/00:41 on the first
+    // cluster, then 00:46/00:56 on the re-identified one, every row rendering
+    // "Gitlab Host" — this is `LiveTranscript.tsx`'s own wiring
+    // (`markSpeakerContinuations` then `projectTranscriptParagraphs`, both fed
+    // `speakerContinuationMap`), not a stand-in for it.
+    const sentences = [
+      row('turn-1', 'cluster-gh-1', 34_000),
+      row('turn-2', 'cluster-gh-1', 41_000),
+      row('turn-3', 'cluster-gh-2', 46_000),
+      row('turn-4', 'cluster-gh-2', 56_000),
+    ];
+    const marked = markSpeakerContinuations(sentences, speakerContinuationMap);
+    const paragraphs = projectTranscriptParagraphs(marked, speakerContinuationMap);
+
+    // Today's correct answer given an unlinked backend row: two headers, not
+    // one. If the backend ever starts linking a returning cluster to the
+    // profile it already claims in-meeting, this drops to one paragraph and
+    // this assertion must move with it — not be loosened here to hide the gap.
+    expect(paragraphs).toHaveLength(2);
+    expect(paragraphs.map((paragraph) => paragraph.lines.length)).toEqual([2, 2]);
   });
 
   it('does not trust profile identity carried by a provisional row', () => {
