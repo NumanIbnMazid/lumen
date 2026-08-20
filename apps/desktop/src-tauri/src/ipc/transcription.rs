@@ -1164,6 +1164,10 @@ pub fn open_overlay_window(app: tauri::AppHandle, meeting_id: String) -> Result<
 pub fn show_overlay_window(app: tauri::AppHandle) -> Result<(), String> {
     if let Some(w) = app.get_webview_window("overlay") {
         w.show().map_err(|e| e.to_string())?;
+        // LUM-0237: never take focus during a background replay.
+        if crate::sync::supabase_auth::background_replay_active() {
+            return Ok(());
+        }
         w.set_focus().map_err(|e| e.to_string())
     } else {
         Err("No caption window open".to_string())

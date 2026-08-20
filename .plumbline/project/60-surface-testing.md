@@ -72,3 +72,9 @@ Prefer, in order: a dedicated MCP for the surface; the browser tools for a web
 surface; accessibility-API automation scoped to one process id; screen
 coordinates last. Coordinate clicks are the only option that can act on the
 wrong window, and they are the one to reach for last.
+
+`scripts/agents/native-lane/ax-press.swift` (AXPress resolved from the target
+pid's own accessibility tree) is the implementation of the pid-scoped rank for
+the desktop app, paired with window-id-only screenshots — see the background
+lane in `docs/guides/11-LIVE-DESKTOP-TESTING.md` Part I §3a and Part III §1
+(LUM-0237).

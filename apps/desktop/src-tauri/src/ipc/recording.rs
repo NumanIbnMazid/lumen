@@ -722,7 +722,7 @@ pub(crate) fn build_pulse_window(
         .resizable(true)
         .skip_taskbar(false)
         .visible(visible)
-        .focused(visible)
+        .focused(visible && !crate::sync::supabase_auth::background_replay_active())
         .build()
         .map(|_| ())
         .map_err(|e| e.to_string())
@@ -738,7 +738,12 @@ pub fn open_pulse_window(app: tauri::AppHandle, meeting_id: String) -> Result<()
         let _ = app.emit_to("pulse", "pulse-set-meeting-id", meeting_id.clone());
         let _ = w.unminimize();
         w.show().map_err(|e| e.to_string())?;
-        w.set_focus().map_err(|e| e.to_string())?;
+        // LUM-0237: a background replay observes Pulse by window id; taking
+        // focus here would yank the screen from whoever is working on this
+        // machine.
+        if !crate::sync::supabase_auth::background_replay_active() {
+            w.set_focus().map_err(|e| e.to_string())?;
+        }
         return Ok(());
     }
     // Fallback: preload was somehow lost (e.g. user closed Pulse via OS X and
@@ -793,8 +798,14 @@ pub fn focus_main_window(app: tauri::AppHandle) -> Result<(), String> {
     if let Err(e) = w.show() {
         log::warn!("focus_main_window show: {e}");
     }
-    if let Err(e) = w.set_focus() {
-        log::warn!("focus_main_window set_focus: {e}");
+    // LUM-0237: this is reached on EVERY stop, not only on clicks — the stop
+    // path emits `recording-stopped` and the main webview's handler invokes
+    // this command — so without the guard a background replay would steal the
+    // screen at the end of every run.
+    if !crate::sync::supabase_auth::background_replay_active() {
+        if let Err(e) = w.set_focus() {
+            log::warn!("focus_main_window set_focus: {e}");
+        }
     }
     Ok(())
 }
