@@ -1,7 +1,6 @@
 # LUM-0236 — Record fails with an unactionable "UNEXPECTED"
 
-**Status:** Blocked
-**Blocker:** unverifiable while a second Lumen instance runs — quit `/Applications/Lumen.app` and re-run; see the final section
+**Status:** In Progress
 **Track:** desktop-quality
 **Priority:** P2
 **Type:** bug
@@ -210,3 +209,38 @@ that should be doubted.
 
 Quit `/Applications/Lumen.app` so exactly one instance exists, then re-run. That is the only
 reliable separation, and the runbook now says so. Nothing short of it worked.
+
+## Confirmed, cleanly attributed (2026-08-20)
+
+Re-run with the installed app quit, so **exactly one Lumen instance existed** — the condition the
+earlier corrections said was needed. Verified before acting: `ps` showed one instance; `lsof`
+showed it holding only the disposable root's `lumen.db`; the frontmost process id matched it.
+
+**The core report reproduces.** Pressing Start recording while signed out produces
+`An unexpected problem occurred… Code: UNEXPECTED`, and **`lumen.log` records nothing whatsoever** —
+no error, no warning, not even an attempt. The whole failure is invisible to the backend log.
+
+So the ticket's original scope stands and is now evidenced rather than suspected:
+
+- name the cause (not signed in / no entitlement / no microphone permission / vendor unreachable
+  are different problems);
+- carry that cause in the copyable report instead of `UNEXPECTED`;
+- **log it** — a failure the user was shown must not leave the log silent.
+
+## The rendering complaint is resolved — it was the older installed build
+
+In this run the error surface rendered **correctly**: a properly styled banner with a working
+dismiss control, over an unobscured page. That is the same code path that appeared unstyled and
+undismissable in earlier observations, which is now explained — those were the installed
+`/Applications/Lumen.app`, a build predating the current source.
+
+**Withdrawn for good:** the panel-rendering, non-dismissal and persistence claims. Commit
+`4a117587`'s fallbacks remain justified on their own reasoning (the handler is installed at boot
+and can fire before stylesheets load) but were never evidenced by this ticket, and nothing here
+should be read as a rendering regression.
+
+## Still open
+
+Whether sign-in is the actual cause. The window shows **Sign in**, and managed vendor routing needs
+an authenticated account — but that is inference, and the whole point of this ticket is that the
+product should say so rather than leave anyone inferring. Confirm by signing in and retrying.
