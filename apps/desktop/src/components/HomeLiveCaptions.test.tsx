@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { act } from 'react';
 import { type Root, createRoot } from 'react-dom/client';
+import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -40,7 +41,11 @@ let root: Root | null = null;
 
 function render() {
   act(() => {
-    root?.render(<HomeLiveCaptions />);
+    root?.render(
+      <MemoryRouter>
+        <HomeLiveCaptions />
+      </MemoryRouter>
+    );
   });
 }
 
@@ -255,6 +260,40 @@ describe('HomeLiveCaptions (LUM-0197)', () => {
     // The transcript must not be mounted at all: it is the component that
     // claims to be listening, and nothing is going to arrive in it.
     expect(container?.querySelector('[data-testid="live-transcript-stub"]')).toBeNull();
+  });
+
+  /**
+   * LUM-0236: the one refusal reason `useRecording.ts` can currently type as
+   * `not_signed_in` reuses the exact sentence Settings → Transcription already
+   * shows for the same precondition (`ManagedConfigPanel.tsx`), and gets a
+   * route to that tab instead of leaving the reader to find it themselves.
+   */
+  it('offers a route to Cloud & sync when the block is the sign-in precondition', () => {
+    // No explicit choice recorded, so the panel opens itself while recording
+    // (LUM-0197's default) — unlike the toggle test above, nothing here needs
+    // a click to see the panel.
+    recordingState.status = 'recording';
+    recordingState.meetingId = 'meeting-1';
+    recordingState.liveCaptionsWarning =
+      'Sign in under Cloud & sync to use live captions, recaps, and the AI Assistant with your Lumen plan. No API keys are required — your subscription covers vendor access.';
+    render();
+
+    const panel = container?.querySelector('#home-live-captions-panel');
+    const link = panel?.querySelector('a');
+    expect(link).not.toBeNull();
+    expect(link?.textContent).toContain('Cloud & sync');
+    expect(link?.getAttribute('href')).toBe('/settings?tab=cloudSync');
+  });
+
+  it('does not offer that route for a different refusal reason', () => {
+    recordingState.status = 'recording';
+    recordingState.meetingId = 'meeting-1';
+    recordingState.liveCaptionsWarning =
+      'Live captions need an active Lumen plan. Claim a free trial or subscribe.';
+    render();
+
+    const panel = container?.querySelector('#home-live-captions-panel');
+    expect(panel?.querySelector('a')).toBeNull();
   });
 
   it('shows the transcript normally once the block clears', () => {

@@ -47,11 +47,16 @@ fn vendor_matches(vendor: &str, expected: &str) -> bool {
 #[serde(rename_all = "camelCase")]
 pub struct LiveCaptionBlock {
     pub meeting_id: String,
-    /// Plan reason from the `userMessageForQuotaReason` vocabulary, when the
-    /// refusal was a plan block. `None` for every other cause.
+    /// A typed cause the frontend's `quotaWarningMessage` vocabulary recognises:
+    /// a plan reason (`subscription_inactive`, `minutes_exhausted`, …) when the
+    /// refusal was a plan block, or `not_signed_in` (LUM-0236) when managed cloud
+    /// is configured but no session is active — the same precondition Settings →
+    /// Transcription already reports as `Live caption backend: None (idle)`.
+    /// `None` for every other, still-undistinguished cause.
     pub reason: Option<String>,
     /// The `quota_blocked:{…}` envelope, or a user-ready sentence. The frontend
-    /// maps the former to plan copy and shows the latter as written.
+    /// maps a recognised `reason` to its own copy and shows everything else as
+    /// written.
     pub message: String,
 }
 
@@ -99,6 +104,18 @@ pub fn get_live_captions_block(audio: State<'_, Arc<RecordingHandle>>) -> Option
         .cloned()
 }
 
+/// LUM-0236: the one precondition failure this refusal path can currently
+/// prove outright — managed cloud is configured (`cloud_platform_configured`)
+/// but no session is active, so `require_managed_cloud_session` inside
+/// `kick_off_speechmatics` returned exactly this sentence via `?`. Matching the
+/// literal message (rather than inventing a second wording) is what keeps this
+/// tied to the one string `managed_sign_in_required_message` actually returns;
+/// a substring match would risk catching an unrelated failure that happens to
+/// mention signing in.
+fn is_not_signed_in_kickoff_failure(err: &str) -> bool {
+    err == crate::cloud::api_client::managed_sign_in_required_message()
+}
+
 fn emit_live_captions_kickoff_failure(app: &tauri::AppHandle, meeting_id: &str, err: String) {
     if crate::cloud::quota::is_quota_blocked_err(&err) {
         let reason = crate::cloud::quota::parse_quota_blocked(&err);
@@ -112,6 +129,25 @@ fn emit_live_captions_kickoff_failure(app: &tauri::AppHandle, meeting_id: &str, 
             serde_json::json!({
                 "meetingId": meeting_id,
                 "reason": reason,
+                "message": err,
+            }),
+        );
+    } else if is_not_signed_in_kickoff_failure(&err) {
+        // The precondition Settings → Transcription already names as
+        // `Live caption backend: None (idle)`, reached here instead of there
+        // (LUM-0236). Typed and logged distinctly so this refusal is never the
+        // silent-log, unclassified failure the frontend would otherwise have to
+        // guess about — `reason: "not_signed_in"` lets `quotaWarningMessage`
+        // (apps/desktop/src/hooks/useRecording.ts) show the exact sentence the
+        // Managed transcription panel already shows, instead of the generic
+        // audio-only notice below.
+        log::warn!("[recording] live captions blocked: not_signed_in (meeting {meeting_id})");
+        set_live_caption_block(meeting_id, Some("not_signed_in".to_string()), err.clone());
+        let _ = app.emit(
+            "live-captions-blocked",
+            serde_json::json!({
+                "meetingId": meeting_id,
+                "reason": "not_signed_in",
                 "message": err,
             }),
         );
@@ -1147,8 +1183,9 @@ pub fn close_overlay_window(app: tauri::AppHandle) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        await_kickoff_slot, classify_pending_request, vendor_matches, KickoffWait, PendingDecision,
-        KICKOFF_MAX_ATTEMPTS, KICKOFF_RETRY_BUDGET_MS, KICKOFF_RETRY_INTERVAL_MS,
+        await_kickoff_slot, classify_pending_request, is_not_signed_in_kickoff_failure,
+        vendor_matches, KickoffWait, PendingDecision, KICKOFF_MAX_ATTEMPTS,
+        KICKOFF_RETRY_BUDGET_MS, KICKOFF_RETRY_INTERVAL_MS,
     };
     use crate::cloud::types::validate_direct_wss_url;
     use crate::transcription::TranscriptionHandle;
@@ -1170,6 +1207,40 @@ mod tests {
         assert!(vendor_matches("ElevenLabs", "elevenlabs"));
         assert!(vendor_matches("ELEVENLABS", "elevenlabs"));
         assert!(vendor_matches("  elevenlabs \t", "elevenlabs"));
+    }
+
+    // -----------------------------------------------------------------------
+    // LUM-0236: the one kick-off refusal this path can currently prove —
+    // managed cloud configured, no session active.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn recognises_the_exact_sign_in_required_sentence() {
+        assert!(is_not_signed_in_kickoff_failure(
+            &crate::cloud::api_client::managed_sign_in_required_message()
+        ));
+    }
+
+    #[test]
+    fn does_not_reclassify_an_unrelated_kickoff_failure() {
+        // A network fault or a vendor 500 must stay in the generic
+        // "recording audio only" bucket, not be mistaken for a sign-in
+        // precondition just because both are kick-off failures.
+        assert!(!is_not_signed_in_kickoff_failure(
+            "entitlements request failed: timed out"
+        ));
+        assert!(!is_not_signed_in_kickoff_failure(""));
+    }
+
+    #[test]
+    fn does_not_match_on_a_mere_substring() {
+        // Wrapping context around the same words must not false-positive —
+        // only the exact sentence `require_managed_cloud_session` returns
+        // stands for "not signed in" here.
+        assert!(!is_not_signed_in_kickoff_failure(&format!(
+            "config request failed: {}",
+            crate::cloud::api_client::managed_sign_in_required_message()
+        )));
     }
 
     #[test]

@@ -4,6 +4,7 @@ import { useSyncExternalStore } from 'react';
 import { presentAppError } from '../lib/globalErrorHandlers.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import {
+  MANAGED_SIGNIN_REQUIRED_MESSAGE,
   describeQuotaBlockedError,
   describeUnknownError,
   userMessageForQuotaReason,
@@ -255,6 +256,12 @@ function armStopWatchdog(): void {
 }
 
 function quotaWarningMessage(reason: unknown, fallback?: string): string {
+  // LUM-0236: managed cloud is configured but no session is active — not a
+  // plan reason, so it is handled before `userMessageForQuotaReason` (whose
+  // vocabulary is plan reasons only) rather than added to it. Reuses the exact
+  // sentence Settings → Transcription already shows for this precondition
+  // (`ManagedConfigPanel.tsx`), so Record never has to invent a second wording.
+  if (reason === 'not_signed_in') return MANAGED_SIGNIN_REQUIRED_MESSAGE;
   if (typeof reason === 'string' && reason.length > 0) {
     return userMessageForQuotaReason(reason);
   }

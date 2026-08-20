@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  MANAGED_SIGNIN_REQUIRED_MESSAGE,
   describeQuotaBlockedError,
   describeUnknownError,
   isOAuthFlowSupersededError,
@@ -66,12 +67,41 @@ describe('describeUnknownError', () => {
     ['permission denied', 'EACCES: permission denied, open /tmp/x', 'FILE_ACCESS'],
     ['network', 'fetch failed: connection refused', 'NETWORK'],
     ['sqlite', 'rusqlite error: disk I/O error', 'DATABASE_ERROR'],
+    [
+      'sign-in required for managed cloud',
+      'Sign in under Settings → Cloud & sync to use transcription and AI with your Lumen plan.',
+      'SIGNIN_REQUIRED',
+    ],
     ['unrecognized', 'something totally unexpected happened', 'UNEXPECTED'],
   ])('routes %s to code %s', (_label, input, code) => {
     const described = describeUnknownError(input);
     expect(described.code).toBe(code);
     expect(described.userMessage.length).toBeGreaterThan(0);
     expect(described.title.length).toBeGreaterThan(0);
+  });
+
+  // LUM-0236: Record has no live caption backend because managed cloud is
+  // configured but no session is active. This must read as the same sentence
+  // Settings → Transcription already shows for that precondition, carry a code
+  // distinct from `SIGNIN_CLOUD` (the OAuth flow itself failing), and never be
+  // mistaken for a message that merely mentions the same words in passing.
+  it('classifies the sign-in-required precondition with the reused Settings copy, not UNEXPECTED', () => {
+    const described = describeUnknownError(
+      'Sign in under Settings → Cloud & sync to use transcription and AI with your Lumen plan.'
+    );
+    expect(described.code).toBe('SIGNIN_REQUIRED');
+    expect(described.code).not.toBe('UNEXPECTED');
+    expect(described.code).not.toBe('SIGNIN_CLOUD');
+    expect(describeUnknownError(MANAGED_SIGNIN_REQUIRED_MESSAGE).userMessage).toBe(
+      MANAGED_SIGNIN_REQUIRED_MESSAGE
+    );
+  });
+
+  it('does not classify an unrelated cloud-sync failure as sign-in-required', () => {
+    // Contains "cloud & sync" but not "sign in under" — must not false-positive
+    // into a message that tells a reachability problem to sign in instead.
+    const described = describeUnknownError('Cloud & sync could not reach the server: timed out');
+    expect(described.code).not.toBe('SIGNIN_REQUIRED');
   });
 
   it('distinguishes a foreign-key dependency from a generic constraint failure', () => {
