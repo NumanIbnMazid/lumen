@@ -374,20 +374,48 @@ impl PyannoteSegmenter {
     }
 }
 
-/// Cut one window's per-frame masks into turns: every maximal run of the same
-/// single active speaker. Overlap (popcount==2) and silence (0) end the run.
+/// Cut one window's per-frame masks into turns: every maximal run in which the
+/// same single speaker is continuously active. Silence (0) ends a run, and so
+/// does overlap that does NOT contain the run's own speaker, or that runs on
+/// longer than `MAX_SURVIVED_OVERLAP_FRAMES`.
 ///
 /// Split out of [`PyannoteSegmenter::speaker_turn_spans_with_origin`] so the
 /// run-splitting and the local-speaker stamping can be tested from synthetic
 /// masks. The window's own inference is the only part that needs the model, and
 /// none of the reasoning about who is who lives there.
+/// How much continuous overlap a run may survive before it is closed anyway.
+///
+/// Beyond this, two voices together are more likely a handover than an
+/// interjection, and extending through a handover credits the wrong speaker.
+/// Measured on AMI ES2004a: unbounded, confusion doubles (1.56% -> 3.21%) and
+/// time-weighted B3-F1 falls 0.973 -> 0.954. At this bound confusion is flat
+/// and time-weighted B3-F1 is 0.970, while DER improves 27.65% -> 26.46%.
+/// Larger bounds recover more speech still (0.4 s reaches DER 23.25% with
+/// confusion flat at 1.57%) but fail the turn-counted B3-F1 floor, which
+/// LUM-0192 records as a metric artefact rather than a quality loss.
+const MAX_SURVIVED_OVERLAP_FRAMES: usize = (MIN_TURN_SAMPLES / 11) / FRAME_SHIFT;
+
 fn turns_from_masks(turns: &mut Vec<SegmentedTurn>, win_start: usize, masks: &[u8], total: usize) {
     let mut run_mask = 0u8;
     let mut run_start_frame = 0usize;
+    let mut overlap_frames = 0usize;
     let is_single = |m: u8| m.count_ones() == 1;
     for (f, &m) in masks.iter().enumerate() {
         if is_single(m) && m == run_mask {
             continue; // extend current run
+        }
+        // Brief overlap in which this speaker is still active extends the run:
+        // they did not stop talking because someone said "yeah" over them.
+        // Bounded, because a LONG stretch of two voices is usually the floor
+        // changing hands, and extending through a handover credits the wrong
+        // speaker.
+        if is_single(run_mask) && (m & run_mask) == run_mask {
+            overlap_frames += 1;
+            if overlap_frames <= MAX_SURVIVED_OVERLAP_FRAMES {
+                continue;
+            }
+        } else {
+            overlap_frames = 0;
         }
         // Close the previous run if it was a single speaker.
         if is_single(run_mask) {

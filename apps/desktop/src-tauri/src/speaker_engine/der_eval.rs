@@ -1433,6 +1433,60 @@ fn time_weighted_der(reference: &[RefSeg], hypothesis: &[RefSeg]) -> TimeWeighte
 /// labels `refs` (same length, element-aligned). The standard diarization-
 /// friendly clustering metric: F1 near 1 = same-speaker segments share a
 /// cluster AND clusters don't mix speakers.
+/// Duration-weighted BCubed: identical to [`bcubed`] except each item counts
+/// for how long it lasted rather than counting once.
+///
+/// This makes the score **boundary-invariant**. Splitting one turn into two
+/// halves of the same speaker leaves it unchanged, because the two halves'
+/// weights sum to the original's — whereas plain `bcubed` moves, since it
+/// counts turns. That difference is not cosmetic: unweighted B3 conflates "did
+/// we name the right person" with "how did we cut the turns", so it falls when
+/// a change makes turns longer even if every word stays on the right speaker,
+/// and it rises when a change merely shortens rows without re-attributing
+/// anything (the row-shortening trick that has faked progress on LUM-0223).
+fn bcubed_weighted(ours: &[usize], refs: &[usize], w: &[f64]) -> (f32, f32, f32) {
+    let n = ours.len();
+    if n == 0 || w.len() != n {
+        return (0.0, 0.0, 0.0);
+    }
+    let total: f64 = w.iter().sum();
+    if total <= 0.0 {
+        return (0.0, 0.0, 0.0);
+    }
+    let mut prec = 0.0f64;
+    let mut rec = 0.0f64;
+    for i in 0..n {
+        let (mut same_c, mut same_r, mut both) = (0.0f64, 0.0f64, 0.0f64);
+        for j in 0..n {
+            let c = ours[i] == ours[j];
+            let r = refs[i] == refs[j];
+            if c {
+                same_c += w[j];
+            }
+            if r {
+                same_r += w[j];
+            }
+            if c && r {
+                both += w[j];
+            }
+        }
+        if same_c > 0.0 {
+            prec += w[i] * both / same_c;
+        }
+        if same_r > 0.0 {
+            rec += w[i] * both / same_r;
+        }
+    }
+    prec /= total;
+    rec /= total;
+    let f1 = if prec + rec > 0.0 {
+        2.0 * prec * rec / (prec + rec)
+    } else {
+        0.0
+    };
+    (prec as f32, rec as f32, f1 as f32)
+}
+
 fn bcubed(ours: &[usize], refs: &[usize]) -> (f32, f32, f32) {
     let n = ours.len();
     if n == 0 {
@@ -1710,6 +1764,7 @@ fn evaluate_pipeline_der_with_spans(
         "  {:>6}  {:>8}  {:>6}  {:>7}  {:>7}  {:>7}  {:>7}  {:>7}",
         "thresh", "clusters", "B3-F1", "purity", "DER%", "miss%", "FA%", "conf%"
     );
+    let mut shipped_wf1: Option<f32> = None;
     let mut best: Option<(f32, f32)> = None;
     let mut best_der: Option<(f64, f32)> = None;
     let mut shipped: Option<(f64, f32)> = None;
@@ -1724,7 +1779,18 @@ fn evaluate_pipeline_der_with_spans(
                 reference.map(|reference| (hypothesis, reference))
             })
             .unzip();
+        // Same pairing, plus each turn's duration, for the boundary-invariant
+        // score reported beside the turn-counted one.
+        let paired_w: Vec<f64> = labels
+            .iter()
+            .zip(embedded_refs.iter())
+            .zip(embedded_turns.iter())
+            .filter_map(|((_, reference), &(start, end))| {
+                reference.map(|_| (end - start).max(0.0) as f64)
+            })
+            .collect();
         let (_p, _r, f1) = bcubed(&paired_hyp, &paired_ref);
+        let (_wp, _wr, wf1) = bcubed_weighted(&paired_hyp, &paired_ref, &paired_w);
         let pur = purity(&paired_hyp, &paired_ref);
         let hypothesis: Vec<RefSeg> = embedded_turns
             .iter()
@@ -1751,6 +1817,7 @@ fn evaluate_pipeline_der_with_spans(
         if (t - SHIPPED_THRESHOLD).abs() < f32::EPSILON {
             shipped = Some((der.der, f1));
             shipped_clusters = Some(ncl);
+            shipped_wf1 = Some(wf1);
         }
         println!(
             "  {:>6.2}  {:>8}  {:>6.3}  {:>7.3}  {:>7.2}  {:>7.2}  {:>7.2}  {:>7.2}",
@@ -1785,10 +1852,11 @@ fn evaluate_pipeline_der_with_spans(
     match shipped {
         Some((der, b3_f1)) => {
             println!(
-                "  => SHIPPED thresh {:.2}: DER {:.2}%, B3-F1 {:.3}  <- what the gate asserts",
+                "  => SHIPPED thresh {:.2}: DER {:.2}%, B3-F1 {:.3} (time-weighted {:.3})  <- what the gate asserts",
                 SHIPPED_THRESHOLD,
                 der * 100.0,
-                b3_f1
+                b3_f1,
+                shipped_wf1.unwrap_or(0.0)
             );
             let clusters_at_shipped = shipped_clusters.unwrap_or(0);
             let truth_speakers = ref_speakers.len();
@@ -5271,9 +5339,9 @@ fn enrolled_library_short_first_utterance_gate() {
 #[cfg(test)]
 mod gate_tests {
     use super::{
-        bcubed, cluster, der_gate_verdict, label_turns_by_segments, local_first_gate,
-        oversplit_gate_verdict, purity, time_weighted_der, PipelineSweepBest, RefSeg,
-        SHIPPED_THRESHOLD,
+        bcubed, bcubed_weighted, cluster, der_gate_verdict, label_turns_by_segments,
+        local_first_gate, oversplit_gate_verdict, purity, time_weighted_der, PipelineSweepBest,
+        RefSeg, SHIPPED_THRESHOLD,
     };
 
     fn approx(a: f32, b: f32) {
@@ -5304,6 +5372,49 @@ mod gate_tests {
         assert_eq!(
             label_turns_by_segments(&turns, 16_000, &segs),
             vec![Some("A".to_string()), None, Some("B".to_string()), None]
+        );
+    }
+
+    /// The property the whole metric exists for: cutting the same speech into
+    /// more turns must not change the score. Plain `bcubed` counts turns, so it
+    /// moves; the weighted one counts time, so it does not.
+    ///
+    /// This is what makes it safe as a purity signal here. A change that merely
+    /// re-cuts rows — the row-shortening trick that has faked progress on
+    /// LUM-0223 — cannot buy a better number, and a change that makes turns
+    /// longer while keeping every word on the right speaker cannot be punished
+    /// for it.
+    #[test]
+    fn time_weighted_bcubed_does_not_move_when_turns_are_merely_resplit() {
+        // Two speakers, two turns each, 4 s apiece.
+        let hyp = [0usize, 0, 1, 1];
+        let refs = [0usize, 0, 1, 1];
+        let w = [4.0f64, 4.0, 4.0, 4.0];
+        let (_, _, whole) = bcubed_weighted(&hyp, &refs, &w);
+
+        // Same audio, same attribution, every turn split in half.
+        let hyp_split = [0usize, 0, 0, 0, 1, 1, 1, 1];
+        let refs_split = [0usize, 0, 0, 0, 1, 1, 1, 1];
+        let w_split = [2.0f64; 8];
+        let (_, _, split) = bcubed_weighted(&hyp_split, &refs_split, &w_split);
+        approx(split, whole);
+
+        // And an UNEVEN resplit, which is what a real boundary change looks
+        // like: one 8 s turn against 1 s + 7 s.
+        let (_, _, uneven) = bcubed_weighted(&[0, 0, 1, 1], &[0, 0, 1, 1], &[1.0, 7.0, 4.0, 4.0]);
+        approx(uneven, whole);
+    }
+
+    /// Weighting by duration must not blind the metric to real errors: one
+    /// speaker's long turn credited to another has to score worse.
+    #[test]
+    fn time_weighted_bcubed_still_punishes_a_genuinely_wrong_merge() {
+        let (_, _, clean) = bcubed_weighted(&[0, 0, 1, 1], &[0, 0, 1, 1], &[4.0, 4.0, 4.0, 4.0]);
+        // Same reference, but our clustering folds one of B's turns into A.
+        let (_, _, merged) = bcubed_weighted(&[0, 0, 0, 1], &[0, 0, 1, 1], &[4.0, 4.0, 4.0, 4.0]);
+        assert!(
+            merged < clean,
+            "a wrong merge must lower the score: {merged} vs {clean}"
         );
     }
 
