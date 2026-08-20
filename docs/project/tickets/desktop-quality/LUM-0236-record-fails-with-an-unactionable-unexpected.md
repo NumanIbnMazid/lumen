@@ -278,3 +278,37 @@ Two further facts from the same screen:
   and a route to that tab — not `UNEXPECTED`.
 - The backend logs the refusal with its typed reason.
 - `UNEXPECTED` is reserved for genuinely unclassified failures.
+
+## Resolved: the silence is fixed; the cause is narrowed to one candidate (2026-08-20)
+
+**The silent log had a mundane cause.** Roughly fifty lines of `start_recording`
+(`ipc/recording.rs`) carried four failure paths and not one logging statement. Logging was never
+broken — nobody had put a line there. Fixed at commit `d17759f6`: a request is logged when it
+arrives, and a failure names which of the four steps produced it. The risky section moved into
+`begin_recording` so it can be tested directly, and the test was proven to catch the defect by
+removing just the new log lines and watching it fail with nothing captured.
+
+### Two causes eliminated with evidence
+
+- **Not a missing microphone permission.** `audio/mic.rs:86-179` opens the device on a background
+  thread that reports failures only to stderr, never back to the code deciding whether recording
+  started. A denied permission would therefore produce a recording *with no audio*, not a refusal.
+  A throwaway probe also confirmed this machine enumerates a working default microphone.
+- **Not a database or file-permission failure.** `userFacingError.ts:181-420` already classifies
+  both, and either would have shown its own specific message. The generic text is itself evidence
+  the failure said neither "permission" nor "database" — a real clue rather than an absence.
+
+### The leading candidate, stated as a candidate
+
+The debug **file-as-mic** feature arms from environment variables alone and is independent of auth
+state — `sync/supabase_auth.rs:993-998`'s `sign_out()` clears the session and leaves it armed. So a
+signed-out session can still try to play a fixture that may no longer exist at its path, and that
+failure matches every fact of the report, including the generic wording.
+
+This **cannot be proven** against a process that is long gone, and it is recorded as the best fit
+rather than the answer.
+
+### What is settled
+
+A failed recording start can never be invisible again, whatever the cause. The next occurrence will
+name itself in `lumen.log`, which is what this ticket was really about.
