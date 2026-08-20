@@ -7,7 +7,7 @@
 **Type:** bug
 **Owner:** Unassigned
 **Created:** 2026-08-19
-**Updated:** 2026-08-19
+**Updated:** 2026-08-20
 **Related:** LUM-0223, LUM-0192, LUM-0230, LUM-0055
 
 ## What the owner sees
@@ -99,3 +99,63 @@ and it is the largest unused signal available to the attribution problem.
 The committed captures **cannot** prove this fix: they record our resolved `speaker_id` only, and
 the vendor label was already discarded when they were written. Extending the capture is part of
 the work, not an optional extra.
+
+## 2026-08-20 — measured: the gap-fill rule is 66.7%, do not ship it
+
+The rule this ticket proposes was scored against labelled truth before being built. New
+scorer: `apps/desktop/src/lib/vendorLabelLinkageTruth.test.ts`.
+
+**On the 36 Speechmatics finals that still render with no owner, the vendor's label points
+at the right person 24 times — 66.7% (95% CI 50.3–79.8%).** That is a coin-flip-plus, in
+the same band as the three rules already rejected at 46% / 58% / 55%. **Do not ship.**
+
+### The capture extension was already done
+
+The ticket's closing note said extending the capture was part of the work. It is already
+there: `<vendor>-meeting-evidence.json` records `provider_turn_token` on every final — a
+hash of (salt, "provider", epoch sequence, vendor label), so equal tokens mean "same label,
+same epoch" and carry no name. Populated 267/267 Speechmatics, 54/54 Soniox, 0/50
+ElevenLabs. The field was proven populated *before* anything was scored with it.
+
+The note is still right about the **free replay lane**: a replayed capture writes null on
+every final, so only paid captures can score this. That gap stands.
+
+### Per vendor
+
+| vendor | gap-fill precision | why |
+| --- | --- | --- |
+| Speechmatics | **66.7%** (24/36) | the only vendor with both a label and unowned spans |
+| Soniox | no population | zero finals render with no owner in this capture |
+| ElevenLabs | cannot fire | sends no realtime diarization |
+
+### Why: the label is much weaker evidence than it looks
+
+P(two finals sharing a vendor label share a truth speaker) is **45.6%** on Speechmatics and
+**32.8%** on Soniox. Speechmatics issued **3 labels for 4 people**, and its dominant label
+covers 206 finals split 102 B / 88 D. Soniox issued **2 labels for 4 people**. The vendors
+are not solving diarization better than we are; they are solving it worse and we were about
+to trust it.
+
+**As the ticket literally states the rule, it fires zero times on those 36 spans** — donors
+under the same label always disagree with each other. That independently explains the
+earlier paid-leg result where extending the bridge bridged zero additional spans.
+
+### The trap that nearly shipped a 97.2%
+
+Picking the *nearest* token-matched donor scores 35/36 = 97.2%. But **ignoring the vendor
+label entirely** and taking the nearest confident donor already scores 31/36 = 86.1%. The
+label's own contribution is 4 spans, McNemar p = 0.125. The 97.2% is mostly adjacency —
+which is LUM-0230's traced-and-withdrawn idea wearing a vendor label as a disguise.
+
+### One real positive: the shipped bridge's guards are load-bearing
+
+The bridge already shipped in `2bcd02a4` scores **20/21 = 95.2%** on the 23 spans it
+attributes. Its two guards — donors must agree, and each donor's span must still be
+corroborated by the live local timeline — are what turn a 45.6% signal into a 95% rule.
+They claim 23 of the 59 unowned spans and decline the other 36. **Keep the bridge exactly as
+it is.** This is new evidence the guards are load-bearing rather than merely cautious.
+
+### Limitation
+
+One paid capture per vendor, and only Speechmatics has both a label and unowned spans, so
+the 66.7% rests on 36 short spans (120–760 ms) in one 120 s AMI slice.
