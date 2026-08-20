@@ -2545,7 +2545,7 @@ impl DbHandle {
                         Self::sync_enqueue_row_push_conn(&tx, SyncPushTable::Device, sid)?;
                         log::info!(
                             "[lumen] device: adopted {} (has recordings); tombstoned orphan {}",
-                            &better_id,
+                            better_id,
                             sid
                         );
                         better_id
@@ -2612,7 +2612,7 @@ impl DbHandle {
                 Self::sync_enqueue_row_push_conn(&tx, SyncPushTable::Device, dup_id)?;
                 log::info!(
                     "[lumen] device: tombstoned duplicate {} (same label/platform as active device {})",
-                    dup_id, &id
+                    dup_id, id
                 );
             }
         }
