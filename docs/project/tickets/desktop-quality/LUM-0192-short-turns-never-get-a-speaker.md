@@ -5,7 +5,7 @@
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-31
-**Updated:** 2026-08-18
+**Updated:** 2026-08-20
 **Issue:** #253
 **Landed:**
 **Related:** LUM-0091 (a new speaker's first seconds go to the previous speaker), LUM-0119
@@ -2197,3 +2197,39 @@ earlier dwell reading was worth.
 
 Verified: `cargo test --bin lumen -- --test-threads=1` 1327 passed, 0 failed; fmt and privacy
 clean.
+
+## 2026-08-20 — this ticket, not LUM-0223, holds most of the error
+
+Measured at HEAD `2c4ff2fd` with `bash scripts/speaker-harness.sh`, AMI ES2004a 720–840 s.
+The harness had been filtering the decomposition out of its own summary; it now prints.
+
+```
+thresh  clusters   B3-F1   purity     DER%    miss%      FA%    conf%
+  0.40         6   0.905    0.971    27.65    25.49     0.60     1.56   <- shipped
+  0.45         7   0.876    0.971    28.79    25.49     0.60     2.70
+  0.55         9   0.864    1.000    30.06    25.49     0.60     3.97
+  0.70        22   0.463    1.000    43.95    25.49     0.60    17.86
+=> OVER-SPLIT WATCH: clusters 6 vs truth roster 4 => spurious 2
+```
+
+**Missed speech is 25.49% of 27.65% total DER — 92% of our error.** Confusion, the
+"words land on the wrong speaker" symptom that LUM-0223 has been chasing through eight
+eliminated approaches, is **1.56%**. We have been working the small term.
+
+**`miss%` does not move by one hundredth across the whole 0.40→0.90 sweep.** It is fixed
+before clustering runs. No threshold, no relabel rule, and no turn-ledger change can reach
+it — which is consistent with every rule-shaped attempt on LUM-0223 failing to move the
+reader-visible outcome.
+
+Candidate causes, in suspected order — being decomposed now against the same fixture:
+1. overlapped frames dropped (`segmentation.rs` makes a two-speaker frame nobody's turn);
+2. turns under the 1.2 s embed floor (`MIN_EMBED_SAMPLES = 19_200`) — this ticket's
+   original subject, and backchannels in a four-person meeting are mostly shorter;
+3. pyannote's own missed speech, inherited from the model.
+
+**Six clusters for four people** is the separate, clustering-reachable half: each spurious
+cluster is a candidate "Unknown speaker" row. That half stays on LUM-0223.
+
+This is the contradicting evidence LUM-0223's "no ninth approach" clause requires. The
+eight eliminated attempts were all scored on row purity and attribution precision — both
+confusion-side. None was scored against miss.
