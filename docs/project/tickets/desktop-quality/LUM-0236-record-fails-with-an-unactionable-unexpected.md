@@ -1,6 +1,7 @@
 # LUM-0236 — Record fails with an unactionable "UNEXPECTED"
 
-**Status:** Todo
+**Status:** Blocked
+**Blocker:** unverifiable while a second Lumen instance runs — quit `/Applications/Lumen.app` and re-run; see the final section
 **Track:** desktop-quality
 **Priority:** P2
 **Type:** bug
@@ -161,3 +162,51 @@ Two Lumen instances sharing a bundle id cannot be told apart by activation alone
 window by its content before trusting a screenshot** — or have the operator quit the installed app
 for the duration, which is the only reliable separation. This mis-attribution happened twice in one
 session before it was caught.
+
+## Final position: none of these observations is safely attributable (2026-08-20)
+
+After two corrections in opposite directions, the honest conclusion is that **no observation in
+this ticket can be assigned to a specific app instance**, and the ticket should be treated as
+unverified until it is re-run under conditions that make attribution possible.
+
+### Why attribution failed, established with evidence
+
+Two Lumen instances were running: a dev replay build and `/Applications/Lumen.app`. Every method
+tried to tell their windows apart failed:
+
+| method | result |
+| --- | --- |
+| bundle id activation | both are `app.lumen.desktop` |
+| activation **by process id** | succeeded — `System Events` confirmed the replay pid was frontmost |
+| window **name** | both `Lumen` |
+| window **position and size** | **identical** — both `(0, 33)`, `1512 x 898` |
+| screenshot content | indistinguishable; both show the same cloud-synced session list |
+
+So the replay instance was frontmost by every check available, and the visible window still showed
+an error stamped `2026-08-19T22:18:07.131Z` on a **freshly created** data root.
+
+### The persistence theory is also disproved
+
+`~/Library/WebKit/` holds `app.lumen.desktop`, `app.lumen.desktop.currentreplay` and
+`app.lumen.desktop.currentreplay2` — webview stores outside `LUMEN_TEST_DATA_DIR`, which looked
+like the mechanism. It is not: the reference uuid appears in none of them, and both replay stores
+were last written **2026-07-22**, months before this session. No write path for the report exists
+in the frontend either.
+
+So there is no persistence bug, **and** no explanation for a stale error appearing in a
+fresh-root instance — which means the premise (that it *was* the fresh-root instance) is the part
+that should be doubted.
+
+### What this ticket is worth as it stands
+
+- **The `UNEXPECTED` report itself**: recorded, but attribution is uncertain for the same reason
+  as everything else here. Re-run it before acting.
+- **Withdrawn and staying withdrawn**: the panel-rendering, non-dismissal and persistence claims.
+- **Commit `4a117587`** (fallbacks in `globalErrorHandlers.ts`) stands on its own reasoning — the
+  handler is installed at boot and can fire before stylesheets load — and is **not** evidenced by
+  anything here.
+
+### How to make this ticket answerable
+
+Quit `/Applications/Lumen.app` so exactly one instance exists, then re-run. That is the only
+reliable separation, and the runbook now says so. Nothing short of it worked.
