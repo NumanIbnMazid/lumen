@@ -2379,3 +2379,81 @@ turning a red test green. It was not — the panic is `unsafe meeting evidence s
 boundary`, the capture writer refusing to stage from a git worktree. Environmental, not
 diarization. The numbers print before it and are unaffected. Re-run in a matched
 environment for the comparison above.
+
+## 2026-08-21 — the gate metric audit, and a pre-registered judgment for the 0.4 s bound
+
+An independent audit of `der_eval.rs`'s B-cubed implementation (full trace in the run's
+`findings/b3-scorer-audit.md`) established three things:
+
+1. **The gated B3-F1 is per-turn, count-weighted, single-label, over hypothesis-defined
+   elements.** No published diarization B-cubed uses hypothesis-defined elements. Verified
+   numerically with the repo's own math: merging correct turns *lowers* the gated score with zero
+   attribution change, and splitting correct turns *raises* it (0.847 → 0.916 in simulation) —
+   the exact "purchasable by chopping rows" direction this ticket family has been burned by
+   (`daf8598b`, reverted as `b94f201a`).
+2. **The honest metric already ships.** `bcubed_weighted` (time-weighted, landed in `15c2432a`
+   with in-file rationale predating the 0.4 s question) is printed on every harness run and
+   asserted by nothing. It is invariant under merging/splitting of correct turns, and it does
+   catch real misattribution: the unbounded-overlap variant scores 0.954 with confusion 3.21%.
+3. **The 0.4 s candidate's time-weighted value has never been measured.** Known values bracket
+   it: baseline 0.973, shipped `/11` 0.970, unbounded 0.954.
+
+**Pre-registered, before measuring the candidate** (so the judgment cannot be fitted to the
+number): the 0.4 s bound is worth an owner decision only if, measured on
+`scripts/speaker-harness.sh` with the patch applied at HEAD,
+
+- AMI **time-weighted** B3-F1 ≥ **0.960** (fails the known-bad 0.954, keeps 0.010 slack under
+  the 0.970 shipped baseline);
+- AMI conf% ≤ 2.06 (baseline 1.56 + 0.5);
+- AMI DER improves on 26.46%;
+- the over-split watch reports no new spurious cluster;
+- the LibriSpeech leg is **byte-identical** (it has no overlap; any drift is a bug in the
+  measurement).
+
+If any of these fails, the candidate is dropped and this entry records the number that killed
+it. If all pass, the decision goes to the owner as an A1 — shipping it requires replacing the
+count-weighted floor with a time-weighted one on the AMI leg, and gate surgery is not an
+agent's call (the count-weighted floors are owner-set, and this ticket's own 2026-07-31 note
+pre-commits against loosening a bound to admit a change).
+
+Also pre-registered, same criteria, before any number is seen: **variant B — keep the shipped
+`/11` bound but reset the survived-overlap budget when the speaker returns to solo speech.**
+The shipped counter is cumulative per run (`turns_from_masks` never resets it while the run
+lives), so one early interjection consumes the whole allowance and a later one closes the turn.
+The interjection rationale is per interjection, not per lifetime of the run. Variant B may
+recover part of the 0.4 s gain without ever extending through more than 0.109 s of any single
+overlap — if it does, it may be shippable under the EXISTING gates with no owner decision at
+all, which would make it strictly preferable.
+
+### The measurements, against those pre-registered criteria — 2026-08-21
+
+Both variants measured on `bash scripts/speaker-harness.sh` in this tree, one diagnostic edit at
+a time, file restored between runs. LibriSpeech is **byte-identical in every run** (DER 17.94%,
+B3-F1 0.944, time-weighted 0.957, 18 clusters, spurious 0) — the no-overlap falsifiability check
+holds for both.
+
+AMI ES2004a at the shipped threshold 0.40:
+
+| | shipped `/11` cumulative | **variant B: `/11` per interjection** | variant `/3` cumulative |
+| --- | ---: | ---: | ---: |
+| DER | 26.46% | **26.00%** | **23.25%** |
+| miss% | 24.30 | 23.76 | 21.05 |
+| conf% | ~1.56 | 1.64 | 1.57 |
+| count-weighted B3-F1 (gated, floor 0.90) | 0.902 | **0.902 — PASS** | 0.888 — **FAIL** |
+| time-weighted B3-F1 | 0.970 | 0.969 | 0.968 |
+| clusters vs roster 4 | 6 | 6 | 6 |
+| harness verdict | PASS | **PASS both legs** | AMI gate FAIL |
+
+**Variant B ships.** Every pre-registered criterion passes and so do the existing owner-set
+gates: half a DER point of recovered missed speech, confusion within noise, the gated metric
+unchanged at 0.902, no new spurious cluster. The budget-reset also matches the constant's own
+stated rationale. Landed with a regression test proven red without the fix
+(`each_brief_interjection_gets_its_own_survival_budget`: 2 turns without the reset, 1 with) and
+a guard test that a handover-length overlap still closes the run.
+
+**Variant /3 passes every honest criterion and fails only the count-weighted floor** — time
+weighted 0.968 ≥ the pre-registered 0.960, confusion 1.57 ≤ 2.06, DER 23.25 < 26.46, no new
+spurious cluster, LibriSpeech untouched. Per the pre-registration this goes to the owner as an
+A1: shipping the remaining 2.75 points requires replacing the AMI leg's count-weighted floor
+with a time-weighted one, and gate surgery is not an agent's call. The A1 is in the run's
+`ATTENTION.md` and on issue #253.

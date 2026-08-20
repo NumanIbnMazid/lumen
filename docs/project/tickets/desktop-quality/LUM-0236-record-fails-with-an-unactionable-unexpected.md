@@ -313,3 +313,13 @@ rather than the answer.
 
 A failed recording start can never be invisible again, whatever the cause. The next occurrence will
 name itself in `lumen.log`, which is what this ticket was really about.
+
+## 2026-08-21 — the attribution hazard that plagued this ticket is structurally gone
+
+`/Applications/Lumen.app` is no longer installed (verified: no bundle in `/Applications`, no
+running process). Every earlier mis-attribution here came from two indistinguishable instances;
+with only the dev replay instance possible, native observations are attributable again. The
+background lane (LUM-0237) adds window-id-only screenshots and pid-scoped automation, which is
+the observation discipline this ticket's history demanded. Remaining scope is unchanged: the
+typed, actionable message with the Cloud & sync route when the live caption backend is
+`None (idle)`.
