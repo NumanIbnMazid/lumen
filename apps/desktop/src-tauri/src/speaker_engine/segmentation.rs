@@ -108,7 +108,9 @@ pub struct TurnOrigin {
     /// 0-based ordinal of the 10 s window this turn was cut from.
     pub window: usize,
     /// The single-bit [`POWERSET`] mask (0b001 / 0b010 / 0b100) pyannote gave
-    /// every frame of this run.
+    /// this run's solo frames. Frames inside a survived brief interjection
+    /// carry this speaker plus the interjector; the run's identity is still
+    /// its solo voice.
     pub local_speaker: u8,
 }
 
@@ -383,33 +385,51 @@ impl PyannoteSegmenter {
 /// run-splitting and the local-speaker stamping can be tested from synthetic
 /// masks. The window's own inference is the only part that needs the model, and
 /// none of the reasoning about who is who lives there.
-/// How much continuous overlap a run may survive before it is closed anyway.
+///
+/// How much overlap one interjection may put into a run before it closes.
 ///
 /// Beyond this, two voices together are more likely a handover than an
 /// interjection, and extending through a handover credits the wrong speaker.
 /// The budget is **per interjection**: it refills when the speaker resumes
 /// alone, because "brief" describes each interruption, not the sum of every
 /// interruption across the run's lifetime — a cumulative budget silently
-/// closed the turn on the second "yeah" of a long monologue.
-/// Measured on AMI ES2004a: unbounded, confusion doubles (1.56% -> 3.21%) and
-/// time-weighted B3-F1 falls 0.973 -> 0.954. At this bound, cumulative,
-/// confusion is flat and time-weighted B3-F1 is 0.970 at DER 26.46%; per
-/// interjection it is confusion 1.64%, time-weighted B3-F1 0.969, DER 26.00%.
-/// Larger bounds recover more speech still (0.4 s reaches DER 23.25% with
-/// confusion flat at 1.57%) but fail the turn-counted B3-F1 floor, which
-/// LUM-0192 records as a metric artefact rather than a quality loss.
+/// closed the turn on the second "yeah" of a long monologue. The refill is
+/// earned (one budget frame per two solo frames, see `turns_from_masks`), so
+/// no single stretch exceeds this constant and the aggregate overlap inside
+/// one turn stays under a third of its frames even against an adversarial
+/// dropout cadence.
+/// Measured on AMI ES2004a: with no survival at all, DER is 27.65%;
+/// unbounded, confusion doubles (1.56% -> 3.21%) and time-weighted B3-F1
+/// falls 0.973 -> 0.954. At this bound, cumulative-per-run, confusion is
+/// flat and time-weighted B3-F1 is 0.970 at DER 26.46%; per interjection the
+/// flatness is traded slightly for coverage — see the LUM-0192 measurement
+/// table for the earned-refill figures. Larger bounds recover more speech
+/// still (0.4 s reaches DER 23.25% with confusion flat at 1.57%) but fail
+/// the turn-counted B3-F1 floor, which LUM-0192 records as a metric artefact
+/// rather than a quality loss.
 const MAX_SURVIVED_OVERLAP_FRAMES: usize = (MIN_TURN_SAMPLES / 11) / FRAME_SHIFT;
 
 fn turns_from_masks(turns: &mut Vec<SegmentedTurn>, win_start: usize, masks: &[u8], total: usize) {
     let mut run_mask = 0u8;
     let mut run_start_frame = 0usize;
     let mut overlap_frames = 0usize;
+    let mut solo_streak = 0usize;
     let is_single = |m: u8| m.count_ones() == 1;
     for (f, &m) in masks.iter().enumerate() {
         if is_single(m) && m == run_mask {
-            // The speaker is alone again: the interjection (if any) is over,
-            // so the next one starts with a full survival budget.
-            overlap_frames = 0;
+            // The speaker is alone again, so the survival budget refills —
+            // but the refill is EARNED, one frame per two solo frames. A free
+            // reset would let one solo frame re-arm the whole budget, and
+            // pyannote's powerset argmax drops the second voice for single
+            // frames at unvoiced consonants during sustained crosstalk, so a
+            // free reset extends a run through a genuinely two-voice stretch
+            // one dropout at a time. Earned at 1:2, survival needs the run to
+            // be at least two-thirds its own speaker's solo speech; a spaced
+            // "yeah" across a monologue still costs nothing.
+            solo_streak += 1;
+            if solo_streak % 2 == 0 {
+                overlap_frames = overlap_frames.saturating_sub(1);
+            }
             continue; // extend current run
         }
         // Brief overlap in which this speaker is still active extends the run:
@@ -418,12 +438,14 @@ fn turns_from_masks(turns: &mut Vec<SegmentedTurn>, win_start: usize, masks: &[u
         // changing hands, and extending through a handover credits the wrong
         // speaker.
         if is_single(run_mask) && (m & run_mask) == run_mask {
+            solo_streak = 0;
             overlap_frames += 1;
             if overlap_frames <= MAX_SURVIVED_OVERLAP_FRAMES {
                 continue;
             }
         } else {
             overlap_frames = 0;
+            solo_streak = 0;
         }
         // Close the previous run if it was a single speaker.
         if is_single(run_mask) {
@@ -718,14 +740,16 @@ mod tests {
 
     #[test]
     fn each_brief_interjection_gets_its_own_survival_budget() {
-        // A monologue with two separate brief interjections, each within the
-        // bound. A cumulative budget spends itself on the first one and closes
-        // the turn on the second; per-interjection, the run survives both.
+        // A monologue with two separate full-budget interjections, repaid by
+        // long solo stretches between them. A cumulative budget closes the
+        // turn on the second one for ANY bound value (2·MAX > MAX);
+        // per-interjection with the earned refill, the run survives both.
+        let max = MAX_SURVIVED_OVERLAP_FRAMES;
         let mut masks = vec![0b001u8; 300];
-        for m in masks.iter_mut().take(105).skip(100) {
+        for m in masks.iter_mut().take(100 + max).skip(100) {
             *m = 0b011;
         }
-        for m in masks.iter_mut().take(205).skip(200) {
+        for m in masks.iter_mut().take(200 + max).skip(200) {
             *m = 0b011;
         }
         let mut turns = Vec::new();
@@ -743,13 +767,12 @@ mod tests {
     fn a_long_overlap_still_closes_the_run() {
         // The bound still binds per interjection: a stretch of two voices
         // longer than the budget is a handover, and extending through it
-        // would credit the wrong speaker.
+        // would credit the wrong speaker. Spans are pinned so the boundary
+        // itself is asserted: the run survives exactly MAX overlap frames and
+        // closes on the next one; the voice re-opens on its first solo frame.
+        let max = MAX_SURVIVED_OVERLAP_FRAMES;
         let mut masks = vec![0b001u8; 300];
-        for m in masks
-            .iter_mut()
-            .take(100 + MAX_SURVIVED_OVERLAP_FRAMES + 9)
-            .skip(100)
-        {
+        for m in masks.iter_mut().take(100 + max + 1).skip(100) {
             *m = 0b011;
         }
         let mut turns = Vec::new();
@@ -759,6 +782,32 @@ mod tests {
             2,
             "a handover-length overlap closes the run and the voice re-opens after it"
         );
+        assert_eq!(turns[0].turn.end, (100 + max) * FRAME_SHIFT);
+        assert_eq!(turns[1].turn.start, (100 + max + 1) * FRAME_SHIFT);
+    }
+
+    #[test]
+    fn alternating_dropout_frames_cannot_keep_a_run_alive() {
+        // pyannote's powerset argmax drops the second voice for single frames
+        // at unvoiced consonants, so sustained crosstalk can read as
+        // overlap-solo alternation. A free budget reset would extend the run
+        // through the whole stretch one dropout at a time; the earned refill
+        // (no payback from a lone solo frame) closes it right after the
+        // budget is spent — the (MAX+1)th overlap frame, at 100 + 2·MAX.
+        let max = MAX_SURVIVED_OVERLAP_FRAMES;
+        let mut masks = vec![0b001u8; 300];
+        let mut f = 100;
+        while f < 100 + 4 * max {
+            masks[f] = 0b011;
+            f += 2;
+        }
+        let mut turns = Vec::new();
+        turns_from_masks(&mut turns, 0, &masks, 300 * FRAME_SHIFT);
+        assert!(
+            turns.len() >= 2,
+            "sustained alternation must close the run, not extend it forever"
+        );
+        assert_eq!(turns[0].turn.end, (100 + 2 * max) * FRAME_SHIFT);
     }
 
     #[test]

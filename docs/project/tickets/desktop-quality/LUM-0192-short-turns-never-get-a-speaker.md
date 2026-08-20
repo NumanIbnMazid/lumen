@@ -2457,3 +2457,30 @@ spurious cluster, LibriSpeech untouched. Per the pre-registration this goes to t
 A1: shipping the remaining 2.75 points requires replacing the AMI leg's count-weighted floor
 with a time-weighted one, and gate surgery is not an agent's call. The A1 is in the run's
 `ATTENTION.md` and on issue #253.
+
+### Independent review of the shipped variant B, and the earned refill — 2026-08-21
+
+The reviewer confirmed the direction and the discipline, then found the hole: a free reset lets
+**one** solo frame re-arm the whole budget, and pyannote's powerset argmax drops the second
+voice for single frames at unvoiced consonants during sustained crosstalk. Reproduced on an
+independent port: alternating overlap/solo keeps one run alive through an entire 10 s window at
+up to **85.6% two-voice audio**, all credited to one speaker — and such a run is not `padded`,
+so the embedding worker would also *teach* the cluster from that mixture. The old cumulative
+budget had silently guaranteed no emitted turn ever carried more than 101 ms of overlap; the
+free reset removed that with nothing in its place.
+
+Fixed in the same landing: **the refill is earned — one budget frame per two solo frames.** A
+lone dropout frame repays nothing, so alternation closes the run right after the budget spends
+(pinned by `alternating_dropout_frames_cannot_keep_a_run_alive`); a spaced "yeah" across a
+monologue still costs nothing (two spaced full-budget interjections survive, and a cumulative
+budget provably cannot pass that test for any bound value). Aggregate overlap inside one turn
+is bounded under a third of its frames even adversarially, each stretch still ≤ 101 ms.
+
+Re-measured with the earned refill: AMI DER **26.02%** (26.46 cumulative → 26.00 free reset →
+26.02 earned), miss 23.78, conf 1.64, B3-F1 0.902, time-weighted 0.969, clusters 6, both legs
+PASS, LibriSpeech byte-identical. The 0.02-point give-back against the free reset is the price
+of the bound, and it is the right trade.
+
+Remaining review notes recorded, not blocking: the `is_padded()` teach-path comment in
+`embedding_worker.rs` now states the bounded contamination honestly; if AMI confusion ever
+moves, the lever is carrying the overlapped share on the turn and gating `teach`, not padding.
