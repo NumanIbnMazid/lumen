@@ -1367,6 +1367,24 @@ pub enum VoiceProfilePushDecision {
 // which also means a future variant cannot silently satisfy a "nothing was sent"
 // assertion.
 
+/// Outcome of [`DbHandle::resolve_voice_profile_collision`]: what happened
+/// when a speaker's evidence-derived profile link collided with another
+/// speaker in the same meeting already holding that profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VoiceProfileLinkDecision {
+    /// Stored voice-print evidence confidently agreed the candidate and the
+    /// existing claimant are one physical voice — the candidate speaker was
+    /// folded into `survivor_speaker_id` via
+    /// [`DbHandle::merge_meeting_speaker_into_target`], so one identity now
+    /// owns every row.
+    Consolidated { survivor_speaker_id: String },
+    /// The evidence did not confidently agree (or the candidate's name is a
+    /// user's own assertion, never auto-cleared) — the link stays refused,
+    /// exactly as [`DbHandle::meeting_voice_profile_claimed_by_other_speaker`]
+    /// has always refused it.
+    Refused,
+}
+
 /// Trash older than this is permanently removed on startup (30 days).
 pub const TRASH_RETENTION_MS: i64 = 30_i64 * 24 * 60 * 60 * 1000;
 
@@ -7662,6 +7680,187 @@ impl DbHandle {
         Ok(n > 0)
     }
 
+    /// Speaker rows in this meeting already linked to `voice_profile_id`,
+    /// excluding `except_speaker_id` — the concrete claimant(s)
+    /// [`Self::meeting_voice_profile_claimed_by_other_speaker`] only reports
+    /// the existence of. [`Self::resolve_voice_profile_collision`] uses this
+    /// to find who a confidently-same-voice candidate should consolidate
+    /// into.
+    pub fn meeting_speakers_claiming_voice_profile(
+        &self,
+        meeting_id: &str,
+        voice_profile_id: &str,
+        except_speaker_id: &str,
+    ) -> Result<Vec<SpeakerRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, meeting_id, label, name, voice_profile_id, match_source, created_at, updated_at \
+             FROM speaker \
+             WHERE meeting_id = ?1 AND id != ?2 AND voice_profile_id = ?3 \
+               AND deleted_at IS NULL",
+        )?;
+        let rows = stmt.query_map(
+            params![meeting_id, except_speaker_id, voice_profile_id],
+            |row| {
+                Ok(SpeakerRow {
+                    id: row.get(0)?,
+                    meeting_id: row.get(1)?,
+                    label: row.get(2)?,
+                    name: row.get(3)?,
+                    voice_profile_id: row.get(4)?,
+                    match_source: row.get(5)?,
+                    created_at: row.get(6)?,
+                    updated_at: row.get(7)?,
+                })
+            },
+        )?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+    }
+
+    /// After [`Self::meeting_voice_profile_claimed_by_other_speaker`] refuses
+    /// a link, strip the name this row was about to borrow from the
+    /// already-claimed profile. GUARD 1 only ever withheld
+    /// `voice_profile_id`; it never touched the display string, which is why
+    /// a refused row could still show the claimed profile's name — the exact
+    /// "two distinct voices share a display name" outcome the guard's own
+    /// comment warns about. `match_source` resets to `"unknown"` so the row
+    /// reads as an unresolved speaker rather than a stale voice-library
+    /// match. Callers must never call this for a `match_source = "manual"`
+    /// row — a name the user typed is terminal, never auto-cleared.
+    pub fn clear_unlinked_speaker_name(&self, speaker_id: &str) -> Result<(), DbError> {
+        let meeting_id = {
+            let conn = self.conn.lock().unwrap();
+            let meeting_id: Option<String> = conn
+                .query_row(
+                    "SELECT meeting_id FROM speaker WHERE id = ?1",
+                    params![speaker_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            conn.execute(
+                "UPDATE speaker SET name = NULL, match_source = 'unknown' WHERE id = ?1",
+                params![speaker_id],
+            )?;
+            meeting_id
+        };
+        if let Some(ref mid) = meeting_id {
+            self.sync_transcript_document_snapshot(mid, "voice_profile_collision_refused")?;
+        }
+        Ok(())
+    }
+
+    /// DB-layer mirror of `speechmatics::evaluate_print_overlap_match`: the
+    /// same precision-first print-overlap gate
+    /// ([`crate::speaker_engine::gates::evaluate_print_overlap_candidate`]),
+    /// reassembled here from already-`pub` `DbHandle` methods because that
+    /// wrapper is private to a module this guard's refusal must not
+    /// otherwise touch. Returns the confidently-matched profile id, or
+    /// `None` when the evidence is too thin, too weak, or ambiguous.
+    fn confident_speechmatics_profile_match(
+        &self,
+        prints: &[String],
+        min_hits: usize,
+    ) -> Option<String> {
+        let trimmed: Vec<String> = prints
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if trimmed.len() < crate::speaker_engine::gates::MIN_INCOMING_IDENTIFIERS {
+            return None;
+        }
+        let (best_id, _name, best_hits, second_hits) = self
+            .strongest_voice_profile_match_top_two(&trimmed)
+            .ok()??;
+        let stored = self
+            .speechmatics_identifiers_for_profile(&best_id)
+            .unwrap_or_default();
+        match crate::speaker_engine::gates::evaluate_print_overlap_candidate(
+            &trimmed,
+            best_hits,
+            second_hits,
+            &stored,
+            min_hits,
+        ) {
+            crate::speaker_engine::gates::OverlapVerdict::Match => Some(best_id),
+            crate::speaker_engine::gates::OverlapVerdict::Reject => None,
+        }
+    }
+
+    /// Resolve a GUARD-1 collision instead of flatly refusing it. `speaker_id`
+    /// wants to link `voice_profile_id`, and
+    /// [`Self::meeting_voice_profile_claimed_by_other_speaker`] has already
+    /// found another speaker in `meeting_id` holds it. The full acoustic
+    /// engine (`SpeakerEngine::find_consolidation_candidate`,
+    /// `SpeakerEngine::recognize`) is not reachable here — both guard call
+    /// sites run with no live `SpeakerEngine` for this meeting in memory
+    /// (`backfill_voice_identifiers_from_pending_speakers` runs post-flush;
+    /// `persist_speakers_result_db` runs specifically when `live_buffer` is
+    /// `None`) — so this reuses the same print-overlap machinery the
+    /// engine's own collision resolver (`recognize`'s
+    /// `RecognitionSource::PrintOverlap` branch) and the live path's
+    /// `evaluate_print_overlap_match` already trust for "is this really this
+    /// profile's voice", at the same first-contact bar
+    /// ([`crate::speaker_engine::gates::MIN_PRINTS_FOR_AUTO_RECOGNITION`]).
+    /// No threshold here is new or widened.
+    ///
+    /// - `speaker_id`'s own `match_source` is `"manual"` (a name the user
+    ///   typed): mirrors the engine's own "never fold a manual cluster away"
+    ///   rule — refused, completely untouched.
+    /// - Exactly one other speaker claims the profile, and `speaker_id`'s
+    ///   stored prints confidently match it: they are one physical voice.
+    ///   [`Self::merge_meeting_speaker_into_target`] reassigns every segment
+    ///   onto the claimant and drops the duplicate row, so one identity owns
+    ///   the paragraph.
+    /// - Anything else (weak/ambiguous evidence, zero or multiple
+    ///   claimants): refuse the link, and
+    ///   [`Self::clear_unlinked_speaker_name`] the candidate so the claimed
+    ///   profile's name does not stay on screen for a voice that was never
+    ///   confirmed to be it.
+    pub fn resolve_voice_profile_collision(
+        &self,
+        meeting_id: &str,
+        speaker_id: &str,
+        voice_profile_id: &str,
+    ) -> Result<VoiceProfileLinkDecision, DbError> {
+        let match_source: Option<String> = {
+            let conn = self.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT match_source FROM speaker WHERE id = ?1",
+                params![speaker_id],
+                |r| r.get(0),
+            )
+            .optional()?
+        };
+        if match_source.as_deref() == Some("manual") {
+            return Ok(VoiceProfileLinkDecision::Refused);
+        }
+        let claimants =
+            self.meeting_speakers_claiming_voice_profile(meeting_id, voice_profile_id, speaker_id)?;
+        let candidate_prints = self.get_pending_speechmatics_identifiers_for_speaker(speaker_id)?;
+        let confident_match = self.confident_speechmatics_profile_match(
+            &candidate_prints,
+            crate::speaker_engine::gates::MIN_PRINTS_FOR_AUTO_RECOGNITION,
+        );
+        let same_voice = confident_match.as_deref() == Some(voice_profile_id);
+        if same_voice {
+            if let [claimant] = claimants.as_slice() {
+                let survivor_speaker_id = claimant.id.clone();
+                self.merge_meeting_speaker_into_target(
+                    meeting_id,
+                    speaker_id,
+                    &survivor_speaker_id,
+                    "voice_profile_collision_consolidation",
+                )?;
+                return Ok(VoiceProfileLinkDecision::Consolidated {
+                    survivor_speaker_id,
+                });
+            }
+        }
+        self.clear_unlinked_speaker_name(speaker_id)?;
+        Ok(VoiceProfileLinkDecision::Refused)
+    }
+
     /// Upsert a speaker row during live capture so rename + enrollment survives
     /// before the post-stop flush. Merges `extra_pending` into any existing stash.
     pub fn upsert_speaker_row_for_enrollment(
@@ -8401,18 +8600,37 @@ impl DbHandle {
                     continue;
                 }
                 // Cross-cluster guard: another speaker in the same meeting
-                // already holding this profile means two distinct voices share
-                // a display name — refuse the link and keep the stash intact
-                // so the user's later manual action can resolve it.
+                // already holding this profile means two distinct voices
+                // might share a display name. Ask the same print-overlap
+                // evidence the engine's own collision resolver
+                // (`SpeakerEngine::recognize`) trusts for this identical
+                // situation: same voice under a new label consolidates onto
+                // the claimant so one identity owns the paragraph; anything
+                // else keeps the stash intact for later manual resolution,
+                // exactly as before, and strips the borrowed name so it
+                // stops showing on screen.
                 if self
                     .meeting_voice_profile_claimed_by_other_speaker(&meeting_id, &pid, &speaker_id)
                     .unwrap_or(false)
                 {
-                    log::warn!(
-                        "[db] backfill: skipped linking speaker {speaker_id} to voice \
-                         profile {pid} — another cluster in meeting {meeting_id} already \
-                         holds that profile"
-                    );
+                    match self.resolve_voice_profile_collision(&meeting_id, &speaker_id, &pid) {
+                        Ok(VoiceProfileLinkDecision::Consolidated { .. }) => {
+                            log::info!(
+                                "[db] backfill: consolidated speaker {speaker_id} into the \
+                                 existing claimant of voice profile {pid} in meeting \
+                                 {meeting_id} — stored prints confidently agree it is the \
+                                 same voice"
+                            );
+                            promoted += 1;
+                        }
+                        Ok(VoiceProfileLinkDecision::Refused) | Err(_) => {
+                            log::warn!(
+                                "[db] backfill: skipped linking speaker {speaker_id} to voice \
+                                 profile {pid} — another cluster in meeting {meeting_id} already \
+                                 holds that profile"
+                            );
+                        }
+                    }
                     continue;
                 }
                 let _ = self.link_speaker_to_voice_profile(&speaker_id, &pid);
@@ -16301,6 +16519,177 @@ mod streaming_insert_tests {
             vec!["s2-print".to_string()],
             "stash must stay intact for later manual resolution"
         );
+    }
+
+    #[test]
+    fn backfill_pending_identifiers_consolidates_returning_speaker_with_confident_print_evidence() {
+        // Same physical voice, two diarization clusters: S1 already holds
+        // the "Gitlab Host" profile with a real enrollment; S2 is a later
+        // cluster for the returning speaker, named the same but not yet
+        // linked. Its stashed prints confidently match S1's stored
+        // enrollment, so this is exactly the case GUARD 1 must stop flatly
+        // refusing — one identity should own both clusters' rows afterward.
+        let (db, mid) = fresh_db_with_meeting();
+        let gh_pid = db
+            .upsert_voice_profile_by_name("Gitlab Host")
+            .expect("profile");
+        for print in ["gh-1", "gh-2", "gh-3"] {
+            db.insert_voice_profile_identifier(&gh_pid, "speechmatics", print)
+                .expect("stored print");
+        }
+        let s1 = db.insert_speaker(&mid, "S1").expect("s1");
+        db.link_speaker_to_voice_profile(&s1.id, &gh_pid)
+            .expect("link s1");
+
+        // S2 is auto-named (not a manual rename) but never durably linked —
+        // the exact "named on screen, never linked" row shape this ticket
+        // describes.
+        let mut s2 = db.insert_speaker(&mid, "S2").expect("s2");
+        s2.name = Some("Gitlab Host".to_string());
+        s2.match_source = "unknown".to_string();
+        db.upsert_speaker_row_for_enrollment(&s2, &[])
+            .expect("seed unlinked-but-named row");
+        db.merge_pending_speechmatics_identifiers_for_speaker(
+            &s2.id,
+            &["gh-1".into(), "gh-2".into(), "gh-3".into()],
+        )
+        .expect("stash");
+
+        let seg = db
+            .insert_transcript_segment(&mid, 1_000, 1_500, "hello again", None, None)
+            .expect("segment");
+        db.assign_speaker_for_range_restricted(
+            &mid,
+            seg.start_ms,
+            seg.end_ms,
+            Some(&s2.id),
+            "test_setup",
+            RangeOwnerRestriction::AnyOwner,
+        )
+        .expect("assign segment to s2");
+
+        let promoted = db
+            .backfill_voice_identifiers_from_pending_speakers()
+            .expect("backfill");
+        assert!(promoted > 0, "consolidation must count as a promotion");
+
+        assert!(
+            db.get_speaker(&s2.id).expect("get").is_none(),
+            "the duplicate cluster must be folded away, not left refused"
+        );
+        let s1_after = db.get_speaker(&s1.id).expect("get").expect("s1 survives");
+        assert_eq!(s1_after.voice_profile_id.as_deref(), Some(gh_pid.as_str()));
+
+        let segs = db.get_transcript_segments(&mid).expect("segments");
+        let seg_after = segs
+            .iter()
+            .find(|row| row.id == seg.id)
+            .expect("segment still present");
+        assert_eq!(
+            seg_after.speaker_id.as_deref(),
+            Some(s1.id.as_str()),
+            "consolidation must reassign the duplicate's rows onto the surviving identity \
+             so the transcript paragraph merges under one speaker"
+        );
+    }
+
+    #[test]
+    fn backfill_pending_identifiers_refuses_and_clears_borrowed_name_when_prints_disagree() {
+        // Same shape as the confident-match case, but S2's stashed prints
+        // share nothing with the profile S1 already holds — the evidence
+        // cannot confidently say these are the same voice. The link must
+        // stay refused, AND the name S2 was about to borrow must not stay on
+        // screen: that is precisely the "two distinct voices share a display
+        // name" outcome GUARD 1 exists to prevent.
+        let (db, mid) = fresh_db_with_meeting();
+        let gh_pid = db
+            .upsert_voice_profile_by_name("Gitlab Host")
+            .expect("profile");
+        for print in ["gh-1", "gh-2", "gh-3"] {
+            db.insert_voice_profile_identifier(&gh_pid, "speechmatics", print)
+                .expect("stored print");
+        }
+        let s1 = db.insert_speaker(&mid, "S1").expect("s1");
+        db.link_speaker_to_voice_profile(&s1.id, &gh_pid)
+            .expect("link s1");
+
+        let mut s2 = db.insert_speaker(&mid, "S2").expect("s2");
+        s2.name = Some("Gitlab Host".to_string());
+        s2.match_source = "unknown".to_string();
+        db.upsert_speaker_row_for_enrollment(&s2, &[])
+            .expect("seed unlinked-but-named row");
+        db.merge_pending_speechmatics_identifiers_for_speaker(
+            &s2.id,
+            &["unrelated-1".into(), "unrelated-2".into()],
+        )
+        .expect("stash");
+
+        db.backfill_voice_identifiers_from_pending_speakers()
+            .expect("backfill");
+
+        let s2_row = db.get_speaker(&s2.id).expect("get").expect("row survives");
+        assert!(
+            s2_row.voice_profile_id.is_none(),
+            "cross-cluster guard must still refuse the link"
+        );
+        assert!(
+            s2_row.name.is_none(),
+            "a refused link must not leave the claimed profile's name on screen"
+        );
+        assert_eq!(
+            s2_row.match_source, "unknown",
+            "match_source resets alongside the cleared name"
+        );
+        assert_eq!(
+            db.get_pending_speechmatics_identifiers_for_speaker(&s2.id)
+                .expect("pending"),
+            vec!["unrelated-1".to_string(), "unrelated-2".to_string()],
+            "the stash must stay intact for later manual resolution, same as before"
+        );
+    }
+
+    #[test]
+    fn backfill_pending_identifiers_leaves_a_manually_named_candidate_untouched() {
+        // S2's name is the user's own assertion (`update_speaker_name`,
+        // match_source = "manual") — even with prints that would otherwise
+        // confidently match S1's profile, a manual identity is never folded
+        // away or silently un-named. The user's own merge action is the
+        // supported path for "these are actually the same person".
+        let (db, mid) = fresh_db_with_meeting();
+        let gh_pid = db
+            .upsert_voice_profile_by_name("Gitlab Host")
+            .expect("profile");
+        for print in ["gh-1", "gh-2", "gh-3"] {
+            db.insert_voice_profile_identifier(&gh_pid, "speechmatics", print)
+                .expect("stored print");
+        }
+        let s1 = db.insert_speaker(&mid, "S1").expect("s1");
+        db.link_speaker_to_voice_profile(&s1.id, &gh_pid)
+            .expect("link s1");
+
+        let s2 = db.insert_speaker(&mid, "S2").expect("s2");
+        db.update_speaker_name(&s2.id, "Gitlab Host")
+            .expect("manual rename");
+        db.merge_pending_speechmatics_identifiers_for_speaker(
+            &s2.id,
+            &["gh-1".into(), "gh-2".into(), "gh-3".into()],
+        )
+        .expect("stash");
+
+        db.backfill_voice_identifiers_from_pending_speakers()
+            .expect("backfill");
+
+        let s2_row = db.get_speaker(&s2.id).expect("get").expect("row survives");
+        assert!(
+            s2_row.voice_profile_id.is_none(),
+            "guard must still refuse the automatic link"
+        );
+        assert_eq!(
+            s2_row.name.as_deref(),
+            Some("Gitlab Host"),
+            "a name the user typed is never auto-cleared, even when unlinked"
+        );
+        assert_eq!(s2_row.match_source, "manual");
     }
 
     #[test]
