@@ -1722,6 +1722,99 @@ struct ScopedProviderTurn {
     opaque_token: Arc<str>,
 }
 
+/// The five facts `LiveTranscriptBuffer::local_first_window_claim_withheld`
+/// reads from a row, abstracted so the sweep-site snapshot
+/// (`attribute_segments_to_local_speakers_in_range`, LUM-0232 review B-6)
+/// can collect only these instead of cloning a full [`LiveTranscriptSegment`]
+/// -- never `text` or `lexical_evidence` (up to
+/// [`MAX_LEXICAL_EVIDENCE_UNITS_PER_SEGMENT`] units per row), which is where
+/// the real cost of that clone was.
+trait TokenHistoryRow {
+    fn turn_key(&self) -> Option<&str>;
+    fn turn_epoch_sequence(&self) -> u64;
+    fn provider_turn(&self) -> Option<&ScopedProviderTurn>;
+    fn turn_assignment_reason(&self) -> TurnAssignmentReason;
+    fn speaker_id(&self) -> Option<&str>;
+    fn start_ms(&self) -> i64;
+    fn end_ms(&self) -> i64;
+}
+
+impl TokenHistoryRow for LiveTranscriptSegment {
+    fn turn_key(&self) -> Option<&str> {
+        self.turn_key.as_deref()
+    }
+    fn turn_epoch_sequence(&self) -> u64 {
+        self.turn_epoch.sequence
+    }
+    fn provider_turn(&self) -> Option<&ScopedProviderTurn> {
+        self.provider_turn.as_ref()
+    }
+    fn turn_assignment_reason(&self) -> TurnAssignmentReason {
+        self.turn_assignment_reason
+    }
+    fn speaker_id(&self) -> Option<&str> {
+        self.speaker_id.as_deref()
+    }
+    fn start_ms(&self) -> i64 {
+        self.start_ms
+    }
+    fn end_ms(&self) -> i64 {
+        self.end_ms
+    }
+}
+
+/// The lean projection [`TokenHistoryRow`] documents -- what
+/// `attribute_segments_to_local_speakers_in_range` snapshots instead of a
+/// full [`LiveTranscriptSegment`] (review B-6).
+#[derive(Clone)]
+struct TokenHistoryFact {
+    turn_key: Option<Arc<str>>,
+    turn_epoch_sequence: u64,
+    provider_turn: Option<ScopedProviderTurn>,
+    turn_assignment_reason: TurnAssignmentReason,
+    speaker_id: Option<String>,
+    start_ms: i64,
+    end_ms: i64,
+}
+
+impl TokenHistoryFact {
+    fn from_segment(row: &LiveTranscriptSegment) -> Self {
+        Self {
+            turn_key: row.turn_key.clone(),
+            turn_epoch_sequence: row.turn_epoch.sequence,
+            provider_turn: row.provider_turn.clone(),
+            turn_assignment_reason: row.turn_assignment_reason,
+            speaker_id: row.speaker_id.clone(),
+            start_ms: row.start_ms,
+            end_ms: row.end_ms,
+        }
+    }
+}
+
+impl TokenHistoryRow for TokenHistoryFact {
+    fn turn_key(&self) -> Option<&str> {
+        self.turn_key.as_deref()
+    }
+    fn turn_epoch_sequence(&self) -> u64 {
+        self.turn_epoch_sequence
+    }
+    fn provider_turn(&self) -> Option<&ScopedProviderTurn> {
+        self.provider_turn.as_ref()
+    }
+    fn turn_assignment_reason(&self) -> TurnAssignmentReason {
+        self.turn_assignment_reason
+    }
+    fn speaker_id(&self) -> Option<&str> {
+        self.speaker_id.as_deref()
+    }
+    fn start_ms(&self) -> i64 {
+        self.start_ms
+    }
+    fn end_ms(&self) -> i64 {
+        self.end_ms
+    }
+}
+
 /// Truthful acoustic evidence for the complete text interval being bound.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LocalRangeEvidence {
@@ -5531,11 +5624,16 @@ impl LiveTranscriptBuffer {
             // vendor-epoch bridge or a later local-timeline pass to claim on
             // real evidence, per the owner's recorded preference that an
             // unattributed row beats a wrong name (LUM-0230 finding 3/8).
-            let withheld = {
+            // Cheap check first (review B-6): a vendor with no realtime token
+            // at all -- the common ElevenLabs-shaped case -- can never open a
+            // `ProviderBoundary` turn, so skip the lock and the scan entirely
+            // rather than paying for both on every commit only to learn that.
+            let withheld = row.provider_turn.is_some() && {
                 let existing = self.segments.read().unwrap_or_else(|e| e.into_inner());
                 Self::local_first_window_claim_withheld(
                     existing.iter(),
                     row.turn_key.as_deref(),
+                    row.turn_epoch.sequence,
                     row.provider_turn.as_ref(),
                     &cluster_id,
                 )
@@ -5680,11 +5778,13 @@ impl LiveTranscriptBuffer {
         )
     }
 
-    /// LUM-0232 (2026-08-21 mislabel trace): whether a `local_first_window`
-    /// claim onto `candidate` must be withheld for the row identified by
-    /// `(turn_key, provider_turn)` -- the unbuilt half of this ticket's own
-    /// recorded scope line, "refuse a reuse the vendor contradicts", applied
-    /// to display attribution rather than membership.
+    /// LUM-0232 (2026-08-21 mislabel trace; independent review 2026-08-21,
+    /// findings `reviewer-early-first-context-and-window-claim-withhold.md`
+    /// B-2/B-4/B-5): whether a `local_first_window` claim onto `candidate`
+    /// must be withheld for the row identified by `(turn_key,
+    /// turn_epoch_sequence, provider_turn)` -- the unbuilt half of this
+    /// ticket's own recorded scope line, "refuse a reuse the vendor
+    /// contradicts", applied to display attribution rather than membership.
     ///
     /// Fires only when every one of these holds, all read from already-
     /// committed rows, never from the vendor's raw label (LUM-0055):
@@ -5697,21 +5797,41 @@ impl LiveTranscriptBuffer {
     /// * `provider_turn` was never carried by any OTHER turn before this one
     ///   in the same epoch -- a genuine first assertion of "a different
     ///   mouth", not a label the ledger has already scoped elsewhere;
-    /// * `candidate`'s own already-attributed finals in this epoch carry a
-    ///   DIFFERENT dominant provider token -- the vendor's own evidence
-    ///   contradicts the exact cluster the window wants to fold this span
-    ///   into.
+    /// * `candidate`'s own already-attributed finals, scoped to THIS ROW'S
+    ///   OWN epoch (`turn_epoch_sequence`), carry a DIFFERENT dominant
+    ///   provider token, clearing the same evidentiary floor
+    ///   `finalize_provider_correlation`'s anchor already requires
+    ///   (`MIN_PROVIDER_CORRELATION_ANCHOR_FINALS` /
+    ///   `MIN_PROVIDER_CORRELATION_ANCHOR_MS`, "a single
+    ///   token/acknowledgement is not an anchor") -- the vendor's own
+    ///   evidence contradicts the exact cluster the window wants to fold
+    ///   this span into.
+    ///
+    /// The epoch scope on the third predicate is load-bearing (review B-2):
+    /// a new epoch begins on every reconnect, so without it a returning
+    /// speaker's novel-this-epoch token would be judged against the same
+    /// cluster's OLD-epoch token and withhold a correct claim on every
+    /// reconnect. `existing.turn_epoch.sequence` is compared directly rather
+    /// than trusting `ScopedProviderTurn::epoch_sequence` alone, so a row
+    /// with no provider token at all is still correctly excluded from the
+    /// wrong epoch's count.
     ///
     /// Returns `false` -- never withhold -- when `provider_turn` is `None`
     /// (a vendor that sends no realtime diarization, like ElevenLabs, can
     /// never open a [`TurnAssignmentReason::ProviderBoundary`] turn to begin
-    /// with, since that reason requires a provider token) and when
-    /// `candidate` has no prior tokened history in this epoch to contradict
-    /// -- a brand-new cluster is a genuine first attribution, not a reuse,
-    /// and must proceed exactly as before. That is what lets Speechmatics'
-    /// own correct new-cluster mint for C's first words at 110.6s in the
-    /// traced capture keep working unchanged: nothing here overrules a
-    /// window claim onto a cluster with no conflicting history.
+    /// with, since that reason requires a provider token); when `candidate`
+    /// has no prior tokened history in this epoch to contradict -- a
+    /// brand-new cluster is a genuine first attribution, not a reuse, and
+    /// must proceed exactly as before, which is what lets Speechmatics' own
+    /// correct new-cluster mint for C's first words at 110.6s in the traced
+    /// capture keep working unchanged; when no token clears the evidentiary
+    /// floor (review B-5, a single stray tokened row must never veto a
+    /// claim); and when the tokens that do clear it are tied for most
+    /// frequent (review B-4 -- ties are resolved by proceeding, prefering
+    /// the incoming claim, never by `HashMap` iteration order, which is what
+    /// let same-turn rows already counted toward `candidate` -- present
+    /// because `novel_in_epoch` correctly excludes them from ITS OWN check
+    /// but the count above never did -- decide a coin flip).
     ///
     /// The row left unattributed here is not abandoned: the untouched
     /// vendor-epoch bridge ([`Self::vendor_epoch_bridge_owner`]) and the
@@ -5720,9 +5840,16 @@ impl LiveTranscriptBuffer {
     /// this exact provider-boundary/novel-token/contradiction shape, per the
     /// owner's recorded preference that an unattributed row beats a wrong
     /// name (LUM-0230 finding 3/8).
-    fn local_first_window_claim_withheld<'a>(
-        segments: impl Iterator<Item = &'a LiveTranscriptSegment>,
+    ///
+    /// Consulted by two of the three production writers that stamp
+    /// `local_first_window` -- the commit-time immediate branch and the
+    /// rolling-window sweep. The third, the bounded Soniox boundary planner
+    /// (`Self::plan_boundary_row_deltas`), is NOT consulted here: see that
+    /// function's doc for why (review B-1).
+    fn local_first_window_claim_withheld<'a, R: TokenHistoryRow + 'a>(
+        segments: impl Iterator<Item = &'a R>,
         turn_key: Option<&str>,
+        turn_epoch_sequence: u64,
         provider_turn: Option<&ScopedProviderTurn>,
         candidate: &str,
     ) -> bool {
@@ -5731,30 +5858,77 @@ impl LiveTranscriptBuffer {
         };
         let mut opened_at_provider_boundary = false;
         let mut novel_in_epoch = true;
-        let mut candidate_token_counts: HashMap<&ScopedProviderTurn, usize> = HashMap::new();
+        // (finals, cumulative duration_ms), keyed by token -- scoped to this
+        // row's own epoch below, never mixed across a reconnect (review B-2).
+        let mut candidate_token_evidence: HashMap<&ScopedProviderTurn, (usize, i64)> =
+            HashMap::new();
         for existing in segments {
-            let same_turn = turn_key.is_some() && existing.turn_key.as_deref() == turn_key;
+            let same_turn = turn_key.is_some() && existing.turn_key() == turn_key;
             if same_turn
-                && existing.turn_assignment_reason == TurnAssignmentReason::ProviderBoundary
+                && existing.turn_assignment_reason() == TurnAssignmentReason::ProviderBoundary
             {
                 opened_at_provider_boundary = true;
             }
-            if !same_turn && existing.provider_turn.as_ref() == Some(provider_turn) {
+            if !same_turn && existing.provider_turn() == Some(provider_turn) {
                 novel_in_epoch = false;
             }
-            if existing.speaker_id.as_deref() == Some(candidate) {
-                if let Some(token) = existing.provider_turn.as_ref() {
-                    *candidate_token_counts.entry(token).or_default() += 1;
+            if existing.turn_epoch_sequence() == turn_epoch_sequence
+                && existing.speaker_id() == Some(candidate)
+            {
+                if let Some(token) = existing.provider_turn() {
+                    let evidence = candidate_token_evidence.entry(token).or_insert((0, 0));
+                    evidence.0 += 1;
+                    evidence.1 = evidence.1.saturating_add(
+                        existing.end_ms().saturating_sub(existing.start_ms()).max(0),
+                    );
                 }
             }
         }
         if !opened_at_provider_boundary || !novel_in_epoch {
             return false;
         }
-        let dominant = candidate_token_counts
+        Self::dominant_token_contradicts(provider_turn, candidate_token_evidence.into_iter())
+    }
+
+    /// The floor- and tie-break-aware verdict shared by every
+    /// `local_first_window` consultation site (review B-4/B-5): given
+    /// `candidate`'s recorded `(finals, duration_ms)` evidence per token,
+    /// already scoped by the caller to the row's own epoch, does it contain
+    /// a clear, substantial, dominant token DIFFERENT from `provider_turn`?
+    ///
+    /// Substantial mirrors `finalize_provider_correlation`'s own anchor
+    /// filter exactly (`MIN_PROVIDER_CORRELATION_ANCHOR_FINALS` OR
+    /// `MIN_PROVIDER_CORRELATION_ANCHOR_MS`) -- one stray tokened row must
+    /// never veto a claim (B-5). "Clear" means a strict, single winner by
+    /// finals count: zero substantial tokens, or two or more tied for the
+    /// most finals, both return `false` -- proceed, never guess from
+    /// `HashMap` iteration order (B-4). Ties are deliberately resolved by
+    /// finals count only, not duration, matching the count the anchor floor
+    /// itself is keyed on.
+    fn dominant_token_contradicts<'a>(
+        provider_turn: &ScopedProviderTurn,
+        candidate_token_evidence: impl Iterator<Item = (&'a ScopedProviderTurn, (usize, i64))>,
+    ) -> bool {
+        let substantial: Vec<(&ScopedProviderTurn, usize)> = candidate_token_evidence
+            .filter_map(|(token, (finals, duration_ms))| {
+                (finals >= MIN_PROVIDER_CORRELATION_ANCHOR_FINALS
+                    || duration_ms >= MIN_PROVIDER_CORRELATION_ANCHOR_MS)
+                    .then_some((token, finals))
+            })
+            .collect();
+        let Some(max_finals) = substantial.iter().map(|(_, finals)| *finals).max() else {
+            return false;
+        };
+        let mut winners = substantial
             .into_iter()
-            .max_by_key(|(_, count)| *count);
-        matches!(dominant, Some((token, _)) if token != provider_turn)
+            .filter(|(_, finals)| *finals == max_finals);
+        let Some((dominant, _)) = winners.next() else {
+            return false;
+        };
+        if winners.next().is_some() {
+            return false;
+        }
+        dominant != provider_turn
     }
 
     /// LUM-0232 vendor-epoch bridge: find the owner for a span the local
@@ -5994,7 +6168,14 @@ impl LiveTranscriptBuffer {
         // `local_first_window_claim_withheld`) needs read access to every
         // row's own turn/provider-token history while the loop holds one row
         // mutably, which an iterator over the same `VecDeque` cannot do.
-        let token_history: Vec<LiveTranscriptSegment> = segments.iter().cloned().collect();
+        // Collects only `TokenHistoryFact`'s five fields (review B-6), never
+        // `text` or `lexical_evidence` -- a full `LiveTranscriptSegment` clone
+        // was the expensive way to do this and read nothing the predicate
+        // uses.
+        let token_history: Vec<TokenHistoryFact> = segments
+            .iter()
+            .map(TokenHistoryFact::from_segment)
+            .collect();
         for row in segments.iter_mut() {
             if row.end_ms <= context_start_ms || row.start_ms >= context_end_ms {
                 continue;
@@ -6067,9 +6248,11 @@ impl LiveTranscriptBuffer {
                 // a different dominant token. See
                 // `local_first_window_claim_withheld` for the full contract.
                 if !corrects_a_visible_name
+                    && row.provider_turn.is_some()
                     && Self::local_first_window_claim_withheld(
                         token_history.iter(),
                         row.turn_key.as_deref(),
+                        row.turn_epoch.sequence,
                         row.provider_turn.as_ref(),
                         &cluster_id,
                     )
@@ -6321,6 +6504,16 @@ impl LiveTranscriptBuffer {
             .segments_write()
             .expect("segments content epoch exhausted");
         let mut resolved = 0usize;
+        // LUM-0232 review B-3: a row the window writers withheld is not a row
+        // this heartbeat repair (run every 10s, not only at stop) may hand
+        // back to the exact cluster the vendor contradicted. One lean
+        // snapshot, reused by both writers below, the same way the sweep
+        // site's `token_history` is (review B-6): never `text` or
+        // `lexical_evidence`.
+        let token_history: Vec<TokenHistoryFact> = segments
+            .iter()
+            .map(TokenHistoryFact::from_segment)
+            .collect();
 
         if self.local_first() && !timeline.is_empty() {
             for row in segments.iter_mut().filter(|row| row.speaker_id.is_none()) {
@@ -6329,6 +6522,17 @@ impl LiveTranscriptBuffer {
                 else {
                     continue;
                 };
+                if row.provider_turn.is_some()
+                    && Self::local_first_window_claim_withheld(
+                        token_history.iter(),
+                        row.turn_key.as_deref(),
+                        row.turn_epoch.sequence,
+                        row.provider_turn.as_ref(),
+                        &speaker_id,
+                    )
+                {
+                    continue;
+                }
                 if !Self::advance_row_speaker_revision(row) {
                     continue;
                 }
@@ -6461,7 +6665,32 @@ impl LiveTranscriptBuffer {
                     })
                 });
 
-                if let Some(speaker_id) = inherited.filter(|_| !acoustically_contradicted) {
+                // LUM-0232 review B-3: `acoustically_contradicted` only
+                // catches a DIFFERENT observed cluster, never the inherited
+                // candidate itself, so a row the window writers withheld --
+                // exactly this run's shape, a short interjection bounded by
+                // the same speaker on both sides -- could otherwise be
+                // handed straight back to the cluster the vendor contradicted
+                // at its provider-boundary turn. Any row in the run failing
+                // the same gate refuses the whole run's inheritance,
+                // conservative the same way `acoustically_contradicted` is.
+                let vendor_contradicted = inherited.as_ref().is_some_and(|candidate| {
+                    (run_start..=run_end).any(|index| {
+                        let row = &segments[index];
+                        row.provider_turn.is_some()
+                            && Self::local_first_window_claim_withheld(
+                                token_history.iter(),
+                                row.turn_key.as_deref(),
+                                row.turn_epoch.sequence,
+                                row.provider_turn.as_ref(),
+                                candidate,
+                            )
+                    })
+                });
+
+                if let Some(speaker_id) =
+                    inherited.filter(|_| !acoustically_contradicted && !vendor_contradicted)
+                {
                     for index in run_start..=run_end {
                         if !Self::advance_row_speaker_revision(&mut segments[index]) {
                             continue;
@@ -9447,6 +9676,70 @@ mod tests {
         );
     }
 
+    /// Independent review B-3: a withheld row is not durably withheld if the
+    /// 10-second heartbeat repair (`finalize_adjacent_unattributed_fragments`,
+    /// which runs throughout the meeting, not only at stop) can hand it right
+    /// back to the exact cluster the vendor contradicted. Reproduces the
+    /// withheld case above, then lets the acoustic timeline accumulate enough
+    /// raw coverage of `cluster-d` over the same span to clear
+    /// `unambiguous_local_speaker_at`'s >= 50% bar -- which is precisely the
+    /// local-timeline-replay writer's reclaim condition -- and asserts the
+    /// repair still refuses it.
+    #[test]
+    fn finalize_does_not_reclaim_a_withheld_row_for_the_contradicted_cluster() {
+        let buffer = LiveTranscriptBuffer::new("m-window-claim-repair-after-withhold".into());
+        buffer.set_local_first(true);
+        let epoch = buffer.begin_vendor_epoch("speechmatics");
+
+        buffer.record_local_speaker_segment(0, 2_000, "cluster-d".into());
+        let established = commit_with_turn(
+            &buffer,
+            &epoch,
+            0,
+            2_000,
+            "the outgoing speaker's own speech",
+            Some("S1"),
+            LocalRangeEvidence::Unique("cluster-d".into()),
+        );
+        assert_eq!(established.speaker_id.as_deref(), Some("cluster-d"));
+
+        buffer.record_local_speaker_segment(34_000, 35_600, "cluster-d".into());
+        let interjection = commit_with_turn(
+            &buffer,
+            &epoch,
+            35_400,
+            36_200,
+            "Simplification",
+            Some("S2"),
+            LocalRangeEvidence::None,
+        );
+        assert!(
+            interjection.speaker_id.is_none(),
+            "precondition: withheld exactly as in the case above"
+        );
+
+        // The rolling acoustic window keeps observing `cluster-d` here,
+        // reaching full raw coverage of the withheld row's own span -- the
+        // shape that would otherwise clear `unambiguous_local_speaker_at`'s
+        // unanimity-and->=50%-coverage bar and hand the row straight back.
+        buffer.record_local_speaker_segment(35_000, 36_400, "cluster-d".into());
+
+        let resolved = buffer.finalize_adjacent_unattributed_fragments();
+
+        let settled = buffer
+            .snapshot_segments()
+            .into_iter()
+            .find(|row| row.id == interjection.id)
+            .expect("interjection row still present");
+        assert!(
+            settled.speaker_id.is_none(),
+            "the 10s repair must not hand a withheld row back to the cluster \
+             the vendor contradicted at its provider-boundary turn: got {:?} \
+             (resolved={resolved})",
+            settled.speaker_id
+        );
+    }
+
     /// The contrastive "agreeing" case: a genuinely new local cluster, never
     /// committed before, has no tokened history at all to contradict. This is
     /// a first attribution, not a reuse, and mirrors what Speechmatics itself
@@ -9678,6 +9971,243 @@ mod tests {
             settled.speaker_id.is_none(),
             "must stay unattributed, not silently claimed by the sweep: got {:?}",
             settled.speaker_id
+        );
+    }
+
+    /// Independent review B-2: a new vendor epoch begins on every reconnect
+    /// (`StreamExit::Reconnect`), so a returning speaker's token is ALWAYS
+    /// novel in the new epoch by construction. Without scoping the dominance
+    /// count to the row's own epoch, the candidate's OLD-epoch token would
+    /// win the vote and withhold a correct claim on every single reconnect.
+    #[test]
+    fn local_first_window_claim_does_not_withhold_across_a_reconnect_using_an_old_epochs_token() {
+        let buffer = LiveTranscriptBuffer::new("m-window-claim-second-epoch".into());
+        buffer.set_local_first(true);
+        let epoch_one = buffer.begin_vendor_epoch("speechmatics");
+
+        // `cluster-d`'s established history is entirely in epoch_one, under
+        // token "S1", well past the evidentiary floor.
+        buffer.record_local_speaker_segment(0, 2_000, "cluster-d".into());
+        let established = commit_with_turn(
+            &buffer,
+            &epoch_one,
+            0,
+            2_000,
+            "cluster-d's own speech before the reconnect",
+            Some("S1"),
+            LocalRangeEvidence::Unique("cluster-d".into()),
+        );
+        assert_eq!(established.speaker_id.as_deref(), Some("cluster-d"));
+
+        // Reconnect: a brand-new epoch begins. `ScopedProviderTurn` embeds
+        // the epoch sequence, so the vendor's raw label "S1" scopes to a
+        // DIFFERENT token here -- novel in epoch_two by construction, the
+        // same as every reconnect looks.
+        let epoch_two = buffer.begin_vendor_epoch("speechmatics");
+
+        // The lagging window overlaps `cluster-d`'s own just-ended speech
+        // again -- this time genuinely `cluster-d` returning after the
+        // reconnect, not a different voice.
+        buffer.record_local_speaker_segment(34_000, 35_600, "cluster-d".into());
+        let returns = commit_with_turn(
+            &buffer,
+            &epoch_two,
+            35_400,
+            36_200,
+            "cluster-d resumes after the reconnect",
+            Some("S1"),
+            LocalRangeEvidence::None,
+        );
+
+        assert_eq!(
+            returns.speaker_id.as_deref(),
+            Some("cluster-d"),
+            "a returning speaker's post-reconnect token must never be judged \
+             against the same cluster's OLD-epoch token -- every reconnect \
+             looks novel, and withholding here would strand every reconnect"
+        );
+        assert_eq!(
+            returns.speaker_update_reason.as_deref(),
+            Some(LOCAL_FIRST_WINDOW)
+        );
+    }
+
+    /// Independent review B-8: the tests above pin predicates 2 and 3, but
+    /// only ever exercise predicate 1 (opened at a provider boundary) via the
+    /// trivial route -- no token at all. The discriminating case is a turn
+    /// that HAS a token but opened because local acoustics ALSO agreed at
+    /// reservation time (`TurnAssignmentReason::ProviderAcousticAgreement`,
+    /// token plus a local owner), not because the token was the only reason
+    /// the turn exists. A regression that dropped the `ProviderBoundary`
+    /// check while keeping the token check would pass every other test here
+    /// and still wrongly withhold this one.
+    #[test]
+    fn local_first_window_claim_proceeds_when_the_turn_opened_via_acoustic_agreement_not_provider_boundary(
+    ) {
+        let buffer = LiveTranscriptBuffer::new("m-window-claim-acoustic-agreement-origin".into());
+        buffer.set_local_first(true);
+        let epoch = buffer.begin_vendor_epoch("speechmatics");
+
+        // `cluster-d` has an established history under token "S1", well past
+        // the evidentiary floor -- the same contradicting candidate as the
+        // withheld case above.
+        buffer.record_local_speaker_segment(0, 2_000, "cluster-d".into());
+        let established = commit_with_turn(
+            &buffer,
+            &epoch,
+            0,
+            2_000,
+            "cluster-d's own speech",
+            Some("S1"),
+            LocalRangeEvidence::Unique("cluster-d".into()),
+        );
+        assert_eq!(established.speaker_id.as_deref(), Some("cluster-d"));
+
+        // The lagging window overlaps `cluster-d`'s just-ended speech again,
+        // on a brand-new token "S2" -- but this time local acoustics ALSO
+        // agree at reservation time, so the turn opens with
+        // `TurnAssignmentReason::ProviderAcousticAgreement`, never
+        // `ProviderBoundary`.
+        buffer.record_local_speaker_segment(34_000, 35_600, "cluster-d".into());
+        let interjection = commit_with_turn(
+            &buffer,
+            &epoch,
+            35_400,
+            36_200,
+            "a new voice with acoustic agreement",
+            Some("S2"),
+            LocalRangeEvidence::Unique("cluster-d".into()),
+        );
+
+        assert_eq!(
+            interjection.speaker_id.as_deref(),
+            Some("cluster-d"),
+            "a turn opened via ProviderAcousticAgreement, not ProviderBoundary, \
+             must never be withheld through this gate -- the vendor's token \
+             was not the only reason this turn exists, so predicate 1 alone \
+             must block it even though predicates 2 and 3 both hold"
+        );
+        assert_eq!(
+            interjection.speaker_update_reason.as_deref(),
+            Some(LOCAL_FIRST_WINDOW)
+        );
+    }
+
+    /// Independent review B-5: a candidate's dominant token must clear the
+    /// same evidentiary floor `finalize_provider_correlation`'s own anchor
+    /// already requires -- "a single token/acknowledgement is not an
+    /// anchor" -- before it may veto a claim. A single 400 ms stray row is
+    /// neither 3 finals nor 2 000 ms, so it must not contradict anything.
+    #[test]
+    fn local_first_window_claim_proceeds_when_the_only_conflicting_row_is_below_the_evidentiary_floor(
+    ) {
+        let buffer = LiveTranscriptBuffer::new("m-window-claim-below-floor".into());
+        buffer.set_local_first(true);
+        let epoch = buffer.begin_vendor_epoch("speechmatics");
+
+        buffer.record_local_speaker_segment(0, 400, "cluster-d".into());
+        let stray = commit_with_turn(
+            &buffer,
+            &epoch,
+            0,
+            400,
+            "Mm.",
+            Some("S1"),
+            LocalRangeEvidence::Unique("cluster-d".into()),
+        );
+        assert_eq!(stray.speaker_id.as_deref(), Some("cluster-d"));
+
+        buffer.record_local_speaker_segment(34_000, 35_600, "cluster-d".into());
+        let interjection = commit_with_turn(
+            &buffer,
+            &epoch,
+            35_400,
+            36_200,
+            "a new voice against one stray row",
+            Some("S2"),
+            LocalRangeEvidence::None,
+        );
+
+        assert_eq!(
+            interjection.speaker_id.as_deref(),
+            Some("cluster-d"),
+            "a single tokened row below the evidentiary floor (< 3 finals and \
+             < 2000ms) must never veto a claim"
+        );
+        assert_eq!(
+            interjection.speaker_update_reason.as_deref(),
+            Some(LOCAL_FIRST_WINDOW)
+        );
+    }
+
+    /// Independent review B-4: a tie between two substantial, equally-sized
+    /// tokens in a candidate's history must never be broken by `HashMap`
+    /// iteration order. With no clear single winner, the claim proceeds.
+    #[test]
+    fn local_first_window_claim_proceeds_on_a_tie_between_two_substantial_tokens() {
+        let buffer = LiveTranscriptBuffer::new("m-window-claim-tie".into());
+        buffer.set_local_first(true);
+        let epoch = buffer.begin_vendor_epoch("speechmatics");
+
+        // `cluster-d` carries two distinct tokens in its history, each
+        // clearing the evidentiary floor on its own (3 finals apiece) -- an
+        // even split, with no clear majority either way.
+        buffer.record_local_speaker_segment(0, 3_000, "cluster-d".into());
+        for (start_ms, end_ms, text) in [
+            (0, 1_000, "one"),
+            (1_000, 2_000, "two"),
+            (2_000, 3_000, "three"),
+        ] {
+            let row = commit_with_turn(
+                &buffer,
+                &epoch,
+                start_ms,
+                end_ms,
+                text,
+                Some("S1"),
+                LocalRangeEvidence::Unique("cluster-d".into()),
+            );
+            assert_eq!(row.speaker_id.as_deref(), Some("cluster-d"));
+        }
+        buffer.record_local_speaker_segment(10_000, 13_000, "cluster-d".into());
+        for (start_ms, end_ms, text) in [
+            (10_000, 11_000, "four"),
+            (11_000, 12_000, "five"),
+            (12_000, 13_000, "six"),
+        ] {
+            let row = commit_with_turn(
+                &buffer,
+                &epoch,
+                start_ms,
+                end_ms,
+                text,
+                Some("S9"),
+                LocalRangeEvidence::Unique("cluster-d".into()),
+            );
+            assert_eq!(row.speaker_id.as_deref(), Some("cluster-d"));
+        }
+
+        buffer.record_local_speaker_segment(34_000, 35_600, "cluster-d".into());
+        let interjection = commit_with_turn(
+            &buffer,
+            &epoch,
+            35_400,
+            36_200,
+            "a new voice against a tied history",
+            Some("S2"),
+            LocalRangeEvidence::None,
+        );
+
+        assert_eq!(
+            interjection.speaker_id.as_deref(),
+            Some("cluster-d"),
+            "a tie between two substantial tokens must never be broken by an \
+             arbitrary HashMap-order winner -- with no clear dominant token \
+             the claim proceeds"
+        );
+        assert_eq!(
+            interjection.speaker_update_reason.as_deref(),
+            Some(LOCAL_FIRST_WINDOW)
         );
     }
 
@@ -11197,6 +11727,16 @@ mod tests {
         // Before the fix this same fixture scheduled 15 + 27 = 42 (+180%),
         // because every final ≥ MIN_EMBED_TURN_MS fell through the audio-clock
         // guard and added an off-grid [end−4000, end] context of its own.
+        //
+        // Independent review A-3 (taken over into this round because the file
+        // is shared): this used to hand-roll `next_grid_ms = CADENCE_MS`,
+        // modelling the pre-563cfc5d grid (4 000, 8 000, …) that production no
+        // longer produces — `LocalContextClock`'s first tick now lands at
+        // `EARLY_FIRST_CONTEXT_MS` (2 000), so this drives the SAME clock type
+        // production uses, twice: once to generate the interleaved enqueue
+        // calls below, once (fresh, unconsumed by any enqueue) to derive the
+        // expected grid, so a future phase change to the clock is caught here
+        // rather than silently modelled apart from it.
         const CADENCE_MS: i64 = DEFAULT_LOCAL_CONTEXT_ADVANCE_MS;
         const SESSION_MS: i64 = 60_000;
         // A deterministic 2_200 ms final cadence exercises qualifying turns;
@@ -11213,17 +11753,16 @@ mod tests {
 
         // Interleave the audio clock's grid wake-ups with the vendor's finals in
         // real time order, because the defect was an interaction between them.
-        let mut next_grid_ms = CADENCE_MS;
+        let mut clock = crate::speaker_engine::embedding_worker::LocalContextClock::new(CADENCE_MS);
         let mut finals = 0usize;
         let mut final_start_ms = 0i64;
         while final_start_ms + FINAL_MS <= SESSION_MS {
             let final_end_ms = final_start_ms + FINAL_MS;
-            while next_grid_ms <= final_end_ms {
+            for due_ms in clock.due_through(final_end_ms) {
                 assert!(
-                    buffer.enqueue_local_context_at(next_grid_ms),
-                    "the audio clock must be able to claim its own grid point {next_grid_ms}"
+                    buffer.enqueue_local_context_at(due_ms),
+                    "the audio clock must be able to claim its own grid point {due_ms}"
                 );
-                next_grid_ms += CADENCE_MS;
             }
             buffer.push_final_segment(
                 final_start_ms,
@@ -11236,9 +11775,8 @@ mod tests {
             finals += 1;
             final_start_ms += FINAL_PERIOD_MS;
         }
-        while next_grid_ms <= SESSION_MS {
-            assert!(buffer.enqueue_local_context_at(next_grid_ms));
-            next_grid_ms += CADENCE_MS;
+        for due_ms in clock.due_through(SESSION_MS) {
+            assert!(buffer.enqueue_local_context_at(due_ms));
         }
 
         assert!(
@@ -11247,14 +11785,18 @@ mod tests {
         );
 
         let ends: Vec<i64> = scheduled.drain().iter().map(|job| job.end_ms).collect();
-        let grid: Vec<i64> = (1..=SESSION_MS / CADENCE_MS)
-            .map(|k| k * CADENCE_MS)
-            .collect();
+        // A second, independent clock instance -- never touched by the
+        // interleaving loop above -- names the expected schedule, so this
+        // stays a real assertion about production's own `LocalContextClock`
+        // rather than the driving loop grading its own homework.
+        let grid: Vec<i64> =
+            crate::speaker_engine::embedding_worker::LocalContextClock::new(CADENCE_MS)
+                .due_through(SESSION_MS);
         assert_eq!(
             ends,
             grid,
-            "one minute of audio must schedule exactly the cadence grid — {} contexts, on the \
-             grid, in order — and nothing off it; {finals} vendor finals contributed none",
+            "one minute of audio must schedule exactly LocalContextClock's own grid — {} \
+             contexts, in order — and nothing off it; {finals} vendor finals contributed none",
             grid.len()
         );
         assert_eq!(
