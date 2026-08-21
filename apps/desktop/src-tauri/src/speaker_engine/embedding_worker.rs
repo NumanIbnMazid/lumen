@@ -511,6 +511,31 @@ fn local_context_start_ms(context_end_ms: i64, cadence_ms: i64) -> i64 {
     context_end_ms.saturating_sub(cadence_ms.max(1)).max(0)
 }
 
+/// The start the worker actually uses for a `LocalCadence` job (LUM-0192
+/// review finding 1 on `530516dc`): `seed_end_ms`
+/// (`LiveTranscriptBuffer::local_context_seed_end_ms`) when a genuine seed
+/// was claimed for this session and `context_end_ms` is exactly the first
+/// on-grid tick, so that context tiles against the seed instead of nesting
+/// it; [`local_context_start_ms`] unchanged otherwise. `seed_end_ms` is
+/// `i64::MIN` (never tiles) when no seed was ever claimed on this buffer —
+/// the 2 s operator minimum, where the seed collapses into the grid's own
+/// first tick, or a session where some other claim happened to land on that
+/// exact frontier value first.
+///
+/// An exact-value check, not a general "the previous context was off-grid"
+/// rule, for the same reason `LiveTranscriptBuffer::claim_local_context_end`'s
+/// gate exception is one: `seed_end_ms` is recorded once for the whole
+/// session, only when the seed transition genuinely happened, so it cannot
+/// fire for some unrelated pair of claims that merely land close together
+/// elsewhere in a session.
+fn local_cadence_start_ms(context_end_ms: i64, cadence_ms: i64, seed_end_ms: i64) -> i64 {
+    if context_end_ms == cadence_ms && seed_end_ms != i64::MIN && seed_end_ms < cadence_ms {
+        seed_end_ms
+    } else {
+        local_context_start_ms(context_end_ms, cadence_ms)
+    }
+}
+
 /// The audio-clock scheduler only enqueues at the session's configured cadence
 /// (normally 4 s). Polling is deliberately lightweight: the expensive work is
 /// still bounded by the worker's job queue and happens off the capture thread.
@@ -592,22 +617,26 @@ pub(crate) const EARLY_FIRST_CONTEXT_MS: i64 = 2_000;
 /// on-grid evidence it always did; only the addition of the early seed is
 /// new.
 ///
-/// One consequence, stated rather than glossed over: the seed and the first
-/// on-grid tick are not always a full cadence apart — at the shipping 4 s
-/// default they are `advance_ms - EARLY_FIRST_CONTEXT_MS` = 2 s apart — which
-/// [`crate::live_transcript_buffer::LiveTranscriptBuffer`]'s claim frontier
-/// must accept as the one named exception to its usual full-cadence spacing
-/// rule (see that function's doc), or its cursor would move past that tick
-/// and permanently uncover `[EARLY_FIRST_CONTEXT_MS, advance_ms)`. And
-/// because [`local_context_start_ms`] derives a context's start purely from
-/// its own end and the cadence, never from the previous context's end, the
-/// first on-grid context's window (`[0, advance_ms)`) is a strict superset of
-/// the seed's own window (`[0, EARLY_FIRST_CONTEXT_MS)`) — the session's
-/// opening span is embedded twice, once narrowly and once as part of the
-/// ordinary first window. That is a one-time, fully-nested re-embed, not the
-/// unrelated-interval overlap LUM-0163 exists to prevent; every context after
-/// the first on-grid tick tiles exactly as it always did (see the tests
-/// below).
+/// The seed and the first on-grid tick are not always a full cadence apart —
+/// at the shipping 4 s default they are `advance_ms - EARLY_FIRST_CONTEXT_MS`
+/// = 2 s apart — which [`crate::live_transcript_buffer::LiveTranscriptBuffer`]'s
+/// claim frontier accepts as the one named exception to its usual
+/// full-cadence spacing rule (see that function's doc), or its cursor would
+/// move past that tick and permanently uncover
+/// `[EARLY_FIRST_CONTEXT_MS, advance_ms)`. [`local_context_start_ms`] alone
+/// derives a context's start purely from its own end and the cadence, never
+/// from the previous context's end, so it would make the first on-grid
+/// window (`[0, advance_ms)`) a strict superset of the seed's own window
+/// (`[0, EARLY_FIRST_CONTEXT_MS)`) — embedding, and TEACHING, the session's
+/// opening span twice, which can reach
+/// `gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY` from one uninterrupted
+/// stretch of speech (review finding 1 on `530516dc`). [`local_cadence_start_ms`]
+/// is what the worker actually calls for a `LocalCadence` job: it starts the
+/// first on-grid context at the seed's own end
+/// (`LiveTranscriptBuffer::local_context_seed_end_ms`) instead, so the two
+/// windows tile — `[0, EARLY_FIRST_CONTEXT_MS)`, then
+/// `[EARLY_FIRST_CONTEXT_MS, advance_ms)` — and every context after the first
+/// on-grid tick tiles exactly as it always did (see the tests below).
 ///
 /// `pub(crate)` so there is exactly one seed and one recurrence for this
 /// schedule. `speaker_rederivation::engine_replay::EngineReplay` — the
@@ -849,12 +878,14 @@ impl CapturedJobs {
 /// **That hazard is real but does not bind the only current caller, and an
 /// earlier version of this comment implied it did.** Measured: the 60 s fixture
 /// in `one_minute_of_audio_schedules_exactly_the_cadence_grid_of_contexts`
-/// schedules 15 contexts, and 42 pre-fix — both under 64, and even a doubling of
-/// the fixed count is only 30. Shrinking this channel to `JOB_QUEUE_CAP` and
-/// re-running that test leaves it **green**, so the extra depth buys nothing
-/// today. Saturation starts at 64 contexts = **256 s** of audio at the 4 s
-/// cadence, so the depth is here for fixtures longer than that, which is the
-/// realistic direction for this test to grow.
+/// schedules 16 contexts (the LUM-0192 early seed plus the 15-context
+/// un-shifted grid), and 42 pre-LUM-0163-fix — both under 64, and even a
+/// doubling of the fixed count is only 32. Shrinking this channel to
+/// `JOB_QUEUE_CAP` and re-running that test leaves it **green**, so the extra
+/// depth buys nothing today. Saturation starts at 64 contexts = the seed plus
+/// 63 on-grid ticks = **252 s** of audio at the 4 s cadence, so the depth is
+/// here for fixtures longer than that, which is the realistic direction for
+/// this test to grow.
 #[cfg(test)]
 pub(crate) fn test_job_channel() -> (EmbeddingJobSender, CapturedJobs) {
     let (tx, rx) = std::sync::mpsc::sync_channel::<EmbeddingWorkerMessage>(JOB_QUEUE_CAP * 64);
@@ -1226,7 +1257,11 @@ fn worker_loop(
             AcousticJob::LocalCadence { end_ms } => TurnJob {
                 label: String::new(),
                 segment_id: String::new(),
-                start_ms: local_context_start_ms(end_ms, buf.local_context_advance_ms()),
+                start_ms: local_cadence_start_ms(
+                    end_ms,
+                    buf.local_context_advance_ms(),
+                    buf.local_context_seed_end_ms(),
+                ),
                 end_ms,
             },
             AcousticJob::LocalBoundary(_) => unreachable!("boundary handled before normal work"),
@@ -1234,12 +1269,14 @@ fn worker_loop(
         // Provider timestamps may lead the captured PCM clock by a few
         // milliseconds (VoxConverse fuzfh: 12 ms). Clamp to audio that is
         // actually present instead of rejecting the whole window at the tail.
+        // `job.start_ms` is already the right start for either job kind (the
+        // vendor's own turn span, or `local_cadence_start_ms` above for a
+        // cadence job); this only guards the tail clamp, it never recomputes
+        // a local-first start from the clamped end — that recompute used to
+        // silently discard the tiled seed-catch-up start (review finding 1
+        // on `530516dc`), since `local_context_start_ms` alone cannot see it.
         let acoustic_end_ms = job.end_ms.min(tap.stream_end_ms());
-        let acoustic_start_ms = if buf.local_first() {
-            local_context_start_ms(acoustic_end_ms, buf.local_context_advance_ms())
-        } else {
-            job.start_ms.min(acoustic_end_ms)
-        };
+        let acoustic_start_ms = job.start_ms.min(acoustic_end_ms);
         let Some(pcm) = tap.extract_range_ms(acoustic_start_ms, acoustic_end_ms) else {
             // Evicted or ahead of stream — evidence lost, not fatal. Counted so
             // the diagnostic can show a starved engine (tap-clock vs vendor-clock
@@ -3522,8 +3559,8 @@ mod worker_tests {
     use super::{
         apply_and_publish_local_boundary_result, attribute_padded_turn_via_cannot_link_door,
         cannot_link_verdict_from_group, dominant_turn, install_boundary_apply_test_barrier,
-        local_context_start_ms, pump_local_context_clock_once, receive_next_work,
-        record_boundary_commit_attempt, record_boundary_commit_outcome,
+        local_cadence_start_ms, local_context_start_ms, pump_local_context_clock_once,
+        receive_next_work, record_boundary_commit_attempt, record_boundary_commit_outcome,
         record_boundary_inference_outcome, record_boundary_job_consumption,
         refuse_match_bound_to_a_cannot_link_sibling, select_boundary_ranges, test_job_channel,
         AcousticEngineStatus, AcousticJob, BoundaryCommitCounterOutcome, BoundaryInputs,
@@ -4536,6 +4573,29 @@ mod worker_tests {
         assert_eq!(local_context_start_ms(12_000, 4_000), 8_000);
     }
 
+    #[test]
+    fn local_cadence_start_ms_tiles_the_first_on_grid_context_against_the_seeds_end() {
+        // Review finding 1 on `530516dc`: without this, the first on-grid
+        // context's window is `local_context_start_ms(4_000, 4_000) == 0`, a
+        // strict superset of the seed's own `[0, 2_000)` -- re-embedding, and
+        // re-teaching, the session's opening span. Tiling makes it
+        // `[2_000, 4_000)` instead: the two windows abut with no overlap,
+        // matching the brief's own illustrative framing
+        // ([0,2), [2,4), [4,8) ...) exactly.
+        assert_eq!(local_cadence_start_ms(4_000, 4_000, 2_000), 2_000);
+        // Every later on-grid tick is untouched: no seed value is anywhere
+        // near it, so the ordinary formula wins regardless of seed_end_ms.
+        assert_eq!(local_cadence_start_ms(8_000, 4_000, 2_000), 4_000);
+        assert_eq!(local_cadence_start_ms(12_000, 4_000, 2_000), 8_000);
+        // No seed was ever claimed this session (the `i64::MIN` sentinel):
+        // unchanged from the original stateless formula.
+        assert_eq!(local_cadence_start_ms(4_000, 4_000, i64::MIN), 0);
+        // The degenerate 2 s-cadence case: the seed collapses into the
+        // grid's own first tick, so there is no distinct seed to tile
+        // against even if the sentinel carried the cadence value itself.
+        assert_eq!(local_cadence_start_ms(2_000, 2_000, 2_000), 0);
+    }
+
     // --- LUM-0192 cause 3: time-to-first-evidence is bounded below by the
     // context cadence. These pin the earlier-first-context design: the very
     // first local context lands well before a full cadence tick, every later
@@ -4585,20 +4645,21 @@ mod worker_tests {
     #[test]
     fn local_context_clock_contexts_tile_the_timeline_without_gap_or_overlap() {
         // LUM-0163: no two scheduled contexts may cover overlapping audio,
-        // and none may leave a hole either — with one named, bounded
-        // exception. `local_context_start_ms` derives a context's start
-        // purely from its own end and the cadence, never from the previous
-        // context's end, so the seed's window (`[0, 2_000)`) and the first
-        // on-grid context's window (`[0, 4_000)`) both start at session
-        // start: the seed is a strict, fully-nested prefix of the first
-        // on-grid context, not the unrelated-interval duplication LUM-0163
-        // exists to prevent, and it is the one extra context the risk
-        // register already budgets
-        // (`local_context_clock_adds_at_most_one_extra_context_per_session`).
+        // and none may leave a hole either. This test is about the pure
+        // clock/timing layer: `LocalContextClock`'s due sequence, and
+        // `local_context_start_ms` alone (a context's start from its own end
+        // and the cadence, never from the previous context's end). Taken
+        // together they say the seed's window (`[0, 2_000)`) and the first
+        // on-grid context's window (`[0, 4_000)`) BOTH start at session
+        // start -- a nested prefix, not a tiled continuation. The worker's
+        // real dispatch does not hit this: it calls `local_cadence_start_ms`
+        // instead, which starts the first on-grid context at the seed's own
+        // end so the two tile (review finding 1 on `530516dc`; see
+        // `local_cadence_start_ms_tiles_the_first_on_grid_context_against_the_seeds_end`).
         // Every context from the first on-grid tick onward tiles exactly as
-        // it always did: walking `local_context_start_ms` across that half of
-        // the sequence proves each one starts exactly where the one before it
-        // ended.
+        // it always did regardless of which start function is used: walking
+        // `local_context_start_ms` across that half of the sequence proves
+        // each one starts exactly where the one before it ended.
         let mut clock = LocalContextClock::new(4_000);
         let due = clock.due_through(30_000);
         assert_eq!(due[0], EARLY_FIRST_CONTEXT_MS);
@@ -4611,8 +4672,9 @@ mod worker_tests {
         assert_eq!(
             local_context_start_ms(due[1], 4_000),
             0,
-            "the first on-grid context's window ALSO starts at session start — \
-             the one deliberate nested exception the seed creates"
+            "local_context_start_ms alone would ALSO start the first on-grid \
+             window at session start -- the nested shape local_cadence_start_ms \
+             avoids in the real dispatch"
         );
         let mut previous_end_ms = due[1];
         for &end_ms in &due[2..] {
@@ -4680,6 +4742,82 @@ mod worker_tests {
             );
             session_ms += 137;
         }
+    }
+
+    #[test]
+    fn seed_and_first_on_grid_context_do_not_double_teach_a_voice_heard_only_in_the_seed() {
+        // Review finding 1 on `530516dc`: before the tiling fix, the seed's
+        // window `[0, 2_000)` is a strict subset of the un-tiled first
+        // on-grid window `[0, 4_000)`, so a voice heard only inside
+        // `[0, 2_000)` would be embedded AND TAUGHT by both contexts --
+        // reaching `gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY` (2) from
+        // one uninterrupted stretch of speech, exactly the "opening 2 s
+        // mints a phantom cluster" risk this clock's own doc names. Drives
+        // the REAL clock and claim path (`LocalContextClock`,
+        // `LiveTranscriptBuffer::enqueue_local_context_at` /
+        // `claim_local_context_end`), so `local_context_seed_end_ms` is set
+        // (or not) exactly as a live session would set it. `CapturedJobs`
+        // (`test_job_channel`) is a capture-only stub with no worker thread
+        // behind it and never runs the real dispatch code, so it cannot
+        // report the real `TurnJob.start_ms` for a `LocalCadence` job; this
+        // test re-derives each job's start the same way the real dispatch
+        // does -- `local_cadence_start_ms(job.end_ms, cadence, seed_end_ms)`,
+        // the exact function and the exact buffer-observed `seed_end_ms` the
+        // worker itself would use -- rather than trusting the stub's field.
+        // Stands in for a real embedder the same way this module's other
+        // cluster-facing tests already do (a fixed vector through
+        // `assign_turn_acoustically`), since a real embedder given
+        // near-identical audio would return a near-identical vector anyway --
+        // what is under test here is how many TIMES the schedule offers that
+        // vector to the cluster, not what the vector is.
+        let buffer = LiveTranscriptBuffer::new("m-seed-tiling".into());
+        buffer.set_local_first(true);
+        let tap = Arc::new(TurnAudioTap::new(1_000, 30));
+        buffer.attach_turn_tap(Arc::clone(&tap));
+        let (sender, scheduled) = test_job_channel();
+        buffer.attach_embedding_pipeline(sender);
+        buffer.activate_audio_clock_contexts();
+
+        tap.push(&vec![0; 5_000]);
+        let mut clock = LocalContextClock::new(4_000);
+        pump_local_context_clock_once(&buffer, &mut clock, tap.stream_end_ms());
+        let jobs = scheduled.drain();
+        assert!(
+            jobs.len() >= 2,
+            "the fixture must schedule at least the seed and the first on-grid tick"
+        );
+
+        const VOICE_SPEECH_END_MS: i64 = EARLY_FIRST_CONTEXT_MS; // the voice speaks only in [0, 2_000)
+        let voice = [1.0_f32, 0.0, 0.0, 0.0];
+        let mut cluster_id: Option<String> = None;
+        for job in &jobs {
+            let start_ms = local_cadence_start_ms(
+                job.end_ms,
+                buffer.local_context_advance_ms(),
+                buffer.local_context_seed_end_ms(),
+            );
+            if start_ms >= VOICE_SPEECH_END_MS {
+                continue; // this context's window never touches the voice's speech
+            }
+            let id = buffer
+                .assign_turn_acoustically(&voice)
+                .expect("a real voice signal must assign to a cluster");
+            if let Some(existing) = &cluster_id {
+                assert_eq!(
+                    &id, existing,
+                    "the same voice must fold into the same cluster, not a new one"
+                );
+            }
+            cluster_id = Some(id);
+        }
+        let cluster_id = cluster_id.expect("the seed's own window must produce a cluster");
+        assert_eq!(
+            buffer.embedding_count_for_cluster(&cluster_id),
+            1,
+            "a voice heard only inside the seed's own [0, 2_000) window must be \
+             taught once, not twice, by the seed and the first on-grid context \
+             together"
+        );
     }
 
     #[test]
