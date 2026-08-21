@@ -14,8 +14,13 @@ export const MAX_MEETING_EVIDENCE_MANIFEST_BYTES = 32 * 1024 * 1024;
 export const MAX_MEETING_ROWS_BYTES = 64 * 1024 * 1024;
 export const MAX_MEETING_SPEAKER_FRAMES_BYTES = 16 * 1024 * 1024;
 export const MAX_MEETING_SPEAKERS_BYTES = 1024 * 1024;
+export const MAX_MEETING_FINAL_LABELS_BYTES = 8 * 1024 * 1024;
 
 const MAX_LEDGER_EVENTS = 20_000;
+// No capture can produce more "final" ledger events than MAX_LEDGER_EVENTS
+// allows in the first place (`MeetingEvidenceState::push` drops anything past
+// it), so the sidecar's own entry array shares that bound.
+const MAX_FINAL_LABEL_ENTRIES = MAX_LEDGER_EVENTS;
 const MAX_FRAME_COUNT = 2_000;
 const MAX_ROW_MEMBERSHIPS = 8_192;
 const MAX_EVENT_TEXT_TOKENS = 96;
@@ -97,6 +102,44 @@ export interface RowMembershipEvidence {
   row_token: string;
   turn_key: string;
 }
+
+/**
+ * One vendor final's diarization-label evidence, as written by
+ * `write_final_labels_sidecar` (`live_vendor_session.rs`) beside the row and
+ * speaker-frame artifacts of the same generation. `provider_token` is the
+ * same scoped, opaque `provider_turn_token` the event ledger already carries
+ * — equal tokens mean the vendor asserted the same speaker, never a name or
+ * raw vendor id (LUM-0055) — and is `null`, never `""`, when the final
+ * carried no vendor label, when the raw label was rejected for length, or
+ * when the session-local token space was exhausted; the three are not
+ * distinguishable from this file alone. Unequal tokens do **not** mean
+ * different speakers: tokens are scoped per vendor epoch, so a reconnect can
+ * hand the same speaker a different token in the new epoch.
+ *
+ * `(start_ms, end_ms)` is the only key a reader has, and it inherits the
+ * writer's `json_i64` clamp (`[-60_000, 600_000]` ms) — past ten minutes of
+ * capture, later finals can share a clamped `end_ms` and stop being unique.
+ */
+export interface FinalLabelEntry {
+  start_ms: number;
+  end_ms: number;
+  provider_token: string | null;
+}
+
+/**
+ * `absent` means the file genuinely does not exist for this generation —
+ * exactly what every capture written before this sidecar existed looks like.
+ * `malformed` means the opposite: something is there and unusable (unsafe
+ * capture directory, unreadable or oversized file, invalid JSON, a shape
+ * failure, or a label count that disagrees with `manifest.counts.finals`) —
+ * collapsing that into `absent` would silently turn "this evidence is
+ * corrupt" into "this capture is just old", which is the failure mode this
+ * project keeps paying for.
+ */
+export type FinalLabelsResult =
+  | { status: 'present'; labels: FinalLabelEntry[] }
+  | { status: 'malformed'; reason: string }
+  | { status: 'absent' };
 
 /** The persisted row fields shared by every public meeting-capture reader. */
 export interface CapturedTranscriptRow {
@@ -402,6 +445,17 @@ function validRowMembership(value: unknown): value is RowMembershipEvidence {
     /^r\d{4,8}$/.test(value.row_token) &&
     typeof value.turn_key === 'string' &&
     /^t\d{4,8}$/.test(value.turn_key)
+  );
+}
+
+function validFinalLabelEntry(value: unknown): value is FinalLabelEntry {
+  return (
+    isRecord(value) &&
+    hasExactlyKeys(value, ['start_ms', 'end_ms', 'provider_token']) &&
+    isSafeInteger(value.start_ms, MAX_COUNTER) &&
+    isSafeInteger(value.end_ms, MAX_COUNTER) &&
+    (value.provider_token === null ||
+      (typeof value.provider_token === 'string' && /^p\d{4,8}$/.test(value.provider_token)))
   );
 }
 
@@ -819,6 +873,61 @@ export function loadMeetingEvidenceCapture<TRow = unknown, TSpeaker = unknown>(
     artifactBytes[artifact.file] = read.bytes;
   }
   return verifyMeetingEvidenceCaptureData<TRow, TSpeaker>(vendor, manifest, artifactBytes);
+}
+
+/**
+ * The per-final vendor diarization-label sidecar for the generation `manifest`
+ * describes, when that generation wrote one.
+ *
+ * Additive and loading-only: every capture generated before
+ * `write_final_labels_sidecar` existed has no such file, and this returns
+ * `absent` for exactly that case — the file is not there. Anything else that
+ * stops the labels from being usable (an unsafe capture directory, an
+ * unreadable or oversized file, invalid JSON, a shape failure, or a label
+ * count that disagrees with `manifest.counts.finals`) returns `malformed`
+ * with a reason instead, so "this capture predates the sidecar" and "the
+ * sidecar exists and cannot be trusted" are never the same answer — the
+ * gap this project has paid for before, a green scorer that measured
+ * nothing because its evidence was silently missing.
+ *
+ * Deliberately not folded into `verifyMeetingEvidenceCaptureData`/`envelope`:
+ * this file is not listed in the manifest's own exact `artifacts` key set
+ * (see `write_final_labels_sidecar` for why), so it is read as an
+ * independent, best-effort sibling rather than through the strict
+ * schema-versioned envelope every other artifact goes through.
+ */
+export function loadFinalLabels(
+  captureDir: string,
+  vendor: MeetingVendor,
+  manifest: Pick<MeetingEvidenceManifest, 'generation_id' | 'counts'>
+): FinalLabelsResult {
+  if (!safeCaptureDirectory(captureDir)) {
+    return { status: 'malformed', reason: 'capture directory is absent or unsafe' };
+  }
+  if (!/^[0-9a-f]{32}$/.test(manifest.generation_id)) {
+    return { status: 'malformed', reason: 'unsafe generation id' };
+  }
+  const file = generationFile(vendor, manifest.generation_id, 'final-labels');
+  const read = readRegularNoFollow(resolve(captureDir, file), MAX_MEETING_FINAL_LABELS_BYTES);
+  if (read.status === 'absent') return { status: 'absent' };
+  if (read.status === 'unsafe') {
+    return { status: 'malformed', reason: 'sidecar file is unsafe or oversized' };
+  }
+  const parsed = parseArray(read.bytes);
+  if (!parsed) return { status: 'malformed', reason: 'sidecar JSON is invalid' };
+  if (parsed.length > MAX_FINAL_LABEL_ENTRIES) {
+    return { status: 'malformed', reason: 'sidecar entry count exceeds the bound' };
+  }
+  if (!parsed.every((entry) => validFinalLabelEntry(entry))) {
+    return { status: 'malformed', reason: 'sidecar entry shape is invalid' };
+  }
+  if (parsed.length !== manifest.counts.finals) {
+    return {
+      status: 'malformed',
+      reason: 'sidecar entry count does not match the manifest final count',
+    };
+  }
+  return { status: 'present', labels: parsed as FinalLabelEntry[] };
 }
 
 function barrierMeasured(manifest: MeetingEvidenceManifest): boolean {
