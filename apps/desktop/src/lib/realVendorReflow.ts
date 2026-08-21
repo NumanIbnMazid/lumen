@@ -148,6 +148,9 @@ export function describeVendorReflow(vendor: string): void {
       const migrations: string[] = [];
       let speakerChanges = 0;
       let lastSpeakers = new Map<string, string | null>();
+      // Rows that were EVER visible without a speaker: their later resolution
+      // is exactly what the capture must contain (LUM-0234).
+      const everUnattributed = new Set<string>();
       // What the trailing-row exemption below cannot see, counted so its cost is
       // a number this file prints rather than a footnote somebody has to find.
       let hiddenTruncations = 0;
@@ -156,6 +159,7 @@ export function describeVendorReflow(vendor: string): void {
 
       for (const [index, frame] of captured.entries()) {
         for (const row of frame) {
+          if (row.speaker_id == null) everUnattributed.add(row.id);
           if (lastSpeakers.has(row.id) && lastSpeakers.get(row.id) !== row.speaker_id) {
             speakerChanges++;
           }
@@ -206,10 +210,21 @@ export function describeVendorReflow(vendor: string): void {
       }
 
       // The capture has to contain the event that causes the defect, or a clean
-      // result says nothing at all.
-      expect(speakerChanges, `no speaker ever resolved in the ${vendor} capture`).toBeGreaterThan(
-        0
-      );
+      // result says nothing at all. One exemption is honest (LUM-0234): a
+      // vendor whose every row arrives with its speaker already resolved has
+      // nothing pending, so nothing could jump — a loud pass, not an
+      // unmeasurable, and the word-migration assertion below still runs over
+      // the settled rows. It stays a failure when any row was ever visible
+      // unattributed, because then the capture should contain its resolution.
+      if (speakerChanges === 0 && everUnattributed.size === 0) {
+        console.info(
+          `[${vendor}] no late attribution occurred, and none was needed: every row was drawn with its speaker already resolved (LUM-0234)`
+        );
+      } else {
+        expect(speakerChanges, `no speaker ever resolved in the ${vendor} capture`).toBeGreaterThan(
+          0
+        );
+      }
       expect(captured.length).toBeGreaterThan(10);
       expect(migrations.slice(0, 5), `words moved between lines on ${vendor}`).toEqual([]);
     });

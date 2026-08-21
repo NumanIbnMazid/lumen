@@ -3387,6 +3387,21 @@ fn assert_capture_can_answer_the_question(
     resolutions: usize,
 ) {
     let rows = frames.last().map_or(0, Vec::len);
+    // LUM-0234: a vendor whose every row arrives with its speaker already
+    // resolved has no later resolution to observe — nothing was ever pending,
+    // so nothing could jump. Measured on the paused-meeting fixture, which was
+    // built specifically to force late evidence, Soniox still resolves every
+    // row at draw; failing a paid leg because attribution was too good is the
+    // wrong signal. This stays a failure when any row was ever visible without
+    // a speaker, because then the capture SHOULD contain its resolution.
+    let ever_unattributed = frames.iter().flatten().any(|row| row.speaker_id.is_none());
+    if resolutions == 0 && !ever_unattributed && rows > 1 {
+        println!(
+            "[live {vendor} sequence] no late attribution occurred, and none was needed: every one \
+             of the {rows} row(s) was drawn with its speaker already resolved (LUM-0234)"
+        );
+        return;
+    }
     assert!(
         rows > 1 && resolutions > 0,
         "{vendor}: the capture holds {rows} row(s) and {resolutions} speaker resolution(s), so it \
@@ -3394,6 +3409,51 @@ fn assert_capture_can_answer_the_question(
          that commits only on a detected pause produces exactly this on near-continuous read \
          speech — the fixture is the first suspect, not the caption path"
     );
+}
+
+#[cfg(test)]
+fn sequence_row(id: &str, speaker: Option<&str>) -> crate::db::TranscriptSegmentRow {
+    crate::db::TranscriptSegmentRow {
+        id: id.to_string(),
+        meeting_id: "m".to_string(),
+        start_ms: 0,
+        end_ms: 1000,
+        text: "words".to_string(),
+        language: None,
+        confidence: None,
+        speaker_id: speaker.map(str::to_string),
+        turn_key: None,
+        speaker_updated_at: None,
+        speaker_update_reason: None,
+        created_at: 0,
+    }
+}
+
+#[test]
+fn zero_resolutions_pass_only_when_no_row_was_ever_unattributed() {
+    // The LUM-0234 exemption: everything resolved at draw is a loud pass...
+    let all_resolved = vec![
+        vec![sequence_row("a", Some("s1"))],
+        vec![sequence_row("a", Some("s1")), sequence_row("b", Some("s2"))],
+    ];
+    assert_capture_can_answer_the_question("vendor", &all_resolved, 0);
+
+    // ...but a row that was EVER visible without a speaker means the capture
+    // should have contained its resolution, and zero resolutions stays red.
+    let had_pending = vec![
+        vec![sequence_row("a", None)],
+        vec![sequence_row("a", None), sequence_row("b", Some("s2"))],
+    ];
+    let refused = std::panic::catch_unwind(|| {
+        assert_capture_can_answer_the_question("vendor", &had_pending, 0)
+    });
+    assert!(
+        refused.is_err(),
+        "an ever-unattributed row with zero resolutions must still fail the leg"
+    );
+
+    // And a capture with real resolutions passes exactly as before.
+    assert_capture_can_answer_the_question("vendor", &had_pending, 3);
 }
 
 /// How many rows changed speaker between consecutive frames — the event that
