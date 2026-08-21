@@ -276,3 +276,15 @@ claim proceed, and the repair writers refuse to return a withheld row to the clu
 contradicted. Five more tests pin each predicate separately, including the reconnect and the
 repair-after-withhold shapes. The per-context token scan now projects four fields instead of
 cloning every row under the write lock.
+
+### Live verification — 2026-08-21 night, paid Speechmatics ×2 at HEAD
+
+The withhold rule's effect is visible on the surface the reader sees. On both fresh generations
+(`5474a72e`, `84d09c1d`), the 35.4–37.5 s interjection that this morning rendered under "Speaker
+2" now lives in **speaker A's own cluster**, separated from the neighbouring speaker on both
+sides — not merely withheld, but correctly owned once A's cluster existed. The acceptance scorer
+on the fresh capture reads `[speechmatics] namedRows=24 mislabelledRows=0 unnamedRows=0` with
+the four clusters mapping one-to-one onto the four real people (mislabelled was 4 this morning).
+Soniox stayed at 0 mislabelled with unattributed rows 5 → 3. Unattributed rows on Speechmatics
+fell 34 → 20 across the two runs (the early first context's share of that is recorded on
+LUM-0192).
