@@ -6004,14 +6004,62 @@ impl LiveTranscriptBuffer {
 
     /// Atomically claim a local rolling context once its end has moved by the
     /// configured cadence. Callbacks can be concurrent or out of order, so a
-    /// stale timestamp never rewinds the claimed frontier.
+    /// stale timestamp never rewinds the claimed frontier: `end_ms <=
+    /// observed` is refused unconditionally, before the one exception below
+    /// is even considered.
+    ///
+    /// One named exception (LUM-0192 cause 3): `LocalContextClock`
+    /// (`embedding_worker.rs`) seeds a session's first context off the
+    /// cadence grid, at `EARLY_FIRST_CONTEXT_MS`, and then resumes the
+    /// UN-SHIFTED grid from `local_context_advance_ms` onward, so every voice
+    /// keeps seeing the same on-grid evidence it always did. That means the
+    /// clock's own very next tick after the seed — the first ON-grid end,
+    /// exactly `local_context_advance_ms` — is closer to the seed than a full
+    /// cadence (`local_context_advance_ms - EARLY_FIRST_CONTEXT_MS`, 2 s at
+    /// the shipping default) and would otherwise be refused by the rule
+    /// below. Refusing it is not a one-tick skip: the clock's own cursor has
+    /// already moved past that value, so
+    /// `[EARLY_FIRST_CONTEXT_MS, local_context_advance_ms)` would go
+    /// uncovered for the rest of the session — a permanent hole, traced and
+    /// confirmed (not assumed) by constructing the un-exempted gate and
+    /// watching exactly this claim fail. That is worse than the tight
+    /// spacing this gate exists to prevent, so this one transition is let
+    /// through instead.
+    ///
+    /// The exception is an exact-value match on `observed`
+    /// (`crate::speaker_engine::embedding_worker::EARLY_FIRST_CONTEXT_MS`,
+    /// clamped the same way the clock clamps it), not a general "`observed`
+    /// is off the cadence grid" rule (`observed % local_context_advance_ms !=
+    /// 0`), even though the two are equivalent for every claim
+    /// `LocalContextClock` itself can ever produce. They are NOT equivalent
+    /// once `final_acoustic_wakeup`'s `LocalContextAtFinalEnd` branch is
+    /// considered: that branch claims an arbitrary vendor-final end_ms
+    /// on this exact frontier whenever the audio-clock scheduler is not yet
+    /// active, and such a value can land off-grid for reasons that have
+    /// nothing to do with the seed. A general off-grid rule would then waive
+    /// the full-cadence spacing requirement for that claim too — and for
+    /// whatever claim follows it, since its own end would then also sit off
+    /// whatever grid the cadence defines — reopening exactly the
+    /// off-grid-duplication hole LUM-0163 exists to close, for an unbounded
+    /// chain of claims rather than the one intended transition. The exact
+    /// match closes that door: it can only ever fire for the one
+    /// (seed, first-on-grid-end) pair this clock produces, so every other
+    /// refusal — monotonic frontier, stale timestamps never rewind,
+    /// concurrent callbacks safe, full-cadence spacing everywhere else —
+    /// stays exactly as it was.
     fn claim_local_context_end(&self, end_ms: i64) -> bool {
         let mut observed = self.last_local_context_end_ms.load(Ordering::Relaxed);
         loop {
-            if observed != i64::MIN
-                && end_ms.saturating_sub(observed) < self.local_context_advance_ms
-            {
-                return false;
+            if observed != i64::MIN {
+                let advance_ms = self.local_context_advance_ms;
+                let seed_ms =
+                    crate::speaker_engine::embedding_worker::EARLY_FIRST_CONTEXT_MS.min(advance_ms);
+                let is_seed_catch_up =
+                    observed == seed_ms && observed < advance_ms && end_ms == advance_ms;
+                let too_soon = end_ms.saturating_sub(observed) < advance_ms;
+                if end_ms <= observed || (too_soon && !is_seed_catch_up) {
+                    return false;
+                }
             }
             match self.last_local_context_end_ms.compare_exchange_weak(
                 observed,
@@ -11723,20 +11771,24 @@ mod tests {
         //
         // The sibling test above asserts the decision. This one asserts the
         // consequence: one minute of audio at the shipping 4 s cadence must
-        // schedule 15 contexts, on the grid, whatever the vendor's finals do.
-        // Before the fix this same fixture scheduled 15 + 27 = 42 (+180%),
-        // because every final ≥ MIN_EMBED_TURN_MS fell through the audio-clock
-        // guard and added an off-grid [end−4000, end] context of its own.
+        // schedule 16 contexts — the LUM-0192 early seed plus the 15-context
+        // un-shifted grid — on the grid, whatever the vendor's finals do.
+        // Before the LUM-0163 fix this same fixture scheduled 15 + 27 = 42
+        // (+180%), because every final ≥ MIN_EMBED_TURN_MS fell through the
+        // audio-clock guard and added an off-grid [end−4000, end] context of
+        // its own.
         //
         // Independent review A-3 (taken over into this round because the file
         // is shared): this used to hand-roll `next_grid_ms = CADENCE_MS`,
         // modelling the pre-563cfc5d grid (4 000, 8 000, …) that production no
-        // longer produces — `LocalContextClock`'s first tick now lands at
-        // `EARLY_FIRST_CONTEXT_MS` (2 000), so this drives the SAME clock type
-        // production uses, twice: once to generate the interleaved enqueue
-        // calls below, once (fresh, unconsumed by any enqueue) to derive the
-        // expected grid, so a future phase change to the clock is caught here
-        // rather than silently modelled apart from it.
+        // longer produces — `LocalContextClock` now seeds a session's first
+        // tick at `EARLY_FIRST_CONTEXT_MS` (2 000) and resumes the SAME
+        // un-shifted grid after it (LUM-0192 cause 3's phase-shift fix), so
+        // this drives the SAME clock type production uses, twice: once to
+        // generate the interleaved enqueue calls below, once (fresh,
+        // unconsumed by any enqueue) to derive the expected grid, so a future
+        // phase change to the clock is caught here rather than silently
+        // modelled apart from it.
         const CADENCE_MS: i64 = DEFAULT_LOCAL_CONTEXT_ADVANCE_MS;
         const SESSION_MS: i64 = 60_000;
         // A deterministic 2_200 ms final cadence exercises qualifying turns;
@@ -11800,19 +11852,111 @@ mod tests {
             grid.len()
         );
         assert_eq!(
-            ends.len() as i64 * CADENCE_MS,
-            SESSION_MS,
-            "contexts per minute must equal 60_000/cadence ({} at the shipping {CADENCE_MS} ms)",
+            ends.len(),
+            (SESSION_MS / CADENCE_MS) as usize + 1,
+            "contexts per minute must equal one LUM-0192 early seed plus \
+             60_000/cadence on-grid contexts ({} on-grid at the shipping \
+             {CADENCE_MS} ms)",
             SESSION_MS / CADENCE_MS
         );
         // Non-overlap follows from the grid: the worker spans each context
         // [end − cadence, end] (see embedding_worker::local_context_start_ms),
-        // and consecutive ends are exactly one cadence apart. That is what makes
-        // the `local_speaker_evidence` tie-break unreachable on the live path
-        // rather than merely unlikely.
-        for pair in ends.windows(2) {
+        // and every on-grid pair of ends is exactly one cadence apart. That is
+        // what makes the `local_speaker_evidence` tie-break unreachable on the
+        // live path rather than merely unlikely. The one named exception is
+        // the seed-to-first-on-grid pair itself (2 s → 4 s here): it is
+        // closer than a full cadence by construction (LUM-0192 cause 3),
+        // which is exactly why `claim_local_context_end` names it as the sole
+        // permitted exception rather than leave
+        // `[EARLY_FIRST_CONTEXT_MS, CADENCE_MS)` permanently uncovered; every
+        // pair after it is unchanged.
+        for pair in ends[1..].windows(2) {
             assert_eq!(pair[1] - pair[0], CADENCE_MS);
         }
+    }
+
+    #[test]
+    fn claim_local_context_end_accepts_the_seed_to_first_on_grid_catch_up() {
+        // LUM-0192 cause 3: `LocalContextClock` seeds a session's first
+        // context off the cadence grid (2 s at the shipping 4 s default) and
+        // resumes the un-shifted grid from the next tick on. The
+        // seed-to-first-on-grid gap (2 s here) is narrower than the 4 s
+        // cadence this gate otherwise requires; it must be accepted anyway —
+        // the clock's own cursor has already moved past that value, so
+        // refusing it would leave [2_000, 4_000) uncovered for the rest of
+        // the session, not merely skip one tick.
+        let buffer = LiveTranscriptBuffer::new("m-claim-seed-catch-up".into());
+        assert!(buffer.claim_local_context_end(2_000));
+        assert!(buffer.claim_local_context_end(4_000));
+        assert_eq!(
+            buffer.last_local_context_end_ms.load(Ordering::Relaxed),
+            4_000
+        );
+    }
+
+    #[test]
+    fn claim_local_context_end_still_refuses_a_sub_cadence_gap_from_an_on_grid_end() {
+        // The exception above is an exact-value match, not "`observed` is
+        // off the cadence grid": once the frontier is itself ON the grid
+        // (4_000, a multiple of the 4 s cadence), a too-close next claim
+        // (6_000, only 2 s later) is refused exactly as before this fix —
+        // the LUM-0163 guarantee this gate holds for every claim except the
+        // one named seed transition.
+        let buffer = LiveTranscriptBuffer::new("m-claim-on-grid-too-soon".into());
+        assert!(buffer.claim_local_context_end(4_000));
+        assert!(!buffer.claim_local_context_end(6_000));
+        assert_eq!(
+            buffer.last_local_context_end_ms.load(Ordering::Relaxed),
+            4_000,
+            "a refused claim must not move the frontier"
+        );
+        assert!(buffer.claim_local_context_end(8_000));
+    }
+
+    #[test]
+    fn claim_local_context_end_never_rewinds_for_a_stale_or_duplicate_claim() {
+        // Monotonic frontier, preserved through the seed exception: a claim
+        // that does not strictly advance the frontier is refused regardless
+        // of whether the observed end is the seed or already on the grid.
+        let buffer = LiveTranscriptBuffer::new("m-claim-monotonic".into());
+        assert!(buffer.claim_local_context_end(2_000));
+        assert!(
+            !buffer.claim_local_context_end(2_000),
+            "duplicate of the seed"
+        );
+        assert!(
+            !buffer.claim_local_context_end(1_000),
+            "stale, before the seed"
+        );
+        assert!(buffer.claim_local_context_end(4_000));
+        assert!(
+            !buffer.claim_local_context_end(4_000),
+            "duplicate of an on-grid end"
+        );
+        assert!(
+            !buffer.claim_local_context_end(3_000),
+            "stale, before the on-grid frontier"
+        );
+    }
+
+    #[test]
+    fn claim_local_context_end_exception_is_inert_for_an_arbitrary_off_grid_frontier() {
+        // The exact-value match means only the ONE (seed, first-on-grid-end)
+        // pair `LocalContextClock` can ever produce is exempt. An arbitrary
+        // off-grid frontier from some other source (`final_acoustic_wakeup`'s
+        // vendor-final path claims on this exact frontier while the
+        // audio-clock scheduler is not yet active, and a vendor final's end
+        // need not land on any cadence multiple) does not itself unlock a
+        // sub-cadence next claim — only landing on the recognised seed value
+        // does.
+        let buffer = LiveTranscriptBuffer::new("m-claim-arbitrary-off-grid".into());
+        assert!(buffer.claim_local_context_end(1_500));
+        assert!(
+            !buffer.claim_local_context_end(3_000),
+            "1_500 is off-grid but is not the recognised seed value, so the \
+             full-cadence rule still applies"
+        );
+        assert!(buffer.claim_local_context_end(5_500));
     }
 
     #[test]

@@ -292,8 +292,12 @@ mod tests {
     /// with one separately by `speaker_engine::der_eval::captured_live_local_first_replay`.
     #[test]
     fn engine_replay_schedule_matches_the_shipping_early_first_context_clock() {
+        // LUM-0192 cause 3's phase-shift fix: the seed lands at 2 s, and the
+        // schedule then resumes the un-shifted 4 s grid exactly where it
+        // always ran (4 s, 8 s, 12 s) rather than re-based from the seed
+        // (which would read 6 s, 10 s).
         let mut clock = LocalContextClock::new(DEFAULT_LOCAL_CONTEXT_ADVANCE_MS);
-        assert_eq!(clock.due_through(12_000), vec![2_000, 6_000, 10_000]);
+        assert_eq!(clock.due_through(12_000), vec![2_000, 4_000, 8_000, 12_000]);
     }
 
     /// The decrypt scratch file is removed on every exit path, so a cancelled or

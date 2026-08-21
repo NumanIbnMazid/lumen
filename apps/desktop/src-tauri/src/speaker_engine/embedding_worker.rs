@@ -568,35 +568,67 @@ const LOCAL_CONTEXT_SCHEDULER_POLL: Duration = Duration::from_millis(50);
 /// sees no earlier tick at all (`.min(advance_ms)` below): there is nothing
 /// earlier left to give them, so the feature is inert exactly where it would
 /// otherwise have to invent a context shorter than the product ever runs.
-const EARLY_FIRST_CONTEXT_MS: i64 = 2_000;
+pub(crate) const EARLY_FIRST_CONTEXT_MS: i64 = 2_000;
 
-/// Produces evenly spaced local acoustic context endpoints from the audio
-/// stream clock. Vendor finals are deliberately not part of this clock: they
-/// can arrive late and span a speaker handoff.
+/// Produces local acoustic context endpoints from the audio stream clock: one
+/// early seed, then the ordinary cadence grid, untouched. Vendor finals are
+/// deliberately not part of this clock: they can arrive late and span a
+/// speaker handoff.
 ///
-/// The FIRST endpoint lands at [`EARLY_FIRST_CONTEXT_MS`] rather than a full
-/// cadence tick (LUM-0192): every endpoint after it is still exactly
-/// `advance_ms` beyond the one before, so the steady-state cadence is
-/// unchanged and so is the LUM-0163 non-overlapping-grid guarantee — only the
-/// clock's phase moves earlier, once, at the start of its life. Because
-/// [`local_context_start_ms`] derives each context's start from its end minus
-/// `advance_ms` (clamped to zero), the shortened first context still covers
-/// exactly `[0, first_end)` and the next context covers exactly
-/// `[first_end, first_end + advance_ms)` — contiguous, not overlapping, by
-/// the same reasoning that already made the un-shifted grid safe.
+/// The first endpoint lands at [`EARLY_FIRST_CONTEXT_MS`] (LUM-0192 cause 3).
+/// Every endpoint after that is exactly `advance_ms`, `2*advance_ms`,
+/// `3*advance_ms`, … — the SAME absolute grid this clock would produce with
+/// no seed at all, not that grid re-based from the seed. An earlier version
+/// re-seeded the whole recurrence instead (seed, seed+advance, seed+2*advance,
+/// …): every gap stayed uniform, but every later tick's absolute time shifted
+/// earlier by `advance_ms - EARLY_FIRST_CONTEXT_MS`. A live capture then
+/// measured the cost of that shift directly: a speaker active only inside one
+/// un-shifted grid slot (e.g. 110.4–113.8 s, sampled by the un-shifted
+/// 108–112 s AND 112–116 s contexts) was sampled by a single *different*
+/// shifted context instead (110–114 s), losing the second independent
+/// acoustic corroboration a promotion decision needed and leaving them
+/// "Unknown speaker" for the rest of the meeting. Every on-grid tick must
+/// stay at its un-shifted absolute time for every voice to see exactly the
+/// on-grid evidence it always did; only the addition of the early seed is
+/// new.
+///
+/// One consequence, stated rather than glossed over: the seed and the first
+/// on-grid tick are not always a full cadence apart — at the shipping 4 s
+/// default they are `advance_ms - EARLY_FIRST_CONTEXT_MS` = 2 s apart — which
+/// [`crate::live_transcript_buffer::LiveTranscriptBuffer`]'s claim frontier
+/// must accept as the one named exception to its usual full-cadence spacing
+/// rule (see that function's doc), or its cursor would move past that tick
+/// and permanently uncover `[EARLY_FIRST_CONTEXT_MS, advance_ms)`. And
+/// because [`local_context_start_ms`] derives a context's start purely from
+/// its own end and the cadence, never from the previous context's end, the
+/// first on-grid context's window (`[0, advance_ms)`) is a strict superset of
+/// the seed's own window (`[0, EARLY_FIRST_CONTEXT_MS)`) — the session's
+/// opening span is embedded twice, once narrowly and once as part of the
+/// ordinary first window. That is a one-time, fully-nested re-embed, not the
+/// unrelated-interval overlap LUM-0163 exists to prevent; every context after
+/// the first on-grid tick tiles exactly as it always did (see the tests
+/// below).
 ///
 /// `pub(crate)` so there is exactly one seed and one recurrence for this
 /// schedule. `speaker_rederivation::engine_replay::EngineReplay` — the
-/// shipped "work out this meeting's speakers again" feature — drives its own
-/// audio-clock loop and used to hard-code `next_context_end_ms = cadence_ms`
-/// independently; after a live recording's first context moved to 2 s, that
-/// copy silently kept re-deriving meetings on the old 4 s grid instead, which
-/// is not a difference a re-derivation should ever produce. It now
-/// constructs this same type instead of a second copy.
+/// shipped "work out this meeting's speakers again" feature — constructs
+/// this same type rather than a second, hand-rolled copy.
 #[derive(Debug, Clone)]
 pub(crate) struct LocalContextClock {
     advance_ms: i64,
-    next_end_ms: i64,
+    /// The one off-grid tick this clock ever produces. `Some` until
+    /// `due_through` has returned it once, then `None` forever; already
+    /// `None` from construction when the configured cadence is at the 2 s
+    /// floor, where the seed collapses into the grid's own first tick and
+    /// there is nothing early left to give.
+    pending_seed_ms: Option<i64>,
+    /// The next ON-grid tick: always a multiple of `advance_ms`, starting at
+    /// `advance_ms` itself and stepping by `advance_ms` on every claim. This
+    /// field alone is the entire pre-LUM-0192 recurrence, untouched by the
+    /// seed above — restoring it exactly, independent of the seed, is what
+    /// fixes the phase-shift regression a reseeded version of this clock
+    /// caused.
+    next_grid_end_ms: i64,
 }
 
 impl LocalContextClock {
@@ -604,19 +636,33 @@ impl LocalContextClock {
         let advance_ms = advance_ms.max(1);
         // Never later than a full cadence tick, and never earlier than
         // session start; at the operator's minimum configured cadence the
-        // two bounds meet and this is exactly today's un-shifted behaviour.
-        let first_end_ms = EARLY_FIRST_CONTEXT_MS.min(advance_ms);
+        // two bounds meet, `seed_ms < advance_ms` is false, and there is no
+        // separate seed at all — exactly today's un-shifted behaviour.
+        let seed_ms = EARLY_FIRST_CONTEXT_MS.min(advance_ms);
+        let pending_seed_ms = (seed_ms < advance_ms).then_some(seed_ms);
         Self {
             advance_ms,
-            next_end_ms: first_end_ms,
+            pending_seed_ms,
+            next_grid_end_ms: advance_ms,
         }
     }
 
     pub(crate) fn due_through(&mut self, stream_end_ms: i64) -> Vec<i64> {
         let mut due = Vec::new();
-        while self.next_end_ms <= stream_end_ms {
-            due.push(self.next_end_ms);
-            self.next_end_ms = self.next_end_ms.saturating_add(self.advance_ms);
+        // The seed, when it exists at all, is always earlier than every
+        // on-grid tick (`pending_seed_ms` is only ever `Some` when strictly
+        // less than `advance_ms <= next_grid_end_ms`), so pushing it first
+        // keeps this vector ascending, exactly as every caller — the CAS
+        // claim frontier included — requires.
+        if let Some(seed_ms) = self.pending_seed_ms {
+            if seed_ms <= stream_end_ms {
+                due.push(seed_ms);
+                self.pending_seed_ms = None;
+            }
+        }
+        while self.next_grid_end_ms <= stream_end_ms {
+            due.push(self.next_grid_end_ms);
+            self.next_grid_end_ms = self.next_grid_end_ms.saturating_add(self.advance_ms);
         }
         due
     }
@@ -4466,14 +4512,17 @@ mod worker_tests {
         // Speechmatics can first finalize a broad 13.2 s span after a rapid
         // 8 s handoff. The outgoing speaker needs independent windows before
         // that final lands; scheduling only that final is the 16/20
-        // regression. The grid now starts at the early first context
-        // (LUM-0192 cause 3) and holds the unchanged 4 s cadence from there:
-        // 2, 6, 10, 14, 18 s, not 4, 8, 12, 16 s. The steady-state gap
+        // regression. The grid carries one early seed (LUM-0192 cause 3) at
+        // 2 s, then resumes the un-shifted 4 s cadence grid exactly where it
+        // always ran — 2, 4, 8, 12, 16 s, not 2, 6, 10, 14, 18 s (an earlier
+        // version of this clock re-seeded the whole recurrence from the 2 s
+        // tick and shifted every later absolute time; see the type's doc for
+        // the measured regression that caused). The steady-state gap
         // invariant itself is pinned separately by
         // `local_context_clock_keeps_every_later_gap_at_exactly_the_cadence`;
         // these two assertions carry this test's own story.
         assert_eq!(clock.due_through(3_999), vec![2_000]);
-        assert_eq!(clock.due_through(13_200), vec![6_000, 10_000]);
+        assert_eq!(clock.due_through(13_200), vec![4_000, 8_000, 12_000]);
     }
 
     #[test]
@@ -4518,11 +4567,16 @@ mod worker_tests {
             Some(EARLY_FIRST_CONTEXT_MS),
             "the very first context must land early"
         );
-        for pair in due.windows(2) {
+        // The seed-to-first-on-grid gap is the one named exception (2 s at
+        // the shipping default, pinned by
+        // `local_context_clock_resumes_the_grid_phase_after_the_seed_at_the_default_cadence`);
+        // every gap from the first on-grid tick onward — the steady-state
+        // cadence — must stay at exactly the configured cadence.
+        for pair in due[1..].windows(2) {
             assert_eq!(
                 pair[1] - pair[0],
                 4_000,
-                "every gap after the first context must stay at exactly the \
+                "every gap between on-grid contexts must stay at exactly the \
                  configured cadence — the steady-state cadence must not change: {due:?}"
             );
         }
@@ -4531,22 +4585,65 @@ mod worker_tests {
     #[test]
     fn local_context_clock_contexts_tile_the_timeline_without_gap_or_overlap() {
         // LUM-0163: no two scheduled contexts may cover overlapping audio,
-        // and none may leave a hole either. Each context's span is derived
-        // from `local_context_start_ms` (end minus the cadence, floored at
-        // zero); walking that derivation across the whole due sequence
-        // proves every context starts exactly where the one before it ended.
+        // and none may leave a hole either — with one named, bounded
+        // exception. `local_context_start_ms` derives a context's start
+        // purely from its own end and the cadence, never from the previous
+        // context's end, so the seed's window (`[0, 2_000)`) and the first
+        // on-grid context's window (`[0, 4_000)`) both start at session
+        // start: the seed is a strict, fully-nested prefix of the first
+        // on-grid context, not the unrelated-interval duplication LUM-0163
+        // exists to prevent, and it is the one extra context the risk
+        // register already budgets
+        // (`local_context_clock_adds_at_most_one_extra_context_per_session`).
+        // Every context from the first on-grid tick onward tiles exactly as
+        // it always did: walking `local_context_start_ms` across that half of
+        // the sequence proves each one starts exactly where the one before it
+        // ended.
         let mut clock = LocalContextClock::new(4_000);
         let due = clock.due_through(30_000);
-        let mut previous_end_ms = 0i64;
-        for end_ms in due {
+        assert_eq!(due[0], EARLY_FIRST_CONTEXT_MS);
+        assert_eq!(due[1], 4_000);
+        assert_eq!(
+            local_context_start_ms(due[0], 4_000),
+            0,
+            "the seed's own window starts at session start"
+        );
+        assert_eq!(
+            local_context_start_ms(due[1], 4_000),
+            0,
+            "the first on-grid context's window ALSO starts at session start — \
+             the one deliberate nested exception the seed creates"
+        );
+        let mut previous_end_ms = due[1];
+        for &end_ms in &due[2..] {
             let start_ms = local_context_start_ms(end_ms, 4_000);
             assert_eq!(
                 start_ms, previous_end_ms,
                 "context ending at {end_ms}ms must start exactly where the \
-                 previous context ended, with no gap and no overlap"
+                 previous on-grid context ended, with no gap and no overlap"
             );
             previous_end_ms = end_ms;
         }
+    }
+
+    #[test]
+    fn local_context_clock_resumes_the_grid_phase_after_the_seed_at_the_default_cadence() {
+        // The direct red-proof for the phase-shift fix: at the shipping 4 s
+        // cadence the schedule must read 2, 4, 8, 12 s — the seed, then the
+        // UN-SHIFTED grid — not 2, 6, 10, 14 s (re-seeding the recurrence
+        // from the 2 s tick, which is what this clock did before this fix and
+        // is what caused the measured promotion regression the type's doc
+        // describes).
+        let mut clock = LocalContextClock::new(4_000);
+        assert_eq!(clock.due_through(12_000), vec![2_000, 4_000, 8_000, 12_000]);
+    }
+
+    #[test]
+    fn local_context_clock_resumes_the_grid_phase_after_the_seed_at_the_maximum_cadence() {
+        // Same property at the operator's maximum configured cadence (8 s):
+        // 2, 8, 16 s, not 2, 10, 18 s.
+        let mut clock = LocalContextClock::new(8_000);
+        assert_eq!(clock.due_through(16_000), vec![2_000, 8_000, 16_000]);
     }
 
     #[test]
@@ -4591,8 +4688,11 @@ mod worker_tests {
         // must not fight (`LiveTranscriptBuffer::enqueue_local_context_at` /
         // `claim_local_context_end`, LUM-0163's anti-duplication guarantee,
         // owned by another file and not modified here). If the early first
-        // context were rejected as "too soon", or if it phase-shifted the
-        // grid into a gap, this would fail.
+        // context were rejected as "too soon", or the seed-to-first-on-grid
+        // catch-up it requires (2 s → 4 s, a gap narrower than the 4 s
+        // cadence) were refused as "too soon" and left a permanent hole, or
+        // any later tick phase-shifted off the un-shifted grid, this would
+        // fail.
         let buffer = LiveTranscriptBuffer::new("m-early-first-context".into());
         buffer.set_local_first(true);
         let tap = Arc::new(TurnAudioTap::new(1_000, 30));
@@ -4612,10 +4712,11 @@ mod worker_tests {
             .collect();
         assert_eq!(
             ends,
-            vec![2_000, 6_000],
-            "the early first context must be claimed, and the following cadence \
-             tick must land exactly one cadence later rather than being rejected \
-             as a duplicate or leaving a gap"
+            vec![2_000, 4_000, 8_000],
+            "the early first context must be claimed, the seed-to-first-on-grid \
+             catch-up must be accepted rather than rejected as a duplicate or \
+             leaving a permanent hole, and every following tick must stay on the \
+             un-shifted grid"
         );
     }
 
@@ -5151,9 +5252,10 @@ mod worker_tests {
                 .map(|job| job.end_ms)
                 .collect::<Vec<_>>(),
             // The clock's early first context (LUM-0192 cause 3) lands at
-            // 2 s rather than 4 s; the next tick is still exactly one 4 s
-            // cadence later, at 6 s rather than 8 s.
-            vec![2_000, 6_000]
+            // 2 s; the schedule then resumes the un-shifted 4 s grid exactly
+            // where it always ran (4 s, 8 s), not re-based from the seed
+            // (which would read 6 s, 10 s).
+            vec![2_000, 4_000, 8_000]
         );
         assert_eq!(scheduled.drain_boundaries().len(), 1);
         pump_local_context_clock_once(&buffer, &mut clock, tap.stream_end_ms());
