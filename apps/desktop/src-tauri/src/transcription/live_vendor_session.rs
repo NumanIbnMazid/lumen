@@ -60,6 +60,15 @@ const MEETING_FIXTURE_PCM_SHA256: &str =
     "e7bdcba69cb93fda0af8cbe38bdcb5738472efc3dd244837b5cf5e9affd881a3";
 const MEETING_FIXTURE_SAMPLES: usize = 1_920_000;
 const MEETING_FIXTURE_DURATION_MS: u64 = 120_000;
+/// LUM-0234: registry values for [`paused_meeting_fixture`], the naturally
+/// paused, late-entering-speaker fixture that lets the Soniox and ElevenLabs
+/// row-sequence legs contain the event they exist to observe. Pinned from
+/// `docs/project/testing/labelled-audio-fixture-registry.md`.
+const PAUSED_MEETING_FIXTURE_ID: &str = "paused-meeting-late-entry";
+const PAUSED_MEETING_FIXTURE_PCM_SHA256: &str =
+    "ad492addb810574da47859d288c89dee21d09283050511733b6ed2319587e37b";
+const PAUSED_MEETING_FIXTURE_SAMPLES: usize = 1_681_600;
+const PAUSED_MEETING_FIXTURE_DURATION_MS: u64 = 105_100;
 const EVIDENCE_BARRIER_EVENT: &str = "transcript-evidence-barrier";
 const EVIDENCE_BARRIER_SENTINEL: &str = "ordered-transcript-events-drained-v1";
 const MAX_LEDGER_EVENTS: usize = 20_000;
@@ -3265,8 +3274,13 @@ fn elevenlabs_live_session() {
 /// **One leg per vendor, because "fixed on Speechmatics" is not "fixed".** The
 /// three commit on unrelated rules — Speechmatics settles a final about 2 s
 /// behind the audio, Soniox about 6 s, ElevenLabs only on a detected pause — so
-/// identical audio produces three different row sequences and the caption path
-/// meets a different problem in each.
+/// even identical audio would produce three different row sequences and the
+/// caption path meets a different problem in each. It is not identical audio
+/// any more: Speechmatics stays on the continuous reader fixture (`fixture()`),
+/// while Soniox and ElevenLabs stream [`paused_meeting_fixture`] (LUM-0234),
+/// because on continuous audio neither could ever produce the post-draw
+/// resolution [`assert_capture_can_answer_the_question`] requires — a fixture
+/// change, not a change to what any leg asserts.
 ///
 /// This records the row list every ~250 ms of a real session and writes it where
 /// the frontend suite can replay it. Row *placement* is a frontend question and
@@ -3460,7 +3474,10 @@ fn speechmatics_row_sequence_never_rewrites_a_committed_row() {
 #[ignore = "real Soniox session — set LUMEN_SONIOX_API_KEY and run with --ignored"]
 fn soniox_row_sequence_never_rewrites_a_committed_row() {
     let api_key = require_vendor_key("LUMEN_SONIOX_API_KEY");
-    let (pcm, truth_speakers) = fixture();
+    // LUM-0234: continuous audio (`fixture()`) always settles before draw on this
+    // vendor, so no capture on it could ever contain a post-draw resolution. The
+    // paused fixture makes real inter-turn silence the norm instead.
+    let (pcm, truth_speakers) = paused_meeting_fixture();
     let (ring, live_buffer, db) = session_scaffold("live-soniox-sequence");
     let app = tauri::test::mock_app();
     let handle = Arc::new(super::TranscriptionHandle::new());
@@ -3488,7 +3505,10 @@ fn soniox_row_sequence_never_rewrites_a_committed_row() {
 #[ignore = "real ElevenLabs session — set LUMEN_ELEVENLABS_API_KEY and run with --ignored"]
 fn elevenlabs_row_sequence_never_rewrites_a_committed_row() {
     let api_key = require_vendor_key("LUMEN_ELEVENLABS_API_KEY");
-    let (pcm, truth_speakers) = fixture();
+    // LUM-0234: ElevenLabs commits only on a detected pause, so the continuous
+    // fixture (`fixture()`) starves this leg of rows. The paused fixture gives
+    // it >= 27 pause-bounded turns to commit instead.
+    let (pcm, truth_speakers) = paused_meeting_fixture();
     let (ring, live_buffer, db) = session_scaffold("live-elevenlabs-sequence");
     let app = tauri::test::mock_app();
     let handle = Arc::new(super::TranscriptionHandle::new());
@@ -3556,6 +3576,93 @@ pub(super) fn ami_meeting_fixture() -> (Vec<i16>, usize, MeetingFixtureAttestati
         panic!("refusing to send an unattested meeting fixture: {reason}")
     });
     (pcm, 4, attestation)
+}
+
+/// LUM-0234: the naturally paused, late-entering-speaker meeting fixture that
+/// lets the Soniox and ElevenLabs row-sequence legs contain the event
+/// [`assert_capture_can_answer_the_question`] requires.
+///
+/// `fixture()` is 32 s of four LibriSpeech readers with no silence between
+/// them. On that shape ElevenLabs (which commits a final only on a detected
+/// pause) produces too few rows, and Soniox (which settles ~6 s behind
+/// continuous audio) resolves every row's speaker before the row is ever
+/// drawn — so neither vendor's row-sequence leg can ever observe a post-draw
+/// resolution, whatever the product does. This fixture makes both events
+/// certain by construction: 27 turns, each followed by >= 800 ms of real
+/// silence (every gap clears both the VAD-commit floor and
+/// `FINALIZE_ADJACENCY_GAP_MS`, so no row can inherit a speaker through the
+/// stop-tail heal instead of earning one), with two speakers who first appear
+/// as sub-embed-floor utterances 400 ms before a 4 s acoustic context
+/// boundary and are not promotable for tens of seconds afterwards. Full
+/// design and evidence:
+/// `.plumbline/runs/20260819-vendor-diarization-and-transcript-readability/findings/lum0234-fixtures.md`.
+///
+/// Built by `node scripts/transcription-qa/build-paused-meeting-fixture.mjs`,
+/// which is deterministic and refuses to write unless every guarantee it makes
+/// measures true in the produced audio. Absent means "run that build once",
+/// not "fall back to the continuous fixture" — that fallback is exactly the
+/// shape of the defect LUM-0234 exists to fix, so this function does not
+/// attempt it.
+///
+/// Attested the same way as [`ami_meeting_fixture`]: the decoded PCM is
+/// checksummed against the registry
+/// (`docs/project/testing/labelled-audio-fixture-registry.md`) before a single
+/// byte reaches a vendor, so a drifted or hand-edited fixture panics here
+/// rather than spending money on a session that would certify nothing.
+fn paused_meeting_fixture() -> (Vec<i16>, usize) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../.qa-fixtures/generated/paused-meeting-late-entry-v1.wav");
+    assert!(
+        path.is_file(),
+        "the registered paused-meeting fixture is missing at {}. Run `node \
+         scripts/transcription-qa/build-paused-meeting-fixture.mjs` once to build it — this leg \
+         deliberately refuses to fall back to the continuous reader fixture, which is exactly what \
+         cannot show the event LUM-0234 exists to measure.",
+        path.display()
+    );
+    let mut reader = hound::WavReader::open(&path).expect("open paused-meeting fixture");
+    let spec = reader.spec();
+    let pcm: Vec<i16> = reader.samples::<i16>().map(|s| s.expect("pcm")).collect();
+    let mut pcm_bytes = Vec::with_capacity(pcm.len() * 2);
+    for sample in &pcm {
+        pcm_bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    let digest = sha256_hex(&pcm_bytes);
+    if spec.channels != 1
+        || spec.sample_rate != RATE
+        || spec.bits_per_sample != 16
+        || spec.sample_format != hound::SampleFormat::Int
+        || pcm.len() != PAUSED_MEETING_FIXTURE_SAMPLES
+    {
+        panic!(
+            "refusing to spend on a drifted paused-meeting fixture: channels={}, rate={}, bits={}, \
+             format={:?}, samples={} — registry wants {} samples, mono, {} Hz, 16-bit PCM \
+             (docs/project/testing/labelled-audio-fixture-registry.md)",
+            spec.channels,
+            spec.sample_rate,
+            spec.bits_per_sample,
+            spec.sample_format,
+            pcm.len(),
+            PAUSED_MEETING_FIXTURE_SAMPLES,
+            RATE,
+        );
+    }
+    if digest != PAUSED_MEETING_FIXTURE_PCM_SHA256 {
+        panic!(
+            "refusing to spend on a drifted paused-meeting fixture: decoded PCM sha256 {digest} \
+             does not match the registered paused-meeting-late-entry entry in \
+             docs/project/testing/labelled-audio-fixture-registry.md — rebuild with `node \
+             scripts/transcription-qa/build-paused-meeting-fixture.mjs` and re-register if this is \
+             an intentional new version"
+        );
+    }
+    println!(
+        "[fixture {PAUSED_MEETING_FIXTURE_ID}] attested {} samples ({} ms) against the registry, \
+         pcm_sha256={digest}",
+        pcm.len(),
+        PAUSED_MEETING_FIXTURE_DURATION_MS,
+    );
+    (pcm, 4)
 }
 
 /// Provider-free public-audio probe for the Soniox advisory boundary lane.
