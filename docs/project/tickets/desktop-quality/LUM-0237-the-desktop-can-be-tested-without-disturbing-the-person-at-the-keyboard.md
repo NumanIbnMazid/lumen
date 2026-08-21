@@ -82,6 +82,19 @@ z-order. The only remaining focus thief is the app itself.
   main session (small, precisely located diff), independent reviewer before push per
   `.plumbline/core/70-verification.md`. Created together with issue #299 and the board item, per
   `.rules/PROCESS.md` §2.
+- 2026-08-21 — **Every acceptance criterion verified live.** The lane ran a complete session on
+  the owner's desktop while they worked: idle-gated launch (the gate refused once while the
+  machine was active, launched on quiet), main window parked 960×640 in its own monitor's
+  corner, first-run wizard driven by AXPress (Continue → Claim trial & refresh plan → Finish
+  setup), Start recording, managed Soniox captions flowing, Stop, saved meeting opened, tabs
+  navigated — and the frontmost application read `Terminal` before, during, and after every
+  step. Observation was window-id screenshots only. The presser grew three review-driven
+  refinements during the run: exact-both disambiguation (two buttons legitimately share the
+  "Start recording" label), tab/link roles (web tab bars surface as radio buttons), and a
+  retry loop for WebKit's lazily-exposed Pulse tree. The lane immediately paid for itself
+  twice: it found LUM-0238 (a billing-window bug that had been silently eating admin bonus
+  grants) and the LUM-0192 sole-voice promotion gap, both fixed and live-verified through this
+  same lane in one session.
 - 2026-08-21 — Independent review returned "request changes" with 8 should-fixes and 5 nits; all
   applied. The substantive ones: (1) tao activates the app programmatically once at launch and
   Accessory policy cannot prevent it — the contract, acceptance, and runbook now say "once at
