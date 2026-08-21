@@ -35,6 +35,17 @@ interface RecordingState {
    * is not the user's to delete.
    */
   liveCaptionsWarning: string | null;
+  /**
+   * The typed cause behind `liveCaptionsWarning`, when the backend sent one —
+   * `'not_signed_in'`, a plan reason (`subscription_inactive`, …), or `null`
+   * for an untyped/generic refusal (LUM-0236 review finding 4). Sourced from
+   * the `live-captions-blocked` event's `reason` field, the same one Rust
+   * types via `is_not_signed_in_kickoff_failure`. Surfaces should key any
+   * type-specific behaviour (like the Cloud & sync route) on this, not on
+   * comparing `liveCaptionsWarning` text — see
+   * `userFacingError.ts`'s `shouldOfferCloudSyncRoute`.
+   */
+  liveCaptionsBlockedReason: string | null;
   /** The user hid the verbose banner. Never hides the capture-status region. */
   liveCaptionsWarningDismissed: boolean;
   transcriptionBackend: string | null;
@@ -90,6 +101,7 @@ const INITIAL_STATE: RecordingState = {
   systemAudioActive: false,
   systemAudioWarning: null,
   liveCaptionsWarning: null,
+  liveCaptionsBlockedReason: null,
   liveCaptionsWarningDismissed: false,
   transcriptionBackend: null,
 };
@@ -112,6 +124,7 @@ function projectStable(s: RecordingState): StableState {
     systemAudioActive: s.systemAudioActive,
     systemAudioWarning: s.systemAudioWarning,
     liveCaptionsWarning: s.liveCaptionsWarning,
+    liveCaptionsBlockedReason: s.liveCaptionsBlockedReason,
     liveCaptionsWarningDismissed: s.liveCaptionsWarningDismissed,
     transcriptionBackend: s.transcriptionBackend,
   };
@@ -126,6 +139,7 @@ function stableEquals(a: StableState, b: StableState): boolean {
     a.systemAudioActive === b.systemAudioActive &&
     a.systemAudioWarning === b.systemAudioWarning &&
     a.liveCaptionsWarning === b.liveCaptionsWarning &&
+    a.liveCaptionsBlockedReason === b.liveCaptionsBlockedReason &&
     a.liveCaptionsWarningDismissed === b.liveCaptionsWarningDismissed &&
     a.transcriptionBackend === b.transcriptionBackend
   );
@@ -246,6 +260,7 @@ function armStopWatchdog(): void {
                 systemAudioActive: false,
                 systemAudioWarning: null,
                 liveCaptionsWarning: null,
+                liveCaptionsBlockedReason: null,
                 liveCaptionsWarningDismissed: false,
                 transcriptionBackend: null,
               }
@@ -297,6 +312,9 @@ function setLiveCaptionsBlocked(payload: {
   setState((cur) => ({
     ...cur,
     liveCaptionsWarning: quotaWarningMessage(payload.reason, payload.message),
+    // The typed cause straight from Rust — see `liveCaptionsBlockedReason`'s
+    // doc comment. This is the one path that actually carries it.
+    liveCaptionsBlockedReason: payload.reason ?? null,
     // A fresh refusal is a new fact — re-raise the banner even if an earlier one
     // was hidden.
     liveCaptionsWarningDismissed: false,
@@ -326,6 +344,7 @@ function setLiveCaptionsKickoffState(payload: {
     setState((cur) => ({
       ...cur,
       liveCaptionsWarning: null,
+      liveCaptionsBlockedReason: null,
       liveCaptionsWarningDismissed: false,
     }));
     return;
@@ -338,6 +357,12 @@ function setLiveCaptionsKickoffState(payload: {
     // envelope. Route it through the same humaniser the banner uses so a JSON
     // blob can never reach the surface.
     liveCaptionsWarning: backendMessageForUser(message),
+    // This event never carries a typed `reason` (unlike `live-captions-blocked`
+    // above) — null it rather than leave a stale one from a prior refusal. This
+    // is the one same-tick transient `shouldOfferCloudSyncRoute`'s doc comment
+    // describes: `run_kickoff_with_retry`'s `Err` arm emits this immediately
+    // before the typed `live-captions-blocked` event corrects it.
+    liveCaptionsBlockedReason: null,
     liveCaptionsWarningDismissed: false,
   }));
 }
@@ -529,6 +554,7 @@ function startGlobalListeners(): void {
       systemAudioActive: false,
       systemAudioWarning: null,
       liveCaptionsWarning: null,
+      liveCaptionsBlockedReason: null,
       liveCaptionsWarningDismissed: false,
       transcriptionBackend: null,
     }));
@@ -647,6 +673,7 @@ function startGlobalListeners(): void {
               systemAudioActive: false,
               systemAudioWarning: null,
               liveCaptionsWarning: null,
+              liveCaptionsBlockedReason: null,
               liveCaptionsWarningDismissed: false,
               transcriptionBackend: null,
             };
@@ -716,7 +743,13 @@ const start = async (): Promise<void> => {
   let recordingStarted = false;
   try {
     clearStopTransitionTimer();
-    setState((s) => ({ ...s, error: null, systemAudioWarning: null, liveCaptionsWarning: null }));
+    setState((s) => ({
+      ...s,
+      error: null,
+      systemAudioWarning: null,
+      liveCaptionsWarning: null,
+      liveCaptionsBlockedReason: null,
+    }));
     const res = await invoke<{
       meetingId: string;
       systemAudioActive: boolean;
@@ -763,7 +796,14 @@ const start = async (): Promise<void> => {
       return;
     }
     if (liveCaptions.quotaWarning) {
-      setState((s) => ({ ...s, liveCaptionsWarning: liveCaptions.quotaWarning ?? null }));
+      // The BYOK/self-hosted synchronous kick-off path (`startLiveCaptions`'s
+      // `describeQuotaBlockedError` branch) never yields `not_signed_in` — it
+      // is plan reasons only — so this is never the sign-in precondition.
+      setState((s) => ({
+        ...s,
+        liveCaptionsWarning: liveCaptions.quotaWarning ?? null,
+        liveCaptionsBlockedReason: null,
+      }));
     }
     if (liveCaptions.error) {
       setState((s) => ({ ...s, error: liveCaptions.error ?? null }));

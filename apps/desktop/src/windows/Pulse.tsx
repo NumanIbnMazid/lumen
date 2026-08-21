@@ -7,12 +7,14 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { flushSync } from 'react-dom';
 import { CaptureAnnouncer } from '../components/CaptureAnnouncer.js';
 import { PulseCaptureProgress } from '../components/PulseCaptureProgress.js';
+import { PulsePlanNotice } from '../components/PulsePlanNotice.js';
 import { vendorLabel } from '../components/VendorIndicator.js';
 import { useCloudEntitlements } from '../hooks/useCloudEntitlements.js';
 import { useRecording, useRecordingStable } from '../hooks/useRecording.js';
 import { useSettings } from '../hooks/useSettings.js';
 import { useTranscriptFinals } from '../hooks/useTranscript.js';
 import { CAPTURE_AUDIBLE_LEVEL } from '../lib/captureProgress.js';
+import { OPEN_CLOUD_SYNC_SETTINGS_COMMAND } from '../lib/crossWindowEvents.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import {
   PULSE_DEFAULT_DISCLOSURE,
@@ -58,37 +60,6 @@ function pulseExpandedWindowHeight(fullRecordingChrome: boolean): number {
   return fullRecordingChrome ? BOTH_VISIBLE_H : COMPACT_WITH_TRANSCRIPT_H;
 }
 
-function PulsePlanNotice({
-  message,
-  onDismiss,
-}: {
-  message: string;
-  onDismiss: () => void;
-}) {
-  return (
-    <div className="px-5 py-3">
-      <div
-        className="flex items-start gap-2 rounded-lg px-3 py-2 text-xs"
-        style={{
-          background: 'var(--lumen-status-warn-bg)',
-          border: '1px solid var(--lumen-status-warn-border)',
-          color: 'var(--lumen-status-warn-text)',
-        }}
-      >
-        <span className="flex-1 leading-relaxed">{message}</span>
-        <button
-          type="button"
-          onClick={onDismiss}
-          className="shrink-0 opacity-70 hover:opacity-100 transition-opacity lumen-interactive-hover rounded-md"
-          aria-label="Dismiss plan notice"
-        >
-          ✕
-        </button>
-      </div>
-    </div>
-  );
-}
-
 export function Pulse() {
   const {
     status,
@@ -99,6 +70,7 @@ export function Pulse() {
     stop,
     error,
     liveCaptionsWarning,
+    liveCaptionsBlockedReason,
     liveCaptionsWarningDismissed,
     dismissError,
     dismissLiveCaptionsWarning,
@@ -148,6 +120,21 @@ export function Pulse() {
     }
     return null;
   }, [liveCaptionsWarning, recordingStatus, entitlement]);
+
+  /**
+   * The typed cause behind `transcriptPlanNotice` (LUM-0236 review finding 4),
+   * mirroring its branches one-to-one: the client-computed `minutes_exhausted`
+   * branch has no backend `reason` to carry, so it names its own — it is
+   * never the sign-in precondition either way.
+   */
+  const transcriptPlanNoticeReason = useMemo(() => {
+    if (liveCaptionsWarning) return liveCaptionsBlockedReason;
+    const recording = recordingStatus === 'recording' || recordingStatus === 'paused';
+    if (recording && entitlement && entitlement.minutesRemaining <= 0) {
+      return 'minutes_exhausted';
+    }
+    return null;
+  }, [liveCaptionsWarning, liveCaptionsBlockedReason, recordingStatus, entitlement]);
 
   // Keep the shared transcript store subscribed while the panel is collapsed so
   // finals accumulate and event listeners stay attached (finals-only — no partial re-renders).
@@ -298,6 +285,16 @@ export function Pulse() {
         /* ignore */
       }
     }
+  }, []);
+
+  /** See `src/lib/crossWindowEvents.ts` for the cross-window contract this is one half of (LUM-0236). */
+  const openCloudSyncSettings = useCallback(() => {
+    invoke<void>(OPEN_CLOUD_SYNC_SETTINGS_COMMAND).catch((err) => {
+      // Never a silent inert button: an unregistered/erroring command must
+      // leave a trail, the same discipline `applyPulseSize` below already
+      // follows for crossing a window boundary that can fail.
+      console.warn(`[pulse] ${OPEN_CLOUD_SYNC_SETTINGS_COMMAND} failed`, err);
+    });
   }, []);
 
   const applyPulseSize = useCallback(async (height: number) => {
@@ -803,7 +800,12 @@ export function Pulse() {
             above and the caption panel below keep reporting the refusal — the
             reason is the backend's, not the user's to delete (LUM-0174). */}
         {liveCaptionsWarning && !liveCaptionsWarningDismissed ? (
-          <PulsePlanNotice message={liveCaptionsWarning} onDismiss={dismissLiveCaptionsWarning} />
+          <PulsePlanNotice
+            message={liveCaptionsWarning}
+            reason={liveCaptionsBlockedReason}
+            onDismiss={dismissLiveCaptionsWarning}
+            onGoToCloudSync={openCloudSyncSettings}
+          />
         ) : null}
 
         {/* Progressive disclosure: the recording transport above never disappears. */}
@@ -866,6 +868,8 @@ export function Pulse() {
           showRecordingChrome={showRecordingChrome}
           expandedWindowHeight={expandedWindowHeight}
           planNotice={transcriptPlanNotice}
+          planNoticeReason={transcriptPlanNoticeReason}
+          onGoToCloudSync={openCloudSyncSettings}
           {...(!showRecordingChrome ? { onMinimize: minimizeAndFocusMain } : {})}
         />
       ) : null}

@@ -29,13 +29,30 @@ interface PulseTranscriptPanelProps {
   showRecordingChrome: boolean;
   expandedWindowHeight: number;
   planNotice?: string | null;
+  /** The typed cause behind `planNotice` — see `LiveCaptionsQuotaBanner`'s doc comment. */
+  planNoticeReason?: string | null;
+  /** LUM-0236: routes the sign-in precondition to Settings → Cloud & sync — see `LiveCaptionsQuotaBanner`. */
+  onGoToCloudSync?: () => void;
   onMinimize?: () => void;
 }
 
-function PulsePlanBlockedPlaceholder({ message }: { message: string }) {
+function PulsePlanBlockedPlaceholder({
+  message,
+  reason,
+  onGoToCloudSync,
+}: {
+  message: string;
+  reason?: string | null;
+  onGoToCloudSync?: () => void;
+}) {
   return (
     <div className="flex flex-col items-center justify-center gap-3 px-6 py-10 text-center">
-      <LiveCaptionsQuotaBanner message={message} compact />
+      <LiveCaptionsQuotaBanner
+        message={message}
+        reason={reason ?? null}
+        compact
+        {...(onGoToCloudSync ? { onGoToCloudSync } : {})}
+      />
     </div>
   );
 }
@@ -205,12 +222,16 @@ const PulseCaptionsBody = memo(function PulseCaptionsBody({
 const PulseCaptionsWithOptionalNotice = memo(function PulseCaptionsWithOptionalNotice({
   meetingId,
   planNotice,
+  planNoticeReason,
+  onGoToCloudSync,
   scrollRef,
   atBottomRef,
   suppressScrollHandlerUntilRef,
 }: {
   meetingId: string;
   planNotice?: string | null;
+  planNoticeReason?: string | null;
+  onGoToCloudSync?: () => void;
   scrollRef: RefObject<HTMLDivElement | null>;
   atBottomRef: RefObject<boolean>;
   suppressScrollHandlerUntilRef: RefObject<number>;
@@ -219,7 +240,13 @@ const PulseCaptionsWithOptionalNotice = memo(function PulseCaptionsWithOptionalN
   const hasTranscript = finalSegments.length > 0;
 
   if (planNotice && !hasTranscript) {
-    return <PulsePlanBlockedPlaceholder message={planNotice} />;
+    return (
+      <PulsePlanBlockedPlaceholder
+        message={planNotice}
+        reason={planNoticeReason ?? null}
+        {...(onGoToCloudSync ? { onGoToCloudSync } : {})}
+      />
+    );
   }
 
   const body = (
@@ -235,7 +262,12 @@ const PulseCaptionsWithOptionalNotice = memo(function PulseCaptionsWithOptionalN
     <>
       {planNotice ? (
         <div className="mb-2">
-          <LiveCaptionsQuotaBanner message={planNotice} compact />
+          <LiveCaptionsQuotaBanner
+            message={planNotice}
+            reason={planNoticeReason ?? null}
+            compact
+            {...(onGoToCloudSync ? { onGoToCloudSync } : {})}
+          />
         </div>
       ) : null}
       {hasTranscript ? body : <PulseCaptionsGate meetingId={meetingId}>{body}</PulseCaptionsGate>}
@@ -248,6 +280,8 @@ export const PulseTranscriptPanel = memo(function PulseTranscriptPanel({
   showRecordingChrome,
   expandedWindowHeight,
   planNotice,
+  planNoticeReason,
+  onGoToCloudSync,
   onMinimize,
 }: PulseTranscriptPanelProps) {
   const atBottomRef = useRef(true);
@@ -339,6 +373,8 @@ export const PulseTranscriptPanel = memo(function PulseTranscriptPanel({
             <PulseCaptionsWithOptionalNotice
               meetingId={meetingId}
               planNotice={planNotice}
+              planNoticeReason={planNoticeReason ?? null}
+              {...(onGoToCloudSync ? { onGoToCloudSync } : {})}
               scrollRef={scrollRef}
               atBottomRef={atBottomRef}
               suppressScrollHandlerUntilRef={suppressScrollHandlerUntilRef}
