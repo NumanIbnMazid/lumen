@@ -2531,3 +2531,215 @@ ElevenLabs / 0 Soniox**, and the poisoned Soniox capture's false greens (bought 
 overlap-crediting commit that was in the tree when it was recorded) are drained — the suite
 went 22 red on poisoned captures to 26 red on honest ones, and the composition is now the real
 work list.
+
+## 2026-08-21 — the reprinted-header rule, bounded to the backend's own envelope, after independent review
+
+Two of the fresh-capture failures are display-layer, not attribution — `prints one speaker
+header per continuous same-speaker turn` and `folds every unattributed fragment into the turn
+it belongs to`, both in `apps/desktop/src/lib/`. Read case by case, against the actual capture
+rows, because the two turned out to need opposite answers.
+
+**What this entry is not, corrected after independent review:** a first version of this entry
+described the header rule below as a reader-visible fix. It is not, yet. It is a real, tested,
+bounded computation and new scorer coverage — groundwork for a fix, landed on its own because it
+is independently correct and independently testable, not because it is finished. See "what this
+does and does not change" below before reading any number here as a statement about what a reader
+sees.
+
+### The reprinted header, bounded to what the backend itself would heal
+
+Every failing span was read against its raw capture rows (`speaker_id`, `turn_key` per final, not
+just the rendered label). All of them are the **identical raw acoustic cluster** on both sides of
+one or more honestly-unattributed rows — never a different *named* speaker (those already fail a
+different assertion and are excluded from this one by its own `otherName` guard; see
+`never prints one person's name on another person's row`).
+
+The first version of this rule bridged on raw-cluster-identity alone, with no bound at all.
+Independent review found that this bridges cases the backend itself already looked at and refused
+to heal. `live_transcript_buffer.rs`'s `finalize_adjacent_unattributed_fragments` makes this exact
+inference — "inherit a short unattributed run from the identical speaker on both sides" — and
+guards it three ways: `FINALIZE_ADJACENCY_GAP_MS = 750`, `FINALIZE_MAX_UNATTRIBUTED_RUN_MS =
+1_200`, and `acoustically_contradicted`. A null run reaching the display is, by construction, one
+the backend already declined: too long, too far from a named neighbour, or acoustically
+contradicted. The reviewer traced the rule bridging exactly the flagship 96.27–98.96 s
+interjection (LUM-0230 findings 3 and 8, this ticket's own entry immediately above) — a 1,179 ms
+leading gap and a 2,140 ms run, both already past the backend's own bounds — where the AMI truth
+majority *changes* underneath the identical raw cluster id, so the identical id is the diarization
+error, not evidence of continuity.
+
+**Fixed:** `markSpeakerContinuations` (`apps/desktop/src/lib/transcript.ts`) now refuses to bridge
+when the unattributed run's own duration exceeds `BRIDGE_MAX_UNATTRIBUTED_RUN_MS` (mirrors
+`FINALIZE_MAX_UNATTRIBUTED_RUN_MS`, 1,200 ms) or either the leading or trailing gap to a named
+neighbour exceeds `BRIDGE_ADJACENCY_GAP_MS` (mirrors `FINALIZE_ADJACENCY_GAP_MS`, 750 ms) — both
+computed from row timestamps, both named in-file with a comment pointing at their Rust source. The
+reviewer's exact traced shape (leading gap 1,179 ms, run 2,140 ms) is now pinned as its own test
+(`speakerContinuation.test.ts`, "refuses to bridge the exact traced shape"), alongside dedicated
+tests for each bound in isolation (run alone over 1,200 ms; leading gap alone over 750 ms;
+trailing gap alone over 750 ms; several short unattributed rows whose combined run exceeds the
+bound; and a positive control right at the boundary of both bounds, to prove the rule still fires
+inside the envelope). All red-proofed by reverting the bound and re-running: 5 of 6 failed as
+expected (the 6th, the boundary case, is a positive control that also passes unbounded, correctly).
+
+The unattributed row itself is unchanged and still never continues anybody —
+`continuesCanonicalSpeaker` still refuses it unconditionally, so
+`never marks an unattributed row, which continues nobody` still holds byte-for-byte. Deliberately
+the **raw** cluster id, not the saved-profile-aware canonical key `continuesCanonicalSpeaker` uses
+everywhere else — two different clusters a profile later links are a weaker, retrospective claim
+than "the engine's own live cluster never changed." `an honestly unknown interruption ends the
+paragraph in both directions` (`speakerContinuation.test.ts`) — two different cluster ids linked
+by one saved profile — is untouched by this rule for exactly that reason and still passes
+unchanged.
+
+**Measured, `meetingRowTruth.test.ts > prints one speaker header per continuous same-speaker
+turn`, fresh captures, unfixed baseline → after the bounded rule:**
+
+| vendor | violating spans, unfixed baseline | violating spans, bounded rule |
+| --- | --- | --- |
+| speechmatics | 0 | 0 (was never failing this assertion) |
+| soniox | 1 | **0 — fixed** |
+| elevenlabs | 7 | **6** |
+
+Elevenlabs, per-span header counts, re-measured against the bounded rule (values below are
+verified directly against the running scorer, not hand-derived from the raw JSON — an earlier
+draft of this table got one of them wrong; see the correction after the table):
+
+| span | headers, unfixed baseline | headers, bounded rule |
+| --- | --- | --- |
+| 18.7–30.9 s | 3 | **2** |
+| 30.9–35.5 s | 2 | 2 (unchanged — see below) |
+| 36.0–60.1 s | 5 | **3** |
+| 60.1–74.5 s | 3 | **2** |
+| 91.9–95.1 s | 3 | **2** |
+| 108.1–110.4 s | 2 | 2 (unchanged — see below) |
+| 110.4–113.6 s | 2 | 2 (unchanged — see below) |
+
+**Correction to this table's first draft.** The first version of this entry (written against the
+unbounded rule, before the bound above existed) reported `18.7–30.9 s` as `3 → 0, span no longer
+listed`. That number was real for the *unbounded* rule, but it was never a clean win: instrumented
+directly, the unbounded rule reached 1 header on this span by bridging **two** gaps, not one — the
+`"saying"` interjection (in bounds, a genuine improvement, still bridged today) **and** a second,
+1,058 ms gap across an *earlier* interjection, `"mean,"` (17459–17681 ms), whose own AMI truth
+speaker is a different person from the surrounding cluster. That second bridge is exactly the
+diarization-error shape the reviewer's finding is about, on a second instance in the same capture,
+and the 750 ms adjacency bound correctly refuses it (1,058 ms > 750 ms). So the bounded, correct
+number for this span is **3 → 2**, not **3 → 0** — one real, in-bounds improvement (the `"saying"`
+bridge), one bridge correctly given back. Recorded here so nobody re-quotes the withdrawn number.
+
+**What is left cannot be closed by this rule, and here is why for each shape:**
+
+- `36.0–60.1 s` and `60.1–74.5 s`: more than one honestly-unattributed row sits inside the same
+  span. Each one is its own "no evidence" moment, `continuesCanonicalSpeaker` correctly never lets
+  it borrow a name, and the scorer counts every non-continuing row — including an unattributed one
+  — toward `headers`. One named speaker's header plus N separate "Unknown speaker" interjections
+  is `1 + N` by the gate's own arithmetic; this rule removes only the *redundant* re-assertions of
+  the named speaker, which is as far as a rule that never names an unattributed row can honestly
+  reach.
+- `30.9–35.5 s`, `108.1–110.4 s`, `110.4–113.6 s`: the named row touching the gap is either the
+  **first-ever appearance** of that raw cluster (nothing earlier to resume) or has **no named
+  return at all** (the row trails off unattributed to the end of the span). There is no earlier
+  same-cluster row to reconnect to, so this rule — or any rule that only ever *resumes* an
+  established identity — cannot change these.
+
+Whether an honestly-unattributed row should itself count toward `span.headers` at all — as
+opposed to only a *named* re-assertion counting — is a scorer-semantics question, not a display
+one, and it is not this unit's call. `monologueSpans` (`meetingRowTruth.test.ts`) is left exactly
+as it was, apart from correcting one stale in-file claim (below).
+
+**A second, genuine scorer-semantics gap, found while re-measuring (not caused by this rule):**
+one multi-row span shows a *literal* zero headers today — soniox, 10500–14940 ms, two rows, both
+the same raw cluster (`762581b8…`), across a 1,020 ms silence with **no unattributed row between
+them at all**. `continuesCanonicalSpeaker` (unchanged, pre-existing) does not look at time, so the
+second row silently continues the first across a real pause that happens to straddle a
+truth-speaker-adjacent boundary. `span.headers === 0` is not `> 1`, so the gate cannot see it —
+the reader would see nobody's name on either row. This is not introduced by the bridge above (it
+needs no unattributed row at all) and is not this unit's to fix, but it is worth a line here
+because it is the same class of thing finding 6 of the independent review asked about: the gate
+watches for *too many* headers and has no opposite check for *zero*.
+
+### What this does and does not change (corrected framing)
+
+**Does not, today:** no production surface renders `continuesSpeaker`. `LiveTranscript.tsx` and
+`LiveTranscriptPartialLayer.tsx` both compute it via `markSpeakerContinuations`, and both then
+render through `projectTranscriptParagraphs`, which decides the reader-visible header count from
+`canonicalSpeakerOwnerKey` alone and never reads the flag — a null owner is always a hard paragraph
+boundary there, unchanged by anything in this entry. `TranscriptSentenceRowInner`, the one
+component that does honour `continuesSpeaker` to suppress a repeated header, has rendered on no
+production path since `1b7678c7` ("render semantic paragraphs on every surface") — it is test-only
+today (`<TranscriptStreamingTailRow`/`<TranscriptSentenceRow` appear only in test files). So this
+entry's whole measured table is a statement about this repository's own scorer and about the live
+tail's internal state, not yet about what a reader reads. `meetingRowTruth.test.ts`'s own
+in-file claim that production "applies this... which is what suppresses the repeated header the
+reader would otherwise see" was stale for the same reason and is corrected in the same change.
+
+**Does, today:** the live streaming tail (`LiveTranscriptPartialLayer.tsx`) computed its own
+`continuesSpeaker` with the plain adjacent-only rule while the committed finals behind it used the
+new bounded bridge — same row, two different answers depending on whether it was still streaming
+or had just committed. Fixed in the same change: both now share one function,
+`stepSpeakerContinuation` (factored out of `markSpeakerContinuations`), and the tail computes its
+flag by folding the committed prefix's state (`speakerContinuationStateAfter`) and taking one more
+step against it. Four new tests in `speakerContinuation.test.ts` ("the live tail agrees with the
+committed finals") prove the tail's answer and the finals' answer agree on: a short in-bounds
+bridge, a gap outside the backend envelope, a walked-back multi-row run, and a genuinely different
+named speaker sitting in between. These are algorithm-level agreement tests against the shared
+primitive, not a full rendered-component test of `LiveTranscriptPartialLayer.tsx` itself.
+
+**The reader-visible fix is the paragraph-lane follow-up.** Wiring `continuesSpeaker` into
+`projectTranscriptParagraphs`/`TranscriptParagraph.tsx` was traced far enough to find a concrete
+accessibility hazard worth a design pass rather than a same-unit bolt-on: `TranscriptParagraph`'s
+header is the sole element the whole block's `aria-labelledby` points at, and a single-line
+paragraph's `timeSpan` is `null` by design (`paragraphTimeSpanLabel`) — so suppressing the
+name+avatar the way the standalone row already does (which always keeps a visible timestamp in
+that branch) would leave a **blank, unlabeled header** for exactly the common case this rule
+targets: a single reconnecting line after one interjection. That needs an always-present
+per-paragraph time element added deliberately, which is why it is named here rather than shipped
+without review, and it is the next unit, not this one.
+
+**A Rust follow-on this unit cannot do, named so it is not lost:** the display layer can only ever
+tell "no evidence" from "evidence against" (`acoustically_contradicted`) by re-deriving the raw
+cluster and timing, the way this rule and the backend's own `FINALIZE_*` bounds both do. The
+backend already knows the difference at healing time and does not record it: `speaker_update_reason`
+is `null` on every one of these rows today. Writing the refusal reason onto the row (e.g. a
+`speaker_update_reason` value for "refused: acoustically contradicted" versus "refused: outside
+adjacency/run bound") would let a display rule — or this ticket's own scorer — ask the backend's
+actual verdict instead of re-deriving an approximation of it. Independent review raised this; it
+is a Rust change, out of a TypeScript display-layer unit, and belongs on its own ticket line.
+
+### `folds every unattributed fragment into the turn it belongs to`: the naming reading, confirmed, left red
+
+Read the scorer before touching it (`meetingCaptionQuality.test.ts`; there is no separate
+`meetingCaptionQuality.ts` — the fold and the assertions live in the test file itself). `render()`
+returns `Sentence[]` from `regroupIncrementally` through `coalesceTrailingProvisionalTurn`, and the
+assertion is `rows.filter(sentence => sentence.speakerId === null)` must be empty.
+
+**Correction:** an earlier draft of this entry said the display model "has no membership-only
+channel." That is false, and it is worth stating precisely rather than leaving a wrong claim about
+the model standing. `Sentence.continuesSpeaker` is exactly a membership-only channel — display-
+side, names nobody, groups a row with the one above — and the rule two sections up is an extension
+of it; `turnKey` is a second one, and it is the channel the raw traces show already folding two of
+the three elevenlabs fragments into a named row by vote (`tallyAttribution`), with no naming
+decided at this layer at all.
+
+The conclusion still holds, for the reason the reviewer gave rather than the one first written
+down: this specific assertion tests `rows.filter(s => s.speakerId === null)` **literally**, so no
+membership channel — `continuesSpeaker`, `turnKey`, or any other — can satisfy it; only a non-null
+`speakerId` can, and that is naming. Rewriting the assertion itself to a membership check would be
+editing a gate to make it pass, which `.plumbline/core/70-verification.md` forbids without
+escalation, so it was left alone. Checked against the raw capture rows for all three vendors, not
+assumed: every fragment this assertion lists is a **whole backend turn with zero named member
+finals** — its own `turn_key`, every one of its finals `speaker_id: null`. Speechmatics, the
+fragment `". You mean to say with my."` is one turn (`turn-a6a15f23…`, 4 finals, all null);
+elevenlabs, `"saying"` / `"look"` / `"what you're"` are each their own single-final turn, all null;
+soniox likewise. None of these is a display-layer artifact of the fold — the engine itself never
+attributed the turn. This is the same mechanism the entry immediately above this one measured for
+the flagship 96.27–98.96 s interjection: no evidence, or evidence that contradicts the neighbour,
+and `acoustically_contradicted` correctly refusing to guess.
+
+**Not forced green, on purpose.** Making this assertion pass by naming these rows would mean the
+display layer inventing a speaker id for a row the engine explicitly would not attribute — printing
+a name over words that are not provably that person's, the exact hazard LUM-0230 finding 3 and
+finding 8 are about, and the reason `coalesceTrailingProvisionalTurn` was turned into a no-op in
+the first place (its own doc comment: "both actions assert an identity the engine never
+asserted"). The two paths that could legitimately close this are both already tracked and both
+owner-gated, not display work: crediting overlap (`STATE-diarization-accuracy.md` path A) or the
+0.4 s survived-overlap bound (`ATTENTION.md` A1). No rule in `apps/desktop/src/lib/` reaches it
+honestly. The assertion stays red; this paragraph is the reason, not a suppressed test.
