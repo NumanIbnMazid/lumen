@@ -3318,3 +3318,11 @@ field + accessor; `claim_local_context_end` records it; `embedding_count_for_clu
 wrapper; nit hoist). `apps/desktop/src-tauri/src/speaker_engine/embedding_worker.rs`
 (`local_cadence_start_ms`; both dispatch call sites; doc updates; budget comment fix; two new
 tests; one existing test's comment clarified). This ticket — the fixes above and this entry.
+
+### Tiled-window build, live — 2026-08-21 night, paid legs at `e0d897a2`
+
+After the review-driven tiling follow-up (the seed's window no longer nests inside the first grid
+window, so no opening audio is taught twice): Speechmatics 265 rows / 27 unattributed /
+**4/4 durable** / first speaker evidence **2.40 s** (morning baseline 4.08 s); ElevenLabs 60 rows /
+19 unattributed / **4/4 durable**. Harness byte-identical, full suite 1397 passed. The early
+context now delivers its gain with neither the grid-phase regression nor the double-count.
