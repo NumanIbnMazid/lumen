@@ -2932,3 +2932,98 @@ doc, `new()`, `spawn_local_context_scheduler`'s doc, six new tests, two updated 
 `final_acoustic_wakeup`, `DEFAULT_LOCAL_CONTEXT_ADVANCE_MS`, `MIN_LOCAL_CONTEXT_ADVANCE_MS`) but
 never modified — it carries an unrelated, concurrent, in-flight LUM-0232 change from another unit
 in this same working tree throughout.
+
+## 2026-08-21 — review response: the production re-derivation path shares the clock, and the quality rationale is stated as a risk, not an equivalence
+
+Independent review of `563cfc5d`
+(`.plumbline/runs/20260819-vendor-diarization-and-transcript-readability/findings/reviewer-early-first-context-and-window-claim-withhold.md`,
+section A): "correct, ship-able, two things to fix first." Both are fixed here; a third, lower
+grade finding is deferred and one is applied.
+
+**A-1 (medium-high) — fixed. A third production copy of the cadence loop kept the old grid.**
+The review found that `apps/desktop/src-tauri/src/speaker_rederivation/engine_replay.rs:129` — the
+shipped "work out this meeting's speakers again" feature (`ipc/rederive.rs:167` →
+`EngineReplay`, real production code, not a harness) — hand-rolled its own copy of the cadence loop
+and still seeded it at a full cadence tick. After `563cfc5d`, a live recording's grid was 2, 6,
+10 s while a re-derivation of the very same meeting ran 4, 8, 12 s: the fix did not reach the
+feature whose entire job is to apply today's engine to old audio, and a re-derivation could now
+disagree with the live pass for a scheduling reason that has nothing to do with better evidence.
+
+Fixed by making `LocalContextClock` (`embedding_worker.rs`) `pub(crate)` — there is now exactly one
+seed and one recurrence for this schedule, and `EngineReplay::replay` constructs it instead of a
+second copy. `speaker_engine::der_eval.rs`'s own `#[ignore]`d, private-data-only harness replay
+(`captured_live_local_first_replay`) had the identical hand-rolled copy and is fixed the same way;
+it is not part of `scripts/speaker-harness.sh` (which runs `der_eval::threshold_eval`, an unrelated
+offline sweep) and does not need on-disk models to compile-check, so this did not touch any
+recorded harness number. A third, separate hand-rolled copy exists at `der_eval.rs:4124`
+(`meeting_evidence_capture_replay`, used by other units' row-sequence/evidence-capture work) —
+noticed, not touched: it is a different function than the one this review named, and is active,
+shared ground with other in-flight work this round.
+
+New test, `speaker_rederivation::engine_replay::tests::engine_replay_schedule_matches_the_shipping_early_first_context_clock`:
+pins `LocalContextClock::new(DEFAULT_LOCAL_CONTEXT_ADVANCE_MS).due_through(12_000) ==
+vec![2_000, 6_000, 10_000]` — the exact type, constructor and method `EngineReplay::replay` drives
+incrementally as its own audio arrives (`due_through`'s accumulator does not care how finely its
+input grows, so one call with the whole length is equivalent to the loop's repeated per-chunk
+calls). This is a unit test of the shared clock, not an end-to-end run of `EngineReplay::replay`
+itself — deliberately, matching this module's own pre-existing principle
+(`SpeakerReplaySource`'s doc comment): the engine implementation is exercised without an ONNX model
+here, and covered separately by `der_eval::captured_live_local_first_replay`.
+
+**A-2 (medium) — fixed. The comment asserted equivalence; the repository's own measurement says
+otherwise.** `EARLY_FIRST_CONTEXT_MS`'s doc previously said a 2 s first window "introduces no new
+window-quality regime, it only reorders a width the pipeline already accepts." Correct that a 2 s
+context is an already-shipped, operator-selectable width; wrong to call that equivalence.
+`DEFAULT_LOCAL_CONTEXT_ADVANCE_MS`'s own doc records "the captured 20-reader audio-clock gate
+resolves 20/20 at 4 s; 2 s resolved 18/20 while increasing work" — the width is measurably weaker,
+and the session's first context is not an ordinary one: it is the one that mints the first
+cluster, and a short window minting a cluster from too little signal is exactly how LUM-0206
+produced a participant who was never in the meeting (four real people, six clusters, three
+spurious ones at 1.6-2.8 s each).
+
+Checked rather than assumed, because the review asked "verify what the first context's embedding
+is allowed to do": the first context is **not** restricted to match-only evidence. An unpadded turn
+(`SpeakerTurn::is_padded()` false — true of a 2 s context filled with continuous speech) goes
+through `assign_turn_acoustically`, which may originate a cluster, the same as a first solo turn at
+any other cadence tick. That is necessary — someone has to be the first cluster — and it is not a
+new door this change opens, but it does mean the weaker width is not fenced off from origination.
+The one mitigation that does hold unconditionally: `embedder.rs`'s silence gate
+(`EMBED_SILENCE_FLOOR_RMS` inside `embed_turn_16k`) refuses to embed audio too quiet to carry a
+voice signature, so a meeting opening with silence cannot mint a phantom cluster from noise. Beyond
+that this is a **stated risk, not a measured defect** — no lane in this change can measure a
+phantom-cluster rate specifically on meeting-opening speech (the offline harness never constructs
+this clock; the replay mirrors it — now shares it, per A-1, but still requires private data to
+run). It would be falsified by a fixture scoring cluster count at real meetings' true openings
+across enough recordings to be more than anecdote, and confirmed by the same fixture showing an
+elevated spurious-cluster rate specifically in a session's first ~2 s versus its steady state. Not
+built here; named so the next reader does not have to re-derive it.
+
+**A-3 (low-medium) — deferred, not applied here.** The review's fix is a test-only edit inside
+`live_transcript_buffer.rs` (`one_minute_of_audio_schedules_exactly_the_cadence_grid_of_contexts`,
+which hand-rolls the old grid and so no longer models what production schedules — its own budget
+claim still holds, 15 contexts either way, so this is a stale model rather than a wrong number).
+Skipped on the coordinator's explicit instruction: another implementer is actively editing that
+file's product code (the LUM-0232 window-claim-withhold rule) in this same working tree right now,
+and this unit does not touch that file. Handed to that unit.
+
+**A-4 (low) — applied.** Trimmed the two arithmetic-only assertions the review named in
+`audio_clock_schedules_contexts_before_a_late_cross_speaker_final`
+(`due_through(15_999) == vec![14_000]`, `due_through(16_000) == vec![]`): they no longer said
+anything about the late-cross-speaker-final story the test's own comment tells, and the general gap
+invariant they restated is already pinned by
+`local_context_clock_keeps_every_later_gap_at_exactly_the_cadence`.
+
+**Gates, re-run after all four items:**
+
+```
+cargo test --bin lumen speaker_engine::embedding_worker:: -- --test-threads=1   → 54 passed, 0 failed
+cargo test --bin lumen speaker_rederivation:: -- --test-threads=1               → 24 passed, 1 ignored, 0 failed
+cargo test --bin lumen -- --test-threads=1                                     → 1384 passed, 0 failed, 41 ignored
+cargo fmt -- --check                                                           → clean
+cargo clippy --bin lumen --tests                                               → 14 warnings, unchanged, none in the three touched files
+```
+
+**Files.** `apps/desktop/src-tauri/src/speaker_engine/embedding_worker.rs` (A-1 visibility, A-2
+comment, A-4 trim), `apps/desktop/src-tauri/src/speaker_rederivation/engine_replay.rs` (A-1 fix,
+new test), `apps/desktop/src-tauri/src/speaker_engine/der_eval.rs` (A-1 fix to the one function the
+review named). `live_transcript_buffer.rs` untouched, per the coordinator's explicit instruction.
