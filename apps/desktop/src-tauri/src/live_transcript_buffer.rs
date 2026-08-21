@@ -6707,9 +6707,27 @@ impl LiveTranscriptBuffer {
             let confirmed_by_repeated_substantial_finals = stat.substantial_count >= 2;
             let confirmed_by_sustained_speech =
                 stat.max_contiguous_ms >= MIN_SUSTAINED_LOCAL_SPEECH_MS;
+            // A meeting whose attributed rows all belong to ONE voice cannot
+            // contain the failure this gate exists to prevent: inventing an
+            // extra participant, or migrating rows onto the wrong person,
+            // needs a second identity in the room, and there is none.
+            // Measured live (LUM-0192, 2026-08-21): an 8 s single-reader
+            // session produced two finals of 2.9 s and 4.1 s — under three
+            // finals, under the per-final floor, under the 8 s contiguous
+            // bar — and rendered "Unknown speaker" on every transcript line
+            // forever. The sole voice still clears the ordinary speech floor
+            // with real acoustic evidence, so a stray blip is not numbered;
+            // and only a bare placeholder benefits — a below-authority
+            // library NAME keeps earning its full budget (LUM-0231), because
+            // `unattributed` is false the moment a name attaches.
+            let confirmed_as_sole_voice = unattributed
+                && stats.len() == 1
+                && stat.duration_ms >= MIN_CONFIRMED_LOCAL_SPEECH_MS
+                && embedding_count > 0;
             let insufficient_evidence = !confirmed_by_repeated_finals
                 && !confirmed_by_repeated_substantial_finals
-                && !confirmed_by_sustained_speech;
+                && !confirmed_by_sustained_speech
+                && !confirmed_as_sole_voice;
             // Duration is a proxy for "is this a real person", and it is the
             // wrong proxy for somebody who only ever says short things
             // (LUM-0193). Acoustic distinctness answers the question directly:
@@ -11350,6 +11368,80 @@ mod tests {
     }
 
     #[test]
+    fn a_short_single_speaker_meeting_numbers_its_only_voice() {
+        // Mirrors a live background-lane session (LUM-0192, 2026-08-21): an
+        // 8 s fixture produced two finals — 2.9 s and 4.1 s, a 180 ms gap —
+        // which sits under three finals, under the per-final floor, and under
+        // the 8 s contiguous bar, so the meeting's only speaker read
+        // "Unknown speaker" on every line forever. With no second identity in
+        // the room, provisionality protects nobody: inventing an extra
+        // participant or migrating rows to the wrong person both need a
+        // second hypothesis to exist.
+        let b = LiveTranscriptBuffer::new("m-sole-voice".into());
+        let (first, _) =
+            b.push_final_segment(600, 3_480, "angry with himself".into(), None, None, None);
+        let sid = b
+            .assign_turn_acoustically(&[1.0, 0.0, 0.0, 0.0])
+            .expect("acoustic hypothesis");
+        assert!(b.assign_segment_speaker(&first.id, &sid, "local_first"));
+        let (second, _) = b.push_final_segment(
+            3_660,
+            7_800,
+            "water under the bridge".into(),
+            None,
+            None,
+            None,
+        );
+        assert!(b.assign_segment_speaker(&second.id, &sid, "local_first"));
+
+        let rows = b.snapshot_speakers_for_ui();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].match_source, "unknown",
+            "the only voice of a meeting with real coverage must be numbered, not provisional"
+        );
+    }
+
+    #[test]
+    fn sole_voice_promotion_still_needs_the_ordinary_speech_floor() {
+        // A lone blip must not become a participant merely because nobody
+        // else spoke: the sole-voice route reuses the existing 5 s floor.
+        let b = LiveTranscriptBuffer::new("m-sole-blip".into());
+        let (only, _) = b.push_final_segment(600, 3_480, "brief".into(), None, None, None);
+        let sid = b
+            .assign_turn_acoustically(&[1.0, 0.0, 0.0, 0.0])
+            .expect("acoustic hypothesis");
+        assert!(b.assign_segment_speaker(&only.id, &sid, "local_first"));
+        assert_eq!(b.snapshot_speakers_for_ui()[0].match_source, "provisional");
+    }
+
+    #[test]
+    fn a_sole_thin_library_name_still_earns_its_budget() {
+        // The sole-voice route numbers a bare placeholder only. It must not
+        // shortcut LUM-0231: printing a real person's name off one thin
+        // observation is the higher-stakes claim whatever the roster size.
+        let b = LiveTranscriptBuffer::new("m-sole-thin-library".into());
+        b.load_profile_embeddings(vec![("vp-host".into(), vec![1.0, 0.0, 0.0, 0.0])]);
+        b.load_profile_names(vec![("vp-host".into(), "Gitlab Host".into())]);
+        let (first, _) =
+            b.push_final_segment(600, 3_480, "hi there".into(), None, None, Some("S1"));
+        assert!(first.speaker_id.is_some());
+        let (second, _) =
+            b.push_final_segment(3_660, 7_800, "more words".into(), None, None, Some("S1"));
+        assert!(second.speaker_id.is_some());
+        let _ = b.observe_turn_embedding_for_label("S1", &[1.0, 0.0, 0.0, 0.0]);
+        let rec = b
+            .try_acoustic_recognition_for_label("S1")
+            .expect("named on the thin single observation");
+        assert_eq!(rec.name, "Gitlab Host");
+        assert_eq!(
+            b.snapshot_speakers_for_ui()[0].match_source,
+            "provisional",
+            "sole-voice numbering must not shortcut a below-authority library name"
+        );
+    }
+
+    #[test]
     fn library_match_below_authority_stays_provisional_until_evidence_budget_is_met() {
         // LUM-0231: it used to take LESS evidence to print a real enrolled
         // person's name than a bare "Speaker N" placeholder — the LUM-0073
@@ -11616,15 +11708,25 @@ mod tests {
         let sid = b
             .assign_turn_acoustically(&embedding)
             .expect("acoustic hypothesis");
+        // A second voice pins the roster. With only one voice in the room the
+        // sole-voice route (LUM-0192) would legitimately number this cluster,
+        // which is not what this test is about: it guards the evidence math
+        // against overlapping revisions wherever a real roster exists.
+        let other = b
+            .assign_turn_acoustically(&[0.0, 1.0, 0.0, 0.0])
+            .expect("second acoustic hypothesis");
+        let (other_seg, _) = b.push_final_segment(20_000, 21_000, "brief".into(), None, None, None);
+        assert!(b.assign_segment_speaker(&other_seg.id, &other, "local_first"));
 
         for text in ["draft words", "revised words", "final words"] {
             let (segment, _) = b.push_final_segment(0, 6_000, text.into(), None, None, None);
             assert!(b.assign_segment_speaker(&segment.id, &sid, "local_first"));
         }
 
+        let rows = b.snapshot_speakers_for_ui();
+        let target = rows.iter().find(|row| row.id == sid).expect("target voice");
         assert_eq!(
-            b.snapshot_speakers_for_ui()[0].match_source,
-            "provisional",
+            target.match_source, "provisional",
             "three copies of one long time span are still one evidence run"
         );
     }
@@ -11635,6 +11737,14 @@ mod tests {
         let sid = b
             .assign_turn_acoustically(&[1.0, 0.0, 0.0, 0.0])
             .expect("acoustic hypothesis");
+        // A second voice pins the roster, as above: alone in the room this
+        // cluster would be numbered by the sole-voice route (LUM-0192); the
+        // sustained-turn rule this test guards applies to a real roster.
+        let other = b
+            .assign_turn_acoustically(&[0.0, 1.0, 0.0, 0.0])
+            .expect("second acoustic hypothesis");
+        let (other_seg, _) = b.push_final_segment(40_000, 41_000, "brief".into(), None, None, None);
+        assert!(b.assign_segment_speaker(&other_seg.id, &other, "local_first"));
 
         for index in 0..2 {
             let start = index * 20_000;
@@ -11649,9 +11759,10 @@ mod tests {
             assert!(b.assign_segment_speaker(&segment.id, &sid, "local_first"));
         }
 
+        let rows = b.snapshot_speakers_for_ui();
+        let target = rows.iter().find(|row| row.id == sid).expect("target voice");
         assert_eq!(
-            b.snapshot_speakers_for_ui()[0].match_source,
-            "provisional",
+            target.match_source, "provisional",
             "8.2 seconds across two disconnected fragments is not one sustained turn"
         );
     }
