@@ -323,3 +323,24 @@ background lane (LUM-0237) adds window-id-only screenshots and pid-scoped automa
 the observation discipline this ticket's history demanded. Remaining scope is unchanged: the
 typed, actionable message with the Cloud & sync route when the live caption backend is
 `None (idle)`.
+
+## 2026-08-21 — the refusal now routes the reader to the fix
+
+Landed at `d633c51e` (worktree commit `7a363486`, review round applied in full). The trace
+established that pressing Record never fails outright for a signed-out user — the consequence
+flows through the already-typed `live-captions-blocked` mechanism (`reason: "not_signed_in"`,
+typed and logged since `4a7a0b86`/`d17759f6`). The real gap was Pulse: both surfaces that render
+the sign-in sentence (the plan notice banner and the transcript empty-state) offered no route.
+
+Both now carry a **Go to Cloud & sync** button. Pulse has no router, so the button invokes a new
+`open_cloud_sync_settings` command that raises the main window (honoring the LUM-0237
+background-replay guard) and navigates it to Settings → Cloud & sync via a cross-window event
+whose name is pinned by a shared constants file and tests on both sides. The route keys on the
+typed reason, with the copy match kept only as an explicit fallback; a failed invoke logs
+instead of leaving a silently inert button.
+
+Verified: focused Rust (`ipc::` 98 passed single-threaded), 75 TS tests across five files (the
+new wiring, predicates, both surfaces; red-proofed by stash), typecheck clean. Remaining before
+Done: the live signed-out check in the WATCHED lane (the background lane deliberately skips
+`set_focus`, so click-raises-window cannot be proven there), and the theming hover pass in a
+real browser lane.
