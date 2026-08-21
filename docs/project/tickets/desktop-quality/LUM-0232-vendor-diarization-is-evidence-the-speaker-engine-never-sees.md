@@ -160,3 +160,20 @@ it is.** This is new evidence the guards are load-bearing rather than merely cau
 
 One paid capture per vendor, and only Speechmatics has both a label and unowned spans, so
 the 66.7% rests on 36 short spans (120–760 ms) in one 120 s AMI slice.
+
+## 2026-08-21 — the one real mislabel names this ticket's unbuilt scope line
+
+Fresh-capture tracing (run findings `mislabel-trace.md`) collapsed the acceptance suite's five
+flagged mislabelled rows to **one real engine error**, and it is this ticket's territory: at
+35.4–37.5 s the local-first rolling-window claim printed "Speaker 2" over speaker A's first-ever
+interjection while the vendor's **novel token** (mapping to A's speech 49/49 across the capture)
+contradicted the chosen cluster — the engine had just honoured that same token for membership by
+opening the turn with reason `provider_boundary`, then ignored it for attribution. The fix
+direction is the "refuse a reuse the vendor contradicts" line already recorded here: withhold
+the window claim at a provider-boundary turn whose first-seen token contradicts the candidate
+cluster, letting the shipped 95.2%-precision bridge claim the span once donors agree. It trades
+a wrong name for bounded mid-meeting Unknown dwell (the owner's recorded preference) and needs a
+recorded-token replay or one paid capture to prove — flagged for the owner alongside the
+standing gate decision on #253. The other four flagged rows are scorer tie-break artifacts on
+vendor-mixed finals (engine right about the transcribed words); narrowing the scorer's
+tie-break is a gate-meaning change and stays owner-gated.
