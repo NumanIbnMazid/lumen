@@ -2743,3 +2743,47 @@ asserted"). The two paths that could legitimately close this are both already tr
 owner-gated, not display work: crediting overlap (`STATE-diarization-accuracy.md` path A) or the
 0.4 s survived-overlap bound (`ATTENTION.md` A1). No rule in `apps/desktop/src/lib/` reaches it
 honestly. The assertion stays red; this paragraph is the reason, not a suppressed test.
+
+## 2026-08-21 — the paragraph-lane follow-up ships, after independent review
+
+**Correction to the entry above.** "The reader-visible fix is the paragraph-lane follow-up... it
+is the next unit, not this one" is now stale — it shipped this round. `projectTranscriptParagraphs`
+consumes `continuesSpeaker` off each paragraph's first line as a new `isContinuation` fact, and
+`TranscriptParagraph` suppresses the repeated name/avatar on a continuation block, both surfaces
+(`LiveTranscript.tsx`, `LiveTranscriptPartialLayer.tsx`) picking it up with no call-site change,
+since both already ran `markSpeakerContinuations` then `projectTranscriptParagraphs` before this.
+Full design, before/after, gates: `findings/paragraph-lane.md` (run-scoped, not committed to git).
+
+The first pass landed as `178393fb` and put the continuation block's name on the `<header>`'s own
+`aria-label`. Independent review (`findings/reviewer-paragraph-lane-and-lum0234-wiring.md`, Commit
+A) caught that a `<header>` nested inside `<article>` has no `banner` role — HTML-AAM maps it to
+`generic`, and ARIA prohibits naming `generic` via `aria-label`/`aria-labelledby` — so a conforming
+user agent could ignore it and degrade the block's computed name to the bare time, and nothing in
+this repo's test suite computes an accessible name that would have caught it (no `axe`, no
+`dom-accessibility-api`, no `toHaveAccessibleName`). Fixed, same round: the name now comes from
+CONTENT — an `sr-only` span carrying "`<name>`, continued at `<time>`" — the same mechanism the
+ordinary (non-continuation) branch already relies on, and the fix is asserted with a computed-name
+helper (the `accessibleText` pattern from `TranscriptSentenceRow.a11yName.test.tsx`), not the
+attribute. The review also caught that the fix's own visible-time fallback made a single-line
+continuation print its own timestamp twice on screen (once in the header, once again one row down
+in the same line's own per-line meta) — dropped: a single-line continuation now shows no visible
+time in the header at all, relying solely on the `sr-only` span, and only a genuine multi-line
+range still shows visually (new information, not a repeat), marked `aria-hidden` so it does not
+also feed the computed name a second time. Landed as an amend to `178393fb` (unpushed, rewritten via
+non-interactive `git rebase --onto` — the row-sequence-fixture commits from a concurrent, unrelated
+implementer had landed on top in the meantime, touching zero files in common; all five preserved
+with byte-identical `git patch-id`, only their parent changed): `e4d533dc1cc5e8e73a4ecce5f2c3e1c62e77a42d`.
+
+**The bulk-correct control gap is worse than first scoped.** The original entry in
+`findings/paragraph-lane.md` named, as a deliberate trade-off, that a continuation block's header
+no longer carries the "change speaker for this block" control (it disappears along with the
+suppressed identity it was attached to). Independent review's addition, worth stating plainly here
+so the follow-up is not underscoped: a continuation paragraph absorbs every following same-owner
+row exactly the way an ordinary paragraph does (`transcriptParagraphs.ts`'s owner-run grouping does
+not distinguish them), so **a returning speaker who keeps talking produces exactly the multi-line
+continuation block where the bulk control is missing** — not a rare edge case, but the natural
+shape of "the interruption was brief and the speaker who resumed then talked for a while." No
+keyboard-access regression, though: the per-line correction control on every group-first line is a
+real, always-rendered `<button>` regardless of the header, so every line of a continuation block
+remains individually correctable — the loss is N clicks instead of one, not lost access. Recorded
+here as the next unit's shape, not attempted in this round.
