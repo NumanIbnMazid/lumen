@@ -1047,29 +1047,55 @@ fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+/// Format-and-digest contract shared by every registered fixture loader.
+///
+/// Pure, so the contract is testable with no file on disk. The digest error
+/// names only the EXPECTED value: the path may hold something other than the
+/// registered fixture, and a sha256 of a private recording is a fingerprint
+/// that would otherwise land in CI output and run logs.
+fn attest_registered_pcm(
+    fixture_id: &str,
+    expected_samples: usize,
+    expected_sha256: &str,
+    spec: hound::WavSpec,
+    samples: usize,
+    pcm_sha256: &str,
+) -> Result<(), String> {
+    if spec.channels != 1
+        || spec.sample_rate != RATE
+        || spec.bits_per_sample != 16
+        || spec.sample_format != hound::SampleFormat::Int
+        || samples != expected_samples
+    {
+        return Err(format!(
+            "registered {fixture_id} fixture format mismatch: channels={}, rate={}, bits={}, \
+             format={:?}, samples={} (registry wants {expected_samples} samples, mono, {RATE} Hz, \
+             16-bit PCM)",
+            spec.channels, spec.sample_rate, spec.bits_per_sample, spec.sample_format, samples
+        ));
+    }
+    if pcm_sha256 != expected_sha256 {
+        return Err(format!(
+            "registered {fixture_id} fixture PCM digest mismatch (registry expects \
+             {expected_sha256})"
+        ));
+    }
+    Ok(())
+}
+
 fn attest_meeting_fixture(
     spec: hound::WavSpec,
     samples: usize,
     pcm_sha256: &str,
 ) -> Result<MeetingFixtureAttestation, String> {
-    if spec.channels != 1
-        || spec.sample_rate != RATE
-        || spec.bits_per_sample != 16
-        || spec.sample_format != hound::SampleFormat::Int
-        || samples != MEETING_FIXTURE_SAMPLES
-    {
-        return Err(format!(
-            "registered AMI fixture format mismatch: channels={}, rate={}, bits={}, format={:?}, samples={}",
-            spec.channels,
-            spec.sample_rate,
-            spec.bits_per_sample,
-            spec.sample_format,
-            samples
-        ));
-    }
-    if pcm_sha256 != MEETING_FIXTURE_PCM_SHA256 {
-        return Err("registered AMI fixture PCM digest mismatch".to_string());
-    }
+    attest_registered_pcm(
+        "AMI",
+        MEETING_FIXTURE_SAMPLES,
+        MEETING_FIXTURE_PCM_SHA256,
+        spec,
+        samples,
+        pcm_sha256,
+    )?;
     Ok(MeetingFixtureAttestation {
         id: MEETING_FIXTURE_ID.to_string(),
         pcm_sha256: pcm_sha256.to_string(),
@@ -2077,8 +2103,42 @@ fn meeting_evidence_fixture_attestation_rejects_any_contract_mutation() {
     let private_digest = "0".repeat(64);
     let digest_error = attest_meeting_fixture(spec, MEETING_FIXTURE_SAMPLES, &private_digest)
         .expect_err("mutated digest must fail closed");
-    assert_eq!(digest_error, "registered AMI fixture PCM digest mismatch");
+    assert!(digest_error.contains("PCM digest mismatch"));
+    // The supplied digest may fingerprint a private file sitting at the
+    // fixture path; only the registry's expected value may be echoed.
     assert!(!digest_error.contains(&private_digest));
+    assert!(digest_error.contains(MEETING_FIXTURE_PCM_SHA256));
+
+    // The paused-meeting fixture shares the same contract through the same
+    // predicate, testable with no file on disk (LUM-0234 review).
+    assert!(attest_registered_pcm(
+        PAUSED_MEETING_FIXTURE_ID,
+        PAUSED_MEETING_FIXTURE_SAMPLES,
+        PAUSED_MEETING_FIXTURE_PCM_SHA256,
+        spec,
+        PAUSED_MEETING_FIXTURE_SAMPLES,
+        PAUSED_MEETING_FIXTURE_PCM_SHA256
+    )
+    .is_ok());
+    assert!(attest_registered_pcm(
+        PAUSED_MEETING_FIXTURE_ID,
+        PAUSED_MEETING_FIXTURE_SAMPLES,
+        PAUSED_MEETING_FIXTURE_PCM_SHA256,
+        spec,
+        PAUSED_MEETING_FIXTURE_SAMPLES - 1,
+        PAUSED_MEETING_FIXTURE_PCM_SHA256
+    )
+    .is_err());
+    let paused_digest_error = attest_registered_pcm(
+        PAUSED_MEETING_FIXTURE_ID,
+        PAUSED_MEETING_FIXTURE_SAMPLES,
+        PAUSED_MEETING_FIXTURE_PCM_SHA256,
+        spec,
+        PAUSED_MEETING_FIXTURE_SAMPLES,
+        &private_digest,
+    )
+    .expect_err("mutated paused digest must fail closed");
+    assert!(!paused_digest_error.contains(&private_digest));
 }
 
 #[test]
@@ -2869,7 +2929,8 @@ fn fixture_is_exactly_as_long_as_the_session_claims_to_be() {
     assert_eq!(
         pcm.len(),
         SESSION_SECONDS * RATE as usize,
-        "SESSION_SECONDS must describe the audio these legs actually stream"
+        "SESSION_SECONDS must describe the audio the legs that stream fixture() actually get — \
+         the two paused-fixture row-sequence legs (LUM-0234) intentionally stream longer audio"
     );
     assert_eq!(truth_speakers, 4);
 }
@@ -3289,6 +3350,7 @@ fn elevenlabs_live_session() {
 /// grouping rules.
 fn run_row_sequence_leg(
     vendor: &str,
+    fixture_id: &str,
     ring: &Arc<AudioRingBuffer>,
     pcm: &[i16],
     live_buffer: &Arc<LiveTranscriptBuffer>,
@@ -3344,7 +3406,7 @@ fn run_row_sequence_leg(
     // Written before the assertions on purpose: this is a paid session, and a
     // red leg is exactly when someone needs to look at what the vendor actually
     // sent.
-    write_sequence_capture(vendor, &frames);
+    write_sequence_capture(vendor, fixture_id, &frames);
     assert_no_committed_row_was_rewritten(vendor, &frames);
     assert_capture_can_answer_the_question(vendor, &frames, resolutions);
 }
@@ -3475,7 +3537,11 @@ fn count_speaker_changes(frames: &[Vec<crate::db::TranscriptSegmentRow>]) -> usi
 
 /// Write the capture where the frontend suite can replay it, one file per
 /// vendor. Ignored by git — it is evidence for one run, not a committed fixture.
-fn write_sequence_capture(vendor: &str, frames: &[Vec<crate::db::TranscriptSegmentRow>]) {
+fn write_sequence_capture(
+    vendor: &str,
+    fixture_id: &str,
+    frames: &[Vec<crate::db::TranscriptSegmentRow>],
+) {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let dir = root.join(".qa-fixtures/live-sequence");
     if std::fs::create_dir_all(&dir).is_err() {
@@ -3489,6 +3555,14 @@ fn write_sequence_capture(vendor: &str, frames: &[Vec<crate::db::TranscriptSegme
             path.display()
         );
     }
+    // Which fixture produced this capture decides what questions it can answer
+    // (LUM-0234), and stdout is gone when the terminal is. A stale capture on
+    // disk must carry its own provenance.
+    let sidecar = dir.join(format!("{vendor}-rows.fixture.json"));
+    let _ = std::fs::write(
+        &sidecar,
+        serde_json::json!({ "fixture": fixture_id }).to_string(),
+    );
 }
 
 #[test]
@@ -3522,6 +3596,7 @@ fn speechmatics_row_sequence_never_rewrites_a_committed_row() {
 
     run_row_sequence_leg(
         "speechmatics",
+        "four-reader-continuous-32s",
         &ring,
         &pcm,
         &live_buffer,
@@ -3558,7 +3633,15 @@ fn soniox_row_sequence_never_rewrites_a_committed_row() {
         )
         .expect("soniox streamer started");
 
-    run_row_sequence_leg("soniox", &ring, &pcm, &live_buffer, &handle, truth_speakers);
+    run_row_sequence_leg(
+        "soniox",
+        PAUSED_MEETING_FIXTURE_ID,
+        &ring,
+        &pcm,
+        &live_buffer,
+        &handle,
+        truth_speakers,
+    );
 }
 
 #[test]
@@ -3590,6 +3673,7 @@ fn elevenlabs_row_sequence_never_rewrites_a_committed_row() {
 
     run_row_sequence_leg(
         "elevenlabs",
+        PAUSED_MEETING_FIXTURE_ID,
         &ring,
         &pcm,
         &live_buffer,
@@ -3688,30 +3772,17 @@ fn paused_meeting_fixture() -> (Vec<i16>, usize) {
         pcm_bytes.extend_from_slice(&sample.to_le_bytes());
     }
     let digest = sha256_hex(&pcm_bytes);
-    if spec.channels != 1
-        || spec.sample_rate != RATE
-        || spec.bits_per_sample != 16
-        || spec.sample_format != hound::SampleFormat::Int
-        || pcm.len() != PAUSED_MEETING_FIXTURE_SAMPLES
-    {
+    if let Err(mismatch) = attest_registered_pcm(
+        PAUSED_MEETING_FIXTURE_ID,
+        PAUSED_MEETING_FIXTURE_SAMPLES,
+        PAUSED_MEETING_FIXTURE_PCM_SHA256,
+        spec,
+        pcm.len(),
+        &digest,
+    ) {
         panic!(
-            "refusing to spend on a drifted paused-meeting fixture: channels={}, rate={}, bits={}, \
-             format={:?}, samples={} — registry wants {} samples, mono, {} Hz, 16-bit PCM \
-             (docs/project/testing/labelled-audio-fixture-registry.md)",
-            spec.channels,
-            spec.sample_rate,
-            spec.bits_per_sample,
-            spec.sample_format,
-            pcm.len(),
-            PAUSED_MEETING_FIXTURE_SAMPLES,
-            RATE,
-        );
-    }
-    if digest != PAUSED_MEETING_FIXTURE_PCM_SHA256 {
-        panic!(
-            "refusing to spend on a drifted paused-meeting fixture: decoded PCM sha256 {digest} \
-             does not match the registered paused-meeting-late-entry entry in \
-             docs/project/testing/labelled-audio-fixture-registry.md — rebuild with `node \
+            "refusing to spend on a drifted paused-meeting fixture: {mismatch} \
+             (docs/project/testing/labelled-audio-fixture-registry.md) — rebuild with `node \
              scripts/transcription-qa/build-paused-meeting-fixture.mjs` and re-register if this is \
              an intentional new version"
         );
