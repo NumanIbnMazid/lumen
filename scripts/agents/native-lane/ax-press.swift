@@ -69,13 +69,17 @@ while !queue.isEmpty && visited < nodeCap {
     let role = text(el, kAXRoleAttribute as String)
     let title = text(el, kAXTitleAttribute as String)
     let desc = text(el, kAXDescriptionAttribute as String)
+    // Web tab bars surface as radio buttons or tabs, sidebar items as links;
+    // all of them are legitimate AXPress targets addressed by name.
+    let pressable =
+        role == "AXButton" || role == "AXRadioButton" || role == "AXTab" || role == "AXLink"
     if mode == "dump" {
         // AXWebArea is the role the runbook's stop condition looks for: its
         // absence after the wake-up means the webview never exposed its DOM.
-        if role == "AXButton" || role == "AXWindow" || role == "AXWebArea" {
+        if pressable || role == "AXWindow" || role == "AXWebArea" {
             print("role=\(role) title=\(title) desc=\(desc)")
         }
-    } else if role == "AXButton" && (title == wantedLabel || desc == wantedLabel) {
+    } else if pressable && (title == wantedLabel || desc == wantedLabel) {
         matches.append(el)
     }
     queue.append(contentsOf: children(el))
@@ -95,17 +99,29 @@ if visited >= nodeCap {
     exit(7)
 }
 
-guard let target = matches.first else {
+guard var target = matches.first else {
     FileHandle.standardError.write(
         Data("ax-press: no AXButton titled or described \"\(wantedLabel)\" in pid \(pid) (visited \(visited))\n".utf8))
     exit(4)
 }
 if matches.count > 1 {
-    // Refuse ambiguity: pressing "the first one" of two identically named
-    // buttons is the AX cousin of the repeated-click hazard in the runbook.
-    FileHandle.standardError.write(
-        Data("ax-press: \(matches.count) buttons match \"\(wantedLabel)\" — refusing an ambiguous press\n".utf8))
-    exit(5)
+    // A primary control often surfaces the label as BOTH title and
+    // description while a secondary one carries only one of them. When
+    // exactly one match carries both, that is the unambiguous primary;
+    // anything else stays a refusal — pressing "the first one" of two
+    // identically named buttons is the AX cousin of the repeated-click
+    // hazard in the runbook.
+    let exact = matches.filter {
+        text($0, kAXTitleAttribute as String) == wantedLabel
+            && text($0, kAXDescriptionAttribute as String) == wantedLabel
+    }
+    if exact.count == 1 {
+        target = exact[0]
+    } else {
+        FileHandle.standardError.write(
+            Data("ax-press: \(matches.count) buttons match \"\(wantedLabel)\" — refusing an ambiguous press\n".utf8))
+        exit(5)
+    }
 }
 let err = AXUIElementPerformAction(target, kAXPressAction as CFString)
 guard err == .success else {
