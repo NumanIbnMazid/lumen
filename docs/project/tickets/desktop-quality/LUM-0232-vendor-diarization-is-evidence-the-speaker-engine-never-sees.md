@@ -261,3 +261,18 @@ output — silently has no effect on `meetingRowTruth.test.ts`'s legacy-diagnost
 verifying against a regenerated capture there requires temporarily replacing the canonical
 files directly (which is what this entry's before/after numbers did, with a full backup/restore
 verified byte-for-byte before and after). Worth its own ticket.
+
+## 2026-08-21 — the withhold rule after independent review
+
+Review found the first landing narrower in words than in code: a third production writer
+(`plan_boundary_row_deltas`, reached for every relayed vendor) stamped the same claim without
+consulting the gate; the candidate's token history was not epoch-scoped, so every vendor
+reconnect would have withheld a correct claim; the ten-second repair pass could hand a withheld
+row straight back to the contradicted cluster; a single stray row could veto; and a dominance
+tie was decided by hash-map order. All fixed in the follow-up: the gate runs over a row view
+shared by all three writers, dominance is counted within the current epoch only and must clear
+the file's own evidentiary floor (3 finals / 2 000 ms) before it may refuse, a tie lets the
+claim proceed, and the repair writers refuse to return a withheld row to the cluster the vendor
+contradicted. Five more tests pin each predicate separately, including the reconnect and the
+repair-after-withhold shapes. The per-context token scan now projects four fields instead of
+cloning every row under the write lock.
