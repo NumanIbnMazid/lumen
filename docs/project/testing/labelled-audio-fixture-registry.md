@@ -128,6 +128,58 @@ The reference must be generated from the selected LibriSpeech transcript files
 in the same turn order as the WAV. Record source utterance IDs in the local
 manifest rather than copying application session identifiers into docs.
 
+## LibriSpeech: naturally paused meeting with late-entering speakers
+
+- **Registry ID:** `paused-meeting-late-entry` (transformation
+  `paused-meeting-v1`, LUM-0234).
+- **Source:** the four committed, checksum-pinned CC BY 4.0 excerpts
+  `fixtures/audio/librispeech/{1089,1188,121,1221}.wav` — the same voices as
+  `scripts/der-meeting-turn-benchmark.sh`. Pins are verified against
+  `fixtures/audio/librispeech/manifest.tsv` before any cut.
+- **License:** CC BY 4.0 (`fixtures/audio/librispeech/ATTRIBUTION.md`).
+- **Local generated audio:**
+  `.qa-fixtures/generated/paused-meeting-late-entry-v1.wav`
+- **Truth:**
+  `.qa-fixtures/generated/paused-meeting-late-entry-v1.speaker-truth.json`
+  (`[{start,end,speaker}]` seconds, anonymous slots A–D — the
+  `LUMEN_EVAL_RTTM` schema).
+- **Manifest:**
+  `.qa-fixtures/generated/paused-meeting-late-entry-v1.manifest.json`
+  (per-turn placement, source offsets, roles, measured gap silences,
+  voiced-coverage report, checksums).
+- **Shape:** 27 turns, 4 readers, 105.100 s. Every turn is followed by
+  ≥ 800 ms of sub-embedder-floor dither "silence" (measured ≥ 780 ms in the
+  built audio, all above the 600 ms VAD-commit floor and the 750 ms
+  adjacency-heal bound), so a pause-commit provider emits roughly one final
+  per turn. Speech starts at 200 ms, before the first 4 s acoustic context
+  can complete. Speakers C and D enter late with sub-1.2 s first utterances
+  placed 400 ms before a 4 s context boundary — rows a fast-committing vendor
+  must draw before their speaker evidence can exist — and each later
+  accumulates > 5 s across ≥ 3 embeddable finals, the promotion bar that lets
+  those early rows resolve afterwards.
+- **Derived PCM contract:** mono signed 16-bit little-endian PCM at 16 kHz,
+  exactly 1,681,600 samples / 105,100 ms. WAV SHA-256
+  `7806c22d7cd82312fef4521870ff8a4085be53a77448f6b92e5e1a7a9b5eef87`; decoded
+  PCM bytes SHA-256
+  `ad492addb810574da47859d288c89dee21d09283050511733b6ed2319587e37b`. The
+  build is byte-deterministic; a rebuild that changes either digest is a
+  different fixture version and must be re-registered.
+- **Use:** the naturally paused leg the live-testing runbook prescribes for
+  VAD-commit providers (minimum all-vendor matrix leg 6); row-sequence and
+  reflow captures that must contain post-draw speaker resolutions
+  (LUM-0234); pause-commit row-count behavior.
+- **Do not use for:** WER/CER or any transcript-accuracy claim — turns are
+  fragments cut from 8 s excerpts and repeat source content, so no reference
+  transcript is shipped. Not for identity enrollment, voice-library matching,
+  or demographic inference.
+
+Build (verifies source checksums, then refuses to write unless every gap,
+voiced-coverage, straddle, and promotion-bar guarantee measured true):
+
+```bash
+node scripts/transcription-qa/build-paused-meeting-fixture.mjs
+```
+
 ## FLEURS Bengali `bn_in`
 
 - **Source:** [Google FLEURS](https://huggingface.co/datasets/google/fleurs)
