@@ -143,3 +143,27 @@ chosen which way to err — keep it visibly unattributed — and the engine exec
 198 Project items at zero drift, verified field by field. Four tickets that had no Project item at
 all — including LUM-0223 at P0, which owns finding 3 — were found and added. A LUM-0211 id
 collision and a blocker pointing at a closed PR were both corrected.
+
+### 2026-08-21 — finding 1's reprinted-header half: bounded groundwork, not yet a reader-visible fix
+
+Both halves measured against the fresh acceptance captures and written up in full in LUM-0192
+("the reprinted-header rule, bounded to the backend's own envelope, after independent review"),
+because that is where this exact mechanism has been tracked all along. Independent review found
+two high-severity problems with the first pass at this and both are fixed in the same LUM-0192
+entry; read it before this pointer, not instead of it.
+
+- The header reprint itself — the same speaker's name printed again after an honestly-unattributed
+  interjection — is a real display-layer defect, distinct from finding 3/8's naming trade. The rule
+  that addresses it (`markSpeakerContinuations`, `apps/desktop/src/lib/transcript.ts`) is now
+  bounded to the identical envelope the backend already applies to this inference
+  (`FINALIZE_ADJACENCY_GAP_MS` / `FINALIZE_MAX_UNATTRIBUTED_RUN_MS`), after review traced the
+  unbounded version bridging the flagship 96.27–98.96 s contradicted interjection. **It is not yet
+  a reader-visible fix.** No production surface renders the flag it computes today —
+  `projectTranscriptParagraphs`, which is what a reader actually sees, decides the header count
+  from `canonicalSpeakerOwnerKey` alone. This lands as tested, bounded groundwork; the
+  paragraph-lane change that would make a reader see it is the named follow-up.
+- A second, related assertion — `folds every unattributed fragment into the turn it belongs to`
+  — was read and confirmed to be asking for the *naming* half of finding 3/8's trade (the assertion
+  tests `speakerId === null` literally, so no membership-only signal can satisfy it), not a
+  membership fix, on capture rows checked directly. It is left red, on purpose, with the reasoning
+  written down rather than the test loosened.
