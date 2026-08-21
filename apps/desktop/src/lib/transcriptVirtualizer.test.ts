@@ -22,6 +22,7 @@ function oneLineParagraph(index: number): TranscriptParagraphViewModel {
   return {
     key: `paragraph-${key}`,
     canonicalOwnerKey: `profile-${index}`,
+    isContinuation: false,
     lines: [
       {
         key,

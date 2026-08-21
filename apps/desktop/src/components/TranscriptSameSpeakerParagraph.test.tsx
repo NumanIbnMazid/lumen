@@ -2,12 +2,26 @@
 import { act } from 'react';
 import { type Root, createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { type Sentence, speakerColor } from '../lib/transcript.js';
+import { type Sentence, markSpeakerContinuations, speakerColor } from '../lib/transcript.js';
 import { projectTranscriptParagraphs } from '../lib/transcriptParagraphs.js';
 import { TranscriptParagraph } from './TranscriptParagraph.js';
 import type { TranscriptSpeakerCorrectionUi } from './TranscriptSpeakerAssignMenu.js';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+/**
+ * Computed accessible name via content, not an attribute — same pattern as
+ * `TranscriptSentenceRow.a11yName.test.tsx`'s `accessibleText`. An `aria-label`
+ * on the header itself would be prohibited on its implicit `generic` role
+ * (independent review, LUM-0192 round 2), so a continuation header's name
+ * must be provable from what a real accessible-name computation would read:
+ * text content, skipping anything `aria-hidden`.
+ */
+function accessibleText(node: Node): string {
+  if (node instanceof Element && node.getAttribute('aria-hidden') === 'true') return '';
+  if (node.nodeType === Node.TEXT_NODE) return node.textContent ?? '';
+  return Array.from(node.childNodes, accessibleText).join('');
+}
 
 let container: HTMLDivElement;
 let root: Root;
@@ -241,5 +255,124 @@ describe('same-speaker transcript paragraph', () => {
       'Speaker auto-corrected for transcript line 2'
     );
     expect(container.querySelectorAll('.lumen-transcript-speaker-name')).toHaveLength(1);
+  });
+});
+
+describe('paragraph continuation renders the reader-visible header-reprint fix (LUM-0192)', () => {
+  /**
+   * The exact bounded-bridge shape `speakerContinuation.test.ts` proves at the
+   * flag level ("the same cluster resuming after a short, adjacent
+   * unattributed row is not re-headed") — a 200ms leading gap, a 200ms
+   * unattributed run, a 200ms trailing gap, all well inside the backend's own
+   * `BRIDGE_ADJACENCY_GAP_MS` (750ms) / `BRIDGE_MAX_UNATTRIBUTED_RUN_MS`
+   * (1,200ms) envelope. Run through `markSpeakerContinuations` here, the real
+   * function, so this proves the paragraph lane's wiring end to end rather
+   * than a hand-set flag.
+   */
+  const bridgingRows: Sentence[] = [
+    {
+      id: 'turn-a',
+      speakerId: 'cluster-a',
+      startMs: 0,
+      endMs: 2_000,
+      text: 'Before the interruption.',
+      speakerUpdatedAt: null,
+      speakerUpdateReason: null,
+      isComplete: true,
+    },
+    {
+      id: 'turn-unknown',
+      speakerId: null,
+      startMs: 2_200,
+      endMs: 2_400,
+      text: 'Brief unattributed interruption.',
+      speakerUpdatedAt: null,
+      speakerUpdateReason: null,
+      isComplete: true,
+    },
+    {
+      id: 'turn-c',
+      speakerId: 'cluster-a',
+      startMs: 2_600,
+      endMs: 4_000,
+      text: 'Known person resumes.',
+      speakerUpdatedAt: null,
+      speakerUpdateReason: null,
+      isComplete: true,
+    },
+  ];
+  const identities = new Map([['cluster-a', 'profile:known-person']]);
+  const names = new Map([['cluster-a', 'Known person']]);
+
+  it('suppresses the repeated name and avatar, keeps a time, and keeps the block non-emptily named for a screen reader', () => {
+    renderRows(markSpeakerContinuations(bridgingRows, identities), identities, names, {
+      openSentenceId: null,
+      openBlockSentenceId: null,
+      onOpen: vi.fn(),
+      onOpenBlock: vi.fn(),
+    });
+
+    const articles = container.querySelectorAll('article');
+    expect(articles).toHaveLength(3);
+
+    // The first block is an ordinary header — nothing before it to continue.
+    const firstHeader = articles[0]?.querySelector('header');
+    expect(firstHeader?.querySelector('.lumen-transcript-speaker-name')?.textContent).toBe(
+      'Known person'
+    );
+    expect(firstHeader?.querySelector('.lumen-speaker-avatar')).not.toBeNull();
+    expect(firstHeader?.querySelector('button')).not.toBeNull();
+
+    // The unattributed block between them is unaffected — its own distinct
+    // block, its own standalone identity, never absorbed or renamed
+    // (LUM-0230).
+    const unknownHeader = articles[1]?.querySelector('header');
+    expect(unknownHeader?.querySelector('.lumen-transcript-speaker-name')?.textContent).toBe(
+      'Unknown speaker'
+    );
+    // No `speakerId`, so the identity renders the plain dot rather than an
+    // avatar (`TranscriptParagraphSpeakerIdentity`) — still its own, unaffected
+    // identity chrome, just not an avatar specifically.
+    expect(unknownHeader?.querySelector('.lumen-transcript-turn-dot')).not.toBeNull();
+
+    // The returning block suppresses the repeated name and avatar...
+    const continuationHeader = articles[2]?.querySelector('header');
+    expect(continuationHeader?.querySelector('.lumen-transcript-speaker-name')).toBeNull();
+    expect(continuationHeader?.querySelector('.lumen-speaker-avatar')).toBeNull();
+    // ...the block-level "change speaker for this block" control goes with
+    // the suppressed identity (the per-line control on its own first line is
+    // unaffected — a different, already-wired seam this component does not
+    // touch)...
+    expect(continuationHeader?.querySelector('button')).toBeNull();
+    // ...a single-line continuation (this fixture: nothing follows turn-c in
+    // its own paragraph) shows no VISIBLE time in the header at all — the
+    // first line's own per-line meta one row down already prints this exact
+    // timestamp, and the header must not print it a second time...
+    expect(continuationHeader?.querySelector('.lumen-transcript-time')).toBeNull();
+    // ...but its COMPUTED accessible name (content, not an attribute — a
+    // `<header>` inside `<article>` maps to role `generic`, and ARIA
+    // prohibits naming `generic` via `aria-label`) is non-empty and still
+    // names the speaker AND the time, so a screen reader hears whose
+    // speech — and when — it is even though nothing is printed on screen.
+    const computedName = continuationHeader ? accessibleText(continuationHeader).trim() : '';
+    expect(computedName).toBe('Known person, continued at 00:2.6');
+    expect(container.querySelector('article')?.getAttribute('aria-labelledby')).toBe(
+      firstHeader?.id
+    );
+  });
+
+  it('never renders as a continuation when nothing was fed the continuation pass', () => {
+    // The same shape, but never run through `markSpeakerContinuations` — the
+    // exact input shape `TranscriptParagraph` sees when a surface has not (or
+    // not yet) computed the flag. Every paragraph must still print its own
+    // header, since suppressing one here would assert a continuation the
+    // projection was never told about.
+    renderRows(bridgingRows, identities, names);
+
+    const headers = Array.from(
+      container.querySelectorAll('.lumen-transcript-speaker-name'),
+      (element) => element.textContent
+    );
+    expect(headers).toEqual(['Known person', 'Unknown speaker', 'Known person']);
   });
 });
