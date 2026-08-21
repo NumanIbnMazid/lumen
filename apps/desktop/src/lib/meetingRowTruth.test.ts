@@ -604,9 +604,18 @@ interface MonologueSpan {
  * statement about a stretch that was never scored.
  */
 function monologueSpans(scored: Scored): MonologueSpan[] {
-  // Production applies this to the folded display list and nowhere else
-  // (`LiveTranscript.tsx:378`, `LiveTranscriptPartialLayer.tsx:138`), which is
-  // what suppresses the repeated header the reader would otherwise see.
+  // Corrected 2026-08-21 (independent review): this used to claim production
+  // renders `continuesSpeaker` and that is what suppresses a repeated header.
+  // It does not. Every surface renders committed rows through
+  // `projectTranscriptParagraphs`, which cuts a new paragraph — and prints a
+  // fresh header — on any change in `canonicalSpeakerOwnerKey` alone; it never
+  // reads `continuesSpeaker`. `TranscriptSentenceRowInner`, the one component
+  // that does honour the flag, has rendered on no production path since
+  // `1b7678c7` ("render semantic paragraphs on every surface"). So this gate
+  // scores a real, tested rule — the same rule `LiveTranscript.tsx` and
+  // `LiveTranscriptPartialLayer.tsx` compute via `markSpeakerContinuations` —
+  // but that rule is not yet consulted by what a reader actually sees. See
+  // LUM-0192's 2026-08-21 entries.
   const marked = markSpeakerContinuations(scored.rows.map((row) => row.row));
   const spans: MonologueSpan[] = [];
   let current: MonologueSpan | null = null;
@@ -1056,12 +1065,13 @@ for (const vendor of VENDORS) {
      * pure and together are one sentence torn apart. The name gate cannot see it
      * either — both halves can carry the right name.
      *
-     * What the reader sees is the header. `markSpeakerContinuations`
-     * (`transcript.ts:777`) exists so that a monologue broken into several rows
-     * prints its owner's name once; the break is allowed, the repeat is not,
-     * because a name repeated mid-sentence reads as a second turn (LUM-0207).
-     * That is the invariant asserted here, over real vendor captures, for the
-     * first time.
+     * `markSpeakerContinuations` (`transcript.ts`) exists so that a monologue
+     * broken into several rows prints its owner's name once; the break is
+     * allowed, the repeat is not, because a name repeated mid-sentence reads
+     * as a second turn (LUM-0207). That is the invariant asserted here, over
+     * real vendor captures, for the first time — but see the note on "what a
+     * green here proves" below before reading it as a statement about what a
+     * reader sees.
      *
      * ## What is asserted, and what is only watched
      *
@@ -1088,7 +1098,23 @@ for (const vendor of VENDORS) {
      *
      * Production passes `speakerContinuationMap` so two ids that are one person
      * count as a continuation. Nothing here does, which can only ever count *more*
-     * headers, never fewer — so a green on this fixture is a green in the app.
+     * headers, never fewer.
+     *
+     * ## What a green here proves, and what it does not (added 2026-08-21)
+     *
+     * `markSpeakerContinuations` is real, tested, and bounded to the backend's
+     * own envelope for this inference (`BRIDGE_ADJACENCY_GAP_MS`,
+     * `BRIDGE_MAX_UNATTRIBUTED_RUN_MS` in `transcript.ts`) — but no production
+     * surface currently reads the flag it computes. `LiveTranscript.tsx` and
+     * `LiveTranscriptPartialLayer.tsx` both call it, and both then render
+     * through `projectTranscriptParagraphs`, which decides the reader-visible
+     * header count from `canonicalSpeakerOwnerKey` alone and never consults
+     * `continuesSpeaker`. `TranscriptSentenceRowInner`, the one component that
+     * does honour it, has rendered on no production path since `1b7678c7`
+     * ("render semantic paragraphs on every surface"). So a green here is a
+     * green in *this scorer* and in the live tail's own internal state, not
+     * yet in what a reader reads — that is the paragraph-lane follow-up LUM-0192
+     * records.
      */
     it('prints one speaker header per continuous same-speaker turn', () => {
       const scoring = rendering();
@@ -1290,11 +1316,20 @@ describe('rows per continuous same-speaker turn', () => {
     expect(spans[0]?.headers, 'the reader is told once who is speaking').toBe(1);
   });
 
-  it('counts the header again when a turn is split at a seam attribution had not reached', () => {
+  it('still counts a violation when a turn is split at a seam attribution had not reached', () => {
     // 4d4aed6's shape exactly: the split lands where the owner was still
-    // unresolved, so the row above says nobody and the name is printed twice
-    // inside one breath. Row purity is perfect here — every row holds only A's
-    // words — which is why the gates that existed could not see it.
+    // unresolved, so the row above says nobody. Row purity is perfect here —
+    // every row holds only A's words — which is why the gates that existed
+    // could not see it.
+    //
+    // The middle "uh," row still gets its own header — an honestly unattributed
+    // row never borrows anybody's name (LUM-0205/0206), unchanged. What moved
+    // is the row *after* it: `markSpeakerContinuations` now recognises the
+    // identical raw cluster resuming across that one honest gap (LUM-0230
+    // finding 1 / LUM-0192) and no longer reopens a fresh header for it, so
+    // this exact shape reads 2 headers, not 3. The property this test exists to
+    // prove — that a same-speaker split at an unresolved seam is still a
+    // counted violation, not zero — still holds: 2 is still `> 1`.
     const spans = monologueSpans(
       scoring([
         scoredRow(
@@ -1319,7 +1354,10 @@ describe('rows per continuous same-speaker turn', () => {
       spans.map((span) => span.rows.length),
       'still one continuous turn'
     ).toEqual([3]);
-    expect(spans[0]?.headers, 'three names printed over one uninterrupted sentence').toBe(3);
+    expect(
+      spans[0]?.headers,
+      'the unattributed seam still counts as its own header, so this stays a violation (2 > 1, same as when this test asserted 3)'
+    ).toBe(2);
   });
 
   it('lets a real pause start a new turn without counting it as a split', () => {
