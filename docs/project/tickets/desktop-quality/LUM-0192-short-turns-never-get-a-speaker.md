@@ -3196,3 +3196,23 @@ tests; two existing tests corrected — `one_minute_of_audio_schedules_exactly_t
 `apps/desktop/src-tauri/src/speaker_rederivation/engine_replay.rs` (one pinned test's expected
 schedule corrected). `apps/desktop/src-tauri/src/speaker_engine/der_eval.rs` — read only, not
 modified; confirmed it needs no change (see Tests above).
+
+### Post-fix live verification — 2026-08-21 night, paid legs at `530516dc`
+
+| vendor | rows | unattributed (this morning → now) | durable | first speaker evidence |
+| --- | ---: | ---: | ---: | ---: |
+| Speechmatics | 265 | 34 → **27** | **4/4** (3/4 on the shifted grid, now restored) | **2.16 s** (was 4.08 s) |
+| ElevenLabs | 62 | 20 → 20 | **4/4** (3/4 on the shifted grid, now restored) | — |
+
+The end-of-window speaker promotes again — the grid-phase mechanism traced above was the cause,
+and returning the steady grid to its original phase while keeping the 2 s seed removes it. The
+first-evidence gain survives and improves: with both the seed and the original 4 s tick serving
+the opening, the first attributed row appears at frame 9 (2.16 s) rather than frame 17 (4.08 s).
+
+On this generation the 35.4–37.5 s interjection (LUM-0232's case) is **withheld** — unattributed
+rather than wrongly named — where the shifted-grid runs had gone one step further and placed it in
+speaker A's own cluster. Both outcomes are the owner's recorded preference (an unattributed row
+beats a wrong name); which one a run reaches depends on whether A's cluster has enough corroborated
+evidence at that instant, which the grid phase changes. The Speechmatics scorer's mislabelled count
+on this capture reads 3, all of the scorer tie-break shape documented in the mislabel trace
+(vendor-mixed finals; the engine is right about the transcribed words).
