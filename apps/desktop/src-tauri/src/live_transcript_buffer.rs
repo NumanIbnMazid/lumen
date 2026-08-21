@@ -2410,6 +2410,20 @@ pub struct LiveTranscriptBuffer {
     /// End timestamp of the latest local-first rolling context claimed for
     /// acoustic work. Text finals are still retained when they are coalesced.
     last_local_context_end_ms: AtomicI64,
+    /// The seed's own end (LUM-0192 cause 3), recorded once and never again:
+    /// set by `claim_local_context_end` only when the very first successful
+    /// claim on this frontier lands exactly on
+    /// `EARLY_FIRST_CONTEXT_MS.min(local_context_advance_ms)` and that value
+    /// is strictly less than the cadence (a genuine seed — at the 2 s
+    /// operator minimum the two coincide and there is no distinct seed to
+    /// record). `i64::MIN` otherwise. Read by the worker so the first
+    /// on-grid context can start exactly where the seed's own window ended
+    /// instead of re-deriving `[0, cadence)` from scratch — the two windows
+    /// tile instead of the second nesting the first (review finding 1 on
+    /// `530516dc`: nesting embedded, and taught, the session's opening span
+    /// twice, which is exactly the "opening 2 s mints a phantom cluster"
+    /// risk the seed's own doc names).
+    local_context_seed_end_ms: AtomicI64,
     /// The live audio-clock scheduler owns context wake-ups once it has been
     /// attached. Vendor finals must not also claim a context end: a late first
     /// final at (for example) 40 ms shifts the cadence to 40/2040/4040 and
@@ -2511,6 +2525,7 @@ impl LiveTranscriptBuffer {
             speaker_state_transition_epoch: AtomicU64::new(0),
             local_first: AtomicBool::new(false),
             last_local_context_end_ms: AtomicI64::new(i64::MIN),
+            local_context_seed_end_ms: AtomicI64::new(i64::MIN),
             audio_clock_contexts_active: AtomicBool::new(false),
             acoustic_finalized: AtomicBool::new(false),
             local_context_advance_ms: local_context_advance_ms
@@ -4711,6 +4726,14 @@ impl LiveTranscriptBuffer {
         self.local_context_advance_ms
     }
 
+    /// `i64::MIN` until `claim_local_context_end` records a genuine seed
+    /// claim for this session, the seed's own end after that (see the
+    /// field's doc). Read by the worker's dispatch to tile the first
+    /// on-grid context against the seed instead of session start.
+    pub(crate) fn local_context_seed_end_ms(&self) -> i64 {
+        self.local_context_seed_end_ms.load(Ordering::Relaxed)
+    }
+
     /// Mark this session as owned by the monotonic audio-clock scheduler.
     /// This is session-scoped and set before the scheduler thread begins, so
     /// no provider final can race it for the cadence frontier.
@@ -6020,11 +6043,10 @@ impl LiveTranscriptBuffer {
     /// below. Refusing it is not a one-tick skip: the clock's own cursor has
     /// already moved past that value, so
     /// `[EARLY_FIRST_CONTEXT_MS, local_context_advance_ms)` would go
-    /// uncovered for the rest of the session — a permanent hole, traced and
-    /// confirmed (not assumed) by constructing the un-exempted gate and
-    /// watching exactly this claim fail. That is worse than the tight
-    /// spacing this gate exists to prevent, so this one transition is let
-    /// through instead.
+    /// uncovered for the rest of the session — a permanent hole (constructed
+    /// the un-exempted gate and watched exactly this claim fail). That is
+    /// worse than the tight spacing this gate exists to prevent, so this one
+    /// transition is let through instead.
     ///
     /// The exception is an exact-value match on `observed`
     /// (`crate::speaker_engine::embedding_worker::EARLY_FIRST_CONTEXT_MS`,
@@ -6047,13 +6069,21 @@ impl LiveTranscriptBuffer {
     /// refusal — monotonic frontier, stale timestamps never rewind,
     /// concurrent callbacks safe, full-cadence spacing everywhere else —
     /// stays exactly as it was.
+    ///
+    /// On success, also records `local_context_seed_end_ms` when this claim
+    /// is itself the seed (`observed == i64::MIN` — the very first claim
+    /// ever on this frontier — and `end_ms` is exactly the seed value, which
+    /// only exists when it is strictly less than the cadence). The worker
+    /// reads that back to give the first on-grid context an explicit start
+    /// at the seed's own end, so the two windows tile instead of the second
+    /// nesting the first (review finding 1 on `530516dc`).
     fn claim_local_context_end(&self, end_ms: i64) -> bool {
+        let advance_ms = self.local_context_advance_ms;
+        let seed_ms =
+            crate::speaker_engine::embedding_worker::EARLY_FIRST_CONTEXT_MS.min(advance_ms);
         let mut observed = self.last_local_context_end_ms.load(Ordering::Relaxed);
         loop {
             if observed != i64::MIN {
-                let advance_ms = self.local_context_advance_ms;
-                let seed_ms =
-                    crate::speaker_engine::embedding_worker::EARLY_FIRST_CONTEXT_MS.min(advance_ms);
                 let is_seed_catch_up =
                     observed == seed_ms && observed < advance_ms && end_ms == advance_ms;
                 let too_soon = end_ms.saturating_sub(observed) < advance_ms;
@@ -6067,7 +6097,13 @@ impl LiveTranscriptBuffer {
                 Ordering::Relaxed,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => return true,
+                Ok(_) => {
+                    if observed == i64::MIN && end_ms == seed_ms && seed_ms < advance_ms {
+                        self.local_context_seed_end_ms
+                            .store(end_ms, Ordering::Relaxed);
+                    }
+                    return true;
+                }
                 Err(current) => observed = current,
             }
         }
@@ -6144,6 +6180,13 @@ impl LiveTranscriptBuffer {
     ) -> bool {
         self.engine
             .attach_embedding_to_cluster(cluster_id, embedding, teach)
+    }
+
+    /// Test-observable: how many embeddings a cluster's centroid has folded
+    /// in, mirroring `gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY`'s bar.
+    #[cfg(test)]
+    pub(crate) fn embedding_count_for_cluster(&self, cluster_id: &str) -> u32 {
+        self.engine.embedding_count_for_cluster(cluster_id)
     }
 
     /// Point one committed segment at `speaker_id` (LUM-0066 late binding: a

@@ -3046,10 +3046,13 @@ That kept every gap uniform (so `claim_local_context_end` never had a reason to 
 which is exactly why the type's own tests all passed) but shifted every on-grid tick's absolute
 time earlier by 2 s for the rest of the session — a permanent phase shift, not a one-time effect.
 The affected speaker talks only inside 110.4–113.8 s. Against the un-shifted grid that span is
-sampled by two independent contexts, 108–112 s and 112–116 s: two acoustic embeddings, so the
-segmenter's cannot-link verdict against the dominant local cluster is corroborated twice, which is
-what `cluster_is_acoustically_distinct` requires to promote a new durable speaker (LUM-0128/0129's
-"a new person needs the acoustic isolation confirmed more than once" rule). Against the shifted
+sampled by two independent contexts, 108–112 s and 112–116 s: two acoustic embeddings, each
+recording the segmenter's own cannot-link verdict against the dominant local cluster into
+`cannot_link_corroborated` — a set, not a counter. `cluster_is_acoustically_distinct` refuses a
+promotion only when BOTH `observations < MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY` (2) AND that set
+has no corroborating entry for this pair; two embeddings clear the observation count on their own,
+and either one recording a cannot-link verdict would have satisfied the set membership test alone.
+Against the shifted
 grid the same span is sampled by exactly one context, 110–114 s (the neighbouring shifted context,
 114–118 s, never touches it) — one verdict, and "distinct once" is a curiosity, not a promotion.
 The speaker's 8 rows read "Unknown speaker" for the rest of the meeting, and stay that way forever:
@@ -3062,9 +3065,12 @@ tracks the seed and the ordinary grid as two independent pieces of state — `pe
 default (2, 8, 16 s at the 8 s operator maximum; 2, 4, 6 s at the 2 s operator minimum, where the
 seed collapses into the grid's own first tick — unchanged from before this whole feature existed).
 Every on-grid tick is now byte-identical to what `main` schedules with no seed at all, so every
-voice sees exactly the on-grid contexts it always did, plus the one early one. The 110.4–113.8 s
-speaker is sampled by 108–112 s and 112–116 s again, corroborated twice, promoted — the regression
-this section opened with is gone by the same construction that fixes every other voice too.
+voice sees exactly the on-grid contexts it always did, plus the one early one. **The claim this fix
+can make on its own, before any live capture:** the 110.4–113.8 s speaker is *sampled by* 108–112 s
+and 112–116 s again, exactly as on the un-shifted grid — a scheduling-level fact, derived from
+source and pinned by test. Whether that restores the promotion is a live-outcome question a paid
+capture has to answer, not something this fix can assert by itself — **see "Post-fix live
+verification" below for the paid legs that answered it.**
 
 **The gate this required, and why it is narrower than "observed is off-grid."**
 `claim_local_context_end` (`live_transcript_buffer.rs`) refuses any claim whose gap from the last
@@ -3119,20 +3125,22 @@ steady-state grid's absolute phase moved back to where it always was.
 
 - `embedding_worker.rs`: `local_context_clock_resumes_the_grid_phase_after_the_seed_at_the_default_cadence`
   (2, 4, 8, 12 s) and `..._at_the_maximum_cadence` (2, 8, 16 s at 8 s) are the direct red-proofs.
+  Five existing tests corrected to the restored-phase numbers, all in this file:
   `local_context_clock_keeps_every_later_gap_at_exactly_the_cadence`,
-  `local_context_clock_contexts_tile_the_timeline_without_gap_or_overlap`,
-  `audio_clock_schedules_contexts_before_a_late_cross_speaker_final`,
+  `local_context_clock_contexts_tile_the_timeline_without_gap_or_overlap` (to the honest
+  nested-window exception described above), `audio_clock_schedules_contexts_before_a_late_cross_speaker_final`,
   `early_first_context_is_accepted_by_the_live_claim_and_does_not_disturb_the_next_tick`, and
-  `boundary_clock_only_advance_schedules_once_after_all_cadence_due` (in `live_transcript_buffer.rs`)
-  are updated to the corrected numbers and, for the tiling test, to the honest nested-window
-  exception described above.
+  `boundary_clock_only_advance_schedules_once_after_all_cadence_due` — this last one lives in
+  `embedding_worker.rs` too (line 5231), not `live_transcript_buffer.rs`, despite sharing the same
+  clock's numbers.
 - `live_transcript_buffer.rs`: four new tests directly on the gate —
   `claim_local_context_end_accepts_the_seed_to_first_on_grid_catch_up`,
   `claim_local_context_end_still_refuses_a_sub_cadence_gap_from_an_on_grid_end` (4 s → 6 s stays
   refused), `claim_local_context_end_never_rewinds_for_a_stale_or_duplicate_claim` (duplicate and
   stale claims of both the seed and an on-grid end stay refused), and
   `claim_local_context_end_exception_is_inert_for_an_arbitrary_off_grid_frontier` (an off-grid
-  frontier that is NOT the recognised seed value gets no exception). `one_minute_of_audio_schedules_exactly_the_cadence_grid_of_contexts`
+  frontier that is NOT the recognised seed value gets no exception). One existing test corrected in
+  this file: `one_minute_of_audio_schedules_exactly_the_cadence_grid_of_contexts`
   now asserts 16 contexts (the seed plus the un-shifted 15-context grid) and that every on-grid pair
   stays exactly one cadence apart, naming the seed pair as the one exception rather than silently
   narrowing what "no overlap" asserts.
@@ -3189,10 +3197,12 @@ after this commit lands.
 
 **Files.** `apps/desktop/src-tauri/src/speaker_engine/embedding_worker.rs` (`LocalContextClock`
 restructured into an independent seed plus the untouched grid recurrence; doc rewrite; two new
-tests; three existing tests corrected). `apps/desktop/src-tauri/src/live_transcript_buffer.rs`
+tests; five existing tests corrected, including
+`boundary_clock_only_advance_schedules_once_after_all_cadence_due`, which lives in this file, not
+`live_transcript_buffer.rs`). `apps/desktop/src-tauri/src/live_transcript_buffer.rs`
 (`claim_local_context_end`'s one named exception, with its reasoning in the doc comment; four new
-tests; two existing tests corrected — `one_minute_of_audio_schedules_exactly_the_cadence_grid_of_contexts`,
-`boundary_clock_only_advance_schedules_once_after_all_cadence_due`).
+tests; one existing test corrected —
+`one_minute_of_audio_schedules_exactly_the_cadence_grid_of_contexts`).
 `apps/desktop/src-tauri/src/speaker_rederivation/engine_replay.rs` (one pinned test's expected
 schedule corrected). `apps/desktop/src-tauri/src/speaker_engine/der_eval.rs` — read only, not
 modified; confirmed it needs no change (see Tests above).
@@ -3203,6 +3213,7 @@ modified; confirmed it needs no change (see Tests above).
 | --- | ---: | ---: | ---: | ---: |
 | Speechmatics | 265 | 34 → **27** | **4/4** (3/4 on the shifted grid, now restored) | **2.16 s** (was 4.08 s) |
 | ElevenLabs | 62 | 20 → 20 | **4/4** (3/4 on the shifted grid, now restored) | — |
+| Soniox | 54 | — → **5** | **4/4** | — |
 
 The end-of-window speaker promotes again — the grid-phase mechanism traced above was the cause,
 and returning the steady grid to its original phase while keeping the 2 s seed removes it. The
@@ -3216,3 +3227,94 @@ beats a wrong name); which one a run reaches depends on whether A's cluster has 
 evidence at that instant, which the grid phase changes. The Speechmatics scorer's mislabelled count
 on this capture reads 3, all of the scorer tie-break shape documented in the mislabel trace
 (vendor-mixed finals; the engine is right about the transcribed words).
+
+## 2026-08-21 — review of `530516dc`: the seed's window tiles instead of nesting
+
+Independent review (`reviewer-early-context-grid-phase.md`) returned "request changes": the phase
+fix itself was confirmed correct, but the seed's window `[0, 2_000)` being a strict subset of the
+first on-grid window `[0, 4_000)` meant the session's opening span was embedded and TAUGHT twice —
+`embedding_count` could reach `gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY` (2) from one
+uninterrupted stretch of speech, which is exactly the "opening 2 s mints a phantom cluster" risk
+this ticket's own risk register names, not merely a cost. Plus two documentation issues, both fixed
+above: the "promoted" claim restated as a scheduling-level fact with the live confirmation
+cross-referenced, and the `cluster_is_acoustically_distinct` mechanism corrected to what the code
+actually checks (an OR: two observations, or one recorded cannot-link corroboration — set
+membership, not a count); the mis-attributed test file and undercounted corrections above.
+
+**The fix.** The worker no longer derives a `LocalCadence` job's start from `local_context_start_ms`
+alone for the one transition that matters. `LiveTranscriptBuffer` now records
+`local_context_seed_end_ms` — set once, only when the very first successful claim on the frontier
+lands exactly on the seed value and that value is strictly less than the cadence (i.e., a genuine
+seed, not the degenerate 2 s-cadence case). A new function, `local_cadence_start_ms(context_end_ms,
+cadence_ms, seed_end_ms)`, starts the first on-grid context at the seed's own end instead of session
+start when that sentinel says a seed was genuinely claimed; every other context is unchanged. The
+windows now tile — `[0, 2_000)`, `[2_000, 4_000)`, `[4_000, 8_000)` … — matching this ticket's own
+illustrative framing, not a nested prefix.
+
+This is an exact-value check keyed on a one-time, whole-session sentinel, not a general "was the
+previous context off-grid" rule, for the same reason the gate's own exception is scoped that way:
+a vendor final can coincidentally land the frontier on the seed value too
+(`final_acoustic_wakeup`'s fallback, while the audio-clock scheduler is not yet active) — tiling
+against THAT claim is equally correct, since the audio it covers really was already embedded — but
+a value-only check (ignoring whether a genuine first claim produced it) could otherwise misfire for
+an unrelated session whose very first-ever claim happens to equal the cadence by coincidence, with
+no seed and nothing to tile against. The sentinel makes the exception fire only when the seed
+transition genuinely happened, once, for the life of the buffer.
+
+Two call sites needed the fix, not one: the `TurnJob.start_ms` construction, and a second
+computation (`acoustic_start_ms`) that used to unconditionally re-derive the start from
+`local_context_start_ms` whenever `local_first()` was true — silently discarding any fix to the
+first site. Collapsed to the one formula (`job.start_ms.min(acoustic_end_ms)`) both branches already
+agreed on for a vendor turn; proved safe by construction (the re-derived value is always ≤ the
+job's own start, seed-tiled or not, so the simpler formula dominates it in every case, including
+under the few-millisecond provider/tap clock clamp).
+
+**The test the review specified**, `embedding_worker.rs`'s
+`seed_and_first_on_grid_context_do_not_double_teach_a_voice_heard_only_in_the_seed`: drives the real
+clock and claim path (`LocalContextClock`, `enqueue_local_context_at` / `claim_local_context_end`)
+for a voice that speaks only inside `[0, 2_000)`, then feeds an identical embedding through
+`assign_turn_acoustically` for every dispatched context whose (re-derived, real) start falls before
+the voice's speech ends. Red-proofed: reverting `local_cadence_start_ms` to the un-tiled formula
+makes the test read `embedding_count == 2`; with the fix, `1`.
+
+```
+# red (local_cadence_start_ms reverted to local_context_start_ms unconditionally):
+assertion `left == right` failed: a voice heard only inside the seed's own [0, 2_000) window
+must be taught once, not twice, by the seed and the first on-grid context together
+  left: 2
+ right: 1
+
+# green (fix restored): 58 passed, 0 failed (embedding_worker::worker_tests)
+```
+
+A second, pure unit test, `local_cadence_start_ms_tiles_the_first_on_grid_context_against_the_seeds_end`,
+pins the function directly at the default/no-seed/degenerate-cadence cases. Nit-level items also
+applied: `advance_ms`/`seed_ms` hoisted above `claim_local_context_end`'s CAS loop (both are
+loop-invariant); the "Measured: ... 15 contexts ... 256 s" budget comment corrected to 16
+contexts / 252 s; reviewer-facing narration phrases ("stated rather than glossed over", "traced and
+confirmed (not assumed)") trimmed from both files' doc comments, keeping the mechanism.
+
+**Gates, this working tree:**
+
+```
+cargo test --bin lumen speaker_engine::embedding_worker:: -- --test-threads=1   → 58 passed, 0 failed
+cargo test --bin lumen live_transcript_buffer:: -- --test-threads=1            → 148 passed, 0 failed
+cargo test --bin lumen speaker_rederivation:: -- --test-threads=1              → 24 passed, 1 ignored, 0 failed
+cargo test --bin lumen -- --test-threads=1                                     → 1397 passed, 0 failed, 41 ignored
+cargo fmt -- --check                                                           → clean
+cargo clippy --bin lumen --tests                                               → 15 warning lines (14 distinct + 1
+  summary), unchanged; the two lines inside a touched file are the same pre-existing, unrelated
+  warnings already named above (line numbers shifted only)
+bash scripts/speaker-harness.sh   → PASS both legs, byte-identical:
+  LibriSpeech 20-speaker SHIPPED thresh 0.40: DER 17.94%, B3-F1 0.944 (time-weighted 0.957)
+  AMI ES2004a 720–840s  SHIPPED thresh 0.40: DER 26.02%, B3-F1 0.902 (time-weighted 0.969)
+```
+
+No paid or live-vendor leg was run as part of this follow-up, per the coordinator's instruction —
+that confirmation is the orchestrator's to run next.
+
+**Files.** `apps/desktop/src-tauri/src/live_transcript_buffer.rs` (`local_context_seed_end_ms`
+field + accessor; `claim_local_context_end` records it; `embedding_count_for_cluster` test-only
+wrapper; nit hoist). `apps/desktop/src-tauri/src/speaker_engine/embedding_worker.rs`
+(`local_cadence_start_ms`; both dispatch call sites; doc updates; budget comment fix; two new
+tests; one existing test's comment clarified). This ticket — the fixes above and this entry.
