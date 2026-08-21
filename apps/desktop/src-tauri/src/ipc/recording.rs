@@ -810,6 +810,37 @@ pub fn focus_main_window(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Mirrors `OPEN_CLOUD_SYNC_SETTINGS_EVENT` in
+/// `src/lib/crossWindowEvents.ts`, which has the full cross-window contract
+/// this command is one half of (LUM-0236). Rust and TypeScript cannot share
+/// an import, so this value is pinned independently by
+/// `open_cloud_sync_settings_tests::event_name_matches_the_typescript_side`
+/// below — if that test fails after an edit here, the TypeScript constant
+/// (and `Main.tsx`'s listener) needs the same edit or the button goes
+/// silently inert.
+const OPEN_CLOUD_SYNC_SETTINGS_EVENT: &str = "open-cloud-sync-settings";
+
+/// Asks the main window to open Settings → Cloud & sync (LUM-0236). See
+/// `OPEN_CLOUD_SYNC_SETTINGS_EVENT`'s doc comment for the cross-window
+/// contract this is one half of.
+#[tauri::command]
+pub fn open_cloud_sync_settings(app: tauri::AppHandle) -> Result<(), String> {
+    let _ = app.emit_to("main", OPEN_CLOUD_SYNC_SETTINGS_EVENT, ());
+    focus_main_window(app)
+}
+
+#[cfg(test)]
+mod open_cloud_sync_settings_tests {
+    use super::OPEN_CLOUD_SYNC_SETTINGS_EVENT;
+
+    /// Pins the literal event-name string against its TypeScript mirror —
+    /// see the constant's doc comment.
+    #[test]
+    fn event_name_matches_the_typescript_side() {
+        assert_eq!(OPEN_CLOUD_SYNC_SETTINGS_EVENT, "open-cloud-sync-settings");
+    }
+}
+
 #[cfg(test)]
 mod pulse_layout_tests {
     use super::{pulse_outer_dimension, pulse_target_width};

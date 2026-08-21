@@ -32,6 +32,57 @@ const C_SIGNIN_REQUIRED = 'SIGNIN_REQUIRED';
 export const MANAGED_SIGNIN_REQUIRED_MESSAGE =
   'Sign in under Cloud & sync to use live captions, recaps, and the AI Assistant with your Lumen plan. No API keys are required — your subscription covers vendor access.';
 
+/**
+ * Message-only fallback for {@link shouldOfferCloudSyncRoute} — prefer that
+ * function. An exact comparison against the shared constant, never a loose
+ * substring check: see {@link shouldOfferCloudSyncRoute}'s doc comment for
+ * why this file has two different rules for recognising the same sentence,
+ * and which one governs which caller.
+ */
+export function isManagedSignInRequiredMessage(message: string | null | undefined): boolean {
+  return message === MANAGED_SIGNIN_REQUIRED_MESSAGE;
+}
+
+/**
+ * True when a live-captions refusal should offer the Settings → Cloud & sync
+ * route. `HomeLiveCaptions`, `PulsePlanNotice`, and `LiveCaptionsQuotaBanner`
+ * all render whatever `liveCaptionsWarning` the backend sent, but only this
+ * one precondition has a concrete, one-click remedy — a plan-limit or
+ * vendor-unreachable message needs a different remedy (or none).
+ *
+ * Keys on the typed `reason` first: `useRecording.ts` carries
+ * `liveCaptionsBlockedReason` alongside the message, sourced from the
+ * `live-captions-blocked` event's `reason` field, which is `'not_signed_in'`
+ * exactly when Rust's `is_not_signed_in_kickoff_failure` matched (LUM-0236).
+ * Falls back to {@link isManagedSignInRequiredMessage}'s message comparison
+ * only when no reason reached the frontend — today that is exactly one path,
+ * `setLiveCaptionsKickoffState`'s generic `failed` branch, a same-tick
+ * transient immediately overwritten by the typed `live-captions-blocked`
+ * event (see LUM-0236 review finding 4). Never a substring match: that would
+ * risk offering this remedy for an unrelated failure that happens to mention
+ * signing in.
+ *
+ * **Why this file has two different rules for the same sentence.** This exact
+ * comparison governs `liveCaptionsWarning`, which `useRecording.ts` always
+ * normalises to the literal {@link MANAGED_SIGNIN_REQUIRED_MESSAGE} constant
+ * before it reaches a surface (never a wrapped or prefixed variant) — so an
+ * exact match is both safe and strictly preferable there.
+ * {@link describeUnknownError}'s substring rule (`'sign in under'` +
+ * `'cloud & sync'`, further down in this file) governs a different input
+ * entirely: an arbitrary thrown value of unknown shape reaching a `catch`
+ * block, which callers are free to wrap or prefix (e.g.
+ * `` `config request failed: ${msg}` ``) — it has to tolerate that shape to
+ * still classify the failure instead of falling through to `UNEXPECTED`.
+ * Neither rule is wrong for its own caller; do not swap them.
+ */
+export function shouldOfferCloudSyncRoute(
+  reason: string | null | undefined,
+  message: string | null | undefined
+): boolean {
+  if (reason != null) return reason === 'not_signed_in';
+  return isManagedSignInRequiredMessage(message);
+}
+
 function compact(s: string): string {
   return s.replace(/\s+/g, ' ').trim();
 }
@@ -195,6 +246,10 @@ export function describeUnknownError(reason: unknown): UserFacingError {
   // (`useRecording.ts`) instead of throwing. This is the backstop for any other
   // cloud-gated command on the record-start path that *does* throw the raw
   // sentence, so it is classified instead of falling through to `UNEXPECTED`.
+  // A substring match is deliberate *here* — an arbitrary thrown value may be
+  // wrapped or prefixed. `shouldOfferCloudSyncRoute`'s doc comment (above)
+  // explains why the store-value path instead needs an exact match, and is
+  // the rule that governs `liveCaptionsWarning`, not this one.
   if (lower.includes('sign in under') && lower.includes('cloud & sync')) {
     return {
       title: 'Sign in required',

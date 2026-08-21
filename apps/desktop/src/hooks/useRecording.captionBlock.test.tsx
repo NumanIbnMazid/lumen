@@ -117,12 +117,16 @@ describe('useRecording — a refusal is the backend’s to clear (LUM-0174)', ()
     });
     expect(latest?.liveCaptionsWarning).toBe(userMessageForQuotaReason('subscription_inactive'));
     expect(latest?.liveCaptionsWarning).toContain('lumen.app');
+    // The typed cause is carried too (LUM-0236 review finding 4) — a surface
+    // keys route decisions on this, not on comparing message text.
+    expect(latest?.liveCaptionsBlockedReason).toBe('subscription_inactive');
     expect(latest?.liveCaptionsWarningDismissed).toBe(false);
   });
 
   it('hides the banner on dismiss but keeps the reason', async () => {
     await emit('live-captions-blocked', { meetingId: 'm-1', reason: 'subscription_inactive' });
     const before = latest?.liveCaptionsWarning;
+    const reasonBefore = latest?.liveCaptionsBlockedReason;
     await act(async () => {
       latest?.dismissLiveCaptionsWarning();
       await flush();
@@ -131,6 +135,8 @@ describe('useRecording — a refusal is the backend’s to clear (LUM-0174)', ()
     // The regression this whole ticket exists for: the reason must still be here,
     // so the caption panel and the capture strip keep telling the truth.
     expect(latest?.liveCaptionsWarning).toBe(before);
+    // The typed cause is not the user's to delete either.
+    expect(latest?.liveCaptionsBlockedReason).toBe(reasonBefore);
   });
 
   it('re-raises the banner when a fresh refusal arrives after a dismissal', async () => {
@@ -155,6 +161,9 @@ describe('useRecording — a refusal is the backend’s to clear (LUM-0174)', ()
     for (const [status, message] of terminal) {
       await emit('live-captions-kickoff-state', { meetingId: 'm-1', status, message });
       expect(latest?.liveCaptionsWarning).toBe(message);
+      // This channel never carries a typed reason (LUM-0236 review finding 4) —
+      // a stale one from an earlier `live-captions-blocked` must not survive.
+      expect(latest?.liveCaptionsBlockedReason).toBeNull();
     }
   });
 
@@ -176,6 +185,9 @@ describe('useRecording — a refusal is the backend’s to clear (LUM-0174)', ()
         'Sign in under Settings → Cloud & sync to use transcription and AI with your Lumen plan.',
     });
     expect(latest?.liveCaptionsWarning).toBe(MANAGED_SIGNIN_REQUIRED_MESSAGE);
+    // The type a surface should key its route decision on (review finding 4) —
+    // not a comparison against the message text.
+    expect(latest?.liveCaptionsBlockedReason).toBe('not_signed_in');
     expect(latest?.liveCaptionsWarningDismissed).toBe(false);
   });
 
@@ -188,6 +200,26 @@ describe('useRecording — a refusal is the backend’s to clear (LUM-0174)', ()
     expect(latest?.liveCaptionsWarning).toBe(
       'Live captions could not start, so this session is recording audio only.'
     );
+    expect(latest?.liveCaptionsBlockedReason).toBeNull();
+  });
+
+  it('does not let a stale sign-in reason survive an untyped kick-off message', async () => {
+    // The same-tick transient `shouldOfferCloudSyncRoute`'s doc comment
+    // describes, reproduced directly: a `not_signed_in` block followed by the
+    // kick-off channel's own untyped `failed` message for the same attempt
+    // must not leave the earlier typed reason attached to the new message.
+    await emit('live-captions-blocked', {
+      meetingId: 'm-1',
+      reason: 'not_signed_in',
+      message: MANAGED_SIGNIN_REQUIRED_MESSAGE,
+    });
+    expect(latest?.liveCaptionsBlockedReason).toBe('not_signed_in');
+    await emit('live-captions-kickoff-state', {
+      meetingId: 'm-1',
+      status: 'failed',
+      message: 'Live captions could not start, so this session is recording audio only.',
+    });
+    expect(latest?.liveCaptionsBlockedReason).toBeNull();
   });
 
   it('clears only when captions actually start', async () => {
@@ -198,6 +230,7 @@ describe('useRecording — a refusal is the backend’s to clear (LUM-0174)', ()
       message: 'Live captions started.',
     });
     expect(latest?.liveCaptionsWarning).toBeNull();
+    expect(latest?.liveCaptionsBlockedReason).toBeNull();
   });
 
   it('recovers a refusal it never saw the event for', async () => {
@@ -220,6 +253,9 @@ describe('useRecording — a refusal is the backend’s to clear (LUM-0174)', ()
     });
     expect(invokeCalls).toContain('get_live_captions_block');
     expect(latest?.liveCaptionsWarning).toBe(userMessageForQuotaReason('snapshot_expired'));
+    // The poll-recovery path routes through `setLiveCaptionsBlocked` too, so
+    // it carries the typed reason exactly like the live event does.
+    expect(latest?.liveCaptionsBlockedReason).toBe('snapshot_expired');
   });
 
   // A dedicated remount/reconcile case for `not_signed_in` was tried and

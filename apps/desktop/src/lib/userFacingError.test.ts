@@ -3,9 +3,11 @@ import {
   MANAGED_SIGNIN_REQUIRED_MESSAGE,
   describeQuotaBlockedError,
   describeUnknownError,
+  isManagedSignInRequiredMessage,
   isOAuthFlowSupersededError,
   isQuotaBlockedError,
   parseQuotaBlockedReason,
+  shouldOfferCloudSyncRoute,
   userMessageForQuotaReason,
 } from './userFacingError.js';
 
@@ -123,6 +125,52 @@ describe('describeUnknownError', () => {
     expect(describeUnknownError(new Error('network timeout')).code).toBe('NETWORK');
     expect(describeUnknownError(null).code).toBe('UNEXPECTED');
     expect(describeUnknownError(undefined).code).toBe('UNEXPECTED');
+  });
+});
+
+describe('isManagedSignInRequiredMessage (LUM-0236)', () => {
+  // `shouldOfferCloudSyncRoute`'s message-only fallback — an exact match, not
+  // a loose substring test, so a plan-limit or vendor-unreachable message
+  // never offers the wrong remedy. See `shouldOfferCloudSyncRoute`'s doc
+  // comment for why this file has a *different*, substring-based rule for
+  // recognising the same sentence in `describeUnknownError`, and which one
+  // governs which caller.
+  it('is true for the exact shared sentence', () => {
+    expect(isManagedSignInRequiredMessage(MANAGED_SIGNIN_REQUIRED_MESSAGE)).toBe(true);
+  });
+
+  it('is false for a different refusal reason, even one that also mentions signing in', () => {
+    expect(
+      isManagedSignInRequiredMessage(
+        'Live captions need an active Lumen plan. Claim a free trial or subscribe at lumen.app.'
+      )
+    ).toBe(false);
+  });
+
+  it('is false for null, undefined, and the empty string', () => {
+    expect(isManagedSignInRequiredMessage(null)).toBe(false);
+    expect(isManagedSignInRequiredMessage(undefined)).toBe(false);
+    expect(isManagedSignInRequiredMessage('')).toBe(false);
+  });
+});
+
+describe('shouldOfferCloudSyncRoute (LUM-0236 review finding 4)', () => {
+  it('keys on the typed reason first, regardless of the message text', () => {
+    expect(shouldOfferCloudSyncRoute('not_signed_in', 'anything at all')).toBe(true);
+  });
+
+  it('never offers the route for a different typed reason, even if the message happens to match', () => {
+    // Proves the type overrides the message rather than the other way round —
+    // the scenario review finding 4 exists to prevent.
+    expect(
+      shouldOfferCloudSyncRoute('subscription_inactive', MANAGED_SIGNIN_REQUIRED_MESSAGE)
+    ).toBe(false);
+  });
+
+  it('falls back to the message comparison only when no reason reached the frontend', () => {
+    expect(shouldOfferCloudSyncRoute(null, MANAGED_SIGNIN_REQUIRED_MESSAGE)).toBe(true);
+    expect(shouldOfferCloudSyncRoute(undefined, MANAGED_SIGNIN_REQUIRED_MESSAGE)).toBe(true);
+    expect(shouldOfferCloudSyncRoute(null, 'Live captions need an active Lumen plan.')).toBe(false);
   });
 });
 

@@ -673,6 +673,10 @@ the same signal twice and contaminate both the mic and system paths.
    stop and start a new recording: the rebound shell must come back **expanded**,
    because the Pulse webview is built once and only hidden, so a disclosure left
    collapsed would otherwise persist into the next meeting.
+   If the stream was refused for the sign-in precondition (signed-out run), the
+   top banner and this expanded pane's placeholder both carry a **Go to Cloud &
+   sync** button — see item 6 under "Verify in both states" below for the full
+   check, including which lane it must run in.
 6. Open **Details**. Verify Input, Language, System audio, waveform, and privacy
    controls match the start state.
 7. Test **Mute microphone** / **Unmute microphone**. With a physical mic, the
@@ -718,6 +722,24 @@ Verify in both states:
    captions, and it is worth checking on purpose: a surface that reuses the
    transcript component inherits its "Listening…" empty state unless it is told
    the stream was refused.
+6. Signed-out refusal specifically (LUM-0236): this main-window pane shows
+   **Go to Cloud & sync** next to the reason. Pulse shows the same sentence
+   with its own **Go to Cloud & sync** button in *two* places at once —
+   Pulse's always-visible top banner, and (when Captions is left expanded,
+   the LUM-0196 default) the expanded captions pane's own empty-state
+   placeholder — since the latter substitutes for the whole transcript view
+   and is not dismissible the way the top banner is. Verify all three read
+   the identical sentence. Click each Pulse button in turn and confirm the
+   **main window** comes forward already on **Settings → Cloud & sync**.
+   **Run this specific check in the watched lane, not the background lane**:
+   `focus_main_window`'s LUM-0237 guard deliberately skips `set_focus` while
+   a background replay is active, so the main window never comes forward in
+   that lane and the check fails by design there — it is not evidence of a
+   defect.
+7. Any other refused-stream reason (plan limit, minutes exhausted, vendor
+   unreachable, …): confirm **no** "Go to Cloud & sync" button appears
+   anywhere — Pulse's banners and this pane all read the reason without an
+   affordance, since that remedy is specific to the sign-in precondition.
 
 ### 6. Transcript and speaker correction
 
