@@ -177,3 +177,87 @@ recorded-token replay or one paid capture to prove — flagged for the owner alo
 standing gate decision on #253. The other four flagged rows are scorer tie-break artifacts on
 vendor-mixed finals (engine right about the transcribed words); narrowing the scorer's
 tie-break is a gate-meaning change and stays owner-gated.
+
+## 2026-08-21 — the window-claim withhold rule ships
+
+Built exactly the fix sketch above: at `live_transcript_buffer.rs`, a new
+`local_first_window_claim_withheld` gate sits in front of both places a `local_first_window`
+claim is stamped (the commit-time immediate branch and the rolling-window sweep,
+`attribute_segments_to_local_speakers_in_range`). It withholds the claim — leaves the row
+unattributed instead of assigning it — only when all three hold: the row's turn was opened with
+`TurnAssignmentReason::ProviderBoundary`; that provider token was never carried by any other
+turn before this one in the same epoch (genuinely novel, not a returning label); and the
+candidate cluster's own already-attributed finals in this epoch have a different dominant
+provider token. A brand-new cluster with no tokened history (nothing to contradict) is
+untouched, so Speechmatics' own correct new-cluster mint for C's first words at 110.6s keeps
+working. Nothing here touches acoustic attribution, the vendor-epoch bridge, promotion gates,
+membership, or any non-window claim path. This is this ticket's own unbuilt scope line, "refuse
+a reuse the vendor contradicts," applied to display attribution — and the trade it makes, a
+wrong name becomes a bounded unattributed row, is LUM-0230 finding 3/8's recorded preference:
+"an unattributed row beats a wrong name."
+
+**Unit tests (Rust, `live_transcript_buffer.rs` test module), red-proofed.** Six new tests
+construct the documented shape directly against the ledger/attribution primitives: novel token
++ contradicting candidate → withheld (both at the commit-time site and, separately, at the
+sweep site, matching where 4 of the finding's 5 mis-attributed finals actually flowed);
+novel token + no conflicting candidate history → claim proceeds (mirrors the C-at-110.6s case);
+non-novel token (reappeared under an earlier, different turn in the same epoch) → claim
+unchanged; a no-token vendor (ElevenLabs-shaped, `provider_turn: None`) → claim unchanged, since
+that reason can never be `ProviderBoundary` without a token. The withheld case was red-proofed by
+temporarily forcing the new gate to always return `false`: both tests that depend on it firing
+failed with the exact wrong-name assignment the finding traced (`Some("cluster-d")` /
+`Some("local_first_window")`); reverting the neutralization turned both green. Full
+`live_transcript_buffer::` module, six new tests included: 139/139.
+
+**Free replay lane (`scripts/build-meeting-evidence-capture.sh`), speechmatics, before/after —
+does not observe the fix, and here is exactly why.** Replayed the fresh capture
+(`speechmatics-meeting-e0efb17e9c734f1b8000a5876d598996-rows.json`, the one the mislabel trace is
+about) through today's engine twice — once with this fix in the tree, once with it reverted
+(`git stash` scoped to the one file) — and scored both through `meetingRowTruth.test.ts`. Result:
+byte-identical row/cluster shape both times, `mislabelledRows=4` in both, including the exact
+same flagged rows at the exact same spans. Root cause, confirmed at the source: the replay's
+`push_recovered_final` (`der_eval.rs:3905`) calls `push_final_segment` with no vendor label at
+all, by design and documented there since 2026-08-19 (a per-final label used to fragment every
+turn before that date) — so `provider_token` is `None` on every replayed final,
+`TurnAssignmentReason::ProviderBoundary` can never be reached (it requires a token), and this
+fix's gate is structurally unreachable through this replay. This is not a new problem: it is
+exactly tension (b) already recorded in the run's `mislabel-trace.md` and in this ticket's own
+2026-08-20 note ("the free replay lane writes `provider_turn_token: null` on every final") — now
+confirmed by direct measurement rather than inference. Consequence for the acceptance numbers:
+no row newly mislabelled (trivially — nothing changed), but the 35.4s row also did not flip and
+the mislabelled count did not drop, via this lane. Extending the replay to carry recorded tokens
+(reading the richer `-meeting-evidence.json` sidecar as its source instead of the label-blind
+legacy rows) is a distinct unit of work in `speaker_engine/der_eval.rs`, outside this fix's file
+territory; the live confirmation this needs rides the next scheduled paid capture regeneration,
+per the standing note above and the #253 gate decision.
+
+**The four TS truth files, current on-disk captures** (unaffected by this change either way,
+for the same token-blind reason — recorded per the verification plan):
+`vendorLabelLinkageTruth.test.ts` 12/12, `meetingAttributionDeltaTruth.test.ts` 5/5 (+2 skipped),
+`meetingRowTruth.test.ts` 24/34 (10 pre-existing failures, unrelated to this change — the same
+shape LUM-0192/LUM-0223/LUM-0230 already track), `meetingCaptionQuality.test.ts` 105/118 (13
+pre-existing, same tracked shape). `mislabelledRows`: speechmatics 4, soniox 0, elevenlabs 1 —
+identical before and after this change, consistent with the replay finding above.
+
+**`bash scripts/speaker-harness.sh`** (DER/B3-F1 clustering benchmark — a different code path
+entirely, segmentation+embedding+clustering, never `LiveTranscriptBuffer`'s turn ledger): run
+before and after this change (fix reverted via the same scoped `git stash`), output byte-diffed.
+**Byte-identical**, both legs, both runs — expected, since this rule sits above clustering and
+never touches it.
+
+**`cargo test --bin lumen` (focused + full), `cargo fmt --check`, `cargo clippy -- -D
+warnings`:** all clean on this file. One pre-existing, unrelated flake
+(`ipc::cloud_sync::tests::unconfigured_url_reports_fully_disabled_and_calm`, a cross-test
+pollution issue that passes in isolation) observed in a full-binary run; not touched by, or
+related to, this change.
+
+**Found in passing, not fixed here (out of file territory):** `meetingRowTruth.test.ts`'s
+`rowsPath`/`speakersPath` helpers hardcode the canonical `.qa-fixtures/live-sequence` directory
+instead of resolving against its own `CAPTURE_DIR`, unlike the equivalent helpers in
+`meetingCaptionQuality.test.ts`, `vendorLabelLinkageTruth.test.ts`, and
+`meetingAttributionDeltaTruth.test.ts`, which do resolve against `CAPTURE_DIR` correctly. As
+shipped, `LUMEN_CAPTURE_DIR=.../regenerated pnpm test` — the documented way to score a free-replay
+output — silently has no effect on `meetingRowTruth.test.ts`'s legacy-diagnostic scoring path;
+verifying against a regenerated capture there requires temporarily replacing the canonical
+files directly (which is what this entry's before/after numbers did, with a full backup/restore
+verified byte-for-byte before and after). Worth its own ticket.
