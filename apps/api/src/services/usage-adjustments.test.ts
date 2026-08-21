@@ -22,6 +22,48 @@ describe('applyAdminUsageAdjustment', () => {
     expect(result.response.usageAdjustments.bonusAiCredits).toBe(50);
   });
 
+  it('finds a bonus stamped under a lagged period end (LUM-0238)', async () => {
+    const store = new InMemoryStore();
+    // A lagged subscription period has its end extended to "now" on every
+    // read, so the grant-time stamp and any later read disagree on the end.
+    // Only period_start is stable, and it alone must identify the window.
+    await store.recordUsageAdjustment({
+      userId: 'user_1',
+      periodStart: NOW - 1_000_000,
+      periodEnd: NOW + 60_000,
+      direction: 'bonus',
+      minutes: 500,
+      aiCredits: 100,
+      actorUserId: null,
+    });
+    const totals = await store.getUsageAdjustmentTotals(
+      'user_1',
+      NOW - 1_000_000,
+      NOW + 3_600_000
+    );
+    expect(totals.bonusMinutes).toBe(500);
+    expect(totals.bonusAiCredits).toBe(100);
+  });
+
+  it('does not leak a rolled-over period bonus into the new window', async () => {
+    const store = new InMemoryStore();
+    await store.recordUsageAdjustment({
+      userId: 'user_1',
+      periodStart: NOW - 5_000_000,
+      periodEnd: NOW - 2_000_000,
+      direction: 'bonus',
+      minutes: 500,
+      aiCredits: 0,
+      actorUserId: null,
+    });
+    const totals = await store.getUsageAdjustmentTotals(
+      'user_1',
+      NOW - 1_000_000,
+      NOW + 3_600_000
+    );
+    expect(totals.bonusMinutes).toBe(0);
+  });
+
   it('does not persist a development admin token identity into UUID actor storage', async () => {
     const store = new InMemoryStore();
     const result = await applyAdminUsageAdjustment(

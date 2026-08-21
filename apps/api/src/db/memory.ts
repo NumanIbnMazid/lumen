@@ -249,7 +249,7 @@ export class InMemoryStore implements ControlPlaneStore {
   async getUsageAdjustmentTotals(
     userId: string,
     periodStart: number,
-    periodEnd: number
+    _periodEnd: number
   ): Promise<UsageAdjustmentTotals> {
     const totals: UsageAdjustmentTotals = {
       bonusMinutes: 0,
@@ -259,7 +259,13 @@ export class InMemoryStore implements ControlPlaneStore {
     };
     for (const row of this.usageAdjustments) {
       if (row.userId !== userId) continue;
-      if (row.periodStart !== periodStart || row.periodEnd !== periodEnd) continue;
+      // LUM-0238: match by the window's stable identity — period_start alone.
+      // A lagged subscription period has its end extended to "now" on every
+      // read, so an adjustment stamped with that moving end could never be
+      // matched again by exact equality. period_start does not move during
+      // lag, and changes when the period genuinely rolls, so old grants age
+      // out of the new window exactly when they should.
+      if (row.periodStart !== periodStart) continue;
       if (row.direction === 'bonus') {
         totals.bonusMinutes += row.minutes;
         totals.bonusAiCredits += row.aiCredits;

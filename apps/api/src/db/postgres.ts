@@ -923,7 +923,7 @@ export class PostgresStore implements ControlPlaneStore {
   async getUsageAdjustmentTotals(
     userId: string,
     periodStart: number,
-    periodEnd: number
+    _periodEnd: number
   ): Promise<UsageAdjustmentTotals> {
     if (!isPersistableUserId(userId)) {
       return {
@@ -933,6 +933,12 @@ export class PostgresStore implements ControlPlaneStore {
         reducedAiCredits: 0,
       };
     }
+    // LUM-0238: match by the window's stable identity — period_start alone.
+    // A lagged subscription period has its end extended to "now" on every
+    // read (resolveUsagePeriodForUser), so an adjustment stamped with that
+    // moving end could never be matched again by exact equality.
+    // period_start does not move during lag, and changes when the period
+    // genuinely rolls, so old grants age out of the new window.
     const { rows } = await this.pool.query(
       `select direction,
               coalesce(sum(minutes), 0)::int as minutes,
@@ -940,9 +946,8 @@ export class PostgresStore implements ControlPlaneStore {
        from usage_admin_adjustment
        where user_id = $1
          and period_start = to_timestamp($2 / 1000.0)
-         and period_end = to_timestamp($3 / 1000.0)
        group by direction`,
-      [userId, periodStart, periodEnd]
+      [userId, periodStart]
     );
     const totals: UsageAdjustmentTotals = {
       bonusMinutes: 0,
