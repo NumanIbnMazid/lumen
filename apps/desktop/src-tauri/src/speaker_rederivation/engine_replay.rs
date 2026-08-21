@@ -67,7 +67,7 @@ impl SpeakerReplaySource for EngineReplay {
         use crate::live_transcript_buffer::{
             LiveTranscriptBuffer, DEFAULT_LOCAL_CONTEXT_ADVANCE_MS,
         };
-        use crate::speaker_engine::embedding_worker::spawn_embedding_worker;
+        use crate::speaker_engine::embedding_worker::{spawn_embedding_worker, LocalContextClock};
         use crate::speaker_engine::turn_audio::TurnAudioTap;
 
         if cancelled() {
@@ -126,7 +126,12 @@ impl SpeakerReplaySource for EngineReplay {
             Vec::with_capacity(request.finals.len());
 
         let samples_per_context = (cadence_ms as usize) * 16_000 / 1000;
-        let mut next_context_end_ms = cadence_ms;
+        // LUM-0192 cause 3 / review finding A-1: this used to seed
+        // `next_context_end_ms = cadence_ms` and hand-roll its own loop, so a
+        // re-derivation ran the pre-563cfc5d 4 s grid forever, independently
+        // of what a live recording of the same meeting would now do.
+        // `LocalContextClock` is the one schedule both callers share.
+        let mut clock = LocalContextClock::new(cadence_ms);
         let mut audio_cursor = 0usize;
         let mut final_cursor = 0usize;
 
@@ -160,8 +165,8 @@ impl SpeakerReplaySource for EngineReplay {
                 final_cursor += 1;
             }
 
-            while next_context_end_ms <= context_end_ms {
-                if buffer.enqueue_local_context_at(next_context_end_ms) {
+            for due_end_ms in clock.due_through(context_end_ms) {
+                if buffer.enqueue_local_context_at(due_end_ms) {
                     // Fast mode: wait for each context rather than pace at the
                     // meeting's real duration, which a per-meeting action
                     // obviously cannot do. A context that does not land inside
@@ -169,7 +174,6 @@ impl SpeakerReplaySource for EngineReplay {
                     // outcome is then simply a smaller change, never a wrong one.
                     let _ = sender.drain(CONTEXT_DRAIN_TIMEOUT);
                 }
-                next_context_end_ms = next_context_end_ms.saturating_add(cadence_ms);
             }
             audio_cursor = next_cursor;
         }
@@ -267,6 +271,30 @@ fn decode_recording(path: &std::path::Path) -> Result<Vec<i16>, RederiveError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::live_transcript_buffer::DEFAULT_LOCAL_CONTEXT_ADVANCE_MS;
+    use crate::speaker_engine::embedding_worker::LocalContextClock;
+
+    /// Review finding A-1 (LUM-0192 cause 3): `EngineReplay::replay` drives
+    /// exactly this type, this constructor, and this method as its own audio
+    /// arrives, incrementally, one chunk at a time. `due_through`'s
+    /// accumulator does not care how finely its input grows -- calling it
+    /// once here with the whole clip's length is equivalent to the replay
+    /// loop's own repeated calls at each `cadence_ms`-sized chunk boundary --
+    /// so this pins the exact schedule a re-derivation now produces: the
+    /// same early-first-context schedule (`563cfc5d`) a live recording of
+    /// the same meeting produces, not the old grid the hand-rolled loop used
+    /// to hard-code independently.
+    ///
+    /// This is a unit test of the shared clock rather than an end-to-end run
+    /// of `EngineReplay::replay` itself, matching this module's existing
+    /// principle (see `SpeakerReplaySource`'s doc comment): the engine
+    /// implementation is exercised without an ONNX model here, and covered
+    /// with one separately by `speaker_engine::der_eval::captured_live_local_first_replay`.
+    #[test]
+    fn engine_replay_schedule_matches_the_shipping_early_first_context_clock() {
+        let mut clock = LocalContextClock::new(DEFAULT_LOCAL_CONTEXT_ADVANCE_MS);
+        assert_eq!(clock.due_through(12_000), vec![2_000, 6_000, 10_000]);
+    }
 
     /// The decrypt scratch file is removed on every exit path, so a cancelled or
     /// failed run never leaves plaintext meeting audio behind.

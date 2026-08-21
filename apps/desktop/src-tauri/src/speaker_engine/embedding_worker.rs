@@ -524,16 +524,50 @@ const LOCAL_CONTEXT_SCHEDULER_POLL: Duration = Duration::from_millis(50);
 /// default — with every word unattributed by construction, purely because
 /// the clock had not ticked yet.
 ///
-/// Fixed at 2 s rather than a fraction of the configured cadence, for two
-/// reasons. First, it mirrors `MIN_LOCAL_CONTEXT_ADVANCE_MS` in
-/// `live_transcript_buffer.rs` — the shortest context width the product
-/// already lets an operator run continuously — so this introduces no new
-/// window-quality regime, it only reorders a width the pipeline already
-/// accepts. Second, an operator who has already turned the cadence dial down
-/// to that 2 s floor sees no earlier tick at all (`.min(advance_ms)` below):
-/// there is nothing earlier left to give them, so the feature is inert
-/// exactly where it would otherwise have to invent a context shorter than
-/// the product considers acceptable.
+/// Fixed at 2 s rather than a fraction of the configured cadence. It mirrors
+/// `MIN_LOCAL_CONTEXT_ADVANCE_MS` in `live_transcript_buffer.rs` — an
+/// operator can already run the WHOLE meeting at this width — so this reuses
+/// an existing, shipped setting rather than inventing a new one. That is
+/// narrower than "no new window-quality regime", and it is worth stating the
+/// risk plainly rather than asserting equivalence:
+///
+/// - This repository's own measurement of that width is weaker, not the
+///   same: `DEFAULT_LOCAL_CONTEXT_ADVANCE_MS`'s own doc records "the captured
+///   20-reader audio-clock gate resolves 20/20 at 4 s; 2 s resolved 18/20
+///   while increasing work". A 2 s context is a measurably worse context.
+/// - The session's first context is not an ordinary one — it is the one
+///   that mints the first cluster, and a short window minting a cluster from
+///   too little signal is exactly how LUM-0206 produced a participant who
+///   was never in the meeting: measured on the AMI slice, four real people
+///   produced six clusters, and the three spurious ones held 1.6-2.8 s each
+///   (see the sub-turn grouping comment later in this file's `worker_loop`).
+/// - The first context is not restricted to match-only evidence. Checked,
+///   not assumed: an unpadded turn (`SpeakerTurn::is_padded()` false) goes
+///   through `assign_turn_acoustically`, which may originate a cluster, same
+///   as a first solo turn at any other cadence tick — a 2 s context with
+///   continuous speech is not padded. That is necessary (someone has to be
+///   the first cluster) and is not a new door this change opens, but it does
+///   mean the weaker width above is not fenced off from origination.
+///
+/// The mitigation that does apply unconditionally: the embedder's own
+/// silence gate (`embedder.rs`'s `EMBED_SILENCE_FLOOR_RMS` check inside
+/// `embed_turn_16k`) refuses to embed audio too quiet to carry a voice
+/// signature, so a meeting that opens with silence cannot mint a phantom
+/// cluster from noise. Beyond that this is a stated risk, not a measured
+/// defect — no lane this change touches can measure a phantom-cluster rate
+/// specifically on meeting-opening speech, because the offline harness never
+/// constructs this clock and the harness-facing replay mirrors it instead of
+/// calling it (see the LUM-0192 ticket). It would be falsified by a fixture
+/// scoring cluster count at real meetings' true openings across enough
+/// recordings to be more than anecdote, and confirmed by the same fixture
+/// showing an elevated spurious-cluster rate specifically in a session's
+/// first ~2 s versus its steady state. Not built here; named so the next
+/// reader does not have to re-derive it.
+///
+/// An operator who has already turned the cadence dial down to the 2 s floor
+/// sees no earlier tick at all (`.min(advance_ms)` below): there is nothing
+/// earlier left to give them, so the feature is inert exactly where it would
+/// otherwise have to invent a context shorter than the product ever runs.
 const EARLY_FIRST_CONTEXT_MS: i64 = 2_000;
 
 /// Produces evenly spaced local acoustic context endpoints from the audio
@@ -550,14 +584,23 @@ const EARLY_FIRST_CONTEXT_MS: i64 = 2_000;
 /// exactly `[0, first_end)` and the next context covers exactly
 /// `[first_end, first_end + advance_ms)` — contiguous, not overlapping, by
 /// the same reasoning that already made the un-shifted grid safe.
+///
+/// `pub(crate)` so there is exactly one seed and one recurrence for this
+/// schedule. `speaker_rederivation::engine_replay::EngineReplay` — the
+/// shipped "work out this meeting's speakers again" feature — drives its own
+/// audio-clock loop and used to hard-code `next_context_end_ms = cadence_ms`
+/// independently; after a live recording's first context moved to 2 s, that
+/// copy silently kept re-deriving meetings on the old 4 s grid instead, which
+/// is not a difference a re-derivation should ever produce. It now
+/// constructs this same type instead of a second copy.
 #[derive(Debug, Clone)]
-struct LocalContextClock {
+pub(crate) struct LocalContextClock {
     advance_ms: i64,
     next_end_ms: i64,
 }
 
 impl LocalContextClock {
-    fn new(advance_ms: i64) -> Self {
+    pub(crate) fn new(advance_ms: i64) -> Self {
         let advance_ms = advance_ms.max(1);
         // Never later than a full cadence tick, and never earlier than
         // session start; at the operator's minimum configured cadence the
@@ -569,7 +612,7 @@ impl LocalContextClock {
         }
     }
 
-    fn due_through(&mut self, stream_end_ms: i64) -> Vec<i64> {
+    pub(crate) fn due_through(&mut self, stream_end_ms: i64) -> Vec<i64> {
         let mut due = Vec::new();
         while self.next_end_ms <= stream_end_ms {
             due.push(self.next_end_ms);
@@ -4425,11 +4468,12 @@ mod worker_tests {
         // that final lands; scheduling only that final is the 16/20
         // regression. The grid now starts at the early first context
         // (LUM-0192 cause 3) and holds the unchanged 4 s cadence from there:
-        // 2, 6, 10, 14, 18 s, not 4, 8, 12, 16 s.
+        // 2, 6, 10, 14, 18 s, not 4, 8, 12, 16 s. The steady-state gap
+        // invariant itself is pinned separately by
+        // `local_context_clock_keeps_every_later_gap_at_exactly_the_cadence`;
+        // these two assertions carry this test's own story.
         assert_eq!(clock.due_through(3_999), vec![2_000]);
         assert_eq!(clock.due_through(13_200), vec![6_000, 10_000]);
-        assert_eq!(clock.due_through(15_999), vec![14_000]);
-        assert_eq!(clock.due_through(16_000), Vec::<i64>::new());
     }
 
     #[test]

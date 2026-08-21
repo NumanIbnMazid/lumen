@@ -3197,7 +3197,7 @@ fn submit_replay_boundary(
 #[ignore = "captured live replay — needs external audio/finals and on-disk ONNX models"]
 fn captured_live_local_first_replay() {
     use crate::live_transcript_buffer::LiveTranscriptBuffer;
-    use crate::speaker_engine::embedding_worker::spawn_embedding_worker;
+    use crate::speaker_engine::embedding_worker::{spawn_embedding_worker, LocalContextClock};
     use crate::speaker_engine::turn_audio::TurnAudioTap;
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
@@ -3411,7 +3411,15 @@ fn captured_live_local_first_replay() {
     } else {
         samples_per_context
     };
-    let mut next_context_end_ms = cadence_ms;
+    // Review finding A-1 (LUM-0192 cause 3): this used to seed
+    // `next_context_end_ms = cadence_ms` and hand-roll its own loop below,
+    // independently of the production scheduler it is supposed to mirror --
+    // so this harness kept measuring the pre-563cfc5d 4 s grid even after a
+    // live recording's first context moved to 2 s. Sharing `LocalContextClock`
+    // closes that gap; this replay is `#[ignore]`d and needs private data, so
+    // it is not part of `scripts/speaker-harness.sh` and this does not touch
+    // any recorded harness number.
+    let mut clock = LocalContextClock::new(cadence_ms);
     let mut audio_cursor = 0usize;
     let mut final_cursor = 0usize;
     while audio_cursor < tap_pcm.len() {
@@ -3445,11 +3453,11 @@ fn captured_live_local_first_replay() {
             );
             final_cursor += 1;
         }
-        while next_context_end_ms <= context_end_ms {
-            let queued = buffer.enqueue_local_context_at(next_context_end_ms);
+        for due_end_ms in clock.due_through(context_end_ms) {
+            let queued = buffer.enqueue_local_context_at(due_end_ms);
             assert!(
                 queued,
-                "audio-clock context {next_context_end_ms}ms must enter the worker \
+                "audio-clock context {due_end_ms}ms must enter the worker \
                  (local_first={} cadence={}ms)",
                 buffer.local_first(),
                 buffer.local_context_advance_ms(),
@@ -3457,13 +3465,16 @@ fn captured_live_local_first_replay() {
             if !realtime_paced {
                 assert!(
                     sender.drain(Duration::from_secs(5)),
-                    "audio-clock context {next_context_end_ms}ms did not finish within the bounded replay window"
+                    "audio-clock context {due_end_ms}ms did not finish within the bounded replay window"
                 );
             }
-            next_context_end_ms = next_context_end_ms.saturating_add(cadence_ms);
         }
-        // Mirrors `embedding_worker::pump_local_context_clock_once`: every due
-        // cadence endpoint is offered first, then the same clock tick wakes the
+        // The cadence endpoints themselves now come from the same
+        // `LocalContextClock` `spawn_local_context_scheduler` drives, so this
+        // replay and a live recording schedule the same contexts. What is
+        // still hand-arranged here, matching
+        // `embedding_worker::pump_local_context_clock_once`: every due cadence
+        // endpoint is offered first, then the same clock tick wakes the
         // lower-priority boundary lane so a job whose right edge was still in
         // the future when it was admitted is dispatched once the audio reaches
         // it. Without this, every deferred boundary job expires unheard.
