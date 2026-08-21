@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { Sentence } from './transcript.js';
+import { type Sentence, markSpeakerContinuations } from './transcript.js';
 import * as transcriptParagraphModule from './transcriptParagraphs.js';
 import {
   projectTranscriptParagraphs,
@@ -178,5 +178,78 @@ describe('transcript paragraph line identity', () => {
     expect(transcriptParagraphLineDomId('legacy_u2f_a')).not.toBe(
       transcriptParagraphLineDomId('legacy/a')
     );
+  });
+});
+
+describe('paragraph continuation (LUM-0192 paragraph lane)', () => {
+  /**
+   * The reader-visible half of the header-reprint fix: `TranscriptParagraph`
+   * needs to know which paragraph resumes the last-named speaker so it can
+   * suppress the repeated name/avatar. This projection must *consume* that
+   * fact off `Sentence.continuesSpeaker` — computed once, upstream, by
+   * `stepSpeakerContinuation`/`markSpeakerContinuations` — never re-derive it.
+   */
+  it("marks only the paragraph whose first sentence's continuesSpeaker flag is set, without moving any paragraph boundary", () => {
+    const rows = [
+      line('a', 'cluster-a', 1),
+      line('unknown', null, 2),
+      line('c', 'cluster-a', 3, { continuesSpeaker: true }),
+    ];
+
+    const paragraphs = projectTranscriptParagraphs(rows);
+
+    // The unattributed row stays its own distinct block either way — this
+    // fact must never absorb or rename it (LUM-0230).
+    expect(paragraphs.map((paragraph) => paragraph.lines.map((item) => item.key))).toEqual([
+      ['a'],
+      ['unknown'],
+      ['c'],
+    ]);
+    expect(paragraphs.map((paragraph) => paragraph.isContinuation)).toEqual([false, false, true]);
+  });
+
+  it('never marks the first paragraph of a whole transcript a continuation, through the real continuation pass', () => {
+    // The exact bounded-bridge shape `speakerContinuation.test.ts` proves at
+    // the flag level ("the same cluster resuming after a short, adjacent
+    // unattributed row is not re-headed") — well inside both
+    // `BRIDGE_ADJACENCY_GAP_MS` (750ms) and `BRIDGE_MAX_UNATTRIBUTED_RUN_MS`
+    // (1,200ms). Run through the real upstream pass here, not a hand-set
+    // flag, so this proves the wiring end to end rather than only that the
+    // projection trusts whatever it is handed.
+    const rows: Sentence[] = [
+      line('a', 'cluster-a', 1, { startMs: 0, endMs: 2_000 }),
+      line('unknown', null, 2, { startMs: 2_200, endMs: 2_400 }),
+      line('c', 'cluster-a', 3, { startMs: 2_600, endMs: 4_000 }),
+    ];
+
+    const paragraphs = projectTranscriptParagraphs(markSpeakerContinuations(rows));
+
+    expect(paragraphs).toHaveLength(3);
+    expect(paragraphs[0]?.isContinuation).toBe(false);
+    expect(paragraphs[1]?.isContinuation).toBe(false);
+    expect(paragraphs[2]?.isContinuation).toBe(true);
+  });
+
+  it('never marks a continuation when a genuinely different speaker returns after the gap', () => {
+    const rows: Sentence[] = [
+      line('a', 'cluster-a', 1, { startMs: 0, endMs: 2_000 }),
+      line('unknown', null, 2, { startMs: 2_200, endMs: 2_400 }),
+      line('b', 'cluster-b', 3, { startMs: 2_600, endMs: 4_000 }),
+    ];
+
+    const paragraphs = projectTranscriptParagraphs(markSpeakerContinuations(rows));
+
+    expect(paragraphs.map((paragraph) => paragraph.isContinuation)).toEqual([false, false, false]);
+  });
+
+  it('never lets an unattributed paragraph read as a continuation, even if continuesSpeaker were wrongly set upstream', () => {
+    // Cannot happen from the real `stepSpeakerContinuation` (an unattributed
+    // row's `continuesSpeaker` is always false, asserted directly in
+    // `speakerContinuation.test.ts`'s "never marks an unattributed row"), so
+    // this is a second, local guard on LUM-0230's invariant — an unattributed
+    // row beats a wrong name — not a shape reachable today.
+    const rows = [line('a', null, 1, { continuesSpeaker: true })];
+
+    expect(projectTranscriptParagraphs(rows)[0]?.isContinuation).toBe(false);
   });
 });

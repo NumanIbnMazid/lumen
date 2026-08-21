@@ -19,6 +19,7 @@ import {
   type Sentence,
   appendSegmentsToSentences,
   groupIntoSentences,
+  markSpeakerContinuations,
   speakerColor,
 } from '../lib/transcript.js';
 import { type TailViewState, coalesceTrailingProvisionalTurn } from '../lib/transcriptTailView.js';
@@ -777,4 +778,130 @@ describe('no pane hands the layer a pre-folded list (source lock)', () => {
       }
     });
   }
+});
+
+/**
+ * Computed accessible name via content, not an attribute — same pattern as
+ * `TranscriptSentenceRow.a11yName.test.tsx`'s `accessibleText`. A continuation
+ * header's name must come from content: an `aria-label` on the `<header>`
+ * itself is prohibited on its implicit `generic` role (a `<header>` inside
+ * `<article>` has no `banner` role — independent review, LUM-0192 round 2).
+ */
+function accessibleText(node: Node): string {
+  if (node instanceof Element && node.getAttribute('aria-hidden') === 'true') return '';
+  if (node.nodeType === Node.TEXT_NODE) return node.textContent ?? '';
+  return Array.from(node.childNodes, accessibleText).join('');
+}
+
+/**
+ * LUM-0192 paragraph lane — the reader-visible half of the header-reprint
+ * fix, component-level stability across this ONE layer's `isActive`
+ * transition (not a live-vs-saved comparison — the saved/ended lane is
+ * `LiveTranscript.tsx` rendering `LiveTranscriptFinalsBlock` directly from
+ * its own `paragraphs` memo, a different component this test does not
+ * mount; independent review, round 2, named the earlier name as an
+ * overclaim). That the two lanes genuinely agree is traced, not asserted
+ * here: `LiveTranscript.tsx:416` runs `markSpeakerContinuations` then `:421`
+ * projects; this layer does the same at `:142`/`:145`; both run over the
+ * full array (no slicing), and both hand their paragraphs to the same
+ * `TranscriptParagraph`. What THIS test proves is that this layer's own
+ * render is identical whether `isActive` is `true` (still recording, no
+ * partial in flight) or `false` (ended) — a real, separate claim worth
+ * having on its own, since `activeTurnOnly` routes the last committed row
+ * through the tail-append path (`appendTailParagraph`) only when
+ * `isActive`.
+ */
+describe('the returning-speaker paragraph renders identically whether this layer is still active or has ended (LUM-0192)', () => {
+  // The exact bounded-bridge shape `speakerContinuation.test.ts` proves at the
+  // flag level: a 200ms leading gap, a 200ms unattributed run, a 200ms
+  // trailing gap — well inside `BRIDGE_ADJACENCY_GAP_MS` (750ms) /
+  // `BRIDGE_MAX_UNATTRIBUTED_RUN_MS` (1,200ms).
+  const bridgeFinals: Sentence[] = markSpeakerContinuations([
+    sentence({
+      id: 'bridge-a',
+      turnKey: 'bridge-a',
+      text: 'Before the interruption.',
+      speakerId: 'sp1',
+      startMs: 0,
+      endMs: 2_000,
+    }),
+    sentence({
+      id: 'bridge-unknown',
+      turnKey: 'bridge-unknown',
+      text: 'um',
+      speakerId: null,
+      startMs: 2_200,
+      endMs: 2_400,
+    }),
+    sentence({
+      id: 'bridge-c',
+      turnKey: 'bridge-c',
+      text: 'Known person resumes.',
+      speakerId: 'sp1',
+      startMs: 2_600,
+      endMs: 4_000,
+    }),
+  ]);
+
+  function renderBridge(isActive: boolean) {
+    // Empty partial text, on either side of the transition: `isActive=false`
+    // resolves it to no tail at all (`resolveTailViewState`); `isActive=true`
+    // still treats the last committed row as the in-progress turn
+    // (`resolveLiveTurnViewState`'s `activeTurnOnly`) even with nothing
+    // in flight — the shape a real "still recording, nobody talking right
+    // now" moment takes. Either way the same three committed rows are what
+    // is on screen, which is what this test compares.
+    currentPartial = { ...IN_FLIGHT, text: '' };
+    act(() =>
+      root.render(
+        <LiveTranscriptPartialLayer
+          meetingId="m-bridge"
+          isActive={isActive}
+          finalSentences={bridgeFinals}
+          commitBoundarySentences={bridgeFinals}
+          scrollRef={{ current: null }}
+          atBottomRef={{ current: false }}
+          isLiveTailFollowMode={false}
+          suppressScrollHandlerUntilRef={{ current: 0 }}
+          speakerContinuationMap={new Map()}
+          shouldVirtualize={false}
+          virtualWindow={{ firstIndex: 0, endIndex: 0, topSpacerPx: 0, bottomSpacerPx: 0 }}
+          getLineProps={(line) => ({
+            sentence: line.sentence,
+            speakerName: speakerName(line.sentence.speakerId),
+            color: speakerColor(line.sentence.speakerId, ['sp1']),
+            displayMs: line.sentence.startMs,
+            formatTime: () => '00:04',
+            isLatest: false,
+            isSpeakingNow: false,
+          })}
+        />
+      )
+    );
+    const articles = container.querySelectorAll('article');
+    const continuationHeader = articles[articles.length - 1]?.querySelector('header');
+    return {
+      articleCount: articles.length,
+      nameSuppressed: continuationHeader?.querySelector('.lumen-transcript-speaker-name') === null,
+      avatarSuppressed: continuationHeader?.querySelector('.lumen-speaker-avatar') === null,
+      // Single-line continuation (nothing follows `bridge-c` in its own
+      // paragraph): no VISIBLE time in the header at all — the first line's
+      // own per-line meta one row down already prints this timestamp, and
+      // showing it again in the header would be a visible duplicate.
+      visibleTime: continuationHeader?.querySelector('.lumen-transcript-time')?.textContent ?? null,
+      computedName: continuationHeader ? accessibleText(continuationHeader).trim() : '',
+    };
+  }
+
+  it('suppresses the returning header and keeps its computed name non-empty identically whether isActive is true or false', () => {
+    const stillRecording = renderBridge(true);
+    const alreadyEnded = renderBridge(false);
+
+    expect(stillRecording.articleCount).toBe(3);
+    expect(alreadyEnded).toEqual(stillRecording);
+    expect(alreadyEnded.nameSuppressed).toBe(true);
+    expect(alreadyEnded.avatarSuppressed).toBe(true);
+    expect(alreadyEnded.visibleTime).toBeNull();
+    expect(alreadyEnded.computedName).toBe('Ada Lovelace, continued at 00:04');
+  });
 });

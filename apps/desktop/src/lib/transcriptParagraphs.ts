@@ -15,6 +15,23 @@ export interface TranscriptParagraphViewModel {
   /** The first immutable line anchors paragraph identity through adjacent merges. */
   readonly key: string;
   readonly canonicalOwnerKey: string | null;
+  /**
+   * True when this paragraph's first line resumes the last-named speaker
+   * across a bounded, honestly-unattributed gap — `Sentence.continuesSpeaker`
+   * as `stepSpeakerContinuation`/`markSpeakerContinuations` already computed
+   * it, read straight off the first line's own sentence and never
+   * re-derived here. A caller that never ran the continuation pass over its
+   * rows leaves every sentence's `continuesSpeaker` unset, so every paragraph
+   * simply opens a fresh header, exactly as before this field existed.
+   *
+   * Structurally can only ever be true for a paragraph whose owner is
+   * non-null: an unattributed row can never open a paragraph that continues
+   * anybody (`stepSpeakerContinuation` never marks one), and the `owner !==
+   * null` guard below is a second, local line of defence for that same
+   * invariant — an unattributed row must never be read as a continuation of
+   * either neighbour (LUM-0230).
+   */
+  readonly isContinuation: boolean;
   readonly lines: readonly TranscriptParagraphLineViewModel[];
 }
 
@@ -89,6 +106,7 @@ export function projectTranscriptParagraphsWithWork(
     paragraphs.push({
       key: `transcript-paragraph-${line.key}`,
       canonicalOwnerKey: owner,
+      isContinuation: owner !== null && sentence.continuesSpeaker === true,
       lines: [line],
     });
     appendedLines += 1;

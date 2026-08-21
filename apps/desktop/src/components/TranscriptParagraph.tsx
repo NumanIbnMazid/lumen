@@ -144,32 +144,84 @@ export function TranscriptParagraph({ paragraph, getLineProps }: TranscriptParag
   // contradict the transcript the reader is looking at.
   const blockEndMs = (lineProps.at(-1) ?? first).sentence.endMs;
 
+  // The reader-visible half of the header-reprint fix (LUM-0192 paragraph
+  // lane): a paragraph whose first line resumes the same speaker across a
+  // bounded, honestly-unattributed gap does not reprint the name and avatar
+  // it already printed on the block above the interruption.
+  //
+  // `continuationTime` is always computed (used inside the sr-only phrase
+  // below regardless of paragraph length) even though it is not always
+  // *shown*: `timeSpan` alone cannot carry a visible header here for a
+  // single-line paragraph — it is a *range* across several lines and is
+  // `null` by design for exactly the single-line shape this rule fires on
+  // (`paragraphTimeSpanLabel`) — but the single point it would otherwise
+  // fall back to is the exact timestamp the first line's own per-line meta
+  // already prints one row down, so showing it a second time in the header
+  // would be a visible duplicate for no reason (independent review, round 2:
+  // "a single-line continuation must not visibly print the same timestamp
+  // twice"). The header's own accessible name never depended on this visible
+  // fallback in the first place — see the `sr-only` span below — so nothing
+  // is lost by not showing it.
+  const isContinuation = paragraph.isContinuation;
+  const continuationTime = isContinuation ? (timeSpan ?? first.formatTime(first.displayMs)) : null;
+
   return (
     /*
-      Still named by its header (LUM-0194). That name is computed by walking the
-      header's subtree, where a descendant's own `aria-label` wins — so the
-      speaker-name button in there carries what it does as a description
-      instead, or every block would announce "… Change speaker for all 3 lines
-      here" as part of its name. See `actionAsDescription`.
+      Still named by its header (LUM-0194). For an ordinary block that name is
+      computed by walking the header's subtree, where a descendant's own
+      `aria-label` wins — so the speaker-name button in there carries what it
+      does as a description instead, or every block would announce "…
+      Change speaker for all 3 lines here" as part of its name (see
+      `actionAsDescription`). A continuation block's header names itself the
+      same way — from content — rather than an `aria-label` on the `<header>`
+      itself: a `<header>` nested inside `<article>` has no `banner` role, so
+      HTML-AAM maps it to `generic`, and ARIA prohibits `aria-label`/
+      `aria-labelledby` on `generic` — a conforming user agent may ignore it,
+      degrading the block's computed name to the bare time (independent
+      review, round 2). So the reader sees only a time; the screen reader
+      hears the speaker's name and "continued" from an `sr-only` span's
+      CONTENT instead, the same mechanism the ordinary branch already relies
+      on, not an attribute a spec-following UA is allowed to drop.
     */
     <article ref={articleRef} className={rowClass} aria-labelledby={ownerId}>
       <header id={ownerId} className="lumen-transcript-turn-meta lumen-transcript-paragraph-owner">
-        <TranscriptParagraphSpeakerIdentity
-          sentence={first.sentence}
-          speakerName={first.speakerName}
-          color={first.color}
-          {...(first.order ? { order: first.order } : {})}
-          {...(first.voiceTag !== undefined ? { voiceTag: first.voiceTag } : {})}
-          {...(first.speakerMetaTitle ? { speakerMetaTitle: first.speakerMetaTitle } : {})}
-          blockEndMs={blockEndMs}
-          blockLineCount={paragraph.lines.length}
-          {...(first.speakerCorrection ? { speakerCorrection: first.speakerCorrection } : {})}
-        />
-        {timeSpan ? (
-          <span className="lumen-transcript-paragraph-time-span lumen-transcript-time">
-            {timeSpan}
-          </span>
-        ) : null}
+        {isContinuation ? (
+          <>
+            <span className="sr-only">{`${first.speakerName}, continued at ${continuationTime}`}</span>
+            {timeSpan ? (
+              // A genuine multi-line range is still worth showing visually —
+              // new information, not a repeat of any one line's own time —
+              // but the `sr-only` span above is now the block's sole name
+              // source, so this stays `aria-hidden` rather than feeding the
+              // computed name the same range a second time.
+              <span
+                className="lumen-transcript-paragraph-time-span lumen-transcript-time"
+                aria-hidden="true"
+              >
+                {timeSpan}
+              </span>
+            ) : null}
+          </>
+        ) : (
+          <>
+            <TranscriptParagraphSpeakerIdentity
+              sentence={first.sentence}
+              speakerName={first.speakerName}
+              color={first.color}
+              {...(first.order ? { order: first.order } : {})}
+              {...(first.voiceTag !== undefined ? { voiceTag: first.voiceTag } : {})}
+              {...(first.speakerMetaTitle ? { speakerMetaTitle: first.speakerMetaTitle } : {})}
+              blockEndMs={blockEndMs}
+              blockLineCount={paragraph.lines.length}
+              {...(first.speakerCorrection ? { speakerCorrection: first.speakerCorrection } : {})}
+            />
+            {timeSpan ? (
+              <span className="lumen-transcript-paragraph-time-span lumen-transcript-time">
+                {timeSpan}
+              </span>
+            ) : null}
+          </>
+        )}
       </header>
       <p className="lumen-transcript-semantic-paragraph">
         {displayLines.map((displayLine, index) => {
