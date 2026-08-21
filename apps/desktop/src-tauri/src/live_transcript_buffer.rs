@@ -5520,9 +5520,31 @@ impl LiveTranscriptBuffer {
             // equal-overlap tie-break). Membership remains stricter: an
             // ambiguous interval gets a new unresolved key even when legacy
             // display ownership can still choose a provisional winner.
-            row.speaker_id = Some(cluster_id);
-            row.speaker_updated_at = Some(now);
-            row.speaker_update_reason = Some(LOCAL_FIRST_WINDOW.to_string());
+            //
+            // LUM-0232 (2026-08-21 mislabel trace): unless the vendor's own
+            // evidence contradicts this exact claim -- this turn opened on a
+            // provider token first seen in this epoch, and `cluster_id`'s own
+            // finals here carry a different dominant token. That shape is a
+            // first-ever voice the rolling window folded into somebody else's
+            // cluster while the engine had just used the vendor's new token to
+            // cut the turn; withholding leaves the row for the untouched
+            // vendor-epoch bridge or a later local-timeline pass to claim on
+            // real evidence, per the owner's recorded preference that an
+            // unattributed row beats a wrong name (LUM-0230 finding 3/8).
+            let withheld = {
+                let existing = self.segments.read().unwrap_or_else(|e| e.into_inner());
+                Self::local_first_window_claim_withheld(
+                    existing.iter(),
+                    row.turn_key.as_deref(),
+                    row.provider_turn.as_ref(),
+                    &cluster_id,
+                )
+            };
+            if !withheld {
+                row.speaker_id = Some(cluster_id);
+                row.speaker_updated_at = Some(now);
+                row.speaker_update_reason = Some(LOCAL_FIRST_WINDOW.to_string());
+            }
         } else if local_evidence == LocalRangeEvidence::None {
             // LUM-0232: the local acoustic timeline has no opinion at all
             // about this span (not ambiguous, not swept -- silent). Before
@@ -5656,6 +5678,83 @@ impl LiveTranscriptBuffer {
                 | Some(LOCAL_FIRST_RELABEL)
                 | Some(FINALIZE_LOCAL_TIMELINE_REASON)
         )
+    }
+
+    /// LUM-0232 (2026-08-21 mislabel trace): whether a `local_first_window`
+    /// claim onto `candidate` must be withheld for the row identified by
+    /// `(turn_key, provider_turn)` -- the unbuilt half of this ticket's own
+    /// recorded scope line, "refuse a reuse the vendor contradicts", applied
+    /// to display attribution rather than membership.
+    ///
+    /// Fires only when every one of these holds, all read from already-
+    /// committed rows, never from the vendor's raw label (LUM-0055):
+    ///
+    /// * the row's controlling turn was opened with
+    ///   [`TurnAssignmentReason::ProviderBoundary`] -- the vendor's own token
+    ///   change is the only reason this turn exists, not local acoustics
+    ///   (`(provider_turn.is_some(), local_owner.is_some()) == (true, false)`
+    ///   in [`LiveTurnLedger::allocate`]);
+    /// * `provider_turn` was never carried by any OTHER turn before this one
+    ///   in the same epoch -- a genuine first assertion of "a different
+    ///   mouth", not a label the ledger has already scoped elsewhere;
+    /// * `candidate`'s own already-attributed finals in this epoch carry a
+    ///   DIFFERENT dominant provider token -- the vendor's own evidence
+    ///   contradicts the exact cluster the window wants to fold this span
+    ///   into.
+    ///
+    /// Returns `false` -- never withhold -- when `provider_turn` is `None`
+    /// (a vendor that sends no realtime diarization, like ElevenLabs, can
+    /// never open a [`TurnAssignmentReason::ProviderBoundary`] turn to begin
+    /// with, since that reason requires a provider token) and when
+    /// `candidate` has no prior tokened history in this epoch to contradict
+    /// -- a brand-new cluster is a genuine first attribution, not a reuse,
+    /// and must proceed exactly as before. That is what lets Speechmatics'
+    /// own correct new-cluster mint for C's first words at 110.6s in the
+    /// traced capture keep working unchanged: nothing here overrules a
+    /// window claim onto a cluster with no conflicting history.
+    ///
+    /// The row left unattributed here is not abandoned: the untouched
+    /// vendor-epoch bridge ([`Self::vendor_epoch_bridge_owner`]) and the
+    /// local-timeline replay can still claim it later, on real evidence --
+    /// this function only ever turns a `Some` window claim into `None`, on
+    /// this exact provider-boundary/novel-token/contradiction shape, per the
+    /// owner's recorded preference that an unattributed row beats a wrong
+    /// name (LUM-0230 finding 3/8).
+    fn local_first_window_claim_withheld<'a>(
+        segments: impl Iterator<Item = &'a LiveTranscriptSegment>,
+        turn_key: Option<&str>,
+        provider_turn: Option<&ScopedProviderTurn>,
+        candidate: &str,
+    ) -> bool {
+        let Some(provider_turn) = provider_turn else {
+            return false;
+        };
+        let mut opened_at_provider_boundary = false;
+        let mut novel_in_epoch = true;
+        let mut candidate_token_counts: HashMap<&ScopedProviderTurn, usize> = HashMap::new();
+        for existing in segments {
+            let same_turn = turn_key.is_some() && existing.turn_key.as_deref() == turn_key;
+            if same_turn
+                && existing.turn_assignment_reason == TurnAssignmentReason::ProviderBoundary
+            {
+                opened_at_provider_boundary = true;
+            }
+            if !same_turn && existing.provider_turn.as_ref() == Some(provider_turn) {
+                novel_in_epoch = false;
+            }
+            if existing.speaker_id.as_deref() == Some(candidate) {
+                if let Some(token) = existing.provider_turn.as_ref() {
+                    *candidate_token_counts.entry(token).or_default() += 1;
+                }
+            }
+        }
+        if !opened_at_provider_boundary || !novel_in_epoch {
+            return false;
+        }
+        let dominant = candidate_token_counts
+            .into_iter()
+            .max_by_key(|(_, count)| *count);
+        matches!(dominant, Some((token, _)) if token != provider_turn)
     }
 
     /// LUM-0232 vendor-epoch bridge: find the owner for a span the local
@@ -5889,6 +5988,13 @@ impl LiveTranscriptBuffer {
         let mut segments = self
             .segments_write()
             .expect("segments content epoch exhausted");
+        // Snapshot before the mutable pass below, the same way
+        // `finalize_adjacent_unattributed_fragments` snapshots its donor pool:
+        // the LUM-0232 provider-token contradiction check (see
+        // `local_first_window_claim_withheld`) needs read access to every
+        // row's own turn/provider-token history while the loop holds one row
+        // mutably, which an iterator over the same `VecDeque` cannot do.
+        let token_history: Vec<LiveTranscriptSegment> = segments.iter().cloned().collect();
         for row in segments.iter_mut() {
             if row.end_ms <= context_start_ms || row.start_ms >= context_end_ms {
                 continue;
@@ -5953,6 +6059,23 @@ impl LiveTranscriptBuffer {
                 // so an unmarked relabel is the app quietly swapping who said
                 // something while somebody is looking at it.
                 let corrects_a_visible_name = row.speaker_id.is_some();
+                // LUM-0232 (2026-08-21 mislabel trace): a first attribution
+                // (never a relabel -- this rule is scoped to `local_first_window`
+                // claims only) is withheld when the vendor's own evidence
+                // contradicts it: this turn opened on a provider token first
+                // seen in this epoch, and `cluster_id`'s own finals here carry
+                // a different dominant token. See
+                // `local_first_window_claim_withheld` for the full contract.
+                if !corrects_a_visible_name
+                    && Self::local_first_window_claim_withheld(
+                        token_history.iter(),
+                        row.turn_key.as_deref(),
+                        row.provider_turn.as_ref(),
+                        &cluster_id,
+                    )
+                {
+                    continue;
+                }
                 if !Self::advance_row_speaker_revision(row) {
                     continue;
                 }
@@ -9264,6 +9387,297 @@ mod tests {
         assert!(
             recipient.speaker_id.is_none(),
             "no vendor label means no bridge -- ElevenLabs realtime must be unaffected"
+        );
+    }
+
+    /// LUM-0232 (2026-08-21 mislabel trace): the real defect traced on the
+    /// fresh Speechmatics capture at 35.4-37.5s. Speaker A's first-ever
+    /// interjection opens a turn on a brand-new provider token while the
+    /// local timeline's lagging window still overlaps the outgoing
+    /// speaker's cluster below the majority bar `local_range_evidence`
+    /// requires (so reservation sees `None` and the turn opens via
+    /// `ProviderBoundary`) but above the weaker bar the window claim itself
+    /// uses -- exactly the shape that folded A's words under B's name. The
+    /// window claim must be withheld, leaving the row unattributed rather
+    /// than wrong, per the owner's recorded preference that an unattributed
+    /// row beats a wrong name (LUM-0230 finding 3/8).
+    #[test]
+    fn local_first_window_claim_is_withheld_when_a_novel_provider_token_contradicts_the_candidate_cluster(
+    ) {
+        let buffer = LiveTranscriptBuffer::new("m-window-claim-withhold".into());
+        buffer.set_local_first(true);
+        let epoch = buffer.begin_vendor_epoch("speechmatics");
+
+        // `cluster-d` has an established history under token "S1" in this epoch.
+        buffer.record_local_speaker_segment(0, 2_000, "cluster-d".into());
+        let established = commit_with_turn(
+            &buffer,
+            &epoch,
+            0,
+            2_000,
+            "the outgoing speaker's own speech",
+            Some("S1"),
+            LocalRangeEvidence::Unique("cluster-d".into()),
+        );
+        assert_eq!(established.speaker_id.as_deref(), Some("cluster-d"));
+
+        // The lagging rolling window still partially overlaps the new
+        // speaker's span with `cluster-d`'s just-ended speech.
+        buffer.record_local_speaker_segment(34_000, 35_600, "cluster-d".into());
+
+        // A brand-new voice, first ever in this epoch, on a brand-new token
+        // "S2" -- the vendor asserting "different mouth" right here.
+        let interjection = commit_with_turn(
+            &buffer,
+            &epoch,
+            35_400,
+            36_200,
+            "Simplification",
+            Some("S2"),
+            LocalRangeEvidence::None,
+        );
+
+        assert!(
+            interjection.speaker_id.is_none(),
+            "a provider-boundary turn on a novel token contradicting the \
+             candidate's own dominant token must stay unattributed, not \
+             printed under cluster-d's name: got {:?} / {:?}",
+            interjection.speaker_id,
+            interjection.speaker_update_reason
+        );
+    }
+
+    /// The contrastive "agreeing" case: a genuinely new local cluster, never
+    /// committed before, has no tokened history at all to contradict. This is
+    /// a first attribution, not a reuse, and mirrors what Speechmatics itself
+    /// does correctly for speaker C's first words at 110.6s in the traced
+    /// capture -- minting a brand-new cluster on a brand-new token. The new
+    /// guard must not touch it.
+    #[test]
+    fn local_first_window_claim_proceeds_when_the_novel_token_has_no_conflicting_candidate_history()
+    {
+        let buffer = LiveTranscriptBuffer::new("m-window-claim-no-conflict".into());
+        buffer.set_local_first(true);
+        let epoch = buffer.begin_vendor_epoch("speechmatics");
+
+        // A brand-new cluster with no prior committed finals at all -- nothing
+        // for the incoming token to contradict.
+        buffer.record_local_speaker_segment(9_600, 10_800, "cluster-c".into());
+
+        let first_words = commit_with_turn(
+            &buffer,
+            &epoch,
+            10_000,
+            10_800,
+            "my grandad's actually",
+            Some("S3"),
+            LocalRangeEvidence::None,
+        );
+
+        assert_eq!(
+            first_words.speaker_id.as_deref(),
+            Some("cluster-c"),
+            "a genuinely new cluster with no conflicting token history is a \
+             first attribution, not a reuse, and must proceed exactly as before"
+        );
+        assert_eq!(
+            first_words.speaker_update_reason.as_deref(),
+            Some(LOCAL_FIRST_WINDOW)
+        );
+    }
+
+    /// A provider token that already appeared earlier in the same epoch --
+    /// under a DIFFERENT turn -- is not novel, even if an intervening token
+    /// closed and reopened the turn. The window claim must proceed exactly
+    /// as it did before this rule existed.
+    #[test]
+    fn local_first_window_claim_is_unchanged_when_the_provider_token_is_not_novel() {
+        let buffer = LiveTranscriptBuffer::new("m-window-claim-not-novel".into());
+        buffer.set_local_first(true);
+        let epoch = buffer.begin_vendor_epoch("speechmatics");
+
+        // Token "S1" is used once already, early in the epoch, on a turn that
+        // is then closed by an intervening different-token turn.
+        buffer.record_local_speaker_segment(0, 2_000, "cluster-a".into());
+        let first_use = commit_with_turn(
+            &buffer,
+            &epoch,
+            0,
+            2_000,
+            "first use of S1",
+            Some("S1"),
+            LocalRangeEvidence::Unique("cluster-a".into()),
+        );
+        assert_eq!(first_use.speaker_id.as_deref(), Some("cluster-a"));
+
+        buffer.record_local_speaker_segment(3_000, 5_000, "cluster-a".into());
+        let closes_it = commit_with_turn(
+            &buffer,
+            &epoch,
+            3_000,
+            5_000,
+            "an intervening different token",
+            Some("S9"),
+            LocalRangeEvidence::Unique("cluster-a".into()),
+        );
+        assert_eq!(closes_it.speaker_id.as_deref(), Some("cluster-a"));
+
+        // `cluster-b` has its own established history under a different token.
+        buffer.record_local_speaker_segment(10_000, 12_000, "cluster-b".into());
+        let established = commit_with_turn(
+            &buffer,
+            &epoch,
+            10_000,
+            12_000,
+            "cluster-b's own speech",
+            Some("S2"),
+            LocalRangeEvidence::Unique("cluster-b".into()),
+        );
+        assert_eq!(established.speaker_id.as_deref(), Some("cluster-b"));
+
+        // The lagging window overlaps `cluster-b`'s just-ended speech again.
+        buffer.record_local_speaker_segment(34_000, 35_600, "cluster-b".into());
+
+        // Token "S1" reappears -- a provider boundary (a different token was
+        // active), but NOT novel: it was already committed under `first_use`'s
+        // turn earlier in this same epoch.
+        let recurrence = commit_with_turn(
+            &buffer,
+            &epoch,
+            35_400,
+            36_200,
+            "S1 recurs",
+            Some("S1"),
+            LocalRangeEvidence::None,
+        );
+
+        assert_eq!(
+            recurrence.speaker_id.as_deref(),
+            Some("cluster-b"),
+            "a provider token that already appeared earlier in this epoch is \
+             not novel, so the window claim proceeds unchanged even against a \
+             different-token candidate"
+        );
+        assert_eq!(
+            recurrence.speaker_update_reason.as_deref(),
+            Some(LOCAL_FIRST_WINDOW)
+        );
+    }
+
+    /// A vendor that sends no realtime diarization token at all (ElevenLabs)
+    /// can never open a turn with `TurnAssignmentReason::ProviderBoundary`,
+    /// since that reason requires a provider token. The new guard must be a
+    /// no-op for it -- the window claim proceeds exactly as before.
+    #[test]
+    fn local_first_window_claim_is_unchanged_for_a_vendor_with_no_provider_token() {
+        let buffer = LiveTranscriptBuffer::new("m-window-claim-no-token-vendor".into());
+        buffer.set_local_first(true);
+        let epoch = buffer.begin_vendor_epoch("elevenlabs");
+
+        buffer.record_local_speaker_segment(0, 2_000, "cluster-d".into());
+        let established = commit_with_turn(
+            &buffer,
+            &epoch,
+            0,
+            2_000,
+            "cluster-d's own speech",
+            None,
+            LocalRangeEvidence::Unique("cluster-d".into()),
+        );
+        assert_eq!(established.speaker_id.as_deref(), Some("cluster-d"));
+
+        // The lagging window overlaps `cluster-d`'s just-ended speech,
+        // exactly as in the withheld case above -- but ElevenLabs realtime
+        // sends no provider token at all.
+        buffer.record_local_speaker_segment(34_000, 35_600, "cluster-d".into());
+
+        let interjection = commit_with_turn(
+            &buffer,
+            &epoch,
+            35_400,
+            36_200,
+            "a new voice, no vendor label",
+            None,
+            LocalRangeEvidence::None,
+        );
+
+        assert_eq!(
+            interjection.speaker_id.as_deref(),
+            Some("cluster-d"),
+            "a no-token vendor can never open a ProviderBoundary turn, so the \
+             window claim must proceed exactly as before"
+        );
+        assert_eq!(
+            interjection.speaker_update_reason.as_deref(),
+            Some(LOCAL_FIRST_WINDOW)
+        );
+    }
+
+    /// The same withholding, exercised through the OTHER call site that
+    /// stamps `local_first_window` -- the rolling-window sweep
+    /// (`attribute_segments_to_local_speakers_in_range`), which is where four
+    /// of the five finals in the traced capture actually flowed (LUM-0232,
+    /// 2026-08-21 mislabel trace): committed with no owner at all, then given
+    /// one later once the rolling acoustic window caught up.
+    #[test]
+    fn local_first_window_sweep_withholds_the_same_provider_token_contradiction() {
+        let buffer = LiveTranscriptBuffer::new("m-window-claim-sweep-withhold".into());
+        buffer.set_local_first(true);
+        let epoch = buffer.begin_vendor_epoch("speechmatics");
+
+        buffer.record_local_speaker_segment(0, 2_000, "cluster-d".into());
+        let established = commit_with_turn(
+            &buffer,
+            &epoch,
+            0,
+            2_000,
+            "cluster-d's own speech",
+            Some("S1"),
+            LocalRangeEvidence::Unique("cluster-d".into()),
+        );
+        assert_eq!(established.speaker_id.as_deref(), Some("cluster-d"));
+
+        // Commits with no acoustic timeline coverage at all yet, so it stays
+        // unattributed right after commit -- exactly the "of" / "symbols.
+        // You" / "could think" / "of." shape in the traced capture, which
+        // committed with `owner null` and were only given a speaker later,
+        // by the sweep.
+        let fragment = commit_with_turn(
+            &buffer,
+            &epoch,
+            35_400,
+            36_200,
+            "a fragment with no owner yet",
+            Some("S2"),
+            LocalRangeEvidence::None,
+        );
+        assert!(
+            fragment.speaker_id.is_none(),
+            "precondition: commits with no owner"
+        );
+
+        // The rolling acoustic window now catches up -- partially overlapping
+        // `cluster-d`'s just-ended speech, below `cluster-d`'s own
+        // established token history.
+        buffer.record_local_speaker_segment(34_000, 35_600, "cluster-d".into());
+
+        let (_owners, reassigned) =
+            buffer.attribute_segments_to_local_speakers_in_range(30_000, 40_000);
+
+        assert_eq!(
+            reassigned, 0,
+            "the sweep must not fold a provider-boundary turn's novel, \
+             contradicted token into cluster-d's row"
+        );
+        let settled = buffer
+            .snapshot_segments()
+            .into_iter()
+            .find(|row| row.id == fragment.id)
+            .expect("fragment row still present");
+        assert!(
+            settled.speaker_id.is_none(),
+            "must stay unattributed, not silently claimed by the sweep: got {:?}",
+            settled.speaker_id
         );
     }
 
