@@ -2484,3 +2484,26 @@ of the bound, and it is the right trade.
 Remaining review notes recorded, not blocking: the `is_padded()` teach-path comment in
 `embedding_worker.rs` now states the bounded contamination honestly; if AMI confusion ever
 moves, the lever is carrying the overlapped share on the turn and gating `teach`, not padding.
+
+## 2026-08-21 — the sole voice of a meeting is numbered, not "Unknown speaker" (`0e84ea32`)
+
+Found by the new background native lane (LUM-0237), on the first live session it ever drove:
+an 8 s single-reader fixture produced two finals — 2.9 s and 4.1 s with a 180 ms gap — which
+sits under **every** promotion bar (2 finals < 3; neither final ≥ 5 s alone; 4.1 s max
+contiguous < 8 s sustained), so the meeting's only speaker read **"Unknown speaker" on every
+transcript line, live and saved, forever**. The gate's phantom-participant rationale cannot
+apply: inventing an extra participant or migrating rows onto the wrong person both require a
+second identity, and there is none.
+
+Fix: a provisional cluster is confirmed when it is the sole voice owning attributed rows,
+clears the existing 5 s floor, and has real acoustic evidence. Scoped to bare placeholders
+(`unattributed`) so a below-authority library name keeps earning its full LUM-0231 budget —
+pinned by `a_sole_thin_library_name_still_earns_its_budget`. Main test proven red before the
+fix; the two evidence-quality tests that used a lone cluster by convenience now pin a second
+voice so they assert the roster case they were written for. Suite 1367/0.
+
+**Live verification, background lane, zero focus stolen end to end:** a fresh session through
+the fixed binary shows **Speaker 1** (chip, roster count 1, transcript header) where the
+identical session through the previous binary showed Unknown speaker. The prior meeting's
+persisted `provisional` is untouched — "Work out the speakers again" rewrites attribution only,
+and honestly reported "Nothing changed".
