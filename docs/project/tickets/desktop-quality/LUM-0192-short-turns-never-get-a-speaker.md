@@ -2507,3 +2507,27 @@ the fixed binary shows **Speaker 1** (chip, roster count 1, transcript header) w
 identical session through the previous binary showed Unknown speaker. The prior meeting's
 persisted `provisional` is untouched — "Work out the speakers again" rewrites attribution only,
 and honestly reported "Nothing changed".
+
+## 2026-08-21 — fresh captures at HEAD: the interjection is separated; one row per vendor stays unowned
+
+Captures regenerated at HEAD (four paid legs, all green, **all three vendors 4/4 durable
+speakers** — ElevenLabs included, previously 3/4 on the shorter fixture). The D4 scorer now
+measures for real, and it reports exactly **one** ASR-recalled 1–3 s interjection row without an
+owner per vendor — and it is the same labelled moment on all three: **speaker A at
+96.27–98.96 s**, spoken over another person's continuous turn.
+
+Why it is unowned, precisely: the same neighbour speaks on both sides, so inheritance would
+print the wrong name and the `acoustically_contradicted` guard correctly refuses (the owner's
+recorded preference, LUM-0230). A's own voice evidence for that span lives inside overlap
+frames, which the one-speaker-per-instant design cannot credit; the vendor-epoch bridge
+declined the span (it is one of the 36 declined at 95.2%-precision standards). So the row is
+now **separated** — the absorption the reader reported is gone — and naming it requires one of
+the two owner-gated paths already on the table: crediting overlap (path A of
+`STATE-diarization-accuracy.md`) or the 0.4 s bound's gate decision (ATTENTION.md A1). No rule
+change below those paths can name this row truthfully.
+
+Also measured on the fresh captures: mislabelled rows are down to **1 Speechmatics / 1
+ElevenLabs / 0 Soniox**, and the poisoned Soniox capture's false greens (bought by the reverted
+overlap-crediting commit that was in the tree when it was recorded) are drained — the suite
+went 22 red on poisoned captures to 26 red on honest ones, and the composition is now the real
+work list.
