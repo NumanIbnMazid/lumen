@@ -3027,3 +3027,172 @@ cargo clippy --bin lumen --tests                                               �
 comment, A-4 trim), `apps/desktop/src-tauri/src/speaker_rederivation/engine_replay.rs` (A-1 fix,
 new test), `apps/desktop/src-tauri/src/speaker_engine/der_eval.rs` (A-1 fix to the one function the
 review named). `live_transcript_buffer.rs` untouched, per the coordinator's explicit instruction.
+
+## 2026-08-21 — the early first context's grid-phase regression, measured live and fixed
+
+**A paid, native live-vendor verification of `563cfc5d` found a real regression this ticket's own
+free-lane proof could not see.** Two fresh Speechmatics captures plus one ElevenLabs capture at
+`HEAD` (after every fix recorded above) all showed the intended gain — first local acoustic
+evidence at 2.64 s instead of 4.08 s — but on both Speechmatics and ElevenLabs a real speaker who
+spoke only inside 110.4–113.8 s (3.44 s, 8 rows) never got promoted out of "Unknown speaker",
+where the equivalent speaker in a `main` capture from the same fixture was promoted at 115.9 s.
+`durable_speakers` went 4/4 → 3/4 on both affected vendors. Soniox stayed 4/4 (its speaker layout on
+this fixture differs enough that the affected window never mattered for it).
+
+**The mechanism, traced rather than guessed.** `563cfc5d` re-seeded `LocalContextClock`'s whole
+recurrence: `next_end_ms` started at `EARLY_FIRST_CONTEXT_MS` (2 s) and every later tick was
+`+= advance_ms` **from there** — 2, 6, 10, 14 s at the shipping 4 s default, not 2, 4, 8, 12, 16 s.
+That kept every gap uniform (so `claim_local_context_end` never had a reason to refuse a tick,
+which is exactly why the type's own tests all passed) but shifted every on-grid tick's absolute
+time earlier by 2 s for the rest of the session — a permanent phase shift, not a one-time effect.
+The affected speaker talks only inside 110.4–113.8 s. Against the un-shifted grid that span is
+sampled by two independent contexts, 108–112 s and 112–116 s: two acoustic embeddings, so the
+segmenter's cannot-link verdict against the dominant local cluster is corroborated twice, which is
+what `cluster_is_acoustically_distinct` requires to promote a new durable speaker (LUM-0128/0129's
+"a new person needs the acoustic isolation confirmed more than once" rule). Against the shifted
+grid the same span is sampled by exactly one context, 110–114 s (the neighbouring shifted context,
+114–118 s, never touches it) — one verdict, and "distinct once" is a curiosity, not a promotion.
+The speaker's 8 rows read "Unknown speaker" for the rest of the meeting, and stay that way forever:
+they never speak again, so no later context gets a second chance to corroborate them.
+
+**The fix: keep the 2 s seed, drop the re-seeding.** `LocalContextClock` (embedding_worker.rs) now
+tracks the seed and the ordinary grid as two independent pieces of state — `pending_seed_ms`
+(the one off-grid tick, consumed once) and `next_grid_end_ms` (starting at `advance_ms`, stepping by
+`advance_ms`, never touched by the seed at all). The schedule is now 2, 4, 8, 12, 16 s at the
+default (2, 8, 16 s at the 8 s operator maximum; 2, 4, 6 s at the 2 s operator minimum, where the
+seed collapses into the grid's own first tick — unchanged from before this whole feature existed).
+Every on-grid tick is now byte-identical to what `main` schedules with no seed at all, so every
+voice sees exactly the on-grid contexts it always did, plus the one early one. The 110.4–113.8 s
+speaker is sampled by 108–112 s and 112–116 s again, corroborated twice, promoted — the regression
+this section opened with is gone by the same construction that fixes every other voice too.
+
+**The gate this required, and why it is narrower than "observed is off-grid."**
+`claim_local_context_end` (`live_transcript_buffer.rs`) refuses any claim whose gap from the last
+claimed end is less than the cadence. The seed (2 s) and the schedule's own next tick (4 s at the
+default) are only 2 s apart — less than the 4 s cadence — so the un-modified gate refuses that
+catch-up claim. That is not a one-tick skip: `LocalContextClock`'s own cursor has already moved
+past 4 s by the time the gate is asked about it, so refusing it leaves
+`[EARLY_FIRST_CONTEXT_MS, advance_ms)` uncovered for the rest of the session — confirmed by
+reverting only the gate and watching `claim_local_context_end_accepts_the_seed_to_first_on_grid_catch_up`
+and `one_minute_of_audio_schedules_exactly_the_cadence_grid_of_contexts` fail for exactly that
+reason (see Tests below). The gate now accepts exactly one exception:
+
+```rust
+let is_seed_catch_up =
+    observed == seed_ms && observed < advance_ms && end_ms == advance_ms;
+let too_soon = end_ms.saturating_sub(observed) < advance_ms;
+if end_ms <= observed || (too_soon && !is_seed_catch_up) {
+    return false;
+}
+```
+
+This is an **exact-value match** on `observed` (`EARLY_FIRST_CONTEXT_MS.min(advance_ms)`), not the
+simpler "`observed % advance_ms != 0`" rule a first reading of the fix suggests. The two are
+equivalent for every claim `LocalContextClock` itself can ever produce, but not once
+`final_acoustic_wakeup`'s `LocalContextAtFinalEnd` branch is considered: that branch claims on this
+exact frontier from an arbitrary vendor-final `end_ms` whenever the audio-clock scheduler is not yet
+active, and such a value can land off-grid for reasons that have nothing to do with the seed. A
+general "off-grid" rule would waive the full-cadence spacing rule for that claim too, and for
+whatever followed it (since its own end would then also sit off whatever grid the cadence defines),
+reopening an unbounded chain of the exact off-grid-duplication hole LUM-0163 exists to close. The
+exact match cannot do that: it fires only for the one `(seed, first-on-grid-end)` pair this clock
+produces, so every other refusal — monotonic frontier, stale timestamps never rewind, concurrent
+callbacks safe, full-cadence spacing everywhere else — is provably unchanged.
+
+**The guarantee, restated honestly rather than glossed over.** `local_context_start_ms(end, cadence)
+= max(end − cadence, 0)` is a pure function of an end and the cadence, never of the previous
+context's end. That means the seed's window (`[0, 2_000)`) and the first on-grid context's window
+(`[0, 4_000)`) both start at session start — the first on-grid context's window is a strict superset
+of the seed's, not a tiled continuation of it. This is a one-time, fully-nested re-embed of the
+session's opening span (the same "at most one extra context" the risk register already budgets),
+not the unrelated-interval duplication LUM-0163 exists to prevent, and every context from the first
+on-grid tick onward tiles exactly as it always did — no gap, no overlap, forever. Said this way
+because an earlier illustrative framing ("the contexts tile `[0,2)`, `[2,4)`, `[4,8)`…") does not
+match what `local_context_start_ms` actually computes for the second context (`[0,4)`, not `[2,4)`),
+traced rather than assumed, and the tests below assert the true shape rather than the tidier one.
+
+**Time-to-first-evidence is unchanged by this fix** (still 4.0 s → 2.0 s at the shipping default,
+50%; 8.0 s → 2.0 s at the operator maximum, 75%; no change at the 2.0 s operator minimum) — only the
+steady-state grid's absolute phase moved back to where it always was.
+
+**Tests.**
+
+- `embedding_worker.rs`: `local_context_clock_resumes_the_grid_phase_after_the_seed_at_the_default_cadence`
+  (2, 4, 8, 12 s) and `..._at_the_maximum_cadence` (2, 8, 16 s at 8 s) are the direct red-proofs.
+  `local_context_clock_keeps_every_later_gap_at_exactly_the_cadence`,
+  `local_context_clock_contexts_tile_the_timeline_without_gap_or_overlap`,
+  `audio_clock_schedules_contexts_before_a_late_cross_speaker_final`,
+  `early_first_context_is_accepted_by_the_live_claim_and_does_not_disturb_the_next_tick`, and
+  `boundary_clock_only_advance_schedules_once_after_all_cadence_due` (in `live_transcript_buffer.rs`)
+  are updated to the corrected numbers and, for the tiling test, to the honest nested-window
+  exception described above.
+- `live_transcript_buffer.rs`: four new tests directly on the gate —
+  `claim_local_context_end_accepts_the_seed_to_first_on_grid_catch_up`,
+  `claim_local_context_end_still_refuses_a_sub_cadence_gap_from_an_on_grid_end` (4 s → 6 s stays
+  refused), `claim_local_context_end_never_rewinds_for_a_stale_or_duplicate_claim` (duplicate and
+  stale claims of both the seed and an on-grid end stay refused), and
+  `claim_local_context_end_exception_is_inert_for_an_arbitrary_off_grid_frontier` (an off-grid
+  frontier that is NOT the recognised seed value gets no exception). `one_minute_of_audio_schedules_exactly_the_cadence_grid_of_contexts`
+  now asserts 16 contexts (the seed plus the un-shifted 15-context grid) and that every on-grid pair
+  stays exactly one cadence apart, naming the seed pair as the one exception rather than silently
+  narrowing what "no overlap" asserts.
+- `speaker_rederivation/engine_replay.rs`: `engine_replay_schedule_matches_the_shipping_early_first_context_clock`
+  now pins `due_through(12_000) == [2_000, 4_000, 8_000, 12_000]` (was `[2_000, 6_000, 10_000]`).
+- `speaker_engine/der_eval.rs`: not modified — `captured_live_local_first_replay` already shares
+  `LocalContextClock` (previous entry's A-1 fix) and inherits the corrected schedule with no code
+  change; it carries no hard-coded schedule assertion to update. The third hand-rolled cadence loop,
+  `meeting_evidence_capture_replay` (`der_eval.rs:4124`), still does not consume `LocalContextClock`
+  at all (never did, before or after `563cfc5d`) and is unaffected either way — noted again, still
+  not this unit's to fix, still active ground for other in-flight work.
+
+**Red-proof, actually run.** Reverted only `claim_local_context_end` to its pre-fix form (kept every
+test and the corrected `LocalContextClock` as shipped) and re-ran `live_transcript_buffer::`:
+
+```
+test result: FAILED. 145 passed; 3 failed
+  claim_local_context_end_accepts_the_seed_to_first_on_grid_catch_up
+  claim_local_context_end_never_rewinds_for_a_stale_or_duplicate_claim   (its own setup needs the catch-up)
+  one_minute_of_audio_schedules_exactly_the_cadence_grid_of_contexts
+```
+
+All three failures are exactly "the seed-to-first-on-grid claim was refused" — confirmed from the
+panic messages, not merely expected. Restored the fix; same command: `148 passed, 0 failed`.
+
+**Gates, this working tree:**
+
+```
+cargo test --bin lumen speaker_engine::embedding_worker:: -- --test-threads=1   → 56 passed, 0 failed
+cargo test --bin lumen live_transcript_buffer:: -- --test-threads=1            → 148 passed, 0 failed
+cargo test --bin lumen speaker_rederivation:: -- --test-threads=1              → 24 passed, 1 ignored, 0 failed
+cargo test --bin lumen -- --test-threads=1                                     → 1395 passed, 0 failed, 41 ignored
+cargo fmt -- --check                                                           → clean
+cargo clippy --bin lumen --tests                                               → 15 warning lines (14 distinct + 1
+  summary), unchanged from before this entry; the only two lines inside a touched file are pre-existing
+  and unrelated (a dead pre-existing test function whose line number shifted, and an unrelated
+  Default::default() field-reassignment lint on a different, untouched test) — confirmed by reading
+  both, zero attributable to this change
+bash scripts/speaker-harness.sh   → PASS both legs, byte-identical to the recorded baseline:
+  LibriSpeech 20-speaker SHIPPED thresh 0.40: DER 17.94%, B3-F1 0.944 (time-weighted 0.957)
+  AMI ES2004a 720–840s  SHIPPED thresh 0.40: DER 26.02%, B3-F1 0.902 (time-weighted 0.969)
+```
+
+`speaker-harness.sh` runs only `speaker_engine::der_eval::threshold_eval` — confirmed by reading the
+script, not assumed — and that function (and everything defined after it in the file) contains zero
+references to `LocalContextClock`, `spawn_local_context_scheduler`, `claim_local_context_end`, or
+`enqueue_local_context_at`; the two functions in `der_eval.rs` that do consume the clock
+(`captured_live_local_first_replay`, `meeting_evidence_capture_replay`) are each only ever invoked as
+their own `#[test]` entry point, never called from `threshold_eval` or from each other. The harness
+genuinely cannot see this change, by construction, not by coincidence.
+
+Per this brief, no paid or live-vendor leg was run here — that verification is the orchestrator's,
+after this commit lands.
+
+**Files.** `apps/desktop/src-tauri/src/speaker_engine/embedding_worker.rs` (`LocalContextClock`
+restructured into an independent seed plus the untouched grid recurrence; doc rewrite; two new
+tests; three existing tests corrected). `apps/desktop/src-tauri/src/live_transcript_buffer.rs`
+(`claim_local_context_end`'s one named exception, with its reasoning in the doc comment; four new
+tests; two existing tests corrected — `one_minute_of_audio_schedules_exactly_the_cadence_grid_of_contexts`,
+`boundary_clock_only_advance_schedules_once_after_all_cadence_due`).
+`apps/desktop/src-tauri/src/speaker_rederivation/engine_replay.rs` (one pinned test's expected
+schedule corrected). `apps/desktop/src-tauri/src/speaker_engine/der_eval.rs` — read only, not
+modified; confirmed it needs no change (see Tests above).
