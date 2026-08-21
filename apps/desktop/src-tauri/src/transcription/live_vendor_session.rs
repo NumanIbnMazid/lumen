@@ -1376,6 +1376,83 @@ fn meeting_evidence_uses_only_bounded_session_local_tokens() {
 }
 
 #[test]
+fn final_labels_sidecar_carries_the_providers_token_for_a_labelled_final() {
+    let mut state = MeetingEvidenceState::default();
+    state.record_wire_event(
+        "final",
+        &serde_json::json!({
+            "meeting_id": "synthetic-meeting",
+            "id": "row-1",
+            "text": "hello there",
+            "start_ms": 1_000,
+            "end_ms": 2_000,
+            "provider_turn_token": "vendor-label-a",
+        }),
+        10,
+    );
+    let ledger = test_ledger(&state, &[], &[]);
+
+    let labels =
+        final_labels_from_ledger_events(&ledger.events).expect("well-formed ledger events");
+
+    assert_eq!(labels.len(), 1, "one final produced one label entry");
+    assert_eq!(labels[0].start_ms, 1_000);
+    assert_eq!(labels[0].end_ms, 2_000);
+    assert_eq!(
+        labels[0].provider_token.as_deref(),
+        Some("p0001"),
+        "the labelled final's own scoped provider token lands on its entry"
+    );
+}
+
+#[test]
+fn final_labels_sidecar_records_an_unlabelled_final_as_absent_not_empty() {
+    let mut state = MeetingEvidenceState::default();
+    state.record_wire_event(
+        "final",
+        &serde_json::json!({
+            "meeting_id": "synthetic-meeting",
+            "id": "row-2",
+            "text": "no diarization on this one",
+            "start_ms": 3_000,
+            "end_ms": 4_000,
+        }),
+        10,
+    );
+    let ledger = test_ledger(&state, &[], &[]);
+
+    let labels =
+        final_labels_from_ledger_events(&ledger.events).expect("well-formed ledger events");
+
+    assert_eq!(labels.len(), 1, "the unlabelled final still gets an entry");
+    assert_eq!(
+        labels[0].provider_token, None,
+        "no vendor token means the entry records None, not a fabricated one"
+    );
+    let json = serde_json::to_value(&labels[0]).expect("serialize final-label entry");
+    assert_eq!(
+        json["provider_token"],
+        serde_json::Value::Null,
+        "absence must serialize as null, never as an empty string"
+    );
+}
+
+#[test]
+fn final_labels_sidecar_refuses_rather_than_drops_a_final_missing_its_span() {
+    // `record_wire_event` never produces a "final" with no start_ms/end_ms; this
+    // is the invariant-broke case the doc comment describes, built directly
+    // rather than through the recorder because the recorder cannot produce it.
+    let events = vec![MeetingEvidenceEvent::empty("final", 0)];
+
+    let result = final_labels_from_ledger_events(&events);
+
+    assert!(
+        result.is_err(),
+        "a final with no span must refuse the whole sidecar, not silently drop just that entry"
+    );
+}
+
+#[test]
 fn meeting_evidence_capabilities_require_the_lane_they_claim() {
     let mut state = MeetingEvidenceState::default();
     state.record_wire_event(
@@ -3569,6 +3646,131 @@ fn speechmatics_meeting_attribution_of_turn_openings() {
     );
 }
 
+/// One vendor final's diarization-label evidence: whatever the vendor told
+/// this final's `TurnEvidence.provider_token` was, scoped and opacified
+/// exactly the way the `transcript-segment` wire event's `provider_turn_token`
+/// already is (`LiveTranscriptBuffer::provider_turn_evidence_token`) — equal
+/// tokens mean "the vendor asserts the same speaker" and nothing else
+/// (LUM-0055: never an identity, never a name, not even in a gitignored local
+/// fixture).
+///
+/// Additive and versioned by generation, the same way the row/speaker-frame
+/// artifacts are: written beside them as
+/// `<vendor>-meeting-<generation_id>-final-labels.json`. A capture generated
+/// before this file existed simply has none, and a reader must treat that as
+/// *absent*, never as every final having carried no label.
+///
+/// `(start_ms, end_ms)` is the only key a reader has. It inherits
+/// `json_i64`'s `[-60_000, 600_000]` clamp, so on a capture longer than ten
+/// minutes every final past that point shares the same clamped `end_ms` and
+/// the pair stops being unique. Every fixture this repository replays today
+/// is well inside that bound.
+#[derive(Debug, Serialize, PartialEq)]
+struct FinalLabelEntry {
+    start_ms: i64,
+    end_ms: i64,
+    /// `None` — serialized as JSON `null`, never `""` — when this final
+    /// carried no vendor label, when the raw label was rejected for
+    /// exceeding `MAX_RAW_IDENTIFIER_BYTES`, or when the session-local token
+    /// space (`MAX_SESSION_LOCAL_TOKENS`, shared with the `w` word
+    /// namespace) was exhausted: `SessionTokeniser::opaque` returns `None`
+    /// in all three cases, and only the first one is "the vendor said
+    /// nothing" — the three are not distinguishable from this file alone.
+    /// Still, "the vendor said nothing" and "the vendor said an empty
+    /// string" are different claims and must stay distinguishable from each
+    /// other on disk.
+    ///
+    /// Tokens are epoch-scoped: equal tokens mean the vendor asserted the
+    /// same speaker, but unequal tokens do **not** mean different speakers —
+    /// a reconnect opens a new epoch, and the same speaker can get a
+    /// different token in it. A consumer that counts distinct tokens as
+    /// distinct speakers will over-count.
+    provider_token: Option<String>,
+}
+
+/// Recover each final's label evidence from the ledger the recorder already
+/// built.
+///
+/// This is the narrowest tap available: every final that reached the
+/// `transcript-segment` wire event is already a `kind == "final"` entry in
+/// `ledger.events`, and `provider_turn_token` already carries exactly the
+/// evidence this sidecar exists to persist — no vendor adapter, no
+/// `TurnEvidence` call site, and no wire payload needs to change to get it.
+///
+/// Refuses (`Err`) rather than silently dropping a final whose ledger event
+/// is missing `start_ms`/`end_ms`: nothing in `record_wire_event` produces
+/// one today, so seeing one here means that invariant broke, and a sidecar
+/// quietly missing one final would misalign every position-keyed reader
+/// after it in the file — worse than this generation simply carrying no
+/// sidecar at all, which every reader already tolerates. See
+/// [`write_final_labels_sidecar`], which is best-effort for exactly this
+/// reason.
+fn final_labels_from_ledger_events(
+    events: &[MeetingEvidenceEvent],
+) -> Result<Vec<FinalLabelEntry>, String> {
+    events
+        .iter()
+        .filter(|event| event.kind == "final")
+        .map(|event| {
+            let start_ms = event
+                .start_ms
+                .ok_or("a final ledger event is missing start_ms")?;
+            let end_ms = event
+                .end_ms
+                .ok_or("a final ledger event is missing end_ms")?;
+            Ok(FinalLabelEntry {
+                start_ms,
+                end_ms,
+                provider_token: event.provider_turn_token.clone(),
+            })
+        })
+        .collect()
+}
+
+/// Stage the per-final label sidecar for one capture generation.
+///
+/// Written before [`publish_generation_manifest`], exactly like the row and
+/// speaker-frame artifacts: the ledger's publication is proof this file
+/// already exists too. Deliberately not listed in [`MeetingEvidenceArtifacts`]
+/// — extending that struct's exact key set would ripple into every existing
+/// manifest reader (schema-versioned, `hasExactlyKeys`-checked) for a file
+/// today's readers do not yet consume. The generation id in its own name is
+/// what keeps it scoped to this run: the immutable, create-new write below
+/// can never silently overwrite a sibling generation's labels.
+///
+/// Best-effort, unlike its neighbours: a paid vendor session — this module's
+/// own header notes it "spends the owner's money" — must never lose its
+/// manifest because this optional sidecar could not be written. Any failure
+/// here is logged and swallowed; `stage_generation_artifacts` and
+/// `publish_generation_manifest` stay fatal on purpose, because the rows,
+/// speakers, and manifest are not optional the way this file is.
+fn write_final_labels_sidecar(
+    dir: &Path,
+    vendor: &str,
+    generation_id: &str,
+    events: &[MeetingEvidenceEvent],
+) {
+    if let Err(error) = try_write_final_labels_sidecar(dir, vendor, generation_id, events) {
+        eprintln!(
+            "[live {vendor} meeting] final-labels sidecar not written for generation \
+             {generation_id}: {error} — non-fatal, the capture's manifest still publishes"
+        );
+    }
+}
+
+fn try_write_final_labels_sidecar(
+    dir: &Path,
+    vendor: &str,
+    generation_id: &str,
+    events: &[MeetingEvidenceEvent],
+) -> Result<(), String> {
+    let labels = final_labels_from_ledger_events(events)?;
+    let bytes = serde_json::to_vec(&labels).map_err(|error| error.to_string())?;
+    let file = generation_file(vendor, generation_id, "final-labels")
+        .map_err(|error| error.to_string())?;
+    write_private_new(&dir.join(&file), &bytes).map_err(|error| error.to_string())
+}
+
 /// Capture for the frontend replay: the rows a reader saw, and the speaker list
 /// that decides what each row is *called*.
 ///
@@ -3624,6 +3826,7 @@ fn write_meeting_capture(
         boundary_pipeline,
         acoustic_settled,
     );
+    write_final_labels_sidecar(&dir, vendor, &generation_id, &ledger.events);
     let ledger_bytes = serde_json::to_vec(&ledger).expect("serialize meeting evidence ledger");
     publish_generation_manifest(&dir, vendor, &generation_id, &ledger_bytes)
         .expect("atomically publish meeting evidence manifest");
