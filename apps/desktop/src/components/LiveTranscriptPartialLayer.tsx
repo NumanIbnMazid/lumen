@@ -9,7 +9,11 @@ import {
 } from 'react';
 import { useTranscriptPartial } from '../hooks/useTranscript.js';
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
-import { continuesCanonicalSpeaker, markSpeakerContinuations } from '../lib/transcript.js';
+import {
+  markSpeakerContinuations,
+  speakerContinuationStateAfter,
+  stepSpeakerContinuation,
+} from '../lib/transcript.js';
 import type { Sentence } from '../lib/transcript.js';
 import {
   type TranscriptParagraphViewModel,
@@ -154,7 +158,13 @@ export const LiveTranscriptPartialLayer = memo(function LiveTranscriptPartialLay
     if (unresolvedTail.kind === 'none') return unresolvedTail;
     const count = tailPrefixCount(displayFinalSentences, unresolvedTail);
     const previous = count > 0 ? (displayFinalSentences[count - 1] ?? null) : null;
-    const continues = continuesCanonicalSpeaker(
+    // Same rule the committed finals use (`markSpeakerContinuations`), not a
+    // narrower adjacent-only approximation of it — otherwise a line arriving
+    // after a bridged unattributed row would show its header while still
+    // streaming and lose it the moment it commits.
+    const state = speakerContinuationStateAfter(displayFinalSentences.slice(0, count));
+    const { continues } = stepSpeakerContinuation(
+      state,
       previous,
       unresolvedTail.sentence,
       speakerContinuationMap

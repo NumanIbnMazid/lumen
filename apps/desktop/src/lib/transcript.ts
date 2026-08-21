@@ -893,7 +893,12 @@ export function canonicalSpeakerOwnerKey(
   return identities?.get(speakerId) ?? `speaker:${speakerId}`;
 }
 
-/** True only when two adjacent rows have the same established display owner. */
+/**
+ * True only when two adjacent rows have the same established display owner.
+ *
+ * An unattributed row never continues anybody: saying it does would assert an
+ * identity nothing established.
+ */
 export function continuesCanonicalSpeaker(
   previous: Pick<Sentence, 'speakerId'> | null,
   current: Pick<Sentence, 'speakerId'>,
@@ -903,6 +908,110 @@ export function continuesCanonicalSpeaker(
   const previousKey = canonicalSpeakerOwnerKey(previous.speakerId, identities);
   const currentKey = canonicalSpeakerOwnerKey(current.speakerId, identities);
   return previousKey !== null && currentKey !== null && previousKey === currentKey;
+}
+
+/**
+ * Mirrors `live_transcript_buffer.rs`'s `FINALIZE_ADJACENCY_GAP_MS` (750) and
+ * `FINALIZE_MAX_UNATTRIBUTED_RUN_MS` (1_200) — the backend's own bounds on this
+ * identical inference. A null run outside this envelope is one the backend
+ * already looked at and declined to heal (too long, too far from a named
+ * neighbour, or `acoustically_contradicted`), and the display layer must not
+ * be more permissive than the evidence-holding side.
+ */
+const BRIDGE_ADJACENCY_GAP_MS = 750;
+const BRIDGE_MAX_UNATTRIBUTED_RUN_MS = 1_200;
+
+/** What `stepSpeakerContinuation` carries from one row to the next. */
+export interface SpeakerContinuationState {
+  lastNamedSpeakerId: string | null;
+  lastNamedEndMs: number | null;
+  /** Start of the in-progress run of unattributed rows, or `null` if none. */
+  unattributedRunStartMs: number | null;
+}
+
+export const INITIAL_SPEAKER_CONTINUATION_STATE: SpeakerContinuationState = {
+  lastNamedSpeakerId: null,
+  lastNamedEndMs: null,
+  unattributedRunStartMs: null,
+};
+
+type TimedSentence = Pick<Sentence, 'speakerId' | 'startMs' | 'endMs'>;
+
+/**
+ * One row of `markSpeakerContinuations`'s walk, factored out so a caller that
+ * is not walking a full array — the live tail, which judges one in-progress
+ * row against the committed sentences behind it
+ * (`LiveTranscriptPartialLayer.tsx`) — computes the identical rule rather than
+ * a narrower approximation of it (LUM-0191's lesson: two implementations of
+ * one boundary question drift).
+ *
+ * `sentence` also continues the last **named** row across a short run of
+ * honestly unattributed rows in between (LUM-0230 finding 1, LUM-0192),
+ * bounded by `BRIDGE_ADJACENCY_GAP_MS` and `BRIDGE_MAX_UNATTRIBUTED_RUN_MS`:
+ * the raw cluster id on both sides is not proof of continuity by itself, only
+ * inside the same envelope the backend already sanctioned for the identical
+ * inference. Deliberately the raw cluster id, not the saved-profile-aware
+ * canonical key `continuesCanonicalSpeaker` otherwise uses; see LUM-0192.
+ */
+export function stepSpeakerContinuation(
+  state: SpeakerContinuationState,
+  previous: TimedSentence | null,
+  sentence: TimedSentence,
+  identities?: ReadonlyMap<string, string>
+): { continues: boolean; next: SpeakerContinuationState } {
+  const previousIsUnattributed = previous !== null && previous.speakerId === null;
+
+  const bridgesUnattributedGap =
+    previousIsUnattributed &&
+    previous !== null &&
+    sentence.speakerId !== null &&
+    sentence.speakerId === state.lastNamedSpeakerId &&
+    state.lastNamedEndMs !== null &&
+    state.unattributedRunStartMs !== null &&
+    state.unattributedRunStartMs - state.lastNamedEndMs <= BRIDGE_ADJACENCY_GAP_MS &&
+    previous.endMs - state.unattributedRunStartMs <= BRIDGE_MAX_UNATTRIBUTED_RUN_MS &&
+    sentence.startMs - previous.endMs <= BRIDGE_ADJACENCY_GAP_MS;
+
+  const continues =
+    bridgesUnattributedGap || continuesCanonicalSpeaker(previous, sentence, identities);
+
+  let next: SpeakerContinuationState;
+  if (sentence.speakerId === null) {
+    const extendsRun =
+      previousIsUnattributed &&
+      previous !== null &&
+      state.unattributedRunStartMs !== null &&
+      sentence.startMs - previous.endMs <= BRIDGE_ADJACENCY_GAP_MS;
+    next = {
+      ...state,
+      unattributedRunStartMs: extendsRun ? state.unattributedRunStartMs : sentence.startMs,
+    };
+  } else {
+    next = {
+      lastNamedSpeakerId: sentence.speakerId,
+      lastNamedEndMs: sentence.endMs,
+      unattributedRunStartMs: null,
+    };
+  }
+  return { continues, next };
+}
+
+/**
+ * The continuation state as of the end of `sentences`, for a caller that
+ * needs to judge one more row — not in `sentences` itself — against it (the
+ * live tail; see `stepSpeakerContinuation`).
+ */
+export function speakerContinuationStateAfter(
+  sentences: readonly TimedSentence[],
+  identities?: ReadonlyMap<string, string>
+): SpeakerContinuationState {
+  let state = INITIAL_SPEAKER_CONTINUATION_STATE;
+  let previous: TimedSentence | null = null;
+  for (const sentence of sentences) {
+    state = stepSpeakerContinuation(state, previous, sentence, identities).next;
+    previous = sentence;
+  }
+  return state;
 }
 
 /**
@@ -924,11 +1033,12 @@ export function markSpeakerContinuations(
   identities?: ReadonlyMap<string, string>
 ): Sentence[] {
   let changed = false;
+  let state = INITIAL_SPEAKER_CONTINUATION_STATE;
   const marked = sentences.map((sentence, index) => {
     const previous = index > 0 ? (sentences[index - 1] ?? null) : null;
-    // An unattributed row never continues anybody: saying it does would assert
-    // an identity nothing established.
-    const continues = continuesCanonicalSpeaker(previous, sentence, identities);
+    const step = stepSpeakerContinuation(state, previous, sentence, identities);
+    state = step.next;
+    const continues = step.continues;
     if (continues === !!sentence.continuesSpeaker) return sentence;
     changed = true;
     return continues
