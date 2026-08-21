@@ -1,6 +1,6 @@
 # LUM-0234 — Two vendors' row-sequence legs can never measure anything
 
-**Status:** Todo
+**Status:** In Progress
 **Track:** desktop-quality
 **Priority:** P2
 **Type:** bug
@@ -78,3 +78,22 @@ the assertion itself is fine; two vendors simply cannot reach it.
 - All three vendors' row-sequence legs either pass or fail for a product reason, never because the
   fixture cannot express the question.
 - A leg that measured nothing still says so loudly rather than passing quietly.
+
+## 2026-08-21 — the fixture exists; wiring the legs to it remains
+
+One correction to this ticket's framing, established from the captures themselves: the
+row-sequence legs do not stream the AMI window — they stream `fixture()`, the four LibriSpeech
+readers back to back, 32 s with zero silence (`SESSION_SECONDS = 32`). That is exactly why a
+VAD-commit vendor produces too few rows and a fast vendor resolves everything at draw.
+
+`paused-meeting-late-entry` (v1, registered, checksum-pinned, 105.1 s, 27 turns, four CC BY
+readers) makes both missing events certain by construction: every turn is followed by ≥800 ms of
+sub-floor silence, and two speakers enter with sub-embed-floor utterances placed 400 ms before a
+context boundary and then earn promotion tens of seconds later. The deterministic build
+(`scripts/transcription-qa/build-paused-meeting-fixture.mjs`, tested) refuses to write unless
+every guarantee measures true in the produced audio. Landed at `c9349de5`.
+
+Remaining scope: point the two vendors' row-sequence legs (and the TS reflow guard's captures)
+at this fixture and run one paid validation leg per vendor. If Soniox still attributes
+everything at draw time on genuinely paused audio, the fix moves to the assertion's semantics,
+not the fixture.
