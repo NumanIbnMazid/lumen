@@ -157,3 +157,16 @@ attribution occurred, and none was needed" is the candidate reading from this ti
 scope — turning `assert_capture_can_answer_the_question` into a per-vendor question (or adding a
 Soniox-specific companion assertion) is product-code work distinct from fixture wiring and is not
 done here.
+
+## 2026-08-21 — acceptance met on all three vendors
+
+The remaining scope item landed: `assert_capture_can_answer_the_question` and the TS reflow
+precondition now treat zero resolutions with zero ever-unattributed rows as a **loud pass**
+("no late attribution occurred, and none was needed"), exactly as this ticket's scope decided,
+while any ever-unattributed row keeps the failure. Proven live: the paid Soniox leg passes with
+the printed line on the paused fixture, and `realVendorReflow.test.ts` is **6/6 green for the
+first time** — every vendor's sequence leg and reflow guard now passes or fails for a product
+reason, never because the fixture cannot express the question. Unit test pins all three shapes.
+
+This ticket's acceptance criteria are met on the branch; it closes when the branch lands on
+`main`.
