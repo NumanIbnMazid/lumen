@@ -5,7 +5,7 @@
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-31
-**Updated:** 2026-08-20
+**Updated:** 2026-08-21
 **Issue:** #253
 **Landed:**
 **Related:** LUM-0091 (a new speaker's first seconds go to the previous speaker), LUM-0119
@@ -2787,3 +2787,148 @@ keyboard-access regression, though: the per-line correction control on every gro
 real, always-rendered `<button>` regardless of the header, so every line of a continuation block
 remains individually correctable — the loss is N clicks instead of one, not lost access. Recorded
 here as the next unit's shape, not attempted in this round.
+
+## 2026-08-21 — cause 3: an early first local context, so time-to-first-evidence is no longer bounded by the 4 s grid
+
+**What was implemented, and where.** `apps/desktop/src-tauri/src/speaker_engine/embedding_worker.rs`
+only. `LocalContextClock` — the audio-clock scheduler behind `spawn_local_context_scheduler` — now
+seeds its first tick at a new `EARLY_FIRST_CONTEXT_MS` (2 s, fixed) instead of a full cadence tick
+(4 s at the shipping default). Every context after the first is still exactly `advance_ms` beyond
+the one before it: the steady-state cadence is untouched, and so is the sequence's tiling, because
+`local_context_start_ms` (unchanged) derives each context's start from `end − advance_ms` (floored
+at zero) — the shortened first context still covers exactly `[0, first_end)` and the next covers
+exactly `[first_end, first_end + advance_ms)`, contiguous and never overlapping, by the same
+reasoning that already made the un-shifted grid safe.
+
+2 s is fixed rather than a fraction of the configured cadence, for two reasons. It mirrors
+`MIN_LOCAL_CONTEXT_ADVANCE_MS` in `live_transcript_buffer.rs` — the shortest context width the
+product already lets an operator run continuously — so this is not a new window-quality regime,
+only a reordering of a width the pipeline already accepts. And at the operator's minimum
+configured cadence (2 s) the feature is provably inert (`.min(advance_ms)`): there is nothing
+earlier left to give.
+
+**The guarantee, proved rather than argued.** LUM-0163's non-overlapping-grid guarantee is enforced
+in `LiveTranscriptBuffer::claim_local_context_end` — a monotonic CAS frontier in
+`live_transcript_buffer.rs` (not touched by this unit) that refuses any newly-claimed context end
+that is not at least a full cadence beyond the last claimed one. A design that keeps the un-shifted
+grid's absolute tick times (4, 8, 12 s) *and* adds an early tick at 2 s was traced through that
+primitive and rejected before being written: the first regular tick at 4 s would be refused
+(4000 − 2000 = 2000 ms, which is *less than* the 4000 ms cadence the claim requires), leaving a
+permanent 2–4 s coverage hole that no later context ever fills — worse than doing nothing. The
+shipped design instead re-seeds the whole recurrence once, so every later gap stays at exactly the
+cadence and the claim primitive never has a reason to reject a tick. This composition is proved by
+test, not merely reasoned about (see below).
+
+**Time-to-first-evidence, before → after** (derived directly from source and pinned by test):
+
+| configured cadence | before (first context ends at) | after | reduction |
+| --- | ---: | ---: | ---: |
+| 2 s (operator minimum) | 2.0 s | 2.0 s | none — nothing earlier to give |
+| 4 s (shipping default) | 4.0 s | **2.0 s** | **50%** |
+| 8 s (operator maximum) | 8.0 s | **2.0 s** | **75%** |
+
+**Added inference cost, measured not asserted:** at most one extra ~2 s-audio context
+(segmentation + embedding) per recording session, never a cadence change —
+`local_context_clock_adds_at_most_one_extra_context_per_session` checks the schedule's length
+against the un-shifted grid's length (`session_ms / advance_ms`) for every session length from 0 to
+10 minutes in 137 ms steps and asserts the difference is always 0 or 1, never more.
+
+**Tests, six new plus two pre-existing ones updated**, all in `embedding_worker.rs`:
+- `local_context_clock_schedules_an_early_first_context` — the red-proof: fails against the
+  un-reseeded clock (empty vec at 2 s, since the old first tick was 4 s), passes after.
+- `local_context_clock_keeps_every_later_gap_at_exactly_the_cadence` — steady-state cadence
+  unchanged, checked over 25 ticks.
+- `local_context_clock_contexts_tile_the_timeline_without_gap_or_overlap` — the LUM-0163 property,
+  walked across the whole due sequence via the unmodified `local_context_start_ms`.
+- `local_context_clock_first_context_never_exceeds_the_configured_cadence` — the 2 s-floor
+  degenerate case.
+- `local_context_clock_adds_at_most_one_extra_context_per_session` — the risk-register bound.
+- `early_first_context_is_accepted_by_the_live_claim_and_does_not_disturb_the_next_tick` — composes
+  the clock with the real `enqueue_local_context_at`/`claim_local_context_end` path (not a mirror),
+  proving the interaction with the file this unit does not touch.
+- `audio_clock_schedules_contexts_before_a_late_cross_speaker_final` and
+  `boundary_clock_only_advance_schedules_once_after_all_cadence_due` (pre-existing) had their
+  hard-coded grid numbers updated (2, 6, 10, 14 s in place of 4, 8, 12, 16 s) — their intent
+  (several independent contexts land before a late/broad vendor final; the boundary lane fires once
+  per pump regardless of how many cadence contexts were due) is unchanged and still holds.
+
+All six new tests were run against the un-reseeded clock first (temporarily reverting only the
+`new()` seed line, keeping every test as shipped) to confirm they fail for the right reason before
+being run green; see the working-tree gate output below for the actual command run.
+
+**What this does not cover.** The design addresses meeting-start only — the primary manifestation
+this ticket's Problem section names ("the first ~4 s of any meeting... is unattributed by
+construction"). It does not add a special early context when a genuinely new voice is first heard
+*mid*-meeting (the Problem section's parenthetical, "and of any newly heard voice") — that voice is
+already covered by the already-ticking steady grid, exactly as before this change. The brief's
+second candidate design (a voice-activity-triggered early context per newly detected voice) was
+considered and not implemented: telling "a voice not yet on the roster" apart from "a voice already
+heard" requires the live cluster registry, which lives in `live_transcript_buffer.rs` — this unit's
+explicit do-not-touch boundary. Doing that properly is a job for whoever next owns that file
+alongside this one, and it would need its own cost analysis (a meeting with many distinct arriving
+voices could otherwise exceed "one extra context" easily).
+
+**Harness measurements — `bash scripts/speaker-harness.sh`, both legs, before/after on the identical
+tree** (`git stash push -- .../embedding_worker.rs`, run, `git stash pop`, run again; the
+`live_transcript_buffer.rs` unit's own concurrent in-flight diff in this same working tree was left
+untouched throughout, per its own file ownership):
+
+```
+diff harness-before.log harness-after.log   # byte-identical
+LibriSpeech 20-speaker: SHIPPED thresh 0.40: DER 17.94%, B3-F1 0.944 (time-weighted 0.957) — PASS
+AMI ES2004a 720–840s:  SHIPPED thresh 0.40: DER 26.02%, B3-F1 0.902 (time-weighted 0.969) — PASS
+```
+
+Expected, and confirmed rather than assumed: `speaker-harness.sh` runs
+`cargo test ... speaker_engine::der_eval::threshold_eval -- --ignored`, an offline
+segment→embed→cluster batch sweep that never constructs a `LocalContextClock` or calls
+`spawn_local_context_scheduler`. It cannot see this change, and does not need to, since nothing in
+that path moved — the byte-identical diff is the proof, not an assumption.
+
+**The live replay harness — measured what the free lane can, and here is the limit, precisely.**
+The ticket's own tables cite `der_eval::captured_live_local_first_replay`
+(`LUMEN_LIVE_REPLAY_WAV`/`_FINALS`/`_DB`). It is `#[ignore]`d and requires a private encrypted
+recording plus captured vendor finals that exist only outside the repository — per this brief, not
+run. It would not show this change regardless of access: reading it (der_eval.rs, ~line 3414) shows
+it does not call `spawn_local_context_scheduler` at all. It re-implements the cadence loop inline —
+`let mut next_context_end_ms = cadence_ms;` — with its own comment calling this "mirrors
+`embedding_worker::pump_local_context_clock_once`". That mirror is a second, independent
+implementation of the grid, seeded exactly the old way, and this change does not touch it. So: no
+existing harness, free or paid, currently measures an end-to-end "seconds until the first row gets
+a name" number *for the real production scheduler this unit changed*. Fixing that gap — pointing
+the replay at the real `LocalContextClock`/`spawn_local_context_scheduler` instead of its mirror —
+is out of this unit's territory (`der_eval.rs` is not in scope) and is worth its own ticket line for
+whoever next touches that harness. What is available for free, and what was built here instead, is
+the scheduling-level proof above: exact, derived from source, and test-backed rather than sampled.
+
+**Gates, this working tree:**
+
+```
+$ cargo test --bin lumen -- --test-threads=1 2>&1 | tail -3
+test result: ok. 1383 passed; 0 failed; 41 ignored; 0 measured; 0 filtered out; finished in 134.85s
+```
+A first run of the same command reported one failure,
+`transcription::relay::tests::stalled_real_socket_is_bounded_and_records_drained_audio_loss` — a
+real-timing socket/timeout test (3 s write timeout, 15 s outer bound, real tokio sockets) in a
+module this change never touches. Re-ran it in isolation three times (13–14 s each): passed 3/3.
+Re-ran the full suite a second time end to end: 1383 passed, 0 failed — the failure did not
+reproduce. Pre-existing flake under single-threaded whole-suite load, not caused by this change;
+the same four vendor modules each carry their own copy of this exact test name
+(`elevenlabs.rs`/`relay.rs`/`soniox.rs`/`speechmatics.rs`), all real-socket timing tests.
+
+```
+$ cargo fmt -- --check
+(clean)
+$ cargo clippy --bin lumen --tests 2>&1 | grep -c '^warning'; ... | grep -c embedding_worker.rs
+15   (14 distinct warnings + 1 summary line)
+0
+```
+All 14 clippy warnings are in `transcription/live_vendor_session.rs`, pre-existing, none in
+`embedding_worker.rs`.
+
+**Files.** `apps/desktop/src-tauri/src/speaker_engine/embedding_worker.rs` only (constant, struct
+doc, `new()`, `spawn_local_context_scheduler`'s doc, six new tests, two updated tests).
+`live_transcript_buffer.rs` was read closely (`claim_local_context_end`, `enqueue_local_context_at`,
+`final_acoustic_wakeup`, `DEFAULT_LOCAL_CONTEXT_ADVANCE_MS`, `MIN_LOCAL_CONTEXT_ADVANCE_MS`) but
+never modified — it carries an unrelated, concurrent, in-flight LUM-0232 change from another unit
+in this same working tree throughout.
