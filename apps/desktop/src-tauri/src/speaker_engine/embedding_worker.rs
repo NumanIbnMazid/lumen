@@ -516,9 +516,40 @@ fn local_context_start_ms(context_end_ms: i64, cadence_ms: i64) -> i64 {
 /// still bounded by the worker's job queue and happens off the capture thread.
 const LOCAL_CONTEXT_SCHEDULER_POLL: Duration = Duration::from_millis(50);
 
+/// How much earlier than a full cadence tick the very FIRST local acoustic
+/// context is allowed to land (LUM-0192 cause 3: "time-to-first-name is
+/// bounded below by the context cadence"). Until the first context completes
+/// there is no acoustic evidence at all for whoever is speaking, so a
+/// newly started recording spent a full `advance_ms` — 4 s at the shipping
+/// default — with every word unattributed by construction, purely because
+/// the clock had not ticked yet.
+///
+/// Fixed at 2 s rather than a fraction of the configured cadence, for two
+/// reasons. First, it mirrors `MIN_LOCAL_CONTEXT_ADVANCE_MS` in
+/// `live_transcript_buffer.rs` — the shortest context width the product
+/// already lets an operator run continuously — so this introduces no new
+/// window-quality regime, it only reorders a width the pipeline already
+/// accepts. Second, an operator who has already turned the cadence dial down
+/// to that 2 s floor sees no earlier tick at all (`.min(advance_ms)` below):
+/// there is nothing earlier left to give them, so the feature is inert
+/// exactly where it would otherwise have to invent a context shorter than
+/// the product considers acceptable.
+const EARLY_FIRST_CONTEXT_MS: i64 = 2_000;
+
 /// Produces evenly spaced local acoustic context endpoints from the audio
 /// stream clock. Vendor finals are deliberately not part of this clock: they
 /// can arrive late and span a speaker handoff.
+///
+/// The FIRST endpoint lands at [`EARLY_FIRST_CONTEXT_MS`] rather than a full
+/// cadence tick (LUM-0192): every endpoint after it is still exactly
+/// `advance_ms` beyond the one before, so the steady-state cadence is
+/// unchanged and so is the LUM-0163 non-overlapping-grid guarantee — only the
+/// clock's phase moves earlier, once, at the start of its life. Because
+/// [`local_context_start_ms`] derives each context's start from its end minus
+/// `advance_ms` (clamped to zero), the shortened first context still covers
+/// exactly `[0, first_end)` and the next context covers exactly
+/// `[first_end, first_end + advance_ms)` — contiguous, not overlapping, by
+/// the same reasoning that already made the un-shifted grid safe.
 #[derive(Debug, Clone)]
 struct LocalContextClock {
     advance_ms: i64,
@@ -528,9 +559,13 @@ struct LocalContextClock {
 impl LocalContextClock {
     fn new(advance_ms: i64) -> Self {
         let advance_ms = advance_ms.max(1);
+        // Never later than a full cadence tick, and never earlier than
+        // session start; at the operator's minimum configured cadence the
+        // two bounds meet and this is exactly today's un-shifted behaviour.
+        let first_end_ms = EARLY_FIRST_CONTEXT_MS.min(advance_ms);
         Self {
             advance_ms,
-            next_end_ms: advance_ms,
+            next_end_ms: first_end_ms,
         }
     }
 
@@ -792,6 +827,10 @@ pub fn spawn_embedding_worker(
 /// STT stream. This closes the live gap where a vendor's first final arrives
 /// only after a rapid speaker change: prior code had no acoustic window for
 /// the outgoing speaker, so both turns were attributed to the incoming voice.
+///
+/// The clock's first tick lands early (LUM-0192 cause 3, see
+/// [`EARLY_FIRST_CONTEXT_MS`]), so the first speaker of a session no longer
+/// waits a full cadence for the first acoustic evidence to exist at all.
 ///
 /// The scheduler is started only by the live audio path, after the buffer has
 /// attached its worker sender. It holds no strong buffer reference, so it exits
@@ -3401,6 +3440,7 @@ mod worker_tests {
         AcousticEngineStatus, AcousticJob, BoundaryCommitCounterOutcome, BoundaryInputs,
         EmbeddingJobSender, EmbeddingWorkerMessage, LocalBoundaryEmbedding, LocalBoundaryJob,
         LocalContextClock, PriorityEmbeddingWorkerMessage, TurnJob, WorkerInput,
+        EARLY_FIRST_CONTEXT_MS,
     };
     use crate::live_transcript_buffer::{
         BoundaryStability, LiveTranscriptBuffer, SonioxBoundaryPipelineCounter,
@@ -4381,12 +4421,15 @@ mod worker_tests {
     fn audio_clock_schedules_contexts_before_a_late_cross_speaker_final() {
         let mut clock = LocalContextClock::new(4_000);
         // Speechmatics can first finalize a broad 13.2 s span after a rapid
-        // 8 s handoff. The outgoing speaker needs independent windows at 4,
-        // 8, and 12 s; scheduling only that final is the 16/20 regression.
-        assert_eq!(clock.due_through(3_999), Vec::<i64>::new());
-        assert_eq!(clock.due_through(13_200), vec![4_000, 8_000, 12_000]);
-        assert_eq!(clock.due_through(15_999), Vec::<i64>::new());
-        assert_eq!(clock.due_through(16_000), vec![16_000]);
+        // 8 s handoff. The outgoing speaker needs independent windows before
+        // that final lands; scheduling only that final is the 16/20
+        // regression. The grid now starts at the early first context
+        // (LUM-0192 cause 3) and holds the unchanged 4 s cadence from there:
+        // 2, 6, 10, 14, 18 s, not 4, 8, 12, 16 s.
+        assert_eq!(clock.due_through(3_999), vec![2_000]);
+        assert_eq!(clock.due_through(13_200), vec![6_000, 10_000]);
+        assert_eq!(clock.due_through(15_999), vec![14_000]);
+        assert_eq!(clock.due_through(16_000), Vec::<i64>::new());
     }
 
     #[test]
@@ -4398,6 +4441,138 @@ mod worker_tests {
         assert_eq!(local_context_start_ms(4_000, 4_000), 0);
         assert_eq!(local_context_start_ms(8_000, 4_000), 4_000);
         assert_eq!(local_context_start_ms(12_000, 4_000), 8_000);
+    }
+
+    // --- LUM-0192 cause 3: time-to-first-evidence is bounded below by the
+    // context cadence. These pin the earlier-first-context design: the very
+    // first local context lands well before a full cadence tick, every later
+    // context still lands exactly one cadence after the one before it (the
+    // steady-state cadence is unchanged), and the whole sequence still tiles
+    // the timeline with no gap and no overlap (the LUM-0163 guarantee).
+
+    #[test]
+    fn local_context_clock_schedules_an_early_first_context() {
+        let mut clock = LocalContextClock::new(4_000);
+        // Before this change the first context landed at a full cadence tick
+        // (4_000ms): nothing acoustic existed for the first four seconds of
+        // any recording. This is the red-proof — it fails against that
+        // behaviour and passes only once the clock's first tick moves early.
+        assert_eq!(
+            clock.due_through(EARLY_FIRST_CONTEXT_MS),
+            vec![EARLY_FIRST_CONTEXT_MS],
+            "the first local context must exist at {EARLY_FIRST_CONTEXT_MS}ms, \
+             not wait for a full cadence tick"
+        );
+    }
+
+    #[test]
+    fn local_context_clock_keeps_every_later_gap_at_exactly_the_cadence() {
+        let mut clock = LocalContextClock::new(4_000);
+        let due = clock.due_through(100_000);
+        assert_eq!(
+            due.first().copied(),
+            Some(EARLY_FIRST_CONTEXT_MS),
+            "the very first context must land early"
+        );
+        for pair in due.windows(2) {
+            assert_eq!(
+                pair[1] - pair[0],
+                4_000,
+                "every gap after the first context must stay at exactly the \
+                 configured cadence — the steady-state cadence must not change: {due:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_context_clock_contexts_tile_the_timeline_without_gap_or_overlap() {
+        // LUM-0163: no two scheduled contexts may cover overlapping audio,
+        // and none may leave a hole either. Each context's span is derived
+        // from `local_context_start_ms` (end minus the cadence, floored at
+        // zero); walking that derivation across the whole due sequence
+        // proves every context starts exactly where the one before it ended.
+        let mut clock = LocalContextClock::new(4_000);
+        let due = clock.due_through(30_000);
+        let mut previous_end_ms = 0i64;
+        for end_ms in due {
+            let start_ms = local_context_start_ms(end_ms, 4_000);
+            assert_eq!(
+                start_ms, previous_end_ms,
+                "context ending at {end_ms}ms must start exactly where the \
+                 previous context ended, with no gap and no overlap"
+            );
+            previous_end_ms = end_ms;
+        }
+    }
+
+    #[test]
+    fn local_context_clock_first_context_never_exceeds_the_configured_cadence() {
+        // At the operator's minimum configured cadence (2 s), there is
+        // nothing earlier to give: the early-first-context design must
+        // degenerate to exactly today's un-shifted behaviour rather than
+        // invent a context shorter than the product already accepts.
+        let mut clock = LocalContextClock::new(2_000);
+        assert_eq!(clock.due_through(2_000), vec![2_000]);
+        assert_eq!(clock.due_through(6_000), vec![4_000, 6_000]);
+    }
+
+    #[test]
+    fn local_context_clock_adds_at_most_one_extra_context_per_session() {
+        // Risk register: the early first context must cost at most one extra
+        // context total, never a change to the cadence itself. Compare the
+        // new schedule's length against the un-shifted grid's length
+        // (`session_ms / advance_ms`, integer floor) across a wide range of
+        // session lengths — the difference must always be 0 or 1, never more.
+        const ADVANCE_MS: i64 = 4_000;
+        let mut session_ms = 0i64;
+        while session_ms <= 10 * 60 * 1_000 {
+            let old_count = session_ms / ADVANCE_MS;
+            let new_count = LocalContextClock::new(ADVANCE_MS)
+                .due_through(session_ms)
+                .len() as i64;
+            let extra = new_count - old_count;
+            assert!(
+                (0..=1).contains(&extra),
+                "session_ms={session_ms}: old grid scheduled {old_count}, \
+                 early-first grid scheduled {new_count} — expected at most one extra context, \
+                 never fewer"
+            );
+            session_ms += 137;
+        }
+    }
+
+    #[test]
+    fn early_first_context_is_accepted_by_the_live_claim_and_does_not_disturb_the_next_tick() {
+        // Composes the clock with the real claim/dedup path this scheduler
+        // must not fight (`LiveTranscriptBuffer::enqueue_local_context_at` /
+        // `claim_local_context_end`, LUM-0163's anti-duplication guarantee,
+        // owned by another file and not modified here). If the early first
+        // context were rejected as "too soon", or if it phase-shifted the
+        // grid into a gap, this would fail.
+        let buffer = LiveTranscriptBuffer::new("m-early-first-context".into());
+        buffer.set_local_first(true);
+        let tap = Arc::new(TurnAudioTap::new(1_000, 30));
+        buffer.attach_turn_tap(Arc::clone(&tap));
+        let (sender, scheduled) = test_job_channel();
+        buffer.attach_embedding_pipeline(sender);
+        buffer.activate_audio_clock_contexts();
+
+        tap.push(&vec![0; 8_000]);
+        let mut clock = LocalContextClock::new(4_000);
+        pump_local_context_clock_once(&buffer, &mut clock, tap.stream_end_ms());
+
+        let ends: Vec<i64> = scheduled
+            .drain()
+            .into_iter()
+            .map(|job| job.end_ms)
+            .collect();
+        assert_eq!(
+            ends,
+            vec![2_000, 6_000],
+            "the early first context must be claimed, and the following cadence \
+             tick must land exactly one cadence later rather than being rejected \
+             as a duplicate or leaving a gap"
+        );
     }
 
     #[test]
@@ -4931,7 +5106,10 @@ mod worker_tests {
                 .into_iter()
                 .map(|job| job.end_ms)
                 .collect::<Vec<_>>(),
-            vec![4_000, 8_000]
+            // The clock's early first context (LUM-0192 cause 3) lands at
+            // 2 s rather than 4 s; the next tick is still exactly one 4 s
+            // cadence later, at 6 s rather than 8 s.
+            vec![2_000, 6_000]
         );
         assert_eq!(scheduled.drain_boundaries().len(), 1);
         pump_local_context_clock_once(&buffer, &mut clock, tap.stream_end_ms());
