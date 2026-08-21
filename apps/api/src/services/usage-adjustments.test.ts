@@ -36,11 +36,7 @@ describe('applyAdminUsageAdjustment', () => {
       aiCredits: 100,
       actorUserId: null,
     });
-    const totals = await store.getUsageAdjustmentTotals(
-      'user_1',
-      NOW - 1_000_000,
-      NOW + 3_600_000
-    );
+    const totals = await store.getUsageAdjustmentTotals('user_1', NOW - 1_000_000, NOW + 3_600_000);
     expect(totals.bonusMinutes).toBe(500);
     expect(totals.bonusAiCredits).toBe(100);
   });
@@ -56,11 +52,7 @@ describe('applyAdminUsageAdjustment', () => {
       aiCredits: 0,
       actorUserId: null,
     });
-    const totals = await store.getUsageAdjustmentTotals(
-      'user_1',
-      NOW - 1_000_000,
-      NOW + 3_600_000
-    );
+    const totals = await store.getUsageAdjustmentTotals('user_1', NOW - 1_000_000, NOW + 3_600_000);
     expect(totals.bonusMinutes).toBe(0);
   });
 
