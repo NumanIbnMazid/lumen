@@ -579,6 +579,8 @@ interface MonologueSpan {
   endMs: number;
   /** The rendered rows the span is made of, in reading order. */
   rows: ScoredRow[];
+  /** This span's first row's position in `scored.rows`, for the chain walk below. */
+  firstRowIndex: number;
   /**
    * How many of those rows print a *named* re-assertion of the span's own
    * speaker. DECISION 2 (owner, 2026-08-22) — see the comment inside
@@ -677,6 +679,7 @@ function monologueSpans(scored: Scored): MonologueSpan[] {
         startMs: row.startMs,
         endMs: row.endMs,
         rows: [],
+        firstRowIndex: index,
         headers: 0,
         namedRows: 0,
         unattributedInterruptions: 0,
@@ -694,6 +697,49 @@ function monologueSpans(scored: Scored): MonologueSpan[] {
     }
   }
   return spans;
+}
+
+/**
+ * Whether a genuine header for this row's own speaker exists anywhere in its
+ * unbroken continuation chain, walking backward from `index` through the full
+ * `marked` row sequence — not just this row's own `MonologueSpan`.
+ *
+ * DECISION 2, follow-up ruling (owner, 2026-08-22). The zero-headers check
+ * below first fired per-span, which caught more than the reviewer's own
+ * shape: a span whose first row bridges in from the *previous span* — a
+ * scorer-only boundary, drawn on truth continuity, that a reader never sees —
+ * is not "nobody's name is ever printed"; the reader saw it at the top of the
+ * paragraph this row is still, visibly, part of. Walking the chain instead of
+ * the span answers the question a reader actually experiences: is there a
+ * header anywhere in the unbroken run of rows this one continues from?
+ *
+ * An unattributed row is skipped (it carries no header information either
+ * way, same as `monologueSpans`'s own count); a row with `continuesSpeaker
+ * === false` is the chain's origin and ends the walk.
+ *
+ * ## Why this should read as an invariant, not a live defect-finder
+ *
+ * Walking back from *any* named row's continuation chain will always reach a
+ * row with `continuesSpeaker === false` eventually, given how
+ * `stepSpeakerContinuation` (`transcript.ts`) is built today: the first time
+ * a raw speaker id is ever named, nothing has been established yet for it to
+ * continue, so that occurrence cannot itself be a continuation. A named row
+ * whose chain has no header anywhere would mean `stepSpeakerContinuation`
+ * itself has a hole — `lastNamedSpeakerId` not tracked correctly, or a
+ * continuation flag set with no matching origin — which is exactly the class
+ * of regression worth a standing check, even though it is not expected to
+ * fire while that function stays correct. This is why the follow-up ruling
+ * that added this walk expected the zero-header failures on today's captures
+ * to drop to "only genuinely nameless chains (possibly zero)" rather than
+ * promising a specific nonzero count.
+ */
+function chainHasHeader(marked: Sentence[], index: number): boolean {
+  for (let i = index; i >= 0; i--) {
+    const row = marked[i];
+    if (!row?.speakerId) continue;
+    if (!row.continuesSpeaker) return true;
+  }
+  return false;
 }
 
 /** Speakers other than the row's own majority contributing at least two words. */
@@ -1353,27 +1399,41 @@ for (const vendor of VENDORS) {
       ).toEqual([]);
 
       // DECISION 2's second half: the zero-headers blind spot independent
-      // review found (LUM-0192 2026-08-21, "finding 6"). `namedRows > 0`
-      // means the span does have an identifiable speaker; `headers === 0`
-      // means that speaker's name was never actually printed anywhere in the
-      // span, because every named row in it happened to render as a
-      // continuation of something established before the span started. One
-      // person's continuous speech rendered with nobody's name is worse than
-      // a reprint, so this fails on its own, with its own message, rather
-      // than passing silently because `0 > 1` is false.
+      // review found (LUM-0192 2026-08-21, "finding 6"), read at chain level
+      // per the follow-up ruling (owner, 2026-08-22). `namedRows > 0` means
+      // the span does have an identifiable speaker; `headers === 0` means
+      // every named row in *this span* rendered as a continuation of
+      // something established before it started. That is not, by itself,
+      // "nobody's name is ever printed" — a span whose first row continues
+      // across a bounded, honest gap from the same speaker's earlier span is
+      // exactly the joined paragraph chain markSpeakerContinuations is
+      // supposed to produce, and the reader sees the name at its top. So this
+      // only fails once `chainHasHeader` confirms the name is missing not
+      // just from this span, but from the whole unbroken chain of rows this
+      // span's first row continues from — one person's continuous speech
+      // rendered with nobody's name anywhere in it is worse than a reprint,
+      // and that failure is real regardless of which scorer-side span
+      // boundary it happens to fall on.
+      const marked = markSpeakerContinuations(scoring.rows.map((row) => row.row));
       expect(
         inScope
-          .filter((span) => span.namedRows > 0 && span.headers === 0)
+          .filter(
+            (span) =>
+              span.namedRows > 0 &&
+              span.headers === 0 &&
+              !chainHasHeader(marked, span.firstRowIndex)
+          )
           .map((span) => {
             const read = span.rows
               .map((row) => `"${row.label}" ${JSON.stringify(row.row.text.slice(0, 30))}`)
               .join(' / ');
             return (
               `${sec(span.startMs)}-${sec(span.endMs)}s ${span.truth} talking without stopping, ` +
-              `${span.rows.length} rows, 0 headers: nobody's name is ever printed for this stretch: ${read}`
+              `${span.rows.length} rows, 0 headers, and no header anywhere in the chain it continues ` +
+              `from: ${read}`
             );
           }),
-        "one person's continuous speech rendered with nobody's name is worse than a reprint"
+        "one person's continuous speech rendered with nobody's name anywhere in its chain"
       ).toEqual([]);
     }, 180_000);
   });
@@ -1501,6 +1561,19 @@ describe('rows per continuous same-speaker turn', () => {
     scoredFinals: rows.length,
   });
 
+  /** A bare `Sentence`, for tests that exercise `chainHasHeader` directly. */
+  const syntheticSentence = (id: string, speakerId: string | null): Sentence => ({
+    id,
+    turnKey: `turn-${id}`,
+    speakerId,
+    startMs: 0,
+    endMs: 1_000,
+    text: id,
+    speakerUpdatedAt: null,
+    speakerUpdateReason: null,
+    isComplete: true,
+  });
+
   it('reads one sentence across several rows as one turn with one header', () => {
     const spans = monologueSpans(
       scoring([
@@ -1606,28 +1679,26 @@ describe('rows per continuous same-speaker turn', () => {
     ).toBe(2);
   });
 
-  it('fails a span that drops to zero headers because its own speaker bridges in from before it (DECISION 2, the zero-headers blind spot)', () => {
+  it('a span can still drop to zero headers because its own speaker bridges in from before it (DECISION 2, the zero-headers blind spot)', () => {
     // The independent-review shape (LUM-0192 2026-08-21, finding 6): a
     // truth-unscoreable row (no AMI word overlaps it) ends the first span;
     // the *next* span's only row is the identical raw cluster resuming
     // within the bridge envelope, so it renders as a continuation and never
     // gets its own header. `namedRows > 0` (there is a real, known speaker)
-    // and `headers === 0` (nobody ever sees their name for this stretch) —
-    // worse than a reprint, and this must fail loudly rather than pass
-    // silently because `0 > 1` is false.
-    const spans = monologueSpans(
-      scoring([
-        scoredRow(0, 2_000, 'Established once.', 'sp-a', 'Speaker 1'),
-        scoredRow(2_050, 2_400, 'gap', null, 'Unknown speaker', null),
-        scoredRow(
-          2_500,
-          6_000,
-          'Resumes, unlabelled because the display marks it a continuation.',
-          'sp-a',
-          'Speaker 1'
-        ),
-      ])
-    );
+    // and `headers === 0` (nobody ever sees a header on *this span's own
+    // rows*) — `monologueSpans` still measures that exactly as before.
+    const scored = scoring([
+      scoredRow(0, 2_000, 'Established once.', 'sp-a', 'Speaker 1'),
+      scoredRow(2_050, 2_400, 'gap', null, 'Unknown speaker', null),
+      scoredRow(
+        2_500,
+        6_000,
+        'Resumes, unlabelled because the display marks it a continuation.',
+        'sp-a',
+        'Speaker 1'
+      ),
+    ]);
+    const spans = monologueSpans(scored);
 
     expect(
       spans.map((span) => span.rows.length),
@@ -1636,8 +1707,45 @@ describe('rows per continuous same-speaker turn', () => {
     expect(spans[1]?.namedRows, 'the second span does have an identifiable speaker').toBe(1);
     expect(
       spans[1]?.headers,
-      "the span's own speaker never gets a header inside it: the resume is a bridged continuation, so nobody's name prints for this stretch at all"
+      "the span's own speaker never gets a header inside it: the resume is a bridged continuation"
     ).toBe(0);
+
+    // But per the follow-up ruling (owner, 2026-08-22), a span-level zero is
+    // not yet a failure: the reader saw "Speaker 1" at the top of span 0, and
+    // this row is still, visibly, part of that same joined paragraph — the
+    // header exists, just one span back. `chainHasHeader` must say so, which
+    // is what keeps this exact shape (and the real speechmatics/elevenlabs
+    // cases it was modelled on) from tripping the real assertion.
+    const marked = markSpeakerContinuations(scored.rows.map((row) => row.row));
+    expect(
+      chainHasHeader(marked, spans[1]?.firstRowIndex ?? -1),
+      "span 0's header covers this bridged row too — not a genuinely nameless chain"
+    ).toBe(true);
+  });
+
+  it('chainHasHeader finds a header several skips back across an honest bridge', () => {
+    const marked: Sentence[] = [
+      { ...syntheticSentence('a', 'sp-a'), continuesSpeaker: false },
+      { ...syntheticSentence('gap-1', null), continuesSpeaker: false },
+      { ...syntheticSentence('gap-2', null), continuesSpeaker: false },
+      { ...syntheticSentence('b', 'sp-a'), continuesSpeaker: true },
+    ];
+    expect(chainHasHeader(marked, 3)).toBe(true);
+  });
+
+  it('chainHasHeader is a genuine check, not a tautology: it returns false when no origin exists', () => {
+    // This shape cannot arise from `markSpeakerContinuations` itself (the
+    // rationale at `chainHasHeader`'s definition explains why), which is
+    // exactly why it has to be hand-built rather than produced through
+    // `monologueSpans` — it stands for the regression `chainHasHeader` exists
+    // to catch: every row in the chain marked as continuing, with no origin
+    // header anywhere, the way a hole in `stepSpeakerContinuation`'s own
+    // state tracking would look.
+    const marked: Sentence[] = [
+      { ...syntheticSentence('a', 'sp-a'), continuesSpeaker: true },
+      { ...syntheticSentence('b', 'sp-a'), continuesSpeaker: true },
+    ];
+    expect(chainHasHeader(marked, 1)).toBe(false);
   });
 
   it('lets a real pause start a new turn without counting it as a split', () => {

@@ -198,6 +198,54 @@ describe('marking rows that continue the same speaker', () => {
     });
   });
 
+  describe('a real pause between two rows of the same cluster reopens the header (MAX_DIRECT_CONTINUATION_GAP_MS)', () => {
+    it('a 10 s silent gap starts a fresh turn, even with no unattributed row between them', () => {
+      // The soniox shape independent review named (LUM-0192 "the zero-headers
+      // blind spot"): no unattributed row at all, the identical raw cluster on
+      // both sides, and a real silence long enough that a reader would
+      // perceive a new turn starting. Before this bound, the direct-adjacency
+      // path had no time check at all and bridged regardless.
+      const marked = markSpeakerContinuations([
+        row('a', 'cluster-a', { startMs: 0, endMs: 2_000 }),
+        row('b', 'cluster-a', { startMs: 12_000, endMs: 14_000 }),
+      ]);
+      expect(marked.map((r) => !!r.continuesSpeaker)).toEqual([false, false]);
+    });
+
+    it('a 2 s gap is an ordinary pause, not a new turn', () => {
+      const marked = markSpeakerContinuations([
+        row('a', 'cluster-a', { startMs: 0, endMs: 2_000 }),
+        row('b', 'cluster-a', { startMs: 4_000, endMs: 6_000 }),
+      ]);
+      expect(marked.map((r) => !!r.continuesSpeaker)).toEqual([false, true]);
+    });
+
+    it('still bridges exactly at the 8 s bound, and breaks just past it', () => {
+      const atBound = markSpeakerContinuations([
+        row('a', 'cluster-a', { startMs: 0, endMs: 2_000 }),
+        row('b', 'cluster-a', { startMs: 10_000, endMs: 12_000 }), // exactly 8,000ms
+      ]);
+      expect(atBound.map((r) => !!r.continuesSpeaker)).toEqual([false, true]);
+
+      const pastBound = markSpeakerContinuations([
+        row('a', 'cluster-a', { startMs: 0, endMs: 2_000 }),
+        row('b', 'cluster-a', { startMs: 10_001, endMs: 12_001 }), // 8,001ms
+      ]);
+      expect(pastBound.map((r) => !!r.continuesSpeaker)).toEqual([false, false]);
+    });
+
+    it('does not affect the unattributed-gap bridge, which keeps its own 750/1200ms bounds', () => {
+      // A long-but-still-in-bounds unattributed run must keep bridging: this
+      // constant must not have been wired into the wrong path.
+      const marked = markSpeakerContinuations([
+        row('a', 'cluster-a', { startMs: 0, endMs: 2_000 }),
+        row('unknown', null, { startMs: 2_200, endMs: 2_400 }),
+        row('c', 'cluster-a', { startMs: 2_600, endMs: 4_000 }),
+      ]);
+      expect(marked.map((r) => !!r.continuesSpeaker)).toEqual([false, false, true]);
+    });
+  });
+
   it('a late profile heal changes only chrome, never row identity or text', () => {
     const rows = [row('a', 'cluster-a'), row('b', 'cluster-b')];
     const before = markSpeakerContinuations(
