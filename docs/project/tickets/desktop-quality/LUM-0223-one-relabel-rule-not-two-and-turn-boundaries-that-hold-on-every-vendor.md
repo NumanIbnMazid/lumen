@@ -1059,3 +1059,25 @@ contain the known failure does not contain the unknown one.
 **Consequence for the ticket:** the local-slot evidence carried by `9b9fda55` should stay
 unconsumed. It is not a missing wire; it is a signal too noisy to use. No tenth approach on
 this evidence source.
+
+## 2026-08-22 — the scorer side of "the floor is the vendor's own final", decided
+
+This ticket concluded (2026-08-20, above) that a row cannot be split below a vendor final —
+the engine cannot do better than the vendor's own segmentation. `mislabel-trace.md`
+(`.plumbline/runs/20260819-vendor-diarization-and-transcript-readability/`) traced what that
+floor means for `meetingRowTruth.test.ts`'s own mislabel scorer: 4 of 5 rows it flagged on
+Speechmatics/ElevenLabs were exactly this shape — one vendor final whose span provably holds
+two speakers' words, the row's credited majority a 1:1 midpoint tie, and the engine's label
+already correct for the words the vendor actually sent. No engine change can pass these
+honestly, because the floor this ticket concluded says so; the honest change was scorer-side.
+
+Decided and implemented: the row-majority now carries the same `MIN_MINORITY_WORDS` floor the
+scorer already applied to a row's minorities — a disagreement under that floor is reported,
+always, on a separate "vendor-mixed rows" line rather than counted as a mislabel. Red-proofed
+against the archived capture the trace itself analysed (`e0efb17e`): the one row the trace
+called a genuine engine defect (35.4-37.5s, margin 6) still trips; the four tie rows
+(margin ≤ 1) do not. Full numbers, rationale, and the exact in-file comment:
+`.plumbline/runs/20260819-vendor-diarization-and-transcript-readability/findings/scorer-semantics.md`;
+also recorded in LUM-0230's 2026-08-22 entry. This closes the scorer-side half of what this
+ticket's concluded floor implied without reopening any of the ten eliminated routes above —
+membership, boundaries, and the timeline are all untouched.
