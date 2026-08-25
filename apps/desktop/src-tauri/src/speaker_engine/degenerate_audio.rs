@@ -467,3 +467,278 @@ fn a_person_seen_twice_can_still_corroborate_themselves() {
         "a real second sighting was refused — the ceiling is too tight"
     );
 }
+
+// ---------------------------------------------------------------------------
+// LUM-0235 — the local acoustic path must not ORIGINATE a cluster from audio
+// that never crosses a speech threshold. All three vendors' near-silence
+// condition legs fed 30 s of dither at -49.4 dBFS — above the embedder's
+// -54.9 dBFS RMS floor, so `embed_turn_16k` produced an embedding, and the
+// acoustic-first path (`SpeakerEngine::assign_turn_acoustically`) originated
+// a cluster from it on the first turn (`engine_speakers=1` on audio nobody
+// spoke). pyannote's own segmenter is not the false positive — see
+// `near_silence_dither_finds_no_speech_in_the_segmenter_either` below — so
+// the fix is the second half of "is anyone speaking here" in the embedder
+// itself: `has_speech_envelope`, gated in `embed_turn_16k` right after the
+// existing RMS floor.
+// ---------------------------------------------------------------------------
+
+/// Byte-for-byte the same generator as
+/// `transcription::live_vendor_conditions::near_silence`, converted to the
+/// embedder's `[-1, 1]` scale the way `audio::resample_to_16k` does
+/// (`i16 as f32 / 32_768.0`). Duplicated rather than imported across the
+/// `transcription` / `speaker_engine` boundary;
+/// `near_silence_dither_matches_the_published_condition_leg_level` pins this
+/// copy's output to the numbers the ticket measured, so a drift between the
+/// two generators fails loudly here rather than silently testing the wrong
+/// signal.
+fn near_silence_dither_16k(seconds: usize) -> Vec<f32> {
+    const DITHER_PEAK: i32 = 192;
+    let mut state: u32 = 0x1234_5678;
+    (0..seconds * 16_000)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let span = 2 * DITHER_PEAK + 1;
+            let sample_i16 = (((state >> 16) as i32 % span) - DITHER_PEAK) as i16;
+            sample_i16 as f32 / 32_768.0
+        })
+        .collect()
+}
+
+fn rms_of(samples: &[f32]) -> f32 {
+    (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt()
+}
+
+fn dbfs_of(rms: f32) -> f32 {
+    20.0 * rms.log10()
+}
+
+/// All 20 registered LibriSpeech readers plus the JFK control fixture
+/// (`docs/project/testing/labelled-audio-fixture-registry.md`), loaded at
+/// 16 kHz. No ONNX model needed — only a WAV decode — so callers can use
+/// this from a plain `#[test]`, not only from an `--ignored` one.
+fn load_real_speech_sources() -> Vec<(String, Vec<f32>)> {
+    let mut sources: Vec<(String, Vec<f32>)> = Vec::new();
+    let jfk = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../spikes/whisper_rs_metal/jfk.wav");
+    if let Ok(pcm) = super::der_eval::load_16k(&jfk) {
+        sources.push(("jfk".to_string(), pcm));
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    for reader in [
+        "1089", "1188", "121", "1221", "1284", "1320", "1580", "1995", "2094", "2300", "237",
+        "260", "2830", "2961", "3570", "3575", "3729", "4077", "4446", "4507",
+    ] {
+        let path = root.join(format!("fixtures/audio/librispeech/{reader}.wav"));
+        if let Ok(pcm) = super::der_eval::load_16k(&path) {
+            sources.push((reader.to_string(), pcm));
+        }
+    }
+    sources
+}
+
+/// Anchors the local dither generator to the numbers already published for
+/// the condition leg (`LUM-0235-the-engine-mints-a-speaker-from-near-silence.md`:
+/// `peak=192 rms_dbfs=-49.4`). If this ever drifts from
+/// `transcription::live_vendor_conditions::near_silence`, this fails instead
+/// of the tests below silently exercising a different signal.
+#[test]
+fn near_silence_dither_matches_the_published_condition_leg_level() {
+    let dither = near_silence_dither_16k(30);
+    let rms = rms_of(&dither);
+    let dbfs = dbfs_of(rms);
+    assert!(
+        (dbfs - (-49.4)).abs() < 0.1,
+        "dither level drifted from the published condition-leg measurement: {dbfs:.2} dBFS"
+    );
+    let peak = dither
+        .iter()
+        .map(|s| (s * 32_768.0).round().abs() as i32)
+        .max()
+        .unwrap_or(0);
+    assert_eq!(
+        peak, 192,
+        "dither peak drifted from the published 192 i16 counts"
+    );
+}
+
+/// The condition legs' own dither, at the level that already clears
+/// [`embedder::EMBED_SILENCE_FLOOR_RMS`], must not clear the speech-shape
+/// bar: checked on the exact 12 s tail `embed_turn_16k` truncates a 30 s
+/// turn to, and on seven independent 1.2 s (the embedding floor) windows
+/// spread across the full 30 s buffer, so this is not one lucky slice.
+#[test]
+fn near_silence_dither_never_clears_the_speech_envelope_bar() {
+    let dither = near_silence_dither_16k(30);
+    let tail_12s = &dither[dither.len() - 192_000..];
+    assert!(
+        rms_of(tail_12s) >= embedder::EMBED_SILENCE_FLOOR_RMS,
+        "fixture no longer exercises the level floor — this test would pass vacuously"
+    );
+    assert!(
+        !embedder::has_speech_envelope(tail_12s),
+        "30 s of dither cleared the speech-envelope bar on its truncated 12 s window"
+    );
+
+    for start_s in [0usize, 3, 7, 12, 18, 24, 28] {
+        let start = start_s * 16_000;
+        let end = start + 19_200; // MIN_EMBED_SAMPLES
+        let window = &dither[start..end];
+        assert!(
+            !embedder::has_speech_envelope(window),
+            "a 1.2 s dither window at {start_s}s cleared the speech-envelope bar"
+        );
+    }
+}
+
+/// The other side of the same rule: every registered speech fixture, at both
+/// the 1.2 s embedding floor and the longest slice available (up to the 12 s
+/// ceiling), at gains from full volume down to 0.1x — so a quiet-but-real
+/// voice is on the record, not only a loud one — must clear the bar the
+/// dither above never does. Failing this means the gate would reject real
+/// speech, not only noise.
+#[test]
+fn committed_speech_fixtures_always_clear_the_speech_envelope_bar() {
+    let sources = load_real_speech_sources();
+    assert!(
+        sources.len() >= 18,
+        "only {} real-speech sources loaded — the fixture set did not load, \
+         so the assertions below would be checking almost nothing",
+        sources.len()
+    );
+
+    let mut checked = 0usize;
+    for (name, pcm) in &sources {
+        if pcm.len() < 19_200 {
+            continue;
+        }
+        let long_end = pcm.len().min(192_000);
+        for (slice_name, slice) in [
+            ("first-1.2s", &pcm[..19_200]),
+            ("longest-available", &pcm[..long_end]),
+        ] {
+            for gain in [1.0_f32, 0.5, 0.25, 0.1] {
+                let attenuated: Vec<f32> = slice.iter().map(|s| s * gain).collect();
+                if rms_of(&attenuated) < embedder::EMBED_SILENCE_FLOOR_RMS {
+                    continue; // already excluded upstream — not this gate's claim
+                }
+                checked += 1;
+                assert!(
+                    embedder::has_speech_envelope(&attenuated),
+                    "{name} {slice_name} at gain {gain} failed the speech-envelope bar — \
+                     real speech would stop originating a cluster"
+                );
+            }
+        }
+    }
+    assert!(
+        checked >= 100,
+        "only {checked} combinations were actually checked"
+    );
+}
+
+/// Investigate-first question the ticket asks directly: does pyannote's
+/// segmenter itself mark the dither as speech? Verified no — this is why the
+/// fix belongs in the embedder, the one place every acoustic path (however a
+/// turn's span was decided) asks for an embedding before anything downstream
+/// can cluster it.
+#[test]
+#[ignore = "audio-layer probe — needs the on-disk ONNX segmentation model; run with --ignored"]
+fn near_silence_dither_finds_no_speech_in_the_segmenter_either() {
+    let model = segmentation::segmentation_model_path().expect("no home dir for model path");
+    assert!(
+        model.is_file(),
+        "segmentation model missing at {}",
+        model.display()
+    );
+    let segmenter = PyannoteSegmenter::load(&model).expect("load segmentation model");
+
+    let turns = segmenter
+        .speaker_turn_spans(&near_silence_dither_16k(30))
+        .expect("segmenter must not error on dither");
+    assert!(
+        turns.is_empty(),
+        "the segmenter marked {} speech turn(s) in 30 s of condition-leg dither — the false \
+         positive is upstream of the embedder after all: {turns:?}",
+        turns.len()
+    );
+}
+
+/// End-to-end proof that the dither which used to originate a cluster now
+/// cannot: it still clears the level floor alone (documenting exactly what
+/// regressed), but `embed_turn_16k` refuses it, so
+/// `SpeakerEngine::assign_turn_acoustically` never even sees an embedding to
+/// originate from.
+#[test]
+#[ignore = "audio-layer probe — needs the on-disk ONNX embedding model; run with --ignored"]
+fn near_silence_dither_no_longer_originates_a_cluster() {
+    let emb_model = embedder::embedding_model_path().expect("model path");
+    assert!(emb_model.is_file(), "embedding model missing");
+    let emb = SpeakerEmbedder::load(&emb_model).expect("load embedding model");
+
+    let dither = near_silence_dither_16k(30);
+    assert!(
+        rms_of(&dither[dither.len() - 192_000..]) >= embedder::EMBED_SILENCE_FLOOR_RMS,
+        "the level floor alone would have let this dither through, as measured live"
+    );
+
+    let embedding = emb
+        .embed_turn_16k(&dither)
+        .expect("embedding must not hard-error on dither");
+    assert_eq!(
+        embedding, None,
+        "the speech-envelope gate let 30 s of dither through despite clearing the level floor"
+    );
+}
+
+/// The acceptance criterion phrased the other way round: real speech, full
+/// volume and at a quiet-but-real level near the level floor, must still
+/// originate exactly as before. If this ever fails, the gate is too tight,
+/// not the dither test too loose.
+#[test]
+#[ignore = "audio-layer probe — needs the on-disk ONNX embedding model; run with --ignored"]
+fn real_speech_still_originates_a_cluster_full_volume_and_quiet() {
+    let emb_model = embedder::embedding_model_path().expect("model path");
+    assert!(emb_model.is_file(), "embedding model missing");
+    let emb = SpeakerEmbedder::load(&emb_model).expect("load embedding model");
+
+    let sources = load_real_speech_sources();
+    assert!(!sources.is_empty(), "no real-speech fixtures loaded");
+    let (name, pcm) = &sources[0];
+    assert!(
+        pcm.len() >= 19_200,
+        "{name} shorter than the embedding floor"
+    );
+
+    // Full volume.
+    let full = engine();
+    let embedding = emb
+        .embed_turn_16k(pcm)
+        .expect("embed must not hard-error")
+        .expect("real speech at full volume must still embed");
+    assert!(
+        full.assign_turn_acoustically(&embedding).is_some(),
+        "{name} at full volume no longer originates a cluster"
+    );
+
+    // Quiet but real: scaled to sit just above the level floor, the hardest
+    // case for a gate built on a scale-invariant feature to get wrong.
+    let natural_rms = rms_of(pcm);
+    let target_rms = embedder::EMBED_SILENCE_FLOOR_RMS * 1.1;
+    let gain = target_rms / natural_rms;
+    let quiet: Vec<f32> = pcm.iter().map(|s| s * gain).collect();
+    assert!(
+        rms_of(&quiet) >= embedder::EMBED_SILENCE_FLOOR_RMS,
+        "quiet fixture landed below the level floor — adjust the target gain"
+    );
+    let quiet_engine = engine();
+    let quiet_embedding = emb
+        .embed_turn_16k(&quiet)
+        .expect("embed must not hard-error")
+        .expect("quiet-but-real speech just above the level floor must still embed");
+    assert!(
+        quiet_engine
+            .assign_turn_acoustically(&quiet_embedding)
+            .is_some(),
+        "{name} attenuated to just above the level floor no longer originates a cluster"
+    );
+}
