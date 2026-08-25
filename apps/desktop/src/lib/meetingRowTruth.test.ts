@@ -579,8 +579,19 @@ interface MonologueSpan {
   endMs: number;
   /** The rendered rows the span is made of, in reading order. */
   rows: ScoredRow[];
-  /** How many of those rows print a speaker header the reader can see. */
+  /**
+   * How many of those rows print a *named* re-assertion of the span's own
+   * speaker. DECISION 2 (owner, 2026-08-22) — see the comment inside
+   * `monologueSpans` for what this used to count and why that was wrong.
+   */
   headers: number;
+  /** Rows in the span carrying a speaker id at all, whether or not they re-head. */
+  namedRows: number;
+  /**
+   * Rows in the span carrying no speaker id — an honest interruption. Never a
+   * header, never folded into `headers`, always reported on its own line.
+   */
+  unattributedInterruptions: number;
 }
 
 /**
@@ -616,6 +627,34 @@ function monologueSpans(scored: Scored): MonologueSpan[] {
   // `LiveTranscriptPartialLayer.tsx` compute via `markSpeakerContinuations` —
   // but that rule is not yet consulted by what a reader actually sees. See
   // LUM-0192's 2026-08-21 entries.
+  //
+  // DECISION 2 (owner, 2026-08-22; `.plumbline/runs/20260819-vendor-
+  // diarization-and-transcript-readability/findings/{display-grouping,
+  // reviewer-display-grouping}.md`).
+  //
+  // What the OLD rule measured: every row where `!row.continuesSpeaker`,
+  // named or not. `continuesCanonicalSpeaker` (`transcript.ts`) always
+  // returns false for an unnamed row ("an unattributed row never continues
+  // anybody"), so an honestly-unattributed interruption was *always*
+  // `!continuesSpeaker` and was *always* counted — one named speaker's header
+  // plus N separate "Unknown speaker" interjections scored `1 + N`, which the
+  // LUM-0230 preference (never name an unattributed row) makes impossible to
+  // ever bring green by any honest display rule.
+  //
+  // What the NEW rule measures: only a NAMED re-assertion of the span's own
+  // speaker counts as a repeated header. An unattributed row inside the span
+  // is real information — kept on its own count (`unattributedInterruptions`),
+  // reported always, never hidden and never folded into `headers`.
+  //
+  // This also closes the zero-headers blind spot independent review found (a
+  // literal `span.headers === 0` — e.g. soniox 10500-14940ms: two rows, the
+  // same raw cluster, the first bridging in from before the span, so neither
+  // one ever re-heads it): `namedRows` is tracked alongside `headers` so the
+  // caller can tell "no named row ever appeared here" (`namedRows === 0`, out
+  // of this rule's scope) from "a named row appeared but never got its own
+  // header" (`namedRows > 0` and `headers === 0`) — the second is strictly
+  // worse than the reprint this gate exists to catch, and is asserted on
+  // separately where this function is called.
   const marked = markSpeakerContinuations(scored.rows.map((row) => row.row));
   const spans: MonologueSpan[] = [];
   let current: MonologueSpan | null = null;
@@ -633,13 +672,26 @@ function monologueSpans(scored: Scored): MonologueSpan[] {
       scored.rows[index - 1]?.truth === truth &&
       row.startMs - previous.endMs < TURN_GAP_MS;
     if (!continues || current === null) {
-      current = { truth, startMs: row.startMs, endMs: row.endMs, rows: [], headers: 0 };
+      current = {
+        truth,
+        startMs: row.startMs,
+        endMs: row.endMs,
+        rows: [],
+        headers: 0,
+        namedRows: 0,
+        unattributedInterruptions: 0,
+      };
       spans.push(current);
     }
     const span = current;
     span.endMs = Math.max(span.endMs, row.endMs);
     span.rows.push(scoredRow);
-    if (!row.continuesSpeaker) span.headers++;
+    if (row.speakerId) {
+      span.namedRows++;
+      if (!row.continuesSpeaker) span.headers++;
+    } else {
+      span.unattributedInterruptions++;
+    }
   }
   return spans;
 }
@@ -650,6 +702,57 @@ function minorityIn(row: ScoredRow): { speaker: string; words: number }[] {
     .filter(([speaker, count]) => speaker !== row.truth && count >= MIN_MINORITY_WORDS)
     .map(([speaker, count]) => ({ speaker, words: count }))
     .sort((a, b) => b.words - a.words || a.speaker.localeCompare(b.speaker));
+}
+
+/**
+ * How many more truth words the row's own majority holds than the engine's
+ * label does, credited through this row's own finals only.
+ *
+ * DECISION 1 (owner, 2026-08-22; trace: `.plumbline/runs/
+ * 20260819-vendor-diarization-and-transcript-readability/findings/
+ * mislabel-trace.md`). `classifyMislabelled` below floors a row's *majority*
+ * the same way this file already floors its *minorities* (`MIN_MINORITY_WORDS`
+ * above): a margin under that floor is boundary rounding between two clocks
+ * (AMI word times, vendor final times), not an attribution error, because a
+ * 1:1 midpoint tie inside one vendor final can fall either way depending only
+ * on `majority()`'s alphabetical tie-break.
+ */
+function mislabelMargin(row: ScoredRow, clusterTruth: Map<string, string | null>): number {
+  const engineTruth = row.row.speakerId ? (clusterTruth.get(row.row.speakerId) ?? null) : null;
+  const majorityWords = row.truth ? (row.words.get(row.truth) ?? 0) : 0;
+  const engineWords = engineTruth ? (row.words.get(engineTruth) ?? 0) : 0;
+  return majorityWords - engineWords;
+}
+
+/**
+ * Named rows split into a genuine mislabel and a merely vendor-mixed row.
+ *
+ * A row "disagrees" when its own truth majority differs from what the
+ * engine's cluster is mostly named for. Traced against a fresh capture
+ * (mislabel-trace.md), 4 of 5 disagreeing rows on Speechmatics/ElevenLabs were
+ * not an engine defect at all: the vendor sent one final whose span straddles
+ * two people's words, the row's credited majority is a 1:1 tie, and the
+ * engine's label is already correct for the words it was actually handed — a
+ * row is indivisible below a vendor final (LUM-0223's concluded floor), so
+ * nothing downstream can split it. Only a disagreement whose margin clears
+ * `MIN_MINORITY_WORDS` is `mislabelled`; the rest is `vendorMixed` — printed
+ * always, asserted on never, so a tie is never mistaken for silence.
+ */
+function classifyMislabelled(
+  named: ScoredRow[],
+  clusterTruth: Map<string, string | null>
+): { mislabelled: ScoredRow[]; vendorMixed: ScoredRow[] } {
+  const engineTruth = (row: ScoredRow) =>
+    row.row.speakerId ? (clusterTruth.get(row.row.speakerId) ?? null) : null;
+  const disagreeing = named.filter((row) => engineTruth(row) !== row.truth);
+  return {
+    mislabelled: disagreeing.filter(
+      (row) => mislabelMargin(row, clusterTruth) >= MIN_MINORITY_WORDS
+    ),
+    vendorMixed: disagreeing.filter(
+      (row) => mislabelMargin(row, clusterTruth) < MIN_MINORITY_WORDS
+    ),
+  };
 }
 
 /**
@@ -974,26 +1077,79 @@ for (const vendor of VENDORS) {
         `no ${vendor} row carries both a speaker id and scoreable words`
       ).toBeGreaterThan(0);
 
-      const mislabelled = named.filter(
-        (row) => clusterTruth.get(row.row.speakerId as string) !== row.truth
+      // DECISION 1 (owner, 2026-08-22; `.plumbline/runs/20260819-vendor-
+      // diarization-and-transcript-readability/findings/mislabel-trace.md`).
+      //
+      // What the OLD rule measured: any row whose truth majority differed at
+      // all from its cluster's overall truth majority — a bare `!==`. Why
+      // that was not the defect: traced against a fresh capture, 4 of 5 rows
+      // it flagged on Speechmatics/ElevenLabs were a single vendor final
+      // straddling two people's words, credited to the row as a 1:1 midpoint
+      // tie that `majority()`'s alphabetical tie-break (line ~318) resolves
+      // to whichever name sorts first — the opposite of whoever the vendor
+      // actually transcribed in three of those four cases, and the only name
+      // available in the fourth. A row cannot be split below a vendor final
+      // (LUM-0223's concluded floor), and the engine's label was already
+      // correct for the words it was handed, so scoring it as a mislabel
+      // punished boundary rounding this file already discounts for
+      // minorities (`MIN_MINORITY_WORDS`) but had never applied to a row's
+      // own majority.
+      //
+      // What the NEW rule measures: the identical floor, applied to the
+      // margin by which the row's majority beats the engine label's own
+      // truth-word count inside this row. A tie (margin 0) or a one-word
+      // margin no longer trips this assertion — but is never swallowed
+      // silently; both are printed, always, on the `vendor-mixed rows` line
+      // below, so a reader can still audit every case the floor declined to
+      // call a mislabel. Red-proofed against the one genuine engine error the
+      // trace found (speechmatics 35.4-37.5s, margin 6 in these captures) —
+      // see `findings/scorer-semantics.md` for the replay against that exact
+      // capture (gen `e0efb17e`) confirming it still trips.
+      const oldRuleMislabelled = named.filter(
+        (row) =>
+          (row.row.speakerId ? (clusterTruth.get(row.row.speakerId) ?? null) : null) !== row.truth
       );
+      const { mislabelled, vendorMixed } = classifyMislabelled(named, clusterTruth);
+
       console.info(
-        `[${vendor}] namedRows=${named.length} mislabelledRows=${mislabelled.length} ` +
+        `[${vendor}] namedRows=${named.length} ` +
+          `mislabelledRows=${mislabelled.length} (old rule counted ${oldRuleMislabelled.length}) ` +
+          `vendorMixedRows=${vendorMixed.length} ` +
           `unnamedRows=${rows.filter((row) => !row.row.speakerId).length} ` +
           `clusters=${[...clusterTruth.entries()]
             .map(([id, truth]) => `${id.slice(0, 8)}->${truth}`)
             .join(' ')}`
       );
 
+      // Always printed, never hidden: every disagreeing row the floor
+      // declined to call a mislabel, because its margin over the engine
+      // label's own truth-word count inside this row is a tie or one word —
+      // a vendor final straddling a handoff, not an attribution error.
+      const vendorMixedLine =
+        vendorMixed.length === 0
+          ? 'none'
+          : vendorMixed
+              .map(
+                (row) =>
+                  `${sec(row.row.startMs)}-${sec(row.row.endMs)}s words are ${row.truth} ` +
+                  `(margin ${mislabelMargin(row, clusterTruth)}), renders "${row.label}" ` +
+                  `(cluster ${(row.row.speakerId as string).slice(0, 8)} is mostly ` +
+                  `${clusterTruth.get(row.row.speakerId as string)})`
+              )
+              .join(' | ');
+      console.info(
+        `[${vendor}] vendor-mixed rows (tie or 1-word margin, not counted as mislabelled): ${vendorMixedLine}`
+      );
+
       expect(
         mislabelled.map(
           (row) =>
             `${sec(row.row.startMs)}-${sec(row.row.endMs)}s ` +
-            `words are ${row.truth}, renders "${row.label}" ` +
-            `(cluster ${(row.row.speakerId as string).slice(0, 8)} is mostly ` +
+            `words are ${row.truth} (margin ${mislabelMargin(row, clusterTruth)} over the label), ` +
+            `renders "${row.label}" (cluster ${(row.row.speakerId as string).slice(0, 8)} is mostly ` +
             `${clusterTruth.get(row.row.speakerId as string)})`
         ),
-        "rows printing one person's name over another person's words"
+        "rows printing one person's name over another person's words, by a margin no boundary rounding explains"
       ).toEqual([]);
     }, 180_000);
 
@@ -1136,6 +1292,10 @@ for (const vendor of VENDORS) {
       const inScope = spans.filter((span) => !otherName(span));
 
       const rowsPerSpan = spans.map((span) => span.rows.length);
+      // Old-rule number kept printable (DECISION 2): the OLD `headers` counted
+      // every non-continuing row, named or not — exactly `headers` plus the
+      // `unattributedInterruptions` this new rule now tracks apart from it.
+      const oldRuleHeaders = spans.map((span) => span.headers + span.unattributedInterruptions);
       console.info(
         `[${vendor}] turnContinuity spans=${spans.length} multiRowSpans=${multiRow.length} ` +
           `rowsPerSpan max=${Math.max(...rowsPerSpan)} ` +
@@ -1146,6 +1306,12 @@ for (const vendor of VENDORS) {
               return acc;
             }, {})
           )} ` +
+          `totalHeaders=${spans.reduce((sum, span) => sum + span.headers, 0)} ` +
+          `(old rule totalled ${oldRuleHeaders.reduce((sum, n) => sum + n, 0)}) ` +
+          `totalUnattributedInterruptions=${spans.reduce(
+            (sum, span) => sum + span.unattributedInterruptions,
+            0
+          )} ` +
           `spansWithARowNamedForSomebodyElse=${contested.length} (excluded, the name gate owns those)`
       );
       for (const span of contested) {
@@ -1154,6 +1320,22 @@ for (const vendor of VENDORS) {
             `labels=${span.rows.map((row) => row.label).join('|')}`
         );
       }
+
+      // Always printed, never hidden (DECISION 2): every in-scope span that
+      // holds an honestly-unattributed row, which the old rule folded
+      // silently into `headers` instead of reporting on its own.
+      const withInterruptions = inScope.filter((span) => span.unattributedInterruptions > 0);
+      const unattributedLine =
+        withInterruptions.length === 0
+          ? 'none'
+          : withInterruptions
+              .map(
+                (span) =>
+                  `${sec(span.startMs)}-${sec(span.endMs)}s ${span.truth} ` +
+                  `(${span.unattributedInterruptions} unattributed of ${span.rows.length} rows)`
+              )
+              .join(' | ');
+      console.info(`[${vendor}] unattributed interruptions inside the span: ${unattributedLine}`);
 
       expect(
         inScope
@@ -1168,6 +1350,30 @@ for (const vendor of VENDORS) {
             );
           }),
         'one person talking without stopping, rendered with their name printed more than once'
+      ).toEqual([]);
+
+      // DECISION 2's second half: the zero-headers blind spot independent
+      // review found (LUM-0192 2026-08-21, "finding 6"). `namedRows > 0`
+      // means the span does have an identifiable speaker; `headers === 0`
+      // means that speaker's name was never actually printed anywhere in the
+      // span, because every named row in it happened to render as a
+      // continuation of something established before the span started. One
+      // person's continuous speech rendered with nobody's name is worse than
+      // a reprint, so this fails on its own, with its own message, rather
+      // than passing silently because `0 > 1` is false.
+      expect(
+        inScope
+          .filter((span) => span.namedRows > 0 && span.headers === 0)
+          .map((span) => {
+            const read = span.rows
+              .map((row) => `"${row.label}" ${JSON.stringify(row.row.text.slice(0, 30))}`)
+              .join(' / ');
+            return (
+              `${sec(span.startMs)}-${sec(span.endMs)}s ${span.truth} talking without stopping, ` +
+              `${span.rows.length} rows, 0 headers: nobody's name is ever printed for this stretch: ${read}`
+            );
+          }),
+        "one person's continuous speech rendered with nobody's name is worse than a reprint"
       ).toEqual([]);
     }, 180_000);
   });
@@ -1269,7 +1475,8 @@ describe('rows per continuous same-speaker turn', () => {
     endMs: number,
     text: string,
     speakerId: string | null,
-    label: string
+    label: string,
+    truth: string | null = 'A'
   ): ScoredRow => ({
     row: {
       id: `row-${startMs}`,
@@ -1283,8 +1490,8 @@ describe('rows per continuous same-speaker turn', () => {
       isComplete: true,
     },
     finals: [],
-    words: new Map([['A', text.split(' ').length]]),
-    truth: 'A',
+    words: new Map(truth ? [[truth, text.split(' ').length]] : []),
+    truth,
     label,
   });
 
@@ -1314,22 +1521,27 @@ describe('rows per continuous same-speaker turn', () => {
       'one continuous turn'
     ).toEqual([3]);
     expect(spans[0]?.headers, 'the reader is told once who is speaking').toBe(1);
+    expect(spans[0]?.unattributedInterruptions, 'nothing here is unattributed').toBe(0);
   });
 
-  it('still counts a violation when a turn is split at a seam attribution had not reached', () => {
+  it('does not count an unattributed interruption toward headers (DECISION 2)', () => {
     // 4d4aed6's shape exactly: the split lands where the owner was still
     // unresolved, so the row above says nobody. Row purity is perfect here —
     // every row holds only A's words — which is why the gates that existed
     // could not see it.
     //
-    // The middle "uh," row still gets its own header — an honestly unattributed
-    // row never borrows anybody's name (LUM-0205/0206), unchanged. What moved
-    // is the row *after* it: `markSpeakerContinuations` now recognises the
-    // identical raw cluster resuming across that one honest gap (LUM-0230
-    // finding 1 / LUM-0192) and no longer reopens a fresh header for it, so
-    // this exact shape reads 2 headers, not 3. The property this test exists to
-    // prove — that a same-speaker split at an unresolved seam is still a
-    // counted violation, not zero — still holds: 2 is still `> 1`.
+    // Renamed and re-asserted for DECISION 2 (owner, 2026-08-22): this test
+    // used to pin `headers === 2` (previously 3, before the bridge fix),
+    // because the OLD rule counted the interruption's own row as a "header".
+    // That is exactly the counting the trace/reviewer findings named as
+    // wrong — an unattributed row is not a header, named or otherwise. Under
+    // the new rule the interruption no longer inflates the count at all: it
+    // is tracked as `unattributedInterruptions`, on its own line, and the
+    // returning "and I might..." row is a legitimate bridged continuation
+    // (LUM-0230 finding 1 / LUM-0192, already shipped), so it correctly does
+    // not re-head either. The result is exactly one header for this whole
+    // stretch — this shape is now rendered correctly, which is what both
+    // fixes together were for.
     const spans = monologueSpans(
       scoring([
         scoredRow(
@@ -1356,8 +1568,76 @@ describe('rows per continuous same-speaker turn', () => {
     ).toEqual([3]);
     expect(
       spans[0]?.headers,
-      'the unattributed seam still counts as its own header, so this stays a violation (2 > 1, same as when this test asserted 3)'
+      'one named header for the whole stretch: the interruption no longer counts, and the bridged resume correctly does not re-head'
+    ).toBe(1);
+    expect(
+      spans[0]?.unattributedInterruptions,
+      'the interruption is tracked on its own line, not hidden and not counted as a header'
+    ).toBe(1);
+  });
+
+  it('still counts a genuinely new named header for the same truth speaker, unlike a bridged resume', () => {
+    // Unlike the bridged resume above, a *different* raw cluster id is not
+    // proof of continuity (`continuesCanonicalSpeaker` keys on the raw id;
+    // no identity map here) — so this is a genuine second header, and
+    // DECISION 2 must still catch it. This is the shape the gate exists for:
+    // the same real person, re-clustered mid-utterance, printed with their
+    // name twice.
+    const spans = monologueSpans(
+      scoring([
+        scoredRow(0, 4_000, 'First half, spoken by cluster sp-a.', 'sp-a', 'Speaker 1'),
+        scoredRow(
+          4_050,
+          8_000,
+          'Second half, same real person, a fresh cluster id.',
+          'sp-a2',
+          'Speaker 1'
+        ),
+      ])
+    );
+
+    expect(
+      spans.map((span) => span.rows.length),
+      'one continuous turn by truth'
+    ).toEqual([2]);
+    expect(
+      spans[0]?.headers,
+      'a different raw cluster id is a genuine new header, not a bridge — still a violation'
     ).toBe(2);
+  });
+
+  it('fails a span that drops to zero headers because its own speaker bridges in from before it (DECISION 2, the zero-headers blind spot)', () => {
+    // The independent-review shape (LUM-0192 2026-08-21, finding 6): a
+    // truth-unscoreable row (no AMI word overlaps it) ends the first span;
+    // the *next* span's only row is the identical raw cluster resuming
+    // within the bridge envelope, so it renders as a continuation and never
+    // gets its own header. `namedRows > 0` (there is a real, known speaker)
+    // and `headers === 0` (nobody ever sees their name for this stretch) —
+    // worse than a reprint, and this must fail loudly rather than pass
+    // silently because `0 > 1` is false.
+    const spans = monologueSpans(
+      scoring([
+        scoredRow(0, 2_000, 'Established once.', 'sp-a', 'Speaker 1'),
+        scoredRow(2_050, 2_400, 'gap', null, 'Unknown speaker', null),
+        scoredRow(
+          2_500,
+          6_000,
+          'Resumes, unlabelled because the display marks it a continuation.',
+          'sp-a',
+          'Speaker 1'
+        ),
+      ])
+    );
+
+    expect(
+      spans.map((span) => span.rows.length),
+      'two spans: the truth-unscoreable gap row belongs to neither'
+    ).toEqual([1, 1]);
+    expect(spans[1]?.namedRows, 'the second span does have an identifiable speaker').toBe(1);
+    expect(
+      spans[1]?.headers,
+      "the span's own speaker never gets a header inside it: the resume is a bridged continuation, so nobody's name prints for this stretch at all"
+    ).toBe(0);
   });
 
   it('lets a real pause start a new turn without counting it as a split', () => {
@@ -1375,6 +1655,90 @@ describe('rows per continuous same-speaker turn', () => {
       spans.map((span) => span.rows.length),
       'two turns, not one split turn'
     ).toEqual([1, 1]);
+  });
+});
+
+/**
+ * `classifyMislabelled`/`mislabelMargin`, measured against the exact shapes
+ * `mislabel-trace.md` found, so DECISION 1's floor is pinned in both
+ * directions without needing a paid capture to prove it.
+ */
+describe('the mislabel floor (DECISION 1)', () => {
+  const clusterOnly = (speakerId: string, engineTruth: string | null) =>
+    new Map<string, string | null>([[speakerId, engineTruth]]);
+
+  const rowWithWords = (
+    speakerId: string,
+    truth: string | null,
+    words: Record<string, number>
+  ): ScoredRow => ({
+    row: {
+      id: `row-${speakerId}`,
+      turnKey: `turn-${speakerId}`,
+      speakerId,
+      startMs: 35_400,
+      endMs: 37_500,
+      text: 'text',
+      speakerUpdatedAt: null,
+      speakerUpdateReason: null,
+      isComplete: true,
+    },
+    finals: [],
+    words: new Map(Object.entries(words)),
+    truth,
+    label: speakerId,
+  });
+
+  it("still counts a real mislabel: the trace's own numbers (6 credited A words, 0 for the label)", () => {
+    // Speechmatics 35.4-37.5s from mislabel-trace.md: the row's truth is A
+    // with 6 credited words (never a tie — every final's own majority landed
+    // on A), the row's raw cluster is mostly B, and B is never credited a
+    // single word within this row (every tie inside a member final resolved
+    // away from B, toward A). Margin 6 clears the floor.
+    const row = rowWithWords('cluster-b', 'A', { A: 6 });
+    const { mislabelled, vendorMixed } = classifyMislabelled([row], clusterOnly('cluster-b', 'B'));
+    expect(mislabelled, 'the one genuine engine error the trace found still trips').toHaveLength(1);
+    expect(vendorMixed).toHaveLength(0);
+  });
+
+  it('counts a mislabel right at the floor: a 2-word margin is enough', () => {
+    const row = rowWithWords('cluster-x', 'A', { A: 3, B: 1 });
+    const { mislabelled, vendorMixed } = classifyMislabelled([row], clusterOnly('cluster-x', 'B'));
+    expect(mislabelled).toHaveLength(1);
+    expect(vendorMixed).toHaveLength(0);
+  });
+
+  it('does not count a 1:1 tie: the four vendor-mixed rows from the trace', () => {
+    // speechmatics 35.1-35.4s / 37.5-38.2s / 110.6-111.0s and elevenlabs
+    // 84.0-84.5s: each row's only credited word is a 1:1 midpoint tie inside
+    // one vendor final, broken alphabetically by `majority()`. Margin 0.
+    const row = rowWithWords('cluster-d', 'A', { A: 1 });
+    const { mislabelled, vendorMixed } = classifyMislabelled([row], clusterOnly('cluster-d', 'D'));
+    expect(mislabelled, 'a tie is vendor-mixed, not a mislabel').toHaveLength(0);
+    expect(vendorMixed).toHaveLength(1);
+  });
+
+  it('does not count a one-word margin either', () => {
+    const row = rowWithWords('cluster-d', 'A', { A: 2, D: 1 });
+    const { mislabelled, vendorMixed } = classifyMislabelled([row], clusterOnly('cluster-d', 'D'));
+    expect(mislabelled, 'a one-word margin is still boundary rounding').toHaveLength(0);
+    expect(vendorMixed).toHaveLength(1);
+  });
+
+  it('never hides a disagreeing row: it lands in exactly one of the two printed buckets', () => {
+    const tie = rowWithWords('cluster-d', 'A', { A: 1 });
+    const real = rowWithWords('cluster-b', 'A', { A: 6 });
+    const { mislabelled, vendorMixed } = classifyMislabelled(
+      [tie, real],
+      new Map([
+        ['cluster-d', 'D'],
+        ['cluster-b', 'B'],
+      ])
+    );
+    expect(
+      mislabelled.length + vendorMixed.length,
+      'every disagreeing row is accounted for, mislabelled or vendor-mixed, never neither'
+    ).toBe(2);
   });
 });
 
