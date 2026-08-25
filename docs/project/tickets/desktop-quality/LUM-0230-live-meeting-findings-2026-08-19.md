@@ -167,3 +167,50 @@ entry; read it before this pointer, not instead of it.
   tests `speakerId === null` literally, so no membership-only signal can satisfy it), not a
   membership fix, on capture rows checked directly. It is left red, on purpose, with the reasoning
   written down rather than the test loosened.
+
+### 2026-08-22 — the two scorer-semantics questions this file's own findings raised are now decided
+
+Full write-up and before/after numbers:
+`.plumbline/runs/20260819-vendor-diarization-and-transcript-readability/findings/scorer-semantics.md`.
+This entry is self-contained because the matching LUM-0192 companion note (where both prior
+sections above point) could not be added in the same change — another unit's edits to that
+ticket file were uncommitted in the same shared tree at the time this landed; that note is
+left for whoever lands next on LUM-0192, or a follow-up.
+
+**Decision 1 — the mislabel tie-break floor** (`mislabel-trace.md`'s finding: 4 of 5
+"mislabelled" rows on Speechmatics/ElevenLabs were a vendor final straddling two people's
+words, credited by a 1:1 midpoint tie the scorer's `majority()` breaks alphabetically, not an
+engine defect). `meetingRowTruth.test.ts`'s
+`never prints one person's name on another person's row` now floors a row's disagreement with
+its engine label at `MIN_MINORITY_WORDS` (2), the same floor this file already applies to a
+row's minorities — a tie or one-word margin is reported on an always-printed "vendor-mixed
+rows" line instead of asserted on. Red-proofed against the archived
+`speechmatics-meeting-e0efb17e9c734f1b8000a5876d598996-*.json` capture (the exact morning
+capture the trace analysed, still in `.qa-fixtures/live-sequence/`): the one real engine
+mislabel (35.4-37.5s, margin 6) still trips; the three tie rows (margin 1 each) do not. On the
+current (later) capture the real defect is already gone — a separate engine fix landed on this
+branch in the meantime — so speechmatics/elevenlabs both go from 3/1 old-rule mislabels to 0,
+all reclassified as vendor-mixed.
+
+**Decision 2 — header counting** (this ticket's own `display-grouping`/
+`reviewer-display-grouping` findings: `monologueSpans` counted every honestly-unattributed
+interruption row toward `headers`, so one named speaker plus N interjections scored `1 + N`
+and could never go green by any honest display rule; separately, review finding 6 found a
+literal `span.headers === 0` the old `> 1` check could never see). Both fixed: `headers` now
+counts only a **named** re-assertion of the span's own speaker; an unattributed row increments
+a separate, always-printed `unattributedInterruptions` count instead. A second assertion fails
+loudly on `namedRows > 0 && headers === 0` (a real, identifiable speaker whose name is never
+printed anywhere in the span), with its own message. Measured: all 7 of ElevenLabs's prior
+`> 1` violations were solely inflated by exactly one unattributed row each and are now
+correctly 0; the new zero-headers check newly catches 2 speechmatics / 4 soniox / 1
+elevenlabs spans that were invisible before. Traced each: the 2 speechmatics and 1 elevenlabs
+cases are arguably downstream of, respectively, Decision 1's tie boundary and the already-
+reviewed unattributed-interjection bridge working as designed; the 4 soniox cases are the
+exact shape review finding 6 named (same truth speaker, same raw cluster, a real pause over
+the 500ms turn gap, no time bound on that specific continuation rule). Implemented literally
+as specified rather than narrowed — see the findings file for the full trace and the open
+question of whether the tie-adjacent and cross-speaker-bridge sub-cases should get their own
+floor.
+
+**Decision 3** — the folds assertion in `meetingCaptionQuality.test.ts` is untouched, as
+instructed; still red, on purpose, for the reason already on record.
