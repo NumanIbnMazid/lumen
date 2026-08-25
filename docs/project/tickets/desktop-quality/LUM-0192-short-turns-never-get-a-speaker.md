@@ -3326,3 +3326,49 @@ window, so no opening audio is taught twice): Speechmatics 265 rows / 27 unattri
 **4/4 durable** / first speaker evidence **2.40 s** (morning baseline 4.08 s); ElevenLabs 60 rows /
 19 unattributed / **4/4 durable**. Harness byte-identical, full suite 1397 passed. The early
 context now delivers its gain with neither the grid-phase regression nor the double-count.
+
+## 2026-08-22 — the owner's delegated decision on issue #253, and the B3-F1 gate swap to time-weighted
+
+The standing A1 in `ATTENTION.md` ("replace the AMI purity gate's metric so the 0.4 s
+overlap-survival bound can ship?") is resolved: **the owner decided YES on the research already
+recorded** (`findings/b3-scorer-audit.md`, the 2026-08-21 entries above), delegated to the
+orchestrator (chat, 2026-08-22). That is yes to (1) the metric swap, unconditionally, and (2)
+shipping the 0.4 s bound, conditional on the pre-registered criteria still holding when
+re-measured against today's tree — recorded in the next entry, because one thing changed
+underneath the original measurement: the earned-refill budget (`c1a2b2c7`/`3823609c`) shipped
+**after** the `/3` row in the 2026-08-21 table was measured, against the older *cumulative*
+budget. `MIN_TURN_SAMPLES / 3` combined with the earned refill had never been measured.
+
+### The gate swap
+
+Landed in `apps/desktop/src-tauri/src/speaker_engine/der_eval.rs` and
+`scripts/speaker-harness.sh`, as its own commit, independent of the bound — the swap's
+justification is the audit, not the bound's own numbers, and it lands whether or not the bound's
+criteria end up passing:
+
+- `PipelineSweepBest` gained `b3_f1_weighted` (time-weighted B3-F1 at the shipped threshold,
+  populated from the value `bcubed_weighted` already computed every sweep row) and
+  `best_b3_f1_weighted` (the sweep-best time-weighted score, mirroring the existing
+  `best_b3_f1` diagnostic).
+- `der_gate_verdict` now asserts `b3_f1_weighted` against a renamed `min_b3_f1_tw` bound; the
+  count-weighted `b3_f1` field stays on the struct, stays printed on every run, and is named in
+  the new gate's own failure message as "watched only, not gated" — never silently dropped.
+  `max_der` and the over-split gate (`oversplit_gate_verdict`) are untouched.
+- `threshold_eval` reads the new bound from `LUMEN_EVAL_ASSERT_MIN_B3F1_TW` (was
+  `LUMEN_EVAL_ASSERT_MIN_B3F1`).
+- `scripts/speaker-harness.sh` exports `NSPK_TW_B3F1_MIN=0.945` / `AMI_TW_B3F1_MIN=0.960`
+  (replacing `NSPK_B3F1_MIN` / `AMI_B3F1_MIN=0.90`), matching the pre-registered floors exactly.
+- `evaluate_rttm` and the LUM-0074 `local_first_gate` (both legitimately count-weighted, per the
+  audit — their element sets are the reference's own fixed segments, or an aligned local/vendor
+  pair, not the pipeline's own hypothesis turns) are untouched.
+- New unit test `der_gate_asserts_the_time_weighted_b3_f1_not_the_count_weighted_one` makes the
+  two metrics disagree in both directions and asserts the gate follows the time-weighted one,
+  including the exact failure-message wording (names the asserted number, the floor, the watched
+  count-weighted number, and refutes that it gated on the count-weighted number instead).
+
+Confirmed the swap alone moves no measured value, only which one gates: `bash
+scripts/speaker-harness.sh` at the still-shipped `/11` bound reproduced the last recorded
+earned-refill numbers on both legs exactly (AMI 26.02% / 0.902 / time-weighted 0.969 / 6
+clusters; LibriSpeech 17.94% / 0.944 / time-weighted 0.957 / 18 clusters), and PASSED under the
+new floors (0.969 ≥ 0.960, 0.957 ≥ 0.945).
+
