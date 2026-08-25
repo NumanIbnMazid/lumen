@@ -183,6 +183,7 @@ this queue true at once.
 | [LUM-0237](./tickets/desktop-quality/LUM-0237-the-desktop-can-be-tested-without-disturbing-the-person-at-the-keyboard.md) | The desktop can be tested without disturbing the person at the keyboard (guarded background mode + AX-by-pid helpers) | desktop-quality | P1 | #299 |
 | [LUM-0238](./tickets/cloud-platform/LUM-0238-a-bonus-granted-under-a-lagged-billing-period-is-never-applied.md) | A bonus granted under a lagged billing period is never applied (fixed in branch: adjustments keyed on stable period_start; live-verified) | cloud-platform | P1 | #300 |
 | [LUM-0234](./tickets/desktop-quality/LUM-0234-two-vendors-row-sequence-legs-can-never-measure-anything.md) | Two vendors' row-sequence legs can never measure anything (fixture wired and proven: reflow guard 6/6, every vendor's leg concludes for a product reason) | desktop-quality | P2 | #295 |
+| [LUM-0235](./tickets/desktop-quality/LUM-0235-the-engine-mints-a-speaker-from-near-silence.md) | The engine mints a speaker from near-silence (embedder speech-envelope gate landed in branch at 0bb932a2; all three paid near-silence legs re-verified at engine=0) | desktop-quality | P2 | #296 |
 | [LUM-0013](./tickets/dashboard-landing/LUM-0013-dashboard-performance-and-data-loading.md) | Dashboard performance and data loading | dashboard-landing | P1 | #53 |
 | [LUM-0019](./tickets/desktop-quality/LUM-0019-ui-ux-consistency-pass.md) | UI/UX consistency pass | desktop-quality | P1 | #59 |
 | [LUM-0028](./tickets/dashboard-landing/LUM-0028-api-call-observability-and-vendor-channels.md) | API call observability & vendor channel breakdown | dashboard-landing | P0 | #68 |
@@ -334,7 +335,6 @@ this queue true at once.
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
 | [LUM-0222](./tickets/operations/LUM-0222-two-live-common-tests-alternate-pass-and-fail-on-an-identical-tree.md) | Two `live_common` tests alternate pass and fail on an identical tree | operations | P1 | #284 |
-| [LUM-0235](./tickets/desktop-quality/LUM-0235-the-engine-mints-a-speaker-from-near-silence.md) | The engine mints a speaker from near-silence (engine_speakers=1 on 30 s of dither, all vendors, pre-existing) | desktop-quality | P2 | #296 |
 | [LUM-0190](./tickets/dashboard-landing/LUM-0190-dashboard-narrow-width-navigation-and-form-accessibility.md) | Dashboard narrow-width navigation and form accessibility | dashboard-landing | P1 | #251 |
 | [LUM-0039](./tickets/cloud-platform/LUM-0039-payment-gateway-and-global-subscription-review.md) | Payment gateway and global subscription review | cloud-platform | P0 | #79 |
 | [LUM-0057](./tickets/desktop-quality/LUM-0057-cross-device-voiceprint-sync-e2e.md) | Cross-device voiceprint sync (end-to-end encrypted, zero-knowledge) | desktop-quality | P1 (after LUM-0055 device-local matching lands) | #97 |
