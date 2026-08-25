@@ -921,6 +921,35 @@ export function continuesCanonicalSpeaker(
 const BRIDGE_ADJACENCY_GAP_MS = 750;
 const BRIDGE_MAX_UNATTRIBUTED_RUN_MS = 1_200;
 
+/**
+ * How long a real silence between two rows of the identical raw cluster may
+ * run before the display starts a fresh turn and reprints the name, even with
+ * no unattributed row in between.
+ *
+ * `continuesCanonicalSpeaker`'s direct-adjacency path carried no time bound at
+ * all until this constant: two rows sharing the same raw id bridged
+ * regardless of the silence between them. Independent review found this lets
+ * a genuinely long pause disappear — a whole stretch of continuous speech can
+ * read with nobody's name printed anywhere in it (LUM-0192, "the zero-headers
+ * blind spot"; `reviewer-display-grouping.md` finding 6).
+ *
+ * Not `FINALIZE_ADJACENCY_GAP_MS` (750 ms): that bound's own doc comment in
+ * `live_transcript_buffer.rs` says it is "deliberately narrower than a normal
+ * conversational pause" — it heals a vendor tail-token drain lag, not a real
+ * silence, and would re-head after an ordinary breath. This repository's own
+ * speaker-timing constants treat **eight seconds** as the significant scale
+ * for a real turn instead: `DEFAULT_LOCAL_CONTEXT_ADVANCE_MS`'s own comment
+ * sizes its 4 s cadence against "an 8 s speaker handoff", and
+ * `MIN_SUSTAINED_LOCAL_SPEECH_MS` (also `live_transcript_buffer.rs`, 8_000) is
+ * that same file's own floor for "a clean sustained turn" significant enough
+ * to stand on its own. 8 s, not the 4 s cadence itself, because the cadence is
+ * a sampling rate — a claim about how often the engine re-samples context —
+ * not a claim about how long a pause reads as "clearly perceptible" to a
+ * transcript reader; reusing it here would re-head mid-sentence on an
+ * ordinary filled pause.
+ */
+const MAX_DIRECT_CONTINUATION_GAP_MS = 8_000;
+
 /** What `stepSpeakerContinuation` carries from one row to the next. */
 export interface SpeakerContinuationState {
   lastNamedSpeakerId: string | null;
@@ -952,6 +981,12 @@ type TimedSentence = Pick<Sentence, 'speakerId' | 'startMs' | 'endMs'>;
  * inside the same envelope the backend already sanctioned for the identical
  * inference. Deliberately the raw cluster id, not the saved-profile-aware
  * canonical key `continuesCanonicalSpeaker` otherwise uses; see LUM-0192.
+ *
+ * The direct-adjacency path (no unattributed row at all — `previous` is
+ * already named) is bounded too, by `MAX_DIRECT_CONTINUATION_GAP_MS`: the
+ * identical raw cluster on both sides is not proof of continuity across an
+ * arbitrarily long real silence, only across one short enough that a reader
+ * would not perceive a new turn starting.
  */
 export function stepSpeakerContinuation(
   state: SpeakerContinuationState,
@@ -972,8 +1007,12 @@ export function stepSpeakerContinuation(
     previous.endMs - state.unattributedRunStartMs <= BRIDGE_MAX_UNATTRIBUTED_RUN_MS &&
     sentence.startMs - previous.endMs <= BRIDGE_ADJACENCY_GAP_MS;
 
+  const withinDirectContinuationGap =
+    previous !== null && sentence.startMs - previous.endMs <= MAX_DIRECT_CONTINUATION_GAP_MS;
+
   const continues =
-    bridgesUnattributedGap || continuesCanonicalSpeaker(previous, sentence, identities);
+    bridgesUnattributedGap ||
+    (withinDirectContinuationGap && continuesCanonicalSpeaker(previous, sentence, identities));
 
   let next: SpeakerContinuationState;
   if (sentence.speakerId === null) {

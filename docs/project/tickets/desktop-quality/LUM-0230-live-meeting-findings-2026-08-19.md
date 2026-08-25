@@ -214,3 +214,23 @@ floor.
 
 **Decision 3** — the folds assertion in `meetingCaptionQuality.test.ts` is untouched, as
 instructed; still red, on purpose, for the reason already on record.
+
+### 2026-08-22 (follow-up) — the three zero-headers sub-cases resolved: chain-level check plus a real display fix
+
+Two changes closed the open question above. **Scorer-side:** the zero-headers check now walks
+the full continuation chain backward (`chainHasHeader`, `meetingRowTruth.test.ts`), not just the
+current span — a span bridging in from a *previous* span that was already headed is not
+"nobody's name is ever printed," the reader saw it at the top of the same joined paragraph.
+**Production-side:** `continuesCanonicalSpeaker`'s direct-adjacency path in `transcript.ts` had
+no time bound at all; a new `MAX_DIRECT_CONTINUATION_GAP_MS` (8s, researched against this
+codebase's own `MIN_SUSTAINED_LOCAL_SPEECH_MS`/`DEFAULT_LOCAL_CONTEXT_ADVANCE_MS` constants, not
+the too-narrow `FINALIZE_ADJACENCY_GAP_MS`) now reopens the header after a genuinely long real
+pause. Red-proofed with a synthetic 10s-vs-2s pair (`speakerContinuation.test.ts`), independent
+of whether it moves today's captures.
+
+Result on today's captures: zero-header failures on `prints one speaker header per continuous
+same-speaker turn` went from 2 speechmatics / 4 soniox / 1 elevenlabs to **0 on all three
+vendors** — the chain-walk alone accounts for all seven (every real gap involved turned out
+short enough that the pause bound doesn't change its own continuation status; the bound is
+independently justified and red-proofed, not measured against today's numbers). Full write-up:
+`.plumbline/runs/20260819-vendor-diarization-and-transcript-readability/findings/scorer-semantics.md`.
