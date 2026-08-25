@@ -398,16 +398,21 @@ impl PyannoteSegmenter {
 /// no single stretch exceeds this constant and the aggregate overlap inside
 /// one turn stays under a third of its frames even against an adversarial
 /// dropout cadence.
-/// Measured on AMI ES2004a: with no survival at all, DER is 27.65%;
+/// Measured on AMI ES2004a with the earned-refill budget (LUM-0192 has the
+/// full measurement history): with no survival at all, DER is 27.65%;
 /// unbounded, confusion doubles (1.56% -> 3.21%) and time-weighted B3-F1
-/// falls 0.973 -> 0.954. At this bound, cumulative-per-run, confusion is
-/// flat and time-weighted B3-F1 is 0.970 at DER 26.46%; per interjection the
-/// flatness is traded slightly for coverage — see the LUM-0192 measurement
-/// table for the earned-refill figures. Larger bounds recover more speech
-/// still (0.4 s reaches DER 23.25% with confusion flat at 1.57%) but fail
-/// the turn-counted B3-F1 floor, which LUM-0192 records as a metric artefact
-/// rather than a quality loss.
-const MAX_SURVIVED_OVERLAP_FRAMES: usize = (MIN_TURN_SAMPLES / 11) / FRAME_SHIFT;
+/// falls 0.973 -> 0.954 — extending through a handover, not an interjection.
+/// A smaller bound (11, ~0.101 s) shipped first at DER 26.02%, confusion
+/// 1.64%, time-weighted B3-F1 0.969. At THIS bound (23 frames, ~0.388 s), DER
+/// is 22.74% — 3.28 points better — while confusion is flat-to-improved
+/// (1.57%) and time-weighted B3-F1 is 0.967, clearing the LUM-0192
+/// gate-metric floor (`findings/b3-scorer-audit.md`) of 0.960 with room to
+/// spare. The turn-counted B3-F1 (0.881 here) is not the gate: LUM-0192's
+/// audit found it counts the pipeline's own hypothesis turns, so it is not
+/// comparable across segmentation changes — it rewards chopping turns finer
+/// and penalizes exactly the legitimate same-speaker merges this bound
+/// produces. `der_gate_verdict` asserts the time-weighted score instead.
+const MAX_SURVIVED_OVERLAP_FRAMES: usize = (MIN_TURN_SAMPLES / 3) / FRAME_SHIFT;
 
 fn turns_from_masks(turns: &mut Vec<SegmentedTurn>, win_start: usize, masks: &[u8], total: usize) {
     let mut run_mask = 0u8;

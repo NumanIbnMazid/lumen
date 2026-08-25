@@ -3372,3 +3372,117 @@ earned-refill numbers on both legs exactly (AMI 26.02% / 0.902 / time-weighted 0
 clusters; LibriSpeech 17.94% / 0.944 / time-weighted 0.957 / 18 clusters), and PASSED under the
 new floors (0.969 ≥ 0.960, 0.957 ≥ 0.945).
 
+## 2026-08-22 — the 0.4 s bound re-measured with the earned refill, and shipped
+
+With the gate swap landed (previous entry), `MIN_TURN_SAMPLES / 3` is re-measured against today's
+tree — the earned refill, not the older cumulative budget the 2026-08-21 table used — before it
+ships.
+
+### Method
+
+One diagnostic edit at a time, in this tree, restored between runs — the same discipline the
+2026-08-21 measurement used:
+
+1. `MAX_SURVIVED_OVERLAP_FRAMES` edited to `(MIN_TURN_SAMPLES / 3) / FRAME_SHIFT` (23 frames ≈
+   0.388 s), `bash scripts/speaker-harness.sh` run in full, both legs.
+2. Constant restored to `/11`; `git diff` on `segmentation.rs` confirmed empty (byte-identical to
+   the committed file) before continuing.
+3. AMI leg re-run at the restored `/11` too, so the `/3` row and today's shipped row come from the
+   same harness invocation and the same gate-swapped code — a clean same-session comparison
+   rather than a diff against yesterday's log.
+
+Both runs used the gate-swap plumbing landed in the previous entry — the AMI floor asserted
+during these two runs was already the new time-weighted one. That does not weaken the check: the
+five pre-registered criteria are evaluated directly against the numbers below regardless of which
+floor the harness happens to assert while producing them, and the floor values themselves (0.960
+/ 0.945) were fixed in the 2026-08-21 entry, before this candidate's time-weighted number
+existed. The count-weighted number is reported anyway, against the *old* 0.90 floor, exactly as
+the audit predicted it would be needed.
+
+### The measurements
+
+LibriSpeech is **byte-identical** in both runs (no overlap, so it cannot move): DER 17.94%,
+count-weighted B3-F1 0.944, time-weighted 0.957, 18 clusters vs a 20-reader roster, 0 spurious —
+matching every prior recording of this leg exactly.
+
+AMI ES2004a at the shipped threshold 0.40, both rows from this session:
+
+| | shipped `/11` earned-refill (today) | `/3` earned-refill (today) |
+| --- | ---: | ---: |
+| DER | 26.02% | **22.74%** |
+| miss% | 23.78 | 20.54 |
+| FA% | 0.60 | 0.63 |
+| conf% | 1.64 | **1.57** |
+| count-weighted B3-F1 (watched, not gated) | 0.902 | 0.881 |
+| time-weighted B3-F1 (gated, floor 0.960) | 0.969 | **0.967** |
+| clusters vs roster 4 | 6 (spurious 2) | 6 (spurious 2) |
+| harness verdict | PASS | PASS |
+
+The `/11` row is byte-identical to the last recorded earned-refill measurement (26.02% / 0.902 /
+0.969 / 6 clusters) — confirms the gate-swap plumbing changed no measured value on this leg
+either, only which one is asserted.
+
+### Verdict against the five pre-registered criteria (2026-08-21 entry above)
+
+1. AMI time-weighted B3-F1 ≥ 0.960 → **0.967 — PASS** (0.007 slack).
+2. AMI conf% ≤ 2.06 → **1.57 — PASS** (actually below today's own shipped 1.64%; confusion is not
+   merely flat, it is slightly better).
+3. AMI DER improves on the current shipped baseline (26.02%) → **22.74% — PASS**, 3.28 points /
+   12.6% relative.
+4. No new spurious cluster → **6 vs 6 — PASS**, unchanged from today's own `/11` baseline in the
+   same session (the 6-vs-4-roster over-split is pre-existing at the shipped bound, not
+   introduced by this change; over-split is watched, not gated, on this windowed AMI fixture per
+   `oversplit_gate_verdict`'s own doc comment — the roster is not guaranteed complete here).
+5. LibriSpeech byte-identical → **confirmed — PASS**.
+
+**All five pass.** The count-weighted B3-F1 (0.881) would still fail the pre-swap 0.90 floor,
+exactly as expected — this candidate needed the metric swap to ship, and now has it, on its own
+recorded merits rather than a loosened bound.
+
+### Shipped
+
+`MAX_SURVIVED_OVERLAP_FRAMES` is now `(MIN_TURN_SAMPLES / 3) / FRAME_SHIFT` in
+`apps/desktop/src-tauri/src/speaker_engine/segmentation.rs`, its doc comment rewritten with the
+numbers above (earned-refill semantics unchanged). Harness run once more after the edit was made
+for real, not a diagnostic — both legs PASS the shipped gates, numbers identical to the diagnostic
+above:
+
+```
+LibriSpeech: => SHIPPED thresh 0.40: DER 17.94% <- gated, B3-F1 count-weighted 0.944 (watched
+  only, not gated), time-weighted 0.957 <- gated
+  => OVER-SPLIT WATCH: clusters 18 vs truth roster 20 => spurious 0
+  DER gate PASS (bounds: max_der=Some(0.2) min_b3_f1_tw=Some(0.945))
+AMI:        => SHIPPED thresh 0.40: DER 22.74% <- gated, B3-F1 count-weighted 0.881 (watched
+  only, not gated), time-weighted 0.967 <- gated
+  => OVER-SPLIT WATCH: clusters 6 vs truth roster 4 => spurious 2  <- MORE speakers reported
+  than the fixture contains
+  DER gate PASS (bounds: max_der=Some(0.38) min_b3_f1_tw=Some(0.96))
+== speaker harness PASS
+```
+
+**Gates, this working tree** (territory: `segmentation.rs`'s `MAX_SURVIVED_OVERLAP_FRAMES` +
+doc, `der_eval.rs` gate plumbing, `speaker-harness.sh`):
+
+```
+cargo test --bin lumen speaker_engine::segmentation:: -- --test-threads=1   → 15 passed, 0 failed
+cargo test --bin lumen speaker_engine::der_eval::gate_tests -- --test-threads=1
+                                                                             → 21 passed, 0 failed
+cargo test --bin lumen -- --test-threads=1                                  → 1398 passed, 0 failed,
+  42 ignored
+cargo fmt -- --check                                                       → der_eval.rs and
+  segmentation.rs clean; one pre-existing, untouched diff in degenerate_audio.rs (another unit's
+  file, not touched here)
+cargo clippy --bin lumen --tests                                           → 14 distinct warnings,
+  unchanged; the one inside a touched file (der_eval.rs:1790, `.max(0.0) as f64`) is the same
+  pre-existing, unrelated cast on code this change did not edit — confirmed by diff, line number
+  shifted only; the rest are in live_vendor_session.rs / live_transcript_buffer.rs / db/mod.rs,
+  none touched here
+pnpm tickets:check                                                          → OK, 236 tickets
+  evaluated, no new unbacked status claims (37 pre-existing baselined violations)
+bash scripts/speaker-harness.sh                                             → PASS both legs (table
+  above)
+```
+
+No paid or live-vendor leg run, per instruction — that confirmation is the orchestrator's to run
+next. Full resolution recorded in the run's `findings/decision-gate-metric.md` for
+`plumb resolve-attention`.
