@@ -1766,6 +1766,7 @@ fn evaluate_pipeline_der_with_spans(
     );
     let mut shipped_wf1: Option<f32> = None;
     let mut best: Option<(f32, f32)> = None;
+    let mut best_wf1: Option<f32> = None;
     let mut best_der: Option<(f64, f32)> = None;
     let mut shipped: Option<(f64, f32)> = None;
     let mut shipped_clusters: Option<usize> = None;
@@ -1810,6 +1811,9 @@ fn evaluate_pipeline_der_with_spans(
         if best.is_none_or(|(b, _)| f1 > b) {
             best = Some((f1, t));
         }
+        if best_wf1.is_none_or(|b| wf1 > b) {
+            best_wf1 = Some(wf1);
+        }
         if best_der.is_none_or(|(value, _)| der.der < value) {
             best_der = Some((der.der, t));
         }
@@ -1852,7 +1856,8 @@ fn evaluate_pipeline_der_with_spans(
     match shipped {
         Some((der, b3_f1)) => {
             println!(
-                "  => SHIPPED thresh {:.2}: DER {:.2}%, B3-F1 {:.3} (time-weighted {:.3})  <- what the gate asserts",
+                "  => SHIPPED thresh {:.2}: DER {:.2}% <- gated, B3-F1 count-weighted {:.3} \
+                 (watched only, not gated), time-weighted {:.3} <- gated",
                 SHIPPED_THRESHOLD,
                 der * 100.0,
                 b3_f1,
@@ -1879,8 +1884,10 @@ fn evaluate_pipeline_der_with_spans(
             Some(PipelineSweepBest {
                 der,
                 b3_f1,
+                b3_f1_weighted: shipped_wf1.unwrap_or(0.0),
                 best_der: best_der.map(|(value, _)| value),
                 best_b3_f1: best.map(|(value, _)| value),
+                best_b3_f1_weighted: best_wf1,
                 clusters_at_shipped,
                 truth_speakers,
             })
@@ -1928,12 +1935,27 @@ fn threshold_note(t: f32) -> &'static str {
 struct PipelineSweepBest {
     /// Zero-collar overlap-aware DER at [`SHIPPED_THRESHOLD`].
     der: f64,
-    /// B-cubed F1 at [`SHIPPED_THRESHOLD`].
+    /// Count-weighted (per-turn) B-cubed F1 at [`SHIPPED_THRESHOLD`]. Watched
+    /// and printed on every run, but **not gated**: its elements are the
+    /// pipeline's own hypothesis turns, so it is not comparable across
+    /// segmentation changes — merging correct turns lowers it with zero
+    /// attribution change, splitting them raises it (LUM-0192 gate-metric
+    /// audit, `findings/b3-scorer-audit.md`). [`Self::b3_f1_weighted`] is the
+    /// floor [`der_gate_verdict`] asserts.
     b3_f1: f32,
+    /// Duration-weighted (time-weighted) B-cubed F1 at [`SHIPPED_THRESHOLD`]
+    /// — boundary-invariant under re-splitting or merging same-speaker turns,
+    /// so unlike [`Self::b3_f1`] it is comparable across segmentation
+    /// changes. This is the value [`der_gate_verdict`] asserts.
+    b3_f1_weighted: f32,
     /// Best DER anywhere in the sweep. Reported, never asserted.
     best_der: Option<f64>,
-    /// Best B-cubed F1 anywhere in the sweep. Reported, never asserted.
+    /// Best count-weighted B-cubed F1 anywhere in the sweep. Reported, never
+    /// asserted.
     best_b3_f1: Option<f32>,
+    /// Best time-weighted B-cubed F1 anywhere in the sweep. Reported, never
+    /// asserted.
+    best_b3_f1_weighted: Option<f32>,
     /// Distinct clusters the pipeline reported at [`SHIPPED_THRESHOLD`] — i.e.
     /// how many people the product would show for this audio.
     clusters_at_shipped: usize,
@@ -1992,12 +2014,21 @@ fn oversplit_gate_verdict(best: Option<PipelineSweepBest>, enabled: bool) -> Res
 /// LUM-0119: the machine-asserted regression gate. Bounds come from the
 /// harness (recorded baseline + tolerance), not hand-recorded ledger rows.
 /// `None` bounds are not asserted, so exploratory sweeps keep working.
+///
+/// The B3-F1 floor asserts [`PipelineSweepBest::b3_f1_weighted`] (time-
+/// weighted), not [`PipelineSweepBest::b3_f1`] (count-weighted): the LUM-0192
+/// gate-metric audit (`findings/b3-scorer-audit.md`) found the count-weighted
+/// score is computed over the pipeline's own hypothesis turns, so it is not
+/// comparable across segmentation changes — it rewards chopping turns finer
+/// and punishes legitimate merges. The count-weighted value stays on
+/// [`PipelineSweepBest`] and is still printed every run; this gate watches it
+/// without asserting it.
 fn der_gate_verdict(
     best: Option<PipelineSweepBest>,
     max_der: Option<f64>,
-    min_b3_f1: Option<f32>,
+    min_b3_f1_tw: Option<f32>,
 ) -> Result<(), String> {
-    if max_der.is_none() && min_b3_f1.is_none() {
+    if max_der.is_none() && min_b3_f1_tw.is_none() {
         return Ok(());
     }
     let Some(best) = best else {
@@ -2024,19 +2055,20 @@ fn der_gate_verdict(
             ));
         }
     }
-    if let Some(min_f1) = min_b3_f1 {
-        if best.b3_f1 < min_f1 {
+    if let Some(min_f1_tw) = min_b3_f1_tw {
+        if best.b3_f1_weighted < min_f1_tw {
             return Err(format!(
-                "DER gate REGRESSION: B3-F1 {:.3} at the shipped threshold {:.2} is below the \
-                 bound {:.3}{}",
-                best.b3_f1,
+                "DER gate REGRESSION: time-weighted B3-F1 {:.3} at the shipped threshold {:.2} is \
+                 below the bound {:.3}{} (count-weighted B3-F1 {:.3}, watched only, not gated)",
+                best.b3_f1_weighted,
                 SHIPPED_THRESHOLD,
-                min_f1,
-                best.best_b3_f1
+                min_f1_tw,
+                best.best_b3_f1_weighted
                     .map(|value| format!(
                         " (the sweep reaches {value:.3} somewhere else, which is not what ships)"
                     ))
-                    .unwrap_or_default()
+                    .unwrap_or_default(),
+                best.b3_f1,
             ));
         }
     }
@@ -4550,17 +4582,20 @@ fn threshold_eval() {
         }
         // LUM-0119 machine gate: the harness records a baseline and sets these
         // bounds; a regression fails the test instead of a hand-read ledger.
+        // LUM-0192 gate-metric audit: the B3-F1 floor is asserted on the
+        // time-weighted score (LUMEN_EVAL_ASSERT_MIN_B3F1_TW), not the
+        // count-weighted one — see `der_gate_verdict`.
         let max_der = std::env::var("LUMEN_EVAL_ASSERT_DER_MAX")
             .ok()
             .and_then(|value| value.parse::<f64>().ok());
-        let min_b3_f1 = std::env::var("LUMEN_EVAL_ASSERT_MIN_B3F1")
+        let min_b3_f1_tw = std::env::var("LUMEN_EVAL_ASSERT_MIN_B3F1_TW")
             .ok()
             .and_then(|value| value.parse::<f32>().ok());
-        if let Err(message) = der_gate_verdict(pipeline_best, max_der, min_b3_f1) {
+        if let Err(message) = der_gate_verdict(pipeline_best, max_der, min_b3_f1_tw) {
             panic!("{message}");
         }
-        if max_der.is_some() || min_b3_f1.is_some() {
-            println!("  DER gate PASS (bounds: max_der={max_der:?} min_b3_f1={min_b3_f1:?})");
+        if max_der.is_some() || min_b3_f1_tw.is_some() {
+            println!("  DER gate PASS (bounds: max_der={max_der:?} min_b3_f1_tw={min_b3_f1_tw:?})");
         }
         // LUM-0192 over-split gate. Only fixtures whose reference lists every
         // speaker in the audio may switch this on.
@@ -5506,8 +5541,10 @@ mod gate_tests {
         Some(PipelineSweepBest {
             der,
             b3_f1,
+            b3_f1_weighted: b3_f1,
             best_der: Some(der - 0.05),
             best_b3_f1: Some(b3_f1 + 0.05),
+            best_b3_f1_weighted: Some(b3_f1 + 0.05),
             clusters_at_shipped: 2,
             truth_speakers: 2,
         })
@@ -5547,8 +5584,10 @@ mod gate_tests {
         let best = Some(PipelineSweepBest {
             der: 0.28,
             b3_f1: 0.86,
+            b3_f1_weighted: 0.86,
             best_der: Some(0.14),
             best_b3_f1: Some(0.94),
+            best_b3_f1_weighted: Some(0.94),
             clusters_at_shipped: 2,
             truth_speakers: 2,
         });
@@ -5561,10 +5600,76 @@ mod gate_tests {
         );
 
         let f1_error = der_gate_verdict(best, None, Some(0.90)).unwrap_err();
-        assert!(f1_error.contains("0.860"), "shipped B3-F1: {f1_error}");
+        assert!(
+            f1_error.contains("0.860"),
+            "shipped time-weighted B3-F1: {f1_error}"
+        );
         assert!(
             f1_error.contains("0.940") && f1_error.contains("not what ships"),
             "same for the F1 side: {f1_error}"
+        );
+    }
+
+    /// LUM-0192 gate-metric audit (`findings/b3-scorer-audit.md`): the B3-F1
+    /// floor must read [`PipelineSweepBest::b3_f1_weighted`] (time-weighted),
+    /// never [`PipelineSweepBest::b3_f1`] (count-weighted) — the count-
+    /// weighted score is computed over the pipeline's own hypothesis turns,
+    /// so it rewards chopping turns finer and punishes legitimate merges.
+    /// Proven by making the two metrics disagree in both directions.
+    #[test]
+    fn der_gate_asserts_the_time_weighted_b3_f1_not_the_count_weighted_one() {
+        // Count-weighted would have FAILED the floor used here; time-weighted
+        // clears it. If the gate still read count-weighted this would fail.
+        let low_count_high_weighted = Some(PipelineSweepBest {
+            der: 0.10,
+            b3_f1: 0.70,
+            b3_f1_weighted: 0.97,
+            best_der: Some(0.10),
+            best_b3_f1: Some(0.70),
+            best_b3_f1_weighted: Some(0.97),
+            clusters_at_shipped: 2,
+            truth_speakers: 2,
+        });
+        assert!(
+            der_gate_verdict(low_count_high_weighted, None, Some(0.90)).is_ok(),
+            "a low count-weighted score must not fail the gate when the time-weighted score \
+             clears the floor"
+        );
+
+        // The reverse: count-weighted would have PASSED the old floor;
+        // time-weighted fails it. The gate must fail, and its message must
+        // name the time-weighted number while still watching (not asserting)
+        // the count-weighted one, so it is never silently dropped.
+        let high_count_low_weighted = Some(PipelineSweepBest {
+            der: 0.10,
+            b3_f1: 0.97,
+            b3_f1_weighted: 0.70,
+            best_der: Some(0.10),
+            best_b3_f1: Some(0.97),
+            best_b3_f1_weighted: Some(0.85),
+            clusters_at_shipped: 2,
+            truth_speakers: 2,
+        });
+        let err = der_gate_verdict(high_count_low_weighted, None, Some(0.90)).unwrap_err();
+        assert!(
+            err.contains("time-weighted B3-F1 0.700"),
+            "the failure names the asserted (time-weighted) number: {err}"
+        );
+        assert!(
+            err.contains("below the bound 0.900"),
+            "the failure names the floor: {err}"
+        );
+        assert!(
+            err.contains("0.850") && err.contains("not what ships"),
+            "the sweep-best time-weighted number is named as a diagnostic: {err}"
+        );
+        assert!(
+            err.contains("count-weighted B3-F1 0.970") && err.contains("watched only, not gated"),
+            "the watched count-weighted number is named, never silently dropped: {err}"
+        );
+        assert!(
+            !err.contains("time-weighted B3-F1 0.970"),
+            "must not have gated on the count-weighted value instead: {err}"
         );
     }
 
@@ -5581,8 +5686,10 @@ mod gate_tests {
         Some(PipelineSweepBest {
             der: 0.15,
             b3_f1: 0.98,
+            b3_f1_weighted: 0.98,
             best_der: Some(0.14),
             best_b3_f1: Some(0.99),
+            best_b3_f1_weighted: Some(0.99),
             clusters_at_shipped,
             truth_speakers,
         })
@@ -5665,8 +5772,10 @@ mod gate_tests {
         let over_split = Some(PipelineSweepBest {
             der: 0.15,
             b3_f1: 0.98,
+            b3_f1_weighted: 0.98,
             best_der: None,
             best_b3_f1: None,
+            best_b3_f1_weighted: None,
             clusters_at_shipped: distinct,
             truth_speakers: 2,
         });

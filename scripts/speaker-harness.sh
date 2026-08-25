@@ -21,11 +21,21 @@
 # ~/.lumen/models and ${XDG_CACHE_HOME:-~/.cache}/lumen/eval — safe to re-run.
 #
 # Bounds (env-overridable) — recorded baselines + tolerance, see LUM-0119:
-#   NSPK_DER_MAX / NSPK_B3F1_MIN    — committed-fixture leg
+#   NSPK_DER_MAX / NSPK_TW_B3F1_MIN — committed-fixture leg
 #     (baseline 2026-07-26: best zero-collar DER 15.95% @ thresh 0.60, miss-
-#      dominated 10.62%; best B3-F1 0.980 @ 0.45 — bounds = baseline + margin)
-#   AMI_DER_MAX / AMI_B3F1_MIN      — AMI ES2004a natural-meeting leg
-#     (baseline: DER 32.78%, pipeline B3-F1 0.934; bounds include margin)
+#      dominated 10.62%; shipped-threshold time-weighted B3-F1 baseline 0.957)
+#   AMI_DER_MAX / AMI_TW_B3F1_MIN   — AMI ES2004a natural-meeting leg
+#     (baseline: DER 26.02%, shipped-threshold time-weighted B3-F1 0.969)
+#
+#   The B3-F1 floors gate the TIME-WEIGHTED score (`der_eval.rs`'s
+#   `bcubed_weighted`), not the count-weighted one: the LUM-0192 gate-metric
+#   audit (`findings/b3-scorer-audit.md`, run
+#   20260819-vendor-diarization-and-transcript-readability) found the
+#   count-weighted score is computed over the pipeline's own hypothesis
+#   turns, so it is not comparable across segmentation changes — it rewards
+#   chopping turns finer and punishes legitimate merges. The count-weighted
+#   value is still computed and printed on every run (the `=> SHIPPED` line)
+#   as a watched diagnostic; nothing in this harness asserts it.
 #
 # This script is both the CI entry (.github/workflows/speaker-harness.yml) and
 # the release-checklist gate. Exit 0 = no regression.
@@ -41,9 +51,9 @@ EMB_SHA256="e9848563da86f263117134dfd7ad63c92355b37de492b55e325400c9d9c39012"
 LEG="${1:-all}"
 
 NSPK_DER_MAX="${NSPK_DER_MAX:-0.20}"
-NSPK_B3F1_MIN="${NSPK_B3F1_MIN:-0.93}"
+NSPK_TW_B3F1_MIN="${NSPK_TW_B3F1_MIN:-0.945}"
 AMI_DER_MAX="${AMI_DER_MAX:-0.38}"
-AMI_B3F1_MIN="${AMI_B3F1_MIN:-0.90}"
+AMI_TW_B3F1_MIN="${AMI_TW_B3F1_MIN:-0.960}"
 
 command -v ffmpeg >/dev/null || { echo "ffmpeg required (brew install ffmpeg / apt-get install ffmpeg)"; exit 1; }
 command -v unzip >/dev/null || { echo "unzip required"; exit 1; }
@@ -70,14 +80,14 @@ fi
   exit 1
 }
 
-run_gate() { # wav rttm der_max b3f1_min label
-  local wav="$1" rttm="$2" der_max="$3" b3f1_min="$4" label="$5"
+run_gate() { # wav rttm der_max tw_b3f1_min label
+  local wav="$1" rttm="$2" der_max="$3" tw_b3f1_min="$4" label="$5"
   local log="$OUT/gate-$label.log"
-  echo "== DER gate [$label]: max_der=$der_max min_b3f1=${b3f1_min:-none}"
+  echo "== DER gate [$label]: max_der=$der_max min_b3f1_tw=${tw_b3f1_min:-none}"
   if ( cd "$TAURI" && \
     env LUMEN_EVAL_WAV="$wav" LUMEN_EVAL_RTTM="$rttm" LUMEN_EVAL_SEG=pyannote \
     LUMEN_EVAL_ASSERT_DER_MAX="$der_max" \
-    ${b3f1_min:+LUMEN_EVAL_ASSERT_MIN_B3F1="$b3f1_min"} \
+    ${tw_b3f1_min:+LUMEN_EVAL_ASSERT_MIN_B3F1_TW="$tw_b3f1_min"} \
     cargo test --bin lumen speaker_engine::der_eval::threshold_eval -- --ignored --nocapture ) \
     > "$log" 2>&1; then
     # OVER-SPLIT WATCH and SHIPPED carry the two numbers that track the
@@ -116,7 +126,7 @@ if [ "$LEG" = "all" ] || [ "$LEG" = "nspk" ]; then
   printf '%s]' "$RTTM" > "$OUT/nspk.segments.json"
   ffmpeg -y -f concat -safe 0 -i "$OUT/concat.txt" -c copy "$OUT/nspk.wav" 2>/dev/null
   echo "== $n-speaker fixture: ${cursor}s total"
-  run_gate "$OUT/nspk.wav" "$OUT/nspk.segments.json" "$NSPK_DER_MAX" "$NSPK_B3F1_MIN" "librispeech-${n}spk"
+  run_gate "$OUT/nspk.wav" "$OUT/nspk.segments.json" "$NSPK_DER_MAX" "$NSPK_TW_B3F1_MIN" "librispeech-${n}spk"
 fi
 
 # ---------------------------------------------------------------------------
@@ -172,7 +182,7 @@ if [ "$LEG" = "all" ] || [ "$LEG" = "ami" ]; then
     "$OUT/ami-truth/ami-es2004a.turn-truth.json" \
     "$OUT/ami-es2004a-720-840.segments.json" 720 120
   run_gate "$OUT/ami-es2004a-720-840.wav" \
-    "$OUT/ami-es2004a-720-840.segments.json" "$AMI_DER_MAX" "$AMI_B3F1_MIN" \
+    "$OUT/ami-es2004a-720-840.segments.json" "$AMI_DER_MAX" "$AMI_TW_B3F1_MIN" \
     "ami-es2004a-720-840"
 fi
 
