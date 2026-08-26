@@ -666,20 +666,25 @@ for (const vendor of MEETING_VENDORS) {
     // `Error: Expect test to fail`. Two live defects hidden and one non-defect
     // raised. Removed so each vendor reports its own state.
     //
-    // Be precise about why elevenlabs does not throw, because it is not a fix.
-    // Its capture cannot express the defect: measured on the file this reads,
-    // 501 frames, 6 031 row-renders, 2 433 of them carrying `speaker_id: null`,
-    // and **every** roster entry at `match_source: "unknown"` — not one
-    // `provisional` cluster in the whole capture. So `speakerIsProvisional` never
-    // fires, the dwell measurement has nothing to measure, and `[]` equals `[]`.
-    // The elevenlabs pass here is **vacuous, and unmeasured is not fixed**. What
-    // stands between that and a lie is the capability guard above, which fails
-    // red on this same capture and says so in its own message. If that guard is
-    // ever weakened or skipped, this line starts lying immediately.
+    // The paragraph that stood here described elevenlabs as passing this line
+    // vacuously, on generation `7ac4ad075a7f4451bed1b514a61aa6ba`. That is no
+    // longer what happens, and a stale note about a vacuous green is the exact
+    // lie it was written to prevent — so it is corrected here rather than left
+    // to be read as current. Measured on the newest elevenlabs generation in
+    // `.qa-fixtures/live-sequence/`, which is the capture this reads:
+    // elevenlabs **throws**, `unknownRowFrames=500`, worst run 84 000 ms on the
+    // row "like that. Yeah.". All three vendors now report a real dwell defect
+    // on their own numbers.
+    //
+    // One half of the old note survives and still matters: elevenlabs carries no
+    // `provisional` cluster in any frame, so `speakerIsProvisional` never fires
+    // and the promotion-gate axis genuinely is unmeasured on this vendor. That
+    // is what the capability guard above reports, and it is red for that reason
+    // — not because the dwell is unmeasurable. The dwell here is measured, on
+    // the null-id lane, and it is red on its own evidence.
     //
     // Do not date these captures by file mtime — the manifest carries no date
-    // field. Identify them by generation id; the elevenlabs one read here is
-    // `7ac4ad075a7f4451bed1b514a61aa6ba`.
+    // field. Identify them by generation id.
     //
     // The budget stays at 5 000 ms —
     // `MIN_CONFIRMED_LOCAL_SPEECH_MS`, what the durability gate needs to promote
