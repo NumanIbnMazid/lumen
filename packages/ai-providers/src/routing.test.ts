@@ -6,6 +6,7 @@ import {
   canaryBucket,
   defaultRoutingPolicy,
   diffRoutingPolicies,
+  diffVendorRoutingMoves,
   resolveAdapter,
   resolveVendorChain,
   resolveVendorForCapability,
@@ -197,7 +198,7 @@ describe('resolveAdapter', () => {
   });
 });
 
-describe('diffRoutingPolicies', () => {
+describe('diffVendorRoutingMoves', () => {
   it('emits a change when a primary vendor differs; added route has from=null', () => {
     const oldP = defaultRoutingPolicy(1);
     // Swap stt.batch primary to deepgram.
@@ -207,16 +208,16 @@ describe('diffRoutingPolicies', () => {
         r.capability === 'stt.batch' ? { ...r, primaryVendorId: 'deepgram' as const } : r
       ),
     };
-    expect(diffRoutingPolicies(oldP, newP)).toEqual([
+    expect(diffVendorRoutingMoves(oldP, newP)).toEqual([
       { capability: 'stt.batch', fromVendorId: 'speechmatics', toVendorId: 'deepgram' },
     ]);
     // From a null baseline, every route is an addition.
-    expect(diffRoutingPolicies(null, oldP).length).toBe(oldP.routes.length);
+    expect(diffVendorRoutingMoves(null, oldP).length).toBe(oldP.routes.length);
   });
 
   it('emits nothing when primaries are unchanged', () => {
     const p = defaultRoutingPolicy(1);
-    expect(diffRoutingPolicies(p, p)).toEqual([]);
+    expect(diffVendorRoutingMoves(p, p)).toEqual([]);
   });
 
   it('detects a re-pointed language selector the primary-only diff missed', () => {
@@ -233,7 +234,7 @@ describe('diffRoutingPolicies', () => {
           : r
       ),
     };
-    expect(diffRoutingPolicies(oldP, newP)).toEqual([
+    expect(diffVendorRoutingMoves(oldP, newP)).toEqual([
       {
         capability: 'stt.batch',
         fromVendorId: 'speechmatics',
@@ -256,7 +257,7 @@ describe('diffRoutingPolicies', () => {
           : r
       ),
     };
-    expect(diffRoutingPolicies(oldP, newP)).toEqual([
+    expect(diffVendorRoutingMoves(oldP, newP)).toEqual([
       {
         capability: 'llm.recap',
         fromVendorId: 'assemblyai',
@@ -277,7 +278,7 @@ describe('diffRoutingPolicies', () => {
       ),
     };
     // Primary change AND bn (was insulated at speechmatics) now falls to deepgram.
-    expect(diffRoutingPolicies(oldP, newP)).toEqual([
+    expect(diffVendorRoutingMoves(oldP, newP)).toEqual([
       { capability: 'stt.batch', fromVendorId: 'speechmatics', toVendorId: 'deepgram' },
       {
         capability: 'stt.batch',
@@ -298,8 +299,99 @@ describe('diffRoutingPolicies', () => {
       ),
     };
     // Only the primary (non-bn traffic) moves; bn stays on speechmatics → no selector change.
-    expect(diffRoutingPolicies(oldP, newP)).toEqual([
+    expect(diffVendorRoutingMoves(oldP, newP)).toEqual([
       { capability: 'stt.batch', fromVendorId: 'speechmatics', toVendorId: 'deepgram' },
+    ]);
+  });
+});
+
+describe('diffRoutingPolicies', () => {
+  it('reports every operational field change in deterministic order', () => {
+    const oldPolicy = policy();
+    const oldRoute = oldPolicy.routes[0];
+    if (!oldRoute) throw new Error('test policy must contain stt.batch');
+    const newPolicy: VendorRoutingPolicy = {
+      ...oldPolicy,
+      routes: [
+        {
+          ...oldRoute,
+          primaryVendorId: 'speechmatics',
+          fallbackVendorIds: ['soniox', 'deepgram'],
+          selectors: [
+            { kind: 'region', match: 'eu', vendorId: 'speechmatics' },
+            { kind: 'language', match: 'bn', vendorId: 'soniox' },
+          ],
+          canary: { vendorId: 'soniox', percent: 25 },
+          enabled: false,
+          failoverAfterConsecutiveErrors: 5,
+        },
+      ],
+    };
+
+    expect(diffRoutingPolicies(oldPolicy, newPolicy).map((change) => change.kind)).toEqual([
+      'primary',
+      'fallbacks',
+      'selectors',
+      'canary',
+      'enabled',
+      'failoverThreshold',
+    ]);
+  });
+
+  it('treats fallback and selector order as operational', () => {
+    const oldPolicy = policy();
+    const oldRoute = oldPolicy.routes[0];
+    if (!oldRoute) throw new Error('test policy must contain stt.batch');
+    const reordered: VendorRoutingPolicy = {
+      ...oldPolicy,
+      routes: [
+        {
+          ...oldRoute,
+          fallbackVendorIds: [...oldRoute.fallbackVendorIds].reverse(),
+          selectors: [{ kind: 'region', match: 'eu', vendorId: 'deepgram' }, ...oldRoute.selectors],
+        },
+      ],
+    };
+    const reorderedRoute = reordered.routes[0];
+    if (!reorderedRoute) throw new Error('test policy must contain stt.batch');
+    const reorderedAgain: VendorRoutingPolicy = {
+      ...reordered,
+      routes: [
+        {
+          ...reorderedRoute,
+          selectors: [...reorderedRoute.selectors].reverse(),
+        },
+      ],
+    };
+
+    expect(diffRoutingPolicies(oldPolicy, reordered).map((change) => change.kind)).toEqual([
+      'fallbacks',
+      'selectors',
+    ]);
+    expect(diffRoutingPolicies(reordered, reorderedAgain).map((change) => change.kind)).toEqual([
+      'selectors',
+    ]);
+  });
+
+  it('emits one route record for additions and removals', () => {
+    const oldPolicy = defaultRoutingPolicy(1);
+    const removed = oldPolicy.routes[0];
+    if (!removed) throw new Error('default policy must contain a route');
+    const replacement = policy().routes[0];
+    if (!replacement) throw new Error('test policy must contain a route');
+    const newPolicy: VendorRoutingPolicy = {
+      ...oldPolicy,
+      routes: [...oldPolicy.routes.slice(1), { ...replacement, capability: 'speaker.identity' }],
+    };
+
+    expect(diffRoutingPolicies(oldPolicy, newPolicy)).toEqual([
+      { kind: 'route', capability: removed.capability, before: removed, after: null },
+      {
+        kind: 'route',
+        capability: 'speaker.identity',
+        before: null,
+        after: { ...replacement, capability: 'speaker.identity' },
+      },
     ]);
   });
 });

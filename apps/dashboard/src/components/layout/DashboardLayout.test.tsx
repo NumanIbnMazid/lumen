@@ -14,7 +14,13 @@ const { DashboardLayout } = await import('./DashboardLayout.js');
 // Blocks, Level A). Lock the shell's bypass affordance so a layout refactor
 // can't silently drop it.
 const html = renderToStaticMarkup(
-  <DashboardLayout pendingAlerts={0} lastRefresh={null} onRefresh={() => {}} refreshing={false}>
+  <DashboardLayout
+    pendingAlerts={0}
+    storeBackend="postgres"
+    lastRefresh={null}
+    onRefresh={() => {}}
+    refreshing={false}
+  >
     <div>PAGE_BODY_MARKER</div>
   </DashboardLayout>
 );

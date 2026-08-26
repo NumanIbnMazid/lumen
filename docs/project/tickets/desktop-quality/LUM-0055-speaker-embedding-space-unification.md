@@ -6,6 +6,7 @@
 **Owner:** Unassigned
 **Created:** 2026-07-08
 **Updated:** 2026-07-08
+**Issue:** #95
 **Related:** `docs/project/redesign/2026-lumen-ai-meeting-platform-redesign.md` (WS-A0); design doc `numanibnmazid-redesign-phase-2-design-20260708-104500.md`; supersedes framing in LUM-0017 / LUM-0025
 
 ## Problem
@@ -89,6 +90,15 @@ Voiceprint/cluster records gain an acoustic `embedding` (vector) + `embedding_mo
 - Space change orphans existing enrollments — the re-enroll path must be explicit, not silent.
 
 ## Notes / updates
+
+- 2026-08-09 — Large voice-library latency is now an explicit performance gate. The owner reports
+  speaker assignment slowing as the saved voice library grows. The current exact matcher clones the
+  full normalized embedding candidate set before scanning it for the best and runner-up on repeated
+  live contexts. Preserve the precision-first gate and exact runner-up semantics, but benchmark
+  10/100/1,000/10,000-profile synthetic libraries, remove per-decision whole-library allocation,
+  and keep matching off caption/audio hot paths. Approximate search is not accepted without an exact
+  rerank and labelled recall proof. Skills remain `agentic-engineering` plus
+  `ai-regression-testing`; biometric/private embeddings are never publishable benchmark fixtures.
 
 - 2026-07-08 — Created from phase-2 gate resolution.
 - 2026-07-08 — **Root cause corrected after reading the code**: the engine has NO acoustic embeddings; it matches Speechmatics identifier strings by Jaccard. Ticket rewritten around local acoustic embeddings (sidecar) as the authority. Hosted pyannoteAI dropped (owner work-email blocker + off-device biometric) → local open models + free HF token.

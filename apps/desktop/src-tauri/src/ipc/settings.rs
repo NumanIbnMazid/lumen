@@ -148,7 +148,7 @@ pub fn sanitize_summary_custom_templates(
     }
 
     let mut out: Vec<SummaryCustomTemplate> = by_id.into_values().collect();
-    out.sort_by(|a, b| a.id.to_ascii_lowercase().cmp(&b.id.to_ascii_lowercase()));
+    out.sort_by_key(|a| a.id.to_ascii_lowercase());
     out
 }
 
@@ -203,8 +203,8 @@ pub struct Settings {
     pub assembly_ai_llm_gateway_region: String,
     /// Speechmatics API key — live captions and batch transcription.
     pub speechmatics_api_key: Option<String>,
-    /// Regional Speechmatics hostname slug (e.g. `eu2`, `eu1`, `us1`). Batch (`*.asr.*`) and realtime
-    /// (`*.rt.*`) services must match the region where the API key was issued — otherwise HTTP 401.
+    /// Speechmatics portal/batch region. Realtime routing maps these values to
+    /// the separate current global/EU/US realtime endpoint set.
     #[serde(default = "default_speechmatics_region")]
     pub speechmatics_region: String,
     /// Live streaming STT backend for **live captions**: `speechmatics` (default)
@@ -333,6 +333,7 @@ pub struct Settings {
 /// Optional profile fields shown in Account; stored locally (not the Supabase Auth user table).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+#[derive(Default)]
 pub struct CloudAccountProfile {
     #[serde(default)]
     pub display_name: String,
@@ -348,19 +349,6 @@ pub struct CloudAccountProfile {
     /// File name under `~/.lumen` from [`crate::ipc::account_profile::import_profile_avatar`].
     #[serde(default)]
     pub avatar_file_name: Option<String>,
-}
-
-impl Default for CloudAccountProfile {
-    fn default() -> Self {
-        Self {
-            display_name: String::new(),
-            date_of_birth: String::new(),
-            profession: String::new(),
-            organization: String::new(),
-            job_title: String::new(),
-            avatar_file_name: None,
-        }
-    }
 }
 
 /// Subset of [`Settings`] replicated to Turso as `user_preferences` (no API keys, no local paths).
@@ -439,7 +427,7 @@ impl SyncedSettingsPayload {
             transcription_backend: s.transcription_backend.clone(),
             assembly_ai_llm_gateway_model: s.assembly_ai_llm_gateway_model.clone(),
             assembly_ai_llm_gateway_region: s.assembly_ai_llm_gateway_region.clone(),
-            speechmatics_region: s.speechmatics_region.clone(),
+            speechmatics_region: normalize_speechmatics_region(&s.speechmatics_region),
             live_caption_mode: s.live_caption_mode.clone(),
             batch_transcription_mode: s.batch_transcription_mode.clone(),
             live_transcript_mode: s.live_transcript_mode.clone(),
@@ -472,7 +460,7 @@ impl SyncedSettingsPayload {
         target.transcription_backend = self.transcription_backend.clone();
         target.assembly_ai_llm_gateway_model = self.assembly_ai_llm_gateway_model.clone();
         target.assembly_ai_llm_gateway_region = self.assembly_ai_llm_gateway_region.clone();
-        target.speechmatics_region = self.speechmatics_region.clone();
+        target.speechmatics_region = normalize_speechmatics_region(&self.speechmatics_region);
         target.live_caption_mode = normalize_live_caption_mode(&self.live_caption_mode);
         target.batch_transcription_mode =
             normalize_batch_transcription_mode(&self.batch_transcription_mode);
@@ -661,7 +649,7 @@ pub fn clear_cloud_identity_from_config() -> Result<(), String> {
     if let Some(p) = path.parent() {
         std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
     }
-    std::fs::write(&path, json).map_err(|e| e.to_string())?;
+    write_settings_file(&path, &json)?;
     emit_settings_sync_event(&current);
     Ok(())
 }
@@ -710,7 +698,7 @@ pub fn apply_remote_user_preferences_pulled_row(
     if let Some(p) = path.parent() {
         std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
     }
-    std::fs::write(&path, json).map_err(|e| e.to_string())?;
+    write_settings_file(&path, &json)?;
     let uid = row.user_id.trim();
     if !uid.is_empty() && uid != LOCAL_PREFS_USER_ID {
         db.upsert_summary_template_prefs(
@@ -774,6 +762,19 @@ fn default_assembly_ai_llm_gateway_region() -> String {
 fn default_speechmatics_region() -> String {
     "eu1".to_string()
 }
+
+/// Keep the persisted Speechmatics portal region inside the current Batch SaaS
+/// region set. Older releases exposed `uk`, which is not a current production
+/// batch region; heal it (and malformed host-like values) to EU1. Realtime
+/// routing must map this slug through its own endpoint table.
+pub(crate) fn normalize_speechmatics_region(raw: &str) -> String {
+    let normalized = raw.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "eu1" | "eu2" | "us1" | "us2" | "au1" => normalized,
+        "uk" => "eu1".to_string(),
+        _ => default_speechmatics_region(),
+    }
+}
 fn default_live_caption_mode() -> String {
     "enhanced".to_string()
 }
@@ -790,8 +791,17 @@ fn default_live_transcript_skip_to_live_enabled() -> bool {
     false
 }
 
+/// Four seconds, matching what a session has actually run at.
+///
+/// This said `2.0` until 2026-08-19 while the transport clamped anything below
+/// four up to four, so the stated default was fiction: no session ever ran at
+/// two. Now that a reader may genuinely choose a smaller ring
+/// (`uplink_ring_cap_seconds`), leaving this at two would have quietly halved
+/// everybody's buffer as a side effect of making the setting work. The number
+/// moves to where behaviour already was, so nobody's meeting changes unless
+/// they ask for it.
 fn default_live_transcript_uplink_max_seconds() -> f64 {
-    2.0
+    4.0
 }
 
 fn default_live_transcript_skip_to_live_after_seconds() -> f64 {
@@ -1008,6 +1018,138 @@ fn settings_path() -> PathBuf {
     crate::runtime_paths::lumen_data_dir().join("config.json")
 }
 
+/// Write `config.json` and leave it readable only by its owner (LUM-0166).
+///
+/// `std::fs::write` creates at the process umask — 0644 on a default macOS or
+/// Linux account. This file carries `hf_token`, `assembly_ai_api_key`,
+/// `speechmatics_api_key`, `soniox_api_key` and `elevenlabs_api_key` as
+/// plaintext `Option<String>`, so at 0644 every other local account can read
+/// whichever of them the user has set.
+///
+/// Older installs may have `~/.lumen/config.json` at `-rw-r--r--` while
+/// `lumen.db` beside it is `-rw-------`, because the DB sweep covers only the DB
+/// and its backups. The exposure becomes active the moment a key is saved.
+///
+/// **Every writer of this file must route through here.** There are four, and an
+/// earlier draft of this comment claimed there was one:
+/// `clear_cloud_identity_from_config`, `apply_remote_user_preferences_pulled_row`,
+/// `load_settings_from_disk`'s heal path, and `save_settings_inner`. Tightening
+/// only the last of those would leave a sign-out or a Turso pull silently
+/// re-widening the file.
+///
+/// The tighten runs on every write rather than on create, so an install that
+/// already has a 0644 file is repaired the next time settings are written — the
+/// same repair-on-use shape the DB sweep uses. `restrict_file_permissions`
+/// skips the `chmod` when the mode is already 0600, so this is not churn.
+fn write_settings_file(path: &std::path::Path, json: &str) -> Result<(), String> {
+    std::fs::write(path, json).map_err(|e| e.to_string())?;
+    crate::db::restrict_file_permissions(path);
+    Ok(())
+}
+
+#[cfg(test)]
+mod settings_file_mode_tests {
+    use super::*;
+
+    /// Deliberately NOT `settings_path()`. That resolves to the per-process
+    /// LUM-0162 scratch root, which every test in this binary shares — creating
+    /// a `config.json` there would make unrelated tests that call
+    /// `load_settings_from_disk()` read a file where they currently get
+    /// `Settings::default()`. A unique path keeps this test from perturbing the
+    /// suite it runs beside.
+    fn scratch_config_path() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "lumen_settings_mode_{}_{}.json",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_json_is_written_owner_only_even_over_a_world_readable_file() {
+        // LUM-0166. `std::fs::write` creates at the process umask (0644 on a
+        // default account) and does NOT narrow an existing file's mode, so both
+        // halves matter: a fresh install must not be created 0644, and an
+        // existing 0644 install must be repaired rather than left alone.
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = scratch_config_path();
+
+        // Arrange a legacy install shape: config already exists at 0644 while
+        // the adjacent database is restricted.
+        // Seeded without `std::fs::write` on purpose: the sibling test below
+        // scans this very source for direct writes, and a fixture line would
+        // register as an offender.
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&path).expect("seed");
+            f.write_all(b"{}").expect("seed body");
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("seed mode");
+        assert_eq!(
+            std::fs::metadata(&path)
+                .expect("seed meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644,
+            "fixture must start world-readable or it proves nothing"
+        );
+
+        let json = r#"{"assemblyAiApiKey":"secret-value-that-must-not-be-world-readable"}"#;
+        write_settings_file(&path, json).expect("write settings");
+
+        // Observe, then clean up, THEN assert. Asserting first orphans the
+        // fixture in the temp dir on every red run — which this test's own
+        // red-proof run duly did.
+        let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+        let written_back = std::fs::read_to_string(&path).expect("read back");
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(
+            mode, 0o600,
+            "config.json carries vendor API keys in plaintext; it was left {mode:04o}, readable \
+             by every other local account"
+        );
+        // The tighten must not disturb what was written.
+        assert_eq!(written_back, json);
+    }
+
+    /// The mode test above only proves the helper works. This proves the helper
+    /// is the *only* way `config.json` gets written — which is the part that
+    /// silently regresses, because adding a fifth writer is a one-line change
+    /// that compiles and passes every other test.
+    ///
+    /// A source-level assertion is used because Rust cannot express "this
+    /// module may not call `std::fs::write` on this path" in the type system,
+    /// and the alternative — driving all four writers — needs a Tauri
+    /// `AppHandle` and a `DbHandle` for two of them and would write to the
+    /// shared scratch `config.json` for the others. Its known limit: it matches
+    /// on the `&path` / `path` argument shape, so a writer that binds the path
+    /// to a differently-named variable would slip past.
+    #[test]
+    fn every_config_json_writer_routes_through_write_settings_file() {
+        let source = include_str!("settings.rs");
+        // Assembled at runtime so this scanner's own source does not contain
+        // the literal it scans for — an earlier draft matched itself.
+        let needle = format!("std::fs::{}(", "write");
+        let offenders: Vec<&str> = source
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.starts_with("//"))
+            .filter(|line| line.contains(&needle))
+            .collect();
+        assert!(
+            offenders.len() == 1 && offenders[0].starts_with(&needle),
+            "config.json must only ever be written through write_settings_file, which chmods it \
+             0600 afterwards; the only direct write may be the one inside that helper, but found \
+             {}: {offenders:#?}",
+            offenders.len()
+        );
+    }
+}
+
 /// `SPEECHMATICS_BATCH_BASE_URL` wins when set. Otherwise
 /// `https://{region}.asr.api.speechmatics.com/v2` from saved Settings.
 /// Speechmatics API keys are region-scoped; wrong host → HTTP 401 from nginx.
@@ -1107,6 +1249,11 @@ pub(crate) fn load_settings_from_disk() -> Settings {
     if s.max_speakers != max_speakers_before {
         migrated = true;
     }
+    let speechmatics_region_before = s.speechmatics_region.clone();
+    s.speechmatics_region = normalize_speechmatics_region(&s.speechmatics_region);
+    if s.speechmatics_region != speechmatics_region_before {
+        migrated = true;
+    }
 
     let store_ver = s.summary_template_store_version.unwrap_or(0);
     if store_ver < SUMMARY_TEMPLATE_STORE_VERSION {
@@ -1131,7 +1278,7 @@ pub(crate) fn load_settings_from_disk() -> Settings {
     if healed {
         s.config_revision = s.config_revision.saturating_add(1);
         if let Ok(json) = serde_json::to_string_pretty(&s) {
-            let _ = std::fs::write(&path, json);
+            let _ = write_settings_file(&path, &json);
         }
     }
     s
@@ -1174,6 +1321,7 @@ pub fn save_settings_inner(
     };
     settings.live_transcription_backend =
         normalize_live_transcription_backend(&settings.live_transcription_backend);
+    settings.speechmatics_region = normalize_speechmatics_region(&settings.speechmatics_region);
     let rg = settings
         .assembly_ai_llm_gateway_region
         .trim()
@@ -1208,7 +1356,7 @@ pub fn save_settings_inner(
     disk_settings.summary_custom_templates = Vec::new();
     disk_settings.summary_template_store_version = None;
     let json = serde_json::to_string_pretty(&disk_settings).map_err(|e| e.to_string())?;
-    std::fs::write(&path, json).map_err(|e| e.to_string())?;
+    write_settings_file(&path, &json)?;
     let prefs_uid = prefs_user_id();
     let enqueue_cloud = prefs_uid != LOCAL_PREFS_USER_ID;
     let now = crate::db::now_ms();
@@ -1376,6 +1524,41 @@ mod live_caption_mode_tests {
     }
 
     #[test]
+    fn speechmatics_region_normalizes_legacy_realtime_choices() {
+        assert_eq!(normalize_speechmatics_region("eu1"), "eu1");
+        assert_eq!(normalize_speechmatics_region("US1"), "us1");
+        assert_eq!(normalize_speechmatics_region(" eu2 "), "eu2");
+        assert_eq!(normalize_speechmatics_region("us2"), "us2");
+        assert_eq!(normalize_speechmatics_region("uk"), "eu1");
+        assert_eq!(normalize_speechmatics_region("au1"), "au1");
+        assert_eq!(normalize_speechmatics_region("eu2.rt"), "eu1");
+        assert_eq!(
+            normalize_speechmatics_region("au.rt.speechmatics.com"),
+            "eu1"
+        );
+        assert_eq!(normalize_speechmatics_region(""), "eu1");
+        assert_eq!(normalize_speechmatics_region("ap-southeast"), "eu1");
+    }
+
+    #[test]
+    fn synced_speechmatics_region_heals_before_persist_or_merge() {
+        let legacy = Settings {
+            speechmatics_region: "uk".into(),
+            ..Settings::default()
+        };
+        let payload = SyncedSettingsPayload::from_settings(&legacy);
+        assert_eq!(payload.speechmatics_region, "eu1");
+
+        let mut target = Settings::default();
+        let stale_payload = SyncedSettingsPayload {
+            speechmatics_region: "au.rt.speechmatics.com".into(),
+            ..SyncedSettingsPayload::from_settings(&Settings::default())
+        };
+        stale_payload.merge_into(&mut target);
+        assert_eq!(target.speechmatics_region, "eu1");
+    }
+
+    #[test]
     fn default_live_transcript_max_delay_is_low_latency() {
         assert!((default_live_transcript_max_delay() - 0.7).abs() < f64::EPSILON);
         assert!((Settings::default().live_transcript_max_delay - 0.7).abs() < f64::EPSILON);
@@ -1448,8 +1631,10 @@ mod live_caption_mode_tests {
     #[test]
     fn merge_into_normalises_payload_value() {
         let mut local = Settings::default();
-        let mut remote = Settings::default();
-        remote.live_caption_mode = "ULTRA-FAST".into();
+        let remote = Settings {
+            live_caption_mode: "ULTRA-FAST".into(),
+            ..Settings::default()
+        };
         let p = SyncedSettingsPayload::from_settings(&remote);
         p.merge_into(&mut local);
         assert_eq!(local.live_caption_mode, "enhanced");
@@ -1462,18 +1647,22 @@ mod synced_settings_payload_tests {
 
     #[test]
     fn merge_preserves_secrets_and_recordings_directory() {
-        let mut local = Settings::default();
-        local.speechmatics_api_key = Some("secret-key".into());
-        local.assembly_ai_api_key = Some("aai-secret".into());
-        local.hf_token = Some("hf-secret".into());
-        local.recordings_directory = "/only/local".into();
-        local.theme = "midnight".into();
+        let mut local = Settings {
+            speechmatics_api_key: Some("secret-key".into()),
+            assembly_ai_api_key: Some("aai-secret".into()),
+            hf_token: Some("hf-secret".into()),
+            recordings_directory: "/only/local".into(),
+            theme: "midnight".into(),
+            ..Settings::default()
+        };
 
-        let mut remote_like = Settings::default();
-        remote_like.theme = "daybreak".into();
-        remote_like.live_transcript_mode = "balanced".into();
-        remote_like.live_transcript_skip_to_live_enabled = true;
-        remote_like.speaker_match_threshold = 0.5;
+        let remote_like = Settings {
+            theme: "daybreak".into(),
+            live_transcript_mode: "balanced".into(),
+            live_transcript_skip_to_live_enabled: true,
+            speaker_match_threshold: 0.5,
+            ..Settings::default()
+        };
 
         let p = SyncedSettingsPayload::from_settings(&remote_like);
         p.merge_into(&mut local);
@@ -1513,22 +1702,28 @@ mod synced_settings_payload_tests {
 
     #[test]
     fn merge_round_trips_max_speakers() {
-        let mut local = Settings::default();
-        local.max_speakers = 7;
+        let local = Settings {
+            max_speakers: 7,
+            ..Settings::default()
+        };
         let p = SyncedSettingsPayload::from_settings(&local);
         let json = serde_json::to_string(&p).expect("serialize");
         let pulled: SyncedSettingsPayload = serde_json::from_str(&json).expect("deserialize");
-        let mut merged = Settings::default();
-        merged.max_speakers = 99;
+        let mut merged = Settings {
+            max_speakers: 99,
+            ..Settings::default()
+        };
         pulled.merge_into(&mut merged);
         assert_eq!(merged.max_speakers, 7);
     }
 
     #[test]
     fn merge_round_trips_recap_template_and_chat_model() {
-        let mut local = Settings::default();
-        local.summary_template = "custom:abc".into();
-        local.chat_model = "gpt-5.2".into();
+        let local = Settings {
+            summary_template: "custom:abc".into(),
+            chat_model: "gpt-5.2".into(),
+            ..Settings::default()
+        };
         let p = SyncedSettingsPayload::from_settings(&local);
         let json = serde_json::to_string(&p).expect("serialize");
         let pulled: SyncedSettingsPayload = serde_json::from_str(&json).expect("deserialize");

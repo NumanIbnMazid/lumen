@@ -45,10 +45,13 @@ describe('live-session staleness reaping (InMemoryStore)', () => {
     const store = new InMemoryStore();
     // A dead session holds the only slot.
     await store.openSession('u1', 'orphan');
-    expect(await store.tryOpenSession('u1', 'fresh', 1)).toBe(false);
+    expect(await store.tryOpenSession('u1', 'fresh', 1)).toBeNull();
     // No heartbeat arrives; the orphan expires and the new session gets in.
     vi.advanceTimersByTime(STALE_LIVE_SESSION_TTL_MS + 1);
-    expect(await store.tryOpenSession('u1', 'fresh', 1)).toBe(true);
+    expect(await store.tryOpenSession('u1', 'fresh', 1)).toEqual({
+      state: 'opened',
+      generation: expect.any(String),
+    });
     // And the orphan is gone — the account is not double-counted.
     expect(await store.getActiveSessionCount('u1')).toBe(1);
   });
@@ -63,15 +66,22 @@ describe('live-session staleness reaping (InMemoryStore)', () => {
     }
     expect(await store.getActiveSessionCount('u1')).toBe(1);
     // A second session is still correctly blocked at limit 1.
-    expect(await store.tryOpenSession('u1', 's2', 1)).toBe(false);
+    expect(await store.tryOpenSession('u1', 's2', 1)).toBeNull();
   });
 
   it('treats a re-mint for the same session as a heartbeat (reconnect)', async () => {
     const store = new InMemoryStore();
-    expect(await store.tryOpenSession('u1', 's1', 1)).toBe(true);
+    expect(await store.tryOpenSession('u1', 's1', 1)).toEqual({
+      state: 'opened',
+      generation: expect.any(String),
+    });
     vi.advanceTimersByTime(STALE_LIVE_SESSION_TTL_MS - 1);
     // Reconnect re-mints the same sessionId: idempotent AND refreshes liveness.
-    expect(await store.tryOpenSession('u1', 's1', 1)).toBe(true);
+    expect(await store.tryOpenSession('u1', 's1', 1)).toEqual({
+      state: 'refreshed',
+      generation: expect.any(String),
+      vendor: null,
+    });
     vi.advanceTimersByTime(STALE_LIVE_SESSION_TTL_MS - 1);
     expect(await store.getActiveSessionCount('u1')).toBe(1);
   });
@@ -79,6 +89,57 @@ describe('live-session staleness reaping (InMemoryStore)', () => {
   it('bumpSession is a no-op for an unknown or closed session', async () => {
     const store = new InMemoryStore();
     await store.bumpSession('u1', 'nope'); // must not create a slot
+    expect(await store.getActiveSessionCount('u1')).toBe(0);
+  });
+
+  it('binds the first processor once and returns it on every refresh', async () => {
+    const store = new InMemoryStore();
+    const opened = await store.tryOpenSession('u1', 's1', 1);
+    expect(opened).toEqual({ state: 'opened', generation: expect.any(String) });
+    if (!opened || opened.state !== 'opened') throw new Error('reservation missing');
+    expect(await store.finalizeSessionGrant('u1', 's1', opened.generation, 'speechmatics')).toBe(
+      'speechmatics'
+    );
+    expect(await store.finalizeSessionGrant('u1', 's1', opened.generation, 'soniox')).toBe(
+      'speechmatics'
+    );
+    expect(await store.tryOpenSession('u1', 's1', 1)).toEqual({
+      state: 'refreshed',
+      generation: opened.generation,
+      vendor: 'speechmatics',
+    });
+  });
+
+  it('does not finalize or close a newer lifecycle through a stale generation', async () => {
+    const store = new InMemoryStore();
+    const first = await store.tryOpenSession('u1', 's1', 1);
+    if (!first || first.state !== 'opened') throw new Error('first reservation missing');
+    await store.closeSession('u1', 's1');
+    const second = await store.tryOpenSession('u1', 's1', 1);
+    if (!second || second.state !== 'opened') throw new Error('second reservation missing');
+
+    expect(
+      await store.finalizeSessionGrant('u1', 's1', first.generation, 'speechmatics')
+    ).toBeNull();
+    await store.closeSessionGeneration('u1', 's1', first.generation);
+    expect(await store.getActiveSessionCount('u1')).toBe(1);
+    expect(await store.finalizeSessionGrant('u1', 's1', second.generation, 'soniox')).toBe(
+      'soniox'
+    );
+  });
+
+  it('starts the heartbeat lease when a grant finalizes, not when reservation begins', async () => {
+    const store = new InMemoryStore();
+    const opened = await store.tryOpenSession('u1', 'slow-mint', 1);
+    if (!opened || opened.state !== 'opened') throw new Error('reservation missing');
+    vi.advanceTimersByTime(STALE_LIVE_SESSION_TTL_MS - 1);
+    expect(
+      await store.finalizeSessionGrant('u1', 'slow-mint', opened.generation, 'speechmatics')
+    ).toBe('speechmatics');
+
+    vi.advanceTimersByTime(2);
+    expect(await store.getActiveSessionCount('u1')).toBe(1);
+    vi.advanceTimersByTime(STALE_LIVE_SESSION_TTL_MS);
     expect(await store.getActiveSessionCount('u1')).toBe(0);
   });
 });

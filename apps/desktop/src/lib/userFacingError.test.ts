@@ -1,10 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
+  MANAGED_SIGNIN_REQUIRED_MESSAGE,
   describeQuotaBlockedError,
   describeUnknownError,
+  isManagedSignInRequiredMessage,
   isOAuthFlowSupersededError,
   isQuotaBlockedError,
   parseQuotaBlockedReason,
+  shouldOfferCloudSyncRoute,
   userMessageForQuotaReason,
 } from './userFacingError.js';
 
@@ -41,6 +44,19 @@ describe('describeUnknownError', () => {
     expect(described.userMessage).toContain('LUMEN_ASSEMBLYAI_API_KEY');
   });
 
+  it('hides raw cloud AI upstream bodies behind stable recovery copy', () => {
+    const raw =
+      'recap http 502 Bad Gateway: {"error":"llm_upstream_failed","reason":"model gpt-4.1 does not support response_format","request_id":"private"}';
+    const described = describeUnknownError(raw);
+    const visible = `${described.title} ${described.userMessage} ${described.copyReportText}`;
+
+    expect(described.code).toBe('NETWORK');
+    expect(described.userMessage).toContain('existing recap are safe');
+    expect(visible).not.toContain('gpt-4.1');
+    expect(visible).not.toContain('response_format');
+    expect(visible).not.toContain('request_id');
+  });
+
   // Each error signature must resolve to its stable support code. These codes go
   // into bug reports, so a mis-route sends users (and us) down the wrong path.
   it.each([
@@ -53,12 +69,41 @@ describe('describeUnknownError', () => {
     ['permission denied', 'EACCES: permission denied, open /tmp/x', 'FILE_ACCESS'],
     ['network', 'fetch failed: connection refused', 'NETWORK'],
     ['sqlite', 'rusqlite error: disk I/O error', 'DATABASE_ERROR'],
+    [
+      'sign-in required for managed cloud',
+      'Sign in under Settings → Cloud & sync to use transcription and AI with your Lumen plan.',
+      'SIGNIN_REQUIRED',
+    ],
     ['unrecognized', 'something totally unexpected happened', 'UNEXPECTED'],
   ])('routes %s to code %s', (_label, input, code) => {
     const described = describeUnknownError(input);
     expect(described.code).toBe(code);
     expect(described.userMessage.length).toBeGreaterThan(0);
     expect(described.title.length).toBeGreaterThan(0);
+  });
+
+  // LUM-0236: Record has no live caption backend because managed cloud is
+  // configured but no session is active. This must read as the same sentence
+  // Settings → Transcription already shows for that precondition, carry a code
+  // distinct from `SIGNIN_CLOUD` (the OAuth flow itself failing), and never be
+  // mistaken for a message that merely mentions the same words in passing.
+  it('classifies the sign-in-required precondition with the reused Settings copy, not UNEXPECTED', () => {
+    const described = describeUnknownError(
+      'Sign in under Settings → Cloud & sync to use transcription and AI with your Lumen plan.'
+    );
+    expect(described.code).toBe('SIGNIN_REQUIRED');
+    expect(described.code).not.toBe('UNEXPECTED');
+    expect(described.code).not.toBe('SIGNIN_CLOUD');
+    expect(describeUnknownError(MANAGED_SIGNIN_REQUIRED_MESSAGE).userMessage).toBe(
+      MANAGED_SIGNIN_REQUIRED_MESSAGE
+    );
+  });
+
+  it('does not classify an unrelated cloud-sync failure as sign-in-required', () => {
+    // Contains "cloud & sync" but not "sign in under" — must not false-positive
+    // into a message that tells a reachability problem to sign in instead.
+    const described = describeUnknownError('Cloud & sync could not reach the server: timed out');
+    expect(described.code).not.toBe('SIGNIN_REQUIRED');
   });
 
   it('distinguishes a foreign-key dependency from a generic constraint failure', () => {
@@ -80,6 +125,52 @@ describe('describeUnknownError', () => {
     expect(describeUnknownError(new Error('network timeout')).code).toBe('NETWORK');
     expect(describeUnknownError(null).code).toBe('UNEXPECTED');
     expect(describeUnknownError(undefined).code).toBe('UNEXPECTED');
+  });
+});
+
+describe('isManagedSignInRequiredMessage (LUM-0236)', () => {
+  // `shouldOfferCloudSyncRoute`'s message-only fallback — an exact match, not
+  // a loose substring test, so a plan-limit or vendor-unreachable message
+  // never offers the wrong remedy. See `shouldOfferCloudSyncRoute`'s doc
+  // comment for why this file has a *different*, substring-based rule for
+  // recognising the same sentence in `describeUnknownError`, and which one
+  // governs which caller.
+  it('is true for the exact shared sentence', () => {
+    expect(isManagedSignInRequiredMessage(MANAGED_SIGNIN_REQUIRED_MESSAGE)).toBe(true);
+  });
+
+  it('is false for a different refusal reason, even one that also mentions signing in', () => {
+    expect(
+      isManagedSignInRequiredMessage(
+        'Live captions need an active Lumen plan. Claim a free trial or subscribe at lumen.app.'
+      )
+    ).toBe(false);
+  });
+
+  it('is false for null, undefined, and the empty string', () => {
+    expect(isManagedSignInRequiredMessage(null)).toBe(false);
+    expect(isManagedSignInRequiredMessage(undefined)).toBe(false);
+    expect(isManagedSignInRequiredMessage('')).toBe(false);
+  });
+});
+
+describe('shouldOfferCloudSyncRoute (LUM-0236 review finding 4)', () => {
+  it('keys on the typed reason first, regardless of the message text', () => {
+    expect(shouldOfferCloudSyncRoute('not_signed_in', 'anything at all')).toBe(true);
+  });
+
+  it('never offers the route for a different typed reason, even if the message happens to match', () => {
+    // Proves the type overrides the message rather than the other way round —
+    // the scenario review finding 4 exists to prevent.
+    expect(
+      shouldOfferCloudSyncRoute('subscription_inactive', MANAGED_SIGNIN_REQUIRED_MESSAGE)
+    ).toBe(false);
+  });
+
+  it('falls back to the message comparison only when no reason reached the frontend', () => {
+    expect(shouldOfferCloudSyncRoute(null, MANAGED_SIGNIN_REQUIRED_MESSAGE)).toBe(true);
+    expect(shouldOfferCloudSyncRoute(undefined, MANAGED_SIGNIN_REQUIRED_MESSAGE)).toBe(true);
+    expect(shouldOfferCloudSyncRoute(null, 'Live captions need an active Lumen plan.')).toBe(false);
   });
 });
 

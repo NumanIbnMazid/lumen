@@ -1,6 +1,7 @@
 use std::{
+    future::Future,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc, Arc,
     },
     time::Duration,
@@ -10,14 +11,13 @@ use futures_util::{
     stream::{SplitSink, SplitStream},
     SinkExt, StreamExt,
 };
-use serde::Serialize;
 use serde_json::{json, Value};
-use tauri::Emitter;
 use tokio::net::TcpStream;
 use tokio_tungstenite::{
     tungstenite::{
         client::IntoClientRequest,
         http::header::{HeaderValue, AUTHORIZATION},
+        protocol::WebSocketConfig,
         Message,
     },
     MaybeTlsStream, WebSocketStream,
@@ -26,40 +26,36 @@ use tokio_tungstenite::{
 type WsSink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
 type WsSource = SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>;
 
+use super::live_common::{
+    acknowledge_pending_audio, emit_nonblocking, emit_ordered_lossless, emit_ordered_partial,
+    new_pending_audio, note_pending_audio, parse_bounded_provider_json,
+    record_cancelled_pending_audio, report_hard_limit_drops, report_terminal_audio_loss,
+    should_shed_uplink, uplink_ring_cap_seconds, uplink_ring_ceiling_seconds,
+    UPLINK_SHED_KEEP_FRACTION,
+};
 use super::TranscriptSegmentEvent;
 use crate::{
     audio::AudioRingBuffer,
-    db::{DbHandle, SpeakerRow},
+    db::{DbHandle, SpeakerRow, VoiceProfileLinkDecision},
     ipc::settings::LiveTranscriptUplinkSettings,
-    live_transcript_buffer::LiveTranscriptBuffer,
+    live_transcript_buffer::{LiveTranscriptBuffer, TurnEvidence, VendorEpoch},
     speaker_engine::{gates, RecognitionSource},
 };
 
-/// Emit from the Speechmatics worker without blocking that thread on WebView2
-/// dispatch. Synchronous `Emitter::emit` can deadlock on Windows when the
-/// WebView is waiting on `stop_recording` while this thread still runs ASR
-/// teardown that tries to emit.
-fn emit_nonblocking(
-    app: &tauri::AppHandle,
-    event: &'static str,
-    payload: impl Serialize + Clone + Send + 'static,
-) {
-    let app = app.clone();
-    let _ = tauri::async_runtime::spawn(async move {
-        let _ = app.emit(event, payload);
-    });
-}
+const UPLINK_WRITE_TIMEOUT: Duration = Duration::from_secs(3);
+const FINAL_TRANSCRIPT_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// Maps **batch** portal region (e.g. `eu1`, `us1`) to the **realtime** hostname.
 /// Batch uses `{region}.asr.api.speechmatics.com` but RT uses fixed hosts per Speechmatics docs
-/// (`eu.rt`, `us.rt`, …) — *not* `{region}.rt`, so `eu1.rt` fails DNS.
+/// (`global.rt`, `eu.rt`, `us.rt`) — *not* `{region}.rt`, so `eu1.rt` fails DNS.
 fn realtime_ws_host_for_batch_region(batch_region_slug: &str) -> &'static str {
     match batch_region_slug.trim().to_ascii_lowercase().as_str() {
         // SaaS RT endpoints (see Speechmatics Authentication → Supported endpoints).
-        "eu1" | "uk" => "eu.rt.speechmatics.com",
+        "eu1" | "eu2" | "uk" => "eu.rt.speechmatics.com",
         "us1" | "us2" => "us.rt.speechmatics.com",
-        "eu2" => "eu2.rt.speechmatics.com",
-        "au1" => "au.rt.speechmatics.com",
+        // Realtime SaaS no longer publishes a dedicated AU host. Global is
+        // the documented latency-aware route for the retained batch setting.
+        "au1" => "global.rt.speechmatics.com",
         // Unknown slug: default to EU RT (same family as eu1 keys).
         _ => "eu.rt.speechmatics.com",
     }
@@ -92,6 +88,10 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const RECONNECT_BASE_BACKOFF_MS: u64 = 500;
 const RECONNECT_MAX_BACKOFF_MS: u64 = 8_000;
 const RECONNECT_MAX_ATTEMPTS: u32 = 8;
+/// Keep control-plane renewal comfortably inside recording stop's 30 s ASR
+/// drain allowance. The async request is also dropped immediately when stop
+/// wins, so runtime teardown never waits on detached blocking HTTP work.
+const MANAGED_REGRANT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Speechmatics caps total `speaker_identifiers` across the enrollment payload at 50.
 const MAX_SPEECHMATICS_ENROLLMENT_IDENTIFIERS: usize = 50;
 
@@ -99,15 +99,21 @@ const MAX_SPEECHMATICS_ENROLLMENT_IDENTIFIERS: usize = 50;
 /// global 50-print Speechmatics cap can cover more distinct voices per session.
 const MAX_PER_PROFILE_ENROLLMENT_IDENTIFIERS: usize = 4;
 /// Opaque wire-label prefix for Speechmatics enrollment. We deliberately do NOT
-/// ship display names ("Alice") as enrollment labels — those would conflict
-/// with user-typed names and a vendor false-positive would echo "Alice" on
-/// every word it thought matched. The opaque `lumen-{profile_id}` form keeps
-/// the wire label machine-readable so the speaker engine can route it through
-/// a session-local `L{n}` cluster.
+/// ship display names or durable profile ids as enrollment labels. Legacy
+/// profile-bearing labels remain parseable for stored sessions, but new vendor
+/// requests use a fresh session pseudonym.
 pub use crate::speaker_engine::{parse_enrollment_wire_label, ENROLLMENT_WIRE_LABEL_PREFIX};
 
+#[cfg(test)]
 pub fn enrollment_wire_label(profile_id: &str) -> String {
     format!("{ENROLLMENT_WIRE_LABEL_PREFIX}{profile_id}")
+}
+
+fn session_enrollment_wire_label() -> String {
+    format!(
+        "{ENROLLMENT_WIRE_LABEL_PREFIX}{}",
+        uuid::Uuid::new_v4().simple()
+    )
 }
 
 #[derive(Clone)]
@@ -121,6 +127,11 @@ enum StreamExit {
     Reconnect,
 }
 
+enum ManagedCredentialRefresh {
+    Fresh(crate::cloud::types::FreshDirectCredential),
+    Stopped,
+}
+
 #[derive(Clone, serde::Serialize)]
 struct TranscriptPartialEvent {
     meeting_id: String,
@@ -129,6 +140,13 @@ struct TranscriptPartialEvent {
     text: String,
     language: String,
     speaker_id: Option<String>,
+    turn_key: Option<String>,
+    owner_id: Option<String>,
+    owner_provenance: Option<String>,
+    assignment_reason: Option<String>,
+    provider_turn_token: Option<String>,
+    local_candidate_id: Option<String>,
+    local_candidate_result: Option<String>,
     server_emitted_at_ms: i64,
 }
 
@@ -141,6 +159,7 @@ fn wall_clock_ms() -> i64 {
 
 pub struct SpeechmaticsStreamer {
     api_key: String,
+    managed_wss_url: Option<String>,
     region: String,
     /// Speechmatics `operating_point` (`enhanced` or `standard`), validated at
     /// construction so we never send an unknown value to the realtime API
@@ -178,8 +197,13 @@ fn should_skip_to_live(
 }
 
 impl SpeechmaticsStreamer {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the constructor mirrors the persisted live-transcription settings contract"
+    )]
     pub fn new(
         api_key: String,
+        managed_wss_url: Option<String>,
         region: String,
         live_caption_mode: String,
         live_transcript_max_delay: f64,
@@ -203,6 +227,7 @@ impl SpeechmaticsStreamer {
         let _ = live_transcript_max_delay;
         Self {
             api_key,
+            managed_wss_url,
             region,
             operating_point,
             max_delay: mode_delay,
@@ -217,9 +242,9 @@ impl SpeechmaticsStreamer {
     /// an unrecoverable error occurs.  Errors are emitted as Tauri events so
     /// the UI can surface them.
     #[allow(clippy::too_many_arguments)]
-    pub fn run(
+    pub fn run<R: tauri::Runtime>(
         self,
-        app: tauri::AppHandle,
+        app: tauri::AppHandle<R>,
         meeting_id: String,
         ring: Arc<AudioRingBuffer>,
         native_rate: u32,
@@ -234,8 +259,13 @@ impl SpeechmaticsStreamer {
             .build()
             .expect("speechmatics tokio rt");
 
+        let renewal =
+            speechmatics_credential_renewal(self.managed_wss_url.as_deref(), meeting_id.as_str());
+
         if let Err(e) = rt.block_on(stream_with_reconnect(
             self.api_key,
+            self.managed_wss_url,
+            renewal,
             app.clone(),
             meeting_id,
             ring,
@@ -259,9 +289,11 @@ impl SpeechmaticsStreamer {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn stream_with_reconnect(
-    api_key: String,
-    app: tauri::AppHandle,
+async fn stream_with_reconnect<R: tauri::Runtime>(
+    mut api_key: String,
+    mut managed_wss_url: Option<String>,
+    renewal: crate::cloud::types::LiveCredentialRenewal,
+    app: tauri::AppHandle<R>,
     meeting_id: String,
     ring: Arc<AudioRingBuffer>,
     native_rate: u32,
@@ -293,13 +325,14 @@ async fn stream_with_reconnect(
     });
 
     let mut reconnect_attempt = 0u32;
-    loop {
+    'reconnect: loop {
         if *stop_signal.borrow() {
             break;
         }
 
         match stream_once(
             api_key.clone(),
+            managed_wss_url.clone(),
             app.clone(),
             meeting_id.clone(),
             ring.clone(),
@@ -325,6 +358,13 @@ async fn stream_with_reconnect(
                     break;
                 }
                 if is_non_retryable_error(&err) {
+                    report_terminal_audio_loss(
+                        &ring,
+                        live_buffer.as_ref(),
+                        native_rate,
+                        "speechmatics_uplink_hard_limit_terminal",
+                        "speechmatics_terminal_undelivered_audio",
+                    );
                     stop_thread_exit.store(true, Ordering::Relaxed);
                     let _ = stop_thread.join();
                     return Err(err);
@@ -337,6 +377,13 @@ async fn stream_with_reconnect(
             break;
         }
         if reconnect_attempt >= RECONNECT_MAX_ATTEMPTS {
+            report_terminal_audio_loss(
+                &ring,
+                live_buffer.as_ref(),
+                native_rate,
+                "speechmatics_uplink_hard_limit_terminal",
+                "speechmatics_terminal_undelivered_audio",
+            );
             stop_thread_exit.store(true, Ordering::Relaxed);
             let _ = stop_thread.join();
             return Err(format!(
@@ -357,11 +404,200 @@ async fn stream_with_reconnect(
                 }
             }
         }
+
+        // Managed Speechmatics grants have a 60-second session-start window.
+        // Reusing the initial credential after a long-lived socket drops can
+        // therefore make every reconnect fail even though the session remains
+        // entitled. Refresh before opening the next socket; reusable BYO keys
+        // deliberately skip this path.
+        if matches!(
+            renewal,
+            crate::cloud::types::LiveCredentialRenewal::Managed { .. }
+        ) {
+            match refresh_managed_speechmatics_credential(
+                &renewal,
+                &mut reconnect_attempt,
+                &mut stop_signal,
+                |meeting_id| async move { remint_speechmatics_session_token(&meeting_id).await },
+                |attempt| Duration::from_millis(reconnect_backoff_ms(attempt)),
+            )
+            .await
+            {
+                Ok(ManagedCredentialRefresh::Fresh(fresh)) => {
+                    api_key = fresh.token;
+                    managed_wss_url = Some(fresh.wss_url);
+                }
+                Ok(ManagedCredentialRefresh::Stopped) => break 'reconnect,
+                Err(error) => {
+                    report_terminal_audio_loss(
+                        &ring,
+                        live_buffer.as_ref(),
+                        native_rate,
+                        "speechmatics_uplink_hard_limit_terminal",
+                        "speechmatics_terminal_undelivered_audio",
+                    );
+                    stop_thread_exit.store(true, Ordering::Relaxed);
+                    let _ = stop_thread.join();
+                    return Err(error);
+                }
+            }
+        }
     }
 
+    report_terminal_audio_loss(
+        &ring,
+        live_buffer.as_ref(),
+        native_rate,
+        "speechmatics_uplink_hard_limit_terminal",
+        "speechmatics_terminal_undelivered_audio",
+    );
     stop_thread_exit.store(true, Ordering::Relaxed);
     let _ = stop_thread.join();
     Ok(())
+}
+
+fn speechmatics_credential_renewal(
+    managed_wss_url: Option<&str>,
+    meeting_id: &str,
+) -> crate::cloud::types::LiveCredentialRenewal {
+    let is_managed_direct = managed_wss_url.is_some_and(|url| {
+        let Some(rest) = url.trim().strip_prefix("wss://") else {
+            return false;
+        };
+        let Some((host, path)) = rest.split_once('/') else {
+            return false;
+        };
+        host.ends_with(".rt.speechmatics.com") && (path == "v2" || path.starts_with("v2?"))
+    });
+    if is_managed_direct {
+        crate::cloud::types::LiveCredentialRenewal::Managed {
+            meeting_id: meeting_id.to_string(),
+        }
+    } else {
+        crate::cloud::types::LiveCredentialRenewal::Reusable
+    }
+}
+
+fn fresh_speechmatics_reconnect_credential(
+    renewal: &crate::cloud::types::LiveCredentialRenewal,
+    mint: &dyn Fn(&str) -> Result<crate::cloud::types::SessionTokenResponse, String>,
+) -> Result<Option<crate::cloud::types::FreshDirectCredential>, String> {
+    crate::cloud::types::fresh_direct_credential(renewal, "speechmatics", mint)
+}
+
+/// Request a fresh Speechmatics direct grant without entering Tokio's
+/// non-cancellable blocking pool. Dropping this future closes the in-flight
+/// request when recording stop wins the reconnect select.
+async fn remint_speechmatics_session_token(
+    meeting_id: &str,
+) -> Result<crate::cloud::types::SessionTokenResponse, String> {
+    let base = crate::cloud::api_client::api_base_url()
+        .ok_or_else(|| "LUMEN_API_URL not configured".to_string())?;
+    let bearer = crate::cloud::api_client::bearer_token()?;
+    let client = reqwest::Client::builder()
+        .timeout(MANAGED_REGRANT_TIMEOUT)
+        .build()
+        .map_err(|error| format!("session token client: {error}"))?;
+    let url = format!("{}/session/token", base.trim_end_matches('/'));
+    let response = tokio::time::timeout(
+        MANAGED_REGRANT_TIMEOUT,
+        client
+            .post(url)
+            .header("Authorization", format!("Bearer {bearer}"))
+            .header("Content-Type", "application/json")
+            .json(&json!({
+                "sessionId": meeting_id,
+                "expectedVendor": "speechmatics",
+            }))
+            .send(),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "session token request timed out after {:?}",
+            MANAGED_REGRANT_TIMEOUT
+        )
+    })?
+    .map_err(|error| format!("session token request failed: {error}"))?;
+    let status = response.status();
+    if status.as_u16() == 402 || status.as_u16() == 429 {
+        return Err("quota_blocked".to_string());
+    }
+    if !status.is_success() {
+        return Err(format!("session token http {status}"));
+    }
+    response
+        .json()
+        .await
+        .map_err(|error| format!("session token json: {error}"))
+}
+
+/// Refresh one managed credential, retrying only inside the reconnect loop's
+/// shared bounded attempt budget. Both the request and backoff remain owned by
+/// this future, so stop cancels either one without leaving Tokio work behind.
+async fn refresh_managed_speechmatics_credential<M, F, B>(
+    renewal: &crate::cloud::types::LiveCredentialRenewal,
+    reconnect_attempt: &mut u32,
+    stop_signal: &mut tokio::sync::watch::Receiver<bool>,
+    mut mint: M,
+    backoff: B,
+) -> Result<ManagedCredentialRefresh, String>
+where
+    M: FnMut(String) -> F,
+    F: Future<Output = Result<crate::cloud::types::SessionTokenResponse, String>>,
+    B: Fn(u32) -> Duration,
+{
+    let crate::cloud::types::LiveCredentialRenewal::Managed { meeting_id } = renewal else {
+        return Err("managed Speechmatics refresh requires managed renewal policy".to_string());
+    };
+
+    loop {
+        if *stop_signal.borrow() {
+            return Ok(ManagedCredentialRefresh::Stopped);
+        }
+        let request = mint(meeting_id.clone());
+        tokio::pin!(request);
+        let response = tokio::select! {
+            response = &mut request => Some(response),
+            changed = stop_signal.changed() => {
+                if changed.is_err() || *stop_signal.borrow() {
+                    return Ok(ManagedCredentialRefresh::Stopped);
+                }
+                None
+            }
+        };
+        let Some(response) = response else {
+            continue;
+        };
+        let fresh = response.and_then(|response| {
+            fresh_speechmatics_reconnect_credential(renewal, &|_| Ok(response.clone()))?
+                .ok_or_else(|| "managed Speechmatics refresh returned no credential".to_string())
+        });
+        match fresh {
+            Ok(fresh) => return Ok(ManagedCredentialRefresh::Fresh(fresh)),
+            Err(error) => {
+                log::warn!(
+                    "[speechmatics] managed re-grant failed (attempt {reconnect_attempt}): {error}"
+                );
+                if *reconnect_attempt >= RECONNECT_MAX_ATTEMPTS {
+                    return Err(format!(
+                        "Speechmatics reconnect exhausted after {RECONNECT_MAX_ATTEMPTS} attempts"
+                    ));
+                }
+                *reconnect_attempt += 1;
+                let sleep = tokio::time::sleep(backoff(*reconnect_attempt));
+                tokio::pin!(sleep);
+                tokio::select! {
+                    _ = &mut sleep => {}
+                    changed = stop_signal.changed() => {
+                        if changed.is_err() || *stop_signal.borrow() {
+                            return Ok(ManagedCredentialRefresh::Stopped);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The dashboard value is a ceiling for generic vendor diarization, regardless
@@ -370,10 +606,47 @@ fn generic_diarization_speaker_cap(max_speakers: u32) -> u32 {
     crate::ipc::settings::normalize_max_speakers(max_speakers)
 }
 
+fn build_speechmatics_diarization_config(
+    allow_vendor_identity: bool,
+    speaker_sensitivity: f32,
+    max_speakers: u32,
+    enrollments: &[Enrollment],
+) -> Value {
+    let mut config = json!({
+        "speaker_sensitivity": speaker_sensitivity,
+        "prefer_current_speaker": true,
+        "max_speakers": max_speakers,
+    });
+    if !allow_vendor_identity {
+        return config;
+    }
+
+    config["get_speakers"] = Value::Bool(true);
+    if !enrollments.is_empty() {
+        config["speakers"] = Value::Array(
+            enrollments
+                .iter()
+                .map(|enrollment| {
+                    json!({
+                        "label": enrollment.label,
+                        "speaker_identifiers": enrollment.identifiers,
+                    })
+                })
+                .collect(),
+        );
+        log::info!(
+            "[speechmatics] shipping {} consented enrollment(s) with session-only labels",
+            enrollments.len()
+        );
+    }
+    config
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn stream_once(
+async fn stream_once<R: tauri::Runtime>(
     api_key: String,
-    app: tauri::AppHandle,
+    managed_wss_url: Option<String>,
+    app: tauri::AppHandle<R>,
     meeting_id: String,
     ring: Arc<AudioRingBuffer>,
     native_rate: u32,
@@ -400,16 +673,19 @@ async fn stream_once(
         .unwrap_or("en");
 
     // `SPEECHMATICS_RT_URL` overrides wss host (same region-scoping rules as batch).
-    let endpoint_url = match std::env::var("SPEECHMATICS_RT_URL") {
-        Ok(s) => {
-            let t = s.trim();
-            if t.is_empty() {
-                realtime_ws_endpoint(&region_slug)
-            } else {
-                t.to_string()
+    let endpoint_url = match managed_wss_url {
+        Some(url) => url,
+        None => match std::env::var("SPEECHMATICS_RT_URL") {
+            Ok(s) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    realtime_ws_endpoint(&region_slug)
+                } else {
+                    t.to_string()
+                }
             }
-        }
-        Err(_) => realtime_ws_endpoint(&region_slug),
+            Err(_) => realtime_ws_endpoint(&region_slug),
+        },
     };
 
     // Build the WebSocket upgrade request with the auth header.
@@ -434,10 +710,25 @@ async fn stream_once(
     // size — and Speechmatics' own SDKs all set it. See
     // <https://docs.rs/tokio-tungstenite/0.21.0/tokio_tungstenite/fn.connect_async_with_config.html>
     // for the parameter semantics.
-    let connect = tokio_tungstenite::connect_async_with_config(request, None, true);
+    let connect = tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        tokio_tungstenite::connect_async_with_config(
+            request,
+            Some(WebSocketConfig {
+                max_message_size: Some(super::live_common::MAX_INBOUND_EVENT_BYTES),
+                max_frame_size: Some(super::live_common::MAX_INBOUND_EVENT_BYTES),
+                ..WebSocketConfig::default()
+            }),
+            true,
+        ),
+    );
     tokio::pin!(connect);
     let (ws, _) = tokio::select! {
-        connected = &mut connect => connected.map_err(|e| format!("Speechmatics connect: {e}"))?,
+        connected = &mut connect => {
+            connected
+                .map_err(|_| format!("Speechmatics connect timed out after {HANDSHAKE_TIMEOUT:?}"))?
+                .map_err(|e| format!("Speechmatics connect: {e}"))?
+        }
         changed = stop_signal.changed() => {
             if changed.is_err() || *stop_signal.borrow() {
                 return Ok(StreamExit::Stopped);
@@ -450,31 +741,19 @@ async fn stream_once(
 
     // ── 1. Handshake ────────────────────────────────────────────────────────
 
-    // Cross-session voice matching: ship every enrolled voice profile as a
-    // Speechmatics `speakers` entry, keyed by the OPAQUE wire label
-    // `lumen-{profile_id}`. Speechmatics' biometric matcher will echo this
-    // label on word streams it recognises and on `SpeakersResult` items —
-    // letting us identify a voice that we only have *prior-session* prints
-    // for, where exact `speaker_identifiers` string match would fail.
-    //
-    // The previously-deleted version of this code keyed `speakers_by_label`
-    // directly off the wire label, which let Speechmatics' biometric false
-    // positives collapse multiple voices into one row ("everyone is X"). The
-    // current pipeline maps wire labels through
-    // `LiveTranscriptBuffer::resolve_wire_label_to_internal` to a dedicated
-    // `L{n}` cluster (separate from native `S{n}` tags) — and the
-    // cross-cluster GUARD 1 stops a second cluster from grabbing the same
-    // voice profile when Speechmatics false-positives.
-    let known_speakers = match build_speechmatics_enrollments(&db) {
-        Ok(v) => v,
-        Err(e) => {
-            log::error!(
-                "[speechmatics] enrollment load failed — session runs without \
-                 cross-meeting voice hints: {e}"
-            );
-            Vec::new()
-        }
-    };
+    // The default local-first path keeps the on-device acoustic engine as the
+    // only identity authority. It must not even load the stored biometric
+    // enrollment library for a vendor request. The explicit vendor-authority
+    // rollback remains separately consented and additionally passes the
+    // voiceprint egress-scope gate inside `build_speechmatics_enrollments`.
+    let allow_vendor_identity = live_buffer
+        .as_ref()
+        .is_some_and(|buffer| !buffer.local_first());
+    let known_speakers = load_speechmatics_enrollments_or_empty(
+        allow_vendor_identity,
+        || build_speechmatics_enrollments(&db),
+        |message| log::error!("{message}"),
+    );
     // Speechmatics' realtime API field is `speaker_sensitivity` (not
     // `speakers_sensitivity` — that typo made StartRecognition return
     // `invalid_config` and live captions never started).
@@ -499,34 +778,12 @@ async fn stream_once(
     // correct it. The configured budget is therefore the generic cap itself.
     let generic_max_speakers = configured_max_speakers;
 
-    // `max_speakers` caps GENERIC (non-enrolled) cluster fan-out only —
-    // enrolled voice-library speakers don't count against it, so it is safe
-    // to send alongside enrollments. `prefer_current_speaker` reduces false
-    // speaker switches between similar voices, the main source of spurious
-    // mid-session clusters.
-    let mut diarization_cfg = json!({
-        "get_speakers": true,
-        "speaker_sensitivity": speaker_sensitivity,
-        "prefer_current_speaker": true,
-        "max_speakers": generic_max_speakers,
-    });
-    if !known_speakers.is_empty() {
-        let speakers_payload: Vec<Value> = known_speakers
-            .iter()
-            .map(|s| {
-                json!({
-                    "label": s.label,
-                    "speaker_identifiers": s.identifiers
-                })
-            })
-            .collect();
-        log::info!(
-            "[speechmatics] shipping {} enrollment(s) for cross-session voice matching \
-             (speaker_sensitivity={speaker_sensitivity:.2}, generic_max_speakers={generic_max_speakers})",
-            speakers_payload.len(),
-        );
-        diarization_cfg["speakers"] = Value::Array(speakers_payload);
-    }
+    let diarization_cfg = build_speechmatics_diarization_config(
+        allow_vendor_identity,
+        speaker_sensitivity,
+        generic_max_speakers,
+        &known_speakers,
+    );
     // The model comes from signed managed config (or local BYOK settings),
     // validated by `SpeechmaticsStreamer::new`. Plan defaults can still choose
     // enhanced for stronger cross-session speaker identifiers, but the runtime
@@ -540,8 +797,9 @@ async fn stream_once(
     //     "accuracy over speed" — bigger caption chunks are an acceptable cost).
     let effective_operating_point = operating_point.as_str();
 
-    ws_tx
-        .send(Message::Text(
+    let start_recognition = tokio::time::timeout(
+        UPLINK_WRITE_TIMEOUT,
+        ws_tx.send(Message::Text(
             start_recognition_message(
                 primary,
                 effective_operating_point,
@@ -550,15 +808,33 @@ async fn stream_once(
                 max_delay_mode.as_str(),
             )
             .to_string(),
-        ))
-        .await
-        .map_err(|e| e.to_string())?;
+        )),
+    );
+    tokio::pin!(start_recognition);
+    tokio::select! {
+        result = &mut start_recognition => {
+            result
+                .map_err(|_| "speechmatics StartRecognition write timed out".to_string())?
+                .map_err(|e| e.to_string())?;
+        }
+        changed = stop_signal.changed() => {
+            if changed.is_err() || *stop_signal.borrow() {
+                return Ok(StreamExit::Stopped);
+            }
+            return Ok(StreamExit::Reconnect);
+        }
+    }
 
     let wait_for_handshake = async {
         loop {
             match ws_rx.next().await {
                 Some(Ok(Message::Text(t))) => {
-                    let v: Value = serde_json::from_str(&t).unwrap_or_default();
+                    let Ok(v) = parse_bounded_provider_json(&t) else {
+                        if let Some(buffer) = live_buffer.as_ref() {
+                            buffer.mark_stream_incomplete("speechmatics_provider_event_rejected");
+                        }
+                        continue;
+                    };
                     match v["message"].as_str() {
                         Some("RecognitionStarted") => return Ok::<(), String>(()),
                         Some("Error") => {
@@ -576,6 +852,7 @@ async fn stream_once(
             }
         }
     };
+
     tokio::pin!(wait_for_handshake);
     tokio::select! {
         handshake = tokio::time::timeout(HANDSHAKE_TIMEOUT, &mut wait_for_handshake) => {
@@ -591,6 +868,9 @@ async fn stream_once(
             return Ok(StreamExit::Reconnect);
         }
     };
+    let vendor_epoch = live_buffer
+        .as_ref()
+        .map(|buffer| buffer.begin_vendor_epoch("speechmatics"));
 
     // ── 2. Stream audio + receive transcripts ────────────────────────────────
     //
@@ -601,31 +881,87 @@ async fn stream_once(
     // Split tasks let the receive loop service partials with zero wait on
     // the send side.
     let send_signal = stop_signal.clone();
-    let send_handle = tokio::spawn(send_audio_loop(
+    let pending_audio = new_pending_audio();
+    let mut send_handle = tokio::spawn(send_audio_loop(
         ws_tx,
         Arc::clone(&ring),
         native_rate,
         uplink,
+        live_buffer.clone(),
         send_signal,
+        Arc::clone(&pending_audio),
     ));
 
-    let recv_result = recv_messages_loop(
+    let stream_state_signal = stop_signal.clone();
+    let recv_messages = recv_messages_loop(
         ws_rx,
         meeting_id.clone(),
         Arc::clone(&db),
         app.clone(),
         live_buffer.clone(),
+        vendor_epoch.clone(),
         stop_signal,
-    )
-    .await;
+    );
+    tokio::pin!(recv_messages);
+
+    // Whichever half discovers failure first owns the session outcome. In
+    // particular, a timed-out sender must cancel a receiver blocked on a
+    // silent peer; previously the sender ended but this function awaited the
+    // receiver forever, so Stop could never join the worker.
+    let stream_result = tokio::select! {
+        recv_result = &mut recv_messages => {
+            if !send_handle.is_finished() {
+                send_handle.abort();
+                let _ = (&mut send_handle).await;
+            }
+            record_cancelled_pending_audio(
+                &pending_audio,
+                live_buffer.as_ref(),
+                native_rate,
+                "speechmatics_receive_cancelled_pending_audio",
+            );
+            recv_result
+        }
+        send_result = &mut send_handle => {
+            match send_result {
+                Ok(Ok(())) if *stream_state_signal.borrow() => {
+                    match tokio::time::timeout(FINAL_TRANSCRIPT_TIMEOUT, &mut recv_messages).await {
+                        Ok(result) => result,
+                        Err(_) => {
+                            if let Some(buffer) = live_buffer.as_ref() {
+                                buffer.mark_stream_incomplete(
+                                    "speechmatics_end_of_transcript_timeout",
+                                );
+                            }
+                            Ok(StreamExit::Stopped)
+                        }
+                    }
+                }
+                Ok(Ok(())) => Ok(StreamExit::Reconnect),
+                Ok(Err(error)) => {
+                    if let Some(buffer) = live_buffer.as_ref() {
+                        buffer.mark_stream_incomplete("speechmatics_uplink_write_failed");
+                    }
+                    Err(error)
+                }
+                Err(error) => Err(format!("speechmatics send join: {error}")),
+            }
+        }
+    };
 
     // The receive loop has exited (clean Stopped, Reconnect, or error). If
     // the send task is still mid-flight, abort it so its `ws_tx` drops and
     // the underlying WebSocket closes promptly.
-    send_handle.abort();
-    let _ = send_handle.await;
+    if !send_handle.is_finished() {
+        send_handle.abort();
+        let _ = send_handle.await;
+    }
 
-    recv_result
+    if let (Some(buffer), Some(epoch)) = (live_buffer.as_ref(), vendor_epoch.as_ref()) {
+        buffer.close_epoch_turns(epoch, "speechmatics_socket_terminal");
+    }
+
+    stream_result
 }
 
 /// Current Speechmatics realtime handshake. `operating_point` is deprecated
@@ -684,16 +1020,25 @@ async fn send_audio_loop(
     ring: Arc<AudioRingBuffer>,
     native_rate: u32,
     uplink: LiveTranscriptUplinkSettings,
+    live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     mut stop_signal: tokio::sync::watch::Receiver<bool>,
+    pending_audio: Arc<AtomicUsize>,
 ) -> Result<(), String> {
     let frame_samples = duration_ms_to_samples(UPLINK_BATCH_MS as f64, native_rate);
-    let max_ring_samples = duration_ms_to_samples(uplink.max_ring_seconds * 1_000.0, native_rate);
+    let max_ring_samples = duration_ms_to_samples(
+        uplink_ring_cap_seconds(uplink.max_ring_seconds) * 1_000.0,
+        native_rate,
+    );
+    let ceiling_samples = duration_ms_to_samples(
+        uplink_ring_ceiling_seconds(uplink.max_ring_seconds) * 1_000.0,
+        native_rate,
+    );
     let skip_keep_samples = duration_ms_to_samples(uplink.skip_keep_ms as f64, native_rate);
     let safety_wake = Duration::from_millis(SAFETY_WAKE_MS);
     let mut seq_no = 0u64;
     // Do not apply the normal stale-audio cap before the first uplink frame.
     // WebSocket/auth/StartRecognition setup routinely takes longer than the
-    // user's steady-state ring limit (2 s by default). Trimming here used to
+    // user's steady-state ring limit (4 s by default). Trimming here used to
     // discard the beginning of a meeting, shift the local acoustic clock by
     // that amount, and turn exact speaker handoffs into mixed windows. Once
     // one frame has left the process, the configured cap again protects live
@@ -702,19 +1047,35 @@ async fn send_audio_loop(
     let mut last_backlog_log = std::time::Instant::now() - Duration::from_secs(10);
 
     loop {
+        let dropped = report_hard_limit_drops(
+            &ring,
+            live_buffer.as_ref(),
+            native_rate,
+            "speechmatics_uplink_hard_limit",
+        );
+        if dropped > 0 {
+            log::error!(
+                "[speechmatics] producer-side hard limit discarded {:.2}s while the socket was blocked",
+                dropped as f64 / native_rate.max(1) as f64
+            );
+        }
         if *stop_signal.borrow() {
-            flush_eos(&mut ws_tx, &ring, native_rate, &mut seq_no).await?;
+            flush_eos_bounded(
+                &mut ws_tx,
+                &ring,
+                native_rate,
+                &mut seq_no,
+                live_buffer.as_ref(),
+                &pending_audio,
+            )
+            .await?;
             return Ok(());
         }
 
         // NOTE: we deliberately do NOT send explicit `GetSpeakers` polls
-        // mid-session. An explicit `GetSpeakers` request returns Speechmatics'
-        // ENTIRE speaker roster — including every `lumen-{profile_id}`
-        // enrollment we shipped at handshake, even voices that never spoke —
-        // which the SpeakersResult handler would then materialize and name as
-        // speaker rows (one talker → the whole voice library appears). We rely
-        // solely on the automatic SpeakersResult stream, which only carries
-        // voices actually detected in the audio.
+        // mid-session. The default local-first handshake does not request or
+        // enroll speakers at all. The consented rollback relies only on the
+        // automatic SpeakersResult stream, which carries detected voices.
 
         if frame_samples > 0 {
             let mut queued_samples = ring.len();
@@ -722,6 +1083,12 @@ async fn send_audio_loop(
                 && should_skip_to_live(uplink, queued_samples, native_rate)
             {
                 let skipped = ring.skip_to_live(skip_keep_samples);
+                if let Some(buffer) = live_buffer.as_ref() {
+                    buffer.record_dropped_audio(
+                        skipped.saturating_mul(1_000) as i64 / native_rate.max(1) as i64,
+                        "speechmatics_dropped_audio",
+                    );
+                }
                 if skipped > 0 && last_backlog_log.elapsed() >= Duration::from_secs(1) {
                     log::warn!(
                         "[speechmatics] explicit skip-to-live: dropped {:.2}s backlog",
@@ -730,23 +1097,33 @@ async fn send_audio_loop(
                     last_backlog_log = std::time::Instant::now();
                 }
                 queued_samples = ring.len();
-            } else if should_apply_uplink_backlog_limits(sent_initial_audio)
-                && !uplink.skip_to_live_enabled
-                && queued_samples > max_ring_samples
-                && last_backlog_log.elapsed() >= Duration::from_secs(1)
-            {
-                // Completeness is the default.  The queue may briefly exceed
-                // the user-selected fast-catch-up threshold, but losing spoken
-                // content without an explicit opt-in is worse than showing
-                // delayed captions.  Batching above is the normal recovery.
-                log::warn!(
-                    "[speechmatics] lossless uplink backlog: {:.2}s retained; skip-to-live is disabled",
-                    queued_samples as f64 / native_rate as f64
-                );
-                last_backlog_log = std::time::Instant::now();
+            }
+            if should_shed_uplink(
+                queued_samples,
+                max_ring_samples,
+                ceiling_samples,
+                native_rate,
+                sent_initial_audio.then_some(0.0),
+            ) {
+                let keep = ((max_ring_samples as f64) * UPLINK_SHED_KEEP_FRACTION) as usize;
+                let skipped = ring.skip_to_live(keep.max(skip_keep_samples));
+                if let Some(buffer) = live_buffer.as_ref() {
+                    buffer.record_dropped_audio(
+                        skipped.saturating_mul(1_000) as i64 / native_rate.max(1) as i64,
+                        "speechmatics_uplink_shed",
+                    );
+                }
+                if skipped > 0 && last_backlog_log.elapsed() >= Duration::from_secs(1) {
+                    log::warn!(
+                        "[speechmatics] uplink shed {:.2}s to preserve liveness",
+                        skipped as f64 / native_rate as f64
+                    );
+                    last_backlog_log = std::time::Instant::now();
+                }
+                queued_samples = ring.len();
             }
 
-            let backlog_frames = queued_samples / frame_samples;
+            let backlog_frames = queued_samples.checked_div(frame_samples).unwrap_or(0);
 
             // `SinkExt::send` feeds *and flushes* each message. Under a real
             // TLS socket that made 50 flushes/s at the old 20 ms frame size
@@ -755,19 +1132,47 @@ async fn send_audio_loop(
             // flush once. This preserves Speechmatics' individual-message
             // pacing and keeps the extra capture-to-wire wait below 100 ms.
             let send_now = backlog_frames.min(UPLINK_FLUSH_BATCHES);
+            let mut drained_for_flush = 0usize;
             for _ in 0..send_now {
                 let Some(samples) = ring.try_drain_chunk(frame_samples) else {
                     break;
                 };
-                ws_tx
-                    .feed(Message::Binary(encode_frame_bytes(&samples, native_rate)))
-                    .await
-                    .map_err(|e| e.to_string())?;
+                drained_for_flush = drained_for_flush.saturating_add(samples.len());
+                note_pending_audio(&pending_audio, samples.len());
+                if let Err(error) = tokio::time::timeout(
+                    UPLINK_WRITE_TIMEOUT,
+                    ws_tx.feed(Message::Binary(encode_frame_bytes(&samples, native_rate))),
+                )
+                .await
+                .map_err(|_| "speechmatics uplink write timed out".to_string())
+                .and_then(|result| result.map_err(|e| e.to_string()))
+                {
+                    record_cancelled_pending_audio(
+                        &pending_audio,
+                        live_buffer.as_ref(),
+                        native_rate,
+                        "speechmatics_uplink_write_dropped_audio",
+                    );
+                    return Err(error);
+                }
                 sent_initial_audio = true;
                 seq_no += 1;
             }
-            if send_now > 0 {
-                ws_tx.flush().await.map_err(|e| e.to_string())?;
+            if drained_for_flush > 0 {
+                if let Err(error) = tokio::time::timeout(UPLINK_WRITE_TIMEOUT, ws_tx.flush())
+                    .await
+                    .map_err(|_| "speechmatics uplink flush timed out".to_string())
+                    .and_then(|result| result.map_err(|e| e.to_string()))
+                {
+                    record_cancelled_pending_audio(
+                        &pending_audio,
+                        live_buffer.as_ref(),
+                        native_rate,
+                        "speechmatics_uplink_flush_dropped_audio",
+                    );
+                    return Err(error);
+                }
+                acknowledge_pending_audio(&pending_audio, drained_for_flush);
             }
         }
 
@@ -779,7 +1184,15 @@ async fn send_audio_loop(
             biased;
             changed = stop_signal.changed() => {
                 if changed.is_err() || *stop_signal.borrow() {
-                    flush_eos(&mut ws_tx, &ring, native_rate, &mut seq_no).await?;
+                    flush_eos_bounded(
+                        &mut ws_tx,
+                        &ring,
+                        native_rate,
+                        &mut seq_no,
+                        live_buffer.as_ref(),
+                        &pending_audio,
+                    )
+                    .await?;
                     return Ok(());
                 }
             }
@@ -787,6 +1200,33 @@ async fn send_audio_loop(
             _ = &mut sleep => {}
         }
     }
+}
+
+async fn flush_eos_bounded(
+    ws_tx: &mut WsSink,
+    ring: &AudioRingBuffer,
+    native_rate: u32,
+    seq_no: &mut u64,
+    live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
+    pending_samples: &AtomicUsize,
+) -> Result<(), String> {
+    let result = tokio::time::timeout(
+        UPLINK_WRITE_TIMEOUT,
+        flush_eos(ws_tx, ring, native_rate, seq_no, pending_samples),
+    )
+    .await
+    .map_err(|_| "speechmatics stop flush timed out".to_string())
+    .and_then(|result| result);
+
+    if result.is_err() {
+        record_cancelled_pending_audio(
+            pending_samples,
+            live_buffer,
+            native_rate,
+            "speechmatics_stop_flush_dropped_audio",
+        );
+    }
+    result
 }
 
 /// Flushes any remaining ring-buffered audio and emits the `EndOfStream`
@@ -797,11 +1237,14 @@ async fn flush_eos(
     ring: &AudioRingBuffer,
     native_rate: u32,
     seq_no: &mut u64,
+    pending_samples: &AtomicUsize,
 ) -> Result<(), String> {
     let tail = ring.drain_all();
+    note_pending_audio(pending_samples, tail.len());
     if !tail.is_empty() {
         let frame_samples = duration_ms_to_samples(UPLINK_BATCH_MS as f64, native_rate).max(1);
         let mut queued_since_flush = 0usize;
+        let mut queued_samples = 0usize;
         for frame in tail.chunks(frame_samples) {
             ws_tx
                 .feed(Message::Binary(encode_frame_bytes(frame, native_rate)))
@@ -809,13 +1252,17 @@ async fn flush_eos(
                 .map_err(|e| e.to_string())?;
             *seq_no += 1;
             queued_since_flush += 1;
+            queued_samples = queued_samples.saturating_add(frame.len());
             if queued_since_flush == UPLINK_FLUSH_BATCHES {
                 ws_tx.flush().await.map_err(|e| e.to_string())?;
+                acknowledge_pending_audio(pending_samples, queued_samples);
                 queued_since_flush = 0;
+                queued_samples = 0;
             }
         }
         if queued_since_flush > 0 {
             ws_tx.flush().await.map_err(|e| e.to_string())?;
+            acknowledge_pending_audio(pending_samples, queued_samples);
         }
     }
     ws_tx
@@ -830,12 +1277,13 @@ async fn flush_eos(
 /// Processes incoming Speechmatics messages with no contention from the
 /// send path. Each `AddPartialTranscript` reaches the WebView in the same
 /// tick it arrives on the WebSocket.
-async fn recv_messages_loop(
+async fn recv_messages_loop<R: tauri::Runtime>(
     mut ws_rx: WsSource,
     meeting_id: String,
     db: Arc<DbHandle>,
-    app: tauri::AppHandle,
+    app: tauri::AppHandle<R>,
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
+    vendor_epoch: Option<VendorEpoch>,
     stop_signal: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<StreamExit, String> {
     // Last partial text we forwarded to the WebView. Speechmatics re-emits
@@ -847,16 +1295,33 @@ async fn recv_messages_loop(
     let mut last_partial_text: String = String::new();
     let mut last_partial_speaker: Option<String> = None;
     loop {
-        match ws_rx.next().await {
+        // Stop is owned by the sender: it first drains PCM and writes
+        // EndOfStream. Returning here on the same signal races that drain and
+        // loses both tail audio and EndOfTranscript. `stream_once` applies the
+        // bounded final-response deadline after the sender completes.
+        let next_message = ws_rx.next().await;
+        match next_message {
             Some(Ok(Message::Text(t))) => {
-                let v: Value = serde_json::from_str(&t).unwrap_or_default();
+                let Ok(v) = parse_bounded_provider_json(&t) else {
+                    if let Some(buffer) = live_buffer.as_ref() {
+                        buffer.mark_stream_incomplete("speechmatics_provider_event_rejected");
+                    }
+                    continue;
+                };
                 match v["message"].as_str() {
                     Some("AddTranscript") => {
                         // A final lands → reset partial-dedupe state. The next
                         // partial belongs to a new in-flight utterance.
                         last_partial_text.clear();
                         last_partial_speaker = None;
-                        emit_segment(&v, &meeting_id, &db, &app, live_buffer.as_ref());
+                        emit_segment(
+                            &v,
+                            &meeting_id,
+                            &db,
+                            &app,
+                            live_buffer.as_ref(),
+                            vendor_epoch.as_ref(),
+                        );
                     }
                     Some("AddPartialTranscript") => {
                         let text = v["metadata"]["transcript"]
@@ -873,7 +1338,14 @@ async fn recv_messages_loop(
                         }
                         last_partial_text = text;
                         last_partial_speaker = speaker;
-                        emit_partial(&v, &meeting_id, &db, &app, live_buffer.as_ref());
+                        emit_partial(
+                            &v,
+                            &meeting_id,
+                            &db,
+                            &app,
+                            live_buffer.as_ref(),
+                            vendor_epoch.as_ref(),
+                        );
                     }
                     Some("SpeakersResult") => {
                         persist_speakers_result(
@@ -884,8 +1356,25 @@ async fn recv_messages_loop(
                             Some(&app),
                         );
                     }
-                    Some("EndOfTranscript") => return Ok(StreamExit::Stopped),
+                    Some("EndOfTranscript") => {
+                        if let Some(buffer) = live_buffer.as_ref() {
+                            buffer.mark_stream_complete("speechmatics_end_of_transcript");
+                        }
+                        return Ok(StreamExit::Stopped);
+                    }
                     Some("Error") => {
+                        if let Some(buffer) = live_buffer.as_ref() {
+                            let kind = v["type"]
+                                .as_str()
+                                .or_else(|| v["error_type"].as_str())
+                                .unwrap_or("error");
+                            buffer.mark_stream_incomplete(
+                                &super::live_common::stable_stream_signal(
+                                    "speechmatics",
+                                    Some(kind),
+                                ),
+                            );
+                        }
                         return Err(format!(
                             "Speechmatics: {}",
                             v["reason"].as_str().unwrap_or("unknown")
@@ -895,6 +1384,15 @@ async fn recv_messages_loop(
                 }
             }
             None | Some(Err(_)) => {
+                if let Some(buffer) = live_buffer.as_ref() {
+                    if *stop_signal.borrow() {
+                        buffer.mark_stream_incomplete(
+                            "speechmatics_closed_without_end_of_transcript",
+                        );
+                    } else {
+                        buffer.note_stream_degradation("speechmatics_socket_closed");
+                    }
+                }
                 if *stop_signal.borrow() {
                     return Ok(StreamExit::Stopped);
                 }
@@ -924,25 +1422,86 @@ fn is_non_retryable_error(err: &str) -> bool {
         || lower.contains("invalid speechmatics api key")
 }
 
-/// Build the `speakers` enrollment array shipped to Speechmatics in
-/// `StartRecognition`. Each voice profile with at least one stored
-/// `voice_profile_identifier` row becomes one entry with the opaque wire
-/// label `lumen-{profile_id}` and the union of its enrolled identifiers
-/// (deduplicated across profiles, capped at
-/// `MAX_SPEECHMATICS_ENROLLMENT_IDENTIFIERS` total).
+/// Build the explicitly consented `speakers` enrollment array. Each selected
+/// profile gets a fresh session pseudonym; neither its durable id nor display
+/// name leaves the device in the label.
 fn build_speechmatics_enrollments(db: &Arc<DbHandle>) -> Result<Vec<Enrollment>, String> {
+    let user_id = crate::sync::cloud_sync_actor_user_id();
+    let allowed_profile_id = crate::crypto::voiceprint_key::voiceprint_egress_scope(db, &user_id)
+        .map_err(|e| e.to_string())?;
+    build_speechmatics_enrollments_for_scope(db, allowed_profile_id.as_deref())
+}
+
+/// Enforce the local-first read boundary before the enrollment loader is even
+/// invoked. Keeping policy outside the DB function makes a restored accidental
+/// read observable to the zero-call regression.
+fn load_speechmatics_enrollments_for_policy<F>(
+    allow_vendor_identity: bool,
+    load: F,
+) -> Result<Vec<Enrollment>, String>
+where
+    F: FnOnce() -> Result<Vec<Enrollment>, String>,
+{
+    if allow_vendor_identity {
+        load()
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+fn report_speechmatics_fixed_failure<L>(operation: &'static str, report: L)
+where
+    L: FnOnce(&str),
+{
+    let message = format!("[speechmatics] {operation} failed: database operation rejected");
+    report(&message);
+}
+
+/// Load explicitly consented enrollment hints while keeping database failure
+/// payloads outside logs. The reporter receives only a fixed operation and
+/// failure class; it cannot access the loader's dynamic error.
+fn load_speechmatics_enrollments_or_empty<F, L>(
+    allow_vendor_identity: bool,
+    load: F,
+    report: L,
+) -> Vec<Enrollment>
+where
+    F: FnOnce() -> Result<Vec<Enrollment>, String>,
+    L: FnOnce(&str),
+{
+    match load_speechmatics_enrollments_for_policy(allow_vendor_identity, load) {
+        Ok(enrollments) => enrollments,
+        Err(_) => {
+            report_speechmatics_fixed_failure("consented enrollment load", report);
+            Vec::new()
+        }
+    }
+}
+
+/// Build vendor enrollments only for the explicitly consented account-holder
+/// profile. `None` is the production default and returns no biometric payload.
+fn build_speechmatics_enrollments_for_scope(
+    db: &Arc<DbHandle>,
+    allowed_profile_id: Option<&str>,
+) -> Result<Vec<Enrollment>, String> {
+    let Some(allowed_profile_id) = allowed_profile_id else {
+        return Ok(Vec::new());
+    };
     let raw = db
         .get_voice_profiles_with_speechmatics_identifiers()
         .map_err(|e| e.to_string())?;
-    let mut candidates: Vec<(String, String, Vec<String>)> = raw
+    let mut candidates: Vec<(String, Vec<String>)> = raw
         .into_iter()
         .filter(|(profile_id, _, identifiers)| {
-            !profile_id.trim().is_empty() && !identifiers.is_empty()
+            profile_id == allowed_profile_id
+                && !profile_id.trim().is_empty()
+                && !identifiers.is_empty()
         })
+        .map(|(profile_id, _, identifiers)| (profile_id, identifiers))
         .collect();
     // User-named profiles first so the 50-print global cap still ships the voices
     // people actually labelled, even when other profiles have longer histories.
-    candidates.sort_by(|(a_id, _, a_ids), (b_id, _, b_ids)| {
+    candidates.sort_by(|(a_id, a_ids), (b_id, b_ids)| {
         let a_conf = db
             .voice_profile_has_user_confirmation(a_id)
             .unwrap_or(false);
@@ -957,7 +1516,7 @@ fn build_speechmatics_enrollments(db: &Arc<DbHandle>) -> Result<Vec<Enrollment>,
     let mut out: Vec<Enrollment> = Vec::new();
     let mut seen_identifiers: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut total_identifiers = 0usize;
-    for (profile_id, profile_name, identifiers) in candidates {
+    for (profile_id, identifiers) in candidates {
         // Precision-first: only ship profiles the user has named/confirmed, or
         // profiles with enough stored prints. Thin auto-only enrollments are the
         // main source of false wire-label matches between similar voices.
@@ -966,16 +1525,13 @@ fn build_speechmatics_enrollments(db: &Arc<DbHandle>) -> Result<Vec<Enrollment>,
             .unwrap_or(false);
         if !user_confirmed && identifiers.len() < gates::MIN_STORED_PRINTS_FOR_WIRE_ONLY {
             log::debug!(
-                "[speechmatics] skip enrollment for profile '{}' ({}) — not user-confirmed \
-                 and only {} print(s) (need {} or a prior rename)",
-                profile_name,
-                profile_id,
+                "[speechmatics] skip unconfirmed enrollment with {} print(s) (need {})",
                 identifiers.len(),
                 gates::MIN_STORED_PRINTS_FOR_WIRE_ONLY
             );
             continue;
         }
-        let label = enrollment_wire_label(&profile_id);
+        let label = session_enrollment_wire_label();
         let mut chosen: Vec<String> = Vec::new();
         for id in identifiers {
             let trimmed = id.trim();
@@ -996,10 +1552,7 @@ fn build_speechmatics_enrollments(db: &Arc<DbHandle>) -> Result<Vec<Enrollment>,
             continue;
         }
         log::debug!(
-            "[speechmatics] enrolling profile '{}' ({}) → {} ({} prints)",
-            profile_name,
-            profile_id,
-            label,
+            "[speechmatics] prepared consented enrollment with {} print(s)",
             chosen.len()
         );
         out.push(Enrollment {
@@ -1025,12 +1578,12 @@ fn speechmatics_item_identifiers(item: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn persist_speakers_result(
+fn persist_speakers_result<R: tauri::Runtime>(
     v: &Value,
     meeting_id: &str,
     db: &Arc<DbHandle>,
     live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
-    app: Option<&tauri::AppHandle>,
+    app: Option<&tauri::AppHandle<R>>,
 ) {
     let mut ui_refresh = false;
     let mut healed = false;
@@ -1054,7 +1607,12 @@ fn persist_speakers_result(
     }
     if ui_refresh {
         if let Some(app) = app {
-            emit_nonblocking(app, "speaker-updated", meeting_id.to_string());
+            let _ = emit_ordered_lossless(
+                app,
+                live_buffer.map(Arc::as_ref),
+                "speaker-updated",
+                meeting_id.to_string(),
+            );
             // A vendor-print recognition/consolidation merge reassigned
             // already-committed rows to a different speaker. `speaker-updated`
             // is a no-op while live (anti-flicker), so without a distinct
@@ -1063,7 +1621,12 @@ fn persist_speakers_result(
             // the acoustic-embedding path (embedding_worker.rs), not this
             // Speechmatics SpeakersResult path (LUM-0091/0101, iter62).
             if healed {
-                emit_nonblocking(app, "speaker-heal", meeting_id.to_string());
+                let _ = emit_ordered_lossless(
+                    app,
+                    live_buffer.map(Arc::as_ref),
+                    "speaker-heal",
+                    meeting_id.to_string(),
+                );
             }
         }
     }
@@ -1075,6 +1638,35 @@ fn trimmed_identifiers(identifiers: &[String]) -> Vec<String> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect()
+}
+
+/// Execute one voice-identity persistence operation while keeping all
+/// linkable identity context outside the warning boundary. Callers capture
+/// profile ids, provider labels, and biometric values only in `persist`; the
+/// reporter receives only a bounded operation name and static failure class.
+fn persist_speechmatics_identity_value<F, E, L>(
+    operation: &'static str,
+    persist: F,
+    report: L,
+) -> bool
+where
+    F: FnOnce() -> Result<(), E>,
+    L: FnOnce(&str),
+{
+    match persist() {
+        Ok(()) => true,
+        Err(_) => {
+            report_speechmatics_fixed_failure(operation, report);
+            false
+        }
+    }
+}
+
+fn persist_speechmatics_identity_value_logged<F, E>(operation: &'static str, persist: F) -> bool
+where
+    F: FnOnce() -> Result<(), E>,
+{
+    persist_speechmatics_identity_value(operation, persist, |warning| log::warn!("{warning}"))
 }
 
 /// Precision-first print-overlap gate — rejects ambiguous and weak matches.
@@ -1104,9 +1696,8 @@ fn evaluate_print_overlap_match(
         gates::OverlapVerdict::Match => Some((best_id, best_name)),
         gates::OverlapVerdict::Reject => {
             log::debug!(
-                "[speechmatics] print-overlap gate rejected profile '{}' \
+                "[speechmatics] print-overlap gate rejected candidate \
                  (best={best_hits}, second={second_hits}, incoming={})",
-                best_name,
                 trimmed.len()
             );
             None
@@ -1175,7 +1766,10 @@ fn apply_speakers_result_to_live_buffer(
     let mut changed = false;
     let mut healed = false;
     for item in items {
-        let Some(label) = item["label"].as_str() else {
+        let Some(label) = LiveTranscriptBuffer::validated_provider_label_for_vendor(
+            "speechmatics",
+            item["label"].as_str(),
+        ) else {
             continue;
         };
         let identifiers = speechmatics_item_identifiers(item);
@@ -1207,25 +1801,14 @@ fn apply_speakers_result_to_live_buffer(
                     changed = true;
                     healed = true; // recognition merge reassigned committed rows
                     for ident in &identifiers {
-                        if let Err(e) =
-                            db.insert_voice_profile_identifier(pid, "speechmatics", ident)
-                        {
-                            log::warn!(
-                                "[speechmatics] strengthen-enrollment insert for profile {} \
-                                 (wire '{}', ident '{}'): {}",
-                                pid,
-                                label,
-                                ident,
-                                e
-                            );
-                        }
+                        persist_speechmatics_identity_value_logged(
+                            "strengthen enrollment insert",
+                            || db.insert_voice_profile_identifier(pid, "speechmatics", ident),
+                        );
                     }
                 } else {
                     log::debug!(
-                        "[speechmatics] withheld wire-label recognition for '{}' \
-                         (profile {}) — insufficient confidence",
-                        label,
-                        pid
+                        "[speechmatics] withheld wire-label recognition: insufficient confidence"
                     );
                 }
                 continue;
@@ -1242,18 +1825,9 @@ fn apply_speakers_result_to_live_buffer(
         // next session" failure mode.
         if let Some(existing_vp_id) = buf.voice_profile_id_for_label(label) {
             for ident in &identifiers {
-                if let Err(e) =
+                persist_speechmatics_identity_value_logged("early enrollment insert", || {
                     db.insert_voice_profile_identifier(&existing_vp_id, "speechmatics", ident)
-                {
-                    log::warn!(
-                        "[speechmatics] early-enrollment insert for profile {} \
-                         (label '{}' already named, ident '{}'): {}",
-                        existing_vp_id,
-                        label,
-                        ident,
-                        e
-                    );
-                }
+                });
             }
             // No `continue` here — fall through to the overlap check so that
             // the overlap path can still strengthen the profile name or
@@ -1281,16 +1855,9 @@ fn apply_speakers_result_to_live_buffer(
             healed = true; // recognition merge reassigned committed rows
         }
         for ident in &identifiers {
-            if let Err(e) = db.insert_voice_profile_identifier(&vp_id, "speechmatics", ident) {
-                log::warn!(
-                    "[speechmatics] strengthen-enrollment insert for profile {} \
-                     (label '{}', ident '{}'): {}",
-                    vp_id,
-                    label,
-                    ident,
-                    e
-                );
-            }
+            persist_speechmatics_identity_value_logged("strengthen enrollment insert", || {
+                db.insert_voice_profile_identifier(&vp_id, "speechmatics", ident)
+            });
         }
     }
     // With all of this result's prints stashed, fold together clusters whose
@@ -1311,7 +1878,10 @@ fn persist_speakers_result_db(v: &Value, meeting_id: &str, db: &Arc<DbHandle>) -
     };
     let mut changed = false;
     for item in items {
-        let Some(label) = item["label"].as_str() else {
+        let Some(label) = LiveTranscriptBuffer::validated_provider_label_for_vendor(
+            "speechmatics",
+            item["label"].as_str(),
+        ) else {
             continue;
         };
         let identifiers = speechmatics_item_identifiers(item);
@@ -1351,22 +1921,16 @@ fn persist_speakers_result_db(v: &Value, meeting_id: &str, db: &Arc<DbHandle>) -
         // long before the user opens the UI to name them. Throwing the identifiers away at
         // this point silently broke next-session auto-recognition: by the time
         // `speaker_rename` runs, there is nothing left to enroll with Speechmatics.
-        if let Err(e) =
+        persist_speechmatics_identity_value_logged("stash session identifiers", || {
             db.merge_pending_speechmatics_identifiers_for_speaker(&speaker.id, &identifiers)
-        {
-            log::warn!(
-                "persist_speakers_result: stashing Speechmatics identifiers for speaker {} ({}): {}",
-                speaker.id,
-                label,
-                e
-            );
-        }
+        });
 
         // If the speaker is already named or linked, take the immediate fast path —
         // create the `voice_profile_identifier` rows now so the very next session
         // benefits without waiting for another user action. Anonymous speakers fall
         // through with their identifiers safely stashed for `speaker_rename` to
         // consume later.
+        let speaker_had_no_prior_link = speaker.voice_profile_id.is_none();
         let profile_id = if let Some(existing) = speaker.voice_profile_id.clone() {
             existing
         } else if let Some(name) = speaker.name.clone() {
@@ -1381,14 +1945,29 @@ fn persist_speakers_result_db(v: &Value, meeting_id: &str, db: &Arc<DbHandle>) -
             .meeting_voice_profile_claimed_by_other_speaker(meeting_id, &profile_id, &speaker.id)
             .unwrap_or(false)
         {
-            log::warn!(
-                "[speechmatics] persist_speakers_result: skipped linking speaker {} (label '{}') \
-                 to voice profile {} — another cluster in this meeting already holds that profile \
-                 via voice_library (prevents distinct speakers collapsing under one name).",
-                speaker.id,
-                label,
-                profile_id,
-            );
+            // Only a link this call is about to CREATE (the row had no
+            // voice_profile_id before this iteration) can safely become a
+            // consolidation or have its name cleared — see
+            // `DbHandle::resolve_voice_profile_collision`. A row that
+            // already carried a link reached the guard through state this
+            // function never wrote, so it is left exactly as the guard has
+            // always left it: refused, untouched.
+            let consolidated = speaker_had_no_prior_link
+                && matches!(
+                    db.resolve_voice_profile_collision(meeting_id, &speaker.id, &profile_id),
+                    Ok(VoiceProfileLinkDecision::Consolidated { .. })
+                );
+            if consolidated {
+                log::info!(
+                    "[speechmatics] consolidated speaker into the existing claimant of the \
+                     candidate profile — stored prints confidently agree it is the same voice"
+                );
+                changed = true;
+            } else {
+                log::warn!(
+                    "[speechmatics] skipped identity link: another meeting cluster already holds the candidate profile"
+                );
+            }
             continue;
         }
         let _ = db.link_speaker_to_voice_profile(&speaker.id, &profile_id);
@@ -1442,12 +2021,13 @@ pub fn finalize_speaker_enrollment_after_flush(db: &Arc<DbHandle>) -> bool {
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn emit_segment(
+fn emit_segment<R: tauri::Runtime>(
     v: &Value,
     meeting_id: &str,
     db: &Arc<DbHandle>,
-    app: &tauri::AppHandle,
+    app: &tauri::AppHandle<R>,
     live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
+    vendor_epoch: Option<&VendorEpoch>,
 ) {
     let meta = &v["metadata"];
     let start_ms = (meta["start_time"].as_f64().unwrap_or(0.0) * 1000.0) as i64;
@@ -1473,6 +2053,8 @@ fn emit_segment(
         .unwrap_or("en")
         .to_string();
     let speaker_label = diarization_label_from_final(v);
+    let confidence = mean_word_confidence(v);
+    let lexical_evidence = lexical_evidence_from_results(v);
 
     // Speechmatics can send a completed handoff in a *single* AddTranscript:
     // the tail of the outgoing speaker followed by words from the incoming
@@ -1480,19 +2062,26 @@ fn emit_segment(
     // words on the wrong line and is especially confusing while following a
     // live meeting. Split only a genuine contiguous handoff; ordinary
     // one-speaker messages retain Speechmatics' original transcript string.
+    // LUM-0133: sub-splitting this further on the LOCAL acoustic timeline was
+    // implemented and measured as a REGRESSION — see the note on
+    // `acoustic_speaker_text_spans` below. The vendor pass stands.
     let split_spans = contiguous_speaker_text_spans(v);
     if split_spans.len() > 1 {
         for span in split_spans {
+            let confidence = span.confidence();
             emit_segment_values(
                 span.start_ms,
                 span.end_ms,
                 span.text,
                 span.language,
+                confidence,
+                span.lexical_evidence,
                 Some(span.speaker_label),
                 meeting_id,
                 db,
                 app,
                 live_buffer,
+                vendor_epoch,
             );
         }
         return;
@@ -1503,39 +2092,81 @@ fn emit_segment(
         end_ms,
         text,
         lang,
+        confidence,
+        lexical_evidence,
         speaker_label,
         meeting_id,
         db,
         app,
         live_buffer,
+        vendor_epoch,
     );
 }
 
-fn emit_segment_values(
-    start_ms: i64,
-    end_ms: i64,
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the emit boundary carries one complete vendor transcript event plus app context"
+)]
+fn emit_segment_values<R: tauri::Runtime>(
+    mut start_ms: i64,
+    mut end_ms: i64,
     text: String,
     lang: String,
+    confidence: Option<f64>,
+    mut lexical_evidence: Vec<crate::db::TranscriptLexicalEvidenceJson>,
     speaker_label: Option<String>,
     meeting_id: &str,
     db: &Arc<DbHandle>,
-    app: &tauri::AppHandle,
+    app: &tauri::AppHandle<R>,
     live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
+    vendor_epoch: Option<&VendorEpoch>,
 ) {
+    let speaker_label = LiveTranscriptBuffer::validated_provider_label_for_vendor(
+        "speechmatics",
+        speaker_label.as_deref(),
+    )
+    .map(str::to_string);
     if let Some(buf) = live_buffer {
+        if let Some(epoch) = vendor_epoch {
+            start_ms = buf.normalize_provider_ms(epoch, start_ms);
+            end_ms = buf.normalize_provider_ms(epoch, end_ms);
+            for unit in &mut lexical_evidence {
+                unit.start_ms = buf.normalize_provider_ms(epoch, unit.start_ms);
+                unit.end_ms = buf.normalize_provider_ms(epoch, unit.end_ms);
+            }
+        }
+        let local_evidence = buf.local_range_evidence(start_ms, end_ms);
+        let local_candidate_id = buf.local_candidate_evidence_token(local_evidence.candidate_id());
+        let local_candidate_result = Some(local_evidence.candidate_result().to_string());
+        let turn_evidence = vendor_epoch.map(|epoch| TurnEvidence {
+            epoch: epoch.clone(),
+            provider_token: speaker_label.clone(),
+            local_evidence: local_evidence.clone(),
+            // Speechmatics is asked the same question and answers no, for a
+            // reason in this file rather than a guess: `append_speechmatics_token`
+            // assembles the segment itself, trimming each token and pushing a
+            // space before every non-punctuation one. A word therefore never
+            // leaves one of these finals half-written — if the vendor ever
+            // splits one, this adapter glues it with a space at ingest, which is
+            // a defect on the other side of the same problem and is tracked in
+            // LUM-0227 rather than papered over here.
+            continues_previous_word: false,
+        });
         // The engine resolves the diarization tag — native `S{n}` or the
         // enrollment wire label (`lumen-{pid}`) Speechmatics substitutes on
         // biometrically matched words — through its alias index, so one wire
         // label can never collapse multiple voices into a single row. It also
         // clears the active-partial marker: the in-flight utterance just
         // closed into a committed segment.
-        let (row, is_new_speaker) = buf.push_final_segment(
+        let (row, is_new_speaker) = buf.push_final_segment_with_turn_evidence(
             start_ms,
             end_ms,
             text.clone(),
             Some(lang.clone()),
-            None,
+            confidence,
             speaker_label.as_deref(),
+            lexical_evidence,
+            turn_evidence.as_ref(),
         );
         // Cross-session recognition: when Speechmatics echoes an enrollment
         // wire label on the word stream, apply the enrolled name. The engine
@@ -1549,16 +2180,39 @@ fn emit_segment_values(
             speaker_meta_changed = true;
         }
         if speaker_meta_changed {
-            emit_nonblocking(app, "speaker-updated", meeting_id.to_string());
+            let _ = emit_ordered_lossless(
+                app,
+                Some(buf.as_ref()),
+                "speaker-updated",
+                meeting_id.to_string(),
+            );
             // `speaker-updated` is suppressed while live; a recognition merge must
             // also fire `speaker-heal` so the mislabeled prior rows heal live and
             // not only after stop (LUM-0091/0101, iter62).
             if healed {
-                emit_nonblocking(app, "speaker-heal", meeting_id.to_string());
+                let _ = emit_ordered_lossless(
+                    app,
+                    Some(buf.as_ref()),
+                    "speaker-heal",
+                    meeting_id.to_string(),
+                );
             }
         }
-        emit_nonblocking(
+        let owner_id = row.speaker_id.clone();
+        let owner_provenance = Some(super::live_common::bounded_owner_provenance(
+            owner_id.as_deref(),
+            row.speaker_update_reason.as_deref(),
+        ));
+        let assignment_reason = row
+            .turn_key
+            .as_deref()
+            .and_then(|key| buf.turn_assignment_reason_for_key(key))
+            .map(str::to_string);
+        let provider_turn_token = vendor_epoch
+            .and_then(|epoch| buf.provider_turn_evidence_token(epoch, speaker_label.as_deref()));
+        let _ = emit_ordered_lossless(
             app,
+            Some(buf.as_ref()),
             "transcript-segment",
             TranscriptSegmentEvent {
                 id: row.id,
@@ -1568,6 +2222,13 @@ fn emit_segment_values(
                 text,
                 language: lang,
                 speaker_id: row.speaker_id,
+                turn_key: row.turn_key,
+                owner_id,
+                owner_provenance,
+                assignment_reason,
+                provider_turn_token,
+                local_candidate_id,
+                local_candidate_result,
                 server_emitted_at_ms: wall_clock_ms(),
             },
         );
@@ -1604,12 +2265,18 @@ fn emit_segment_values(
                     // re-rasterised the glass-wrapped transcript section
                     // and the user saw it as a periodic gray blink.
                     if is_new {
-                        emit_nonblocking(app, "speaker-updated", meeting_id.to_string());
+                        let _ = emit_ordered_lossless(
+                            app,
+                            None,
+                            "speaker-updated",
+                            meeting_id.to_string(),
+                        );
                     }
                 }
             }
-            emit_nonblocking(
+            let _ = emit_ordered_lossless(
                 app,
+                None,
                 "transcript-segment",
                 TranscriptSegmentEvent {
                     id: row.id,
@@ -1619,6 +2286,13 @@ fn emit_segment_values(
                     text,
                     language: lang,
                     speaker_id: row.speaker_id,
+                    turn_key: None,
+                    owner_id: None,
+                    owner_provenance: None,
+                    assignment_reason: None,
+                    provider_turn_token: None,
+                    local_candidate_id: None,
+                    local_candidate_result: None,
                     server_emitted_at_ms: wall_clock_ms(),
                 },
             );
@@ -1639,8 +2313,7 @@ fn diarization_label_from_partial(v: &Value) -> Option<String> {
         .iter()
         .filter(|w| w.get("type").and_then(|t| t.as_str()) == Some("word"))
         .filter_map(|w| w["alternatives"][0]["speaker"].as_str())
-        .filter(|s| !s.is_empty())
-        .last()
+        .rfind(|s| !s.is_empty())
         .map(str::to_string)
 }
 
@@ -1688,6 +2361,15 @@ struct SpeakerTextSpan {
     text: String,
     language: String,
     word_count: usize,
+    confidence_sum: f64,
+    confidence_count: usize,
+    lexical_evidence: Vec<crate::db::TranscriptLexicalEvidenceJson>,
+}
+
+impl SpeakerTextSpan {
+    fn confidence(&self) -> Option<f64> {
+        super::live_common::mean_provider_confidence(self.confidence_sum, self.confidence_count)
+    }
 }
 
 // A lone relabelled word immediately before a pause is a common streaming
@@ -1753,6 +2435,9 @@ fn contiguous_speaker_text_spans(v: &Value) -> Vec<SpeakerTextSpan> {
                             text: String::new(),
                             language: alt["language"].as_str().unwrap_or("en").to_string(),
                             word_count: 0,
+                            confidence_sum: 0.0,
+                            confidence_count: 0,
+                            lexical_evidence: Vec::new(),
                         });
                     }
                 }
@@ -1760,6 +2445,20 @@ fn contiguous_speaker_text_spans(v: &Value) -> Vec<SpeakerTextSpan> {
                     append_speechmatics_token(&mut current.text, content, false);
                     current.end_ms = current.end_ms.max(end_ms).max(start_ms);
                     current.word_count += 1;
+                    let confidence =
+                        super::live_common::provider_confidence(alt["confidence"].as_f64());
+                    current
+                        .lexical_evidence
+                        .push(crate::db::TranscriptLexicalEvidenceJson {
+                            text: content.to_string(),
+                            start_ms,
+                            end_ms: end_ms.max(start_ms),
+                            score: confidence,
+                        });
+                    if let Some(confidence) = confidence {
+                        current.confidence_sum += confidence;
+                        current.confidence_count += 1;
+                    }
                 }
             }
             "punctuation" => {
@@ -1786,6 +2485,25 @@ fn contiguous_speaker_text_spans(v: &Value) -> Vec<SpeakerTextSpan> {
     spans
 }
 
+// LUM-0133 negative result, kept as a warning rather than code.
+//
+// Sub-splitting a single-vendor-label final by LOCAL acoustic owner per word —
+// the symmetric equivalent of what the ElevenLabs adapter does — was implemented
+// behind a bounded guard (2..=4 spans, every span carrying words) and measured on
+// the registered three-reader fixture. It made the product WORSE, so it was
+// reverted:
+//
+//   terminal WER/CER 0.0253/0.0114 -> 0.0823/0.0712
+//   persisted words  158 -> 148 (text silently lost)
+//   speakers         4 -> 5, with real turns fragmented mid-sentence
+//
+// Two mechanisms. Words whose lookup returns `None` have no span to append to
+// and vanish, because the span builder only appends to `spans.last_mut()`. And
+// the acoustic timeline's ~1.2 s resolution floor means a mid-utterance lookup is
+// simply not trustworthy enough to cut a turn on. Any future attempt must first
+// prove, on a model-free harness, that it preserves the word count exactly and
+// does not fragment single-speaker finals.
+
 fn smooth_speechmatics_boundary_blips(spans: &mut Vec<SpeakerTextSpan>) {
     let mut index = 1usize;
     while index + 1 < spans.len() {
@@ -1806,9 +2524,64 @@ fn smooth_speechmatics_boundary_blips(spans: &mut Vec<SpeakerTextSpan>) {
         append_speechmatics_token(&mut previous.text, &blip.text, false);
         previous.end_ms = previous.end_ms.max(blip.end_ms);
         previous.word_count += blip.word_count;
+        previous.confidence_sum += blip.confidence_sum;
+        previous.confidence_count += blip.confidence_count;
+        previous.lexical_evidence.extend(blip.lexical_evidence);
         // Re-check the same index: consecutive revision blips may now be
         // adjacent after the removal.
     }
+}
+
+fn mean_word_confidence(v: &Value) -> Option<f64> {
+    let mut sum = 0.0;
+    let mut count = 0usize;
+    for result in v["results"].as_array().into_iter().flatten() {
+        if result["type"].as_str() != Some("word") {
+            continue;
+        }
+        let confidence = result["alternatives"]
+            .as_array()
+            .and_then(|alternatives| alternatives.first())
+            .and_then(|alternative| {
+                super::live_common::provider_confidence(alternative["confidence"].as_f64())
+            });
+        if let Some(confidence) = confidence {
+            sum += confidence;
+            count += 1;
+        }
+    }
+    super::live_common::mean_provider_confidence(sum, count)
+}
+
+fn lexical_evidence_from_results(v: &Value) -> Vec<crate::db::TranscriptLexicalEvidenceJson> {
+    v["results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|result| result["type"].as_str() == Some("word"))
+        .filter_map(|result| {
+            let alternative = result["alternatives"].as_array()?.first()?;
+            let raw = alternative["content"].as_str()?;
+            // LUM-0131: defensive parity with the other live adapters.
+            if super::live_common::is_provider_control_token(raw) {
+                return None;
+            }
+            let text = raw.to_string();
+            let start_ms = (pick_word_time_s(
+                result,
+                alternative,
+                &["time", "start_time", "start"],
+            )? * 1_000.0) as i64;
+            let end_ms =
+                (pick_word_time_s(result, alternative, &["end_time", "end"])? * 1_000.0) as i64;
+            Some(crate::db::TranscriptLexicalEvidenceJson {
+                text,
+                start_ms,
+                end_ms: end_ms.max(start_ms),
+                score: super::live_common::provider_confidence(alternative["confidence"].as_f64()),
+            })
+        })
+        .collect()
 }
 
 fn word_speaker_span(w: &Value) -> Option<WordSpeakerSpan> {
@@ -1972,12 +2745,13 @@ fn try_apply_wire_label_name_on_final(
     )
 }
 
-fn emit_partial(
+fn emit_partial<R: tauri::Runtime>(
     v: &Value,
     meeting_id: &str,
     db: &DbHandle,
-    app: &tauri::AppHandle,
+    app: &tauri::AppHandle<R>,
     live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
+    vendor_epoch: Option<&VendorEpoch>,
 ) {
     let meta = &v["metadata"];
     let mut start_ms = (meta["start_time"].as_f64().unwrap_or(0.0) * 1000.0) as i64;
@@ -2011,35 +2785,92 @@ fn emit_partial(
             partial_label = Some(incoming.speaker_label.clone());
         }
     }
+    partial_label = LiveTranscriptBuffer::validated_provider_label_for_vendor(
+        "speechmatics",
+        partial_label.as_deref(),
+    )
+    .map(str::to_string);
+    if let (Some(buf), Some(epoch)) = (live_buffer, vendor_epoch) {
+        start_ms = buf.normalize_provider_ms(epoch, start_ms);
+        end_ms = buf.normalize_provider_ms(epoch, end_ms);
+    }
     let mut speaker_meta_changed = false;
-    let speaker_id = match (partial_label, live_buffer) {
+    let speaker_id = match (partial_label.as_deref(), live_buffer) {
         (Some(label), Some(buf)) => {
-            let (sid, changed) = resolve_live_partial_speaker_id(db, buf, &label);
+            let (sid, changed) = resolve_live_partial_speaker_id(db, buf, label);
             speaker_meta_changed = changed;
             sid
         }
         _ => None,
     };
     if speaker_meta_changed {
-        emit_nonblocking(app, "speaker-updated", meeting_id.to_string());
+        let _ = emit_ordered_lossless(
+            app,
+            live_buffer.map(Arc::as_ref),
+            "speaker-updated",
+            meeting_id.to_string(),
+        );
     }
-    // Direct emit (no async-runtime hop). The Windows stop-time deadlock that
-    // `emit_nonblocking` guards against only happens for events fired while
-    // the speechmatics worker is being joined inside `stop_recording`. By the
-    // time the user hits Stop the server stops sending `AddPartialTranscript`
-    // (it switches to final-only after `EndOfStream`), so partials can use
-    // synchronous emit and reach the WebView with no scheduling latency.
-    let _ = app.emit(
-        "transcript-partial",
-        TranscriptPartialEvent {
-            meeting_id: meeting_id.to_string(),
+    let local_evidence = live_buffer.map(|buf| buf.local_range_evidence(start_ms, end_ms));
+    let local_candidate_id = live_buffer.and_then(|buffer| {
+        buffer.local_candidate_evidence_token(
+            local_evidence
+                .as_ref()
+                .and_then(|evidence| evidence.candidate_id()),
+        )
+    });
+    let local_candidate_result = local_evidence
+        .as_ref()
+        .map(|evidence| evidence.candidate_result().to_string());
+    let binding = match (live_buffer, vendor_epoch, local_evidence) {
+        (Some(buf), Some(epoch), Some(evidence)) => Some(buf.observe_partial_turn(
+            epoch,
             start_ms,
             end_ms,
-            text,
-            language: lang,
-            speaker_id,
-            server_emitted_at_ms: wall_clock_ms(),
-        },
+            partial_label.as_deref(),
+            evidence,
+        )),
+        _ => None,
+    };
+    let owner_id = speaker_id.clone();
+    let owner_provenance = Some(super::live_common::bounded_owner_provenance(
+        owner_id.as_deref(),
+        None,
+    ));
+    let provider_turn_token = match (live_buffer, vendor_epoch) {
+        (Some(buffer), Some(epoch)) => {
+            buffer.provider_turn_evidence_token(epoch, partial_label.as_deref())
+        }
+        _ => None,
+    };
+    let turn_key = binding
+        .as_ref()
+        .and_then(|binding| binding.turn_key.clone());
+    let assignment_reason = binding
+        .as_ref()
+        .map(|binding| binding.assignment_reason.as_str().to_string());
+    let payload = TranscriptPartialEvent {
+        meeting_id: meeting_id.to_string(),
+        start_ms,
+        end_ms,
+        text,
+        language: lang,
+        speaker_id,
+        turn_key: turn_key.clone(),
+        owner_id,
+        owner_provenance,
+        assignment_reason,
+        provider_turn_token,
+        local_candidate_id,
+        local_candidate_result,
+        server_emitted_at_ms: wall_clock_ms(),
+    };
+    let _ = emit_ordered_partial(
+        app,
+        live_buffer.map(Arc::as_ref),
+        "transcript-partial",
+        turn_key.as_deref(),
+        payload,
     );
 }
 
@@ -2079,13 +2910,779 @@ fn pcm_i16_to_bytes(samples: &[i16]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicUsize as TestAtomicUsize, Ordering as TestOrdering};
+    use std::sync::Mutex as TestMutex;
+    use tauri::Listener;
+
+    #[expect(
+        clippy::result_large_err,
+        reason = "tokio-tungstenite's header callback owns the fixed handshake response type"
+    )]
+    async fn run_reconnect_speechmatics_server(
+        listener: tokio::net::TcpListener,
+        seen_tokens: Arc<TestMutex<Vec<String>>>,
+        third_connected: tokio::sync::oneshot::Sender<()>,
+    ) {
+        let mut third_connected = Some(third_connected);
+        for leg in 0..3 {
+            let (stream, _) = listener.accept().await.expect("accept mock Speechmatics");
+            let seen = Arc::clone(&seen_tokens);
+            let mut socket = tokio_tungstenite::accept_hdr_async(
+                stream,
+                move |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                      response: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                    let token = request
+                        .headers()
+                        .get(AUTHORIZATION)
+                        .and_then(|header| header.to_str().ok())
+                        .unwrap_or_default()
+                        .trim_start_matches("Bearer ")
+                        .to_string();
+                    seen.lock().unwrap().push(token);
+                    Ok(response)
+                },
+            )
+            .await
+            .expect("upgrade mock Speechmatics");
+
+            let start = socket.next().await.expect("StartRecognition frame");
+            assert!(
+                matches!(start, Ok(Message::Text(ref text)) if text.contains("StartRecognition"))
+            );
+            socket
+                .send(Message::Text(
+                    json!({ "message": "RecognitionStarted" }).to_string(),
+                ))
+                .await
+                .expect("RecognitionStarted");
+
+            if leg < 2 {
+                drop(socket);
+                continue;
+            }
+
+            if let Some(signal) = third_connected.take() {
+                let _ = signal.send(());
+            }
+            while let Some(message) = socket.next().await {
+                match message {
+                    Ok(Message::Text(text)) if text.contains("EndOfStream") => {
+                        socket
+                            .send(Message::Text(
+                                json!({ "message": "EndOfTranscript" }).to_string(),
+                            ))
+                            .await
+                            .expect("EndOfTranscript");
+                        break;
+                    }
+                    Ok(Message::Close(_)) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        }
+    }
+
+    fn run_reconnect_token_api(
+        listener: std::net::TcpListener,
+        hits: Arc<TestAtomicUsize>,
+        wss_url: String,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            for ordinal in 1..=2 {
+                let (mut stream, _) = listener.accept().expect("accept mock API");
+                let mut request = [0_u8; 4096];
+                let _ = stream.read(&mut request);
+                hits.fetch_add(1, TestOrdering::SeqCst);
+                let token = format!("fresh-managed-token-{ordinal}");
+                let body = json!({
+                    "sessionId": "synthetic-meeting",
+                    "token": token,
+                    "wssUrl": wss_url,
+                    "expiresAtMs": 9_999_999_999_999_i64,
+                    "region": "eu1",
+                    "minutesRemaining": 100,
+                    "warn": false,
+                    "grant": {
+                        "mode": "direct",
+                        "vendor": "speechmatics",
+                        "token": token,
+                        "wssUrl": wss_url,
+                        "expiresAtMs": 9_999_999_999_999_i64
+                    }
+                })
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream
+                    .write_all(response.as_bytes())
+                    .expect("mock API response");
+            }
+        })
+    }
+
+    #[expect(
+        clippy::result_large_err,
+        reason = "tokio-tungstenite's header callback owns the fixed handshake response type"
+    )]
+    async fn run_drop_then_observe_no_reconnect_server(
+        listener: tokio::net::TcpListener,
+        connections: Arc<TestAtomicUsize>,
+    ) {
+        let (stream, _) = listener
+            .accept()
+            .await
+            .expect("accept first Speechmatics socket");
+        connections.fetch_add(1, TestOrdering::SeqCst);
+        let mut socket = tokio_tungstenite::accept_hdr_async(
+            stream,
+            |_request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+             response: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                Ok(response)
+            },
+        )
+        .await
+        .expect("upgrade first Speechmatics socket");
+        let start = socket.next().await.expect("StartRecognition frame");
+        assert!(matches!(
+            start,
+            Ok(Message::Text(ref text)) if text.contains("StartRecognition")
+        ));
+        socket
+            .send(Message::Text(
+                json!({ "message": "RecognitionStarted" }).to_string(),
+            ))
+            .await
+            .expect("RecognitionStarted");
+        drop(socket);
+
+        if tokio::time::timeout(Duration::from_secs(1), listener.accept())
+            .await
+            .is_ok()
+        {
+            connections.fetch_add(1, TestOrdering::SeqCst);
+        }
+    }
+
+    fn run_stalled_token_api(
+        listener: std::net::TcpListener,
+        hits: Arc<TestAtomicUsize>,
+        accepted: tokio::sync::oneshot::Sender<()>,
+        disconnected: tokio::sync::oneshot::Sender<bool>,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept stalled mock API");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("set stalled API read timeout");
+            let mut request = [0_u8; 4096];
+            let _ = stream.read(&mut request);
+            hits.fetch_add(1, TestOrdering::SeqCst);
+            accepted.send(()).expect("announce stalled request");
+
+            let mut closed = false;
+            loop {
+                match stream.read(&mut request) {
+                    Ok(0) => {
+                        closed = true;
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        break;
+                    }
+                    Err(_) => {
+                        closed = true;
+                        break;
+                    }
+                }
+            }
+            disconnected.send(closed).expect("report request ownership");
+        })
+    }
+
+    fn direct_speechmatics_grant(token: &str) -> crate::cloud::types::SessionTokenResponse {
+        let wss_url = "wss://eu.rt.speechmatics.com/v2".to_string();
+        crate::cloud::types::SessionTokenResponse {
+            session_id: "synthetic-session".into(),
+            token: token.into(),
+            wss_url: wss_url.clone(),
+            expires_at_ms: 60_000,
+            region: "eu1".into(),
+            minutes_remaining: 100,
+            warn: false,
+            grant: Some(crate::cloud::types::LiveGrant::Direct {
+                vendor: "speechmatics".into(),
+                token: token.into(),
+                wss_url,
+                expires_at_ms: 60_000,
+            }),
+        }
+    }
 
     #[test]
-    fn maps_au_region_to_au_realtime_host() {
+    fn managed_speechmatics_reconnect_after_grant_expiry_remints_before_handshake() {
+        let renewal = crate::cloud::types::LiveCredentialRenewal::Managed {
+            meeting_id: "synthetic-meeting".into(),
+        };
+        let calls = Cell::new(0_u32);
+        let mint = |meeting_id: &str| {
+            assert_eq!(meeting_id, "synthetic-meeting");
+            let next = calls.get() + 1;
+            calls.set(next);
+            Ok(direct_speechmatics_grant(&format!("fresh-token-{next}")))
+        };
+
+        let first = fresh_speechmatics_reconnect_credential(&renewal, &mint)
+            .expect("first reconnect remint")
+            .expect("managed credential");
+        let second = fresh_speechmatics_reconnect_credential(&renewal, &mint)
+            .expect("second reconnect remint")
+            .expect("managed credential");
+
+        assert_eq!(first.token, "fresh-token-1");
+        assert_eq!(second.token, "fresh-token-2");
+        assert_eq!(calls.get(), 2, "every reconnect must mint exactly once");
+    }
+
+    #[tokio::test]
+    async fn repeated_managed_remint_failures_exhaust_the_shared_budget_without_extra_call() {
+        let renewal = crate::cloud::types::LiveCredentialRenewal::Managed {
+            meeting_id: "synthetic-meeting".into(),
+        };
+        let calls = Arc::new(TestAtomicUsize::new(0));
+        let calls_for_mint = Arc::clone(&calls);
+        let (_stop_tx, mut stop_signal) = tokio::sync::watch::channel(false);
+        let mut reconnect_attempt = 1;
+
+        let result = refresh_managed_speechmatics_credential(
+            &renewal,
+            &mut reconnect_attempt,
+            &mut stop_signal,
+            move |_| {
+                let calls = Arc::clone(&calls_for_mint);
+                async move {
+                    calls.fetch_add(1, TestOrdering::SeqCst);
+                    Err("synthetic remint failure".to_string())
+                }
+            },
+            |_| Duration::ZERO,
+        )
+        .await;
+
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|error| error.contains("exhausted after 8 attempts")),
+            "managed remint failures must exhaust the bounded budget"
+        );
+        assert_eq!(reconnect_attempt, RECONNECT_MAX_ATTEMPTS);
+        assert_eq!(
+            calls.load(TestOrdering::SeqCst),
+            RECONNECT_MAX_ATTEMPTS as usize,
+            "the eighth failed mint is terminal; there must be no ninth request"
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_cancels_an_in_flight_managed_remint_promptly() {
+        let renewal = crate::cloud::types::LiveCredentialRenewal::Managed {
+            meeting_id: "synthetic-meeting".into(),
+        };
+        let (stop_tx, mut stop_signal) = tokio::sync::watch::channel(false);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let started_tx = Arc::new(TestMutex::new(Some(started_tx)));
+        let mut reconnect_attempt = 1;
+
+        let refresh = refresh_managed_speechmatics_credential(
+            &renewal,
+            &mut reconnect_attempt,
+            &mut stop_signal,
+            move |_| {
+                let started_tx = Arc::clone(&started_tx);
+                async move {
+                    if let Some(started) = started_tx.lock().unwrap().take() {
+                        let _ = started.send(());
+                    }
+                    std::future::pending::<
+                        Result<crate::cloud::types::SessionTokenResponse, String>,
+                    >()
+                    .await
+                }
+            },
+            |_| Duration::ZERO,
+        );
+        tokio::pin!(refresh);
+
+        tokio::select! {
+            _ = &mut refresh => panic!("pending remint returned before stop"),
+            started = started_rx => started.expect("remint started"),
+        }
+        stop_tx.send(true).unwrap();
+        let result = tokio::time::timeout(Duration::from_millis(250), refresh)
+            .await
+            .expect("stop must cancel the remint future promptly")
+            .expect("stop is not an error");
+        assert!(matches!(result, ManagedCredentialRefresh::Stopped));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the loopback regression serializes process-global debug auth and environment state"
+    )]
+    async fn every_managed_socket_reconnect_uses_a_new_speechmatics_credential() {
+        let _session = crate::sync::supabase_auth::test_session_guard();
+        crate::sync::supabase_auth::test_reset_session_and_disk();
+        let data_dir = std::env::temp_dir().join(format!(
+            "lumen-speechmatics-remint-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let vendor_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let vendor_url = format!(
+            "ws://127.0.0.1:{}",
+            vendor_listener.local_addr().unwrap().port()
+        );
+        let seen_tokens = Arc::new(TestMutex::new(Vec::new()));
+        let (third_connected_tx, third_connected_rx) = tokio::sync::oneshot::channel();
+        let vendor = tokio::spawn(run_reconnect_speechmatics_server(
+            vendor_listener,
+            Arc::clone(&seen_tokens),
+            third_connected_tx,
+        ));
+
+        let api_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_url = format!(
+            "http://127.0.0.1:{}",
+            api_listener.local_addr().unwrap().port()
+        );
+        let api_hits = Arc::new(TestAtomicUsize::new(0));
+        let api = run_reconnect_token_api(api_listener, Arc::clone(&api_hits), vendor_url.clone());
+
+        std::env::set_var("LUMEN_TEST_REPLAY", "1");
+        std::env::set_var("LUMEN_TEST_DATA_DIR", &data_dir);
+        std::env::set_var("LUMEN_TEST_API_TOKEN", "synthetic-bearer");
+        std::env::set_var("LUMEN_TEST_API_USER_ID", "synthetic-user");
+        std::env::set_var("LUMEN_TEST_API_URL", &api_url);
+        assert!(crate::sync::supabase_auth::seed_debug_api_session_from_env());
+
+        let ring = Arc::new(AudioRingBuffer::new());
+        let app = tauri::test::mock_app();
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        db.insert_meeting("synthetic-meeting").unwrap();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel();
+        let stop = tokio::spawn(async move {
+            third_connected_rx.await.expect("third handshake");
+            stop_tx.send(()).expect("stop signal");
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(15),
+            stream_with_reconnect(
+                "expired-managed-token".into(),
+                Some(vendor_url),
+                crate::cloud::types::LiveCredentialRenewal::Managed {
+                    meeting_id: "synthetic-meeting".into(),
+                },
+                app.handle().clone(),
+                "synthetic-meeting".into(),
+                ring,
+                16_000,
+                Some("en".into()),
+                "eu1".into(),
+                "enhanced".into(),
+                0.7,
+                "fixed".into(),
+                0.82,
+                8,
+                default_uplink(),
+                db,
+                None,
+                stop_rx,
+            ),
+        )
+        .await
+        .expect("Speechmatics reconnect timed out");
+
+        stop.await.unwrap();
+        vendor.await.unwrap();
+        api.join().unwrap();
+        for key in [
+            "LUMEN_TEST_REPLAY",
+            "LUMEN_TEST_DATA_DIR",
+            "LUMEN_TEST_API_TOKEN",
+            "LUMEN_TEST_API_USER_ID",
+            "LUMEN_TEST_API_URL",
+        ] {
+            std::env::remove_var(key);
+        }
+        crate::sync::supabase_auth::test_reset_session_and_disk();
+        std::fs::remove_dir_all(&data_dir).ok();
+
+        assert!(result.is_ok(), "stream failed: {result:?}");
+        assert_eq!(
+            *seen_tokens.lock().unwrap(),
+            vec![
+                "expired-managed-token".to_string(),
+                "fresh-managed-token-1".to_string(),
+                "fresh-managed-token-2".to_string(),
+            ]
+        );
+        assert_eq!(api_hits.load(TestOrdering::SeqCst), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the loopback regression serializes process-global debug auth and environment state"
+    )]
+    async fn stop_during_stalled_managed_remint_cancels_http_and_opens_no_next_socket() {
+        let _session = crate::sync::supabase_auth::test_session_guard();
+        crate::sync::supabase_auth::test_reset_session_and_disk();
+        let data_dir = std::env::temp_dir().join(format!(
+            "lumen-speechmatics-stalled-remint-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let vendor_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let vendor_url = format!(
+            "ws://127.0.0.1:{}",
+            vendor_listener.local_addr().unwrap().port()
+        );
+        let vendor_connections = Arc::new(TestAtomicUsize::new(0));
+        let vendor = tokio::spawn(run_drop_then_observe_no_reconnect_server(
+            vendor_listener,
+            Arc::clone(&vendor_connections),
+        ));
+
+        let api_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_url = format!(
+            "http://127.0.0.1:{}",
+            api_listener.local_addr().unwrap().port()
+        );
+        let api_hits = Arc::new(TestAtomicUsize::new(0));
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+        let (disconnected_tx, disconnected_rx) = tokio::sync::oneshot::channel();
+        let api = run_stalled_token_api(
+            api_listener,
+            Arc::clone(&api_hits),
+            accepted_tx,
+            disconnected_tx,
+        );
+
+        std::env::set_var("LUMEN_TEST_REPLAY", "1");
+        std::env::set_var("LUMEN_TEST_DATA_DIR", &data_dir);
+        std::env::set_var("LUMEN_TEST_API_TOKEN", "synthetic-bearer");
+        std::env::set_var("LUMEN_TEST_API_USER_ID", "synthetic-user");
+        std::env::set_var("LUMEN_TEST_API_URL", &api_url);
+        assert!(crate::sync::supabase_auth::seed_debug_api_session_from_env());
+
+        let ring = Arc::new(AudioRingBuffer::new());
+        let app = tauri::test::mock_app();
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        db.insert_meeting("synthetic-meeting").unwrap();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel();
+        let stop = tokio::spawn(async move {
+            accepted_rx.await.expect("stalled remint accepted");
+            let sent_at = std::time::Instant::now();
+            stop_tx.send(()).expect("stop signal");
+            sent_at
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(15),
+            stream_with_reconnect(
+                "expired-managed-token".into(),
+                Some(vendor_url),
+                crate::cloud::types::LiveCredentialRenewal::Managed {
+                    meeting_id: "synthetic-meeting".into(),
+                },
+                app.handle().clone(),
+                "synthetic-meeting".into(),
+                ring,
+                16_000,
+                Some("en".into()),
+                "eu1".into(),
+                "enhanced".into(),
+                0.7,
+                "fixed".into(),
+                0.82,
+                8,
+                default_uplink(),
+                db,
+                None,
+                stop_rx,
+            ),
+        )
+        .await
+        .expect("Speechmatics stop timed out");
+        let stream_returned_at = std::time::Instant::now();
+        let stop_sent_at = stop.await.unwrap();
+
+        let request_closed = tokio::time::timeout(Duration::from_millis(500), disconnected_rx)
+            .await
+            .expect("cancelled remint must close its HTTP request promptly")
+            .expect("stalled API disconnect report");
+        vendor.await.unwrap();
+        api.join().unwrap();
+        for key in [
+            "LUMEN_TEST_REPLAY",
+            "LUMEN_TEST_DATA_DIR",
+            "LUMEN_TEST_API_TOKEN",
+            "LUMEN_TEST_API_USER_ID",
+            "LUMEN_TEST_API_URL",
+        ] {
+            std::env::remove_var(key);
+        }
+        crate::sync::supabase_auth::test_reset_session_and_disk();
+        std::fs::remove_dir_all(&data_dir).ok();
+
+        assert!(result.is_ok(), "stream failed: {result:?}");
+        assert!(
+            stream_returned_at.duration_since(stop_sent_at) < Duration::from_millis(500),
+            "stream did not return promptly after stop"
+        );
+        assert!(
+            request_closed,
+            "stopped async remint left its HTTP request running"
+        );
+        assert_eq!(api_hits.load(TestOrdering::SeqCst), 1);
+        assert_eq!(vendor_connections.load(TestOrdering::SeqCst), 1);
+    }
+
+    #[test]
+    fn direct_speechmatics_key_stays_reusable_across_reconnects() {
+        let calls = Cell::new(0_u32);
+        let fresh = fresh_speechmatics_reconnect_credential(
+            &crate::cloud::types::LiveCredentialRenewal::Reusable,
+            &|_| {
+                calls.set(calls.get() + 1);
+                Ok(direct_speechmatics_grant("must-not-be-used"))
+            },
+        )
+        .expect("BYO reconnect remains reusable");
+
+        assert!(fresh.is_none());
+        assert_eq!(calls.get(), 0, "BYO reconnect must not contact Lumen API");
+    }
+
+    #[test]
+    fn only_managed_speechmatics_endpoint_selects_reconnect_reminting() {
+        assert!(matches!(
+            speechmatics_credential_renewal(
+                Some("wss://eu.rt.speechmatics.com/v2"),
+                "synthetic-meeting"
+            ),
+            crate::cloud::types::LiveCredentialRenewal::Managed { meeting_id }
+                if meeting_id == "synthetic-meeting"
+        ));
+        assert!(matches!(
+            speechmatics_credential_renewal(None, "synthetic-meeting"),
+            crate::cloud::types::LiveCredentialRenewal::Reusable
+        ));
+        assert!(matches!(
+            speechmatics_credential_renewal(Some("ws://127.0.0.1:9000/v2"), "synthetic-meeting"),
+            crate::cloud::types::LiveCredentialRenewal::Reusable
+        ));
+    }
+
+    #[test]
+    fn local_first_speechmatics_handshake_omits_voice_enrollments_and_get_speakers() {
+        let stored = vec![Enrollment {
+            label: "lumen-durable-profile-id".into(),
+            identifiers: vec!["stored-biometric-identifier".into()],
+        }];
+        let config = build_speechmatics_diarization_config(false, 0.55, 8, &stored);
+        let serialized = config.to_string();
+
+        assert!((config["speaker_sensitivity"].as_f64().unwrap() - 0.55).abs() < 0.000_001);
+        assert_eq!(config["prefer_current_speaker"], true);
+        assert_eq!(config["max_speakers"], 8);
+        assert!(config.get("get_speakers").is_none());
+        assert!(config.get("speakers").is_none());
+        assert!(!serialized.contains("durable-profile-id"));
+        assert!(!serialized.contains("stored-biometric-identifier"));
+    }
+
+    #[test]
+    fn local_first_policy_never_invokes_the_enrollment_database_loader() {
+        let calls = Cell::new(0_u32);
+        let enrollments = load_speechmatics_enrollments_for_policy(false, || {
+            calls.set(calls.get() + 1);
+            Ok(vec![Enrollment {
+                label: "must-not-load-durable-profile".into(),
+                identifiers: vec!["must-not-load-biometric".into()],
+            }])
+        })
+        .expect("local-first enrollment policy");
+
+        assert!(enrollments.is_empty());
+        assert_eq!(
+            calls.get(),
+            0,
+            "local-first must perform zero enrollment DB reads"
+        );
+    }
+
+    #[test]
+    fn consented_enrollment_load_failure_log_is_fixed_and_value_free() {
+        let captured = std::cell::RefCell::new(Vec::new());
+        let enrollments = load_speechmatics_enrollments_or_empty(
+            true,
+            || {
+                Err(
+                    "raw-biometric-identifier durable-profile-id Private Display Name \
+                     provider-S7 lumen-wire-label"
+                        .to_string(),
+                )
+            },
+            |warning| captured.borrow_mut().push(warning.to_string()),
+        );
+        assert!(enrollments.is_empty());
+        let warning = captured.borrow().join("\n");
+        assert!(warning.contains("consented enrollment load"));
+        assert!(warning.contains("database operation rejected"));
+        for secret in [
+            "raw-biometric-identifier",
+            "durable-profile-id",
+            "Private Display Name",
+            "provider-S7",
+            "lumen-wire-label",
+        ] {
+            assert!(
+                !warning.contains(secret),
+                "enrollment-load warning leaked {secret}: {warning}"
+            );
+        }
+
+        let source = include_str!("speechmatics.rs");
+        let dynamic_error_fragment = concat!("vendor voice hints:", " {error}");
+        assert!(
+            !source.contains(dynamic_error_fragment),
+            "consented enrollment load restored dynamic error interpolation"
+        );
+    }
+
+    #[test]
+    fn failed_identity_persistence_reports_no_linkable_identity_values() {
+        let captured = std::cell::RefCell::new(Vec::new());
+        let persisted = persist_speechmatics_identity_value(
+            "strengthen enrollment",
+            || {
+                Err::<(), _>(
+                    "raw-biometric-identifier durable-profile-id Private Display Name \
+                     provider-S7 lumen-wire-label",
+                )
+            },
+            |warning| captured.borrow_mut().push(warning.to_string()),
+        );
+
+        assert!(!persisted);
+        let warning = captured.borrow().join("\n");
+        assert!(warning.contains("strengthen enrollment"));
+        assert!(warning.contains("database operation rejected"));
+        for secret in [
+            "raw-biometric-identifier",
+            "durable-profile-id",
+            "Private Display Name",
+            "provider-S7",
+            "lumen-wire-label",
+        ] {
+            assert!(
+                !warning.contains(secret),
+                "identity persistence warning leaked {secret}: {warning}"
+            );
+        }
+    }
+
+    #[test]
+    fn speechmatics_identity_logs_never_format_linkable_fields() {
+        let source = include_str!("speechmatics.rs");
+        for raw_log_fragment in [
+            concat!("ident", " '{}'"),
+            concat!("label", " '{}'"),
+            concat!("wire", " '{}'"),
+            concat!("for profile", " {}"),
+            concat!("for speaker", " {}"),
+        ] {
+            assert!(
+                !source.contains(raw_log_fragment),
+                "Speechmatics source restored a linkable identity log fragment"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stalled_real_socket_is_bounded_and_records_drained_audio_loss() {
+        let (websocket, vendor) = super::super::socket_test_support::stalling_websocket().await;
+        let (ws_tx, _) = websocket.split();
+        let rate = 16_000_u32;
+        let ring = Arc::new(AudioRingBuffer::new());
+        super::super::configure_ring_hard_limit(&ring, rate);
+        ring.push(&super::super::socket_test_support::adverse_pcm(30, rate));
+        assert_eq!(ring.len(), rate as usize * 10);
+        let producer = super::super::socket_test_support::saturate_ring(Arc::clone(&ring), rate);
+
+        let buffer = Arc::new(LiveTranscriptBuffer::new(
+            "speechmatics-stall-regression".into(),
+        ));
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let result = tokio::time::timeout(
+            UPLINK_WRITE_TIMEOUT + Duration::from_secs(12),
+            send_audio_loop(
+                ws_tx,
+                Arc::clone(&ring),
+                rate,
+                default_uplink(),
+                Some(Arc::clone(&buffer)),
+                stop_rx,
+                new_pending_audio(),
+            ),
+        )
+        .await
+        .expect("Speechmatics sender exceeded its write bound");
+        producer.abort();
+        vendor.abort();
+
+        assert!(result.is_err(), "the stalling peer must fail the sender");
+        assert!(ring.len() <= rate as usize * 10);
+        let evidence = buffer.stream_evidence_snapshot();
+        assert!(evidence.dropped_audio_ms > 0, "{evidence:?}");
+        assert!(
+            evidence
+                .degradation_signals
+                .iter()
+                .any(|signal| signal.starts_with("speechmatics_uplink_")),
+            "{evidence:?}"
+        );
+    }
+
+    #[test]
+    fn batch_regions_map_only_to_current_realtime_hosts() {
+        assert_eq!(
+            realtime_ws_host_for_batch_region("eu2"),
+            "eu.rt.speechmatics.com"
+        );
         assert_eq!(
             realtime_ws_host_for_batch_region("au1"),
-            "au.rt.speechmatics.com"
+            "global.rt.speechmatics.com"
         );
+        for region in ["eu1", "eu2", "us1", "us2", "uk", "au1", "unknown"] {
+            assert!(matches!(
+                realtime_ws_host_for_batch_region(region),
+                "global.rt.speechmatics.com" | "eu.rt.speechmatics.com" | "us.rt.speechmatics.com"
+            ));
+        }
     }
 
     #[test]
@@ -2137,6 +3734,7 @@ mod tests {
     fn make_streamer(caption_mode: &str, transcript_mode: &str) -> SpeechmaticsStreamer {
         SpeechmaticsStreamer::new(
             "k".into(),
+            None,
             "eu1".into(),
             caption_mode.into(),
             0.7,
@@ -2281,7 +3879,13 @@ mod tests {
             }]
         });
 
-        persist_speakers_result(&payload, "m-local-only", &db, Some(&buffer), None);
+        persist_speakers_result(
+            &payload,
+            "m-local-only",
+            &db,
+            Some(&buffer),
+            None::<&tauri::AppHandle<tauri::test::MockRuntime>>,
+        );
 
         assert!(
             buffer.snapshot_speakers().is_empty(),
@@ -2376,6 +3980,169 @@ mod tests {
             s2_row.voice_profile_id.is_none(),
             "guard must block linking S2 to Alice even when S1's match_source is 'manual'"
         );
+    }
+
+    #[test]
+    fn persist_speakers_result_db_consolidates_returning_speaker_with_confident_print_evidence() {
+        // Same physical voice, two diarization clusters: S1 already holds
+        // the "Alice" profile with a real enrollment. S2 is a later cluster
+        // for the same returning speaker — named "Alice" but never durably
+        // linked, the exact "named on screen, never linked" row shape this
+        // ticket describes. Its incoming SpeakersResult prints confidently
+        // match S1's enrollment, so the guard must consolidate S2 into S1
+        // rather than flatly refuse.
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        db.insert_meeting("m-consolidate").unwrap();
+        let s1 = db.insert_speaker_streaming("m-consolidate", "S1").unwrap();
+        let s2 = db.insert_speaker_streaming("m-consolidate", "S2").unwrap();
+        let vp = db.upsert_voice_profile_by_name("Alice").unwrap();
+        for print in ["alice-1", "alice-2", "alice-3"] {
+            db.insert_voice_profile_identifier(&vp, "speechmatics", print)
+                .unwrap();
+        }
+        db.link_speaker_to_voice_profile(&s1.id, &vp).unwrap();
+
+        // S2 is auto-named (not a manual rename) but never durably linked.
+        let mut s2_snapshot = s2.clone();
+        s2_snapshot.name = Some("Alice".to_string());
+        s2_snapshot.match_source = "unknown".to_string();
+        db.upsert_speaker_row_for_enrollment(&s2_snapshot, &[])
+            .unwrap();
+
+        let seg = db
+            .insert_transcript_segment("m-consolidate", 2_000, 2_500, "it's me again", None, None)
+            .unwrap();
+        db.assign_speaker_for_range_restricted(
+            "m-consolidate",
+            seg.start_ms,
+            seg.end_ms,
+            Some(&s2.id),
+            "test_setup",
+            crate::db::RangeOwnerRestriction::AnyOwner,
+        )
+        .unwrap();
+
+        let payload = serde_json::json!({
+            "speakers": [{
+                "label": "S2",
+                "speaker_identifiers": ["alice-1", "alice-2", "alice-3"]
+            }]
+        });
+        let changed = persist_speakers_result_db(&payload, "m-consolidate", &db);
+        assert!(
+            changed,
+            "consolidation must report a change so the UI refreshes"
+        );
+
+        assert!(
+            db.get_speaker(&s2.id).unwrap().is_none(),
+            "the duplicate cluster must be folded away, not left refused"
+        );
+        let segs = db.get_transcript_segments("m-consolidate").unwrap();
+        let seg_after = segs
+            .iter()
+            .find(|row| row.id == seg.id)
+            .expect("segment still present");
+        assert_eq!(
+            seg_after.speaker_id.as_deref(),
+            Some(s1.id.as_str()),
+            "consolidation must reassign the duplicate's rows onto the surviving identity \
+             so the transcript paragraph merges under one speaker"
+        );
+    }
+
+    #[test]
+    fn persist_speakers_result_db_refuses_and_clears_borrowed_name_when_prints_disagree() {
+        // Same shape as the confident-match case, but S2's incoming
+        // SpeakersResult prints share nothing with the profile S1 already
+        // holds — the evidence cannot confidently say these are the same
+        // voice. The link must stay refused, AND the name S2 was about to
+        // borrow must not stay on screen: that is precisely the "two
+        // distinct voices share a display name" outcome GUARD 1 exists to
+        // prevent.
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        db.insert_meeting("m-refuse-clear").unwrap();
+        let s1 = db.insert_speaker_streaming("m-refuse-clear", "S1").unwrap();
+        let s2 = db.insert_speaker_streaming("m-refuse-clear", "S2").unwrap();
+        let vp = db.upsert_voice_profile_by_name("Alice").unwrap();
+        for print in ["alice-1", "alice-2", "alice-3"] {
+            db.insert_voice_profile_identifier(&vp, "speechmatics", print)
+                .unwrap();
+        }
+        db.link_speaker_to_voice_profile(&s1.id, &vp).unwrap();
+
+        let mut s2_snapshot = s2.clone();
+        s2_snapshot.name = Some("Alice".to_string());
+        s2_snapshot.match_source = "unknown".to_string();
+        db.upsert_speaker_row_for_enrollment(&s2_snapshot, &[])
+            .unwrap();
+
+        let payload = serde_json::json!({
+            "speakers": [{
+                "label": "S2",
+                "speaker_identifiers": ["unrelated-1", "unrelated-2"]
+            }]
+        });
+        persist_speakers_result_db(&payload, "m-refuse-clear", &db);
+
+        let s2_row = db.get_speaker(&s2.id).unwrap().expect("S2 row survives");
+        assert!(
+            s2_row.voice_profile_id.is_none(),
+            "cross-cluster guard must still refuse the link"
+        );
+        assert!(
+            s2_row.name.is_none(),
+            "a refused link must not leave the claimed profile's name on screen"
+        );
+        assert_eq!(
+            s2_row.match_source, "unknown",
+            "match_source resets alongside the cleared name"
+        );
+    }
+
+    #[test]
+    fn persist_speakers_result_db_leaves_a_manually_named_candidate_untouched() {
+        // S2's name is the user's own assertion (`update_speaker_name`,
+        // match_source = "manual") — even with SpeakersResult prints that
+        // would otherwise confidently match S1's profile, a manual identity
+        // is never folded away or silently un-named. The user's own merge
+        // action is the supported path for "these are actually the same
+        // person".
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        db.insert_meeting("m-manual-untouched").unwrap();
+        let s1 = db
+            .insert_speaker_streaming("m-manual-untouched", "S1")
+            .unwrap();
+        let s2 = db
+            .insert_speaker_streaming("m-manual-untouched", "S2")
+            .unwrap();
+        let vp = db.upsert_voice_profile_by_name("Alice").unwrap();
+        for print in ["alice-1", "alice-2", "alice-3"] {
+            db.insert_voice_profile_identifier(&vp, "speechmatics", print)
+                .unwrap();
+        }
+        db.link_speaker_to_voice_profile(&s1.id, &vp).unwrap();
+        db.update_speaker_name(&s2.id, "Alice").unwrap();
+
+        let payload = serde_json::json!({
+            "speakers": [{
+                "label": "S2",
+                "speaker_identifiers": ["alice-1", "alice-2", "alice-3"]
+            }]
+        });
+        persist_speakers_result_db(&payload, "m-manual-untouched", &db);
+
+        let s2_row = db.get_speaker(&s2.id).unwrap().expect("S2 row survives");
+        assert!(
+            s2_row.voice_profile_id.is_none(),
+            "guard must still refuse the automatic link"
+        );
+        assert_eq!(
+            s2_row.name.as_deref(),
+            Some("Alice"),
+            "a name the user typed is never auto-cleared, even when unlinked"
+        );
+        assert_eq!(s2_row.match_source, "manual");
     }
 
     #[test]
@@ -2537,7 +4304,7 @@ mod tests {
             &buf,
         );
 
-        let enrollments = build_speechmatics_enrollments(&db).unwrap();
+        let enrollments = build_speechmatics_enrollments_for_scope(&db, Some(&profile_id)).unwrap();
         assert_eq!(enrollments.len(), 1);
         assert!(enrollments[0]
             .identifiers
@@ -2947,12 +4714,27 @@ mod tests {
             )
             .unwrap();
         }
-        let enrollments = build_speechmatics_enrollments(&db).unwrap();
+        let enrollments = build_speechmatics_enrollments_for_scope(&db, Some(&confirmed)).unwrap();
         assert!(
             enrollments
                 .iter()
-                .any(|e| e.label == enrollment_wire_label(&confirmed)),
+                .any(|enrollment| enrollment.identifiers.iter().any(|id| id == "alice-1")),
             "user-confirmed profile must ship even when another profile has more prints"
+        );
+    }
+
+    #[test]
+    fn build_speechmatics_enrollments_fail_closed_without_egress_scope() {
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        let profile = db.upsert_voice_profile_by_name("Synthetic Self").unwrap();
+        db.insert_voice_profile_identifier(&profile, "speechmatics", "synthetic-print")
+            .unwrap();
+
+        assert!(
+            build_speechmatics_enrollments_for_scope(&db, None)
+                .unwrap()
+                .is_empty(),
+            "no explicit egress scope means no vendor biometric payload"
         );
     }
 
@@ -2967,14 +4749,21 @@ mod tests {
         mark_profile_manually_confirmed(&db, &bob);
         db.insert_voice_profile_identifier(&bob, "speechmatics", "print-b")
             .unwrap();
-        let enrollments = build_speechmatics_enrollments(&db).unwrap();
-        assert_eq!(enrollments.len(), 2);
+        let enrollments = build_speechmatics_enrollments_for_scope(&db, Some(&alice)).unwrap();
+        assert_eq!(enrollments.len(), 1);
         let labels: Vec<&str> = enrollments.iter().map(|e| e.label.as_str()).collect();
-        assert!(labels.iter().any(|l| *l == enrollment_wire_label(&alice)));
-        assert!(labels.iter().any(|l| *l == enrollment_wire_label(&bob)));
-        // None of the labels should be the human display names — those would
-        // collide with user-typed values and re-introduce the collapse bug.
-        assert!(!labels.iter().any(|l| *l == "Alice" || *l == "Bob"));
+        assert!(labels.iter().all(|label| {
+            label.starts_with(ENROLLMENT_WIRE_LABEL_PREFIX) && label.is_ascii() && label.len() <= 64
+        }));
+        assert!(labels.iter().all(|label| {
+            !label.contains(&alice) && !label.contains(&bob) && *label != "Alice" && *label != "Bob"
+        }));
+        let config = build_speechmatics_diarization_config(true, 0.55, 8, &enrollments);
+        assert_eq!(config["get_speakers"], true);
+        assert_eq!(config["speakers"].as_array().unwrap().len(), 1);
+        let serialized = config.to_string();
+        assert!(!serialized.contains(&alice));
+        assert!(!serialized.contains(&bob));
     }
 
     #[test]
@@ -3334,6 +5123,289 @@ mod tests {
     }
 
     #[test]
+    fn incoming_mixed_partial_and_final_share_a_key_while_outgoing_span_stays_distinct() {
+        let app = tauri::test::mock_app();
+        let partials = Arc::new(TestMutex::new(Vec::<Value>::new()));
+        let partial_sink = Arc::clone(&partials);
+        app.handle().listen("transcript-partial", move |event| {
+            if let Ok(payload) = serde_json::from_str::<Value>(event.payload()) {
+                partial_sink.lock().unwrap().push(payload);
+            }
+        });
+        let db = Arc::new(DbHandle::open_in_memory().expect("in-memory db"));
+        let buffer = Arc::new(LiveTranscriptBuffer::new("m-mixed-turn-keys".into()));
+        buffer.set_local_first(true);
+        let epoch = buffer.begin_vendor_epoch("speechmatics");
+        let payload = serde_json::json!({
+            "metadata": {
+                "start_time": 6.0,
+                "end_time": 7.3,
+                "transcript": "abroad. I've arrived."
+            },
+            "results": [
+                {"type": "word", "start_time": 6.0, "end_time": 6.4, "alternatives": [{"speaker": "S2", "content": "abroad", "language": "en"}]},
+                {"type": "punctuation", "alternatives": [{"content": "."}]},
+                {"type": "word", "start_time": 6.6, "end_time": 7.0, "alternatives": [{"speaker": "S3", "content": "I've", "language": "en"}]},
+                {"type": "word", "start_time": 7.0, "end_time": 7.3, "alternatives": [{"speaker": "S3", "content": "arrived", "language": "en"}]},
+                {"type": "punctuation", "alternatives": [{"content": "."}]}
+            ]
+        });
+
+        emit_partial(
+            &payload,
+            "m-mixed-turn-keys",
+            &db,
+            app.handle(),
+            Some(&buffer),
+            Some(&epoch),
+        );
+        emit_segment(
+            &payload,
+            "m-mixed-turn-keys",
+            &db,
+            app.handle(),
+            Some(&buffer),
+            Some(&epoch),
+        );
+        assert!(super::super::live_common::drain_ordered_events(
+            &buffer,
+            Duration::from_secs(2)
+        ));
+
+        let partials = partials.lock().unwrap();
+        assert_eq!(partials.len(), 1, "{partials:?}");
+        assert_eq!(partials[0]["text"], "I've arrived.");
+        let provider_token = partials[0]["provider_turn_token"]
+            .as_str()
+            .expect("opaque provider evidence token");
+        assert!(provider_token.starts_with("provider-"), "{provider_token}");
+        assert_ne!(provider_token, "S3");
+        let partial_key = partials[0]["turn_key"]
+            .as_str()
+            .expect("incoming partial key");
+        let rows = buffer.snapshot_segments();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        let outgoing = rows
+            .iter()
+            .find(|row| row.text == "abroad.")
+            .expect("outgoing span");
+        let incoming = rows
+            .iter()
+            .find(|row| row.text == "I've arrived.")
+            .expect("incoming span");
+        assert_eq!(incoming.turn_key.as_deref(), Some(partial_key));
+        assert_ne!(outgoing.turn_key, incoming.turn_key);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cross_vendor_acceptance_speechmatics_raw_handoff_is_pure_keyed_and_terminal() {
+        let app = tauri::test::mock_app();
+        let emitted = Arc::new(TestMutex::new(Vec::<Value>::new()));
+        for event_name in ["transcript-partial", "transcript-segment"] {
+            let sink = Arc::clone(&emitted);
+            app.handle().listen(event_name, move |event| {
+                if let Ok(payload) = serde_json::from_str::<Value>(event.payload()) {
+                    sink.lock().unwrap().push(payload);
+                }
+            });
+        }
+        let db = Arc::new(DbHandle::open_in_memory().expect("in-memory acceptance db"));
+        let buffer = Arc::new(LiveTranscriptBuffer::new(
+            "cross-vendor-speechmatics".into(),
+        ));
+        buffer.set_local_first(true);
+        buffer.record_local_speaker_segment(0, 3_000, "owner-a".into());
+        buffer.record_local_speaker_segment(3_000, 4_200, "owner-b".into());
+        buffer.record_local_speaker_segment(4_200, 7_200, "owner-a".into());
+        let epoch = buffer.begin_vendor_epoch("speechmatics");
+
+        let word = |content: &str, speaker: &str, start: f64, end: f64| {
+            json!({
+                "type": "word",
+                "start_time": start,
+                "end_time": end,
+                "alternatives": [{
+                    "content": content,
+                    "speaker": speaker,
+                    "language": "en",
+                    "confidence": 0.9
+                }]
+            })
+        };
+        let script = vec![
+            json!({
+                "message": "AddPartialTranscript",
+                "metadata": {"start_time": 3.0, "end_time": 4.2, "transcript": "brief reply"},
+                "results": [
+                    word("brief", "S8", 3.0, 3.5),
+                    word("reply", "S8", 3.5, 4.2)
+                ]
+            }),
+            json!({
+                "message": "AddTranscript",
+                "metadata": {"start_time": 0.0, "end_time": 4.2, "transcript": "opening words brief reply"},
+                "results": [
+                    word("opening", "S7", 0.0, 1.5),
+                    word("words", "S7", 1.5, 3.0),
+                    word("brief", "S8", 3.0, 3.5),
+                    word("reply", "S8", 3.5, 4.2)
+                ]
+            }),
+            json!({
+                "message": "SpeakersResult",
+                "speakers": [
+                    {"label": "S8", "speaker_identifiers": ["synthetic-print"]},
+                    {"label": "../../hostile-raw-owner", "speaker_identifiers": ["hostile-print"]}
+                ]
+            }),
+            json!({
+                "message": "AddTranscript",
+                "metadata": {"start_time": 4.2, "end_time": 7.2, "transcript": "opening returns"},
+                "results": [
+                    word("opening", "S7", 4.2, 5.7),
+                    word("returns", "S7", 5.7, 7.2)
+                ]
+            }),
+            json!({"message": "EndOfTranscript"}),
+        ];
+        let (websocket, vendor) =
+            super::super::socket_test_support::scripted_provider_websocket(script).await;
+        let (_ws_tx, ws_rx) = websocket.split();
+        let (_stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let outcome = recv_messages_loop(
+            ws_rx,
+            "cross-vendor-speechmatics".to_string(),
+            db,
+            app.handle().clone(),
+            Some(Arc::clone(&buffer)),
+            Some(epoch),
+            &mut stop_rx,
+        )
+        .await
+        .expect("Speechmatics raw replay");
+        let _ = vendor.await;
+
+        assert!(matches!(outcome, StreamExit::Stopped));
+        assert!(super::super::live_common::drain_ordered_events(
+            &buffer,
+            Duration::from_secs(2)
+        ));
+        super::super::socket_test_support::assert_cross_vendor_aba_rows(
+            &buffer.snapshot_segments(),
+            &["opening words", "brief reply", "opening returns"],
+            ["owner-a", "owner-b", "owner-a"],
+        );
+        let emitted_guard = emitted.lock().unwrap();
+        let partial = emitted_guard
+            .iter()
+            .find(|payload| payload.get("id").is_none())
+            .expect("incoming Speechmatics partial");
+        assert_eq!(
+            partial["turn_key"].as_str(),
+            buffer.snapshot_segments()[1].turn_key.as_deref(),
+            "the incoming partial and matching final changed rows"
+        );
+        assert_eq!(
+            buffer.stream_evidence_snapshot().completion_state,
+            "complete"
+        );
+        let serialized = serde_json::to_string(&*emitted_guard).unwrap();
+        super::super::socket_test_support::assert_no_raw_provider_label(
+            &serialized,
+            &[
+                "S7",
+                "S8",
+                "synthetic-print",
+                "../../hostile-raw-owner",
+                "hostile-print",
+            ],
+        );
+    }
+
+    #[test]
+    fn final_confidence_is_meaned_per_emitted_speaker_span() {
+        let payload = serde_json::json!({
+            "metadata": {"start_time": 0.0, "end_time": 2.0},
+            "results": [
+                {"type": "word", "start_time": 0.0, "end_time": 0.5, "alternatives": [{"speaker": "S1", "content": "one", "confidence": 0.9}]},
+                {"type": "punctuation", "alternatives": [{"content": ".", "confidence": 0.01}]},
+                {"type": "word", "start_time": 1.0, "end_time": 1.5, "alternatives": [{"speaker": "S2", "content": "two", "confidence": 0.6}]},
+                {"type": "word", "start_time": 1.5, "end_time": 2.0, "alternatives": [{"speaker": "S2", "content": "three", "confidence": 0.8}]}
+            ]
+        });
+
+        assert!(
+            (mean_word_confidence(&payload).expect("final confidence") - 0.766_666_666_666_666_7)
+                .abs()
+                < 1e-12
+        );
+        let spans = contiguous_speaker_text_spans(&payload);
+        assert_eq!(spans[0].confidence(), Some(0.9));
+        assert_eq!(spans[1].confidence(), Some(0.7));
+
+        let unavailable = serde_json::json!({
+            "results": [{"type": "word", "alternatives": [{"content": "word"}]}]
+        });
+        assert_eq!(mean_word_confidence(&unavailable), None);
+    }
+
+    #[test]
+    fn final_words_become_timestamped_lexical_evidence_without_invented_scores() {
+        let payload = serde_json::json!({
+            "metadata": {"start_time": 4.0, "end_time": 5.0},
+            "results": [
+                {"type": "word", "start_time": 4.0, "end_time": 4.4, "alternatives": [{"content": "Alice", "confidence": 0.91}]},
+                {"type": "punctuation", "alternatives": [{"content": ","}]},
+                {"type": "word", "start_time": 4.5, "end_time": 5.0, "alternatives": [{"content": "ships"}]}
+            ]
+        });
+
+        assert_eq!(
+            lexical_evidence_from_results(&payload),
+            vec![
+                crate::db::TranscriptLexicalEvidenceJson {
+                    text: "Alice".into(),
+                    start_ms: 4_000,
+                    end_ms: 4_400,
+                    score: Some(0.91),
+                },
+                crate::db::TranscriptLexicalEvidenceJson {
+                    text: "ships".into(),
+                    start_ms: 4_500,
+                    end_ms: 5_000,
+                    score: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn mixed_speaker_final_keeps_lexical_evidence_with_its_emitted_span() {
+        let payload = serde_json::json!({
+            "metadata": {"start_time": 0.0, "end_time": 2.0},
+            "results": [
+                {"type": "word", "start_time": 0.0, "end_time": 0.5, "alternatives": [{"speaker": "S1", "content": "Alice", "confidence": 0.9}]},
+                {"type": "word", "start_time": 1.0, "end_time": 1.5, "alternatives": [{"speaker": "S2", "content": "Bob", "confidence": 0.7}]},
+                {"type": "word", "start_time": 1.5, "end_time": 2.0, "alternatives": [{"speaker": "S2", "content": "ships", "confidence": 0.8}]}
+            ]
+        });
+
+        let spans = contiguous_speaker_text_spans(&payload);
+        assert_eq!(
+            spans
+                .iter()
+                .map(|span| {
+                    span.lexical_evidence
+                        .iter()
+                        .map(|unit| unit.text.as_str())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>(),
+            vec![vec!["Alice"], vec!["Bob", "ships"]]
+        );
+    }
+
+    #[test]
     fn keeps_an_isolated_early_boundary_word_with_the_outgoing_speaker() {
         let payload = serde_json::json!({
             "metadata": {"start_time": 6.0, "end_time": 10.0},
@@ -3450,11 +5522,15 @@ mod tests {
         // Safety wake must be slow enough to be negligible compared to
         // notify-driven activity but tight enough that backlog management
         // (skip-to-live, ring trim) still runs during long silences.
-        assert!(SAFETY_WAKE_MS >= 100 && SAFETY_WAKE_MS <= 1000);
+        const {
+            assert!(SAFETY_WAKE_MS >= 100 && SAFETY_WAKE_MS <= 1000);
+        }
         let uplink = crate::ipc::settings::LiveTranscriptUplinkSettings::from_settings(
             &crate::ipc::settings::Settings::default(),
         );
-        assert!((uplink.max_ring_seconds - 2.0).abs() < f64::EPSILON);
+        // 4.0 since 2026-08-19: the stated default moved to where behaviour
+        // already was, because the transport had been raising 2.0 to 4.0.
+        assert!((uplink.max_ring_seconds - 4.0).abs() < f64::EPSILON);
         assert!((uplink.skip_after_seconds - 1.0).abs() < f64::EPSILON);
         assert_eq!(uplink.skip_keep_ms, 300);
     }
@@ -3475,23 +5551,185 @@ mod tests {
     }
 
     #[test]
-    fn backlog_is_lossless_until_skip_to_live_is_explicitly_enabled() {
-        let lossless = LiveTranscriptUplinkSettings {
+    fn backlog_is_hard_bounded_when_explicit_skip_is_disabled() {
+        let defaults = LiveTranscriptUplinkSettings {
             skip_to_live_enabled: false,
             max_ring_seconds: 2.0,
             skip_after_seconds: 1.0,
             skip_keep_ms: 300,
         };
         assert!(
-            !should_skip_to_live(lossless, 16_000 * 30, 16_000),
-            "a delayed network must not silently discard a complete transcript"
+            !should_skip_to_live(defaults, 16_000 * 30, 16_000),
+            "explicit skip remains a separate user control"
+        );
+        assert!(
+            should_shed_uplink(
+                16_000 * 30,
+                (uplink_ring_cap_seconds(defaults.max_ring_seconds) * 16_000.0) as usize,
+                (uplink_ring_ceiling_seconds(defaults.max_ring_seconds) * 16_000.0) as usize,
+                16_000,
+                None,
+            ),
+            "the hard ceiling applies even before a drain-rate sample exists"
         );
 
         let explicit = LiveTranscriptUplinkSettings {
             skip_to_live_enabled: true,
-            ..lossless
+            ..defaults
         };
         assert!(!should_skip_to_live(explicit, 16_000 / 2, 16_000));
         assert!(should_skip_to_live(explicit, 16_000, 16_000));
+    }
+}
+
+/// Real-vendor latency probe (LUM-0191 criterion 5). Sibling of the Soniox one;
+/// the point is the comparison, since "Soniox feels laggier" is only meaningful
+/// against another vendor measured the same way.
+#[cfg(test)]
+mod latency_probe {
+    use std::time::{Duration, Instant};
+
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::{json, Value};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::Message;
+
+    use super::{realtime_ws_endpoint, start_recognition_message};
+
+    const RATE: u32 = 16_000;
+    const PROBE_SECONDS: usize = 30;
+    const FRAME_MS: usize = 100;
+
+    fn fixture_pcm() -> Vec<i16> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../fixtures/audio/librispeech");
+        let mut pcm: Vec<i16> = Vec::new();
+        for name in ["1089.wav", "1188.wav", "121.wav", "1221.wav"] {
+            let mut reader = hound::WavReader::open(root.join(name)).expect("open fixture");
+            pcm.extend(reader.samples::<i16>().map(|s| s.expect("pcm")));
+        }
+        pcm.truncate(PROBE_SECONDS * RATE as usize);
+        pcm
+    }
+
+    #[tokio::test]
+    #[ignore = "real Speechmatics call — set LUMEN_SPEECHMATICS_API_KEY and run with --ignored"]
+    async fn speechmatics_first_word_latency() {
+        let Ok(api_key) = std::env::var("LUMEN_SPEECHMATICS_API_KEY") else {
+            eprintln!("skip: LUMEN_SPEECHMATICS_API_KEY not set");
+            return;
+        };
+        let mut request = realtime_ws_endpoint("eu1")
+            .into_client_request()
+            .expect("request");
+        request.headers_mut().insert(
+            "Authorization",
+            format!("Bearer {api_key}").parse().expect("auth header"),
+        );
+        let (socket, _) = tokio_tungstenite::connect_async(request)
+            .await
+            .expect("connect speechmatics");
+        let (mut tx, mut rx) = socket.split();
+        // The same shape production sends, at the shipping "speed" preset
+        // (0.7 s / fixed). A fabricated config is rejected *after* the auth
+        // handshake succeeds, which reads confusingly as an auth problem — the
+        // server's own words are the fastest way to see the difference.
+        let diarization_cfg = json!({
+            "get_speakers": true,
+            "speaker_sensitivity": 0.5,
+            "prefer_current_speaker": true,
+            "max_speakers": 8,
+        });
+        let start = start_recognition_message("en", "enhanced", diarization_cfg, 0.7, "fixed");
+        tx.send(Message::Text(start.to_string()))
+            .await
+            .expect("send StartRecognition");
+
+        // Read the handshake reply before streaming: a rejected StartRecognition
+        // closes the socket, and "AlreadyClosed" on the first audio frame says
+        // nothing about why.
+        // Speechmatics sends session-usage info before RecognitionStarted, so
+        // read until the session is actually open rather than assuming the first
+        // message is the answer.
+        loop {
+            match tokio::time::timeout(Duration::from_secs(10), rx.next()).await {
+                Ok(Some(Ok(Message::Text(text)))) => {
+                    // A rejected key is the owner's to fix, and it must not read as a
+                    // latency result or as a code defect. Say so plainly and stop.
+                    if text.contains("\"Error\"") {
+                        eprintln!("skip: Speechmatics refused the session - {text}");
+                        return;
+                    }
+                    println!("[speechmatics handshake] {text}");
+                    if text.contains("RecognitionStarted") {
+                        break;
+                    }
+                }
+                Ok(Some(Ok(other))) => println!("[speechmatics handshake] non-text: {other:?}"),
+                Ok(Some(Err(error))) => {
+                    eprintln!("skip: Speechmatics handshake error: {error}");
+                    return;
+                }
+                Ok(None) => {
+                    eprintln!("skip: Speechmatics closed before replying to StartRecognition");
+                    return;
+                }
+                Err(_) => {
+                    println!("[speechmatics handshake] no RecognitionStarted within 10s");
+                    break;
+                }
+            }
+        }
+
+        let pcm = fixture_pcm();
+        let frame = FRAME_MS * RATE as usize / 1_000;
+        let started = Instant::now();
+        let mut first_partial: Option<Duration> = None;
+        let mut first_final: Option<Duration> = None;
+
+        for (index, chunk) in pcm.chunks(frame).enumerate() {
+            let mut bytes = Vec::with_capacity(chunk.len() * 2);
+            for sample in chunk {
+                bytes.extend_from_slice(&sample.to_le_bytes());
+            }
+            tx.send(Message::Binary(bytes)).await.expect("send audio");
+            let target = Duration::from_millis(((index + 1) * FRAME_MS) as u64);
+            if let Some(wait) = target.checked_sub(started.elapsed()) {
+                tokio::time::sleep(wait).await;
+            }
+            while let Ok(Some(Ok(message))) =
+                tokio::time::timeout(Duration::from_millis(1), rx.next()).await
+            {
+                let Message::Text(text) = message else {
+                    continue;
+                };
+                let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                let kind = value.get("message").and_then(Value::as_str).unwrap_or("");
+                let has_words = value
+                    .get("results")
+                    .and_then(Value::as_array)
+                    .is_some_and(|results| !results.is_empty());
+                if !has_words {
+                    continue;
+                }
+                let elapsed = started.elapsed();
+                if kind == "AddPartialTranscript" {
+                    first_partial.get_or_insert(elapsed);
+                } else if kind == "AddTranscript" {
+                    first_partial.get_or_insert(elapsed);
+                    first_final.get_or_insert(elapsed);
+                }
+            }
+        }
+
+        println!(
+            "[latency speechmatics] first partial {first_partial:?} | first final {first_final:?}"
+        );
+        assert!(
+            first_partial.is_some(),
+            "Speechmatics produced no words for {PROBE_SECONDS}s of speech"
+        );
     }
 }

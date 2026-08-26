@@ -1,11 +1,12 @@
 # LUM — Launch QA and release readiness
 
-**Status:** In Review
+**Status:** In Progress (demoted from In Review by the 2026-08-19 tracker audit: no commit implementing it is reachable from the integration branch, which this repository's status guard requires before In Review)
 **Track:** operations  
 **Priority:** P0  
 **Owner:** Unassigned  
 **Created:** 2026-06-27  
-**Updated:** 2026-07-05
+**Updated:** 2026-08-19
+**Issue:** #61
 **Related:** docs/phase3/03-LAUNCH-CHECKLIST-AND-PLAN-NUMBERS.md
 
 ## Problem
@@ -90,3 +91,10 @@ No schema changes expected.
 - 2026-06-27 — Not implemented yet. This ticket is ready to be picked up once dependencies are satisfied.
 - 2026-06-29 — Added `pnpm smoke:launch` (`tests/e2e/scripts/launch-smoke.mjs`) with JSON evidence under `reports/launch-smoke/`, strict launch-gate flags for Paddle/vendor checks, mutating staging checks for usage/trial paths, and rollback instructions in the launch checklist. Remaining work: run and attach full staging evidence with real vendor/Paddle credentials before moving to Done.
 - 2026-06-29 — Verification: `node --check tests/e2e/scripts/launch-smoke.mjs`, `pnpm exec biome check tests/e2e/scripts/launch-smoke.mjs package.json tests/e2e/package.json`, and local `pnpm smoke:launch` against the running dev-cloud stack passed with 0 failures. Local dry-run report: `reports/launch-smoke/launch-smoke-2026-06-29T16-14-17-113Z.json` (8 pass, 6 warn, 3 skip; warnings are expected because this stack uses Postgres with an unentitled default smoke user and incomplete Paddle price mapping).
+
+## Status audit — 2026-08-19
+
+- Status corrected from `In Review` to `In Progress`. `main` sits at `95b44b8` and has not moved
+  since 2026-07-25; no commit implementing this ticket is reachable from it, so there is nothing
+  for a reviewer to review and `scripts/check-ticket-status.mjs` would refuse the claim. The work
+  itself was not re-scoped — only the status was made checkable.

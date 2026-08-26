@@ -9,7 +9,9 @@ import {
   normalizeSegment,
   rowCursorMs,
   segmentsEqual,
+  shouldClearPartialForFinal,
 } from '../lib/transcriptCursor.js';
+import { backendTurnKey } from '../lib/transcriptTurns.js';
 
 export interface TranscriptSegment {
   id: string;
@@ -28,6 +30,9 @@ export interface TranscriptSegment {
   speakerUpdatedAt?: number | null;
   speaker_update_reason?: string | null;
   speakerUpdateReason?: string | null;
+  /** Immutable backend-owned membership for one logical speaking turn. */
+  turn_key?: string | null;
+  turnKey?: string | null;
   /** Server-side `now_ms()` at insert. Used as a cursor for incremental polling. */
   created_at?: number;
   createdAt?: number;
@@ -155,6 +160,15 @@ interface TranscriptStore {
   lastCloudSyncRef: number | null;
   /** True once the initial snapshot fetch has returned at least once. */
   primed: boolean;
+  /** Listener registration barrier for listener-before-snapshot startup. */
+  subscriptionsReady: Promise<boolean> | null;
+  /** True only after every event channel in one registration attempt succeeds. */
+  subscriptionsEstablished: boolean;
+  /** Bounded retry timer plus resolver, cancelled when the store is disposed. */
+  subscriptionRetryTimer: ReturnType<typeof setTimeout> | null;
+  resolveSubscriptionRetry: (() => void) | null;
+  /** Deduplicates initial/visibility snapshot requests behind the listener barrier. */
+  initialSnapshot: Promise<void> | null;
   /** Latest partial waiting for the next animation frame (coalesced). */
   pendingPartial: TranscriptSegment | null;
   partialRafId: number | null;
@@ -171,13 +185,16 @@ function partialStructureKey(p: TranscriptSegment | null): string | null {
   const text = (p.text ?? '').trim();
   if (!text) return null;
   const sid = p.speaker_id ?? p.speakerId ?? '';
-  return `${p.id}|${sid}`;
+  const turnKey = backendTurnKey(p) ?? '';
+  return `${p.id}|${turnKey}|${sid}`;
 }
 
 const stores = new Map<string, TranscriptStore>();
 
 const EMPTY_SEGMENTS: TranscriptSegment[] = [];
 const EMPTY_COMBINED: TranscriptCombinedSnapshot = { finals: EMPTY_SEGMENTS, partial: null };
+const TRANSCRIPT_LISTENER_MAX_ATTEMPTS = 3;
+const TRANSCRIPT_LISTENER_RETRY_MS = 25;
 
 function emitAll(store: TranscriptStore): void {
   for (const cb of store.finalsSubscribers) cb();
@@ -205,22 +222,68 @@ function emitLiveFinalCommit(store: TranscriptStore): void {
  * which flashed the Pulse caption pane on WebView2.
  */
 function appendLiveFinalSegment(store: TranscriptStore, payload: TranscriptSegment): void {
-  if (store.seenIds.has(payload.id)) return;
+  if (store.seenIds.has(payload.id)) {
+    // A row we already have, sent again. Almost always a replay — the backend
+    // recognises an identical final and hands back the row it already
+    // committed — and dropping it is what keeps a retried socket from printing
+    // the line twice.
+    //
+    // One case is not a replay. When a vendor splits a word across two finals,
+    // the backend joins the second half onto the first half's row and re-emits
+    // that row, longer. Dropping it there loses the rest of the word for the
+    // whole of live capture; it would reappear only on the next full read. So
+    // a row that came back *longer* replaces the one we hold, and anything
+    // else is still ignored.
+    const index = store.finalSegments.findIndex((seg) => seg.id === payload.id);
+    const held = index >= 0 ? store.finalSegments[index] : undefined;
+    const grew =
+      held !== undefined &&
+      typeof payload.text === 'string' &&
+      typeof held.text === 'string' &&
+      payload.text.length > held.text.length &&
+      payload.text.startsWith(held.text);
+    if (!grew || index < 0) return;
+    const next = store.finalSegments.slice();
+    next[index] = payload;
+    store.finalSegments = next;
+    const grownCursor = rowCursorMs(payload);
+    if (grownCursor > store.cursorMs) store.cursorMs = grownCursor;
+    bumpCombinedSnapshot(store);
+    emitLiveFinalCommit(store);
+    return;
+  }
   store.seenIds.add(payload.id);
   const cursor = rowCursorMs(payload);
   if (cursor > store.cursorMs) store.cursorMs = cursor;
 
   store.finalSegments = [...store.finalSegments, payload];
   refreshLastLabelledSpeaker(store);
-  cancelPendingPartial(store);
-
-  const hadPartial = store.partialSegment != null;
-  store.partialSegment = null;
-  store.partialStructureSnapshot = null;
+  const partial = store.partialSegment;
+  const pendingPartial = store.pendingPartial;
+  // A keyed final may replace only the hypothesis for that same backend turn.
+  // This protects a newer partial if an older final is replayed or delayed. A
+  // keyless partial is the deliberately ambiguous ElevenLabs/legacy lane and
+  // still clears when its first final arrives because it cannot be correlated.
+  const clearsPartial = shouldClearPartialForFinal(partial, payload);
+  const clearsPendingPartial = shouldClearPartialForFinal(pendingPartial, payload);
+  if (clearsPendingPartial) {
+    cancelPendingPartial(store);
+  }
+  if (clearsPartial) {
+    store.partialSegment = null;
+    store.partialStructureSnapshot = null;
+  }
   bumpCombinedSnapshot(store);
 
-  if (hadPartial) {
-    for (const cb of store.partialTextListeners) cb('', null);
+  if (clearsPartial) {
+    // The keyed final reuses the in-flight row's id and often its exact text.
+    // Clearing the imperative DOM here creates a blank that React will not
+    // repaint: the final transition correctly preserves the same key/text, so
+    // the tail layout effect has no changed dependency. Publish the immutable
+    // final value through the same fast channel and let the structural commit
+    // move ownership from partial to final atomically.
+    const finalSpeakerId = payload.speaker_id ?? payload.speakerId ?? null;
+    for (const cb of store.partialTextListeners) cb(payload.text ?? '', finalSpeakerId);
   }
   emitLiveFinalCommit(store);
 }
@@ -287,6 +350,7 @@ function setPartial(store: TranscriptStore, payload: TranscriptSegment | null): 
     prev.text === payload.text &&
     prev.start_ms === payload.start_ms &&
     prev.end_ms === payload.end_ms &&
+    backendTurnKey(prev) === backendTurnKey(payload) &&
     (prev.speaker_id ?? null) === (payload.speaker_id ?? null)
   ) {
     return;
@@ -342,17 +406,44 @@ function applySnapshot(store: TranscriptStore, rows: TranscriptSegment[]): void 
     return;
   }
   const normalized = rows.map(normalizeSegment);
-  for (const row of normalized) store.seenIds.add(row.id);
-  store.cursorMs = Math.max(store.cursorMs, highestCursorMs(normalized));
+  const snapshotIds = new Set(normalized.map((row) => row.id));
+  const existingById = new Map(store.finalSegments.map((row) => [row.id, row]));
+  const reconciled = normalized.map((snapshotRow) => {
+    const existing = existingById.get(snapshotRow.id);
+    // A live final or delta can land after the snapshot request starts but
+    // before its response returns. For a row present in both views, retain the
+    // one with the newer monotonic cursor. Equal-cursor snapshot rows may still
+    // carry the requested speaker-heal and therefore remain authoritative.
+    return existing && rowCursorMs(existing) > rowCursorMs(snapshotRow) ? existing : snapshotRow;
+  });
+  // Transcript finals are append-only. Preserve any event-delivered row that
+  // the in-flight snapshot did not yet contain; otherwise an empty or lagging
+  // initial response can erase a line already painted from the event channel.
+  for (const existing of store.finalSegments) {
+    if (!snapshotIds.has(existing.id)) reconciled.push(existing);
+  }
+  for (const row of reconciled) store.seenIds.add(row.id);
+  store.cursorMs = Math.max(store.cursorMs, highestCursorMs(reconciled));
   // Snapshots come from disk/cloud — they never include the live partial.
   setFinals(store, (prev) => {
-    if (prev.length !== normalized.length) return normalized;
-    for (let i = 0; i < normalized.length; i++) {
-      const next = normalized[i];
-      const cur = prev[i];
-      if (!next || !cur || !segmentsEqual(cur, next)) return normalized;
-    }
-    return prev;
+    // A `speaker-heal` mid-recording refetches the whole transcript to pick up
+    // a repair that landed behind the incremental cursor. Handing every row
+    // back as a fresh object made the entire caption list reconcile for a
+    // change to one row (LUM-0191). Keep the previous object for every row the
+    // snapshot did not actually change, so downstream memos and rows that are
+    // unaffected stay put.
+    const byId = new Map(prev.map((row) => [row.id, row]));
+    let changed = prev.length !== reconciled.length;
+    const merged = reconciled.map((next, index) => {
+      const previous = byId.get(next.id);
+      if (previous && segmentsEqual(previous, next)) {
+        if (prev[index] !== previous) changed = true;
+        return previous;
+      }
+      changed = true;
+      return next;
+    });
+    return changed ? merged : prev;
   });
 }
 
@@ -379,6 +470,10 @@ function fetchSnapshot(store: TranscriptStore): Promise<void> {
   })
     .then((rows) => {
       if (stores.get(meetingId) !== store) return;
+      // Reconcile every successful response by immutable row id and monotonic
+      // row cursor. Request start/completion order is not data freshness: a
+      // later-started empty, partial, or stale response must not invalidate an
+      // older-started response that carries a newer canonical speaker heal.
       applySnapshot(store, rows);
       store.primed = true;
     })
@@ -387,6 +482,18 @@ function fetchSnapshot(store: TranscriptStore): Promise<void> {
       // poll / event will resync. `useTranscript` consumers see an empty list briefly
       // instead of throwing.
     });
+}
+
+function ensureInitialSnapshot(store: TranscriptStore): Promise<void> {
+  if (store.primed) return Promise.resolve();
+  if (store.initialSnapshot) return store.initialSnapshot;
+  const request = fetchSnapshot(store).finally(() => {
+    if (stores.get(store.meetingId) === store && store.initialSnapshot === request) {
+      store.initialSnapshot = null;
+    }
+  });
+  store.initialSnapshot = request;
+  return request;
 }
 
 function pollDelta(store: TranscriptStore): void {
@@ -475,6 +582,10 @@ function recomputePollInterval(store: TranscriptStore): void {
     setPollInterval(store, null);
     return;
   }
+  if (isTauriRuntime() && !store.subscriptionsEstablished) {
+    setPollInterval(store, null);
+    return;
+  }
   // While live (`activeRefcount > 0`) the in-memory live buffer pushes every
   // final segment via the `transcript-segment` event channel, and partials
   // are not persisted, so the poll has nothing useful to fetch in steady
@@ -486,24 +597,29 @@ function recomputePollInterval(store: TranscriptStore): void {
   setPollInterval(store, store.activeRefcount > 0 ? 400 : 5000);
 }
 
-function subscribeEvents(store: TranscriptStore): void {
-  if (!isTauriRuntime()) return;
+async function subscribeEvents(store: TranscriptStore): Promise<boolean> {
+  if (!isTauriRuntime()) return true;
   const meetingId = store.meetingId;
+  let attemptActive = false;
+  const registrations: Array<Promise<() => void>> = [];
+  const register = <T>(event: string, handler: (event: { payload: T }) => void) => {
+    registrations.push(
+      Promise.resolve().then(() =>
+        listen<T>(event, (payload) => {
+          if (attemptActive) handler(payload);
+        })
+      )
+    );
+  };
 
-  listen<TranscriptSegment>('transcript-segment', (event) => {
+  register<TranscriptSegment>('transcript-segment', (event) => {
     if (stores.get(meetingId) !== store) return;
     const payload = normalizeSegment(event.payload);
     if (payload.meeting_id !== meetingId) return;
     appendLiveFinalSegment(store, payload);
-  }).then((fn) => {
-    if (stores.get(meetingId) !== store) {
-      fn();
-      return;
-    }
-    store.unlistens.push(fn);
   });
 
-  listen<TranscriptSegment>('transcript-partial', (event) => {
+  register<TranscriptSegment>('transcript-partial', (event) => {
     if (stores.get(meetingId) !== store) return;
     const payload = normalizeSegment(event.payload);
     if (payload.meeting_id !== meetingId) return;
@@ -514,15 +630,9 @@ function subscribeEvents(store: TranscriptStore): void {
     // every partial before the next frame (~16 ms), which is well inside the
     // ~150 ms Speechmatics cadence.
     schedulePartialUpdate(store, payload);
-  }).then((fn) => {
-    if (stores.get(meetingId) !== store) {
-      fn();
-      return;
-    }
-    store.unlistens.push(fn);
   });
 
-  listen<string>('speaker-updated', ({ payload }) => {
+  register<string>('speaker-updated', ({ payload }) => {
     if (stores.get(meetingId) !== store) return;
     if (payload !== meetingId) return;
     // During live capture, finals stream via `transcript-segment` and the
@@ -534,12 +644,6 @@ function subscribeEvents(store: TranscriptStore): void {
     // succeeds.
     if (store.activeRefcount > 0) return;
     pollDelta(store);
-  }).then((fn) => {
-    if (stores.get(meetingId) !== store) {
-      fn();
-      return;
-    }
-    store.unlistens.push(fn);
   });
 
   // `speaker-heal` (LUM-0101 G1 / LUM-0103) is distinct from
@@ -551,29 +655,33 @@ function subscribeEvents(store: TranscriptStore): void {
   // the incremental high-water cursor, so a delta request can never include
   // that repair. This rare path snapshots the live in-memory buffer instead;
   // routine `speaker-updated` remains throttled to avoid caption flicker.
-  listen<string>('speaker-heal', ({ payload }) => {
+  register<string>('speaker-heal', ({ payload }) => {
     if (stores.get(meetingId) !== store) return;
     if (payload !== meetingId) return;
     void fetchSnapshot(store);
-  }).then((fn) => {
-    if (stores.get(meetingId) !== store) {
-      fn();
-      return;
-    }
-    store.unlistens.push(fn);
   });
 
-  listen<{ meetingIds: string[] }>('transcript-documents-updated', ({ payload }) => {
+  register<{ meetingIds: string[] }>('transcript-documents-updated', ({ payload }) => {
     if (stores.get(meetingId) !== store) return;
     if (!payload.meetingIds.includes(meetingId)) return;
     void fetchSnapshot(store);
-  }).then((fn) => {
-    if (stores.get(meetingId) !== store) {
-      fn();
-      return;
-    }
-    store.unlistens.push(fn);
   });
+
+  const results = await Promise.allSettled(registrations);
+  const successful = results.flatMap((result) =>
+    result.status === 'fulfilled' ? [result.value] : []
+  );
+  if (stores.get(meetingId) !== store || results.some((result) => result.status === 'rejected')) {
+    for (const unlisten of successful) unlisten();
+    return false;
+  }
+
+  attemptActive = true;
+  store.unlistens.push(() => {
+    attemptActive = false;
+    for (const unlisten of successful) unlisten();
+  });
+  return true;
 }
 
 function setupDocumentListeners(store: TranscriptStore): () => void {
@@ -588,8 +696,11 @@ function setupDocumentListeners(store: TranscriptStore): () => void {
   // once after returning from a hidden state where we somehow never primed.
   const onVisible = () => {
     if (document.visibilityState === 'visible') {
-      if (!store.primed) void fetchSnapshot(store);
-      recomputePollInterval(store);
+      void ensureStoreSubscriptions(store).then((ready) => {
+        if (!ready || stores.get(store.meetingId) !== store) return;
+        if (!store.primed) void ensureInitialSnapshot(store);
+        recomputePollInterval(store);
+      });
     } else {
       setPollInterval(store, null);
     }
@@ -611,16 +722,59 @@ function setupDocumentListeners(store: TranscriptStore): () => void {
  * re-subscribe and, for an already-primed store, fire a delta poll to recover
  * any finals committed during the detached window.
  */
-function ensureStoreSubscriptions(store: TranscriptStore): void {
-  if (!isTauriRuntime()) return;
-  if (store.unlistens.length > 0) return;
+function waitForSubscriptionRetry(store: TranscriptStore): Promise<void> {
+  return new Promise((resolve) => {
+    if (stores.get(store.meetingId) !== store) {
+      resolve();
+      return;
+    }
+    store.resolveSubscriptionRetry = resolve;
+    store.subscriptionRetryTimer = setTimeout(() => {
+      store.subscriptionRetryTimer = null;
+      store.resolveSubscriptionRetry = null;
+      resolve();
+    }, TRANSCRIPT_LISTENER_RETRY_MS);
+  });
+}
+
+async function establishStoreSubscriptions(store: TranscriptStore): Promise<boolean> {
+  for (let attempt = 0; attempt < TRANSCRIPT_LISTENER_MAX_ATTEMPTS; attempt += 1) {
+    const registered = await subscribeEvents(store);
+    if (stores.get(store.meetingId) !== store) return false;
+    if (registered) {
+      if (!storeHasSubscribers(store)) {
+        disposeIfIdle(store);
+        return false;
+      }
+      store.subscriptionsEstablished = true;
+      recomputePollInterval(store);
+      return true;
+    }
+    if (attempt + 1 < TRANSCRIPT_LISTENER_MAX_ATTEMPTS) {
+      await waitForSubscriptionRetry(store);
+      if (stores.get(store.meetingId) !== store) return false;
+    }
+  }
+  return false;
+}
+
+function ensureStoreSubscriptions(store: TranscriptStore): Promise<boolean> {
+  if (!isTauriRuntime()) return Promise.resolve(true);
+  if (store.subscriptionsEstablished) return Promise.resolve(true);
+  if (store.subscriptionsReady) return store.subscriptionsReady;
   // `setupDocumentListeners` returns synchronously, so pushing its detach first
-  // makes `unlistens.length > 0` immediately — a second caller in the same tick
-  // bails on the guard above instead of double-subscribing the async Tauri
-  // event listeners (whose `.then` pushes resolve a tick later).
+  // keeps the visibility barrier present while the asynchronous Tauri listener
+  // set is retried. Readiness is explicit; a document listener alone must never
+  // be mistaken for a complete event subscription set.
   store.unlistens.push(setupDocumentListeners(store));
-  subscribeEvents(store);
-  if (store.primed) pollDelta(store);
+  const ready = establishStoreSubscriptions(store);
+  store.subscriptionsReady = ready;
+  if (store.primed) {
+    void ready.then((registered) => {
+      if (registered && stores.get(store.meetingId) === store) pollDelta(store);
+    });
+  }
+  return ready;
 }
 
 function getOrCreateStore(meetingId: string): TranscriptStore {
@@ -650,14 +804,21 @@ function getOrCreateStore(meetingId: string): TranscriptStore {
     unlistens: [],
     lastCloudSyncRef: null,
     primed: false,
+    subscriptionsReady: null,
+    subscriptionsEstablished: false,
+    subscriptionRetryTimer: null,
+    resolveSubscriptionRetry: null,
+    initialSnapshot: null,
     pendingPartial: null,
     partialRafId: null,
   };
   stores.set(meetingId, store);
-  // Kick off the initial snapshot fetch immediately so the first subscriber
-  // sees recent data (or at worst, an empty list that fills on the next tick).
-  void fetchSnapshot(store);
-  ensureStoreSubscriptions(store);
+  // Seal the listener-before-snapshot gap: a final or heal emitted while the
+  // initial snapshot is in flight is either received by the event channel or
+  // present in the snapshot, never silently between the two operations.
+  void ensureStoreSubscriptions(store).then((ready) => {
+    if (ready && stores.get(meetingId) === store) void ensureInitialSnapshot(store);
+  });
   return store;
 }
 
@@ -681,6 +842,10 @@ function disposeIfIdle(store: TranscriptStore): void {
   }
   cancelPendingPartial(store);
   setPollInterval(store, null);
+  if (store.subscriptionRetryTimer) clearTimeout(store.subscriptionRetryTimer);
+  store.subscriptionRetryTimer = null;
+  store.resolveSubscriptionRetry?.();
+  store.resolveSubscriptionRetry = null;
   for (const fn of store.unlistens) {
     try {
       fn();
@@ -689,7 +854,23 @@ function disposeIfIdle(store: TranscriptStore): void {
     }
   }
   store.unlistens = [];
+  store.subscriptionsReady = null;
+  store.subscriptionsEstablished = false;
   stores.delete(store.meetingId);
+}
+
+function scheduleDisposeIfIdle(store: TranscriptStore): void {
+  if (storeHasSubscribers(store)) return;
+  // An unprimed store is either still registering its listener barrier or has
+  // exhausted the bounded retry cycle. A short bounded grace lets React's
+  // useSyncExternalStore subscribe/cleanup handshake reattach in the same
+  // commit, while a real unmount still cancels retries without the five-second
+  // warm-cache tail. Primed caches retain that longer tab-swap grace.
+  if (!store.primed) {
+    setTimeout(() => disposeIfIdle(store), 100);
+    return;
+  }
+  setTimeout(() => disposeIfIdle(store), 5000);
 }
 
 /**
@@ -726,11 +907,9 @@ export function useTranscript(
         store.subscribers.delete(cb);
         if (isActive && store.activeRefcount > 0) store.activeRefcount -= 1;
         recomputePollInterval(store);
-        if (!storeHasSubscribers(store)) {
-          // Keep the store warm for ~5s so rapid tab swaps still hit the cache; if no
-          // subscriber rejoins by then, dispose it. Segments are bounded per-meeting.
-          setTimeout(() => disposeIfIdle(store), 5000);
-        }
+        // Keep primed stores warm for ~5s so rapid tab swaps still hit the
+        // cache. Listener-barrier failures are unprimed and dispose now.
+        scheduleDisposeIfIdle(store);
       };
     },
     [meetingId, isActive]
@@ -765,7 +944,9 @@ export function useTranscript(
     if (!store) return;
     if (store.lastCloudSyncRef === cloudLastSyncedAtUnixMs) return;
     store.lastCloudSyncRef = cloudLastSyncedAtUnixMs;
-    void fetchSnapshot(store);
+    void ensureStoreSubscriptions(store).then((ready) => {
+      if (ready && stores.get(meetingId) === store) void fetchSnapshot(store);
+    });
   }, [meetingId, cloudLastSyncedAtUnixMs]);
 
   const clear = useCallback(() => {
@@ -795,7 +976,11 @@ export function useTranscript(
 export function refreshTranscriptDelta(meetingId: string | null): void {
   if (!meetingId) return;
   const store = stores.get(meetingId);
-  if (store) pollDelta(store);
+  if (store) {
+    void ensureStoreSubscriptions(store).then((ready) => {
+      if (ready && stores.get(meetingId) === store) pollDelta(store);
+    });
+  }
 }
 
 /** Finals-only subscription — stable while partials stream (~3 Hz). */
@@ -820,9 +1005,7 @@ export function useTranscriptFinals(
         store.finalsSubscribers.delete(cb);
         if (isActive && store.activeRefcount > 0) store.activeRefcount -= 1;
         recomputePollInterval(store);
-        if (!storeHasSubscribers(store)) {
-          setTimeout(() => disposeIfIdle(store), 5000);
-        }
+        scheduleDisposeIfIdle(store);
       };
     },
     [meetingId, isActive]
@@ -839,7 +1022,9 @@ export function useTranscriptFinals(
     if (!store) return;
     if (store.lastCloudSyncRef === cloudLastSyncedAtUnixMs) return;
     store.lastCloudSyncRef = cloudLastSyncedAtUnixMs;
-    void fetchSnapshot(store);
+    void ensureStoreSubscriptions(store).then((ready) => {
+      if (ready && stores.get(meetingId) === store) void fetchSnapshot(store);
+    });
   }, [meetingId, cloudLastSyncedAtUnixMs]);
 
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
@@ -876,9 +1061,7 @@ export function useTranscriptPartial(
         store.partialSubscribers.delete(cb);
         if (isActive && store.activeRefcount > 0) store.activeRefcount -= 1;
         recomputePollInterval(store);
-        if (!storeHasSubscribers(store)) {
-          setTimeout(() => disposeIfIdle(store), 5000);
-        }
+        scheduleDisposeIfIdle(store);
       };
     },
     [meetingId, isActive]
@@ -914,8 +1097,6 @@ export function subscribeToPartialText(meetingId: string, cb: PartialTextListene
   }
   return () => {
     store.partialTextListeners.delete(cb);
-    if (!storeHasSubscribers(store)) {
-      setTimeout(() => disposeIfIdle(store), 5000);
-    }
+    scheduleDisposeIfIdle(store);
   };
 }

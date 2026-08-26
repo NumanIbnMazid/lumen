@@ -1,10 +1,11 @@
 # LUM-0058 — Cloud sync + data platform: redesign from scratch
 
-**Status:** In Review (design landed 2026-07-12 → split into LUM-0081–0087; execution slices in flight)
+**Status:** In Progress (demoted from In Review by the 2026-08-19 tracker audit: no commit implementing it is reachable from the integration branch, which this repository's status guard requires before In Review)
 **Track:** cloud-platform
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-08
+**Issue:** #98
 **Related:** LUM-0033 (cloud-sync data-platform reset — this supersedes/absorbs it), LUM-0057 (E2E voiceprint sync rides this), `sync/turso.rs`, `apps/api`
 
 ## Problem
@@ -48,3 +49,10 @@ senior-architect + engineering-advanced-skills:database-schema-designer + migrat
 ## Notes / updates
 
 - 2026-07-08 — Created from owner directive. Design-first; absorbs LUM-0033. Blocks nothing in WS-A (speaker/transcription quality) but is prerequisite for LUM-0057 cross-device voiceprints.
+
+## Status audit — 2026-08-19
+
+- Status corrected from `In Review` to `In Progress`. `main` sits at `95b44b8` and has not moved
+  since 2026-07-25; no commit implementing this ticket is reachable from it, so there is nothing
+  for a reviewer to review and `scripts/check-ticket-status.mjs` would refuse the claim. The work
+  itself was not re-scoped — only the status was made checkable.

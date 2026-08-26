@@ -16,6 +16,72 @@ const C_SIGNIN_CLOUD = 'SIGNIN_CLOUD';
 const C_SIGNIN_CREDENTIALS = 'SIGNIN_CREDENTIALS';
 const C_DEVICE_SETTINGS = 'DEVICE_SETTINGS';
 const C_PLAN = 'PLAN_LIMIT';
+/** Managed cloud is configured but no session is active — distinct from
+ *  `C_SIGNIN_CLOUD`, which is the OAuth/loopback flow itself failing. */
+const C_SIGNIN_REQUIRED = 'SIGNIN_REQUIRED';
+
+/**
+ * The Managed transcription & AI panel's own explanation (Settings →
+ * Transcription, `ManagedConfigPanel.tsx`) for why there is no live caption
+ * backend when Cloud & sync is configured but the reader has not signed in —
+ * the same precondition that panel reports as `Live caption backend: None
+ * (idle)`. Exported as one constant, imported by that panel and by every
+ * other surface that needs to say the same thing (LUM-0236), so the wording
+ * cannot drift between "one tab away" and the Record path.
+ */
+export const MANAGED_SIGNIN_REQUIRED_MESSAGE =
+  'Sign in under Cloud & sync to use live captions, recaps, and the AI Assistant with your Lumen plan. No API keys are required — your subscription covers vendor access.';
+
+/**
+ * Message-only fallback for {@link shouldOfferCloudSyncRoute} — prefer that
+ * function. An exact comparison against the shared constant, never a loose
+ * substring check: see {@link shouldOfferCloudSyncRoute}'s doc comment for
+ * why this file has two different rules for recognising the same sentence,
+ * and which one governs which caller.
+ */
+export function isManagedSignInRequiredMessage(message: string | null | undefined): boolean {
+  return message === MANAGED_SIGNIN_REQUIRED_MESSAGE;
+}
+
+/**
+ * True when a live-captions refusal should offer the Settings → Cloud & sync
+ * route. `HomeLiveCaptions`, `PulsePlanNotice`, and `LiveCaptionsQuotaBanner`
+ * all render whatever `liveCaptionsWarning` the backend sent, but only this
+ * one precondition has a concrete, one-click remedy — a plan-limit or
+ * vendor-unreachable message needs a different remedy (or none).
+ *
+ * Keys on the typed `reason` first: `useRecording.ts` carries
+ * `liveCaptionsBlockedReason` alongside the message, sourced from the
+ * `live-captions-blocked` event's `reason` field, which is `'not_signed_in'`
+ * exactly when Rust's `is_not_signed_in_kickoff_failure` matched (LUM-0236).
+ * Falls back to {@link isManagedSignInRequiredMessage}'s message comparison
+ * only when no reason reached the frontend — today that is exactly one path,
+ * `setLiveCaptionsKickoffState`'s generic `failed` branch, a same-tick
+ * transient immediately overwritten by the typed `live-captions-blocked`
+ * event (see LUM-0236 review finding 4). Never a substring match: that would
+ * risk offering this remedy for an unrelated failure that happens to mention
+ * signing in.
+ *
+ * **Why this file has two different rules for the same sentence.** This exact
+ * comparison governs `liveCaptionsWarning`, which `useRecording.ts` always
+ * normalises to the literal {@link MANAGED_SIGNIN_REQUIRED_MESSAGE} constant
+ * before it reaches a surface (never a wrapped or prefixed variant) — so an
+ * exact match is both safe and strictly preferable there.
+ * {@link describeUnknownError}'s substring rule (`'sign in under'` +
+ * `'cloud & sync'`, further down in this file) governs a different input
+ * entirely: an arbitrary thrown value of unknown shape reaching a `catch`
+ * block, which callers are free to wrap or prefix (e.g.
+ * `` `config request failed: ${msg}` ``) — it has to tolerate that shape to
+ * still classify the failure instead of falling through to `UNEXPECTED`.
+ * Neither rule is wrong for its own caller; do not swap them.
+ */
+export function shouldOfferCloudSyncRoute(
+  reason: string | null | undefined,
+  message: string | null | undefined
+): boolean {
+  if (reason != null) return reason === 'not_signed_in';
+  return isManagedSignInRequiredMessage(message);
+}
 
 function compact(s: string): string {
   return s.replace(/\s+/g, ' ').trim();
@@ -170,6 +236,32 @@ export function describeUnknownError(reason: unknown): UserFacingError {
   const raw = redactPaths(compact(stringifyReason(reason)));
   const lower = raw.toLowerCase();
 
+  // LUM-0236: managed cloud is configured but no session is active. Rust's
+  // `require_managed_cloud_session` (and the reused Settings → Transcription
+  // sentence) both read "sign in under … cloud & sync … lumen plan" — matching
+  // that combination, rather than a single generic word like "sign", keeps this
+  // from swallowing an unrelated failure that happens to mention signing in.
+  // The live-captions kick-off itself never reaches this function — it is
+  // refused gracefully and typed as `not_signed_in` for `liveCaptionsWarning`
+  // (`useRecording.ts`) instead of throwing. This is the backstop for any other
+  // cloud-gated command on the record-start path that *does* throw the raw
+  // sentence, so it is classified instead of falling through to `UNEXPECTED`.
+  // A substring match is deliberate *here* — an arbitrary thrown value may be
+  // wrapped or prefixed. `shouldOfferCloudSyncRoute`'s doc comment (above)
+  // explains why the store-value path instead needs an exact match, and is
+  // the rule that governs `liveCaptionsWarning`, not this one.
+  if (lower.includes('sign in under') && lower.includes('cloud & sync')) {
+    return {
+      title: 'Sign in required',
+      userMessage: MANAGED_SIGNIN_REQUIRED_MESSAGE,
+      code: C_SIGNIN_REQUIRED,
+      copyReportText: buildCopyBlock(
+        C_SIGNIN_REQUIRED,
+        'Action needs a signed-in Lumen account — managed cloud is configured but no session is active.'
+      ),
+    };
+  }
+
   if (lower.includes('speechmatics_unconfigured') || lower.includes('lumen_speechmatics_api_key')) {
     return {
       title: 'Cloud transcription unavailable',
@@ -205,6 +297,25 @@ export function describeUnknownError(reason: unknown): UserFacingError {
       copyReportText: buildCopyBlock(
         C_NETWORK,
         'AssemblyAI vendor key missing on apps/api (assemblyai_unconfigured).'
+      ),
+    };
+  }
+
+  if (
+    lower.includes('llm_upstream_failed') ||
+    lower.includes('recap http 502') ||
+    lower.includes('recap http 504') ||
+    lower.includes('chat http 502') ||
+    lower.includes('chat http 504')
+  ) {
+    return {
+      title: 'Cloud AI did not finish',
+      userMessage:
+        'Cloud AI could not return a usable result. Your recording and existing recap are safe; try again.',
+      code: C_NETWORK,
+      copyReportText: buildCopyBlock(
+        C_NETWORK,
+        'Cloud AI failed upstream. The recording and existing recap were preserved.'
       ),
     };
   }

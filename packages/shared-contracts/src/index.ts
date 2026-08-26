@@ -12,6 +12,9 @@ export {
   BillingInterval,
   Count,
   EpochMs,
+  SPEECHMATICS_BATCH_REGIONS,
+  SPEECHMATICS_REALTIME_HOSTS,
+  SPEECHMATICS_REALTIME_REGIONS,
   SPEECHMATICS_REGIONS,
   SpeechmaticsRegion,
   TRANSCRIPT_LATENCY_MODES,
@@ -78,6 +81,7 @@ export {
   VendorRoutingPolicy,
   VendorStatus,
 } from './vendor-routing.js';
+export type { RoutingPolicyChange } from './vendor-routing.js';
 
 export {
   EntitlementSnapshot,

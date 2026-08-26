@@ -25,6 +25,7 @@ import type {
   PricingAlert,
   PricingMonitorStatus,
   ProviderRateCard,
+  RoutingPolicyChange,
   Subscription,
   TrialGrant,
   UsageAdjustmentTotals,
@@ -105,13 +106,44 @@ export async function fetchHealth(signal?: AbortSignal): Promise<ApiHealth> {
   return res.json() as Promise<ApiHealth>;
 }
 
+export function describeAdminApiError(
+  path: string,
+  status: number,
+  body: {
+    error?: string;
+    message?: string;
+    provider?: string;
+    sku?: string;
+    missingUnits?: string[];
+  } | null
+): string {
+  if (body?.error === 'llm_rate_card_missing') {
+    const units = (body.missingUnits ?? [])
+      .map((unit) =>
+        unit === 'mtok_in' ? 'input-token' : unit === 'mtok_out' ? 'output-token' : unit
+      )
+      .join(' and ');
+    const target = [body.provider, body.sku].filter(Boolean).join(' / ');
+    return `Cannot activate this model: add the missing ${units || 'token'} rate card${units.includes(' and ') ? 's' : ''} for ${target || 'the routed provider'}.`;
+  }
+  return body?.message ?? body?.error ?? `${path} HTTP ${status}`;
+}
+
 async function adminPut<T>(path: string, body: unknown): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
     method: 'PUT',
     headers: adminHeaders(),
     body: JSON.stringify(body),
   });
-  if (!res.ok) throw new Error(`${path} HTTP ${res.status}`);
+  if (!res.ok) {
+    let detail: Parameters<typeof describeAdminApiError>[2] = null;
+    try {
+      detail = (await res.json()) as NonNullable<typeof detail>;
+    } catch {
+      // Preserve the stable HTTP fallback for non-JSON upstreams.
+    }
+    throw new Error(describeAdminApiError(path, res.status, detail));
+  }
   return res.json() as Promise<T>;
 }
 
@@ -171,6 +203,8 @@ async function adminPost<T>(path: string, body?: unknown): Promise<T> {
 }
 
 export interface AdminOverview {
+  /** Admin-only storage identity. It deliberately carries no topology details. */
+  storeBackend: 'postgres' | 'memory' | 'unknown';
   plans: { total: number; public: number };
   subscribers: { total: number; active: number; trialing: number };
   /**
@@ -387,24 +421,33 @@ export interface AdminVendorsResponse {
   vendors: Vendor[];
   routing: RoutingSummaryRow[];
   policyVersion: number;
+  policyState: 'valid' | 'invalid';
+  policyProblems: string[];
 }
 
 export function fetchVendors(signal?: AbortSignal) {
   return adminGet<AdminVendorsResponse>('/admin/vendors', signal);
 }
 
-export interface RouteChange {
-  capability: Capability;
-  fromVendorId: VendorId | null;
-  toVendorId: VendorId;
-  /** Present when the change is scoped to a routing selector (e.g. a per-language
-   * override like Bengali `bn`) rather than the capability's primary vendor. */
-  selector?: { kind: string; match: string };
+export function fetchRoutingPolicy(signal?: AbortSignal) {
+  return adminGet<RoutingPolicyReadResponse>('/admin/routing-policy', signal);
 }
 
-export function fetchRoutingPolicy(signal?: AbortSignal) {
-  return adminGet<{ policy: VendorRoutingPolicy }>('/admin/routing-policy', signal);
-}
+export type RoutingPolicyReadResponse =
+  | {
+      state: 'valid';
+      revision: number;
+      policy: VendorRoutingPolicy;
+      problems: [];
+      suggestedReplacement: null;
+    }
+  | {
+      state: 'invalid';
+      revision: number;
+      policy: null;
+      problems: string[];
+      suggestedReplacement: VendorRoutingPolicy;
+    };
 
 export interface RetentionCategoryStatus {
   key: string;
@@ -423,36 +466,123 @@ export function fetchRetentionStatus(signal?: AbortSignal) {
   return adminGet<RetentionStatusResponse>('/admin/retention-status', signal);
 }
 
-export function previewRoutingPolicy(policy: VendorRoutingPolicy) {
-  return adminPost<{ changes: RouteChange[]; previews: VendorChangeSideEffectPreview[] }>(
-    '/admin/routing-policy/preview',
-    { policy }
+export type RoutingPolicyConflict = {
+  ok: false;
+  kind: 'conflict';
+  expectedVersion: number;
+  currentVersion: number;
+  message: string;
+};
+
+export type RoutingPolicyValidationFailure = {
+  ok: false;
+  kind: 'validation';
+  problems: string[];
+};
+
+export async function previewRoutingPolicy(
+  expectedVersion: number,
+  mode: 'update' | 'repair',
+  policy: VendorRoutingPolicy
+) {
+  return fetch(`${API_BASE}/admin/routing-policy/preview`, {
+    method: 'POST',
+    headers: adminHeaders(),
+    body: JSON.stringify({ expectedVersion, mode, policy }),
+  }).then(
+    async (
+      res
+    ): Promise<
+      | {
+          ok: true;
+          policy: VendorRoutingPolicy;
+          changes: RoutingPolicyChange[];
+          previews: VendorChangeSideEffectPreview[];
+        }
+      | RoutingPolicyConflict
+      | RoutingPolicyValidationFailure
+    > => {
+      if (res.status === 409) {
+        const body = (await res.json()) as {
+          currentVersion?: number;
+          message?: string;
+          detail?: string;
+        };
+        return {
+          ok: false,
+          kind: 'conflict',
+          expectedVersion,
+          currentVersion: body.currentVersion ?? expectedVersion,
+          message: body.detail ?? body.message ?? 'The routing policy changed.',
+        };
+      }
+      if (res.status === 422) {
+        const body = (await res.json()) as { problems?: string[] };
+        return {
+          ok: false,
+          kind: 'validation',
+          problems: body.problems ?? ['invalid routing policy'],
+        };
+      }
+      if (!res.ok) throw new Error(`/admin/routing-policy/preview HTTP ${res.status}`);
+      const body = (await res.json()) as {
+        policy: VendorRoutingPolicy;
+        changes: RoutingPolicyChange[];
+        previews: VendorChangeSideEffectPreview[];
+      };
+      return { ok: true, ...body };
+    }
   );
 }
 
 export type PutRoutingPolicyResult =
-  | { ok: true; policyVersion: number; changes: RouteChange[] }
-  | { ok: false; problems: string[] };
+  | {
+      ok: true;
+      policyVersion: number;
+      policy: VendorRoutingPolicy;
+      changes: RoutingPolicyChange[];
+    }
+  | RoutingPolicyConflict
+  | RoutingPolicyValidationFailure;
 
 /**
  * PUT the routing policy. Returns a discriminated result so the editor can show
  * the 422 validation problems inline instead of a generic thrown error.
  */
 export async function putRoutingPolicy(
+  expectedVersion: number,
+  mode: 'update' | 'repair',
   policy: VendorRoutingPolicy
 ): Promise<PutRoutingPolicyResult> {
   const res = await fetch(`${API_BASE}/admin/routing-policy`, {
     method: 'PUT',
     headers: adminHeaders(),
-    body: JSON.stringify(policy),
+    body: JSON.stringify({ expectedVersion, mode, policy }),
   });
+  if (res.status === 409) {
+    const body = (await res.json()) as {
+      currentVersion?: number;
+      message?: string;
+      detail?: string;
+    };
+    return {
+      ok: false,
+      kind: 'conflict',
+      expectedVersion,
+      currentVersion: body.currentVersion ?? expectedVersion,
+      message: body.detail ?? body.message ?? 'The routing policy changed.',
+    };
+  }
   if (res.status === 422) {
     const body = (await res.json()) as { problems?: string[] };
-    return { ok: false, problems: body.problems ?? ['invalid routing policy'] };
+    return {
+      ok: false,
+      kind: 'validation',
+      problems: body.problems ?? ['invalid routing policy'],
+    };
   }
   if (!res.ok) throw new Error(`/admin/routing-policy HTTP ${res.status}`);
-  const body = (await res.json()) as { policyVersion: number; changes: RouteChange[] };
-  return { ok: true, policyVersion: body.policyVersion, changes: body.changes };
+  return res.json() as Promise<Extract<PutRoutingPolicyResult, { ok: true }>>;
 }
 
 export function syncSpeechmaticsVendorUsage(params: VendorUsageQueryParams = {}) {
@@ -483,20 +613,20 @@ export function recordSpeechmaticsPortalSnapshot(
   );
 }
 
-export function fetchApiLogs(
-  params: {
-    userId?: string;
-    userEmail?: string;
-    provider?: 'speechmatics' | 'assemblyai';
-    operation?: string;
-    status?: 'ok' | 'error' | 'blocked';
-    meetingId?: string;
-    fromMs?: number;
-    toMs?: number;
-    limit?: number;
-    offset?: number;
-  } = {}
-) {
+export interface ApiLogsQueryParams {
+  userId?: string;
+  userEmail?: string;
+  provider?: VendorId;
+  operation?: string;
+  status?: 'ok' | 'error' | 'blocked';
+  meetingId?: string;
+  fromMs?: number;
+  toMs?: number;
+  limit?: number;
+  offset?: number;
+}
+
+export function apiLogsQueryString(params: ApiLogsQueryParams = {}): string {
   const q = new URLSearchParams();
   if (params.userId) q.set('userId', params.userId);
   if (params.userEmail) q.set('userEmail', params.userEmail);
@@ -508,7 +638,11 @@ export function fetchApiLogs(
   if (params.toMs !== undefined) q.set('to', String(params.toMs));
   if (params.limit !== undefined) q.set('limit', String(params.limit));
   if (params.offset !== undefined) q.set('offset', String(params.offset));
-  const qs = q.toString();
+  return q.toString();
+}
+
+export function fetchApiLogs(params: ApiLogsQueryParams = {}) {
+  const qs = apiLogsQueryString(params);
   return adminGet<{
     entries: ApiCallLogEntry[];
     total: number;

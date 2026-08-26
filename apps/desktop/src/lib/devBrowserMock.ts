@@ -18,6 +18,8 @@
  * data fixture; never use it to reason about real content.
  */
 
+import { compareSessionNameText, compareSessionOrdinalText } from './sessionNameCollation.js';
+
 type TauriInternals = {
   invoke: (cmd: string, args?: unknown) => Promise<unknown>;
   transformCallback: (cb: (payload: unknown) => void, once?: boolean) => number;
@@ -139,6 +141,43 @@ type MockSpeaker = {
   match_source: string;
 };
 let sessionSpeakers: MockSpeaker[] = MOCK_SPEAKERS.map((s) => ({ ...s }));
+
+/**
+ * The live simulator emits rows owned by `sim-spk-01…12`, but `speakers_list`
+ * only ever returned the `mock-1` fixture speakers — so every simulated caption
+ * fell back to the shared "Unknown speaker" label and design QA could not see a
+ * named speaker, a speaker chip, or a colour that meant anything.
+ *
+ * That made the simulator misleading in the one place it matters: it looked
+ * exactly like the real "everything is Unknown speaker" defect while being an
+ * artifact of the fixture. These rows give the simulated speakers identities so
+ * the live surface can actually be evaluated. A deliberate mix: named and
+ * recognised, named and manually confirmed, and one left unidentified so the
+ * unknown state stays observable too.
+ */
+function simSpeakerRows(): MockSpeaker[] {
+  const names = [
+    'Rashid Khan',
+    'Ada Lovelace',
+    null,
+    'Kai',
+    'Mira Patel',
+    'Tom Okafor',
+    'Yui Nakamura',
+    'Sofia Rossi',
+    'Ben Adler',
+    'Nadia Haddad',
+    'Leo Martins',
+    'Hana Kim',
+  ];
+  return SIM_SPEAKERS.map((id, index) => ({
+    id,
+    meeting_id: LIVE_MEETING_ID,
+    label: `S${index + 1}`,
+    name: names[index] ?? null,
+    match_source: names[index] == null ? 'unknown' : index % 3 === 0 ? 'manual' : 'auto',
+  }));
+}
 
 // A short diarized conversation so the transcript surface renders populated for
 // design QA (speaker turns, colour rails, an unnamed "Speaker N"). Wire format
@@ -480,6 +519,46 @@ function healLastSpeaker(toSpeakerId?: string): string | null {
   return healed.id;
 }
 
+const VOICEPRINT_CONSENT_MOCK_TEXT = `**Sync your voice across your devices**
+
+Lumen can recognise **your own voice** on your other devices, so speakers you've
+named stay named everywhere you use Lumen.
+
+To do this, Lumen creates a **voiceprint** — a mathematical model of your voice.
+A voiceprint is **biometric data** (a special category of personal data under
+GDPR). Here's exactly how it's handled:
+
+- Your voiceprint is **encrypted on this device** before it ever leaves it. Lumen's
+  servers store only the encrypted version and **can never read it** — we don't hold
+  the key.
+- The key is protected by a **recovery passphrase that only you know**. On a new
+  device, you enter that passphrase to restore recognition.
+- **If you lose the passphrase, your synced voiceprint can't be recovered** — you'll
+  simply re-enrol on the new device. We can't recover it for you, by design.
+- This covers **your own voice only**. Voices of other people in your meetings are
+  **never** synced to the cloud.
+- You can **turn this off and delete the cloud copy at any time** in Settings. Turning
+  it off is as easy as turning it on.
+
+☐ I explicitly consent to Lumen creating and syncing an encrypted voiceprint of my
+voice as described above.`;
+
+let voiceprintSyncMockState = {
+  consentText: VOICEPRINT_CONSENT_MOCK_TEXT,
+  consentVersion: 'voiceprint-sync-v1',
+  consented: false,
+  grantedAtMs: null as number | null,
+  consentedAppVersion: null as string | null,
+  selfProfileId: null as string | null,
+  profiles: [
+    { id: 'vp-me', name: 'Numan', isSelf: false },
+    { id: 'vp-colleague', name: 'Rahim', isSelf: false },
+  ],
+  egressArmed: false,
+  pendingWipes: 0,
+  escrowSet: false,
+};
+
 function mockInvoke(cmd: string, args?: unknown): Promise<unknown> {
   // Event plugin: `listen` records the (event → handler-id) mapping so the live
   // simulator can dispatch to it; the rest are inert.
@@ -560,6 +639,75 @@ function mockInvoke(cmd: string, args?: unknown): Promise<unknown> {
       return true;
     });
     return Promise.resolve(rows);
+  }
+  if (cmd === 'search_meetings_page') {
+    const a = (args ?? {}) as {
+      query?: string | null;
+      from_ms?: number | null;
+      to_ms?: number | null;
+      language?: string | null;
+      sort?: 'newest' | 'oldest' | 'name' | 'longest';
+      page?: number;
+      page_size?: number;
+      pageSize?: number;
+    };
+    const q = (a.query ?? '').trim().toLowerCase();
+    const base = MOCK_SESSIONS.filter((session) => {
+      if (q && !session.title.toLowerCase().includes(q)) return false;
+      if (a.from_ms != null && session.createdAt < a.from_ms) return false;
+      if (a.to_ms != null && session.createdAt > a.to_ms) return false;
+      return true;
+    });
+    const languages = Array.from(
+      new Set(
+        base.flatMap((session) => {
+          const declared = session.declaredLanguage?.toLowerCase();
+          const detected = session.detectedLanguage?.toLowerCase();
+          return [declared && declared !== 'auto' ? declared : null, detected].filter(
+            (value): value is string => Boolean(value)
+          );
+        })
+      )
+    ).sort();
+    const language = (a.language ?? '').trim().toLowerCase();
+    const filtered = base.filter(
+      (session) =>
+        !language ||
+        session.declaredLanguage?.toLowerCase() === language ||
+        session.detectedLanguage?.toLowerCase() === language
+    );
+    filtered.sort((left, right) => {
+      switch (a.sort) {
+        case 'oldest':
+          return left.createdAt - right.createdAt || compareSessionOrdinalText(left.id, right.id);
+        case 'name':
+          return (
+            compareSessionNameText(left.title, right.title) ||
+            right.createdAt - left.createdAt ||
+            compareSessionOrdinalText(right.id, left.id)
+          );
+        case 'longest':
+          return (
+            (right.durationMs ?? 0) - (left.durationMs ?? 0) ||
+            right.createdAt - left.createdAt ||
+            compareSessionOrdinalText(right.id, left.id)
+          );
+        default:
+          return right.createdAt - left.createdAt || compareSessionOrdinalText(right.id, left.id);
+      }
+    });
+    const pageSize = Math.min(50, Math.max(1, Math.trunc(a.page_size ?? a.pageSize ?? 20)));
+    const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+    const page = Math.min(totalPages, Math.max(1, Math.trunc(a.page ?? 1)));
+    const start = (page - 1) * pageSize;
+    return Promise.resolve({
+      items: filtered.slice(start, start + pageSize),
+      total: filtered.length,
+      unfilteredTotal: base.length,
+      availableLanguages: languages,
+      page,
+      pageSize,
+    });
   }
   if (cmd === 'get_meeting') {
     const gid = (args ?? {}) as { id?: string };
@@ -715,7 +863,13 @@ function mockInvoke(cmd: string, args?: unknown): Promise<unknown> {
       updatedAt: Date.now(),
     });
   }
-  if (cmd === 'speakers_list') return Promise.resolve(sessionSpeakers);
+  if (cmd === 'speakers_list') {
+    const a = (args ?? {}) as Record<string, unknown>;
+    const meeting = String(a.meeting_id ?? a.meetingId ?? '');
+    // The live simulator owns its own speakers; the fixture sessions own theirs.
+    if (meeting === LIVE_MEETING_ID) return Promise.resolve(simSpeakerRows());
+    return Promise.resolve(sessionSpeakers);
+  }
   // Speaker correction flow (design-QA): mutate the in-session speakers and emit
   // `speaker-updated` (meetingId payload) so `useSpeakers` re-fetches, exactly like
   // the real Rust path. Args are read loosely (snake_case + camelCase).
@@ -771,6 +925,36 @@ function mockInvoke(cmd: string, args?: unknown): Promise<unknown> {
   // browser; the save dialog is also mocked upstream by plugin-dialog absence).
   if (cmd === 'export_clip') return Promise.resolve(null);
   if (cmd === 'export_audio') return Promise.resolve(null);
+  // LUM-0079 design-QA: stateful voiceprint-sync mock so the full opt-in →
+  // withdraw flow is exercisable in the browser.
+  if (cmd === 'get_voiceprint_sync_state') return Promise.resolve({ ...voiceprintSyncMockState });
+  if (cmd === 'enable_voiceprint_sync') {
+    const selfId = (args as { selfProfileId?: string } | undefined)?.selfProfileId ?? null;
+    voiceprintSyncMockState = {
+      ...voiceprintSyncMockState,
+      consented: true,
+      grantedAtMs: 1_790_000_000_000,
+      consentedAppVersion: '0.9.0-mock',
+      selfProfileId: selfId,
+      profiles: voiceprintSyncMockState.profiles.map((p) => ({ ...p, isSelf: p.id === selfId })),
+    };
+    return Promise.resolve({ ...voiceprintSyncMockState });
+  }
+  if (cmd === 'disable_voiceprint_sync') {
+    voiceprintSyncMockState = {
+      ...voiceprintSyncMockState,
+      consented: false,
+      grantedAtMs: null,
+      consentedAppVersion: null,
+      pendingWipes: 1,
+      escrowSet: false,
+    };
+    return Promise.resolve({ ...voiceprintSyncMockState });
+  }
+  if (cmd === 'set_voiceprint_recovery_passphrase' || cmd === 'restore_voiceprint_dek') {
+    voiceprintSyncMockState = { ...voiceprintSyncMockState, escrowSet: true };
+    return Promise.resolve({ ...voiceprintSyncMockState });
+  }
   // Browser mock has no recorded audio: report a well-formed playback failure
   // so the Audio Playback tab renders its honest unavailable card (instead of
   // crashing on the generic null fallthrough).

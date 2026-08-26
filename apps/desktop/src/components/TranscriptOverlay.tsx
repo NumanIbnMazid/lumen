@@ -1,7 +1,7 @@
 import { useCallback, useMemo, useRef } from 'react';
+import { useIncrementalGroupedSentences } from '../hooks/useIncrementalGroupedSentences.js';
 import { useTranscriptFinals, useTranscriptPartial } from '../hooks/useTranscript.js';
 import { distanceFromBottom } from '../lib/liveTranscriptScroll.js';
-import { groupIntoSentences } from '../lib/transcript.js';
 import { sentencesWithPartial } from '../lib/transcriptTailView.js';
 import { LiveTranscriptCaptionCore } from './LiveTranscriptCaptionCore.js';
 
@@ -41,7 +41,11 @@ export function TranscriptOverlay({ meetingId }: Props) {
     });
   }, []);
 
-  const finalSentences = useMemo(() => groupIntoSentences(finalSegments), [finalSegments]);
+  // The same grouper as every other live caption surface. Grouping afresh here
+  // recomputed row boundaries from whatever was known at that moment, so a
+  // speaker-heal could dissolve a row the reader was part-way through and move
+  // its words up a line (LUM-0202).
+  const finalSentences = useIncrementalGroupedSentences(finalSegments);
   const displayLineCount = useMemo(
     () => sentencesWithPartial(finalSentences, partialStructure).length,
     [finalSentences, partialStructure]

@@ -7,6 +7,7 @@ import { Sidebar } from '../components/Sidebar.js';
 import { useDesktopNotificationWarmup } from '../hooks/useDesktopNotificationWarmup.js';
 import { useKeyboardShortcuts } from '../hooks/useKeyboardShortcuts.js';
 import { useOnlineCloudSync } from '../hooks/useOnlineCloudSync.js';
+import { OPEN_CLOUD_SYNC_SETTINGS_EVENT } from '../lib/crossWindowEvents.js';
 import { writePipelineState } from '../lib/meetingSummaryPipelineStorage.js';
 
 export function Main() {
@@ -25,6 +26,19 @@ export function Main() {
       navigate(`/sessions/${meetingId}`, { replace: true });
       // Windows WebView2 often rejects foreground focus steals; never surface a modal here.
       void invoke<void>('focus_main_window').catch(() => {});
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, [navigate]);
+
+  /** See `src/lib/crossWindowEvents.ts` for the cross-window contract this is one half of (LUM-0236). */
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    listen(OPEN_CLOUD_SYNC_SETTINGS_EVENT, () => {
+      navigate('/settings?tab=cloudSync');
     }).then((fn) => {
       unlisten = fn;
     });

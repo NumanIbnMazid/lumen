@@ -6,7 +6,7 @@
 **Owner:** Unassigned
 **Created:** 2026-07-10
 **Updated:** 2026-07-10
-
+**Issue:** #107
 > **2026-07-10 — code landed (75a399b).** embedder.rs swapped to WeSpeaker ResNet34-LM (256-d), same 80-mel
 > front end; EMBEDDING_DIM 192→256, URL/FILE, tag `wespeaker-resnet34-lm-v1`. Production DER on the pyannote
 > Bengali reference: B3-F1 1.000. speaker_engine suite 66 green. **Remaining:** co-ship with LUM-0068 in one

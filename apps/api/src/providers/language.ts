@@ -119,7 +119,10 @@ export class HttpSpeechmaticsLanguageDetector implements LanguageDetector {
       language_identification_config: { low_confidence_action: 'allow' },
     };
     const form = new FormData();
-    form.set('config', new Blob([JSON.stringify(config)], { type: 'application/json' }));
+    // Plain string field, never a Blob — a Blob is serialized as a *file* part and
+    // Speechmatics answers `422 {"code":602,"message":"config in formData is required"}`.
+    // Same defect as `batch.ts`; verified against the live API (LUM-0153).
+    form.set('config', JSON.stringify(config));
     form.set('data_file', new Blob([req.audio], { type: 'audio/wav' }), 'lid.wav');
 
     const submit = await fetch(`${base}/jobs`, {

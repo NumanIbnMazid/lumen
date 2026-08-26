@@ -5,6 +5,7 @@
 **Priority:** P1
 **Owner:** Desktop / Cloud sync
 **Created:** 2026-07-12
+**Issue:** #125
 **Related:** LUM-0058 (parent design), `docs/project/redesign/cloud-sync-redesign-2026-07-12.md`
 (phase 6), LUM-0065 (per-device `last_seen_at` heartbeat, the safety gate this job reuses),
 `apps/desktop/src-tauri/src/sync/turso.rs`

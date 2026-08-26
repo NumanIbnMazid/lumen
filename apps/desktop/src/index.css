@@ -155,9 +155,18 @@ body.pulse-window #root {
   background: color-mix(in srgb, var(--lumen-accent-from) 10%, transparent);
 }
 
+/* LUM-0134 — always-visible capture-progress strip under the HUD. Fixed 28px
+   (see PulseCaptureProgress) so collapsed Pulse stays inside its 140px budget. */
+.pulse-capture-progress[data-kind="paused"] .lumen-spinner-dot {
+  /* Capture is on hold — the dots must not keep implying live motion. */
+  animation: none;
+  opacity: 0.5;
+}
+
 @media (max-width: 350px) {
   .pulse-hud-status,
-  .pulse-hud-provider {
+  .pulse-hud-provider,
+  .pulse-capture-detail {
     display: none;
   }
 }
@@ -303,12 +312,59 @@ button:disabled,
 /* Shared keyboard focus indicator (DESIGN.md §6). These refreshed utilities
    previously had hover/active states only — one accent outline gives every
    tab, ghost button, primary CTA, and danger button a visible focus ring
-   without disturbing their transforms or shadows. */
+   without disturbing their transforms or shadows.
+
+   WCAG 1.4.11 (Non-text Contrast, 3:1) — LUM-0164. The ring is the accent at
+   FULL opacity. It used to be `color-mix(... 55%, transparent)`, which measured
+   2.20 / 2.38 / 2.10 / 2.92:1 (midnight / eclipse / daybreak / aurora) against
+   the worst composited backdrop — failing 3:1 in every theme. `outline-offset:
+   2px` puts the ring on the backdrop rather than on the control, so it is
+   measured against bg-deep + auras + canvas-fill + sheens, not against the
+   control's own fill.
+
+   The alpha must clear 3:1 for all 4 themes x 5 accent presets (themes.css:829+,
+   ThemeProvider writes data-accent) = 20 shipped combinations, not just the 4
+   default "iris" accents. Measured worst-of-20: 55% -> 1.99:1, 80% -> 2.74:1
+   (daybreak/ember, meadow and horizon still fail), 100% -> 3.43:1.
+   Hence full opacity, which also removes the color-mix `@supports` fallback that
+   silently downgraded the ring in every modern WebView in the first place.
+   Do not reintroduce an alpha without re-measuring all 20 combinations.
+
+   W42 CORRECTION — "all 20 pass" was true only for the MAIN window. The
+   backdrop named above (bg-deep + auras + canvas-fill + sheens) does not exist
+   in the Pulse window: `.pulse-shell-bg` is bg-deep + auras with no canvas-fill
+   and no glass to lift it, and Pulse buttons do take this ring.
+
+   W46 FIX + CORRECTION TO W42. Two things were wrong with the W42 note.
+   (1) It named `.pulse-shell-bg` (daybreak/ember 2.91:1) as the worst case. It
+       is not. The dismiss buttons in the Pulse error banner and plan notice
+       (`Pulse.tsx`) sit INSIDE a status pill whose tinted fill composites
+       DARKER than the bare shell, and the pill's padding is wider than
+       `outline-offset`, so the whole ring lands on it: daybreak/ember measures
+       2.44:1 there. W42 understated the worst case by 0.47.
+   (2) It reported one failure. Measured across all 20 against the worst
+       reachable Pulse backdrop, FOUR fail 3:1 — ember 2.44, meadow 2.58,
+       horizon 2.81, and iris passes by 2% at 3.06. Every one is daybreak; all
+       15 dark combinations pass (worst 3.61:1).
+   The ring now uses `--lumen-focus-ring`, a token separate from the brand ramp
+   (themes.css), because the ring has a contrast floor the accent gradient does
+   not. It follows `--lumen-accent-from` on the dark themes and takes a deeper
+   same-hue stop on daybreak. Worst-of-20 after: 3.61:1 (midnight/mono), and
+   every daybreak combination is >= 5:1. Guarded by
+   `themes.tokens.test.ts` -> "focus-ring contrast", which composites the real
+   gradient geometry rather than trusting a constant; that test is what to run
+   before touching either token.
+
+   NOTE for whoever adds the next Pulse surface: this fix is colour-only, so it
+   holds only for backdrops that exist today. A new tinted fill darker than the
+   status pills would re-break it silently. The durable fix is a two-tone ring
+   (accent outline + contrasting inner halo), which is backdrop-independent;
+   it is deliberately not bundled here because it restyles all 20. */
 .lumen-interactive-hover:focus-visible,
 .lumen-tab-pill:focus-visible,
 .lumen-btn-primary:focus-visible,
 .lumen-btn-danger:focus-visible {
-  outline: 2px solid color-mix(in srgb, var(--lumen-accent-from) 55%, transparent);
+  outline: 2px solid var(--lumen-focus-ring);
   outline-offset: 2px;
 }
 
@@ -326,7 +382,7 @@ select:focus-visible,
 input:focus-visible,
 textarea:focus-visible,
 [tabindex]:focus-visible {
-  outline: 2px solid color-mix(in srgb, var(--lumen-accent-from) 55%, transparent);
+  outline: 2px solid var(--lumen-focus-ring);
   outline-offset: 2px;
 }
 
@@ -351,9 +407,8 @@ textarea:focus-visible,
    <button>; without this the accent ring never appears on tab focus. */
 .lumen-card-interactive:focus-visible {
   outline: none;
-  box-shadow: var(--lumen-glass-shadow-strong), 0 0 0 2px
-    color-mix(in srgb, var(--lumen-accent-from) 55%, transparent);
-  border-color: color-mix(in srgb, var(--lumen-accent-from) 55%, transparent);
+  box-shadow: var(--lumen-glass-shadow-strong), 0 0 0 2px var(--lumen-focus-ring);
+  border-color: var(--lumen-focus-ring);
 }
 @media (prefers-reduced-motion: reduce) {
   .lumen-card-interactive:hover:not(:disabled) {
@@ -746,6 +801,34 @@ textarea:focus-visible,
   border-radius: 9999px;
 }
 
+/*
+ * Voice tag — the non-colour differentiator for a still-unnamed live speaker
+ * (LUM-0134). Height stays inside `.lumen-transcript-turn-meta`'s 1.25rem
+ * min-height so Pulse's tight `sm` rows do not grow. The LETTER is neutral
+ * primary text (legible at 9px in every theme); only `border-color` is set
+ * inline from the row's accent, so colour reinforces without ever being the
+ * channel the marker depends on.
+ */
+.lumen-transcript-voice-tag {
+  color: var(--lumen-text-primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  box-sizing: border-box;
+  height: 1rem;
+  min-width: 1rem;
+  padding: 0 0.15rem;
+  border-radius: 9999px;
+  border: 1px solid currentColor;
+  background: var(--lumen-glass-fill-strong);
+  font-size: 0.5625rem;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0.02em;
+  font-variant-numeric: tabular-nums;
+}
+
 .lumen-transcript-turn-colon {
   font-size: 0.8125rem;
   font-weight: 700;
@@ -776,6 +859,119 @@ textarea:focus-visible,
   color: var(--lumen-text-primary);
 }
 
+/* One canonical owner is one semantic paragraph. Immutable backend turns stay
+ * as block-like child spans so timestamps and correction controls remain
+ * independently operable without inserting extra paragraphs/articles. */
+.lumen-transcript-semantic-paragraph {
+  margin: 0.2rem 0 0;
+  color: var(--lumen-text-primary);
+}
+
+.lumen-transcript-paragraph-line {
+  display: grid;
+  grid-template-columns: minmax(6.75rem, auto) minmax(0, 1fr);
+  align-items: start;
+  column-gap: 0.5rem;
+  min-width: 0;
+}
+
+/*
+ * LUM-0207 shipped one header per same-speaker stretch but left the lines
+ * inside it touching (0.08rem — visually no gap). The owner's complaint
+ * ("same speaker paragraph lines are not intuitive") is that half-finished
+ * design: a stretch of one person's speech needs *some* rhythm even though the
+ * header must not repeat. A hairline plus real spacing gives each line a breath
+ * without the avatar/name/colon that would make it read as a new speaker turn —
+ * only the header carries that meaning.
+ *
+ * KNOWN COST, measured and left in place deliberately. The paragraph above used
+ * to justify this by saying `LIVE_TURN_MAX_CHARS` "deliberately breaks a long
+ * turn at sentence boundaries", so every boundary was a sentence end. That is no
+ * longer true: `transcriptTurns.ts` now documents that constant as no longer
+ * ending a turn, and the live turn ledger errs toward splitting mid-utterance on
+ * purpose. Measured on the committed vendor captures, 81-92% of
+ * paragraph-internal boundaries fall mid-sentence, so most of the time this rule
+ * draws "a new unit of speech begins here" through the middle of somebody's
+ * sentence — which is one half of the reader's complaint that sentences read as
+ * two separate things.
+ *
+ * Suppressing the treatment on those boundaries was tried and reverted: at 81-92%
+ * it removes nearly all of the rhythm this rule exists to provide, which the
+ * reader asked for separately. The two requests genuinely conflict while the
+ * boundaries themselves are wrong, so the honest fix is upstream — stop splitting
+ * mid-sentence — not a display rule that hides it. Do not re-add a `--continues`
+ * variant without measuring what fraction it would silence.
+ *
+ * General sibling (`~`), not adjacent (`+`): every line but the first is
+ * preceded by an invisible `.sr-only` separator span (LUM-0194, so the
+ * accessible name doesn't run lines together), which sits directly between
+ * two `.lumen-transcript-paragraph-line` elements and breaks `+` entirely —
+ * confirmed live, this made the original 0.08rem rule dead CSS with zero
+ * effect, not just a small gap. `~` matches on any earlier sibling, so it
+ * survives that separator.
+ */
+.lumen-transcript-paragraph-line ~ .lumen-transcript-paragraph-line {
+  margin-top: 0.4rem;
+  padding-top: 0.35rem;
+  border-top: 1px solid var(--lumen-glass-border);
+}
+
+/*
+ * The separators that keep a screen reader from hearing "00:08?Unknown speaker"
+ * as one word (LUM-0194) are `.sr-only`: clipped, but still laid out and still
+ * selectable. So a reader who selects a stretch of transcript and copies it got
+ * a stray "," or ";" between every field and every line. `user-select: none`
+ * takes them out of the selection without taking them out of the accessibility
+ * tree, so they are still announced. Scoped to the separators on purpose —
+ * `.sr-only` live regions and announcers elsewhere are left alone.
+ */
+.lumen-sr-separator {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.lumen-transcript-paragraph-time-span {
+  white-space: nowrap;
+}
+
+.lumen-transcript-paragraph-line-meta {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.2rem;
+  min-height: 1.25rem;
+}
+
+.lumen-transcript-paragraph-line-meta .lumen-transcript-time--clickable,
+.lumen-transcript-paragraph-line-meta .lumen-transcript-paragraph-clip-action,
+.lumen-transcript-paragraph-line-meta .lumen-transcript-continuation-speaker-action {
+  min-width: 1.5rem;
+  min-height: 1.5rem;
+}
+
+.lumen-transcript-paragraph-line-text {
+  min-width: 0;
+  padding-top: 0.05rem;
+}
+
+@media (max-width: 30rem) {
+  .lumen-transcript-paragraph-line {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 0.125rem;
+  }
+}
+
+/* LUM-0224 — "Work out the speakers again" on a saved transcript.
+ * The strip is 11px chrome, so the button's own text does not reach a
+ * comfortable target on its own. WCAG 2.5.8 (Target Size, Minimum) wants 24px
+ * in both directions; 1.5rem is that at the default root size, and it grows
+ * with the reader's own text scaling rather than pinning to device pixels.
+ * The strip itself wraps (see the component), which is the 1.4.10 half. */
+.lumen-rederive-action {
+  min-width: 1.5rem;
+  min-height: 1.5rem;
+}
+
 .lumen-transcript-turn--live .lumen-transcript-turn-text {
   border-radius: 0.5rem;
   padding: 0.15rem 0.35rem;
@@ -788,7 +984,16 @@ textarea:focus-visible,
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 0.625rem;
   font-variant-numeric: tabular-nums;
-  color: var(--lumen-text-muted);
+  /* LUM-0164: was `--lumen-text-muted`, which fails 4.5:1 in ALL four themes on
+     ALL surfaces. This is not decoration: it is the label of the control the
+     user clicks to seek, and at 10 px it is already the smallest text on the row.
+     W42 re-measured with the backdrop named (the old "3.27 / 3.51 / 3.00 / 2.90"
+     was reproducible to ±0.03 but never said what it sat on — it was glass over
+     canvas over all-three-auras at mult=1). Reachable worst per surface,
+     midnight/eclipse/daybreak/aurora — muted: P 3.70 / 3.77 / 2.90 / 3.32,
+     Mg 3.47 / 3.56 / 3.02 / 3.05; secondary: P 6.55 / 9.71 / 4.67 / 5.95,
+     Mg 5.83 / 7.67 / 5.01 / 5.10. Secondary passes everywhere; muted nowhere. */
+  color: var(--lumen-text-secondary);
   background: transparent;
   border: none;
   padding: 0;
@@ -1212,7 +1417,13 @@ button.lumen-transcript-time--clickable:hover {
   }
 }
 
-/* In-flight STT text — muted until the utterance finalises. */
+/* In-flight STT text on a NON-active row — softened until the utterance
+   finalises, but never below AA. `--lumen-transcript-partial-text` now resolves
+   to `--lumen-text-secondary` (themes.css); it used to resolve to tertiary/muted
+   and measured 3.27 / 4.61 / 3.00 / 3.05 on a plain row, failing three of four
+   themes. Secondary measures 5.34 / 7.46 / 4.96 / 4.74 — passes everywhere,
+   though aurora clears by only 0.24, so do not soften this token further
+   (LUM-0164). The active-row case is handled separately below. */
 .transcript-inflight {
   color: var(--lumen-transcript-partial-text);
 }
@@ -1227,9 +1438,28 @@ button.lumen-transcript-time--clickable:hover {
   transition: none;
 }
 
-/* Live tail keeps highlight wash; text stays provisional until complete. */
+/* Live tail keeps the highlight wash, but the text steps UP to full primary
+   contrast — it does not stay de-emphasised here (LUM-0164).
+ *
+ * `transcriptRowUi.ts` puts `transcript-inflight` and `transcript-active` on the
+ * SAME element, so this is the state the in-flight caption is normally in: the
+ * words arriving while the meeting happens, the single most-read string on the
+ * surface. The indigo/cyan `--lumen-transcript-active-bg` wash lifts the local
+ * backdrop, which drags every foreground token down with it. Measured on the
+ * active row (midnight / eclipse / daybreak / aurora):
+ *   partial-text as it was  2.79 / 3.75 / 2.77 / 2.24  — fails all four
+ *   --lumen-text-secondary   4.28 / 5.69 / 4.30 / 3.13  — still fails three
+ *   --lumen-text-primary     7.59 / 8.90 /10.06 / 5.28  — passes all four
+ * So retargeting the token alone (the fix LUM-0164 originally proposed) does NOT
+ * clear AA on the row where this text actually lives. Primary is the only option
+ * that does.
+ *
+ * "Provisional" is carried structurally instead, which is what the ticket's own
+ * Risks section requires: the blinking `.transcript-cursor` caret (:1343) marks
+ * the live tail, and the wash itself marks "speaking now". Neither is colour
+ * contrast on the text, so neither costs legibility. */
 .transcript-active.transcript-inflight {
-  color: var(--lumen-transcript-partial-text);
+  color: var(--lumen-text-primary);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1372,6 +1602,25 @@ button.lumen-transcript-time--clickable:hover {
   align-items: center;
   color: var(--lumen-accent-from, var(--lumen-text-secondary));
   cursor: default;
+}
+
+/* A continuation hides repeated speaker chrome but each immutable line keeps
+ * its own compact correction target. The label stays in the accessibility tree. */
+.lumen-transcript-continuation-speaker-action {
+  display: inline-flex;
+  width: 1.5rem;
+  height: 1.5rem;
+  flex: 0 0 1.5rem;
+  align-items: center;
+  justify-content: center;
+  border-radius: 0.375rem;
+  opacity: 1;
+}
+
+.lumen-transcript-continuation-speaker-action:hover,
+.lumen-transcript-continuation-speaker-action:focus-visible,
+.lumen-transcript-continuation-speaker-action[aria-expanded="true"] {
+  opacity: 1;
 }
 
 /* Session recap: summary / diarization pipeline */
@@ -1683,7 +1932,7 @@ button.lumen-transcript-time--clickable:hover {
   z-index: 1;
 }
 .lumen-chapter-tick:focus-visible {
-  outline: 2px solid var(--lumen-accent-from);
+  outline: 2px solid var(--lumen-focus-ring);
   outline-offset: 2px;
   border-radius: 4px;
 }
@@ -1736,7 +1985,7 @@ button.lumen-transcript-time--clickable:hover {
    keyboard-only, so click-to-edit stays ring-free. Higher specificity than the
    `outline: none` above so it wins. */
 .recap-md-editor .recap-md-editor-inner:focus-visible {
-  outline: 2px solid color-mix(in srgb, var(--lumen-accent-from) 55%, transparent);
+  outline: 2px solid var(--lumen-focus-ring);
   outline-offset: 4px;
 }
 
@@ -1926,13 +2175,29 @@ button.lumen-transcript-time--clickable:hover {
   letter-spacing: 0.01em;
 }
 
+/* 6px, not 1px — see `.recap-citation-icon` below. The two icons are 18px wide,
+   so a 6px gap puts them exactly 24px centre-to-centre, which is what lets their
+   expanded 24x24 hit areas sit flush without overlapping (WCAG 2.5.8). */
 .recap-citation-pill__actions {
   display: inline-flex;
   align-items: center;
-  gap: 1px;
+  gap: 6px;
 }
 
+/* WCAG 2.5.8 Target Size (Minimum), AA — LUM-0164.
+ *
+ * These were 18x18 with a 1px gap, which failed the 24px minimum AND failed the
+ * spacing exception with it (19px centre-to-centre, under the 24px the exception
+ * needs). Two undersized targets 1px apart, inline in prose, is the worst case:
+ * a mis-tap on "copy" instead of "jump" is silent.
+ *
+ * 2.5.8 measures the TARGET — the region that accepts the pointer — not the
+ * visible ink. So the ink stays 18px (the pill is inline in recap markdown and
+ * growing it would disturb line rhythm) and `::after` extends the hit area by
+ * 3px on every side to exactly 24x24. Paired with the 6px gap above, adjacent
+ * hit areas sit flush and never overlap. Do not shrink that gap. */
 .recap-citation-icon {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1948,6 +2213,13 @@ button.lumen-transcript-time--clickable:hover {
   transition: background-color 100ms ease, color 100ms ease, transform 80ms ease;
 }
 
+.recap-citation-icon::after {
+  content: "";
+  position: absolute;
+  inset: -3px; /* 18 + 3 + 3 = 24 */
+  border-radius: 7px;
+}
+
 .recap-citation-icon:hover {
   background: color-mix(in srgb, var(--lumen-accent-from) 18%, transparent);
   color: var(--lumen-text-primary);
@@ -1958,7 +2230,7 @@ button.lumen-transcript-time--clickable:hover {
 }
 
 .recap-citation-icon:focus-visible {
-  outline: 2px solid var(--lumen-accent-from);
+  outline: 2px solid var(--lumen-focus-ring);
   outline-offset: 1px;
 }
 

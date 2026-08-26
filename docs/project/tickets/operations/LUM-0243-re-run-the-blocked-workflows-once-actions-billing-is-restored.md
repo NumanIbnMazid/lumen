@@ -1,0 +1,68 @@
+# LUM-0243 — Re-run the blocked workflows once Actions billing is restored
+
+**Status:** Todo
+**Track:** operations
+**Priority:** P1
+**Type:** chore
+**Owner:** Unassigned
+**Created:** 2026-08-26
+**Updated:** 2026-08-26
+**Issue:** #305
+**Related:** LUM-0182
+
+## Why this exists
+
+`.rules/blocked-verification.mdc` §6 requires a follow-up ticket whenever a merge
+proceeds on recorded local verification instead of hosted CI. This is that ticket.
+
+GitHub Actions on this repository is billing-blocked. Every job on the `PR Checks`
+run for commit `802f2c5c` completed as **failed within 2 to 4 seconds with zero
+steps executed**, annotated:
+
+> The job was not started because recent account payments have failed or your
+> spending limit needs to be increased. Please check the 'Billing & plans'
+> section in your settings
+
+That is an infrastructure block, not a code failure.
+
+## What must happen when billing is restored
+
+1. Re-run **both** blocked workflows on the merge commit, not just one:
+   - `.github/workflows/pr.yml` — the 11 required jobs the parity gate substituted for.
+   - `.github/workflows/speaker-harness.yml` — the `DER regression gate`. **The parity
+     gate does not cover this workflow.** `scripts/ci-parity.mjs` derives its job set
+     from `pr.yml` alone, so the speaker harness was substituted separately by running
+     `bash scripts/speaker-harness.sh` locally, exactly as that workflow's own header
+     instructs.
+2. Compare each result against the recorded evidence on the pull request.
+3. **If the hosted re-run disagrees with the parity report, file a P0 against
+   `scripts/ci-parity.mjs` before trusting it again.** A gate that lies is worse than
+   the outage it covered for. This instruction is `blocked-verification.mdc`'s own, and
+   it is repeated here so it is not lost with the sitting that produced it.
+
+## Recorded evidence being checked against
+
+- Parity report: `reports/ci-parity/802f2c5c82bb60808bcf14ed16af86e8bbf29781.json`,
+  verdict `local-parity-pass`, 11 of 11 required jobs accounted for (9 passed, the 2
+  Python jobs skipped because `apps/sidecar` is not in the repo, which is what the
+  hosted job does too).
+- Speaker harness: run locally at the same commit; results recorded on the pull request.
+
+## Known coverage gaps in the local substitute
+
+These are the four the report states, and they are the reason this re-run matters:
+
+- **host-platform** — ran on darwin/arm64; the required jobs run on `ubuntu-latest`, so
+  a Linux-only failure cannot be observed locally.
+- **actions-mechanics** — matrix legs, service containers, `if:` expressions and
+  secret-dependent steps are not emulated.
+- **tauri-system-libraries** — the Rust jobs' `apt-get` step for
+  webkit2gtk/gtk3/appindicator/rsvg/asound has no local analogue, so a Linux-only build
+  break in those bindings cannot be observed.
+- **node-version** — local Node is 26.5.0; the workflow pins Node 20.
+
+## Acceptance
+
+- Both workflows have a green hosted run on the merge commit.
+- Any disagreement with the local evidence is filed as a P0 against the parity gate.
+- This ticket closes only after the hosted runs exist, not when billing is paid.

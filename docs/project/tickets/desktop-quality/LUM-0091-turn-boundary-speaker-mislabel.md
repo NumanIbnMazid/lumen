@@ -5,6 +5,7 @@
 **Priority:** P1
 **Owner:** Unassigned
 **Created:** 2026-07-12
+**Issue:** #130
 **Related:** LUM-0068 (pyannote segmentation), LUM-0069 (fork over-split hysteresis), LUM-0070
 (consolidation/heal), LUM-0088 (live harness), `speaker_engine/segmentation.rs`,
 `speaker_engine/embedding_worker.rs`, `live_transcript_buffer.rs`
@@ -17,7 +18,7 @@ lag/latency in the turn-boundary detection, and the transcript is briefly wrong 
 
 ## Fresh owner-session reproduction — 2026-07-14
 
-The 11m42s Speechmatics session `cf5d3938-61da-4351-9c04-d47823f1cfed` confirms a second,
+The 11m42s Speechmatics session `<isolated-run-id>` confirms a second,
 independent boundary defect in local-first mode. `attribute_segments_to_local_speakers_in_range`
 accepted the first overlapping acoustic window and then skipped every already-attributed row.
 Consequently, later rolling windows with stronger boundary evidence could not correct the first
@@ -230,3 +231,19 @@ instead of committing them to the prior speaker.
 - [ ] Boundary-detection latency measured on a labelled 2-speaker clip (LUM-0088 / der_eval).
 - [ ] Turn-transition mislabel window materially reduced without increasing over-split (DER-gated).
 - [ ] Owner live verify.
+
+## 2026-08-12 — the owner tested the shipped product, and this is what changed
+
+The owner ran the real desktop app and reported five symptoms. Work landed the same day, verified in
+the native interactive lane and by red-before/green-after tests. Commits on
+`feat/phase1-app-hardening`:
+
+- `65bbcef` a brief speaker gets their own name
+- `02beacc` live captions open themselves while recording
+- `408ca52` a speaker's name is never taken away once shown
+- `b4bc843` a merge keeps the speaker with more evidence, not the earlier one
+- `eb7c128` a long same-speaker paragraph has room to breathe
+- `a8531f5` a name survives the merge that takes its cluster away
+
+Measured in the native lane on the registered AMI clip: **the live-caption lag is the vendor, not
+Lumen** — every final took 4.8–5.6 s at Soniox against a 0.0–0.1 s Lumen uplink, 13 of 13.

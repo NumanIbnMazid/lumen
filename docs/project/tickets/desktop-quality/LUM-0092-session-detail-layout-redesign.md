@@ -5,6 +5,7 @@
 **Priority:** P1
 **Owner:** Unassigned
 **Created:** 2026-07-12
+**Issue:** #131
 **Related:** LUM-0034 (desktop visual refresh), LUM-0019 (UI/UX consistency),
 `apps/desktop/src/pages/SessionDetail.tsx`, `apps/desktop/src/components/ConversationAnalyticsPanel.tsx`,
 `apps/desktop/src/components/SessionRecapTab.tsx`, `apps/desktop/src/components/SessionAssistant.tsx`

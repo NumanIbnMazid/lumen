@@ -36,6 +36,8 @@ pub mod push_tick;
 pub mod supabase_auth;
 pub mod turso;
 pub mod turso_bootstrap;
+pub mod voiceprint_pull;
+pub mod voiceprint_wipe;
 
 use std::sync::{Mutex, OnceLock};
 
@@ -130,6 +132,10 @@ pub enum SyncPushTable {
     SummaryTimestamp,
     SessionChatMessage,
 }
+
+/// LUM-0160: legacy transcript documents contain unsealed gzip bodies. This
+/// stays false until a versioned, end-to-end sealed wire format ships.
+pub const TRANSCRIPT_BODY_SYNC_ENABLED: bool = false;
 
 impl SyncPushTable {
     pub const fn as_str(self) -> &'static str {
@@ -517,6 +523,8 @@ pub struct SummaryCustomTemplatePushRow {
     pub position: i64,
     pub updated_at: i64,
     pub deleted_at: Option<i64>,
+    /// Monotonic version for the LUM-0083 OCC-guarded push (mirrors `transcript_document`).
+    pub row_version: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -529,6 +537,16 @@ pub struct VoiceProfilePushRow {
     pub deleted_at: Option<i64>,
     /// Monotonic version for the LUM-0083 OCC-guarded push (mirrors `transcript_document`).
     pub row_version: i64,
+    /// LUM-0078: ciphertext of the voiceprint (device-DEK-sealed **envelope**:
+    /// the observation count is INSIDE the sealed payload — see
+    /// `crypto::voiceprint::seal_voiceprint_envelope` — so the merge weight is
+    /// authenticated and no plaintext biometric metadata column exists
+    /// remotely). Populated ONLY when this row is the consented self profile —
+    /// the row reader attaches it strictly via the `voiceprint_egress_scope`
+    /// choke point.
+    pub encrypted_acoustic_embedding: Option<Vec<u8>>,
+    pub dek_key_id: Option<String>,
+    pub acoustic_embedding_model: Option<String>,
 }
 
 #[derive(Debug, Clone)]

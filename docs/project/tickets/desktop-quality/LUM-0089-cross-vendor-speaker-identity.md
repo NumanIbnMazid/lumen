@@ -5,6 +5,8 @@
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-12
+**Issue:** #128
+**Landed:** commits 5353d6d, 041bde1, 17c8f1d (merged to `main`)
 **Related:** LUM-0055 (acoustic engine), LUM-0064 (vendor-agnostic acoustic recognition),
 LUM-0071 (threshold recalibration), LUM-0088 (live-session test harness — REQUIRED to verify),
 `live_transcript_buffer.rs`, `speaker_engine/embedding_worker.rs`, `ipc/pipeline.rs`
@@ -201,19 +203,16 @@ also stamps `acoustic_embedding` (not just `voice_profile_identifier`), and that
       — an OFFLINE-rebuilt voiceprint is recognised by the real engine, cos 0.694.)*
 - [ ] Live two-vendor owner verify.
 
-## Native dashboard-routed verification (2026-07-14)
+## Native dashboard-routed verification
 
-The exact debug desktop replayed labelled VoxConverse through Speechmatics, then the first local
-speaker was renamed `QA Speaker X` after stop. SQLite confirmed one vendor-neutral 1024-byte
-`acoustic_embedding` on the resulting profile. Dashboard routing was changed from Speechmatics
-(policy v19) to Soniox (v20), and the identical file was replayed in a new session. The first local
-cluster automatically resolved to `QA Speaker X` at cosine **0.619** (and **0.686** on the post-pump
-rerun), with `match_source=voice_library`; no Soniox-specific identifier was involved. This closes
-the automated vendor-A→vendor-B acceptance gate. Owner microphone verification remains open.
+The earlier replay evidence is withdrawn because its audio provenance was not
+authoritative and reproducible. The automated cross-vendor acceptance gate must
+be rerun with the registered AMI fixture and synthetic named-speaker profiles.
+Owner microphone verification remains open.
 
-The reverse direction also passed: a second voice was named `QA Speaker Y` in the completed Soniox
-session (1024-byte local embedding, 28 observations), routing was changed back to Speechmatics policy
-v21, and a new replay automatically resolved `QA Speaker X` at cosine **0.659** and `QA Speaker Y` at
-**0.758**. The stored session contains only `A1/A2`, both `match_source=voice_library`, with no
-Speechmatics `S*` ghosts or vendor identifiers. Cross-vendor identity is therefore bidirectional in
-the automated native flow.
+## Status audit — 2026-08-19
+
+- `**Landed:**` filled in with the commits that carry this ticket's implementation and are
+  ancestors of `main`, so the `In Review` status is now backed by merged code rather than by
+  assertion. Status left at `In Review` because the ticket still records an outstanding
+  review or owner-verification step.

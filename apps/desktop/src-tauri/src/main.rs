@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod ai_latency;
+mod app_menu;
 mod assemblyai_gateway_recap;
 mod audio;
 mod batch_transcript_persist;
@@ -13,19 +14,26 @@ mod db;
 mod export;
 mod ipc;
 mod live_transcript_buffer;
+#[cfg(test)]
+mod live_transcript_hostile_input;
 mod meeting_abort;
+mod model_transcript;
 mod observability;
 mod pipeline;
 mod playback_http;
 mod post_meeting;
+#[cfg(test)]
+mod recap_outcome_ledger;
 mod recording_cleanup;
 mod runtime_paths;
 mod session_chat_ai;
 mod speaker_engine;
+mod speaker_rederivation;
 mod speechmatics_batch;
 mod sync;
 mod sync_util;
 mod theme_surface;
+mod transcript_reliability;
 mod transcription;
 
 /// App display name — kept as a single constant so it can be referenced from
@@ -58,6 +66,7 @@ use ipc::{
     meetings::{
         delete_meeting, empty_trash, get_meeting, list_meetings, list_trashed_meetings,
         permanently_delete_meeting, rename_meeting, restore_meeting, search_meetings,
+        search_meetings_page,
     },
     pipeline::{
         delete_voice_profile, generate_summary, get_meeting_playback_path, get_speaker_snippet,
@@ -72,19 +81,21 @@ use ipc::{
         check_screen_recording_permission, focus_main_window, get_acoustic_diagnostics,
         get_active_meeting_id, get_audio_level, get_recording_duration_ms, hide_pulse_window,
         is_pulse_window_hidden, is_recording_active, is_recording_muted, list_audio_input_devices,
-        minimize_pulse_window, mute_audio, open_pulse_window, pause_recording,
-        request_screen_recording_permission, resize_pulse_window, resume_recording,
-        set_capture_system_audio_live, start_recording, stop_recording,
+        minimize_pulse_window, mute_audio, open_cloud_sync_settings, open_pulse_window,
+        pause_recording, request_screen_recording_permission, resize_pulse_window,
+        resume_recording, set_capture_system_audio_live, start_recording, stop_recording,
     },
+    recovery::{meeting_recovery_status, retranscribe_meeting},
+    rederive::{rederive_speakers, rederive_speakers_cancel, rederive_speakers_status},
     settings::{get_settings, get_settings_boot, save_settings},
     supabase_auth::{
         get_supabase_auth_status, supabase_delete_my_account, supabase_request_password_reset,
         supabase_sign_in_with_oauth, supabase_sign_in_with_password, supabase_sign_out,
     },
     transcription::{
-        close_overlay_window, get_active_transcription_backend, get_transcript_segments,
-        get_transcript_segments_since, open_overlay_window, show_overlay_window,
-        start_transcription, stop_transcription,
+        close_overlay_window, get_active_transcription_backend, get_live_captions_block,
+        get_transcript_segments, get_transcript_segments_since, open_overlay_window,
+        show_overlay_window, start_transcription, stop_transcription,
     },
 };
 use tauri::{Manager, WindowEvent};
@@ -270,6 +281,42 @@ fn main() {
             // scoring and invalidate labelled-fixture results.
             let isolated_debug_replay =
                 crate::sync::supabase_auth::isolated_debug_replay_active();
+
+            // LUM-0237: a background replay runs while a person may be working
+            // on this machine. Accessory policy removes the Dock icon, and
+            // every later focus/front call is guarded — but tao still
+            // activates the app programmatically ONCE when the event loop
+            // launches (its `applicationDidFinishLaunching` calls
+            // `activateIgnoringOtherApps`, which Accessory policy permits and
+            // Tauri does not expose a switch for). So the honest contract is:
+            // one activation at launch, then never again — the launch recipe's
+            // idle gate covers that single moment. The main window is parked
+            // small in the corner of ITS OWN monitor's work area (multi-display
+            // Macs put the global origin on the primary display, so bare
+            // monitor-size math would park it on whichever display the owner
+            // is using). Debug builds only, and only with the full replay
+            // tuple plus the explicit opt-in — a watched replay keeps today's
+            // behavior.
+            #[cfg(target_os = "macos")]
+            if crate::sync::supabase_auth::background_replay_active() {
+                app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.unmaximize();
+                    let _ = w.set_size(tauri::LogicalSize::new(960.0, 640.0));
+                    if let Ok(Some(monitor)) = w.current_monitor() {
+                        let scale = monitor.scale_factor();
+                        let area = monitor.work_area();
+                        let width_px = (1000.0 * scale) as i32;
+                        let height_px = (700.0 * scale) as i32;
+                        let x = area.position.x + (area.size.width as i32 - width_px).max(0);
+                        let y = area.position.y + (area.size.height as i32 - height_px).max(0);
+                        let _ = w.set_position(tauri::PhysicalPosition::new(x, y));
+                    }
+                }
+                log::info!(
+                    "[lumen] background replay: activation policy Accessory, main window parked without focus"
+                );
+            }
             let db = match DbHandle::open() {
                 Ok(d) => d,
                 Err(e) => {
@@ -286,19 +333,61 @@ fn main() {
                 Err(e) => log::warn!("recover sync queue in_flight: {e}"),
             }
 
-            match db.recover_orphaned_meetings_after_unclean_shutdown() {
-                Ok(0) => {}
-                Ok(n) => log::info!(
-                    "marked {n} session(s) as interrupted after unclean shutdown (were stuck as recording)"
-                ),
-                Err(e) => log::warn!("recover orphaned meetings: {e}"),
-            }
+            // LUM-0144: the sweep below repairs the LOCAL rows, but the
+            // server-side `live_session` those meetings opened is still counted
+            // against the plan's concurrency limit until the 120 s liveness TTL
+            // reaps it. An 8-second-old orphan is not stale under any defensible
+            // TTL, so restarting after a crash and pressing Record is refused
+            // with `concurrency_limit`. Only an explicit release fixes that.
+            //
+            // The sweep stamps `ended_at = now` on exactly the rows it touches,
+            // so bracketing it by wall clock identifies that set without a
+            // second scan on the overwhelmingly common clean-start path.
+            let orphan_sweep_from_ms = crate::db::now_ms();
+            let orphaned_session_count = match db.recover_orphaned_meetings_after_unclean_shutdown()
+            {
+                Ok(0) => 0,
+                Ok(n) => {
+                    log::info!(
+                        "marked {n} session(s) as interrupted after unclean shutdown (were stuck as recording)"
+                    );
+                    n
+                }
+                Err(e) => {
+                    log::warn!("recover orphaned meetings: {e}");
+                    0
+                }
+            };
 
             match recording_cleanup::purge_expired_trash(&db) {
                 Ok(0) => {}
                 Ok(n) => log::info!("permanently removed {n} trashed session(s) past the 30-day retention"),
                 Err(e) => log::warn!("purge expired trash: {e}"),
             }
+
+            // LUM-0148: seal plaintext meeting audio left on disk. Two sources,
+            // both world-readable at the process umask until now:
+            //   - a crash before finalize leaves the session `.wav` unencrypted;
+            //   - every playback and batch-STT run leaves a *fully decrypted*
+            //     copy in `~/.lumen/tmp` that older builds did not remove.
+            //
+            // Deliberately synchronous and deliberately here: `setup` completes
+            // before Tauri dispatches any IPC, so no recording or playback this
+            // process will ever start can be in flight while it runs. That
+            // ordering is what makes it safe to touch files that are otherwise
+            // indistinguishable from a live recording. See
+            // `crypto::sweep_plaintext_at_startup` for what it will and will not
+            // delete — in short, it never removes a copy it cannot prove is
+            // redundant.
+            //
+            // Ordered after `purge_expired_trash` so a meeting the user deleted
+            // has already lost its ciphertext, and its stale decrypted copies
+            // are correctly seen as unprovable and retained rather than silently
+            // reaped as part of someone else's cleanup.
+            crate::crypto::sweep_plaintext_at_startup(
+                &crate::ipc::settings::resolved_recordings_directory(),
+                &crate::runtime_paths::lumen_data_dir().join("tmp"),
+            );
 
             if let Err(e) = playback_http::init() {
                 log::warn!("playback HTTP server failed to start: {e}");
@@ -352,6 +441,50 @@ fn main() {
                 });
             }
 
+            // LUM-0144: release the server-side live-session slot each orphaned
+            // meeting still holds. Deliberately placed AFTER the Supabase session
+            // restore above — `close_session` needs a bearer token, and at the
+            // point of the local sweep there is none yet, so a release there
+            // would silently no-op. Fully detached and best-effort: startup never
+            // waits on it, an offline launch just leaves the 120 s TTL as the
+            // backstop, and only ids the local sweep just marked `interrupted`
+            // are released (never a session that might still be alive elsewhere).
+            if orphaned_session_count > 0 && crate::cloud::api_client::is_managed_mode() {
+                let db_for_release = db.clone();
+                std::thread::Builder::new()
+                    .name("lumen-orphan-session-release".into())
+                    .spawn(move || {
+                        let swept: Vec<String> = match db_for_release.list_meetings() {
+                            Ok(rows) => rows
+                                .into_iter()
+                                .filter(|m| {
+                                    m.status == "interrupted"
+                                        && m.ended_at.is_some_and(|t| t >= orphan_sweep_from_ms)
+                                })
+                                .map(|m| m.id)
+                                .collect(),
+                            Err(e) => {
+                                log::warn!("[cloud] orphan live-session release: {e}");
+                                return;
+                            }
+                        };
+                        if swept.is_empty() {
+                            return;
+                        }
+                        log::info!(
+                            "[cloud] releasing {} orphaned live-session slot(s) after unclean shutdown",
+                            swept.len()
+                        );
+                        for meeting_id in swept {
+                            crate::cloud::api_client::close_session(&meeting_id);
+                        }
+                    })
+                    .map(|_| ())
+                    .unwrap_or_else(|e| {
+                        log::warn!("[cloud] failed to spawn orphan live-session release: {e}");
+                    });
+            }
+
             if cloud_library_sync_enabled(isolated_debug_replay) {
                 crate::sync::push_tick::spawn_background_worker(db.clone());
                 // LUM-0086: best-effort remote tombstone purge. No-op unless
@@ -365,6 +498,26 @@ fn main() {
                 );
             }
             app.manage(db.clone());
+
+            // LUM-0176 — install the real application menu. Until this line the
+            // app shipped Tauri's stock default, which carries no application
+            // command at all: there was no discoverable keyboard route to Stop
+            // Recording, and `useKeyboardShortcuts` is mounted only in the main
+            // webview so it was dead in the Pulse window the user actually looks
+            // at while recording. A menu bar is also a first-class VoiceOver
+            // surface. Failure is logged and non-fatal: an app with no menu is
+            // degraded, but an app that refuses to boot is worse.
+            match crate::app_menu::build(app.handle()) {
+                Ok(menu) => {
+                    if let Err(e) = app.set_menu(menu) {
+                        log::error!("failed to install application menu: {e}");
+                    } else {
+                        app.on_menu_event(crate::app_menu::handle_event);
+                    }
+                }
+                Err(e) => log::error!("failed to build application menu: {e}"),
+            }
+
             crate::ipc::settings::register_settings_sync_emitter(app.handle().clone());
             crate::sync::register_cloud_sync_emitter(app.handle().clone());
             crate::cloud::usage::register_usage_emitter(app.handle().clone());
@@ -527,10 +680,12 @@ fn main() {
             minimize_pulse_window,
             is_pulse_window_hidden,
             focus_main_window,
+            open_cloud_sync_settings,
             // transcription
             start_transcription,
             stop_transcription,
             get_active_transcription_backend,
+            get_live_captions_block,
             get_transcript_segments,
             get_transcript_segments_since,
             open_overlay_window,
@@ -558,6 +713,7 @@ fn main() {
             // meetings (sessions library)
             list_meetings,
             search_meetings,
+            search_meetings_page,
             get_meeting,
             rename_meeting,
             delete_meeting,
@@ -580,6 +736,11 @@ fn main() {
             export_transcript,
             export_clip,
             export_audio,
+            ipc::voiceprint_sync::get_voiceprint_sync_state,
+            ipc::voiceprint_sync::enable_voiceprint_sync,
+            ipc::voiceprint_sync::disable_voiceprint_sync,
+            ipc::voiceprint_sync::set_voiceprint_recovery_passphrase,
+            ipc::voiceprint_sync::restore_voiceprint_dek,
             export_summary,
             // pipeline — speaker IPC v2 (brief 0024)
             speaker_rename,
@@ -589,6 +750,11 @@ fn main() {
             speakers_list,
             generate_summary,
             run_meeting_followup,
+            meeting_recovery_status,
+            retranscribe_meeting,
+            rederive_speakers,
+            rederive_speakers_cancel,
+            rederive_speakers_status,
             update_summary_section,
             sync_summary_document,
             get_summary,

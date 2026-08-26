@@ -5,6 +5,7 @@
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-12
+**Issue:** #133
 **Related:** LUM-0088 (file-as-mic), LUM-0089/0090/0091 (live bugs), `speaker_engine/embedding_worker.rs`,
 `live_transcript_buffer.rs`
 

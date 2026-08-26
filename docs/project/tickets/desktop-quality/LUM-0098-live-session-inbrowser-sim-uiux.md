@@ -5,6 +5,7 @@
 **Priority:** P2
 **Owner:** Unassigned
 **Created:** 2026-07-12
+**Issue:** #215
 **Related:** LUM-0042 (design-QA harness / dev browser mock), LUM-0088 (live vendor harness — owner-blocked
 on auth), LUM-0097 (live-recording bug-hunt), `lib/devBrowserMock.ts`, `pages/SessionDetail.tsx`
 
@@ -85,7 +86,7 @@ copy is absent, eliminating the speaker-rail mount/unmount layout shift.
 
 ## Notes
 - 2026-07-14 — **Owner YouTube replay regression (in progress).** Native
-  Speechmatics session `a7125ad6-8101-461c-9f81-ff8a3760ce31` reproduced three
+  Speechmatics session `<isolated-run-id>` reproduced three
   coupled UI defects on `lBVtvOpU80Q`: merged-away acoustic hypotheses occupied
   sticky numbering slots (the second surviving voice rendered as Speaker 4),
   null-speaker finals became permanent `Identifying…` rows once they were no
@@ -94,14 +95,14 @@ copy is absent, eliminating the speaker-rail mount/unmount layout shift.
   numbering-hole compaction and historical unresolved-turn healing; native
   replay verification remains required before review.
 - 2026-07-14 — **Owner YouTube replay regression verified.** Rebuilt native
-  Speechmatics session `5e7ae813-0417-4e76-96f0-d4e39b7c3726` rendered the
+  Speechmatics session `<isolated-run-id>` rendered the
   second voice at 01:09 as Speaker 2 (not Speaker 4), left no historical
   `Identifying…` rows, and kept existing row identities stable while text grew.
   The saved Transcript projection collapsed 9 raw/null-fragment rows to 6
   readable turns. Identical Soniox transport session
-  `96584ecf-ef38-49b4-bf34-cc243734ebd7` also exercised the stable rendering
+  `<isolated-run-id>` also exercised the stable rendering
   path through 134.7 s. A final rebuilt Soniox smoke
-  `54e9d897-1fa2-4773-a28c-6f7256971489` rendered the opening warm-up split as
+  `<isolated-run-id>` rendered the opening warm-up split as
   one continuous Speaker 1 row and saved one person. Frontend suite: 580/580;
   live-buffer suite: 24/24.
 - 2026-07-14 — Speechmatics word-final UX root cause and fix. A 115.7 s owner
@@ -113,14 +114,10 @@ copy is absent, eliminating the speaker-rail mount/unmount layout shift.
   partials grow, stale untimed speaker echoes are ignored, and a trailing
   `Identifying…` word-final is visually coalesced until attribution is
   confirmed. Focused transcript/tail/scroll coverage is 66/66 green.
-- 2026-07-14 — Rebuilt native Speechmatics replay with the labelled
-  VoxConverse `cqfmj.wav` fixture rendered the opening 49 seconds as two
-  readable QA Speaker X/Y blocks instead of punctuation/word rows. The replay
-  also exposed and drove the provisional-final/stale-echo cases above. Final
-  persisted run `2a384e23-f671-422f-b9db-431c48d18134` contained 226 word
-  finals, 2.42 s mean / 3.56 s max final arrival, and 2/4 confirmed speakers;
-  UI stability improved, while brief/overlapped-speaker recall remains a
-  separate P0 release gap.
+- 2026-07-30 — The earlier native fixture measurements are withdrawn because
+  the audio provenance was not authoritative and reproducible. The UI
+  provisional/final/stale-echo cases remain covered synthetically; natural
+  replay acceptance must use the registered AMI fixture.
 - 2026-07-14 — Final rebuilt acceptance replay covered the exact null-speaker
   final shape that renders as `Identifying…`. At 00:58 the UI held two stable
   QA Speaker X/Y blocks with no temporary third line; at 01:17 it showed a

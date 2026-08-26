@@ -5,6 +5,7 @@
 **Priority:** P0
 **Owner:** Owner (production deploy)
 **Created:** 2026-07-11
+**Issue:** #119
 **Related:** LUM-0071, LUM-0073 (parent), commit 7dd8ea6 (the migration)
 
 ## Summary

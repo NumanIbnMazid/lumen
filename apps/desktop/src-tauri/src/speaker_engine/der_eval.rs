@@ -226,7 +226,7 @@ fn cluster(embeddings: &[Vec<f32>], threshold: f32) -> (Vec<SweepCluster>, Vec<u
 
 /// Resolve a recording path to 16 kHz mono f32 PCM, decrypting `*.wav.enc`
 /// through the production crypto path (machine-bound `~/.lumen/dev.key`).
-fn load_16k(path: &Path) -> Result<Vec<f32>, String> {
+pub(super) fn load_16k(path: &Path) -> Result<Vec<f32>, String> {
     let is_enc = path.extension().is_some_and(|e| e == "enc");
     let mut _tmp_guard: Option<TmpFile> = None;
     let wav_path: PathBuf = if is_enc {
@@ -362,8 +362,8 @@ fn segments_vad(pcm16k: &[f32]) -> Vec<(usize, usize)> {
     let mut in_speech = false;
     let mut seg_start = 0usize;
     let mut sil_run = 0usize;
-    for f in 0..nframes {
-        let voiced = rms[f] >= floor;
+    for (f, &frame_rms) in rms.iter().enumerate().take(nframes) {
+        let voiced = frame_rms >= floor;
         if voiced {
             if !in_speech {
                 in_speech = true;
@@ -574,9 +574,8 @@ fn cluster_assign_then_merge(
 // (μ,σ) are the top-N cohort-cosine mean/std of x and of the centroid c.
 // ---------------------------------------------------------------------------
 
-/// Build an imposter cohort: pooled VAD-turn embeddings sampled across several
-/// recordings (diverse real speakers). Production would bundle a fixed cohort;
-/// here we sample the owner's own corpus.
+/// Build an impostor cohort from registered public-labelled recordings.
+/// Production would bundle a fixed, versioned cohort.
 fn build_cohort(
     embedder: &SpeakerEmbedder,
     dir: &Path,
@@ -751,6 +750,10 @@ fn unsure_band_fraction(pairwise: &[f32]) -> f32 {
 // Per-file evaluation
 // ---------------------------------------------------------------------------
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the offline evaluator keeps its independent model and scoring knobs explicit"
+)]
 fn evaluate_file(
     embedder: &SpeakerEmbedder,
     path: &Path,
@@ -1205,10 +1208,285 @@ struct RefSeg {
     speaker: String,
 }
 
+/// Zero-collar, overlap-aware diarization error components. Durations are
+/// speaker-seconds, so simultaneous reference speakers contribute separately
+/// to the denominator and missed-speech term.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TimeWeightedDer {
+    der: f64,
+    reference_speaker_seconds: f64,
+    missed_speech_seconds: f64,
+    false_alarm_seconds: f64,
+    confusion_seconds: f64,
+}
+
+/// Optimal one-to-one row→column assignment for a non-negative overlap matrix.
+/// This is the square-padded Hungarian algorithm; rows/columns that exist only
+/// for padding are discarded from the returned mapping.
+fn max_weight_assignment(weights: &[Vec<f64>], column_count: usize) -> Vec<Option<usize>> {
+    let row_count = weights.len();
+    let n = row_count.max(column_count);
+    if n == 0 {
+        return Vec::new();
+    }
+    let max_weight = weights
+        .iter()
+        .flat_map(|row| row.iter())
+        .copied()
+        .fold(0.0_f64, f64::max);
+    let cost = |row: usize, col: usize| -> f64 {
+        max_weight
+            - weights
+                .get(row)
+                .and_then(|values| values.get(col))
+                .copied()
+                .unwrap_or(0.0)
+    };
+
+    // 1-indexed implementation of the shortest augmenting-path form.
+    let mut u = vec![0.0_f64; n + 1];
+    let mut v = vec![0.0_f64; n + 1];
+    let mut p = vec![0_usize; n + 1];
+    let mut way = vec![0_usize; n + 1];
+    for row in 1..=n {
+        p[0] = row;
+        let mut column = 0_usize;
+        let mut minv = vec![f64::INFINITY; n + 1];
+        let mut used = vec![false; n + 1];
+        loop {
+            used[column] = true;
+            let current_row = p[column];
+            let mut delta = f64::INFINITY;
+            let mut next_column = 0_usize;
+            for candidate in 1..=n {
+                if used[candidate] {
+                    continue;
+                }
+                let reduced = cost(current_row - 1, candidate - 1) - u[current_row] - v[candidate];
+                if reduced < minv[candidate] {
+                    minv[candidate] = reduced;
+                    way[candidate] = column;
+                }
+                if minv[candidate] < delta {
+                    delta = minv[candidate];
+                    next_column = candidate;
+                }
+            }
+            for candidate in 0..=n {
+                if used[candidate] {
+                    u[p[candidate]] += delta;
+                    v[candidate] -= delta;
+                } else {
+                    minv[candidate] -= delta;
+                }
+            }
+            column = next_column;
+            if p[column] == 0 {
+                break;
+            }
+        }
+        loop {
+            let previous = way[column];
+            p[column] = p[previous];
+            column = previous;
+            if column == 0 {
+                break;
+            }
+        }
+    }
+
+    let mut assignment = vec![None; row_count];
+    for (column, &row) in p.iter().enumerate().take(n + 1).skip(1) {
+        if row > 0 && row <= row_count && column <= column_count {
+            assignment[row - 1] = Some(column - 1);
+        }
+    }
+    assignment
+}
+
+/// Standard time-weighted DER:
+///
+/// `(missed speaker time + false-alarm speaker time + confusion) /
+///  reference speaker time`.
+///
+/// It scores every reference/hypothesis boundary, includes overlap, applies no
+/// collar, and chooses the global one-to-one speaker mapping that maximizes
+/// co-active duration. Unlike the historical B-cubed turn score below, a
+/// reference speaker omitted by segmentation remains in the denominator.
+fn time_weighted_der(reference: &[RefSeg], hypothesis: &[RefSeg]) -> TimeWeightedDer {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let valid = |seg: &&RefSeg| {
+        seg.start.is_finite()
+            && seg.end.is_finite()
+            && seg.end > seg.start
+            && !seg.speaker.is_empty()
+    };
+    let reference: Vec<&RefSeg> = reference.iter().filter(valid).collect();
+    let hypothesis: Vec<&RefSeg> = hypothesis.iter().filter(valid).collect();
+    let reference_speakers: Vec<&str> = reference
+        .iter()
+        .map(|seg| seg.speaker.as_str())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let hypothesis_speakers: Vec<&str> = hypothesis
+        .iter()
+        .map(|seg| seg.speaker.as_str())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let reference_ids: BTreeMap<&str, usize> = reference_speakers
+        .iter()
+        .enumerate()
+        .map(|(index, speaker)| (*speaker, index))
+        .collect();
+    let hypothesis_ids: BTreeMap<&str, usize> = hypothesis_speakers
+        .iter()
+        .enumerate()
+        .map(|(index, speaker)| (*speaker, index))
+        .collect();
+
+    let mut boundaries: Vec<f64> = reference
+        .iter()
+        .chain(hypothesis.iter())
+        .flat_map(|seg| [seg.start, seg.end])
+        .collect();
+    boundaries.sort_by(f64::total_cmp);
+    boundaries.dedup();
+
+    let active_ids = |segments: &[&RefSeg], time: f64, ids: &BTreeMap<&str, usize>| {
+        segments
+            .iter()
+            .filter(|seg| time >= seg.start && time < seg.end)
+            .filter_map(|seg| ids.get(seg.speaker.as_str()).copied())
+            .collect::<BTreeSet<_>>()
+    };
+
+    let mut overlap = vec![vec![0.0_f64; hypothesis_speakers.len()]; reference_speakers.len()];
+    for window in boundaries.windows(2) {
+        let start = window[0];
+        let end = window[1];
+        let duration = end - start;
+        if duration <= 0.0 {
+            continue;
+        }
+        let midpoint = start + duration / 2.0;
+        let active_ref = active_ids(&reference, midpoint, &reference_ids);
+        let active_hyp = active_ids(&hypothesis, midpoint, &hypothesis_ids);
+        for &reference_id in &active_ref {
+            for &hypothesis_id in &active_hyp {
+                overlap[reference_id][hypothesis_id] += duration;
+            }
+        }
+    }
+    let mapping = max_weight_assignment(&overlap, hypothesis_speakers.len());
+
+    let (mut reference_time, mut missed, mut false_alarm, mut confusion) =
+        (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    for window in boundaries.windows(2) {
+        let start = window[0];
+        let end = window[1];
+        let duration = end - start;
+        if duration <= 0.0 {
+            continue;
+        }
+        let midpoint = start + duration / 2.0;
+        let active_ref = active_ids(&reference, midpoint, &reference_ids);
+        let active_hyp = active_ids(&hypothesis, midpoint, &hypothesis_ids);
+        let reference_count = active_ref.len();
+        let hypothesis_count = active_hyp.len();
+        let correct = active_ref
+            .iter()
+            .filter(|&&reference_id| {
+                mapping[reference_id]
+                    .is_some_and(|hypothesis_id| active_hyp.contains(&hypothesis_id))
+            })
+            .count();
+        reference_time += reference_count as f64 * duration;
+        missed += reference_count.saturating_sub(hypothesis_count) as f64 * duration;
+        false_alarm += hypothesis_count.saturating_sub(reference_count) as f64 * duration;
+        confusion += reference_count
+            .min(hypothesis_count)
+            .saturating_sub(correct) as f64
+            * duration;
+    }
+
+    let errors = missed + false_alarm + confusion;
+    let der = if reference_time > 0.0 {
+        errors / reference_time
+    } else if errors == 0.0 {
+        0.0
+    } else {
+        f64::INFINITY
+    };
+    TimeWeightedDer {
+        der,
+        reference_speaker_seconds: reference_time,
+        missed_speech_seconds: missed,
+        false_alarm_seconds: false_alarm,
+        confusion_seconds: confusion,
+    }
+}
+
 /// B-cubed precision/recall/F1 between our cluster ids `ours` and reference
 /// labels `refs` (same length, element-aligned). The standard diarization-
 /// friendly clustering metric: F1 near 1 = same-speaker segments share a
 /// cluster AND clusters don't mix speakers.
+/// Duration-weighted BCubed: identical to [`bcubed`] except each item counts
+/// for how long it lasted rather than counting once.
+///
+/// This makes the score **boundary-invariant**. Splitting one turn into two
+/// halves of the same speaker leaves it unchanged, because the two halves'
+/// weights sum to the original's — whereas plain `bcubed` moves, since it
+/// counts turns. That difference is not cosmetic: unweighted B3 conflates "did
+/// we name the right person" with "how did we cut the turns", so it falls when
+/// a change makes turns longer even if every word stays on the right speaker,
+/// and it rises when a change merely shortens rows without re-attributing
+/// anything (the row-shortening trick that has faked progress on LUM-0223).
+fn bcubed_weighted(ours: &[usize], refs: &[usize], w: &[f64]) -> (f32, f32, f32) {
+    let n = ours.len();
+    if n == 0 || w.len() != n {
+        return (0.0, 0.0, 0.0);
+    }
+    let total: f64 = w.iter().sum();
+    if total <= 0.0 {
+        return (0.0, 0.0, 0.0);
+    }
+    let mut prec = 0.0f64;
+    let mut rec = 0.0f64;
+    for i in 0..n {
+        let (mut same_c, mut same_r, mut both) = (0.0f64, 0.0f64, 0.0f64);
+        for j in 0..n {
+            let c = ours[i] == ours[j];
+            let r = refs[i] == refs[j];
+            if c {
+                same_c += w[j];
+            }
+            if r {
+                same_r += w[j];
+            }
+            if c && r {
+                both += w[j];
+            }
+        }
+        if same_c > 0.0 {
+            prec += w[i] * both / same_c;
+        }
+        if same_r > 0.0 {
+            rec += w[i] * both / same_r;
+        }
+    }
+    prec /= total;
+    rec /= total;
+    let f1 = if prec + rec > 0.0 {
+        2.0 * prec * rec / (prec + rec)
+    } else {
+        0.0
+    };
+    (prec as f32, rec as f32, f1 as f32)
+}
+
 fn bcubed(ours: &[usize], refs: &[usize]) -> (f32, f32, f32) {
     let n = ours.len();
     if n == 0 {
@@ -1378,15 +1656,15 @@ fn evaluate_pipeline_der(
     embed: &dyn Fn(&[f32]) -> Option<Vec<f32>>,
     pcm: &[f32],
     ref_segs: &[RefSeg],
-) {
-    let turns = match segmenter.speaker_turns(pcm) {
+) -> Option<PipelineSweepBest> {
+    let turns = match segmenter.speaker_turn_spans(pcm) {
         Ok(t) => t,
         Err(e) => {
             println!("  [{label}] SKIP — segmentation failed: {e}");
-            return;
+            return None;
         }
     };
-    evaluate_pipeline_der_with_turns(label, turns, embed, pcm, ref_segs);
+    evaluate_pipeline_der_with_spans(label, turns, embed, pcm, ref_segs)
 }
 
 fn evaluate_pipeline_der_with_turns(
@@ -1395,16 +1673,50 @@ fn evaluate_pipeline_der_with_turns(
     embed: &dyn Fn(&[f32]) -> Option<Vec<f32>>,
     pcm: &[f32],
     ref_segs: &[RefSeg],
-) {
-    use std::collections::HashMap;
-    let mut ref_ids: HashMap<String, usize> = HashMap::new();
+) -> Option<PipelineSweepBest> {
+    let spans = turns
+        .into_iter()
+        .map(|(start, end)| segmentation::SpeakerTurn {
+            start,
+            end,
+            embed_start: start,
+            embed_end: end,
+        })
+        .collect();
+    evaluate_pipeline_der_with_spans(label, spans, embed, pcm, ref_segs)
+}
+
+/// Score what the product **attributes**, embed what the product **embeds**.
+///
+/// These are not the same range once a short turn is recovered: the embedder
+/// gets a window padded up to its floor, but only `start..end` is written to the
+/// local speaker timeline. Scoring the padded window would credit this pipeline
+/// for time it never claims, and would label a padded interjection by whichever
+/// neighbour dominates its window — marking as correct exactly the turns that
+/// are wrong on screen.
+fn evaluate_pipeline_der_with_spans(
+    label: &str,
+    turns: Vec<segmentation::SpeakerTurn>,
+    embed: &dyn Fn(&[f32]) -> Option<Vec<f32>>,
+    pcm: &[f32],
+    ref_segs: &[RefSeg],
+) -> Option<PipelineSweepBest> {
+    use std::collections::{BTreeSet, HashMap};
+    let ref_speakers: BTreeSet<&str> = ref_segs.iter().map(|seg| seg.speaker.as_str()).collect();
+    let ref_ids: HashMap<&str, usize> = ref_speakers
+        .iter()
+        .enumerate()
+        .map(|(index, speaker)| (*speaker, index))
+        .collect();
     let mut embeddings: Vec<Vec<f32>> = Vec::new();
-    let mut refs: Vec<usize> = Vec::new();
+    let mut embedded_turns: Vec<(f64, f64)> = Vec::new();
+    let mut embedded_refs: Vec<Option<usize>> = Vec::new();
     let mut unlabelled = 0usize;
     let trace_turns = std::env::var("LUMEN_EVAL_TRACE_TURNS").is_ok();
-    for &(a, b) in &turns {
-        let b = b.min(pcm.len());
-        if b <= a {
+    for turn in &turns {
+        let (a, b) = (turn.start, turn.end.min(pcm.len()));
+        let embed_end = turn.embed_end.min(pcm.len());
+        if b <= a || embed_end <= turn.embed_start {
             continue;
         }
         let start_sec = a as f64 / 16_000.0;
@@ -1428,37 +1740,70 @@ fn evaluate_pipeline_der_with_turns(
                 detail
             );
         }
-        let Some(spk) = ref_label else {
+        if ref_label.is_none() {
             unlabelled += 1;
-            continue;
-        };
-        if let Some(e) = embed(&pcm[a..b]) {
-            let next = ref_ids.len();
-            let id = *ref_ids.entry(spk.to_string()).or_insert(next);
+        }
+        if let Some(e) = embed(&pcm[turn.embed_start..embed_end]) {
             embeddings.push(e);
-            refs.push(id);
+            embedded_turns.push((start_sec, end_sec));
+            embedded_refs.push(ref_label.and_then(|speaker| ref_ids.get(speaker).copied()));
         }
     }
     println!(
         "\n  [{label}] full pipeline: {} turns → {} embedded, {} ref speakers ({} turns in ref gaps)",
         turns.len(),
         embeddings.len(),
-        ref_ids.len(),
+        ref_speakers.len(),
         unlabelled
     );
     if embeddings.len() < 2 {
         println!("  too few — skip");
-        return;
+        return None;
     }
     println!(
-        "  {:>6}  {:>8}  {:>6}  {:>7}",
-        "thresh", "clusters", "B3-F1", "purity"
+        "  {:>6}  {:>8}  {:>6}  {:>7}  {:>7}  {:>7}  {:>7}  {:>7}",
+        "thresh", "clusters", "B3-F1", "purity", "DER%", "miss%", "FA%", "conf%"
     );
+    let mut shipped_wf1: Option<f32> = None;
     let mut best: Option<(f32, f32)> = None;
+    let mut best_wf1: Option<f32> = None;
+    let mut best_der: Option<(f64, f32)> = None;
+    let mut shipped: Option<(f64, f32)> = None;
+    let mut shipped_clusters: Option<usize> = None;
     for &t in SWEEP {
         let (_c, labels) = cluster(&embeddings, t);
-        let (_p, _r, f1) = bcubed(&labels, &refs);
-        let pur = purity(&labels, &refs);
+        let (paired_hyp, paired_ref): (Vec<usize>, Vec<usize>) = labels
+            .iter()
+            .copied()
+            .zip(embedded_refs.iter().copied())
+            .filter_map(|(hypothesis, reference)| {
+                reference.map(|reference| (hypothesis, reference))
+            })
+            .unzip();
+        // Same pairing, plus each turn's duration, for the boundary-invariant
+        // score reported beside the turn-counted one.
+        let paired_w: Vec<f64> = labels
+            .iter()
+            .zip(embedded_refs.iter())
+            .zip(embedded_turns.iter())
+            .filter_map(|((_, reference), &(start, end))| {
+                reference.map(|_| (end - start).max(0.0) as f64)
+            })
+            .collect();
+        let (_p, _r, f1) = bcubed(&paired_hyp, &paired_ref);
+        let (_wp, _wr, wf1) = bcubed_weighted(&paired_hyp, &paired_ref, &paired_w);
+        let pur = purity(&paired_hyp, &paired_ref);
+        let hypothesis: Vec<RefSeg> = embedded_turns
+            .iter()
+            .zip(labels.iter())
+            .map(|(&(start, end), cluster)| RefSeg {
+                start,
+                end,
+                speaker: format!("cluster-{cluster}"),
+            })
+            .collect();
+        let der = time_weighted_der(ref_segs, &hypothesis);
+        let denominator = der.reference_speaker_seconds.max(f64::EPSILON);
         let ncl = labels
             .iter()
             .collect::<std::collections::BTreeSet<_>>()
@@ -1466,11 +1811,268 @@ fn evaluate_pipeline_der_with_turns(
         if best.is_none_or(|(b, _)| f1 > b) {
             best = Some((f1, t));
         }
-        println!("  {:>6.2}  {:>8}  {:>6.3}  {:>7.3}", t, ncl, f1, pur);
+        if best_wf1.is_none_or(|b| wf1 > b) {
+            best_wf1 = Some(wf1);
+        }
+        if best_der.is_none_or(|(value, _)| der.der < value) {
+            best_der = Some((der.der, t));
+        }
+        // The one row in this table that is a claim about the product.
+        if (t - SHIPPED_THRESHOLD).abs() < f32::EPSILON {
+            shipped = Some((der.der, f1));
+            shipped_clusters = Some(ncl);
+            shipped_wf1 = Some(wf1);
+        }
+        println!(
+            "  {:>6.2}  {:>8}  {:>6.3}  {:>7.3}  {:>7.2}  {:>7.2}  {:>7.2}  {:>7.2}",
+            t,
+            ncl,
+            f1,
+            pur,
+            der.der * 100.0,
+            der.missed_speech_seconds / denominator * 100.0,
+            der.false_alarm_seconds / denominator * 100.0,
+            der.confusion_seconds / denominator * 100.0
+        );
     }
+    // Print the winning threshold beside each sweep-best, so a silent move away
+    // from the shipped one is visible in the log rather than inferable from it.
     if let Some((f1, t)) = best {
-        println!("  => best pipeline B3-F1 {:.3} @ thresh {:.2}", f1, t);
+        println!(
+            "  => best pipeline B3-F1 {:.3} @ thresh {:.2}{}",
+            f1,
+            t,
+            threshold_note(t)
+        );
     }
+    if let Some((der, t)) = best_der {
+        println!(
+            "  => best zero-collar overlap-aware DER {:.2}% @ thresh {:.2}{}",
+            der * 100.0,
+            t,
+            threshold_note(t)
+        );
+    }
+    match shipped {
+        Some((der, b3_f1)) => {
+            println!(
+                "  => SHIPPED thresh {:.2}: DER {:.2}% <- gated, B3-F1 count-weighted {:.3} \
+                 (watched only, not gated), time-weighted {:.3} <- gated",
+                SHIPPED_THRESHOLD,
+                der * 100.0,
+                b3_f1,
+                shipped_wf1.unwrap_or(0.0)
+            );
+            let clusters_at_shipped = shipped_clusters.unwrap_or(0);
+            let truth_speakers = ref_speakers.len();
+            // Watched on every run, asserted only where the roster is known to
+            // be complete (see `oversplit_gate_verdict`). A change that starts
+            // reporting a person who is not in the room moves this line, so the
+            // cost shows up in the log instead of in a per-turn trace nobody
+            // reads.
+            println!(
+                "  => OVER-SPLIT WATCH: clusters {} vs truth roster {} => spurious {}{}",
+                clusters_at_shipped,
+                truth_speakers,
+                clusters_at_shipped.saturating_sub(truth_speakers),
+                if clusters_at_shipped > truth_speakers {
+                    "  <- MORE speakers reported than the fixture contains"
+                } else {
+                    ""
+                }
+            );
+            Some(PipelineSweepBest {
+                der,
+                b3_f1,
+                b3_f1_weighted: shipped_wf1.unwrap_or(0.0),
+                best_der: best_der.map(|(value, _)| value),
+                best_b3_f1: best.map(|(value, _)| value),
+                best_b3_f1_weighted: best_wf1,
+                clusters_at_shipped,
+                truth_speakers,
+            })
+        }
+        // SWEEP not containing the shipped threshold is a harness bug, not an
+        // exploratory choice: it would leave the gate with nothing to assert
+        // about the product. Say so instead of quietly falling back to best.
+        None => {
+            println!(
+                "  => SHIPPED thresh {:.2} is not in SWEEP — nothing to assert about the product",
+                SHIPPED_THRESHOLD
+            );
+            None
+        }
+    }
+}
+
+/// The clustering threshold a build actually runs, and the only one a release
+/// gate may assert.
+///
+/// The gate used to assert the sweep-*best* DER and B-cubed F1, which can come
+/// from two different thresholds and neither of them this one. That is a claim
+/// about a configuration nobody ships. Worse, it was already hiding a floor
+/// violation: on the AMI slice the sweep-best came from 0.40 while the product
+/// ran 0.45, and the scores at the two are not close.
+///
+/// Note this is the *compiled* default. A plan can override it at runtime —
+/// `packages/billing-core/src/catalog.ts` ships `acousticMatchThreshold: 0.55`,
+/// which wins via `audio/mod.rs` — so a plan-shaped leg is a third number
+/// again. Recorded in LUM-0209; asserting the compiled default is the floor,
+/// not the whole story.
+const SHIPPED_THRESHOLD: f32 = super::gates::MIN_ACOUSTIC_COSINE_FOR_MATCH;
+
+fn threshold_note(t: f32) -> &'static str {
+    if (t - SHIPPED_THRESHOLD).abs() < f32::EPSILON {
+        " (the shipped threshold)"
+    } else {
+        " (NOT the shipped threshold — diagnostics only)"
+    }
+}
+
+/// Pipeline scores at the shipped threshold, used by the LUM-0119 machine
+/// regression gate, with the sweep-best carried alongside as diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PipelineSweepBest {
+    /// Zero-collar overlap-aware DER at [`SHIPPED_THRESHOLD`].
+    der: f64,
+    /// Count-weighted (per-turn) B-cubed F1 at [`SHIPPED_THRESHOLD`]. Watched
+    /// and printed on every run, but **not gated**: its elements are the
+    /// pipeline's own hypothesis turns, so it is not comparable across
+    /// segmentation changes — merging correct turns lowers it with zero
+    /// attribution change, splitting them raises it (LUM-0192 gate-metric
+    /// audit, `findings/b3-scorer-audit.md`). [`Self::b3_f1_weighted`] is the
+    /// floor [`der_gate_verdict`] asserts.
+    b3_f1: f32,
+    /// Duration-weighted (time-weighted) B-cubed F1 at [`SHIPPED_THRESHOLD`]
+    /// — boundary-invariant under re-splitting or merging same-speaker turns,
+    /// so unlike [`Self::b3_f1`] it is comparable across segmentation
+    /// changes. This is the value [`der_gate_verdict`] asserts.
+    b3_f1_weighted: f32,
+    /// Best DER anywhere in the sweep. Reported, never asserted.
+    best_der: Option<f64>,
+    /// Best count-weighted B-cubed F1 anywhere in the sweep. Reported, never
+    /// asserted.
+    best_b3_f1: Option<f32>,
+    /// Best time-weighted B-cubed F1 anywhere in the sweep. Reported, never
+    /// asserted.
+    best_b3_f1_weighted: Option<f32>,
+    /// Distinct clusters the pipeline reported at [`SHIPPED_THRESHOLD`] — i.e.
+    /// how many people the product would show for this audio.
+    clusters_at_shipped: usize,
+    /// Distinct speakers the reference says are in this audio.
+    truth_speakers: usize,
+}
+
+/// LUM-0192 over-split gate: the pipeline must never report MORE speakers than
+/// the fixture contains, at the shipped clustering threshold.
+///
+/// **Why this exists.** A phantom extra participant is a user-visible defect in
+/// its own right — a fifth name in a four-person call — and until now nothing
+/// in this repository measured it. The change-point splitter rejected on
+/// 2026-08-13 cost exactly that, and the cost had to be found by reading a
+/// per-turn trace by hand; DER moved by two tenths of a point and B-cubed F1 by
+/// 0.022, which no bound was watching. Splitting is cheap to add and its damage
+/// is quiet, so it needs its own assertion rather than a hope that an aggregate
+/// score notices.
+///
+/// **Why it is opt-in.** The assertion is only honest where the reference
+/// roster is the whole roster: the two synthetic benchmark fixtures build every
+/// second of their audio from a known set of readers. A windowed slice of a
+/// natural meeting has no such guarantee — a voice can be present in the audio
+/// and absent from the window's truth — so callers with a partial roster leave
+/// this off and keep the watched number as a report. The count is printed
+/// either way.
+///
+/// Under-merging is deliberately not covered here: fewer clusters than people
+/// is the opposite failure, it is what DER's confusion term already punishes,
+/// and it is what the rest of this ticket is about.
+fn oversplit_gate_verdict(best: Option<PipelineSweepBest>, enabled: bool) -> Result<(), String> {
+    if !enabled {
+        return Ok(());
+    }
+    let Some(best) = best else {
+        return Err(
+            "over-split gate: the pipeline sweep produced no scores (segmentation or embedding \
+             failed) but LUMEN_EVAL_ASSERT_NO_OVERSPLIT was requested"
+                .to_string(),
+        );
+    };
+    if best.clusters_at_shipped > best.truth_speakers {
+        return Err(format!(
+            "OVER-SPLIT GATE FAILED: the pipeline reported {} speakers at the shipped threshold \
+             {:.2} but the fixture contains {} — {} spurious participant(s). One person's speech \
+             was cut into pieces that did not rejoin their own voice.",
+            best.clusters_at_shipped,
+            SHIPPED_THRESHOLD,
+            best.truth_speakers,
+            best.clusters_at_shipped - best.truth_speakers
+        ));
+    }
+    Ok(())
+}
+
+/// LUM-0119: the machine-asserted regression gate. Bounds come from the
+/// harness (recorded baseline + tolerance), not hand-recorded ledger rows.
+/// `None` bounds are not asserted, so exploratory sweeps keep working.
+///
+/// The B3-F1 floor asserts [`PipelineSweepBest::b3_f1_weighted`] (time-
+/// weighted), not [`PipelineSweepBest::b3_f1`] (count-weighted): the LUM-0192
+/// gate-metric audit (`findings/b3-scorer-audit.md`) found the count-weighted
+/// score is computed over the pipeline's own hypothesis turns, so it is not
+/// comparable across segmentation changes — it rewards chopping turns finer
+/// and punishes legitimate merges. The count-weighted value stays on
+/// [`PipelineSweepBest`] and is still printed every run; this gate watches it
+/// without asserting it.
+fn der_gate_verdict(
+    best: Option<PipelineSweepBest>,
+    max_der: Option<f64>,
+    min_b3_f1_tw: Option<f32>,
+) -> Result<(), String> {
+    if max_der.is_none() && min_b3_f1_tw.is_none() {
+        return Ok(());
+    }
+    let Some(best) = best else {
+        return Err(
+            "DER gate: the pipeline sweep produced no scores (segmentation or embedding failed) \
+             but LUMEN_EVAL_ASSERT_* bounds were requested"
+                .to_string(),
+        );
+    };
+    if let Some(max_der) = max_der {
+        if best.der > max_der {
+            return Err(format!(
+                "DER gate REGRESSION: zero-collar DER {:.2}% at the shipped threshold {:.2} \
+                 exceeds the bound {:.2}%{}",
+                best.der * 100.0,
+                SHIPPED_THRESHOLD,
+                max_der * 100.0,
+                best.best_der
+                    .map(|value| format!(
+                        " (the sweep reaches {:.2}% somewhere else, which is not what ships)",
+                        value * 100.0
+                    ))
+                    .unwrap_or_default()
+            ));
+        }
+    }
+    if let Some(min_f1_tw) = min_b3_f1_tw {
+        if best.b3_f1_weighted < min_f1_tw {
+            return Err(format!(
+                "DER gate REGRESSION: time-weighted B3-F1 {:.3} at the shipped threshold {:.2} is \
+                 below the bound {:.3}{} (count-weighted B3-F1 {:.3}, watched only, not gated)",
+                best.b3_f1_weighted,
+                SHIPPED_THRESHOLD,
+                min_f1_tw,
+                best.best_b3_f1_weighted
+                    .map(|value| format!(
+                        " (the sweep reaches {value:.3} somewhere else, which is not what ships)"
+                    ))
+                    .unwrap_or_default(),
+                best.b3_f1,
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// LUM-0074 live-path gate: score the shippable LOCAL pipeline (pyannote-seg →
@@ -1660,7 +2262,7 @@ fn discover_recordings(dir: &Path, max: usize) -> Vec<PathBuf> {
             }
         }
     }
-    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.sort_by_key(|item| std::cmp::Reverse(item.0));
     found.into_iter().take(max).map(|(_, p)| p).collect()
 }
 
@@ -1966,6 +2568,335 @@ fn headless_session_speaker_correctness() {
     println!("PASS: A stays one identity across turns; B is a distinct speaker.\n");
 }
 
+/// Shared audio layout for the LUM-0192-class short-turn scenario below: a
+/// long turn (A), a brief sub-1.2s interjection by a THIRD voice (C — the case
+/// the padded-turn fix targets), then a second long turn (B). Three DIFFERENT
+/// LibriSpeech `test-clean` readers, chosen so distinctness needs no acoustic
+/// assertion of its own (they are independently labelled by the corpus,
+/// unlike jfk.wav vs a `.qa-fixtures` clip). Committed under
+/// `fixtures/audio/librispeech/` — the same 20-reader set
+/// `scripts/speaker-harness.sh nspk` already drives — so this needs no vendor
+/// key, no network, and no `.qa-fixtures` decrypt.
+struct ShortTurnScenario {
+    pcm16: Vec<i16>,
+    a_end_ms: i64,
+    c_end_ms: i64,
+    b_end_ms: i64,
+}
+
+fn build_short_turn_scenario() -> ShortTurnScenario {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let a = load_16k(&root.join("fixtures/audio/librispeech/121.wav")).expect("reader 121 = A");
+    let c = load_16k(&root.join("fixtures/audio/librispeech/237.wav"))
+        .expect("reader 237 = C (the brief interjection)");
+    let b = load_16k(&root.join("fixtures/audio/librispeech/260.wav")).expect("reader 260 = B");
+    let to_i16 = |s: f32| (s.clamp(-1.0, 1.0) * 32_767.0) as i16;
+
+    const A_SECS: f32 = 4.0;
+    // Below segmentation.rs's private MIN_TURN_SAMPLES (1.2 s @ 16 kHz) — the
+    // segmenter must pad this run to embed it at all, which is the exact arm
+    // the free DER benchmarks never reach (checkpoint 2026-08-12 06:00 "THE
+    // FINDING THAT MATTERS MORE THAN THE UNIT"). Also above MIN_TURN_SAMPLES/3
+    // (0.4 s), below which `push_turn` drops a run outright instead of padding
+    // it.
+    const C_SECS: f32 = 0.8;
+    const B_SECS: f32 = 4.0;
+
+    let a_len = ((A_SECS * 16_000.0) as usize).min(a.len());
+    let c_len = ((C_SECS * 16_000.0) as usize).min(c.len());
+    let b_len = ((B_SECS * 16_000.0) as usize).min(b.len());
+
+    let mut pcm16: Vec<i16> = a[..a_len].iter().copied().map(to_i16).collect();
+    pcm16.extend(c[..c_len].iter().copied().map(to_i16));
+    pcm16.extend(b[..b_len].iter().copied().map(to_i16));
+
+    let ms = |samples: usize| (samples as i64) * 1000 / 16_000;
+    let a_end_ms = ms(a_len);
+    let c_end_ms = a_end_ms + ms(c_len);
+    let b_end_ms = c_end_ms + ms(b_len);
+    ShortTurnScenario {
+        pcm16,
+        a_end_ms,
+        c_end_ms,
+        b_end_ms,
+    }
+}
+
+/// Capability guard for `headless_short_turn_speaker_gets_own_identity` below.
+/// It has to be its own test, not a check embedded in that one: a scenario
+/// whose audio never reaches the padded arm and a scenario where the defect is
+/// actually fixed both make the assertion below read the same from outside —
+/// green either way, for opposite reasons. This repository has already
+/// reasoned about exactly that distinction and gotten it wrong once — see
+/// `apps/desktop/src/lib/meetingCaptionQuality.test.ts`'s history with
+/// `it.fails` and its own "has a capture that can express an unpromoted
+/// speaker" guard — before landing on: a plain assertion for the behaviour,
+/// plus an independent, separately-failing proof that the scenario can even
+/// show it.
+///
+/// Proves reach directly at the segmentation layer: builds the EXACT acoustic
+/// window the local-first worker would carve out for the context ending at
+/// C's final (mirrors `embedding_worker::local_context_start_ms`), runs the
+/// real production segmenter over it, and asserts it actually finds a padded
+/// sub-turn. `turn.is_padded() == true` is precisely the condition the worker
+/// branches on to call `attribute_turn_to_known_voice` instead of
+/// `assign_turn_acoustically` (`embedding_worker.rs`, the `if
+/// turn.is_padded()` arm) — so this is proof the scenario reaches that arm,
+/// not an inference about it.
+///   cargo test -p lumen --bin lumen speaker_engine::der_eval::headless_short_turn_scenario_reaches_the_padded_arm -- --ignored --nocapture
+#[test]
+#[ignore = "headless short-turn scenario — needs the on-disk ONNX segmentation model; run with --ignored"]
+fn headless_short_turn_scenario_reaches_the_padded_arm() {
+    use crate::speaker_engine::turn_audio::TurnAudioTap;
+    use std::collections::HashSet;
+
+    let seg_model = segmentation::segmentation_model_path().expect("no home dir for model path");
+    assert!(
+        seg_model.is_file(),
+        "segmentation model missing at {} — run the desktop app once so it downloads, then retry",
+        seg_model.display()
+    );
+    let segmenter = PyannoteSegmenter::load(&seg_model).expect("load segmentation model");
+
+    let scenario = build_short_turn_scenario();
+    let tap = TurnAudioTap::new(16_000, 120);
+    tap.push(&scenario.pcm16);
+
+    // Mirror `embedding_worker::local_context_start_ms`: the local-first
+    // worker's context for a final ending at `end_ms` spans back
+    // `DEFAULT_LOCAL_CONTEXT_ADVANCE_MS` from it.
+    let cadence_ms = crate::live_transcript_buffer::DEFAULT_LOCAL_CONTEXT_ADVANCE_MS;
+    let ctx_end_ms = scenario.c_end_ms;
+    let ctx_start_ms = (ctx_end_ms - cadence_ms).max(0);
+    let window_pcm = tap
+        .extract_range_ms(ctx_start_ms, ctx_end_ms)
+        .expect("tap holds the local-context window");
+    let window_16k = resample_to_16k(&window_pcm, tap.sample_rate());
+
+    let turns = segmenter
+        .speaker_turn_spans_with_origin(&window_16k)
+        .expect("segmentation inference");
+    println!("\n### does the short-turn scenario reach the padded arm? ###");
+    println!(
+        "worker context window {ctx_start_ms}..{ctx_end_ms}ms ({} samples) → {} sub-turn(s)",
+        window_16k.len(),
+        turns.len()
+    );
+    for segmented in &turns {
+        println!(
+            "  local_speaker={:03b} start={}ms end={}ms padded={} (embed {}ms..{}ms)",
+            segmented.origin.local_speaker,
+            (segmented.turn.start as i64) * 1000 / 16_000,
+            (segmented.turn.end as i64) * 1000 / 16_000,
+            segmented.turn.is_padded(),
+            (segmented.turn.embed_start as i64) * 1000 / 16_000,
+            (segmented.turn.embed_end as i64) * 1000 / 16_000,
+        );
+    }
+
+    let distinct_local_speakers: HashSet<u8> = turns
+        .iter()
+        .map(|segmented| segmented.origin.local_speaker)
+        .collect();
+    assert!(
+        distinct_local_speakers.len() >= 2,
+        "capability guard FAILED: the segmenter found only {} local speaker(s) in this window — \
+         it never separated the brief interjection from its neighbour, so this scenario cannot \
+         express the defect and `headless_short_turn_speaker_gets_own_identity` would be \
+         measuring nothing",
+        distinct_local_speakers.len()
+    );
+    let padded_count = turns
+        .iter()
+        .filter(|segmented| segmented.turn.is_padded())
+        .count();
+    assert!(
+        padded_count >= 1,
+        "capability guard FAILED: no sub-turn in this window needed padding — the interjection \
+         was either dropped outright or long enough to embed unpadded, so this scenario never \
+         reaches `attribute_turn_to_known_voice` and cannot express the defect"
+    );
+    println!(
+        "PASS (capability guard): {} local speaker(s), {} padded sub-turn(s) — this scenario \
+         reaches the worker's padded arm, which none of the four free DER benchmarks do.\n",
+        distinct_local_speakers.len(),
+        padded_count
+    );
+}
+
+/// LUM-0192-class short-turn scenario, sibling to `headless_session_speaker_
+/// correctness` above: a brief (sub-1.2 s) interjection by a THIRD voice
+/// between two longer turns by other speakers, driven through the REAL
+/// local-first buffer + embedding worker — not `threshold_eval`'s direct
+/// `assign_turn_acoustically` sweep, which is the non-padded arm every free
+/// DER benchmark (`der-shortturn-benchmark.sh`, `der-real-benchmark.sh`,
+/// `der-meeting-turn-benchmark.sh`, `speaker-harness.sh`) actually runs and so
+/// cannot see this defect (2026-08-12 06:00 checkpoint finding "THE FINDING
+/// THAT MATTERS MORE THAN THE UNIT").
+///
+/// `headless_short_turn_scenario_reaches_the_padded_arm` (above) proves this
+/// scenario's audio genuinely produces a padded sub-floor turn in the exact
+/// window the worker processes; this test reports what production THEN does
+/// with it.
+///
+/// THIS IS THE BEFORE-NUMBER FOR THE U1 → U2 → U3 FIX CHAIN, NOT A PASSING
+/// CHECK: a padded turn may recognise an EXISTING voice
+/// (`attribute_turn_to_known_voice`) but can never originate a new one
+/// (`assign_turn_acoustically` only runs for an UNPADDED turn) — so under
+/// today's code a speaker whose only turn is brief can never be named. The
+/// closing assertion states the REQUIRED end state and is expected to fail red
+/// until U2 half 2 / U3 land. That is deliberate: do not edit the assertion,
+/// the fixture, or this scenario to make it pass — fix the pipeline instead.
+///   cargo test -p lumen --bin lumen speaker_engine::der_eval::headless_short_turn_speaker_gets_own_identity -- --ignored --nocapture
+#[test]
+#[ignore = "headless short-turn scenario — needs the on-disk ONNX models; run with --ignored"]
+fn headless_short_turn_speaker_gets_own_identity() {
+    use crate::live_transcript_buffer::LiveTranscriptBuffer;
+    use crate::speaker_engine::embedding_worker::spawn_embedding_worker;
+    use crate::speaker_engine::turn_audio::TurnAudioTap;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let seg_model = segmentation::segmentation_model_path().expect("no home dir for model path");
+    assert!(
+        seg_model.is_file(),
+        "segmentation model missing at {} — run the desktop app once so it downloads, then retry",
+        seg_model.display()
+    );
+    let emb_model = embedder::embedding_model_path().expect("no home dir for model path");
+    assert!(
+        emb_model.is_file(),
+        "embedding model missing at {} — run the desktop app once so it downloads, then retry",
+        emb_model.display()
+    );
+
+    let scenario = build_short_turn_scenario();
+
+    let buffer = Arc::new(LiveTranscriptBuffer::with_settings(
+        "harness".into(),
+        gates::MIN_ACOUSTIC_COSINE_FOR_MATCH,
+        crate::live_transcript_buffer::DEFAULT_LOCAL_CONTEXT_ADVANCE_MS,
+    ));
+    // Local-first (LUM-0073a2) is what reaches the padded arm at all: in
+    // vendor-authority mode a sub-1.2s final never even gets a job
+    // (`final_acoustic_wakeup` gates on `MIN_EMBED_TURN_MS`), and every job
+    // that DOES run there carries the vendor's own label, which skips the
+    // padding branch entirely (`if job.label.is_empty()`). This is production
+    // local speaker id's own mode, not a mode picked to make the test reach
+    // further than the app does.
+    buffer.set_local_first(true);
+    let tap = Arc::new(TurnAudioTap::new(16_000, 120));
+    let sender = spawn_embedding_worker(Arc::downgrade(&buffer), Arc::clone(&tap));
+    buffer.attach_embedding_pipeline(sender);
+    tap.push(&scenario.pcm16);
+
+    // Finals are PACED (each drained before the next), matching `headless_
+    // session_speaker_correctness`: a real session's finals arrive seconds
+    // apart, and the embedding skip-to-live (LUM-0090) drops stale turns when
+    // several are queued at once.
+    let feed = |s: i64, e: i64, txt: &str, lbl: &str| {
+        buffer.push_final_segment(s, e, txt.into(), Some("en".into()), None, Some(lbl));
+        let n = buffer.acoustic_diagnostics().turns_embedded;
+        let start = Instant::now();
+        while buffer.acoustic_diagnostics().turns_embedded <= n
+            && start.elapsed() < Duration::from_secs(10)
+        {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+    // ONE final for A-then-C, not two. `LiveTranscriptBuffer::claim_local_
+    // context_end` throttles local-first contexts to at least
+    // `local_context_advance_ms` apart (measured live), so a SEPARATE final
+    // ending at `c_end_ms` only ~0.8s after `a_end_ms` would never be admitted
+    // at all — its context would silently never run, which is a different,
+    // uninteresting failure (no context ever inspects C's audio) rather than
+    // the one this scenario exists to show (a context inspects it, pads it,
+    // and still cannot name it). A vendor final legitimately CAN span several
+    // seconds including a brief interjection before it commits — that is
+    // exactly this final. Its own end (`c_end_ms`) is the FIRST context claim
+    // this session makes, so it always succeeds, with a window reaching back
+    // `DEFAULT_LOCAL_CONTEXT_ADVANCE_MS` — precisely the window
+    // `headless_short_turn_scenario_reaches_the_padded_arm` already proved
+    // contains A's tail (unpadded) and C (padded).
+    feed(
+        0,
+        scenario.c_end_ms,
+        "a speaks then c interjects briefly",
+        "S1",
+    );
+    // `segmenter_loaded` is set on the worker thread during its one-time model
+    // load, before it processes any job — checked here (after the first job
+    // has already landed, not right after spawning) so this cannot race the
+    // worker's startup. A segmenter that failed to load falls back to
+    // whole-turn embedding, which would still increment `turns_embedded`
+    // while silently skipping the split/pad logic this scenario exercises.
+    assert!(
+        buffer.acoustic_diagnostics().segmenter_loaded,
+        "pyannote segmentation model failed to load — production falls back to whole-turn \
+         embedding, so this scenario cannot separate the interjection from its neighbour and \
+         would silently measure nothing"
+    );
+    // B's final ends exactly `DEFAULT_LOCAL_CONTEXT_ADVANCE_MS` after the
+    // first claim, so its own context (a clean, single-speaker window) is
+    // admitted too.
+    feed(
+        scenario.c_end_ms,
+        scenario.b_end_ms,
+        "b speaks at length",
+        "S2",
+    );
+    std::thread::sleep(Duration::from_millis(300));
+
+    let diag = buffer.acoustic_diagnostics();
+    let segs = buffer.snapshot_segments();
+    let speakers = buffer.snapshot_speakers();
+    println!("\n### short-turn session (LUM-0192-class) ###");
+    println!(
+        "turns embedded: {} · extract misses: {}",
+        diag.turns_embedded, diag.extract_misses
+    );
+    for s in &segs {
+        println!("  seg '{}' → speaker {:?}", s.text, s.speaker_id);
+    }
+    println!("distinct speakers (engine-wide): {}", speakers.len());
+
+    // The two pushed rows each straddle a speaker change, so their OWN
+    // `speaker_id` (majority/newest-overlap owner of the whole row) cannot
+    // answer "what happened to C specifically". `local_speaker_at` is the
+    // lower-level query `push_final_segment` itself uses for row attribution
+    // — the local speaker timeline's own answer for an exact span — so it can
+    // be asked about C's narrow slice on its own. Recorded spans carry only a
+    // turn's OWNED interval (never the padded embedding window, LUM-0192), so
+    // a hit here means a real decision was recorded for that speaker, not an
+    // artifact of A's or B's neighbouring span reaching in.
+    let a_id = buffer.local_speaker_at(0, scenario.a_end_ms);
+    let c_id = buffer.local_speaker_at(scenario.a_end_ms, scenario.c_end_ms);
+    let b_id = buffer.local_speaker_at(scenario.c_end_ms, scenario.b_end_ms);
+    println!(
+        "BEFORE-FIX number for the U1→U2→U3 chain: A={a_id:?}  C(brief)={c_id:?}  B={b_id:?} \
+         (C=None means never named; C==A or C==B means misattributed to a neighbour)"
+    );
+
+    assert!(a_id.is_some(), "the long-turn speaker A must be attributed");
+    assert!(b_id.is_some(), "the long-turn speaker B must be attributed");
+    assert_ne!(
+        a_id, b_id,
+        "A and B are different voices and must not collapse into one"
+    );
+
+    assert!(
+        c_id.is_some() && c_id != a_id && c_id != b_id,
+        "a speaker whose only turn is a brief (sub-1.2s) interjection must still receive their \
+         OWN identity, distinct from both neighbours — got {c_id:?} (A={a_id:?}, B={b_id:?}). \
+         This is the RED-BEFORE for the U1 (segmenter cannot-link) → U2 (worker wiring) → U3 \
+         (buffer forwarding + unresolved span) fix chain; it is expected to fail until that \
+         chain lands. Do not edit this assertion or the fixture to make it pass."
+    );
+    println!(
+        "PASS: the brief interjection received its own identity, distinct from both neighbours.\n"
+    );
+}
+
 /// Drive the real live pipeline headlessly: push `pcm16` into a `TurnAudioTap`,
 /// spawn the real embedding worker, and feed `finals` (start_ms, end_ms, text,
 /// vendor_label) PACED (each turn drained before the next, so the skip-to-live
@@ -2012,10 +2943,237 @@ struct LiveReplayFinal {
     text: String,
     #[serde(default = "default_replay_language")]
     language: String,
+    #[serde(default)]
+    speaker_label: Option<String>,
+    /// The capture's own immutable turn membership, when the source is a
+    /// persisted database rather than a captured finals file. See
+    /// [`ReplayTurnTokens`] for why it is read and what it is not.
+    #[serde(default)]
+    turn_key: Option<String>,
 }
 
 fn default_replay_language() -> String {
     "en".to_string()
+}
+
+/// Where a replay's per-final turn token came from, in the order the harness
+/// prefers them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplayTurnSource {
+    /// The capture carried the provider's own diarization label per final.
+    /// Only a captured finals file can supply this.
+    ProviderLabel,
+    /// No provider label survives on disk, so the capture's own immutable turn
+    /// membership stands in for it.
+    CaptureTurnKey,
+    /// Neither exists. Every final gets one constant label.
+    None,
+}
+
+impl ReplayTurnSource {
+    fn describe(self) -> &'static str {
+        match self {
+            Self::ProviderLabel => "provider diarization label from the capture",
+            Self::CaptureTurnKey => "capture turn membership (no provider label on disk)",
+            Self::None => "none — one constant label for the whole session",
+        }
+    }
+}
+
+/// Turns each captured final into the provider label the live buffer would
+/// have seen, and into the label-free change positions a vendor socket would
+/// have reported.
+///
+/// **Why this exists.** The replay used to mint a unique synthetic label per
+/// final (`provider-0`, `provider-1`, …). That is not a cheap approximation of
+/// a vendor's behaviour, it is the opposite of one: the turn ledger never sees
+/// the same token twice, so every final opens its own turn and the merge arms
+/// that production actually takes are never entered. A vendor repeats its
+/// label for as long as one person holds the floor; that repetition is the
+/// signal, and inventing a fresh token destroys it.
+///
+/// **What is on disk, honestly.** Nothing in the persisted schema stores the
+/// vendor's raw diarization label — not `transcript_segment`, not the
+/// transcript document blob. A capture replayed from the database therefore
+/// genuinely has no provider label to reuse. What it does have is `turn_key`:
+/// the immutable turn membership the *capturing* run's own ledger allocated,
+/// which by construction is constant across consecutive finals of one turn and
+/// changes when that run saw the turn change. Substituting it keeps the one
+/// property the ledger reads — repetition within a turn — instead of
+/// destroying it.
+///
+/// Two limits are worth stating plainly rather than burying. First, `turn_key`
+/// is the capturing run's output, so a turn *it* got wrong is replayed as
+/// though the vendor had said so; this reproduces turn shape, not ground
+/// truth. Second, attribution is never fed back: `speaker_id` and every other
+/// decided-owner field on the capture is deliberately not read here, so the
+/// engine under replay still re-decides who spoke from audio alone.
+///
+/// **Label form.** Tokens are mapped to their first-appearance index rendered
+/// as a decimal string, because a Soniox-scoped epoch accepts numeric labels of
+/// at most three digits and nothing else. This also means no captured
+/// identifier is carried into the buffer or into any printed line.
+struct ReplayTurnTokens {
+    /// Per-final label, positionally aligned with the finals list.
+    labels: Vec<String>,
+    /// `(final index, cut_ms)` for every final that opens a different turn
+    /// from its predecessor — the change positions a vendor socket reports.
+    changes: Vec<(usize, i64)>,
+    source: ReplayTurnSource,
+    distinct: usize,
+}
+
+impl ReplayTurnTokens {
+    /// Soniox-style labels are numeric and at most three digits, so a capture
+    /// with more than a thousand turns wraps. Wrapping repeats a label that a
+    /// far earlier turn used, which is exactly what a vendor recycling its
+    /// small label space does, and the ledger is epoch-scoped against it.
+    const LABEL_SPACE: usize = 1_000;
+
+    fn resolve(finals: &[LiveReplayFinal]) -> Self {
+        use std::collections::HashMap;
+
+        let source = if finals.iter().any(|f| f.speaker_label.is_some()) {
+            ReplayTurnSource::ProviderLabel
+        } else if finals.iter().any(|f| f.turn_key.is_some()) {
+            ReplayTurnSource::CaptureTurnKey
+        } else {
+            ReplayTurnSource::None
+        };
+        let mut assigned: HashMap<String, usize> = HashMap::new();
+        let mut labels = Vec::with_capacity(finals.len());
+        let mut changes = Vec::new();
+        let mut previous: Option<String> = None;
+        for (index, final_row) in finals.iter().enumerate() {
+            let token = match source {
+                ReplayTurnSource::ProviderLabel => final_row.speaker_label.clone(),
+                ReplayTurnSource::CaptureTurnKey => final_row.turn_key.clone(),
+                ReplayTurnSource::None => None,
+            };
+            // A final with no token of its own continues whatever turn is open,
+            // which is the stable reading: an absent label is not evidence that
+            // the floor changed hands.
+            let token = token.or_else(|| previous.clone()).unwrap_or_default();
+            let next_index = assigned.len();
+            let slot = *assigned
+                .entry(token.clone())
+                .or_insert(next_index % Self::LABEL_SPACE);
+            labels.push(slot.to_string());
+            if previous.as_deref().is_some_and(|last| last != token) {
+                changes.push((index, final_row.start_ms));
+            }
+            previous = Some(token);
+        }
+        let distinct = assigned.len();
+        Self {
+            labels,
+            changes,
+            source,
+            distinct,
+        }
+    }
+
+    fn is_change_at(&self, index: usize) -> bool {
+        self.changes
+            .binary_search_by_key(&index, |(at, _)| *at)
+            .is_ok()
+    }
+}
+
+/// Running state of the replay's stand-in vendor socket: the monotonic
+/// observation sequence a real adapter carries, and what the admission gate
+/// did with each offered change position.
+#[derive(Default)]
+struct ReplayVendorLane {
+    observation_sequence: u64,
+    offered: u64,
+    admitted: u64,
+}
+
+/// Push one captured final the way the live path does.
+///
+/// With the vendor lane on, the final is pushed under the same epoch that owns
+/// the boundary lane and carries a `TurnEvidence` — the shape
+/// `transcription/soniox.rs` uses — so the turn ledger scopes the provider
+/// token to that epoch instead of falling back to the legacy one-session
+/// scope. With the lane off, nothing about the old path changes, including its
+/// unique-per-final synthetic label.
+fn push_replay_final(
+    buffer: &crate::live_transcript_buffer::LiveTranscriptBuffer,
+    final_row: &LiveReplayFinal,
+    index: usize,
+    tokens: Option<&ReplayTurnTokens>,
+    epoch: Option<&crate::live_transcript_buffer::VendorEpoch>,
+) {
+    let label = match tokens {
+        Some(tokens) => tokens.labels[index].clone(),
+        None => final_row
+            .speaker_label
+            .clone()
+            .unwrap_or_else(|| format!("provider-{index}")),
+    };
+    let Some(epoch) = epoch else {
+        buffer.push_final_segment(
+            final_row.start_ms,
+            final_row.end_ms,
+            final_row.text.clone(),
+            Some(final_row.language.clone()),
+            None,
+            Some(&label),
+        );
+        return;
+    };
+    let turn_evidence = crate::live_transcript_buffer::TurnEvidence {
+        epoch: epoch.clone(),
+        provider_token: Some(label.clone()),
+        local_evidence: buffer.local_range_evidence(final_row.start_ms, final_row.end_ms),
+        continues_previous_word: false,
+    };
+    buffer.push_final_segment_with_turn_evidence(
+        final_row.start_ms,
+        final_row.end_ms,
+        final_row.text.clone(),
+        Some(final_row.language.clone()),
+        None,
+        Some(&label),
+        Vec::new(),
+        Some(&turn_evidence),
+    );
+}
+
+/// Offer one label-free change position to the boundary admission gate, the
+/// way `soniox.rs::submit_boundary_observations` does: monotonic observation
+/// sequence, provider clock normalised onto the meeting clock, `Final`
+/// stability (the adapter's own direct final-label-change path). The gate's
+/// own rate, monotonicity and time-to-live rules stay in force, so a rejection
+/// here is production behaviour rather than a harness bug.
+fn submit_replay_boundary(
+    buffer: &crate::live_transcript_buffer::LiveTranscriptBuffer,
+    lane: &mut ReplayVendorLane,
+    tokens: Option<&ReplayTurnTokens>,
+    epoch: Option<&crate::live_transcript_buffer::VendorEpoch>,
+    index: usize,
+    cut_ms: i64,
+) {
+    use crate::live_transcript_buffer::BoundaryStability;
+
+    let (Some(tokens), Some(epoch)) = (tokens, epoch) else {
+        return;
+    };
+    if !tokens.is_change_at(index) {
+        return;
+    }
+    lane.observation_sequence = lane.observation_sequence.saturating_add(1);
+    lane.offered = lane.offered.saturating_add(1);
+    let normalized_cut_ms = buffer.normalize_provider_ms(epoch, cut_ms);
+    if buffer.observe_soniox_boundary(
+        epoch,
+        lane.observation_sequence,
+        normalized_cut_ms,
+        BoundaryStability::Final,
+    ) {
+        lane.admitted = lane.admitted.saturating_add(1);
+    }
 }
 
 /// Replays a captured live session through the production local-first worker.
@@ -2037,15 +3195,45 @@ fn default_replay_language() -> String {
 /// `LUMEN_LIVE_REPLAY_MATCH_THRESHOLD` make a single candidate tunable without
 /// changing the shipping defaults. This gives the live speaker fix a bounded,
 /// no-vendor-cost replay loop after one instrumented desktop run.
+///
+/// # Reaching the second relabel writer
+///
+/// By default this replay drives one of the two writers that can replace a
+/// visible speaker name. `LUMEN_LIVE_REPLAY_VENDOR_BOUNDARIES=1` adds the
+/// other: it opens a vendor epoch, activates the boundary lane and submits one
+/// label-free change position per observed turn change, the way
+/// `transcription/soniox.rs` does on a live socket, so the bounded boundary
+/// planner plans and commits during the replay. See [`ReplayTurnTokens`] for
+/// where the change positions come from and what that substitution costs.
+///
+/// **Pair it with `LUMEN_LIVE_REPLAY_REALTIME=1`.** The default fast mode
+/// drains every acoustic context back to back, so the buffer is mutating
+/// continuously and each plan is stale by the time it returns from the planner
+/// thread — measured on a 192 s capture as 17 commit attempts, 15 stale
+/// retries and zero commits. Under real-time pacing the same capture committed
+/// all 24. Fast mode is not wrong, it simply cannot hold a plan's snapshot
+/// still long enough to commit one, which is a property of the harness rather
+/// than of the writer.
+///
+/// `LUMEN_LIVE_REPLAY_ASSERT_SECOND_WRITER=1` turns that coverage into a gate:
+/// the run fails unless at least one boundary plan actually committed.
+///
+/// LUMEN_LIVE_REPLAY_VENDOR_BOUNDARIES=1 LUMEN_LIVE_REPLAY_REALTIME=1 \
+/// LUMEN_LIVE_REPLAY_ASSERT_SECOND_WRITER=1 \
+/// LUMEN_LIVE_REPLAY_WAV=... LUMEN_LIVE_REPLAY_DB=... \
+/// LUMEN_LIVE_REPLAY_MEETING_ID=... LUMEN_LIVE_REPLAY_TRUTH=5 \
+///   cargo test -p lumen --bin lumen \
+///   speaker_engine::der_eval::captured_live_local_first_replay \
+///   -- --ignored --nocapture --exact
 #[test]
 #[ignore = "captured live replay — needs external audio/finals and on-disk ONNX models"]
 fn captured_live_local_first_replay() {
     use crate::live_transcript_buffer::LiveTranscriptBuffer;
-    use crate::speaker_engine::embedding_worker::spawn_embedding_worker;
+    use crate::speaker_engine::embedding_worker::{spawn_embedding_worker, LocalContextClock};
     use crate::speaker_engine::turn_audio::TurnAudioTap;
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     let wav = PathBuf::from(
         std::env::var("LUMEN_LIVE_REPLAY_WAV").expect("LUMEN_LIVE_REPLAY_WAV is required"),
@@ -2079,7 +3267,7 @@ fn captured_live_local_first_replay() {
             );
             let mut statement = db
                 .prepare(
-                    "SELECT start_ms, end_ms, text, COALESCE(language, 'en') \
+                    "SELECT start_ms, end_ms, text, COALESCE(language, 'en'), turn_key \
                      FROM transcript_segment \
                      WHERE deleted_at IS NULL AND (?1 IS NULL OR meeting_id = ?1) \
                      ORDER BY start_ms, end_ms, id",
@@ -2092,6 +3280,11 @@ fn captured_live_local_first_replay() {
                         end_ms: row.get(1)?,
                         text: row.get(2)?,
                         language: row.get(3)?,
+                        // No persisted column anywhere holds the vendor's raw
+                        // diarization label; `turn_key` is the substitute and
+                        // [`ReplayTurnTokens`] documents what that costs.
+                        speaker_label: None,
+                        turn_key: row.get(4)?,
                     })
                 })
                 .expect("iterate captured transcript finals")
@@ -2187,6 +3380,54 @@ fn captured_live_local_first_replay() {
     let sender = spawn_embedding_worker(Arc::downgrade(&buffer), Arc::clone(&tap));
     buffer.attach_embedding_pipeline(sender.clone());
 
+    // ---- vendor-socket lane (opt-in) -------------------------------------
+    //
+    // Without this the replay never opens a vendor epoch, so `boundary_rx`
+    // stays empty for the whole session and the bounded boundary planner —
+    // the second of the two writers that can replace a visible speaker name —
+    // is never entered. Every replay before this flag existed was measuring
+    // one writer twice.
+    //
+    // What follows is the shape `transcription/soniox.rs` uses on a live
+    // socket, with nothing invented: open an epoch on the same drain-fed audio
+    // clock, activate the boundary lane for it, submit one label-free change
+    // position per observed turn change, and let the same worker consume, plan
+    // and commit. Default off, so a run recorded before this flag existed
+    // replays exactly as it did.
+    let vendor_boundaries = matches!(
+        std::env::var("LUMEN_LIVE_REPLAY_VENDOR_BOUNDARIES")
+            .ok()
+            .as_deref(),
+        Some("1" | "true" | "TRUE")
+    );
+    let turn_tokens = vendor_boundaries.then(|| ReplayTurnTokens::resolve(&finals));
+    // `begin_vendor_epoch` anchors the epoch to the tap's stream clock, so it
+    // must be opened after the tap is attached and before any audio is pushed
+    // — exactly where the socket adapter opens it.
+    let vendor_epoch = vendor_boundaries.then(|| {
+        let epoch = buffer.begin_vendor_epoch("soniox");
+        assert!(
+            buffer.activate_soniox_boundary_epoch(&epoch),
+            "vendor boundary lane must activate for the replay epoch"
+        );
+        epoch
+    });
+    if let Some(tokens) = turn_tokens.as_ref() {
+        println!(
+            "vendor boundary lane: on — turn source: {} ({} distinct turns, {} change positions)",
+            tokens.source.describe(),
+            tokens.distinct,
+            tokens.changes.len(),
+        );
+        if tokens.source == ReplayTurnSource::None {
+            println!(
+                "  no turn signal survives on this capture, so no change position can be \
+                 derived; the substitute label is constant rather than unique per final"
+            );
+        }
+    }
+    let mut vendor_lane = ReplayVendorLane::default();
+
     // Drive the same audio-clock contexts that the native file-as-mic path
     // schedules, one cadence at a time. Pushing the entire WAV and waiting per
     // vendor final is not equivalent: it either fills the bounded worker queue
@@ -2202,7 +3443,15 @@ fn captured_live_local_first_replay() {
     } else {
         samples_per_context
     };
-    let mut next_context_end_ms = cadence_ms;
+    // Review finding A-1 (LUM-0192 cause 3): this used to seed
+    // `next_context_end_ms = cadence_ms` and hand-roll its own loop below,
+    // independently of the production scheduler it is supposed to mirror --
+    // so this harness kept measuring the 4 s grid used before commit 563cfc5d even after a
+    // live recording's first context moved to 2 s. Sharing `LocalContextClock`
+    // closes that gap; this replay is `#[ignore]`d and needs private data, so
+    // it is not part of `scripts/speaker-harness.sh` and this does not touch
+    // any recorded harness number.
+    let mut clock = LocalContextClock::new(cadence_ms);
     let mut audio_cursor = 0usize;
     let mut final_cursor = 0usize;
     while audio_cursor < tap_pcm.len() {
@@ -2214,21 +3463,33 @@ fn captured_live_local_first_replay() {
             .is_some_and(|final_row| final_row.end_ms <= context_end_ms)
         {
             let final_row = &finals[final_cursor];
-            buffer.push_final_segment(
+            push_replay_final(
+                &buffer,
+                final_row,
+                final_cursor,
+                turn_tokens.as_ref(),
+                vendor_epoch.as_ref(),
+            );
+            // A vendor reports the change at the moment it commits the final
+            // that opens the new turn, so the offer goes in here — with the
+            // audio clock standing exactly where the socket would have left
+            // it, which is what the admission gate's lead and time-to-live
+            // checks are measured against.
+            submit_replay_boundary(
+                &buffer,
+                &mut vendor_lane,
+                turn_tokens.as_ref(),
+                vendor_epoch.as_ref(),
+                final_cursor,
                 final_row.start_ms,
-                final_row.end_ms,
-                final_row.text.clone(),
-                Some(final_row.language.clone()),
-                None,
-                Some(&format!("provider-{final_cursor}")),
             );
             final_cursor += 1;
         }
-        while next_context_end_ms <= context_end_ms {
-            let queued = buffer.enqueue_local_context_at(next_context_end_ms);
+        for due_end_ms in clock.due_through(context_end_ms) {
+            let queued = buffer.enqueue_local_context_at(due_end_ms);
             assert!(
                 queued,
-                "audio-clock context {next_context_end_ms}ms must enter the worker \
+                "audio-clock context {due_end_ms}ms must enter the worker \
                  (local_first={} cadence={}ms)",
                 buffer.local_first(),
                 buffer.local_context_advance_ms(),
@@ -2236,10 +3497,21 @@ fn captured_live_local_first_replay() {
             if !realtime_paced {
                 assert!(
                     sender.drain(Duration::from_secs(5)),
-                    "audio-clock context {next_context_end_ms}ms did not finish within the bounded replay window"
+                    "audio-clock context {due_end_ms}ms did not finish within the bounded replay window"
                 );
             }
-            next_context_end_ms = next_context_end_ms.saturating_add(cadence_ms);
+        }
+        // The cadence endpoints themselves now come from the same
+        // `LocalContextClock` `spawn_local_context_scheduler` drives, so this
+        // replay and a live recording schedule the same contexts. What is
+        // still hand-arranged here, matching
+        // `embedding_worker::pump_local_context_clock_once`: every due cadence
+        // endpoint is offered first, then the same clock tick wakes the
+        // lower-priority boundary lane so a job whose right edge was still in
+        // the future when it was admitted is dispatched once the audio reaches
+        // it. Without this, every deferred boundary job expires unheard.
+        if vendor_boundaries {
+            let _ = buffer.pump_ready_soniox_boundaries(tap.stream_end_ms());
         }
         if realtime_paced {
             let delay_ms = if native_frame_paced {
@@ -2252,13 +3524,20 @@ fn captured_live_local_first_replay() {
         audio_cursor = next_cursor;
     }
     while let Some(final_row) = finals.get(final_cursor) {
-        buffer.push_final_segment(
+        push_replay_final(
+            &buffer,
+            final_row,
+            final_cursor,
+            turn_tokens.as_ref(),
+            vendor_epoch.as_ref(),
+        );
+        submit_replay_boundary(
+            &buffer,
+            &mut vendor_lane,
+            turn_tokens.as_ref(),
+            vendor_epoch.as_ref(),
+            final_cursor,
             final_row.start_ms,
-            final_row.end_ms,
-            final_row.text.clone(),
-            Some(final_row.language.clone()),
-            None,
-            Some(&format!("provider-{final_cursor}")),
         );
         final_cursor += 1;
     }
@@ -2267,6 +3546,31 @@ fn captured_live_local_first_replay() {
         "captured audio-clock replay must drain every accepted context"
     );
     std::thread::sleep(Duration::from_millis(300));
+    // The boundary lane is asynchronous end to end — admit, dispatch, infer,
+    // plan on a second thread, commit back on the worker — and none of it is
+    // covered by the embedding drain, which only waits on the normal queue.
+    // Wait for the commit counter to go quiet before reading any of the
+    // numbers below, otherwise a run can under-report its own work.
+    if vendor_boundaries {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut last_attempts = u64::MAX;
+        while Instant::now() < deadline {
+            let _ = buffer.pump_ready_soniox_boundaries(tap.stream_end_ms());
+            let attempts = buffer.soniox_boundary_pipeline_snapshot().commits_attempted;
+            if attempts == last_attempts {
+                break;
+            }
+            last_attempts = attempts;
+            std::thread::sleep(Duration::from_millis(400));
+        }
+    }
+    // Retire the socket epoch the way a terminal stop does, and only after the
+    // lane is quiet: retirement bumps the generation, which makes any plan
+    // still in flight stale on arrival.
+    if let Some(epoch) = vendor_epoch.as_ref() {
+        buffer.retire_soniox_boundary_epoch(epoch);
+    }
+    let provider_correlated = buffer.finalize_provider_correlated_fragments();
     let _ = buffer.finalize_adjacent_unattributed_fragments();
 
     let segments = buffer.snapshot_segments();
@@ -2279,6 +3583,24 @@ fn captured_live_local_first_replay() {
         .iter()
         .filter(|speaker| speaker.match_source != "provisional")
         .collect();
+    let durable_ids: HashSet<_> = durable_speakers
+        .iter()
+        .map(|speaker| speaker.id.as_str())
+        .collect();
+    let visible_unidentified = segments
+        .iter()
+        .filter(|segment| {
+            segment
+                .speaker_id
+                .as_deref()
+                .is_none_or(|speaker_id| !durable_ids.contains(speaker_id))
+        })
+        .count();
+    let visible_unidentified_rate = if segments.is_empty() {
+        0.0
+    } else {
+        visible_unidentified as f64 / segments.len() as f64
+    };
     let durable_document = crate::db::transcript_document::transcript_json_from_live_buffer(
         &buffer,
         "captured_live_replay",
@@ -2295,11 +3617,150 @@ fn captured_live_local_first_replay() {
         diagnostics.extract_misses,
         cadence_ms,
     );
+    // The counters this replay exists to produce. A run reporting zero plans
+    // committed has not exercised the second relabel writer, whatever else it
+    // asserts — say so in the output rather than letting a green test imply
+    // coverage it does not have.
+    let (window_writer_relabels, boundary_writer_relabels) =
+        buffer.relabel_writer_counts_for_test();
+    if vendor_boundaries {
+        let pipeline = buffer.soniox_boundary_pipeline_snapshot();
+        println!(
+            "boundary lane: offered={} admitted={} jobs_queued={} jobs_consumed={} \
+             plans_completed={} commits_attempted={} plans_committed={} rows_swapped={}",
+            vendor_lane.offered,
+            vendor_lane.admitted,
+            pipeline.queue_accepted,
+            pipeline.jobs_consumed_current + pipeline.jobs_consumed_stale,
+            pipeline.plans_completed,
+            pipeline.commits_attempted,
+            pipeline.commits_succeeded,
+            pipeline.committed_row_swaps,
+        );
+        println!(
+            "  lane detail: jobs_stale={} plans_rejected={} plans_failed={} \
+             inference_empty={} inference_error={} commit_stale_retries={} commits_rejected={}",
+            pipeline.jobs_consumed_stale,
+            pipeline.plans_rejected,
+            pipeline.plans_failed,
+            pipeline.inference_empty,
+            pipeline.inference_error,
+            pipeline.commit_stale_retries,
+            pipeline.commits_rejected,
+        );
+    }
     println!(
-        "distinct transcript owners={} local hypotheses={} durable speakers={} truth={truth}",
+        "relabel writers: rolling local window={window_writer_relabels} \
+         bounded boundary planner={boundary_writer_relabels} \
+         (both stamp {}, so only these counters can tell them apart)",
+        crate::live_transcript_buffer::LOCAL_FIRST_RELABEL,
+    );
+    // Coverage is a claim, so make it fail like one. A replay that commits no
+    // plan has not entered the second writer, and every assertion below it is
+    // then about the first writer alone — which is exactly the blind spot this
+    // lane was added to close.
+    if matches!(
+        std::env::var("LUMEN_LIVE_REPLAY_ASSERT_SECOND_WRITER")
+            .ok()
+            .as_deref(),
+        Some("1" | "true" | "TRUE")
+    ) {
+        assert!(
+            vendor_boundaries,
+            "LUMEN_LIVE_REPLAY_ASSERT_SECOND_WRITER needs \
+             LUMEN_LIVE_REPLAY_VENDOR_BOUNDARIES=1"
+        );
+        let pipeline = buffer.soniox_boundary_pipeline_snapshot();
+        assert!(
+            pipeline.commits_succeeded > 0,
+            "the bounded boundary planner never committed a plan, so this replay did not \
+             reach the second relabel writer (offered={} admitted={} jobs={} plans={} \
+             attempts={} stale_retries={} rejected={})",
+            vendor_lane.offered,
+            vendor_lane.admitted,
+            pipeline.queue_accepted,
+            pipeline.plans_completed,
+            pipeline.commits_attempted,
+            pipeline.commit_stale_retries,
+            pipeline.commits_rejected,
+        );
+    }
+    // LUM-0193: the number the whole argument turns on — how close each turn was
+    // to the centroid that claimed it. A live path that finds fewer speakers than
+    // the offline pipeline is either merging things it should not (matches barely
+    // over the line) or seeing genuinely inseparable embeddings (matches well
+    // over it), and only this distinguishes them.
+    let trace = super::take_assignment_trace();
+    if !trace.is_empty() {
+        let matched: Vec<f32> = trace
+            .iter()
+            .filter(|t| t.matched)
+            .map(|t| t.best_cosine)
+            .collect();
+        let created: Vec<f32> = trace
+            .iter()
+            .filter(|t| !t.matched && !t.refused)
+            .map(|t| t.best_cosine)
+            .collect();
+        let refused = trace.iter().filter(|t| t.refused).count();
+        let mut sorted = matched.clone();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        println!(
+            "assignment trace: {} turns — {} matched, {} originated, {} refused (padded, no match)",
+            trace.len(),
+            matched.len(),
+            created.len(),
+            refused,
+        );
+        if !sorted.is_empty() {
+            let barely = sorted
+                .iter()
+                .filter(|c| **c < gates::MIN_ACOUSTIC_COSINE_FOR_MATCH + 0.10)
+                .count();
+            println!(
+                "  matched cosines: min {:.3} p25 {:.3} median {:.3} max {:.3} — {barely} within 0.10 of the threshold",
+                sorted[0],
+                sorted[sorted.len() / 4],
+                sorted[sorted.len() / 2],
+                sorted[sorted.len() - 1],
+            );
+        }
+        let refused_cos: Vec<f32> = trace
+            .iter()
+            .filter(|t| t.refused)
+            .map(|t| t.best_cosine)
+            .collect();
+        if !refused_cos.is_empty() {
+            println!(
+                "  refused with best-cosine: {}  (distinct bar {:.2})",
+                refused_cos
+                    .iter()
+                    .map(|c| format!("{c:.3}"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT,
+            );
+        }
+        if !created.is_empty() {
+            println!(
+                "  originated with best-cosine: {}",
+                created
+                    .iter()
+                    .map(|c| format!("{c:.3}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+    }
+    println!(
+        "distinct transcript owners={} local hypotheses={} durable speakers={} truth={truth} provider-correlated={} visible-unidentified={}/{} ({:.1}%)",
         distinct.len(),
         ui_speakers.len(),
         durable_speakers.len(),
+        provider_correlated,
+        visible_unidentified,
+        segments.len(),
+        visible_unidentified_rate * 100.0,
     );
     for speaker in &ui_speakers {
         let owned: Vec<_> = segments
@@ -2371,6 +3832,424 @@ fn captured_live_local_first_replay() {
         }),
         "every durable speaker reference must retain its speaker projection"
     );
+    if let Some(max_rate) = std::env::var("LUMEN_LIVE_REPLAY_MAX_VISIBLE_UNKNOWN_RATE")
+        .ok()
+        .and_then(|value| value.parse::<f64>().ok())
+    {
+        assert!(
+            visible_unidentified_rate <= max_rate,
+            "visible-unidentified rate {:.1}% exceeds the {:.1}% gate ({visible_unidentified}/{})",
+            visible_unidentified_rate * 100.0,
+            max_rate * 100.0,
+            segments.len(),
+        );
+    }
+}
+
+/// One row from an already-captured vendor session's row-snapshot family —
+/// the same file the desktop TypeScript scorers read
+/// (`.qa-fixtures/live-sequence/<vendor>-meeting-rows.json`). Only the fields
+/// the U0 replay design (checkpoint 2026-08-12) carries through unchanged are
+/// parsed here; `speaker_id` and every other attribution field on the source
+/// capture is read by nothing below, because production's OWN engine
+/// re-decides attribution during the replay rather than inheriting the
+/// capture's.
+#[derive(serde::Deserialize, Clone)]
+struct SourceCaptureRow {
+    id: String,
+    start_ms: i64,
+    end_ms: i64,
+    text: String,
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    confidence: Option<f64>,
+}
+
+/// A vendor final recovered from an already-captured session by diffing
+/// consecutive row-snapshot frames: the frame a row's `id` first appears in
+/// is the moment the vendor committed it. Verified against the committed
+/// captures before this replay was built: across 264 rows / 501 frames /
+/// 65 412 sightings on the speechmatics capture, `text`, `start_ms`,
+/// `end_ms`, `language`, `confidence` and `created_at` never change after a
+/// row's first sighting, and no row ever leaves the frame set once it has
+/// entered it — so "first frame a row is seen in" is a lossless recovery of
+/// the vendor's own commit order, not an approximation of it.
+struct RecoveredFinal {
+    arrival_frame: usize,
+    row: SourceCaptureRow,
+}
+
+/// Recover each row's arrival order from a captured `<vendor>-meeting-
+/// rows.json`'s frame-by-frame snapshots. See [`RecoveredFinal`] for why this
+/// is lossless rather than an approximation.
+fn recover_finals_by_arrival(frames: &[Vec<SourceCaptureRow>]) -> Vec<RecoveredFinal> {
+    let mut first_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut finals = Vec::new();
+    for (frame_index, frame) in frames.iter().enumerate() {
+        for row in frame {
+            if !first_seen.insert(row.id.clone()) {
+                continue;
+            }
+            finals.push(RecoveredFinal {
+                arrival_frame: frame_index,
+                row: row.clone(),
+            });
+        }
+    }
+    finals.sort_by_key(|recovered| (recovered.arrival_frame, recovered.row.start_ms));
+    finals
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn write_capture_json<T: serde::Serialize>(path: &Path, value: &T) {
+    let bytes = serde_json::to_vec(value).expect("serialize capture artifact");
+    std::fs::write(path, &bytes).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
+}
+
+/// Feed one recovered final into the buffer with **no** vendor label.
+///
+/// The source capture never persisted the vendor's own diarization tag (only
+/// Lumen's post-hoc resolved `speaker_id`, which this replay deliberately never
+/// reads — see [`SourceCaptureRow`]), so the engine must be given no
+/// vendor-correlation crutch.
+///
+/// This passed a session-unique `provider-{cursor}` label until 2026-08-19, on
+/// the reasoning that a distinct label per final hands the engine nothing. It
+/// does the opposite. A label that *changes at every final* is the strongest
+/// available assertion that the floor changed hands every time, so the turn
+/// ledger refused to continue a turn at every boundary and every final became
+/// its own row: 264 segments across 264 turn_keys on speechmatics, a
+/// 17.7-second continuous turn rendered as 48 rows of a word or two.
+///
+/// `None` is the neutral input the old comment was reaching for, and it is what
+/// `captured_live_local_first_replay` above already does. With it the same
+/// captures replay as 44 / 21 / 28 rows across the three vendors — 9 to 18
+/// words each, which is what a transcript looks like.
+///
+/// This does **not** move the row-truth scorers: they count speaker headers,
+/// which depend on attribution rather than membership. It matters because any
+/// test that does read membership was, until now, reading a structure this
+/// function invented.
+/// Frames between mid-session repair passes in the replay, matching the
+/// recording heartbeat's 10 s branch at the capture's 240 ms frame cadence.
+const HEARTBEAT_REPAIR_FRAMES: usize = 42;
+
+fn push_recovered_final(
+    buffer: &crate::live_transcript_buffer::LiveTranscriptBuffer,
+    cursor: usize,
+    recovered: &RecoveredFinal,
+) {
+    let _ = cursor;
+    buffer.push_final_segment(
+        recovered.row.start_ms,
+        recovered.row.end_ms,
+        recovered.row.text.clone(),
+        recovered.row.language.clone(),
+        recovered.row.confidence,
+        None,
+    );
+}
+
+/// U0 (checkpoint 2026-08-12): replay a vendor session ALREADY PAID FOR
+/// against TODAY's production `LiveTranscriptBuffer` + `SpeakerEngine`, and
+/// re-emit the row / speaker-frame / speaker-roster family the desktop
+/// TypeScript scorers read (`captionRowStability.test.ts`,
+/// `meetingRowTruth.test.ts`, `meetingCaptionQuality.test.ts`).
+///
+/// ## Why replay, not resynthesize
+///
+/// The AMI corpus carries ground-truth "who spoke when" (RTTM). Synthesising
+/// finals from it was considered and rejected (explorer finding §4, this
+/// run): a final built on a truth boundary arrives on a boundary the engine
+/// did not have to infer, which is the exact thing under test — clustering
+/// scores 1.000 given ideal segments and 0.769 given real ones in this run's
+/// own measurements. A fixture built that way could go green with no product
+/// improvement, and it would stop being a per-vendor test. So the vendor's
+/// OWN commit cadence — its real fragmentation, its real timing, its real
+/// per-vendor batching — has to survive into the replay unchanged, and only
+/// the identity decision may move.
+///
+/// ## What is carried through unchanged, and what is re-decided
+///
+/// From the source capture: `start_ms`, `end_ms`, `text`, `language`,
+/// `confidence`, and the frame-by-frame arrival order (see
+/// [`recover_finals_by_arrival`]). Discarded on purpose: every attribution
+/// field the source capture carries (`speaker_id`, `speaker_updated_at`,
+/// `speaker_update_reason`) and the roster it shipped with — those are
+/// exactly what this replay asks TODAY's engine to decide again, through the
+/// same `push_final_segment` → local-first acoustic pipeline the real app
+/// uses (see [`push_recovered_final`]).
+///
+/// ## Cadence
+///
+/// Snapshots are taken on a fixed 240 ms grid (`CAPTURE_FRAME_MS`, cited in
+/// `meetingCaptionQuality.test.ts` as the real writer's constant —
+/// `live_vendor_session.rs`'s `RATE/50` tick times every 12th chunk) over the
+/// registered 120 000 ms AMI slice, for the same 501-frame shape every
+/// committed capture has. The acoustic engine itself still only advances on
+/// its OWN cadence (`DEFAULT_LOCAL_CONTEXT_ADVANCE_MS`, 4 s) — the 240 ms grid
+/// only decides when a snapshot is taken, exactly as production separates
+/// "how often the row list is captured" from "how often the acoustic engine
+/// reconsiders it". The final frame additionally runs the same finalize-on-
+/// stop sequence `captured_live_local_first_replay` above uses (full drain,
+/// provider-correlated + adjacent-unattributed finalization), matching the
+/// "meeting has ended" state the last frame of every committed capture
+/// already represents.
+///
+/// ## What this does not do
+///
+/// It does not score anything — no DER, no word-truth recall; that is the
+/// TypeScript scorers' job on whatever this writes. It writes nothing under
+/// `.qa-fixtures/` by default — the caller names
+/// `LUMEN_MEETING_CAPTURE_OUT_DIR` — so it cannot silently clobber a paid
+/// capture another suite still depends on.
+///
+/// ```text
+/// LUMEN_MEETING_CAPTURE_VENDOR=speechmatics \
+/// LUMEN_MEETING_CAPTURE_SOURCE_ROWS=/path/to/speechmatics-meeting-rows.json \
+/// LUMEN_MEETING_CAPTURE_OUT_DIR=/tmp/regenerated \
+///   cargo test -p lumen --bin lumen \
+///   speaker_engine::der_eval::meeting_evidence_capture_replay \
+///   -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "meeting evidence capture replay — needs an already-captured vendor rows file, the \
+            registered AMI slice, and on-disk ONNX models; run with --ignored"]
+fn meeting_evidence_capture_replay() {
+    use crate::live_transcript_buffer::{LiveTranscriptBuffer, DEFAULT_LOCAL_CONTEXT_ADVANCE_MS};
+    use crate::speaker_engine::embedding_worker::spawn_embedding_worker;
+    use crate::speaker_engine::turn_audio::TurnAudioTap;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let vendor = std::env::var("LUMEN_MEETING_CAPTURE_VENDOR")
+        .expect("LUMEN_MEETING_CAPTURE_VENDOR is required (speechmatics|soniox|elevenlabs)");
+    let source_path = PathBuf::from(std::env::var("LUMEN_MEETING_CAPTURE_SOURCE_ROWS").expect(
+        "LUMEN_MEETING_CAPTURE_SOURCE_ROWS is required: path to an already-captured \
+         <vendor>-meeting-rows.json to replay",
+    ));
+    let out_dir = PathBuf::from(
+        std::env::var("LUMEN_MEETING_CAPTURE_OUT_DIR")
+            .expect("LUMEN_MEETING_CAPTURE_OUT_DIR is required"),
+    );
+    std::fs::create_dir_all(&out_dir)
+        .unwrap_or_else(|e| panic!("create {}: {e}", out_dir.display()));
+
+    // Fail loudly rather than silently degrade: without these, the worker
+    // falls back to whole-turn embedding and this replay would measure a
+    // different, weaker pipeline than production ships.
+    let seg_model = segmentation::segmentation_model_path().expect("no home dir for model path");
+    assert!(
+        seg_model.is_file(),
+        "segmentation model missing at {} — run the desktop app once so it downloads, then retry",
+        seg_model.display()
+    );
+    let emb_model = embedder::embedding_model_path().expect("no home dir for model path");
+    assert!(
+        emb_model.is_file(),
+        "embedding model missing at {} — run the desktop app once so it downloads, then retry",
+        emb_model.display()
+    );
+
+    // --- Acoustic side: the same registered public 120 s AMI slice every
+    // paid vendor capture in this repository was scored against. ---
+    let wav_path = std::env::temp_dir()
+        .join("lumen-speaker-harness")
+        .join("ami-es2004a-720-840.wav");
+    assert!(
+        wav_path.is_file(),
+        "the registered AMI meeting slice is missing at {} — run `bash scripts/speaker-harness.sh \
+         ami` once to build it. This replay deliberately refuses to substitute a different \
+         recording.",
+        wav_path.display()
+    );
+    let (pcm16, native_rate, channels) =
+        read_wav_pcm16_tolerant(&wav_path).expect("read AMI fixture PCM");
+    assert_eq!(
+        native_rate, 16_000,
+        "registered AMI fixture sample rate changed"
+    );
+    assert_eq!(channels, 1, "registered AMI fixture channel count changed");
+    assert_eq!(
+        pcm16.len(),
+        1_920_000,
+        "registered AMI fixture sample count changed"
+    );
+    let mut pcm_bytes = Vec::with_capacity(pcm16.len() * 2);
+    for sample in &pcm16 {
+        pcm_bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    assert_eq!(
+        sha256_hex(&pcm_bytes),
+        "e7bdcba69cb93fda0af8cbe38bdcb5738472efc3dd244837b5cf5e9affd881a3",
+        "registered AMI fixture content changed; refusing to score against an unattested recording"
+    );
+
+    // --- Vendor side: the finals already paid for. ---
+    let source_bytes = std::fs::read(&source_path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", source_path.display()));
+    let source_frames: Vec<Vec<SourceCaptureRow>> = serde_json::from_slice(&source_bytes)
+        .unwrap_or_else(|e| {
+            panic!(
+                "parse {} as an array of row-snapshot frames: {e}",
+                source_path.display()
+            )
+        });
+    assert!(
+        !source_frames.is_empty(),
+        "{} holds no frames to replay",
+        source_path.display()
+    );
+    let finals = recover_finals_by_arrival(&source_frames);
+    assert!(
+        !finals.is_empty(),
+        "{} holds frames but no row ever appears in them",
+        source_path.display()
+    );
+    const TOTAL_AUDIO_MS: i64 = 120_000;
+    assert!(
+        finals
+            .iter()
+            .all(|recovered| recovered.row.end_ms <= TOTAL_AUDIO_MS),
+        "a recovered final ends past the registered {TOTAL_AUDIO_MS}ms AMI slice — {} is not a \
+         capture of the registered fixture",
+        source_path.display()
+    );
+    println!(
+        "[{vendor}] recovered {} already-captured finals from {} frames of {}",
+        finals.len(),
+        source_frames.len(),
+        source_path.display()
+    );
+
+    // --- Replay through TODAY's production pipeline. ---
+    let buffer = Arc::new(LiveTranscriptBuffer::with_settings(
+        format!("{vendor}-meeting-replay"),
+        gates::MIN_ACOUSTIC_COSINE_FOR_MATCH,
+        DEFAULT_LOCAL_CONTEXT_ADVANCE_MS,
+    ));
+    buffer.set_local_first(true);
+    buffer.activate_audio_clock_contexts();
+    let tap = Arc::new(TurnAudioTap::new(16_000, 180));
+    buffer.attach_turn_tap(Arc::clone(&tap));
+    let sender = spawn_embedding_worker(Arc::downgrade(&buffer), Arc::clone(&tap));
+    buffer.attach_embedding_pipeline(sender.clone());
+
+    const CAPTURE_FRAME_MS: i64 = 240; // meetingCaptionQuality.test.ts's cited writer cadence
+    let frame_count = (TOTAL_AUDIO_MS / CAPTURE_FRAME_MS) as usize + 1; // 501, matching every committed capture
+
+    let mut rows_out: Vec<Vec<crate::db::TranscriptSegmentRow>> = Vec::with_capacity(frame_count);
+    let mut speaker_frames_out: Vec<Vec<crate::db::SpeakerRow>> = Vec::with_capacity(frame_count);
+    let mut audio_cursor = 0usize;
+    let mut final_cursor = 0usize;
+    let mut next_context_end_ms = DEFAULT_LOCAL_CONTEXT_ADVANCE_MS;
+
+    for frame_index in 0..frame_count {
+        let target_ms = (frame_index as i64) * CAPTURE_FRAME_MS;
+        let last_frame = frame_index + 1 == frame_count;
+        let target_samples = if last_frame {
+            pcm16.len()
+        } else {
+            ((target_ms as usize) * 16_000 / 1000).min(pcm16.len())
+        };
+        if target_samples > audio_cursor {
+            tap.push(&pcm16[audio_cursor..target_samples]);
+            audio_cursor = target_samples;
+        }
+        while final_cursor < finals.len() && finals[final_cursor].arrival_frame <= frame_index {
+            push_recovered_final(&buffer, final_cursor, &finals[final_cursor]);
+            final_cursor += 1;
+        }
+        while next_context_end_ms <= target_ms {
+            if buffer.enqueue_local_context_at(next_context_end_ms) {
+                assert!(
+                    sender.drain(Duration::from_secs(5)),
+                    "audio-clock context {next_context_end_ms}ms did not finish within the \
+                     bounded replay window"
+                );
+            }
+            next_context_end_ms =
+                next_context_end_ms.saturating_add(DEFAULT_LOCAL_CONTEXT_ADVANCE_MS);
+        }
+
+        if last_frame {
+            // Same "meeting stop" sequence `captured_live_local_first_replay`
+            // runs above: whatever the arrival diff placed past this point
+            // (should be nothing, per the assertion above, but not assumed)
+            // is still pushed rather than silently dropped, then the
+            // pipeline is fully settled before the closing snapshot —
+            // matching what the last frame of every committed capture
+            // already represents.
+            while final_cursor < finals.len() {
+                push_recovered_final(&buffer, final_cursor, &finals[final_cursor]);
+                final_cursor += 1;
+            }
+            assert!(
+                buffer.drain_embedding_pipeline(Duration::from_secs(20)),
+                "closing drain must finish before the meeting-stop snapshot"
+            );
+            std::thread::sleep(Duration::from_millis(300));
+            let _ = buffer.finalize_provider_correlated_fragments();
+            let _ = buffer.finalize_adjacent_unattributed_fragments();
+        } else if frame_index % HEARTBEAT_REPAIR_FRAMES == HEARTBEAT_REPAIR_FRAMES - 1 {
+            // Production runs this repair on the recording heartbeat's 10 s
+            // branch (`ipc/recording.rs`), not only at stop. A replay that
+            // only ran it at stop stopped modelling the app the moment that
+            // landed, and it is the frame-by-frame snapshots — not the closing
+            // one — that the dwell scorers read. Without this, every row the
+            // repair can name reads `Unknown speaker` for the whole replay and
+            // resolves in the final frame, which is the defect the heartbeat
+            // change exists to remove.
+            let _ = buffer.finalize_adjacent_unattributed_fragments();
+        }
+
+        rows_out.push(buffer.snapshot_segments());
+        speaker_frames_out.push(buffer.snapshot_speakers_for_ui());
+    }
+
+    assert_eq!(
+        rows_out.len(),
+        frame_count,
+        "row frame count must match the AMI-slice grid"
+    );
+    assert_eq!(
+        speaker_frames_out.len(),
+        frame_count,
+        "speaker-frame count must match the AMI-slice grid"
+    );
+    let speakers_out = speaker_frames_out.last().cloned().unwrap_or_default();
+
+    let rows_path = out_dir.join(format!("{vendor}-meeting-rows.json"));
+    let speaker_frames_path = out_dir.join(format!("{vendor}-meeting-speaker-frames.json"));
+    let speakers_path = out_dir.join(format!("{vendor}-meeting-speakers.json"));
+    write_capture_json(&rows_path, &rows_out);
+    write_capture_json(&speaker_frames_path, &speaker_frames_out);
+    write_capture_json(&speakers_path, &speakers_out);
+
+    println!(
+        "[{vendor}] wrote {} row frames, {} speaker-roster frames, {} final speaker(s) to {}",
+        rows_out.len(),
+        speaker_frames_out.len(),
+        speakers_out.len(),
+        out_dir.display()
+    );
+    for speaker in &speakers_out {
+        println!(
+            "  {} label={:?} match_source={}",
+            speaker.id, speaker.label, speaker.match_source
+        );
+    }
 }
 
 /// Cross-vendor identity heal (LUM-0089, the owner's #1 bug) on the headless
@@ -2633,6 +4512,7 @@ fn threshold_eval() {
         // Full-pipeline DER: score the selected local segmentation (not the
         // reference's segments) for modes that represent a candidate local
         // evidence source.
+        let mut pipeline_best: Option<PipelineSweepBest> = None;
         if seg_mode == "pyannote"
             || seg_mode == "pyannote-padded"
             || seg_mode == "pyannote-padded-dense"
@@ -2640,7 +4520,7 @@ fn threshold_eval() {
             let mp = segmentation::ensure_segmentation_model_available().expect("ensure seg model");
             let sg = PyannoteSegmenter::load(&mp).expect("load pyannote segmentation");
             if seg_mode == "pyannote-padded" || seg_mode == "pyannote-padded-dense" {
-                evaluate_pipeline_der_with_turns(
+                pipeline_best = evaluate_pipeline_der_with_turns(
                     &format!(
                         "PIPELINE seg={} emb={}",
                         seg_mode,
@@ -2657,7 +4537,7 @@ fn threshold_eval() {
                     &segs,
                 );
             } else {
-                evaluate_pipeline_der(
+                pipeline_best = evaluate_pipeline_der(
                     &format!(
                         "PIPELINE seg=pyannote emb={}",
                         embedder::EMBEDDING_MODEL_TAG
@@ -2689,7 +4569,7 @@ fn threshold_eval() {
                 );
             }
         } else if seg_mode == "change-candidates" {
-            evaluate_pipeline_der_with_turns(
+            pipeline_best = evaluate_pipeline_der_with_turns(
                 &format!(
                     "PIPELINE seg=change-candidates emb={}",
                     embedder::EMBEDDING_MODEL_TAG
@@ -2699,6 +4579,46 @@ fn threshold_eval() {
                 &pcm,
                 &segs,
             );
+        }
+        // LUM-0119 machine gate: the harness records a baseline and sets these
+        // bounds; a regression fails the test instead of a hand-read ledger.
+        // LUM-0192 gate-metric audit: the B3-F1 floor is asserted on the
+        // time-weighted score (LUMEN_EVAL_ASSERT_MIN_B3F1_TW), not the
+        // count-weighted one — see `der_gate_verdict`.
+        let max_der = std::env::var("LUMEN_EVAL_ASSERT_DER_MAX")
+            .ok()
+            .and_then(|value| value.parse::<f64>().ok());
+        let min_b3_f1_tw = std::env::var("LUMEN_EVAL_ASSERT_MIN_B3F1_TW")
+            .ok()
+            .and_then(|value| value.parse::<f32>().ok());
+        if let Err(message) = der_gate_verdict(pipeline_best, max_der, min_b3_f1_tw) {
+            panic!("{message}");
+        }
+        if max_der.is_some() || min_b3_f1_tw.is_some() {
+            println!("  DER gate PASS (bounds: max_der={max_der:?} min_b3_f1_tw={min_b3_f1_tw:?})");
+        }
+        // LUM-0192 over-split gate. Only fixtures whose reference lists every
+        // speaker in the audio may switch this on.
+        let assert_no_oversplit = std::env::var("LUMEN_EVAL_ASSERT_NO_OVERSPLIT")
+            .map(|value| value != "0" && !value.is_empty())
+            .unwrap_or(false);
+        match oversplit_gate_verdict(pipeline_best, assert_no_oversplit) {
+            // Printed to stdout as well as panicked: the benchmark scripts pipe
+            // stdout through grep and discard stderr, so a bare panic would fail
+            // the run with no reason on screen.
+            Err(message) => {
+                println!("  {message}");
+                panic!("{message}");
+            }
+            Ok(()) => {
+                if assert_no_oversplit {
+                    println!(
+                        "  over-split gate PASS ({} clusters <= {} truth speakers)",
+                        pipeline_best.map(|b| b.clusters_at_shipped).unwrap_or(0),
+                        pipeline_best.map(|b| b.truth_speakers).unwrap_or(0)
+                    );
+                }
+            }
         }
         println!("\n### done — DER/purity ###");
         return;
@@ -2791,6 +4711,672 @@ fn threshold_eval() {
     println!("\n### done — {} file(s) ###", files.len());
 }
 
+/// Speak `text` in `voice` and write 16 kHz mono PCM16 WAV to `out` via macOS
+/// `say`. LUM-0231-proof-only: see [`enrolled_library_short_first_utterance_gate`]
+/// for why this harness synthesizes fully-synthetic audio rather than using a
+/// licensed corpus.
+fn lum0231_synthesize_say_wav(voice: &str, text: &str, out: &Path) {
+    let status = std::process::Command::new("say")
+        .arg("-v")
+        .arg(voice)
+        .arg("-o")
+        .arg(out)
+        .arg("--data-format=LEI16@16000")
+        .arg("--channels=1")
+        .arg("--file-format=WAVE")
+        .arg(text)
+        .status()
+        .unwrap_or_else(|e| {
+            panic!(
+                "spawn `say` for the LUM-0231 synthetic-voice harness: {e} — this proof is \
+                 macOS-only (needs the system Speech Synthesis Manager), consistent with every \
+                 other locally-run fixture in this file needing on-disk models"
+            )
+        });
+    assert!(
+        status.success(),
+        "`say -v {voice} -o {}` exited with {status}",
+        out.display()
+    );
+}
+
+/// Read a `say`-synthesized WAV as 16 kHz mono i16 PCM, asserting the format
+/// `say --data-format=LEI16@16000 --channels=1` promised.
+fn lum0231_read_say_pcm16(path: &Path) -> Vec<i16> {
+    let (pcm, rate, channels) =
+        read_wav_pcm16_tolerant(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    assert_eq!(
+        rate,
+        16_000,
+        "say wav sample rate changed at {}",
+        path.display()
+    );
+    assert_eq!(
+        channels,
+        1,
+        "say wav channel count changed at {}",
+        path.display()
+    );
+    pcm
+}
+
+/// One placed turn in the synthetic meeting timeline: where its audio sits in
+/// the concatenated meeting PCM, and the ground truth this harness itself
+/// constructed (so correctness against truth is exact, not inferred).
+struct Lum0231PlacedTurn {
+    start_ms: i64,
+    end_ms: i64,
+    text: &'static str,
+    label: &'static str,
+    /// The enrolled display name this turn's audio truly belongs to.
+    truth_name: &'static str,
+}
+
+/// Synthesizes `script` (in order) with small silence gaps between turns,
+/// concatenating into one meeting PCM buffer and recording each turn's exact
+/// placement — the same "one continuous recording, precise turn timing"
+/// shape [`meeting_evidence_capture_replay`] replays, built here from
+/// synthetic audio instead of a paid vendor capture.
+fn lum0231_build_meeting_pcm(
+    scratch: &Path,
+    script: &[(&'static str, &'static str, &'static str, &'static str)], // (say_voice, text, label, truth_name)
+) -> (Vec<i16>, Vec<Lum0231PlacedTurn>) {
+    const GAP_MS: i64 = 300;
+    let mut meeting_pcm: Vec<i16> = Vec::new();
+    let mut placed = Vec::with_capacity(script.len());
+    let mut cursor_ms: i64 = 0;
+    for (index, &(say_voice, text, label, truth_name)) in script.iter().enumerate() {
+        if index > 0 {
+            meeting_pcm.extend(std::iter::repeat_n(0i16, (GAP_MS as usize) * 16));
+            cursor_ms += GAP_MS;
+        }
+        let clip_path = scratch.join(format!("turn_{index}.wav"));
+        lum0231_synthesize_say_wav(say_voice, text, &clip_path);
+        let pcm = lum0231_read_say_pcm16(&clip_path);
+        let dur_ms = (pcm.len() as i64 * 1000) / 16_000;
+        assert!(
+            dur_ms >= 1_200,
+            "turn {index} ({text:?}, {say_voice}) synthesized to {dur_ms}ms, below the \
+             embedder's 1.2s minimum (MIN_EMBED_SAMPLES) — pick longer text"
+        );
+        let start_ms = cursor_ms;
+        meeting_pcm.extend_from_slice(&pcm);
+        cursor_ms += dur_ms;
+        let end_ms = cursor_ms;
+        placed.push(Lum0231PlacedTurn {
+            start_ms,
+            end_ms,
+            text,
+            label,
+            truth_name,
+        });
+    }
+    (meeting_pcm, placed)
+}
+
+/// LUM-0231 — the missing end-to-end proof that a below-authority library
+/// match is withheld from the UI until it earns a confirming second
+/// observation (acoustic authority), driven through TODAY's real production
+/// pipeline: the real [`SpeakerEmbedder`] (ONNX inference, not a hand-built
+/// cosine vector), the real [`crate::live_transcript_buffer::LiveTranscriptBuffer`],
+/// the real embedding worker, and the real `snapshot_speakers_for_ui` gate —
+/// exactly the gap `verification-state.md` (2026-08-19 run) flagged: every
+/// existing LUM-0231 test exercises `SpeakerEngine`/`LiveTranscriptBuffer`
+/// directly with synthetic 4-d vectors, never through the real embedder or
+/// worker.
+///
+/// ## Why this uses synthesized `say` voices instead of the AMI corpus
+///
+/// The brief for this proof asked for exactly what
+/// [`meeting_evidence_capture_replay`] already does — the registered AMI
+/// ES2004a 720–840s slice, enrolling a library voiceprint from a disjoint
+/// portion of each AMI speaker's own truth ranges. That is not what this
+/// harness does, and the reason is a hard constraint this repository already
+/// states and already honours elsewhere:
+///
+/// - `docs/project/testing/labelled-audio-fixture-registry.md` says, for
+///   every real-human-voice corpus registered in this repo: LibriSpeech-20
+///   "Do not use for: identity enrollment, voice-library matching, ...";
+///   the three-alternating-readers LibriSpeech fixture "Public corpus voices
+///   are not consent for enrollment or cross-session matching"; FLEURS
+///   "Corpus metadata and voices are not identity-evaluation consent"; and,
+///   for the AMI Meeting Corpus specifically, "Treat named roles in the
+///   licensed annotations as corpus labels, not voice enrollment
+///   permission."
+/// - `scripts/transcription-qa/build-ami-speaker-truth.mjs`, which builds
+///   the exact truth file this proof's brief named
+///   (`ami-es2004a.turn-truth.json`), states it sharper still: "AMI
+///   participants consented to corpus release for research. That is NOT
+///   consent for voiceprint enrollment or biometric matching. Offline timing
+///   truth only — same boundary as LibriSpeech and FLEURS."
+/// - This is not a forgotten doc line: every existing library-enrollment test
+///   already in this exact file
+///   ([`real_audio_cross_session_identity`],
+///   [`offline_reembed_voiceprint_is_library_matchable`]) enrolls from
+///   `spikes/whisper_rs_metal/jfk.wav` — a public-domain historical
+///   recording — never from the AMI or LibriSpeech fixtures this same file
+///   also drives for clustering/DER work. The boundary is already load-
+///   bearing practice here, not a theoretical one.
+///
+/// `embed_speaker_from_ranges` (voiceprint enrollment) run over AMI speaker
+/// audio, feeding `load_profile_embeddings`/`acoustic_library_match_iter`
+/// (persistent, cross-session identity matching), is precisely the
+/// "identity enrollment" / "voice-library matching" use every one of those
+/// lines rules out for that corpus. Building it as briefed would cross a
+/// boundary this codebase treats as real. So this harness substitutes fully
+/// synthetic macOS `say` voices for the AMI speakers — the registry's first
+/// line permits exactly that ("Only public, licensed corpora or fully
+/// synthetic fixtures belong here") — keeping every other property of the
+/// brief intact: real embedder, real buffer, real worker, disjoint
+/// enrollment vs. replay audio, ground truth known exactly because this
+/// harness constructed it.
+///
+/// ## What this substitution costs — reported plainly, not softened
+///
+/// It costs the one thing AMI's natural, same-room, overlapping speech
+/// supplies and clean synthesized speech does not: acoustically confusable
+/// voices. A pre-flight measurement (kept out of the delivered harness,
+/// numbers recorded here) embedded 9 macOS system voices
+/// (Samantha/Kathy/Karen/Moira/Tessa/Fred/Ralph/Albert/Daniel) with the real
+/// production embedder: same-voice short-utterance-vs-own-enrollment cosine
+/// ranged 0.621–0.758 (comfortably above the 0.60 single-observation match
+/// floor, so a correct match names reliably); the HIGHEST cross-voice cosine
+/// across all 72 off-diagonal pairs was 0.499 — below the 0.60 floor in
+/// every single pair. So this fixture cannot, and does not attempt to,
+/// reproduce the owner's specific "wrong enrolled name" failure mode — see
+/// the "What this proves, and what it does not" section below.
+///
+/// ## Scenario
+///
+/// Two enrolled library profiles, each built from a disjoint enrollment
+/// recording (a different `say` invocation with different text — not a
+/// slice of the same recording, so overlap with the replay audio is not
+/// merely avoided by timing, it is structurally impossible):
+///
+/// - `vp-priya` / "Priya Shah" — voice `Samantha`, enrolled from one ~9s
+///   recording never fed to the meeting replay below.
+/// - `vp-marcus` / "Marcus Webb" — voice `Fred`, enrolled from its own
+///   separate ~7s recording, likewise never replayed.
+///
+/// The "meeting" replay is a THIRD, separate set of recordings — new text,
+/// concatenated into one PCM timeline with 300ms silence gaps between turns
+/// — Priya speaks first (4 short turns under label `S1`, first turn ~1.5s:
+/// the owner's "small transcription" scenario), then Marcus (3 short turns
+/// under label `S2`). Replayed through the real
+/// [`crate::speaker_engine::embedding_worker`] and
+/// [`crate::live_transcript_buffer::LiveTranscriptBuffer`], with the library
+/// seeded via the exact same `load_profile_embeddings`/`load_profile_names`
+/// calls `ipc/transcription.rs` makes at session start.
+///
+/// ## Before/after, without touching product code
+///
+/// The brief asks this harness to demonstrate the LUM-0231 gate does
+/// something, comparing gated vs. bypassed behaviour. Adding a bypass flag
+/// to `live_transcript_buffer.rs` would touch the file this proof is
+/// forbidden from touching, so instead: after every turn, this harness reads
+/// BOTH views the production code already exposes, with no product change —
+/// - "before" (raw, ungated): [`crate::live_transcript_buffer::LiveTranscriptBuffer::try_acoustic_recognition_for_label`],
+///   which returns exactly what `apply_acoustic_recognition` (Part A)
+///   decided — the same call the embedding worker itself makes, with no
+///   knowledge of Part B's UI evidence-budget gate. This is what a pre-fix
+///   caller printed directly.
+/// - "after" (gated): `snapshot_speakers_for_ui()`'s `match_source` on the
+///   row for that cluster — Part B's evidence-budget gate applied.
+///
+/// A "before" hit with an "after" of `"provisional"` is a premature reveal
+/// Part B suppressed; that is the measured, reported difference.
+///
+/// ## What this proves, and what it does not
+///
+/// Proves, end to end, through the real pipeline: a below-authority library
+/// match (1 observation, ~1.5s) is named at the engine layer immediately
+/// (LUM-0073, unchanged) but withheld from the UI (`match_source ==
+/// "provisional"`) until a confirming second observation lands
+/// (`embedding_count >= MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY`, i.e.
+/// `acoustic_match_is_below_authority` turns false) — measured here, not the
+/// unattributed-cluster duration budget (`MIN_CONFIRMED_LOCAL_SPEECH_MS`/
+/// `_FINALS`), which is a different arm of the same gate for a different
+/// case. Once that second observation lands, it prints and stays regardless
+/// of total duration — the actual, narrower shape of "the same confirmation
+/// budget a placeholder must earn" that Part B implements for a library
+/// match specifically. That is LUM-0231's acceptance criterion #1, driven by
+/// real ONNX inference rather than a hand-built vector.
+///
+/// Does NOT prove acceptance criterion #2 (a thin match later corrected by
+/// contradicting audio) — this fixture has no confusable voice pair to
+/// misattribute in the first place (see above), so there is no wrong name to
+/// correct. That is reported as a real, useful result per the brief's own
+/// instruction, not manufactured into one.
+///
+/// ```text
+/// cargo test -p lumen --bin lumen \
+///   speaker_engine::der_eval::enrolled_library_short_first_utterance_gate \
+///   -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "LUM-0231 enrolled-library proof — needs on-disk ONNX models and macOS `say`; \
+            run with --ignored"]
+fn enrolled_library_short_first_utterance_gate() {
+    use crate::live_transcript_buffer::{LiveTranscriptBuffer, DEFAULT_LOCAL_CONTEXT_ADVANCE_MS};
+    use crate::speaker_engine::embedding_worker::spawn_embedding_worker;
+    use crate::speaker_engine::offline_enroll::embed_speaker_from_ranges;
+    use crate::speaker_engine::turn_audio::TurnAudioTap;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    if std::process::Command::new("say")
+        .arg("-v")
+        .arg("?")
+        .output()
+        .is_err()
+    {
+        panic!(
+            "macOS `say` is required to synthesize this harness's fully-synthetic voices — this \
+             proof is macOS-only, run it on a Mac"
+        );
+    }
+
+    let model = embedder::embedding_model_path().expect("no home dir for model path");
+    assert!(
+        model.is_file(),
+        "embedding model missing at {} — run the desktop app once so it downloads, then retry",
+        model.display()
+    );
+    let embedder = SpeakerEmbedder::load(&model).expect("load embedding model");
+
+    struct ScratchDirGuard(PathBuf);
+    impl Drop for ScratchDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let scratch =
+        std::env::temp_dir().join(format!("lumen-lum0231-say-proof-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch)
+        .unwrap_or_else(|e| panic!("create {}: {e}", scratch.display()));
+    let _scratch_guard = ScratchDirGuard(scratch.clone());
+
+    // --- Enrollment: one disjoint recording per voice, never fed to the
+    // meeting replay below (see doc comment: a different `say` invocation
+    // with different text, not a slice of the same recording). ---
+    let priya_enroll_wav = scratch.join("priya_enroll.wav");
+    lum0231_synthesize_say_wav(
+        "Samantha",
+        "Let's get started with today's agenda, first the budget review and then the roadmap \
+         discussion for next quarter.",
+        &priya_enroll_wav,
+    );
+    let priya_enroll_pcm = lum0231_read_say_pcm16(&priya_enroll_wav);
+    let priya_enroll_ms = (priya_enroll_pcm.len() as i64 * 1000) / 16_000;
+    let (priya_vec, priya_obs) = embed_speaker_from_ranges(
+        &embedder,
+        &priya_enroll_pcm,
+        16_000,
+        &[(0, priya_enroll_ms)],
+    )
+    .expect("embed priya enrollment")
+    .expect("priya enrollment window embeddable");
+    assert!(priya_obs >= 1);
+
+    let marcus_enroll_wav = scratch.join("marcus_enroll.wav");
+    lum0231_synthesize_say_wav(
+        "Fred",
+        "Before we wrap up, let's confirm the deployment window and who owns the rollback plan.",
+        &marcus_enroll_wav,
+    );
+    let marcus_enroll_pcm = lum0231_read_say_pcm16(&marcus_enroll_wav);
+    let marcus_enroll_ms = (marcus_enroll_pcm.len() as i64 * 1000) / 16_000;
+    let (marcus_vec, marcus_obs) = embed_speaker_from_ranges(
+        &embedder,
+        &marcus_enroll_pcm,
+        16_000,
+        &[(0, marcus_enroll_ms)],
+    )
+    .expect("embed marcus enrollment")
+    .expect("marcus enrollment window embeddable");
+    assert!(marcus_obs >= 1);
+
+    println!(
+        "[lum0231] enrolled 'Priya Shah' from a {priya_enroll_ms}ms disjoint recording, \
+         'Marcus Webb' from a {marcus_enroll_ms}ms disjoint recording — neither is fed to the \
+         meeting replay below"
+    );
+
+    // --- Meeting replay: a third, separate set of recordings (new text) —
+    // Priya's short first turn is the owner's "small transcription" scenario. ---
+    let script: Vec<(&'static str, &'static str, &'static str, &'static str)> = vec![
+        ("Samantha", "Yeah, I think so.", "S1", "Priya Shah"),
+        ("Samantha", "That sounds right to me.", "S1", "Priya Shah"),
+        (
+            "Samantha",
+            "Okay, I can take that item.",
+            "S1",
+            "Priya Shah",
+        ),
+        (
+            "Samantha",
+            "Let's move to the next point then.",
+            "S1",
+            "Priya Shah",
+        ),
+        ("Fred", "Sure, sounds good to me.", "S2", "Marcus Webb"),
+        (
+            "Fred",
+            "I'll send the notes after this.",
+            "S2",
+            "Marcus Webb",
+        ),
+        (
+            "Fred",
+            "Great, thanks everyone for joining.",
+            "S2",
+            "Marcus Webb",
+        ),
+    ];
+    let (meeting_pcm, placed) = lum0231_build_meeting_pcm(&scratch, &script);
+    println!(
+        "[lum0231] meeting replay: {} turns, {}ms total, first turn (Priya) is {}ms",
+        placed.len(),
+        meeting_pcm.len() * 1000 / 16_000,
+        placed[0].end_ms - placed[0].start_ms
+    );
+
+    // --- Replay through TODAY's production pipeline. ---
+    let buffer = Arc::new(LiveTranscriptBuffer::with_settings(
+        "lum0231-say-proof".to_string(),
+        gates::MIN_ACOUSTIC_COSINE_FOR_MATCH,
+        DEFAULT_LOCAL_CONTEXT_ADVANCE_MS,
+    ));
+    let tap = Arc::new(TurnAudioTap::new(16_000, 60));
+    let sender = spawn_embedding_worker(Arc::downgrade(&buffer), Arc::clone(&tap));
+    buffer.attach_embedding_pipeline(sender);
+
+    // Seed the library exactly as `ipc/transcription.rs` does at session start.
+    buffer.load_profile_embeddings(vec![
+        ("vp-priya".to_string(), priya_vec),
+        ("vp-marcus".to_string(), marcus_vec),
+    ]);
+    buffer.load_profile_names(vec![
+        ("vp-priya".to_string(), "Priya Shah".to_string()),
+        ("vp-marcus".to_string(), "Marcus Webb".to_string()),
+    ]);
+
+    tap.push(&meeting_pcm);
+
+    struct Checkpoint {
+        turn_index: usize,
+        label: &'static str,
+        turn_ms: i64,
+        raw_name: Option<String>,
+        ui_match_source: Option<String>,
+        ui_name: Option<String>,
+        below_authority: bool,
+    }
+    let mut checkpoints: Vec<Checkpoint> = Vec::new();
+
+    for (turn_index, pt) in placed.iter().enumerate() {
+        let (segment, _) = buffer.push_final_segment(
+            pt.start_ms,
+            pt.end_ms,
+            pt.text.to_string(),
+            Some("en".to_string()),
+            None,
+            Some(pt.label),
+        );
+        let n = buffer.acoustic_diagnostics().turns_embedded;
+        let wait_start = Instant::now();
+        while buffer.acoustic_diagnostics().turns_embedded <= n
+            && wait_start.elapsed() < Duration::from_secs(10)
+        {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        std::thread::sleep(Duration::from_millis(75));
+
+        // "before": the raw, ungated engine decision — exactly what a
+        // pre-Part-B caller would have shown immediately.
+        let raw_name = buffer
+            .try_acoustic_recognition_for_label(pt.label)
+            .map(|rec| rec.name);
+
+        // "after": Part B's gated UI view for this segment's cluster.
+        let cluster_id = buffer
+            .snapshot_segments()
+            .into_iter()
+            .find(|row| row.id == segment.id)
+            .and_then(|row| row.speaker_id);
+        let ui_row = cluster_id.as_deref().and_then(|cid| {
+            buffer
+                .snapshot_speakers_for_ui()
+                .into_iter()
+                .find(|row| row.id == cid)
+        });
+
+        // How many of this label's turns (== embedding observations, one per
+        // final that clears the 1.2s embedder floor here) have landed so far.
+        // `acoustic_match_is_below_authority` — the actual production signal
+        // Part B's `thin_library_match` reads — is true precisely while a
+        // cluster's `embedding_count < MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY`
+        // (2). That is NOT the unattributed-cluster duration/final-count
+        // budget (`MIN_CONFIRMED_LOCAL_SPEECH_MS`/`_FINALS`) — a library
+        // match's own bar is "reach a confirming 2nd observation", which the
+        // measured run below (turn 0 provisional at 1 observation, turn 1
+        // voice_library at 2, regardless of total duration) confirms
+        // empirically. Mirrored here only to annotate/assert against the
+        // buffer's own gated output, never to compute it independently.
+        let turns_so_far = placed[..=turn_index]
+            .iter()
+            .filter(|p| p.label == pt.label)
+            .count();
+        let ms_so_far: i64 = placed[..=turn_index]
+            .iter()
+            .filter(|p| p.label == pt.label)
+            .map(|p| p.end_ms - p.start_ms)
+            .sum();
+        let below_authority =
+            turns_so_far < gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY as usize;
+
+        println!(
+            "  turn {turn_index} [{}] {:?} ({}ms) — raw={:?} ui_match_source={:?} ui_name={:?} \
+             (label evidence so far: {turns_so_far} turn(s), {ms_so_far}ms)",
+            pt.label,
+            pt.text,
+            pt.end_ms - pt.start_ms,
+            raw_name,
+            ui_row.as_ref().map(|r| r.match_source.clone()),
+            ui_row.as_ref().and_then(|r| r.name.clone()),
+        );
+
+        checkpoints.push(Checkpoint {
+            turn_index,
+            label: pt.label,
+            turn_ms: pt.end_ms - pt.start_ms,
+            raw_name,
+            ui_match_source: ui_row.as_ref().map(|r| r.match_source.clone()),
+            ui_name: ui_row.as_ref().and_then(|r| r.name.clone()),
+            below_authority,
+        });
+    }
+
+    assert!(
+        buffer.drain_embedding_pipeline(Duration::from_secs(20)),
+        "closing drain must finish before the final snapshot"
+    );
+    std::thread::sleep(Duration::from_millis(200));
+
+    // ---------------------------------------------------------------------
+    // Measurement: premature reveals the gate prevented ("before" vs "after").
+    // ---------------------------------------------------------------------
+    let premature_reveals_prevented: Vec<&Checkpoint> = checkpoints
+        .iter()
+        .filter(|c| c.raw_name.is_some() && c.ui_match_source.as_deref() != Some("voice_library"))
+        .collect();
+    println!(
+        "\n[lum0231] BEFORE (raw, ungated engine decision) vs AFTER (Part B gated UI): \
+         {} of {} checkpoints show a name the raw engine attached that the UI did NOT yet \
+         print as voice_library",
+        premature_reveals_prevented.len(),
+        checkpoints.len()
+    );
+    for c in &premature_reveals_prevented {
+        println!(
+            "  turn {} [{}] {}ms — before: {:?} / after: {:?}",
+            c.turn_index, c.label, c.turn_ms, c.raw_name, c.ui_match_source
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // Measurement: final roster — voice_library / provisional / correctness.
+    // ---------------------------------------------------------------------
+    let final_rows = buffer.snapshot_speakers_for_ui();
+    let final_segments = buffer.snapshot_segments();
+
+    // Ground truth per cluster: which enrolled name dominates the segments
+    // this cluster ended up owning (by total spoken duration).
+    let mut truth_ms_by_cluster: std::collections::HashMap<
+        String,
+        std::collections::HashMap<&str, i64>,
+    > = std::collections::HashMap::new();
+    for seg in &final_segments {
+        let Some(cid) = &seg.speaker_id else { continue };
+        let Some(pt) = placed
+            .iter()
+            .find(|p| p.start_ms == seg.start_ms && p.end_ms == seg.end_ms)
+        else {
+            continue;
+        };
+        *truth_ms_by_cluster
+            .entry(cid.clone())
+            .or_default()
+            .entry(pt.truth_name)
+            .or_insert(0) += seg.end_ms - seg.start_ms;
+    }
+    let dominant_truth = |cluster_id: &str| -> Option<&'static str> {
+        truth_ms_by_cluster.get(cluster_id).and_then(|by_name| {
+            by_name
+                .iter()
+                .max_by_key(|(_, ms)| **ms)
+                .map(|(name, _)| match *name {
+                    "Priya Shah" => "Priya Shah",
+                    "Marcus Webb" => "Marcus Webb",
+                    _ => unreachable!("only two truth names are constructed in this harness"),
+                })
+        })
+    };
+
+    let mut named_voice_library = 0usize;
+    let mut correct = 0usize;
+    let mut wrong: Vec<(String, i64)> = Vec::new();
+    let mut held_provisional = 0usize;
+
+    println!("\n[lum0231] final roster ({} row(s)):", final_rows.len());
+    for row in &final_rows {
+        let truth = dominant_truth(&row.id);
+        let row_duration_ms: i64 = truth_ms_by_cluster
+            .get(&row.id)
+            .map(|by_name| by_name.values().sum())
+            .unwrap_or(0);
+        println!(
+            "  cluster={} match_source={} name={:?} voice_profile_id={:?} truth={:?} \
+             duration={row_duration_ms}ms",
+            row.id, row.match_source, row.name, row.voice_profile_id, truth
+        );
+        if row.match_source == "voice_library" {
+            named_voice_library += 1;
+            if row.name.as_deref() == truth {
+                correct += 1;
+            } else {
+                wrong.push((
+                    format!("cluster={} shown={:?} truth={:?}", row.id, row.name, truth),
+                    row_duration_ms,
+                ));
+            }
+        } else if row.match_source == "provisional" {
+            held_provisional += 1;
+        }
+    }
+    println!(
+        "\n[lum0231] SUMMARY: voice_library={named_voice_library} correct={correct} \
+         wrong={} provisional={held_provisional}",
+        wrong.len()
+    );
+    if !wrong.is_empty() {
+        println!("[lum0231] WRONG rows (name shown, does not match constructed truth):");
+        for (desc, duration_ms) in &wrong {
+            println!("  {desc} duration={duration_ms}ms");
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // The assertion that matters (LUM-0231 acceptance criterion #1): no
+    // checkpoint ever shows a library name in the UI while that cluster is
+    // still below acoustic authority (< 2 confirming observations).
+    // ---------------------------------------------------------------------
+    let premature_prints: Vec<&Checkpoint> = checkpoints
+        .iter()
+        .filter(|c| c.below_authority && c.ui_match_source.as_deref() == Some("voice_library"))
+        .collect();
+    assert!(
+        premature_prints.is_empty(),
+        "a library name printed in the UI while its cluster was still below acoustic authority \
+         (< {} observations): {:?}",
+        gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY,
+        premature_prints
+            .iter()
+            .map(|c| (c.turn_index, c.label, c.turn_ms, &c.ui_name))
+            .collect::<Vec<_>>()
+    );
+
+    // Priya's very first turn (1 observation, ~1.5s) is the owner's exact
+    // scenario: the raw engine names her immediately, but the UI must not.
+    let first_priya = checkpoints
+        .iter()
+        .find(|c| c.label == "S1")
+        .expect("Priya's first turn checkpoint");
+    assert_eq!(
+        first_priya.raw_name.as_deref(),
+        Some("Priya Shah"),
+        "sanity: same-voice single-observation match should name immediately at the engine layer \
+         (LUM-0073, unchanged) — got {:?}",
+        first_priya.raw_name
+    );
+    assert_eq!(
+        first_priya.ui_match_source.as_deref(),
+        Some("provisional"),
+        "LUM-0231: a below-authority library name must render as provisional on the owner's \
+         exact scenario (1 observation, {}ms first utterance) — got {:?}",
+        first_priya.turn_ms,
+        first_priya.ui_match_source
+    );
+
+    // Every row that DOES carry a library name must match this harness's own
+    // constructed truth — do not soften this into a ratio.
+    assert!(
+        wrong.is_empty(),
+        "{} row(s) carry a library name that does not match truth: {:?}",
+        wrong.len(),
+        wrong
+    );
+
+    // Confirmed matches still print immediately once the budget is met — no
+    // lag regression.
+    assert!(
+        named_voice_library >= 1,
+        "expected at least one confirmed voice_library row by the end of the meeting"
+    );
+
+    println!(
+        "\nPASS: {} premature reveal(s) the raw engine would have shown were withheld by the \
+         Part B gate; {named_voice_library} confirmed library name(s) printed, all {correct} \
+         correct against this harness's constructed truth, {} wrong, {held_provisional} held \
+         provisional at some point. This fixture does NOT reproduce a genuinely WRONG library \
+         name (see doc comment: no confusable voice pair was found among synthesized `say` \
+         voices) — acceptance criterion #2 (thin-match correction) is unproven here.\n",
+        premature_reveals_prevented.len(),
+        wrong.len()
+    );
+}
+
 /// CI-checkable core of the LUM-0074 DER gate: the metrics and the local-vs-vendor
 /// decision, exercised on synthetic label vectors so they run in the normal test
 /// suite (no ONNX model, no recording). The full pipeline over a real meeting
@@ -2798,7 +5384,11 @@ fn threshold_eval() {
 /// gate's arithmetic is regression-guarded even before a fixture exists.
 #[cfg(test)]
 mod gate_tests {
-    use super::{bcubed, label_turns_by_segments, local_first_gate, purity, RefSeg};
+    use super::{
+        bcubed, bcubed_weighted, cluster, der_gate_verdict, label_turns_by_segments,
+        local_first_gate, oversplit_gate_verdict, purity, time_weighted_der, PipelineSweepBest,
+        RefSeg, SHIPPED_THRESHOLD,
+    };
 
     fn approx(a: f32, b: f32) {
         assert!((a - b).abs() < 1e-3, "expected {b}, got {a}");
@@ -2828,6 +5418,49 @@ mod gate_tests {
         assert_eq!(
             label_turns_by_segments(&turns, 16_000, &segs),
             vec![Some("A".to_string()), None, Some("B".to_string()), None]
+        );
+    }
+
+    /// The property the whole metric exists for: cutting the same speech into
+    /// more turns must not change the score. Plain `bcubed` counts turns, so it
+    /// moves; the weighted one counts time, so it does not.
+    ///
+    /// This is what makes it safe as a purity signal here. A change that merely
+    /// re-cuts rows — the row-shortening trick that has faked progress on
+    /// LUM-0223 — cannot buy a better number, and a change that makes turns
+    /// longer while keeping every word on the right speaker cannot be punished
+    /// for it.
+    #[test]
+    fn time_weighted_bcubed_does_not_move_when_turns_are_merely_resplit() {
+        // Two speakers, two turns each, 4 s apiece.
+        let hyp = [0usize, 0, 1, 1];
+        let refs = [0usize, 0, 1, 1];
+        let w = [4.0f64, 4.0, 4.0, 4.0];
+        let (_, _, whole) = bcubed_weighted(&hyp, &refs, &w);
+
+        // Same audio, same attribution, every turn split in half.
+        let hyp_split = [0usize, 0, 0, 0, 1, 1, 1, 1];
+        let refs_split = [0usize, 0, 0, 0, 1, 1, 1, 1];
+        let w_split = [2.0f64; 8];
+        let (_, _, split) = bcubed_weighted(&hyp_split, &refs_split, &w_split);
+        approx(split, whole);
+
+        // And an UNEVEN resplit, which is what a real boundary change looks
+        // like: one 8 s turn against 1 s + 7 s.
+        let (_, _, uneven) = bcubed_weighted(&[0, 0, 1, 1], &[0, 0, 1, 1], &[1.0, 7.0, 4.0, 4.0]);
+        approx(uneven, whole);
+    }
+
+    /// Weighting by duration must not blind the metric to real errors: one
+    /// speaker's long turn credited to another has to score worse.
+    #[test]
+    fn time_weighted_bcubed_still_punishes_a_genuinely_wrong_merge() {
+        let (_, _, clean) = bcubed_weighted(&[0, 0, 1, 1], &[0, 0, 1, 1], &[4.0, 4.0, 4.0, 4.0]);
+        // Same reference, but our clustering folds one of B's turns into A.
+        let (_, _, merged) = bcubed_weighted(&[0, 0, 0, 1], &[0, 0, 1, 1], &[4.0, 4.0, 4.0, 4.0]);
+        assert!(
+            merged < clean,
+            "a wrong merge must lower the score: {merged} vs {clean}"
         );
     }
 
@@ -2901,5 +5534,359 @@ mod gate_tests {
         // Now a genuine purity regression at equal-or-better F1 is surfaced.
         let regressed = local_first_gate(&[0, 0, 0, 1], &[0, 0, 1, 1], &refs);
         assert!(regressed.purity_regressed);
+    }
+
+    /// Scores at the shipped threshold, with a sweep that did better elsewhere.
+    fn shipped(der: f64, b3_f1: f32) -> Option<PipelineSweepBest> {
+        Some(PipelineSweepBest {
+            der,
+            b3_f1,
+            b3_f1_weighted: b3_f1,
+            best_der: Some(der - 0.05),
+            best_b3_f1: Some(b3_f1 + 0.05),
+            best_b3_f1_weighted: Some(b3_f1 + 0.05),
+            clusters_at_shipped: 2,
+            truth_speakers: 2,
+        })
+    }
+
+    #[test]
+    fn der_gate_passes_within_bounds_and_without_bounds() {
+        let best = shipped(0.12, 0.91);
+        assert!(der_gate_verdict(best, Some(0.16), Some(0.85)).is_ok());
+        assert!(der_gate_verdict(best, None, None).is_ok());
+        assert!(der_gate_verdict(None, None, None).is_ok());
+    }
+
+    #[test]
+    fn der_gate_fails_on_der_regression() {
+        let best = shipped(0.19, 0.95);
+        let err = der_gate_verdict(best, Some(0.16), None).unwrap_err();
+        assert!(err.contains("19.00%"), "actual DER in message: {err}");
+        assert!(err.contains("16.00%"), "bound in message: {err}");
+    }
+
+    #[test]
+    fn der_gate_fails_on_b3_f1_regression_and_on_missing_scores() {
+        let best = shipped(0.10, 0.70);
+        assert!(der_gate_verdict(best, None, Some(0.85)).is_err());
+        // Bounds requested but the sweep produced nothing → loud failure, not
+        // a silent pass.
+        assert!(der_gate_verdict(None, Some(0.16), None).is_err());
+    }
+
+    /// The defect this gate had: it asserted the best score anywhere in the
+    /// threshold sweep, so a build could be below the floor at the threshold it
+    /// actually runs and the harness would still print PASS. Both bounds here
+    /// are satisfied *somewhere* in the sweep and violated where it matters.
+    #[test]
+    fn der_gate_judges_the_shipped_threshold_not_the_sweeps_best_moment() {
+        let best = Some(PipelineSweepBest {
+            der: 0.28,
+            b3_f1: 0.86,
+            b3_f1_weighted: 0.86,
+            best_der: Some(0.14),
+            best_b3_f1: Some(0.94),
+            best_b3_f1_weighted: Some(0.94),
+            clusters_at_shipped: 2,
+            truth_speakers: 2,
+        });
+
+        let der_error = der_gate_verdict(best, Some(0.16), None).unwrap_err();
+        assert!(der_error.contains("28.00%"), "shipped DER: {der_error}");
+        assert!(
+            der_error.contains("14.00%") && der_error.contains("not what ships"),
+            "the better sweep score is named as a diagnostic, not a defence: {der_error}"
+        );
+
+        let f1_error = der_gate_verdict(best, None, Some(0.90)).unwrap_err();
+        assert!(
+            f1_error.contains("0.860"),
+            "shipped time-weighted B3-F1: {f1_error}"
+        );
+        assert!(
+            f1_error.contains("0.940") && f1_error.contains("not what ships"),
+            "same for the F1 side: {f1_error}"
+        );
+    }
+
+    /// LUM-0192 gate-metric audit (`findings/b3-scorer-audit.md`): the B3-F1
+    /// floor must read [`PipelineSweepBest::b3_f1_weighted`] (time-weighted),
+    /// never [`PipelineSweepBest::b3_f1`] (count-weighted) — the count-
+    /// weighted score is computed over the pipeline's own hypothesis turns,
+    /// so it rewards chopping turns finer and punishes legitimate merges.
+    /// Proven by making the two metrics disagree in both directions.
+    #[test]
+    fn der_gate_asserts_the_time_weighted_b3_f1_not_the_count_weighted_one() {
+        // Count-weighted would have FAILED the floor used here; time-weighted
+        // clears it. If the gate still read count-weighted this would fail.
+        let low_count_high_weighted = Some(PipelineSweepBest {
+            der: 0.10,
+            b3_f1: 0.70,
+            b3_f1_weighted: 0.97,
+            best_der: Some(0.10),
+            best_b3_f1: Some(0.70),
+            best_b3_f1_weighted: Some(0.97),
+            clusters_at_shipped: 2,
+            truth_speakers: 2,
+        });
+        assert!(
+            der_gate_verdict(low_count_high_weighted, None, Some(0.90)).is_ok(),
+            "a low count-weighted score must not fail the gate when the time-weighted score \
+             clears the floor"
+        );
+
+        // The reverse: count-weighted would have PASSED the old floor;
+        // time-weighted fails it. The gate must fail, and its message must
+        // name the time-weighted number while still watching (not asserting)
+        // the count-weighted one, so it is never silently dropped.
+        let high_count_low_weighted = Some(PipelineSweepBest {
+            der: 0.10,
+            b3_f1: 0.97,
+            b3_f1_weighted: 0.70,
+            best_der: Some(0.10),
+            best_b3_f1: Some(0.97),
+            best_b3_f1_weighted: Some(0.85),
+            clusters_at_shipped: 2,
+            truth_speakers: 2,
+        });
+        let err = der_gate_verdict(high_count_low_weighted, None, Some(0.90)).unwrap_err();
+        assert!(
+            err.contains("time-weighted B3-F1 0.700"),
+            "the failure names the asserted (time-weighted) number: {err}"
+        );
+        assert!(
+            err.contains("below the bound 0.900"),
+            "the failure names the floor: {err}"
+        );
+        assert!(
+            err.contains("0.850") && err.contains("not what ships"),
+            "the sweep-best time-weighted number is named as a diagnostic: {err}"
+        );
+        assert!(
+            err.contains("count-weighted B3-F1 0.970") && err.contains("watched only, not gated"),
+            "the watched count-weighted number is named, never silently dropped: {err}"
+        );
+        assert!(
+            !err.contains("time-weighted B3-F1 0.970"),
+            "must not have gated on the count-weighted value instead: {err}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // LUM-0192 over-split gate. The rejected 2026-08-13 change-point splitter
+    // turned a four-person fixture into five reported speakers, and every
+    // aggregate the harnesses assert stayed inside its bound; the cost was only
+    // visible by hand-reading a per-turn trace. These tests pin the assertion
+    // that would have failed it.
+    // -----------------------------------------------------------------------
+
+    /// A pipeline result carrying a chosen cluster count against a chosen roster.
+    fn roster(clusters_at_shipped: usize, truth_speakers: usize) -> Option<PipelineSweepBest> {
+        Some(PipelineSweepBest {
+            der: 0.15,
+            b3_f1: 0.98,
+            b3_f1_weighted: 0.98,
+            best_der: Some(0.14),
+            best_b3_f1: Some(0.99),
+            best_b3_f1_weighted: Some(0.99),
+            clusters_at_shipped,
+            truth_speakers,
+        })
+    }
+
+    #[test]
+    fn oversplit_gate_passes_when_clusters_match_or_undercount_the_roster() {
+        // Exactly right.
+        assert!(oversplit_gate_verdict(roster(4, 4), true).is_ok());
+        // Fewer clusters than people is the OPPOSITE failure — two voices merged
+        // into one. DER's confusion term already punishes it and the rest of
+        // LUM-0192 is about fixing it, so this gate must stay silent here rather
+        // than pressure a future change toward splitting.
+        assert!(oversplit_gate_verdict(roster(1, 4), true).is_ok());
+    }
+
+    #[test]
+    fn oversplit_gate_fails_with_both_counts_when_a_phantom_participant_appears() {
+        // The measured shape of the rejected splitter: five reported speakers in
+        // a four-person call.
+        let error = oversplit_gate_verdict(roster(5, 4), true).unwrap_err();
+        assert!(
+            error.contains("reported 5 speakers"),
+            "the reported count is in the message: {error}"
+        );
+        assert!(
+            error.contains("contains 4"),
+            "the truth roster is in the message: {error}"
+        );
+        assert!(
+            error.contains("1 spurious"),
+            "the difference is stated, not left to the reader: {error}"
+        );
+    }
+
+    #[test]
+    fn oversplit_gate_is_silent_when_not_requested_and_loud_when_it_has_nothing_to_judge() {
+        // Off by default. The release gate (scripts/speaker-harness.sh) scores a
+        // windowed slice of a natural meeting, whose reference roster is not
+        // guaranteed to list everyone audible, so it must not inherit this
+        // assertion by accident.
+        assert!(oversplit_gate_verdict(roster(5, 4), false).is_ok());
+        assert!(oversplit_gate_verdict(None, false).is_ok());
+        // Requested but unscoreable is a failure, not a quiet pass — the same
+        // rule the DER gate follows.
+        assert!(oversplit_gate_verdict(None, true).is_err());
+    }
+
+    /// End-to-end through the real clustering, at the real shipped threshold.
+    ///
+    /// This is the red proof the rejected splitter itself can no longer give:
+    /// its code is gone, so instead the embeddings are shaped the way its
+    /// per-turn trace described. Speaker A speaks twice, speaker B speaks twice,
+    /// and one further piece is carved out of A's own continuous speech but does
+    /// not resemble A closely enough to rejoin them. Two people are in the room;
+    /// the pipeline reports three.
+    #[test]
+    fn oversplit_gate_fires_on_a_fragment_that_originates_a_cluster_instead_of_joining_one() {
+        let a = vec![1.0, 0.0, 0.0];
+        let b = vec![0.0, 1.0, 0.0];
+        // cos(fragment, A) = 0.30 — under the shipped 0.40 match bar, so this
+        // piece of A's speech starts a cluster of its own.
+        let stray_fragment = vec![0.30, 0.0, 0.954];
+        let (_clusters, labels) = cluster(
+            &[
+                a.clone(),
+                a.clone(),
+                b.clone(),
+                b.clone(),
+                stray_fragment.clone(),
+            ],
+            SHIPPED_THRESHOLD,
+        );
+        let distinct = labels
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        assert_eq!(distinct, 3, "labels: {labels:?}");
+
+        let over_split = Some(PipelineSweepBest {
+            der: 0.15,
+            b3_f1: 0.98,
+            b3_f1_weighted: 0.98,
+            best_der: None,
+            best_b3_f1: None,
+            best_b3_f1_weighted: None,
+            clusters_at_shipped: distinct,
+            truth_speakers: 2,
+        });
+        let error = oversplit_gate_verdict(over_split, true).unwrap_err();
+        assert!(error.contains("reported 3 speakers"), "{error}");
+        assert!(error.contains("contains 2"), "{error}");
+
+        // Same fixture, same gate: when the carved-out piece resembles A enough
+        // to rejoin them (cos 0.80), two people produce two clusters and the
+        // gate passes. The gate reacts to the extra identity, not to the cut.
+        let rejoining_fragment = vec![0.80, 0.0, 0.60];
+        let (_c2, labels2) = cluster(
+            &[a.clone(), a, b.clone(), b, rejoining_fragment],
+            SHIPPED_THRESHOLD,
+        );
+        let distinct2 = labels2
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        assert_eq!(distinct2, 2, "labels: {labels2:?}");
+        assert!(oversplit_gate_verdict(roster(distinct2, 2), true).is_ok());
+    }
+
+    #[test]
+    fn time_weighted_der_is_label_permutation_invariant() {
+        let reference = vec![
+            RefSeg {
+                start: 0.0,
+                end: 1.0,
+                speaker: "A".into(),
+            },
+            RefSeg {
+                start: 1.0,
+                end: 2.0,
+                speaker: "B".into(),
+            },
+        ];
+        let hypothesis = vec![
+            RefSeg {
+                start: 0.0,
+                end: 1.0,
+                speaker: "cluster-9".into(),
+            },
+            RefSeg {
+                start: 1.0,
+                end: 2.0,
+                speaker: "cluster-4".into(),
+            },
+        ];
+        let score = time_weighted_der(&reference, &hypothesis);
+        approx(score.der as f32, 0.0);
+        approx(score.missed_speech_seconds as f32, 0.0);
+        approx(score.false_alarm_seconds as f32, 0.0);
+        approx(score.confusion_seconds as f32, 0.0);
+    }
+
+    #[test]
+    fn time_weighted_der_counts_a_missed_brief_overlapping_speaker() {
+        let reference = vec![
+            RefSeg {
+                start: 0.0,
+                end: 2.0,
+                speaker: "A".into(),
+            },
+            RefSeg {
+                start: 0.5,
+                end: 0.75,
+                speaker: "brief-B".into(),
+            },
+        ];
+        let hypothesis = vec![RefSeg {
+            start: 0.0,
+            end: 2.0,
+            speaker: "only-A".into(),
+        }];
+        let score = time_weighted_der(&reference, &hypothesis);
+        approx(score.reference_speaker_seconds as f32, 2.25);
+        approx(score.missed_speech_seconds as f32, 0.25);
+        approx(score.der as f32, 0.25 / 2.25);
+    }
+
+    #[test]
+    fn time_weighted_der_separates_false_alarm_and_confusion() {
+        let reference = vec![
+            RefSeg {
+                start: 0.0,
+                end: 1.0,
+                speaker: "A".into(),
+            },
+            RefSeg {
+                start: 1.0,
+                end: 2.0,
+                speaker: "B".into(),
+            },
+        ];
+        let hypothesis = vec![
+            RefSeg {
+                start: 0.0,
+                end: 2.0,
+                speaker: "merged".into(),
+            },
+            RefSeg {
+                start: 2.0,
+                end: 3.0,
+                speaker: "noise".into(),
+            },
+        ];
+        let score = time_weighted_der(&reference, &hypothesis);
+        approx(score.confusion_seconds as f32, 1.0);
+        approx(score.false_alarm_seconds as f32, 1.0);
+        approx(score.missed_speech_seconds as f32, 0.0);
+        approx(score.der as f32, 1.0);
     }
 }

@@ -4,6 +4,13 @@
 **Branch:** redesign/phase-2
 **Author:** eng-review pass, 2026-07-09
 
+> **2026-07-25 amendment:** Soniox now provides client-safe, scoped temporary
+> API keys for `transcribe_websocket` and explicitly recommends direct streaming
+> for the lowest latency. Managed Soniox therefore uses the `temp-token`/direct
+> arm. The relay described below is retained as an operational fallback, not the
+> primary managed route. This supersedes fixed constraint 2 and the Soniox rows
+> in the original diagrams; the master key remains server-only.
+
 ## Problem
 
 Managed mode is the main model. An admin picks the live STT vendor per capability

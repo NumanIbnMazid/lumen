@@ -189,4 +189,4 @@ This audit covers the **end-to-end recap / summary template** surface on `main`:
 | Low | 3 |
 | Nit | 2 |
 
-**Report path:** `/Users/numanibnmazid/Workspace/Personal/Projects/lumen/docs/audits/summary-template-feature-audit-2026-05-17.md`
+**Report path:** `<owner-home>/Workspace/Personal/Projects/lumen/docs/audits/summary-template-feature-audit-2026-05-17.md`

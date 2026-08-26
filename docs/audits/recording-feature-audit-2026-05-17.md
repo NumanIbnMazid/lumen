@@ -965,4 +965,4 @@ Several deliberate engineering investments held up well under scrutiny:
 
 **Top 5 to fix first:** A1 (audio writer race) · A2 (Linux UB) · B1/C2 (`prepare_playback` arbitrary-path decrypt) · B2 (`wav_duration_ms` IPC-thread freeze) · B3 (Speechmatics no reconnect).
 
-**Report path:** `/Users/numanibnmazid/Workspace/Personal/Projects/lumen/docs/audits/recording-feature-audit-2026-05-17.md`
+**Report path:** `<owner-home>/Workspace/Personal/Projects/lumen/docs/audits/recording-feature-audit-2026-05-17.md`

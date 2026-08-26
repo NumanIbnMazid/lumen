@@ -3,13 +3,447 @@
 //! backends build on these so the audio-path constants, event shapes, and
 //! backpressure math stay identical across vendors.
 
+use std::{
+    collections::VecDeque,
+    io::{self, Write},
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        mpsc, Arc, Condvar, Mutex, OnceLock, Weak,
+    },
+    time::{Duration, Instant},
+};
+
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+
 use serde::Serialize;
 use tauri::Emitter;
+
+use crate::{audio::AudioRingBuffer, live_transcript_buffer::LiveTranscriptBuffer};
 
 /// PCM frame size fed to every uplink. Matches the mixer tick and Speechmatics.
 pub const FRAME_MS: u64 = 20;
 /// Slow safety wake so backlog management + stop still run during long silences.
 pub const SAFETY_WAKE_MS: u64 = 200;
+
+/// Hard floor for the live uplink ring, in seconds of retained audio
+/// (decision 0001 — "bound the live uplink ring over strict losslessness").
+///
+/// Chosen from a deterministic slow-consumer model:
+///
+/// 1. **Recovery.** At a conservative 1.16× recovery rate, a backlog of `C`
+///    seconds needs
+///    `C / (rate − 1)` seconds of speech to clear: C = 4 s ⇒ **25–46 s**,
+///    recoverable inside a meeting. Larger queues take minutes to clear.
+/// 2. **Liveness.** Soniox holds ≈4.1 s of provisional context before a stable
+///    final. Capping the uplink at 4 s keeps this link at most equal to the
+///    vendor's own irreducible term, so the uplink stops being the dominant
+///    contributor.
+///
+/// It also leaves margin for ordinary connection jitter.
+pub const LIVE_UPLINK_RING_CAP_SECONDS: f64 = 4.0;
+
+/// Hard ceiling, above which retained audio is shed **regardless** of whether
+/// the uplink is currently recovering.
+///
+/// Derived from the stop path, not from taste: `flush_and_finalize` gets a 10 s
+/// flush budget before the `<fin>` barrier. A ring deeper than ~10 s of audio
+/// cannot be delivered before Stop completes, so retaining it is not
+/// losslessness — it is audio that will be discarded later anyway, after having
+/// delayed every caption in the meantime. Shedding here is the same loss, made
+/// visible and made early.
+pub const LIVE_UPLINK_RING_CEILING_SECONDS: f64 = 10.0;
+
+/// Effective bound for a session. The user setting may choose within the safe
+/// transport window but cannot disable the hard ceiling.
+pub fn uplink_ring_cap_seconds(max_ring_seconds: f64) -> f64 {
+    if !max_ring_seconds.is_finite() {
+        return LIVE_UPLINK_RING_CAP_SECONDS;
+    }
+    max_ring_seconds.clamp(
+        LIVE_UPLINK_RING_CAP_SECONDS,
+        LIVE_UPLINK_RING_CEILING_SECONDS,
+    )
+}
+
+pub fn uplink_ring_ceiling_seconds(_max_ring_seconds: f64) -> f64 {
+    LIVE_UPLINK_RING_CEILING_SECONDS
+}
+
+/// Persist any loss enforced by the producer-side absolute ring bound.
+///
+/// Sender-side checks are insufficient because a socket future may stop being
+/// polled while capture continues. The ring owns the true bound; adapters call
+/// this at every control-loop opportunity so the loss is typed and durable.
+pub fn report_hard_limit_drops(
+    ring: &AudioRingBuffer,
+    live_buffer: Option<&std::sync::Arc<LiveTranscriptBuffer>>,
+    native_rate: u32,
+    signal: &str,
+) -> usize {
+    let dropped = ring.take_hard_limit_dropped_samples();
+    if dropped > 0 {
+        if let Some(buffer) = live_buffer {
+            buffer.record_dropped_audio(
+                dropped.saturating_mul(1_000) as i64 / native_rate.max(1) as i64,
+                signal,
+            );
+        }
+    }
+    dropped
+}
+
+/// Close a live route's accounting on every terminal path, including a Stop
+/// during connect/setup where no send loop ever had a chance to report.
+pub fn report_terminal_audio_loss(
+    ring: &AudioRingBuffer,
+    live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
+    native_rate: u32,
+    hard_limit_signal: &str,
+    retained_signal: &str,
+) -> usize {
+    let hard_dropped = report_hard_limit_drops(ring, live_buffer, native_rate, hard_limit_signal);
+    let retained = ring.drain_all().len();
+    if retained > 0 {
+        if let Some(buffer) = live_buffer {
+            buffer.record_dropped_audio(samples_to_ms(retained, native_rate), retained_signal);
+        }
+    }
+    hard_dropped.saturating_add(retained)
+}
+
+pub fn new_pending_audio() -> Arc<AtomicUsize> {
+    Arc::new(AtomicUsize::new(0))
+}
+
+pub fn note_pending_audio(pending: &AtomicUsize, samples: usize) {
+    pending.fetch_add(samples, Ordering::Relaxed);
+}
+
+pub fn acknowledge_pending_audio(pending: &AtomicUsize, samples: usize) {
+    let previous = pending.fetch_sub(samples, Ordering::Relaxed);
+    debug_assert!(previous >= samples, "pending audio counter underflow");
+}
+
+/// Persist PCM removed from the ring but cancelled before a successful socket
+/// flush. The counter is owned outside the send future, so receive-first
+/// cancellation cannot erase the evidence with the future's stack frame.
+pub fn record_cancelled_pending_audio(
+    pending: &AtomicUsize,
+    live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
+    native_rate: u32,
+    signal: &str,
+) -> usize {
+    let dropped = pending.swap(0, Ordering::Relaxed);
+    if dropped > 0 {
+        if let Some(buffer) = live_buffer {
+            buffer.record_dropped_audio(samples_to_ms(dropped, native_rate), signal);
+        }
+    }
+    dropped
+}
+
+/// How much of the cap to retain after shedding. Keeping a slice rather than
+/// draining to zero avoids a hard discontinuity in the vendor's acoustic
+/// context at the splice point.
+pub const UPLINK_SHED_KEEP_FRACTION: f64 = 0.5;
+
+/// Whether the uplink must shed now.
+///
+/// Deliberately **not** a flat soft cap. A transient backlog can recover when
+/// the uplink runs faster than realtime; shedding that excursion would trade a
+/// fixable delay for an unfixable hole.
+///
+/// So: above the soft cap, shed only when the backlog **cannot** clear inside
+/// `UPLINK_RECOVERY_BUDGET` at the currently measured rate. Above the hard
+/// ceiling, shed regardless, because past that depth the stop path cannot
+/// deliver the audio anyway.
+///
+/// `recent_drain_rate` is `None` until the meter has a reading, in which case
+/// only the ceiling applies — an unmeasured uplink is never assumed starved.
+pub fn should_shed_uplink(
+    queued_samples: usize,
+    cap_samples: usize,
+    ceiling_samples: usize,
+    native_rate: u32,
+    recent_drain_rate: Option<f64>,
+) -> bool {
+    if ceiling_samples > 0 && queued_samples > ceiling_samples {
+        return true;
+    }
+    if cap_samples == 0 || queued_samples <= cap_samples {
+        return false;
+    }
+    let Some(rate) = recent_drain_rate else {
+        return false;
+    };
+    // At or below realtime the surplus is zero or negative: the backlog is
+    // permanent, so retaining it only delays every later caption.
+    if rate <= 1.0 {
+        return true;
+    }
+    let backlog_secs = samples_to_ms(queued_samples, native_rate) as f64 / 1_000.0;
+    backlog_secs / (rate - 1.0) > UPLINK_RECOVERY_BUDGET.as_secs_f64()
+}
+
+/// How long the user may be asked to tolerate elevated caption lag while a
+/// transient backlog works itself off.
+///
+/// Sixty seconds is the outer recovery window used by the deterministic
+/// slow-consumer model.
+pub const UPLINK_RECOVERY_BUDGET: Duration = Duration::from_secs(60);
+
+const LOSSLESS_BACKLOG_WARN_INTERVAL: Duration = Duration::from_secs(5);
+
+/// One-shot-then-every-5-s gate for a condition that persists across a tight
+/// send loop. Without it a 20 ms loop emits thousands of identical warnings and
+/// buries the progress telemetry that explains the delay.
+#[derive(Default)]
+pub struct BacklogWarningGate {
+    last_warn: Option<tokio::time::Instant>,
+}
+
+impl BacklogWarningGate {
+    pub fn should_warn(&mut self, now: tokio::time::Instant) -> bool {
+        let due = match self.last_warn {
+            None => true,
+            Some(last_warn) => {
+                now.saturating_duration_since(last_warn) >= LOSSLESS_BACKLOG_WARN_INTERVAL
+            }
+        };
+        if due {
+            self.last_warn = Some(now);
+        }
+        due
+    }
+
+    pub fn mark_recovered(&mut self) {
+        self.last_warn = None;
+    }
+}
+
+/// Link-2 instrument for the LUM-0090 latency chain: how fast the uplink
+/// actually hands audio to the wire, and how much of that wall time was spent
+/// blocked inside `Sink::send`.
+///
+/// This is the measurement the ticket had been missing. `arrival lag` is taken
+/// from the tap, and the tap is fed *at drain*, so it is structurally blind to
+/// everything upstream of the wire. Without a drain-rate meter, a consumer that
+/// runs at 0.2× realtime and a vendor that finalizes 40 s late look identical.
+pub struct UplinkDrainMeter {
+    started: tokio::time::Instant,
+    /// **Wire clock.** Audio the socket has *accepted* — advanced only once the
+    /// flush that carried it returned Ok. See `record_flush`.
+    audio_ms_sent: u64,
+    /// Raw PCM bytes the socket has accepted, same accounting point as above.
+    bytes_written: u64,
+    /// Fed into the sink but not yet confirmed by a flush. Held separately so a
+    /// blocked write can never inflate the wire clock.
+    audio_ms_pending: u64,
+    bytes_pending: u64,
+    blocked: Duration,
+    last_report: tokio::time::Instant,
+    last_report_audio_ms: u64,
+    last_report_at: tokio::time::Instant,
+    window_started: tokio::time::Instant,
+    window_audio_ms: u64,
+    recent_rate: Option<f64>,
+    /// End of the previous send-loop iteration, for the starvation gauge below.
+    last_iteration_at: tokio::time::Instant,
+}
+
+/// Rolling window over which `recent_rate` is recomputed. Short enough to react
+/// to a stall within a couple of seconds, long enough not to read scheduler
+/// jitter as starvation.
+const DRAIN_RATE_WINDOW: Duration = Duration::from_secs(2);
+
+/// One drain-rate reading, expressed relative to realtime.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UplinkDrainReading {
+    /// Audio seconds delivered per wall second since the previous reading.
+    pub interval_rate: f64,
+    /// Audio seconds delivered per wall second since the stream opened.
+    pub session_rate: f64,
+    /// Fraction of session wall time spent awaiting the socket.
+    pub blocked_fraction: f64,
+    pub blocked_ms: i64,
+}
+
+impl UplinkDrainMeter {
+    pub fn new() -> Self {
+        let now = tokio::time::Instant::now();
+        Self {
+            started: now,
+            audio_ms_sent: 0,
+            bytes_written: 0,
+            audio_ms_pending: 0,
+            bytes_pending: 0,
+            blocked: Duration::ZERO,
+            last_report: now,
+            last_report_audio_ms: 0,
+            last_report_at: now,
+            window_started: now,
+            window_audio_ms: 0,
+            recent_rate: None,
+            last_iteration_at: now,
+        }
+    }
+
+    /// One frame handed to the sink. Nothing is on the wire yet: `feed` only
+    /// queues, so this audio is *pending* until a flush confirms it.
+    pub fn record_feed(&mut self, bytes: usize, audio_ms: u64, blocked: Duration) {
+        self.bytes_pending = self.bytes_pending.saturating_add(bytes as u64);
+        self.audio_ms_pending = self.audio_ms_pending.saturating_add(audio_ms);
+        self.blocked = self.blocked.saturating_add(blocked);
+    }
+    /// **The byte counter at the socket write** (LUM-0090 B3). Called only after
+    /// `Sink::flush` returned `Ok`, i.e. once the bytes really are in the kernel
+    /// socket buffer, so `audio_ms_sent`/`bytes_written` are a *wire* clock.
+    ///
+    /// This is the instrument the ticket has been missing since 2026-07-28. The
+    /// tap clock (`stream_end_ms`, persisted as `sent_audio_ms`) advances when a
+    /// chunk leaves the ring — before it is written — so on its own it cannot
+    /// tell "the loop never read from the ring" from "the loop read from the
+    /// ring and the socket refused it". The difference between the two clocks
+    /// is exactly the audio taken from the ring and not delivered.
+    ///
+    /// A flush that never returns therefore leaves this clock *stationary*
+    /// rather than optimistically advanced, which is the property that makes
+    /// the persisted evidence diagnostic after the fact.
+    pub fn record_flush(&mut self, blocked: Duration) {
+        self.blocked = self.blocked.saturating_add(blocked);
+        let audio_ms = std::mem::take(&mut self.audio_ms_pending);
+        self.bytes_written = self
+            .bytes_written
+            .saturating_add(std::mem::take(&mut self.bytes_pending));
+        self.audio_ms_sent = self.audio_ms_sent.saturating_add(audio_ms);
+        self.window_audio_ms = self.window_audio_ms.saturating_add(audio_ms);
+        let elapsed = self.window_started.elapsed();
+        if elapsed >= DRAIN_RATE_WINDOW {
+            self.recent_rate = Some(self.window_audio_ms as f64 / 1_000.0 / elapsed.as_secs_f64());
+            self.window_started = tokio::time::Instant::now();
+            self.window_audio_ms = 0;
+        }
+    }
+
+    /// Audio seconds delivered per wall second over the last ~2 s, or `None`
+    /// before the first full window. Never guessed.
+    pub fn recent_rate(&self) -> Option<f64> {
+        self.recent_rate
+    }
+
+    /// Close out a send-loop iteration and report the wall gap since the
+    /// previous one, together with how much of that gap was spent inside the
+    /// socket.
+    ///
+    /// This is the instrument that separates the two stall signatures the
+    /// LUM-0090 evidence cannot currently distinguish. Both loops of a vendor
+    /// session share one **current-thread** tokio runtime, so:
+    ///
+    /// * gap large, mostly `blocked` ⇒ the vendor/socket is not accepting audio;
+    /// * gap large, barely `blocked` ⇒ something else on the same runtime held
+    ///   it — head-of-line blocking, not backpressure. The receive loop commits
+    ///   finals synchronously on this runtime, so a slow commit starves the
+    ///   uplink and produces exactly the observed "wall clock advances, audio
+    ///   clock does not" bursts.
+    pub fn close_iteration(&mut self, blocked_this_iteration: Duration) -> IterationGap {
+        let now = tokio::time::Instant::now();
+        let total = now.saturating_duration_since(self.last_iteration_at);
+        self.last_iteration_at = now;
+        IterationGap {
+            total,
+            blocked: blocked_this_iteration.min(total),
+        }
+    }
+}
+
+/// Wall time spanned by one send-loop iteration, split by cause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IterationGap {
+    pub total: Duration,
+    pub blocked: Duration,
+}
+
+impl IterationGap {
+    /// Wall time unaccounted for by the socket — i.e. time the send loop was
+    /// runnable but not running.
+    pub fn starved(&self) -> Duration {
+        self.total.saturating_sub(self.blocked)
+    }
+}
+
+impl UplinkDrainMeter {
+    pub fn blocked_ms(&self) -> i64 {
+        self.blocked.as_millis().min(i64::MAX as u128) as i64
+    }
+
+    /// Wire clock: audio milliseconds the socket has accepted this stream.
+    pub fn audio_ms_sent(&self) -> u64 {
+        self.audio_ms_sent
+    }
+
+    /// Raw PCM bytes the socket has accepted this stream.
+    pub fn bytes_written(&self) -> u64 {
+        self.bytes_written
+    }
+
+    /// Audio fed to the sink but not yet confirmed by a flush. Non-zero while a
+    /// write is pended; a large value beside a stationary wire clock is the
+    /// signature of a peer that has stopped reading.
+    pub fn audio_ms_pending(&self) -> u64 {
+        self.audio_ms_pending
+    }
+
+    /// Returns a reading at most once per `interval`. Rate-limited because the
+    /// caller is a hot loop.
+    pub fn poll_report(&mut self, interval: Duration) -> Option<UplinkDrainReading> {
+        let now = tokio::time::Instant::now();
+        if now.saturating_duration_since(self.last_report) < interval {
+            return None;
+        }
+        let interval_wall = now
+            .saturating_duration_since(self.last_report_at)
+            .as_secs_f64();
+        let session_wall = now.saturating_duration_since(self.started).as_secs_f64();
+        let interval_audio = self.audio_ms_sent.saturating_sub(self.last_report_audio_ms) as f64;
+        let reading = UplinkDrainReading {
+            interval_rate: if interval_wall > 0.0 {
+                interval_audio / 1_000.0 / interval_wall
+            } else {
+                0.0
+            },
+            session_rate: if session_wall > 0.0 {
+                self.audio_ms_sent as f64 / 1_000.0 / session_wall
+            } else {
+                0.0
+            },
+            blocked_fraction: if session_wall > 0.0 {
+                (self.blocked.as_secs_f64() / session_wall).min(1.0)
+            } else {
+                0.0
+            },
+            blocked_ms: self.blocked_ms(),
+        };
+        self.last_report = now;
+        self.last_report_at = now;
+        self.last_report_audio_ms = self.audio_ms_sent;
+        Some(reading)
+    }
+}
+
+impl Default for UplinkDrainMeter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Convert a sample count on `native_rate` into milliseconds of audio.
+pub fn samples_to_ms(samples: usize, native_rate: u32) -> i64 {
+    if native_rate == 0 {
+        return 0;
+    }
+    (samples as i64).saturating_mul(1_000) / native_rate as i64
+}
 
 /// Tauri `transcript-segment` payload — identical JSON to the Speechmatics
 /// streamer's so the frontend listener is reused verbatim across vendors.
@@ -22,6 +456,13 @@ pub struct SegmentEvent {
     pub text: String,
     pub language: String,
     pub speaker_id: Option<String>,
+    pub turn_key: Option<String>,
+    pub owner_id: Option<String>,
+    pub owner_provenance: Option<String>,
+    pub assignment_reason: Option<String>,
+    pub provider_turn_token: Option<String>,
+    pub local_candidate_id: Option<String>,
+    pub local_candidate_result: Option<String>,
     pub server_emitted_at_ms: i64,
 }
 
@@ -34,6 +475,13 @@ pub struct PartialEvent {
     pub text: String,
     pub language: String,
     pub speaker_id: Option<String>,
+    pub turn_key: Option<String>,
+    pub owner_id: Option<String>,
+    pub owner_provenance: Option<String>,
+    pub assignment_reason: Option<String>,
+    pub provider_turn_token: Option<String>,
+    pub local_candidate_id: Option<String>,
+    pub local_candidate_result: Option<String>,
     pub server_emitted_at_ms: i64,
 }
 
@@ -44,17 +492,1185 @@ pub fn wall_clock_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Emit off the async runtime so a stop-time worker join can never deadlock the
-/// WebView (the same guard the Speechmatics streamer uses for finals).
-pub fn emit_nonblocking<S: Serialize + Send + 'static + Clone>(
-    app: &tauri::AppHandle,
+/// Map internal mutable-owner reasons onto Unit A's bounded evidence contract.
+/// Provider-specific/raw reason strings never leave the product event.
+pub fn bounded_owner_provenance(speaker_id: Option<&str>, internal_reason: Option<&str>) -> String {
+    let Some(_speaker_id) = speaker_id else {
+        return "unresolved".to_string();
+    };
+    let reason = internal_reason.unwrap_or_default().to_ascii_lowercase();
+    if reason.contains("manual") {
+        "manual"
+    } else if reason.contains("profile") || reason.contains("recogn") {
+        "profile_match"
+    } else if reason.contains("local") || reason.contains("acoustic") {
+        "local"
+    } else {
+        "provider"
+    }
+    .to_string()
+}
+
+/// Accept a provider-native confidence value only when it is a finite
+/// probability. Missing or malformed evidence stays missing: callers must
+/// never turn "unavailable" into a low score.
+pub fn provider_confidence(value: Option<f64>) -> Option<f64> {
+    value.filter(|confidence| confidence.is_finite() && (0.0..=1.0).contains(confidence))
+}
+
+/// Mean of provider-native word confidences within one provider segment.
+///
+/// This is useful evidence only inside that provider/model/language cohort. It
+/// is deliberately not called "accuracy" and must not be compared across
+/// vendors without labelled calibration.
+pub fn mean_provider_confidence(sum: f64, count: usize) -> Option<f64> {
+    (count > 0).then(|| sum / count as f64)
+}
+
+/// Convert a provider-owned error discriminator into a bounded telemetry code.
+/// Human-readable messages may contain request data or credentials and must
+/// never be persisted in transcript metadata.
+pub fn stable_stream_signal(provider: &str, raw_kind: Option<&str>) -> String {
+    let candidate = raw_kind.unwrap_or("error").trim().to_ascii_lowercase();
+    let kind = if !candidate.is_empty()
+        && candidate.len() <= 64
+        && candidate
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
+    {
+        candidate
+    } else {
+        "error".to_string()
+    };
+    format!("{provider}:{kind}")
+}
+
+/// Maximum queued lossless/partial jobs and aggregate serialized payload.
+/// One worker may additionally be executing a job already counted here.
+pub const LIVE_EVENT_JOB_CAP: usize = 256;
+pub const LIVE_EVENT_BYTE_CAP: usize = 1024 * 1024;
+pub const LIVE_EVENT_PAYLOAD_CAP: usize = 64 * 1024;
+pub const LIVE_EVENT_SATURATION_WAIT: Duration = Duration::from_millis(250);
+/// Provider-owned WebSocket JSON is rejected before parsing/copying above this
+/// boundary. Transport configuration should apply the same cap where possible.
+pub const MAX_INBOUND_EVENT_BYTES: usize = 256 * 1024;
+
+type EmitJobFn = Box<dyn FnOnce() + Send + 'static>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum EmitLane {
+    Partial(Option<String>),
+    Lossless,
+}
+
+struct EmitJob {
+    lane: EmitLane,
+    bytes: usize,
+    run: EmitJobFn,
+}
+
+#[derive(Default)]
+struct SessionQueue {
+    jobs: VecDeque<EmitJob>,
+    outstanding_jobs: usize,
+    outstanding_bytes: usize,
+    failed_closed: bool,
+    terminal_sealed: bool,
+    shutdown: bool,
+}
+
+struct SessionEmitterShared {
+    queue: Mutex<SessionQueue>,
+    work_ready: Condvar,
+    capacity_ready: Condvar,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BoundaryAdvisory {
+    SpeakerUpdated,
+    SpeakerHeal,
+}
+
+impl BoundaryAdvisory {
+    fn index(self) -> usize {
+        match self {
+            Self::SpeakerUpdated => 0,
+            Self::SpeakerHeal => 1,
+        }
+    }
+}
+
+struct BoundaryAdvisoryRequest {
+    kind: BoundaryAdvisory,
+    generation: u64,
+    buffer: Weak<LiveTranscriptBuffer>,
+}
+
+struct BoundaryAdvisoryState {
+    slots: [Option<BoundaryAdvisoryRequest>; 2],
+    shutdown: bool,
+}
+
+struct BoundaryAdvisoryShared {
+    state: Mutex<BoundaryAdvisoryState>,
+    owner: OnceLock<Weak<LiveTranscriptBuffer>>,
+    ready: Condvar,
+    generation: AtomicU64,
+    pending_heal_generation: AtomicU64,
+    /// Highest heal generation ever armed, and never cleared.
+    ///
+    /// `pending_heal_generation` is transient by design: the worker claims it
+    /// and zeroes it. A test that polls it is not waiting for a state to
+    /// arrive, it is racing to catch one before it is cleared — which is why
+    /// polling faster passed and polling slower failed 5/5 (LUM-0222). This
+    /// latch records that the arming happened at all, so a test can ask the
+    /// question after the fact instead of mid-flight. Written once beside the
+    /// arming store and read nowhere in production.
+    ever_pending_heal_generation: AtomicU64,
+    #[cfg(test)]
+    pause: AtomicBool,
+    #[cfg(test)]
+    emit_failures_remaining: AtomicUsize,
+    #[cfg(test)]
+    emit_success: AtomicBool,
+    #[cfg(test)]
+    attempts: AtomicUsize,
+    #[cfg(test)]
+    pause_after_heal_claim: AtomicBool,
+    #[cfg(test)]
+    heal_claimed: AtomicBool,
+    #[cfg(test)]
+    pause_before_delayed_rearm_publish: AtomicBool,
+    #[cfg(test)]
+    delayed_rearm_publish_ready: AtomicBool,
+    #[cfg(test)]
+    wait_entries: AtomicUsize,
+    #[cfg(test)]
+    mismatched_pending_claims: AtomicUsize,
+}
+
+pub(crate) struct BoundaryAdvisorySidecar {
+    shared: Arc<BoundaryAdvisoryShared>,
+    worker_started: bool,
+}
+
+impl BoundaryAdvisorySidecar {
+    fn new(generation: u64) -> Self {
+        let shared = Arc::new(BoundaryAdvisoryShared {
+            state: Mutex::new(BoundaryAdvisoryState {
+                slots: std::array::from_fn(|_| None),
+                shutdown: false,
+            }),
+            owner: OnceLock::new(),
+            ready: Condvar::new(),
+            generation: AtomicU64::new(generation),
+            pending_heal_generation: AtomicU64::new(0),
+            ever_pending_heal_generation: AtomicU64::new(0),
+            #[cfg(test)]
+            pause: AtomicBool::new(false),
+            #[cfg(test)]
+            emit_failures_remaining: AtomicUsize::new(0),
+            #[cfg(test)]
+            emit_success: AtomicBool::new(false),
+            #[cfg(test)]
+            attempts: AtomicUsize::new(0),
+            #[cfg(test)]
+            pause_after_heal_claim: AtomicBool::new(false),
+            #[cfg(test)]
+            heal_claimed: AtomicBool::new(false),
+            #[cfg(test)]
+            pause_before_delayed_rearm_publish: AtomicBool::new(false),
+            #[cfg(test)]
+            delayed_rearm_publish_ready: AtomicBool::new(false),
+            #[cfg(test)]
+            wait_entries: AtomicUsize::new(0),
+            #[cfg(test)]
+            mismatched_pending_claims: AtomicUsize::new(0),
+        });
+        let worker = Arc::clone(&shared);
+        let worker_started = std::thread::Builder::new()
+            .name("lumen-boundary-advisory".to_string())
+            .spawn(move || loop {
+                let request = {
+                    let mut state = worker
+                        .state
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    while state.slots.iter().all(Option::is_none)
+                        && worker.pending_heal_generation.load(Ordering::Acquire) == 0
+                        && !state.shutdown
+                    {
+                        #[cfg(test)]
+                        worker.wait_entries.fetch_add(1, Ordering::Relaxed);
+                        let (next_state, _) = worker
+                            .ready
+                            .wait_timeout(state, Duration::from_millis(250))
+                            .unwrap_or_else(|error| error.into_inner());
+                        state = next_state;
+                    }
+                    if state.shutdown {
+                        return;
+                    }
+                    #[cfg(test)]
+                    if worker.pause.load(Ordering::Acquire) {
+                        drop(state);
+                        while worker.pause.load(Ordering::Acquire) {
+                            std::thread::yield_now();
+                        }
+                        continue;
+                    }
+                    if let Some(index) = state.slots.iter().position(Option::is_some) {
+                        state.slots[index].take()
+                    } else {
+                        drop(state);
+                        let generation = worker.pending_heal_generation.load(Ordering::Acquire);
+                        if generation == 0 {
+                            None
+                        } else if worker.generation.load(Ordering::Acquire) != generation {
+                            #[cfg(test)]
+                            worker
+                                .mismatched_pending_claims
+                                .fetch_add(1, Ordering::Relaxed);
+                            let _ = worker.pending_heal_generation.compare_exchange(
+                                generation,
+                                0,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            );
+                            None
+                        } else if worker
+                            .pending_heal_generation
+                            .compare_exchange(generation, 0, Ordering::AcqRel, Ordering::Acquire)
+                            .is_err()
+                        {
+                            None
+                        } else {
+                            worker
+                                .owner
+                                .get()
+                                .cloned()
+                                .map(|buffer| BoundaryAdvisoryRequest {
+                                    kind: BoundaryAdvisory::SpeakerHeal,
+                                    generation,
+                                    buffer,
+                                })
+                        }
+                    }
+                };
+                let Some(request) = request else { continue };
+                #[cfg(test)]
+                if request.kind == BoundaryAdvisory::SpeakerHeal {
+                    worker.heal_claimed.store(true, Ordering::Release);
+                    while worker.pause_after_heal_claim.load(Ordering::Acquire) {
+                        std::thread::yield_now();
+                    }
+                    worker.heal_claimed.store(false, Ordering::Release);
+                }
+                if worker.generation.load(Ordering::Acquire) != request.generation {
+                    continue;
+                }
+                let mut emitted = false;
+                for delay in [0_u64, 10, 50, 250] {
+                    if worker.generation.load(Ordering::Acquire) != request.generation {
+                        break;
+                    }
+                    if delay != 0 {
+                        let guard = worker
+                            .state
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        let (guard, _) = worker
+                            .ready
+                            .wait_timeout(guard, Duration::from_millis(delay))
+                            .unwrap_or_else(|error| error.into_inner());
+                        drop(guard);
+                        if worker.generation.load(Ordering::Acquire) != request.generation {
+                            break;
+                        }
+                    }
+                    #[cfg(test)]
+                    worker.attempts.fetch_add(1, Ordering::Relaxed);
+                    #[cfg(test)]
+                    let forced_failure = worker
+                        .emit_failures_remaining
+                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
+                            remaining.checked_sub(1)
+                        })
+                        .is_ok();
+                    #[cfg(not(test))]
+                    let forced_failure = false;
+                    let Some(buffer) = request.buffer.upgrade() else {
+                        break;
+                    };
+                    #[cfg(test)]
+                    let authoritative_current = worker.emit_success.load(Ordering::Acquire)
+                        || buffer.is_boundary_advisory_current(request.generation);
+                    #[cfg(not(test))]
+                    let authoritative_current =
+                        buffer.is_boundary_advisory_current(request.generation);
+                    if !authoritative_current {
+                        drop(buffer);
+                        break;
+                    }
+                    #[cfg(test)]
+                    let emitted_now = worker.emit_success.load(Ordering::Acquire)
+                        || crate::speaker_engine::embedding_worker::emit_boundary_advisory_now(
+                            request.kind,
+                            &buffer,
+                        );
+                    #[cfg(not(test))]
+                    let emitted_now =
+                        crate::speaker_engine::embedding_worker::emit_boundary_advisory_now(
+                            request.kind,
+                            &buffer,
+                        );
+                    drop(buffer);
+                    if !forced_failure && emitted_now {
+                        emitted = true;
+                        break;
+                    }
+                }
+                if !emitted
+                    && request.kind == BoundaryAdvisory::SpeakerHeal
+                    && worker.generation.load(Ordering::Acquire) == request.generation
+                    && request.buffer.strong_count() > 0
+                {
+                    let guard = worker
+                        .state
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    let (guard, _) = worker
+                        .ready
+                        .wait_timeout(guard, Duration::from_millis(250))
+                        .unwrap_or_else(|error| error.into_inner());
+                    drop(guard);
+                    if worker.generation.load(Ordering::Acquire) == request.generation
+                        && request.buffer.strong_count() > 0
+                    {
+                        #[cfg(test)]
+                        {
+                            worker
+                                .delayed_rearm_publish_ready
+                                .store(true, Ordering::Release);
+                            while worker
+                                .pause_before_delayed_rearm_publish
+                                .load(Ordering::Acquire)
+                            {
+                                std::thread::yield_now();
+                            }
+                            worker
+                                .delayed_rearm_publish_ready
+                                .store(false, Ordering::Release);
+                        }
+                        if worker
+                            .pending_heal_generation
+                            .compare_exchange(
+                                0,
+                                request.generation,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_ok()
+                        {
+                            if worker.generation.load(Ordering::Acquire) != request.generation {
+                                let _ = worker.pending_heal_generation.compare_exchange(
+                                    request.generation,
+                                    0,
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                );
+                            }
+                            worker.ready.notify_one();
+                        }
+                    }
+                }
+            })
+            .is_ok();
+        Self {
+            shared,
+            worker_started,
+        }
+    }
+
+    pub(crate) fn try_submit(
+        &self,
+        kind: BoundaryAdvisory,
+        generation: u64,
+        buffer: Weak<LiveTranscriptBuffer>,
+    ) -> bool {
+        if !self.worker_started {
+            return false;
+        }
+        let current = self.shared.generation.load(Ordering::Acquire);
+        if generation != current {
+            return false;
+        }
+        if kind == BoundaryAdvisory::SpeakerHeal {
+            let _ = self.shared.owner.set(buffer);
+            self.shared
+                .pending_heal_generation
+                .fetch_max(generation, Ordering::AcqRel);
+            self.shared
+                .ever_pending_heal_generation
+                .fetch_max(generation, Ordering::AcqRel);
+            if self.shared.generation.load(Ordering::Acquire) != generation {
+                let _ = self.shared.pending_heal_generation.compare_exchange(
+                    generation,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                return false;
+            }
+            self.shared.ready.notify_one();
+            return true;
+        }
+        let Ok(mut state) = self.shared.state.try_lock() else {
+            return false;
+        };
+        let index = kind.index();
+        if let Some(existing) = state.slots[index].as_mut() {
+            existing.generation = generation;
+            existing.buffer = buffer;
+        } else {
+            state.slots[index] = Some(BoundaryAdvisoryRequest {
+                kind,
+                generation,
+                buffer,
+            });
+        }
+        self.shared.ready.notify_one();
+        true
+    }
+
+    pub(crate) fn advance_generation(&self, generation: u64) {
+        self.shared
+            .pending_heal_generation
+            .store(0, Ordering::Release);
+        self.shared.generation.store(generation, Ordering::Release);
+        let Ok(mut state) = self.shared.state.try_lock() else {
+            self.shared.ready.notify_all();
+            return;
+        };
+        state.slots = std::array::from_fn(|_| None);
+        self.shared.ready.notify_all();
+    }
+
+    #[cfg(test)]
+    fn new_for_test(generation: u64) -> Self {
+        Self::new(generation)
+    }
+
+    #[cfg(test)]
+    fn pause_for_test(&self) {
+        self.shared.pause.store(true, Ordering::Release);
+        let guard = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        drop(guard);
+    }
+
+    #[cfg(test)]
+    fn release_for_test(&self) {
+        self.shared.pause.store(false, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    fn pending_for_test(&self) -> (bool, bool) {
+        let state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        (
+            state.slots[0].is_some(),
+            self.shared.pending_heal_generation.load(Ordering::Acquire) != 0,
+        )
+    }
+
+    #[cfg(test)]
+    fn fail_next_emits_for_test(&self, count: usize) {
+        self.shared
+            .emit_failures_remaining
+            .store(count, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    fn force_emit_success_for_test(&self) {
+        self.shared.emit_success.store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    fn attempts_for_test(&self) -> usize {
+        self.shared.attempts.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn collide_submit_for_test(
+        &self,
+        kind: BoundaryAdvisory,
+        generation: u64,
+        buffer: Weak<LiveTranscriptBuffer>,
+    ) -> bool {
+        let guard = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let accepted = self.try_submit(kind, generation, buffer);
+        drop(guard);
+        accepted
+    }
+
+    #[cfg(test)]
+    fn wait_for_attempts_for_test(&self, count: usize) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while self.shared.attempts.load(Ordering::Acquire) < count && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+    }
+
+    /// Was a heal ever armed? Unlike `heal_dirty_for_test` this cannot be
+    /// missed by polling too slowly, because nothing clears it.
+    #[cfg(test)]
+    fn heal_was_armed_for_test(&self) -> bool {
+        self.shared
+            .ever_pending_heal_generation
+            .load(Ordering::Acquire)
+            != 0
+    }
+
+    #[cfg(test)]
+    fn heal_dirty_for_test(&self) -> bool {
+        self.shared.pending_heal_generation.load(Ordering::Acquire) != 0
+    }
+
+    #[cfg(test)]
+    fn pause_after_heal_claim_for_test(&self) {
+        self.shared
+            .pause_after_heal_claim
+            .store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    fn wait_for_heal_claim_for_test(&self) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !self.shared.heal_claimed.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(self.shared.heal_claimed.load(Ordering::Acquire));
+    }
+
+    #[cfg(test)]
+    fn release_after_heal_claim_for_test(&self) {
+        self.shared
+            .pause_after_heal_claim
+            .store(false, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    fn pause_before_delayed_rearm_publish_for_test(&self) {
+        self.shared
+            .pause_before_delayed_rearm_publish
+            .store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    fn wait_for_delayed_rearm_publish_for_test(&self) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !self
+            .shared
+            .delayed_rearm_publish_ready
+            .load(Ordering::Acquire)
+            && Instant::now() < deadline
+        {
+            std::thread::yield_now();
+        }
+        assert!(
+            self.shared
+                .delayed_rearm_publish_ready
+                .load(Ordering::Acquire),
+            "worker did not reach delayed rearm publication"
+        );
+    }
+
+    #[cfg(test)]
+    fn release_delayed_rearm_publish_for_test(&self) {
+        self.shared
+            .pause_before_delayed_rearm_publish
+            .store(false, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    fn wait_entries_for_test(&self) -> usize {
+        self.shared.wait_entries.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn mismatched_pending_claims_for_test(&self) -> usize {
+        self.shared
+            .mismatched_pending_claims
+            .load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn pending_heal_generation_for_test(&self) -> u64 {
+        self.shared.pending_heal_generation.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for BoundaryAdvisorySidecar {
+    fn drop(&mut self) {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.shutdown = true;
+        self.shared.ready.notify_all();
+    }
+}
+
+impl SessionEmitter {
+    pub(crate) fn advance_boundary_advisory_generation(&self, generation: u64) {
+        self.boundary_advisory.advance_generation(generation);
+    }
+}
+
+pub(crate) fn submit_boundary_advisory(
+    kind: BoundaryAdvisory,
+    generation: u64,
+    buffer: Weak<LiveTranscriptBuffer>,
+) -> bool {
+    let Some(owner) = buffer.upgrade() else {
+        return false;
+    };
+    owner
+        .ordered_emitter()
+        .boundary_advisory
+        .try_submit(kind, generation, Arc::downgrade(&owner))
+}
+
+/// One bounded FIFO owned by exactly one live transcript buffer/session.
+///
+/// Partials may coalesce inside the suffix after the most recent lossless job.
+/// Finals, speaker/heal events, and barriers never coalesce or drop. When that
+/// lane cannot acquire bounded capacity in time, this emitter fails closed and
+/// its owning buffer records incomplete evidence.
+pub(crate) struct SessionEmitter {
+    shared: Arc<SessionEmitterShared>,
+    worker_started: bool,
+    boundary_advisory: BoundaryAdvisorySidecar,
+}
+
+impl SessionEmitter {
+    pub(crate) fn new(session_label: &str) -> Self {
+        let shared = Arc::new(SessionEmitterShared {
+            queue: Mutex::new(SessionQueue::default()),
+            work_ready: Condvar::new(),
+            capacity_ready: Condvar::new(),
+        });
+        let worker = Arc::clone(&shared);
+        let bounded_label: String = session_label
+            .chars()
+            .filter(|character| character.is_ascii_alphanumeric() || *character == '-')
+            .take(24)
+            .collect();
+        let name = if bounded_label.is_empty() {
+            "lumen-live-emit".to_string()
+        } else {
+            format!("lumen-live-{bounded_label}")
+        };
+        let worker_started = std::thread::Builder::new()
+            .name(name)
+            .spawn(move || loop {
+                let job = {
+                    let mut state = worker
+                        .queue
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    while state.jobs.is_empty() && !state.shutdown {
+                        state = worker
+                            .work_ready
+                            .wait(state)
+                            .unwrap_or_else(|error| error.into_inner());
+                    }
+                    if state.jobs.is_empty() && state.shutdown {
+                        return;
+                    }
+                    state.jobs.pop_front()
+                };
+                let Some(job) = job else { continue };
+                let bytes = job.bytes;
+                // A panic inside Tauri delivery must close this session rather
+                // than killing the sole worker and tempting an unordered thread
+                // fallback. No fallback exists.
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job.run)).is_err() {
+                    let mut state = worker
+                        .queue
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    state.failed_closed = true;
+                    state.outstanding_jobs = state.outstanding_jobs.saturating_sub(1);
+                    state.outstanding_bytes = state.outstanding_bytes.saturating_sub(bytes);
+                    worker.capacity_ready.notify_all();
+                    continue;
+                }
+                let mut state = worker
+                    .queue
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                state.outstanding_jobs = state.outstanding_jobs.saturating_sub(1);
+                state.outstanding_bytes = state.outstanding_bytes.saturating_sub(bytes);
+                worker.capacity_ready.notify_all();
+            })
+            .is_ok();
+        if !worker_started {
+            let mut state = shared
+                .queue
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            state.failed_closed = true;
+        }
+        Self {
+            shared,
+            worker_started,
+            boundary_advisory: BoundaryAdvisorySidecar::new(0),
+        }
+    }
+
+    fn has_capacity(state: &SessionQueue, bytes: usize) -> bool {
+        state.outstanding_jobs < LIVE_EVENT_JOB_CAP
+            && state.outstanding_bytes.saturating_add(bytes) <= LIVE_EVENT_BYTE_CAP
+    }
+
+    fn submit_partial(&self, slot: Option<String>, job: EmitJobFn, bytes: usize) -> bool {
+        if !self.worker_started || bytes > LIVE_EVENT_PAYLOAD_CAP {
+            return false;
+        }
+        let mut state = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if state.failed_closed || state.terminal_sealed || state.shutdown {
+            return false;
+        }
+        // Search only the partial suffix. A final/speaker/heal boundary is a
+        // hard ordering fence and a newer hypothesis must never cross it.
+        let mut replace_index = None;
+        for (index, pending) in state.jobs.iter().enumerate().rev() {
+            match &pending.lane {
+                EmitLane::Partial(pending_slot) if pending_slot == &slot => {
+                    replace_index = Some(index);
+                    break;
+                }
+                EmitLane::Partial(_) => {}
+                EmitLane::Lossless => break,
+            }
+        }
+        if let Some(index) = replace_index {
+            let prior_bytes = state.jobs[index].bytes;
+            let next_total = state
+                .outstanding_bytes
+                .saturating_sub(prior_bytes)
+                .saturating_add(bytes);
+            if next_total > LIVE_EVENT_BYTE_CAP {
+                return false;
+            }
+            state.outstanding_bytes = next_total;
+            state.jobs[index] = EmitJob {
+                lane: EmitLane::Partial(slot),
+                bytes,
+                run: job,
+            };
+            return true;
+        }
+        if !Self::has_capacity(&state, bytes) {
+            // Partials are intentionally lossy under pressure. They cannot make
+            // the lossless lane exceed either hard bound.
+            return false;
+        }
+        state.jobs.push_back(EmitJob {
+            lane: EmitLane::Partial(slot),
+            bytes,
+            run: job,
+        });
+        state.outstanding_jobs += 1;
+        state.outstanding_bytes += bytes;
+        self.shared.work_ready.notify_one();
+        true
+    }
+
+    fn submit_lossless(&self, job: EmitJobFn, bytes: usize, timeout: Duration) -> bool {
+        if !self.worker_started || bytes > LIVE_EVENT_PAYLOAD_CAP {
+            self.fail_closed();
+            return false;
+        }
+        let deadline = Instant::now() + timeout;
+        let mut state = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        while !state.failed_closed
+            && !state.terminal_sealed
+            && !state.shutdown
+            && !Self::has_capacity(&state, bytes)
+        {
+            let now = Instant::now();
+            if now >= deadline {
+                state.failed_closed = true;
+                self.shared.capacity_ready.notify_all();
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (next, timed) = self
+                .shared
+                .capacity_ready
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|error| error.into_inner());
+            state = next;
+            if timed.timed_out() && !Self::has_capacity(&state, bytes) {
+                state.failed_closed = true;
+                self.shared.capacity_ready.notify_all();
+                return false;
+            }
+        }
+        if state.failed_closed || state.terminal_sealed || state.shutdown {
+            return false;
+        }
+        state.jobs.push_back(EmitJob {
+            lane: EmitLane::Lossless,
+            bytes,
+            run: job,
+        });
+        state.outstanding_jobs += 1;
+        state.outstanding_bytes += bytes;
+        self.shared.work_ready.notify_one();
+        true
+    }
+
+    /// Enqueue the unique terminal marker and atomically close admission.
+    /// Waiting until after a normal drain leaves a race where another producer
+    /// can append a final behind the barrier that the reader already treated
+    /// as terminal.
+    fn submit_terminal_lossless(&self, job: EmitJobFn, bytes: usize, timeout: Duration) -> bool {
+        if !self.worker_started || bytes > LIVE_EVENT_PAYLOAD_CAP {
+            self.fail_closed();
+            return false;
+        }
+        let deadline = Instant::now() + timeout;
+        let mut state = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        while !state.failed_closed
+            && !state.terminal_sealed
+            && !state.shutdown
+            && !Self::has_capacity(&state, bytes)
+        {
+            let now = Instant::now();
+            if now >= deadline {
+                state.failed_closed = true;
+                self.shared.capacity_ready.notify_all();
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (next, timed) = self
+                .shared
+                .capacity_ready
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|error| error.into_inner());
+            state = next;
+            if timed.timed_out() && !Self::has_capacity(&state, bytes) {
+                state.failed_closed = true;
+                self.shared.capacity_ready.notify_all();
+                return false;
+            }
+        }
+        if state.failed_closed || state.terminal_sealed || state.shutdown {
+            return false;
+        }
+        state.jobs.push_back(EmitJob {
+            lane: EmitLane::Lossless,
+            bytes,
+            run: job,
+        });
+        state.outstanding_jobs += 1;
+        state.outstanding_bytes += bytes;
+        state.terminal_sealed = true;
+        self.shared.work_ready.notify_one();
+        true
+    }
+
+    fn wait_until_empty(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        while state.outstanding_jobs > 0 && !state.failed_closed {
+            let now = Instant::now();
+            if now >= deadline {
+                state.failed_closed = true;
+                self.shared.capacity_ready.notify_all();
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (next, timed) = self
+                .shared
+                .capacity_ready
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|error| error.into_inner());
+            state = next;
+            if timed.timed_out() && state.outstanding_jobs > 0 {
+                state.failed_closed = true;
+                self.shared.capacity_ready.notify_all();
+                return false;
+            }
+        }
+        state.terminal_sealed && !state.failed_closed && state.outstanding_jobs == 0
+    }
+
+    fn terminal_sealed(&self) -> bool {
+        self.shared
+            .queue
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .terminal_sealed
+    }
+
+    fn fail_closed(&self) {
+        let mut state = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.failed_closed = true;
+        self.shared.capacity_ready.notify_all();
+    }
+
+    #[cfg(test)]
+    fn bounds(&self) -> (usize, usize, bool) {
+        let state = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        (
+            state.outstanding_jobs,
+            state.outstanding_bytes,
+            state.failed_closed,
+        )
+    }
+
+    fn drain(&self, timeout: Duration) -> bool {
+        let (acknowledged, acknowledgement) = mpsc::sync_channel(1);
+        if !self.submit_lossless(
+            Box::new(move || {
+                let _ = acknowledged.send(());
+            }),
+            1,
+            timeout.min(LIVE_EVENT_SATURATION_WAIT),
+        ) {
+            return false;
+        }
+        acknowledgement.recv_timeout(timeout).is_ok()
+    }
+}
+
+impl Drop for SessionEmitter {
+    fn drop(&mut self) {
+        let mut state = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.shutdown = true;
+        self.shared.work_ready.notify_all();
+        self.shared.capacity_ready.notify_all();
+    }
+}
+
+struct CappedJsonWriter {
+    bytes: Vec<u8>,
+    cap: usize,
+}
+
+impl Write for CappedJsonWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.bytes.len().saturating_add(buf.len()) > self.cap {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "event payload exceeds cap",
+            ));
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn bounded_event_value<S: Serialize>(
+    event: &str,
+    payload: &S,
+) -> Option<(serde_json::Value, usize)> {
+    let mut writer = CappedJsonWriter {
+        bytes: Vec::with_capacity(1024),
+        cap: LIVE_EVENT_PAYLOAD_CAP,
+    };
+    serde_json::to_writer(&mut writer, payload).ok()?;
+    let bytes = writer.bytes.len().saturating_add(event.len());
+    let value = serde_json::from_slice(&writer.bytes).ok()?;
+    Some((value, bytes))
+}
+
+pub fn parse_bounded_provider_json(text: &str) -> Result<serde_json::Value, &'static str> {
+    if text.len() > MAX_INBOUND_EVENT_BYTES {
+        return Err("provider_event_oversize");
+    }
+    serde_json::from_str(text).map_err(|_| "provider_event_invalid_json")
+}
+
+/// Legacy/non-session telemetry is delivered synchronously and never enters a
+/// process-global queue. Ordered transcript events must use the session APIs.
+pub fn emit_nonblocking<R: tauri::Runtime, S: Serialize + Clone>(
+    app: &tauri::AppHandle<R>,
     event: &'static str,
     payload: S,
 ) {
+    let _ = app.emit(event, payload);
+}
+
+pub fn emit_session_partial<R: tauri::Runtime, S: Serialize + Send + 'static>(
+    app: &tauri::AppHandle<R>,
+    live_buffer: &LiveTranscriptBuffer,
+    event: &'static str,
+    turn_key: Option<&str>,
+    payload: S,
+) -> bool {
+    let Some((value, bytes)) = bounded_event_value(event, &payload) else {
+        live_buffer.mark_stream_incomplete("ordered_partial_payload_rejected");
+        return false;
+    };
     let app = app.clone();
-    std::thread::spawn(move || {
+    let accepted = live_buffer.ordered_emitter().submit_partial(
+        turn_key.map(str::to_string),
+        Box::new(move || {
+            let _ = app.emit(event, value);
+        }),
+        bytes,
+    );
+    if !accepted {
+        live_buffer.mark_stream_incomplete(if live_buffer.ordered_emitter().terminal_sealed() {
+            "ordered_event_after_barrier"
+        } else {
+            "ordered_partial_saturated"
+        });
+    }
+    accepted
+}
+
+pub fn emit_ordered_partial<R: tauri::Runtime, S: Serialize + Send + 'static + Clone>(
+    app: &tauri::AppHandle<R>,
+    live_buffer: Option<&LiveTranscriptBuffer>,
+    event: &'static str,
+    turn_key: Option<&str>,
+    payload: S,
+) -> bool {
+    if let Some(buffer) = live_buffer {
+        emit_session_partial(app, buffer, event, turn_key, payload)
+    } else {
         let _ = app.emit(event, payload);
-    });
+        true
+    }
+}
+
+pub fn emit_session_lossless<R: tauri::Runtime, S: Serialize + Send + 'static>(
+    app: &tauri::AppHandle<R>,
+    live_buffer: &LiveTranscriptBuffer,
+    event: &'static str,
+    payload: S,
+) -> bool {
+    let Some((value, bytes)) = bounded_event_value(event, &payload) else {
+        live_buffer.mark_stream_incomplete("ordered_event_payload_rejected");
+        live_buffer.ordered_emitter().fail_closed();
+        return false;
+    };
+    let app = app.clone();
+    let accepted = live_buffer.ordered_emitter().submit_lossless(
+        Box::new(move || {
+            let _ = app.emit(event, value);
+        }),
+        bytes,
+        LIVE_EVENT_SATURATION_WAIT,
+    );
+    if !accepted {
+        live_buffer.mark_stream_incomplete(if live_buffer.ordered_emitter().terminal_sealed() {
+            "ordered_event_after_barrier"
+        } else {
+            "ordered_event_saturated"
+        });
+    }
+    accepted
+}
+
+pub fn emit_ordered_lossless<R: tauri::Runtime, S: Serialize + Send + 'static + Clone>(
+    app: &tauri::AppHandle<R>,
+    live_buffer: Option<&LiveTranscriptBuffer>,
+    event: &'static str,
+    payload: S,
+) -> bool {
+    if let Some(buffer) = live_buffer {
+        emit_session_lossless(app, buffer, event, payload)
+    } else {
+        let _ = app.emit(event, payload);
+        true
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn drain_ordered_events(live_buffer: &LiveTranscriptBuffer, timeout: Duration) -> bool {
+    live_buffer.ordered_emitter().drain(timeout)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn emit_ordered_barrier<R: tauri::Runtime, S: Serialize + Send + 'static>(
+    app: &tauri::AppHandle<R>,
+    live_buffer: &LiveTranscriptBuffer,
+    event: &'static str,
+    payload: S,
+    timeout: Duration,
+) -> bool {
+    let Some((value, bytes)) = bounded_event_value(event, &payload) else {
+        live_buffer.mark_stream_incomplete("ordered_barrier_payload_rejected");
+        live_buffer.ordered_emitter().fail_closed();
+        return false;
+    };
+    let app = app.clone();
+    if !live_buffer.ordered_emitter().submit_terminal_lossless(
+        Box::new(move || {
+            let _ = app.emit(event, value);
+        }),
+        bytes,
+        timeout.min(LIVE_EVENT_SATURATION_WAIT),
+    ) {
+        live_buffer.mark_stream_incomplete("ordered_barrier_failed");
+        return false;
+    }
+    let drained = live_buffer.ordered_emitter().wait_until_empty(timeout);
+    if !drained {
+        live_buffer.mark_stream_incomplete("ordered_barrier_failed");
+    }
+    drained
 }
 
 pub fn seconds_to_frames(seconds: f64) -> usize {
@@ -87,6 +1703,82 @@ pub fn pcm16le_bytes(samples: &[i16], native_rate: u32) -> Vec<u8> {
         .collect()
 }
 
+/// Longest interior a `<|…|>` run may have before we stop treating it as a
+/// decoder marker. Real control tokens are short (`en`, `nospeech`, `0.00`);
+/// anything longer is far more likely to be something a person actually said.
+const MAX_CONTROL_TOKEN_INTERIOR_CHARS: usize = 32;
+
+/// True when the whole string is a model control token such as `<|en|>` or
+/// `<|nospeech|>` (LUM-0131).
+///
+/// These are decoder artifacts, never speech. The match is deliberately narrow —
+/// a non-empty, whitespace-free, bounded interior inside a single `<|…|>`
+/// wrapper — so ordinary speech that merely contains `<`, `|`, or `>` is never
+/// mistaken for one.
+pub fn is_provider_control_token(text: &str) -> bool {
+    let trimmed = text.trim();
+    let Some(interior) = trimmed
+        .strip_prefix("<|")
+        .and_then(|rest| rest.strip_suffix("|>"))
+    else {
+        return false;
+    };
+    !interior.is_empty()
+        && interior.chars().count() <= MAX_CONTROL_TOKEN_INTERIOR_CHARS
+        && !interior.chars().any(char::is_whitespace)
+        && !interior.contains("<|")
+        && !interior.contains("|>")
+}
+
+/// Remove model control tokens from provider-rendered transcript text.
+///
+/// Returns the input unchanged when it contains no control token, so ordinary
+/// spacing and punctuation are preserved byte for byte. When a token is removed
+/// the surrounding whitespace is collapsed so the reader never sees the gap the
+/// token left behind.
+pub fn sanitize_provider_transcript_text(text: &str) -> String {
+    if !text.contains("<|") {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut removed = false;
+    while let Some(open) = rest.find("<|") {
+        let after_open = &rest[open + 2..];
+        match after_open.find("|>") {
+            Some(close) if is_provider_control_token(&rest[open..open + 2 + close + 2]) => {
+                out.push_str(&rest[..open]);
+                rest = &after_open[close + 2..];
+                removed = true;
+            }
+            // Not a control token (unterminated, empty, spaced, or overlong):
+            // keep the literal `<|` and carry on past it.
+            _ => {
+                out.push_str(&rest[..open + 2]);
+                rest = after_open;
+            }
+        }
+    }
+    out.push_str(rest);
+    if !removed {
+        return text.to_string();
+    }
+    let mut collapsed = String::with_capacity(out.len());
+    let mut in_space = false;
+    for character in out.chars() {
+        if character.is_whitespace() {
+            in_space = true;
+            continue;
+        }
+        if in_space && !collapsed.is_empty() {
+            collapsed.push(' ');
+        }
+        in_space = false;
+        collapsed.push(character);
+    }
+    collapsed
+}
+
 /// A generic auth-error classifier: 4xx/auth messages must not be retried.
 pub fn is_auth_error(err: &str) -> bool {
     let e = err.to_ascii_lowercase();
@@ -100,6 +1792,7 @@ pub fn is_auth_error(err: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
 
     #[test]
@@ -118,8 +1811,817 @@ mod tests {
     }
 
     #[test]
+    fn provider_confidence_keeps_unavailable_distinct_from_low() {
+        assert_eq!(provider_confidence(Some(0.0)), Some(0.0));
+        assert_eq!(provider_confidence(Some(0.91)), Some(0.91));
+        assert_eq!(provider_confidence(None), None);
+        assert_eq!(provider_confidence(Some(f64::NAN)), None);
+        assert_eq!(provider_confidence(Some(-0.01)), None);
+        assert_eq!(provider_confidence(Some(1.01)), None);
+        assert_eq!(mean_provider_confidence(0.0, 0), None);
+        assert_eq!(mean_provider_confidence(1.4, 2), Some(0.7));
+    }
+
+    #[test]
+    fn stream_signal_keeps_only_a_bounded_typed_discriminator() {
+        assert_eq!(
+            stable_stream_signal("soniox", Some("request_timeout")),
+            "soniox:request_timeout"
+        );
+        assert_eq!(
+            stable_stream_signal("elevenlabs", Some("  ")),
+            "elevenlabs:error"
+        );
+        assert_eq!(
+            stable_stream_signal("vendor", Some("secret=a/b")),
+            "vendor:error"
+        );
+    }
+
+    #[test]
     fn auth_errors_classified() {
         assert!(is_auth_error("HTTP 401 Unauthorized"));
         assert!(!is_auth_error("connection reset"));
+    }
+
+    #[test]
+    fn ring_cap_floors_at_the_measured_recovery_bound_and_honours_a_larger_request() {
+        // Default user setting (2.0 s) must still yield the 4 s transport floor:
+        // the cap exists to keep the stop-time barrier solvent, not to express a
+        // preference. See LIVE_UPLINK_RING_CAP_SECONDS for the arithmetic.
+        assert_eq!(uplink_ring_cap_seconds(2.0), 4.0);
+        assert_eq!(uplink_ring_cap_seconds(0.5), 4.0);
+        // An explicit completeness-over-liveness choice is honoured upward.
+        assert_eq!(uplink_ring_cap_seconds(10.0), 10.0);
+        assert_eq!(uplink_ring_cap_seconds(f64::NAN), 4.0);
+    }
+
+    #[test]
+    fn ring_cap_clears_within_a_meeting_at_the_modelled_drain_rate() {
+        // The bound is only defensible if a full ring can actually drain. At the
+        // modelled 1.16x sustained recovery, 4 s clears in 25 s of speech while
+        // a large queue does not recover within a normal interaction window.
+        let recovery = |backlog: f64| backlog / (1.16 - 1.0);
+        assert!(recovery(LIVE_UPLINK_RING_CAP_SECONDS) < 30.0);
+        assert!(recovery(35.0) > 200.0);
+    }
+
+    #[test]
+    fn drain_meter_separates_throughput_from_time_blocked_on_the_socket() {
+        let mut meter = UplinkDrainMeter::new();
+        // 100 ms of audio delivered, 400 ms of it spent awaiting the sink: a
+        // consumer running well under realtime, which is exactly the signature
+        // the arrival-lag gauge cannot see.
+        meter.record_feed(3_200, 100, Duration::from_millis(400));
+        // Fed but NOT flushed: the wire clock must not have moved. This is the
+        // whole point of the counter — a pended write must read as "not
+        // delivered", never as "delivered".
+        assert_eq!(meter.audio_ms_sent(), 0);
+        assert_eq!(meter.bytes_written(), 0);
+        assert_eq!(meter.audio_ms_pending(), 100);
+        meter.record_flush(Duration::ZERO);
+        assert_eq!(meter.audio_ms_sent(), 100);
+        assert_eq!(meter.bytes_written(), 3_200);
+        assert_eq!(meter.audio_ms_pending(), 0);
+        assert_eq!(meter.blocked_ms(), 400);
+        // Rate-limited: an immediate poll on a fresh meter yields nothing.
+        assert!(meter.poll_report(Duration::from_secs(5)).is_none());
+        let reading = meter
+            .poll_report(Duration::ZERO)
+            .expect("zero interval always reports");
+        assert!(reading.blocked_fraction > 0.0);
+        assert_eq!(reading.blocked_ms, 400);
+    }
+
+    #[test]
+    fn backlog_warning_gate_emits_once_then_throttles() {
+        let mut gate = BacklogWarningGate::default();
+        let t0 = tokio::time::Instant::now();
+        assert!(gate.should_warn(t0), "first occurrence warns immediately");
+        assert!(!gate.should_warn(t0 + Duration::from_secs(1)));
+        assert!(gate.should_warn(t0 + LOSSLESS_BACKLOG_WARN_INTERVAL));
+        gate.mark_recovered();
+        assert!(
+            gate.should_warn(t0 + LOSSLESS_BACKLOG_WARN_INTERVAL),
+            "a recovered-then-recurring condition warns again immediately"
+        );
+    }
+
+    #[test]
+    fn a_burst_of_events_reaches_the_webview_in_the_order_it_was_submitted() {
+        use std::sync::Mutex;
+
+        // One vendor commit routinely emits several finals back to back, and the
+        // live transcript appends them in arrival order without ever re-sorting,
+        // so a swap here is Speaker B's row drawn above Speaker A's. The
+        // 2026-08-07 gap hunt measured the old thread-per-event shape inverting
+        // a three-event burst in ~14% of trials on an idle machine; making the
+        // first job the slowest turns that 14% into a certainty, so the
+        // assertion below is not a coin toss.
+        let emitter = SessionEmitter::new("burst");
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let (ran, finished) = mpsc::channel();
+        let submission_started = std::time::Instant::now();
+        for (index, work_ms) in [90u64, 60, 30].into_iter().enumerate() {
+            let delivered = Arc::clone(&delivered);
+            let ran = ran.clone();
+            assert!(emitter.submit_lossless(
+                Box::new(move || {
+                    std::thread::sleep(Duration::from_millis(work_ms));
+                    delivered.lock().unwrap().push(index);
+                    let _ = ran.send(());
+                }),
+                16,
+                Duration::from_secs(1),
+            ));
+        }
+        // The deadlock guard the per-event spawn was written for: handing over
+        // three emissions must not cost the caller even the first job's work.
+        assert!(
+            submission_started.elapsed() < Duration::from_millis(50),
+            "submitting must not wait on the emitter"
+        );
+        for _ in 0..3 {
+            finished
+                .recv_timeout(Duration::from_secs(5))
+                .expect("every submitted emission runs");
+        }
+        assert_eq!(*delivered.lock().unwrap(), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn final_partial_and_terminal_barrier_share_one_fifo() {
+        use std::sync::Mutex;
+
+        let emitter = SessionEmitter::new("fifo");
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        for (event, partial) in [("final", false), ("partial", true), ("barrier", false)] {
+            let delivered = Arc::clone(&delivered);
+            let job = Box::new(move || {
+                if event == "final" {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                delivered.lock().unwrap().push(event);
+            });
+            assert!(if partial {
+                emitter.submit_partial(Some("turn-a".to_string()), job, 16)
+            } else {
+                emitter.submit_lossless(job, 16, Duration::from_secs(1))
+            });
+        }
+
+        assert!(
+            emitter.drain(Duration::from_secs(2)),
+            "FIFO acknowledgement should arrive after the terminal marker"
+        );
+        assert_eq!(
+            *delivered.lock().unwrap(),
+            vec!["final", "partial", "barrier"]
+        );
+    }
+
+    #[test]
+    fn ordered_barrier_is_visible_after_the_preceding_event() {
+        use std::sync::Mutex;
+        use tauri::Listener;
+
+        let app = tauri::test::mock_app();
+        let buffer = LiveTranscriptBuffer::new("ordered-emitter-test".to_string());
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&delivered);
+        app.handle().listen("ordered-emitter-test", move |event| {
+            sink.lock().unwrap().push(event.payload().to_string());
+        });
+
+        assert!(emit_ordered_lossless(
+            app.handle(),
+            Some(&buffer),
+            "ordered-emitter-test",
+            "final",
+        ));
+        assert!(emit_ordered_barrier(
+            app.handle(),
+            &buffer,
+            "ordered-emitter-test",
+            "barrier",
+            Duration::from_secs(2),
+        ));
+
+        assert_eq!(
+            *delivered.lock().unwrap(),
+            vec!["\"final\"".to_string(), "\"barrier\"".to_string()]
+        );
+    }
+
+    #[test]
+    fn cross_vendor_acceptance_ordered_barrier_seals_the_session_against_late_events() {
+        use std::sync::Mutex;
+        use tauri::Listener;
+
+        let app = tauri::test::mock_app();
+        let buffer = LiveTranscriptBuffer::new("cross-vendor-terminal".to_string());
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&delivered);
+        app.handle().listen("cross-vendor-terminal", move |event| {
+            sink.lock().unwrap().push(event.payload().to_string());
+        });
+
+        assert!(emit_ordered_lossless(
+            app.handle(),
+            Some(&buffer),
+            "cross-vendor-terminal",
+            "final",
+        ));
+        assert!(emit_ordered_barrier(
+            app.handle(),
+            &buffer,
+            "cross-vendor-terminal",
+            "barrier",
+            Duration::from_secs(2),
+        ));
+        assert!(
+            !emit_ordered_lossless(
+                app.handle(),
+                Some(&buffer),
+                "cross-vendor-terminal",
+                "late-final",
+            ),
+            "an event was accepted after the unique terminal barrier"
+        );
+        assert!(
+            !emit_ordered_partial(
+                app.handle(),
+                Some(&buffer),
+                "cross-vendor-terminal",
+                Some("turn-0123456789abcdef0123456789abcdef"),
+                "late-partial",
+            ),
+            "a partial was accepted after the unique terminal barrier"
+        );
+        assert!(
+            !emit_ordered_barrier(
+                app.handle(),
+                &buffer,
+                "cross-vendor-terminal",
+                "second-barrier",
+                Duration::from_millis(25),
+            ),
+            "the session accepted a second terminal barrier"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+        assert_eq!(
+            *delivered.lock().unwrap(),
+            vec!["\"final\"".to_string(), "\"barrier\"".to_string()]
+        );
+    }
+
+    #[test]
+    fn adjacent_partials_coalesce_latest_without_crossing_a_final() {
+        let emitter = SessionEmitter::new("partial-coalesce");
+        let (release, blocked) = mpsc::sync_channel(0);
+        assert!(emitter.submit_lossless(
+            Box::new(move || {
+                let _ = blocked.recv();
+            }),
+            1,
+            Duration::from_secs(1),
+        ));
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        for text in ["old", "new"] {
+            let delivered = Arc::clone(&delivered);
+            assert!(emitter.submit_partial(
+                Some("turn-a".to_string()),
+                Box::new(move || delivered.lock().unwrap().push(text)),
+                text.len(),
+            ));
+        }
+        let boundary = Arc::clone(&delivered);
+        assert!(emitter.submit_lossless(
+            Box::new(move || boundary.lock().unwrap().push("final")),
+            5,
+            Duration::from_secs(1),
+        ));
+        let after = Arc::clone(&delivered);
+        assert!(emitter.submit_partial(
+            Some("turn-a".to_string()),
+            Box::new(move || after.lock().unwrap().push("after-final")),
+            11,
+        ));
+        release.send(()).unwrap();
+        assert!(emitter.drain(Duration::from_secs(2)));
+        assert_eq!(
+            *delivered.lock().unwrap(),
+            vec!["new", "final", "after-final"]
+        );
+    }
+
+    #[test]
+    fn lossless_saturation_fails_closed_without_exceeding_count_or_bytes() {
+        let emitter = SessionEmitter::new("saturation");
+        let (release, blocked) = mpsc::sync_channel(0);
+        assert!(emitter.submit_lossless(
+            Box::new(move || {
+                let _ = blocked.recv();
+            }),
+            1,
+            Duration::from_secs(1),
+        ));
+        for _ in 1..LIVE_EVENT_JOB_CAP {
+            assert!(emitter.submit_lossless(Box::new(|| {}), 1, Duration::from_secs(1)));
+        }
+        assert!(!emitter.submit_lossless(Box::new(|| {}), 1, Duration::from_millis(5)));
+        let (jobs, bytes, failed) = emitter.bounds();
+        assert_eq!(jobs, LIVE_EVENT_JOB_CAP);
+        assert!(bytes <= LIVE_EVENT_BYTE_CAP);
+        assert!(failed);
+        release.send(()).unwrap();
+    }
+
+    #[test]
+    fn one_payload_cannot_exceed_the_byte_cap() {
+        let emitter = SessionEmitter::new("byte-cap");
+        assert!(!emitter.submit_lossless(
+            Box::new(|| {}),
+            LIVE_EVENT_PAYLOAD_CAP + 1,
+            Duration::from_millis(5),
+        ));
+        let (jobs, bytes, failed) = emitter.bounds();
+        assert_eq!((jobs, bytes, failed), (0, 0, true));
+    }
+
+    #[test]
+    fn saturated_session_barrier_fails_and_marks_evidence_incomplete() {
+        let app = tauri::test::mock_app();
+        let buffer = LiveTranscriptBuffer::new("barrier-saturation".to_string());
+        let (release, blocked) = mpsc::sync_channel(0);
+        assert!(buffer.ordered_emitter().submit_lossless(
+            Box::new(move || {
+                let _ = blocked.recv();
+            }),
+            1,
+            Duration::from_secs(1),
+        ));
+        for _ in 1..LIVE_EVENT_JOB_CAP {
+            assert!(buffer.ordered_emitter().submit_lossless(
+                Box::new(|| {}),
+                1,
+                Duration::from_secs(1),
+            ));
+        }
+        assert!(!buffer.ordered_emitter().submit_lossless(
+            Box::new(|| {}),
+            1,
+            Duration::from_millis(5),
+        ));
+        assert!(!emit_ordered_barrier(
+            app.handle(),
+            &buffer,
+            "barrier-saturation-test",
+            "terminal",
+            Duration::from_millis(20),
+        ));
+        assert_eq!(
+            buffer.stream_evidence_snapshot().completion_state,
+            "incomplete"
+        );
+        release.send(()).unwrap();
+    }
+
+    #[test]
+    fn boundary_advisory_sidecar_is_two_slot_nonblocking_and_never_marks_incomplete() {
+        let buffer = Arc::new(LiveTranscriptBuffer::new("advisory-two-slot".into()));
+        let completion_before = buffer.stream_evidence_snapshot().completion_state;
+        let sidecar = BoundaryAdvisorySidecar::new_for_test(7);
+        sidecar.pause_for_test();
+        assert!(sidecar.try_submit(BoundaryAdvisory::SpeakerUpdated, 7, Arc::downgrade(&buffer),));
+        assert!(sidecar.try_submit(BoundaryAdvisory::SpeakerUpdated, 7, Arc::downgrade(&buffer),));
+        assert!(sidecar.try_submit(BoundaryAdvisory::SpeakerHeal, 7, Arc::downgrade(&buffer),));
+        let started = Instant::now();
+        assert!(!sidecar.try_submit(BoundaryAdvisory::SpeakerUpdated, 6, Arc::downgrade(&buffer),));
+        assert!(started.elapsed() < Duration::from_millis(5));
+        assert_eq!(sidecar.pending_for_test(), (true, true));
+        assert_eq!(
+            buffer.stream_evidence_snapshot().completion_state,
+            completion_before
+        );
+        sidecar.release_for_test();
+    }
+
+    #[test]
+    fn boundary_heal_retries_three_times_and_generation_rollover_drops_stale_retry() {
+        let buffer = Arc::new(LiveTranscriptBuffer::new("advisory-retry".into()));
+        let completion_before = buffer.stream_evidence_snapshot().completion_state;
+        let sidecar = BoundaryAdvisorySidecar::new_for_test(9);
+        sidecar.fail_next_emits_for_test(4);
+        assert!(sidecar.try_submit(BoundaryAdvisory::SpeakerHeal, 9, Arc::downgrade(&buffer),));
+        sidecar.wait_for_attempts_for_test(4);
+        // Ask whether the heal was ever armed, not whether it happens to be
+        // armed at the instant we look. `pending_heal_generation` is claimed and
+        // zeroed by the worker, so polling it is a race: spinning won it,
+        // sleeping 1 ms lost it 5 times out of 5, and neither is a test
+        // (LUM-0222). The latch cannot be missed.
+        let dirty_deadline = Instant::now() + Duration::from_secs(1);
+        while !sidecar.heal_was_armed_for_test() && Instant::now() < dirty_deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(sidecar.heal_was_armed_for_test());
+        sidecar.advance_generation(10);
+        assert!(!sidecar.heal_dirty_for_test());
+        assert_eq!(
+            buffer.stream_evidence_snapshot().completion_state,
+            completion_before
+        );
+    }
+
+    #[test]
+    fn boundary_heal_try_lock_collision_eventually_self_heals_without_later_submit() {
+        let buffer = Arc::new(LiveTranscriptBuffer::new("advisory-eventual-heal".into()));
+        let completion_before = buffer.stream_evidence_snapshot().completion_state;
+
+        let collision = BoundaryAdvisorySidecar::new_for_test(11);
+        collision.force_emit_success_for_test();
+        assert!(collision.collide_submit_for_test(
+            BoundaryAdvisory::SpeakerHeal,
+            11,
+            Arc::downgrade(&buffer),
+        ));
+        collision.wait_for_attempts_for_test(1);
+        let healed_deadline = Instant::now() + Duration::from_secs(2);
+        while collision.heal_dirty_for_test() && Instant::now() < healed_deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            collision.attempts_for_test(),
+            1,
+            "dirty collision must self-wake"
+        );
+        assert!(!collision.heal_dirty_for_test());
+
+        assert_eq!(
+            buffer.stream_evidence_snapshot().completion_state,
+            completion_before
+        );
+    }
+
+    #[test]
+    fn boundary_heal_primary_contention_never_blocks_acoustic_tail() {
+        let buffer = Arc::new(LiveTranscriptBuffer::new(
+            "advisory-double-contention".into(),
+        ));
+        let weak = Arc::downgrade(&buffer);
+        let sidecar = Arc::new(BoundaryAdvisorySidecar::new_for_test(21));
+        sidecar.force_emit_success_for_test();
+
+        let shared = Arc::clone(&sidecar.shared);
+        let (locks_held_tx, locks_held_rx) = mpsc::channel();
+        let (release_locks_tx, release_locks_rx) = mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _primary = shared
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            locks_held_tx.send(()).unwrap();
+            release_locks_rx.recv().unwrap();
+        });
+        locks_held_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the ordinary advisory state is contended");
+
+        let submitting = Arc::clone(&sidecar);
+        let submit_buffer = Arc::downgrade(&buffer);
+        let (submit_tx, submit_rx) = mpsc::channel();
+        let (tail_tx, tail_rx) = mpsc::channel();
+        let acoustic = std::thread::spawn(move || {
+            let started = Instant::now();
+            let accepted = submitting.try_submit(BoundaryAdvisory::SpeakerHeal, 21, submit_buffer);
+            let elapsed = started.elapsed();
+            let _ = submit_tx.send((accepted, elapsed));
+            let _ = tail_tx.send(elapsed);
+        });
+
+        let immediate_submit = submit_rx.recv_timeout(Duration::from_millis(5)).ok();
+        let immediate_tail = tail_rx.recv_timeout(Duration::from_millis(250)).ok();
+        release_locks_tx.send(()).unwrap();
+        holder.join().unwrap();
+        acoustic.join().unwrap();
+        let completed = immediate_submit.or_else(|| submit_rx.try_recv().ok());
+
+        sidecar.wait_for_attempts_for_test(1);
+        let healed_deadline = Instant::now() + Duration::from_secs(2);
+        while sidecar.heal_dirty_for_test() && Instant::now() < healed_deadline {
+            std::thread::yield_now();
+        }
+        assert!(
+            completed
+                .is_some_and(|(accepted, elapsed)| accepted && elapsed < Duration::from_millis(5)),
+            "primary contention blocked the lock-free heal submit: {completed:?}"
+        );
+        assert!(
+            immediate_tail.is_some_and(|elapsed| elapsed < Duration::from_millis(250)),
+            "double contention delayed the acoustic tail: {immediate_tail:?}"
+        );
+        assert_eq!(sidecar.attempts_for_test(), 1);
+        assert!(!sidecar.heal_dirty_for_test());
+
+        drop(buffer);
+        let owner_deadline = Instant::now() + Duration::from_millis(20);
+        while weak.strong_count() != 0 && Instant::now() < owner_deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(weak.strong_count(), 0);
+    }
+
+    #[test]
+    fn boundary_heal_cas_preserves_concurrent_current_intent_and_rejects_stale_rearm() {
+        let buffer = Arc::new(LiveTranscriptBuffer::new("advisory-cas-races".into()));
+        let sidecar = BoundaryAdvisorySidecar::new_for_test(31);
+        sidecar.force_emit_success_for_test();
+        sidecar.pause_after_heal_claim_for_test();
+        assert!(sidecar.try_submit(BoundaryAdvisory::SpeakerHeal, 31, Arc::downgrade(&buffer),));
+        sidecar.wait_for_heal_claim_for_test();
+        assert!(sidecar.try_submit(BoundaryAdvisory::SpeakerHeal, 31, Arc::downgrade(&buffer),));
+        sidecar.release_after_heal_claim_for_test();
+        sidecar.wait_for_attempts_for_test(2);
+        assert_eq!(sidecar.attempts_for_test(), 2);
+        assert!(!sidecar.heal_dirty_for_test());
+
+        let stale = BoundaryAdvisorySidecar::new_for_test(41);
+        stale.force_emit_success_for_test();
+        stale.pause_after_heal_claim_for_test();
+        assert!(stale.try_submit(BoundaryAdvisory::SpeakerHeal, 41, Arc::downgrade(&buffer),));
+        stale.wait_for_heal_claim_for_test();
+        stale.advance_generation(42);
+        assert!(!stale.try_submit(BoundaryAdvisory::SpeakerHeal, 41, Arc::downgrade(&buffer),));
+        assert!(stale.try_submit(BoundaryAdvisory::SpeakerHeal, 42, Arc::downgrade(&buffer),));
+        stale.release_after_heal_claim_for_test();
+        stale.wait_for_attempts_for_test(1);
+        assert_eq!(stale.attempts_for_test(), 1);
+        assert!(!stale.heal_dirty_for_test());
+    }
+
+    #[test]
+    fn boundary_delayed_rearm_cannot_publish_after_generation_advance_or_spin() {
+        let buffer = Arc::new(LiveTranscriptBuffer::new(
+            "advisory-delayed-rearm-race".into(),
+        ));
+        let sidecar = BoundaryAdvisorySidecar::new_for_test(41);
+        sidecar.force_emit_success_for_test();
+        sidecar.fail_next_emits_for_test(4);
+        sidecar.pause_before_delayed_rearm_publish_for_test();
+        assert!(sidecar.try_submit(BoundaryAdvisory::SpeakerHeal, 41, Arc::downgrade(&buffer),));
+        sidecar.wait_for_delayed_rearm_publish_for_test();
+        let waits_before_release = sidecar.wait_entries_for_test();
+        sidecar.advance_generation(42);
+        sidecar.release_delayed_rearm_publish_for_test();
+
+        let idle_deadline = Instant::now() + Duration::from_millis(250);
+        while (sidecar.pending_heal_generation_for_test() != 0
+            || sidecar.wait_entries_for_test() == waits_before_release)
+            && Instant::now() < idle_deadline
+        {
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            sidecar.pending_heal_generation_for_test(),
+            0,
+            "old delayed rearm survived reconnect; mismatched claims={}",
+            sidecar.mismatched_pending_claims_for_test(),
+        );
+        assert!(
+            sidecar.wait_entries_for_test() > waits_before_release,
+            "worker did not return to its idle wait; mismatched claims={}",
+            sidecar.mismatched_pending_claims_for_test(),
+        );
+        assert_eq!(
+            sidecar.mismatched_pending_claims_for_test(),
+            0,
+            "the retired generation must be withdrawn before it becomes claimable",
+        );
+        assert_eq!(
+            sidecar.attempts_for_test(),
+            4,
+            "old generation emitted late"
+        );
+
+        assert!(sidecar.try_submit(BoundaryAdvisory::SpeakerHeal, 42, Arc::downgrade(&buffer),));
+        sidecar.wait_for_attempts_for_test(5);
+        assert_eq!(sidecar.attempts_for_test(), 5);
+        assert_eq!(sidecar.pending_heal_generation_for_test(), 0);
+    }
+
+    #[test]
+    fn boundary_heal_retry_exhaustion_eventually_self_heals_without_later_submit() {
+        let buffer = Arc::new(LiveTranscriptBuffer::new("advisory-exhausted-heal".into()));
+        let completion_before = buffer.stream_evidence_snapshot().completion_state;
+        let exhausted = BoundaryAdvisorySidecar::new_for_test(12);
+        exhausted.fail_next_emits_for_test(3);
+        exhausted.force_emit_success_for_test();
+        let submit_deadline = Instant::now() + Duration::from_millis(20);
+        while !exhausted.try_submit(BoundaryAdvisory::SpeakerHeal, 12, Arc::downgrade(&buffer))
+            && Instant::now() < submit_deadline
+        {
+            std::thread::yield_now();
+        }
+        exhausted.wait_for_attempts_for_test(4);
+        let healed_deadline = Instant::now() + Duration::from_secs(2);
+        while exhausted.heal_dirty_for_test() && Instant::now() < healed_deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            exhausted.attempts_for_test(),
+            4,
+            "a dirty heal must receive a later bounded wake after one retry batch is exhausted"
+        );
+        assert!(!exhausted.heal_dirty_for_test());
+        assert_eq!(
+            buffer.stream_evidence_snapshot().completion_state,
+            completion_before
+        );
+    }
+
+    #[test]
+    fn boundary_advisory_drops_session_arc_before_backoff_sleep() {
+        let buffer = Arc::new(LiveTranscriptBuffer::new("advisory-weak-backoff".into()));
+        let weak = Arc::downgrade(&buffer);
+        let sidecar = BoundaryAdvisorySidecar::new_for_test(13);
+        sidecar.pause_for_test();
+        sidecar.fail_next_emits_for_test(3);
+        let submit_deadline = Instant::now() + Duration::from_millis(20);
+        while !sidecar.try_submit(BoundaryAdvisory::SpeakerHeal, 13, Arc::downgrade(&buffer))
+            && Instant::now() < submit_deadline
+        {
+            std::thread::yield_now();
+        }
+        assert_eq!(sidecar.pending_for_test(), (false, true));
+        sidecar.release_for_test();
+        sidecar.wait_for_attempts_for_test(1);
+        drop(buffer);
+        let release_deadline = Instant::now() + Duration::from_millis(20);
+        while weak.strong_count() != 0 && Instant::now() < release_deadline {
+            std::thread::yield_now();
+        }
+        let released_before_backoff = weak.strong_count() == 0;
+        sidecar.wait_for_attempts_for_test(3);
+        let cleanup_deadline = Instant::now() + Duration::from_millis(400);
+        while weak.strong_count() != 0 && Instant::now() < cleanup_deadline {
+            std::thread::yield_now();
+        }
+        assert!(
+            released_before_backoff,
+            "advisory worker retained the session Arc across its retry backoff"
+        );
+    }
+
+    #[test]
+    fn production_stop_and_reconnect_invalidate_queued_advisories_without_late_emit() {
+        for reconnect in [false, true] {
+            let buffer = Arc::new(LiveTranscriptBuffer::new(format!(
+                "advisory-lifecycle-{}",
+                if reconnect { "reconnect" } else { "stop" }
+            )));
+            let completion_before = buffer.stream_evidence_snapshot().completion_state;
+            let first = buffer.begin_vendor_epoch("soniox");
+            assert!(buffer.activate_soniox_boundary_epoch(&first));
+            let sidecar = &buffer.ordered_emitter().boundary_advisory;
+            sidecar.pause_for_test();
+            sidecar.force_emit_success_for_test();
+            assert!(sidecar.try_submit(BoundaryAdvisory::SpeakerHeal, 1, Arc::downgrade(&buffer),));
+
+            if reconnect {
+                let next = buffer.begin_vendor_epoch("soniox");
+                assert!(buffer.activate_soniox_boundary_epoch(&next));
+            } else {
+                buffer.request_soniox_boundary_stop();
+            }
+            sidecar.release_for_test();
+            sidecar.wait_for_attempts_for_test(1);
+            let attempts = sidecar.attempts_for_test();
+            if !reconnect {
+                buffer.finish_soniox_boundary_stop();
+            }
+            assert_eq!(
+                attempts, 0,
+                "retired advisory emitted after lifecycle invalidation"
+            );
+            assert!(!sidecar.heal_dirty_for_test());
+            assert_eq!(
+                buffer.stream_evidence_snapshot().completion_state,
+                completion_before
+            );
+        }
+    }
+
+    #[test]
+    fn provider_json_is_rejected_before_parse_above_the_transport_cap() {
+        assert_eq!(
+            parse_bounded_provider_json(&"x".repeat(MAX_INBOUND_EVENT_BYTES + 1)),
+            Err("provider_event_oversize")
+        );
+        assert_eq!(
+            parse_bounded_provider_json("{not-json}"),
+            Err("provider_event_invalid_json")
+        );
+        assert_eq!(
+            parse_bounded_provider_json("{\"ok\":true}").expect("small valid provider event")["ok"],
+            true
+        );
+    }
+
+    #[test]
+    fn a_stalled_noisy_session_cannot_block_or_satisfy_another_session() {
+        let noisy = SessionEmitter::new("noisy");
+        let quiet = SessionEmitter::new("quiet");
+        let (release, blocked) = mpsc::sync_channel(0);
+        assert!(noisy.submit_lossless(
+            Box::new(move || {
+                let _ = blocked.recv();
+            }),
+            1,
+            Duration::from_secs(1),
+        ));
+        for index in 0..64 {
+            assert!(noisy.submit_partial(
+                Some("turn-noisy".to_string()),
+                Box::new(move || {
+                    let _ = index;
+                }),
+                8,
+            ));
+        }
+        let ran = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&ran);
+        assert!(quiet.submit_lossless(
+            Box::new(move || {
+                observed.fetch_add(1, Ordering::SeqCst);
+            }),
+            1,
+            Duration::from_secs(1),
+        ));
+        assert!(quiet.drain(Duration::from_secs(1)));
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            noisy.bounds().0,
+            2,
+            "one running job plus one coalesced partial"
+        );
+        release.send(()).unwrap();
+    }
+
+    #[test]
+    fn samples_convert_to_audio_ms_on_the_capture_clock() {
+        assert_eq!(samples_to_ms(48_000, 48_000), 1_000);
+        assert_eq!(samples_to_ms(960, 48_000), 20);
+        assert_eq!(samples_to_ms(1_600, 16_000), 100);
+        assert_eq!(samples_to_ms(100, 0), 0);
+    }
+
+    #[test]
+    fn model_control_tokens_are_recognized_without_catching_ordinary_speech() {
+        assert!(is_provider_control_token("<|en|>"));
+        assert!(is_provider_control_token("  <|nospeech|> "));
+        assert!(is_provider_control_token("<|0.00|>"));
+        // Not a control token: empty interior, embedded whitespace, unbounded
+        // length, or ordinary speech that merely uses the characters.
+        assert!(!is_provider_control_token("<||>"));
+        assert!(!is_provider_control_token("<|two words|>"));
+        assert!(!is_provider_control_token(&format!(
+            "<|{}|>",
+            "a".repeat(64)
+        )));
+        assert!(!is_provider_control_token("<"));
+        assert!(!is_provider_control_token("a < b"));
+        assert!(!is_provider_control_token("pipe | operator"));
+        assert!(!is_provider_control_token(""));
+    }
+
+    #[test]
+    fn control_tokens_are_stripped_while_ordinary_speech_is_untouched() {
+        assert_eq!(
+            sanitize_provider_transcript_text("<|en|> Alice ships"),
+            "Alice ships"
+        );
+        assert_eq!(
+            sanitize_provider_transcript_text("Alice <|nospeech|> ships"),
+            "Alice ships"
+        );
+        assert_eq!(sanitize_provider_transcript_text("<|en|>"), "");
+        // Untouched: no control token present, so spacing is preserved verbatim.
+        assert_eq!(
+            sanitize_provider_transcript_text("Use a < b and the pipe | operator"),
+            "Use a < b and the pipe | operator"
+        );
+        assert_eq!(
+            sanitize_provider_transcript_text("double  space stays"),
+            "double  space stays"
+        );
+        // An unterminated or non-token `<|` run is speech, not a marker.
+        assert_eq!(
+            sanitize_provider_transcript_text("he wrote <| then stopped"),
+            "he wrote <| then stopped"
+        );
+        assert_eq!(
+            sanitize_provider_transcript_text("<|two words|> stay"),
+            "<|two words|> stay"
+        );
     }
 }

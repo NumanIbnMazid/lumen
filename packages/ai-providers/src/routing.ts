@@ -5,6 +5,7 @@
 import type {
   Capability,
   CapabilityRoute,
+  RoutingPolicyChange,
   Vendor,
   VendorId,
   VendorRoutingPolicy,
@@ -39,9 +40,9 @@ export function canaryBucket(key: string): number {
  * A sensible starting routing policy (version 0) the dashboard can then edit.
  * Lumen is multilingual-first; per-language selectors let operators route any
  * language to its best vendor. The default pins `bn` (Bengali — a required
- * first-class language) to Speechmatics; everything else uses Speechmatics
- * primary with AssemblyAI fallback; recap/chat use AssemblyAI. `now` is
- * injected so this stays pure/testable.
+ * first-class language) to Speechmatics. Batch and live use Speechmatics
+ * without advertising an unimplemented fallback; recap/chat use AssemblyAI.
+ * `now` is injected so this stays pure/testable.
  */
 export function defaultRoutingPolicy(now: number): VendorRoutingPolicy {
   const route = (
@@ -65,7 +66,7 @@ export function defaultRoutingPolicy(now: number): VendorRoutingPolicy {
       route(
         'stt.batch',
         'speechmatics',
-        ['assemblyai'],
+        [],
         [{ kind: 'language', match: 'bn', vendorId: 'speechmatics' }]
       ),
       route(
@@ -197,8 +198,8 @@ export function resolveAdapter<C extends ImplementedCapability>(
   );
 }
 
-/** A single capability route change between two policy versions. */
-export interface RouteChange {
+/** A vendor move that needs a pricing side-effect calculation. */
+export interface VendorRouteChange {
   capability: Capability;
   fromVendorId: VendorId | null;
   toVendorId: VendorId;
@@ -227,13 +228,13 @@ const selectorKey = (kind: string, match: string) => `${kind}\u0000${match.toLow
  * Selector granularity needs a baseline, so from a null `oldPolicy` (a brand-new
  * policy) only primary changes are emitted — the selectors ride along.
  */
-export function diffRoutingPolicies(
+export function diffVendorRoutingMoves(
   oldPolicy: VendorRoutingPolicy | null,
   newPolicy: VendorRoutingPolicy
-): RouteChange[] {
+): VendorRouteChange[] {
   const oldRoutes = new Map<Capability, CapabilityRoute>();
   for (const r of oldPolicy?.routes ?? []) oldRoutes.set(r.capability, r);
-  const changes: RouteChange[] = [];
+  const changes: VendorRouteChange[] = [];
   for (const r of newPolicy.routes) {
     const old = oldRoutes.get(r.capability) ?? null;
     const from = old?.primaryVendorId ?? null;
@@ -258,6 +259,91 @@ export function diffRoutingPolicies(
         fromVendorId: oldEff,
         toVendorId: newEff,
         selector: { kind: src.kind, match: src.match },
+      });
+    }
+  }
+  return changes;
+}
+
+const sameOrderedValue = (left: unknown, right: unknown) =>
+  JSON.stringify(left) === JSON.stringify(right);
+
+/**
+ * Complete, deterministic operational diff used by both preview and audit.
+ * Metadata changes are omitted because the server owns policy version, actor,
+ * and timestamp; they never change runtime routing.
+ */
+export function diffRoutingPolicies(
+  oldPolicy: VendorRoutingPolicy | null,
+  newPolicy: VendorRoutingPolicy
+): RoutingPolicyChange[] {
+  const oldRoutes = new Map<Capability, CapabilityRoute>();
+  const newRoutes = new Map<Capability, CapabilityRoute>();
+  for (const route of oldPolicy?.routes ?? []) oldRoutes.set(route.capability, route);
+  for (const route of newPolicy.routes) newRoutes.set(route.capability, route);
+
+  const capabilities: Capability[] = [];
+  for (const route of oldPolicy?.routes ?? []) capabilities.push(route.capability);
+  for (const route of newPolicy.routes) {
+    if (!oldRoutes.has(route.capability)) capabilities.push(route.capability);
+  }
+
+  const changes: RoutingPolicyChange[] = [];
+  for (const capability of capabilities) {
+    const before = oldRoutes.get(capability) ?? null;
+    const after = newRoutes.get(capability) ?? null;
+    if (!before || !after) {
+      changes.push({ kind: 'route', capability, before, after });
+      continue;
+    }
+    if (before.primaryVendorId !== after.primaryVendorId) {
+      changes.push({
+        kind: 'primary',
+        capability,
+        before: before.primaryVendorId,
+        after: after.primaryVendorId,
+      });
+    }
+    if (!sameOrderedValue(before.fallbackVendorIds, after.fallbackVendorIds)) {
+      changes.push({
+        kind: 'fallbacks',
+        capability,
+        before: before.fallbackVendorIds,
+        after: after.fallbackVendorIds,
+      });
+    }
+    if (!sameOrderedValue(before.selectors, after.selectors)) {
+      changes.push({
+        kind: 'selectors',
+        capability,
+        before: before.selectors,
+        after: after.selectors,
+      });
+    }
+    const beforeCanary = before.canary ?? null;
+    const afterCanary = after.canary ?? null;
+    if (!sameOrderedValue(beforeCanary, afterCanary)) {
+      changes.push({
+        kind: 'canary',
+        capability,
+        before: beforeCanary,
+        after: afterCanary,
+      });
+    }
+    if (before.enabled !== after.enabled) {
+      changes.push({
+        kind: 'enabled',
+        capability,
+        before: before.enabled,
+        after: after.enabled,
+      });
+    }
+    if (before.failoverAfterConsecutiveErrors !== after.failoverAfterConsecutiveErrors) {
+      changes.push({
+        kind: 'failoverThreshold',
+        capability,
+        before: before.failoverAfterConsecutiveErrors,
+        after: after.failoverAfterConsecutiveErrors,
       });
     }
   }

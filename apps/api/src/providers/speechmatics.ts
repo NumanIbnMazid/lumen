@@ -33,17 +33,28 @@ export function batchTempKeyRegion(region: SpeechmaticsRegion): string {
   }
 }
 
-const REGION_HOST: Record<SpeechmaticsRegion, string> = {
-  eu1: 'eu',
-  eu2: 'eu2',
-  us1: 'us',
-  us2: 'us',
-  uk: 'eu',
-  au1: 'au',
-};
-
 export function realtimeWssUrl(region: SpeechmaticsRegion): string {
-  return `wss://${REGION_HOST[region]}.rt.speechmatics.com/v2`;
+  // Runtime callers can carry persisted values that predate the shared
+  // schema. Default first so even a malformed legacy slug cannot interpolate
+  // an unreviewed hostname.
+  let host: 'global' | 'eu' | 'us' = 'global';
+  switch (region) {
+    case 'us1':
+    case 'us2':
+      host = 'us';
+      break;
+    case 'au1':
+      // Realtime SaaS no longer publishes a dedicated Australian hostname.
+      // Global routing is the latency-aware fallback for this legacy value.
+      host = 'global';
+      break;
+    case 'eu1':
+    case 'eu2':
+    case 'uk':
+      host = 'eu';
+      break;
+  }
+  return `wss://${host}.rt.speechmatics.com/v2`;
 }
 
 /** Deterministic fake for tests/dev. Never contacts the network. */

@@ -6,6 +6,7 @@
 **Owner:** Unassigned
 **Created:** 2026-07-08
 **Updated:** 2026-07-08
+**Issue:** #97
 **Related:** LUM-0055 (acoustic voiceprints), LUM-0041 (privacy/compliance), `crypto/mod.rs`; security review 2026-07-08
 
 ## Problem

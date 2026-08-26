@@ -1,19 +1,11 @@
 import { type Ref, memo, useLayoutEffect, useRef } from 'react';
-import type { TranscriptSegment } from '../hooks/useTranscript.js';
-import { speakerCaptionName } from '../lib/speakerDisplay.js';
-import {
-  type Sentence,
-  type SpeakerChrome,
-  isAutoHealedSentence,
-  speakerColor,
-} from '../lib/transcript.js';
+import { isUnknownSpeakerLabel } from '../lib/speakerDisplay.js';
+import { type Sentence, type SpeakerChrome, isAutoHealedSentence } from '../lib/transcript.js';
+import type { TranscriptParagraphDisplayLine } from '../lib/transcriptParagraphReflow.js';
 import { patchTailTextContent, transcriptSentenceTextClass } from '../lib/transcriptRowUi.js';
-import {
-  type TailViewState,
-  resolveTailViewState,
-  tailPrefixCount,
-} from '../lib/transcriptTailView.js';
+import type { TailViewState } from '../lib/transcriptTailView.js';
 import { SpeakerAvatar } from './SpeakerAvatar.js';
+import { SpeakerVoiceTag } from './SpeakerVoiceTag.js';
 import {
   TranscriptSpeakerCorrectionBadge,
   type TranscriptSpeakerCorrectionUi,
@@ -25,6 +17,12 @@ export interface TranscriptSentenceRowProps {
   color: SpeakerChrome;
   /** Stable speaker ordering — drives the avatar's palette slot. */
   order?: string[];
+  /**
+   * Non-colour differentiator for a still-unnamed live speaker (LUM-0134).
+   * Keyed on the diarization id, so two concurrent `Unknown speaker` rows get
+   * different letters. Ignored once the row has a distinguishing name.
+   */
+  voiceTag?: string | null;
   displayMs: number;
   formatTime: (ms: number) => string;
   isLatest: boolean;
@@ -50,6 +48,7 @@ function TranscriptSentenceRowInner({
   speakerName,
   color,
   order,
+  voiceTag,
   displayMs,
   formatTime,
   isLatest,
@@ -79,6 +78,10 @@ function TranscriptSentenceRowInner({
       ? color.labelStyle.color
       : 'var(--lumen-text-secondary)';
   const wasAutoHealed = isAutoHealedSentence(sentence);
+  // The name is the same literal string for every unpromoted speaker, so it
+  // cannot separate two of them. Only then does the voice tag take the marker
+  // slot — a named row already distinguishes itself and stays untouched.
+  const markerVoiceTag = voiceTag && isUnknownSpeakerLabel(speakerName) ? voiceTag : null;
 
   const speakerControl = speakerCorrection ? (
     <TranscriptSpeakerCorrectionBadge
@@ -126,8 +129,95 @@ function TranscriptSentenceRowInner({
     <span className="lumen-transcript-time">{formatTime(displayMs)}</span>
   );
 
+  const clipControl =
+    onExportClip && sentence.isComplete ? (
+      <button
+        type="button"
+        className="lumen-interactive-hover rounded px-1"
+        style={{ color: 'var(--lumen-text-muted)', lineHeight: 1 }}
+        title="Export an audio clip of this moment (±2s)"
+        aria-label="Export an audio clip of this moment"
+        onClick={() => onExportClip(sentence)}
+      >
+        <svg
+          width="11"
+          height="11"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.6"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M8 2v8m0 0 3-3m-3 3L5 7M3 13h10" />
+        </svg>
+      </button>
+    ) : null;
+
+  const correctedStatus = (
+    <span
+      className="lumen-transcript-corrected-slot"
+      data-visible={wasAutoHealed}
+      {...(wasAutoHealed
+        ? {
+            title:
+              'Speaker was auto-corrected — the engine matched this voice to the right speaker',
+            'aria-label': 'Speaker auto-corrected',
+          }
+        : { 'aria-hidden': true })}
+    >
+      <span className="lumen-transcript-corrected">
+        <svg viewBox="0 0 16 16" fill="none" className="h-3 w-3" aria-hidden>
+          <title>Auto-corrected</title>
+          <path
+            d="M13.5 4.5 6.5 11.5 3 8"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      </span>
+    </span>
+  );
+
+  const continuationCorrection = speakerCorrection ? (
+    <button
+      type="button"
+      aria-haspopup="menu"
+      aria-expanded={speakerCorrection.openSentenceId === sentence.id}
+      aria-label={`${speakerName}. Change speaker for this line`}
+      title="Change speaker for this line"
+      onClick={(event) => {
+        event.stopPropagation();
+        speakerCorrection.onOpen(sentence, event.currentTarget.getBoundingClientRect());
+      }}
+      className="lumen-transcript-continuation-speaker-action lumen-interactive-hover"
+      style={{ color: accentColor, opacity: 1 }}
+    >
+      <svg
+        width="12"
+        height="12"
+        viewBox="0 0 16 16"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden
+      >
+        <title>Change speaker for this line</title>
+        <circle cx="6" cy="5" r="2.25" />
+        <path d="M2.5 12c.5-2 1.75-3 3.5-3 1.1 0 2 .35 2.7 1" />
+        <path d="m10 11 3-3m0 0v2.5M13 8h-2.5" />
+      </svg>
+    </button>
+  ) : null;
+
   const rowClass = [
     'lumen-transcript-row lumen-transcript-turn',
+    sentence.continuesSpeaker ? 'lumen-transcript-turn--continuation' : '',
     isLatest ? 'transcript-tail' : 'lumen-transcript-row-virtual',
     isSpeakingNow ? 'lumen-transcript-turn--live' : '',
     isNewRow && !isLatest ? 'transcript-row-enter' : '',
@@ -140,75 +230,56 @@ function TranscriptSentenceRowInner({
     <article ref={activeLineRef} className={rowClass}>
       <header className="lumen-transcript-turn-meta">
         {timeEl}
-        {onExportClip && sentence.isComplete ? (
-          <button
-            type="button"
-            className="lumen-interactive-hover rounded px-1"
-            style={{ color: 'var(--lumen-text-muted)', lineHeight: 1 }}
-            title="Export an audio clip of this moment (±2s)"
-            aria-label="Export an audio clip of this moment"
-            onClick={() => onExportClip(sentence)}
-          >
-            <svg
-              width="11"
-              height="11"
-              viewBox="0 0 16 16"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.6"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-            >
-              <path d="M8 2v8m0 0 3-3m-3 3L5 7M3 13h10" />
-            </svg>
-          </button>
-        ) : null}
-        {sentence.speakerId && order ? (
-          <SpeakerAvatar
-            name={speakerName}
-            speakerId={sentence.speakerId}
-            order={order}
-            size={18}
-          />
+        {sentence.continuesSpeaker ? (
+          <>
+            <span className="sr-only lumen-sr-separator">, </span>
+            {clipControl}
+            {continuationCorrection}
+            {correctedStatus}
+            {isSpeakingNow ? (
+              <span className="lumen-pill lumen-pill-live ml-auto text-[9px]">Live</span>
+            ) : null}
+          </>
         ) : (
-          <span
-            className="lumen-transcript-turn-dot"
-            style={{ background: accentColor }}
-            aria-hidden
-          />
-        )}
-        {speakerControl}
-        <span
-          className="lumen-transcript-corrected-slot"
-          data-visible={wasAutoHealed}
-          {...(wasAutoHealed
-            ? {
-                title:
-                  'Speaker was auto-corrected — the engine matched this voice to the right speaker',
-                'aria-label': 'Speaker auto-corrected',
-              }
-            : { 'aria-hidden': true })}
-        >
-          <span className="lumen-transcript-corrected">
-            <svg viewBox="0 0 16 16" fill="none" className="h-3 w-3" aria-hidden>
-              <title>Auto-corrected</title>
-              <path
-                d="M13.5 4.5 6.5 11.5 3 8"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
+          <>
+            {/*
+          These pieces sit side by side through CSS, with nothing between them
+          in the markup — so the accessible name concatenated into
+          "00:08?Unknown speakerAuto-corrected:" and a screen reader read two
+          fields as one word (LUM-0194). The separators are invisible; they
+          exist only so the timestamp, the speaker and any marker are heard as
+          the distinct things they look like.
+        */}
+            <span className="sr-only lumen-sr-separator">, </span>
+            {clipControl}
+            {/* Speaker identity appears once at the start of a visual paragraph. */}
+            {markerVoiceTag ? (
+              <SpeakerVoiceTag tag={markerVoiceTag} color={accentColor} />
+            ) : sentence.speakerId && order ? (
+              <SpeakerAvatar
+                name={speakerName}
+                speakerId={sentence.speakerId}
+                order={order}
+                size={18}
               />
-            </svg>
-          </span>
-        </span>
-        <span className="lumen-transcript-turn-colon" style={{ color: accentColor }}>
-          :
-        </span>
-        {isSpeakingNow ? (
-          <span className="lumen-pill lumen-pill-live ml-auto text-[9px]">Live</span>
-        ) : null}
+            ) : (
+              <span
+                className="lumen-transcript-turn-dot"
+                style={{ background: accentColor }}
+                aria-hidden
+              />
+            )}
+            {speakerControl}
+            <span className="sr-only lumen-sr-separator">, </span>
+            {correctedStatus}
+            <span className="lumen-transcript-turn-colon" style={{ color: accentColor }}>
+              :
+            </span>
+            {isSpeakingNow ? (
+              <span className="lumen-pill lumen-pill-live ml-auto text-[9px]">Live</span>
+            ) : null}
+          </>
+        )}
       </header>
       <p className={`lumen-transcript-turn-text ${bodyClass} ${textClass}`} style={color.lineStyle}>
         {textContent}
@@ -217,17 +288,354 @@ function TranscriptSentenceRowInner({
   );
 }
 
+export interface TranscriptParagraphSpeakerIdentityProps {
+  sentence: Sentence;
+  speakerName: string;
+  color: SpeakerChrome;
+  order?: string[];
+  voiceTag?: string | null;
+  speakerMetaTitle?: string;
+  /** End of the block's span — the last line's end, not the first's. */
+  blockEndMs?: number;
+  /** Rows under this header, as the reader sees them. */
+  blockLineCount?: number;
+  speakerCorrection?: TranscriptSpeakerCorrectionUi;
+}
+
+/**
+ * Speaker chrome rendered once for a canonical-owner paragraph.
+ *
+ * The name here is the block's root: it stands for every line beneath it, and
+ * a reader who wants the whole block reassigned reaches for it first. It used
+ * to be an inert `<span>` with `pointer-events-none` while each line below
+ * carried its own picker, so that reader clicked the name, got nothing, and
+ * had to correct the block one row at a time (owner report, finding 5).
+ *
+ * It becomes a button only when the surface passes `onOpenBlock`. Without it
+ * the header stays exactly as it shipped rather than offering a dead control.
+ */
+export function TranscriptParagraphSpeakerIdentity({
+  sentence,
+  speakerName,
+  color,
+  order,
+  voiceTag,
+  speakerMetaTitle,
+  blockEndMs,
+  blockLineCount,
+  speakerCorrection,
+}: TranscriptParagraphSpeakerIdentityProps) {
+  const accentColor =
+    typeof color.labelStyle.color === 'string'
+      ? color.labelStyle.color
+      : 'var(--lumen-text-secondary)';
+  const markerVoiceTag = voiceTag && isUnknownSpeakerLabel(speakerName) ? voiceTag : null;
+  const openBlock = speakerCorrection?.onOpenBlock;
+  const lineCount = Math.max(1, blockLineCount ?? 1);
+
+  return (
+    <>
+      {markerVoiceTag ? (
+        <SpeakerVoiceTag tag={markerVoiceTag} color={accentColor} />
+      ) : sentence.speakerId && order ? (
+        <SpeakerAvatar name={speakerName} speakerId={sentence.speakerId} order={order} size={18} />
+      ) : (
+        <span
+          className="lumen-transcript-turn-dot"
+          style={{ background: accentColor }}
+          aria-hidden
+        />
+      )}
+      {openBlock ? (
+        <TranscriptSpeakerCorrectionBadge
+          currentLabel={speakerName}
+          labelStyle={color.labelStyle}
+          isOpen={
+            speakerCorrection?.openBlockSentenceId === sentence.id &&
+            speakerCorrection?.openBlockEndMs === (blockEndMs ?? sentence.endMs)
+          }
+          actionLabel={
+            lineCount > 1
+              ? `Change speaker for all ${lineCount} lines here`
+              : 'Change speaker for this line'
+          }
+          {...(speakerMetaTitle ? { metaTitle: speakerMetaTitle } : {})}
+          actionAsDescription
+          onOpen={(anchorRect) =>
+            openBlock({ sentence, endMs: blockEndMs ?? sentence.endMs, lineCount }, anchorRect)
+          }
+        />
+      ) : (
+        <span
+          className="lumen-transcript-speaker-name pointer-events-none"
+          style={{ color: accentColor }}
+          title={speakerMetaTitle}
+        >
+          {speakerName}
+        </span>
+      )}
+      <span className="lumen-transcript-turn-colon" style={{ color: accentColor }}>
+        :
+      </span>
+    </>
+  );
+}
+
+export interface TranscriptParagraphLineFragmentProps extends TranscriptSentenceRowProps {
+  /**
+   * The row to print — one or more immutable turns re-flowed to a
+   * sentence-aligned boundary (LUM-0233). `sentence` above is always the
+   * first covered turn's own sentence; `displayLine.lines` is the full
+   * covered set a correction on this row must reach.
+   */
+  displayLine: TranscriptParagraphDisplayLine;
+}
+
+/**
+ * One re-flowed display row inside a semantic speaker paragraph: either a
+ * single immutable turn (unchanged from before LUM-0233), several turns whose
+ * shared mid-sentence boundary was merged into one printed line, or one slice
+ * of a single turn's text that ran too long and was split at a sentence end.
+ * The surrounding paragraph may regroup; this fragment's key, id and control
+ * id do not depend on that grouping.
+ */
+export function TranscriptParagraphLineFragment({
+  displayLine,
+  sentence,
+  speakerName,
+  color,
+  displayMs,
+  formatTime,
+  isSpeakingNow,
+  isPlaybackHighlight = false,
+  showJumpFlash = false,
+  size = 'md',
+  onSeek,
+  liveTextRef,
+  speakerCorrection,
+  isNewRow = false,
+  onExportClip,
+}: TranscriptParagraphLineFragmentProps) {
+  const accentColor =
+    typeof color.labelStyle.color === 'string'
+      ? color.labelStyle.color
+      : 'var(--lumen-text-secondary)';
+  const mergedLines = displayLine.lines;
+  const isMerged = mergedLines.length > 1;
+  const lastLine = mergedLines[mergedLines.length - 1] ?? mergedLines[0];
+  const lastSentence = lastLine?.sentence ?? sentence;
+  // Healed status is a property of any covered turn, not only the first one a
+  // merged row happens to be keyed on — a reader seeing one printed line
+  // should see the mark if any turn under it was auto-corrected.
+  const wasAutoHealed = mergedLines.some((covered) => isAutoHealedSentence(covered.sentence));
+  const textClass = transcriptSentenceTextClass({
+    isComplete: lastSentence.isComplete,
+    isSpeakingNow,
+    isPlaybackHighlight,
+    isJumpFlash: showJumpFlash,
+  });
+  const bodyClass = size === 'sm' ? 'text-[13px] leading-[1.55]' : 'text-[15px] leading-[1.55]';
+  const formattedTime = formatTime(displayMs);
+  // Meta (time, clip export, correction, heal badge) prints once per group,
+  // on its first printed row — a merge or a split must not grow duplicate
+  // controls that all act on the same turns.
+  const showMeta = displayLine.isFirstChunkOfGroup;
+  // Only the group's last row can still be waiting on more words.
+  const showCursor = displayLine.isFinalChunkOfGroup && !lastSentence.isComplete;
+
+  const singleLineCorrectionControl =
+    speakerCorrection && showMeta && !isMerged ? (
+      <button
+        id={`${displayLine.domId}-speaker-correction`}
+        type="button"
+        aria-haspopup="menu"
+        aria-expanded={speakerCorrection.openSentenceId === sentence.id}
+        aria-label={`${speakerName}. Change speaker for transcript line ${displayLine.sourceIndex + 1} at ${formattedTime}`}
+        title="Change speaker for this line"
+        data-transcript-line-correction={displayLine.key}
+        onClick={(event) => {
+          event.stopPropagation();
+          speakerCorrection.onOpen(sentence, event.currentTarget.getBoundingClientRect());
+        }}
+        className="lumen-transcript-continuation-speaker-action lumen-interactive-hover"
+        style={{ color: accentColor, opacity: 1 }}
+      >
+        <svg
+          width="12"
+          height="12"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.5"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden
+        >
+          <title>Change speaker for this line</title>
+          <circle cx="6" cy="5" r="2.25" />
+          <path d="M2.5 12c.5-2 1.75-3 3.5-3 1.1 0 2 .35 2.7 1" />
+          <path d="m10 11 3-3m0 0v2.5M13 8h-2.5" />
+        </svg>
+      </button>
+    ) : null;
+
+  // A merged row's correction must move every turn it covers
+  // (`docs/project/tickets/.../LUM-0233...md`), which only `onOpenBlock`
+  // (LUM-0228) can express — it already opens a picker scoped to
+  // `[sentence.startMs, endMs)` and restricted to the shared owner, exactly
+  // the span this row covers. A surface that has not wired it keeps this row
+  // exactly as inert as an unwired header does, rather than opening a picker
+  // that can only reach the first of several turns.
+  const mergedLineCorrectionControl =
+    speakerCorrection?.onOpenBlock && showMeta && isMerged ? (
+      <button
+        id={`${displayLine.domId}-speaker-correction`}
+        type="button"
+        aria-haspopup="menu"
+        aria-expanded={
+          speakerCorrection.openBlockSentenceId === sentence.id &&
+          speakerCorrection.openBlockEndMs === lastSentence.endMs
+        }
+        aria-label={`${speakerName}. Change speaker for these ${mergedLines.length} lines`}
+        title={`Change speaker for these ${mergedLines.length} lines`}
+        data-transcript-line-correction={displayLine.key}
+        onClick={(event) => {
+          const onOpenBlock = speakerCorrection.onOpenBlock;
+          if (!onOpenBlock) return;
+          event.stopPropagation();
+          onOpenBlock(
+            { sentence, endMs: lastSentence.endMs, lineCount: mergedLines.length },
+            event.currentTarget.getBoundingClientRect()
+          );
+        }}
+        className="lumen-transcript-continuation-speaker-action lumen-interactive-hover"
+        style={{ color: accentColor, opacity: 1 }}
+      >
+        <svg
+          width="12"
+          height="12"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.5"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden
+        >
+          <title>Change speaker for these {mergedLines.length} lines</title>
+          <circle cx="6" cy="5" r="2.25" />
+          <path d="M2.5 12c.5-2 1.75-3 3.5-3 1.1 0 2 .35 2.7 1" />
+          <path d="m10 11 3-3m0 0v2.5M13 8h-2.5" />
+        </svg>
+      </button>
+    ) : null;
+
+  const meta = showMeta ? (
+    <span className="lumen-transcript-paragraph-line-meta">
+      {onSeek ? (
+        <button
+          type="button"
+          onClick={() => onSeek()}
+          className="lumen-transcript-time lumen-transcript-time--clickable"
+          title="Jump to this moment"
+        >
+          {formattedTime}
+        </button>
+      ) : (
+        <span className="lumen-transcript-time">{formattedTime}</span>
+      )}
+      {onExportClip && sentence.isComplete ? (
+        <button
+          type="button"
+          className="lumen-transcript-paragraph-clip-action lumen-interactive-hover rounded px-1"
+          style={{ color: 'var(--lumen-text-muted)', lineHeight: 1 }}
+          title="Export an audio clip of this moment (±2s)"
+          aria-label={`Export audio clip for transcript line ${displayLine.sourceIndex + 1}`}
+          onClick={() => onExportClip(sentence)}
+        >
+          <svg
+            width="11"
+            height="11"
+            viewBox="0 0 16 16"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.6"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M8 2v8m0 0 3-3m-3 3L5 7M3 13h10" />
+          </svg>
+        </button>
+      ) : null}
+      {singleLineCorrectionControl}
+      {mergedLineCorrectionControl}
+      <span
+        className="lumen-transcript-corrected-slot"
+        data-visible={wasAutoHealed}
+        {...(wasAutoHealed
+          ? {
+              title:
+                'Speaker was auto-corrected — the engine matched this voice to the right speaker',
+              'aria-label': `Speaker auto-corrected for transcript line ${displayLine.sourceIndex + 1}`,
+            }
+          : { 'aria-hidden': true })}
+      >
+        <span className="lumen-transcript-corrected">
+          <svg viewBox="0 0 16 16" fill="none" className="h-3 w-3" aria-hidden>
+            <title>Auto-corrected</title>
+            <path
+              d="M13.5 4.5 6.5 11.5 3 8"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
+        </span>
+      </span>
+      {isSpeakingNow ? <span className="lumen-pill lumen-pill-live text-[9px]">Live</span> : null}
+    </span>
+  ) : (
+    // Keeps the two-column grid: a continuation row's text still belongs in
+    // the second column, lined up under the meta column above it.
+    <span className="lumen-transcript-paragraph-line-meta" aria-hidden="true" />
+  );
+
+  return (
+    <span
+      id={displayLine.domId}
+      className={`lumen-transcript-paragraph-line${isNewRow ? ' transcript-row-enter' : ''}`}
+      data-transcript-line-key={displayLine.key}
+      data-start-ms={sentence.startMs}
+      data-end-ms={lastSentence.endMs}
+      style={color.lineStyle}
+    >
+      {meta}
+      <span className="sr-only lumen-sr-separator">, </span>
+      <span className={`lumen-transcript-paragraph-line-text ${bodyClass} ${textClass}`}>
+        {liveTextRef ? <span ref={liveTextRef} /> : displayLine.text}
+        {showCursor ? (
+          <span className="transcript-cursor ml-0.5 inline-block align-middle" aria-hidden="true" />
+        ) : null}
+      </span>
+    </span>
+  );
+}
+
 export const TranscriptSentenceRow = memo(TranscriptSentenceRowInner, (prev, next) => {
   return (
     prev.sentence.id === next.sentence.id &&
     prev.sentence.text === next.sentence.text &&
     prev.sentence.isComplete === next.sentence.isComplete &&
+    prev.sentence.continuesSpeaker === next.sentence.continuesSpeaker &&
     // Re-render when the engine heals this row's speaker so the "corrected"
     // marker appears even if the display name happens to be unchanged (G2).
     prev.sentence.speakerUpdatedAt === next.sentence.speakerUpdatedAt &&
     prev.sentence.speakerUpdateReason === next.sentence.speakerUpdateReason &&
     prev.speakerName === next.speakerName &&
     prev.order === next.order &&
+    prev.voiceTag === next.voiceTag &&
     prev.isLatest === next.isLatest &&
     prev.isSpeakingNow === next.isSpeakingNow &&
     prev.isPlaybackHighlight === next.isPlaybackHighlight &&
@@ -250,83 +658,6 @@ export function TranscriptStreamingTailRow(props: Omit<TranscriptSentenceRowProp
   }, [props.sentence.text]);
 
   return <TranscriptSentenceRow {...props} liveTextRef={textRef} />;
-}
-
-interface LiveTranscriptRowListProps {
-  finalSentences: Sentence[];
-  partialSegment: TranscriptSegment | null;
-  speakerMap: Map<string, string>;
-  order?: string[];
-  formatTime: (ms: number) => string;
-  speakerMetaTitle?: (speakerId: string | null) => string;
-  speakerCorrection?: TranscriptSpeakerCorrectionUi;
-  size?: 'sm' | 'md';
-  classNameForRow?: (isLatest: boolean) => string;
-}
-
-export function LiveTranscriptRowList({
-  finalSentences,
-  partialSegment,
-  speakerMap,
-  order: orderProp,
-  formatTime,
-  speakerMetaTitle,
-  speakerCorrection,
-  size = 'md',
-  classNameForRow,
-}: LiveTranscriptRowListProps) {
-  const order = orderProp ?? speakerOrder(finalSentences);
-  const tail = resolveTailViewState(finalSentences, partialSegment);
-  const prefixSentences = finalSentences.slice(0, tailPrefixCount(finalSentences, tail));
-
-  return (
-    <>
-      {prefixSentences.map((s) => (
-        <TranscriptSentenceRow
-          key={s.id}
-          sentence={s}
-          speakerName={speakerCaptionName(s.speakerId, speakerMap, order)}
-          color={speakerColor(s.speakerId, order)}
-          order={order}
-          displayMs={s.startMs}
-          formatTime={formatTime}
-          isLatest={false}
-          isSpeakingNow={false}
-          {...(speakerMetaTitle ? { speakerMetaTitle: speakerMetaTitle(s.speakerId) } : {})}
-          size={size}
-          className={classNameForRow?.(false) ?? ''}
-          {...(speakerCorrection ? { speakerCorrection } : {})}
-        />
-      ))}
-      {tail.kind === 'append' ? (
-        <TranscriptStreamingTailRow
-          sentence={tail.sentence}
-          speakerName={speakerCaptionName(tail.sentence.speakerId, speakerMap, order)}
-          color={speakerColor(tail.sentence.speakerId, order)}
-          order={order}
-          displayMs={tail.sentence.startMs}
-          formatTime={formatTime}
-          isLatest
-          isSpeakingNow
-          size={size}
-          className={classNameForRow?.(true) ?? ''}
-          {...(speakerCorrection ? { speakerCorrection } : {})}
-        />
-      ) : null}
-    </>
-  );
-}
-
-function speakerOrder(sentences: Sentence[]): string[] {
-  const seen = new Set<string>();
-  const order: string[] = [];
-  for (const s of sentences) {
-    const sid = s.speakerId;
-    if (!sid || seen.has(sid)) continue;
-    seen.add(sid);
-    order.push(sid);
-  }
-  return order;
 }
 
 export type { TailViewState };

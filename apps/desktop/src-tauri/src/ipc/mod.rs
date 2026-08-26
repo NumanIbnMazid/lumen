@@ -1,4 +1,5 @@
 pub mod validation;
+pub mod voiceprint_sync;
 
 pub mod account_profile;
 pub mod cloud_platform;
@@ -11,6 +12,8 @@ pub mod pipeline;
 pub mod recap_prompt;
 pub mod recap_summary;
 pub mod recording;
+pub mod recovery;
+pub mod rederive;
 pub mod session_chat;
 pub mod settings;
 pub mod supabase_auth;

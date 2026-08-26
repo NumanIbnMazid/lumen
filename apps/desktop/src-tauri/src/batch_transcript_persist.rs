@@ -58,6 +58,10 @@ fn best_speaker_id_by_live_overlap(
 ///
 /// Brief 0015 phase 3: builds one [`TranscriptJson`] in memory and applies it via the materialised
 /// view (no per-row `sync_state` for transcript tables).
+#[expect(
+    clippy::type_complexity,
+    reason = "the tuple is the stable provider-neutral transcript segment interchange shape"
+)]
 pub fn persist_batch_segments_replace_live(
     db: &DbHandle,
     meeting_id: &str,
@@ -194,7 +198,9 @@ pub fn persist_batch_segments_replace_live(
             text,
             language: lang,
             confidence: None,
+            lexical_evidence: Vec::new(),
             speaker_id: spk,
+            turn_key: None,
             speaker_update_reason: sp_reason,
             created_at: Some(now),
             speaker_updated_at: sp_upd,
@@ -216,6 +222,9 @@ pub fn persist_batch_segments_replace_live(
             source: "speechmatics_batch".to_string(),
             asr_duration_ms: Some(max_end_ms),
             language: first_lang,
+            confidence_kind: None,
+            lexical_evidence_score_kind: None,
+            stream_evidence: None,
         },
     };
 
@@ -258,6 +267,7 @@ mod tests {
             language: None,
             confidence: None,
             speaker_id: speaker_id.map(str::to_string),
+            turn_key: None,
             speaker_updated_at: None,
             speaker_update_reason: None,
             created_at: 0,

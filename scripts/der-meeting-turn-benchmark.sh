@@ -1,0 +1,187 @@
+#!/usr/bin/env bash
+# LUM-0192 — meeting-shaped diarization benchmark.
+#
+# WHY THIS EXISTS. `der-shortturn-benchmark.sh` alternates two voices every N
+# seconds forever. That is a clean stress test, but it is not a meeting, and
+# tuning against it would optimise for a shape the product never sees. Real
+# meetings mix long explanations with one-second interjections ("yeah",
+# "right", "wait — which one?"), from more than two people, separated by short
+# pauses. Those interjections are exactly the rows that read
+# "Unknown speaker" in the app, so they are what this fixture is built from.
+#
+# WHAT IT MEASURES. The two numbers that map onto what a user actually sees:
+#
+#   miss%  — reference speech the pipeline attributed to nobody.
+#            This is the "Unknown speaker" rate.
+#   conf%  — reference speech attributed to the wrong person.
+#            This is the "that was not me" rate.
+#
+# B3-F1 and DER are printed too, for continuity with the other harnesses.
+#
+# The fixture is built from the committed, checksum-pinned CC BY 4.0
+# LibriSpeech excerpts (fixtures/audio/librispeech, see ATTRIBUTION.md), so the
+# ground truth is exact and nothing leaves the machine. Four readers stand in
+# for four participants; each turn is cut from a different offset of that
+# reader's excerpt, so content varies while the voice does not.
+#
+# Requires: ffmpeg and the ONNX models (scripts/speaker-harness.sh fetches them).
+# No network, no vendor keys, no billing.
+#
+# Usage:  scripts/der-meeting-turn-benchmark.sh [SEG_MODE]
+#   SEG_MODE : segmentation mode passed to LUMEN_EVAL_SEG (default pyannote)
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TAURI="$ROOT/apps/desktop/src-tauri"
+OUT="${TMPDIR:-/tmp}/lumen-der-meeting"
+SEG_MODE="${1:-pyannote}"
+mkdir -p "$OUT"
+command -v ffmpeg >/dev/null || { echo "ffmpeg required (brew install ffmpeg)"; exit 1; }
+
+LIB="$ROOT/fixtures/audio/librispeech"
+sha256() { if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
+
+# Four readers, pinned. A drifting fixture is a drifting measurement.
+declare -a SPK_ID=(A B C D)
+declare -a SPK_SRC=("$LIB/1089.wav" "$LIB/1188.wav" "$LIB/121.wav" "$LIB/1221.wav")
+declare -a SPK_SHA=(
+  "91f6e52902fd6448a5ff1516e24c076847a445e041d1a4301f7dbec092b425c5"
+  "f515999c50c7681a38ff592cb2378c1450b23ce44a3eb1e8fdfc05f49029f8d8"
+  "bee00d291f78865ff29c60ad0cb33ffc14d274d186fe4738ceb851a926736468"
+  "9b46b4b276e758fb5982ea9b1dfa901ce9c1843bdcb2d09ab7519e05deaa2ee6"
+)
+# Every reader is pinned, not just the first two. Half a pin is not a pin: an
+# unverified path is one substituted file away from producing numbers derived
+# from audio nobody checked.
+for i in "${!SPK_SRC[@]}"; do
+  [ "$(sha256 "${SPK_SRC[$i]}")" = "${SPK_SHA[$i]}" ] || {
+    echo "speaker ${SPK_ID[$i]} checksum mismatch (${SPK_SRC[$i]})"
+    exit 1
+  }
+done
+
+EXCERPT_S=8.0
+probe_duration() { ffprobe -v error -show_entries format=duration -of csv=p=0 "$1"; }
+
+# The meeting shape. Deliberately a fixed table, not a random draw: a benchmark
+# whose fixture changes between runs cannot show whether a change helped.
+# Columns: speaker index, turn seconds, silence seconds that FOLLOW the turn.
+#
+# PROFILE=balanced (default) — roughly a four-person working call: a few long
+# explanations, a lot of medium turns, and a third of all turns under two
+# seconds. Those short ones are the point of the fixture.
+#
+# PROFILE=brief-speaker — the same call, except speaker D contributes only four
+# short remarks totalling about four seconds. That is the person who says
+# "yeah", "agreed", "wait, which one?" and nothing else, and who reads
+# "Unknown speaker" for the entire meeting. Everything about them clears the
+# acoustic bar and fails the promotion bar (5 s of speech and 3 finals, or 8 s
+# contiguous), so no amount of segmentation work can name them. This profile is
+# the only fixture that puts that person in the room.
+PROFILE="${PROFILE:-balanced}"
+
+TURNS_BALANCED=(
+  "0 7.0 0.4"  "1 1.2 0.3"  "0 4.5 0.5"  "2 6.0 0.4"  "1 0.9 0.2"
+  "2 2.5 0.6"  "3 5.5 0.4"  "0 1.4 0.3"  "3 3.0 0.5"  "1 6.5 0.4"
+  "2 1.1 0.2"  "1 2.0 0.7"  "0 5.0 0.4"  "3 1.6 0.3"  "0 2.8 0.5"
+  "2 4.0 0.4"  "1 1.0 0.2"  "2 3.5 0.6"  "3 6.0 0.4"  "0 1.3 0.3"
+  "3 2.2 0.5"  "1 4.5 0.4"  "0 0.8 0.2"  "1 3.0 0.6"  "2 5.5 0.4"
+  "3 1.5 0.3"  "2 2.0 0.5"  "0 6.0 0.4"  "3 1.0 0.2"  "0 3.5 0.0"
+)
+
+TURNS_BRIEF_SPEAKER=(
+  "0 7.0 0.4"  "1 1.2 0.3"  "0 4.5 0.5"  "2 6.0 0.4"  "1 0.9 0.2"
+  "2 2.5 0.6"  "1 5.5 0.4"  "0 1.4 0.3"  "3 1.1 0.5"  "1 6.5 0.4"
+  "2 1.1 0.2"  "1 2.0 0.7"  "0 5.0 0.4"  "3 0.9 0.3"  "0 2.8 0.5"
+  "2 4.0 0.4"  "1 1.0 0.2"  "2 3.5 0.6"  "0 6.0 0.4"  "0 1.3 0.3"
+  "2 2.2 0.5"  "1 4.5 0.4"  "0 0.8 0.2"  "1 3.0 0.6"  "2 5.5 0.4"
+  "3 1.0 0.3"  "2 2.0 0.5"  "0 6.0 0.4"  "3 1.0 0.2"  "0 3.5 0.0"
+)
+
+case "$PROFILE" in
+  balanced)      TURNS=("${TURNS_BALANCED[@]}") ;;
+  brief-speaker) TURNS=("${TURNS_BRIEF_SPEAKER[@]}") ;;
+  *) echo "unknown PROFILE '$PROFILE' (balanced | brief-speaker)"; exit 1 ;;
+esac
+
+: > "$OUT/concat.txt"
+declare -a OFFSET=(0 0 0 0)
+seg_json="["
+t=0.0
+first=1
+idx=0
+SILENCE="$OUT/silence.wav"
+ffmpeg -y -f lavfi -i anullsrc=r=16000:cl=mono -t 1.0 -c:a pcm_s16le "$SILENCE" 2>/dev/null
+
+for row in "${TURNS[@]}"; do
+  read -r spk dur gap <<< "$row"
+  src="${SPK_SRC[$spk]}"
+  off="${OFFSET[$spk]}"
+
+  # Wrap BEFORE cutting, not after. Deciding the next offset from the *current*
+  # turn's length silently asked ffmpeg for audio past the end of the 8 s
+  # excerpt: ffmpeg returned a short file, the truth JSON still recorded the
+  # full nominal length, and every later boundary drifted — up to 7.1 s, which
+  # made the second half of the "ground truth" point at another speaker.
+  if awk -v o="$off" -v d="$dur" -v e="$EXCERPT_S" 'BEGIN{exit !(o+d>e)}'; then
+    off=0
+  fi
+  awk -v d="$dur" -v e="$EXCERPT_S" 'BEGIN{exit !(d>e)}' && {
+    echo "turn $idx asks for ${dur}s but the excerpt is only ${EXCERPT_S}s"
+    exit 1
+  }
+  OFFSET[$spk]=$(awk -v o="$off" -v d="$dur" 'BEGIN{printf "%.2f", o+d}')
+
+  seg="$OUT/t${idx}_${SPK_ID[$spk]}.wav"
+  ffmpeg -y -ss "$off" -i "$src" -t "$dur" -ac 1 -ar 16000 -c:a pcm_s16le "$seg" 2>/dev/null
+  printf "file '%s'\n" "$seg" >> "$OUT/concat.txt"
+
+  # Take the length from the file that was actually written. A requested
+  # duration is an intention; the truth has to describe the audio.
+  actual=$(probe_duration "$seg")
+  awk -v a="$actual" -v d="$dur" 'BEGIN{exit !(a < d - 0.05)}' && {
+    echo "turn $idx produced ${actual}s of the ${dur}s requested — fixture is not exact"
+    exit 1
+  }
+  end=$(awk -v s="$t" -v d="$actual" 'BEGIN{printf "%.3f", s+d}')
+  [ "$first" -eq 0 ] && seg_json+=","
+  first=0
+  seg_json+="{\"start\":$t,\"end\":$end,\"speaker\":\"${SPK_ID[$spk]}\"}"
+  t="$end"
+
+  if awk -v g="$gap" 'BEGIN{exit !(g>0)}'; then
+    gapfile="$OUT/g${idx}.wav"
+    ffmpeg -y -f lavfi -i anullsrc=r=16000:cl=mono -t "$gap" -c:a pcm_s16le "$gapfile" 2>/dev/null
+    t=$(awk -v s="$t" -v g="$(probe_duration "$gapfile")" 'BEGIN{printf "%.3f", s+g}')
+    printf "file '%s'\n" "$gapfile" >> "$OUT/concat.txt"
+  fi
+  idx=$((idx + 1))
+done
+seg_json+="]"
+printf '%s' "$seg_json" > "$OUT/segments.json"
+ffmpeg -y -f concat -safe 0 -i "$OUT/concat.txt" -c copy "$OUT/meeting.wav" 2>/dev/null
+
+# The truth must describe this file, not a plan for it. Anything above a frame
+# of slack means the boundaries have drifted and the numbers are meaningless.
+built=$(probe_duration "$OUT/meeting.wav")
+awk -v a="$built" -v b="$t" 'BEGIN{exit !((a-b>0.05)||(b-a>0.05))}' && {
+  echo "built audio is ${built}s but the truth describes ${b}s — refusing to score a drifting fixture"
+  exit 1
+}
+
+total=$(awk -v t="$t" 'BEGIN{printf "%.1f", t}')
+short=$(printf '%s\n' "${TURNS[@]}" | awk '{ if ($2 < 2.0) n++ } END { print n+0 }')
+echo "=== meeting-shaped DER (profile=$PROFILE, seg=$SEG_MODE, ${#TURNS[@]} turns, 4 speakers, ${total}s) ==="
+echo "    $short of ${#TURNS[@]} turns are under 2 s — these are the rows that read"
+echo "    \"Unknown speaker\" in the app. miss% is that rate; conf% is wrong-speaker."
+cd "$TAURI"
+# LUM-0192 over-split gate is ON here: this fixture is built turn by turn from
+# exactly four pinned readers, so its reference lists every voice in the audio
+# and "more clusters than people" is unambiguously a defect. A fifth participant
+# in a four-person call is what the rejected 2026-08-13 change-point splitter
+# produced, and no assertion in this repository caught it.
+LUMEN_EVAL_WAV="$OUT/meeting.wav" LUMEN_EVAL_RTTM="$OUT/segments.json" LUMEN_EVAL_SEG="$SEG_MODE" \
+  LUMEN_EVAL_ASSERT_NO_OVERSPLIT=1 \
+  cargo test --bin lumen speaker_engine::der_eval::threshold_eval -- --ignored --nocapture 2>/dev/null \
+  | grep -iE "###|ref speakers|B3-F1|purity|clusters|PIPELINE|=> best|OVER-SPLIT|over-split gate|^ +[0-9]"
+echo "=== done — meeting-shaped DER ==="

@@ -31,6 +31,31 @@ pub(crate) fn purge_transcript_scope_sync_state(
     Ok(())
 }
 
+/// Local `speaker.pending_speechmatics_identifiers` for `meeting_id`, keyed by speaker id.
+///
+/// Only non-empty values are returned, so the caller can treat a missing key as "nothing to
+/// preserve". See the call site for why this survives the rebuild's `DELETE FROM speaker`.
+fn existing_vendor_speaker_prints(
+    conn: &Connection,
+    meeting_id: &str,
+) -> Result<std::collections::HashMap<String, String>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, pending_speechmatics_identifiers FROM speaker
+         WHERE meeting_id = ?1
+           AND pending_speechmatics_identifiers IS NOT NULL
+           AND pending_speechmatics_identifiers NOT IN ('', '[]')",
+    )?;
+    let rows = stmt.query_map(params![meeting_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    let mut out = std::collections::HashMap::new();
+    for row in rows {
+        let (id, json) = row?;
+        out.insert(id, json);
+    }
+    Ok(out)
+}
+
 /// Inside an open transaction: replace transcript tables from `doc` and upsert `transcript_document`.
 pub(crate) fn apply_transcript_document_in_transaction(
     tx: &Transaction<'_>,
@@ -38,6 +63,16 @@ pub(crate) fn apply_transcript_document_in_transaction(
     doc: &TranscriptJson,
 ) -> Result<(), DbError> {
     purge_transcript_scope_sync_state(tx.deref(), meeting_id)?;
+
+    // LUM-0159. The document no longer carries Speechmatics speaker prints — they are stripped
+    // at the serialisation choke point in `transcript_document::upsert_transcript_document_row`
+    // because that same blob is the cloud sync payload. The prints still live in this local,
+    // never-synced `speaker` column, and this rebuild DELETEs every speaker row for the meeting
+    // before re-inserting from `doc`. Without carrying the column forward, the first rebuild
+    // after a snapshot (or any pull from another device) would silently destroy the local
+    // next-session enrolment state. Preserve it: the document is authoritative for everything
+    // it actually contains, and local-only for what it deliberately omits.
+    let preserved_prints = existing_vendor_speaker_prints(tx.deref(), meeting_id)?;
 
     tx.execute(
         "UPDATE private_note SET transcript_segment_id = NULL WHERE meeting_id = ?1",
@@ -61,8 +96,17 @@ pub(crate) fn apply_transcript_document_in_transaction(
     let now = super::now_ms();
 
     for sp in &doc.speakers {
-        let pending_json = serde_json::to_string(&sp.pending_speechmatics_identifiers)
-            .unwrap_or_else(|_| "[]".to_string());
+        // Document value wins when present (a legacy pre-LUM-0159 blob may still carry one);
+        // otherwise fall back to the local column we snapshotted above.
+        let pending_json = if sp.pending_speechmatics_identifiers.is_empty() {
+            preserved_prints
+                .get(&sp.id)
+                .cloned()
+                .unwrap_or_else(|| "[]".to_string())
+        } else {
+            serde_json::to_string(&sp.pending_speechmatics_identifiers)
+                .unwrap_or_else(|_| "[]".to_string())
+        };
         let aliases_json = serde_json::to_string(&sp.aliases).unwrap_or_else(|_| "[]".to_string());
         tx.execute(
             "INSERT INTO speaker (
@@ -95,8 +139,8 @@ pub(crate) fn apply_transcript_document_in_transaction(
         let speaker_updated_at = seg.speaker_updated_at;
         tx.execute(
             "INSERT INTO transcript_segment
-             (id, meeting_id, start_ms, end_ms, text, language, confidence, speaker_id, speaker_updated_at, speaker_update_reason, created_at, user_id, updated_at, deleted_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, NULL, NULL)",
+             (id, meeting_id, start_ms, end_ms, text, language, confidence, speaker_id, turn_key, speaker_updated_at, speaker_update_reason, created_at, user_id, updated_at, deleted_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, NULL, NULL)",
             params![
                 seg.id,
                 meeting_id,
@@ -106,6 +150,7 @@ pub(crate) fn apply_transcript_document_in_transaction(
                 seg.language,
                 seg.confidence,
                 seg.speaker_id,
+                super::transcript_document::validated_turn_key(seg.turn_key.clone()),
                 speaker_updated_at,
                 seg.speaker_update_reason,
                 created_at,

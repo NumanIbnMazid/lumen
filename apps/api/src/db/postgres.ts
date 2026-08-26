@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   DEFAULT_PLAN_REVISIONS,
   type GlobalConfigDefaults,
@@ -35,7 +36,13 @@ import type {
 import pg from 'pg';
 import { emptyRollup, resolveUsagePeriod, usageDeltasFromEvent } from '../services/usage-rollup.js';
 import { parsePostgresPoolConfig } from './connection-url.js';
-import { type ControlPlaneStore, STALE_LIVE_SESSION_TTL_MS } from './port.js';
+import {
+  type ControlPlaneStore,
+  type LiveSessionReservation,
+  type RoutingPolicyApplyResult,
+  type RoutingPolicySnapshot,
+  STALE_LIVE_SESSION_TTL_MS,
+} from './port.js';
 import { isPersistableUserId } from './user-id.js';
 
 const { Pool } = pg;
@@ -282,6 +289,11 @@ export class PostgresStore implements ControlPlaneStore {
         add column if not exists last_seen_at timestamptz
     `);
     await this.pool.query(`
+      alter table public.live_session
+        add column if not exists vendor_id text,
+        add column if not exists generation_id uuid
+    `);
+    await this.pool.query(`
       update public.live_session
         set last_seen_at = coalesce(last_seen_at, opened_at)
         where last_seen_at is null
@@ -307,6 +319,63 @@ export class PostgresStore implements ControlPlaneStore {
     await this.pool.query(`
       alter table public.app_config
         add column if not exists routing_policy jsonb
+    `);
+    // Backfill the embedded legacy version only when the revision column is
+    // genuinely introduced. Re-running startup patches must never reconcile a
+    // later out-of-band JSON edit into the server-owned CAS revision.
+    await this.pool.query(`
+      do $$
+      begin
+        perform pg_advisory_xact_lock(hashtext('lumen.app_config.routing_policy_version')::bigint);
+        if not exists (
+          select 1
+          from information_schema.columns
+          where table_schema = 'public'
+            and table_name = 'app_config'
+            and column_name = 'routing_policy_version'
+        ) then
+          alter table public.app_config
+            add column routing_policy_version bigint not null default 0;
+
+          update public.app_config
+            set routing_policy_version = case
+              when jsonb_typeof(routing_policy -> 'version') = 'number'
+                and (routing_policy ->> 'version')::numeric
+                  = trunc((routing_policy ->> 'version')::numeric)
+                and (routing_policy ->> 'version')::numeric
+                  between 0 and 9007199254740991
+              then (routing_policy ->> 'version')::bigint
+              else 0
+            end
+            where routing_policy is not null;
+        end if;
+      end
+      $$;
+    `);
+    await this.pool.query(`
+      update public.app_config
+        set routing_policy_version = 0
+        where routing_policy_version < 0
+           or routing_policy_version > 9007199254740991
+    `);
+    await this.pool.query(`
+      do $$
+      begin
+        perform pg_advisory_xact_lock(
+          hashtext('lumen.app_config.routing_policy_version_range')::bigint
+        );
+        if not exists (
+          select 1
+          from pg_constraint
+          where conname = 'app_config_routing_policy_version_range'
+            and conrelid = 'public.app_config'::regclass
+        ) then
+          alter table public.app_config
+            add constraint app_config_routing_policy_version_range
+            check (routing_policy_version between 0 and 9007199254740991);
+        end if;
+      end
+      $$;
     `);
     await this.pool.query(`
       alter table public.app_config
@@ -854,7 +923,7 @@ export class PostgresStore implements ControlPlaneStore {
   async getUsageAdjustmentTotals(
     userId: string,
     periodStart: number,
-    periodEnd: number
+    _periodEnd: number
   ): Promise<UsageAdjustmentTotals> {
     if (!isPersistableUserId(userId)) {
       return {
@@ -864,6 +933,12 @@ export class PostgresStore implements ControlPlaneStore {
         reducedAiCredits: 0,
       };
     }
+    // LUM-0238: match by the window's stable identity — period_start alone.
+    // A lagged subscription period has its end extended to "now" on every
+    // read (resolveUsagePeriodForUser), so an adjustment stamped with that
+    // moving end could never be matched again by exact equality.
+    // period_start does not move during lag, and changes when the period
+    // genuinely rolls, so old grants age out of the new window.
     const { rows } = await this.pool.query(
       `select direction,
               coalesce(sum(minutes), 0)::int as minutes,
@@ -871,9 +946,8 @@ export class PostgresStore implements ControlPlaneStore {
        from usage_admin_adjustment
        where user_id = $1
          and period_start = to_timestamp($2 / 1000.0)
-         and period_end = to_timestamp($3 / 1000.0)
        group by direction`,
-      [userId, periodStart, periodEnd]
+      [userId, periodStart]
     );
     const totals: UsageAdjustmentTotals = {
       bonusMinutes: 0,
@@ -1102,14 +1176,18 @@ export class PostgresStore implements ControlPlaneStore {
 
   async openSession(userId: string, sessionId: string): Promise<void> {
     if (!isPersistableUserId(userId)) return;
+    const generation = randomUUID();
     await this.pool.query(
-      `insert into live_session (user_id, session_id, opened_at, last_seen_at, closed_at)
-       values ($1, $2, now(), now(), null)
+      `insert into live_session
+         (user_id, session_id, opened_at, last_seen_at, closed_at, vendor_id, generation_id)
+       values ($1, $2, now(), now(), null, null, $3)
        on conflict (user_id, session_id) do update set
          opened_at = excluded.opened_at,
          last_seen_at = now(),
-         closed_at = null`,
-      [userId, sessionId]
+         closed_at = null,
+         vendor_id = null,
+         generation_id = excluded.generation_id`,
+      [userId, sessionId, generation]
     );
   }
 
@@ -1117,10 +1195,11 @@ export class PostgresStore implements ControlPlaneStore {
     userId: string,
     sessionId: string,
     concurrencyLimit: number
-  ): Promise<boolean> {
-    if (!isPersistableUserId(userId)) return false;
+  ): Promise<LiveSessionReservation | null> {
+    if (!isPersistableUserId(userId)) return null;
     const limit = Math.max(0, Math.floor(concurrencyLimit));
-    if (limit <= 0) return false;
+    if (limit <= 0) return null;
+    const generation = randomUUID();
     const client = await this.pool.connect();
     try {
       await client.query('begin');
@@ -1141,7 +1220,7 @@ export class PostgresStore implements ControlPlaneStore {
         [userId, sessionId, staleSecs]
       );
       const existing = await client.query(
-        `select 1 from live_session
+        `select vendor_id, generation_id from live_session
          where user_id = $1 and session_id = $2 and closed_at is null`,
         [userId, sessionId]
       );
@@ -1153,7 +1232,11 @@ export class PostgresStore implements ControlPlaneStore {
           [userId, sessionId]
         );
         await client.query('commit');
-        return true;
+        return {
+          state: 'refreshed',
+          generation: (existing.rows[0]?.generation_id as string | null | undefined) ?? null,
+          vendor: (existing.rows[0]?.vendor_id as string | null | undefined) ?? null,
+        };
       }
       const { rows } = await client.query(
         `select count(*)::int as n
@@ -1164,25 +1247,49 @@ export class PostgresStore implements ControlPlaneStore {
       );
       if (Number(rows[0]?.n ?? 0) >= limit) {
         await client.query('rollback');
-        return false;
+        return null;
       }
       await client.query(
-        `insert into live_session (user_id, session_id, opened_at, last_seen_at, closed_at)
-         values ($1, $2, now(), now(), null)
+        `insert into live_session
+           (user_id, session_id, opened_at, last_seen_at, closed_at, vendor_id, generation_id)
+         values ($1, $2, now(), now(), null, null, $3)
          on conflict (user_id, session_id) do update set
            opened_at = excluded.opened_at,
            last_seen_at = now(),
-           closed_at = null`,
-        [userId, sessionId]
+           closed_at = null,
+           vendor_id = null,
+           generation_id = excluded.generation_id`,
+        [userId, sessionId, generation]
       );
       await client.query('commit');
-      return true;
+      return { state: 'opened', generation };
     } catch (err) {
       await client.query('rollback').catch(() => {});
       throw err;
     } finally {
       client.release();
     }
+  }
+
+  async finalizeSessionGrant(
+    userId: string,
+    sessionId: string,
+    generation: string,
+    vendor: string
+  ): Promise<string | null> {
+    if (!isPersistableUserId(userId)) return null;
+    const { rows } = await this.pool.query(
+      `update live_session
+       set vendor_id = coalesce(vendor_id, $4),
+           last_seen_at = now()
+       where user_id = $1 and session_id = $2 and generation_id = $3::uuid
+         and closed_at is null
+         and coalesce(last_seen_at, opened_at) >=
+           now() - make_interval(secs => $5::double precision)
+       returning vendor_id`,
+      [userId, sessionId, generation, vendor, STALE_LIVE_SESSION_TTL_MS / 1000]
+    );
+    return (rows[0]?.vendor_id as string | null | undefined) ?? null;
   }
 
   async closeSession(userId: string, sessionId: string): Promise<void> {
@@ -1192,6 +1299,21 @@ export class PostgresStore implements ControlPlaneStore {
        set closed_at = coalesce(closed_at, now())
        where user_id = $1 and session_id = $2`,
       [userId, sessionId]
+    );
+  }
+
+  async closeSessionGeneration(
+    userId: string,
+    sessionId: string,
+    generation: string
+  ): Promise<void> {
+    if (!isPersistableUserId(userId)) return;
+    await this.pool.query(
+      `update live_session
+       set closed_at = coalesce(closed_at, now())
+       where user_id = $1 and session_id = $2 and generation_id = $3::uuid
+         and closed_at is null`,
+      [userId, sessionId, generation]
     );
   }
 
@@ -1260,18 +1382,85 @@ export class PostgresStore implements ControlPlaneStore {
     );
   }
 
-  async getRoutingPolicy(): Promise<VendorRoutingPolicy | null> {
-    const { rows } = await this.pool.query('select routing_policy from app_config where id = 1');
-    const raw = rows[0]?.routing_policy;
-    return raw ? (raw as VendorRoutingPolicy) : null;
+  async getRoutingPolicySnapshot(): Promise<RoutingPolicySnapshot> {
+    const { rows } = await this.pool.query(
+      'select routing_policy, routing_policy_version from app_config where id = 1'
+    );
+    return {
+      policy: rows[0]?.routing_policy ?? null,
+      revision: Number(rows[0]?.routing_policy_version ?? 0),
+    };
   }
 
-  async setRoutingPolicy(policy: VendorRoutingPolicy): Promise<void> {
-    await this.pool.query(
-      `insert into app_config (id, routing_policy) values (1, $1::jsonb)
-       on conflict (id) do update set routing_policy = excluded.routing_policy, updated_at = now()`,
-      [JSON.stringify(policy)]
+  async initializeRoutingPolicy(policy: VendorRoutingPolicy): Promise<boolean> {
+    const result = await this.pool.query(
+      `insert into app_config (id, routing_policy, routing_policy_version)
+       values (1, $1::jsonb, $2)
+       on conflict (id) do update
+         set routing_policy = excluded.routing_policy,
+             routing_policy_version = excluded.routing_policy_version,
+             updated_at = now()
+         where app_config.routing_policy is null
+       returning routing_policy_version`,
+      [JSON.stringify(policy), policy.version]
     );
+    return (result.rowCount ?? 0) === 1;
+  }
+
+  async applyRoutingPolicy(args: {
+    expectedRevision: number;
+    policy: VendorRoutingPolicy;
+    audit: {
+      actorUserId: string | null;
+      action: 'routing_policy.update' | 'routing_policy.repair';
+      target: string;
+      detail: Record<string, unknown>;
+    };
+  }): Promise<RoutingPolicyApplyResult> {
+    if (args.policy.version !== args.expectedRevision + 1) {
+      throw new Error('routing policy version must advance exactly once');
+    }
+    const client = await this.pool.connect();
+    try {
+      await client.query('begin');
+      const locked = await client.query(
+        'select routing_policy_version from app_config where id = 1 for update'
+      );
+      const currentRevision = Number(locked.rows[0]?.routing_policy_version ?? 0);
+      if (currentRevision !== args.expectedRevision) {
+        await client.query('rollback');
+        return { status: 'conflict', currentRevision };
+      }
+      const updated = await client.query(
+        `update app_config
+           set routing_policy = $1::jsonb,
+               routing_policy_version = $2,
+               updated_at = now()
+         where id = 1 and routing_policy_version = $3
+         returning routing_policy_version`,
+        [JSON.stringify(args.policy), args.policy.version, args.expectedRevision]
+      );
+      if ((updated.rowCount ?? 0) !== 1) {
+        throw new Error('routing policy compare-and-set invariant failed');
+      }
+      await client.query(
+        `insert into audit_log (actor_user_id, action, target, detail)
+         values ($1,$2,$3,$4::jsonb)`,
+        [
+          args.audit.actorUserId,
+          args.audit.action,
+          args.audit.target,
+          JSON.stringify(args.audit.detail),
+        ]
+      );
+      await client.query('commit');
+      return { status: 'applied', revision: args.policy.version };
+    } catch (error) {
+      await client.query('rollback');
+      throw error;
+    } finally {
+      client.release();
+    }
   }
 
   async getUserConfigOverride(userId: string): Promise<UserConfigOverride | null> {
