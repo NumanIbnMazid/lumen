@@ -522,7 +522,15 @@ async fn send_audio_loop(
         }
         if frame_samples > 0 {
             let max_ring_samples = frame_samples.saturating_mul(max_ring_frames);
-            let mut backlog_frames = ring.len() / frame_samples;
+            // One read of the ring's synchronous mutex per iteration, refreshed
+            // only where this loop itself changed the ring. Every use below is
+            // an advisory threshold, and the producer only ever grows the ring,
+            // so a cached value is stale-low: we send one frame fewer and catch
+            // up next iteration. The authoritative stop-tail check above still
+            // reads the ring directly, because there a stale-low answer could
+            // end the stream while a final frame was arriving (LUM-0239).
+            let mut ring_samples = ring.len();
+            let mut backlog_frames = ring_samples / frame_samples;
             if !stopping
                 && uplink.skip_to_live_enabled
                 && backlog_frames >= skip_threshold_frames.min(max_ring_frames)
@@ -541,14 +549,15 @@ async fn send_audio_loop(
                         skipped as f64 / native_rate as f64
                     );
                 }
-                backlog_frames = ring.len() / frame_samples;
+                ring_samples = ring.len();
+                backlog_frames = ring_samples / frame_samples;
             }
             // Bound the ring even with skip-to-live off. Strict losslessness on
             // this path ends in a stop-time barrier that expires before the
             // backlog drains, i.e. total loss rather than partial loss.
             if !stopping
                 && should_shed_uplink(
-                    ring.len(),
+                    ring_samples,
                     cap_samples,
                     ceiling_samples,
                     native_rate,
@@ -571,8 +580,9 @@ async fn send_audio_loop(
                         );
                     }
                 }
-                backlog_frames = ring.len() / frame_samples;
-            } else if ring.len() <= max_ring_samples {
+                ring_samples = ring.len();
+                backlog_frames = ring_samples / frame_samples;
+            } else if ring_samples <= max_ring_samples {
                 backlog_warning_gate.mark_recovered();
             } else if !stopping
                 && !uplink.skip_to_live_enabled
@@ -580,12 +590,12 @@ async fn send_audio_loop(
             {
                 log::warn!(
                     "[relay] uplink backlog: {:.2}s retained (cap {:.2}s)",
-                    ring.len() as f64 / native_rate as f64,
+                    ring_samples as f64 / native_rate as f64,
                     cap_samples as f64 / native_rate as f64,
                 );
             }
             if let Some(buffer) = live_buffer.as_ref() {
-                buffer.record_uplink_backlog_ms(samples_to_ms(ring.len(), native_rate));
+                buffer.record_uplink_backlog_ms(samples_to_ms(ring_samples, native_rate));
             }
             if backlog_frames > 0 {
                 let now = tokio::time::Instant::now();
