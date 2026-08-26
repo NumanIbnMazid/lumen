@@ -150,7 +150,7 @@ which is LUM-0230's traced-and-withdrawn idea wearing a vendor label as a disgui
 
 ### One real positive: the shipped bridge's guards are load-bearing
 
-The bridge already shipped in `2bcd02a4` scores **20/21 = 95.2%** on the 23 spans it
+The bridge already shipped in commit `2bcd02a4` scores **20/21 = 95.2%** on the 23 spans it
 attributes. Its two guards — donors must agree, and each donor's span must still be
 corroborated by the live local timeline — are what turn a 45.6% signal into a 95% rule.
 They claim 23 of the 59 unowned spans and decline the other 36. **Keep the bridge exactly as
@@ -280,7 +280,7 @@ cloning every row under the write lock.
 ### Live verification — 2026-08-21 night, paid Speechmatics ×2 at HEAD
 
 The withhold rule's effect is visible on the surface the reader sees. On both fresh generations
-(`5474a72e`, `84d09c1d`), the 35.4–37.5 s interjection that this morning rendered under "Speaker
+(both fresh captures), the 35.4–37.5 s interjection that this morning rendered under "Speaker
 2" now lives in **speaker A's own cluster**, separated from the neighbouring speaker on both
 sides — not merely withheld, but correctly owned once A's cluster existed. The acceptance scorer
 on the fresh capture reads `[speechmatics] namedRows=24 mislabelledRows=0 unnamedRows=0` with

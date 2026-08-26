@@ -512,7 +512,7 @@ fn local_context_start_ms(context_end_ms: i64, cadence_ms: i64) -> i64 {
 }
 
 /// The start the worker actually uses for a `LocalCadence` job (LUM-0192
-/// review finding 1 on `530516dc`): `seed_end_ms`
+/// review finding 1 on commit `530516dc`): `seed_end_ms`
 /// (`LiveTranscriptBuffer::local_context_seed_end_ms`) when a genuine seed
 /// was claimed for this session and `context_end_ms` is exactly the first
 /// on-grid tick, so that context tiles against the seed instead of nesting
@@ -630,7 +630,7 @@ pub(crate) const EARLY_FIRST_CONTEXT_MS: i64 = 2_000;
 /// (`[0, EARLY_FIRST_CONTEXT_MS)`) — embedding, and TEACHING, the session's
 /// opening span twice, which can reach
 /// `gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY` from one uninterrupted
-/// stretch of speech (review finding 1 on `530516dc`). [`local_cadence_start_ms`]
+/// stretch of speech (review finding 1 on commit `530516dc`). [`local_cadence_start_ms`]
 /// is what the worker actually calls for a `LocalCadence` job: it starts the
 /// first on-grid context at the seed's own end
 /// (`LiveTranscriptBuffer::local_context_seed_end_ms`) instead, so the two
@@ -1274,7 +1274,7 @@ fn worker_loop(
         // cadence job); this only guards the tail clamp, it never recomputes
         // a local-first start from the clamped end — that recompute used to
         // silently discard the tiled seed-catch-up start (review finding 1
-        // on `530516dc`), since `local_context_start_ms` alone cannot see it.
+        // on commit `530516dc`), since `local_context_start_ms` alone cannot see it.
         let acoustic_end_ms = job.end_ms.min(tap.stream_end_ms());
         let acoustic_start_ms = job.start_ms.min(acoustic_end_ms);
         let Some(pcm) = tap.extract_range_ms(acoustic_start_ms, acoustic_end_ms) else {
@@ -4575,7 +4575,7 @@ mod worker_tests {
 
     #[test]
     fn local_cadence_start_ms_tiles_the_first_on_grid_context_against_the_seeds_end() {
-        // Review finding 1 on `530516dc`: without this, the first on-grid
+        // Review finding 1 on commit `530516dc`: without this, the first on-grid
         // context's window is `local_context_start_ms(4_000, 4_000) == 0`, a
         // strict superset of the seed's own `[0, 2_000)` -- re-embedding, and
         // re-teaching, the session's opening span. Tiling makes it
@@ -4654,7 +4654,7 @@ mod worker_tests {
         // start -- a nested prefix, not a tiled continuation. The worker's
         // real dispatch does not hit this: it calls `local_cadence_start_ms`
         // instead, which starts the first on-grid context at the seed's own
-        // end so the two tile (review finding 1 on `530516dc`; see
+        // end so the two tile (review finding 1 on commit `530516dc`; see
         // `local_cadence_start_ms_tiles_the_first_on_grid_context_against_the_seeds_end`).
         // Every context from the first on-grid tick onward tiles exactly as
         // it always did regardless of which start function is used: walking
@@ -4746,7 +4746,7 @@ mod worker_tests {
 
     #[test]
     fn seed_and_first_on_grid_context_do_not_double_teach_a_voice_heard_only_in_the_seed() {
-        // Review finding 1 on `530516dc`: before the tiling fix, the seed's
+        // Review finding 1 on commit `530516dc`: before the tiling fix, the seed's
         // window `[0, 2_000)` is a strict subset of the un-tiled first
         // on-grid window `[0, 4_000)`, so a voice heard only inside
         // `[0, 2_000)` would be embedded AND TAUGHT by both contexts --

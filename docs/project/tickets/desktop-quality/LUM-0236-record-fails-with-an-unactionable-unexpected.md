@@ -326,10 +326,10 @@ typed, actionable message with the Cloud & sync route when the live caption back
 
 ## 2026-08-21 — the refusal now routes the reader to the fix
 
-Landed at `d633c51e` (worktree commit `7a363486`, review round applied in full). The trace
+Landed at commit `d633c51e` (worktree commit `7a363486`, review round applied in full). The trace
 established that pressing Record never fails outright for a signed-out user — the consequence
 flows through the already-typed `live-captions-blocked` mechanism (`reason: "not_signed_in"`,
-typed and logged since `4a7a0b86`/`d17759f6`). The real gap was Pulse: both surfaces that render
+typed and logged since commit `4a7a0b86` and commit `d17759f6`). The real gap was Pulse: both surfaces that render
 the sign-in sentence (the plan notice banner and the transcript empty-state) offered no route.
 
 Both now carry a **Go to Cloud & sync** button. Pulse has no router, so the button invokes a new

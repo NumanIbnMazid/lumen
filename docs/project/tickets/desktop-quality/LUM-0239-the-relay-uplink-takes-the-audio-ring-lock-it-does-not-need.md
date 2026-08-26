@@ -56,8 +56,8 @@ each. An idle machine runs the two workers truly in parallel and maximises the m
 inversion is why earlier sessions recorded it as "a flake that passes in isolation": they ran it
 while the machine was loaded.
 
-**It is not a regression.** It fails 3/3 at `fc2022bf`, the commit that introduced it, and 3/3 at
-`4f2a007e`, the last commit to touch `relay.rs`.
+**It is not a regression.** It fails 3/3 at commit `fc2022bf`, which introduced it, and 3/3 at
+commit `4f2a007e`, the last one to touch `relay.rs`.
 
 ## Scope
 

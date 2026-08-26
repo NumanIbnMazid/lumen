@@ -91,7 +91,7 @@ readers) makes both missing events certain by construction: every turn is follow
 sub-floor silence, and two speakers enter with sub-embed-floor utterances placed 400 ms before a
 context boundary and then earn promotion tens of seconds later. The deterministic build
 (`scripts/transcription-qa/build-paused-meeting-fixture.mjs`, tested) refuses to write unless
-every guarantee measures true in the produced audio. Landed at `c9349de5`.
+every guarantee measures true in the produced audio. Landed at commit `c9349de5`.
 
 Remaining scope: point the two vendors' row-sequence legs (and the TS reflow guard's captures)
 at this fixture and run one paid validation leg per vendor. If Soniox still attributes
@@ -170,3 +170,21 @@ reason, never because the fixture cannot express the question. Unit test pins al
 
 This ticket's acceptance criteria are met on the branch; it closes when the branch lands on
 `main`.
+
+## 2026-08-22 — the mirror case, in the TypeScript lane
+
+The same shape turned up in `apps/desktop/src/lib/captionRowStability.test.ts`. Its suite guard,
+`at least one committed capture can express D1-A`, exists for a good reason — it refuses to let the
+D1-A tests skip silently on an empty fixture directory — but it asked for a **committed** capture
+while `.qa-fixtures/` is git-ignored. No capture is ever committed, so the guard could never pass in
+a clean checkout, which is every CI run. It was the single failure in the `ci-parity` TS job.
+
+Fixed by separating the two facts the guard was conflating:
+
+- **No capture directory at all** — a clean checkout, the paid lane simply did not run here. The
+  guard skips, and the per-vendor `FRESH CAPTURE UNMEASURED` warnings already say so out loud.
+- **A capture directory that exists but expresses nothing** — the lane went quiet on evidence it
+  should have had. Still fails, which is the whole point of the guard.
+
+Red-proved in all three states: absent directory skips; present-but-empty directory fails; real
+captures run and pass.
