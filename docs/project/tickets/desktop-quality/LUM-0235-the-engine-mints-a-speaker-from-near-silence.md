@@ -1,6 +1,6 @@
 # LUM-0235 — The engine mints a speaker from near-silence
 
-**Status:** In Progress (fix committed at `0bb932a2` on `feat/phase1-app-hardening`,
+**Status:** In Progress (fix committed at commit `0bb932a2` on `feat/phase1-app-hardening`,
 not yet merged to `main` — verified: offline proof green, `speaker-harness.sh`
 byte-identical on real speech, all three paid near-silence legs pass with
 `engine=0`. Pre-merge status per this repository's landed-code guard: a status of

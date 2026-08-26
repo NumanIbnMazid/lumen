@@ -128,7 +128,7 @@ impl SpeakerReplaySource for EngineReplay {
         let samples_per_context = (cadence_ms as usize) * 16_000 / 1000;
         // LUM-0192 cause 3 / review finding A-1: this used to seed
         // `next_context_end_ms = cadence_ms` and hand-roll its own loop, so a
-        // re-derivation ran the pre-563cfc5d 4 s grid forever, independently
+        // re-derivation ran the 4 s grid used before commit 563cfc5d forever, independently
         // of what a live recording of the same meeting would now do.
         // `LocalContextClock` is the one schedule both callers share.
         let mut clock = LocalContextClock::new(cadence_ms);
@@ -281,7 +281,7 @@ mod tests {
     /// once here with the whole clip's length is equivalent to the replay
     /// loop's own repeated calls at each `cadence_ms`-sized chunk boundary --
     /// so this pins the exact schedule a re-derivation now produces: the
-    /// same early-first-context schedule (`563cfc5d`) a live recording of
+    /// same early-first-context schedule (commit `563cfc5d`) a live recording of
     /// the same meeting produces, not the old grid the hand-rolled loop used
     /// to hard-code independently.
     ///

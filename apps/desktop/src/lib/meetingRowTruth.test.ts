@@ -624,7 +624,7 @@ function monologueSpans(scored: Scored): MonologueSpan[] {
   // fresh header — on any change in `canonicalSpeakerOwnerKey` alone; it never
   // reads `continuesSpeaker`. `TranscriptSentenceRowInner`, the one component
   // that does honour the flag, has rendered on no production path since
-  // `1b7678c7` ("render semantic paragraphs on every surface"). So this gate
+  // commit `1b7678c7` ("render semantic paragraphs on every surface"). So this gate
   // scores a real, tested rule — the same rule `LiveTranscript.tsx` and
   // `LiveTranscriptPartialLayer.tsx` compute via `markSpeakerContinuations` —
   // but that rule is not yet consulted by what a reader actually sees. See
@@ -1150,7 +1150,7 @@ for (const vendor of VENDORS) {
       // call a mislabel. Red-proofed against the one genuine engine error the
       // trace found (speechmatics 35.4-37.5s, margin 6 in these captures) —
       // see `findings/scorer-semantics.md` for the replay against that exact
-      // capture (gen `e0efb17e`) confirming it still trips.
+      // capture from the 2026-08-21 morning run, confirming it still trips.
       const oldRuleMislabelled = named.filter(
         (row) =>
           (row.row.speakerId ? (clusterTruth.get(row.row.speakerId) ?? null) : null) !== row.truth
@@ -1312,7 +1312,7 @@ for (const vendor of VENDORS) {
      * through `projectTranscriptParagraphs`, which decides the reader-visible
      * header count from `canonicalSpeakerOwnerKey` alone and never consults
      * `continuesSpeaker`. `TranscriptSentenceRowInner`, the one component that
-     * does honour it, has rendered on no production path since `1b7678c7`
+     * does honour it, has rendered on no production path since commit `1b7678c7`
      * ("render semantic paragraphs on every surface"). So a green here is a
      * green in *this scorer* and in the live tail's own internal state, not
      * yet in what a reader reads — that is the paragraph-lane follow-up LUM-0192

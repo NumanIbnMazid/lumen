@@ -2420,7 +2420,7 @@ pub struct LiveTranscriptBuffer {
     /// on-grid context can start exactly where the seed's own window ended
     /// instead of re-deriving `[0, cadence)` from scratch — the two windows
     /// tile instead of the second nesting the first (review finding 1 on
-    /// `530516dc`: nesting embedded, and taught, the session's opening span
+    /// commit `530516dc`: nesting embedded, and taught, the session's opening span
     /// twice, which is exactly the "opening 2 s mints a phantom cluster"
     /// risk the seed's own doc names).
     local_context_seed_end_ms: AtomicI64,
@@ -6076,7 +6076,7 @@ impl LiveTranscriptBuffer {
     /// only exists when it is strictly less than the cadence). The worker
     /// reads that back to give the first on-grid context an explicit start
     /// at the seed's own end, so the two windows tile instead of the second
-    /// nesting the first (review finding 1 on `530516dc`).
+    /// nesting the first (review finding 1 on commit `530516dc`).
     fn claim_local_context_end(&self, end_ms: i64) -> bool {
         let advance_ms = self.local_context_advance_ms;
         let seed_ms =
@@ -11823,7 +11823,7 @@ mod tests {
         //
         // Independent review A-3 (taken over into this round because the file
         // is shared): this used to hand-roll `next_grid_ms = CADENCE_MS`,
-        // modelling the pre-563cfc5d grid (4 000, 8 000, …) that production no
+        // modelling the grid used before commit 563cfc5d (4 000, 8 000, …) that production no
         // longer produces — `LocalContextClock` now seeds a session's first
         // tick at `EARLY_FIRST_CONTEXT_MS` (2 000) and resumes the SAME
         // un-shifted grid after it (LUM-0192 cause 3's phase-shift fix), so
