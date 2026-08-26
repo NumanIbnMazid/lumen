@@ -142,7 +142,17 @@ pub fn saturate_ring(
         let chunk = adverse_pcm(1, rate);
         loop {
             ring.push(&chunk);
-            tokio::task::yield_now().await;
+            // Keep the ring saturated without barging the sender off the ring's
+            // synchronous mutex. `yield_now` yields the task, not the thread, so
+            // this producer re-acquired the lock almost immediately and `push`
+            // holds it across a 16k extend plus a 16k drain — measured at 3418
+            // of 3420 in-poll samples parked on that mutex, which starved the
+            // sender for ~31 s and made the stall tests time out on an *idle*
+            // machine while passing on a loaded one. One millisecond still
+            // pushes about a thousand times realtime, so the ring stays pinned
+            // at its hard limit and every test premise here is unchanged
+            // (LUM-0239).
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
     })
 }
