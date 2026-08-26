@@ -39,7 +39,7 @@ if cfg!(debug_assertions) { if let Ok(p) = std::env::var("LUMEN_TEST_AUDIO_FILE"
 - Pacing: sleep-per-chunk to match wall-clock so vendor commit/VAD windows behave.
 - Reuse the existing resampler; the Mixer + downstream (ring buffer, WAV writer,
   speaker engine) are unchanged → **exercises the real pipeline**, mic swapped for a file.
-- ⚠️ Touches `audio/mic.rs`/`mod.rs` (owner's audio lane, where the flaky timing tests
+- ⚠️ Touches `audio/mic.rs`/`mod.rs` (the capture lane, where the flaky timing tests
   live) — land behind the gate with the audio tests green.
 
 ## Enabler 2 — run a live session without a paid managed subscription 🔒

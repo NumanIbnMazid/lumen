@@ -27,7 +27,7 @@ export interface ApiEnv {
   languageDetectEnabled: boolean;
   /** ElevenLabs key — mints single-use realtime tokens (temp-token vendor). */
   elevenLabsApiKey: string | null;
-  /** Soniox key — SERVER ONLY, used by the audio relay; never sent to a client. */
+  /** Soniox master key — SERVER ONLY; mints scoped temporary keys and backs the relay fallback. */
   sonioxApiKey: string | null;
   /** Public base WSS URL the desktop uses to reach Lumen's audio relay. */
   relayWssBaseUrl: string;

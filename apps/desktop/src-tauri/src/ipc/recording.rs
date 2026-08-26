@@ -81,6 +81,14 @@ fn maybe_stop_live_for_quota(
     transcription.stop();
     crate::cloud::quota::end_live_session();
     let message = crate::cloud::quota::quota_blocked_err(&reason);
+    // Mid-session stop: the same durable carrier the kick-off refusal uses, so a
+    // window that opens (or reloads) after this point still learns that captions
+    // ended rather than showing them as running.
+    crate::ipc::transcription::set_live_caption_block(
+        meeting_id,
+        Some(reason.clone()),
+        message.clone(),
+    );
     let _ = app.emit(
         "live-captions-blocked",
         serde_json::json!({
@@ -138,6 +146,63 @@ pub fn get_acoustic_diagnostics(
     handle.acoustic_diagnostics()
 }
 
+/// The pre-capture critical section of [`start_recording`]: create the
+/// meeting row and start audio capture. Extracted so it is directly
+/// unit-testable without a full Tauri app/runtime (`start_recording` takes
+/// the concrete, non-generic `tauri::AppHandle`, which `tauri::test::mock_app`
+/// cannot supply) — see `start_recording_logging_tests` below.
+///
+/// LUM-0236: this used to be the silent stretch. Every early exit here
+/// returned `Err` straight to the frontend with no preceding `log::` call
+/// anywhere in this function or in `RecordingHandle::start`, so a failure
+/// left `lumen.log` with no trace that Start recording had even been
+/// pressed — "Code: UNEXPECTED" on screen, nothing in the log. The entry
+/// line below means an attempt is never invisible again; the `log::error!`
+/// calls on each branch say which specific step failed and why.
+fn begin_recording(handle: &Arc<RecordingHandle>, db: &Arc<DbHandle>) -> Result<String, String> {
+    let settings = crate::ipc::settings::load_settings_from_disk();
+    let meeting_id = Uuid::new_v4().to_string();
+    log::info!("[recording] start_recording requested (meeting {meeting_id})");
+    if let Err(e) = crate::ipc::validation::validate_meeting_id(&meeting_id) {
+        log::error!("[recording] start_recording refused: {e}");
+        return Err(e);
+    }
+    if let Err(e) = db.insert_meeting(&meeting_id) {
+        log::error!(
+            "[recording] start_recording failed: could not create meeting {meeting_id}: {e}"
+        );
+        return Err(e.to_string());
+    }
+    // Record the language the user selected for this meeting (a code or "auto"), so the session
+    // shows the language it was actually recorded in rather than whatever the setting is later
+    // (LUM-0054). `detected_language` stays null until post-meeting auto-detection resolves it.
+    if let Err(e) =
+        db.set_meeting_languages(&meeting_id, Some(&settings.transcription_language), None)
+    {
+        log::warn!("[lumen] persist declared language for {meeting_id} failed: {e}");
+    }
+    if let Err(e) = db.insert_recording(&meeting_id, &meeting_id) {
+        log::error!(
+            "[recording] start_recording failed: could not create recording row for {meeting_id}: {e}"
+        );
+        return Err(e.to_string());
+    }
+    if let Err(e) = handle.start(
+        meeting_id.clone(),
+        crate::ipc::settings::resolved_recordings_directory(),
+        settings.mic_device,
+        settings.capture_system_audio,
+        settings.capture_system_audio && settings.meeting_mute_privacy_enabled,
+    ) {
+        log::error!(
+            "[recording] start_recording failed: audio capture could not start for meeting {meeting_id}: {e}"
+        );
+        let _ = db.permanently_delete_meeting(&meeting_id);
+        return Err(e.to_string());
+    }
+    Ok(meeting_id)
+}
+
 #[tauri::command]
 pub async fn start_recording(
     app: tauri::AppHandle,
@@ -165,30 +230,7 @@ pub async fn start_recording(
             Ok(Ok(_)) => {}
         }
     }
-    let settings = crate::ipc::settings::load_settings_from_disk();
-    let meeting_id = Uuid::new_v4().to_string();
-    crate::ipc::validation::validate_meeting_id(&meeting_id)?;
-    db.insert_meeting(&meeting_id).map_err(|e| e.to_string())?;
-    // Record the language the user selected for this meeting (a code or "auto"), so the session
-    // shows the language it was actually recorded in rather than whatever the setting is later
-    // (LUM-0054). `detected_language` stays null until post-meeting auto-detection resolves it.
-    if let Err(e) =
-        db.set_meeting_languages(&meeting_id, Some(&settings.transcription_language), None)
-    {
-        log::warn!("[lumen] persist declared language for {meeting_id} failed: {e}");
-    }
-    db.insert_recording(&meeting_id, &meeting_id)
-        .map_err(|e| e.to_string())?;
-    if let Err(e) = handle.start(
-        meeting_id.clone(),
-        crate::ipc::settings::resolved_recordings_directory(),
-        settings.mic_device,
-        settings.capture_system_audio,
-        settings.capture_system_audio && settings.meeting_mute_privacy_enabled,
-    ) {
-        let _ = db.permanently_delete_meeting(&meeting_id);
-        return Err(e.to_string());
-    }
+    let meeting_id = begin_recording(&handle, &db)?;
 
     // Seed the enrolled voice library into the live acoustic engine (LUM-0072)
     // so vendor-agnostic recognition can name known voices from turn one. This
@@ -220,6 +262,8 @@ pub async fn start_recording(
     }
 
     crate::cloud::usage::reset_live_stt_session();
+    // A new capture starts with no refusal on record (LUM-0174).
+    crate::ipc::transcription::clear_live_caption_block();
 
     // Lengthen the cloud-sync debounce before any live transcript rows enqueue so the
     // worker does not run a full Turso tick on the IPC thread pool during capture.
@@ -258,13 +302,46 @@ pub async fn start_recording(
                 );
                 ticks += 1;
                 if ticks % 100 == 0 {
-                    let recording_billable = ((duration_ms + 999) / 1000) as i64;
+                    let recording_billable = duration_ms.div_ceil(1000) as i64;
                     let billable_seconds = crate::cloud::usage::effective_live_stt_billable_seconds(
                         recording_billable,
                     );
                     crate::cloud::usage::set_active_session_billable_seconds(billable_seconds);
                     crate::cloud::usage::notify_usage_display_changed();
                     maybe_stop_live_for_quota(&app_clone, &meeting_hb, &trx_hb, recording_billable);
+
+                    // Resolve `Unknown speaker` rows *during* the meeting, not
+                    // only when the reader stops.
+                    //
+                    // `finalize_adjacent_unattributed_fragments` used to run in
+                    // exactly one place: `flush_live_transcript_buffer`, which
+                    // `stop_recording` calls. So a row the two-sided adjacency
+                    // repair could name sat unattributed for the whole session
+                    // and resolved at the end. Measured on the labelled replay:
+                    // 35 speechmatics rows named at the final frame, 30 of them
+                    // by this repair, the worst having read `Unknown speaker`
+                    // for 117 of 120 seconds. That is the reader's report — an
+                    // unknown row that never resolves while they are watching,
+                    // then a relabel of text they have already read.
+                    //
+                    // Safe to run early because it is the same call stop makes:
+                    // conservative and two-sided, it never promotes a weak
+                    // cluster or guesses across a speaker boundary, and it is
+                    // idempotent — a second pass over settled rows resolves
+                    // nothing. Running it sooner does not change *what* it
+                    // decides, only *when* the reader is told.
+                    //
+                    // On the 10 s branch rather than every tick: it walks the
+                    // segment list, and a long meeting has a lot of segments.
+                    if let Some(buffer) = rh.live_transcript_if_matches(&meeting_hb) {
+                        let healed = buffer.finalize_adjacent_unattributed_fragments();
+                        if healed > 0 {
+                            log::info!(
+                                "[live-heal] resolved {healed} adjacent unattributed fragment(s) mid-session for {meeting_hb}"
+                            );
+                            let _ = app_clone.emit("speaker-updated", meeting_hb.clone());
+                        }
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
@@ -336,9 +413,8 @@ pub fn stop_recording(
     let meeting_id = pending.meeting_id().to_string();
     let duration_ms = pending.duration_ms();
     let finalize_meeting_id = meeting_id.clone();
-    let billable_seconds = crate::cloud::usage::effective_live_stt_billable_seconds(
-        ((duration_ms + 999) / 1000) as i64,
-    );
+    let billable_seconds =
+        crate::cloud::usage::effective_live_stt_billable_seconds(duration_ms.div_ceil(1000) as i64);
 
     // Queue billable minutes immediately so a fast app close after stop still
     // persists usage and the UI overlay updates without waiting for finalize.
@@ -349,7 +425,7 @@ pub fn stop_recording(
     crate::cloud::usage::record_stt_stream_tick_deferred(
         &meeting_id,
         billable_seconds,
-        served_vendor,
+        served_vendor.clone(),
     );
     crate::cloud::quota::end_live_session();
     crate::cloud::usage::reset_live_stt_session();
@@ -401,6 +477,7 @@ pub fn stop_recording(
 
             const ASR_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
             if asr_done_rx.recv_timeout(ASR_DRAIN_TIMEOUT).is_err() {
+                live_transcript.mark_stream_incomplete("asr_drain_timeout");
                 log::warn!(
                     "Speechmatics stop join timed out after {:?} for meeting {meeting_id}",
                     ASR_DRAIN_TIMEOUT
@@ -419,7 +496,15 @@ pub fn stop_recording(
                 );
             }
 
-            if let Err(e) = db_clone.flush_live_transcript_buffer(&meeting_id, &live_transcript) {
+            let transcript_source = served_vendor
+                .as_deref()
+                .map(|vendor| format!("live_{}", vendor.trim().to_ascii_lowercase()))
+                .unwrap_or_else(|| "live_only".to_string());
+            if let Err(e) = db_clone.flush_live_transcript_buffer_with_source(
+                &meeting_id,
+                &live_transcript,
+                &transcript_source,
+            ) {
                 log::warn!("[lumen] flush_live_transcript_buffer failed: {e}");
             }
             let speakers_changed =
@@ -427,7 +512,9 @@ pub fn stop_recording(
                     &db_clone,
                 );
 
-            if let Err(e) = db_clone.sync_transcript_document_snapshot(&meeting_id, "live_only") {
+            if let Err(e) =
+                db_clone.sync_transcript_document_snapshot(&meeting_id, &transcript_source)
+            {
                 log::warn!("[lumen] sync_transcript_document_snapshot failed: {e}");
             }
             if speakers_changed {
@@ -621,16 +708,21 @@ pub(crate) fn build_pulse_window(
     };
     tauri::WebviewWindowBuilder::new(app, "pulse", tauri::WebviewUrl::App(url.into()))
         .title("Lumen Recording")
-        // Match Pulse's default compact HUD so the preloaded first paint never
-        // flashes the old settings-heavy 440×350 card.
-        .inner_size(380.0, 140.0)
+        // Match Pulse's own default disclosure so the preloaded first paint
+        // never flashes a wrong-sized card. Captions ship expanded
+        // (LUM-0196), so that is `COMPACT_WITH_TRANSCRIPT_H` in `Pulse.tsx` —
+        // compact chrome plus the transcript panel. When this and the
+        // frontend default disagree the window visibly jumps on open, which is
+        // what the 140 px compact height did once Captions stopped opening
+        // collapsed.
+        .inner_size(380.0, 500.0)
         .min_inner_size(320.0, 140.0)
         .background_color(hwnd_background(&settings.theme))
         .devtools(false)
         .resizable(true)
         .skip_taskbar(false)
         .visible(visible)
-        .focused(visible)
+        .focused(visible && !crate::sync::supabase_auth::background_replay_active())
         .build()
         .map(|_| ())
         .map_err(|e| e.to_string())
@@ -646,7 +738,12 @@ pub fn open_pulse_window(app: tauri::AppHandle, meeting_id: String) -> Result<()
         let _ = app.emit_to("pulse", "pulse-set-meeting-id", meeting_id.clone());
         let _ = w.unminimize();
         w.show().map_err(|e| e.to_string())?;
-        w.set_focus().map_err(|e| e.to_string())?;
+        // LUM-0237: a background replay observes Pulse by window id; taking
+        // focus here would yank the screen from whoever is working on this
+        // machine.
+        if !crate::sync::supabase_auth::background_replay_active() {
+            w.set_focus().map_err(|e| e.to_string())?;
+        }
         return Ok(());
     }
     // Fallback: preload was somehow lost (e.g. user closed Pulse via OS X and
@@ -701,10 +798,47 @@ pub fn focus_main_window(app: tauri::AppHandle) -> Result<(), String> {
     if let Err(e) = w.show() {
         log::warn!("focus_main_window show: {e}");
     }
-    if let Err(e) = w.set_focus() {
-        log::warn!("focus_main_window set_focus: {e}");
+    // LUM-0237: this is reached on EVERY stop, not only on clicks — the stop
+    // path emits `recording-stopped` and the main webview's handler invokes
+    // this command — so without the guard a background replay would steal the
+    // screen at the end of every run.
+    if !crate::sync::supabase_auth::background_replay_active() {
+        if let Err(e) = w.set_focus() {
+            log::warn!("focus_main_window set_focus: {e}");
+        }
     }
     Ok(())
+}
+
+/// Mirrors `OPEN_CLOUD_SYNC_SETTINGS_EVENT` in
+/// `src/lib/crossWindowEvents.ts`, which has the full cross-window contract
+/// this command is one half of (LUM-0236). Rust and TypeScript cannot share
+/// an import, so this value is pinned independently by
+/// `open_cloud_sync_settings_tests::event_name_matches_the_typescript_side`
+/// below — if that test fails after an edit here, the TypeScript constant
+/// (and `Main.tsx`'s listener) needs the same edit or the button goes
+/// silently inert.
+const OPEN_CLOUD_SYNC_SETTINGS_EVENT: &str = "open-cloud-sync-settings";
+
+/// Asks the main window to open Settings → Cloud & sync (LUM-0236). See
+/// `OPEN_CLOUD_SYNC_SETTINGS_EVENT`'s doc comment for the cross-window
+/// contract this is one half of.
+#[tauri::command]
+pub fn open_cloud_sync_settings(app: tauri::AppHandle) -> Result<(), String> {
+    let _ = app.emit_to("main", OPEN_CLOUD_SYNC_SETTINGS_EVENT, ());
+    focus_main_window(app)
+}
+
+#[cfg(test)]
+mod open_cloud_sync_settings_tests {
+    use super::OPEN_CLOUD_SYNC_SETTINGS_EVENT;
+
+    /// Pins the literal event-name string against its TypeScript mirror —
+    /// see the constant's doc comment.
+    #[test]
+    fn event_name_matches_the_typescript_side() {
+        assert_eq!(OPEN_CLOUD_SYNC_SETTINGS_EVENT, "open-cloud-sync-settings");
+    }
 }
 
 #[cfg(test)]
@@ -726,5 +860,180 @@ mod pulse_layout_tests {
         assert_eq!(pulse_outer_dimension(380.0, 380.0, 380.0, 0.0), 380.0);
         assert_eq!(pulse_outer_dimension(380.0, 400.0, 380.0, 0.0), 380.0);
         assert_eq!(pulse_outer_dimension(320.0, 320.0, 320.0, 28.0), 348.0);
+    }
+}
+
+#[cfg(test)]
+mod start_recording_logging_tests {
+    //! LUM-0236: `start_recording`'s critical section used to return `Err`
+    //! through several early exits with no `log::` call anywhere on the way —
+    //! the reader saw "Code: UNEXPECTED" and `lumen.log` stayed silent, with
+    //! no trace an attempt had even been made. This reproduces that failure
+    //! shape headlessly (no mic hardware, no GUI): the debug-only file-as-mic
+    //! swap (`RecordingHandle::start`, `audio/mod.rs:199-216`) engages
+    //! whenever `isolated_debug_replay_active()` is true and
+    //! `LUMEN_TEST_AUDIO_FILE` is non-empty — regardless of whether the
+    //! reader is signed in, because that gate is a pure env-var check
+    //! re-read on every call, independent of the in-memory Supabase session
+    //! `sign_out()` clears (`sync::supabase_auth::sign_out`,
+    //! `isolated_debug_replay_active`). A `LUMEN_TEST_AUDIO_FILE` that can't
+    //! be opened — the state left behind by a missing/moved fixture, or a
+    //! path baked in from the wrong shell `$PWD` — fails
+    //! `RecordingHandle::start` synchronously with text that (unlike a
+    //! permission or DB error) matches none of the frontend's specific
+    //! classifiers, so it reproduces the exact "UNEXPECTED" shape end to end.
+    //!
+    //! Before the fix in this change, this test's error assertions passed
+    //! but the log assertions failed: `begin_recording` returned the right
+    //! `Err`, and nothing at all was captured in the log.
+    //!
+    //! Targets `begin_recording` directly rather than the `#[tauri::command]`
+    //! `start_recording`: that command's signature takes the concrete,
+    //! non-generic `tauri::AppHandle` (the Wry runtime), which
+    //! `tauri::test::mock_app()`'s `AppHandle<MockRuntime>` cannot satisfy —
+    //! confirmed by trying it, not assumed. `begin_recording` is the whole
+    //! critical section this fix touches, with no Tauri types in its
+    //! signature, so it is both the precise unit under test and something
+    //! this harness can actually call.
+
+    use super::*;
+    use std::sync::{Mutex, Once};
+
+    // ---- minimal capturing logger (nothing in this crate installs one for tests) ----
+
+    struct CapturingLogger;
+    static CAPTURED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static LOGGER_INIT: Once = Once::new();
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    impl log::Log for CapturingLogger {
+        fn enabled(&self, metadata: &log::Metadata) -> bool {
+            metadata.level() <= log::Level::Info
+        }
+        fn log(&self, record: &log::Record) {
+            if self.enabled(record.metadata()) {
+                CAPTURED
+                    .lock()
+                    .unwrap()
+                    .push(format!("{}: {}", record.level(), record.args()));
+            }
+        }
+        fn flush(&self) {}
+    }
+
+    fn install_capturing_logger() {
+        LOGGER_INIT.call_once(|| {
+            log::set_boxed_logger(Box::new(CapturingLogger)).expect("install test logger");
+            log::set_max_level(log::LevelFilter::Info);
+        });
+    }
+
+    struct EnvVarGuard(Vec<(&'static str, Option<String>)>);
+    impl EnvVarGuard {
+        fn set(pairs: &[(&'static str, &str)]) -> Self {
+            let saved = pairs
+                .iter()
+                .map(|(k, v)| {
+                    let prev = std::env::var(k).ok();
+                    std::env::set_var(k, v);
+                    (*k, prev)
+                })
+                .collect();
+            EnvVarGuard(saved)
+        }
+    }
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            for (k, prev) in &self.0 {
+                match prev {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_bad_replay_audio_file_fails_start_recording_and_now_logs_it() {
+        install_capturing_logger();
+        let _serial = TEST_LOCK.lock().unwrap();
+        CAPTURED.lock().unwrap().clear();
+
+        let data_root = std::env::temp_dir().join(format!(
+            "lumen-lum0236-{}-{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&data_root).expect("scratch data root");
+        let bogus_audio = data_root.join("missing-fixture-lum-0236.wav");
+
+        let _env = EnvVarGuard::set(&[
+            ("LUMEN_TEST_REPLAY", "1"),
+            ("LUMEN_TEST_DATA_DIR", data_root.to_str().unwrap()),
+            ("LUMEN_TEST_API_TOKEN", "lum-0236-test-token"),
+            ("LUMEN_TEST_API_USER_ID", "lum-0236-test-user"),
+            ("LUMEN_TEST_AUDIO_FILE", bogus_audio.to_str().unwrap()),
+        ]);
+
+        // The precondition this test actually exercises: replay is genuinely
+        // active by the same check `RecordingHandle::start` uses, independent
+        // of whether a Supabase session is signed in — see the module doc.
+        assert!(
+            crate::sync::supabase_auth::isolated_debug_replay_active(),
+            "test env should satisfy isolated_debug_replay_active()"
+        );
+        assert!(
+            !crate::sync::supabase_auth::cloud_session_active(),
+            "this test never seeds a debug session — it asserts the swap engages \
+             regardless of whether one exists"
+        );
+
+        let handle = Arc::new(RecordingHandle::new());
+        let db = Arc::new(DbHandle::open_in_memory().expect("in-memory db"));
+
+        let result = begin_recording(&handle, &db);
+
+        let err = result.expect_err(
+            "a LUMEN_TEST_AUDIO_FILE that cannot be opened must fail start_recording, \
+             not silently fall back to a real microphone",
+        );
+        assert!(
+            err.contains("missing-fixture-lum-0236.wav"),
+            "error should name the file that could not be opened, got: {err}"
+        );
+        // The same shape the ticket reports: generic enough that the
+        // frontend's classifier falls through to UNEXPECTED rather than
+        // "File access problem" or "Could not save changes".
+        let lower = err.to_lowercase();
+        for banned in [
+            "permission",
+            "access denied",
+            "database",
+            "sqlite",
+            "network",
+        ] {
+            assert!(
+                !lower.contains(banned),
+                "error text unexpectedly matches a specific frontend classifier \
+                 ({banned}), so this is no longer the UNEXPECTED shape: {err}"
+            );
+        }
+
+        // The actual fix: the failure is no longer invisible in the log.
+        let captured = CAPTURED.lock().unwrap();
+        assert!(
+            captured
+                .iter()
+                .any(|line| line.starts_with("ERROR") && line.contains("start_recording failed")),
+            "expected an ERROR log line naming the start_recording failure; captured: {captured:?}"
+        );
+        assert!(
+            captured
+                .iter()
+                .any(|line| line.contains("start_recording requested")),
+            "expected the entry log line so an attempt is never silently invisible; captured: {captured:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&data_root);
     }
 }

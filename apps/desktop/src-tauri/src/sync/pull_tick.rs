@@ -130,7 +130,7 @@ pub(crate) fn redact_pii(s: &str) -> String {
                 domain_end += 1;
             }
             // Must contain a `.` in the domain portion to be email-shaped.
-            if domain_end > local_end + 1 && s[local_end + 1..domain_end].as_bytes().contains(&b'.')
+            if domain_end > local_end + 1 && s.as_bytes()[local_end + 1..domain_end].contains(&b'.')
             {
                 out.push_str("<email>");
                 i = domain_end;
@@ -587,7 +587,20 @@ async fn pull_voice_profiles(
                 crate::db::now_ms(),
             )?;
             Ok(())
-        })
+        })?;
+        // LUM-0078 Leg B2: after the row-level apply commits, fold any sealed
+        // voiceprints into local acoustic state (dark-flag + DEK gated inside;
+        // decrypt-fail / foreign-DEK / stale blobs all keep local state).
+        for r in rows
+            .iter()
+            .filter(|r| r.encrypted_acoustic_embedding.is_some())
+        {
+            match crate::sync::voiceprint_pull::apply_pulled_voiceprint(&db_apply, r) {
+                Ok(outcome) => log::debug!("voiceprint pull {}: {outcome:?}", r.id),
+                Err(e) => log::warn!("voiceprint pull {}: {e}", r.id),
+            }
+        }
+        Ok::<(), crate::db::DbError>(())
     })
     .await
     .map_err(|e| format!("pull voice_profile apply join: {e}"))?
@@ -757,6 +770,15 @@ async fn pull_transcript_documents(
     db: &std::sync::Arc<crate::db::DbHandle>,
     user_id: &str,
 ) -> Result<(), String> {
+    // LUM-0160: remote transcript bodies use the legacy unsealed gzip format.
+    // Do not ingest that format while body push is denied; otherwise a remote
+    // row could overwrite a newer local-only transcript. Metadata tables keep
+    // syncing independently.
+    log::debug!("cloud sync pull: unsealed transcript documents are disabled");
+    if !super::TRANSCRIPT_BODY_SYNC_ENABLED {
+        return Ok(());
+    }
+
     let table = SyncPushTable::TranscriptDocument.as_str();
     let (since, since_last_id) = read_pull_cursor(db, user_id, table).await?;
     let rows = super::turso::fetch_transcript_documents_changed_since_remote(
@@ -1227,4 +1249,6 @@ mod advance_cursor_tests {
         );
         assert_eq!(batch_max, 30);
     }
+
+    const _: () = assert!(!crate::sync::TRANSCRIPT_BODY_SYNC_ENABLED);
 }

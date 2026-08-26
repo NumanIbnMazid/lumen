@@ -811,6 +811,13 @@ async fn maybe_reconcile_after_empty_remote(
         .map_err(|e| format!("libsql connect: {e}"))?;
 
     let user_id = super::cloud_sync_actor_user_id();
+
+    // LUM-0122: consent-withdrawal wipes run FIRST, before any push work — the
+    // Art. 17 erasure outranks new uploads, and a failure only leaves the
+    // intent pending for the next tick.
+    if let Err(e) = super::voiceprint_wipe::process_pending_wipes(db, &remote_conn).await {
+        log::warn!("voiceprint wipe processing: {e}");
+    }
     let remote_meetings =
         super::turso::count_remote_active_meetings(&remote_conn, &user_id).await?;
     let remote_meetings_any =
@@ -919,6 +926,7 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
     let private_note_table = super::SyncPushTable::PrivateNote.as_str();
     let session_chat_message_table = super::SyncPushTable::SessionChatMessage.as_str();
     let mut unsupported: Vec<(String, String)> = Vec::new();
+    let mut suppressed_sensitive: Vec<(String, String)> = Vec::new();
     let mut meeting_ids: Vec<String> = Vec::new();
     let mut device_ids: Vec<String> = Vec::new();
     let mut user_preferences_ids: Vec<String> = Vec::new();
@@ -947,7 +955,15 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
             }
             t if t == recording_table => recording_ids.push(row.row_id.clone()),
             t if t == transcript_document_table => {
-                transcript_document_meeting_ids.push(row.row_id.clone())
+                // LUM-0160: transcript bodies are gzip, not end-to-end sealed.
+                // A queue ACK is deliberate: retrying an egress-denied row
+                // forever would wedge every later sync item. Local edits will
+                // enqueue it again after a future sealed format is available.
+                if super::TRANSCRIPT_BODY_SYNC_ENABLED {
+                    transcript_document_meeting_ids.push(row.row_id.clone());
+                } else {
+                    suppressed_sensitive.push((row.table_name.clone(), row.row_id.clone()));
+                }
             }
             t if t == summary_table => summary_ids.push(row.row_id.clone()),
             t if t == summary_section_table => summary_section_ids.push(row.row_id.clone()),
@@ -971,6 +987,19 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
             .map_err(|e| format!("drop unsupported: {e}"))?;
         log::warn!(
             "cloud sync push: dropped {dropped} unsupported sync_state row(s) (legacy schema)"
+        );
+    }
+
+    if !suppressed_sensitive.is_empty() {
+        let count = suppressed_sensitive.len();
+        let dbu = db.clone();
+        let keys = suppressed_sensitive;
+        tokio::task::spawn_blocking(move || dbu.sync_drop_in_flight_rows(&keys))
+            .await
+            .map_err(|e| format!("drop egress-denied join: {e}"))?
+            .map_err(|e| format!("drop egress-denied: {e}"))?;
+        log::warn!(
+            "cloud sync push: withheld {count} unsealed transcript document(s); metadata sync continues"
         );
     }
 
@@ -1141,7 +1170,77 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
         };
 
         match super::turso::upsert_summary_custom_template_remote(&remote_conn, &snap).await {
-            Ok(()) => succeeded.push((summary_custom_template_table.to_string(), snap.id.clone())),
+            Ok(super::UpsertOutcome::Applied) => {
+                succeeded.push((summary_custom_template_table.to_string(), snap.id.clone()))
+            }
+            Ok(super::UpsertOutcome::Conflict) => {
+                // LUM-0083/0084: guard ON and remote is newer. Converged → ack
+                // (loop broken); genuinely divergent → record a sync_conflict
+                // for LUM-0085 and ack (remote is the current winner; the pull
+                // path applies it locally). Only a failed fetch retries.
+                let remote = super::turso::fetch_summary_custom_template_by_id_remote(
+                    &remote_conn,
+                    &snap.id,
+                )
+                .await
+                .ok()
+                .flatten();
+                match remote {
+                    Some(r)
+                        if super::conflict::summary_custom_template_synced_fields_equal(
+                            &snap, &r,
+                        ) =>
+                    {
+                        log::info!(
+                            "cloud sync push summary_custom_template {}: converged with remote (v{}); clearing pending",
+                            snap.id,
+                            r.row_version
+                        );
+                        succeeded
+                            .push((summary_custom_template_table.to_string(), snap.id.clone()));
+                    }
+                    Some(r) => {
+                        log::warn!(
+                            "cloud sync push summary_custom_template {}: OCC conflict recorded (local v{} vs remote v{})",
+                            snap.id,
+                            snap.row_version,
+                            r.row_version
+                        );
+                        let dbf = db.clone();
+                        let (local_row, remote_row) = (snap.clone(), r.clone());
+                        let record = tokio::task::spawn_blocking(move || {
+                            dbf.record_summary_custom_template_conflict(
+                                &local_row,
+                                &remote_row,
+                                crate::db::now_ms(),
+                            )
+                        })
+                        .await;
+                        if let Err(e) = record
+                            .map_err(|e| e.to_string())
+                            .and_then(|r| r.map_err(|e| e.to_string()))
+                        {
+                            log::warn!("record summary_custom_template conflict {}: {e}", snap.id);
+                        }
+                        succeeded
+                            .push((summary_custom_template_table.to_string(), snap.id.clone()));
+                    }
+                    None => {
+                        let dbf = db.clone();
+                        let key =
+                            vec![(summary_custom_template_table.to_string(), snap.id.clone())];
+                        tokio::task::spawn_blocking(move || {
+                            dbf.sync_revert_in_flight_to_pending_push(
+                                &key,
+                                "OCC conflict: remote fetch failed",
+                            )
+                        })
+                        .await
+                        .map_err(|e| format!("revert conflict join: {e}"))?
+                        .map_err(|e| format!("revert conflict: {e}"))?;
+                    }
+                }
+            }
             Err(e) => {
                 log::warn!("cloud sync push summary_custom_template {}: {}", snap.id, e);
                 let dbf = db.clone();
@@ -1157,30 +1256,93 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
         }
     }
 
+    // LUM-0078 (D1 C1/C3): resolve the biometric egress scope ONCE per tick via
+    // the single choke point. At most the consented self profile id; None for
+    // everything else — rows outside the scope push without ciphertext columns.
+    let voiceprint_egress_scope = {
+        let db_read = db.clone();
+        let actor = super::cloud_sync_actor_user_id();
+        tokio::task::spawn_blocking(move || {
+            crate::crypto::voiceprint_key::voiceprint_egress_scope(&db_read, &actor)
+        })
+        .await
+        .map_err(|e| format!("egress scope join: {e}"))?
+        .map_err(|e| format!("egress scope: {e}"))?
+    };
     for vpid in voice_profile_ids {
         let profile_id = vpid.clone();
         let db_read = db.clone();
-        let snapshot = tokio::task::spawn_blocking(move || {
-            db_read.voice_profile_row_for_cloud_push(&profile_id)
+        let egress = voiceprint_egress_scope.clone();
+        // LUM-0155: `voice_profile.name` is a display name — for a third-party
+        // profile, another person's name. It used to push unconditionally on
+        // this (primary, always-on) plane while the identical datum was scoped
+        // on the postgres shadow plane twenty lines below. Both planes now ask
+        // the same gate.
+        let decision = tokio::task::spawn_blocking(move || {
+            db_read.voice_profile_push_decision(&profile_id, egress.as_deref())
         })
         .await
         .map_err(|e| format!("voice_profile read join: {e}"))?
         .map_err(|e| format!("voice_profile read: {e}"))?;
 
-        let Some(snap) = snapshot else {
-            let dbf = db.clone();
-            let key = vec![(voice_profile_table.to_string(), vpid)];
-            tokio::task::spawn_blocking(move || {
-                dbf.sync_revert_in_flight_to_pending_push(&key, "voice_profile row missing locally")
-            })
-            .await
-            .map_err(|e| format!("revert missing join: {e}"))?
-            .map_err(|e| format!("revert missing: {e}"))?;
-            continue;
+        let (snap, tombstone_only) = match decision {
+            crate::db::VoiceProfilePushDecision::Allowed(row) => (*row, false),
+            crate::db::VoiceProfilePushDecision::TombstoneOnly(row) => (*row, true),
+            crate::db::VoiceProfilePushDecision::Suppressed => {
+                // Withheld by consent, not a failure. ACK so the row leaves the
+                // queue permanently instead of being retried every tick.
+                log::debug!(
+                    "[voiceprint] voice_profile {vpid} withheld: display name outside the \
+                     consented egress scope"
+                );
+                succeeded.push((voice_profile_table.to_string(), vpid));
+                continue;
+            }
+            crate::db::VoiceProfilePushDecision::Missing => {
+                let dbf = db.clone();
+                let key = vec![(voice_profile_table.to_string(), vpid)];
+                tokio::task::spawn_blocking(move || {
+                    dbf.sync_revert_in_flight_to_pending_push(
+                        &key,
+                        "voice_profile row missing locally",
+                    )
+                })
+                .await
+                .map_err(|e| format!("revert missing join: {e}"))?
+                .map_err(|e| format!("revert missing: {e}"))?;
+                continue;
+            }
         };
 
-        match super::turso::upsert_voice_profile_remote(&remote_conn, &snap).await {
+        let push_result = if tombstone_only {
+            super::turso::tombstone_voice_profile_remote(&remote_conn, &snap).await
+        } else {
+            super::turso::upsert_voice_profile_remote(&remote_conn, &snap).await
+        };
+        match push_result {
             Ok(super::UpsertOutcome::Applied) => {
+                // LUM-0078: the sealed voiceprint envelope is written by a
+                // SEPARATE deliberate statement, only for the egress-scope
+                // profile and only when ciphertext exists — the base upsert
+                // stays byte-identical, so sibling devices without local
+                // consent can never clobber an uploaded ciphertext.
+                if let (Some(ciphertext), Some(dek), Some(model)) = (
+                    snap.encrypted_acoustic_embedding.as_deref(),
+                    snap.dek_key_id.as_deref(),
+                    snap.acoustic_embedding_model.as_deref(),
+                ) {
+                    if let Err(e) = super::turso::update_voice_profile_ciphertext_remote(
+                        &remote_conn,
+                        &snap.id,
+                        ciphertext,
+                        dek,
+                        model,
+                    )
+                    .await
+                    {
+                        log::warn!("voiceprint ciphertext push {}: {e}", snap.id);
+                    }
+                }
                 succeeded.push((voice_profile_table.to_string(), snap.id.clone()));
                 // LUM-0033 phased migration (decision 9b2ff08e): shadow dual-write
                 // the profile label graph to the Postgres plane when
@@ -1196,12 +1358,19 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
                         embedding_ref: None,
                         created_at: snap.created_at,
                         updated_at: snap.updated_at.unwrap_or(snap.created_at),
-                        device_id: device_id_for_shadow(&db).await,
+                        device_id: device_id_for_shadow(db).await,
                         base_revision: 0,
                     };
                     let profile_id = snap.id.clone();
+                    // LUM-0145: the shadow plane pushed display names with no
+                    // consent scoping at all. Reuse this tick's biometric egress
+                    // scope so a third party's name cannot reach the Postgres
+                    // plane either.
+                    let ns_scope = crate::cloud::sync::NamedSpeakerEgressScope::from_egress_scope(
+                        voiceprint_egress_scope.clone(),
+                    );
                     let shadow = tokio::task::spawn_blocking(move || {
-                        crate::cloud::sync::push_named_speakers_lww(&[write])
+                        crate::cloud::sync::push_named_speakers_lww(&[write], &ns_scope)
                     })
                     .await;
                     match shadow {
@@ -1298,26 +1467,42 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
     for vii_id in voice_profile_identifier_ids {
         let ident_id = vii_id.clone();
         let db_read = db.clone();
-        let snapshot = tokio::task::spawn_blocking(move || {
-            db_read.voice_profile_identifier_row_for_cloud_push(&ident_id)
+        // LUM-0145: identifiers are vendor speaker prints (voice-derived, and
+        // covering third parties). They ride the SAME egress scope as the sealed
+        // embedding — resolved once above — instead of pushing unscoped.
+        let egress = voiceprint_egress_scope.clone();
+        let decision = tokio::task::spawn_blocking(move || {
+            db_read.voice_profile_identifier_row_for_cloud_push(&ident_id, egress.as_deref())
         })
         .await
         .map_err(|e| format!("voice_profile_identifier read join: {e}"))?
         .map_err(|e| format!("voice_profile_identifier read: {e}"))?;
 
-        let Some(snap) = snapshot else {
-            let dbf = db.clone();
-            let key = vec![(voice_profile_identifier_table.to_string(), vii_id)];
-            tokio::task::spawn_blocking(move || {
-                dbf.sync_revert_in_flight_to_pending_push(
-                    &key,
-                    "voice_profile_identifier row missing locally",
-                )
-            })
-            .await
-            .map_err(|e| format!("revert missing join: {e}"))?
-            .map_err(|e| format!("revert missing: {e}"))?;
-            continue;
+        let snap = match decision {
+            crate::db::IdentifierPushDecision::Allowed(row) => *row,
+            crate::db::IdentifierPushDecision::Suppressed => {
+                // Withheld by consent, not a failure. ACK so the row leaves the
+                // queue permanently instead of being retried every tick.
+                log::debug!(
+                    "[voiceprint] identifier {vii_id} withheld: outside consented egress scope"
+                );
+                succeeded.push((voice_profile_identifier_table.to_string(), vii_id));
+                continue;
+            }
+            crate::db::IdentifierPushDecision::Missing => {
+                let dbf = db.clone();
+                let key = vec![(voice_profile_identifier_table.to_string(), vii_id)];
+                tokio::task::spawn_blocking(move || {
+                    dbf.sync_revert_in_flight_to_pending_push(
+                        &key,
+                        "voice_profile_identifier row missing locally",
+                    )
+                })
+                .await
+                .map_err(|e| format!("revert missing join: {e}"))?
+                .map_err(|e| format!("revert missing: {e}"))?;
+                continue;
+            }
         };
 
         if failed_voice_profile_ids.contains(&snap.voice_profile_id) {

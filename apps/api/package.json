@@ -12,6 +12,8 @@
     "typecheck": "tsc --noEmit",
     "lint": "biome check --write src/",
     "format": "biome format --write src/",
+    "live:probe": "node scripts/live-stt-probe.mjs",
+    "live:score": "node scripts/live-stt-score.mjs",
     "test": "vitest run",
     "test:watch": "vitest"
   },

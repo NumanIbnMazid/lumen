@@ -214,7 +214,37 @@ pub fn wire_echo_trusted(user_confirmed: bool, stored_print_count: usize) -> boo
 /// itself, so every vendor re-label became a permanent new "Speaker N").
 /// Server/dashboard-tunable per plan via `acousticMatchThreshold`; this is the
 /// fallback when managed config is unset.
-pub const MIN_ACOUSTIC_COSINE_FOR_MATCH: f32 = 0.45;
+///
+/// **0.45 → 0.40, 2026-08-07 (LUM-0209).** 0.45 was below the project's own
+/// accuracy floor on meeting audio and nobody knew, because the release gate
+/// asserted the best score anywhere in a threshold sweep rather than the score
+/// here. Measured on the real harness, four real participants in AMI ES2004a:
+///
+/// | thresh | clusters | B³-F1 | DER%  |
+/// |--------|----------|-------|-------|
+/// | 0.40   | 6        | 0.905 | 27.65 |
+/// | 0.45   | 7        | 0.876 | 28.79 |
+/// | 0.50   | 8        | 0.894 | 29.16 |
+/// | 0.55   | 9        | 0.864 | 30.06 |
+///
+/// The floor is 0.90. **0.40 is the only value in the sweep that clears both
+/// published floors** (LibriSpeech-20 wants ≥0.93 / ≤20% DER and gets
+/// 0.944 / 17.94%).
+///
+/// It costs the reader control nothing: on LibriSpeech-20, 0.40 and 0.45 score
+/// *identically* — 18 clusters, F1 0.944, DER 17.94% — so this move is free
+/// there and buys one fewer phantom participant on meeting audio.
+///
+/// Two things it is honest to write down. 0.50 is better on clean read speech
+/// (exactly 20 clusters for 20 readers, F1 0.967) and fails AMI at 0.894, so
+/// this is a choice to optimise the condition the product actually records —
+/// a meeting — over the control. And the plan value was 0.55, chosen because a
+/// labelled reader replay showed merging at 0.50; that measurement could see
+/// merging ("15 became 13") but not over-splitting, since an over-split cluster
+/// stays provisional and was assumed invisible. It is not invisible: it renders
+/// as an "Unknown speaker" row, which is the defect the owner reported for
+/// weeks (LUM-0206).
+pub const MIN_ACOUSTIC_COSINE_FOR_MATCH: f32 = 0.40;
 
 /// The best candidate must beat the runner-up by at least this cosine margin,
 /// else the match is ambiguous and resolves to `Unknown` (kills the "confidently
@@ -251,7 +281,18 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     if norm_a == 0.0 || norm_b == 0.0 {
         return 0.0;
     }
-    dot / (norm_a.sqrt() * norm_b.sqrt())
+    let cosine = dot / (norm_a.sqrt() * norm_b.sqrt());
+    // A non-finite similarity is worse than a wrong one. Callers pick the
+    // nearest voice with `cos > best`, and every comparison against NaN is
+    // false — so one NaN seeded into `best` freezes the search there and the
+    // speaker stops matching the cluster they already own. The next turn
+    // originates another cluster, and the meeting fills with one-row strangers
+    // (LUM-0199). Two vectors that cannot be compared are not similar.
+    if cosine.is_finite() {
+        cosine
+    } else {
+        0.0
+    }
 }
 
 /// Verdict from the acoustic confidence gate.
@@ -305,6 +346,31 @@ pub const MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY: u32 = 2;
 /// band survives — otherwise the veto/fork boundary would collapse onto the
 /// match boundary and a same-voice turn dipping to ~0.44 could read as distinct.
 pub const MAX_ACOUSTIC_COSINE_FOR_DISTINCT: f32 = 0.30;
+
+/// Upper bound on how alike two sightings may be and still corroborate a new
+/// voice (LUM-0204).
+///
+/// Corroboration exists because one padded window can be odd for reasons that
+/// have nothing to do with a new person, while a person who is really there
+/// speaks more than once. Stationary room tone satisfies that perfectly and is
+/// the one input that can: two windows of the same noise process embed to
+/// almost the same vector, so noise corroborates itself and mints a
+/// participant out of a silent stretch of a meeting.
+///
+/// Measured on this project's own models rather than chosen — two disjoint
+/// windows of the same source:
+///
+/// | source | n | min | mean | max |
+/// | --- | --- | --- | --- | --- |
+/// | stationary dither | 5 | 0.968 | 0.977 | 0.984 |
+/// | one reader, different words | 5 | 0.699 | 0.770 | 0.823 |
+///
+/// The gap is the whole basis for this constant: a real person saying two
+/// different things cannot resemble themselves as closely as a constant signal
+/// does. 0.90 sits in the middle of an empty band, roughly 0.08 clear of the
+/// most self-similar human measured and 0.07 clear of the least self-similar
+/// noise. Small samples, so the margin matters more than the midpoint.
+pub const MAX_ACOUSTIC_COSINE_FOR_CORROBORATION: f32 = 0.90;
 
 /// Consecutive confidently-divergent turn embeddings required before a label
 /// FORKS away from its cluster. One divergent turn can be noise: a short
@@ -564,10 +630,14 @@ mod tests {
     fn d_spk_2_weak_match_stays_unknown() {
         // A similar-but-different voice scores below the threshold → Unknown,
         // never the enrolled name. This is the wrong-library-label defense.
-        // 0.40 is below the recalibrated 0.45 match floor (LUM-0071).
+        //
+        // Expressed relative to the floor rather than as a literal. It was
+        // written as 0.40 against a 0.45 floor, so moving the floor to 0.40
+        // (LUM-0209) turned "just below" into "exactly at" and the test failed
+        // for a reason that had nothing to do with what it guards.
         assert_eq!(
             acoustic_match(
-                0.40,
+                MIN_ACOUSTIC_COSINE_FOR_MATCH - 0.05,
                 0.05,
                 MIN_ACOUSTIC_COSINE_FOR_MATCH,
                 MIN_ACOUSTIC_RUNNER_UP_MARGIN

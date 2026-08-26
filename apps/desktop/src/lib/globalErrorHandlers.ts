@@ -55,13 +55,13 @@ function ensureErrorOverlay(): HTMLDivElement {
       role="alertdialog"
       aria-modal="true"
       aria-labelledby="lumen-ge-title"
-      style="width:100%;max-width:min(440px,calc(100vw - 32px));border-radius:14px;padding:20px 20px 16px;font-family:system-ui,-apple-system,sans-serif;background:var(--lumen-glass-fill-strong);color:var(--lumen-text-primary);box-shadow:var(--lumen-glass-shadow-strong);border:1px solid var(--lumen-glass-border-strong);backdrop-filter:blur(var(--lumen-glass-blur));-webkit-backdrop-filter:blur(var(--lumen-glass-blur))"
+      style="width:100%;max-width:min(440px,calc(100vw - 32px));border-radius:14px;padding:20px 20px 16px;font-family:system-ui,-apple-system,sans-serif;background:var(--lumen-glass-fill-strong, #1c1c26);color:var(--lumen-text-primary, rgba(255, 255, 255, 0.92));box-shadow:var(--lumen-glass-shadow-strong, 0 16px 48px -12px rgba(0, 0, 0, 0.6));border:1px solid var(--lumen-glass-border-strong, rgba(255, 255, 255, 0.16));backdrop-filter:blur(var(--lumen-glass-blur, 24px));-webkit-backdrop-filter:blur(var(--lumen-glass-blur, 24px))"
       tabindex="-1"
     >
-      <h2 id="lumen-ge-title" style="margin:0 0 10px;font-size:17px;font-weight:600;color:var(--lumen-error);line-height:1.3;">
+      <h2 id="lumen-ge-title" style="margin:0 0 10px;font-size:17px;font-weight:600;color:var(--lumen-error, #fb7185);line-height:1.3;">
         Title
       </h2>
-      <p id="lumen-ge-body" style="margin:0;font-size:14px;line-height:1.5;color:var(--lumen-text-secondary);">
+      <p id="lumen-ge-body" style="margin:0;font-size:14px;line-height:1.5;color:var(--lumen-text-secondary, rgba(255, 255, 255, 0.7));">
         Message
       </p>
       <button
@@ -69,7 +69,7 @@ function ensureErrorOverlay(): HTMLDivElement {
         id="lumen-ge-expand-row"
         aria-expanded="false"
         aria-controls="lumen-ge-expanded"
-        style="display:flex;align-items:center;gap:8px;margin-top:14px;padding:6px 0;background:transparent;border:none;color:var(--lumen-text-muted);cursor:pointer;font-size:12px;font-weight:500;text-align:left;width:100%;"
+        style="display:flex;align-items:center;gap:8px;margin-top:14px;padding:6px 0;background:transparent;border:none;color:var(--lumen-text-muted, rgba(255, 255, 255, 0.65));cursor:pointer;font-size:12px;font-weight:500;text-align:left;width:100%;"
       >
         <svg id="lumen-ge-chevron" width="16" height="16" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true" style="flex-shrink:0;transition:transform 0.15s ease;">
           <path fill-rule="evenodd" d="M8.22 5.22a.75.75 0 0 1 1.06 0l4.25 4.25a.75.75 0 0 1 0 1.06L9.28 14.78a.75.75 0 0 1-1.06-1.06L11.94 10 8.22 6.28a.75.75 0 0 1 0-1.06Z" clip-rule="evenodd" />
@@ -79,16 +79,16 @@ function ensureErrorOverlay(): HTMLDivElement {
       <pre
         id="lumen-ge-expanded"
         hidden
-        style="display:none;margin:10px 0 0;padding:12px;border-radius:10px;background:var(--lumen-input-fill);border:1px solid var(--lumen-input-border);font-size:11px;line-height:1.45;color:var(--lumen-text-secondary);white-space:pre-wrap;word-break:break-word;max-height:min(280px,42vh);overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;"
+        style="display:none;margin:10px 0 0;padding:12px;border-radius:10px;background:var(--lumen-input-fill, rgba(255, 255, 255, 0.06));border:1px solid var(--lumen-input-border, rgba(255, 255, 255, 0.14));font-size:11px;line-height:1.45;color:var(--lumen-text-secondary, rgba(255, 255, 255, 0.7));white-space:pre-wrap;word-break:break-word;max-height:min(280px,42vh);overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;"
       ></pre>
-      <p style="margin:12px 0 0;font-size:11px;line-height:1.45;color:var(--lumen-text-muted);">
+      <p style="margin:12px 0 0;font-size:11px;line-height:1.45;color:var(--lumen-text-muted, rgba(255, 255, 255, 0.65));">
         A short entry was saved to the local log. Expand <strong>Details</strong> to preview what “Copy details” will include.
       </p>
       <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:16px;justify-content:flex-end;">
-        <button type="button" id="lumen-ge-copy" style="cursor:pointer;border-radius:10px;border:1px solid var(--lumen-glass-border-strong);background:var(--lumen-hover-surface);color:var(--lumen-text-primary);padding:8px 14px;font-size:13px;">
+        <button type="button" id="lumen-ge-copy" style="cursor:pointer;border-radius:10px;border:1px solid var(--lumen-glass-border-strong, rgba(255, 255, 255, 0.16));background:var(--lumen-hover-surface, rgba(255, 255, 255, 0.08));color:var(--lumen-text-primary, rgba(255, 255, 255, 0.92));padding:8px 14px;font-size:13px;">
           Copy details
         </button>
-        <button type="button" id="lumen-ge-close" style="cursor:pointer;border-radius:10px;border:none;background:var(--lumen-accent-from);color:#fff;padding:8px 16px;font-size:13px;font-weight:500;">
+        <button type="button" id="lumen-ge-close" style="cursor:pointer;border-radius:10px;border:none;background:var(--lumen-accent-from, #6366f1);color:#fff;padding:8px 16px;font-size:13px;font-weight:500;">
           OK
         </button>
       </div>

@@ -150,6 +150,7 @@ mod tests {
             language: None,
             confidence: None,
             speaker_id: speaker.map(str::to_string),
+            turn_key: None,
             speaker_updated_at: None,
             speaker_update_reason: None,
             created_at: 0,

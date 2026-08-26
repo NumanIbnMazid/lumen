@@ -3,7 +3,7 @@
 //! Every AI ask emits ONE stable, machine-parseable log line so the LUM-0094
 //! headless harness (and support log greps) can compute p50/p90 with no new
 //! plumbing. The live release gate itself — p90 ≤ 6 s ask→answer on the
-//! managed proxy — runs on the owner's machine via LUM-0094 and consumes
+//! managed proxy — runs in the isolated desktop QA harness via LUM-0094 and consumes
 //! these lines; this module only guarantees they exist and never change shape.
 //!
 //! Line shape (space-separated `key=value`, prefix first, total always last):

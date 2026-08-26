@@ -2,7 +2,7 @@
 name = "lumen"
 version = "1.0.0"
 edition = "2021"
-rust-version = "1.78"
+rust-version = "1.82"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -58,7 +58,7 @@ dotenvy = "0.15"
 keyring = { version = "3", optional = true }
 
 # SQLite — bundled so no system libsqlite3 dependency required
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.32", features = ["bundled", "functions"] }
 
 # Base64 encoding for audio chunk IPC
 base64 = "0.22"
@@ -101,3 +101,7 @@ default = ["secure_token_storage"]
 custom-protocol = ["tauri/custom-protocol"]
 # Persist Supabase refresh token in the OS keychain (macOS/Windows/Linux secret service).
 secure_token_storage = ["dep:keyring"]
+
+[dev-dependencies]
+# Mock runtime for the reconnect injector (LUM-0088/0121) — test builds only.
+tauri = { version = "2", features = ["test"] }

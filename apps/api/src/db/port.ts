@@ -10,6 +10,40 @@ import type { GlobalConfigDefaults, UserConfigOverride } from '@lumen/billing-co
  * account with `concurrency_limit`.
  */
 export const STALE_LIVE_SESSION_TTL_MS = 120_000;
+
+/** Result of the atomic concurrency reservation used by token provisioning. */
+export type LiveSessionReservation =
+  | { state: 'opened'; generation: string }
+  | {
+      state: 'refreshed';
+      /**
+       * Opaque lifecycle identity. Null is migration-lagged state and must fail
+       * closed rather than minting a grant that cannot be finalized safely.
+       */
+      generation: string | null;
+      /**
+       * Server-bound processor for this active session. Null means the first
+       * request is still provisioning and no second request may mint a grant.
+       */
+      vendor: string | null;
+    };
+
+/** Raw routing JSON plus the server-owned storage revision used for CAS. */
+export interface RoutingPolicySnapshot {
+  revision: number;
+  policy: unknown | null;
+}
+
+export interface RoutingPolicyAuditInput {
+  actorUserId: string | null;
+  action: 'routing_policy.update' | 'routing_policy.repair';
+  target: string;
+  detail: Record<string, unknown>;
+}
+
+export type RoutingPolicyApplyResult =
+  | { status: 'applied'; revision: number }
+  | { status: 'conflict'; currentRevision: number };
 import type {
   AnnotationKind,
   ApiCallLogEntry,
@@ -133,20 +167,49 @@ export interface ControlPlaneStore {
   openSession(userId: string, sessionId: string): Promise<void>;
   closeSession(userId: string, sessionId: string): Promise<void>;
   /**
-   * Atomically reserve a live session slot when the active count is below
-   * `concurrencyLimit`. Returns `true` when the slot was reserved (an open
-   * session row now exists for `sessionId`), `false` when the limit is hit.
-   * Re-reserving an already-open `sessionId` is idempotent and returns `true`.
+   * Close only the lifecycle represented by `generation`. Used for request
+   * rollback so a stale request cannot close a newer reuse of the session ID.
    */
-  tryOpenSession(userId: string, sessionId: string, concurrencyLimit: number): Promise<boolean>;
+  closeSessionGeneration(userId: string, sessionId: string, generation: string): Promise<void>;
+  /**
+   * Atomically reserve a live session slot when the active count is below
+   * `concurrencyLimit`. Returns an opened reservation for a new row, the
+   * server-bound vendor for an already-open session, and `null` when the limit
+   * is hit. A refreshed reservation with a null vendor is still initializing
+   * and must not issue another grant.
+   */
+  tryOpenSession(
+    userId: string,
+    sessionId: string,
+    concurrencyLimit: number
+  ): Promise<LiveSessionReservation | null>;
+  /**
+   * Atomically finalize a grant only while this exact lifecycle is active,
+   * binding its first successfully provisioned processor and returning the
+   * durable binding. A close/reopen invalidates the generation, and a
+   * concurrent caller can never replace a non-null vendor.
+   */
+  finalizeSessionGrant(
+    userId: string,
+    sessionId: string,
+    generation: string,
+    vendor: string
+  ): Promise<string | null>;
 
   // Managed config
   getGlobalConfigDefaults(): Promise<GlobalConfigDefaults>;
   setGlobalConfigDefaults(defaults: GlobalConfigDefaults): Promise<void>;
-  // Dashboard-owned vendor routing policy (LUM-0043). null when never set (callers
-  // fall back to the default policy).
-  getRoutingPolicy(): Promise<VendorRoutingPolicy | null>;
-  setRoutingPolicy(policy: VendorRoutingPolicy): Promise<void>;
+  // Dashboard-owned vendor routing policy (LUM-0043/LUM-0189). Stored JSON is
+  // deliberately unknown until the routing-policy service validates it.
+  getRoutingPolicySnapshot(): Promise<RoutingPolicySnapshot>;
+  /** Install the boot default only while no policy exists. */
+  initializeRoutingPolicy(policy: VendorRoutingPolicy): Promise<boolean>;
+  /** Atomically compare version, persist policy, and append its audit row. */
+  applyRoutingPolicy(args: {
+    expectedRevision: number;
+    policy: VendorRoutingPolicy;
+    audit: RoutingPolicyAuditInput;
+  }): Promise<RoutingPolicyApplyResult>;
   getUserConfigOverride(userId: string): Promise<UserConfigOverride | null>;
   setUserConfigOverride(userId: string, override: UserConfigOverride): Promise<void>;
   clearUserConfigOverride(userId: string): Promise<void>;

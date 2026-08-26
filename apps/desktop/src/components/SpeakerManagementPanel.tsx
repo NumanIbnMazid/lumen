@@ -1,9 +1,10 @@
 import { useMemo } from 'react';
 import { Link } from 'react-router-dom';
 import type { Speaker } from '../hooks/useSpeakers.js';
+import { useStickySpeakerNumbering } from '../hooks/useStickySpeakerNumbering.js';
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import { useVoiceLibraryProfiles } from '../hooks/useVoiceLibrary.js';
-import { speakerCaptionName, stableSpeakerOrder } from '../lib/speakerDisplay.js';
+import { speakerCaptionName, speakerNumberingOrder } from '../lib/speakerDisplay.js';
 import { speakersNeedingReview } from '../lib/speakerRepairQueue.js';
 import { snippetWindowForSpeaker } from '../lib/speakerSnippetWindow.js';
 import { speakerColor } from '../lib/transcript.js';
@@ -31,7 +32,18 @@ export function SpeakerManagementPanel({
   segments,
 }: SpeakerManagementPanelProps) {
   const voiceLibraryProfiles = useVoiceLibraryProfiles();
-  const speakerOrder = useMemo(() => stableSpeakerOrder(speakers), [speakers]);
+  // The SAME sticky order every live surface uses, not a fresh sort.
+  // `speakerNumberingOrder` is `stableSpeakerOrder`, so the base list agrees;
+  // what differs is stickiness. Sorting afresh here renumbered people whenever
+  // a backend fork/merge/evidence-filter reordered the snapshot, while the
+  // transcript kept the old numbering — so this panel showed a different
+  // "Speaker N" AND a different colour for the same person than the rows did
+  // (owner report, 2026-08-07). The palette index is derived from this order,
+  // which is why the mismatch shows up as a colour before a number.
+  const speakerOrder = useStickySpeakerNumbering(
+    meetingId,
+    useMemo(() => speakerNumberingOrder(speakers), [speakers])
+  );
   // Low-confidence repair queue (LUM-0034 phase E): voices the engine left
   // unidentified, surfaced up top so they can be named in one place.
   const needsReview = useMemo(() => speakersNeedingReview(speakers), [speakers]);

@@ -123,6 +123,7 @@ impl OauthLoopbackFileLock {
             }
             let f = OpenOptions::new()
                 .create(true)
+                .truncate(false)
                 .read(true)
                 .write(true)
                 .open(&path)
@@ -156,7 +157,7 @@ impl OauthLoopbackFileLock {
 
 impl Drop for OauthLoopbackFileLock {
     fn drop(&mut self) {
-        let _ = self.0.unlock();
+        let _ = fs4::fs_std::FileExt::unlock(&self.0);
     }
 }
 
@@ -310,12 +311,46 @@ fn debug_replay_requested() -> bool {
 pub fn isolated_debug_replay_active() -> bool {
     #[cfg(debug_assertions)]
     {
-        return debug_replay_requested();
+        debug_replay_requested()
     }
     #[cfg(not(debug_assertions))]
     {
         false
     }
+}
+
+/// True when the isolated debug replay additionally asked to run in the
+/// background: the app must never activate itself, front a window, or take
+/// focus, because a person may be working on this machine while the replay
+/// runs (LUM-0237).
+///
+/// A bare `LUMEN_TEST_BACKGROUND=1` changes nothing — the full replay tuple
+/// is required first — and, like every replay guard, the mode cannot exist in
+/// a release build.
+pub fn background_replay_active() -> bool {
+    #[cfg(debug_assertions)]
+    {
+        background_replay_active_values(
+            debug_replay_requested(),
+            std::env::var("LUMEN_TEST_BACKGROUND").ok().as_deref(),
+        )
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
+}
+
+/// The conjunction is the contract: the opt-in means nothing without the full
+/// replay tuple. Split out so a test can assert exactly that.
+#[cfg(debug_assertions)]
+fn background_replay_active_values(replay_tuple_active: bool, background: Option<&str>) -> bool {
+    replay_tuple_active && background_requested_value(background)
+}
+
+#[cfg(debug_assertions)]
+fn background_requested_value(value: Option<&str>) -> bool {
+    value.is_some_and(|raw| raw.trim() == "1")
 }
 
 #[cfg(debug_assertions)]
@@ -1426,6 +1461,26 @@ mod debug_live_replay_session_tests {
             Some("token"),
             Some("user-id")
         ));
+    }
+
+    #[test]
+    fn background_mode_needs_the_exact_opt_in_value() {
+        use super::background_requested_value;
+        assert!(background_requested_value(Some("1")));
+        assert!(background_requested_value(Some(" 1 ")));
+        assert!(!background_requested_value(Some("true")));
+        assert!(!background_requested_value(Some("0")));
+        assert!(!background_requested_value(Some("")));
+        assert!(!background_requested_value(None));
+    }
+
+    #[test]
+    fn background_mode_is_inert_without_the_replay_tuple() {
+        use super::background_replay_active_values;
+        assert!(background_replay_active_values(true, Some("1")));
+        assert!(!background_replay_active_values(false, Some("1")));
+        assert!(!background_replay_active_values(true, None));
+        assert!(!background_replay_active_values(false, None));
     }
 }
 

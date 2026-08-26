@@ -20,6 +20,14 @@ function mkSentence(id: string, startMs: number, endMs: number = startMs + 1000)
   };
 }
 
+/** One speaker talking without interruption, punctuated the way a vendor sends it. */
+function lectureText(sentenceCount: number): string {
+  return Array.from(
+    { length: sentenceCount },
+    (_, i) => `Minute ${i} of the lecture covers the next part of the material.`
+  ).join(' ');
+}
+
 describe('computeFilePlaybackKaraokeIndex', () => {
   it('returns null for bad input', () => {
     expect(computeFilePlaybackKaraokeIndex(0, 1000, 5000, 0)).toBeNull();
@@ -187,6 +195,56 @@ describe('buildChapterMarkers', () => {
     }
   });
 
+  it('marks inside one long turn so a single-speaker recording is still navigable', () => {
+    // A lecture, webinar or dictation is ONE row since LUM-0207: the turn ends
+    // when somebody else starts talking, and nobody else ever does.
+    const dur = 60 * 60 * 1000;
+    const lecture = { ...mkSentence('one-turn', 0, dur - 5_000), text: lectureText(120) };
+    const markers = buildChapterMarkers([lecture], dur);
+
+    // SessionDetail hides the whole chapter strip below two markers.
+    expect(markers.length).toBeGreaterThan(1);
+    expect(markers.length).toBeLessThanOrEqual(CHAPTER_MARKER_HARD_CAP);
+    expect(markers[0]?.ms).toBe(0);
+    expect(markers[markers.length - 1]?.ms ?? 0).toBeGreaterThan(dur * 0.8);
+    for (const m of markers) {
+      expect(m.ms).toBeGreaterThanOrEqual(0);
+      expect(m.ms).toBeLessThanOrEqual(dur);
+      expect(m.sentenceIndex).toBe(0);
+      expect(m.label.length).toBeGreaterThan(0);
+    }
+    for (let i = 1; i < markers.length; i++) {
+      expect(markers[i]?.ms ?? 0).toBeGreaterThan(markers[i - 1]?.ms ?? 0);
+    }
+  });
+
+  it('previews the words actually being spoken where a marker inside a turn lands', () => {
+    const dur = 60 * 60 * 1000;
+    const lecture = { ...mkSentence('one-turn', 0, dur), text: lectureText(120) };
+    const markers = buildChapterMarkers([lecture], dur);
+
+    const halfway = markers.reduce((best, m) =>
+      Math.abs(m.ms - dur / 2) < Math.abs(best.ms - dur / 2) ? m : best
+    );
+    const spoken = Number(/Minute (\d+)/.exec(halfway.label)?.[1] ?? -1);
+    expect(spoken).toBeGreaterThanOrEqual(55);
+    expect(spoken).toBeLessThanOrEqual(65);
+  });
+
+  it('keeps real row positions for a mostly-monologue session of three rows', () => {
+    const dur = 60 * 60 * 1000;
+    const sentences = [
+      { ...mkSentence('a', 0), text: 'Welcome everyone' },
+      { ...mkSentence('b', 35 * 60 * 1000), text: 'A question from the floor' },
+      { ...mkSentence('c', 50 * 60 * 1000), text: 'Back to the slides' },
+    ];
+    const markers = buildChapterMarkers(sentences, dur);
+    // Not 1/6, 1/2, 5/6 of the bar: a pip labelled "Welcome everyone" seeks to
+    // where those words are spoken.
+    expect(markers.map((m) => m.ms)).toEqual([0, 2_100_000, 3_000_000]);
+    expect(markers[0]?.label).toContain('Welcome');
+  });
+
   it('drops sentences whose startMs exceeds the audio duration', () => {
     const dur = 10_000;
     const sentences = [
@@ -196,5 +254,36 @@ describe('buildChapterMarkers', () => {
     ];
     const markers = buildChapterMarkers(sentences, dur);
     expect(markers.every((m) => m.ms <= dur)).toBe(true);
+  });
+
+  /**
+   * A lecture plus one audience question — the shape a single-speaker recording
+   * takes the moment anybody else speaks once, and the one the proportion test
+   * inside `needsSyntheticPlaybackTimeline` cannot judge. At two rows its rule
+   * reduces to `1 <= 1`, so an ordinary transcript whose first row starts at
+   * 0:00 was treated as having no usable timestamps at all.
+   */
+  it('trusts two good timestamps rather than spacing them evenly', () => {
+    const hour = 3_600_000;
+    const sentences = [
+      mkSentence('lecture', 0, 2_400_000),
+      mkSentence('question', 2_400_000, hour),
+    ];
+
+    const markers = buildChapterMarkers(sentences, hour);
+
+    expect(
+      markers.map((m) => m.ms),
+      'the pips were spaced evenly instead of placed where the rows are'
+    ).toEqual([0, 2_400_000]);
+  });
+
+  it('still spaces two rows evenly when their timestamps really are unusable', () => {
+    const hour = 3_600_000;
+    const sentences = [mkSentence('a', 0, 0), mkSentence('b', 0, 0)];
+
+    const markers = buildChapterMarkers(sentences, hour);
+
+    expect(markers.map((m) => m.ms)).not.toEqual([0, 0]);
   });
 });

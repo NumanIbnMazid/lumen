@@ -9,9 +9,9 @@
 #
 #   bash scripts/verify-speaker-acoustic.sh
 #
-# Vendor bakeoff (separate, needs .env keys):
-#   node scripts/transcription-qa/ingest-recordings.mjs \
-#     --src ~/Workspace/Lumen-Recordings --out .qa-fixtures
+# Vendor bakeoff (separate, needs .env keys and registered public fixtures):
+#   Populate the fixture cache per
+#   docs/project/testing/labelled-audio-fixture-registry.md
 #   set -a; source .env; set +a
 #   node scripts/transcription-qa/compare.mjs --fixtures .qa-fixtures --limit 12 --out reports/vendor-compare.md
 set -euo pipefail

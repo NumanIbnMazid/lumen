@@ -5,6 +5,7 @@
 **Priority:** P0
 **Created:** 2026-07-11
 **Updated:** 2026-07-11
+**Issue:** #110
 **Related:** LUM-0069 (engine-fork over-splitting — sibling defect, fixed), LUM-0068 (live segmentation), LUM-0064 (acoustic recognition), LUM-0055 (speaker identity core)
 
 ## Problem

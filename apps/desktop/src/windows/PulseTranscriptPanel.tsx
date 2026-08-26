@@ -29,22 +29,47 @@ interface PulseTranscriptPanelProps {
   showRecordingChrome: boolean;
   expandedWindowHeight: number;
   planNotice?: string | null;
+  /** The typed cause behind `planNotice` — see `LiveCaptionsQuotaBanner`'s doc comment. */
+  planNoticeReason?: string | null;
+  /** LUM-0236: routes the sign-in precondition to Settings → Cloud & sync — see `LiveCaptionsQuotaBanner`. */
+  onGoToCloudSync?: () => void;
   onMinimize?: () => void;
 }
 
-function PulsePlanBlockedPlaceholder({ message }: { message: string }) {
+function PulsePlanBlockedPlaceholder({
+  message,
+  reason,
+  onGoToCloudSync,
+}: {
+  message: string;
+  reason?: string | null;
+  onGoToCloudSync?: () => void;
+}) {
   return (
     <div className="flex flex-col items-center justify-center gap-3 px-6 py-10 text-center">
-      <LiveCaptionsQuotaBanner message={message} compact />
+      <LiveCaptionsQuotaBanner
+        message={message}
+        reason={reason ?? null}
+        compact
+        {...(onGoToCloudSync ? { onGoToCloudSync } : {})}
+      />
     </div>
   );
 }
 
+/**
+ * `blocked` is not decoration. The dot and the pill were unconditional until
+ * LUM-0174, so this header showed a green dot and a `Live` badge over a stream
+ * the backend had already refused — the single most reassuring pair of pixels in
+ * the product, sitting on top of a session that was capturing nothing.
+ */
 function PulseTranscriptHeader({
   showRecordingChrome,
+  blocked,
   onMinimize,
 }: {
   showRecordingChrome: boolean;
+  blocked: boolean;
   onMinimize?: () => void;
 }) {
   return (
@@ -54,13 +79,21 @@ function PulseTranscriptHeader({
     >
       <span
         className="h-2 w-2 shrink-0 rounded-full"
-        style={{ backgroundColor: 'var(--lumen-status-success-text)' }}
+        style={{
+          backgroundColor: blocked
+            ? 'var(--lumen-status-warn-text)'
+            : 'var(--lumen-status-success-text)',
+        }}
         aria-hidden
       />
       <span className="text-xs font-semibold" style={{ color: 'var(--lumen-text-secondary)' }}>
         Live captions
       </span>
-      <span className="lumen-pill lumen-pill-live text-[9px]">Live</span>
+      {blocked ? (
+        <span className="lumen-pill lumen-pill-warn text-[9px]">Off</span>
+      ) : (
+        <span className="lumen-pill lumen-pill-live text-[9px]">Live</span>
+      )}
       <span className="flex-1" />
       {!showRecordingChrome && onMinimize ? (
         <button
@@ -189,12 +222,16 @@ const PulseCaptionsBody = memo(function PulseCaptionsBody({
 const PulseCaptionsWithOptionalNotice = memo(function PulseCaptionsWithOptionalNotice({
   meetingId,
   planNotice,
+  planNoticeReason,
+  onGoToCloudSync,
   scrollRef,
   atBottomRef,
   suppressScrollHandlerUntilRef,
 }: {
   meetingId: string;
   planNotice?: string | null;
+  planNoticeReason?: string | null;
+  onGoToCloudSync?: () => void;
   scrollRef: RefObject<HTMLDivElement | null>;
   atBottomRef: RefObject<boolean>;
   suppressScrollHandlerUntilRef: RefObject<number>;
@@ -203,7 +240,13 @@ const PulseCaptionsWithOptionalNotice = memo(function PulseCaptionsWithOptionalN
   const hasTranscript = finalSegments.length > 0;
 
   if (planNotice && !hasTranscript) {
-    return <PulsePlanBlockedPlaceholder message={planNotice} />;
+    return (
+      <PulsePlanBlockedPlaceholder
+        message={planNotice}
+        reason={planNoticeReason ?? null}
+        {...(onGoToCloudSync ? { onGoToCloudSync } : {})}
+      />
+    );
   }
 
   const body = (
@@ -219,7 +262,12 @@ const PulseCaptionsWithOptionalNotice = memo(function PulseCaptionsWithOptionalN
     <>
       {planNotice ? (
         <div className="mb-2">
-          <LiveCaptionsQuotaBanner message={planNotice} compact />
+          <LiveCaptionsQuotaBanner
+            message={planNotice}
+            reason={planNoticeReason ?? null}
+            compact
+            {...(onGoToCloudSync ? { onGoToCloudSync } : {})}
+          />
         </div>
       ) : null}
       {hasTranscript ? body : <PulseCaptionsGate meetingId={meetingId}>{body}</PulseCaptionsGate>}
@@ -232,6 +280,8 @@ export const PulseTranscriptPanel = memo(function PulseTranscriptPanel({
   showRecordingChrome,
   expandedWindowHeight,
   planNotice,
+  planNoticeReason,
+  onGoToCloudSync,
   onMinimize,
 }: PulseTranscriptPanelProps) {
   const atBottomRef = useRef(true);
@@ -304,6 +354,7 @@ export const PulseTranscriptPanel = memo(function PulseTranscriptPanel({
     >
       <PulseTranscriptHeader
         showRecordingChrome={showRecordingChrome}
+        blocked={Boolean(planNotice)}
         {...(onMinimize ? { onMinimize } : {})}
       />
 
@@ -322,6 +373,8 @@ export const PulseTranscriptPanel = memo(function PulseTranscriptPanel({
             <PulseCaptionsWithOptionalNotice
               meetingId={meetingId}
               planNotice={planNotice}
+              planNoticeReason={planNoticeReason ?? null}
+              {...(onGoToCloudSync ? { onGoToCloudSync } : {})}
               scrollRef={scrollRef}
               atBottomRef={atBottomRef}
               suppressScrollHandlerUntilRef={suppressScrollHandlerUntilRef}

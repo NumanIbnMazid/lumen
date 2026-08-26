@@ -5,6 +5,8 @@
 **Priority:** P2
 **Owner:** Unassigned
 **Created:** 2026-07-12
+**Issue:** #124
+**Landed:** commits 822b652, d6853a3 (merged to `main`)
 **Related:** LUM-0058 (parent design), `docs/project/redesign/cloud-sync-redesign-2026-07-12.md`
 (phase 5), depends on LUM-0084, `apps/desktop/src/components/SyncConflict*.tsx`,
 `apps/desktop/src/hooks/useUnresolvedSyncConflicts.ts`
@@ -66,3 +68,10 @@ is enabled (owner-gated, OFF) — until then it's dormant-but-correct.
 ## Verification
 - [ ] Vitest coverage for the new per-table renderer path.
 - [ ] Manual verification in the design-QA browser harness with a seeded non-transcript conflict.
+
+## Status audit — 2026-08-19
+
+- `**Landed:**` filled in with the commits that carry this ticket's implementation and are
+  ancestors of `main`, so the `In Review` status is now backed by merged code rather than by
+  assertion. Status left at `In Review` because the ticket still records an outstanding
+  review or owner-verification step.

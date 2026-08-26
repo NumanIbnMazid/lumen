@@ -5,6 +5,8 @@
 **Priority:** P1
 **Owner:** Unassigned
 **Created:** 2026-07-13
+**Issue:** #216
+**Landed:** commits db1be0e, 2b53755, 26c13a9, aea000b (merged to `main`)
 **Related:** LUM-0060 (safe-error envelope + report flow), LUM-0022 (access log), LUM-0013 (admin users
 list), `apps/api/src/app.ts`, `apps/api/src/observability/error-log.ts`
 
@@ -103,3 +105,10 @@ listener, so Node treated a transient `EADDRNOTAVAIL` as an unhandled event and
 terminated the API during recording. The pool now logs a sanitized code/message
 and remains alive. API typecheck plus focused database tests are green; release
 deployment remains outside this local verification.
+
+## Status audit — 2026-08-19
+
+- `**Landed:**` filled in with the commits that carry this ticket's implementation and are
+  ancestors of `main`, so the `In Review` status is now backed by merged code rather than by
+  assertion. Status left at `In Review` because the ticket still records an outstanding
+  review or owner-verification step.

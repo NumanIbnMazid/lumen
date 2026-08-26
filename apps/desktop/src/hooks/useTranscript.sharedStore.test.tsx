@@ -33,7 +33,15 @@ interface SegmentMock {
   text: string;
   language: string | null;
   created_at: number;
+  turn_key?: string | null;
 }
+
+type EventCallback = (event: { payload: unknown }) => void;
+const eventListeners = new Map<string, Set<EventCallback>>();
+let tauriRuntime = false;
+
+const TURN_A = 'turn-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+const TURN_B = 'turn-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 
 /** Per-call queue of fake snapshot replies — `[]` simulates a racing empty fetch. */
 const snapshotReplies = new Map<string, SegmentMock[][]>();
@@ -73,20 +81,34 @@ vi.mock('@tauri-apps/api/core', () => ({
 }));
 
 vi.mock('@tauri-apps/api/event', () => ({
-  listen: vi.fn(() => Promise.resolve(() => {})),
+  listen: vi.fn((eventName: string, callback: EventCallback) => {
+    const callbacks = eventListeners.get(eventName) ?? new Set<EventCallback>();
+    callbacks.add(callback);
+    eventListeners.set(eventName, callbacks);
+    return Promise.resolve(() => callbacks.delete(callback));
+  }),
 }));
 
-// Force the non-Tauri branch in the hook: the runtime check guards the event
-// listeners, which we don't need in this unit test.
+// Most cases use the non-Tauri branch. The pending-partial race enables the
+// mocked event channel for one test.
 vi.mock('../lib/tauriRuntime.js', () => ({
-  isTauriRuntime: () => false,
+  isTauriRuntime: () => tauriRuntime,
 }));
 
 import { useTranscript } from './useTranscript.js';
 
 function Probe({ id, cloudStamp }: { id: string; cloudStamp?: number | null }) {
-  const { segments } = useTranscript(id, { cloudLastSyncedAtUnixMs: cloudStamp ?? null });
-  return <div data-segments={segments.length} data-meeting={id} />;
+  const { segments, partialSegment } = useTranscript(id, {
+    cloudLastSyncedAtUnixMs: cloudStamp ?? null,
+  });
+  return (
+    <div
+      data-segments={segments.length}
+      data-meeting={id}
+      data-partial-text={partialSegment?.text ?? ''}
+      data-final-text={segments.map((seg) => seg.text).join('|')}
+    />
+  );
 }
 
 function readSegmentCount(container: HTMLDivElement, id: string): number {
@@ -106,6 +128,18 @@ function countFetches(meetingId: string): number {
   ).length;
 }
 
+function emitEvent(eventName: string, payload: unknown): void {
+  for (const callback of eventListeners.get(eventName) ?? []) callback({ payload });
+}
+
+function finalText(container: HTMLDivElement, id: string): string {
+  return container.querySelector(`[data-meeting="${id}"]`)?.getAttribute('data-final-text') ?? '';
+}
+
+function partialText(container: HTMLDivElement, id: string): string {
+  return container.querySelector(`[data-meeting="${id}"]`)?.getAttribute('data-partial-text') ?? '';
+}
+
 describe('useTranscript shared store', () => {
   let container: HTMLDivElement;
   let root: Root;
@@ -113,12 +147,18 @@ describe('useTranscript shared store', () => {
   beforeEach(() => {
     invokeCalls.length = 0;
     snapshotReplies.clear();
+    eventListeners.clear();
+    tauriRuntime = false;
+    vi.restoreAllMocks();
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
   });
 
   afterEach(async () => {
+    tauriRuntime = false;
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
     await act(async () => {
       root.unmount();
     });
@@ -210,5 +250,158 @@ describe('useTranscript shared store', () => {
     await flush();
     expect(countFetches('m-race')).toBeGreaterThanOrEqual(2);
     expect(readSegmentCount(container, 'm-race')).toBe(1);
+  });
+
+  /**
+   * A vendor can split one word across two finals. The backend joins the
+   * second half onto the first half's row and re-emits that row, longer.
+   *
+   * The store used to drop anything whose id it had already seen, so the rest
+   * of the word vanished for the whole of live capture and came back only on
+   * the next full read — the reader watched "inc" sit there while somebody
+   * said "inclined".
+   */
+  it('replaces a final that came back longer, so a rejoined word is not lost', async () => {
+    tauriRuntime = true;
+    snapshotReplies.set('m-grow', [[]]);
+    await act(async () => {
+      root.render(<Probe id="m-grow" />);
+    });
+    await flush();
+
+    await act(async () => {
+      emitEvent('transcript-segment', {
+        id: 'final-grow',
+        meeting_id: 'm-grow',
+        start_ms: 1_000,
+        end_ms: 2_000,
+        text: 'I was inc',
+        language: 'en',
+        turn_key: TURN_A,
+        created_at: 100,
+      });
+    });
+    expect(finalText(container, 'm-grow')).toBe('I was inc');
+
+    await act(async () => {
+      emitEvent('transcript-segment', {
+        id: 'final-grow',
+        meeting_id: 'm-grow',
+        start_ms: 1_000,
+        end_ms: 3_000,
+        text: 'I was inclined to agree',
+        language: 'en',
+        turn_key: TURN_A,
+        created_at: 100,
+      });
+    });
+    expect(finalText(container, 'm-grow')).toBe('I was inclined to agree');
+    expect(readSegmentCount(container, 'm-grow')).toBe(1);
+  });
+
+  /**
+   * The counterweight, and the reason the check is "grew" rather than "differs".
+   * A retried socket re-sends an identical final, and printing it twice is the
+   * defect the id guard exists to stop.
+   */
+  it('still ignores a replayed final that did not grow', async () => {
+    tauriRuntime = true;
+    snapshotReplies.set('m-replay', [[]]);
+    await act(async () => {
+      root.render(<Probe id="m-replay" />);
+    });
+    await flush();
+
+    const replayed = {
+      id: 'final-replay',
+      meeting_id: 'm-replay',
+      start_ms: 1_000,
+      end_ms: 2_000,
+      text: 'the socket retried this line',
+      language: 'en',
+      turn_key: TURN_A,
+      created_at: 100,
+    };
+    await act(async () => {
+      emitEvent('transcript-segment', replayed);
+      emitEvent('transcript-segment', replayed);
+    });
+
+    expect(readSegmentCount(container, 'm-replay')).toBe(1);
+    expect(finalText(container, 'm-replay')).toBe('the socket retried this line');
+  });
+
+  it('cannot resurrect a matching pending partial after its final commits', async () => {
+    tauriRuntime = true;
+    const queuedRaf: { current: FrameRequestCallback | null } = { current: null };
+    const requestAnimationFrame = vi
+      .spyOn(globalThis, 'requestAnimationFrame')
+      .mockImplementation((callback) => {
+        queuedRaf.current = callback;
+        return 77;
+      });
+    const cancelAnimationFrame = vi
+      .spyOn(globalThis, 'cancelAnimationFrame')
+      .mockImplementation(() => {});
+
+    await act(async () => {
+      root.render(<Probe id="m-pending" />);
+    });
+    await flush();
+
+    await act(async () => {
+      emitEvent('transcript-partial', {
+        id: 'vendor-partial-a',
+        meeting_id: 'm-pending',
+        start_ms: 1_000,
+        end_ms: 1_500,
+        text: 'applied A',
+        language: 'en',
+        speaker_id: 'speaker-a',
+        turn_key: TURN_A,
+      });
+    });
+    expect(partialText(container, 'm-pending')).toBe('applied A');
+
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    await act(async () => {
+      emitEvent('transcript-partial', {
+        id: 'vendor-partial-b',
+        meeting_id: 'm-pending',
+        start_ms: 1_400,
+        end_ms: 2_200,
+        text: 'pending B',
+        language: 'en',
+        speaker_id: 'speaker-b',
+        turn_key: TURN_B,
+      });
+    });
+    expect(queuedRaf.current).not.toBeNull();
+    expect(partialText(container, 'm-pending')).toBe('applied A');
+
+    await act(async () => {
+      emitEvent('transcript-segment', {
+        id: 'final-b',
+        meeting_id: 'm-pending',
+        start_ms: 1_400,
+        end_ms: 2_200,
+        text: 'pending B',
+        language: 'en',
+        speaker_id: 'speaker-b',
+        turn_key: TURN_B,
+        created_at: 200,
+      });
+    });
+    expect(cancelAnimationFrame).toHaveBeenCalledWith(77);
+    expect(partialText(container, 'm-pending')).toBe('applied A');
+
+    const callback = queuedRaf.current;
+    if (!callback) throw new Error('expected queued animation-frame callback');
+    await act(async () => callback(16));
+    expect(partialText(container, 'm-pending')).toBe('applied A');
+    expect(readSegmentCount(container, 'm-pending')).toBe(3);
+
+    requestAnimationFrame.mockRestore();
+    cancelAnimationFrame.mockRestore();
   });
 });

@@ -4,6 +4,8 @@
 **Track:** desktop-quality
 **Priority:** P0
 **Created:** 2026-07-11
+**Issue:** #112
+**Landed:** commits a288e2f (merged to `main`)
 **Related:** LUM-0064 (vendor-agnostic acoustic recognition — this supplies its inputs), LUM-0071 (threshold), LUM-0055 (identity core)
 
 ## Problem
@@ -40,3 +42,10 @@ recording 10 green.
   Speechmatics.
 - Note: this recognizes voices enrolled with the CURRENT embedder. Voices enrolled under the
   old CAM++ model have no ResNet34 embedding and must be re-enrolled (named once) to seed one.
+
+## Status audit — 2026-08-19
+
+- `**Landed:**` filled in with the commits that carry this ticket's implementation and are
+  ancestors of `main`, so the `In Review` status is now backed by merged code rather than by
+  assertion. Status left at `In Review` because the ticket still records an outstanding
+  review or owner-verification step.

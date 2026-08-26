@@ -6,6 +6,7 @@
 **Owner:** Unassigned  
 **Created:** 2026-07-02  
 **Updated:** 2026-07-02  
+**Issue:** #66
 **Related:** `briefs/0025-cloud-monetization-platform.md`, `docs/phase2/04-ARCHITECTURE.md`, `packages/shared-contracts/src/config.ts`, `packages/billing-core/src/plan-studio.ts`
 
 ## Problem

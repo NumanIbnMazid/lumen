@@ -5,6 +5,7 @@
 **Priority:** P3
 **Owner:** Unassigned
 **Created:** 2026-07-20
+**Issue:** #147
 **Related:** LUM-0086 (meeting-scope purge — this splits off its documented follow-up),
 LUM-0058 (parent design), LUM-0057 (biometric voiceprint crypto-shred — a *separate* mechanism)
 

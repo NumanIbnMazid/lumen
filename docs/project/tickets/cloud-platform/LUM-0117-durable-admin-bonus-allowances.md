@@ -6,6 +6,7 @@
 **Owner:** Unassigned
 **Created:** 2026-07-22
 **Updated:** 2026-07-22
+**Issue:** #227
 **Related:** LUM-0012 (admin user management), LUM-0002 (signed entitlements)
 
 ## Problem

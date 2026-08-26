@@ -33,7 +33,7 @@ export function patchTailTextContent(el: HTMLSpanElement, nextText: string): voi
 }
 
 /** Keep an exhausted suffix-only tail out of layout until new words arrive. */
-export function patchTailVisibility(el: HTMLDivElement, text: string): void {
+export function patchTailVisibility(el: HTMLElement, text: string): void {
   const empty = text.trim().length === 0;
   el.hidden = empty;
   if (empty) el.setAttribute('aria-hidden', 'true');

@@ -6,6 +6,7 @@
 **Owner:** Unassigned  
 **Created:** 2026-07-05  
 **Updated:** 2026-07-05  
+**Issue:** #74
 **Related:** `docs/project/redesign/2026-lumen-ai-meeting-platform-redesign.md`
 
 ## Problem
@@ -104,7 +105,7 @@ None for planning. Any implementation ticket that changes data shapes must updat
   `matchStatusLabel` vocabulary (`speakerDisplay.ts`) so the strip, transcript chips, and Studio all
   speak one language. Pure presentational (renders in tests) + `SpeakerIdentityLegend.test.tsx`
   mirroring the Automations view-test pattern. Per D2 this is re-skin + surfacing, not a rewrite —
-  `VoicesLibraryPage` logic untouched. **Verification pending (owner machine):** the Cowork sandbox
+  `VoicesLibraryPage` logic untouched. **Verification pending (desktop QA runtime):** the Cowork sandbox
   shell is disk-wedged this session so vitest/tsc could not run; the new test rides
   `scripts/verify-speaker-acoustic.sh` / `pnpm --filter @lumen/desktop typecheck`. **Remaining phase E:**
   the low-confidence **repair queue** (needs a new IPC surfacing per-attribution confidence + a

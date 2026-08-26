@@ -5,6 +5,10 @@
 
 pub mod elevenlabs;
 pub mod live_common;
+#[cfg(test)]
+mod live_vendor_conditions;
+#[cfg(test)]
+mod live_vendor_session;
 pub mod relay;
 pub mod soniox;
 pub mod speechmatics;
@@ -25,6 +29,15 @@ use crate::{
     audio::AudioRingBuffer, db::DbHandle, ipc::settings::LiveTranscriptUplinkSettings,
     live_transcript_buffer::LiveTranscriptBuffer,
 };
+
+fn configure_ring_hard_limit(ring: &AudioRingBuffer, native_rate: u32) {
+    // A ring can outlive a failed kickoff. Never let a prior session's
+    // producer-drop counter leak into the next meeting's evidence.
+    let _ = ring.take_hard_limit_dropped_samples();
+    let ceiling_seconds = live_common::uplink_ring_ceiling_seconds(0.0);
+    let samples = (ceiling_seconds * native_rate.max(1) as f64).ceil() as usize;
+    ring.set_hard_limit_samples(samples);
+}
 
 #[derive(Debug, Error)]
 pub enum TranscriptionError {
@@ -50,6 +63,13 @@ pub struct TranscriptSegmentEvent {
     pub text: String,
     pub language: String,
     pub speaker_id: Option<String>,
+    pub turn_key: Option<String>,
+    pub owner_id: Option<String>,
+    pub owner_provenance: Option<String>,
+    pub assignment_reason: Option<String>,
+    pub provider_turn_token: Option<String>,
+    pub local_candidate_id: Option<String>,
+    pub local_candidate_result: Option<String>,
     /// Wall-clock ms since Unix epoch at emit — aligned to JS on receive.
     pub server_emitted_at_ms: i64,
 }
@@ -93,14 +113,15 @@ impl TranscriptionHandle {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn start_speechmatics(
+    pub fn start_speechmatics<R: tauri::Runtime>(
         &self,
-        app: tauri::AppHandle,
+        app: tauri::AppHandle<R>,
         meeting_id: String,
         ring: Arc<AudioRingBuffer>,
         native_rate: u32,
         language: Option<String>,
         api_key: String,
+        managed_wss_url: Option<String>,
         speechmatics_region: String,
         live_caption_mode: String,
         live_transcript_max_delay: f64,
@@ -119,12 +140,14 @@ impl TranscriptionHandle {
         let (tx, rx) = mpsc::sync_channel::<()>(1);
         *tx_guard = Some(tx);
         drop(tx_guard);
+        configure_ring_hard_limit(&ring, native_rate);
 
         *self.active_backend.lock().unwrap() = Some("speechmatics".to_string());
         let _ = app.emit("transcription-backend-changed", "speechmatics");
 
         let streamer = speechmatics::SpeechmaticsStreamer::new(
             api_key,
+            managed_wss_url,
             speechmatics_region,
             live_caption_mode,
             live_transcript_max_delay,
@@ -150,20 +173,28 @@ impl TranscriptionHandle {
         Ok(())
     }
 
-    /// Starts the **Soniox** real-time streamer on a worker thread. Mirrors
+    /// Starts the **Soniox** direct real-time streamer on a worker thread. Mirrors
     /// `start_speechmatics`: same ring/live-buffer wiring, so the frontend
-    /// renders a Soniox session identically. Soniox needs no region/token —
-    /// just the BYO API key — so it takes a slimmer parameter set.
+    /// renders a Soniox session identically. `api_key` may be a BYO master key
+    /// or a managed, scoped temporary key.
+    /// Generic over the Tauri runtime purely so the stop-wedge injector can
+    /// drive the *real* `start_soniox` → `stop_and_join` pair under the mock
+    /// runtime. The production call sites infer `Wry` and are unchanged; without
+    /// this the only bound that keeps the streamer slot from leaking forever
+    /// could not be tested through the handle that owns it.
     #[allow(clippy::too_many_arguments)]
-    pub fn start_soniox(
+    pub fn start_soniox<R: tauri::Runtime>(
         &self,
-        app: tauri::AppHandle,
+        app: tauri::AppHandle<R>,
         meeting_id: String,
         ring: Arc<AudioRingBuffer>,
         native_rate: u32,
         language: Option<String>,
         api_key: String,
+        managed_wss_url: Option<String>,
         uplink: LiveTranscriptUplinkSettings,
+        endpointing: Option<crate::cloud::types::SonioxEndpointing>,
+        renewal: crate::cloud::types::LiveCredentialRenewal,
         db: Arc<DbHandle>,
         live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     ) -> Result<(), TranscriptionError> {
@@ -174,11 +205,13 @@ impl TranscriptionHandle {
         let (tx, rx) = mpsc::sync_channel::<()>(1);
         *tx_guard = Some(tx);
         drop(tx_guard);
+        configure_ring_hard_limit(&ring, native_rate);
 
         *self.active_backend.lock().unwrap() = Some("soniox".to_string());
         let _ = app.emit("transcription-backend-changed", "soniox");
 
-        let streamer = soniox::SonioxStreamer::new(api_key, uplink);
+        let streamer =
+            soniox::SonioxStreamer::new(api_key, managed_wss_url, uplink, endpointing, renewal);
         let handle = std::thread::spawn(move || {
             streamer.run(
                 app,
@@ -199,15 +232,17 @@ impl TranscriptionHandle {
     /// Starts the **ElevenLabs** Scribe v2 Realtime streamer. Same wiring as the
     /// other backends; sets `active_backend = "elevenlabs"` for the indicator.
     #[allow(clippy::too_many_arguments)]
-    pub fn start_elevenlabs(
+    pub fn start_elevenlabs<R: tauri::Runtime>(
         &self,
-        app: tauri::AppHandle,
+        app: tauri::AppHandle<R>,
         meeting_id: String,
         ring: Arc<AudioRingBuffer>,
         native_rate: u32,
         language: Option<String>,
         auth: elevenlabs::ElevenLabsAuth,
+        managed_wss_url: Option<String>,
         uplink: LiveTranscriptUplinkSettings,
+        renewal: crate::cloud::types::LiveCredentialRenewal,
         db: Arc<DbHandle>,
         live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     ) -> Result<(), TranscriptionError> {
@@ -218,11 +253,13 @@ impl TranscriptionHandle {
         let (tx, rx) = mpsc::sync_channel::<()>(1);
         *tx_guard = Some(tx);
         drop(tx_guard);
+        configure_ring_hard_limit(&ring, native_rate);
 
         *self.active_backend.lock().unwrap() = Some("elevenlabs".to_string());
         let _ = app.emit("transcription-backend-changed", "elevenlabs");
 
-        let streamer = elevenlabs::ElevenLabsStreamer::from_auth(auth, uplink);
+        let streamer =
+            elevenlabs::ElevenLabsStreamer::from_auth(auth, managed_wss_url, uplink, renewal);
         let handle = std::thread::spawn(move || {
             streamer.run(
                 app,
@@ -240,13 +277,13 @@ impl TranscriptionHandle {
         Ok(())
     }
 
-    /// Starts the **Lumen relay** client (managed server-proxy vendors, e.g.
-    /// Soniox). The desktop holds no vendor key — only the single-use relay
+    /// Starts the **Lumen relay** fallback client for a server-proxy vendor.
+    /// The desktop holds no vendor key — only the single-use relay
     /// ticket. `active_backend` is set to the actual vendor for the indicator.
     #[allow(clippy::too_many_arguments)]
-    pub fn start_relay(
+    pub fn start_relay<R: tauri::Runtime>(
         &self,
-        app: tauri::AppHandle,
+        app: tauri::AppHandle<R>,
         meeting_id: String,
         ring: Arc<AudioRingBuffer>,
         native_rate: u32,
@@ -264,6 +301,7 @@ impl TranscriptionHandle {
         let (tx, rx) = mpsc::sync_channel::<()>(1);
         *tx_guard = Some(tx);
         drop(tx_guard);
+        configure_ring_hard_limit(&ring, native_rate);
 
         *self.active_backend.lock().unwrap() = Some(vendor.clone());
         let _ = app.emit("transcription-backend-changed", vendor.clone());
@@ -349,3 +387,12 @@ mod kickoff_latch_tests {
         assert!(!h.try_begin_kickoff());
     }
 }
+
+#[cfg(test)]
+mod reconnect_injector;
+
+#[cfg(test)]
+mod socket_test_support;
+
+#[cfg(test)]
+mod stop_wedge_injector;

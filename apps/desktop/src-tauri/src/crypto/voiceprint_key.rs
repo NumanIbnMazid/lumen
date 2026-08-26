@@ -54,6 +54,43 @@ pub fn voiceprint_sync_enabled() -> bool {
         .unwrap_or(false)
 }
 
+/// THE biometric-egress gate (LUM-0078, D1 conditions C1+C3): the ONLY profile
+/// id whose ciphertext may leave this device, or `None`. Requires ALL of:
+/// the dark-dev env flag, a recorded explicit consent for `user_id`, and the
+/// self-profile marker (third-party profiles are unreachable by construction —
+/// see `DbHandle::voiceprint_push_scope`). Every future push call site MUST
+/// route through this fn; nothing else may read the encrypted columns for
+/// network purposes.
+pub fn voiceprint_egress_scope(
+    db: &crate::db::DbHandle,
+    user_id: &str,
+) -> Result<Option<String>, crate::db::DbError> {
+    if !voiceprint_sync_enabled() {
+        return Ok(None);
+    }
+    db.voiceprint_push_scope(user_id)
+}
+
+/// Destroys the device DEK (LUM-0122 withdrawal): keychain entry + files. The
+/// next `load_or_create_device_dek` mints a FRESH key, so a later re-grant
+/// re-seals under a new `dek_key_id` and the old escrow/ciphertext are
+/// permanently unusable even if a copy survived somewhere.
+pub fn rotate_device_dek() -> Result<(), VoiceprintKeyError> {
+    rotate_device_dek_in(&lumen_dir())
+}
+
+pub fn rotate_device_dek_in(dir: &Path) -> Result<(), VoiceprintKeyError> {
+    #[cfg(feature = "secure_token_storage")]
+    {
+        if let Ok(entry) = keyring::Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_USER) {
+            let _ = entry.delete_credential();
+        }
+    }
+    let _ = std::fs::remove_file(dir.join(DEK_FILE));
+    let _ = std::fs::remove_file(dir.join(DEK_ID_FILE));
+    Ok(())
+}
+
 fn lumen_dir() -> PathBuf {
     dirs::home_dir()
         .unwrap_or_else(|| {
@@ -142,6 +179,27 @@ pub fn load_or_create_device_dek_in(dir: &Path) -> Result<(Dek, String), Voicepr
     let (dek, id) = mint_dek();
     write_file_dek(dir, &dek, &id)?;
     Ok((dek, id))
+}
+
+/// Installs a RECOVERED DEK (LUM-0079 new-device restore): keychain-primary
+/// like the create path, 0600 file fallback. Overwrites any existing device
+/// DEK — restore is an explicit, user-driven act.
+pub fn install_device_dek(dek: &Dek, id: &str) -> Result<(), VoiceprintKeyError> {
+    #[cfg(feature = "secure_token_storage")]
+    {
+        if write_keychain_dek(dek, id).is_ok() {
+            let dir = lumen_dir();
+            let _ = std::fs::remove_file(dir.join(DEK_FILE));
+            let _ = std::fs::remove_file(dir.join(DEK_ID_FILE));
+            return Ok(());
+        }
+        log::warn!("[voiceprint] DEK keychain write failed on restore; degrading to 0600 file");
+    }
+    install_device_dek_in(&lumen_dir(), dek, id)
+}
+
+pub fn install_device_dek_in(dir: &Path, dek: &Dek, id: &str) -> Result<(), VoiceprintKeyError> {
+    write_file_dek(dir, dek, id)
 }
 
 /// Persist the DEK to the 0600 fallback file (raw bytes) + its id.
@@ -284,6 +342,27 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600, "fallback DEK file must be 0600");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod rotation_tests {
+    use super::*;
+
+    #[test]
+    fn rotation_mints_a_fresh_dek_and_id() {
+        let dir = std::env::temp_dir().join(format!("lumen-dek-rot-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (dek1, id1) = load_or_create_device_dek_in(&dir).unwrap();
+        rotate_device_dek_in(&dir).unwrap();
+        let (dek2, id2) = load_or_create_device_dek_in(&dir).unwrap();
+        assert_ne!(id1, id2, "re-grant must seal under a NEW dek_key_id");
+        // Key material rotated: a blob sealed under the old DEK must not open
+        // under the new one.
+        let sealed =
+            crate::crypto::voiceprint::seal_voiceprint(&dek1, "p", "tag", b"payload").unwrap();
+        assert!(crate::crypto::voiceprint::open_voiceprint(&dek2, "p", "tag", &sealed).is_err());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -1,5 +1,6 @@
 import { type SessionRow, formatDuration } from '../hooks/useSessions.js';
 import { fallbackMeetingTitle } from './meetingTitle.js';
+import { compareSessionNameText, compareSessionOrdinalText } from './sessionNameCollation.js';
 
 /**
  * Meeting-library sort modes. The competitor teardown flagged "can't sort by
@@ -15,7 +16,7 @@ export const SESSION_SORT_OPTIONS: ReadonlyArray<{ value: SessionSortMode; label
 ];
 
 function titleFor(s: SessionRow): string {
-  return (s.title ?? fallbackMeetingTitle(s.id)).toLocaleLowerCase();
+  return s.title ?? fallbackMeetingTitle(s.id);
 }
 
 /**
@@ -24,8 +25,9 @@ function titleFor(s: SessionRow): string {
  * Ties fall back to createdAt-desc for determinism.
  */
 export function sortSessions(sessions: SessionRow[], mode: SessionSortMode): SessionRow[] {
-  const byNewest = (a: SessionRow, b: SessionRow) => b.createdAt - a.createdAt;
-  const withTiebreak =
+  const compareId = (a: SessionRow, b: SessionRow) => compareSessionOrdinalText(a.id, b.id);
+  const byNewest = (a: SessionRow, b: SessionRow) => b.createdAt - a.createdAt || compareId(b, a);
+  const withNewestTiebreak =
     (cmp: (a: SessionRow, b: SessionRow) => number) => (a: SessionRow, b: SessionRow) => {
       const primary = cmp(a, b);
       return primary !== 0 ? primary : byNewest(a, b);
@@ -33,13 +35,13 @@ export function sortSessions(sessions: SessionRow[], mode: SessionSortMode): Ses
   const next = [...sessions];
   switch (mode) {
     case 'oldest':
-      next.sort(withTiebreak((a, b) => a.createdAt - b.createdAt));
+      next.sort((a, b) => a.createdAt - b.createdAt || compareId(a, b));
       break;
     case 'name':
-      next.sort(withTiebreak((a, b) => titleFor(a).localeCompare(titleFor(b))));
+      next.sort(withNewestTiebreak((a, b) => compareSessionNameText(titleFor(a), titleFor(b))));
       break;
     case 'longest':
-      next.sort(withTiebreak((a, b) => (b.durationMs ?? 0) - (a.durationMs ?? 0)));
+      next.sort(withNewestTiebreak((a, b) => (b.durationMs ?? 0) - (a.durationMs ?? 0)));
       break;
     default:
       next.sort(byNewest);

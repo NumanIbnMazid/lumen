@@ -1,7 +1,8 @@
 import { useMemo } from 'react';
 import { useSpeakers } from '../hooks/useSpeakers.js';
+import { useStickySpeakerNumbering } from '../hooks/useStickySpeakerNumbering.js';
 import { pluralize } from '../lib/pluralize.js';
-import { speakerChipLabel, stableSpeakerOrder } from '../lib/speakerDisplay.js';
+import { speakerChipLabel, speakerNumberingOrder } from '../lib/speakerDisplay.js';
 import { SpeakerAvatar } from './SpeakerAvatar.js';
 
 /**
@@ -24,7 +25,12 @@ export function ParticipantAvatars({
   size?: number;
 }) {
   const { speakers } = useSpeakers(meetingId);
-  const order = useMemo(() => stableSpeakerOrder(speakers), [speakers]);
+  // Sticky, like every other speaker surface — an avatar whose colour differs
+  // from its own transcript rows is the same divergence as a wrong number.
+  const order = useStickySpeakerNumbering(
+    meetingId,
+    useMemo(() => speakerNumberingOrder(speakers), [speakers])
+  );
   const byId = useMemo(() => new Map(speakers.map((s) => [s.id, s])), [speakers]);
   if (speakers.length === 0) return null;
   const shown = order.slice(0, limit);

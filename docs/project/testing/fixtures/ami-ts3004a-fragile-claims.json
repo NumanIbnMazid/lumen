@@ -1,0 +1,167 @@
+{
+  "schemaVersion": 1,
+  "fixtureId": "ami-ts3004a",
+  "frozenAt": "2026-07-28",
+  "frozenBeforeVendorRuns": true,
+  "sources": {
+    "qmsumPath": ".qa-fixtures/corpora/qmsum/TS3004a.json",
+    "qmsumSha256": "dcd543b2ebe895069a33cd3b1e0bf3e7072010bc32e34c31798d43a9a4616c10",
+    "referencePath": ".qa-fixtures/generated/ami-ts3004a.reference.txt",
+    "referenceSha256": "8c3758e4384e4d8ac2471b01188cd13399c3c27bc9bfc8d956612b21a62e94ae"
+  },
+  "scoring": {
+    "unit": "unique semantic claim",
+    "outcomes": ["correct", "wrong", "missing", "not_applicable"],
+    "notes": [
+      "Score the terminal transcript before generating a recap or Assistant answer.",
+      "A formatting variant is correct only when amount, unit, currency, relation and owner semantics are preserved.",
+      "Repeated mentions supporting the same fact remain one semantic claim.",
+      "Paul is an incidental lexical name check and is not expected in a recap.",
+      "The Marketing assignment is explicit enough for owner scoring; do not infer owners for merely discussed ideas."
+    ]
+  },
+  "claims": [
+    {
+      "id": "name-paul-incidental",
+      "category": "name",
+      "truth": "Paul",
+      "sourceTurnIndices": [424],
+      "acceptedVariants": ["Paul"],
+      "importance": "low",
+      "expectedDownstreamUse": "transcript_only"
+    },
+    {
+      "id": "money-selling-price",
+      "category": "money",
+      "truth": {
+        "amount": 25,
+        "currency": "EUR",
+        "meaning": "planned selling price per remote control"
+      },
+      "sourceTurnIndices": [201, 218],
+      "acceptedVariants": ["twenty five Euros", "25 Euros", "€25", "25 EUR"],
+      "importance": "critical",
+      "expectedDownstreamUse": "recap_and_assistant"
+    },
+    {
+      "id": "money-comparison-price",
+      "category": "money",
+      "truth": {
+        "amount": 20,
+        "currency": "EUR",
+        "meaning": "Marketing's example price for an existing universal control"
+      },
+      "sourceTurnIndices": [220],
+      "acceptedVariants": ["twenty Euros", "20 Euros", "€20", "20 EUR"],
+      "importance": "medium",
+      "expectedDownstreamUse": "assistant_when_asked"
+    },
+    {
+      "id": "money-profit-target",
+      "category": "money",
+      "truth": {
+        "amount": 50000000,
+        "currency": "EUR",
+        "meaning": "profit target"
+      },
+      "sourceTurnIndices": [203, 207],
+      "acceptedVariants": [
+        "fifty million Euros",
+        "50 million Euros",
+        "€50 million",
+        "50 million EUR"
+      ],
+      "importance": "critical",
+      "expectedDownstreamUse": "recap_and_assistant"
+    },
+    {
+      "id": "money-production-cost-ratio",
+      "category": "money",
+      "truth": {
+        "relation": "one half",
+        "subject": "production cost",
+        "object": "selling price",
+        "derivedAmount": 12.5,
+        "derivedCurrency": "EUR"
+      },
+      "sourceTurnIndices": [203],
+      "acceptedVariants": [
+        "production costs are about half the selling price",
+        "production cost is about fifty percent of the selling price",
+        "production cost is about €12.50"
+      ],
+      "importance": "critical",
+      "expectedDownstreamUse": "recap_and_assistant"
+    },
+    {
+      "id": "time-planned-meeting-length",
+      "category": "time",
+      "truth": {
+        "durationMinutes": 25,
+        "meaning": "planned duration of the current meeting"
+      },
+      "sourceTurnIndices": [58, 143],
+      "acceptedVariants": ["twenty five minutes", "25 minutes"],
+      "importance": "medium",
+      "expectedDownstreamUse": "assistant_when_asked"
+    },
+    {
+      "id": "time-reconvene-delay",
+      "category": "time",
+      "truth": {
+        "durationMinutes": 30,
+        "meaning": "time until the team meets again"
+      },
+      "sourceTurnIndices": [391, 418],
+      "acceptedVariants": [
+        "another thirty minutes",
+        "meet again in thirty minutes",
+        "see you in thirty minutes",
+        "reconvene in 30 minutes"
+      ],
+      "importance": "high",
+      "expectedDownstreamUse": "recap_and_assistant"
+    },
+    {
+      "id": "owner-marketing-user-requirements",
+      "category": "owner",
+      "truth": {
+        "owner": "Marketing",
+        "task": "research user requirements and what is normal in the market, including required devices and buttons"
+      },
+      "sourceTurnIndices": [394, 396, 404, 406, 407],
+      "acceptedVariants": [
+        "Marketing owns the user requirements specification",
+        "Marketing should research what users need and what is normal in the market",
+        "The Marketing Expert should identify required devices and buttons"
+      ],
+      "importance": "critical",
+      "expectedDownstreamUse": "recap_and_assistant"
+    },
+    {
+      "id": "owner-ui-next-time-square",
+      "category": "owner",
+      "truth": {
+        "owner": "User Interface",
+        "task": "put the laptop exactly on the square next time",
+        "commitment": "I will"
+      },
+      "sourceTurnIndices": [422, 423],
+      "acceptedVariants": ["User Interface will put the laptop exactly on the square next time"],
+      "importance": "low",
+      "expectedDownstreamUse": "assistant_when_asked"
+    }
+  ],
+  "nonFragileDecisionChecks": [
+    {
+      "id": "decision-universal-remote",
+      "truth": "The group decided to make the product a universal remote control.",
+      "sourceTurnIndices": [208, 214, 215, 221]
+    },
+    {
+      "id": "discussion-energy-source-not-final",
+      "truth": "Rechargeable, home-station and normal-battery options were discussed; the transcript does not contain an unambiguous final energy-source decision.",
+      "sourceTurnIndices": [304, 305, 306, 311, 324]
+    }
+  ]
+}

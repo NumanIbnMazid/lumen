@@ -130,8 +130,12 @@
   --lumen-text-primary: rgb(255 255 255 / 0.92);
   --lumen-text-secondary: rgb(255 255 255 / 0.6);
   --lumen-text-tertiary: rgb(255 255 255 / 0.4);
-  /* 0.3a muted composited to only ~2.5:1 on midnight glass — below the 3:1 UI
-     floor. 0.4 clears it, matching eclipse + the daybreak contrast fix. */
+  /* 0.3a muted composited to 2.48-2.71:1 (reachable worst of the P/M/Mg/Ms
+     surfaces, mult=1). 0.4 lifts it to 3.25-3.78:1. That clears the 3:1
+     NON-TEXT floor only — muted is used as TEXT in ~20 places, so its real
+     floor is 4.5:1 and 0.4 does NOT reach it on any surface. Raising alpha
+     cannot fix that; the fix is to stop painting text with this token
+     (DESIGN.md §6). W42 re-measurement. */
   --lumen-text-muted: rgb(255 255 255 / 0.4);
 
   /* Inputs */
@@ -146,6 +150,16 @@
   --lumen-accent-via: #a855f7;
   --lumen-accent-to: #d946ef;
   --lumen-accent-glow: rgba(99, 102, 241, 0.4);
+
+  /* Keyboard focus indicator (WCAG 1.4.11, >= 3:1 vs the adjacent backdrop).
+     A SEPARATE token from the accent gradient on purpose: the ring has a
+     contrast floor the brand ramp does not, so the two must be free to differ.
+     On the dark themes the accent clears the floor with room to spare
+     (worst-of-15 dark combinations = 3.61:1, midnight/iris on the amber plan
+     notice), so the ring simply follows the accent. daybreak does not — see the
+     override in its own block and in the four daybreak accent variants.
+     Re-measure with `themes.tokens.test.ts` -> "focus ring" before changing. */
+  --lumen-focus-ring: var(--lumen-accent-from);
 
   /* Scrollbar */
   --lumen-scrollbar-thumb: rgb(255 255 255 / 0.08);
@@ -200,67 +214,101 @@
   --lumen-popover-border: rgb(255 255 255 / 0.12);
   --lumen-popover-shadow: 0 20px 50px -16px rgb(0 0 0 / 0.65), 0 0 0 1px rgb(255 255 255 / 0.06);
 
-  /* Diarized transcript lines — 30 hue-wheel slots (~12° apart); stride-11 assignment in transcript.ts */
-  --lumen-speaker-line-0: rgb(230 157 148);
-  --lumen-speaker-label-0: rgb(229 113 97);
-  --lumen-speaker-line-1: rgb(240 191 168);
-  --lumen-speaker-label-1: rgb(240 156 117);
-  --lumen-speaker-line-2: rgb(240 190 137);
-  --lumen-speaker-label-2: rgb(244 166 82);
-  --lumen-speaker-line-3: rgb(236 218 172);
-  --lumen-speaker-label-3: rgb(234 202 123);
-  --lumen-speaker-line-4: rgb(235 227 142);
-  --lumen-speaker-label-4: rgb(237 224 90);
-  --lumen-speaker-line-5: rgb(234 244 164);
-  --lumen-speaker-label-5: rgb(230 246 111);
-  --lumen-speaker-line-6: rgb(204 230 148);
-  --lumen-speaker-label-6: rgb(187 229 97);
-  --lumen-speaker-line-7: rgb(203 240 168);
-  --lumen-speaker-label-7: rgb(176 240 117);
-  --lumen-speaker-line-8: rgb(166 240 137);
-  --lumen-speaker-label-8: rgb(128 244 82);
-  --lumen-speaker-line-9: rgb(178 236 172);
-  --lumen-speaker-label-9: rgb(133 234 123);
-  --lumen-speaker-line-10: rgb(142 235 153);
-  --lumen-speaker-label-10: rgb(90 237 107);
-  --lumen-speaker-line-11: rgb(164 244 189);
-  --lumen-speaker-label-11: rgb(111 246 154);
-  --lumen-speaker-line-12: rgb(148 230 190);
-  --lumen-speaker-label-12: rgb(97 229 165);
-  --lumen-speaker-line-13: rgb(168 240 219);
-  --lumen-speaker-label-13: rgb(117 240 205);
-  --lumen-speaker-line-14: rgb(137 240 232);
-  --lumen-speaker-label-14: rgb(82 244 231);
-  --lumen-speaker-line-15: rgb(172 228 236);
-  --lumen-speaker-label-15: rgb(123 221 234);
-  --lumen-speaker-line-16: rgb(142 206 235);
-  --lumen-speaker-label-16: rgb(90 190 237);
-  --lumen-speaker-line-17: rgb(164 203 244);
-  --lumen-speaker-label-17: rgb(111 176 246);
-  --lumen-speaker-line-18: rgb(148 171 230);
-  --lumen-speaker-label-18: rgb(97 135 229);
-  --lumen-speaker-line-19: rgb(168 174 240);
-  --lumen-speaker-label-19: rgb(117 128 240);
-  --lumen-speaker-line-20: rgb(149 137 240);
-  --lumen-speaker-label-20: rgb(101 82 244);
-  --lumen-speaker-line-21: rgb(192 172 236);
-  --lumen-speaker-label-21: rgb(158 123 234);
-  --lumen-speaker-line-22: rgb(190 142 235);
-  --lumen-speaker-label-22: rgb(166 90 237);
-  --lumen-speaker-line-23: rgb(221 164 244);
-  --lumen-speaker-label-23: rgb(208 111 246);
-  --lumen-speaker-line-24: rgb(223 148 230);
-  --lumen-speaker-label-24: rgb(218 97 229);
-  --lumen-speaker-line-25: rgb(240 168 231);
-  --lumen-speaker-label-25: rgb(240 117 225);
-  --lumen-speaker-line-26: rgb(240 137 208);
-  --lumen-speaker-label-26: rgb(244 82 193);
-  --lumen-speaker-line-27: rgb(236 172 203);
-  --lumen-speaker-label-27: rgb(234 123 177);
-  --lumen-speaker-line-28: rgb(235 142 169);
-  --lumen-speaker-label-28: rgb(237 90 131);
-  --lumen-speaker-line-29: rgb(244 164 171);
-  --lumen-speaker-label-29: rgb(246 111 122);
+  /* Diarized transcript lines — 30 slots, stride-11 assignment in transcript.ts.
+   *
+   * LUM-0164: this is no longer an even ~12°-per-slot hue wheel, and must not be
+   * "tidied" back into one. Every slot is WCAG AA body text (4.5:1) on the three
+   * surfaces that actually carry speaker text in the DARK themes — P (Pulse
+   * captions, auras only), M (.app-canvas) and Mg (.glass card) — and the binding
+   * theme is aurora, whose auras make it the brightest. W42 measured worst slot
+   * per surface: midnight 6.79 / 7.16 / 5.63, eclipse 8.44 / 7.78 / 5.96, aurora
+   * 6.46 / 6.63 / 5.12. Two limits this sentence used to elide:
+   * (a) it does NOT hold on .glass-strong (aurora 4.44:1, 11/60 slots under 4.5)
+   *     — no speaker text renders there today, and none should start;
+   * (b) it is scoped to the dark themes. DAYBREAK IS NOT COVERED on the Pulse
+   *     surface: 30/60 daybreak slots land between 4.00:1 and 4.50:1 there,
+   *     because the daybreak guard measures against --lumen-bg-deep, which is
+   *     brighter than any point Pulse actually paints. See LUM-0164 follow-up
+   *     and themes.tokens.test.ts.
+   * An even hue wheel cannot satisfy
+   * that: at the lightness the floor forces, the sRGB gamut has almost no chroma
+   * left in the blue/violet arc, so hues 250-300° all collapse onto the same pale
+   * lavender (measured: slots 19 and 20 came out ΔE 0.010 apart — indistinguishable).
+   *
+   * Instead the slots are spaced by equal ARC LENGTH along the curve of
+   * most-chromatic colours that clear the floor, which spends the perceptual
+   * budget where it actually exists. Result vs the old wheel, in OKLab ΔE:
+   *   consecutive speakers (what stride-11 actually puts side by side):
+   *     min 0.185 -> 0.238 (+28%), mean 0.342 -> 0.341
+   *   worst pair among all 30 (needs a 20+ speaker meeting to be reachable):
+   *     min 0.029 -> 0.023; theoretical ceiling for ANY compliant 30-colour
+   *     palette is 0.025, so this dimension cannot be preserved at 4.5:1.
+   *
+   * `--lumen-speaker-label-N` paints the speaker NAME, `--lumen-speaker-line-N`
+   * the body text (transcript.ts speakerColor); line keeps its ~0.63 chroma ratio
+   * to label so it still reads as the softer companion. Re-derive with
+   * `scratchpad/w29-final.mjs`; verify with `w29-palette.mjs`. Guard:
+   * themes.tokens.test.ts. */
+  --lumen-speaker-line-0: rgb(237 161 140);
+  --lumen-speaker-label-0: rgb(255 136 103);
+  --lumen-speaker-line-1: rgb(237 164 110);
+  --lumen-speaker-label-1: rgb(255 139 23);
+  --lumen-speaker-line-2: rgb(228 168 104);
+  --lumen-speaker-label-2: rgb(254 156 1);
+  --lumen-speaker-line-3: rgb(217 173 97);
+  --lumen-speaker-label-3: rgb(254 181 1);
+  --lumen-speaker-line-4: rgb(207 177 91);
+  --lumen-speaker-label-4: rgb(255 205 0);
+  --lumen-speaker-line-5: rgb(197 181 85);
+  --lumen-speaker-label-5: rgb(255 225 1);
+  --lumen-speaker-line-6: rgb(189 184 79);
+  --lumen-speaker-label-6: rgb(255 244 0);
+  --lumen-speaker-line-7: rgb(178 187 76);
+  --lumen-speaker-label-7: rgb(241 254 0);
+  --lumen-speaker-line-8: rgb(164 191 79);
+  --lumen-speaker-label-8: rgb(212 255 2);
+  --lumen-speaker-line-9: rgb(143 195 82);
+  --lumen-speaker-label-9: rgb(168 254 1);
+  --lumen-speaker-line-10: rgb(106 201 86);
+  --lumen-speaker-label-10: rgb(78 255 1);
+  --lumen-speaker-line-11: rgb(94 202 113);
+  --lumen-speaker-label-11: rgb(1 254 101);
+  --lumen-speaker-line-12: rgb(93 200 140);
+  --lumen-speaker-label-12: rgb(0 254 155);
+  --lumen-speaker-line-13: rgb(93 199 157);
+  --lumen-speaker-label-13: rgb(0 254 186);
+  --lumen-speaker-line-14: rgb(92 198 168);
+  --lumen-speaker-label-14: rgb(0 254 205);
+  --lumen-speaker-line-15: rgb(93 197 177);
+  --lumen-speaker-label-15: rgb(1 253 221);
+  --lumen-speaker-line-16: rgb(91 197 186);
+  --lumen-speaker-label-16: rgb(2 255 239);
+  --lumen-speaker-line-17: rgb(93 196 197);
+  --lumen-speaker-label-17: rgb(2 250 253);
+  --lumen-speaker-line-18: rgb(100 193 208);
+  --lumen-speaker-label-18: rgb(1 228 253);
+  --lumen-speaker-line-19: rgb(106 191 220);
+  --lumen-speaker-label-19: rgb(0 206 255);
+  --lumen-speaker-line-20: rgb(110 189 229);
+  --lumen-speaker-label-20: rgb(1 191 255);
+  --lumen-speaker-line-21: rgb(120 187 235);
+  --lumen-speaker-label-21: rgb(50 178 255);
+  --lumen-speaker-line-22: rgb(145 182 234);
+  --lumen-speaker-label-22: rgb(113 171 255);
+  --lumen-speaker-line-23: rgb(165 177 234);
+  --lumen-speaker-label-23: rgb(148 164 254);
+  --lumen-speaker-line-24: rgb(183 172 235);
+  --lumen-speaker-label-24: rgb(176 155 255);
+  --lumen-speaker-line-25: rgb(203 165 235);
+  --lumen-speaker-label-25: rgb(207 142 255);
+  --lumen-speaker-line-26: rgb(223 156 234);
+  --lumen-speaker-label-26: rgb(237 126 255);
+  --lumen-speaker-line-27: rgb(237 151 223);
+  --lumen-speaker-label-27: rgb(255 116 236);
+  --lumen-speaker-line-28: rgb(237 155 195);
+  --lumen-speaker-label-28: rgb(255 125 193);
+  --lumen-speaker-line-29: rgb(237 159 169);
+  --lumen-speaker-label-29: rgb(255 132 152);
   /*
    * Live-tail highlight on dark surfaces (`glass` is rgba white at low alpha).
    * Indigo brand colour at a medium opacity reads clearly without dominating
@@ -271,8 +319,17 @@
   --lumen-transcript-active-bg: rgb(99 102 241 / 0.22);
   --lumen-transcript-active-bg-mid: rgb(99 102 241 / 0.32);
   --lumen-transcript-active-border: rgb(129 140 248 / 0.45);
-  /* In-flight partial / incomplete sentence text (live captions) */
-  --lumen-transcript-partial-text: var(--lumen-text-tertiary);
+  /* In-flight partial / incomplete sentence text (live captions).
+     LUM-0164: was tertiary/muted, which failed 4.5:1 in every theme on every
+     surface. Secondary passes — but only just, so it must not be softened again.
+     W42 re-measured with the backdrop named (the old "4.74-7.46:1" carried no
+     surface), reachable worst per surface at mult=1, midnight/eclipse/daybreak/
+     aurora: P 6.55 / 9.71 / 4.67 / 5.95, M 6.79 / 9.29 / 4.97 / 6.07,
+     Mg 5.83 / 7.67 / 5.01 / 5.10, Ms 5.28 / 6.60 / 5.02 / 4.61. The thinnest
+     margin is aurora on .glass-strong (+0.11) and daybreak in Pulse (+0.17).
+     The live tail also carries the active wash, which needs primary — see
+     index.css `.transcript-active.transcript-inflight`. */
+  --lumen-transcript-partial-text: var(--lumen-text-secondary);
 
   /* Icon buttons, strips — replaces fixed white-alpha hovers (invisible on daybreak) */
   --lumen-hover-surface: rgb(255 255 255 / 0.08);
@@ -328,6 +385,7 @@
   --lumen-accent-via: #a855f7;
   --lumen-accent-to: #d946ef;
   --lumen-accent-glow: rgba(99, 102, 241, 0.35);
+  --lumen-focus-ring: var(--lumen-accent-from); /* see midnight */
 
   --lumen-scrollbar-thumb: rgb(255 255 255 / 0.1);
   --lumen-scrollbar-thumb-hover: rgb(255 255 255 / 0.2);
@@ -360,71 +418,71 @@
   --lumen-popover-border: rgb(255 255 255 / 0.14);
   --lumen-popover-shadow: 0 20px 50px -16px rgb(0 0 0 / 0.85), 0 0 0 1px rgb(255 255 255 / 0.08);
 
-  --lumen-speaker-line-0: rgb(230 157 148);
-  --lumen-speaker-label-0: rgb(229 113 97);
-  --lumen-speaker-line-1: rgb(240 191 168);
-  --lumen-speaker-label-1: rgb(240 156 117);
-  --lumen-speaker-line-2: rgb(240 190 137);
-  --lumen-speaker-label-2: rgb(244 166 82);
-  --lumen-speaker-line-3: rgb(236 218 172);
-  --lumen-speaker-label-3: rgb(234 202 123);
-  --lumen-speaker-line-4: rgb(235 227 142);
-  --lumen-speaker-label-4: rgb(237 224 90);
-  --lumen-speaker-line-5: rgb(234 244 164);
-  --lumen-speaker-label-5: rgb(230 246 111);
-  --lumen-speaker-line-6: rgb(204 230 148);
-  --lumen-speaker-label-6: rgb(187 229 97);
-  --lumen-speaker-line-7: rgb(203 240 168);
-  --lumen-speaker-label-7: rgb(176 240 117);
-  --lumen-speaker-line-8: rgb(166 240 137);
-  --lumen-speaker-label-8: rgb(128 244 82);
-  --lumen-speaker-line-9: rgb(178 236 172);
-  --lumen-speaker-label-9: rgb(133 234 123);
-  --lumen-speaker-line-10: rgb(142 235 153);
-  --lumen-speaker-label-10: rgb(90 237 107);
-  --lumen-speaker-line-11: rgb(164 244 189);
-  --lumen-speaker-label-11: rgb(111 246 154);
-  --lumen-speaker-line-12: rgb(148 230 190);
-  --lumen-speaker-label-12: rgb(97 229 165);
-  --lumen-speaker-line-13: rgb(168 240 219);
-  --lumen-speaker-label-13: rgb(117 240 205);
-  --lumen-speaker-line-14: rgb(137 240 232);
-  --lumen-speaker-label-14: rgb(82 244 231);
-  --lumen-speaker-line-15: rgb(172 228 236);
-  --lumen-speaker-label-15: rgb(123 221 234);
-  --lumen-speaker-line-16: rgb(142 206 235);
-  --lumen-speaker-label-16: rgb(90 190 237);
-  --lumen-speaker-line-17: rgb(164 203 244);
-  --lumen-speaker-label-17: rgb(111 176 246);
-  --lumen-speaker-line-18: rgb(148 171 230);
-  --lumen-speaker-label-18: rgb(97 135 229);
-  --lumen-speaker-line-19: rgb(168 174 240);
-  --lumen-speaker-label-19: rgb(117 128 240);
-  --lumen-speaker-line-20: rgb(149 137 240);
-  --lumen-speaker-label-20: rgb(101 82 244);
-  --lumen-speaker-line-21: rgb(192 172 236);
-  --lumen-speaker-label-21: rgb(158 123 234);
-  --lumen-speaker-line-22: rgb(190 142 235);
-  --lumen-speaker-label-22: rgb(166 90 237);
-  --lumen-speaker-line-23: rgb(221 164 244);
-  --lumen-speaker-label-23: rgb(208 111 246);
-  --lumen-speaker-line-24: rgb(223 148 230);
-  --lumen-speaker-label-24: rgb(218 97 229);
-  --lumen-speaker-line-25: rgb(240 168 231);
-  --lumen-speaker-label-25: rgb(240 117 225);
-  --lumen-speaker-line-26: rgb(240 137 208);
-  --lumen-speaker-label-26: rgb(244 82 193);
-  --lumen-speaker-line-27: rgb(236 172 203);
-  --lumen-speaker-label-27: rgb(234 123 177);
-  --lumen-speaker-line-28: rgb(235 142 169);
-  --lumen-speaker-label-28: rgb(237 90 131);
-  --lumen-speaker-line-29: rgb(244 164 171);
-  --lumen-speaker-label-29: rgb(246 111 122);
+  --lumen-speaker-line-0: rgb(237 161 140);
+  --lumen-speaker-label-0: rgb(255 136 103);
+  --lumen-speaker-line-1: rgb(237 164 110);
+  --lumen-speaker-label-1: rgb(255 139 23);
+  --lumen-speaker-line-2: rgb(228 168 104);
+  --lumen-speaker-label-2: rgb(254 156 1);
+  --lumen-speaker-line-3: rgb(217 173 97);
+  --lumen-speaker-label-3: rgb(254 181 1);
+  --lumen-speaker-line-4: rgb(207 177 91);
+  --lumen-speaker-label-4: rgb(255 205 0);
+  --lumen-speaker-line-5: rgb(197 181 85);
+  --lumen-speaker-label-5: rgb(255 225 1);
+  --lumen-speaker-line-6: rgb(189 184 79);
+  --lumen-speaker-label-6: rgb(255 244 0);
+  --lumen-speaker-line-7: rgb(178 187 76);
+  --lumen-speaker-label-7: rgb(241 254 0);
+  --lumen-speaker-line-8: rgb(164 191 79);
+  --lumen-speaker-label-8: rgb(212 255 2);
+  --lumen-speaker-line-9: rgb(143 195 82);
+  --lumen-speaker-label-9: rgb(168 254 1);
+  --lumen-speaker-line-10: rgb(106 201 86);
+  --lumen-speaker-label-10: rgb(78 255 1);
+  --lumen-speaker-line-11: rgb(94 202 113);
+  --lumen-speaker-label-11: rgb(1 254 101);
+  --lumen-speaker-line-12: rgb(93 200 140);
+  --lumen-speaker-label-12: rgb(0 254 155);
+  --lumen-speaker-line-13: rgb(93 199 157);
+  --lumen-speaker-label-13: rgb(0 254 186);
+  --lumen-speaker-line-14: rgb(92 198 168);
+  --lumen-speaker-label-14: rgb(0 254 205);
+  --lumen-speaker-line-15: rgb(93 197 177);
+  --lumen-speaker-label-15: rgb(1 253 221);
+  --lumen-speaker-line-16: rgb(91 197 186);
+  --lumen-speaker-label-16: rgb(2 255 239);
+  --lumen-speaker-line-17: rgb(93 196 197);
+  --lumen-speaker-label-17: rgb(2 250 253);
+  --lumen-speaker-line-18: rgb(100 193 208);
+  --lumen-speaker-label-18: rgb(1 228 253);
+  --lumen-speaker-line-19: rgb(106 191 220);
+  --lumen-speaker-label-19: rgb(0 206 255);
+  --lumen-speaker-line-20: rgb(110 189 229);
+  --lumen-speaker-label-20: rgb(1 191 255);
+  --lumen-speaker-line-21: rgb(120 187 235);
+  --lumen-speaker-label-21: rgb(50 178 255);
+  --lumen-speaker-line-22: rgb(145 182 234);
+  --lumen-speaker-label-22: rgb(113 171 255);
+  --lumen-speaker-line-23: rgb(165 177 234);
+  --lumen-speaker-label-23: rgb(148 164 254);
+  --lumen-speaker-line-24: rgb(183 172 235);
+  --lumen-speaker-label-24: rgb(176 155 255);
+  --lumen-speaker-line-25: rgb(203 165 235);
+  --lumen-speaker-label-25: rgb(207 142 255);
+  --lumen-speaker-line-26: rgb(223 156 234);
+  --lumen-speaker-label-26: rgb(237 126 255);
+  --lumen-speaker-line-27: rgb(237 151 223);
+  --lumen-speaker-label-27: rgb(255 116 236);
+  --lumen-speaker-line-28: rgb(237 155 195);
+  --lumen-speaker-label-28: rgb(255 125 193);
+  --lumen-speaker-line-29: rgb(237 159 169);
+  --lumen-speaker-label-29: rgb(255 132 152);
   /* See midnight block above for rationale. Eclipse keeps the same values. */
   --lumen-transcript-active-bg: rgb(99 102 241 / 0.22);
   --lumen-transcript-active-bg-mid: rgb(99 102 241 / 0.32);
   --lumen-transcript-active-border: rgb(129 140 248 / 0.45);
-  --lumen-transcript-partial-text: var(--lumen-text-tertiary);
+  --lumen-transcript-partial-text: var(--lumen-text-secondary); /* LUM-0164 — see midnight */
 
   --lumen-hover-surface: rgb(255 255 255 / 0.08);
   --lumen-active-surface: rgb(255 255 255 / 0.04);
@@ -467,9 +525,14 @@
   --lumen-text-primary: rgb(15 23 42 / 0.92);
   --lumen-text-secondary: rgb(15 23 42 / 0.62);
   /* Tertiary + muted raised for WCAG on the light cream/glass surface: at the
-     old 0.42/0.3 alpha, meta text (dates, counts, eyebrows) composited to only
-     ~2.7:1 / ~2:1 — below AA. 0.55/0.46 clears ~3:1+ (UI/large) while staying
-     clearly de-emphasized under secondary. Dark themes are unaffected. */
+     old 0.42/0.3 alpha, meta text (dates, counts, eyebrows) composited to
+     2.60-2.70:1 / 1.91-1.95:1 (reachable worst of P/M/Mg/Ms, mult=1) — below
+     AA. 0.55/0.46 lifts them to 3.77-3.99:1 / 2.90-3.03:1.
+     W42: the parenthetical "(UI/large)" that used to end this line was wrong in
+     the same way DESIGN.md §6 was — dates/counts/eyebrows are ~10-12 px regular
+     text, which gets NO large-text exemption, so 3:1 was never the applicable
+     floor and neither token reaches the real 4.5:1. Muted additionally falls
+     below even 3:1 on the Pulse surface (2.90:1). Dark themes are unaffected. */
   --lumen-text-tertiary: rgb(15 23 42 / 0.55);
   --lumen-text-muted: rgb(15 23 42 / 0.46);
 
@@ -483,6 +546,21 @@
   --lumen-accent-via: #8b5cf6;
   --lumen-accent-to: #c026d3;
   --lumen-accent-glow: rgba(99, 102, 241, 0.3);
+
+  /* W46 — the focus ring cannot be `--lumen-accent-from` on this canvas.
+     The accent stops are tuned to sit ON the light canvas as brand colour;
+     as a 2px ring at `outline-offset: 2px` they are measured AGAINST the
+     backdrop, and on daybreak the backdrop is bright, so every stop is close
+     to it. Measured worst reachable backdrop in the Pulse window (which has
+     no `--lumen-canvas-fill` to lift it — the darkest point is the error /
+     plan-notice pill fill over `.pulse-shell-bg`, rgb(241.7 203.7 219.7)):
+       iris    #6366f1 = 3.06:1   horizon #0284c7 = 2.81:1
+       ember   #ea580c = 2.44:1   meadow  #059669 = 2.58:1
+     Three of the five FAIL the 3:1 non-text floor and iris passes by 2%.
+     Each ring below is the same hue one-to-two ramp stops deeper, which reads
+     as the same accent and lands every daybreak combination at >= 5:1.
+     Deeper is strictly better for a focus ring on a light canvas. */
+  --lumen-focus-ring: #4338ca; /* indigo-700; 5.42:1 worst-of-Pulse */
 
   --lumen-scrollbar-thumb: rgb(0 0 0 / 0.1);
   --lumen-scrollbar-thumb-hover: rgb(0 0 0 / 0.18);
@@ -593,7 +671,7 @@
   --lumen-transcript-active-bg: rgb(79 70 229 / 0.16);
   --lumen-transcript-active-bg-mid: rgb(79 70 229 / 0.24);
   --lumen-transcript-active-border: rgb(67 56 202 / 0.55);
-  --lumen-transcript-partial-text: var(--lumen-text-muted);
+  --lumen-transcript-partial-text: var(--lumen-text-secondary); /* LUM-0164 — see midnight */
 
   --lumen-hover-surface: rgb(0 0 0 / 0.06);
   --lumen-active-surface: rgb(0 0 0 / 0.03);
@@ -643,8 +721,12 @@
   --lumen-text-primary: rgb(240 249 255 / 0.93);
   --lumen-text-secondary: rgb(224 242 254 / 0.62);
   --lumen-text-tertiary: rgb(224 242 254 / 0.42);
-  /* Raised from 0.3 (~2.5:1 on aurora navy glass) to clear the 3:1 UI floor,
-     matching the midnight + daybreak contrast fixes. */
+  /* Raised from 0.3 (2.24-2.49:1, reachable worst of P/M/Mg/Ms at mult=1) to
+     3.32 / 3.37 / 3.05 / 2.85:1 on P / M / Mg / Ms.
+     W42: this comment used to claim the raise "clear[s] the 3:1 UI floor". It
+     does not — Ms lands at 2.85:1 — and 3:1 was the wrong floor anyway, since
+     muted paints text (4.5:1), which no alpha of this hue reaches here. Kept at
+     0.4 to match midnight/eclipse; the real fix is DESIGN.md §6. */
   --lumen-text-muted: rgb(224 242 254 / 0.4);
 
   /* Inputs */
@@ -659,6 +741,7 @@
   --lumen-accent-via: #38bdf8;
   --lumen-accent-to: #818cf8;
   --lumen-accent-glow: rgba(34, 211, 238, 0.35);
+  --lumen-focus-ring: var(--lumen-accent-from); /* see midnight */
 
   /* Scrollbar */
   --lumen-scrollbar-thumb: rgb(255 255 255 / 0.08);
@@ -692,72 +775,84 @@
   --lumen-popover-border: rgb(255 255 255 / 0.12);
   --lumen-popover-shadow: 0 20px 50px -16px rgb(2 8 20 / 0.7), 0 0 0 1px rgb(255 255 255 / 0.06);
 
-  /* Diarized transcript lines — same 30-slot hue wheel as the dark themes. */
-  --lumen-speaker-line-0: rgb(230 157 148);
-  --lumen-speaker-label-0: rgb(229 113 97);
-  --lumen-speaker-line-1: rgb(240 191 168);
-  --lumen-speaker-label-1: rgb(240 156 117);
-  --lumen-speaker-line-2: rgb(240 190 137);
-  --lumen-speaker-label-2: rgb(244 166 82);
-  --lumen-speaker-line-3: rgb(236 218 172);
-  --lumen-speaker-label-3: rgb(234 202 123);
-  --lumen-speaker-line-4: rgb(235 227 142);
-  --lumen-speaker-label-4: rgb(237 224 90);
-  --lumen-speaker-line-5: rgb(234 244 164);
-  --lumen-speaker-label-5: rgb(230 246 111);
-  --lumen-speaker-line-6: rgb(204 230 148);
-  --lumen-speaker-label-6: rgb(187 229 97);
-  --lumen-speaker-line-7: rgb(203 240 168);
-  --lumen-speaker-label-7: rgb(176 240 117);
-  --lumen-speaker-line-8: rgb(166 240 137);
-  --lumen-speaker-label-8: rgb(128 244 82);
-  --lumen-speaker-line-9: rgb(178 236 172);
-  --lumen-speaker-label-9: rgb(133 234 123);
-  --lumen-speaker-line-10: rgb(142 235 153);
-  --lumen-speaker-label-10: rgb(90 237 107);
-  --lumen-speaker-line-11: rgb(164 244 189);
-  --lumen-speaker-label-11: rgb(111 246 154);
-  --lumen-speaker-line-12: rgb(148 230 190);
-  --lumen-speaker-label-12: rgb(97 229 165);
-  --lumen-speaker-line-13: rgb(168 240 219);
-  --lumen-speaker-label-13: rgb(117 240 205);
-  --lumen-speaker-line-14: rgb(137 240 232);
-  --lumen-speaker-label-14: rgb(82 244 231);
-  --lumen-speaker-line-15: rgb(172 228 236);
-  --lumen-speaker-label-15: rgb(123 221 234);
-  --lumen-speaker-line-16: rgb(142 206 235);
-  --lumen-speaker-label-16: rgb(90 190 237);
-  --lumen-speaker-line-17: rgb(164 203 244);
-  --lumen-speaker-label-17: rgb(111 176 246);
-  --lumen-speaker-line-18: rgb(148 171 230);
-  --lumen-speaker-label-18: rgb(97 135 229);
-  --lumen-speaker-line-19: rgb(168 174 240);
-  --lumen-speaker-label-19: rgb(117 128 240);
-  --lumen-speaker-line-20: rgb(149 137 240);
-  --lumen-speaker-label-20: rgb(101 82 244);
-  --lumen-speaker-line-21: rgb(192 172 236);
-  --lumen-speaker-label-21: rgb(158 123 234);
-  --lumen-speaker-line-22: rgb(190 142 235);
-  --lumen-speaker-label-22: rgb(166 90 237);
-  --lumen-speaker-line-23: rgb(221 164 244);
-  --lumen-speaker-label-23: rgb(208 111 246);
-  --lumen-speaker-line-24: rgb(223 148 230);
-  --lumen-speaker-label-24: rgb(218 97 229);
-  --lumen-speaker-line-25: rgb(240 168 231);
-  --lumen-speaker-label-25: rgb(240 117 225);
-  --lumen-speaker-line-26: rgb(240 137 208);
-  --lumen-speaker-label-26: rgb(244 82 193);
-  --lumen-speaker-line-27: rgb(236 172 203);
-  --lumen-speaker-label-27: rgb(234 123 177);
-  --lumen-speaker-line-28: rgb(235 142 169);
-  --lumen-speaker-label-28: rgb(237 90 131);
-  --lumen-speaker-line-29: rgb(244 164 171);
-  --lumen-speaker-label-29: rgb(246 111 122);
+  /* Diarized transcript lines — same 30 slots as the other dark themes (see the
+   * midnight block for why the spacing is arc-length, not an even hue wheel).
+   * Aurora is the theme that BINDS the palette: its cyan/blue auras make its
+   * worst composited backdrop the brightest of the three, so every slot was
+   * solved against aurora, and `--lumen-speaker-label-21` is the least-margin
+   * slot. W42 re-measured that slot, with the backdrop named (the previous
+   * "4.62:1" here matched no reproducible convention): 4.56:1 against the flat
+   * guard constant rgb(43 64 83) in themes.tokens.test.ts; 6.46 / 6.63 / 5.12 /
+   * 4.44:1 against the reachable worst backdrop of the P / M / Mg / Ms surfaces
+   * at mult=1. Ms is the only one under 4.5, and no speaker text renders on
+   * .glass-strong today — LiveTranscript.tsx:1088 uses plain `glass`. Do not
+   * move speaker-coloured text onto a stronger surface without re-deriving.
+   * LUM-0164. */
+  --lumen-speaker-line-0: rgb(237 161 140);
+  --lumen-speaker-label-0: rgb(255 136 103);
+  --lumen-speaker-line-1: rgb(237 164 110);
+  --lumen-speaker-label-1: rgb(255 139 23);
+  --lumen-speaker-line-2: rgb(228 168 104);
+  --lumen-speaker-label-2: rgb(254 156 1);
+  --lumen-speaker-line-3: rgb(217 173 97);
+  --lumen-speaker-label-3: rgb(254 181 1);
+  --lumen-speaker-line-4: rgb(207 177 91);
+  --lumen-speaker-label-4: rgb(255 205 0);
+  --lumen-speaker-line-5: rgb(197 181 85);
+  --lumen-speaker-label-5: rgb(255 225 1);
+  --lumen-speaker-line-6: rgb(189 184 79);
+  --lumen-speaker-label-6: rgb(255 244 0);
+  --lumen-speaker-line-7: rgb(178 187 76);
+  --lumen-speaker-label-7: rgb(241 254 0);
+  --lumen-speaker-line-8: rgb(164 191 79);
+  --lumen-speaker-label-8: rgb(212 255 2);
+  --lumen-speaker-line-9: rgb(143 195 82);
+  --lumen-speaker-label-9: rgb(168 254 1);
+  --lumen-speaker-line-10: rgb(106 201 86);
+  --lumen-speaker-label-10: rgb(78 255 1);
+  --lumen-speaker-line-11: rgb(94 202 113);
+  --lumen-speaker-label-11: rgb(1 254 101);
+  --lumen-speaker-line-12: rgb(93 200 140);
+  --lumen-speaker-label-12: rgb(0 254 155);
+  --lumen-speaker-line-13: rgb(93 199 157);
+  --lumen-speaker-label-13: rgb(0 254 186);
+  --lumen-speaker-line-14: rgb(92 198 168);
+  --lumen-speaker-label-14: rgb(0 254 205);
+  --lumen-speaker-line-15: rgb(93 197 177);
+  --lumen-speaker-label-15: rgb(1 253 221);
+  --lumen-speaker-line-16: rgb(91 197 186);
+  --lumen-speaker-label-16: rgb(2 255 239);
+  --lumen-speaker-line-17: rgb(93 196 197);
+  --lumen-speaker-label-17: rgb(2 250 253);
+  --lumen-speaker-line-18: rgb(100 193 208);
+  --lumen-speaker-label-18: rgb(1 228 253);
+  --lumen-speaker-line-19: rgb(106 191 220);
+  --lumen-speaker-label-19: rgb(0 206 255);
+  --lumen-speaker-line-20: rgb(110 189 229);
+  --lumen-speaker-label-20: rgb(1 191 255);
+  --lumen-speaker-line-21: rgb(120 187 235);
+  --lumen-speaker-label-21: rgb(50 178 255);
+  --lumen-speaker-line-22: rgb(145 182 234);
+  --lumen-speaker-label-22: rgb(113 171 255);
+  --lumen-speaker-line-23: rgb(165 177 234);
+  --lumen-speaker-label-23: rgb(148 164 254);
+  --lumen-speaker-line-24: rgb(183 172 235);
+  --lumen-speaker-label-24: rgb(176 155 255);
+  --lumen-speaker-line-25: rgb(203 165 235);
+  --lumen-speaker-label-25: rgb(207 142 255);
+  --lumen-speaker-line-26: rgb(223 156 234);
+  --lumen-speaker-label-26: rgb(237 126 255);
+  --lumen-speaker-line-27: rgb(237 151 223);
+  --lumen-speaker-label-27: rgb(255 116 236);
+  --lumen-speaker-line-28: rgb(237 155 195);
+  --lumen-speaker-label-28: rgb(255 125 193);
+  --lumen-speaker-line-29: rgb(237 159 169);
+  --lumen-speaker-label-29: rgb(255 132 152);
   /* Live-tail highlight — cyan-leaning to match the aurora accent. */
   --lumen-transcript-active-bg: rgb(34 211 238 / 0.18);
   --lumen-transcript-active-bg-mid: rgb(34 211 238 / 0.28);
   --lumen-transcript-active-border: rgb(103 232 249 / 0.45);
-  --lumen-transcript-partial-text: var(--lumen-text-tertiary);
+  --lumen-transcript-partial-text: var(--lumen-text-secondary); /* LUM-0164 — see midnight */
 
   --lumen-hover-surface: rgb(255 255 255 / 0.08);
   --lumen-active-surface: rgb(255 255 255 / 0.04);
@@ -844,6 +939,7 @@
   --lumen-accent-via: #2563eb;
   --lumen-accent-to: #4f46e5;
   --lumen-accent-glow: rgba(37, 99, 235, 0.3);
+  --lumen-focus-ring: #075985; /* sky-800; 5.19:1 (accent-from #0284c7 was 2.81:1) */
 }
 :root[data-accent="ember"] {
   --lumen-accent-from: #fb923c;
@@ -858,6 +954,7 @@
   --lumen-accent-via: #e11d48;
   --lumen-accent-to: #be123c;
   --lumen-accent-glow: rgba(225, 29, 72, 0.3);
+  --lumen-focus-ring: #9a3412; /* orange-800; 5.01:1 (accent-from #ea580c was 2.44:1 — the worst of the 20) */
 }
 :root[data-accent="meadow"] {
   --lumen-accent-from: #34d399;
@@ -872,6 +969,7 @@
   --lumen-accent-via: #0d9488;
   --lumen-accent-to: #0284c7;
   --lumen-accent-glow: rgba(13, 148, 136, 0.3);
+  --lumen-focus-ring: #065f46; /* emerald-800; 5.27:1 (accent-from #059669 was 2.58:1) */
 }
 :root[data-accent="mono"] {
   --lumen-accent-from: #d4d4d8;
@@ -886,4 +984,7 @@
   --lumen-accent-via: #52525b;
   --lumen-accent-to: #71717a;
   --lumen-accent-glow: rgba(82, 82, 91, 0.25);
+  /* zinc-700 already clears the floor with room (7.16:1) — declared, not
+     inherited, so the ring is measured-and-kept rather than measured-by-luck. */
+  --lumen-focus-ring: #3f3f46;
 }

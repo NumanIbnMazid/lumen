@@ -1267,6 +1267,119 @@ fn borderline_single_observation_waits_for_second_turn() {
 }
 
 #[test]
+fn single_observation_names_immediately_but_stays_revisable_below_authority() {
+    // LUM-0231, part 1 of the fix: the LUM-0073 shortcut still names a
+    // confident 1-observation cluster immediately (no lag regression) — but
+    // the name it attaches on that thin evidence must be flagged revisable,
+    // not treated as settled the way a 2+-observation match already is.
+    let e = engine();
+    e.load_profile_embeddings(vec![("vp-host".into(), voice_a())]);
+    e.load_profile_names(vec![("vp-host".into(), "Gitlab Host".into())]);
+    let s1 = e.observe_final("S1").unwrap().cluster_id;
+    let _ = e.observe_turn_embedding("S1", &voice_a()); // ONE observation, cos ~1.0
+    let rec = e
+        .apply_acoustic_recognition(&s1)
+        .expect("named on the first turn");
+    assert_eq!(rec.name, "Gitlab Host");
+    assert!(
+        e.acoustic_match_is_below_authority(&s1),
+        "a name attached at 1 observation must stay revisable until authority"
+    );
+
+    // A second observation of the SAME voice reaches authority and re-runs
+    // the decision: it confirms the same profile and the flag clears — from
+    // here the cluster behaves exactly like an ordinary confirmed match.
+    let _ = e.observe_turn_embedding("S1", &voice_a_take2());
+    let rec = e
+        .apply_acoustic_recognition(&s1)
+        .expect("reconfirmed at authority");
+    assert_eq!(rec.name, "Gitlab Host");
+    assert!(
+        !e.acoustic_match_is_below_authority(&s1),
+        "once authority-grade the match is confirmed and no longer revisable"
+    );
+}
+
+#[test]
+fn thin_single_observation_match_is_corrected_by_contradicting_second_turn() {
+    // LUM-0231, part 1's whole point: a first utterance that thinly (but
+    // confidently enough to clear the 0.60 single-obs bar) matches the WRONG
+    // enrolled voice must not stick. A second observation that pulls the
+    // cluster's centroid toward a different enrolled voice — the kind of
+    // contradiction real conversation produces — corrects the name instead
+    // of leaving the first guess printed for the rest of the meeting.
+    let e = engine();
+    e.load_profile_embeddings(vec![
+        ("vp-alice".into(), voice_a()),
+        ("vp-bob".into(), voice_b()),
+    ]);
+    e.load_profile_names(vec![
+        ("vp-alice".into(), "Alice".into()),
+        ("vp-bob".into(), "Bob".into()),
+    ]);
+    let s1 = e.observe_final("S1").unwrap().cluster_id;
+
+    // Thin first observation: 0.75 cosine to Alice, 0.30 to Bob — clears the
+    // 0.60 single-obs bar with margin to spare, but is nowhere near the ~1.0
+    // a genuine same-voice match sits at (see voice_a_take2 at ~0.99).
+    let thin_first = vec![0.75f32, 0.3, 0.3, 0.507_444_6];
+    let _ = e.observe_turn_embedding("S1", &thin_first);
+    let rec = e
+        .apply_acoustic_recognition(&s1)
+        .expect("named on the thin first observation");
+    assert_eq!(rec.name, "Alice", "thin match still names immediately");
+    assert!(
+        e.acoustic_match_is_below_authority(&s1),
+        "named below authority — must stay revisable"
+    );
+
+    // Contradicting second observation: Bob's own voiceprint. The folded
+    // centroid now sits far closer to Bob than to Alice.
+    let _ = e.observe_turn_embedding("S1", &voice_b());
+    let rec = e
+        .apply_acoustic_recognition(&s1)
+        .expect("re-evaluated at authority and matched Bob");
+    assert_eq!(
+        rec.name, "Bob",
+        "contradicting evidence must correct the name, not keep the first guess"
+    );
+    assert!(
+        !e.acoustic_match_is_below_authority(&s1),
+        "confirmed at authority — no longer revisable"
+    );
+    assert_eq!(e.row_for_cluster(&s1).unwrap().name.as_deref(), Some("Bob"));
+}
+
+#[test]
+fn manual_identity_is_never_touched_by_acoustic_recognition() {
+    // A user assertion is terminal (LUM-0231's revisability is for a
+    // below-authority `Auto` name only). Even when a Manual cluster's
+    // acoustic centroid confidently clears the match bar against an enrolled
+    // profile it doesn't carry, apply_acoustic_recognition must refuse to
+    // rename, revise, or clear it.
+    let e = engine();
+    e.load_profile_embeddings(vec![("vp-host".into(), voice_a())]);
+    e.load_profile_names(vec![("vp-host".into(), "Gitlab Host".into())]);
+    assert!(e.register_manual_cluster("sp-x", "M1", Some("Someone Else"), None));
+    assert!(e.route_label_to_cluster("S1", "sp-x"));
+    let _ = e.observe_turn_embedding("S1", &voice_a()); // cos ~1.0 to vp-host
+    assert!(
+        e.apply_acoustic_recognition("sp-x").is_none(),
+        "a Manual identity must never be touched by acoustic recognition"
+    );
+    assert!(
+        !e.acoustic_match_is_below_authority("sp-x"),
+        "the below-authority flag is meaningless (and must stay false) on a Manual cluster"
+    );
+    let row = e.row_for_cluster("sp-x").expect("manual row survives");
+    assert_eq!(row.name.as_deref(), Some("Someone Else"));
+    assert!(
+        row.voice_profile_id.is_none(),
+        "the enrolled profile must not have been attached to the manual cluster"
+    );
+}
+
+#[test]
 fn recognition_refuses_heal_when_user_separated_the_clusters() {
     // A per-line correction detached the cluster — the user asserted these
     // are different attributions. The heal must never override that.
@@ -1440,40 +1553,101 @@ fn consolidation_proceeds_when_acoustics_agree_or_are_silent() {
 fn d_spk_2_library_match_confidence_gate() {
     let e = engine();
     let r = e.resolve_label("S1").expect("r");
+    e.load_profile_embeddings(vec![("vp-a".into(), voice_a())]);
     // No centroid yet → NoEvidence (never a guessed name).
     assert_eq!(
-        e.acoustic_library_match(&r.cluster_id, &[("vp-a".into(), voice_a())]),
+        e.seeded_acoustic_library_match(&r.cluster_id),
         LibraryMatchVerdict::NoEvidence
     );
     let _ = e.observe_turn_embedding("S1", &voice_a());
     let _ = e.observe_turn_embedding("S1", &voice_a_take2());
+    e.load_profile_embeddings(vec![("vp-b".into(), voice_b())]);
     // Confident single match.
-    match e.acoustic_library_match(
-        &r.cluster_id,
-        &[("vp-a".into(), voice_a()), ("vp-b".into(), voice_b())],
-    ) {
+    match e.seeded_acoustic_library_match(&r.cluster_id) {
         LibraryMatchVerdict::Match { profile_id, cosine } => {
             assert_eq!(profile_id, "vp-a");
             assert!(cosine > 0.9);
         }
         other => panic!("expected match, got {other:?}"),
     }
+
     // A different voice's library entry only → below threshold → Unknown.
+    let unlike = engine();
+    let unlike_cluster = unlike.resolve_label("S1").expect("r").cluster_id;
+    let _ = unlike.observe_turn_embedding("S1", &voice_a());
+    let _ = unlike.observe_turn_embedding("S1", &voice_a_take2());
+    unlike.load_profile_embeddings(vec![("vp-b".into(), voice_b())]);
     assert_eq!(
-        e.acoustic_library_match(&r.cluster_id, &[("vp-b".into(), voice_b())]),
+        unlike.seeded_acoustic_library_match(&unlike_cluster),
         LibraryMatchVerdict::Unknown
     );
+
     // Two near-tied enrolled voices → ambiguous → Unknown.
+    let tied = engine();
+    let tied_cluster = tied.resolve_label("S1").expect("r").cluster_id;
+    let _ = tied.observe_turn_embedding("S1", &voice_a());
+    let _ = tied.observe_turn_embedding("S1", &voice_a_take2());
+    tied.load_profile_embeddings(vec![
+        ("vp-a".into(), voice_a()),
+        ("vp-a2".into(), voice_a_take2()),
+    ]);
     assert_eq!(
-        e.acoustic_library_match(
-            &r.cluster_id,
-            &[
-                ("vp-a".into(), voice_a()),
-                ("vp-a2".into(), voice_a_take2()),
-            ],
-        ),
+        tied.seeded_acoustic_library_match(&tied_cluster),
         LibraryMatchVerdict::Unknown
     );
+}
+
+#[test]
+fn voice_library_unknown_decisions_have_no_routine_log_path() {
+    // Both routine Unknown branches can run after every eligible turn. Exercise
+    // them repeatedly with identifier-shaped sentinels, then statically pin the
+    // shared decision function to zero output macros. Zero is the privacy and
+    // amplification bound: neither supplied id can enter logs, regardless of
+    // how often the matcher is called.
+    let ambiguous = engine();
+    let ambiguous_cluster = "cluster-private-ambiguous";
+    assert!(ambiguous.register_manual_cluster(ambiguous_cluster, "S1", None, None));
+    assert!(ambiguous.attach_embedding_to_cluster(ambiguous_cluster, &voice_a(), true));
+    assert!(ambiguous.attach_embedding_to_cluster(ambiguous_cluster, &voice_a_take2(), true));
+    ambiguous.load_profile_embeddings(vec![
+        ("profile-private-a".into(), voice_a()),
+        ("profile-private-b".into(), voice_a_take2()),
+    ]);
+    for _ in 0..32 {
+        assert_eq!(
+            ambiguous.seeded_acoustic_library_match(ambiguous_cluster),
+            LibraryMatchVerdict::Unknown
+        );
+    }
+
+    let blocked = engine();
+    let blocked_cluster = "cluster-private-negative";
+    assert!(blocked.register_manual_cluster(blocked_cluster, "S1", None, None));
+    assert!(blocked.attach_embedding_to_cluster(blocked_cluster, &voice_a(), true));
+    assert!(blocked.attach_embedding_to_cluster(blocked_cluster, &voice_a_take2(), true));
+    blocked.load_profile_embeddings(vec![("profile-private-negative".into(), voice_a())]);
+    blocked.load_profile_negatives(vec![("profile-private-negative".into(), voice_a())]);
+    for _ in 0..32 {
+        assert_eq!(
+            blocked.seeded_acoustic_library_match(blocked_cluster),
+            LibraryMatchVerdict::Unknown
+        );
+    }
+
+    let source = include_str!("mod.rs");
+    let decision_path = source
+        .split_once("    fn acoustic_library_match_iter<'a>(")
+        .and_then(|(_, rest)| {
+            rest.split_once("    /// Seed the canonical voice-library embeddings")
+        })
+        .map(|(body, _)| body)
+        .expect("shared voice-library decision function source");
+    for output_macro in ["log::", "println!", "eprintln!", "dbg!"] {
+        assert!(
+            !decision_path.contains(output_macro),
+            "routine matcher decision path must remain silent; found {output_macro}"
+        );
+    }
 }
 
 #[test]
@@ -1485,9 +1659,10 @@ fn lum_0025_correction_negative_blocks_repeat_mistake() {
     let r = e.resolve_label("S1").expect("r");
     let _ = e.observe_turn_embedding("S1", &voice_a());
     let _ = e.observe_turn_embedding("S1", &voice_a_take2());
+    e.load_profile_embeddings(vec![("vp-alice".into(), voice_a())]);
     assert!(e.record_correction_negative(&r.cluster_id, "vp-alice"));
     assert_eq!(
-        e.acoustic_library_match(&r.cluster_id, &[("vp-alice".into(), voice_a())]),
+        e.seeded_acoustic_library_match(&r.cluster_id),
         LibraryMatchVerdict::Unknown
     );
     // The pending negative is queued for persistence exactly once.
@@ -1501,18 +1676,25 @@ fn lum_0025_correction_negative_blocks_repeat_mistake() {
     let r2 = e2.resolve_label("S1").expect("r2");
     let _ = e2.observe_turn_embedding("S1", &voice_a());
     let _ = e2.observe_turn_embedding("S1", &voice_a_take2());
-    e2.load_profile_negatives(drained);
+    e2.load_profile_embeddings(vec![("vp-alice".into(), voice_a())]);
+    e2.load_profile_negatives(drained.clone());
     assert_eq!(
-        e2.acoustic_library_match(&r2.cluster_id, &[("vp-alice".into(), voice_a())]),
+        e2.seeded_acoustic_library_match(&r2.cluster_id),
         LibraryMatchVerdict::Unknown
     );
     // A genuinely different profile is unaffected by Alice's negatives.
+    let e3 = engine();
+    let r3 = e3.resolve_label("S1").expect("r3");
+    let _ = e3.observe_turn_embedding("S1", &voice_a());
+    let _ = e3.observe_turn_embedding("S1", &voice_a_take2());
+    e3.load_profile_embeddings(vec![("vp-a-real".into(), voice_a())]);
+    e3.load_profile_negatives(drained);
     assert_eq!(
-        e2.acoustic_library_match(&r2.cluster_id, &[("vp-a-real".into(), voice_a())]),
+        e3.seeded_acoustic_library_match(&r3.cluster_id),
         LibraryMatchVerdict::Match {
             profile_id: "vp-a-real".into(),
-            cosine: e2
-                .embedding_for_cluster(&r2.cluster_id)
+            cosine: e3
+                .embedding_for_cluster(&r3.cluster_id)
                 .map(|(c, _)| gates::cosine_similarity(&c, &voice_a()))
                 .unwrap_or(0.0)
         }
@@ -1575,9 +1757,10 @@ fn reseed_negatives_does_not_stack_duplicates() {
     let r2 = e2.resolve_label("S1").expect("r2");
     let _ = e2.observe_turn_embedding("S1", &voice_a());
     let _ = e2.observe_turn_embedding("S1", &voice_a_take2());
+    e2.load_profile_embeddings(vec![("vp-alice".into(), voice_a())]);
     // Still blocked (the correction still teaches), and the bucket did not grow.
     assert_eq!(
-        e2.acoustic_library_match(&r2.cluster_id, &[("vp-alice".into(), voice_a())]),
+        e2.seeded_acoustic_library_match(&r2.cluster_id),
         LibraryMatchVerdict::Unknown
     );
     assert_eq!(e2.negative_count_for_test("vp-alice"), 1);
@@ -1801,4 +1984,323 @@ fn acoustic_enrollment_claim_is_once_per_pair_per_session() {
     // Empty ids never claim.
     assert!(!e.claim_acoustic_enrollment("", "vp-alice"));
     assert!(!e.claim_acoustic_enrollment(&r.cluster_id, "  "));
+}
+
+// ---------------------------------------------------------------------
+// LUM-0193 — a brief participant must be discoverable from padded evidence
+// ---------------------------------------------------------------------
+
+/// A unit vector pointing mostly along `axis`, so two different axes give
+/// embeddings with near-zero cosine — "clearly a different voice".
+fn voice(axis: usize, jitter: f32) -> Vec<f32> {
+    let mut v = vec![0.0f32; 8];
+    v[axis] = 1.0;
+    v[(axis + 1) % 8] = jitter;
+    v
+}
+
+#[test]
+fn padded_evidence_needs_a_second_sighting_before_it_becomes_a_person() {
+    let e = engine();
+    // An established voice, so the newcomer has something to be distinct from.
+    assert!(e.assign_turn_acoustically(&voice(0, 0.05)).is_some());
+
+    // First distinct padded turn is refused: one odd window is not a person.
+    assert!(
+        e.attribute_turn_to_known_voice(&voice(4, 0.05)).is_none(),
+        "a single unmatched padded window must not invent a participant"
+    );
+
+    // The same voice again is corroboration no single window can fake.
+    //
+    // `voice(4, 0.9)` rather than `voice(4, 0.06)`: the latter sits at cosine
+    // 0.99995 against the first sighting, which is not what a person saying two
+    // different things looks like — measured, one reader against themselves
+    // ranges 0.699..0.823, while stationary room tone ranges 0.968..0.984. A
+    // second sighting that alike is a constant signal, and corroboration now
+    // refuses it (LUM-0204). This pair sits at ~0.776, inside the human band.
+    let created = e.attribute_turn_to_known_voice(&voice(4, 0.9));
+    assert!(
+        created.is_some(),
+        "a distinct voice heard twice is a person, however briefly it spoke"
+    );
+    assert_eq!(e.snapshot_rows().len(), 2);
+}
+
+#[test]
+fn padded_evidence_that_resembles_a_known_voice_never_originates() {
+    let e = engine();
+    let known = e
+        .assign_turn_acoustically(&voice(0, 0.05))
+        .expect("first voice");
+
+    // Close to the established voice: ambiguous, not distinct. Repetition must
+    // not launder it into a new participant.
+    for _ in 0..4 {
+        let assigned = e.attribute_turn_to_known_voice(&voice(0, 0.08));
+        assert_eq!(
+            assigned.as_deref(),
+            Some(known.as_str()),
+            "padded evidence resembling a known voice belongs to that voice"
+        );
+    }
+    assert_eq!(
+        e.snapshot_rows().len(),
+        1,
+        "no phantom participant appeared"
+    );
+}
+
+// ---------------------------------------------------------------------
+// Binding a turn to a cluster the segmentation model already chose
+// (LUM-0206). Each of these was raised by an independent review of the
+// change that introduced `attach_embedding_to_cluster`, and each failed
+// against the first version of it.
+// ---------------------------------------------------------------------
+
+/// A vector pointing mostly along `axis`, with a little of `other` mixed in.
+fn leaning(axis: usize, other: usize, mix: f32) -> Vec<f32> {
+    let mut v = vec![0.0f32; 256];
+    v[axis] = 1.0;
+    v[other] = mix;
+    v
+}
+
+#[test]
+fn a_padded_turn_may_take_the_group_identity_but_never_teaches_it() {
+    // LUM-0192's safety argument is that a padded window "costs at most one
+    // mislabelled row and can never invent a participant" — it never
+    // contemplated that window being folded into somebody's centroid. At
+    // embedding_count = 1, which is a cluster's whole first window, the next
+    // fold lands at weight one half and drags the voice half-way to a stranger
+    // for the rest of the meeting.
+    let e = engine();
+    let owner = e
+        .assign_turn_acoustically(&leaning(0, 1, 0.0))
+        .expect("cluster");
+    let before = e.embedding_for_cluster(&owner).expect("centroid");
+
+    // The padded member is mostly the neighbour's voice.
+    let bound = e.attach_embedding_to_cluster(&owner, &leaning(1, 0, 0.2), false);
+
+    assert!(bound, "the row is still attributed to the group's speaker");
+    let after = e.embedding_for_cluster(&owner).expect("centroid");
+    assert_eq!(
+        after.0, before.0,
+        "a padded window must not move the centroid"
+    );
+    assert_eq!(
+        after.1, before.1,
+        "nor count as an observation — that alone would grant the cluster \
+         authority and lower the bar for naming it from the voice library"
+    );
+}
+
+#[test]
+fn a_padded_turn_that_recognises_a_voice_does_not_teach_it_either() {
+    // The hole the sibling test above left open. `attach_embedding_to_cluster`
+    // has refused to fold borrowed audio since LUM-0206, but the *recognised*
+    // side of the same decision went through `attribute_turn_to_known_voice`,
+    // which folded every match. So a padded fragment was protected exactly when
+    // the engine had no idea who it was, and folded the moment it resembled
+    // somebody — the case where a wrong fold does real damage, because the voice
+    // it resembles is the one it is about to be printed under.
+    //
+    // Measured here twice, with the guard mutated out and then restored, on the
+    // fixture below (match cosine 0.7809): the fold moved centroid[0] 1.0000 ->
+    // 0.9436 and centroid[1] 0.0000 -> 0.3310, cosine(before, after) 0.943628,
+    // and pushed embedding_count 1 -> 2. With the guard in place all four are
+    // unchanged and the cosine is 1.000000. That count of 2 is
+    // `MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY`, so one borrowed window also
+    // bought the cluster the authority to be named from the voice library and to
+    // veto a merge.
+    let e = engine();
+    let owner = e
+        .assign_turn_acoustically(&leaning(0, 1, 0.0))
+        .expect("cluster");
+    let (before, count_before) = e.embedding_for_cluster(&owner).expect("centroid");
+
+    // Above MIN_ACOUSTIC_COSINE_FOR_MATCH (0.40) so it recognises, but leaning
+    // hard into a second axis — a window that is partly the neighbour.
+    let padded = leaning(0, 1, 0.8);
+    assert!(
+        super::gates::cosine_similarity(&before, &padded)
+            >= super::gates::MIN_ACOUSTIC_COSINE_FOR_MATCH,
+        "fixture no longer matches, so it would prove nothing about teaching"
+    );
+    assert_eq!(
+        e.attribute_turn_to_known_voice(&padded).as_deref(),
+        Some(owner.as_str()),
+        "recognition is the half that must keep working"
+    );
+
+    let (after, count_after) = e.embedding_for_cluster(&owner).expect("centroid");
+    assert_eq!(after, before, "a padded window must not move the centroid");
+    assert_eq!(count_after, count_before, "nor count as an observation");
+}
+
+#[test]
+fn unpadded_acoustic_evidence_still_teaches_the_voice_it_matched() {
+    // The other direction of the same change, because the cheap way to satisfy
+    // the test above is to stop folding everywhere — which would leave every
+    // centroid frozen at its first window and is how a voice stops being
+    // recognised as it warms up. `assign_turn_acoustically` is the unpadded
+    // caller and must still learn.
+    let e = engine();
+    let owner = e
+        .assign_turn_acoustically(&leaning(0, 1, 0.0))
+        .expect("cluster");
+    let (before, count_before) = e.embedding_for_cluster(&owner).expect("centroid");
+
+    assert_eq!(
+        e.assign_turn_acoustically(&leaning(0, 1, 0.8)).as_deref(),
+        Some(owner.as_str())
+    );
+
+    let (after, count_after) = e.embedding_for_cluster(&owner).expect("centroid");
+    assert_eq!(
+        count_after,
+        count_before + 1,
+        "the observation was recorded"
+    );
+    assert_ne!(after, before, "and it moved the centroid");
+}
+
+#[test]
+fn an_unpadded_group_member_does_teach_the_cluster() {
+    let e = engine();
+    let owner = e
+        .assign_turn_acoustically(&leaning(0, 1, 0.0))
+        .expect("cluster");
+    let (_, count_before) = e.embedding_for_cluster(&owner).expect("centroid");
+
+    assert!(e.attach_embedding_to_cluster(&owner, &leaning(0, 1, 0.1), true));
+
+    let (_, count_after) = e.embedding_for_cluster(&owner).expect("centroid");
+    assert_eq!(
+        count_after,
+        count_before + 1,
+        "the observation was recorded"
+    );
+}
+
+#[test]
+fn binding_refuses_what_the_caller_must_not_attribute() {
+    let e = engine();
+    let owner = e
+        .assign_turn_acoustically(&leaning(0, 1, 0.0))
+        .expect("cluster");
+
+    // A cluster merged away on another thread between the group's decision and
+    // this call. Returning true here would have the worker record a timeline
+    // span pointing at a dead identity.
+    assert!(
+        !e.attach_embedding_to_cluster("no-such-cluster", &leaning(0, 1, 0.0), true),
+        "an unknown cluster is not something to attribute a row to"
+    );
+
+    // `embed_turn_16k` rejects only a non-positive norm, so a NaN component
+    // reaches here; before this path existed such a turn produced no span at
+    // all, because `assign_turn_acoustically` returned None.
+    assert!(
+        !e.attach_embedding_to_cluster(&owner, &vec![f32::NAN; 256], true),
+        "an unusable embedding is not an observation"
+    );
+    assert!(!e.attach_embedding_to_cluster(&owner, &[], false));
+}
+
+#[test]
+fn a_mid_session_embedder_change_does_not_erase_what_a_cluster_learned() {
+    // `observe_turn_embedding` already refuses this and keeps the centroid.
+    // The first version of `attach_embedding_to_cluster` replaced it instead,
+    // silently resetting the count to 1.
+    let e = engine();
+    let owner = e
+        .assign_turn_acoustically(&leaning(0, 1, 0.0))
+        .expect("cluster");
+    assert!(e.attach_embedding_to_cluster(&owner, &leaning(0, 1, 0.1), true));
+    let (kept, count) = e.embedding_for_cluster(&owner).expect("centroid");
+
+    assert!(
+        !e.attach_embedding_to_cluster(&owner, &vec![0.5f32; 128], true),
+        "a different-width embedding wins nothing"
+    );
+
+    let (after, after_count) = e.embedding_for_cluster(&owner).expect("centroid");
+    assert_eq!(after, kept, "the established centroid survives");
+    assert_eq!(after_count, count, "and so does its evidence count");
+}
+
+fn synthetic_voice_embedding(mut seed: u64) -> Vec<f32> {
+    let mut embedding = Vec::with_capacity(256);
+    for _ in 0..256 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let unit = (seed as u32) as f32 / u32::MAX as f32;
+        embedding.push(unit * 2.0 - 1.0);
+    }
+    l2_normalize(&mut embedding);
+    embedding
+}
+
+/// Manual, deterministic microbenchmark for LUM-0055's exact matcher. Kept
+/// ignored so normal unit-test latency is unaffected; run in release mode with
+/// `--ignored --nocapture` to compare the same synthetic inputs across changes.
+#[test]
+#[ignore = "manual synthetic scale benchmark"]
+fn voice_library_match_synthetic_scale() {
+    for (library_size, decisions) in [(10, 20_000), (100, 2_000), (1_000, 200), (10_000, 20)] {
+        let e = engine();
+        let query = synthetic_voice_embedding(1);
+        let cluster_id = e.resolve_label("S1").expect("cluster").cluster_id;
+        let _ = e.observe_turn_embedding("S1", &query);
+        let _ = e.observe_turn_embedding("S1", &query);
+
+        let mut profiles = Vec::with_capacity(library_size);
+        profiles.push(("profile-best".to_string(), query));
+        profiles.extend((1..library_size).map(|index| {
+            (
+                format!("profile-{index}"),
+                synthetic_voice_embedding(index as u64 + 1),
+            )
+        }));
+        e.load_profile_embeddings(profiles);
+
+        let clone_candidates = || {
+            let st = e.read();
+            st.profile_embeddings
+                .iter()
+                .map(|(profile_id, embedding)| (profile_id.clone(), embedding.clone()))
+                .collect::<Vec<_>>()
+        };
+        let control_candidates = clone_candidates();
+        assert_eq!(
+            e.acoustic_library_match(&cluster_id, &control_candidates),
+            e.seeded_acoustic_library_match(&cluster_id),
+            "borrowed scan changed the exact verdict at {library_size} profiles"
+        );
+        for _ in 0..3 {
+            let candidates = clone_candidates();
+            std::hint::black_box(e.acoustic_library_match(&cluster_id, &candidates));
+            std::hint::black_box(e.seeded_acoustic_library_match(&cluster_id));
+        }
+        let legacy_started = std::time::Instant::now();
+        for _ in 0..decisions {
+            let candidates = clone_candidates();
+            std::hint::black_box(e.acoustic_library_match(&cluster_id, &candidates));
+        }
+        let legacy_elapsed = legacy_started.elapsed();
+
+        let borrowed_started = std::time::Instant::now();
+        for _ in 0..decisions {
+            std::hint::black_box(e.seeded_acoustic_library_match(&cluster_id));
+        }
+        let borrowed_elapsed = borrowed_started.elapsed();
+        println!(
+            "voice_library_match profiles={library_size} decisions={decisions} legacy_clone_ns={} borrowed_ns={}",
+            legacy_elapsed.as_nanos() / decisions as u128,
+            borrowed_elapsed.as_nanos() / decisions as u128,
+        );
+    }
 }

@@ -1,5 +1,9 @@
 import { formatUsd } from '@lumen/pricing-presentation';
-import type { ApiCallLogEntry, ApiCallLogSummary } from '@lumen/shared-contracts';
+import {
+  type ApiCallLogEntry,
+  type ApiCallLogSummary,
+  KNOWN_VENDOR_IDS,
+} from '@lumen/shared-contracts';
 import type { ColumnDef } from '@tanstack/react-table';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AdminTable, sortableHeader } from '../components/ui/AdminTable.js';
@@ -42,7 +46,7 @@ export function ApiLogsPage() {
     setError(null);
     return fetchApiLogs({
       ...(userEmail.trim() ? { userEmail: userEmail.trim() } : {}),
-      ...(provider === 'speechmatics' || provider === 'assemblyai' ? { provider } : {}),
+      ...(provider.trim() ? { provider: provider.trim() } : {}),
       ...(operation.trim() ? { operation: operation.trim() } : {}),
       ...(status === 'ok' || status === 'error' || status === 'blocked' ? { status } : {}),
       ...(meetingId.trim() ? { meetingId: meetingId.trim() } : {}),
@@ -53,7 +57,12 @@ export function ApiLogsPage() {
         setSummary(res.summary);
         setTotal(res.total);
       })
-      .catch((e) => setError(e instanceof Error ? e.message : String(e)))
+      .catch((e) => {
+        setEntries([]);
+        setSummary(null);
+        setTotal(0);
+        setError(e instanceof Error ? e.message : String(e));
+      })
       .finally(() => setLoading(false));
   }, [userEmail, provider, operation, status, meetingId]);
 
@@ -135,7 +144,7 @@ export function ApiLogsPage() {
     <>
       <PageHeader
         title="API logs"
-        description="Managed proxy calls from the desktop app — Speechmatics STT, AssemblyAI recap/chat, and usage ingest."
+        description="Managed proxy calls from the desktop app across routed speech and AI vendors."
         action={
           <Button variant="secondary" onClick={() => void load()}>
             Refresh
@@ -168,15 +177,19 @@ export function ApiLogsPage() {
           </label>
           <label className="text-sm">
             <span className="font-medium text-slate-700">Provider</span>
-            <select
+            <input
               className="mt-1 block w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
               value={provider}
               onChange={(e) => setProvider(e.target.value)}
-            >
-              <option value="">All</option>
-              <option value="speechmatics">speechmatics</option>
-              <option value="assemblyai">assemblyai</option>
-            </select>
+              placeholder="all or vendor slug…"
+              list="api-log-provider-options"
+              autoComplete="off"
+            />
+            <datalist id="api-log-provider-options">
+              {KNOWN_VENDOR_IDS.map((vendor) => (
+                <option key={vendor} value={vendor} />
+              ))}
+            </datalist>
           </label>
           <label className="text-sm">
             <span className="font-medium text-slate-700">Operation</span>

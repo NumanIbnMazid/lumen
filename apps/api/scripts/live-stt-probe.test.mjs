@@ -1,0 +1,120 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import {
+  characterErrorRate,
+  meanNativeScore,
+  parseArgs,
+  partialRevisionMetrics,
+  readExactReference,
+  readPcm16Wav,
+  wordErrorRate,
+} from './live-stt-probe.mjs';
+
+function pcm16MonoWav(samples, sampleRate = 16_000) {
+  const dataBytes = samples.length * 2;
+  const wav = Buffer.alloc(44 + dataBytes);
+  wav.write('RIFF', 0);
+  wav.writeUInt32LE(36 + dataBytes, 4);
+  wav.write('WAVE', 8);
+  wav.write('fmt ', 12);
+  wav.writeUInt32LE(16, 16);
+  wav.writeUInt16LE(1, 20);
+  wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(sampleRate, 24);
+  wav.writeUInt32LE(sampleRate * 2, 28);
+  wav.writeUInt16LE(2, 32);
+  wav.writeUInt16LE(16, 34);
+  wav.write('data', 36);
+  wav.writeUInt32LE(dataBytes, 40);
+  samples.forEach((sample, index) => wav.writeInt16LE(sample, 44 + index * 2));
+  return wav;
+}
+
+describe('live STT probe', () => {
+  it('expands all to exactly the three implemented live adapters', () => {
+    const defaults = parseArgs(['--file', 'fixture.wav']);
+    expect(defaults.vendors).toEqual(['speechmatics', 'soniox', 'elevenlabs']);
+    expect(defaults.chunkMs).toBe(100);
+    expect(defaults.sonioxStopMode).toBe('eos');
+    expect(() => parseArgs(['--file', 'fixture.wav', '--vendor', 'assemblyai'])).toThrow(
+      /unsupported live vendor/
+    );
+  });
+
+  it('accepts explicit chunk and Soniox stop lanes', () => {
+    const options = parseArgs([
+      '--file',
+      'fixture.wav',
+      '--chunk-ms',
+      '20',
+      '--soniox-stop-mode',
+      'finalize-close',
+    ]);
+    expect(options.chunkMs).toBe(20);
+    expect(options.sonioxStopMode).toBe('finalize-close');
+    expect(() =>
+      parseArgs(['--file', 'fixture.wav', '--soniox-stop-mode', 'periodic-finalize'])
+    ).toThrow(/--soniox-stop-mode/);
+  });
+
+  it('reads and duration-limits a PCM16 mono 16 kHz fixture', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lumen-live-probe-'));
+    try {
+      const path = join(dir, 'fixture.wav');
+      writeFileSync(path, pcm16MonoWav(Array.from({ length: 32_000 }, (_, index) => index % 100)));
+      const fixture = readPcm16Wav(path, 1.25);
+      expect(fixture.durationMs).toBe(1_250);
+      expect(fixture.audio.length).toBe(40_000);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('scores case and punctuation independently from word errors', () => {
+    expect(wordErrorRate('Hello, world!', 'hello world')).toBe(0);
+    expect(wordErrorRate('one two three', 'one four three')).toBeCloseTo(1 / 3);
+  });
+
+  it('preserves Bengali combining marks that distinguish words', () => {
+    expect(wordErrorRate('এটিকে মঙ্গলবার।', 'এটিকে মঙ্গলবার')).toBe(0);
+    expect(wordErrorRate('দিন', 'দীন')).toBe(1);
+    expect(characterErrorRate('এটিকে মঙ্গলবার।', 'এটিকে মঙ্গলবার')).toBe(0);
+    expect(characterErrorRate('দিন', 'দীন')).toBeCloseTo(1 / 3);
+  });
+
+  it('separates monotonic partial growth from non-monotonic retractions', () => {
+    expect(
+      partialRevisionMetrics([
+        { type: 'partial', text: 'hello' },
+        { type: 'partial', text: 'hello wrong' },
+        { type: 'partial', text: 'hello right' },
+        { type: 'final', text: 'hello right' },
+        { type: 'partial', text: 'a new utterance does not retract the prior one' },
+      ])
+    ).toEqual({
+      partialCount: 4,
+      nonMonotonicRevisionCount: 1,
+      maxRetractedCharacters: 5,
+    });
+  });
+
+  it('accepts transcription truth only as an explicit exact-reference file', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lumen-live-reference-'));
+    try {
+      const path = join(dir, 'reference.txt');
+      writeFileSync(path, 'The exact selected waveform transcript.\n');
+      expect(readExactReference(path)).toBe('The exact selected waveform transcript.');
+      expect(() => readExactReference(join(dir, 'missing.txt'))).toThrow();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps unavailable native evidence distinct from a genuine zero', () => {
+    expect(meanNativeScore([undefined, Number.NaN, 2], (value) => value <= 1)).toBeNull();
+    expect(meanNativeScore([0, 0.8, undefined], (value) => value >= 0 && value <= 1)).toBe(0.4);
+    expect(meanNativeScore([-0.2, -0.6, 0.1], (value) => value <= 0)).toBeCloseTo(-0.4);
+  });
+});

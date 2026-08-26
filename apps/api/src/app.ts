@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import {
-  defaultRoutingPolicy,
   defaultVendorSeed,
   diffRoutingPolicies,
+  diffVendorRoutingMoves,
   isAutoLanguage,
   resolveEffectiveLanguage,
   resolveVendorChain,
@@ -128,6 +128,11 @@ import { buildEffectiveConfig } from './services/config.js';
 import { buildEntitlement } from './services/entitlements.js';
 import { buildAdminRevenueReport } from './services/finance-admin.js';
 import { buildPricingMonitorReport, runPricingMonitor } from './services/pricing-monitor.js';
+import {
+  readRoutingPolicyState,
+  routingPolicyAdminResponse,
+  validateOperationalRoutingPolicy,
+} from './services/routing-policy.js';
 import { claimTrial } from './services/trial.js';
 import { applyAdminUsageAdjustment, resolveEffectiveUsage } from './services/usage-adjustments.js';
 import { enrichUsageEventsForIngest } from './services/usage-enrich.js';
@@ -143,6 +148,11 @@ import { buildVendorUsageSummary } from './services/vendor-usage.js';
 export interface AppDeps {
   env: ApiEnv;
   store: ControlPlaneStore;
+  /**
+   * Resolved control-plane backend. Admin-only runtime metadata: never include
+   * a connection string, host, driver error, or other topology detail.
+   */
+  backend?: import('./db/factory.js').StoreBackend;
   verifier: AuthVerifier;
   signer: SignerKeys;
   speechmatics: SpeechmaticsTokenMinter;
@@ -179,7 +189,17 @@ export interface AppDeps {
 
 const BATCH_TOKEN_TTL_SECONDS = 900;
 const RECAP_MAX_TOKENS = 16_384;
-const CHAT_MAX_TOKENS = 1_024;
+/**
+ * Completion ceiling for one assistant answer on the managed path. This is the
+ * server-side mirror of `CHAT_MAX_TOKENS` in
+ * `apps/desktop/src-tauri/src/session_chat_ai.rs`; the two must move together.
+ * They had drifted — desktop/BYO was raised to 2_048 for LUM-0143 and this was
+ * left at 1_024, so managed users (the default) kept the lower ceiling, and a
+ * length cut-off there is indistinguishable from a grounding failure. Cost of
+ * the raise is bounded by the extra 1_024 output tokens at $0.40/Mtok, i.e.
+ * ≤ $0.00041 per answer, and only on answers that would have been truncated.
+ */
+const CHAT_MAX_TOKENS = 2_048;
 
 const SPEECHMATICS_UNCONFIGURED_BODY = {
   error: 'speechmatics_unconfigured',
@@ -192,6 +212,20 @@ const ASSEMBLYAI_UNCONFIGURED_BODY = {
   message:
     'LUMEN_ASSEMBLYAI_API_KEY is not set on this API host. Recap and chat cannot run until the operator configures it.',
 } as const;
+
+function liveVendorConfigurationError(env: ApiEnv, vendor: string): string | null {
+  if (process.env.VITEST === 'true') return null;
+  if (vendor === 'soniox') {
+    return env.sonioxApiKey ? null : 'soniox_unconfigured';
+  }
+  if (vendor === 'elevenlabs') {
+    return env.elevenLabsApiKey ? null : 'elevenlabs_unconfigured';
+  }
+  if (vendor === 'speechmatics') {
+    return env.speechmaticsApiKey ? null : 'speechmatics_unconfigured';
+  }
+  return `unsupported_live_vendor:${vendor}`;
+}
 
 /** Block token mint when the operator has not configured Speechmatics (except Vitest). */
 function speechmaticsUnconfiguredResponse(
@@ -225,7 +259,20 @@ const AiProxyRequest = z.object({
     .min(1),
 });
 
-const SessionTokenRequest = z.object({ sessionId: z.string().min(1) });
+const SessionTokenRequest = z.object({
+  sessionId: z.string().min(1),
+  language: z.string().min(1).optional(),
+  /**
+   * Reconnects pin the processor already streaming this meeting. The server
+   * must never turn a credential refresh into a mid-meeting vendor switch.
+   */
+  expectedVendor: z.string().min(1).optional(),
+  /**
+   * New clients explicitly opt into trying the configured chain before audio
+   * starts. Legacy clients omit this and retain primary-only behavior.
+   */
+  allowPrestreamFallback: z.boolean().optional(),
+});
 const SessionCloseRequest = z.object({ sessionId: z.string().min(1) });
 const BatchRequest = z.object({
   meetingId: z.string().min(1),
@@ -240,6 +287,7 @@ const BatchMultipartFields = BatchRequest.extend({
 });
 const BatchTokenRequest = z.object({
   reprocess: z.boolean().optional().default(false),
+  language: z.string().min(1).optional(),
 });
 const DriftCheckRequest = z.object({
   observations: z
@@ -259,27 +307,116 @@ const DriftCheckRequest = z.object({
 // SKU set a changed route must be priced for (default: the SKUs the replaced vendor
 // already prices — the coverage the new vendor must match).
 const RoutingPolicyPreviewRequest = z.object({
+  expectedVersion: z
+    .number()
+    .int()
+    .nonnegative()
+    .max(Number.MAX_SAFE_INTEGER - 1),
+  mode: z.enum(['update', 'repair']),
   policy: VendorRoutingPolicy,
   // Keyed by capability id (plain string keys; unknown keys are simply never matched).
   requiredSkusByCapability: z.record(z.string(), z.array(z.string().min(1))).optional(),
   targetGrossMarginFraction: z.number().positive().max(1).optional(),
 });
 
-function llmRates(
+const RoutingPolicyUpdateRequest = RoutingPolicyPreviewRequest.pick({
+  expectedVersion: true,
+  mode: true,
+  policy: true,
+});
+
+// biome-ignore lint/suspicious/noExplicitAny: Hono context type varies by route
+function routingPolicyConflict(c: any, expectedVersion: number, currentVersion: number) {
+  return c.body(
+    JSON.stringify({
+      type: 'https://lumen.app/problems/routing-policy-version-conflict',
+      title: 'Routing policy changed',
+      status: 409,
+      detail: 'Reload the current policy, then explicitly reapply or discard your draft.',
+      code: 'routing_policy_version_conflict',
+      expectedVersion,
+      currentVersion,
+    }),
+    409,
+    {
+      'content-type': 'application/problem+json',
+      'cache-control': 'no-store',
+    }
+  );
+}
+
+function llmRateCoverage(
   cards: readonly ProviderRateCard[],
   model: string,
   // LUM-0043: rates follow the routed LLM vendor so COGS stays correct if the
   // routing policy ever moves llm.* off assemblyai (the only active vendor today).
   provider = 'assemblyai'
-): { inRate: number; outRate: number } {
+): { inRate: number; outRate: number; missingUnits: Array<'mtok_in' | 'mtok_out'> } {
   const sku = `llm:${model}`;
-  const inRate = cards.find(
+  const inCard = cards.find(
     (c) => c.provider === provider && c.sku === sku && c.unit === 'mtok_in'
   );
-  const outRate = cards.find(
+  const outCard = cards.find(
     (c) => c.provider === provider && c.sku === sku && c.unit === 'mtok_out'
   );
-  return { inRate: inRate?.unitCostUsd ?? 0, outRate: outRate?.unitCostUsd ?? 0 };
+  const missingUnits: Array<'mtok_in' | 'mtok_out'> = [];
+  if (!inCard) missingUnits.push('mtok_in');
+  if (!outCard) missingUnits.push('mtok_out');
+  return {
+    inRate: inCard?.unitCostUsd ?? 0,
+    outRate: outCard?.unitCostUsd ?? 0,
+    missingUnits,
+  };
+}
+
+type LlmModelChange = { capability: 'llm.recap' | 'llm.chat'; model: string };
+
+async function findLlmRateCardProblem(
+  deps: AppDeps,
+  changes: readonly LlmModelChange[]
+): Promise<{
+  error: 'llm_rate_card_missing';
+  provider: string;
+  model: string;
+  sku: string;
+  missingUnits: Array<'mtok_in' | 'mtok_out'>;
+} | null> {
+  if (changes.length === 0) return null;
+  const [cards, policyState] = await Promise.all([
+    deps.store.listRateCards(),
+    readRoutingPolicyState(deps.store, deps.routingPolicy, deps.now?.() ?? Date.now()),
+  ]);
+  const policy = policyState.state === 'valid' ? policyState.policy : undefined;
+  for (const change of changes) {
+    const provider = policy
+      ? (resolveVendorChain(policy, change.capability, {})[0] ?? 'assemblyai')
+      : 'assemblyai';
+    const coverage = llmRateCoverage(cards, change.model, provider);
+    if (coverage.missingUnits.length > 0) {
+      return {
+        error: 'llm_rate_card_missing',
+        provider,
+        model: change.model,
+        sku: `llm:${change.model}`,
+        missingUnits: coverage.missingUnits,
+      };
+    }
+  }
+  return null;
+}
+
+function modelChanges(value: {
+  recapModel?: string | undefined;
+  chatModel?: string | undefined;
+}): LlmModelChange[] {
+  return [
+    value.recapModel !== undefined
+      ? { capability: 'llm.recap' as const, model: value.recapModel }
+      : null,
+    value.chatModel !== undefined
+      ? { capability: 'llm.chat' as const, model: value.chatModel }
+      : null,
+  ].filter((change): change is LlmModelChange => change !== null);
 }
 
 const DEFAULT_CORS_ORIGINS = [
@@ -387,7 +524,7 @@ export function createApp(deps: AppDeps): Hono {
   app.get('/health', async (c) => {
     const components: Record<string, string> = {};
     try {
-      await deps.store.getRoutingPolicy(); // cheap control-plane read
+      await deps.store.getRoutingPolicySnapshot(); // cheap control-plane read
       components.store = 'ok';
     } catch {
       components.store = 'error';
@@ -584,19 +721,22 @@ export function createApp(deps: AppDeps): Hono {
   // --- live session token mint -----------------------------------------
   app.post('/session/token', async (c) => {
     const apiCtx = beginApiCall(c.get('requestId'));
-    // Vendor routing (LUM-0043): stt.live is token PROVISIONING (the client
-    // connects to the vendor socket directly), so the policy decides which
-    // vendor's access we grant + attribute. Only speechmatics has a live
-    // provisioner today; other routed vendors fall back to the direct minter.
-    const livePolicy = (await deps.store.getRoutingPolicy()) ?? deps.routingPolicy;
-    const liveVendor = livePolicy
-      ? (resolveVendorChain(livePolicy, 'stt.live', {})[0] ?? 'speechmatics')
-      : 'speechmatics';
+    // Vendor routing (LUM-0043/LUM-0189): resolve the complete pre-stream
+    // provisioning chain. Invalid persisted policy is never activated, and an
+    // actual grant must identify the exact vendor we attempted.
+    const livePolicyState = await readRoutingPolicyState(
+      deps.store,
+      deps.routingPolicy,
+      deps.now?.() ?? Date.now()
+    );
+    const routeSeed = defaultVendorSeed(deps.now?.() ?? Date.now());
+    let liveVendors: string[] = [];
+    let liveVendor = 'routing-policy';
     const user = await authed(c.req.header('authorization'), deps);
     if (!user) {
       await finishApiCall(apiCalls, apiCtx, {
         provider: liveVendor,
-        operation: 'speechmatics.session_token',
+        operation: 'stt.live_session',
         status: 'error',
         httpStatus: 401,
         errorCode: 'unauthorized',
@@ -607,7 +747,7 @@ export function createApp(deps: AppDeps): Hono {
     if (!body.success) {
       await finishApiCall(apiCalls, apiCtx, {
         provider: liveVendor,
-        operation: 'speechmatics.session_token',
+        operation: 'stt.live_session',
         userId: user.userId,
         userEmail: await resolveUserEmail(deps.store, user.userId),
         status: 'error',
@@ -617,19 +757,95 @@ export function createApp(deps: AppDeps): Hono {
       return c.json({ error: 'bad_request' }, 400);
     }
 
+    if (livePolicyState.state === 'invalid') {
+      await finishApiCall(apiCalls, apiCtx, {
+        provider: 'routing-policy',
+        operation: 'stt.live_session',
+        userId: user.userId,
+        sessionId: body.data.sessionId,
+        status: 'error',
+        httpStatus: 503,
+        errorCode: 'invalid_routing_policy',
+      });
+      return c.json(
+        {
+          error: 'invalid_routing_policy',
+          message:
+            'Live transcription routing is invalid. Ask an administrator to repair the policy.',
+        },
+        503
+      );
+    }
+
     const entitlement = await buildEntitlement(
       deps.store,
       user.userId,
       now(),
       deps.env.snapshotTtlMs
     );
+    let config: Awaited<ReturnType<typeof buildEffectiveConfig>>;
+    try {
+      config = await buildEffectiveConfig(deps.store, user.userId);
+    } catch {
+      await finishApiCall(apiCalls, apiCtx, {
+        provider: 'routing-policy',
+        operation: 'stt.live_session',
+        userId: user.userId,
+        sessionId: body.data.sessionId,
+        status: 'error',
+        httpStatus: 503,
+        errorCode: 'live_configuration_failed',
+      });
+      return c.json(
+        {
+          error: 'live_configuration_failed',
+          message: 'Live transcription configuration could not be prepared.',
+        },
+        503
+      );
+    }
+    liveVendors = resolveVendorChain(livePolicyState.policy, 'stt.live', {
+      ...(body.data.language ? { language: body.data.language } : {}),
+      planSlug: entitlement.planSlug,
+      region: config.region.value,
+      bucketKey: user.userId,
+    });
+    liveVendor = liveVendors[0] ?? 'routing-policy';
+    if (liveVendors.length === 0) {
+      await finishApiCall(apiCalls, apiCtx, {
+        provider: 'routing-policy',
+        operation: 'stt.live_session',
+        userId: user.userId,
+        sessionId: body.data.sessionId,
+        status: 'error',
+        httpStatus: 503,
+        errorCode: 'invalid_routing_policy',
+      });
+      return c.json(
+        {
+          error: 'invalid_routing_policy',
+          message:
+            'Live transcription has no enabled route. Ask an administrator to repair the policy.',
+        },
+        503
+      );
+    }
     const active = await deps.store.getActiveSessionCount(user.userId);
     const decision = canStartLiveSession(entitlement, active, now());
-    if (!decision.allow) {
-      const code = decision.reason === 'concurrency_limit' ? 429 : 402;
+    // LUM-0138: a mid-meeting vendor drop makes the desktop re-mint a token for
+    // the SAME session, and that session still holds its own slot — so this
+    // count includes the caller. Pre-judging concurrency here deadlocks every
+    // reconnect on a concurrency-1 plan and silently kills the rest of the
+    // meeting. `tryOpenSession` below is the authoritative atomic reservation
+    // and is documented idempotent for the same sessionId, so let it decide
+    // concurrency; it returns the identical 429 for a genuinely-full account.
+    if (!decision.allow && decision.reason !== 'concurrency_limit') {
+      // Every remaining blocked reason is an entitlement problem, not a slot
+      // problem, so they are all 402. Concurrency keeps its 429 below.
+      const code = 402;
       await finishApiCall(apiCalls, apiCtx, {
         provider: liveVendor,
-        operation: 'speechmatics.session_token',
+        operation: 'stt.live_session',
         userId: user.userId,
         userEmail: await resolveUserEmail(deps.store, user.userId),
         sessionId: body.data.sessionId,
@@ -640,15 +856,15 @@ export function createApp(deps: AppDeps): Hono {
       return c.json({ error: 'blocked', reason: decision.reason }, code);
     }
 
-    const reserved = await deps.store.tryOpenSession(
+    const reservation = await deps.store.tryOpenSession(
       user.userId,
       body.data.sessionId,
       entitlement.concurrencyLimit
     );
-    if (!reserved) {
+    if (!reservation) {
       await finishApiCall(apiCalls, apiCtx, {
         provider: liveVendor,
-        operation: 'speechmatics.session_token',
+        operation: 'stt.live_session',
         userId: user.userId,
         userEmail: await resolveUserEmail(deps.store, user.userId),
         sessionId: body.data.sessionId,
@@ -659,68 +875,212 @@ export function createApp(deps: AppDeps): Hono {
       return c.json({ error: 'blocked', reason: 'concurrency_limit' }, 429);
     }
 
-    const speechmaticsBlocked = speechmaticsUnconfiguredResponse(c, deps.env);
-    if (speechmaticsBlocked) {
-      await deps.store.closeSession(user.userId, body.data.sessionId);
+    const isNewSession = reservation.state === 'opened';
+    const generation = reservation.generation;
+    const recordLiveFailure = async (
+      errorCode: string,
+      httpStatus: number,
+      provider = 'routing-policy'
+    ) => {
       await finishApiCall(apiCalls, apiCtx, {
-        provider: liveVendor,
-        operation: 'speechmatics.session_token',
+        provider,
+        operation: 'stt.live_session',
         userId: user.userId,
-        userEmail: await resolveUserEmail(deps.store, user.userId),
         sessionId: body.data.sessionId,
         status: 'error',
-        httpStatus: 503,
-        errorCode: 'speechmatics_unconfigured',
+        httpStatus,
+        errorCode,
       });
-      return speechmaticsBlocked;
+    };
+    const closeReservedLifecycle = async () => {
+      if (generation) {
+        await deps.store.closeSessionGeneration(user.userId, body.data.sessionId, generation);
+      }
+    };
+    if (!generation) {
+      await recordLiveFailure('live_session_lifecycle_invalid', 409);
+      return c.json(
+        {
+          error: 'live_session_lifecycle_invalid',
+          message: 'The live transcription session must be restarted.',
+        },
+        409
+      );
+    }
+    if (isNewSession && body.data.expectedVendor) {
+      await closeReservedLifecycle();
+      await recordLiveFailure('live_regrant_requires_active_session', 409);
+      return c.json(
+        {
+          error: 'live_regrant_requires_active_session',
+          message: 'A vendor-specific re-grant requires an active live session.',
+        },
+        409
+      );
+    }
+    if (reservation.state === 'refreshed' && !reservation.vendor) {
+      await recordLiveFailure('live_session_initializing', 409);
+      return c.json(
+        {
+          error: 'live_session_initializing',
+          message: 'The first live transcription grant is still being prepared.',
+        },
+        409
+      );
+    }
+    const boundVendor = reservation.state === 'refreshed' ? reservation.vendor : null;
+    if (boundVendor && body.data.expectedVendor && body.data.expectedVendor !== boundVendor) {
+      await recordLiveFailure('live_regrant_vendor_mismatch', 409, boundVendor);
+      return c.json(
+        {
+          error: 'live_regrant_vendor_mismatch',
+          message: 'The requested vendor does not match this live session.',
+        },
+        409
+      );
+    }
+    if (boundVendor && !liveVendors.includes(boundVendor)) {
+      await recordLiveFailure('live_regrant_vendor_unavailable', 409, boundVendor);
+      return c.json(
+        {
+          error: 'live_regrant_vendor_unavailable',
+          message: 'The current live transcription vendor is no longer available in policy.',
+        },
+        409
+      );
     }
 
-    const config = await buildEffectiveConfig(deps.store, user.userId);
-    const channel = speechmaticsChannel('live', config.liveAccuracy.value);
-    // Provision via the authMode-driven seam (LUM-0062): temp-token vendors mint a
-    // short-lived token for a direct client connection; server-proxy vendors get a
-    // relay ticket and the desktop streams through Lumen. The vendor master key
-    // never reaches the client.
-    const at = deps.now?.() ?? Date.now();
-    const authMode =
-      defaultVendorSeed(at).find((v) => v.id === liveVendor)?.authMode ?? 'temp-token';
-    let grant: LiveGrant;
-    try {
-      grant = await provisionLive(
-        {
-          speechmatics: deps.speechmatics,
-          elevenLabsApiKey: deps.env.elevenLabsApiKey,
-          relayWssBaseUrl: deps.env.relayWssBaseUrl,
-          signingPrivateKey: deps.signer.privateKey,
-        },
-        {
-          vendor: liveVendor,
-          authMode,
-          region: config.region.value,
-          userId: user.userId,
-          sessionId: body.data.sessionId,
-          sonioxEndpointing: config.sonioxEndpointing,
+    const provisioningVendors = boundVendor
+      ? [boundVendor]
+      : isNewSession && body.data.allowPrestreamFallback === true
+        ? liveVendors
+        : liveVendors.slice(0, 1);
+    let grant: LiveGrant | null = null;
+    let selectedLiveVendor = provisioningVendors[0] ?? liveVendor;
+    let channel =
+      selectedLiveVendor === 'speechmatics'
+        ? speechmaticsChannel('live', config.liveAccuracy.value)
+        : `stt.live.${selectedLiveVendor}`;
+    let attemptedVendorCount = 0;
+    for (const candidateVendor of provisioningVendors) {
+      if (liveVendorConfigurationError(deps.env, candidateVendor)) continue;
+      const candidate = routeSeed.find((vendor) => vendor.id === candidateVendor);
+      if (!candidate) continue;
+      attemptedVendorCount += 1;
+      try {
+        const candidateGrant = await provisionLive(
+          {
+            speechmatics: deps.speechmatics,
+            elevenLabsApiKey: deps.env.elevenLabsApiKey,
+            sonioxApiKey: deps.env.sonioxApiKey,
+            relayWssBaseUrl: deps.env.relayWssBaseUrl,
+            signingPrivateKey: deps.signer.privateKey,
+          },
+          {
+            vendor: candidateVendor,
+            authMode: candidate.authMode,
+            region: config.region.value,
+            userId: user.userId,
+            sessionId: body.data.sessionId,
+            sonioxEndpointing: config.sonioxEndpointing,
+          }
+        );
+        if (candidateGrant.vendor !== candidateVendor) {
+          throw new Error('live_grant_vendor_mismatch');
         }
-      );
-    } catch (err) {
-      await deps.store.closeSession(user.userId, body.data.sessionId);
+        grant = candidateGrant;
+        selectedLiveVendor = candidateVendor;
+        channel =
+          candidateVendor === 'speechmatics'
+            ? speechmaticsChannel('live', config.liveAccuracy.value)
+            : `stt.live.${candidateVendor}`;
+        break;
+      } catch {
+        // Pre-stream provisioning failure: try only the next explicitly
+        // configured vendor. No session event or audio egress has occurred yet.
+      }
+    }
+    if (!grant) {
+      if (isNewSession) {
+        await closeReservedLifecycle();
+      }
       await finishApiCall(apiCalls, apiCtx, {
-        provider: liveVendor,
-        operation: 'speechmatics.session_token',
+        provider: 'routing-policy',
+        operation: 'stt.live_session',
         userId: user.userId,
         userEmail: await resolveUserEmail(deps.store, user.userId),
         sessionId: body.data.sessionId,
         channel,
         status: 'error',
-        httpStatus: 502,
-        errorCode: err instanceof Error ? err.message : 'mint_failed',
-        metadata: { region: config.region.value, accuracy: config.liveAccuracy.value },
+        httpStatus: 503,
+        errorCode: 'live_provisioning_failed',
+        metadata: {
+          region: config.region.value,
+          accuracy: config.liveAccuracy.value,
+          routeVendorCount: liveVendors.length,
+          candidateVendorCount: provisioningVendors.length,
+          attemptedVendorCount,
+          reconnect: !isNewSession,
+        },
       });
-      throw err;
+      return c.json(
+        {
+          error: 'live_provisioning_failed',
+          message: 'No configured live transcription vendor could be provisioned.',
+        },
+        503
+      );
+    }
+    let durableVendor: string | null;
+    try {
+      durableVendor = await deps.store.finalizeSessionGrant(
+        user.userId,
+        body.data.sessionId,
+        generation,
+        selectedLiveVendor
+      );
+    } catch {
+      if (isNewSession) {
+        await closeReservedLifecycle().catch(() => {});
+      }
+      await recordLiveFailure('live_session_binding_failed', 503);
+      return c.json(
+        {
+          error: 'live_session_binding_failed',
+          message: 'The live transcription session could not be finalized.',
+        },
+        503
+      );
+    }
+    if (!durableVendor) {
+      if (isNewSession) {
+        await closeReservedLifecycle();
+      }
+      await recordLiveFailure('live_session_stale', 409);
+      return c.json(
+        {
+          error: 'live_session_stale',
+          message: 'The live transcription session changed while the grant was prepared.',
+        },
+        409
+      );
+    }
+    if (durableVendor !== selectedLiveVendor) {
+      if (isNewSession) {
+        await closeReservedLifecycle();
+      }
+      await recordLiveFailure('live_session_binding_failed', 409);
+      return c.json(
+        {
+          error: 'live_session_binding_failed',
+          message: 'The live transcription session could not be finalized.',
+        },
+        409
+      );
     }
     await finishApiCall(apiCalls, apiCtx, {
-      provider: liveVendor,
-      operation: 'speechmatics.session_token',
+      provider: selectedLiveVendor,
+      operation: 'stt.live_session',
       userId: user.userId,
       userEmail: await resolveUserEmail(deps.store, user.userId),
       sessionId: body.data.sessionId,
@@ -732,12 +1092,14 @@ export function createApp(deps: AppDeps): Hono {
     // Emitted only once the grant is issued, so every session.open reflects a live
     // session that actually started (error/rollback paths above close the slot and
     // never emit a dangling open).
-    eventLog({
-      event: 'session.open',
-      requestId: c.get('requestId'),
-      userId: user.userId,
-      fields: { sessionId: body.data.sessionId, vendor: liveVendor },
-    });
+    if (isNewSession) {
+      eventLog({
+        event: 'session.open',
+        requestId: c.get('requestId'),
+        userId: user.userId,
+        fields: { sessionId: body.data.sessionId, vendor: selectedLiveVendor },
+      });
+    }
     // `grant` is the source of truth. Flat token/wssUrl are kept for older desktop
     // builds and only populated for the direct (temp-token) arm.
     return c.json({
@@ -950,6 +1312,55 @@ export function createApp(deps: AppDeps): Hono {
       return c.json({ error: 'blocked', reason: 'minutes_exhausted' }, 402);
     }
 
+    const config = await buildEffectiveConfig(deps.store, user.userId);
+    const policyState = await readRoutingPolicyState(deps.store, deps.routingPolicy, now());
+    const batchVendor =
+      policyState.state === 'valid'
+        ? (resolveVendorChain(policyState.policy, 'stt.batch', {
+            ...(body.data.language ? { language: body.data.language } : {}),
+            planSlug: entitlement.planSlug,
+            region: config.region.value,
+            bucketKey: user.userId,
+          })[0] ?? null)
+        : null;
+    if (policyState.state === 'invalid' || batchVendor === null) {
+      await finishApiCall(apiCalls, apiCtx, {
+        provider: 'routing-policy',
+        operation: 'speechmatics.batch_token',
+        userId: user.userId,
+        userEmail: await resolveUserEmail(deps.store, user.userId),
+        status: 'error',
+        httpStatus: 503,
+        errorCode: 'invalid_routing_policy',
+      });
+      return c.json(
+        {
+          error: 'invalid_routing_policy',
+          message:
+            'Batch transcription has no valid enabled route. Ask an administrator to repair the policy.',
+        },
+        503
+      );
+    }
+    if (batchVendor !== 'speechmatics') {
+      await finishApiCall(apiCalls, apiCtx, {
+        provider: batchVendor,
+        operation: 'speechmatics.batch_token',
+        userId: user.userId,
+        userEmail: await resolveUserEmail(deps.store, user.userId),
+        status: 'error',
+        httpStatus: 503,
+        errorCode: 'unsupported_routing_vendor',
+      });
+      return c.json(
+        {
+          error: 'unsupported_routing_vendor',
+          message: `Batch transcription adapter for '${batchVendor}' is not available.`,
+        },
+        503
+      );
+    }
+
     const speechmaticsBlocked = speechmaticsUnconfiguredResponse(c, deps.env);
     if (speechmaticsBlocked) {
       await finishApiCall(apiCalls, apiCtx, {
@@ -964,7 +1375,6 @@ export function createApp(deps: AppDeps): Hono {
       return speechmaticsBlocked;
     }
 
-    const config = await buildEffectiveConfig(deps.store, user.userId);
     const channel = speechmaticsChannel('batch', config.batchAccuracy.value);
     const token = await deps.speechmatics.mintBatchToken({
       region: config.region.value,
@@ -1023,20 +1433,63 @@ export function createApp(deps: AppDeps): Hono {
 
     const config = await buildEffectiveConfig(deps.store, user.userId);
     if (isMultipart) {
-      const speechmaticsBlocked = speechmaticsUnconfiguredResponse(c, deps.env);
-      if (speechmaticsBlocked) return speechmaticsBlocked;
+      const activePolicyState = await readRoutingPolicyState(deps.store, deps.routingPolicy, now());
+      if (activePolicyState.state === 'invalid') {
+        return c.json(
+          {
+            error: 'invalid_routing_policy',
+            message:
+              'Batch transcription routing is invalid. Ask an administrator to repair the policy.',
+          },
+          503
+        );
+      }
       if (!body.data.audio) return c.json({ error: 'bad_request', message: 'audio required' }, 400);
+      const declaredLanguage = body.data.language;
+      const preDetectionLanguage = isAutoLanguage(declaredLanguage) ? undefined : declaredLanguage;
+      const unresolvedBatchVendors = resolveVendorChain(activePolicyState.policy, 'stt.batch', {
+        ...(preDetectionLanguage ? { language: preDetectionLanguage } : {}),
+        planSlug: entitlement.planSlug,
+        region: config.region.value,
+        bucketKey: user.userId,
+      });
+      if (unresolvedBatchVendors.length === 0) {
+        return c.json(
+          {
+            error: 'invalid_routing_policy',
+            message:
+              'Batch transcription has no enabled route. Ask an administrator to repair the policy.',
+          },
+          503
+        );
+      }
+      const unresolvedBatchVendor = unresolvedBatchVendors[0];
+      const languageSelectorsAreSpeechmatics = activePolicyState.policy.routes
+        .find((route) => route.capability === 'stt.batch')
+        ?.selectors.filter((selector) => selector.kind === 'language')
+        .every((selector) => selector.vendorId === 'speechmatics');
+      if (
+        unresolvedBatchVendor !== 'speechmatics' ||
+        (isAutoLanguage(declaredLanguage) && languageSelectorsAreSpeechmatics === false)
+      ) {
+        return c.json(
+          {
+            error: 'unsupported_routing_vendor',
+            message: `Batch transcription adapter for '${unresolvedBatchVendor}' is not available.`,
+          },
+          503
+        );
+      }
       // Vendor routing (LUM-0043): when a routing policy is wired, resolve the
       // stt.batch vendor by capability and run through the capability adapter so
       // production traffic exercises the resolver and usage is attributed to the
-      // resolved vendor. Only `speechmatics` has a batch adapter today, so any other
-      // routed vendor falls back to the direct path. No policy → legacy direct path.
+      // resolved vendor. Only `speechmatics` has a batch adapter today; every other
+      // route fails closed until its exact adapter is wired.
       let result: { jobId: string; transcript: unknown };
       let routedVendor = 'speechmatics';
       // Language resolution (LUM-0051): `auto` triggers detection so the routing
       // selectors + attribution use the DETECTED language; a manual language is
       // honored as-is (detector not called). No detector wired → fall back.
-      const declaredLanguage = body.data.language;
       const fallbackLanguage = body.data.fallbackLanguage ?? 'en';
       // Run detection only for `auto` + a wired detector; record what it reported
       // (its primary language + confidence) even if we then decline to trust it.
@@ -1057,20 +1510,42 @@ export function createApp(deps: AppDeps): Hono {
       // Shared resolver (LUM-0051): manual selection wins; a CONFIDENT detection
       // wins under auto; else the fallback. Confidence-gating means a low-confidence
       // guess routes to the fallback instead of mis-attributing the whole transcript.
-      const effectiveLanguage = resolveEffectiveLanguage({
+      const resolvedLanguage = resolveEffectiveLanguage({
         declared: declaredLanguage,
         detected,
         fallback: fallbackLanguage,
-      }).language;
-      const activePolicy = (await deps.store.getRoutingPolicy()) ?? deps.routingPolicy;
-      const resolvedBatchVendor = activePolicy
-        ? (resolveVendorChain(activePolicy, 'stt.batch', {
-            language: effectiveLanguage,
-            region: config.region.value,
-            bucketKey: user.userId, // stable canary bucketing per user (LUM-0043)
-          })[0] ?? null)
-        : null;
+      });
+      const effectiveLanguage = resolvedLanguage.language;
+      // `effectiveLanguage` is for ROUTING and attribution — it must always be a
+      // concrete tag. The VENDOR request is a different question. When the user asked
+      // for `auto` and we never reached a confident language (`source === 'fallback'`,
+      // which is every request unless `LUMEN_LANGUAGE_DETECT` is wired), collapsing to
+      // the fallback silently transcribes the meeting in the *recap output language* —
+      // a Bengali meeting comes back as confident, complete English. Send `auto` so
+      // Speechmatics runs its own language identification with the fallback only as a
+      // default, which is exactly what the desktop direct path does
+      // (`speechmatics_batch.rs:112-140`). LUM-0158.
+      const vendorLanguage = resolvedLanguage.source === 'fallback' ? 'auto' : effectiveLanguage;
+      const resolvedBatchVendor =
+        resolveVendorChain(activePolicyState.policy, 'stt.batch', {
+          language: effectiveLanguage,
+          planSlug: entitlement.planSlug,
+          region: config.region.value,
+          bucketKey: user.userId, // stable canary bucketing per user (LUM-0043)
+        })[0] ?? null;
+      if (!resolvedBatchVendor) {
+        return c.json(
+          {
+            error: 'invalid_routing_policy',
+            message:
+              'Batch transcription has no enabled route. Ask an administrator to repair the policy.',
+          },
+          503
+        );
+      }
       if (resolvedBatchVendor === 'speechmatics') {
+        const speechmaticsBlocked = speechmaticsUnconfiguredResponse(c, deps.env);
+        if (speechmaticsBlocked) return speechmaticsBlocked;
         const adapter = new SpeechmaticsBatchAdapter(deps.batch, {
           region: config.region.value,
           accuracy: config.batchAccuracy.value,
@@ -1078,7 +1553,7 @@ export function createApp(deps: AppDeps): Hono {
         const cap = await adapter.transcribeBatch({
           audio: body.data.audio,
           durationSeconds: body.data.durationSeconds,
-          language: effectiveLanguage,
+          language: vendorLanguage,
           fallbackLanguage: fallbackLanguage,
           context: {
             userId: user.userId,
@@ -1090,15 +1565,13 @@ export function createApp(deps: AppDeps): Hono {
         result = { jobId: cap.vendorJobId, transcript: cap.transcript };
         routedVendor = cap.usage.vendorId;
       } else {
-        result = await deps.batch.transcribe({
-          meetingId: body.data.meetingId,
-          durationSeconds: body.data.durationSeconds,
-          accuracy: config.batchAccuracy.value,
-          language: effectiveLanguage,
-          fallbackLanguage: fallbackLanguage,
-          region: config.region.value,
-          audio: body.data.audio,
-        });
+        return c.json(
+          {
+            error: 'unsupported_routing_vendor',
+            message: `Batch transcription adapter for '${resolvedBatchVendor}' is not available.`,
+          },
+          503
+        );
       }
       const channel = speechmaticsChannel('batch', config.batchAccuracy.value);
       await finishApiCall(apiCalls, apiCtx, {
@@ -1315,12 +1788,13 @@ export function createApp(deps: AppDeps): Hono {
     if (denied) return denied;
     const at = deps.now?.() ?? Date.now();
     const vendors = defaultVendorSeed(at);
-    const policy =
-      (await deps.store.getRoutingPolicy()) ?? deps.routingPolicy ?? defaultRoutingPolicy(at);
+    const policyState = await readRoutingPolicyState(deps.store, deps.routingPolicy, at);
     return c.json({
       vendors,
-      routing: summarizeRouting(policy, vendors),
-      policyVersion: policy.version,
+      routing: policyState.state === 'valid' ? summarizeRouting(policyState.policy, vendors) : [],
+      policyVersion: policyState.revision,
+      policyState: policyState.state,
+      policyProblems: policyState.state === 'invalid' ? policyState.problems : [],
     });
   });
 
@@ -1332,9 +1806,9 @@ export function createApp(deps: AppDeps): Hono {
     const denied = adminDenied(c, auth);
     if (denied) return denied;
     const at = deps.now?.() ?? Date.now();
-    const policy =
-      (await deps.store.getRoutingPolicy()) ?? deps.routingPolicy ?? defaultRoutingPolicy(at);
-    return c.json({ policy });
+    const state = await readRoutingPolicyState(deps.store, deps.routingPolicy, at);
+    c.header('cache-control', 'no-store');
+    return c.json(routingPolicyAdminResponse(state));
   });
 
   // Persist the dashboard-owned routing policy (LUM-0043). Validated against the
@@ -1344,26 +1818,72 @@ export function createApp(deps: AppDeps): Hono {
     const auth = await adminUser(c.req.header('authorization'), deps);
     const denied = adminDenied(c, auth);
     if (denied) return denied;
-    const parsed = VendorRoutingPolicy.safeParse(await safeJson(c));
+    const parsed = RoutingPolicyUpdateRequest.safeParse(await safeJson(c));
     if (!parsed.success) {
       return c.json({ error: 'bad_request', message: 'invalid routing policy' }, 400);
     }
     const at = deps.now?.() ?? Date.now();
-    const problems = validateRoutingPolicy(parsed.data, defaultVendorSeed(at));
+    const state = await readRoutingPolicyState(deps.store, deps.routingPolicy, at);
+    if (state.revision !== parsed.data.expectedVersion) {
+      return routingPolicyConflict(c, parsed.data.expectedVersion, state.revision);
+    }
+    if (state.state === 'invalid' && parsed.data.mode !== 'repair') {
+      return c.json(
+        {
+          error: 'routing_policy_repair_required',
+          message: 'The stored policy is invalid and requires an explicit repair.',
+          currentVersion: state.revision,
+        },
+        409
+      );
+    }
+    if (state.state === 'valid' && parsed.data.mode !== 'update') {
+      return c.json(
+        {
+          error: 'routing_policy_repair_not_required',
+          message: 'The current policy is valid; use a normal update.',
+          currentVersion: state.revision,
+        },
+        409
+      );
+    }
+    const policy = {
+      ...parsed.data.policy,
+      version: parsed.data.expectedVersion + 1,
+      updatedAt: at,
+      updatedBy: typeof auth === 'object' ? auth.userId : 'admin',
+    };
+    const problems = [
+      ...validateRoutingPolicy(policy, defaultVendorSeed(at)),
+      ...validateOperationalRoutingPolicy(policy),
+    ];
     if (problems.length > 0) {
       return c.json({ error: 'invalid_policy', problems }, 422);
     }
-    const previous = await deps.store.getRoutingPolicy();
-    await deps.store.setRoutingPolicy(parsed.data);
-    // Audit trail: record who changed vendor routing and which capabilities moved.
-    const changes = diffRoutingPolicies(previous, parsed.data);
-    await recordAudit(deps.store, {
-      actorUserId: typeof auth === 'object' ? auth.userId : null,
-      action: 'routing_policy.update',
-      target: `v${parsed.data.version}`,
-      detail: { version: parsed.data.version, changes },
+    const previous = state.state === 'valid' ? state.policy : null;
+    const changes = diffRoutingPolicies(previous, policy);
+    const actorUserId =
+      typeof auth === 'object' && isPersistableUserId(auth.userId) ? auth.userId : null;
+    const result = await deps.store.applyRoutingPolicy({
+      expectedRevision: parsed.data.expectedVersion,
+      policy,
+      audit: {
+        actorUserId,
+        action: parsed.data.mode === 'repair' ? 'routing_policy.repair' : 'routing_policy.update',
+        target: `v${policy.version}`,
+        detail: {
+          fromVersion: parsed.data.expectedVersion,
+          toVersion: policy.version,
+          mode: parsed.data.mode,
+          changes,
+          ...(state.state === 'invalid' ? { priorProblems: state.problems } : {}),
+        },
+      },
     });
-    return c.json({ ok: true, policyVersion: parsed.data.version, changes });
+    if (result.status === 'conflict') {
+      return routingPolicyConflict(c, parsed.data.expectedVersion, result.currentRevision);
+    }
+    return c.json({ ok: true, policyVersion: result.revision, policy, changes });
   });
 
   // Preview the pricing/margin side effects of a candidate routing policy BEFORE it
@@ -1379,13 +1899,41 @@ export function createApp(deps: AppDeps): Hono {
       return c.json({ error: 'bad_request', message: 'invalid preview request' }, 400);
     }
     const at = deps.now?.() ?? Date.now();
-    const problems = validateRoutingPolicy(parsed.data.policy, defaultVendorSeed(at));
+    const state = await readRoutingPolicyState(deps.store, deps.routingPolicy, at);
+    if (state.revision !== parsed.data.expectedVersion) {
+      return routingPolicyConflict(c, parsed.data.expectedVersion, state.revision);
+    }
+    if (
+      (state.state === 'invalid' && parsed.data.mode !== 'repair') ||
+      (state.state === 'valid' && parsed.data.mode !== 'update')
+    ) {
+      return c.json(
+        {
+          error:
+            state.state === 'invalid'
+              ? 'routing_policy_repair_required'
+              : 'routing_policy_repair_not_required',
+          currentVersion: state.revision,
+        },
+        409
+      );
+    }
+    const candidate = {
+      ...parsed.data.policy,
+      version: parsed.data.expectedVersion + 1,
+      updatedAt: at,
+      updatedBy: typeof auth === 'object' ? auth.userId : 'admin',
+    };
+    const problems = [
+      ...validateRoutingPolicy(candidate, defaultVendorSeed(at)),
+      ...validateOperationalRoutingPolicy(candidate),
+    ];
     if (problems.length > 0) {
       return c.json({ error: 'invalid_policy', problems }, 422);
     }
-    const current =
-      (await deps.store.getRoutingPolicy()) ?? deps.routingPolicy ?? defaultRoutingPolicy(at);
-    const changes = diffRoutingPolicies(current, parsed.data.policy);
+    const current = state.state === 'valid' ? state.policy : null;
+    const changes = diffRoutingPolicies(current, candidate);
+    const vendorMoves = diffVendorRoutingMoves(current, candidate);
     const [rateCards, revisions] = await Promise.all([
       deps.store.listRateCards(),
       deps.store.listPlanRevisions(),
@@ -1399,7 +1947,7 @@ export function createApp(deps: AppDeps): Hono {
       skusByVendor.set(card.provider, list);
     }
     const overrides: Record<string, string[]> = parsed.data.requiredSkusByCapability ?? {};
-    const previews = changes.map((change) => {
+    const previews = vendorMoves.map((change) => {
       const requiredSkus =
         overrides[change.capability] ??
         (change.fromVendorId ? (skusByVendor.get(change.fromVendorId) ?? []) : []);
@@ -1415,7 +1963,7 @@ export function createApp(deps: AppDeps): Hono {
           : {}),
       });
     });
-    return c.json({ changes, previews });
+    return c.json({ policy: candidate, changes, previews });
   });
 
   app.post('/admin/drift-check', async (c) => {
@@ -1558,6 +2106,7 @@ export function createApp(deps: AppDeps): Hono {
       planDistribution[s.planRevisionId] = (planDistribution[s.planRevisionId] ?? 0) + 1;
     }
     return c.json({
+      storeBackend: deps.backend ?? 'unknown',
       plans: { total: plans.length, public: plans.filter((p) => p.isPublic).length },
       subscribers: { total: subs.length, active, trialing },
       planDistribution,
@@ -1728,6 +2277,8 @@ export function createApp(deps: AppDeps): Hono {
     if (denied) return denied;
     const body = UpdateGlobalConfigRequest.safeParse(await safeJson(c));
     if (!body.success) return c.json({ error: 'bad_request' }, 400);
+    const pricingProblem = await findLlmRateCardProblem(deps, modelChanges(body.data));
+    if (pricingProblem) return c.json(pricingProblem, 409);
     const current = await deps.store.getGlobalConfigDefaults();
     const next = Object.fromEntries(
       Object.entries({ ...current, ...body.data }).filter(([, value]) => value !== undefined)
@@ -1762,6 +2313,11 @@ export function createApp(deps: AppDeps): Hono {
     if (denied) return denied;
     const body = CreatePlanRevisionRequest.safeParse(await safeJson(c));
     if (!body.success) return c.json({ error: 'bad_request' }, 400);
+    const pricingProblem = await findLlmRateCardProblem(
+      deps,
+      modelChanges(body.data.technical ?? {})
+    );
+    if (pricingProblem) return c.json(pricingProblem, 409);
     try {
       const revision = await createPlanRevisionFromBase(deps.store, body.data);
       await recordAudit(deps.store, {
@@ -1782,6 +2338,11 @@ export function createApp(deps: AppDeps): Hono {
     if (denied) return denied;
     const body = UpdatePlanRevisionRequest.safeParse(await safeJson(c));
     if (!body.success) return c.json({ error: 'bad_request' }, 400);
+    const pricingProblem = await findLlmRateCardProblem(
+      deps,
+      modelChanges(body.data.technical ?? {})
+    );
+    if (pricingProblem) return c.json(pricingProblem, 409);
     try {
       const result = await updatePlanRevision(deps.store, c.req.param('id'), body.data);
       await recordAudit(deps.store, {
@@ -1916,6 +2477,8 @@ export function createApp(deps: AppDeps): Hono {
     const userId = c.req.param('id');
     const body = UserConfigOverrideRequest.safeParse(await safeJson(c));
     if (!body.success) return c.json({ error: 'bad_request' }, 400);
+    const pricingProblem = await findLlmRateCardProblem(deps, modelChanges(body.data));
+    if (pricingProblem) return c.json(pricingProblem, 409);
     const existing = await deps.store.getUserConfigOverride(userId);
     const override = mergeUserConfigOverridePatch(existing, body.data);
     await deps.store.setUserConfigOverride(userId, override);
@@ -1949,6 +2512,8 @@ export function createApp(deps: AppDeps): Hono {
     if (denied) return denied;
     const body = BulkUserConfigOverrideRequest.safeParse(await safeJson(c));
     if (!body.success) return c.json({ error: 'bad_request' }, 400);
+    const pricingProblem = await findLlmRateCardProblem(deps, modelChanges(body.data.override));
+    if (pricingProblem) return c.json(pricingProblem, 409);
     const result = await applyBulkUserConfigOverride(deps.store, body.data);
     await recordAudit(deps.store, {
       actorUserId: typeof auth === 'object' ? auth.userId : null,
@@ -2108,6 +2673,8 @@ export function createApp(deps: AppDeps): Hono {
     if (denied) return denied;
     const body = CreateConfigRolloutRequest.safeParse(await safeJson(c));
     if (!body.success) return c.json({ error: 'bad_request' }, 400);
+    const pricingProblem = await findLlmRateCardProblem(deps, modelChanges(body.data.override));
+    if (pricingProblem) return c.json(pricingProblem, 409);
     try {
       const job = await createConfigRollout(
         deps.store,
@@ -2480,10 +3047,8 @@ async function proxyAi(
   // assemblyai has an LLM gateway today, so the resolved vendor is assemblyai
   // unless an operator points the route elsewhere; no policy → assemblyai.
   const llmCapability = kind === 'recap' ? ('llm.recap' as const) : ('llm.chat' as const);
-  const llmPolicy = (await deps.store.getRoutingPolicy()) ?? deps.routingPolicy;
-  const llmVendor = llmPolicy
-    ? (resolveVendorChain(llmPolicy, llmCapability, {})[0] ?? 'assemblyai')
-    : 'assemblyai';
+  const llmPolicyState = await readRoutingPolicyState(deps.store, deps.routingPolicy, now());
+  let llmVendor = 'routing-policy';
   const user = await authed(c.req.header('authorization'), deps);
   if (!user) {
     await finishApiCall(apiCalls, apiCtx, {
@@ -2508,20 +3073,24 @@ async function proxyAi(
     });
     return c.json({ error: 'bad_request' }, 400);
   }
-
-  const assemblyAiBlocked = assemblyAiUnconfiguredResponse(c, deps.env);
-  if (assemblyAiBlocked) {
+  if (llmPolicyState.state === 'invalid') {
     await finishApiCall(apiCalls, apiCtx, {
-      provider: llmVendor,
+      provider: 'routing-policy',
       operation,
       userId: user.userId,
       userEmail: await resolveUserEmail(deps.store, user.userId),
       meetingId: body.data.meetingId,
       status: 'error',
       httpStatus: 503,
-      errorCode: 'assemblyai_unconfigured',
+      errorCode: 'invalid_routing_policy',
     });
-    return assemblyAiBlocked;
+    return c.json(
+      {
+        error: 'invalid_routing_policy',
+        message: 'AI routing is invalid. Ask an administrator to repair the policy.',
+      },
+      503
+    );
   }
 
   const entitlement = await buildEntitlement(
@@ -2548,15 +3117,92 @@ async function proxyAi(
   }
 
   const config = await buildEffectiveConfig(deps.store, user.userId);
+  llmVendor =
+    resolveVendorChain(llmPolicyState.policy, llmCapability, {
+      planSlug: entitlement.planSlug,
+      region: config.region.value,
+      bucketKey: user.userId,
+    })[0] ?? 'routing-policy';
+  if (llmVendor === 'routing-policy') {
+    await finishApiCall(apiCalls, apiCtx, {
+      provider: 'routing-policy',
+      operation,
+      userId: user.userId,
+      userEmail: await resolveUserEmail(deps.store, user.userId),
+      meetingId: body.data.meetingId,
+      status: 'error',
+      httpStatus: 503,
+      errorCode: 'invalid_routing_policy',
+    });
+    return c.json(
+      {
+        error: 'invalid_routing_policy',
+        message: 'AI routing is invalid. Ask an administrator to repair the policy.',
+      },
+      503
+    );
+  }
+  if (llmVendor !== 'assemblyai') {
+    await finishApiCall(apiCalls, apiCtx, {
+      provider: llmVendor,
+      operation,
+      userId: user.userId,
+      userEmail: await resolveUserEmail(deps.store, user.userId),
+      meetingId: body.data.meetingId,
+      status: 'error',
+      httpStatus: 503,
+      errorCode: 'unsupported_routing_vendor',
+    });
+    return c.json(
+      {
+        error: 'unsupported_routing_vendor',
+        message: `AI adapter for '${llmVendor}' is not available.`,
+      },
+      503
+    );
+  }
+
+  const assemblyAiBlocked = assemblyAiUnconfiguredResponse(c, deps.env);
+  if (assemblyAiBlocked) {
+    await finishApiCall(apiCalls, apiCtx, {
+      provider: llmVendor,
+      operation,
+      userId: user.userId,
+      userEmail: await resolveUserEmail(deps.store, user.userId),
+      meetingId: body.data.meetingId,
+      status: 'error',
+      httpStatus: 503,
+      errorCode: 'assemblyai_unconfigured',
+    });
+    return assemblyAiBlocked;
+  }
+
   const cards = await deps.store.listRateCards();
   const model = kind === 'recap' ? config.recapModel : config.chatModel;
   const channel = `llm:${model}`;
-  const { inRate, outRate } = llmRates(cards, model, llmVendor);
-  if (inRate === 0 && outRate === 0) {
-    console.warn(
-      `[lumen-api] no rate card for model ${model}; LLM usage will bill the minimum credit unit`
+  const rateCoverage = llmRateCoverage(cards, model, llmVendor);
+  if (rateCoverage.missingUnits.length > 0) {
+    await finishApiCall(apiCalls, apiCtx, {
+      provider: llmVendor,
+      operation,
+      userId: user.userId,
+      userEmail: await resolveUserEmail(deps.store, user.userId),
+      meetingId: body.data.meetingId,
+      channel,
+      status: 'blocked',
+      httpStatus: 503,
+      errorCode: 'llm_rate_card_missing',
+      metadata: { model, missingUnits: rateCoverage.missingUnits },
+    });
+    return c.json(
+      {
+        error: 'llm_rate_card_missing',
+        reason: 'The configured managed AI model is temporarily unavailable.',
+      },
+      503
     );
   }
+  const { inRate, outRate } = rateCoverage;
 
   const inChars = (body.data.messages as LlmMessage[]).reduce((n, m) => n + m.content.length, 0);
   const estCredits = creditsForLlmUsage(Math.ceil(inChars / 4), 256, inRate, outRate);
@@ -2656,5 +3302,10 @@ async function proxyAi(
   return c.json({
     content: result.content,
     usage: { inTokens: result.inTokens, outTokens: result.outTokens },
+    // Pass the provider's stop reason through so the desktop guard can tell a
+    // length cut-off from a grounding failure. Omitted when the gateway did not
+    // report one — the desktop treats a missing value as "unknown", never as
+    // "stop" (LUM-0143 fix-order item 1).
+    ...(result.finishReason ? { finishReason: result.finishReason } : {}),
   });
 }

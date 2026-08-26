@@ -5,7 +5,9 @@
 **Priority:** P0  
 **Owner:** Unassigned  
 **Created:** 2026-07-05  
-**Updated:** 2026-07-05  
+**Updated:** 2026-08-19
+**Issue:** #83
+**Landed:** commits 44ea4ca, c8a0ee9, dd80159, a4eec45 (merged to `main`)
 **Related:** `docs/project/redesign/vendor-routing-architecture.md`, `LUM-0032`, `LUM-0026`, `LUM-0027`, `LUM-0028`, `LUM-0037`, `LUM-0033`
 
 ## Problem
@@ -163,3 +165,10 @@ Vendors are hardcoded: `packages/shared-contracts/src/providers.ts` fixes `PROVI
 - 2026-07-12 — **Canary vendor rollout landed (dd80159).** Optional per-capability `canary { vendorId, percent }` on `VendorRoutingPolicy`: `resolveVendorChain` routes `percent`% of traffic to the canary vendor ahead of the primary, bucketed deterministically by a stable `bucketKey` (userId) via FNV-1a — a user always lands on the same side, and ramping the percent only ADDS users (no flapping). Precedence: explicit selectors still win; the canary only gradually replaces the PRIMARY for un-selected traffic. Batch path wired to bucket by `user.userId`. This is the "canary rollout" the ticket's admin-side needs — an operator can de-risk a vendor switch before committing it primary. +4 ai-providers tests; shared-contracts 24 + ai-providers 65 + api green. **Remaining:** dashboard Routing Policy UI (incl. a canary control) + usage vendor_id/capability migrations.
 - 2026-07-12 — **Canary surfaced in the dashboard routing table + NUL-byte fix (3c785de, c8a0ee9).** `summarizeRouting` now includes each capability's active canary (vendorId + percent, or null); the Vendor Routing page renders a "Canary" column ("25% to Soniox" badge, else dash), so operators see gradual rollouts at a glance next to primary/fallbacks/selectors. Also fixed a latent defect from the iter-10 selector-diff: a literal NUL byte in `selectorKey` made `file` classify routing.ts as binary + plain grep skip it — replaced with the escaped code point (identical runtime, clean source). ai-providers 66 green; dashboard tsc + biome + production build clean. **Remaining:** a canary EDIT control (percent slider + vendor picker) in the routing editor + usage vendor_id/capability migrations.
 - 2026-07-12 — **Usage vendor/capability attribution: fields now populated (44ea4ca).** `UsageEvent.metadata` already declared `vendorId` + `capability` (the open-vendor, group-by-purpose fields the platform should prefer), but server enrichment only set the legacy `provider` enum, leaving them empty — so usage couldn't be grouped by vendor or capability. `enrichUsageEventsForIngest` now stamps both: `capability` is authoritative from the event kind (`stt.stream.tick`→`stt.live`, `stt.batch.complete`→`stt.batch`, `recap.complete`→`llm.recap`, `chat.complete`→`llm.chat`); `vendorId` defaults to the serving vendor (`speechmatics` STT / `assemblyai` LLM) but **preserves a client-supplied vendorId** so a relay-routed Soniox/ElevenLabs event isn't mis-attributed. Legacy `provider` untouched. 2 tests (default stamping across all four kinds + client-vendorId preservation); api 212 green, tsc+biome clean. **Remaining:** promote `vendor_id`/`capability` from metadata JSON to first-class Postgres columns + a `group by vendor_id, capability` aggregate for the margin/COGS view (additive migration; deploy owner-gated), and the dashboard Routing Policy UI incl. canary control.
+
+## Status audit — 2026-08-19
+
+- `**Landed:**` filled in with the commits that carry this ticket's implementation and are
+  ancestors of `main`, so the `In Review` status is now backed by merged code rather than by
+  assertion. Status left at `In Review` because the ticket still records an outstanding
+  review or owner-verification step.

@@ -14,8 +14,8 @@
 //! 16 kHz mono PCM binary frames. The server replies with `{ tokens: [...] }`
 //! messages; tokens carry `is_final`, `speaker`, `language`, `start_ms`,
 //! `end_ms`. Endpoint detection emits a final `"<end>"` token that closes a
-//! segment. End the stream with an empty text frame; the server sends a final
-//! `{ finished: true }` and closes.
+//! segment. At recording Stop, Lumen sends one manual-finalize request and
+//! drains through the server's `<fin>` acknowledgement before closing.
 
 use std::{
     sync::{
@@ -30,19 +30,27 @@ use futures_util::{
     SinkExt, StreamExt,
 };
 use serde_json::{json, Value};
-use tauri::Emitter;
 use tokio::net::TcpStream;
 use tokio_tungstenite::{
-    connect_async_with_config, tungstenite::Message, MaybeTlsStream, WebSocketStream,
+    connect_async_with_config,
+    tungstenite::{protocol::WebSocketConfig, Message},
+    MaybeTlsStream, WebSocketStream,
 };
 
 use super::live_common::{
-    duration_ms_to_frames, emit_nonblocking, pcm16le_bytes, reconnect_backoff_ms,
-    seconds_to_frames, wall_clock_ms, PartialEvent, SegmentEvent, FRAME_MS, SAFETY_WAKE_MS,
+    acknowledge_pending_audio, emit_nonblocking, emit_ordered_lossless, emit_ordered_partial,
+    new_pending_audio, note_pending_audio, parse_bounded_provider_json, pcm16le_bytes,
+    reconnect_backoff_ms, record_cancelled_pending_audio, report_hard_limit_drops,
+    report_terminal_audio_loss, samples_to_ms, should_shed_uplink, uplink_ring_cap_seconds,
+    uplink_ring_ceiling_seconds, wall_clock_ms, BacklogWarningGate, PartialEvent, SegmentEvent,
+    UplinkDrainMeter, SAFETY_WAKE_MS, UPLINK_SHED_KEEP_FRACTION,
 };
 use crate::{
-    audio::AudioRingBuffer, db::DbHandle, ipc::settings::LiveTranscriptUplinkSettings,
-    live_transcript_buffer::LiveTranscriptBuffer,
+    audio::AudioRingBuffer,
+    cloud::types::{LiveCredentialRenewal, SonioxEndpointing},
+    db::DbHandle,
+    ipc::settings::LiveTranscriptUplinkSettings,
+    live_transcript_buffer::{BoundaryStability, LiveTranscriptBuffer, TurnEvidence, VendorEpoch},
 };
 
 type WsSink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
@@ -51,13 +59,85 @@ type WsSource = SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>;
 const SONIOX_WS_URL: &str = "wss://stt-rt.soniox.com/transcribe-websocket";
 const SONIOX_MODEL: &str = "stt-rt-v5";
 const RECONNECT_MAX_ATTEMPTS: u32 = 6;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const UPLINK_WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 /// The endpoint-detection sentinel Soniox emits to close a segment.
 const ENDPOINT_TOKEN: &str = "<end>";
+/// Acknowledges that every token before a stop-time manual-finalize request is
+/// immutable. This is Lumen's terminal drain barrier because this account did
+/// not return `finished:true` after either documented empty-frame EOS variant.
+const FINALIZE_TOKEN: &str = "<fin>";
+/// Soniox's first-party examples pace 100–120 ms chunks. Coalescing the
+/// capture frames also reduced completion variance in the credentialed probe.
+const SONIOX_UPLINK_BATCH_MS: u64 = 100;
+/// The measured stop-time `<fin>` has ranged from sub-second to about 11 s.
+/// Keep this bounded so stopping a meeting can never reproduce a 44 s hang.
+///
+/// This budget is for the **acknowledgement only**. It used to be armed the
+/// instant stop was pressed, concurrently with `flush_and_finalize` still
+/// pushing the ring — so a 35 s backlog could not possibly drain inside a 15 s
+/// deadline. That is arithmetic, not tuning, and it is why sessions committed
+/// nothing at all. The deadline now starts when the finalize control has
+/// actually been sent; see `FINALIZE_SENT`/`stop_flush_budget`.
+const FINAL_DRAIN_MS: u64 = 15_000;
+/// Ceiling on the stop-time ring flush, sized from the residual backlog rather
+/// than fixed. The uplink can only shift audio at roughly realtime, so a flush
+/// budget is `backlog / observed_rate` plus slack; this caps the pathological
+/// case where the socket has stopped accepting entirely.
+const MAX_STOP_FLUSH_MS: u64 = 10_000;
+/// Slack added on top of `backlog / 1.0x` when sizing the flush budget.
+const STOP_FLUSH_SLACK_MS: u64 = 1_500;
+
+/// Worst-case wall time this backend can hold the exclusive streamer slot after
+/// Stop, before `stop_and_join` clears `active_backend`.
+///
+/// The flush and the `<fin>` barrier are **sequential** (the barrier is armed by
+/// `flush_and_finalize` on its way out), so the worst case is their sum — not
+/// the max, and not `FINAL_DRAIN_MS` alone. Exported because
+/// `ipc::transcription` must size its kick-off retry budget against this; when
+/// the two were maintained independently they drifted 200 ms apart and
+/// reintroduced the retry trap. Anything that changes the stop path must change
+/// this constant.
+pub(crate) const WORST_CASE_STOP_HOLD_MS: u64 =
+    MAX_STOP_FLUSH_MS + FINAL_DRAIN_MS + DRAIN_RECV_MARGIN_MS;
+
+/// Extra time the receiver waits past `FINAL_DRAIN_MS` before abandoning the
+/// `<fin>` acknowledgement.
+pub(crate) const DRAIN_RECV_MARGIN_MS: u64 = 250;
+/// Emit the uplink throughput reading at most this often.
+const DRAIN_REPORT_INTERVAL: Duration = Duration::from_secs(10);
+/// Below this sustained drain rate the uplink cannot keep up with capture, so
+/// any backlog is permanent rather than transient. Realtime is 1.0.
+const STARVED_DRAIN_RATE: f64 = 0.95;
+/// Audio frames sent per wake before the loop re-observes the ring. 10 × 100 ms
+/// = 1 s of audio, so the ring bound is re-evaluated at least once per second of
+/// delivered audio even when the socket is slow. Without this the loop drains
+/// the whole backlog in one pass and cannot notice the ring growing behind it.
+const MAX_FRAMES_PER_WAKE: usize = 10;
 /// Soniox can stream many already-final tokens before it emits an endpoint
 /// sentinel. Waiting for the endpoint means live captions and speaker jobs lag
 /// for the whole utterance. Flush finalized runs once they are long enough to
 /// carry an acoustic embedding; endpoint/finished still flushes any tail.
 const MAX_FINAL_RUN_MS_BEFORE_FLUSH: i64 = 1_200;
+/// LUM-0227 (never cut mid-word): extra time `flush_segment` may keep
+/// accumulating past `MAX_FINAL_RUN_MS_BEFORE_FLUSH` when the cap lands on a
+/// token with no trailing whitespace — the one shape that means the cut could
+/// fall inside a word (see `SonioxFlushReason::may_land_mid_word`).
+///
+/// 400 ms is roughly one more word at a typical speaking rate (150 wpm ⇒
+/// ~400 ms/word): enough for the vendor's next final token to arrive and
+/// settle whether the seam already closed, without the wait becoming
+/// perceptible against the 1.2 s a viewer already waits between duration-cap
+/// flushes. A live Soniox session measured first partial at 1.40 s and first
+/// final at 6.50 s (LUM-0191), so 400 ms is small next to either number — the
+/// owner has separately reported live transcription as slow, and this budget
+/// is sized to not add to that complaint. Past this ceiling, `flush_segment`
+/// flushes regardless, so a stream that happens to never yield whitespace
+/// cannot stall the caption indefinitely; the resulting split is a rare
+/// cosmetic artefact, never a rewrite of an already-committed row (see
+/// `push_final_segment_with_turn_evidence`'s `continues_previous_word`,
+/// which this file now always answers `false`).
+const MAX_MID_WORD_DEFER_MS: i64 = 400;
 
 // ---------------------------------------------------------------------------
 // Streamer
@@ -65,18 +145,33 @@ const MAX_FINAL_RUN_MS_BEFORE_FLUSH: i64 = 1_200;
 
 pub struct SonioxStreamer {
     api_key: String,
+    managed_wss_url: Option<String>,
     uplink: LiveTranscriptUplinkSettings,
+    endpointing: Option<SonioxEndpointing>,
+    renewal: LiveCredentialRenewal,
 }
 
 impl SonioxStreamer {
-    pub fn new(api_key: String, uplink: LiveTranscriptUplinkSettings) -> Self {
-        Self { api_key, uplink }
+    pub fn new(
+        api_key: String,
+        managed_wss_url: Option<String>,
+        uplink: LiveTranscriptUplinkSettings,
+        endpointing: Option<SonioxEndpointing>,
+        renewal: LiveCredentialRenewal,
+    ) -> Self {
+        Self {
+            api_key,
+            managed_wss_url,
+            uplink,
+            endpointing,
+            renewal,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn run(
+    pub fn run<R: tauri::Runtime>(
         self,
-        app: tauri::AppHandle,
+        app: tauri::AppHandle<R>,
         meeting_id: String,
         ring: Arc<AudioRingBuffer>,
         native_rate: u32,
@@ -93,12 +188,15 @@ impl SonioxStreamer {
 
         if let Err(e) = rt.block_on(stream_with_reconnect(
             self.api_key,
+            self.managed_wss_url,
+            self.renewal,
             app.clone(),
             meeting_id,
             ring,
             native_rate,
             language,
             self.uplink,
+            self.endpointing,
             live_buffer,
             stop_rx,
         )) {
@@ -109,14 +207,17 @@ impl SonioxStreamer {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn stream_with_reconnect(
-    api_key: String,
-    app: tauri::AppHandle,
+pub(crate) async fn stream_with_reconnect<R: tauri::Runtime>(
+    mut api_key: String,
+    mut managed_wss_url: Option<String>,
+    renewal: LiveCredentialRenewal,
+    app: tauri::AppHandle<R>,
     meeting_id: String,
     ring: Arc<AudioRingBuffer>,
     native_rate: u32,
     language: Option<String>,
     uplink: LiveTranscriptUplinkSettings,
+    endpointing: Option<SonioxEndpointing>,
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     stop_rx: mpsc::Receiver<()>,
 ) -> Result<(), String> {
@@ -137,18 +238,20 @@ async fn stream_with_reconnect(
     });
 
     let mut reconnect_attempt = 0u32;
-    let result = loop {
+    let result = 'stream: loop {
         if *stop_signal.borrow() {
             break Ok(());
         }
         match stream_once(
             api_key.clone(),
+            managed_wss_url.clone(),
             app.clone(),
             meeting_id.clone(),
             ring.clone(),
             native_rate,
             language.clone(),
             uplink,
+            endpointing.clone(),
             live_buffer.clone(),
             &mut stop_signal,
         )
@@ -188,8 +291,80 @@ async fn stream_with_reconnect(
                 }
             }
         }
+
+        // LUM-0121: the managed direct credential is SINGLE-USE — a reconnect
+        // must carry a fresh grant or it can never authenticate. Re-grant
+        // failures consume reconnect attempts and back off like connection
+        // failures (during a network blip the API is likely unreachable too).
+        if matches!(renewal, LiveCredentialRenewal::Managed { .. }) {
+            loop {
+                if *stop_signal.borrow() {
+                    break 'stream Ok(());
+                }
+                let renewal_for_mint = renewal.clone();
+                let mut mint_task = tokio::task::spawn_blocking(move || {
+                    crate::cloud::types::fresh_direct_credential(
+                        &renewal_for_mint,
+                        "soniox",
+                        &|meeting_id| {
+                            crate::cloud::api_client::remint_session_token(meeting_id, "soniox")
+                        },
+                    )
+                });
+                let minted = tokio::select! {
+                    result = &mut mint_task => {
+                        result
+                            .map_err(|e| format!("re-grant task: {e}"))
+                            .and_then(|inner| inner)
+                    }
+                    changed = stop_signal.changed() => {
+                        if changed.is_err() || *stop_signal.borrow() {
+                            break 'stream Ok(());
+                        }
+                        continue;
+                    }
+                };
+                match minted {
+                    Ok(Some(fresh)) => {
+                        api_key = fresh.token;
+                        managed_wss_url = Some(fresh.wss_url);
+                        break;
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        log::warn!(
+                            "[soniox] managed re-grant failed (attempt {reconnect_attempt}): {e}"
+                        );
+                        if reconnect_attempt >= RECONNECT_MAX_ATTEMPTS {
+                            break 'stream Err(format!(
+                            "Soniox reconnect exhausted after {RECONNECT_MAX_ATTEMPTS} attempts (managed re-grant failing: {e})"
+                        ));
+                        }
+                        reconnect_attempt += 1;
+                        let backoff = reconnect_backoff_ms(reconnect_attempt);
+                        let sleep = tokio::time::sleep(Duration::from_millis(backoff));
+                        tokio::pin!(sleep);
+                        tokio::select! {
+                            _ = &mut sleep => {}
+                            changed = stop_signal.changed() => {
+                                if changed.is_err() || *stop_signal.borrow() {
+                                    break 'stream Ok(());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     };
 
+    report_terminal_audio_loss(
+        &ring,
+        live_buffer.as_ref(),
+        native_rate,
+        "soniox_uplink_hard_limit_terminal",
+        "soniox_terminal_undelivered_audio",
+    );
     stop_thread_exit.store(true, Ordering::Relaxed);
     let _ = stop_thread.join();
     result
@@ -210,8 +385,9 @@ fn is_non_retryable_error(err: &str) -> bool {
         || e.contains("api key")
 }
 
-fn soniox_meeting_config(api_key: &str) -> Value {
-    json!({
+fn soniox_meeting_config(api_key: &str, endpointing: Option<&SonioxEndpointing>) -> Value {
+    let enabled = endpointing.is_some_and(|settings| settings.enabled);
+    let mut config = json!({
         "api_key": api_key,
         "model": SONIOX_MODEL,
         "audio_format": "pcm_s16le",
@@ -219,32 +395,98 @@ fn soniox_meeting_config(api_key: &str) -> Value {
         "num_channels": 1,
         "enable_speaker_diarization": true,
         "enable_language_identification": true,
-        // Endpoint detection is intended for voice-agent response latency.
-        // Soniox documents that early finalization reduces diarization quality;
-        // live partials keep meeting captions responsive without that tradeoff.
-        "enable_endpoint_detection": false,
-    })
+        "enable_endpoint_detection": enabled,
+    });
+    if let Some(settings) = endpointing.filter(|settings| settings.enabled) {
+        config["endpoint_latency_adjustment_level"] = json!(settings.latency_adjustment_level);
+        config["endpoint_sensitivity"] = json!(settings.sensitivity);
+        config["max_endpoint_delay_ms"] = json!(settings.max_delay_ms);
+    }
+    config
+}
+
+fn samples_for_duration_ms(ms: f64, native_rate: u32) -> usize {
+    (ms.max(0.0) / 1_000.0 * native_rate as f64).round() as usize
+}
+
+fn uplink_frame_samples(native_rate: u32) -> usize {
+    samples_for_duration_ms(SONIOX_UPLINK_BATCH_MS as f64, native_rate)
+}
+
+fn finalize_control_text() -> String {
+    json!({ "type": "finalize" }).to_string()
+}
+
+async fn connect_soniox_ws(
+    endpoint: &str,
+) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, String> {
+    #[cfg(test)]
+    if let Some(authority_and_path) = endpoint.strip_prefix("ws://127.0.0.1:") {
+        let authority = format!(
+            "127.0.0.1:{}",
+            authority_and_path.split('/').next().unwrap_or_default()
+        );
+        let stream = TcpStream::connect(&authority)
+            .await
+            .map_err(|e| format!("soniox test connect: {e}"))?;
+        // Set the buffer before the WebSocket handshake; changing it after the
+        // loopback connection is established lets some kernels retain their
+        // auto-tuned window and makes dead-peer tests host-dependent.
+        let _ = socket2::SockRef::from(&stream).set_send_buffer_size(4 * 1_024);
+        let (ws, _) = tokio_tungstenite::client_async(endpoint, MaybeTlsStream::Plain(stream))
+            .await
+            .map_err(|e| format!("soniox test websocket connect: {e}"))?;
+        return Ok(ws);
+    }
+
+    let (ws, _) = connect_async_with_config(
+        endpoint,
+        Some(WebSocketConfig {
+            max_message_size: Some(super::live_common::MAX_INBOUND_EVENT_BYTES),
+            max_frame_size: Some(super::live_common::MAX_INBOUND_EVENT_BYTES),
+            ..WebSocketConfig::default()
+        }),
+        true,
+    )
+    .await
+    .map_err(|e| format!("soniox connect: {e}"))?;
+    Ok(ws)
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn stream_once(
+async fn stream_once<R: tauri::Runtime>(
     api_key: String,
-    app: tauri::AppHandle,
+    managed_wss_url: Option<String>,
+    app: tauri::AppHandle<R>,
     meeting_id: String,
     ring: Arc<AudioRingBuffer>,
     native_rate: u32,
     language: Option<String>,
     uplink: LiveTranscriptUplinkSettings,
+    endpointing: Option<SonioxEndpointing>,
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     stop_signal: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<StreamExit, String> {
-    let (ws, _resp) = connect_async_with_config(SONIOX_WS_URL, None, true)
-        .await
-        .map_err(|e| format!("soniox connect: {e}"))?;
+    let endpoint = managed_wss_url.as_deref().unwrap_or(SONIOX_WS_URL);
+    let connect = tokio::time::timeout(CONNECT_TIMEOUT, connect_soniox_ws(endpoint));
+    tokio::pin!(connect);
+    let ws = tokio::select! {
+        connected = &mut connect => {
+            connected
+                .map_err(|_| format!("soniox connect timed out after {CONNECT_TIMEOUT:?}"))??
+        }
+        changed = stop_signal.changed() => {
+            if changed.is_err() || *stop_signal.borrow() {
+                return Ok(StreamExit::Stopped);
+            }
+            return Ok(StreamExit::Reconnect);
+        }
+    };
     let (mut ws_tx, ws_rx) = ws.split();
+    let pending_audio = new_pending_audio();
 
     // First frame: the JSON config. Raw PCM needs sample_rate + num_channels.
-    let mut config = soniox_meeting_config(&api_key);
+    let mut config = soniox_meeting_config(&api_key, endpointing.as_ref());
     // A configured language biases recognition; "auto"/none lets Soniox
     // auto-detect and code-switch across languages (multilingual-first).
     if let Some(lang) = language
@@ -253,29 +495,115 @@ async fn stream_once(
     {
         config["language_hints"] = json!([lang]);
     }
-    ws_tx
-        .send(Message::Text(config.to_string()))
-        .await
-        .map_err(|e| format!("soniox config send: {e}"))?;
+    let send_config = tokio::time::timeout(
+        UPLINK_WRITE_TIMEOUT,
+        ws_tx.send(Message::Text(config.to_string())),
+    );
+    tokio::pin!(send_config);
+    tokio::select! {
+        result = &mut send_config => {
+            result
+                .map_err(|_| "soniox config write timed out".to_string())?
+                .map_err(|e| format!("soniox config send: {e}"))?;
+        }
+        changed = stop_signal.changed() => {
+            if changed.is_err() || *stop_signal.borrow() {
+                return Ok(StreamExit::Stopped);
+            }
+            return Ok(StreamExit::Reconnect);
+        }
+    }
 
-    let stop_for_recv = stop_signal.clone();
+    let vendor_epoch = live_buffer
+        .as_ref()
+        .map(|buffer| buffer.begin_vendor_epoch("soniox"));
+    if let (Some(buffer), Some(epoch)) = (live_buffer.as_ref(), vendor_epoch.as_ref()) {
+        let _ = buffer.activate_soniox_boundary_epoch(epoch);
+    }
+
+    // The `<fin>` barrier must start when the finalize control is actually on
+    // the wire — NOT when Stop is pressed. Arming it at Stop ran the deadline
+    // concurrently with the ring flush, so any backlog larger than the deadline
+    // could never drain in time (LUM-0090: 35 s backlog vs 15 s deadline).
+    let (finalize_sent_tx, finalize_sent_rx) = tokio::sync::watch::channel(false);
     let mut recv = tokio::spawn(receive_loop(
         ws_rx,
         app.clone(),
         meeting_id.clone(),
         live_buffer.clone(),
-        stop_for_recv,
+        vendor_epoch.clone(),
+        finalize_sent_rx,
     ));
 
-    let send = send_audio_loop(ws_tx, ring, native_rate, uplink, stop_signal.clone());
+    let send = send_audio_loop(
+        ws_tx,
+        ring,
+        native_rate,
+        SonioxSendContext {
+            uplink,
+            live_buffer: live_buffer.clone(),
+            finalize_sent: finalize_sent_tx,
+            stop_signal: stop_signal.clone(),
+            pending_audio: Arc::clone(&pending_audio),
+        },
+    );
     tokio::pin!(send);
 
-    tokio::select! {
+    // HARD, UNCONDITIONAL bound on the whole session — not just on the stop
+    // flush. `flush_and_finalize` is wrapped in a timeout, but that only covers
+    // a socket that wedges *after* Stop was observed. The identical wedge one
+    // statement earlier is not covered and is not reachable from inside either
+    // loop: if `send_audio_loop`'s `feed`/`flush` pends (peer stopped reading ⇒
+    // zero TCP window ⇒ indefinite write), the loop never reaches its
+    // `stop_signal` check, so `flush_and_finalize` — and its timeout — is never
+    // entered, `finalize_sent` is never armed, and `receive_loop` stays in its
+    // untimed `drain_deadline == None` arm awaiting a peer that says nothing.
+    // NEITHER arm below can then complete: `stop_and_join` blocks on `h.join()`
+    // for the life of the process, `active_backend` is never cleared, and every
+    // later recording is refused. That is the exact user-visible signature of
+    // the 2026-07-28 incident ("recording works, captions never come back").
+    //
+    // This arm also turns `WORST_CASE_STOP_HOLD_MS` from an arithmetic claim
+    // into an enforced bound. `ipc::transcription::KICKOFF_RETRY_BUDGET_MS` is
+    // derived from that constant, so before this existed the derivation rested
+    // on nothing the runtime actually guaranteed.
+    let mut hard_stop_watch = stop_signal.clone();
+    let hard_stop = async move {
+        loop {
+            let stopped = *hard_stop_watch.borrow();
+            if stopped {
+                break;
+            }
+            if hard_stop_watch.changed().await.is_err() {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(WORST_CASE_STOP_HOLD_MS)).await;
+    };
+    tokio::pin!(hard_stop);
+
+    let result = tokio::select! {
         send_res = &mut send => {
-            // Sender finished (stop or send error). Let the receiver drain the
-            // server's final tokens briefly, then tear down (dropping the handle
-            // detaches the task; the closed sink makes its socket read end soon).
-            let _ = tokio::time::timeout(Duration::from_millis(1500), &mut recv).await;
+            // At Stop, retain the receiver until Soniox acknowledges the
+            // explicit finalization barrier or the bounded drain expires.
+            if send_res.is_ok()
+                && *stop_signal.borrow()
+                && tokio::time::timeout(Duration::from_millis(FINAL_DRAIN_MS + DRAIN_RECV_MARGIN_MS), &mut recv)
+                    .await
+                    .is_err()
+            {
+                if let Some(buffer) = live_buffer.as_ref() {
+                    buffer.mark_stream_incomplete("soniox_finalize_timeout");
+                }
+            }
+            if !recv.is_finished() {
+                recv.abort();
+            }
+            // Only at a real stop: mid-session reconnects legitimately have no
+            // committed lines yet, and must not raise a dead-session error.
+            if *stop_signal.borrow() {
+                report_terminal_state(&app, live_buffer.as_ref());
+            }
             match send_res {
                 Ok(()) if *stop_signal.borrow() => Ok(StreamExit::Stopped),
                 Ok(()) => Ok(StreamExit::Reconnect),
@@ -283,6 +611,15 @@ async fn stream_once(
             }
         }
         recv_res = &mut recv => {
+            record_cancelled_pending_audio(
+                &pending_audio,
+                live_buffer.as_ref(),
+                native_rate,
+                "soniox_receive_cancelled_pending_audio",
+            );
+            if *stop_signal.borrow() {
+                report_terminal_state(&app, live_buffer.as_ref());
+            }
             match recv_res {
                 Ok(Ok(())) if *stop_signal.borrow() => Ok(StreamExit::Stopped),
                 Ok(Ok(())) => Ok(StreamExit::Reconnect),
@@ -290,70 +627,304 @@ async fn stream_once(
                 Err(e) => Err(format!("soniox recv join: {e}")),
             }
         }
+        _ = &mut hard_stop => {
+            // Dropping this `select!` drops the pinned send future, cancelling
+            // whatever write was pended, and the abort below stops the receiver
+            // so the socket is actually released.
+            if let Some(buffer) = live_buffer.as_ref() {
+                buffer.mark_stream_incomplete("soniox_stop_hold_exceeded");
+            }
+            record_cancelled_pending_audio(
+                &pending_audio,
+                live_buffer.as_ref(),
+                native_rate,
+                "soniox_stop_hold_cancelled_pending_audio",
+            );
+            log::error!(
+                "[soniox] session still had not closed {WORST_CASE_STOP_HOLD_MS} ms after Stop — \
+                 abandoning the socket so the streamer slot is released. Without this the \
+                 process refuses every later recording."
+            );
+            if !recv.is_finished() {
+                recv.abort();
+            }
+            report_terminal_state(&app, live_buffer.as_ref());
+            Ok(StreamExit::Stopped)
+        }
+    };
+    if let (Some(buffer), Some(epoch)) = (live_buffer.as_ref(), vendor_epoch.as_ref()) {
+        buffer.close_epoch_turns(epoch, "soniox_socket_terminal");
+        buffer.retire_soniox_boundary_epoch(epoch);
     }
+    result
 }
 
-/// Drains the audio ring into Soniox as raw `s16le` binary frames. Identical
-/// notify-driven backpressure model as the Speechmatics uplink: coalesced
-/// wakes, ring cap, and skip-to-live so fast speech can't build unbounded lag.
+/// A send-loop iteration gap this large is a stall, not jitter, and is logged
+/// with its cause split (socket-blocked vs runtime-starved).
+const STALL_GAP: Duration = Duration::from_secs(2);
+
+/// Stop-time flush budget, sized from the audio still in the ring rather than
+/// fixed. The uplink shifts audio at roughly realtime, so `backlog + slack` is
+/// the honest expectation; `MAX_STOP_FLUSH_MS` caps a socket that has stopped
+/// accepting entirely.
+fn stop_flush_budget(backlog_ms: i64) -> Duration {
+    let needed = backlog_ms.max(0) as u64 + STOP_FLUSH_SLACK_MS;
+    Duration::from_millis(needed.min(MAX_STOP_FLUSH_MS))
+}
+
+/// Drains the audio ring into Soniox as raw `s16le` binary frames.
+///
+/// Three properties this loop must hold, each of which was violated before:
+/// the ring is bounded (decision 0001), the backlog is *reported* so the commit
+/// seam can attribute latency to it, and shed audio is typed rather than silent.
+struct SonioxSendContext {
+    uplink: LiveTranscriptUplinkSettings,
+    live_buffer: Option<Arc<LiveTranscriptBuffer>>,
+    finalize_sent: tokio::sync::watch::Sender<bool>,
+    stop_signal: tokio::sync::watch::Receiver<bool>,
+    pending_audio: Arc<std::sync::atomic::AtomicUsize>,
+}
+
 async fn send_audio_loop(
     mut ws_tx: WsSink,
     ring: Arc<AudioRingBuffer>,
     native_rate: u32,
-    uplink: LiveTranscriptUplinkSettings,
-    mut stop_signal: tokio::sync::watch::Receiver<bool>,
+    context: SonioxSendContext,
 ) -> Result<(), String> {
-    let frame_samples = (FRAME_MS as f64 / 1000.0 * native_rate as f64) as usize;
-    let max_ring_frames = seconds_to_frames(uplink.max_ring_seconds);
-    let skip_threshold_frames = seconds_to_frames(uplink.skip_after_seconds);
-    let skip_keep_frames = duration_ms_to_frames(uplink.skip_keep_ms as f64);
+    let SonioxSendContext {
+        uplink,
+        live_buffer,
+        finalize_sent,
+        mut stop_signal,
+        pending_audio,
+    } = context;
+    let frame_samples = uplink_frame_samples(native_rate);
+    let cap_samples = samples_for_duration_ms(
+        uplink_ring_cap_seconds(uplink.max_ring_seconds) * 1_000.0,
+        native_rate,
+    );
+    let ceiling_samples = samples_for_duration_ms(
+        uplink_ring_ceiling_seconds(uplink.max_ring_seconds) * 1_000.0,
+        native_rate,
+    );
+    // An explicit skip-to-live keeps its own (tighter, user-chosen) threshold;
+    // the unconditional bound above is the safety floor underneath it.
+    let skip_threshold_samples =
+        samples_for_duration_ms(uplink.skip_after_seconds * 1_000.0, native_rate);
+    let skip_keep_samples = samples_for_duration_ms(uplink.skip_keep_ms as f64, native_rate);
+    let cap_keep_samples = (cap_samples as f64 * UPLINK_SHED_KEEP_FRACTION).round() as usize;
     let safety_wake = Duration::from_millis(SAFETY_WAKE_MS);
+    let mut shed_gate = BacklogWarningGate::default();
+    let mut stall_gate = BacklogWarningGate::default();
+    let mut meter = UplinkDrainMeter::new();
 
     loop {
+        report_hard_limit_drops(
+            &ring,
+            live_buffer.as_ref(),
+            native_rate,
+            "soniox_uplink_hard_limit",
+        );
         if *stop_signal.borrow() {
-            // Flush remaining audio then signal end-of-stream (empty frame).
-            if frame_samples > 0 {
-                while let Some(samples) = ring.try_drain_chunk(frame_samples) {
-                    let _ = ws_tx
-                        .send(Message::Binary(pcm16le_bytes(&samples, native_rate)))
-                        .await;
-                }
-            }
-            let _ = ws_tx.send(Message::Text(String::new())).await;
-            let _ = ws_tx.flush().await;
+            flush_and_finalize(
+                &mut ws_tx,
+                &ring,
+                native_rate,
+                frame_samples,
+                live_buffer.as_ref(),
+                &finalize_sent,
+                &pending_audio,
+            )
+            .await;
             return Ok(());
         }
 
         if frame_samples > 0 {
-            let max_ring_samples = frame_samples.saturating_mul(max_ring_frames);
-            let mut backlog_frames = ring.len() / frame_samples;
-            if uplink.skip_to_live_enabled
-                && backlog_frames >= skip_threshold_frames.min(max_ring_frames)
-            {
-                let keep_samples = frame_samples.saturating_mul(skip_keep_frames);
-                let skipped = ring.skip_to_live(keep_samples);
+            let mut queued_samples = ring.len();
+
+            // Explicit user-enabled skip-to-live: jump to near-live early.
+            if uplink.skip_to_live_enabled && queued_samples >= skip_threshold_samples {
+                let skipped = ring.skip_to_live(skip_keep_samples);
                 if skipped > 0 {
-                    log::warn!(
-                        "[soniox] explicit skip-to-live: dropped {:.2}s backlog",
-                        skipped as f64 / native_rate as f64
+                    report_shed(
+                        live_buffer.as_ref(),
+                        skipped,
+                        native_rate,
+                        "soniox_dropped_audio",
+                        meter.recent_rate(),
+                        &mut shed_gate,
                     );
                 }
-                backlog_frames = ring.len() / frame_samples;
-            } else if !uplink.skip_to_live_enabled && ring.len() > max_ring_samples {
-                log::warn!(
-                    "[soniox] lossless uplink backlog: {:.2}s retained; skip-to-live is disabled",
-                    ring.len() as f64 / native_rate as f64
-                );
+                queued_samples = ring.len();
             }
 
+            // Bound the ring (decision 0001). Not a flat cap: above the soft cap
+            // we shed only what the measured drain rate says cannot clear inside
+            // the recovery budget, so a recoverable excursion still costs delay
+            // rather than words. Above the ceiling we shed regardless.
+            if should_shed_uplink(
+                queued_samples,
+                cap_samples,
+                ceiling_samples,
+                native_rate,
+                meter.recent_rate(),
+            ) {
+                let skipped = ring.skip_to_live(cap_keep_samples.min(cap_samples));
+                if skipped > 0 {
+                    report_shed(
+                        live_buffer.as_ref(),
+                        skipped,
+                        native_rate,
+                        "soniox_uplink_ring_overflow",
+                        meter.recent_rate(),
+                        &mut shed_gate,
+                    );
+                }
+                queued_samples = ring.len();
+            } else if queued_samples <= cap_samples / 2 {
+                shed_gate.mark_recovered();
+            }
+
+            if let Some(buffer) = live_buffer.as_ref() {
+                buffer.record_uplink_backlog_ms(samples_to_ms(queued_samples, native_rate));
+            }
+
+            // Cap the audio sent per wake so the bound above is re-evaluated
+            // often. Draining the *entire* backlog in one pass means the ring is
+            // only observed between passes, and a pass blocked on a slow socket
+            // can span tens of seconds — during which the ring grows unchecked.
+            // The native replay measured a 15 s peak against a 10 s ceiling from
+            // exactly this. Speechmatics has always capped its per-wake sends
+            // (`UPLINK_FLUSH_BATCHES`); Soniox had no equivalent.
+            let backlog_frames = queued_samples
+                .checked_div(frame_samples)
+                .unwrap_or(0)
+                .min(MAX_FRAMES_PER_WAKE);
+            let mut queued_for_flush = 0usize;
+            let mut drained_for_flush = 0usize;
+            let mut blocked_this_iteration = Duration::ZERO;
             for _ in 0..backlog_frames {
+                // Enforce the ceiling mid-drain too: a single blocked send is
+                // long enough for the producer to overrun it.
+                if ceiling_samples > 0 && ring.len() > ceiling_samples {
+                    break;
+                }
                 let Some(samples) = ring.try_drain_chunk(frame_samples) else {
                     break;
                 };
-                ws_tx
-                    .send(Message::Binary(pcm16le_bytes(&samples, native_rate)))
+                note_pending_audio(&pending_audio, samples.len());
+                let audio_ms = samples_to_ms(samples.len(), native_rate).max(0) as u64;
+                let payload = pcm16le_bytes(&samples, native_rate);
+                let payload_bytes = payload.len();
+                drained_for_flush = drained_for_flush.saturating_add(samples.len());
+                let started = tokio::time::Instant::now();
+                // `feed` queues without flushing; one flush per burst instead of
+                // per frame turns N socket writes into one.
+                if let Err(error) =
+                    tokio::time::timeout(UPLINK_WRITE_TIMEOUT, ws_tx.feed(Message::Binary(payload)))
+                        .await
+                        .map_err(|_| "soniox uplink write timed out".to_string())
+                        .and_then(|result| result.map_err(|e| e.to_string()))
+                {
+                    record_cancelled_pending_audio(
+                        &pending_audio,
+                        live_buffer.as_ref(),
+                        native_rate,
+                        "soniox_uplink_write_dropped_audio",
+                    );
+                    return Err(error);
+                }
+                queued_for_flush += 1;
+                let elapsed = started.elapsed();
+                blocked_this_iteration += elapsed;
+                meter.record_feed(payload_bytes, audio_ms, elapsed);
+            }
+            if queued_for_flush > 0 {
+                let started = tokio::time::Instant::now();
+                if let Err(error) = tokio::time::timeout(UPLINK_WRITE_TIMEOUT, ws_tx.flush())
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|_| "soniox uplink flush timed out".to_string())
+                    .and_then(|result| result.map_err(|e| e.to_string()))
+                {
+                    record_cancelled_pending_audio(
+                        &pending_audio,
+                        live_buffer.as_ref(),
+                        native_rate,
+                        "soniox_uplink_flush_dropped_audio",
+                    );
+                    return Err(error);
+                }
+                acknowledge_pending_audio(&pending_audio, drained_for_flush);
+                let elapsed = started.elapsed();
+                blocked_this_iteration += elapsed;
+                // Wire clock advances ONLY here: the bytes are now in the kernel
+                // socket buffer. Persist it beside the tap clock so the next
+                // failure can be attributed without the rotated log.
+                meter.record_flush(elapsed);
+                if let Some(buffer) = live_buffer.as_ref() {
+                    buffer.record_uplink_send_blocked_ms(meter.blocked_ms());
+                    buffer.record_uplink_wire(
+                        meter.audio_ms_sent() as i64,
+                        meter.bytes_written() as i64,
+                    );
+                    buffer.record_uplink_backlog_ms(samples_to_ms(ring.len(), native_rate));
+                }
+            }
+
+            // Attribute a stalled iteration. This is the measurement the
+            // existing logs cannot make: `arrival lag` stayed flat at ~9 s while
+            // the tap itself crawled at 0.11–0.19x realtime, so nothing in the
+            // record said whether the socket refused audio or the send loop
+            // simply never got to run.
+            let gap = meter.close_iteration(blocked_this_iteration);
+            // LUM-0166: persist the split, not just log it. The verdict below is
+            // gated at 2 s behind a 5 s rate limiter and lands in a rotating
+            // log, so it cannot settle anything after the fact — and a gated
+            // sample is how this project's retracted "median 5.0 s, n=6" was
+            // produced. Recorded only when the ring had a full frame waiting at
+            // wake: with an empty ring the gap is an idle wait, and scoring that
+            // as starvation would bury the signal under the session's idle time.
+            if backlog_frames > 0 {
+                if let Some(buffer) = live_buffer.as_ref() {
+                    buffer.record_uplink_iteration(
+                        gap.total.as_millis().min(i64::MAX as u128) as i64,
+                        gap.blocked.as_millis().min(i64::MAX as u128) as i64,
+                    );
+                }
+            }
+            if gap.total >= STALL_GAP && stall_gate.should_warn(tokio::time::Instant::now()) {
+                let starved = gap.starved();
+                let cause = if gap.blocked > starved {
+                    "SOCKET (vendor is not accepting audio)"
+                } else {
+                    "RUNTIME (send loop was runnable but not scheduled — head-of-line \
+                     blocking from the shared current-thread runtime, not backpressure)"
+                };
+                log::warn!(
+                    "[soniox] uplink stalled {:.1}s ({:.1}s blocked in socket, {:.1}s starved); \
+                     backlog {:.2}s; wire clock {:.2}s delivered, {:.2}s taken from the ring but \
+                     not yet accepted by the socket — dominant cause: {cause}",
+                    gap.total.as_secs_f64(),
+                    gap.blocked.as_secs_f64(),
+                    starved.as_secs_f64(),
+                    ring.len() as f64 / native_rate.max(1) as f64,
+                    meter.audio_ms_sent() as f64 / 1_000.0,
+                    meter.audio_ms_pending() as f64 / 1_000.0,
+                );
+            }
+
+            if let Some(reading) = meter.poll_report(DRAIN_REPORT_INTERVAL) {
+                let backlog_s = ring.len() as f64 / native_rate.max(1) as f64;
+                if reading.interval_rate < STARVED_DRAIN_RATE || backlog_s >= 1.0 {
+                    log::warn!(
+                        "[soniox] uplink drain {:.2}x realtime (session {:.2}x, \
+                         {:.0}% of wall time blocked on the socket); backlog {backlog_s:.2}s. \
+                         Below 1.00x the backlog can only grow.",
+                        reading.interval_rate,
+                        reading.session_rate,
+                        reading.blocked_fraction * 100.0,
+                    );
+                }
             }
         }
 
@@ -363,21 +934,264 @@ async fn send_audio_loop(
             biased;
             changed = stop_signal.changed() => {
                 if changed.is_err() || *stop_signal.borrow() {
-                    if frame_samples > 0 {
-                        while let Some(samples) = ring.try_drain_chunk(frame_samples) {
-                            let _ = ws_tx
-                                .send(Message::Binary(pcm16le_bytes(&samples, native_rate)))
-                                .await;
-                        }
-                    }
-                    let _ = ws_tx.send(Message::Text(String::new())).await;
-                    let _ = ws_tx.flush().await;
+                    flush_and_finalize(
+                        &mut ws_tx,
+                        &ring,
+                        native_rate,
+                        frame_samples,
+                        live_buffer.as_ref(),
+                        &finalize_sent,
+                        &pending_audio,
+                    )
+                    .await;
                     return Ok(());
                 }
             }
             _ = ring.wait_for_push() => {}
             _ = &mut sleep => {}
         }
+    }
+}
+
+/// Record shed audio as typed, durable evidence and log it at most once every
+/// five seconds. Dropping audio is a product decision (0001), so it has to be
+/// observable — never a silent hole.
+fn report_shed(
+    live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
+    skipped_samples: usize,
+    native_rate: u32,
+    signal: &str,
+    drain_rate: Option<f64>,
+    gate: &mut BacklogWarningGate,
+) {
+    let dropped_ms = samples_to_ms(skipped_samples, native_rate);
+    if let Some(buffer) = live_buffer {
+        buffer.record_dropped_audio(dropped_ms, signal);
+    }
+    if gate.should_warn(tokio::time::Instant::now()) {
+        let rate = match drain_rate {
+            Some(rate) => format!("{rate:.2}x realtime"),
+            None => "unmeasured".to_string(),
+        };
+        log::warn!(
+            "[soniox] uplink shed {:.2}s of captured audio to keep captions live \
+             (drain {rate}; signal {signal}). The recording WAV is unaffected — this \
+             window can be recovered by batch re-transcription.",
+            dropped_ms as f64 / 1_000.0,
+        );
+    }
+}
+
+/// Drain every captured sample, then request one terminal finalization. The
+/// `<fin>` acknowledgement is consumed by `receive_loop`; no periodic
+/// finalization is used because Soniox documents its diarization trade-off.
+///
+/// The flush is bounded by `stop_flush_budget`. Previously it was unbounded
+/// while the receiver's 15 s barrier was *already running*, so a large backlog
+/// guaranteed the barrier expired before the finalize control was even sent.
+/// `finalize_sent` is what now arms that barrier, so the two are sequential.
+async fn flush_and_finalize(
+    ws_tx: &mut WsSink,
+    ring: &Arc<AudioRingBuffer>,
+    native_rate: u32,
+    frame_samples: usize,
+    live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
+    finalize_sent: &tokio::sync::watch::Sender<bool>,
+    pending_samples: &std::sync::atomic::AtomicUsize,
+) {
+    let backlog_ms = samples_to_ms(ring.len(), native_rate);
+    let budget = stop_flush_budget(backlog_ms);
+
+    // HARD, UNCONDITIONAL bound — do not remove without replacing it.
+    //
+    // Every await in `drain_then_finalize` writes to a socket that can block
+    // forever once the peer stops reading and the TCP window closes. Sequencing
+    // the `<fin>` barrier behind the flush (which is what fixed LUM-0090) also
+    // deleted the escape hatch that used to cover that: at HEAD the barrier was
+    // armed on `stop_signal`, so the receiver's own expiry fired and
+    // `stream_once`'s `select!` cancelled the pinned send future. Now the
+    // receiver waits on `finalize_sent`, which a wedged write never reaches — so
+    // NEITHER select arm can complete, `stop_and_join` blocks on `h.join()`
+    // forever, `active_backend` is never cleared, and every later recording is
+    // refused for the life of the process. That is strictly worse than the
+    // 15 s trap it replaced, and it presents to the user identically.
+    let drain_result = tokio::time::timeout(
+        budget,
+        drain_then_finalize(ws_tx, ring, native_rate, frame_samples, pending_samples),
+    )
+    .await;
+    let failed = !matches!(drain_result, Ok(Ok(())));
+
+    if failed {
+        if let Some(buffer) = live_buffer {
+            buffer.mark_stream_incomplete("soniox_stop_flush_wedged");
+        }
+        log::error!(
+            "[soniox] stop-time flush wedged after {:.2}s — the socket stopped accepting writes; \
+             abandoning the flush so the session can still close",
+            budget.as_secs_f64(),
+        );
+    }
+
+    // Anything removed from the ring but not covered by a successful socket
+    // flush, plus anything still queued, never reached the vendor. The pending
+    // counter survives cancellation of `drain_then_finalize`, so the in-flight
+    // frame and any previously fed-but-unflushed frames are not silently lost.
+    let pending = pending_samples.swap(0, Ordering::Relaxed);
+    let undrained = ring.len();
+    let lost = pending.saturating_add(undrained);
+    if lost > 0 {
+        let dropped_ms = samples_to_ms(lost, native_rate);
+        ring.clear();
+        if let Some(buffer) = live_buffer {
+            buffer.record_dropped_audio(
+                dropped_ms,
+                if failed {
+                    "soniox_stop_flush_wedged"
+                } else {
+                    "soniox_stop_flush_timeout"
+                },
+            );
+        }
+        log::warn!(
+            "[soniox] stop-time flush budget expired with {:.2}s of captured audio undelivered",
+            dropped_ms as f64 / 1_000.0,
+        );
+    }
+
+    // Arm the receiver's `<fin>` barrier on EVERY path, wedged included. Leaving
+    // it unarmed is precisely what converts a slow socket into a permanent,
+    // process-wide stall.
+    let _ = finalize_sent.send(true);
+}
+
+/// Test seams for the stop-wedge injector. The bound under test lives inside
+/// `flush_and_finalize`, so the injector has to call the real function against a
+/// real wedged socket — re-implementing it in the test would prove nothing.
+#[cfg(test)]
+pub(crate) fn stop_flush_budget_for_test(backlog_ms: i64) -> Duration {
+    stop_flush_budget(backlog_ms)
+}
+
+#[cfg(test)]
+pub(crate) async fn flush_and_finalize_for_test(
+    ws_tx: &mut WsSink,
+    ring: &Arc<AudioRingBuffer>,
+    native_rate: u32,
+    frame_samples: usize,
+    live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
+    finalize_sent: &tokio::sync::watch::Sender<bool>,
+) {
+    let pending_samples = std::sync::atomic::AtomicUsize::new(0);
+    flush_and_finalize(
+        ws_tx,
+        ring,
+        native_rate,
+        frame_samples,
+        live_buffer,
+        finalize_sent,
+        &pending_samples,
+    )
+    .await
+}
+
+/// The drain and the terminal finalize control, split out so the whole sequence
+/// sits under one timeout in `flush_and_finalize`. Deliberately holds no
+/// deadline of its own: checking a deadline *after* `try_drain_chunk` had
+/// already removed a chunk from the ring silently ate that chunk and desynced
+/// the tap from the vendor clock.
+async fn drain_then_finalize(
+    ws_tx: &mut WsSink,
+    ring: &Arc<AudioRingBuffer>,
+    native_rate: u32,
+    frame_samples: usize,
+    pending_samples: &std::sync::atomic::AtomicUsize,
+) -> Result<(), String> {
+    if frame_samples > 0 {
+        while let Some(samples) = ring.try_drain_chunk(frame_samples) {
+            pending_samples.fetch_add(samples.len(), Ordering::Relaxed);
+            ws_tx
+                .feed(Message::Binary(pcm16le_bytes(&samples, native_rate)))
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    let tail = ring.drain_all();
+    if !tail.is_empty() {
+        pending_samples.fetch_add(tail.len(), Ordering::Relaxed);
+        ws_tx
+            .feed(Message::Binary(pcm16le_bytes(&tail, native_rate)))
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    ws_tx
+        .send(Message::Text(finalize_control_text()))
+        .await
+        .map_err(|e| e.to_string())?;
+    ws_tx.flush().await.map_err(|e| e.to_string())?;
+    pending_samples.store(0, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Counts the *shape* of a vendor's token stream, never its content.
+///
+/// LUM-0227 is blocked on one fact nothing in this repository records: which
+/// side of a word this vendor puts its separating whitespace on. The stored
+/// corpus is trimmed, the committed captures are at row level, and the
+/// synthetic fixtures disagree with each other. Guessing produced a rule that
+/// welded three speakers into one row before a test caught it.
+///
+/// Answering it needs a live session — but it does not need a single word of
+/// what anybody said. Whether a token *begins* or *ends* with whitespace is the
+/// whole question, and that is four counters. This deliberately records nothing
+/// else: no text, no lengths, no timings, no speaker labels. There is nothing
+/// here to leak, which is why it can be left switched on.
+///
+/// Reading the result: `leading` far exceeding `trailing` means the space
+/// belongs to the first token of a new word; the reverse means it trails the
+/// last token of the old one. `neither` counts the tokens that continue a word
+/// under whichever convention wins — the ones this ticket exists to rejoin.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct TokenShapeCounts {
+    total: u64,
+    leading: u64,
+    trailing: u64,
+    both: u64,
+    neither: u64,
+}
+
+impl TokenShapeCounts {
+    fn observe(&mut self, token: &str) {
+        // Control tokens are the vendor's punctuation for the protocol, not
+        // speech, and counting them would bias the answer.
+        if token.is_empty() || token == ENDPOINT_TOKEN || token == FINALIZE_TOKEN {
+            return;
+        }
+        let leads = token.starts_with(char::is_whitespace);
+        let trails = token.ends_with(char::is_whitespace);
+        self.total += 1;
+        match (leads, trails) {
+            (true, true) => self.both += 1,
+            (true, false) => self.leading += 1,
+            (false, true) => self.trailing += 1,
+            (false, false) => self.neither += 1,
+        }
+    }
+
+    /// Emitted once when a stream ends, so a session leaves one line behind
+    /// instead of a per-token trickle.
+    fn report(&self) {
+        if self.total == 0 {
+            return;
+        }
+        log::info!(
+            "[soniox] token whitespace shape (LUM-0227): total={} leading={} trailing={} both={} neither={}",
+            self.total,
+            self.leading,
+            self.trailing,
+            self.both,
+            self.neither
+        );
     }
 }
 
@@ -388,8 +1202,24 @@ struct SegmentAccum {
     text: String,
     start_ms: Option<i64>,
     end_ms: Option<i64>,
+    /// Strictly validated normalized end retained only for boundary control.
+    /// Transcript timing keeps its existing defensive normalization behavior.
+    boundary_end_ms: Option<i64>,
     speaker: Option<String>,
     language: Option<String>,
+    confidence_sum: f64,
+    confidence_count: usize,
+    lexical_evidence: Vec<crate::db::TranscriptLexicalEvidenceJson>,
+    /// Whitespace shape of the first and last final token pushed into `text`,
+    /// `None` until a real (non-empty, non-control) token has been seen.
+    ///
+    /// LUM-0227: this is the raw fact `TokenShapeCounts` deliberately does not
+    /// keep per-boundary — whether *this specific* seam carries whitespace on
+    /// either side, which is what decides whether a duration-cap flush landed
+    /// mid-word. `text` is already trimmed by the time a segment is flushed,
+    /// so without these the shape is gone before `flush_segment` ever runs.
+    first_token_leading_whitespace: Option<bool>,
+    last_token_trailing_whitespace: Option<bool>,
 }
 
 impl SegmentAccum {
@@ -405,70 +1235,805 @@ impl SegmentAccum {
     fn reset(&mut self) {
         *self = SegmentAccum::default();
     }
+    fn confidence(&self) -> Option<f64> {
+        super::live_common::mean_provider_confidence(self.confidence_sum, self.confidence_count)
+    }
+    /// Record one final token's whitespace shape, keeping only the first and
+    /// last seen since those are the two edges of this segment's eventual
+    /// seams. Mirrors `TokenShapeCounts::observe`'s control/empty filtering so
+    /// the two stay in agreement about what counts as a real token.
+    fn observe_token_shape(&mut self, token: &str) {
+        if token.is_empty() || token == ENDPOINT_TOKEN || token == FINALIZE_TOKEN {
+            return;
+        }
+        if self.first_token_leading_whitespace.is_none() {
+            self.first_token_leading_whitespace = Some(token.starts_with(char::is_whitespace));
+        }
+        self.last_token_trailing_whitespace = Some(token.ends_with(char::is_whitespace));
+    }
+}
+
+/// Why `flush_segment` is closing the in-flight run right now.
+///
+/// LUM-0227's mid-word deferral hinges entirely on this: exactly one of these
+/// reasons is a boundary Lumen invented rather than one the vendor or the
+/// stream itself declared, and only an invented boundary can fall inside a
+/// word. Soniox says a word ended at an `<end>` endpoint, at the `<fin>`
+/// handshake, and at a speaker switch (a different mouth); the stream saying
+/// it is ending is stronger evidence still. `DurationCap` — the
+/// `MAX_FINAL_RUN_MS_BEFORE_FLUSH` storage-only flush — is the only one of
+/// these Lumen chose, and it is chosen by a clock, not by anything the vendor
+/// or the speaker said about the word underneath it. `flush_segment` defers
+/// exactly this one reason, bounded by `MAX_MID_WORD_DEFER_MS`, instead of
+/// cutting and repairing the cut afterwards — see that constant and
+/// `push_final_segment_with_turn_evidence`'s `continues_previous_word`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SonioxFlushReason {
+    /// The `MAX_FINAL_RUN_MS_BEFORE_FLUSH` storage-only flush. The only
+    /// boundary this file invents, and the only one eligible to have landed
+    /// mid-word.
+    DurationCap,
+    /// Soniox's `<end>` endpoint token: the vendor said a sentence ended.
+    Endpoint,
+    /// Soniox's `<fin>` finalize token: the terminal handshake.
+    Finalize,
+    /// A different speaker token arrived inside a final.
+    SpeakerSwitch,
+    /// The stream itself is ending or being torn down: drain timeout, socket
+    /// close, a receive or provider error, or the vendor's `finished` flag.
+    StreamEnd,
+}
+
+impl SonioxFlushReason {
+    /// True only for the one boundary Lumen invents. Every other reason is a
+    /// vendor- or stream-signalled close, and a word certainly ended there.
+    fn may_land_mid_word(self) -> bool {
+        matches!(self, SonioxFlushReason::DurationCap)
+    }
 }
 
 fn should_flush_final_run(seg: &SegmentAccum, saw_final_token: bool) -> bool {
     saw_final_token && seg.duration_ms() >= MAX_FINAL_RUN_MS_BEFORE_FLUSH
 }
 
-async fn receive_loop(
+fn lexical_evidence_from_final_token(
+    token: &Value,
+) -> Option<crate::db::TranscriptLexicalEvidenceJson> {
+    let text = token.get("text").and_then(Value::as_str)?;
+    // LUM-0131: reject decoder control tokens defensively, so a future model
+    // change cannot reintroduce the ElevenLabs leak on this adapter.
+    if text.trim().is_empty() || super::live_common::is_provider_control_token(text) {
+        return None;
+    }
+    let start_ms = token.get("start_ms").and_then(Value::as_i64)?;
+    let end_ms = token.get("end_ms").and_then(Value::as_i64)?;
+    Some(crate::db::TranscriptLexicalEvidenceJson {
+        text: text.to_string(),
+        start_ms,
+        end_ms,
+        score: super::live_common::provider_confidence(
+            token.get("confidence").and_then(Value::as_f64),
+        ),
+    })
+}
+
+/// Surface a genuinely dead stream to the user instead of handing them an empty
+/// transcript. "Delayed" and "stalled" are already visible as lag; "produced
+/// nothing" was not visible anywhere until post-processing failed much later.
+fn report_terminal_state<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
+) {
+    let Some(buffer) = live_buffer else {
+        return;
+    };
+    if buffer.committed_line_count() > 0 {
+        return;
+    }
+    let evidence = buffer.stream_evidence_snapshot();
+    // No audio was ever sent ⇒ dead session, not a silent room. Distinguishing
+    // these two is the whole point of the completion evidence.
+    let sent_ms = evidence.sent_audio_ms.unwrap_or(0);
+    if sent_ms <= 0 {
+        return;
+    }
+    buffer.mark_stream_incomplete("soniox_no_committed_lines");
+    let detail = if evidence.dropped_audio_ms > 0 {
+        format!(
+            "no transcript lines were produced for {:.0}s of audio ({:.0}s could not be \
+             delivered to Soniox in time)",
+            sent_ms as f64 / 1_000.0,
+            evidence.dropped_audio_ms as f64 / 1_000.0,
+        )
+    } else {
+        format!(
+            "no transcript lines were produced for {:.0}s of audio (completion state: {})",
+            sent_ms as f64 / 1_000.0,
+            evidence.completion_state,
+        )
+    };
+    log::error!("[soniox] {detail}");
+    emit_nonblocking(app, "transcription-error", detail);
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SonioxBoundaryObservation {
+    observation_sequence: u64,
+    at_ms: i64,
+    stability: BoundaryStability,
+}
+
+/// Adapter-local label comparison. Raw labels never leave this object; its
+/// only output is a label-free change position for the local acoustic engine.
+#[derive(Default)]
+struct SonioxBoundaryComparison {
+    response_sequence: u64,
+    final_label: Option<String>,
+    pending: Option<PendingSonioxBoundaryTransition>,
+    last_clock_ms: Option<i64>,
+    last_cut_ms: Option<i64>,
+}
+
+struct PendingSonioxBoundaryTransition {
+    old_label: String,
+    new_label: String,
+    at_ms: i64,
+    last_observation_sequence: u64,
+}
+
+#[derive(Clone, Copy)]
+enum SonioxFinalEffect {
+    Seed,
+    Same,
+    Change,
+}
+
+#[derive(Clone, Copy)]
+enum SonioxProvisionalEffect {
+    Same,
+    Start,
+    Confirm,
+}
+
+#[derive(Clone, Copy)]
+struct ValidatedSonioxCandidate<Effect> {
+    effect: Effect,
+    effective_at_ms: Option<i64>,
+}
+
+impl SonioxBoundaryComparison {
+    fn try_begin_response(&mut self) -> Option<u64> {
+        let next = self.response_sequence.checked_add(1)?;
+        self.response_sequence = next;
+        Some(next)
+    }
+
+    #[cfg(test)]
+    fn begin_response(&mut self) -> u64 {
+        self.try_begin_response().unwrap_or(0)
+    }
+
+    fn clock_candidate_is_valid(&self, at_ms: Option<i64>, clock_ms: i64) -> bool {
+        if clock_ms < 0 || self.last_clock_ms.is_some_and(|last| clock_ms < last) {
+            return false;
+        }
+        if let Some(cut_ms) = at_ms {
+            let Some(maximum) = clock_ms.checked_add(250) else {
+                return false;
+            };
+            let minimum = clock_ms.saturating_sub(12_000);
+            if cut_ms <= 0
+                || cut_ms < minimum
+                || cut_ms > maximum
+                || self.last_cut_ms.is_some_and(|last| cut_ms < last)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn commit_clock_candidate(&mut self, at_ms: Option<i64>, clock_ms: i64) {
+        if let Some(cut_ms) = at_ms {
+            self.last_cut_ms = Some(cut_ms);
+        }
+        self.last_clock_ms = Some(clock_ms);
+    }
+
+    fn validate_final_candidate(
+        &self,
+        observation_sequence: u64,
+        label: &str,
+        raw_at_ms: Option<i64>,
+    ) -> Option<ValidatedSonioxCandidate<SonioxFinalEffect>> {
+        if observation_sequence == 0 || observation_sequence > self.response_sequence {
+            return None;
+        }
+        let Some(previous) = self.final_label.as_deref() else {
+            if raw_at_ms.is_some_and(|at_ms| at_ms < 0) {
+                return None;
+            }
+            return Some(ValidatedSonioxCandidate {
+                effect: SonioxFinalEffect::Seed,
+                effective_at_ms: raw_at_ms,
+            });
+        };
+        if previous == label {
+            if raw_at_ms.is_some_and(|at_ms| at_ms < 0) {
+                return None;
+            }
+            return Some(ValidatedSonioxCandidate {
+                effect: SonioxFinalEffect::Same,
+                effective_at_ms: raw_at_ms,
+            });
+        }
+        let effective_at_ms = self
+            .pending
+            .as_ref()
+            .filter(|pending| pending.old_label == previous && pending.new_label == label)
+            .map(|pending| pending.at_ms)
+            .or_else(|| raw_at_ms.filter(|at_ms| *at_ms >= 0))?;
+        Some(ValidatedSonioxCandidate {
+            effect: SonioxFinalEffect::Change,
+            effective_at_ms: Some(effective_at_ms),
+        })
+    }
+
+    fn validate_provisional_candidate(
+        &self,
+        observation_sequence: u64,
+        label: &str,
+        raw_at_ms: Option<i64>,
+    ) -> Option<ValidatedSonioxCandidate<SonioxProvisionalEffect>> {
+        if observation_sequence == 0 || observation_sequence > self.response_sequence {
+            return None;
+        }
+        let previous = self.final_label.as_deref()?;
+        if previous == label {
+            if raw_at_ms.is_some_and(|at_ms| at_ms < 0) {
+                return None;
+            }
+            return Some(ValidatedSonioxCandidate {
+                effect: SonioxProvisionalEffect::Same,
+                effective_at_ms: raw_at_ms,
+            });
+        }
+        if let Some(pending) = self
+            .pending
+            .as_ref()
+            .filter(|pending| pending.old_label == previous && pending.new_label == label)
+        {
+            return (observation_sequence > pending.last_observation_sequence).then_some(
+                ValidatedSonioxCandidate {
+                    effect: SonioxProvisionalEffect::Confirm,
+                    effective_at_ms: Some(pending.at_ms),
+                },
+            );
+        }
+        Some(ValidatedSonioxCandidate {
+            effect: SonioxProvisionalEffect::Start,
+            effective_at_ms: Some(raw_at_ms.filter(|at_ms| *at_ms >= 0)?),
+        })
+    }
+
+    fn apply_final_candidate(
+        &mut self,
+        candidate: ValidatedSonioxCandidate<SonioxFinalEffect>,
+        observation_sequence: u64,
+        label: &str,
+    ) -> Vec<SonioxBoundaryObservation> {
+        match candidate.effect {
+            SonioxFinalEffect::Seed => {
+                self.final_label = Some(label.to_string());
+                self.pending = None;
+                Vec::new()
+            }
+            SonioxFinalEffect::Same => {
+                self.pending = None;
+                Vec::new()
+            }
+            SonioxFinalEffect::Change => {
+                self.final_label = Some(label.to_string());
+                self.pending = None;
+                vec![SonioxBoundaryObservation {
+                    observation_sequence,
+                    at_ms: candidate.effective_at_ms.unwrap_or_default(),
+                    stability: BoundaryStability::Final,
+                }]
+            }
+        }
+    }
+
+    fn apply_provisional_candidate(
+        &mut self,
+        candidate: ValidatedSonioxCandidate<SonioxProvisionalEffect>,
+        observation_sequence: u64,
+        label: &str,
+    ) -> Vec<SonioxBoundaryObservation> {
+        match candidate.effect {
+            SonioxProvisionalEffect::Same => {
+                self.pending = None;
+                Vec::new()
+            }
+            SonioxProvisionalEffect::Confirm => {
+                let at_ms = candidate.effective_at_ms.unwrap_or_default();
+                let previous = self.final_label.clone().unwrap_or_default();
+                self.pending = Some(PendingSonioxBoundaryTransition {
+                    old_label: previous,
+                    new_label: label.to_string(),
+                    at_ms,
+                    last_observation_sequence: observation_sequence,
+                });
+                vec![SonioxBoundaryObservation {
+                    observation_sequence,
+                    at_ms,
+                    stability: BoundaryStability::Provisional,
+                }]
+            }
+            SonioxProvisionalEffect::Start => {
+                let previous = self.final_label.clone().unwrap_or_default();
+                let at_ms = candidate.effective_at_ms.unwrap_or_default();
+                self.pending = Some(PendingSonioxBoundaryTransition {
+                    old_label: previous,
+                    new_label: label.to_string(),
+                    at_ms,
+                    last_observation_sequence: observation_sequence,
+                });
+                vec![SonioxBoundaryObservation {
+                    observation_sequence,
+                    at_ms,
+                    stability: BoundaryStability::Provisional,
+                }]
+            }
+        }
+    }
+
+    fn observe_final_at_clock(
+        &mut self,
+        observation_sequence: u64,
+        label: Option<&str>,
+        at_ms: Option<i64>,
+        clock_ms: i64,
+    ) -> Vec<SonioxBoundaryObservation> {
+        let Some(label) = Self::valid_label(label) else {
+            return Vec::new();
+        };
+        let Some(candidate) = self.validate_final_candidate(observation_sequence, label, at_ms)
+        else {
+            return Vec::new();
+        };
+        if !self.clock_candidate_is_valid(candidate.effective_at_ms, clock_ms) {
+            return Vec::new();
+        }
+        self.commit_clock_candidate(candidate.effective_at_ms, clock_ms);
+        self.apply_final_candidate(candidate, observation_sequence, label)
+    }
+
+    fn observe_provisional_at_clock(
+        &mut self,
+        observation_sequence: u64,
+        label: Option<&str>,
+        at_ms: Option<i64>,
+        clock_ms: i64,
+    ) -> Vec<SonioxBoundaryObservation> {
+        let Some(label) = Self::valid_label(label) else {
+            return Vec::new();
+        };
+        let Some(candidate) =
+            self.validate_provisional_candidate(observation_sequence, label, at_ms)
+        else {
+            return Vec::new();
+        };
+        if !self.clock_candidate_is_valid(candidate.effective_at_ms, clock_ms) {
+            return Vec::new();
+        }
+        self.commit_clock_candidate(candidate.effective_at_ms, clock_ms);
+        self.apply_provisional_candidate(candidate, observation_sequence, label)
+    }
+
+    #[cfg(test)]
+    fn exhaust_response_sequence_for_test(&mut self) {
+        self.response_sequence = u64::MAX;
+    }
+
+    fn valid_label(label: Option<&str>) -> Option<&str> {
+        let label = label?.trim();
+        (!label.is_empty() && label.len() <= 64 && label.is_ascii()).then_some(label)
+    }
+
+    fn observe_final(
+        &mut self,
+        observation_sequence: u64,
+        label: Option<&str>,
+        at_ms: Option<i64>,
+    ) -> Vec<SonioxBoundaryObservation> {
+        let Some(label) = Self::valid_label(label) else {
+            return Vec::new();
+        };
+        let Some(candidate) = self.validate_final_candidate(observation_sequence, label, at_ms)
+        else {
+            return Vec::new();
+        };
+        self.apply_final_candidate(candidate, observation_sequence, label)
+    }
+
+    fn observe_provisional(
+        &mut self,
+        observation_sequence: u64,
+        label: Option<&str>,
+        at_ms: Option<i64>,
+    ) -> Vec<SonioxBoundaryObservation> {
+        let Some(label) = Self::valid_label(label) else {
+            return Vec::new();
+        };
+        let Some(candidate) =
+            self.validate_provisional_candidate(observation_sequence, label, at_ms)
+        else {
+            return Vec::new();
+        };
+        self.apply_provisional_candidate(candidate, observation_sequence, label)
+    }
+
+    #[cfg(test)]
+    fn observe_control(&mut self, _control: &str) -> Vec<SonioxBoundaryObservation> {
+        Vec::new()
+    }
+}
+
+/// Compare one parsed Soniox response in the same causal order as the relay:
+/// all finalized transitions first, then only the newest provisional run.
+/// Historical provisional runs are caption material, not durable boundary
+/// candidates, because a later run in the same revision supersedes them.
+fn observe_direct_response_boundaries_with_clock(
+    comparison: &mut SonioxBoundaryComparison,
+    observation_sequence: u64,
+    tokens: &[Value],
+    initial_final_end_ms: Option<i64>,
+    clock_ms: Option<i64>,
+    mut normalize_time: impl FnMut(i64) -> Option<i64>,
+) -> Vec<SonioxBoundaryObservation> {
+    let mut observations = Vec::new();
+    let mut finalized_end_ms = initial_final_end_ms;
+
+    for token in tokens {
+        if !token
+            .get("is_final")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let text = token.get("text").and_then(Value::as_str).unwrap_or("");
+        if text == ENDPOINT_TOKEN || text == FINALIZE_TOKEN {
+            finalized_end_ms = None;
+            continue;
+        }
+        let speaker = token
+            .get("speaker")
+            .map(|speaker| match speaker {
+                Value::String(speaker) => speaker.clone(),
+                other => other.to_string(),
+            })
+            .filter(|speaker| !speaker.is_empty() && speaker != "null");
+        let boundary_at_ms = finalized_end_ms.or_else(|| {
+            token
+                .get("start_ms")
+                .and_then(Value::as_i64)
+                .and_then(&mut normalize_time)
+        });
+        observations.extend(if let Some(clock_ms) = clock_ms {
+            comparison.observe_final_at_clock(
+                observation_sequence,
+                speaker.as_deref(),
+                boundary_at_ms,
+                clock_ms,
+            )
+        } else {
+            comparison.observe_final(observation_sequence, speaker.as_deref(), boundary_at_ms)
+        });
+        if let Some(end_ms) = token
+            .get("end_ms")
+            .and_then(Value::as_i64)
+            .and_then(&mut normalize_time)
+        {
+            finalized_end_ms = Some(end_ms);
+        }
+    }
+
+    if let Some(latest) = provisional_speaker_spans(tokens).last() {
+        observations.extend(if let Some(clock_ms) = clock_ms {
+            comparison.observe_provisional_at_clock(
+                observation_sequence,
+                latest.speaker.as_deref(),
+                finalized_end_ms,
+                clock_ms,
+            )
+        } else {
+            comparison.observe_provisional(
+                observation_sequence,
+                latest.speaker.as_deref(),
+                finalized_end_ms,
+            )
+        });
+    }
+    observations
+}
+
+#[cfg(test)]
+fn observe_direct_response_boundaries(
+    comparison: &mut SonioxBoundaryComparison,
+    observation_sequence: u64,
+    tokens: &[Value],
+    initial_final_end_ms: Option<i64>,
+    normalize_time: impl FnMut(i64) -> Option<i64>,
+) -> Vec<SonioxBoundaryObservation> {
+    observe_direct_response_boundaries_with_clock(
+        comparison,
+        observation_sequence,
+        tokens,
+        initial_final_end_ms,
+        None,
+        normalize_time,
+    )
+}
+
+fn submit_boundary_observations(
+    live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
+    vendor_epoch: Option<&VendorEpoch>,
+    observations: Vec<SonioxBoundaryObservation>,
+) {
+    let (Some(buffer), Some(epoch)) = (live_buffer, vendor_epoch) else {
+        return;
+    };
+    for observation in observations {
+        let _ = buffer.observe_soniox_boundary(
+            epoch,
+            observation.observation_sequence,
+            observation.at_ms,
+            observation.stability,
+        );
+    }
+}
+
+async fn receive_loop<R: tauri::Runtime>(
     mut ws_rx: WsSource,
-    app: tauri::AppHandle,
+    app: tauri::AppHandle<R>,
     meeting_id: String,
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
-    mut stop_signal: tokio::sync::watch::Receiver<bool>,
+    vendor_epoch: Option<VendorEpoch>,
+    mut finalize_sent: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
     let mut seg = SegmentAccum::default();
+    let mut active_provider_token: Option<String> = None;
+    let mut drain_deadline = None;
+    let mut boundary_comparison = SonioxBoundaryComparison::default();
+    // Shape only, never content — see `TokenShapeCounts`. Reported once when
+    // this stream ends.
+    let mut token_shape = TokenShapeCounts::default();
 
     loop {
-        let msg = tokio::select! {
-            biased;
-            changed = stop_signal.changed() => {
-                if changed.is_err() || *stop_signal.borrow() {
-                    flush_segment(&app, &meeting_id, live_buffer.as_ref(), &mut seg);
+        let msg = if let Some(deadline) = drain_deadline {
+            tokio::select! {
+                biased;
+                m = ws_rx.next() => m,
+                _ = tokio::time::sleep_until(deadline) => {
+                    log::warn!("[soniox] stop-time finalization drain expired");
+                    if let Some(buffer) = live_buffer.as_ref() {
+                        buffer.mark_stream_incomplete("soniox_finalize_timeout");
+                    }
+                    flush_segment(
+                        &app,
+                        &meeting_id,
+                        live_buffer.as_ref(),
+                        &mut seg,
+                        vendor_epoch.as_ref(),
+                        active_provider_token.as_deref(),
+                        SonioxFlushReason::StreamEnd,
+                    );
+                    token_shape.report();
                     return Ok(());
                 }
-                continue;
             }
-            m = ws_rx.next() => m,
+        } else {
+            tokio::select! {
+                biased;
+                changed = finalize_sent.changed() => {
+                    // Armed by `flush_and_finalize` once the ring is drained and
+                    // the finalize control is flushed — so this budget is spent
+                    // entirely on waiting for `<fin>`, never on the drain.
+                    if changed.is_err() || *finalize_sent.borrow() {
+                        drain_deadline =
+                            Some(tokio::time::Instant::now() + Duration::from_millis(FINAL_DRAIN_MS));
+                    }
+                    continue;
+                }
+                m = ws_rx.next() => m,
+            }
         };
 
         let Some(msg) = msg else {
             // Socket closed by server.
-            flush_segment(&app, &meeting_id, live_buffer.as_ref(), &mut seg);
+            if let Some(buffer) = live_buffer.as_ref() {
+                if drain_deadline.is_some() {
+                    buffer.mark_stream_incomplete("soniox_socket_closed_before_barrier");
+                } else {
+                    buffer.note_stream_degradation("soniox_socket_closed");
+                }
+            }
+            flush_segment(
+                &app,
+                &meeting_id,
+                live_buffer.as_ref(),
+                &mut seg,
+                vendor_epoch.as_ref(),
+                active_provider_token.as_deref(),
+                SonioxFlushReason::StreamEnd,
+            );
+            token_shape.report();
             return Ok(());
         };
-        let msg = msg.map_err(|e| format!("soniox recv: {e}"))?;
+        let msg = match msg {
+            Ok(message) => message,
+            Err(error) => {
+                if let Some(buffer) = live_buffer.as_ref() {
+                    buffer.mark_stream_incomplete("soniox_receive_error");
+                }
+                flush_segment(
+                    &app,
+                    &meeting_id,
+                    live_buffer.as_ref(),
+                    &mut seg,
+                    vendor_epoch.as_ref(),
+                    active_provider_token.as_deref(),
+                    SonioxFlushReason::StreamEnd,
+                );
+                return Err(format!("soniox recv: {error}"));
+            }
+        };
         let text = match msg {
             Message::Text(t) => t,
             Message::Close(_) => {
-                flush_segment(&app, &meeting_id, live_buffer.as_ref(), &mut seg);
+                if let Some(buffer) = live_buffer.as_ref() {
+                    if drain_deadline.is_some() {
+                        buffer.mark_stream_incomplete("soniox_socket_closed_before_barrier");
+                    } else {
+                        buffer.note_stream_degradation("soniox_socket_closed");
+                    }
+                }
+                flush_segment(
+                    &app,
+                    &meeting_id,
+                    live_buffer.as_ref(),
+                    &mut seg,
+                    vendor_epoch.as_ref(),
+                    active_provider_token.as_deref(),
+                    SonioxFlushReason::StreamEnd,
+                );
+                token_shape.report();
                 return Ok(());
             }
             _ => continue,
         };
 
-        let v: Value = match serde_json::from_str(&text) {
+        let v: Value = match parse_bounded_provider_json(&text) {
             Ok(v) => v,
-            Err(_) => continue,
+            Err(_) => {
+                if let Some(buffer) = live_buffer.as_ref() {
+                    buffer.mark_stream_incomplete("soniox_provider_event_rejected");
+                }
+                continue;
+            }
         };
+        let observation_sequence = boundary_comparison.try_begin_response();
+        if observation_sequence.is_none() {
+            if let (Some(buffer), Some(epoch)) = (live_buffer.as_ref(), vendor_epoch.as_ref()) {
+                buffer.retire_soniox_boundary_epoch(epoch);
+            }
+        }
 
-        if let Some(code) = v.get("error_code").and_then(|c| c.as_i64()) {
+        if let Some(buffer) = live_buffer.as_ref() {
+            let mut final_audio_ms = v
+                .get("final_audio_proc_ms")
+                .and_then(Value::as_i64)
+                .unwrap_or(-1);
+            let mut total_audio_ms = v
+                .get("total_audio_proc_ms")
+                .and_then(Value::as_i64)
+                .unwrap_or(-1);
+            if let Some(epoch) = vendor_epoch.as_ref() {
+                if final_audio_ms >= 0 {
+                    final_audio_ms = buffer.normalize_provider_ms(epoch, final_audio_ms);
+                }
+                if total_audio_ms >= 0 {
+                    total_audio_ms = buffer.normalize_provider_ms(epoch, total_audio_ms);
+                }
+            }
+            if final_audio_ms >= 0 || total_audio_ms >= 0 {
+                buffer.record_provider_audio_progress(final_audio_ms, total_audio_ms);
+            }
+        }
+
+        if v.get("error_code").is_some_and(|code| !code.is_null())
+            || v.get("error_type").is_some_and(|kind| !kind.is_null())
+        {
+            let code = v
+                .get("error_code")
+                .and_then(Value::as_i64)
+                .map(|code| code.to_string());
+            let kind = v
+                .get("error_type")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or(code)
+                .unwrap_or_else(|| "error".to_string());
             let msg = v
                 .get("error_message")
                 .and_then(|m| m.as_str())
                 .unwrap_or("unknown");
-            return Err(format!("soniox error {code}: {msg}"));
+            if let Some(buffer) = live_buffer.as_ref() {
+                buffer.mark_stream_incomplete(&super::live_common::stable_stream_signal(
+                    "soniox",
+                    Some(&kind),
+                ));
+            }
+            flush_segment(
+                &app,
+                &meeting_id,
+                live_buffer.as_ref(),
+                &mut seg,
+                vendor_epoch.as_ref(),
+                active_provider_token.as_deref(),
+                SonioxFlushReason::StreamEnd,
+            );
+            return Err(format!("soniox error {kind}: {msg}"));
         }
 
-        // Provisional (non-final) text for the live partial caption.
-        let mut partial_tail = String::new();
-        let mut partial_tail_start_ms = None;
-        let mut partial_tail_end_ms = None;
-        let mut partial_tail_speaker = None;
+        let tokens = v.get("tokens").and_then(|t| t.as_array());
+        let boundary_clock_ms = live_buffer
+            .as_ref()
+            .and_then(|buffer| buffer.turn_tap_stream_end_for_boundary_planner());
+        if let (Some(tokens), Some(observation_sequence), Some(clock_ms)) =
+            (tokens, observation_sequence, boundary_clock_ms)
+        {
+            let observations = observe_direct_response_boundaries_with_clock(
+                &mut boundary_comparison,
+                observation_sequence,
+                tokens,
+                seg.boundary_end_ms,
+                Some(clock_ms),
+                |time| {
+                    if time < 0 {
+                        return None;
+                    }
+                    Some(match (live_buffer.as_ref(), vendor_epoch.as_ref()) {
+                        (Some(buffer), Some(epoch)) => buffer.normalize_provider_ms(epoch, time),
+                        _ => time,
+                    })
+                },
+            );
+            submit_boundary_observations(live_buffer.as_ref(), vendor_epoch.as_ref(), observations);
+        }
+        // Provisional (non-final) text for the live partial caption, cut into
+        // one run per speaker.
+        let mut provisional_spans = match tokens {
+            Some(tokens) => provisional_speaker_spans(tokens),
+            None => Vec::new(),
+        };
+        if let (Some(buffer), Some(epoch)) = (live_buffer.as_ref(), vendor_epoch.as_ref()) {
+            for span in &mut provisional_spans {
+                span.start_ms = span
+                    .start_ms
+                    .filter(|time| *time >= 0)
+                    .map(|time| buffer.normalize_provider_ms(epoch, time));
+                span.end_ms = span
+                    .end_ms
+                    .filter(|time| *time >= 0)
+                    .map(|time| buffer.normalize_provider_ms(epoch, time));
+            }
+        }
         let mut saw_final_token = false;
 
-        if let Some(tokens) = v.get("tokens").and_then(|t| t.as_array()) {
+        if let Some(tokens) = tokens {
             for tok in tokens {
                 let tok_text = tok.get("text").and_then(|t| t.as_str()).unwrap_or("");
                 let is_final = tok
@@ -485,7 +2050,46 @@ async fn receive_loop(
 
                 // Endpoint sentinel → close the current segment.
                 if tok_text == ENDPOINT_TOKEN {
-                    flush_segment(&app, &meeting_id, live_buffer.as_ref(), &mut seg);
+                    flush_segment(
+                        &app,
+                        &meeting_id,
+                        live_buffer.as_ref(),
+                        &mut seg,
+                        vendor_epoch.as_ref(),
+                        active_provider_token.as_deref(),
+                        SonioxFlushReason::Endpoint,
+                    );
+                    if let (Some(buffer), Some(epoch)) =
+                        (live_buffer.as_ref(), vendor_epoch.as_ref())
+                    {
+                        buffer.close_epoch_turns(epoch, "soniox_endpoint");
+                    }
+                    active_provider_token = None;
+                    continue;
+                }
+                if tok_text == FINALIZE_TOKEN {
+                    flush_segment(
+                        &app,
+                        &meeting_id,
+                        live_buffer.as_ref(),
+                        &mut seg,
+                        vendor_epoch.as_ref(),
+                        active_provider_token.as_deref(),
+                        SonioxFlushReason::Finalize,
+                    );
+                    if let (Some(buffer), Some(epoch)) =
+                        (live_buffer.as_ref(), vendor_epoch.as_ref())
+                    {
+                        buffer.close_epoch_turns(epoch, "soniox_finalize");
+                    }
+                    active_provider_token = None;
+                    if drain_deadline.is_some() {
+                        if let Some(buffer) = live_buffer.as_ref() {
+                            buffer.mark_stream_complete("soniox_finalize_ack");
+                        }
+                        token_shape.report();
+                        return Ok(());
+                    }
                     continue;
                 }
 
@@ -495,68 +2099,352 @@ async fn receive_loop(
                     // voices never collapse into one row.
                     if let (Some(prev), Some(cur)) = (seg.speaker.as_ref(), speaker.as_ref()) {
                         if prev != cur && !seg.is_empty() {
-                            flush_segment(&app, &meeting_id, live_buffer.as_ref(), &mut seg);
+                            let speaker_cut_ms = tok
+                                .get("start_ms")
+                                .and_then(Value::as_i64)
+                                .filter(|time| *time >= 0)
+                                .map(|time| match (live_buffer.as_ref(), vendor_epoch.as_ref()) {
+                                    (Some(buffer), Some(epoch)) => {
+                                        buffer.normalize_provider_ms(epoch, time)
+                                    }
+                                    _ => time,
+                                });
+                            flush_segment(
+                                &app,
+                                &meeting_id,
+                                live_buffer.as_ref(),
+                                &mut seg,
+                                vendor_epoch.as_ref(),
+                                active_provider_token.as_deref(),
+                                SonioxFlushReason::SpeakerSwitch,
+                            );
+                            if let (Some(buffer), Some(epoch)) =
+                                (live_buffer.as_ref(), vendor_epoch.as_ref())
+                            {
+                                if let Some(cut_ms) = speaker_cut_ms {
+                                    buffer.close_epoch_turns_before(
+                                        epoch,
+                                        cut_ms,
+                                        "soniox_speaker_switch",
+                                    );
+                                } else {
+                                    buffer.close_epoch_turns(epoch, "soniox_speaker_switch");
+                                }
+                            }
                         }
                     }
+                    token_shape.observe(tok_text);
+                    seg.observe_token_shape(tok_text);
                     seg.text.push_str(tok_text);
                     if seg.start_ms.is_none() {
-                        seg.start_ms = tok.get("start_ms").and_then(|m| m.as_i64());
+                        seg.start_ms = tok.get("start_ms").and_then(|m| m.as_i64()).map(|time| {
+                            match (live_buffer.as_ref(), vendor_epoch.as_ref()) {
+                                (Some(buffer), Some(epoch)) => {
+                                    buffer.normalize_provider_ms(epoch, time)
+                                }
+                                _ => time,
+                            }
+                        });
                     }
                     if let Some(end) = tok.get("end_ms").and_then(|m| m.as_i64()) {
-                        seg.end_ms = Some(end);
+                        seg.end_ms = Some(match (live_buffer.as_ref(), vendor_epoch.as_ref()) {
+                            (Some(buffer), Some(epoch)) => buffer.normalize_provider_ms(epoch, end),
+                            _ => end,
+                        });
+                        seg.boundary_end_ms = (end >= 0).then(|| {
+                            match (live_buffer.as_ref(), vendor_epoch.as_ref()) {
+                                (Some(buffer), Some(epoch)) => {
+                                    buffer.normalize_provider_ms(epoch, end)
+                                }
+                                _ => end,
+                            }
+                        });
                     }
                     if speaker.is_some() {
+                        active_provider_token.clone_from(&speaker);
                         seg.speaker = speaker;
                     }
                     if let Some(lang) = tok.get("language").and_then(|l| l.as_str()) {
                         seg.language = Some(lang.to_string());
                     }
-                } else {
-                    partial_tail.push_str(tok_text);
-                    if partial_tail_start_ms.is_none() {
-                        partial_tail_start_ms = tok.get("start_ms").and_then(|m| m.as_i64());
+                    if let Some(confidence) = super::live_common::provider_confidence(
+                        tok.get("confidence").and_then(Value::as_f64),
+                    ) {
+                        seg.confidence_sum += confidence;
+                        seg.confidence_count += 1;
                     }
-                    if let Some(end) = tok.get("end_ms").and_then(|m| m.as_i64()) {
-                        partial_tail_end_ms = Some(end);
-                    }
-                    if speaker.is_some() {
-                        partial_tail_speaker = speaker;
+                    if let Some(mut evidence) = lexical_evidence_from_final_token(tok) {
+                        if let (Some(buffer), Some(epoch)) =
+                            (live_buffer.as_ref(), vendor_epoch.as_ref())
+                        {
+                            evidence.start_ms =
+                                buffer.normalize_provider_ms(epoch, evidence.start_ms);
+                            evidence.end_ms = buffer.normalize_provider_ms(epoch, evidence.end_ms);
+                        }
+                        seg.lexical_evidence.push(evidence);
                     }
                 }
             }
         }
 
         if should_flush_final_run(&seg, saw_final_token) {
-            flush_segment(&app, &meeting_id, live_buffer.as_ref(), &mut seg);
+            // Storage-only flush: keep the active provider token and ledger
+            // reservation so the following same-speaker fragment keeps one
+            // immutable logical turn. This is the one boundary Lumen invents
+            // rather than the vendor or the stream declaring it — see
+            // `SonioxFlushReason::DurationCap` — so `flush_segment` may defer
+            // it (LUM-0227) rather than act on it immediately.
+            flush_segment(
+                &app,
+                &meeting_id,
+                live_buffer.as_ref(),
+                &mut seg,
+                vendor_epoch.as_ref(),
+                active_provider_token.as_deref(),
+                SonioxFlushReason::DurationCap,
+            );
         }
 
-        // Emit a live partial = confirmed-but-unflushed text + provisional tail.
-        let partial_text = format!("{}{}", seg.text, partial_tail);
-        if !partial_text.trim().is_empty() {
-            let (start_ms, end_ms) =
-                partial_timing(&seg, partial_tail_start_ms, partial_tail_end_ms);
-            let partial_speaker = seg.speaker.as_deref().or(partial_tail_speaker.as_deref());
-            let speaker_id =
-                resolve_partial_speaker(live_buffer.as_ref(), partial_speaker, start_ms, end_ms);
-            let _ = app.emit(
+        // Emit a live partial = confirmed-but-unflushed text + provisional
+        // tail, narrowed to the voice still talking when the window straddles a
+        // handoff.
+        if let Some(caption) = partial_caption(&seg, &provisional_spans) {
+            let provider_token = caption
+                .speaker
+                .as_deref()
+                .or(active_provider_token.as_deref());
+            let provider_token =
+                LiveTranscriptBuffer::validated_provider_label_for_vendor("soniox", provider_token);
+            let speaker_id = resolve_partial_speaker(
+                live_buffer.as_ref(),
+                provider_token,
+                caption.start_ms,
+                caption.end_ms,
+            );
+            let local_evidence = live_buffer
+                .as_ref()
+                .map(|buffer| buffer.local_range_evidence(caption.start_ms, caption.end_ms));
+            let binding = match (
+                live_buffer.as_ref(),
+                vendor_epoch.as_ref(),
+                local_evidence.as_ref(),
+            ) {
+                (Some(buffer), Some(epoch), Some(evidence)) => Some(buffer.observe_partial_turn(
+                    epoch,
+                    caption.start_ms,
+                    caption.end_ms,
+                    provider_token,
+                    evidence.clone(),
+                )),
+                _ => None,
+            };
+            let owner_id = speaker_id.clone();
+            let provider_turn_token = match (live_buffer.as_ref(), vendor_epoch.as_ref()) {
+                (Some(buffer), Some(epoch)) => {
+                    buffer.provider_turn_evidence_token(epoch, provider_token)
+                }
+                _ => None,
+            };
+            let local_candidate_id = live_buffer.as_ref().and_then(|buffer| {
+                buffer.local_candidate_evidence_token(
+                    local_evidence
+                        .as_ref()
+                        .and_then(|evidence| evidence.candidate_id()),
+                )
+            });
+            let turn_key = binding
+                .as_ref()
+                .and_then(|binding| binding.turn_key.clone());
+            let assignment_reason = binding
+                .as_ref()
+                .map(|binding| binding.assignment_reason.as_str().to_string());
+            let payload = PartialEvent {
+                meeting_id: meeting_id.clone(),
+                start_ms: caption.start_ms,
+                end_ms: caption.end_ms,
+                text: caption.text,
+                language: seg.language.clone().unwrap_or_else(|| "en".to_string()),
+                speaker_id,
+                turn_key: turn_key.clone(),
+                owner_id: owner_id.clone(),
+                owner_provenance: Some(super::live_common::bounded_owner_provenance(
+                    owner_id.as_deref(),
+                    None,
+                )),
+                assignment_reason,
+                provider_turn_token,
+                local_candidate_id,
+                local_candidate_result: local_evidence
+                    .map(|evidence| evidence.candidate_result().to_string()),
+                server_emitted_at_ms: wall_clock_ms(),
+            };
+            let _ = emit_ordered_partial(
+                &app,
+                live_buffer.as_deref(),
                 "transcript-partial",
-                PartialEvent {
-                    meeting_id: meeting_id.clone(),
-                    start_ms,
-                    end_ms,
-                    text: partial_text.trim().to_string(),
-                    language: seg.language.clone().unwrap_or_else(|| "en".to_string()),
-                    speaker_id,
-                    server_emitted_at_ms: wall_clock_ms(),
-                },
+                turn_key.as_deref(),
+                payload,
             );
         }
 
         if v.get("finished").and_then(|f| f.as_bool()).unwrap_or(false) {
-            flush_segment(&app, &meeting_id, live_buffer.as_ref(), &mut seg);
+            flush_segment(
+                &app,
+                &meeting_id,
+                live_buffer.as_ref(),
+                &mut seg,
+                vendor_epoch.as_ref(),
+                active_provider_token.as_deref(),
+                SonioxFlushReason::StreamEnd,
+            );
+            if let Some(buffer) = live_buffer.as_ref() {
+                buffer.mark_stream_complete("soniox_finished");
+                if let Some(epoch) = vendor_epoch.as_ref() {
+                    buffer.close_epoch_turns(epoch, "soniox_finished");
+                }
+            }
+            token_shape.report();
             return Ok(());
         }
     }
+}
+
+/// One contiguous same-speaker run inside Soniox's provisional token window.
+#[derive(Debug, Default, PartialEq)]
+struct ProvisionalSpan {
+    speaker: Option<String>,
+    text: String,
+    start_ms: Option<i64>,
+    end_ms: Option<i64>,
+}
+
+/// What the live caption line carries for one vendor message.
+#[derive(Debug, PartialEq)]
+struct PartialCaption {
+    text: String,
+    start_ms: i64,
+    end_ms: i64,
+    speaker: Option<String>,
+}
+
+/// Soniox re-sends its entire non-final window in every message — LUM-0191
+/// measured first partial at 1.40 s against first final at 6.50 s on the direct
+/// path, so roughly six seconds of speech is provisional at any instant — while
+/// LUM-0206 measured 21 of 36 AMI turns under 2 s. One hypothesis therefore
+/// routinely holds two or three people's words. Cut it on speaker change, the
+/// same boundary the final branch of the message loop already uses. A token
+/// without a label continues the run in flight: Soniox drops the label on some
+/// tokens mid-revision, and splitting there would cut the caption at a word
+/// where nobody changed.
+fn provisional_speaker_spans(tokens: &[Value]) -> Vec<ProvisionalSpan> {
+    let mut spans: Vec<ProvisionalSpan> = Vec::new();
+    for tok in tokens {
+        if tok
+            .get("is_final")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let text = tok.get("text").and_then(Value::as_str).unwrap_or("");
+        if text == ENDPOINT_TOKEN || text == FINALIZE_TOKEN {
+            continue;
+        }
+        let speaker = tok
+            .get("speaker")
+            .map(|s| match s {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+            .filter(|s| !s.is_empty() && s != "null");
+        let start_ms = tok.get("start_ms").and_then(Value::as_i64);
+        let end_ms = tok.get("end_ms").and_then(Value::as_i64);
+
+        let continues_run = spans.last().is_some_and(|span| {
+            speaker.is_none() || span.speaker.is_none() || span.speaker == speaker
+        });
+        match spans.last_mut() {
+            Some(span) if continues_run => {
+                span.text.push_str(text);
+                if span.speaker.is_none() {
+                    span.speaker = speaker;
+                }
+                if span.start_ms.is_none() {
+                    span.start_ms = start_ms;
+                }
+                if end_ms.is_some() {
+                    span.end_ms = end_ms;
+                }
+            }
+            _ => spans.push(ProvisionalSpan {
+                speaker,
+                text: text.to_string(),
+                start_ms,
+                end_ms,
+            }),
+        }
+    }
+    spans
+}
+
+/// The caption line shows one voice: the newest one. Confirmed-but-unflushed
+/// final text rides along only while the provisional tail is still that same
+/// voice — behind a handoff it is the previous speaker's sentence, and it
+/// reaches the screen as its own row on the next final flush instead of sitting
+/// under the incoming speaker's name now. Speechmatics splits the identical
+/// case at `contiguous_speaker_text_spans`; Soniox had no equivalent, so its
+/// caption resolved one name over the whole multi-speaker span.
+fn partial_caption(
+    seg: &SegmentAccum,
+    provisional_spans: &[ProvisionalSpan],
+) -> Option<PartialCaption> {
+    let incoming = provisional_spans.last();
+    let carries_final_run = provisional_spans.len() < 2
+        && incoming.is_none_or(|span| {
+            span.speaker.is_none() || seg.speaker.is_none() || span.speaker == seg.speaker
+        });
+
+    let (text, start_ms, end_ms, speaker) = if carries_final_run {
+        let (start_ms, end_ms) = partial_timing(
+            seg,
+            incoming.and_then(|span| span.start_ms),
+            incoming.and_then(|span| span.end_ms),
+        );
+        (
+            format!(
+                "{}{}",
+                seg.text,
+                incoming.map_or("", |span| span.text.as_str())
+            ),
+            start_ms,
+            end_ms,
+            seg.speaker
+                .clone()
+                .or_else(|| incoming.and_then(|span| span.speaker.clone())),
+        )
+    } else {
+        // Unreachable with an empty tail: `carries_final_run` is true whenever
+        // there is no incoming span.
+        let span = incoming?;
+        let start_ms = span.start_ms.unwrap_or(0);
+        (
+            span.text.clone(),
+            start_ms,
+            span.end_ms.unwrap_or(start_ms),
+            span.speaker.clone(),
+        )
+    };
+
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    Some(PartialCaption {
+        text: text.to_string(),
+        start_ms,
+        end_ms,
+        speaker,
+    })
 }
 
 fn partial_timing(
@@ -583,64 +2471,1107 @@ fn resolve_partial_speaker(
 }
 
 /// Commit the accumulated segment to the live buffer + emit `transcript-segment`.
-fn flush_segment(
-    app: &tauri::AppHandle,
+///
+/// LUM-0227 (never cut mid-word): before doing anything else, this defers
+/// instead of flushing when `flush_reason` is the one boundary Lumen invents
+/// (`SonioxFlushReason::may_land_mid_word`) and this segment's own last token
+/// carries no trailing whitespace — the shape that means the cap landed
+/// inside a word rather than at its end. Deferring leaves `seg` untouched for
+/// the caller to keep accumulating into on the next final token, bounded by
+/// `MAX_MID_WORD_DEFER_MS` so a stream that never yields whitespace still
+/// flushes. Every vendor- or stream-signalled reason (`Endpoint`, `Finalize`,
+/// `SpeakerSwitch`, `StreamEnd`) always proceeds, because a word certainly
+/// ended there.
+///
+/// This replaces the earlier rejoin: `continues_previous_word` used to be
+/// computed here from whether the *previous* flush left this exact seam open,
+/// and a `true` value made `push_final_segment_with_turn_evidence`
+/// rewrite the previous row's text in place. A live Soniox session proved
+/// that rewrite unsound — `assert_no_committed_row_was_rewritten` forbids
+/// mutating a committed row's words, full stop, whatever produced the
+/// rewrite. Not cutting the row in the first place is the fix; there is
+/// nothing left to repair, so this always passes `continues_previous_word:
+/// false`.
+fn flush_segment<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
     meeting_id: &str,
     live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
     seg: &mut SegmentAccum,
+    vendor_epoch: Option<&VendorEpoch>,
+    active_provider_token: Option<&str>,
+    flush_reason: SonioxFlushReason,
 ) {
+    if flush_reason.may_land_mid_word()
+        && seg.last_token_trailing_whitespace == Some(false)
+        && seg.duration_ms() < MAX_FINAL_RUN_MS_BEFORE_FLUSH + MAX_MID_WORD_DEFER_MS
+    {
+        return;
+    }
+
     if seg.is_empty() {
         seg.reset();
         return;
     }
     let start_ms = seg.start_ms.unwrap_or(0);
     let end_ms = seg.end_ms.unwrap_or(start_ms);
+
     let text = seg.text.trim().to_string();
     let language = seg.language.clone();
+    let confidence = seg.confidence();
+    let lexical_evidence = std::mem::take(&mut seg.lexical_evidence);
+    let provider_token = LiveTranscriptBuffer::validated_provider_label_for_vendor(
+        "soniox",
+        seg.speaker.as_deref().or(active_provider_token),
+    );
 
     let Some(buf) = live_buffer else {
         seg.reset();
         return;
     };
-    let (row, is_new_speaker) = buf.push_final_segment(
+    let local_evidence = buf.local_range_evidence(start_ms, end_ms);
+    let turn_evidence = vendor_epoch.map(|epoch| TurnEvidence {
+        epoch: epoch.clone(),
+        provider_token: provider_token.map(str::to_string),
+        local_evidence: local_evidence.clone(),
+        // Always false: this file no longer ever cuts mid-word (see the
+        // deferral above), so there is never a split for this to repair.
+        continues_previous_word: false,
+    });
+    // Cloned before the move below: the event carries this exact fragment,
+    // not a read-back from `row`. Kept separate from that field so a future
+    // change to how `push_final_segment_with_turn_evidence` derives `row.text`
+    // cannot silently change what the live caption receives.
+    let event_text = text.clone();
+    let (row, is_new_speaker) = buf.push_final_segment_with_turn_evidence(
         start_ms,
         end_ms,
-        text.clone(),
+        text,
         language.clone(),
-        None,
-        seg.speaker.as_deref(),
+        confidence,
+        provider_token,
+        lexical_evidence,
+        turn_evidence.as_ref(),
     );
     if is_new_speaker {
-        emit_nonblocking(app, "speaker-updated", meeting_id.to_string());
+        let _ = emit_ordered_lossless(
+            app,
+            Some(buf.as_ref()),
+            "speaker-updated",
+            meeting_id.to_string(),
+        );
     }
-    emit_nonblocking(
+    let owner_id = row.speaker_id.clone();
+    let owner_provenance = Some(super::live_common::bounded_owner_provenance(
+        owner_id.as_deref(),
+        row.speaker_update_reason.as_deref(),
+    ));
+    let assignment_reason = row
+        .turn_key
+        .as_deref()
+        .and_then(|key| buf.turn_assignment_reason_for_key(key))
+        .map(str::to_string);
+    let provider_turn_token =
+        vendor_epoch.and_then(|epoch| buf.provider_turn_evidence_token(epoch, provider_token));
+    let local_candidate_id = buf.local_candidate_evidence_token(local_evidence.candidate_id());
+    let _ = emit_ordered_lossless(
         app,
+        Some(buf.as_ref()),
         "transcript-segment",
         SegmentEvent {
             id: row.id,
             meeting_id: meeting_id.to_string(),
             start_ms,
             end_ms,
-            text,
+            // The fragment this call actually flushed. Before LUM-0227's
+            // deferral this emitted `row.text` instead, specifically so a
+            // merged mid-word rejoin (the previous row's text grown in place)
+            // could still reach the live caption instead of only the eventual
+            // DB read. There is no merge to carry anymore — this file never
+            // cuts mid-word now — so `row.text` and this fragment are always
+            // identical, and emitting the fragment directly, without reading
+            // it back through `row`, is the simpler and more obviously
+            // correct choice.
+            text: event_text,
             language: language.unwrap_or_else(|| "en".to_string()),
             speaker_id: row.speaker_id,
+            turn_key: row.turn_key,
+            owner_id,
+            owner_provenance,
+            assignment_reason,
+            provider_turn_token,
+            local_candidate_id,
+            local_candidate_result: Some(local_evidence.candidate_result().to_string()),
             server_emitted_at_ms: wall_clock_ms(),
         },
     );
     seg.reset();
 }
 
+/// Native uplink replay (LUM-0090). Not a unit test: it runs the real
+/// `stream_with_reconnect` over a real loopback WebSocket, fed by a real
+/// committed WAV fixture at real-time pace, against a mock vendor that consumes
+/// audio at a controllable rate.
+///
+/// It exists because the defect is a *timing* defect. Every prior diagnosis on
+/// this ticket was made from an instrument that could not see the uplink, and a
+/// bound that is only unit-tested is not evidence that a real socket, a real
+/// tokio runtime and a real producer keep the ring bounded.
+#[cfg(test)]
+mod uplink_replay {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    use crate::audio::AudioRingBuffer;
+    use crate::cloud::types::LiveCredentialRenewal;
+    use crate::ipc::settings::LiveTranscriptUplinkSettings;
+    use crate::live_transcript_buffer::LiveTranscriptBuffer;
+
+    const REPLAY_RATE: u32 = 16_000;
+    /// Committed, CC BY 4.0, 8 s / 16 kHz mono PCM16 (fixtures/audio/ATTRIBUTION.md).
+    const FIXTURE: &str = "../../../fixtures/audio/librispeech/1089.wav";
+
+    fn fixture_samples() -> Vec<i16> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE);
+        let mut reader = hound::WavReader::open(&path)
+            .unwrap_or_else(|e| panic!("open replay fixture {}: {e}", path.display()));
+        assert_eq!(reader.spec().sample_rate, REPLAY_RATE, "fixture rate");
+        assert_eq!(reader.spec().channels, 1, "fixture must be mono");
+        reader.samples::<i16>().map(|s| s.expect("pcm")).collect()
+    }
+
+    /// Mock Soniox that consumes audio at `consume_rate` × realtime, then
+    /// acknowledges the manual-finalize barrier. Reading slowly is what creates
+    /// genuine socket backpressure on the client — no fake sink involved.
+    async fn run_mock_vendor(
+        listener: tokio::net::TcpListener,
+        consume_rate: f64,
+        initial_pause: Duration,
+        audio_ms_consumed: Arc<AtomicUsize>,
+        saw_finalize: Arc<AtomicBool>,
+    ) {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        // Keep loopback from hiding backpressure behind an OS-sized receive
+        // window. Production peers are remote; this small test-only window
+        // makes the slow-consumer condition deterministic with the shipped
+        // 10-second uplink ceiling.
+        let _ = socket2::SockRef::from(&stream).set_recv_buffer_size(4 * 1_024);
+        let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+            return;
+        };
+        if !initial_pause.is_zero() {
+            tokio::time::sleep(initial_pause).await;
+        }
+        let mut audio_ms = 0u64;
+        let mut emitted_ms = 0i64;
+        while let Some(Ok(msg)) = ws.next().await {
+            match msg {
+                Message::Binary(bytes) => {
+                    let frame_ms = (bytes.len() as u64 / 2) * 1_000 / u64::from(REPLAY_RATE);
+                    audio_ms += frame_ms;
+                    audio_ms_consumed.store(audio_ms as usize, Ordering::Relaxed);
+                    // Consume at the configured fraction of realtime.
+                    if consume_rate > 0.0 {
+                        tokio::time::sleep(Duration::from_secs_f64(
+                            frame_ms as f64 / 1_000.0 / consume_rate,
+                        ))
+                        .await;
+                    }
+                    // Emit a final roughly once a second of consumed audio.
+                    while emitted_ms + 1_000 <= audio_ms as i64 {
+                        emitted_ms += 1_000;
+                        let frame = serde_json::json!({
+                            "final_audio_proc_ms": emitted_ms,
+                            "total_audio_proc_ms": audio_ms as i64,
+                            "tokens": [{
+                                "text": "replay ",
+                                "is_final": true,
+                                "start_ms": emitted_ms - 1_000,
+                                "end_ms": emitted_ms,
+                                "speaker": "1"
+                            }]
+                        })
+                        .to_string();
+                        if ws.send(Message::Text(frame)).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                Message::Text(text) if text.contains("finalize") => {
+                    saw_finalize.store(true, Ordering::Relaxed);
+                    let ack = serde_json::json!({
+                        "tokens": [{ "text": "<fin>", "is_final": true }]
+                    })
+                    .to_string();
+                    let _ = ws.send(Message::Text(ack)).await;
+                    return;
+                }
+                Message::Close(_) => return,
+                _ => {}
+            }
+        }
+    }
+
+    /// A vendor consuming below realtime must not be allowed to grow the local
+    /// ring without limit. A synthetic slow-consumer replay asserts the bound
+    /// holds with the loss typed rather than silent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn slow_vendor_cannot_grow_the_uplink_ring_without_bound() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let consumed = Arc::new(AtomicUsize::new(0));
+        let saw_finalize = Arc::new(AtomicBool::new(false));
+        // 0.4x realtime exercises sustained producer/consumer imbalance.
+        let vendor = tokio::spawn(run_mock_vendor(
+            listener,
+            0.4,
+            Duration::ZERO,
+            Arc::clone(&consumed),
+            Arc::clone(&saw_finalize),
+        ));
+
+        let ring = Arc::new(AudioRingBuffer::new());
+        let live_buffer = Arc::new(LiveTranscriptBuffer::new("m-replay".into()));
+        let app = tauri::test::mock_app();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+
+        // Producer: the real fixture at real-time 20 ms cadence, exactly like
+        // the mixer. Looped so the run outlasts the fixture.
+        let samples = fixture_samples();
+
+        // Preload a deep ring because loopback TCP buffers can absorb a short
+        // test. The bound must clamp it regardless of how the queue grew.
+        const PRELOAD_SECONDS: usize = 30;
+        let mut preload = Vec::with_capacity(PRELOAD_SECONDS * REPLAY_RATE as usize);
+        while preload.len() < PRELOAD_SECONDS * REPLAY_RATE as usize {
+            preload.extend_from_slice(&samples);
+        }
+        preload.truncate(PRELOAD_SECONDS * REPLAY_RATE as usize);
+        ring.push(&preload);
+        let feed_ring = Arc::clone(&ring);
+        let feeding = Arc::new(AtomicBool::new(true));
+        let feeding_flag = Arc::clone(&feeding);
+        let feeder = std::thread::spawn(move || {
+            let tick = (REPLAY_RATE as usize) / 50; // 20 ms
+            let mut cursor = 0usize;
+            let mut next = std::time::Instant::now();
+            while feeding_flag.load(Ordering::Relaxed) {
+                let end = (cursor + tick).min(samples.len());
+                feed_ring.push(&samples[cursor..end]);
+                cursor = if end >= samples.len() { 0 } else { end };
+                next += Duration::from_millis(20);
+                let now = std::time::Instant::now();
+                if next > now {
+                    std::thread::sleep(next - now);
+                } else {
+                    next = now;
+                }
+            }
+        });
+
+        // Sample the ring depth twice over: the all-time peak (which necessarily
+        // includes the seeded preload, so it is REPORTING ONLY) and the
+        // steady-state peak measured after the bound has had a chance to act.
+        //
+        // Asserting on the all-time peak is unsatisfiable by construction: the
+        // ring is deliberately seeded at `PRELOAD_SECONDS` *before* the stream is
+        // polled, so the sampler's first read returns the initial condition and
+        // no bound, however correct, could ever clamp it retroactively. Reading
+        // that number as a measurement is the same error as the retracted
+        // "20 clusters for 4 speakers" — a harness constant mistaken for a
+        // finding. The property the product actually needs is that the ring
+        // *converges* and stays bounded, which is what `peak_steady` measures.
+        const SETTLE_MS: u64 = 1_500;
+        let watch_ring = Arc::clone(&ring);
+        let peak_backlog = Arc::new(AtomicUsize::new(0));
+        let peak_for_task = Arc::clone(&peak_backlog);
+        let peak_steady = Arc::new(AtomicUsize::new(0));
+        let steady_for_task = Arc::clone(&peak_steady);
+        let sampling = Arc::new(AtomicBool::new(true));
+        let sampling_flag = Arc::clone(&sampling);
+        let sampler = tokio::spawn(async move {
+            let started = tokio::time::Instant::now();
+            while sampling_flag.load(Ordering::Relaxed) {
+                let depth = watch_ring.len();
+                peak_for_task.fetch_max(depth, Ordering::Relaxed);
+                if started.elapsed() >= Duration::from_millis(SETTLE_MS) {
+                    steady_for_task.fetch_max(depth, Ordering::Relaxed);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+
+        // Stop capture and sampling at the same instant as the stop signal —
+        // the real mixer stops feeding the ring when recording stops, and
+        // letting the producer run through the stop drain would measure the
+        // harness rather than the bound.
+        let stop_feeding = Arc::clone(&feeding);
+        let stop_sampling = Arc::clone(&sampling);
+        let stopper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            stop_feeding.store(false, Ordering::Relaxed);
+            stop_sampling.store(false, Ordering::Relaxed);
+            let _ = stop_tx.send(());
+        });
+
+        let uplink = LiveTranscriptUplinkSettings {
+            skip_to_live_enabled: false, // the shipped default — the failing config
+            max_ring_seconds: 2.0,       // the shipped default
+            skip_after_seconds: 1.0,
+            skip_keep_ms: 2_000,
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(45),
+            super::stream_with_reconnect(
+                "replay-key".to_string(),
+                Some(format!("ws://127.0.0.1:{port}")),
+                LiveCredentialRenewal::Reusable,
+                app.handle().clone(),
+                "m-replay".into(),
+                Arc::clone(&ring),
+                REPLAY_RATE,
+                None,
+                uplink,
+                None,
+                Some(Arc::clone(&live_buffer)),
+                stop_rx,
+            ),
+        )
+        .await;
+
+        feeding.store(false, Ordering::Relaxed);
+        sampling.store(false, Ordering::Relaxed);
+        let _ = feeder.join();
+        let _ = sampler.await;
+        let _ = stopper.await;
+        vendor.abort();
+
+        assert!(result.is_ok(), "replay wedged (timeout)");
+        let peak_ms = peak_backlog.load(Ordering::Relaxed) as f64 / REPLAY_RATE as f64;
+        let steady_ms = peak_steady.load(Ordering::Relaxed) as f64 / REPLAY_RATE as f64;
+        let evidence = live_buffer.stream_evidence_snapshot();
+        println!(
+            "[replay] all-time peak {peak_ms:.2}s (incl. {PRELOAD_SECONDS}s preload) | \
+             steady-state peak {steady_ms:.2}s | dropped {:.2}s | vendor consumed {:.2}s \
+             | lines {} | state {} | evidence peak {:?}ms",
+            evidence.dropped_audio_ms as f64 / 1_000.0,
+            consumed.load(Ordering::Relaxed) as f64 / 1_000.0,
+            live_buffer.committed_line_count(),
+            evidence.completion_state,
+            evidence.uplink_backlog_peak_ms,
+        );
+
+        // Loss accounting FIRST. When the peak assertion ran first, a peak
+        // regression masked whether the shed was even being recorded — the two
+        // failures are independent and both matter.
+        assert!(
+            evidence.dropped_audio_ms > 0,
+            "shed audio must be recorded as dropped_audio_ms, got {evidence:?}"
+        );
+        assert!(
+            evidence
+                .degradation_signals
+                .iter()
+                .any(|s| s == "soniox_uplink_ring_overflow"),
+            "shed must carry its typed signal, got {:?}",
+            evidence.degradation_signals
+        );
+
+        // Sanity on the harness itself: if the preload never landed, the test
+        // proves nothing and would pass trivially.
+        assert!(
+            peak_ms >= PRELOAD_SECONDS as f64,
+            "harness defect: the {PRELOAD_SECONDS}s preload never reached the ring (peak {peak_ms:.2}s)"
+        );
+
+        // THE BOUND. Steady state, not all-time — see the sampler comment.
+        // Ceiling is 10 s; allow one 100 ms wire batch of overshoot plus
+        // scheduler slack before the send loop next observes the depth.
+        assert!(
+            steady_ms < 13.0,
+            "uplink ring must converge to a bounded steady state under a sub-realtime vendor; \
+             steady-state peak {steady_ms:.2}s (all-time {peak_ms:.2}s incl. preload). \
+             The pre-fix implementation grew monotonically under this synthetic load."
+        );
+        assert_eq!(
+            evidence.completion_state, "incomplete",
+            "a session that shed audio is not complete"
+        );
+        // And the backlog telemetry must be persisted, not just logged.
+        assert!(
+            evidence.uplink_backlog_peak_ms.unwrap_or(0) > 0,
+            "uplink backlog peak must reach the durable stream evidence"
+        );
+        assert!(
+            consumed.load(Ordering::Relaxed) > 0,
+            "vendor received no audio at all — the replay did not exercise the uplink"
+        );
+    }
+
+    /// Outcome of one arm of the discriminator replay.
+    struct StallSplit {
+        blocked_ms: i64,
+        starved_ms: i64,
+        wire_ms: i64,
+        wall_ms: i64,
+    }
+
+    impl StallSplit {
+        fn drain_rate(&self) -> f64 {
+            if self.wall_ms <= 0 {
+                return 0.0;
+            }
+            self.wire_ms as f64 / self.wall_ms as f64
+        }
+    }
+
+    /// Run the real uplink against a real loopback vendor on a runtime with the
+    /// **production topology**, and return the persisted blocked/starved split.
+    ///
+    /// `consume_rate` sets vendor greed (`0.0` = as fast as it can, i.e. no
+    /// backpressure). `hog_duty` co-schedules a synchronous hog on the same
+    /// runtime for that fraction of each 1 s cycle, standing in for
+    /// `flush_segment` — which is a **non-async fn** called from `receive_loop`
+    /// (`soniox.rs:1051`, `:1074`) and therefore holds the single thread for the
+    /// whole of `push_final_segment_with_lexical_evidence`.
+    async fn run_stall_arm(
+        consume_rate: f64,
+        vendor_initial_pause: Duration,
+        hog_busy: Duration,
+        preload_seconds: usize,
+        max_ring_seconds: f64,
+        run_secs: u64,
+    ) -> StallSplit {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let consumed = Arc::new(AtomicUsize::new(0));
+        let saw_finalize = Arc::new(AtomicBool::new(false));
+        let stop_vendor = Arc::new(AtomicBool::new(false));
+
+        // The vendor gets its OWN thread and its OWN runtime. In production it
+        // is a remote machine; co-scheduling it here would let the harness's
+        // own mock compete for the thread under test and manufacture the very
+        // starvation the test is trying to attribute.
+        let vendor_consumed = Arc::clone(&consumed);
+        let vendor_finalize = Arc::clone(&saw_finalize);
+        let vendor_stop = Arc::clone(&stop_vendor);
+        let vendor = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .enable_time()
+                .build()
+                .expect("vendor runtime");
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).expect("adopt listener");
+                tokio::select! {
+                    _ = run_mock_vendor(
+                        listener,
+                        consume_rate,
+                        vendor_initial_pause,
+                        vendor_consumed,
+                        vendor_finalize,
+                    ) => {}
+                    _ = async {
+                        while !vendor_stop.load(Ordering::Relaxed) {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                    } => {}
+                }
+            });
+        });
+
+        let ring = Arc::new(AudioRingBuffer::new());
+        let live_buffer = Arc::new(LiveTranscriptBuffer::new("m-hol".into()));
+        let app = tauri::test::mock_app();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+
+        let samples = fixture_samples();
+        // Loopback TCP socket buffers are large enough to absorb a whole short
+        // test, so a merely slow peer never blocks the client. Preloading the
+        // ring makes the send loop push far more than realtime at once, which
+        // is what actually fills the kernel buffer and collapses the window.
+        if preload_seconds > 0 {
+            let want = preload_seconds * REPLAY_RATE as usize;
+            let mut preload = Vec::with_capacity(want);
+            while preload.len() < want {
+                preload.extend_from_slice(&samples);
+            }
+            preload.truncate(want);
+            ring.push(&preload);
+        }
+        let feed_ring = Arc::clone(&ring);
+        let feeding = Arc::new(AtomicBool::new(true));
+        let feeding_flag = Arc::clone(&feeding);
+        let feeder = std::thread::spawn(move || {
+            let tick = (REPLAY_RATE as usize) / 50; // 20 ms, the mixer cadence
+            let mut cursor = 0usize;
+            let mut next = std::time::Instant::now();
+            while feeding_flag.load(Ordering::Relaxed) {
+                let end = (cursor + tick).min(samples.len());
+                feed_ring.push(&samples[cursor..end]);
+                cursor = if end >= samples.len() { 0 } else { end };
+                next += Duration::from_millis(20);
+                let now = std::time::Instant::now();
+                if next > now {
+                    std::thread::sleep(next - now);
+                } else {
+                    next = now;
+                }
+            }
+        });
+
+        // The head-of-line blocker, co-scheduled on the SAME current-thread
+        // runtime as the uplink — `std::thread::sleep`, not `tokio::time::sleep`,
+        // because the point is to hold the executor, not to yield it.
+        //
+        // `hog_busy` must exceed `MAX_FRAMES_PER_WAKE × frame_ms` (= 1 s) to
+        // produce a sub-realtime tap: the send loop drains up to a full second
+        // of audio per wake, so a hog shorter than that is absorbed by the
+        // per-wake cap and the tap stays near realtime. The deterministic test
+        // asserts the resulting starvation classification directly.
+        let hogging = Arc::new(AtomicBool::new(true));
+        let hog_flag = Arc::clone(&hogging);
+        let hog = tokio::spawn(async move {
+            if hog_busy.is_zero() {
+                return;
+            }
+            while hog_flag.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                std::thread::sleep(hog_busy);
+            }
+        });
+
+        let stop_feeding = Arc::clone(&feeding);
+        let stop_hog = Arc::clone(&hogging);
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(run_secs));
+            stop_feeding.store(false, Ordering::Relaxed);
+            stop_hog.store(false, Ordering::Relaxed);
+            let _ = stop_tx.send(());
+        });
+
+        let uplink = LiveTranscriptUplinkSettings {
+            skip_to_live_enabled: false,
+            max_ring_seconds,
+            skip_after_seconds: 1.0,
+            skip_keep_ms: 2_000,
+        };
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(run_secs + 40),
+            super::stream_with_reconnect(
+                "replay-key".to_string(),
+                Some(format!("ws://127.0.0.1:{port}")),
+                LiveCredentialRenewal::Reusable,
+                app.handle().clone(),
+                "m-hol".into(),
+                Arc::clone(&ring),
+                REPLAY_RATE,
+                None,
+                uplink,
+                None,
+                Some(Arc::clone(&live_buffer)),
+                stop_rx,
+            ),
+        )
+        .await;
+        let wall_ms = started.elapsed().as_millis() as i64;
+
+        feeding.store(false, Ordering::Relaxed);
+        hogging.store(false, Ordering::Relaxed);
+        stop_vendor.store(true, Ordering::Relaxed);
+        let _ = feeder.join();
+        let _ = stopper.join();
+        hog.abort();
+        let _ = vendor.join();
+
+        assert!(result.is_ok(), "arm wedged (timeout)");
+        let evidence = live_buffer.stream_evidence_snapshot();
+        assert!(
+            consumed.load(Ordering::Relaxed) > 0,
+            "harness defect: the vendor received no audio, so the arm measured nothing"
+        );
+        StallSplit {
+            blocked_ms: evidence.uplink_stall_blocked_ms.unwrap_or(0),
+            starved_ms: evidence.uplink_stall_starved_ms.unwrap_or(0),
+            wire_ms: evidence.uplink_wire_audio_ms.unwrap_or(0),
+            wall_ms,
+        }
+    }
+
+    /// **The runtime-starvation discriminator.**
+    ///
+    /// The two surviving candidate causes of the ~1/5-realtime tap — socket
+    /// backpressure and head-of-line blocking on the shared current-thread
+    /// runtime — can produce similar tap/wire evidence. This isolates the
+    /// scheduler cause against the real `send_audio_loop`, a real loopback
+    /// socket, and the production runtime topology. Zero-window socket failure
+    /// has its own deadline-and-loss regression.
+    ///
+    /// Note `flavor = "current_thread"`. Every existing uplink harness in this
+    /// file uses `multi_thread`, which is exactly why none of them could ever
+    /// reproduce head-of-line blocking: with spare workers the send loop always
+    /// gets a thread. Production has one (`soniox.rs:158-164`).
+    ///
+    /// **What this establishes and what it does not.** It establishes that
+    /// runtime head-of-line blocking is *sufficient* to produce a sub-realtime
+    /// tap with a flat wire clock. It does not assign that cause to any
+    /// historical session.
+    #[tokio::test(flavor = "current_thread")]
+    async fn persisted_timing_identifies_runtime_head_of_line_starvation() {
+        // ARM 1 — RUNTIME. Vendor reads as fast as it can, so the socket cannot
+        // be the cause by construction; a 4 s synchronous hog on a 4.2 s cycle
+        // shares the uplink's thread. Expected tap ≈ 1 s of audio per 4.2 s of
+        // wall = 0.24x — the reported ~1/5.
+        let runtime_arm = run_stall_arm(
+            0.0,
+            Duration::ZERO,
+            Duration::from_millis(4_000),
+            0,
+            2.0,
+            10,
+        )
+        .await;
+        println!(
+            "[hol] RUNTIME arm: blocked {}ms starved {}ms wire {:.2}s wall {:.2}s drain {:.2}x",
+            runtime_arm.blocked_ms,
+            runtime_arm.starved_ms,
+            runtime_arm.wire_ms as f64 / 1_000.0,
+            runtime_arm.wall_ms as f64 / 1_000.0,
+            runtime_arm.drain_rate(),
+        );
+
+        // Harness sanity: the arm must have produced backlogged iterations,
+        // otherwise the assertions below are vacuous.
+        assert!(
+            runtime_arm.blocked_ms + runtime_arm.starved_ms > 0,
+            "RUNTIME arm recorded no backlogged iteration at all"
+        );
+
+        // The persisted pair identifies the synchronous single-thread hog as
+        // scheduler starvation. Zero-window behavior now has a stricter,
+        // separate real-socket regression that asserts the write deadline and
+        // typed drained-audio loss; a short pause cannot reliably dominate
+        // macOS's auto-tuned socket buffers.
+        assert!(
+            runtime_arm.starved_ms > runtime_arm.blocked_ms * 2,
+            "head-of-line blocking must read as STARVED, got blocked={}ms starved={}ms",
+            runtime_arm.blocked_ms,
+            runtime_arm.starved_ms
+        );
+
+        // And the cause under test genuinely reproduces the reported symptom: a
+        // tap well below realtime with the socket entirely willing.
+        assert!(
+            runtime_arm.drain_rate() < 0.6,
+            "the RUNTIME arm did not reproduce a sub-realtime tap (drain {:.2}x)",
+            runtime_arm.drain_rate()
+        );
+    }
+
+    /// A bounded backlog catches up faster than realtime through the real
+    /// uplink on the production runtime topology.
+    ///
+    /// The `VecDeque` change was justified by microbenchmarks of
+    /// `AudioRingBuffer` itself. That is the right tier for "is this call
+    /// O(chunk)" (see `audio::buffer::tests::front_drain_does_not_relocate_the_ring_tail`,
+    /// which is red against the `Vec` form) and the wrong tier for "does ring
+    /// depth slow the uplink down". This runs the real `send_audio_loop` over a
+    /// real loopback socket with `flavor = "current_thread"` — production's
+    /// shape (`soniox.rs:158-164`), and the reason no `multi_thread` harness in
+    /// this file could ever see a single-threaded stall.
+    ///
+    /// Both arms use a greedy vendor and no hog, so socket backpressure and
+    /// head-of-line blocking — the two causes the sibling test separates — are
+    /// excluded by construction. The only difference is ring depth at start.
+    ///
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_bounded_ring_is_drained_faster_than_realtime_through_the_real_uplink() {
+        // No hog, greedy vendor. Seed exactly the hard ceiling: the harness
+        // must exercise the supported production state, not bypass the safety
+        // bound with a 300-second test-only queue.
+        const DEEP_SECONDS: usize = 10;
+        const RUN_SECS: u64 = 5;
+
+        let shallow = run_stall_arm(0.0, Duration::ZERO, Duration::ZERO, 0, 600.0, RUN_SECS).await;
+        let deep = run_stall_arm(
+            0.0,
+            Duration::ZERO,
+            Duration::ZERO,
+            DEEP_SECONDS,
+            600.0,
+            RUN_SECS,
+        )
+        .await;
+        println!(
+            "[ring] SHALLOW: wire {:.2}s wall {:.2}s drain {:.2}x | DEEP({DEEP_SECONDS}s): wire \
+             {:.2}s wall {:.2}s drain {:.2}x",
+            shallow.wire_ms as f64 / 1_000.0,
+            shallow.wall_ms as f64 / 1_000.0,
+            shallow.drain_rate(),
+            deep.wire_ms as f64 / 1_000.0,
+            deep.wall_ms as f64 / 1_000.0,
+            deep.drain_rate(),
+        );
+
+        // The control: with nothing banked, the uplink can only send what the
+        // feeder produces, so it tracks realtime. If this drifts far from 1.0x
+        // the harness is measuring something other than the drain.
+        assert!(
+            shallow.drain_rate() > 0.8 && shallow.drain_rate() < 1.3,
+            "control arm should track realtime, got {:.2}x",
+            shallow.drain_rate()
+        );
+
+        // The result: the maximum supported backlog catches up materially
+        // faster than realtime. The threshold leaves scheduler headroom while
+        // still detecting a regression to realtime drain.
+        assert!(
+            deep.drain_rate() > 1.5,
+            "a bounded ring must drain faster than realtime, got {:.2}x ({}ms of wire in {}ms)",
+            deep.drain_rate(),
+            deep.wire_ms,
+            deep.wall_ms
+        );
+        assert!(
+            deep.wire_ms > shallow.wire_ms * 3 / 2,
+            "the bounded-backlog arm must deliver materially more audio in the same wall time; deep={}ms \
+             shallow={}ms",
+            deep.wire_ms,
+            shallow.wire_ms
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex as TestMutex;
+    use tauri::Listener;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stalled_real_socket_is_bounded_and_records_drained_audio_loss() {
+        let (websocket, vendor) = super::super::socket_test_support::stalling_websocket().await;
+        let (ws_tx, _) = websocket.split();
+        let rate = 16_000_u32;
+        let ring = Arc::new(AudioRingBuffer::new());
+        super::super::configure_ring_hard_limit(&ring, rate);
+        ring.push(&super::super::socket_test_support::adverse_pcm(30, rate));
+        assert_eq!(ring.len(), rate as usize * 10);
+        let producer = super::super::socket_test_support::saturate_ring(Arc::clone(&ring), rate);
+
+        let buffer = Arc::new(LiveTranscriptBuffer::new("soniox-stall-regression".into()));
+        let (finalize_tx, _finalize_rx) = tokio::sync::watch::channel(false);
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let result = tokio::time::timeout(
+            UPLINK_WRITE_TIMEOUT + Duration::from_secs(12),
+            send_audio_loop(
+                ws_tx,
+                Arc::clone(&ring),
+                rate,
+                SonioxSendContext {
+                    uplink: LiveTranscriptUplinkSettings::from_settings(
+                        &crate::ipc::settings::Settings::default(),
+                    ),
+                    live_buffer: Some(Arc::clone(&buffer)),
+                    finalize_sent: finalize_tx,
+                    stop_signal: stop_rx,
+                    pending_audio: new_pending_audio(),
+                },
+            ),
+        )
+        .await
+        .expect("Soniox sender exceeded its write bound");
+        producer.abort();
+        vendor.abort();
+
+        assert!(result.is_err(), "the stalling peer must fail the sender");
+        assert!(ring.len() <= rate as usize * 10);
+        let evidence = buffer.stream_evidence_snapshot();
+        assert!(evidence.dropped_audio_ms > 0, "{evidence:?}");
+        assert!(
+            evidence
+                .degradation_signals
+                .iter()
+                .any(|signal| signal.starts_with("soniox_uplink_")),
+            "{evidence:?}"
+        );
+    }
+
+    /// The probe has to be able to tell the two conventions apart, or it is not
+    /// worth running. These are the two shapes the same sentence takes.
+    #[test]
+    fn token_shape_separates_the_two_whitespace_conventions() {
+        let mut leading = TokenShapeCounts::default();
+        for token in [" the", " quick", " brown"] {
+            leading.observe(token);
+        }
+        assert_eq!(leading.leading, 3);
+        assert_eq!(leading.trailing, 0);
+
+        let mut trailing = TokenShapeCounts::default();
+        for token in ["the ", "quick ", "brown"] {
+            trailing.observe(token);
+        }
+        assert_eq!(trailing.trailing, 2);
+        assert_eq!(trailing.leading, 0);
+        assert_eq!(
+            trailing.neither, 1,
+            "the last token before a boundary trails nothing, which is the \
+             ambiguity that made the earlier heuristic unsound"
+        );
+    }
+
+    /// A word split into two tokens is the thing being counted, under either
+    /// convention: neither half carries whitespace at the seam.
+    #[test]
+    fn token_shape_counts_a_split_word_as_neither() {
+        let mut counts = TokenShapeCounts::default();
+        counts.observe(" inc");
+        counts.observe("lined");
+        assert_eq!(counts.leading, 1);
+        assert_eq!(counts.neither, 1);
+    }
+
+    /// Protocol sentinels are not speech and would bias the answer.
+    #[test]
+    fn token_shape_ignores_control_tokens_and_empties() {
+        let mut counts = TokenShapeCounts::default();
+        counts.observe(ENDPOINT_TOKEN);
+        counts.observe(FINALIZE_TOKEN);
+        counts.observe("");
+        assert_eq!(counts, TokenShapeCounts::default());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cross_vendor_acceptance_soniox_raw_tokens_keep_aba_and_reconnect_truth() {
+        let app = tauri::test::mock_app();
+        let emitted = Arc::new(TestMutex::new(Vec::<Value>::new()));
+        for event_name in ["transcript-partial", "transcript-segment"] {
+            let sink = Arc::clone(&emitted);
+            app.handle().listen(event_name, move |event| {
+                if let Ok(payload) = serde_json::from_str::<Value>(event.payload()) {
+                    sink.lock().unwrap().push(payload);
+                }
+            });
+        }
+        let buffer = Arc::new(LiveTranscriptBuffer::new("cross-vendor-soniox".into()));
+        buffer.set_local_first(true);
+        buffer.record_local_speaker_segment(0, 3_000, "owner-a".into());
+        buffer.record_local_speaker_segment(3_000, 4_200, "owner-b".into());
+        buffer.record_local_speaker_segment(4_200, 7_200, "owner-a".into());
+        let epoch = buffer.begin_vendor_epoch("soniox");
+        let script = vec![
+            json!({
+                "tokens": [
+                    {"text": "old tail ", "is_final": false, "speaker": "7", "start_ms": 2_800, "end_ms": 3_000},
+                    {"text": "brief reply", "is_final": false, "speaker": "8", "start_ms": 3_000}
+                ]
+            }),
+            json!({
+                "tokens": [
+                    {"text": "opening ", "is_final": true, "speaker": "7", "start_ms": 0, "end_ms": 1_500, "confidence": 0.9},
+                    {"text": "words", "is_final": true, "speaker": "7", "start_ms": 1_500, "end_ms": 3_000, "confidence": 0.9},
+                    {"text": "brief ", "is_final": true, "speaker": "8", "start_ms": 3_000, "end_ms": 3_500, "confidence": 0.9},
+                    {"text": "reply", "is_final": true, "speaker": "8", "start_ms": 3_500, "end_ms": 4_200, "confidence": 0.9},
+                    {"text": "<end>", "is_final": true, "speaker": "../../hostile-raw-owner"}
+                ]
+            }),
+            json!({
+                "tokens": [
+                    {"text": "opening ", "is_final": true, "speaker": "7", "start_ms": 4_200, "end_ms": 5_700, "confidence": 0.9},
+                    {"text": "returns", "is_final": true, "speaker": "7", "start_ms": 5_700, "end_ms": 7_200, "confidence": 0.9},
+                    {"text": "<fin>", "is_final": true}
+                ]
+            }),
+        ];
+        let (websocket, vendor) =
+            super::super::socket_test_support::scripted_provider_websocket(script).await;
+        let (_ws_tx, ws_rx) = websocket.split();
+        let (finalize_tx, finalize_rx) = tokio::sync::watch::channel(false);
+        finalize_tx.send(true).expect("arm Soniox terminal drain");
+        receive_loop(
+            ws_rx,
+            app.handle().clone(),
+            "cross-vendor-soniox".to_string(),
+            Some(Arc::clone(&buffer)),
+            Some(epoch),
+            finalize_rx,
+        )
+        .await
+        .expect("Soniox raw replay");
+        let _ = vendor.await;
+        assert!(super::super::live_common::drain_ordered_events(
+            &buffer,
+            Duration::from_secs(2)
+        ));
+        let first_session = buffer.snapshot_segments();
+        super::super::socket_test_support::assert_cross_vendor_aba_rows(
+            &first_session,
+            &["opening words", "brief reply", "opening returns"],
+            ["owner-a", "owner-b", "owner-a"],
+        );
+        let partial_key = emitted
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|payload| payload.get("id").is_none() && payload["text"] == "brief reply")
+            .and_then(|payload| payload["turn_key"].as_str().map(str::to_string))
+            .expect("incoming Soniox partial membership");
+        assert_eq!(
+            first_session[1].turn_key.as_deref(),
+            Some(partial_key.as_str()),
+            "the Soniox partial and matching final changed rows"
+        );
+        assert_eq!(
+            buffer.stream_evidence_snapshot().completion_state,
+            "complete"
+        );
+
+        let previous_key = first_session[2].turn_key.clone();
+        let reconnect_epoch = buffer.begin_vendor_epoch("soniox");
+        let (websocket, vendor) = super::super::socket_test_support::scripted_provider_websocket(
+            vec![json!({
+                "tokens": [
+                    {"text": "reconnected voice", "is_final": true, "speaker": "7", "start_ms": 0, "end_ms": 3_000}
+                ],
+                "finished": true
+            })],
+        )
+        .await;
+        let (_ws_tx, ws_rx) = websocket.split();
+        let (_finalize_tx, finalize_rx) = tokio::sync::watch::channel(false);
+        receive_loop(
+            ws_rx,
+            app.handle().clone(),
+            "cross-vendor-soniox".to_string(),
+            Some(Arc::clone(&buffer)),
+            Some(reconnect_epoch),
+            finalize_rx,
+        )
+        .await
+        .expect("Soniox reconnect replay");
+        let _ = vendor.await;
+        assert!(super::super::live_common::drain_ordered_events(
+            &buffer,
+            Duration::from_secs(2)
+        ));
+        let rows = buffer.snapshot_segments();
+        assert_eq!(rows.len(), 4, "reconnect must add exactly one final");
+        assert_ne!(
+            rows[3].turn_key, previous_key,
+            "a recycled raw label in a new epoch cannot reuse membership"
+        );
+        let serialized = serde_json::to_string(&*emitted.lock().unwrap()).unwrap();
+        super::super::socket_test_support::assert_no_raw_provider_label(
+            &serialized,
+            &[
+                "\"speaker\":\"7\"",
+                "\"speaker\":\"8\"",
+                "../../hostile-raw-owner",
+            ],
+        );
+
+        for (case, invalid_start) in [("missing", None), ("negative", Some(-1))] {
+            let meeting_id = format!("cross-vendor-soniox-{case}-cut");
+            let fallback = Arc::new(LiveTranscriptBuffer::new(meeting_id.clone()));
+            let fallback_epoch = fallback.begin_vendor_epoch("soniox");
+            let mut incoming = json!({
+                "text": "future reply", "is_final": true, "speaker": "8", "end_ms": 4_200
+            });
+            if let Some(start_ms) = invalid_start {
+                incoming["start_ms"] = json!(start_ms);
+            }
+            let script = vec![
+                json!({
+                    "tokens": [
+                        {"text": "future reply", "is_final": false, "speaker": "8", "start_ms": 3_000}
+                    ]
+                }),
+                json!({
+                    "tokens": [
+                        {"text": "opening words", "is_final": true, "speaker": "7", "start_ms": 0, "end_ms": 3_000},
+                        incoming,
+                        {"text": "<fin>", "is_final": true}
+                    ]
+                }),
+            ];
+            let (websocket, vendor) =
+                super::super::socket_test_support::scripted_provider_websocket(script).await;
+            let (_ws_tx, ws_rx) = websocket.split();
+            let (finalize_tx, finalize_rx) = tokio::sync::watch::channel(false);
+            finalize_tx
+                .send(true)
+                .expect("arm invalid-cut Soniox drain");
+            receive_loop(
+                ws_rx,
+                app.handle().clone(),
+                meeting_id.clone(),
+                Some(Arc::clone(&fallback)),
+                Some(fallback_epoch),
+                finalize_rx,
+            )
+            .await
+            .expect("Soniox invalid-cut replay");
+            let _ = vendor.await;
+            assert!(super::super::live_common::drain_ordered_events(
+                &fallback,
+                Duration::from_secs(2)
+            ));
+            let rows = fallback.snapshot_segments();
+            assert_eq!(
+                rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(),
+                ["opening words", "future reply"],
+                "{case} cut changed or duplicated accepted words"
+            );
+            let events = emitted.lock().unwrap();
+            let partial_key = events
+                .iter()
+                .find(|payload| {
+                    payload.get("id").is_none()
+                        && payload["meeting_id"] == meeting_id
+                        && payload["text"] == "future reply"
+                })
+                .and_then(|payload| payload["turn_key"].as_str())
+                .expect("invalid-cut Soniox partial membership");
+            assert_ne!(
+                rows[1].turn_key.as_deref(),
+                Some(partial_key),
+                "{case} cut bypassed the coarse close fallback"
+            );
+        }
+    }
 
     #[test]
     fn meeting_config_preserves_context_for_diarization() {
-        let config = soniox_meeting_config("secret");
+        let config = soniox_meeting_config("secret", None);
         assert_eq!(config["enable_endpoint_detection"], false);
         assert!(config.get("endpoint_latency_adjustment_level").is_none());
         assert!(config.get("endpoint_sensitivity").is_none());
         assert!(config.get("max_endpoint_delay_ms").is_none());
+    }
+
+    #[test]
+    fn meeting_config_applies_the_managed_endpoint_latency_policy() {
+        let config = soniox_meeting_config(
+            "secret",
+            Some(&crate::cloud::types::SonioxEndpointing {
+                enabled: true,
+                latency_adjustment_level: 2,
+                sensitivity: 0.3,
+                max_delay_ms: 1_500,
+            }),
+        );
+        assert_eq!(config["enable_endpoint_detection"], true);
+        assert_eq!(config["endpoint_latency_adjustment_level"], 2);
+        assert_eq!(config["endpoint_sensitivity"], 0.3);
+        assert_eq!(config["max_endpoint_delay_ms"], 1_500);
     }
 
     #[test]
@@ -653,6 +3584,107 @@ mod tests {
     }
 
     #[test]
+    fn direct_uplink_coalesces_capture_into_recommended_100ms_batches() {
+        assert_eq!(uplink_frame_samples(16_000), 1_600);
+        assert_eq!(uplink_frame_samples(48_000), 4_800);
+    }
+
+    #[test]
+    fn stop_control_uses_the_documented_manual_finalize_barrier() {
+        assert_eq!(finalize_control_text(), r#"{"type":"finalize"}"#);
+        assert_eq!(FINALIZE_TOKEN, "<fin>");
+    }
+
+    #[test]
+    fn stop_flush_budget_scales_with_the_backlog_it_must_actually_drain() {
+        // The defect this replaces: a fixed 15 s deadline armed at Stop while an
+        // unbounded ring was still flushing. A 35 s backlog cannot drain inside
+        // 15 s at any achievable rate, so the barrier always expired first and
+        // the session committed nothing. Arithmetic, not tuning.
+        assert_eq!(stop_flush_budget(0), Duration::from_millis(1_500));
+        assert_eq!(stop_flush_budget(4_000), Duration::from_millis(5_500));
+        // Capped: a socket that has stopped accepting must not hang Stop.
+        assert_eq!(
+            stop_flush_budget(120_000),
+            Duration::from_millis(MAX_STOP_FLUSH_MS)
+        );
+        // The bounded ring keeps the whole stop path inside the `<fin>` budget:
+        // flushing the ceiling costs at most MAX_STOP_FLUSH_MS, leaving the rest
+        // of FINAL_DRAIN_MS for the acknowledgement itself.
+        const {
+            assert!(MAX_STOP_FLUSH_MS < FINAL_DRAIN_MS);
+        }
+    }
+
+    #[test]
+    fn ring_is_bounded_even_though_skip_to_live_defaults_off() {
+        use crate::transcription::live_common::should_shed_uplink;
+        let rate = 16_000u32;
+        let secs = |s: f64| (s * rate as f64) as usize;
+        // Shipped default: skip_to_live off, ring 4.0 s. Pre-fix this capped
+        // nothing at all — it was a log threshold inside a disabled branch — so
+        // retention could grow without a hard bound. That is what this guards,
+        // and it still holds.
+        //
+        // The value moved on 2026-08-19. This asserted that a 2.0 setting came
+        // back as 4.0, which was the transport overriding the reader; a reader
+        // who asks to fall less far behind is now heard. The default is 4.0 and
+        // is unchanged in behaviour — it is the *stated* default that moved, to
+        // where sessions were already running.
+        let cap = secs(super::uplink_ring_cap_seconds(4.0));
+        let ceiling = secs(super::uplink_ring_ceiling_seconds(4.0));
+        assert_eq!(cap, secs(4.0));
+        assert_eq!(ceiling, secs(10.0));
+        assert_eq!(
+            secs(super::uplink_ring_cap_seconds(2.0)),
+            secs(4.0),
+            "a smaller request is raised to the transport floor: below it the \
+             uplink cannot recover inside a meeting, and the vendor's own ~4.1 s \
+             context dominates the lag anyway"
+        );
+
+        // Under the cap: never shed, whatever the rate.
+        assert!(!should_shed_uplink(
+            secs(3.0),
+            cap,
+            ceiling,
+            rate,
+            Some(0.4)
+        ));
+        // Over the cap while the uplink cannot keep up: shed.
+        assert!(should_shed_uplink(secs(6.0), cap, ceiling, rate, Some(0.4)));
+        // Over the cap but recovering fast enough to clear inside the budget:
+        // keep it. A recoverable excursion must cost delay, not words.
+        assert!(!should_shed_uplink(
+            secs(6.0),
+            cap,
+            ceiling,
+            rate,
+            Some(1.2)
+        ));
+        // Recovering, but not fast enough to clear 30 s inside 60 s at 1.09x.
+        assert!(should_shed_uplink(
+            secs(30.0),
+            cap,
+            ceiling,
+            rate,
+            Some(1.09)
+        ));
+        // Past the ceiling: shed regardless of rate, because beyond this depth
+        // the stop path cannot deliver the audio anyway.
+        assert!(should_shed_uplink(
+            secs(30.0),
+            cap,
+            ceiling,
+            rate,
+            Some(9.0)
+        ));
+        // Unmeasured drain rate is never assumed starved.
+        assert!(!should_shed_uplink(secs(6.0), cap, ceiling, rate, None));
+        assert!(should_shed_uplink(secs(30.0), cap, ceiling, rate, None));
+    }
+
+    #[test]
     fn final_runs_flush_before_endpoint_once_embed_length() {
         let mut seg = SegmentAccum {
             text: "hello world".into(),
@@ -660,6 +3692,7 @@ mod tests {
             end_ms: Some(2_199),
             speaker: Some("1".into()),
             language: Some("en".into()),
+            ..Default::default()
         };
         assert!(
             !should_flush_final_run(&seg, true),
@@ -677,6 +3710,596 @@ mod tests {
     }
 
     #[test]
+    fn duration_storage_flush_keeps_the_active_logical_turn_key() {
+        let app = tauri::test::mock_app();
+        let buffer = Arc::new(LiveTranscriptBuffer::new("soniox-duration-turn".into()));
+        let epoch = buffer.begin_vendor_epoch("soniox");
+        let segment = |text: &str, start_ms: i64, end_ms: i64| SegmentAccum {
+            text: text.to_string(),
+            start_ms: Some(start_ms),
+            end_ms: Some(end_ms),
+            speaker: Some("1".to_string()),
+            language: Some("en".to_string()),
+            ..Default::default()
+        };
+
+        let mut first = segment("first storage chunk", 0, MAX_FINAL_RUN_MS_BEFORE_FLUSH);
+        assert!(should_flush_final_run(&first, true));
+        flush_segment(
+            app.handle(),
+            "soniox-duration-turn",
+            Some(&buffer),
+            &mut first,
+            Some(&epoch),
+            Some("1"),
+            SonioxFlushReason::DurationCap,
+        );
+        let mut second = segment("second storage chunk", 1_200, 2_400);
+        flush_segment(
+            app.handle(),
+            "soniox-duration-turn",
+            Some(&buffer),
+            &mut second,
+            Some(&epoch),
+            Some("1"),
+            SonioxFlushReason::DurationCap,
+        );
+
+        let rows = buffer.snapshot_segments();
+        assert_eq!(rows.len(), 2);
+        let active_key = rows[0].turn_key.as_deref().expect("first turn key");
+        assert_eq!(rows[1].turn_key.as_deref(), Some(active_key));
+
+        buffer.close_epoch_turns(&epoch, "soniox_endpoint");
+        let mut after_endpoint = segment("new logical turn", 2_400, 3_600);
+        flush_segment(
+            app.handle(),
+            "soniox-duration-turn",
+            Some(&buffer),
+            &mut after_endpoint,
+            Some(&epoch),
+            Some("1"),
+            SonioxFlushReason::Endpoint,
+        );
+        let rows = buffer.snapshot_segments();
+        assert_ne!(rows[2].turn_key.as_deref(), Some(active_key));
+        assert!(super::super::live_common::drain_ordered_events(
+            &buffer,
+            Duration::from_secs(2)
+        ));
+    }
+
+    /// LUM-0227 (never cut mid-word). A duration-cap flush whose last token
+    /// carries no trailing whitespace must defer — leave `seg` untouched
+    /// rather than cutting a row — until a later token's own trailing
+    /// whitespace says the word actually closed. There is no repair path to
+    /// prove here: that was the defect a live Soniox session caught
+    /// (`assert_no_committed_row_was_rewritten` forbids mutating a committed
+    /// row's words), and the fix is that the split never happens, so the
+    /// eventual row holds the whole word from a single flush.
+    #[test]
+    fn a_duration_cap_reached_mid_word_defers_until_the_word_closes() {
+        let app = tauri::test::mock_app();
+        let buffer = Arc::new(LiveTranscriptBuffer::new("soniox-midword-defer".into()));
+        let epoch = buffer.begin_vendor_epoch("soniox");
+
+        let mut seg = SegmentAccum {
+            text: "lik".into(),
+            start_ms: Some(0),
+            end_ms: Some(MAX_FINAL_RUN_MS_BEFORE_FLUSH),
+            speaker: Some("1".into()),
+            language: Some("en".into()),
+            last_token_trailing_whitespace: Some(false),
+            ..Default::default()
+        };
+        flush_segment(
+            app.handle(),
+            "soniox-midword-defer",
+            Some(&buffer),
+            &mut seg,
+            Some(&epoch),
+            Some("1"),
+            SonioxFlushReason::DurationCap,
+        );
+        assert!(
+            buffer.snapshot_segments().is_empty(),
+            "a mid-word cap must defer, not cut a row"
+        );
+        assert_eq!(
+            seg.text, "lik",
+            "the accumulator must survive the deferred flush untouched"
+        );
+
+        // The next final token arrives and settles the seam: its own
+        // trailing whitespace says the word is now complete.
+        seg.text.push_str("e ");
+        seg.end_ms = Some(MAX_FINAL_RUN_MS_BEFORE_FLUSH + 200);
+        seg.observe_token_shape("e ");
+        flush_segment(
+            app.handle(),
+            "soniox-midword-defer",
+            Some(&buffer),
+            &mut seg,
+            Some(&epoch),
+            Some("1"),
+            SonioxFlushReason::DurationCap,
+        );
+
+        let rows = buffer.snapshot_segments();
+        assert_eq!(rows.len(), 1, "the whole word must land in exactly one row");
+        assert_eq!(rows[0].text, "like");
+        assert!(super::super::live_common::drain_ordered_events(
+            &buffer,
+            Duration::from_secs(2)
+        ));
+    }
+
+    /// A speaker switch is a vendor-observed boundary, not one Lumen invented
+    /// — a word certainly ended there, so it must never defer, even when the
+    /// segment's last token carries no trailing whitespace
+    /// (`SonioxFlushReason::may_land_mid_word` is false for every reason but
+    /// `DurationCap`).
+    #[test]
+    fn a_speaker_switch_boundary_never_defers() {
+        let app = tauri::test::mock_app();
+        let buffer = Arc::new(LiveTranscriptBuffer::new(
+            "soniox-speaker-switch-seam".into(),
+        ));
+        let epoch = buffer.begin_vendor_epoch("soniox");
+
+        let mut first = SegmentAccum {
+            text: "lik".into(),
+            start_ms: Some(0),
+            end_ms: Some(600),
+            speaker: Some("1".into()),
+            language: Some("en".into()),
+            last_token_trailing_whitespace: Some(false),
+            ..Default::default()
+        };
+        flush_segment(
+            app.handle(),
+            "soniox-speaker-switch-seam",
+            Some(&buffer),
+            &mut first,
+            Some(&epoch),
+            Some("1"),
+            SonioxFlushReason::SpeakerSwitch,
+        );
+
+        let mut second = SegmentAccum {
+            text: "e".into(),
+            start_ms: Some(600),
+            end_ms: Some(800),
+            speaker: Some("2".into()),
+            language: Some("en".into()),
+            first_token_leading_whitespace: Some(false),
+            ..Default::default()
+        };
+        flush_segment(
+            app.handle(),
+            "soniox-speaker-switch-seam",
+            Some(&buffer),
+            &mut second,
+            Some(&epoch),
+            Some("2"),
+            SonioxFlushReason::Endpoint,
+        );
+
+        let rows = buffer.snapshot_segments();
+        assert_eq!(
+            rows.len(),
+            2,
+            "a speaker switch flushes immediately; the fragments must stay two rows"
+        );
+        assert_eq!(rows[0].text, "lik");
+        assert_eq!(rows[1].text, "e");
+        assert!(super::super::live_common::drain_ordered_events(
+            &buffer,
+            Duration::from_secs(2)
+        ));
+    }
+
+    /// An `<end>` endpoint is Soniox itself declaring a sentence over — a
+    /// vendor-signalled boundary, never Lumen's invented one — so it must
+    /// never defer either, the same as a speaker switch.
+    #[test]
+    fn an_endpoint_boundary_never_defers() {
+        let app = tauri::test::mock_app();
+        let buffer = Arc::new(LiveTranscriptBuffer::new("soniox-endpoint-seam".into()));
+        let epoch = buffer.begin_vendor_epoch("soniox");
+
+        let mut first = SegmentAccum {
+            text: "lik".into(),
+            start_ms: Some(0),
+            end_ms: Some(600),
+            speaker: Some("1".into()),
+            language: Some("en".into()),
+            last_token_trailing_whitespace: Some(false),
+            ..Default::default()
+        };
+        flush_segment(
+            app.handle(),
+            "soniox-endpoint-seam",
+            Some(&buffer),
+            &mut first,
+            Some(&epoch),
+            Some("1"),
+            SonioxFlushReason::Endpoint,
+        );
+
+        let mut second = SegmentAccum {
+            text: "e".into(),
+            start_ms: Some(600),
+            end_ms: Some(800),
+            speaker: Some("1".into()),
+            language: Some("en".into()),
+            first_token_leading_whitespace: Some(false),
+            ..Default::default()
+        };
+        flush_segment(
+            app.handle(),
+            "soniox-endpoint-seam",
+            Some(&buffer),
+            &mut second,
+            Some(&epoch),
+            Some("1"),
+            SonioxFlushReason::Endpoint,
+        );
+
+        let rows = buffer.snapshot_segments();
+        assert_eq!(
+            rows.len(),
+            2,
+            "an endpoint flushes immediately; the fragments must stay two rows"
+        );
+        assert_eq!(rows[0].text, "lik");
+        assert_eq!(rows[1].text, "e");
+        assert!(super::super::live_common::drain_ordered_events(
+            &buffer,
+            Duration::from_secs(2)
+        ));
+    }
+
+    /// A duration-cap flush whose last token genuinely trails whitespace is an
+    /// ordinary word boundary that merely happened to also hit the cap — it
+    /// must flush right away, with no deferral and so no added latency, and
+    /// the space must survive rather than be swallowed because the reason
+    /// matched.
+    #[test]
+    fn a_normal_word_boundary_still_gets_its_space() {
+        let app = tauri::test::mock_app();
+        let buffer = Arc::new(LiveTranscriptBuffer::new("soniox-ordinary-boundary".into()));
+        let epoch = buffer.begin_vendor_epoch("soniox");
+
+        let mut first = SegmentAccum {
+            text: "quick ".into(),
+            start_ms: Some(0),
+            end_ms: Some(MAX_FINAL_RUN_MS_BEFORE_FLUSH),
+            speaker: Some("1".into()),
+            language: Some("en".into()),
+            // A real trailing space: this run hit the cap on an ordinary word
+            // boundary, not mid-word.
+            last_token_trailing_whitespace: Some(true),
+            ..Default::default()
+        };
+        flush_segment(
+            app.handle(),
+            "soniox-ordinary-boundary",
+            Some(&buffer),
+            &mut first,
+            Some(&epoch),
+            Some("1"),
+            SonioxFlushReason::DurationCap,
+        );
+        assert_eq!(
+            buffer.snapshot_segments().len(),
+            1,
+            "a true word boundary must flush on this call, not defer to the next"
+        );
+
+        let mut second = SegmentAccum {
+            text: "brown".into(),
+            start_ms: Some(MAX_FINAL_RUN_MS_BEFORE_FLUSH),
+            end_ms: Some(MAX_FINAL_RUN_MS_BEFORE_FLUSH + 400),
+            speaker: Some("1".into()),
+            language: Some("en".into()),
+            first_token_leading_whitespace: Some(false),
+            ..Default::default()
+        };
+        flush_segment(
+            app.handle(),
+            "soniox-ordinary-boundary",
+            Some(&buffer),
+            &mut second,
+            Some(&epoch),
+            Some("1"),
+            SonioxFlushReason::Endpoint,
+        );
+
+        let rows = buffer.snapshot_segments();
+        assert_eq!(
+            rows.len(),
+            2,
+            "a real trailing space at the seam means two whole words, not a split one"
+        );
+        assert_eq!(rows[0].text, "quick");
+        assert_eq!(rows[1].text, "brown");
+        assert!(super::super::live_common::drain_ordered_events(
+            &buffer,
+            Duration::from_secs(2)
+        ));
+    }
+
+    /// End-to-end through `receive_loop` (LUM-0227, never cut mid-word): a
+    /// duration cap that would have landed mid-word — "lik" reaching the cap,
+    /// "e" arriving in the next vendor message — must defer instead of
+    /// cutting a row for "lik". The row and the live `transcript-segment`
+    /// event both carry the whole word "like" from a single flush: there is
+    /// no premature "lik" event and nothing downstream to rewrite it later.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_duration_cap_reached_mid_word_never_cuts_the_row() {
+        let app = tauri::test::mock_app();
+        let emitted = Arc::new(TestMutex::new(Vec::<Value>::new()));
+        let sink = Arc::clone(&emitted);
+        app.handle().listen("transcript-segment", move |event| {
+            if let Ok(payload) = serde_json::from_str::<Value>(event.payload()) {
+                sink.lock().unwrap().push(payload);
+            }
+        });
+        let buffer = Arc::new(LiveTranscriptBuffer::new("soniox-live-midword".into()));
+        let epoch = buffer.begin_vendor_epoch("soniox");
+        let script = vec![
+            json!({
+                "tokens": [
+                    {"text": "lik", "is_final": true, "speaker": "1", "start_ms": 0, "end_ms": MAX_FINAL_RUN_MS_BEFORE_FLUSH, "confidence": 0.9}
+                ]
+            }),
+            json!({
+                "tokens": [
+                    {"text": "e", "is_final": true, "speaker": "1", "start_ms": MAX_FINAL_RUN_MS_BEFORE_FLUSH, "end_ms": MAX_FINAL_RUN_MS_BEFORE_FLUSH + 200, "confidence": 0.9},
+                    {"text": "<fin>", "is_final": true}
+                ]
+            }),
+        ];
+        let (websocket, vendor) =
+            super::super::socket_test_support::scripted_provider_websocket(script).await;
+        let (_ws_tx, ws_rx) = websocket.split();
+        let (finalize_tx, finalize_rx) = tokio::sync::watch::channel(false);
+        finalize_tx.send(true).expect("arm Soniox terminal drain");
+        receive_loop(
+            ws_rx,
+            app.handle().clone(),
+            "soniox-live-midword".to_string(),
+            Some(Arc::clone(&buffer)),
+            Some(epoch),
+            finalize_rx,
+        )
+        .await
+        .expect("Soniox mid-word replay");
+        let _ = vendor.await;
+        assert!(super::super::live_common::drain_ordered_events(
+            &buffer,
+            Duration::from_secs(2)
+        ));
+
+        let rows = buffer.snapshot_segments();
+        assert_eq!(rows.len(), 1, "the whole word must land in exactly one row");
+        assert_eq!(rows[0].text, "like");
+
+        let events = emitted.lock().unwrap();
+        let texts: Vec<String> = events
+            .iter()
+            .map(|payload| payload["text"].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(
+            texts,
+            vec!["like".to_string()],
+            "exactly one transcript-segment event, for the whole word — never \
+             a premature \"lik\" fragment for anything downstream to rewrite \
+             later — got {texts:?}"
+        );
+    }
+
+    /// LUM-0227's deferral is bounded by `MAX_MID_WORD_DEFER_MS`: a stream
+    /// that keeps extending the same seam and never once yields trailing
+    /// whitespace must still flush once the segment's own duration passes the
+    /// ceiling, so a live caption can never stall indefinitely behind a word
+    /// that never seems to end.
+    #[test]
+    fn the_mid_word_deferral_ceiling_forces_a_flush_even_without_whitespace() {
+        let app = tauri::test::mock_app();
+        let buffer = Arc::new(LiveTranscriptBuffer::new("soniox-defer-ceiling".into()));
+        let epoch = buffer.begin_vendor_epoch("soniox");
+
+        let mut seg = SegmentAccum {
+            text: "neverend".into(),
+            start_ms: Some(0),
+            end_ms: Some(MAX_FINAL_RUN_MS_BEFORE_FLUSH),
+            speaker: Some("1".into()),
+            language: Some("en".into()),
+            last_token_trailing_whitespace: Some(false),
+            ..Default::default()
+        };
+        flush_segment(
+            app.handle(),
+            "soniox-defer-ceiling",
+            Some(&buffer),
+            &mut seg,
+            Some(&epoch),
+            Some("1"),
+            SonioxFlushReason::DurationCap,
+        );
+        assert!(
+            buffer.snapshot_segments().is_empty(),
+            "still inside the deferral ceiling"
+        );
+
+        // The stream keeps extending the same seam — still with no trailing
+        // whitespace on any token — until the segment's own duration reaches
+        // the ceiling.
+        seg.text.push_str("ingtoken");
+        seg.end_ms = Some(MAX_FINAL_RUN_MS_BEFORE_FLUSH + MAX_MID_WORD_DEFER_MS);
+        seg.last_token_trailing_whitespace = Some(false);
+        flush_segment(
+            app.handle(),
+            "soniox-defer-ceiling",
+            Some(&buffer),
+            &mut seg,
+            Some(&epoch),
+            Some("1"),
+            SonioxFlushReason::DurationCap,
+        );
+
+        let rows = buffer.snapshot_segments();
+        assert_eq!(
+            rows.len(),
+            1,
+            "the ceiling must force a flush even though the seam never closed"
+        );
+        assert_eq!(rows[0].text, "neverendingtoken");
+        assert!(super::super::live_common::drain_ordered_events(
+            &buffer,
+            Duration::from_secs(2)
+        ));
+    }
+
+    /// LUM-0227: even in the one edge case where a mid-word landing can still
+    /// happen — the deferral ceiling forcing a flush before the seam closed —
+    /// Soniox must never claim the next fragment continues this one's word.
+    /// That claim is what used to make `push_final_segment_with_turn_evidence`
+    /// rewrite an already-committed row's text in place, which a live Soniox
+    /// session proved `assert_no_committed_row_was_rewritten` forbids. Soniox
+    /// answers `continues_previous_word: false` unconditionally now (see
+    /// `flush_segment`), so this proves the ceiling-forced split stays two
+    /// separate rows, never a rewrite of the first.
+    #[test]
+    fn the_deferral_ceiling_never_lets_soniox_signal_a_word_continuation() {
+        let app = tauri::test::mock_app();
+        let buffer = Arc::new(LiveTranscriptBuffer::new(
+            "soniox-ceiling-no-continuation".into(),
+        ));
+        let epoch = buffer.begin_vendor_epoch("soniox");
+
+        let mut first = SegmentAccum {
+            text: "rub".into(),
+            start_ms: Some(0),
+            end_ms: Some(MAX_FINAL_RUN_MS_BEFORE_FLUSH + MAX_MID_WORD_DEFER_MS),
+            speaker: Some("1".into()),
+            language: Some("en".into()),
+            last_token_trailing_whitespace: Some(false),
+            ..Default::default()
+        };
+        flush_segment(
+            app.handle(),
+            "soniox-ceiling-no-continuation",
+            Some(&buffer),
+            &mut first,
+            Some(&epoch),
+            Some("1"),
+            SonioxFlushReason::DurationCap,
+        );
+
+        let mut second = SegmentAccum {
+            text: "y".into(),
+            start_ms: Some(MAX_FINAL_RUN_MS_BEFORE_FLUSH + MAX_MID_WORD_DEFER_MS),
+            end_ms: Some(MAX_FINAL_RUN_MS_BEFORE_FLUSH + MAX_MID_WORD_DEFER_MS + 200),
+            speaker: Some("1".into()),
+            language: Some("en".into()),
+            first_token_leading_whitespace: Some(false),
+            ..Default::default()
+        };
+        flush_segment(
+            app.handle(),
+            "soniox-ceiling-no-continuation",
+            Some(&buffer),
+            &mut second,
+            Some(&epoch),
+            Some("1"),
+            SonioxFlushReason::Endpoint,
+        );
+
+        let rows = buffer.snapshot_segments();
+        assert_eq!(
+            rows.len(),
+            2,
+            "a ceiling-forced split must never be repaired by rewriting the first row"
+        );
+        assert_eq!(rows[0].text, "rub");
+        assert_eq!(rows[1].text, "y");
+        assert!(super::super::live_common::drain_ordered_events(
+            &buffer,
+            Duration::from_secs(2)
+        ));
+    }
+
+    /// A handoff Soniox did not label must still open a new row.
+    ///
+    /// `receive_loop` flushes and cuts the turn whenever the token changes, so
+    /// the dangerous handoff is the one where it does NOT change — Soniox keeps
+    /// `"1"` across a short interruption often enough that it produced 19.2 s
+    /// and 25.4 s rows on a slice with 23 real speaker changes.
+    ///
+    /// The incoming voice's first final is exactly the one whose embedding
+    /// coverage is thinnest: 2 500 ms of the 6 000 ms the final spans, which is
+    /// under the half-coverage bar `local_range_evidence` needs to name a span.
+    /// The ledger therefore saw `(None, Some(host))` and, with a token matching
+    /// on both sides, filed the guest's words under the host's name. Hearing a
+    /// different person outranks a label that did not move.
+    #[test]
+    fn an_unlabelled_handoff_still_opens_a_row() {
+        let app = tauri::test::mock_app();
+        let buffer = Arc::new(LiveTranscriptBuffer::new(
+            "soniox-unlabelled-handoff".into(),
+        ));
+        buffer.set_local_first(true);
+        let epoch = buffer.begin_vendor_epoch("soniox");
+        let segment = |text: &str, start_ms: i64, end_ms: i64| SegmentAccum {
+            text: text.to_string(),
+            start_ms: Some(start_ms),
+            end_ms: Some(end_ms),
+            speaker: Some("1".to_string()),
+            language: Some("en".to_string()),
+            ..Default::default()
+        };
+
+        buffer.record_local_speaker_segment(0, 4_000, "host".into());
+        let mut held_floor = segment("so that is where we landed.", 0, 4_000);
+        flush_segment(
+            app.handle(),
+            "soniox-unlabelled-handoff",
+            Some(&buffer),
+            &mut held_floor,
+            Some(&epoch),
+            Some("1"),
+            SonioxFlushReason::SpeakerSwitch,
+        );
+
+        buffer.record_local_speaker_segment(4_000, 6_500, "guest".into());
+        let mut took_over = segment("Actually, can I jump in there?", 4_000, 10_000);
+        flush_segment(
+            app.handle(),
+            "soniox-unlabelled-handoff",
+            Some(&buffer),
+            &mut took_over,
+            Some(&epoch),
+            Some("1"),
+            SonioxFlushReason::SpeakerSwitch,
+        );
+
+        let rows = buffer.snapshot_segments();
+        assert_eq!(rows.len(), 2);
+        assert_ne!(
+            rows[1].turn_key, rows[0].turn_key,
+            "the only voice heard inside the second final was somebody else, \
+             and an unchanged vendor token buried them in the first speaker's row"
+        );
+        assert!(super::super::live_common::drain_ordered_events(
+            &buffer,
+            Duration::from_secs(2)
+        ));
+    }
+
+    #[test]
     fn provisional_tail_keeps_live_timing_after_final_flush() {
         let seg = SegmentAccum::default();
         assert_eq!(
@@ -690,10 +4313,936 @@ mod tests {
             end_ms: Some(44_900),
             speaker: Some("1".into()),
             language: Some("en".into()),
+            ..Default::default()
         };
         assert_eq!(
             partial_timing(&seg, Some(45_120), Some(46_040)),
             (40_000, 46_040)
+        );
+    }
+
+    /// LUM-0191 measured Soniox's provisional window at ~6.4 s on the direct
+    /// path and LUM-0206 measured 21 of 36 AMI turns under 2 s, so one message
+    /// routinely straddles a handoff. This is that shape: speaker 1 part
+    /// finalized and still in flight, with speaker 2's opening words already
+    /// inside the same non-final window.
+    fn handoff_message() -> Vec<Value> {
+        vec![
+            serde_json::json!({ "text": "we shipped it ", "is_final": true, "speaker": "1", "start_ms": 40_000, "end_ms": 41_200 }),
+            serde_json::json!({ "text": "on Tuesday ", "is_final": false, "speaker": "1", "start_ms": 41_200, "end_ms": 42_100 }),
+            serde_json::json!({ "text": "did it ", "is_final": false, "speaker": "2", "start_ms": 42_400, "end_ms": 43_000 }),
+            serde_json::json!({ "text": "break anything", "is_final": false, "start_ms": 43_000, "end_ms": 43_800 }),
+        ]
+    }
+
+    #[test]
+    fn provisional_tokens_are_cut_into_one_run_per_speaker() {
+        let spans = provisional_speaker_spans(&handoff_message());
+        assert_eq!(
+            spans,
+            vec![
+                ProvisionalSpan {
+                    speaker: Some("1".into()),
+                    text: "on Tuesday ".into(),
+                    start_ms: Some(41_200),
+                    end_ms: Some(42_100),
+                },
+                ProvisionalSpan {
+                    speaker: Some("2".into()),
+                    // The unlabelled token stays with the run in flight rather
+                    // than opening a third span.
+                    text: "did it break anything".into(),
+                    start_ms: Some(42_400),
+                    end_ms: Some(43_800),
+                },
+            ],
+            "finalized text never enters a provisional span, and a speaker change starts a new one"
+        );
+    }
+
+    #[test]
+    fn live_caption_carries_only_the_speaker_still_talking() {
+        let seg = SegmentAccum {
+            text: "we shipped it ".into(),
+            start_ms: Some(40_000),
+            end_ms: Some(41_200),
+            speaker: Some("1".into()),
+            language: Some("en".into()),
+            ..Default::default()
+        };
+        let caption = partial_caption(&seg, &provisional_speaker_spans(&handoff_message()))
+            .expect("a hypothesis with text always produces a caption");
+        assert_eq!(
+            caption,
+            PartialCaption {
+                text: "did it break anything".into(),
+                start_ms: 42_400,
+                end_ms: 43_800,
+                speaker: Some("2".into()),
+            },
+            "speaker 1's words must not ride into speaker 2's caption, and the span handed to \
+             local_speaker_at must cover only the words in flight"
+        );
+    }
+
+    #[test]
+    fn live_caption_still_leads_with_confirmed_text_while_one_person_talks() {
+        let seg = SegmentAccum {
+            text: "we shipped it ".into(),
+            start_ms: Some(40_000),
+            end_ms: Some(41_200),
+            speaker: Some("1".into()),
+            language: Some("en".into()),
+            ..Default::default()
+        };
+        let single_speaker = vec![
+            serde_json::json!({ "text": "on Tuesday ", "is_final": false, "speaker": "1", "start_ms": 41_200, "end_ms": 42_100 }),
+            serde_json::json!({ "text": "after lunch", "is_final": false, "start_ms": 42_100, "end_ms": 42_900 }),
+        ];
+        assert_eq!(
+            partial_caption(&seg, &provisional_speaker_spans(&single_speaker)),
+            Some(PartialCaption {
+                text: "we shipped it on Tuesday after lunch".into(),
+                start_ms: 40_000,
+                end_ms: 42_900,
+                speaker: Some("1".into()),
+            }),
+            "splitting on a handoff must not shorten the ordinary single-speaker caption"
+        );
+        assert_eq!(
+            partial_caption(&SegmentAccum::default(), &[]),
+            None,
+            "an empty hypothesis emits nothing"
+        );
+    }
+
+    #[test]
+    fn final_token_confidence_is_aggregated_without_inventing_missing_evidence() {
+        let mut segment = SegmentAccum::default();
+        for value in [Some(0.9), None, Some(0.7)] {
+            if let Some(confidence) = crate::transcription::live_common::provider_confidence(value)
+            {
+                segment.confidence_sum += confidence;
+                segment.confidence_count += 1;
+            }
+        }
+        assert_eq!(segment.confidence(), Some(0.8));
+        assert_eq!(SegmentAccum::default().confidence(), None);
+    }
+
+    #[test]
+    fn final_token_becomes_timestamped_lexical_evidence_with_optional_score() {
+        let scored = serde_json::json!({
+            "text": " Alice",
+            "start_ms": 120,
+            "end_ms": 360,
+            "confidence": 0.92
+        });
+        let unavailable = serde_json::json!({
+            "text": "ships",
+            "start_ms": 360,
+            "end_ms": 700
+        });
+
+        assert_eq!(
+            lexical_evidence_from_final_token(&scored),
+            Some(crate::db::TranscriptLexicalEvidenceJson {
+                text: " Alice".into(),
+                start_ms: 120,
+                end_ms: 360,
+                score: Some(0.92),
+            })
+        );
+        assert_eq!(
+            lexical_evidence_from_final_token(&unavailable)
+                .expect("missing score remains evidence")
+                .score,
+            None
+        );
+    }
+
+    /// Adapter comparison tests stay pure: only label-free positions may leave
+    /// the direct Soniox response-local state machine.
+    #[test]
+    fn speaker_boundary_direct_change_captures_old_normalized_end_before_flush() {
+        let mut comparison = SonioxBoundaryComparison::default();
+        let first_response = comparison.begin_response();
+        assert!(comparison
+            .observe_final(first_response, Some("1"), Some(1_200))
+            .is_empty());
+
+        let changed_response = comparison.begin_response();
+        let observed = comparison.observe_final(changed_response, Some("2"), Some(4_800));
+        assert_eq!(
+            observed,
+            vec![SonioxBoundaryObservation {
+                observation_sequence: changed_response,
+                at_ms: 4_800,
+                stability: BoundaryStability::Final,
+            }]
+        );
+    }
+
+    #[test]
+    fn speaker_boundary_direct_provisional_before_seed_and_future_no_clock_do_not_poison() {
+        let mut comparison = SonioxBoundaryComparison::default();
+        let provisional = comparison.begin_response();
+        assert!(comparison
+            .observe_provisional_at_clock(provisional, Some("B"), Some(5_000), 9_000)
+            .is_empty());
+        assert!(comparison
+            .observe_final(99, Some("B"), Some(5_000))
+            .is_empty());
+        assert!(comparison
+            .observe_provisional(99, Some("B"), Some(5_000))
+            .is_empty());
+
+        let seed = comparison.begin_response();
+        assert!(comparison
+            .observe_final_at_clock(seed, Some("A"), Some(4_500), 8_500)
+            .is_empty());
+        let valid = comparison.begin_response();
+        assert_eq!(
+            comparison.observe_final_at_clock(valid, Some("B"), Some(4_700), 8_700),
+            vec![SonioxBoundaryObservation {
+                observation_sequence: valid,
+                at_ms: 4_700,
+                stability: BoundaryStability::Final,
+            }]
+        );
+    }
+
+    #[test]
+    fn speaker_boundary_direct_malformed_labels_and_invalid_sequence_do_not_poison_frontiers() {
+        for invalid_label in ["", "é", &"x".repeat(65)] {
+            let mut final_comparison = SonioxBoundaryComparison::default();
+            let seed = final_comparison.begin_response();
+            assert!(final_comparison
+                .observe_final_at_clock(seed, Some("A"), Some(4_000), 8_000)
+                .is_empty());
+            let malformed = final_comparison.begin_response();
+            assert!(final_comparison
+                .observe_final_at_clock(malformed, Some(invalid_label), Some(5_000), 9_000)
+                .is_empty());
+            let valid = final_comparison.begin_response();
+            assert_eq!(
+                final_comparison.observe_final_at_clock(valid, Some("B"), Some(4_500), 8_500),
+                vec![SonioxBoundaryObservation {
+                    observation_sequence: valid,
+                    at_ms: 4_500,
+                    stability: BoundaryStability::Final,
+                }]
+            );
+
+            let mut provisional_comparison = SonioxBoundaryComparison::default();
+            let seed = provisional_comparison.begin_response();
+            provisional_comparison.observe_final_at_clock(seed, Some("A"), Some(4_000), 8_000);
+            let malformed = provisional_comparison.begin_response();
+            assert!(provisional_comparison
+                .observe_provisional_at_clock(malformed, Some(invalid_label), Some(5_000), 9_000,)
+                .is_empty());
+            let valid = provisional_comparison.begin_response();
+            assert_eq!(
+                provisional_comparison.observe_provisional_at_clock(
+                    valid,
+                    Some("B"),
+                    Some(4_500),
+                    8_500,
+                ),
+                vec![SonioxBoundaryObservation {
+                    observation_sequence: valid,
+                    at_ms: 4_500,
+                    stability: BoundaryStability::Provisional,
+                }]
+            );
+        }
+
+        let mut invalid_sequence = SonioxBoundaryComparison::default();
+        let seed = invalid_sequence.begin_response();
+        invalid_sequence.observe_final_at_clock(seed, Some("A"), Some(4_000), 8_000);
+        assert!(invalid_sequence
+            .observe_final_at_clock(0, Some("B"), Some(5_000), 9_000)
+            .is_empty());
+        let valid = invalid_sequence.begin_response();
+        assert_eq!(
+            invalid_sequence.observe_final_at_clock(valid, Some("B"), Some(4_500), 8_500),
+            vec![SonioxBoundaryObservation {
+                observation_sequence: valid,
+                at_ms: 4_500,
+                stability: BoundaryStability::Final,
+            }]
+        );
+    }
+
+    #[test]
+    fn speaker_boundary_direct_invalid_sequence_does_not_poison_final_frontier() {
+        let mut comparison = SonioxBoundaryComparison::default();
+        let seed = comparison.begin_response();
+        comparison.observe_final_at_clock(seed, Some("A"), Some(4_000), 8_000);
+        assert!(comparison
+            .observe_final_at_clock(0, Some("B"), Some(5_000), 9_000)
+            .is_empty());
+        let valid = comparison.begin_response();
+        assert_eq!(
+            comparison.observe_final_at_clock(valid, Some("B"), Some(4_500), 8_500),
+            vec![SonioxBoundaryObservation {
+                observation_sequence: valid,
+                at_ms: 4_500,
+                stability: BoundaryStability::Final,
+            }]
+        );
+    }
+
+    #[test]
+    fn speaker_boundary_direct_future_sequence_and_missing_cut_do_not_poison_frontiers() {
+        for stability in [BoundaryStability::Final, BoundaryStability::Provisional] {
+            let mut future = SonioxBoundaryComparison::default();
+            let seed = future.begin_response();
+            future.observe_final_at_clock(seed, Some("A"), Some(4_000), 8_000);
+            let poisoned = match stability {
+                BoundaryStability::Final => {
+                    future.observe_final_at_clock(99, Some("B"), Some(5_000), 9_000)
+                }
+                BoundaryStability::Provisional => {
+                    future.observe_provisional_at_clock(99, Some("B"), Some(5_000), 9_000)
+                }
+            };
+            assert!(poisoned.is_empty());
+            let current = future.begin_response();
+            let observed = match stability {
+                BoundaryStability::Final => {
+                    future.observe_final_at_clock(current, Some("B"), Some(4_500), 8_500)
+                }
+                BoundaryStability::Provisional => {
+                    future.observe_provisional_at_clock(current, Some("B"), Some(4_500), 8_500)
+                }
+            };
+            assert_eq!(
+                observed,
+                vec![SonioxBoundaryObservation {
+                    observation_sequence: current,
+                    at_ms: 4_500,
+                    stability,
+                }]
+            );
+
+            let mut missing_cut = SonioxBoundaryComparison::default();
+            let seed = missing_cut.begin_response();
+            missing_cut.observe_final_at_clock(seed, Some("A"), Some(4_000), 8_000);
+            let invalid = missing_cut.begin_response();
+            let poisoned = match stability {
+                BoundaryStability::Final => {
+                    missing_cut.observe_final_at_clock(invalid, Some("B"), None, 9_000)
+                }
+                BoundaryStability::Provisional => {
+                    missing_cut.observe_provisional_at_clock(invalid, Some("B"), None, 9_000)
+                }
+            };
+            assert!(poisoned.is_empty());
+            let valid = missing_cut.begin_response();
+            let observed = match stability {
+                BoundaryStability::Final => {
+                    missing_cut.observe_final_at_clock(valid, Some("B"), Some(4_500), 8_500)
+                }
+                BoundaryStability::Provisional => {
+                    missing_cut.observe_provisional_at_clock(valid, Some("B"), Some(4_500), 8_500)
+                }
+            };
+            assert_eq!(
+                observed,
+                vec![SonioxBoundaryObservation {
+                    observation_sequence: valid,
+                    at_ms: 4_500,
+                    stability,
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn speaker_boundary_direct_stale_pending_effective_cut_precedes_new_raw_cut_validation() {
+        for final_raw_cut in [None, Some(19_900)] {
+            let mut comparison = SonioxBoundaryComparison::default();
+            let seed = comparison.begin_response();
+            comparison.observe_final_at_clock(seed, Some("A"), Some(1_000), 1_000);
+            let pending = comparison.begin_response();
+            assert_eq!(
+                comparison.observe_provisional_at_clock(pending, Some("B"), Some(1_100), 1_100,),
+                vec![SonioxBoundaryObservation {
+                    observation_sequence: pending,
+                    at_ms: 1_100,
+                    stability: BoundaryStability::Provisional,
+                }]
+            );
+
+            let stale = comparison.begin_response();
+            assert!(comparison
+                .observe_final_at_clock(stale, Some("B"), final_raw_cut, 20_000)
+                .is_empty());
+
+            let clear = comparison.begin_response();
+            assert!(comparison
+                .observe_provisional_at_clock(clear, Some("A"), None, 12_000)
+                .is_empty());
+            let valid = comparison.begin_response();
+            assert_eq!(
+                comparison.observe_final_at_clock(valid, Some("B"), Some(12_000), 12_000),
+                vec![SonioxBoundaryObservation {
+                    observation_sequence: valid,
+                    at_ms: 12_000,
+                    stability: BoundaryStability::Final,
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn speaker_boundary_direct_pending_precedes_invalid_raw_and_negative_seed_is_atomic() {
+        let mut comparison = SonioxBoundaryComparison::default();
+        let seed = comparison.begin_response();
+        comparison.observe_final_at_clock(seed, Some("A"), Some(1_000), 1_000);
+        let pending = comparison.begin_response();
+        assert_eq!(
+            comparison.observe_provisional_at_clock(pending, Some("B"), Some(1_100), 1_100),
+            vec![SonioxBoundaryObservation {
+                observation_sequence: pending,
+                at_ms: 1_100,
+                stability: BoundaryStability::Provisional,
+            }]
+        );
+        let confirmed = comparison.begin_response();
+        assert_eq!(
+            comparison.observe_final_at_clock(confirmed, Some("B"), Some(-1), 1_200),
+            vec![SonioxBoundaryObservation {
+                observation_sequence: confirmed,
+                at_ms: 1_100,
+                stability: BoundaryStability::Final,
+            }]
+        );
+
+        let mut direct = SonioxBoundaryComparison::default();
+        let invalid = direct.begin_response();
+        assert!(direct
+            .observe_final(invalid, Some("A"), Some(-1))
+            .is_empty());
+        let valid_seed = direct.begin_response();
+        assert!(direct
+            .observe_final(valid_seed, Some("B"), Some(1_000))
+            .is_empty());
+        let valid_change = direct.begin_response();
+        assert_eq!(
+            direct.observe_final(valid_change, Some("C"), Some(1_200)),
+            vec![SonioxBoundaryObservation {
+                observation_sequence: valid_change,
+                at_ms: 1_200,
+                stability: BoundaryStability::Final,
+            }]
+        );
+    }
+
+    #[test]
+    fn speaker_boundary_direct_malformed_label_does_not_poison_provisional_frontier() {
+        let mut comparison = SonioxBoundaryComparison::default();
+        let seed = comparison.begin_response();
+        comparison.observe_final_at_clock(seed, Some("A"), Some(4_000), 8_000);
+        let malformed = comparison.begin_response();
+        assert!(comparison
+            .observe_provisional_at_clock(malformed, Some("é"), Some(5_000), 9_000)
+            .is_empty());
+        let valid = comparison.begin_response();
+        assert_eq!(
+            comparison.observe_provisional_at_clock(valid, Some("B"), Some(4_500), 8_500),
+            vec![SonioxBoundaryObservation {
+                observation_sequence: valid,
+                at_ms: 4_500,
+                stability: BoundaryStability::Provisional,
+            }]
+        );
+    }
+
+    #[test]
+    fn speaker_boundary_direct_two_sided_time_poison_does_not_advance_comparison_state() {
+        let mut comparison = SonioxBoundaryComparison::default();
+        let seed = comparison.try_begin_response().expect("seed response");
+        assert!(comparison
+            .observe_final_at_clock(seed, Some("A"), Some(4_000), 4_000)
+            .is_empty());
+        for cut in [i64::MAX, 4_251, -8_001] {
+            let sequence = comparison.try_begin_response().expect("poison response");
+            assert!(comparison
+                .observe_final_at_clock(sequence, Some("B"), Some(cut), 4_000)
+                .is_empty());
+        }
+        let valid = comparison.try_begin_response().expect("valid response");
+        assert_eq!(
+            comparison.observe_final_at_clock(valid, Some("B"), Some(4_100), 4_100),
+            vec![SonioxBoundaryObservation {
+                observation_sequence: valid,
+                at_ms: 4_100,
+                stability: BoundaryStability::Final,
+            }]
+        );
+    }
+
+    #[test]
+    fn speaker_boundary_direct_sequence_and_route_frontiers_refuse_overflow_or_regression() {
+        let mut comparison = SonioxBoundaryComparison::default();
+        let first = comparison.try_begin_response().expect("first response");
+        comparison.observe_final_at_clock(first, Some("A"), Some(8_000), 8_000);
+        let regressing = comparison.try_begin_response().expect("clock regression");
+        assert!(comparison
+            .observe_provisional_at_clock(regressing, Some("B"), Some(8_100), 7_999,)
+            .is_empty());
+        comparison.exhaust_response_sequence_for_test();
+        assert_eq!(comparison.try_begin_response(), None);
+    }
+
+    #[test]
+    fn speaker_boundary_direct_endpoint_finalize_and_duration_flush_emit_no_boundary() {
+        let mut comparison = SonioxBoundaryComparison::default();
+        let response = comparison.begin_response();
+        comparison.observe_final(response, Some("1"), Some(1_000));
+        for control in [ENDPOINT_TOKEN, FINALIZE_TOKEN, "duration_cap"] {
+            assert!(comparison.observe_control(control).is_empty());
+        }
+    }
+
+    #[test]
+    fn speaker_boundary_direct_provisional_confirmation_keeps_original_cut_and_drops_return() {
+        let mut comparison = SonioxBoundaryComparison::default();
+        let first = comparison.begin_response();
+        comparison.observe_final(first, Some("1"), Some(800));
+        let provisional = comparison.begin_response();
+        assert_eq!(
+            comparison.observe_provisional(provisional, Some("2"), Some(900))[0].at_ms,
+            900
+        );
+        let confirmed = comparison.begin_response();
+        assert_eq!(
+            comparison.observe_final(confirmed, Some("2"), Some(1_300))[0].at_ms,
+            900
+        );
+
+        let provisional_return = comparison.begin_response();
+        comparison.observe_provisional(provisional_return, Some("1"), Some(1_500));
+        let returned = comparison.begin_response();
+        assert!(comparison
+            .observe_final(returned, Some("2"), Some(1_600))
+            .is_empty());
+        let later_change = comparison.begin_response();
+        assert_eq!(
+            comparison.observe_final(later_change, Some("1"), Some(1_700))[0].at_ms,
+            1_700,
+            "a return to the finalized speaker must clear the stale provisional cut"
+        );
+    }
+
+    #[test]
+    fn speaker_boundary_direct_response_sequence_increments_once_per_parsed_upstream_message() {
+        let mut comparison = SonioxBoundaryComparison::default();
+        let response = comparison.begin_response();
+        comparison.observe_final(response, Some("1"), Some(1_000));
+        let batched_response = comparison.begin_response();
+        let mut observations = comparison.observe_final(batched_response, Some("2"), Some(4_000));
+        observations.extend(comparison.observe_final(batched_response, Some("3"), Some(8_000)));
+        assert_eq!(observations.len(), 2);
+        assert!(observations
+            .iter()
+            .all(|observation| observation.observation_sequence == batched_response));
+        assert_eq!(comparison.begin_response(), batched_response + 1);
+    }
+
+    #[test]
+    fn speaker_boundary_direct_final_precedes_same_response_provisional_and_matches_relay_plan() {
+        let mut comparison = SonioxBoundaryComparison::default();
+        let seed = comparison.begin_response();
+        comparison.observe_final(seed, Some("A"), Some(4_000));
+        let response = comparison.begin_response();
+        let tokens = vec![
+            json!({"text":"confirmed B ","is_final":true,"speaker":"B","start_ms":4_000,"end_ms":5_000}),
+            json!({"text":"continues", "is_final":false,"speaker":"B","start_ms":5_000,"end_ms":5_800}),
+        ];
+        let observations = observe_direct_response_boundaries(
+            &mut comparison,
+            response,
+            &tokens,
+            Some(4_000),
+            |time| (time >= 0).then_some(time),
+        );
+        assert_eq!(
+            observations,
+            vec![SonioxBoundaryObservation {
+                observation_sequence: response,
+                at_ms: 4_000,
+                stability: BoundaryStability::Final,
+            }],
+            "the finalized transition must establish B before its provisional continuation"
+        );
+
+        let build = |meeting: &str| {
+            let buffer = Arc::new(LiveTranscriptBuffer::new(meeting.into()));
+            buffer.set_local_first(true);
+            let tap = Arc::new(crate::speaker_engine::turn_audio::TurnAudioTap::new(
+                1_000, 30,
+            ));
+            buffer.attach_turn_tap(Arc::clone(&tap));
+            let (sender, jobs) = crate::speaker_engine::embedding_worker::test_job_channel();
+            buffer.attach_embedding_pipeline(sender);
+            let epoch = buffer.begin_vendor_epoch("soniox");
+            buffer.activate_soniox_boundary_epoch(&epoch);
+            tap.push(&vec![0; 10_000]);
+            (buffer, epoch, jobs)
+        };
+        let (direct, direct_epoch, direct_jobs) = build("m-direct-causal-plan");
+        for observation in observations {
+            assert!(direct.observe_soniox_boundary(
+                &direct_epoch,
+                observation.observation_sequence,
+                observation.at_ms,
+                observation.stability,
+            ));
+        }
+        let (relay, relay_epoch, relay_jobs) = build("m-relay-causal-plan");
+        crate::transcription::relay::handle_speaker_boundary(
+            Some(&relay),
+            Some(&relay_epoch),
+            &json!({
+                "t":"speaker_boundary",
+                "boundaryReason":"speaker_change",
+                "boundaryStability":"final",
+                "observationSequence":response,
+                "atMs":4_000,
+            }),
+        );
+        assert_eq!(
+            direct_jobs.drain_boundaries(),
+            relay_jobs.drain_boundaries()
+        );
+        assert_eq!(direct_jobs.drain_boundaries().len(), 0);
+    }
+
+    #[test]
+    fn speaker_boundary_endpoint_reset_final_change_matches_relay_safe_start_plan() {
+        let mut comparison = SonioxBoundaryComparison::default();
+        let seed = comparison.begin_response();
+        comparison.observe_final(seed, Some("A"), Some(4_000));
+        let response = comparison.begin_response();
+        let tokens = vec![
+            json!({"text":ENDPOINT_TOKEN,"is_final":true}),
+            json!({"text":"B begins ","is_final":true,"speaker":"B","start_ms":5_000,"end_ms":5_600}),
+            json!({"text":"continues", "is_final":false,"speaker":"B","start_ms":5_600,"end_ms":6_000}),
+        ];
+        let observations = observe_direct_response_boundaries(
+            &mut comparison,
+            response,
+            &tokens,
+            Some(4_000),
+            |time| (time >= 0).then_some(time),
+        );
+        assert_eq!(
+            observations,
+            vec![SonioxBoundaryObservation {
+                observation_sequence: response,
+                at_ms: 5_000,
+                stability: BoundaryStability::Final,
+            }]
+        );
+
+        let build = |meeting: &str| {
+            let buffer = Arc::new(LiveTranscriptBuffer::new(meeting.into()));
+            buffer.set_local_first(true);
+            let tap = Arc::new(crate::speaker_engine::turn_audio::TurnAudioTap::new(
+                1_000, 30,
+            ));
+            buffer.attach_turn_tap(Arc::clone(&tap));
+            let (sender, jobs) = crate::speaker_engine::embedding_worker::test_job_channel();
+            buffer.attach_embedding_pipeline(sender);
+            let epoch = buffer.begin_vendor_epoch("soniox");
+            buffer.activate_soniox_boundary_epoch(&epoch);
+            tap.push(&vec![0; 10_000]);
+            (buffer, epoch, jobs)
+        };
+        let (direct, direct_epoch, direct_jobs) = build("m-direct-endpoint-reset");
+        assert!(direct.observe_soniox_boundary(
+            &direct_epoch,
+            response,
+            5_000,
+            BoundaryStability::Final,
+        ));
+        let (relay, relay_epoch, relay_jobs) = build("m-relay-endpoint-reset");
+        crate::transcription::relay::handle_speaker_boundary(
+            Some(&relay),
+            Some(&relay_epoch),
+            &json!({
+                "t":"speaker_boundary",
+                "boundaryReason":"speaker_change",
+                "boundaryStability":"final",
+                "observationSequence":response,
+                "atMs":5_000,
+            }),
+        );
+        assert_eq!(
+            direct_jobs.drain_boundaries(),
+            relay_jobs.drain_boundaries()
+        );
+
+        let mut invalid = SonioxBoundaryComparison::default();
+        let seed = invalid.begin_response();
+        invalid.observe_final(seed, Some("A"), Some(4_000));
+        let missing = invalid.begin_response();
+        assert!(invalid.observe_final(missing, Some("B"), None).is_empty());
+        let valid = invalid.begin_response();
+        let recovered = invalid.observe_final(valid, Some("B"), Some(5_000));
+        assert_eq!(
+            recovered.len(),
+            1,
+            "an unsafe missing cut must not poison A→B state"
+        );
+        assert_eq!(recovered[0].at_ms, 5_000);
+    }
+
+    #[test]
+    fn speaker_boundary_direct_uses_only_latest_provisional_run_after_finals() {
+        let mut comparison = SonioxBoundaryComparison::default();
+        let seed = comparison.begin_response();
+        comparison.observe_final(seed, Some("A"), Some(4_000));
+        let response = comparison.begin_response();
+        let tokens = vec![
+            json!({"text":"historical A ","is_final":false,"speaker":"A","start_ms":4_000,"end_ms":4_400}),
+            json!({"text":"current B", "is_final":false,"speaker":"B","start_ms":4_400,"end_ms":5_000}),
+        ];
+        assert_eq!(
+            observe_direct_response_boundaries(
+                &mut comparison,
+                response,
+                &tokens,
+                Some(4_000),
+                |time| (time >= 0).then_some(time),
+            ),
+            vec![SonioxBoundaryObservation {
+                observation_sequence: response,
+                at_ms: 4_000,
+                stability: BoundaryStability::Provisional,
+            }],
+        );
+    }
+
+    #[test]
+    fn speaker_boundary_direct_and_relay_repeated_provisional_without_new_end_have_same_plan() {
+        let mut comparison = SonioxBoundaryComparison::default();
+        let seed = comparison.begin_response();
+        comparison.observe_final(seed, Some("A"), Some(4_000));
+        let provisional_tokens = vec![json!({"text":"brief B", "is_final":false,"speaker":"B"})];
+        let first = comparison.begin_response();
+        let first_observation = observe_direct_response_boundaries(
+            &mut comparison,
+            first,
+            &provisional_tokens,
+            Some(4_000),
+            |time| (time >= 0).then_some(time),
+        );
+        let repeated = comparison.begin_response();
+        let repeated_observation = observe_direct_response_boundaries(
+            &mut comparison,
+            repeated,
+            &provisional_tokens,
+            None,
+            |time| (time >= 0).then_some(time),
+        );
+        assert_eq!(first_observation[0].at_ms, 4_000);
+        assert_eq!(repeated_observation[0].at_ms, 4_000);
+
+        let build = |meeting: &str| {
+            let buffer = Arc::new(LiveTranscriptBuffer::new(meeting.into()));
+            buffer.set_local_first(true);
+            let tap = Arc::new(crate::speaker_engine::turn_audio::TurnAudioTap::new(
+                1_000, 30,
+            ));
+            buffer.attach_turn_tap(Arc::clone(&tap));
+            let (sender, jobs) = crate::speaker_engine::embedding_worker::test_job_channel();
+            buffer.attach_embedding_pipeline(sender);
+            let epoch = buffer.begin_vendor_epoch("soniox");
+            buffer.activate_soniox_boundary_epoch(&epoch);
+            tap.push(&vec![0; 10_000]);
+            (buffer, epoch, jobs)
+        };
+        let (direct, direct_epoch, direct_jobs) = build("m-direct-repeat-plan");
+        for observation in first_observation.into_iter().chain(repeated_observation) {
+            assert!(direct.observe_soniox_boundary(
+                &direct_epoch,
+                observation.observation_sequence,
+                observation.at_ms,
+                observation.stability,
+            ));
+        }
+
+        let (relay, relay_epoch, relay_jobs) = build("m-relay-repeat-plan");
+        for observation_sequence in [first, repeated] {
+            crate::transcription::relay::handle_speaker_boundary(
+                Some(&relay),
+                Some(&relay_epoch),
+                &json!({
+                    "t":"speaker_boundary",
+                    "boundaryReason":"speaker_change",
+                    "boundaryStability":"provisional",
+                    "observationSequence":observation_sequence,
+                    "atMs":4_000,
+                }),
+            );
+        }
+        assert_eq!(
+            direct_jobs.drain_boundaries(),
+            relay_jobs.drain_boundaries()
+        );
+    }
+
+    #[test]
+    fn speaker_boundary_direct_lifecycle_activates_after_config_and_retires_only_at_socket_terminal(
+    ) {
+        let buffer = LiveTranscriptBuffer::new("m-soniox-boundary-lifecycle".into());
+        let epoch = buffer.begin_vendor_epoch("soniox");
+        assert!(!buffer.is_soniox_boundary_epoch_active(&epoch));
+        assert!(buffer.activate_soniox_boundary_epoch(&epoch));
+        buffer.close_epoch_turns(&epoch, "soniox_endpoint");
+        buffer.close_epoch_turns(&epoch, "soniox_finalize");
+        buffer.close_epoch_turns(&epoch, "soniox_speaker_switch");
+        assert!(buffer.is_soniox_boundary_epoch_active(&epoch));
+        buffer.retire_soniox_boundary_epoch(&epoch);
+        assert!(!buffer.is_soniox_boundary_epoch_active(&epoch));
+    }
+}
+
+/// Real-vendor latency probe (LUM-0191 criterion 5).
+///
+/// The owner reports live captions lagging, worst on Soniox, and the repository
+/// had no number for it — only the observation. This measures the one thing a
+/// user actually feels: how long after speech is sent do words appear.
+///
+/// It is `#[ignore]`d and needs `LUMEN_SONIOX_API_KEY`, because it makes a real
+/// paid call. It streams committed CC BY 4.0 fixture audio at true realtime
+/// pace, since a burst would measure the vendor's batch throughput rather than
+/// its streaming latency, and those are not the same number.
+#[cfg(test)]
+mod latency_probe {
+    use std::time::{Duration, Instant};
+
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::Value;
+    use tokio_tungstenite::tungstenite::Message;
+
+    use super::{connect_soniox_ws, soniox_meeting_config, SONIOX_WS_URL};
+    use crate::transcription::live_common::pcm16le_bytes;
+
+    const RATE: u32 = 16_000;
+    /// Short on purpose: this spends the owner's money every run.
+    const PROBE_SECONDS: usize = 30;
+    const FRAME_MS: usize = 100;
+
+    fn fixture_pcm() -> Vec<i16> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../fixtures/audio/librispeech");
+        let mut pcm: Vec<i16> = Vec::new();
+        for name in ["1089.wav", "1188.wav", "121.wav", "1221.wav"] {
+            let mut reader = hound::WavReader::open(root.join(name)).expect("open fixture");
+            assert_eq!(reader.spec().sample_rate, RATE);
+            pcm.extend(reader.samples::<i16>().map(|s| s.expect("pcm")));
+        }
+        pcm.truncate(PROBE_SECONDS * RATE as usize);
+        pcm
+    }
+
+    #[tokio::test]
+    #[ignore = "real Soniox call — set LUMEN_SONIOX_API_KEY and run with --ignored"]
+    async fn soniox_first_word_latency() {
+        let Ok(api_key) = std::env::var("LUMEN_SONIOX_API_KEY") else {
+            eprintln!("skip: LUMEN_SONIOX_API_KEY not set");
+            return;
+        };
+        let pcm = fixture_pcm();
+        let socket = connect_soniox_ws(SONIOX_WS_URL)
+            .await
+            .expect("connect soniox");
+        let (mut tx, mut rx) = socket.split();
+        tx.send(Message::Text(
+            soniox_meeting_config(&api_key, None).to_string(),
+        ))
+        .await
+        .expect("send config");
+
+        let frame = FRAME_MS * RATE as usize / 1_000;
+        let started = Instant::now();
+        let mut first_partial: Option<Duration> = None;
+        let mut first_final: Option<Duration> = None;
+        // Lag of each partial against the audio position already sent — the
+        // steady-state number, and the one that grows when a vendor falls behind.
+        let mut lags_ms: Vec<i64> = Vec::new();
+        let mut sent_ms: i64 = 0;
+
+        for (index, chunk) in pcm.chunks(frame).enumerate() {
+            tx.send(Message::Binary(pcm16le_bytes(chunk, RATE)))
+                .await
+                .expect("send audio");
+            sent_ms += FRAME_MS as i64;
+            // Realtime pacing, measured from the start so per-frame work cannot drift.
+            let target = Duration::from_millis(((index + 1) * FRAME_MS) as u64);
+            if let Some(wait) = target.checked_sub(started.elapsed()) {
+                tokio::time::sleep(wait).await;
+            }
+            while let Ok(Some(Ok(message))) =
+                tokio::time::timeout(Duration::from_millis(1), rx.next()).await
+            {
+                let Message::Text(text) = message else {
+                    continue;
+                };
+                let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                let Some(tokens) = value.get("tokens").and_then(Value::as_array) else {
+                    continue;
+                };
+                let mut saw_text = false;
+                let mut saw_final = false;
+                for token in tokens {
+                    let body = token.get("text").and_then(Value::as_str).unwrap_or("");
+                    if body.trim().is_empty()
+                        || super::super::live_common::is_provider_control_token(body)
+                    {
+                        continue;
+                    }
+                    saw_text = true;
+                    if token
+                        .get("is_final")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        saw_final = true;
+                    }
+                }
+                if !saw_text {
+                    continue;
+                }
+                let elapsed = started.elapsed();
+                first_partial.get_or_insert(elapsed);
+                if saw_final {
+                    first_final.get_or_insert(elapsed);
+                }
+                if let Some(processed) = value.get("total_audio_proc_ms").and_then(Value::as_i64) {
+                    lags_ms.push(sent_ms - processed);
+                }
+            }
+        }
+
+        lags_ms.sort_unstable();
+        let median = lags_ms.get(lags_ms.len() / 2).copied().unwrap_or(-1);
+        println!(
+            "[latency soniox] first partial {:?} | first final {:?} | median behind-audio {median} ms over {} samples",
+            first_partial,
+            first_final,
+            lags_ms.len()
+        );
+        assert!(
+            first_partial.is_some(),
+            "Soniox produced no words for {PROBE_SECONDS}s of speech"
         );
     }
 }

@@ -5,7 +5,9 @@
 **Priority:** P1  
 **Owner:** Unassigned  
 **Created:** 2026-07-06  
-**Updated:** 2026-07-06  
+**Updated:** 2026-08-19
+**Issue:** #94
+**Landed:** commits 41b65f1, 98bf28c, 789b8ff, 4001a17 (merged to `main`)
 **Related:** `LUM-0051` (auto-detect), `LUM-0034` (LanguageChip placement), `LUM-0033` (sync plane)
 
 ## Problem
@@ -67,3 +69,10 @@ actually used, plus the auto-detected language when `auto` was selected.
   no new query) + `LanguageChip` on each session card. Filter/derivation extracted to a pure
   `sessionLanguageFilter` lib with 7 unit tests. Feature scope now fully built; still In Review
   pending the same live-QA pass.
+
+## Status audit — 2026-08-19
+
+- `**Landed:**` filled in with the commits that carry this ticket's implementation and are
+  ancestors of `main`, so the `In Review` status is now backed by merged code rather than by
+  assertion. Status left at `In Review` because the ticket still records an outstanding
+  review or owner-verification step.

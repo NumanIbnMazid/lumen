@@ -1,0 +1,33 @@
+---
+description: Use Lumen theme tokens so UI works in light and dark modes
+alwaysApply: true
+---
+
+# Lumen theming (required)
+
+The active theme is `data-theme` on `<html>`. Tokens live in
+`apps/desktop/src/themes.css`; the persisted `Settings.theme` value is
+authoritative. Every desktop UI change must work in `daybreak` and the dark
+themes.
+
+## Rules for UI work
+
+1. Do not hardcode dark-only text, borders, fills, gradients, or alpha colors
+   for body surfaces. A surface unreadable in `daybreak` is a bug.
+2. Prefer the existing `--lumen-*` tokens for text, glass surfaces, inputs,
+   borders, status, destructive actions, scrims, interactive states, accents,
+   and transcript highlights.
+3. Reuse established utilities in `apps/desktop/src/index.css`, including
+   `.lumen-pill-*`, `.lumen-interactive-hover`, `.lumen-danger-hover`,
+   `.lumen-btn-danger`, `.lumen-spinner`, `.glass`, `.glass-input`,
+   `.lumen-modal-panel`, and `.transcript-active`.
+4. Overlays, dialogs, error boundaries, loaders, and programmatic DOM use the
+   same theme tokens and utilities as ordinary React surfaces.
+5. If a token is missing, add it to every theme block in
+   `apps/desktop/src/themes.css` in the same patch.
+6. Verify changed surfaces in `daybreak` and at least one dark theme. Include
+   hover, focus, disabled, loading, empty, and error states.
+7. A CSS fallback must remain legible on both light and dark backgrounds.
+
+`apps/desktop/DESIGN.md` contains the current visual-system detail; this rule is
+the non-negotiable compatibility gate.

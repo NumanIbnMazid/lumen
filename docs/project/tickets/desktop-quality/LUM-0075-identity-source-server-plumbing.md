@@ -5,6 +5,7 @@
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-11
+**Issue:** #114
 **Related:** LUM-0073 (parent), LUM-0074 (gate before the flip), LUM-0071 (the threshold plumbing this mirrors)
 
 ## Summary

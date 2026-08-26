@@ -3,7 +3,11 @@ import type { ConversationAnalytics } from '@lumen/core';
 import { act } from 'react';
 import { type Root, createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { ConversationAnalyticsPanel } from './ConversationAnalyticsPanel.js';
+import { buildSpeakerNameMap } from '../hooks/useSpeakers.js';
+import {
+  ConversationAnalyticsPanel,
+  conversationInsightSpeakerName,
+} from './ConversationAnalyticsPanel.js';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -81,5 +85,47 @@ describe('ConversationAnalyticsPanel', () => {
       )
     );
     expect(container?.textContent).toBe('');
+  });
+
+  it('never exposes a raw-label echo through post-meeting insights', () => {
+    const safeMap = buildSpeakerNameMap([
+      {
+        id: 'durable-anonymous',
+        meeting_id: 'meeting-1',
+        label: 'provider-speaker-7',
+        name: ' Provider-Speaker-7 ',
+        match_source: 'local_acoustic',
+      },
+    ]);
+    const analytics: ConversationAnalytics = {
+      totalTalkTimeMs: 1_000,
+      speakerCount: 1,
+      interruptionCount: 0,
+      speakers: [
+        {
+          speakerId: 'durable-anonymous',
+          talkTimeMs: 1_000,
+          talkTimeShare: 1,
+          turnCount: 1,
+          longestMonologueMs: 1_000,
+          questionCount: 0,
+          wordCount: 2,
+          interruptionsMade: 0,
+        },
+      ],
+    };
+
+    act(() =>
+      root?.render(
+        <ConversationAnalyticsPanel
+          analytics={analytics}
+          nameFor={(id) => conversationInsightSpeakerName(id, safeMap, ['durable-anonymous'])}
+        />
+      )
+    );
+
+    const insights = container?.querySelector('[aria-label="Conversation insights"]');
+    expect(insights?.textContent).toContain('Speaker 1');
+    expect(insights?.textContent?.toLowerCase()).not.toContain('provider-speaker-7');
   });
 });

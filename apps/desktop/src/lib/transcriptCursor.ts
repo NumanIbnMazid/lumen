@@ -25,6 +25,7 @@
  */
 
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
+import { backendTurnKey } from './transcriptTurns.js';
 
 /**
  * Normalises a transcript segment received from Rust into the canonical
@@ -68,6 +69,7 @@ export function normalizeSegment(segment: TranscriptSegment): TranscriptSegment 
   const snakeMid = segment.meeting_id ?? '';
   const camelMid = segment.meetingId ?? '';
   const meetingId = snakeMid.length > 0 ? snakeMid : camelMid;
+  const turnKey = backendTurnKey(segment);
   return {
     ...segment,
     meeting_id: meetingId,
@@ -76,6 +78,8 @@ export function normalizeSegment(segment: TranscriptSegment): TranscriptSegment 
     speaker_id: segment.speaker_id ?? segment.speakerId ?? null,
     speaker_updated_at: segment.speaker_updated_at ?? segment.speakerUpdatedAt ?? null,
     speaker_update_reason: segment.speaker_update_reason ?? segment.speakerUpdateReason ?? null,
+    turn_key: turnKey,
+    turnKey,
     language: segment.language ?? null,
   };
 }
@@ -177,6 +181,22 @@ export function explicitPartialSpeakerId(payload: TranscriptSegment): string | n
 }
 
 /**
+ * A keyed final replaces only the hypothesis for the same backend turn.
+ * Keyless legacy/ambiguous hypotheses keep their compatibility behavior and
+ * clear on the first final because no truthful correlation is available.
+ */
+export function shouldClearPartialForFinal(
+  partial: TranscriptSegment | null,
+  finalSegment: TranscriptSegment
+): boolean {
+  if (!partial) return false;
+  const partialTurnKey = backendTurnKey(partial);
+  const finalTurnKey = backendTurnKey(finalSegment);
+  if (partialTurnKey === null) return true;
+  return finalTurnKey !== null && partialTurnKey === finalTurnKey;
+}
+
+/**
  * Strict field-wise comparison used to detect "row changed" during a
  * delta merge. Mirrors the in-line check `useTranscript` used to do, but
  * exposed for tests.
@@ -189,6 +209,7 @@ export function segmentsEqual(a: TranscriptSegment, b: TranscriptSegment): boole
     a.end_ms === b.end_ms &&
     a.text === b.text &&
     a.language === b.language &&
+    backendTurnKey(a) === backendTurnKey(b) &&
     (a.speaker_id ?? null) === (b.speaker_id ?? null) &&
     (a.speaker_updated_at ?? null) === (b.speaker_updated_at ?? null) &&
     (a.speaker_update_reason ?? null) === (b.speaker_update_reason ?? null)

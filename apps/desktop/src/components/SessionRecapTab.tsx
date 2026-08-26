@@ -14,7 +14,9 @@ import {
   useState,
 } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
+import { useMeetingRecoveryStatus } from '../hooks/useMeetingRecoveryStatus.js';
 import { useSettings } from '../hooks/useSettings.js';
+import { RECAP_NEEDS_TRANSCRIPT, explainCaptureFailure } from '../lib/captureFailure.js';
 import { presentAppError } from '../lib/globalErrorHandlers.js';
 import {
   clearPipelineState,
@@ -31,8 +33,13 @@ import {
   sectionGroupsAlignedWithSummary,
 } from '../lib/summaryTemplateCatalog.js';
 import { stripTimestampCitations } from '../lib/summaryTimestampCitations.js';
-import { describeQuotaBlockedError, userMessageForQuotaReason } from '../lib/userFacingError.js';
+import {
+  describeQuotaBlockedError,
+  describeUnknownError,
+  userMessageForQuotaReason,
+} from '../lib/userFacingError.js';
 import { RecapTemplatePicker } from './RecapTemplatePicker.js';
+import { SessionRecoveryAction } from './SessionRecoveryAction.js';
 import {
   SummaryMarkdownEditor,
   type SummaryMarkdownEditorHandle,
@@ -486,11 +493,22 @@ function SessionRecapTabInner({
           const reason =
             typeof payload.reason === 'string' && payload.reason ? payload.reason : null;
           const quota = describeQuotaBlockedError(rawMessage);
-          const msg = reason
-            ? userMessageForQuotaReason(reason)
-            : quota
-              ? quota.userMessage
-              : rawMessage || 'Recap generation failed. Try again.';
+          // LUM-0152: the backend now classifies the failure before emitting, so
+          // a diagnosed condition (`plan_blocked`, `no_speech_detected`, …) is
+          // stated in the same voice as the in-recording Pulse banner instead of
+          // falling through to `describeUnknownError`'s "An unexpected problem
+          // occurred." That fallback is kept for genuinely unclassified errors.
+          const code =
+            typeof payload.code === 'string' && payload.code.trim() ? payload.code.trim() : null;
+          const classified = code ? explainCaptureFailure({ code, reason }) : null;
+          const msg =
+            classified && !classified.unknown
+              ? classified.detail
+              : reason
+                ? userMessageForQuotaReason(reason)
+                : quota
+                  ? quota.userMessage
+                  : describeUnknownError(rawMessage || 'Recap generation failed.').userMessage;
           setError(msg);
         },
       ],
@@ -750,6 +768,31 @@ function SessionRecapTabInner({
 
   const showProgress = phase === 'diarizing' || phase === 'summarizing';
   const hasSummary = Boolean(summary);
+
+  /**
+   * LUM-0152. A finished session with **zero transcript segments** cannot
+   * produce a recap: `generate_summary` runs `run_post_meeting`, which returns
+   * "Transcription produced no usable lines" before it ever reaches the LLM. The
+   * Recap tab used to offer "Create recap" anyway — a primary call to action
+   * that could only fail — and then explained the failure as "An unexpected
+   * problem occurred". Both halves are fixed here: the CTA is replaced by an
+   * honest empty state that names the recorded reason and offers the one action
+   * that *can* work (transcribe from the saved audio).
+   *
+   * Deliberately gated on `loaded` so the empty state cannot flash before the
+   * probe settles, and on `!isLive` because a live session legitimately has no
+   * segments in its first seconds.
+   */
+  const { status: recoveryStatus, loaded: recoveryStatusLoaded } =
+    useMeetingRecoveryStatus(meetingId);
+  /** No transcript exists, so no recap can be generated from this session. */
+  const recapImpossible = !isLive && recoveryStatusLoaded && recoveryStatus?.segmentCount === 0;
+  const hasNoTranscript = recapImpossible && !hasSummary;
+  const captureExplanation = useMemo(
+    () => explainCaptureFailure(recoveryStatus?.captureFailure),
+    [recoveryStatus?.captureFailure]
+  );
+
   const actionLabel = hasSummary
     ? 'Generate new version'
     : isLive
@@ -813,6 +856,18 @@ function SessionRecapTabInner({
     },
     [meetingId, navigate, location.state]
   );
+
+  // LUM-0132: a saved recap can be structurally valid yet carry nothing a reader
+  // can use. Bare headings look like a broken product, so say what happened and
+  // keep the regenerate path obvious.
+  const recapHasNoContent = useMemo(() => {
+    if (!summary) return false;
+    return (
+      summary.sections.every((section) => !section.content.trim()) &&
+      summary.actionItems.every((item) => !item.trim()) &&
+      summary.keyTimestamps.every((stamp) => !stamp.label.trim())
+    );
+  }, [summary]);
 
   const recapMarkdownDoc = useMemo(() => {
     if (!summary) return '';
@@ -880,8 +935,12 @@ function SessionRecapTabInner({
   return (
     <div className="space-y-4">
       {error && (
-        <div
-          className="rounded-2xl border px-4 py-3 text-sm"
+        /* Announced, not silently swapped in: this banner appears asynchronously
+           when a pipeline event arrives, and the user may be reading elsewhere.
+           `<output>` over `role="status"` per Biome's `useSemanticElements`. */
+        <output
+          aria-live="polite"
+          className="block rounded-2xl border px-4 py-3 text-sm"
           style={{
             borderColor: 'var(--lumen-status-warn-border)',
             color: 'var(--lumen-status-warn-text)',
@@ -889,7 +948,7 @@ function SessionRecapTabInner({
           }}
         >
           {error}
-        </div>
+        </output>
       )}
 
       <div
@@ -1071,13 +1130,19 @@ function SessionRecapTabInner({
         <button
           type="button"
           onClick={() => void regenerate()}
-          disabled={summaryPipelineBusy || !settings}
+          disabled={summaryPipelineBusy || !settings || recapImpossible}
+          // `disabled:pointer-events-none` suppresses the native tooltip, so the
+          // reason has to be reachable by assistive tech another way. It points
+          // at the visible sentence in the empty state below.
+          {...(hasNoTranscript ? { 'aria-describedby': 'recap-needs-transcript' } : {})}
           title={
-            summaryPipelineBusy
-              ? phase === 'diarizing'
-                ? 'Processing recording…'
-                : 'Generating recap…'
-              : actionHint
+            recapImpossible
+              ? RECAP_NEEDS_TRANSCRIPT
+              : summaryPipelineBusy
+                ? phase === 'diarizing'
+                  ? 'Processing recording…'
+                  : 'Generating recap…'
+                : actionHint
           }
           className="min-h-11 rounded-lg px-3 text-xs font-semibold transition-colors disabled:opacity-50 disabled:pointer-events-none"
           style={{
@@ -1438,14 +1503,51 @@ function SessionRecapTabInner({
         </output>
       )}
 
-      {!summary && !showProgress ? (
+      {!summary && !showProgress && hasNoTranscript ? (
+        /* LUM-0152 — the honest empty state. Replaces a "Create recap" CTA that
+           could only fail, and states the recorded reason instead of the
+           generic-unknown string. `aria-live="polite"` because this region is
+           populated asynchronously after the recovery probe settles. */
+        <output
+          aria-live="polite"
+          className="glass block rounded-2xl p-8 text-center"
+          aria-label="Session has no transcript"
+        >
+          <p className="text-base font-semibold" style={{ color: 'var(--lumen-text-primary)' }}>
+            {captureExplanation.headline}
+          </p>
+          <p
+            className="mx-auto mt-2 max-w-xl text-sm leading-6"
+            style={{ color: 'var(--lumen-text-secondary)' }}
+          >
+            {captureExplanation.detail}
+          </p>
+          <p
+            id="recap-needs-transcript"
+            className="mx-auto mt-2 max-w-xl text-sm leading-6"
+            style={{ color: 'var(--lumen-text-secondary)' }}
+          >
+            {RECAP_NEEDS_TRANSCRIPT}
+          </p>
+          <div className="mt-4 flex justify-center">
+            <SessionRecoveryAction
+              meetingId={meetingId}
+              hasTranscript={false}
+              onRecovered={() => {
+                void load({ silent: true });
+                void onReloadSession();
+              }}
+            />
+          </div>
+        </output>
+      ) : !summary && !showProgress ? (
         <div className="glass rounded-2xl p-8 text-center">
           <p className="text-base font-semibold" style={{ color: 'var(--lumen-text-primary)' }}>
             Turn this recording into a useful recap
           </p>
           <p
             className="mx-auto mt-2 max-w-xl text-sm leading-6"
-            style={{ color: 'var(--lumen-text-muted)' }}
+            style={{ color: 'var(--lumen-text-secondary)' }}
           >
             Lumen will extract supported decisions, actions, risks, and key context from this
             transcript. Evidence timestamps are shown by default so you can verify important
@@ -1478,6 +1580,19 @@ function SessionRecapTabInner({
             >
               <p>{summary.fallbackNotice}</p>
             </div>
+          ) : null}
+          {recapHasNoContent ? (
+            <output
+              className="block rounded-2xl border px-4 py-3 text-sm leading-relaxed"
+              style={{
+                borderColor: 'var(--lumen-status-warn-border)',
+                background: 'var(--lumen-status-warn-bg)',
+                color: 'var(--lumen-status-warn-text)',
+              }}
+            >
+              No recap content was produced for this recording. Your transcript and audio are
+              unchanged — generate a new version to try again.
+            </output>
           ) : null}
           <div
             className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl px-3 py-2 text-xs"

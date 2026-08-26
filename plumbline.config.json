@@ -1,0 +1,39 @@
+{
+  "plumbline": "0.1.0",
+  "projectName": "lumen",
+  "mode": "agentic",
+  "watchdog": "on",
+  "budgets": {
+    "maxCostUsd": 10000,
+    "maxHours": 10000,
+    "maxIterations": 500,
+    "windDownPct": 85
+  },
+  "gates": [
+    {
+      "name": "verify",
+      "command": ["pnpm", "verify"]
+    }
+  ],
+  "autonomy": {
+    "maxDays": 3,
+    "maxConsecutiveFailures": 5,
+    "heartbeatSeconds": 60
+  },
+  "tools": {
+    "claude": true,
+    "cursor": true,
+    "codex": true,
+    "gemini": false
+  },
+  "tracker": "github",
+  "dashboard": {
+    "port": 7317
+  },
+  "models": {
+    "cheap": "claude-haiku-4-5-20251001",
+    "standard": "claude-sonnet-5",
+    "strong": "claude-opus-5"
+  },
+  "guard": "on"
+}

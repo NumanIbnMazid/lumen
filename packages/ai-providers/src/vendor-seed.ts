@@ -63,9 +63,9 @@ const SEED: SeedVendor[] = [
     languages: ['en', 'bn', 'hi', 'ur', 'ar', 'es', 'fr', 'de'],
     supportsBengali: true,
     supportsCodeSwitching: true,
-    authMode: 'server-proxy',
+    authMode: 'temp-token',
     notes:
-      'Live adapter implemented (stt-rt-v5, real-time WebSocket, multilingual code-switch). Bengali/DER accuracy still pending the LUM-0056 bakeoff.',
+      'Live adapter implemented (stt-rt-v5, direct WebSocket with scoped temporary key, multilingual code-switch). Bengali/DER accuracy still pending the LUM-0056 bakeoff.',
   },
   {
     id: 'gladia',
@@ -146,6 +146,7 @@ export function defaultVendorSeed(now: number): Vendor[] {
 export function validateRoutingPolicy(policy: VendorRoutingPolicy, vendors: Vendor[]): string[] {
   const byId = new Map(vendors.map((v) => [v.id, v]));
   const problems: string[] = [];
+  const seenCapabilities = new Set<Capability>();
   const check = (vendorId: string, capability: Capability, where: string) => {
     const v = byId.get(vendorId);
     if (!v) {
@@ -160,6 +161,35 @@ export function validateRoutingPolicy(policy: VendorRoutingPolicy, vendors: Vend
     }
   };
   for (const route of policy.routes) {
+    if (seenCapabilities.has(route.capability)) {
+      problems.push(`${route.capability}: capability route is duplicated`);
+    }
+    seenCapabilities.add(route.capability);
+
+    const seenFallbacks = new Set<string>();
+    for (const fallback of route.fallbackVendorIds) {
+      if (fallback === route.primaryVendorId) {
+        problems.push(
+          `${route.capability} fallback: primary vendor '${fallback}' cannot also be a fallback`
+        );
+      }
+      if (seenFallbacks.has(fallback)) {
+        problems.push(`${route.capability} fallback: vendor '${fallback}' is duplicated`);
+      }
+      seenFallbacks.add(fallback);
+    }
+
+    const seenSelectors = new Set<string>();
+    for (const selector of route.selectors) {
+      const key = `${selector.kind}\u0000${selector.match.toLowerCase()}`;
+      if (seenSelectors.has(key)) {
+        problems.push(
+          `${route.capability} selector ${selector.kind}=${selector.match}: selector is duplicated`
+        );
+      }
+      seenSelectors.add(key);
+    }
+
     if (!route.enabled) continue;
     check(route.primaryVendorId, route.capability, `${route.capability} primary`);
     for (const f of route.fallbackVendorIds) {
@@ -167,6 +197,9 @@ export function validateRoutingPolicy(policy: VendorRoutingPolicy, vendors: Vend
     }
     for (const s of route.selectors) {
       check(s.vendorId, route.capability, `${route.capability} selector ${s.kind}=${s.match}`);
+    }
+    if (route.canary) {
+      check(route.canary.vendorId, route.capability, `${route.capability} canary`);
     }
   }
   return problems;

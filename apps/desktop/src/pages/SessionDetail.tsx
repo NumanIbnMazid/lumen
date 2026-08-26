@@ -2,7 +2,10 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { ConversationAnalyticsPanel } from '../components/ConversationAnalyticsPanel.js';
+import {
+  ConversationAnalyticsPanel,
+  conversationInsightSpeakerName,
+} from '../components/ConversationAnalyticsPanel.js';
 import { ExportMenu } from '../components/ExportMenu.js';
 import { LanguageChip } from '../components/LanguageChip.js';
 import { LiveCaptionsQuotaBanner } from '../components/LiveCaptionsQuotaBanner.js';
@@ -23,6 +26,7 @@ import {
   useSession,
 } from '../hooks/useSessions.js';
 import { useSpeakers } from '../hooks/useSpeakers.js';
+import { useStickySpeakerNumbering } from '../hooks/useStickySpeakerNumbering.js';
 import { useSyncStatus } from '../hooks/useSyncStatus.js';
 import { useTranscript, useTranscriptFinals } from '../hooks/useTranscript.js';
 import { deriveConversationAnalytics } from '../lib/conversationAnalyticsAdapter.js';
@@ -48,7 +52,8 @@ import {
   readRecapJumpMsFromLocationState,
 } from '../lib/recapJumpNavigation.js';
 import { clampSeekSeconds } from '../lib/seekClamp.js';
-import { speakerCaptionName, stableSpeakerOrder } from '../lib/speakerDisplay.js';
+import { boundedMeetingTitleInput } from '../lib/sessionNameCollation.js';
+import { speakerNumberingOrder } from '../lib/speakerDisplay.js';
 import { type Sentence, groupIntoSentences, speakerColor } from '../lib/transcript.js';
 import { userMessageForQuotaReason } from '../lib/userFacingError.js';
 
@@ -429,7 +434,7 @@ export function SessionDetail() {
                 autoFocus
                 type="text"
                 value={renameValue}
-                onChange={(e) => setRenameValue(e.target.value)}
+                onChange={(e) => setRenameValue(boundedMeetingTitleInput(e.target.value))}
                 onBlur={() => void submitRename()}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') void submitRename();
@@ -786,7 +791,7 @@ function EchoTab({
     );
   }, [location.pathname, location.search, location.hash, location.state, navigate]);
 
-  const { speakers } = useSpeakers(meetingId);
+  const { speakers, speakerMap } = useSpeakers(meetingId);
   const { liveCaptionsWarning } = useRecordingStable();
   const { entitlement } = useCloudEntitlements();
 
@@ -802,12 +807,20 @@ function EchoTab({
   // Conversation analytics (LUM-0052) — reuses the per-meeting shared transcript
   // store (no new subscription), shown only in review (not live, where turns churn).
   const { finalSegments } = useTranscript(meetingId, { isActive: isLive });
-  const speakerOrder = useMemo(() => stableSpeakerOrder(speakers), [speakers]);
-  const speakerNameMap = useMemo(
-    () => new Map(speakers.map((s) => [s.id, s.name ?? ''] as const)),
+  // Sticky, so the post-meeting transcript keeps the numbering and colours the
+  // live one established rather than re-deriving them from a resorted roster.
+  const speakerOrder = useStickySpeakerNumbering(
+    meetingId,
+    useMemo(() => speakerNumberingOrder(speakers), [speakers])
+  );
+  const terminalVisibleSpeakerIds = useMemo(
+    () => new Set(speakers.map((speaker) => speaker.id)),
     [speakers]
   );
-  const analytics = useMemo(() => deriveConversationAnalytics(finalSegments), [finalSegments]);
+  const analytics = useMemo(
+    () => deriveConversationAnalytics(finalSegments, terminalVisibleSpeakerIds),
+    [finalSegments, terminalVisibleSpeakerIds]
+  );
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden">
@@ -835,7 +848,7 @@ function EchoTab({
           {!isLive ? (
             <ConversationAnalyticsPanel
               analytics={analytics}
-              nameFor={(sid) => speakerCaptionName(sid, speakerNameMap, speakerOrder)}
+              nameFor={(sid) => conversationInsightSpeakerName(sid, speakerMap, speakerOrder)}
               colorFor={(sid) =>
                 speakerColor(sid, speakerOrder).lineStyle.color ?? 'var(--lumen-text-tertiary)'
               }

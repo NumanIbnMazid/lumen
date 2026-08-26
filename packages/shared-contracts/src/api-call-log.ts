@@ -11,6 +11,7 @@ export type ApiCallStatus = z.infer<typeof ApiCallStatus>;
 
 export const API_CALL_OPERATIONS = [
   'speechmatics.session_token',
+  'stt.live_session',
   'speechmatics.batch_token',
   'speechmatics.batch_transcribe',
   'assemblyai.recap',

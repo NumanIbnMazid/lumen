@@ -27,6 +27,7 @@ use std::sync::Mutex;
 
 use ort::session::Session;
 use ort::value::Tensor;
+use sha2::{Digest, Sha256};
 
 use super::fbank::{apply_cmn, FbankComputer, NUM_BINS};
 
@@ -34,6 +35,8 @@ use super::fbank::{apply_cmn, FbankComputer, NUM_BINS};
 pub const EMBEDDING_MODEL_FILE: &str = "speaker-embedding-wespeaker-resnet34-lm.onnx";
 /// Public, token-free download source (sherpa-onnx model zoo release).
 pub const EMBEDDING_MODEL_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx";
+pub const EMBEDDING_MODEL_SHA256: &str =
+    "e9848563da86f263117134dfd7ad63c92355b37de492b55e325400c9d9c39012";
 /// Persisted next to every stored embedding; embeddings with a different tag
 /// are never cosine-compared (one canonical space — LUM-0055 acceptance).
 /// Bumped from `campplus-zh-en-advanced-v1` (LUM-0067) — old 192-d centroids
@@ -52,6 +55,102 @@ pub const MIN_EMBED_SAMPLES: usize = 19_200;
 /// truncated from the front; CAM++ accuracy saturates well before this.
 pub const MAX_EMBED_SAMPLES: usize = 192_000;
 
+/// Silence gate for [`SpeakerEmbedder::embed_turn_16k`] (≈ -55 dBFS): a turn
+/// whose RMS is below this carries no voice and yields no embedding.
+///
+/// In the `[-1, 1]` sample scale [`crate::audio::resample_to_16k`] produces
+/// (`i16 / 32_768`), so a level in i16 counts converts the same way.
+///
+/// Named rather than inline because it decides which audio can reach the
+/// acoustic engine *at all*: below this floor no embedding exists, so the
+/// engine cannot originate a speaker whatever it does downstream. Any harness
+/// that claims to gate that behaviour has to place its input above this number,
+/// and [`crate::transcription::live_vendor_conditions`] asserts exactly that
+/// against this constant.
+pub const EMBED_SILENCE_FLOOR_RMS: f32 = 0.0018;
+
+/// Frame length, in samples @ 16 kHz, for [`has_speech_envelope`] (100 ms):
+/// long enough that a frame's RMS is a stable estimate, short enough to
+/// resolve the syllable-scale loudness changes real speech has.
+const SPEECH_ENVELOPE_FRAME_SAMPLES: usize = 1_600;
+
+/// Second half of "is anyone speaking here" (LUM-0235), for a turn that
+/// already cleared [`EMBED_SILENCE_FLOOR_RMS`] on level alone.
+///
+/// 30 s of uniform LCG dither at -49.4 dBFS — the level
+/// [`crate::transcription::live_vendor_conditions`]'s near-silence leg
+/// uses, chosen 5.5 dB *above* the floor above so a vendor's own VAD sees a
+/// real signal — clears that floor and used to originate a speaker cluster
+/// on its very first turn: an empty room with the mic on, minting a
+/// participant nobody spoke as. pyannote's own segmenter correctly marks
+/// zero speech frames in that same dither (verified in
+/// `degenerate_audio.rs`), so the model upstream is not the false
+/// positive; production still embedded it because nothing downstream of
+/// the level check ever asked whether the *shape* of the loudness over
+/// time looks like speech.
+///
+/// [`has_speech_envelope`] asks exactly that: real speech alternates
+/// vowels, consonants, and inter-word gaps, so its per-frame RMS swings
+/// well above its own mean; stationary dither (or a tone, or hum) does
+/// not. The measure is the envelope's coefficient of variation — stddev of
+/// per-frame RMS over mean — which is scale-invariant, so turning a real
+/// voice down does not move this number the way it moves plain RMS.
+///
+/// Measured, not guessed. `degenerate_audio.rs`'s regression tests pin the
+/// exact 12 s window `embed_turn_16k` truncates to, plus seven 1.2 s
+/// windows spread across the full 30 s buffer, all below this bar.
+/// Calibrating the margin went further: at the 100 ms frame length above,
+/// across the pinned windows, 100 more 1.2 s windows spanning the same
+/// buffer, 500 independently-seeded 1.2 s draws, and 30 independently-
+/// seeded 12 s draws of the same generator, the dither's CV never
+/// exceeded 0.017. 21 real-speech sources —
+/// `spikes/whisper_rs_metal/jfk.wav` plus all 20 registered LibriSpeech
+/// readers (`fixtures/audio/librispeech/`) — sliced at both the 1.2 s
+/// embedding floor and out to the 12 s ceiling, at gains from 1.0 down to
+/// 0.1 (so a quiet-but-real voice is on the record, not only a
+/// full-volume one), never measured below 0.57 (also pinned as a
+/// regression test). [`MIN_SPEECH_ENVELOPE_CV`] sits at roughly 9x the
+/// measured dither ceiling and roughly 4x below the measured real-speech
+/// floor — margin on both sides, not a line drawn through the middle of
+/// overlapping data, because the two distributions did not overlap.
+///
+/// Matching an existing voice is untouched: this only gates
+/// [`SpeakerEmbedder::embed_turn_16k`], which every acoustic path —
+/// origination and recognition alike — reads its evidence from. Nothing
+/// downstream ever sees a degenerate window at all, so there is no
+/// separate "recognise but do not originate" door to build for it (the
+/// asymmetry LUM-0192 uses for a padded turn is a different situation: that
+/// audio is undisputedly real speech, just not all of it this turn's own).
+pub const MIN_SPEECH_ENVELOPE_CV: f32 = 0.15;
+
+/// True when `samples` carries the loudness variation real speech has —
+/// see [`MIN_SPEECH_ENVELOPE_CV`]. Only meaningful for audio that already
+/// cleared [`EMBED_SILENCE_FLOOR_RMS`]; this is not a second silence check,
+/// it is a shape check.
+///
+/// `pub(crate)` so `degenerate_audio.rs` can assert this directly against
+/// synthetic dither and the committed speech fixtures without needing the
+/// on-disk ONNX models — those tests run in every default `cargo test`,
+/// not only `--ignored`.
+pub(crate) fn has_speech_envelope(samples: &[f32]) -> bool {
+    let frames: Vec<f32> = samples
+        .chunks(SPEECH_ENVELOPE_FRAME_SAMPLES)
+        .filter(|c| c.len() == SPEECH_ENVELOPE_FRAME_SAMPLES)
+        .map(|frame| (frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32).sqrt())
+        .collect();
+    if frames.len() < 2 {
+        // Too few frames to measure a shape at all. `embed_turn_16k` never
+        // reaches here below `MIN_EMBED_SAMPLES` (19_200, i.e. 12 whole
+        // frames), so this is unreached in production; a direct test
+        // calling this with a shorter slice gets the level/length gates'
+        // verdict, not a manufactured second opinion from too few samples.
+        return true;
+    }
+    let mean = frames.iter().sum::<f32>() / frames.len() as f32;
+    let variance = frames.iter().map(|f| (f - mean).powi(2)).sum::<f32>() / frames.len() as f32;
+    (variance.sqrt() / mean) >= MIN_SPEECH_ENVELOPE_CV
+}
+
 /// `~/.lumen/models/<EMBEDDING_MODEL_FILE>`
 pub fn embedding_model_path() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".lumen").join("models").join(EMBEDDING_MODEL_FILE))
@@ -63,6 +162,8 @@ pub fn embedding_model_path() -> Option<PathBuf> {
 pub fn ensure_embedding_model_available() -> Result<PathBuf, String> {
     let path = embedding_model_path().ok_or_else(|| "no home directory".to_string())?;
     if path.is_file() {
+        let bytes = std::fs::read(&path).map_err(|e| format!("read cached model: {e}"))?;
+        verify_embedding_model(&bytes)?;
         return Ok(path);
     }
     let dir = path
@@ -82,12 +183,7 @@ pub fn ensure_embedding_model_available() -> Result<PathBuf, String> {
     let bytes = resp
         .bytes()
         .map_err(|e| format!("model download read: {e}"))?;
-    if bytes.len() < 1_000_000 {
-        return Err(format!(
-            "model download suspiciously small ({} bytes) — refusing to install",
-            bytes.len()
-        ));
-    }
+    verify_embedding_model(&bytes)?;
     let part = path.with_extension("onnx.part");
     std::fs::write(&part, &bytes).map_err(|e| format!("write model: {e}"))?;
     std::fs::rename(&part, &path).map_err(|e| format!("install model: {e}"))?;
@@ -96,6 +192,14 @@ pub fn ensure_embedding_model_available() -> Result<PathBuf, String> {
         bytes.len() / (1024 * 1024)
     );
     Ok(path)
+}
+
+fn verify_embedding_model(bytes: &[u8]) -> Result<(), String> {
+    let actual = format!("{:x}", Sha256::digest(bytes));
+    if actual != EMBEDDING_MODEL_SHA256 {
+        return Err("embedding model checksum mismatch — refusing to load".to_string());
+    }
+    Ok(())
 }
 
 /// ONNX speaker-embedding model + fbank front end. `Session::run` needs
@@ -163,9 +267,13 @@ impl SpeakerEmbedder {
         } else {
             samples
         };
-        // Silence gate: RMS below -55 dBFS carries no voice.
         let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt();
-        if rms < 0.0018 {
+        if rms < EMBED_SILENCE_FLOOR_RMS {
+            return Ok(None);
+        }
+        // LUM-0235: above the level floor is not the same claim as "someone
+        // spoke" — see `has_speech_envelope`.
+        if !has_speech_envelope(samples) {
             return Ok(None);
         }
 

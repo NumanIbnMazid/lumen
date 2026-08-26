@@ -5,6 +5,7 @@
 **Priority:** P1 (data-corruption of the voice library; undermines "learn from correction")
 **Owner:** Unassigned
 **Created:** 2026-07-13
+**Issue:** #219
 **Related:** LUM-0017 (speaker-ID quality), LUM-0101 (SC2 rename merge-confirm), `ipc/pipeline.rs` `speaker_rename`
 
 ## Symptom (found by adversarial code-review of the "learn from correction" flow)

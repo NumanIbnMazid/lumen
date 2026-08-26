@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use tauri::{AppHandle, Emitter, State};
 
-use crate::db::{DbHandle, MeetingRow};
+use crate::db::{DbHandle, MeetingRow, MeetingSearchPage};
 
 #[tauri::command]
 pub fn list_meetings(db: State<'_, Arc<DbHandle>>) -> Result<Vec<MeetingRow>, String> {
@@ -18,6 +18,30 @@ pub fn search_meetings(
 ) -> Result<Vec<MeetingRow>, String> {
     db.search_meetings(query.as_deref(), from_ms, to_ms)
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn search_meetings_page(
+    query: Option<String>,
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
+    language: Option<String>,
+    sort: Option<String>,
+    page: Option<i64>,
+    page_size: Option<i64>,
+    db: State<'_, Arc<DbHandle>>,
+) -> Result<MeetingSearchPage, String> {
+    db.search_meetings_page(
+        query.as_deref(),
+        from_ms,
+        to_ms,
+        language.as_deref(),
+        sort.as_deref().unwrap_or("newest"),
+        page.unwrap_or(1),
+        page_size.unwrap_or(20),
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
