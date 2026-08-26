@@ -1,12 +1,13 @@
 # LUM-0234 — Two vendors' row-sequence legs can never measure anything
 
-**Status:** In Progress
+**Status:** Done
+**Landed:** commit `c9349de5` and commit `b8ce067c` (merged to `main` via merge commit `9efddce2`, PR #242)
 **Track:** desktop-quality
 **Priority:** P2
 **Type:** bug
 **Owner:** Unassigned
 **Created:** 2026-08-19
-**Updated:** 2026-08-21
+**Updated:** 2026-08-26
 **Issue:** #295
 **Related:** LUM-0227, LUM-0230, LUM-0232
 
@@ -188,3 +189,10 @@ Fixed by separating the two facts the guard was conflating:
 
 Red-proved in all three states: absent directory skips; present-but-empty directory fails; real
 captures run and pass.
+
+## 2026-08-26 — landed
+
+The branch merged to `main` at merge commit `9efddce2` (PR #242). The condition this
+ticket's own closing line named — "acceptance criteria are met on the branch; it closes
+when the branch lands on `main`" — is now satisfied, so the status moves to Done. The
+fixture wiring at commit `c9349de5` is reachable from `main`.

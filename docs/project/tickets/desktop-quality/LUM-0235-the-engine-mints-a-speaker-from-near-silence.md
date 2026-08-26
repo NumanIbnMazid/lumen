@@ -1,10 +1,7 @@
 # LUM-0235 — The engine mints a speaker from near-silence
 
-**Status:** In Progress (fix committed at commit `0bb932a2` on `feat/phase1-app-hardening`,
-not yet merged to `main` — verified: offline proof green, `speaker-harness.sh`
-byte-identical on real speech, all three paid near-silence legs pass with
-`engine=0`. Pre-merge status per this repository's landed-code guard: a status of
-In Review/Done requires a commit reachable from the integration branch.)
+**Status:** Done
+**Landed:** commit `0bb932a2` (merged to `main` via merge commit `9efddce2`, PR #242)
 **Track:** desktop-quality
 **Priority:** P2
 **Type:** bug
@@ -206,3 +203,13 @@ legs specifically.
   existing RMS floor.
 - `apps/desktop/src-tauri/src/speaker_engine/degenerate_audio.rs` — the measurement and
   regression tests above.
+
+## 2026-08-26 — landed
+
+The fix commit `0bb932a2` is now reachable from `main` (merge commit `9efddce2`, PR #242),
+so the landed-code guard that held this at In Progress is satisfied and the status moves to
+Done. Re-verified at the merge commit rather than assumed: `bash scripts/speaker-harness.sh`
+passes both legs with the published floors — `librispeech-20spk` DER 17.94% (bound 0.20),
+B3-F1 time-weighted 0.957 (bound 0.945); `ami-es2004a-720-840` DER 22.74% (bound 0.38),
+B3-F1 time-weighted 0.967 (bound 0.960). Byte-identical to the pre-change baseline recorded
+above, which is the acceptance criterion "speaker gates hold their published DER/F1 floors".
