@@ -3486,3 +3486,41 @@ bash scripts/speaker-harness.sh                                             → 
 No paid or live-vendor leg run, per instruction — that confirmation is the orchestrator's to run
 next. Full resolution recorded in the run's `findings/decision-gate-metric.md` for
 `plumb resolve-attention`.
+
+## 2026-08-22 — the remaining "Unknown speaker" rows, split against truth
+
+Every row still reading `Unknown speaker` on the fresh paid captures at HEAD was classified against
+the AMI word truth. **The offset matters and is easy to get wrong**: `ami-es2004a.word-truth.json`
+covers the whole 1049 s meeting in absolute seconds while the fixture is the 720–840 s slice, so a
+row at `start_ms = 41320` is truth second 761.32. Aligning without that offset makes every row look
+like silence. The alignment used here is corroborated by independent prior evidence: it returns
+speaker A for 35.4–37.5 s, which `findings/mislabel-trace.md` had already established by a different
+route.
+
+| | rows still unnamed | genuine overlap (2+ truth speakers) | **solo (one truth speaker)** |
+| --- | ---: | ---: | ---: |
+| Speechmatics | 27 | 9 | **18** |
+| Soniox | 5 | 5 | **0** |
+| ElevenLabs | 19 | 11 | **8** |
+| **total** | **51** | **25** | **26** |
+
+**The 25 overlap rows are correct behaviour**, not a defect: under the rendering rule decided on
+2026-08-22 (LUM-0230) an interjection Lumen cannot name stays its own unattributed row rather than
+borrowing a neighbour's name. Naming them needs overlap crediting, which is designed and parked
+with its evidence.
+
+**The 26 solo rows are the real residue of the reported symptom.** Exactly one person is speaking
+and the engine named nobody. Soniox has none — it leaves only overlap unnamed — so this is not a
+universal engine limit; two adapters lose rows the third does not.
+
+They are not scattered. The Speechmatics ones fall into contiguous runs of one speaker's own short
+finals, and several runs sit just over the two-sided repair's `FINALIZE_MAX_UNATTRIBUTED_RUN_MS`
+(1200 ms) measured end to end: 41320–42560 is 1240 ms across three finals, 45320–46720 is 1400 ms,
+69280–70560 is 1280 ms — while 61360–62400 is 1040 ms and is *under* the bound and still unnamed,
+which means the bound cannot be the whole story and no fix should be aimed at that constant until
+every one of the 26 is accounted for.
+
+That accounting, and the decisive safe-versus-wrong count, is the open work item. The bar is set in
+advance and does not move: loosening the repair is worth it only if the rows it would newly name are
+overwhelmingly named *correctly*, because LUM-0230 records that an unattributed row beats a wrong
+name.
