@@ -40,6 +40,10 @@ pub(super) const RATE: u32 = 16_000;
 /// The whole labelled fixture: four readers of 8.000 s each. [`fixture_seconds`]
 /// asserts the fixture is at least as long as it is asked for, so this constant
 /// cannot drift away from the audio without a failure.
+/// Capture frames per production heartbeat tick. The recording heartbeat heals
+/// adjacent unattributed fragments every 10 s; capture frames land at the
+/// mixer-observed cadence, so this many frames is that same interval (LUM-0240).
+const CAPTURE_HEARTBEAT_FRAMES: usize = 42;
 const SESSION_SECONDS: usize = 32;
 
 /// What production waits for between "the streamer stopped" and "read the
@@ -4160,7 +4164,19 @@ fn meeting_capture_after_start<R: tauri::Runtime>(
     let buffer_for_capture = Arc::clone(live_buffer);
     let evidence_for_capture = evidence.clone();
     let started = Instant::now();
+    // Production heals adjacent unattributed fragments on the recording
+    // heartbeat's 10 s branch (`ipc/recording.rs`), not only at stop. A capture
+    // that never runs it records rows the shipping app would already have
+    // named, and every dwell measured from those frames is the dwell of a
+    // pipeline nobody ships. Frames here land at the capture cadence, so 42 of
+    // them is that same 10 s (LUM-0240).
+    let mut frames_since_heartbeat = 0usize;
     feed_realtime_observed(ring, pcm, move |_| {
+        frames_since_heartbeat += 1;
+        if frames_since_heartbeat >= CAPTURE_HEARTBEAT_FRAMES {
+            frames_since_heartbeat = 0;
+            buffer_for_capture.finalize_adjacent_unattributed_fragments();
+        }
         let row_frame = buffer_for_capture.snapshot_segments();
         let speaker_frame = buffer_for_capture.snapshot_speakers_for_ui();
         evidence_for_capture.record_frame();
@@ -4182,6 +4198,18 @@ fn meeting_capture_after_start<R: tauri::Runtime>(
         },
         || settle_acoustic(live_buffer),
         || {
+            // The two passes production runs when a meeting is saved, in its
+            // order (`db/mod.rs` flush_live_transcript_buffer), after the
+            // acoustic queue has settled and before the terminal snapshot.
+            // Without them this capture's last frame is the buffer BEFORE the
+            // repairs, so an assertion about what the reader sees "once the
+            // meeting has ended" was being scored against a state no reader
+            // ever reaches (LUM-0240).
+            let provider_correlated = live_buffer.finalize_provider_correlated_fragments();
+            let healed = live_buffer.finalize_adjacent_unattributed_fragments();
+            println!(
+                "[live {vendor} meeting] stop-time repair: {provider_correlated} provider-correlated, {healed} adjacent"
+            );
             (
                 live_buffer.snapshot_segments(),
                 live_buffer.snapshot_speakers_for_ui(),
