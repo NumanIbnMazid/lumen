@@ -234,3 +234,37 @@ vendors** — the chain-walk alone accounts for all seven (every real gap involv
 short enough that the pause bound doesn't change its own continuation status; the bound is
 independently justified and red-proofed, not measured against today's numbers). Full write-up:
 `.plumbline/runs/20260819-vendor-diarization-and-transcript-readability/findings/scorer-semantics.md`.
+
+## 2026-08-22 — decided: what the reader sees when two people talk at once
+
+The owner delegated this decision ("take the decision by yourself doing proper research"). It was
+researched against shipping products and captioning standards before being taken; the full
+citation trail is in the run's `findings/decision-overlap-rendering.md`.
+
+**The rule.** Each speaker's words go on their own row, ordered by when that speaker started. A row
+never carries two people's words. An interjection is its own short row under the interjector's
+name; the interrupted speaker resumes on the next row under their own name, and that reprinted
+name is *correct* after a real interjection — it is a defect only around a same-voice attribution
+hole, which the bounded continuation rule in `transcript.ts` already covers. When the evidence
+cannot name the interjector, the row stays **Unknown speaker**. No merged row, no `[crosstalk]`
+marker, no synthesised text: every row's words come from a vendor final, and a final that mixes
+two speakers keeps its majority owner because it is indivisible.
+
+**Why this and not "inline but visibly marked".** That option puts one person's words inside
+another person's paragraph — the absorption the owner reported, with a badge on it.
+
+**What the evidence said.** No surveyed product renders simultaneous speech: Otter and Descript
+document merging as a limitation, Zoom and Teams attribute by participant stream and take turns.
+Every standard that addresses it agrees on one labelled unit per speaker in time order — DCMP
+("caption each speaker at different timecodes"), W3C MAUR CC-6/CC-21, Rev ("transcribe them
+separately"), GoTranscript ("[UNKNOWN SPEAKER]" over a guess), 47 CFR 79.1(j). The diarization
+references (AMI, DIHARD III, pyannote 3.1) score overlapped speech per speaker with no collar,
+which is what `time_weighted_der` already does here.
+
+**The engine consequence**, tracked separately: overlap frames may be credited to the interjector
+as a *secondary* owner, never changing any frame's primary owner, and a credit may only inherit or
+match an existing voice — never originate one and never teach a centroid. That asymmetry is what
+the three earlier crediting attempts (46% / 58% / 55% attribution precision) lacked: they let a
+narrow credit re-own a whole wide final. A precision gate governs the naming half: if newly named
+finals are not right at least 18 times in 20 against AMI truth, the naming stays off while the
+engine-side credit still ships.
