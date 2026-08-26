@@ -3524,3 +3524,38 @@ That accounting, and the decisive safe-versus-wrong count, is the open work item
 advance and does not move: loosening the repair is worth it only if the rows it would newly name are
 overwhelmingly named *correctly*, because LUM-0230 records that an unattributed row beats a wrong
 name.
+
+## 2026-08-22 — measured on an honest lane: the solo-unnamed defect is 26 → 1
+
+The split recorded above was measured on captures produced by a harness that never ran the two
+repair passes production runs (LUM-0240). With the lane repaired — the adjacency pass on the same
+10 s heartbeat cadence during capture, and both passes in production order before the terminal
+snapshot — the same three paid legs were re-run at HEAD:
+
+| | unattributed rows, dishonest lane | **honest lane** | durable speakers |
+| --- | ---: | ---: | :--- |
+| Speechmatics | 27 | **8** | 4/4 |
+| Soniox | 5 | **1** | 4/4 |
+| ElevenLabs | 19 | **2** | 4/4 |
+| **total** | **51** | **11** | |
+
+Classified against AMI truth with the +720 s offset, the eleven are:
+
+| | rows | genuine overlap | **solo** |
+| --- | ---: | ---: | ---: |
+| dishonest lane | 51 | 25 | **26** |
+| **honest lane** | **11** | **10** | **1** |
+
+**The solo-unnamed defect — the actual residue of "still a lot of Unknown Speakers" — is one row.**
+Speechmatics 31920–32119, 199 ms, speaker D, `"don't"`, sitting inside a two-voice stretch whose
+neighbours on both sides are overlap. Ten of the eleven are genuine simultaneous speech, which the
+rendering rule decided on 2026-08-22 says should stay unattributed rather than borrow a name.
+
+The stop-time repair printed `0 provider-correlated, 0 adjacent` on Speechmatics and Soniox and
+`0, 1` on ElevenLabs — because the heartbeat pass had already healed everything during the meeting,
+which is exactly what production does. The product was always this good; the instrument was not.
+
+**Nothing in the engine changed to produce this.** No constant was tuned, no rule loosened, no gate
+weakened. `FINALIZE_MAX_UNATTRIBUTED_RUN_MS` is untouched at 1200 ms, and the decision not to touch
+it stands: the hypothesis that it was the culprit was refuted by per-row evidence before any edit
+was made.
