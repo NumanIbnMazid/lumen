@@ -385,8 +385,13 @@ for (const vendor of MEETING_VENDORS) {
   describe.skipIf(readiness.status !== 'ready')(
     `${vendor}, vendor diarization label as a same-speaker constraint`,
     () => {
-      const capture = readiness as { status: 'ready'; generation: string; finals: JoinedFinal[] };
-      const finals = capture.finals;
+      // `describe.skipIf` still RUNS this factory to collect the tests inside
+      // it — it only marks them skipped. So this body must survive an unready
+      // readiness, which is every clean checkout, because `.qa-fixtures/` is
+      // git-ignored. Casting an unready value to ready here threw a TypeError
+      // at collection time and failed the whole suite in CI (LUM-0234).
+      const capture = readiness.status === 'ready' ? readiness : null;
+      const finals: JoinedFinal[] = capture?.finals ?? [];
       const labelled = finals.filter((final) => final.providerToken);
       const clusters = clusterTruthMap(finals);
 
@@ -396,7 +401,7 @@ for (const vendor of MEETING_VENDORS) {
         expect(labelled.length).toBeLessThanOrEqual(finals.length);
         const distinct = new Set(labelled.map((final) => final.providerToken));
         console.info(
-          `[${vendor}] capture ${capture.generation.slice(0, 8)}: ` +
+          `[${vendor}] capture ${capture?.generation.slice(0, 8) ?? 'unmeasured'}: ` +
             `provider_turn_token populated on ${labelled.length}/${finals.length} finals, ` +
             `${distinct.size} distinct token(s); ` +
             `${clusters.size} local cluster(s) mapped to truth ` +
