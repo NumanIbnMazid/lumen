@@ -184,8 +184,6 @@ this queue true at once.
 | [LUM-0238](./tickets/cloud-platform/LUM-0238-a-bonus-granted-under-a-lagged-billing-period-is-never-applied.md) | A bonus granted under a lagged billing period is never applied (fixed in branch: adjustments keyed on stable period_start; live-verified) | cloud-platform | P1 | #300 |
 | [LUM-0239](./tickets/desktop-quality/LUM-0239-the-relay-uplink-takes-the-audio-ring-lock-it-does-not-need.md) | The relay uplink takes the audio ring lock it does not need (fixed in branch; all four stall tests pass on an idle machine) | desktop-quality | P2 | #301 |
 | [LUM-0240](./tickets/desktop-quality/LUM-0240-the-paid-capture-lane-never-runs-the-repairs-the-product-runs.md) | The paid capture lane never runs the repairs the product runs (fixed in branch; unattributed rows 51 → 11 with no engine change) | desktop-quality | P1 | #302 |
-| [LUM-0234](./tickets/desktop-quality/LUM-0234-two-vendors-row-sequence-legs-can-never-measure-anything.md) | Two vendors' row-sequence legs can never measure anything (fixture wired and proven: reflow guard 6/6, every vendor's leg concludes for a product reason) | desktop-quality | P2 | #295 |
-| [LUM-0235](./tickets/desktop-quality/LUM-0235-the-engine-mints-a-speaker-from-near-silence.md) | The engine mints a speaker from near-silence (embedder speech-envelope gate landed in branch at commit commit `0bb932a2`; all three paid near-silence legs re-verified at engine=0) | desktop-quality | P2 | #296 |
 | [LUM-0013](./tickets/dashboard-landing/LUM-0013-dashboard-performance-and-data-loading.md) | Dashboard performance and data loading | dashboard-landing | P1 | #53 |
 | [LUM-0019](./tickets/desktop-quality/LUM-0019-ui-ux-consistency-pass.md) | UI/UX consistency pass | desktop-quality | P1 | #59 |
 | [LUM-0028](./tickets/dashboard-landing/LUM-0028-api-call-observability-and-vendor-channels.md) | API call observability & vendor channel breakdown | dashboard-landing | P0 | #68 |
@@ -425,6 +423,8 @@ this queue true at once.
 | [LUM-0120](./tickets/desktop-quality/LUM-0120-clip-export-c1.md) | Meeting clips C1: local clip export | desktop-quality | P2 | #157 |
 | [LUM-0044](./tickets/operations/LUM-0044-github-board-and-pr-automation.md) | GitHub board + PR automation (free, agent-driven) | operations | P1 | #84 |
 | [LUM-0106](./tickets/desktop-quality/LUM-0106-pulse-window-compact-responsive-redesign.md) | Pulse window compact responsive redesign | desktop-quality | P1 | #139 |
+| [LUM-0234](./tickets/desktop-quality/LUM-0234-two-vendors-row-sequence-legs-can-never-measure-anything.md) | Two vendors' row-sequence legs can never measure anything | desktop-quality | P2 | #295 |
+| [LUM-0235](./tickets/desktop-quality/LUM-0235-the-engine-mints-a-speaker-from-near-silence.md) | The engine mints a speaker from near-silence | desktop-quality | P2 | #296 |
 
 ## Deferred
 
