@@ -571,6 +571,30 @@ fn enroll_speaker_voice_prints(
                     log::warn!("[lumen] saving acoustic voiceprint on enrollment failed: {e}");
                 } else {
                     seal_voiceprint_for_sync(db, profile_id);
+                    // Tell the RUNNING session about the voice it just learned
+                    // (LUM-0245). The library is otherwise seeded exactly once,
+                    // at record start, so without this the engine spends the
+                    // rest of the meeting unable to recognise somebody the user
+                    // has just named: if that person's cluster forks later — a
+                    // vendor relabel, a gap, a fresh context — it comes back as
+                    // another "Speaker N" while their name sits in the library.
+                    //
+                    // Read the merged vector back rather than reusing the
+                    // cluster centroid: the DB save is a count-weighted merge
+                    // across sessions, and the canonical library vector is what
+                    // every other session would match against.
+                    let tag = crate::speaker_engine::embedder::EMBEDDING_MODEL_TAG;
+                    if let Ok(rows) = db.get_voice_profile_acoustic_embeddings(tag) {
+                        if let Some((id, name, merged)) =
+                            rows.into_iter().find(|(id, _, _)| id == profile_id)
+                        {
+                            buf.load_profile_embeddings(vec![(id.clone(), merged)]);
+                            buf.load_profile_names(vec![(id, name)]);
+                            log::info!(
+                                "[lumen] enrolled voice is now live in this session's engine"
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -3167,5 +3191,79 @@ mod reembed_past_session_tests {
             "PASS: past-session rename stamped a vendor-neutral voiceprint ({} ranges).",
             ranges.len()
         );
+    }
+}
+
+#[cfg(test)]
+mod enrollment_reseed_tests {
+    use super::*;
+    use crate::live_transcript_buffer::LiveTranscriptBuffer;
+
+    /// LUM-0245. The enrolled library is seeded into a live session exactly
+    /// once, at record start (`ipc/recording.rs`). Naming a speaker mid-meeting
+    /// writes their voiceprint to the library — and, before this, the running
+    /// engine never heard about it. For the rest of that meeting Lumen could
+    /// not recognise somebody the user had just named: if their cluster forked
+    /// later (a vendor relabel, a gap, a fresh acoustic context) it came back
+    /// as another "Speaker N" while their name sat in the library. That is the
+    /// reported symptom, inside a single meeting.
+    #[test]
+    fn naming_a_speaker_mid_meeting_makes_that_voice_matchable_immediately() {
+        let db = Arc::new(DbHandle::open_in_memory().expect("db"));
+        let buf = LiveTranscriptBuffer::new("m-live-enroll".into());
+
+        // A cluster the user is about to name, with real acoustic evidence.
+        let row = crate::db::SpeakerRow {
+            id: "spk-1".into(),
+            meeting_id: "m-live-enroll".into(),
+            label: "S1".into(),
+            name: None,
+            voice_profile_id: None,
+            match_source: "unknown".into(),
+            created_at: 0,
+            updated_at: None,
+        };
+        assert!(buf.register_manual_speaker(row));
+        assert!(buf.attach_embedding_to_cluster("spk-1", &[1.0, 0.0, 0.0, 0.0], true));
+        assert!(buf.attach_embedding_to_cluster("spk-1", &[0.98, 0.05, 0.1, 0.05], true));
+
+        // Nothing enrolled yet: the engine has no candidate to match anybody.
+        assert_eq!(buf.enrolled_profile_count(), 0);
+
+        let profile = db.upsert_voice_profile_by_name("Ada").expect("profile");
+        enroll_speaker_voice_prints(&db, "spk-1", &profile, Some(&buf));
+
+        assert_eq!(
+            buf.enrolled_profile_count(),
+            1,
+            "the voice just enrolled must be matchable for the rest of this meeting"
+        );
+    }
+
+    /// The claim is once per (cluster, profile) per session, because the DB
+    /// save is a count-weighted merge. A repeat must not re-enrol — and must
+    /// not leave the session's library in a different state either.
+    #[test]
+    fn a_repeated_enrollment_does_not_grow_the_session_library_twice() {
+        let db = Arc::new(DbHandle::open_in_memory().expect("db"));
+        let buf = LiveTranscriptBuffer::new("m-live-enroll-twice".into());
+        let row = crate::db::SpeakerRow {
+            id: "spk-1".into(),
+            meeting_id: "m-live-enroll-twice".into(),
+            label: "S1".into(),
+            name: None,
+            voice_profile_id: None,
+            match_source: "unknown".into(),
+            created_at: 0,
+            updated_at: None,
+        };
+        assert!(buf.register_manual_speaker(row));
+        assert!(buf.attach_embedding_to_cluster("spk-1", &[1.0, 0.0, 0.0, 0.0], true));
+
+        let profile = db.upsert_voice_profile_by_name("Ada").expect("profile");
+        enroll_speaker_voice_prints(&db, "spk-1", &profile, Some(&buf));
+        enroll_speaker_voice_prints(&db, "spk-1", &profile, Some(&buf));
+
+        assert_eq!(buf.enrolled_profile_count(), 1);
     }
 }

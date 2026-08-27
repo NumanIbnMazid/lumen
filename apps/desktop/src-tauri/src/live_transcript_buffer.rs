@@ -7557,6 +7557,13 @@ impl LiveTranscriptBuffer {
         self.engine.load_profile_negatives(negatives)
     }
 
+    /// How many enrolled voices this session's engine can currently match
+    /// against. Diagnostic, and the observable the mid-session enrollment
+    /// re-seed is pinned on (LUM-0245).
+    pub fn enrolled_profile_count(&self) -> usize {
+        self.engine.profile_count()
+    }
+
     /// Seed the canonical voice-library embeddings (one per profile) —
     /// powers the D-SPK-2 recognition veto and acoustic library matching.
     pub fn load_profile_embeddings(&self, embeddings: Vec<(String, Vec<f32>)>) {
