@@ -20,9 +20,7 @@ describe('when a recap-ready notification is worth sending', () => {
   /** A failed recap is not good news and must not be announced as ready. */
   it('does not announce a recap that failed', () => {
     expect(shouldNotifyRecapReady({ ...base, succeeded: false })).toBe(false);
-    expect(
-      shouldNotifyRecapReady({ ...base, succeeded: false, windowFocused: false })
-    ).toBe(false);
+    expect(shouldNotifyRecapReady({ ...base, succeeded: false, windowFocused: false })).toBe(false);
   });
 });
 

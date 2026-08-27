@@ -345,6 +345,22 @@ let currentMockSummary = {
   keyTimestamps: MOCK_SUMMARY.keyTimestamps.map((timestamp) => ({ ...timestamp })),
 };
 
+/**
+ * Synthetic library organisation for the design-QA lane (LUM-0258). Seeded
+ * non-empty on purpose: the filters hide themselves when there is nothing to
+ * filter by, so an empty seed would make the surface untestable here.
+ */
+const devFolders: Array<{ id: string; name: string; createdAt: number }> = [
+  { id: 'folder-1', name: 'Clients', createdAt: 0 },
+  { id: 'folder-2', name: 'Internal', createdAt: 0 },
+];
+const devTags: Array<{ id: string; name: string; color: string | null; createdAt: number }> = [
+  { id: 'tag-1', name: 'Urgent', color: null, createdAt: 0 },
+  { id: 'tag-2', name: 'Follow-up', color: null, createdAt: 0 },
+];
+const devMeetingTags = new Map<string, string[]>();
+const devMeetingFolder = new Map<string, string | null>();
+
 // ─── DEV live-session simulator ─────────────────────────────────────────────
 // Turns the otherwise-inert mock into a real event bus so the live transcript /
 // speaker surfaces can be EXERCISED (streaming partials→finals, speaker turns,
@@ -640,6 +656,55 @@ function mockInvoke(cmd: string, args?: unknown): Promise<unknown> {
     });
     return Promise.resolve(rows);
   }
+  // Library organisation (LUM-0258). Without these the design-QA lane cannot
+  // reach the folder and tag filters at all — they hide themselves when nothing
+  // exists to filter by, so the surface silently does not appear. That is
+  // exactly the "a new surface an operator would not think to check" gap the
+  // testing guide names.
+  if (cmd === 'list_folders') return Promise.resolve(devFolders);
+  if (cmd === 'list_tags') return Promise.resolve(devTags);
+  if (cmd === 'create_folder') {
+    const name = String((args as { name?: string } | undefined)?.name ?? '').trim();
+    const existing = devFolders.find((f) => f.name.toLowerCase() === name.toLowerCase());
+    if (existing) return Promise.resolve(existing);
+    const folder = { id: `folder-${devFolders.length + 1}`, name, createdAt: Date.now() };
+    devFolders.push(folder);
+    return Promise.resolve(folder);
+  }
+  if (cmd === 'create_tag' || cmd === 'tag_meeting') {
+    const a = (args ?? {}) as { name?: string; meetingId?: string };
+    const name = String(a.name ?? '').trim();
+    let tag = devTags.find((t) => t.name.toLowerCase() === name.toLowerCase());
+    if (!tag) {
+      tag = { id: `tag-${devTags.length + 1}`, name, color: null, createdAt: Date.now() };
+      devTags.push(tag);
+    }
+    if (cmd === 'tag_meeting' && a.meetingId) {
+      const on = devMeetingTags.get(a.meetingId) ?? [];
+      if (!on.includes(tag.id)) devMeetingTags.set(a.meetingId, [...on, tag.id]);
+    }
+    return Promise.resolve(tag);
+  }
+  if (cmd === 'tags_for_meeting') {
+    const id = String((args as { meetingId?: string } | undefined)?.meetingId ?? '');
+    const ids = devMeetingTags.get(id) ?? [];
+    return Promise.resolve(devTags.filter((t) => ids.includes(t.id)));
+  }
+  if (cmd === 'untag_meeting') {
+    const a = (args ?? {}) as { meetingId?: string; tagId?: string };
+    const on = devMeetingTags.get(String(a.meetingId)) ?? [];
+    devMeetingTags.set(
+      String(a.meetingId),
+      on.filter((t) => t !== a.tagId)
+    );
+    return Promise.resolve(null);
+  }
+  if (cmd === 'set_meeting_folder') {
+    const a = (args ?? {}) as { meetingId?: string; folderId?: string | null };
+    if (a.meetingId) devMeetingFolder.set(a.meetingId, a.folderId ?? null);
+    return Promise.resolve(null);
+  }
+  if (cmd === 'delete_folder' || cmd === 'delete_tag') return Promise.resolve(null);
   if (cmd === 'search_meetings_page') {
     const a = (args ?? {}) as {
       query?: string | null;
