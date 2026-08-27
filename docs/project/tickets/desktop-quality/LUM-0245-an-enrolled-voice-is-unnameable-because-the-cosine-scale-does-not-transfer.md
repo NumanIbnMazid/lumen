@@ -491,3 +491,51 @@ correlated between sessions or between meetings.
 That is the owner's call, not an engine detail, and it is the honest reason a saved meeting cannot
 currently be repaired to the standard of the run that produced it. Nothing else in this ticket is
 blocked on it.
+
+
+### 2026-08-27 — "not smooth", measured for the first time
+
+Every number in this ticket so far counts rows: how many end up named, how many stay unknown.
+None of them answers the other half of the report — *"speaker identification needs to be faster
+and smooth"*. `meetingCaptionQuality.test.ts` already measures it and the value was never quoted.
+From the captures the paid legs regenerated (120 s of audio, 502 frames at 240 ms):
+
+| vendor | runs | median dwell | p90 | worst |
+| --- | ---: | ---: | ---: | ---: |
+| speechmatics | 12 | 4.1 s | 14.2 s | **43.2 s** |
+| soniox | 3 | 8.6 s | 9.4 s | 9.1 s |
+| elevenlabs | 9 | 3.1 s | **84.0 s** | **84.0 s** |
+
+The budget is `MAX_UNKNOWN_MS = 5_000`. All three vendors exceed it, and these are the reds this
+suite has been carrying.
+
+**This is a latency symptom, not an accuracy one.** Every one of those is a *run* — the row does
+get a speaker, seconds later. A reader watching a caption see "Unknown speaker" for eight seconds
+and then change is describing exactly that.
+
+**Where the delay comes from.** Three costs stack before a new voice can be numbered:
+
+1. `snapshot_speakers_for_ui_limited` excludes any segment ending after
+   `last_local_context_end_ms - local_context_advance_ms × LOCAL_SPEAKER_SETTLE_CADENCES`. At the
+   shipping cadence that is **the most recent 4 s of speech**, deliberately withheld because
+   "a local owner can still be rewritten by the next two rolling contexts".
+2. The promotion bars: `MIN_CONFIRMED_LOCAL_SPEECH_MS` 5 s across `MIN_CONFIRMED_LOCAL_FINALS` 3
+   finals, or `MIN_SUSTAINED_LOCAL_SPEECH_MS` 8 s sustained.
+3. The context grid itself.
+
+5 s of speech that must ALSO be older than 4 s puts a floor near 9 s on a new speaker's first
+number — which is what soniox's 8.6 s median reads as.
+
+**And one number that is not explained by any of that.** ElevenLabs' p90 and worst are both
+**84 s** — 70% of a two-minute meeting on a single row. A settle window cannot produce that. It is
+the vendor with no diarization at all, so every row waits on Lumen's own timeline; that residue
+deserves its own investigation rather than being folded into the tuning question.
+
+**What is a trade and what is not.** Items 1 and 2 are calibrated deliberately, and loosening
+them buys shorter unknown-dwell with more renaming — the trade LUM-0128/0129 and LUM-0230 already
+ruled on. Quoting the dwell next to that ruling is new information: the ruling was made without
+knowing it costs a reader a median of 3-9 seconds per run. The ElevenLabs 84 s outlier is not a
+trade; it is unexplained.
+
+Not changed here. Tuning a calibrated bar on a number I cannot re-validate without another paid
+capture round would be guessing, and the outlier should be understood before anything is tuned.
