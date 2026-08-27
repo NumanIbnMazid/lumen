@@ -427,6 +427,18 @@ pub const MIN_COHORT_Z_FOR_WELL_EVIDENCED_MATCH: f32 = 3.3;
 /// 1.000 self-match leaves a 0.028 margin and fails the 0.05 gate forever.
 pub const MIN_COSINE_FOR_DUPLICATE_PROFILES: f32 = 0.90;
 
+/// Below this, a cluster's own centroid no longer supports the automatic name
+/// it carries, and that name is withdrawn (LUM-0245).
+///
+/// A deliberately generous floor, and deliberately NOT the operator-configurable
+/// match threshold: withdrawing is a correction, so it must fire only when the
+/// audio actively refutes the name, never merely because a centroid drifted near
+/// a decision boundary. Measured on the owner's saved meetings, every name their
+/// own audio supports scored **0.610 or better**, while the three names that
+/// survived to the end of a meeting wrongly scored **0.361, 0.158 and 0.043** —
+/// a quarter-of-a-unit gap with nothing in it.
+pub const MIN_ACOUSTIC_COSINE_TO_RETAIN_AUTO_NAME: f32 = 0.40;
+
 /// Where the best score sits relative to the candidate's own similarity
 /// distribution against the rest of the roster, in standard deviations.
 ///

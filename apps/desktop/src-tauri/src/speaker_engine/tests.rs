@@ -2494,3 +2494,108 @@ fn voice_library_match_synthetic_scale() {
         );
     }
 }
+
+// ---------------------------------------------------------------------
+// A settled automatic name is re-checked against later audio (LUM-0245)
+// ---------------------------------------------------------------------
+
+/// Drive one cluster the way the acoustic worker does: fold a turn embedding,
+/// then give recognition a chance to act on the new centroid.
+fn feed_turn(e: &SpeakerEngine, cluster_id: &str, emb: &[f32]) {
+    assert!(e.attach_embedding_to_cluster(cluster_id, emb, true));
+    let _ = e.apply_acoustic_recognition(cluster_id);
+}
+
+fn profile_of(e: &SpeakerEngine, cluster_id: &str) -> Option<String> {
+    e.snapshot_rows()
+        .into_iter()
+        .find(|r| r.id == cluster_id)
+        .and_then(|r| r.voice_profile_id)
+}
+
+#[test]
+fn a_settled_auto_name_is_withdrawn_once_the_audio_refutes_it() {
+    // The defect this pins, measured on the owner's own saved meetings: three
+    // automatic names survived to the end of a meeting while their cluster's
+    // own centroid scored 0.361, 0.158 and 0.043 against the profile they
+    // carried. `eligible_for_acoustic_naming` re-checks only Anonymous and
+    // still-thin Auto clusters, so once a name reached authority no amount of
+    // contradicting audio could move it.
+    let e = engine();
+    e.load_profile_embeddings(vec![("vp-a".into(), voice_a())]);
+    e.load_profile_names(vec![("vp-a".into(), "Ada".into())]);
+    let cluster = e.resolve_label("S1").expect("resolved").cluster_id;
+
+    // Two agreeing turns of voice A: named at authority, so it is settled —
+    // NOT the still-thin below-authority case LUM-0231 already handled.
+    feed_turn(&e, &cluster, &voice_a());
+    feed_turn(&e, &cluster, &voice_a_take2());
+    assert_eq!(profile_of(&e, &cluster).as_deref(), Some("vp-a"));
+    assert!(
+        !e.acoustic_match_is_below_authority(&cluster),
+        "the name must be settled for this test to mean anything"
+    );
+
+    // Now the cluster keeps collecting a DIFFERENT voice. The centroid walks
+    // away from voice A; the name must not walk with it.
+    for _ in 0..8 {
+        feed_turn(&e, &cluster, &voice_b());
+    }
+    assert_eq!(
+        profile_of(&e, &cluster),
+        None,
+        "a name its own audio no longer supports must be withdrawn"
+    );
+}
+
+#[test]
+fn a_supported_name_survives_and_a_manual_one_is_never_touched() {
+    // Retention: more of the SAME voice must never cost a cluster its name.
+    let steady = engine();
+    steady.load_profile_embeddings(vec![("vp-a".into(), voice_a())]);
+    steady.load_profile_names(vec![("vp-a".into(), "Ada".into())]);
+    let c = steady.resolve_label("S1").expect("r").cluster_id;
+    feed_turn(&steady, &c, &voice_a());
+    feed_turn(&steady, &c, &voice_a_take2());
+    for _ in 0..12 {
+        feed_turn(&steady, &c, &voice_a());
+    }
+    assert_eq!(profile_of(&steady, &c).as_deref(), Some("vp-a"));
+
+    // A user assertion is terminal: even audio that flatly contradicts it is
+    // not grounds for the engine to overrule the person who typed the name.
+    let manual = engine();
+    manual.load_profile_embeddings(vec![("vp-a".into(), voice_a())]);
+    manual.load_profile_names(vec![("vp-a".into(), "Ada".into())]);
+    let m = manual.resolve_label("S1").expect("r").cluster_id;
+    feed_turn(&manual, &m, &voice_a());
+    assert!(manual.link_profile(&m, "vp-a"));
+    assert!(manual.rename(&m, "Ada"));
+    for _ in 0..12 {
+        feed_turn(&manual, &m, &voice_b());
+    }
+    assert_eq!(
+        profile_of(&manual, &m).as_deref(),
+        Some("vp-a"),
+        "a manual identity must survive any acoustic disagreement"
+    );
+}
+
+#[test]
+fn re_checking_waits_for_materially_new_evidence() {
+    // Without a growth milestone the check would run on every single turn, and
+    // a centroid wobbling near the retention floor would flip the name back
+    // and forth in front of the reader. One turn after the name settles is not
+    // enough new evidence to overturn it.
+    let e = engine();
+    e.load_profile_embeddings(vec![("vp-a".into(), voice_a())]);
+    e.load_profile_names(vec![("vp-a".into(), "Ada".into())]);
+    let c = e.resolve_label("S1").expect("r").cluster_id;
+    feed_turn(&e, &c, &voice_a());
+    feed_turn(&e, &c, &voice_a_take2());
+    assert_eq!(profile_of(&e, &c).as_deref(), Some("vp-a"));
+    // One contradicting turn: the centroid is still overwhelmingly voice A,
+    // and the name stays.
+    feed_turn(&e, &c, &voice_b());
+    assert_eq!(profile_of(&e, &c).as_deref(), Some("vp-a"));
+}

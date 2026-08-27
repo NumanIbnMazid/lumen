@@ -147,6 +147,24 @@ pub struct Cluster {
     /// recognition path (`recognize`), and never by `Identity::Manual` (a
     /// user assertion is terminal and this flag is meaningless on it).
     pub auto_named_below_authority: bool,
+    /// `embedding_count` at the moment this cluster's `Identity::Auto` name
+    /// was last checked against the audio (LUM-0245).
+    ///
+    /// Before this existed, an automatic name that reached authority was
+    /// frozen: `eligible_for_acoustic_naming` re-checks only `Anonymous`
+    /// clusters and still-thin `Auto` ones, so however much contradicting
+    /// audio arrived afterwards, the name stayed. Measured on the owner's own
+    /// saved meetings, three names survived to the end of the meeting whose
+    /// own centroid scored 0.361, 0.158 and **0.043** against the profile they
+    /// carried — the last is very nearly orthogonal, a real person's name
+    /// printed on somebody else's row for an hour.
+    ///
+    /// Re-checking on every turn would let a centroid wobbling near a decision
+    /// boundary flip the name back and forth, so a name is only re-checked
+    /// once the evidence behind it has grown by half again. Each re-check
+    /// therefore sees materially new audio, and at most one change can happen
+    /// per growth step.
+    pub auto_name_verified_at: u32,
     pub created_at: i64,
     pub updated_at: Option<i64>,
 }
@@ -1081,6 +1099,7 @@ impl SpeakerEngine {
                 embedding: Some(input.embedding.as_slice().to_vec()),
                 embedding_count: 1,
                 auto_named_below_authority: false,
+                auto_name_verified_at: 0,
                 created_at: now_ms(),
                 updated_at: None,
             };
@@ -1351,6 +1370,7 @@ impl SpeakerEngine {
                 embedding: None,
                 embedding_count: 0,
                 auto_named_below_authority: false,
+                auto_name_verified_at: 0,
                 created_at: now_ms(),
                 updated_at: None,
             },
@@ -2369,10 +2389,103 @@ impl SpeakerEngine {
     /// Returns the attached identity when a name was attached or changed (so
     /// the caller can refresh the UI), else `None` — including when a thin
     /// name was withdrawn, which is a removal, not an attachment.
+    /// Re-check a settled automatic name against the cluster's own, larger
+    /// centroid, and withdraw it when the audio now refutes it (LUM-0245).
+    ///
+    /// `eligible_for_acoustic_naming` re-checks only `Anonymous` clusters and
+    /// still-thin `Auto` ones, so an automatic name that reached authority used
+    /// to be frozen for the rest of the meeting no matter what arrived
+    /// afterwards. On the owner's saved meetings three names survived to the end
+    /// scoring 0.361, 0.158 and 0.043 against the profile they carried — the
+    /// last is very nearly orthogonal.
+    ///
+    /// Two guards keep this a correction rather than a source of churn:
+    /// it only runs once the evidence behind the name has grown by half again
+    /// (so every re-check sees materially new audio, and at most one change can
+    /// happen per growth step), and it withdraws only below
+    /// [`gates::MIN_ACOUSTIC_COSINE_TO_RETAIN_AUTO_NAME`], which sits in the
+    /// empty quarter-unit gap between every supported name and every refuted
+    /// one. A `Manual` identity is a user assertion and is never touched.
+    ///
+    /// Returns true when a name was withdrawn — the caller may then re-resolve
+    /// the now-anonymous cluster in the same pass.
+    fn withdraw_refuted_auto_name(&self, cluster_id: &str) -> bool {
+        // Cheap read-only pre-check: the common case is "nothing to do", and it
+        // must not take the write lock to discover that.
+        {
+            let st = self.read();
+            let Some(c) = st.clusters.get(cluster_id) else {
+                return false;
+            };
+            let Some(profile_id) = c.identity.profile_id() else {
+                return false;
+            };
+            if !matches!(c.identity, Identity::Auto { .. })
+                || c.auto_named_below_authority
+                || c.embedding_count < gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY
+            {
+                return false;
+            }
+            // Evidence must have grown by half again since the last check.
+            // `saturating_add` keeps a pathological count from wrapping the
+            // milestone backwards and re-checking every turn.
+            let milestone = c
+                .auto_name_verified_at
+                .saturating_add(c.auto_name_verified_at / 2)
+                .max(c.auto_name_verified_at.saturating_add(1));
+            if c.embedding_count < milestone {
+                return false;
+            }
+            let (Some(centroid), Some(stored)) = (
+                c.embedding.as_deref(),
+                st.profile_embeddings.get(profile_id),
+            ) else {
+                // No acoustic evidence on one side or the other: nothing to
+                // refute the name with, so the name stands.
+                return false;
+            };
+            if gates::cosine_similarity(centroid, stored)
+                >= gates::MIN_ACOUSTIC_COSINE_TO_RETAIN_AUTO_NAME
+            {
+                drop(st);
+                if let Some(mut w) = self.write_assignment() {
+                    if let Some(c) = w.clusters.get_mut(cluster_id) {
+                        c.auto_name_verified_at = c.embedding_count;
+                    }
+                }
+                return false;
+            }
+        }
+        let Some(mut st) = self.write_assignment() else {
+            return false;
+        };
+        let Some(c) = st.clusters.get_mut(cluster_id) else {
+            return false;
+        };
+        // Re-verify under the write lock: the identity may have been confirmed,
+        // corrected, or made Manual since the read above.
+        if !matches!(c.identity, Identity::Auto { .. }) || c.auto_named_below_authority {
+            return false;
+        }
+        c.identity = Identity::Anonymous;
+        c.auto_named_below_authority = false;
+        c.auto_name_verified_at = 0;
+        c.updated_at = Some(now_ms());
+        log::info!(
+            "[speaker-engine] withdrew automatic name from cluster {cluster_id}: its own \
+             centroid no longer supports the enrolled voice it carried (LUM-0245)",
+        );
+        true
+    }
+
     pub fn apply_acoustic_recognition(&self, cluster_id: &str) -> Option<AcousticRecognition> {
         if self.legacy_cluster_state_over_capacity() {
             return None;
         }
+        // A settled automatic name that the growing centroid now refutes is
+        // withdrawn first, so the rest of this call can re-resolve the cluster
+        // in the same pass instead of leaving a wrong name up (LUM-0245).
+        self.withdraw_refuted_auto_name(cluster_id);
         // Cheap pre-check, and remember whether this is a re-evaluation of an
         // existing (still-thin) `Auto` name rather than a first naming — an
         // Unknown verdict means different things for the two cases below.
@@ -2466,6 +2579,8 @@ impl SpeakerEngine {
             name: name.clone(),
         };
         c.auto_named_below_authority = below_authority;
+        // The name has just been checked against exactly this much evidence.
+        c.auto_name_verified_at = c.embedding_count;
         c.updated_at = Some(now_ms());
         log::info!(
             "[speaker-engine] acoustic recognition: cluster {cluster_id} named '{name}' \
@@ -2890,6 +3005,7 @@ impl SpeakerEngine {
                         embedding: None,
                         embedding_count: 0,
                         auto_named_below_authority: false,
+                        auto_name_verified_at: 0,
                         created_at: now_ms(),
                         updated_at: None,
                     },
@@ -3557,6 +3673,7 @@ impl SpeakerEngine {
                     embedding: None,
                     embedding_count: 0,
                     auto_named_below_authority: false,
+                    auto_name_verified_at: 0,
                     created_at: 0,
                     updated_at: None,
                 },
@@ -3584,6 +3701,7 @@ impl SpeakerEngine {
                     embedding: Some(embedding),
                     embedding_count: 1,
                     auto_named_below_authority: false,
+                    auto_name_verified_at: 0,
                     created_at: 0,
                     updated_at: None,
                 },
