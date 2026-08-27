@@ -1,12 +1,13 @@
 # LUM-0246 — Meetings pagination snaps back to page one
 
-**Status:** In Progress
+**Status:** In Review
 **Track:** desktop-quality
 **Priority:** P2
 **Type:** bug
 **Owner:** Numan Ibn Mazid
 **Created:** 2026-08-27
 **Updated:** 2026-08-27
+**Landed:** commit c5d450cd
 **Issue:** #310
 **Related:** LUM-0034
 
