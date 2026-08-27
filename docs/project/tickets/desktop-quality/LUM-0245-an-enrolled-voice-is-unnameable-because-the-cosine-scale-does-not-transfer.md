@@ -746,3 +746,42 @@ The honest reading is that **the gate's number is a ceiling under clean conditio
 audio cut on acoustic boundaries lands close to it (95% at 1.3 s, nothing wrong), and that the
 gap between the two is boundary contamination — the same overlap-and-handoff territory closed
 elsewhere in this ticket, not a threshold left mis-set.
+
+
+### 2026-08-27 — the acceptance lane, re-scored against everything this ticket shipped
+
+`scripts/build-meeting-evidence-capture.sh` replays already-paid-for vendor finals through
+TODAY's engine, free and offline. Run at HEAD and scored with the three capture scorers, against
+the same numbers taken from paid captures early in this work:
+
+**"Unknown speaker" dwell — the "not smooth" symptom**
+
+| vendor | worst dwell before | worst dwell now |
+| --- | ---: | ---: |
+| speechmatics | 43,200 ms | **13,680 ms** |
+| soniox | 9,120 ms | 9,360 ms |
+| elevenlabs | **84,000 ms** | **8,640 ms** |
+
+**Rows carrying no speaker at all**
+
+| vendor | worst before | worst now | unknown row-frames before → now |
+| --- | ---: | ---: | --- |
+| speechmatics | 43,200 ms | **5,760 ms** | 290 → 277 |
+| soniox | 8,400 ms | **3,600 ms** | 53 → **23** |
+| elevenlabs | 84,000 ms | **8,640 ms** | 496 → **70** |
+
+ElevenLabs' worst unattributed stretch falls from 84 s to 8.6 s and its unknown row-frames by 7x;
+Speechmatics' worst falls from 43 s to under 6 s. Speechmatics' run COUNT rises (12 → 25) while
+its median halves (4,080 → 2,640 ms) — more unknown stretches, each far shorter, which is the
+better shape for a reader.
+
+**Caveat stated rather than buried:** the "before" figures come from paid live captures and the
+"after" from the free replay lane, so the generation paths differ. What is controlled is the
+engine: the replay drives the same stored vendor finals through today's pipeline, so the movement
+is attributable to this ticket's changes and not to a different vendor session.
+
+**What still fails: 19 of 264.** Every one is in the two families this ticket closed with
+evidence — rows left unattributed, and interjections at turn boundaries. None is a naming error
+of the kind this work set out to fix: no test reports a library name lost to a placeholder, and
+the row-truth mislabel failures are the vendor-mixed-final shape LUM-0223 concluded no engine
+change can pass honestly.
