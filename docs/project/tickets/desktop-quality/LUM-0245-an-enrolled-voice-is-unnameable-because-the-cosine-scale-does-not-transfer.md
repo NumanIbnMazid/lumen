@@ -539,3 +539,37 @@ trade; it is unexplained.
 
 Not changed here. Tuning a calibrated bar on a number I cannot re-validate without another paid
 capture round would be guessing, and the outlier should be understood before anything is tuned.
+
+
+### 2026-08-27 — the 84-second ElevenLabs outlier, explained
+
+Traced through the capture frame by frame. It is not a systemic defect and not a latency
+symptom: it is **one row that never gets a speaker at all**, and the "84 s" is the dwell metric
+measuring until the capture ends.
+
+The row enters at frame 151 and is still unattributed at frame 501. Its neighbourhood, from the
+final frame:
+
+```
+29879-31299  1420 ms  speaker A
+31299-32799  1500 ms  NONE        <- the row
+32799-35459  2660 ms  speaker B
+```
+
+**Zero gap on both sides, and a different established speaker on each.** It is a handoff. The
+finalize heal refuses it correctly — that is the decided unknown-over-wrong-name trade, and
+inheriting from either neighbour would be a coin flip.
+
+At the end of that meeting, 60 rows carry 2 unattributed — matching the paid leg's own
+`unattributed=2`. So the vendor is not leaving a trail of unknown rows; it is leaving two, one of
+which is 599 ms (below the embedding floor) and one of which is this handoff.
+
+**What this rules out, and what it leaves.** The outlier was worth chasing and it closes: there is
+no ElevenLabs-specific bug behind it. It also sharpens the residue. Of 566 unknown rows measured
+across six recordings, only **36 are 1.2 s or longer** — the band that could be embedded from its
+own audio with no padding at all. Resolving every one of them would move 566 to 530, a 6%
+improvement, and they are exactly the handoff rows where the earlier padded-window measurements
+came back at 71-79%.
+
+So the dwell table above is a latency story for the median row and a hard-residue story for the
+tail, and the two want different work. Neither is a tuning knob.
