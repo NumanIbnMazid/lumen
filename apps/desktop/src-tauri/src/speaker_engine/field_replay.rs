@@ -1034,4 +1034,83 @@ fn analyze(prefix: &str) {
             );
         }
     }
+
+    // ---- J2. Does the identification gate's number transfer? ----------------
+    //
+    // The headline "96.7% at 1.3 s chunks" is measured on LibriSpeech read
+    // speech against a 20-reader library. A field library is 32 real voices
+    // recorded in real rooms, and a claim that does not survive the move is
+    // not a claim. This is the same experiment on the same production path,
+    // but on THIS recording's audio and THIS library.
+    //
+    // Truth here is the cluster's own recorded identity, restricted to clusters
+    // whose own centroid supports the name they carry — so a cluster the audio
+    // refutes is not counted as a recognition failure when the label is what is
+    // wrong.
+    println!("\n=== J2. Recognition by chunk length, on this recording's own voices ===");
+    let supported_named: Vec<(&Built, String)> = built
+        .iter()
+        .filter(|b| !b.centroid.is_empty() && b.turns >= 10)
+        .filter_map(|b| {
+            let pid = b.profile.clone()?;
+            let cos = lib
+                .iter()
+                .find(|(id, _)| *id == pid)
+                .map(|(_, v)| gates::cosine_similarity(&b.centroid, v))?;
+            (cos >= gates::MIN_ACOUSTIC_COSINE_TO_RETAIN_AUTO_NAME).then_some((b, pid))
+        })
+        .collect();
+    println!(
+        "  well-evidenced clusters whose own audio supports their name: {}",
+        supported_named.len()
+    );
+    if supported_named.len() < 2 {
+        println!("  too few to measure a name choice against");
+        return;
+    }
+    for chunk_ms in [1_300usize, 2_000, 3_000, 5_000] {
+        let want = chunk_ms * SR / 1000;
+        let engine = SpeakerEngine::new(format!("field-id-{chunk_ms}"));
+        engine.load_profile_embeddings(lib.iter().map(|(p, v)| (p.clone(), v.clone())).collect());
+        engine.load_profile_names(
+            lib.iter()
+                .map(|(p, _)| (p.clone(), p[..6].to_string()))
+                .collect(),
+        );
+        let (mut c, mut w, mut r) = (0usize, 0usize, 0usize);
+        for (idx, (b, truth)) in supported_named.iter().enumerate() {
+            // One chunk per attributed span, capped so a 22-minute speaker does
+            // not dominate the total.
+            for (n, &(a, e)) in b.spans.iter().enumerate().take(12) {
+                let e = e.min(pcm.len());
+                if e <= a || e - a < want.max(MIN_EMBED_SAMPLES) {
+                    continue;
+                }
+                let slice = &pcm[a..(a + want).min(e).min(a + MAX_EMBED_SAMPLES)];
+                let Ok(Some(mut emb_v)) = emb.embed_turn_16k(slice) else {
+                    continue;
+                };
+                l2(&mut emb_v);
+                let Some(res) = engine.resolve_label(&format!("F{idx}-{n}")) else {
+                    continue;
+                };
+                engine.attach_embedding_to_cluster(&res.cluster_id, &emb_v, true);
+                match engine.apply_acoustic_recognition(&res.cluster_id) {
+                    Some(rec) if rec.profile_id == *truth => c += 1,
+                    Some(_) => w += 1,
+                    None => r += 1,
+                }
+            }
+        }
+        let n = c + w + r;
+        if n == 0 {
+            println!("  {chunk_ms:>5} ms: no span long enough");
+            continue;
+        }
+        println!(
+            "  {chunk_ms:>5} ms: {n:>3} chunks, correct {:.1}%, wrong {:.1}%, refused {r}",
+            100.0 * c as f64 / n as f64,
+            100.0 * w as f64 / n as f64
+        );
+    }
 }
