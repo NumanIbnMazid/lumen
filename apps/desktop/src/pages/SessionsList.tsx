@@ -89,7 +89,6 @@ export function SessionsList() {
     totalCount,
     unfilteredTotalCount,
     availableLanguages: availableLanguageCodes,
-    page: resolvedPage,
     loading,
     activeMeetingId,
     reload,
@@ -184,16 +183,22 @@ export function SessionsList() {
   }, [bulkDeleteIds, deleteTarget, deleting, reload]);
 
   const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
-  const safePage = Math.min(resolvedPage, totalPages);
+  // Clamp the *requested* page, never the page the server last returned. The
+  // resolved page trails a click by one round trip, so clamping to it snapped
+  // every click back to where the reader already was (LUM-0246).
+  const safePage = Math.min(page, totalPages);
   const paginatedSessions = sessions;
   const allCurrentPageSelected =
     paginatedSessions.length > 0 && paginatedSessions.every((s) => selectedIds.includes(s.id));
 
   const pageItems = buildPageItems(safePage, totalPages);
 
+  // Pull the reader back only when their page no longer exists — after a delete
+  // or a filter empties the tail. `loading` guards against acting on a count
+  // from the previous query.
   useEffect(() => {
-    if (!loading && page !== safePage) setPage(safePage);
-  }, [loading, page, safePage]);
+    if (!loading && page > totalPages) setPage(totalPages);
+  }, [loading, page, totalPages]);
 
   useEffect(() => {
     const t = setTimeout(() => setQuery(searchInput.trim()), 220);
