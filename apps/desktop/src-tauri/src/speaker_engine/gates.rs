@@ -439,6 +439,19 @@ pub const MIN_COSINE_FOR_DUPLICATE_PROFILES: f32 = 0.90;
 /// a quarter-of-a-unit gap with nothing in it.
 pub const MIN_ACOUSTIC_COSINE_TO_RETAIN_AUTO_NAME: f32 = 0.40;
 
+/// How decisively a thin, unnamed cluster must prefer ONE established voice in
+/// the room before it is absorbed into it (LUM-0245).
+///
+/// The absolute similarity between two clusters recorded in the same room does
+/// not transfer any better than the library one does — measured on the owner's
+/// meetings, a fragment that genuinely belongs to an established voice scores
+/// anywhere from 0.42 to 0.81 against it, which is why the 0.60 fold bar in the
+/// stop-time drain catches almost none of them. The MARGIN does transfer, and
+/// cleanly: across five meetings every fragment that belonged to an established
+/// voice preferred it by **0.251 or more**, and every fragment that belonged to
+/// nobody preferred its nearest by **0.127 or less**. Nothing landed in between.
+pub const MIN_IN_ROOM_MARGIN_FOR_ABSORPTION: f32 = 0.20;
+
 /// Where the best score sits relative to the candidate's own similarity
 /// distribution against the rest of the roster, in standard deviations.
 ///

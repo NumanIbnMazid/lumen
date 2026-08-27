@@ -653,4 +653,18 @@ fn analyze(prefix: &str) {
     println!(
         "  kept {kept}  gained {gained}  changed {changed}  dropped {dropped}  still-unknown {still_unknown}"
     );
+
+    // ---- F. In-room absorption over the same engine ------------------------
+    let before = engine.snapshot_rows().len();
+    let absorbed = engine.consolidate_local_first().len();
+    let after = engine.snapshot_rows().len();
+    let named_after = engine
+        .snapshot_rows()
+        .into_iter()
+        .filter(|r| r.voice_profile_id.is_some())
+        .count();
+    println!(
+        "\n=== F. In-room absorption ===\n  clusters {before} -> {after} ({absorbed} absorbed),          named {named_after}   [recorded meeting had {} speaker rows]",
+        clusters.len()
+    );
 }
