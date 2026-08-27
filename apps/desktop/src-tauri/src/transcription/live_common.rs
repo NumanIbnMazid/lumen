@@ -1693,6 +1693,67 @@ pub fn reconnect_backoff_ms(attempt: u32) -> u64 {
         .min(8_000)
 }
 
+/// How long a stream must survive, having carried vendor traffic, before it
+/// counts as a working connection rather than one leg of a connect/drop loop.
+/// Without a floor here a vendor that accepts the socket, says one word and
+/// hangs up would refill the budget forever and never surface as an outage.
+pub const RECONNECT_PRODUCTIVE_MIN_MS: u64 = 5_000;
+
+/// Consecutive failed reconnects that end a session. At the 8 s backoff ceiling
+/// this is roughly five minutes of continuous outage, which covers a Wi-Fi
+/// handover, a VPN reconnect or a laptop waking up. The previous ceiling of 6
+/// spanned about 23 s in total, and — because nothing reset the counter — was
+/// spent across the whole meeting rather than across one outage (LUM-0248).
+pub const RECONNECT_MAX_CONSECUTIVE: u32 = 40;
+
+/// A stream attempt is only evidence that the network is back if it actually
+/// worked. `carried_data` is whether the vendor sent anything at all.
+pub fn stream_was_productive(carried_data: bool, elapsed_ms: u64) -> bool {
+    carried_data && elapsed_ms >= RECONNECT_PRODUCTIVE_MIN_MS
+}
+
+/// Tracks *consecutive* failed reconnects for one live session.
+///
+/// The distinction this type exists to hold is that a budget is spent by an
+/// outage, not by a meeting. A two-hour call that survives five brief blips has
+/// had five successful recoveries, not five strikes.
+#[derive(Debug, Clone)]
+pub struct ReconnectBudget {
+    max_consecutive: u32,
+    consecutive: u32,
+}
+
+impl ReconnectBudget {
+    pub fn new(max_consecutive: u32) -> Self {
+        Self {
+            max_consecutive,
+            consecutive: 0,
+        }
+    }
+
+    /// Record how one stream attempt ended. A productive stream returns the
+    /// whole budget; anything else spends one of it.
+    pub fn attempt_finished(&mut self, productive: bool) {
+        if productive {
+            self.consecutive = 0;
+        } else {
+            self.consecutive = self.consecutive.saturating_add(1);
+        }
+    }
+
+    pub fn exhausted(&self) -> bool {
+        self.consecutive >= self.max_consecutive
+    }
+
+    pub fn consecutive_failures(&self) -> u32 {
+        self.consecutive
+    }
+
+    pub fn next_backoff_ms(&self) -> u64 {
+        reconnect_backoff_ms(self.consecutive)
+    }
+}
+
 /// Resample native-rate i16 PCM to 16 kHz mono little-endian i16 bytes — the raw
 /// `s16le`/`pcm_16000` payload every vendor here consumes. 16 kHz passes through.
 pub fn pcm16le_bytes(samples: &[i16], native_rate: u32) -> Vec<u8> {
@@ -1805,6 +1866,84 @@ mod tests {
         assert_eq!(reconnect_backoff_ms(1), 500);
         assert_eq!(reconnect_backoff_ms(5), 8_000);
         assert_eq!(reconnect_backoff_ms(9), 8_000);
+    }
+
+    /// The reported defect (LUM-0248): a meeting that keeps recovering used to
+    /// spend the same budget until it ran out, so a late blip ended the session
+    /// even though every earlier reconnect had worked.
+    #[test]
+    fn a_meeting_that_keeps_recovering_never_runs_out_of_budget() {
+        let mut budget = ReconnectBudget::new(RECONNECT_MAX_CONSECUTIVE);
+        for _ in 0..500 {
+            budget.attempt_finished(false);
+            assert!(!budget.exhausted(), "one failure must not end a session");
+            budget.attempt_finished(true);
+            assert_eq!(
+                budget.consecutive_failures(),
+                0,
+                "recovery returns the budget"
+            );
+        }
+        assert!(!budget.exhausted());
+    }
+
+    #[test]
+    fn only_consecutive_failures_end_a_session() {
+        let mut budget = ReconnectBudget::new(3);
+        budget.attempt_finished(false);
+        budget.attempt_finished(false);
+        assert!(!budget.exhausted());
+        // A single recovery in the middle clears what came before it.
+        budget.attempt_finished(true);
+        budget.attempt_finished(false);
+        budget.attempt_finished(false);
+        assert!(!budget.exhausted());
+        budget.attempt_finished(false);
+        assert!(
+            budget.exhausted(),
+            "three in a row with no recovery ends it"
+        );
+    }
+
+    /// A dead endpoint must still terminate — the budget is not infinite.
+    #[test]
+    fn an_endpoint_that_never_works_still_ends_the_session() {
+        let mut budget = ReconnectBudget::new(RECONNECT_MAX_CONSECUTIVE);
+        for _ in 0..RECONNECT_MAX_CONSECUTIVE {
+            budget.attempt_finished(false);
+        }
+        assert!(budget.exhausted());
+    }
+
+    /// A socket that opens, emits, and dies immediately is a connect/drop loop,
+    /// not a recovery. Counting it as one would refill the budget forever.
+    #[test]
+    fn a_stream_that_dies_immediately_is_not_a_recovery() {
+        assert!(!stream_was_productive(true, 10));
+        assert!(!stream_was_productive(
+            true,
+            RECONNECT_PRODUCTIVE_MIN_MS - 1
+        ));
+        assert!(stream_was_productive(true, RECONNECT_PRODUCTIVE_MIN_MS));
+        // Time alone is not enough either: silence for a minute is not a working
+        // transcription stream.
+        assert!(!stream_was_productive(false, 60_000));
+    }
+
+    /// The window has to outlast a real outage. The previous ceiling of 6
+    /// attempts spanned about 23 s, which a Wi-Fi handover beats.
+    #[test]
+    fn the_retry_window_outlasts_an_ordinary_network_drop() {
+        let mut budget = ReconnectBudget::new(RECONNECT_MAX_CONSECUTIVE);
+        let mut total_ms = 0u64;
+        while !budget.exhausted() {
+            total_ms += budget.next_backoff_ms();
+            budget.attempt_finished(false);
+        }
+        assert!(
+            total_ms >= 240_000,
+            "retry window is only {total_ms} ms; an ordinary outage outlasts it"
+        );
     }
 
     #[test]
