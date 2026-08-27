@@ -128,8 +128,52 @@ export const LIVE_TURN_PAUSE_MS = 1_500;
  */
 export const LIVE_TURN_MAX_CHARS = 200;
 
-/** Trailing sentence punctuation — a row is "complete" once it ends on one. */
-export const SENTENCE_END = /[.!?](?:["'”’])?\s*$/;
+/**
+ * Trailing sentence punctuation — a row is "complete" once it ends on one.
+ *
+ * This used to be `[.!?]`, which is only true of scripts that end a sentence
+ * with an ASCII full stop. Bengali ends on the danda `।` (U+0964), Chinese and
+ * Japanese on `。`, Urdu on `۔`, and none of them matched — so `isComplete` was
+ * permanently false for those languages, every row rendered as still being
+ * spoken, the paragraph never closed, and LUM-0202's row chunking had no
+ * boundary to break on, collapsing a whole meeting toward one unbroken row
+ * (LUM-0252).
+ *
+ * Deliberately excluded: `…` (U+2026). An ellipsis ends a sentence sometimes
+ * and trails off mid-thought at least as often, and calling a trailing-off row
+ * complete is the same defect pointed the other way.
+ */
+export const SENTENCE_TERMINATORS = [
+  '.', // ASCII, and most Latin-script languages
+  '!',
+  '?',
+  '\u0964', // । Devanagari danda — Bengali, Hindi, Nepali, Marathi, Sanskrit
+  '\u0965', // ॥ double danda
+  '\u3002', // 。 ideographic full stop — Chinese, Japanese
+  '\uFF01', // ！ fullwidth exclamation
+  '\uFF1F', // ？ fullwidth question
+  '\uFF0E', // ． fullwidth full stop
+  '\u061F', // ؟ Arabic question mark
+  '\u06D4', // ۔ Arabic full stop — Urdu
+  '\u0589', // ։ Armenian full stop
+  '\u1362', // ። Ethiopic full stop
+] as const;
+
+/**
+ * Closing punctuation allowed to trail a terminator — a quoted sentence still
+ * ends. Includes the CJK brackets, since a `。` is routinely followed by 」or）.
+ *
+ * Whitespace is allowed *before* it, because French puts a space inside the
+ * closing guillemet: `nous l'avons envoyé. »`.
+ */
+const SENTENCE_TRAILERS = '["\'\u201D\u2019\u300D\u300F\uFF09\u00BB]';
+
+export const SENTENCE_END = new RegExp(
+  // charCodeAt rather than codePointAt: every terminator above is a single BMP
+  // code point, and charCodeAt is typed as a plain number, so the class is built
+  // without a non-null assertion that could silently emit "undefined".
+  `[${SENTENCE_TERMINATORS.map((c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`).join('')}](?:\\s*${SENTENCE_TRAILERS})?\\s*$`
+);
 
 /** The parts of an existing row the boundary rule reads. */
 export interface TurnBoundaryRow {
