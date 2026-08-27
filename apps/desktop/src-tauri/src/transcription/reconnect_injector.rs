@@ -237,6 +237,7 @@ async fn socket_drop_mid_stream_reminfs_once_and_captions_resume() {
             None,
             Some(Arc::clone(&live_buffer)),
             stop_rx,
+            None,
         ),
     )
     .await

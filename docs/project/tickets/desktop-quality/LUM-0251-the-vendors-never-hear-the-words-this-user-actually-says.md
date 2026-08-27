@@ -1,6 +1,6 @@
 # LUM-0251 — The vendors never hear the words this user actually says
 
-**Status:** Todo
+**Status:** In Progress
 **Track:** desktop-quality
 **Priority:** P2
 **Type:** feature
@@ -64,3 +64,47 @@ top of it.
 Recognition accuracy on a set of real meetings containing known jargon, measured with the library
 empty and populated, *including* a false-positive count for terms that were not spoken. Ship only if
 both move the right way.
+
+## What is wired, and what is only built
+
+Split honestly, because "the code exists" and "a meeting uses it" are different claims.
+
+**Wired, end to end:**
+
+- `vocabulary.rs` — term normalization and per-vendor payload building, 13 tests.
+- `db/vocabulary_store.rs` — the library persisted per user as one `app_meta` value, 6 tests. No
+  table and no migration: it is a small hand-edited list read once per meeting.
+- `ipc/vocabulary.rs` — `get_custom_vocabulary`, `save_custom_vocabulary`, and
+  `add_custom_vocabulary_term` for the add-from-transcript path.
+- **Soniox** — the library is read once per session in `run()` and sent as `context`. Absent rather
+  than empty when there is no library, so a user without one gets byte-for-byte the request they
+  got before this existed.
+
+**Built but not yet called** (they compile and are tested, and currently warn as unused):
+
+- `speechmatics_additional_vocab` and `elevenlabs_keyterms` — the payloads are correct and tested;
+  neither vendor's request is patched yet.
+- `recap_prompt_block` — the recap prompt is assembled inside
+  `assemblyai_gateway_recap::summarize_transcript_via_assembly_gateway`, which needs its own change
+  to accept it. Until that lands, the transcript improves and the summary can still re-misspell.
+
+**Not started:** any UI. Without it nobody can add a term, so the feature is inert in the product
+however well the plumbing works. This is the next thing to build, not the last.
+
+### Decisions taken, with reasons
+
+- **A short term is rejected** (under 2 characters). Biasing toward "a" makes the recogniser hear it
+  everywhere, which is the false-positive failure this ticket warns about.
+- **Repetition and duplicates fold** case-insensitively, keeping the user's first spelling.
+- **Per-vendor ceilings are ours, not the vendors'** — 100/200/100 terms, deliberately conservative,
+  because a larger library raises false positives and the real limits are not verifiable from here.
+  Every send reports `included` and `dropped` so truncation is visible rather than silent, which was
+  the specific quiet failure named above.
+- **A corrupt stored library reads as empty.** Losing a vocabulary must never be why a recording
+  cannot start.
+- **Nothing logs a term.** Counts and shapes only, in every path.
+
+### Still unmeasured
+
+The before/after accuracy on real meetings — including the false-positive count for terms that were
+never spoken — has not been run. That was named as the ship condition and it still is.
