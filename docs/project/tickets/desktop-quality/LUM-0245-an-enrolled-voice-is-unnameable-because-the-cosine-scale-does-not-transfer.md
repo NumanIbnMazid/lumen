@@ -435,3 +435,42 @@ necessary — without them a re-derivation actively replaces real names with num
 not make an old meeting good. The work in this ticket lands on **new recordings**, where every
 fix acts from the first turn: cohort-normalised matching, the duplicate exemption, name
 re-verification, in-room absorption, the sliver rule, and the mid-session enrollment re-seed.
+
+
+### 2026-08-27 — why a re-derivation is weaker than the run it replaces
+
+The roster question above was the wrong diagnosis, and measuring the replay's own attribution
+settled it. On the 60-minute recording:
+
+| | rows attributed | share |
+| --- | ---: | ---: |
+| the original LIVE run | 1,452 / 1,630 | **89%** |
+| a re-derivation through today's engine | 605 / 1,630 | **37%** |
+
+**1,025 rows (62.9%) come back with no opinion at all**, and `plan_rederivation` correctly reads
+`cluster_id: None` as "no opinion" rather than "nobody", so those rows keep their stored owner and
+nothing consolidates. The plan is not being over-cautious. It is being handed almost nothing to
+act on.
+
+**The cause is a schema gap, and `engine_replay.rs` states it in its own module docs.** Each
+stored final is replayed with the capture's own `turn_key` standing in for the vendor's
+diarization label, "because **no column anywhere stores that label**". Confirmed against the live
+schema: `transcript_segment` carries `id, meeting_id, start_ms, end_ms, text, language,
+confidence, speaker_id, speaker_updated_at, speaker_update_reason, created_at, user_id,
+updated_at, deleted_at, origin_device_id, row_version, turn_key, acoustic_verdict, acoustic_owner,
+acoustic_overlap_ms` — and `speaker_id` is Lumen's own cluster, not the vendor's label.
+
+So the live run decides attribution with vendor diarization AND acoustics; a re-derivation gets
+acoustics and a turn-membership key that was never a speaker identifier. It is structurally
+weaker than the run it is meant to improve on, and no amount of engine work closes that — the
+evidence was discarded at ingest and cannot be recovered from the recording.
+
+**The fix is to stop discarding it: persist the vendor's per-segment diarization label.** Then a
+re-derivation replays with the same evidence the live run had, plus every engine improvement made
+since — which is what LUM-0224 promised. Scope: one nullable column on `transcript_segment`, the
+three adapters writing it at ingest (Soniox and Speechmatics stamp a speaker per token;
+ElevenLabs sends none and would store NULL, which is honest), and `ReplayRequest` carrying it
+instead of `turn_key`.
+
+Not started. It is a schema migration on a table that syncs (`user_id`, `row_version`,
+`origin_device_id`), so it wants its own ticket and the owner's awareness before it lands.
