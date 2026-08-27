@@ -1484,12 +1484,28 @@ fn rederiving_a_real_meeting_changes_what_the_reader_sees() {
             .filter(|r| r.recognised_name.is_some())
             .filter_map(|r| r.cluster_id.as_deref())
             .collect();
+        let no_opinion = rows.iter().filter(|r| r.cluster_id.is_none()).count();
+        // How the replay's own attribution is distributed across its clusters.
+        let mut per_cluster: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
+        for r in rows.iter().filter_map(|r| r.cluster_id.as_deref()) {
+            *per_cluster.entry(r).or_insert(0) += 1;
+        }
+        let mut sizes: Vec<usize> = per_cluster.values().copied().collect();
+        sizes.sort_unstable_by(|a, b| b.cmp(a));
         println!(
             "replay: {} rows, {} clusters, {} rows recognised across {} cluster(s)",
             rows.len(),
             clusters.len(),
             recognised,
             named_clusters.len()
+        );
+        println!(
+            "replay attribution: {} rows attributed, {} rows NO OPINION ({:.1}%); cluster sizes {:?}",
+            rows.len() - no_opinion,
+            no_opinion,
+            100.0 * no_opinion as f32 / rows.len().max(1) as f32,
+            sizes
         );
     }
 
