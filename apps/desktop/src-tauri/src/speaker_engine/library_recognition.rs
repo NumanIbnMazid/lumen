@@ -196,7 +196,29 @@ fn an_enrolled_voice_is_recognised_by_name_on_held_out_audio() {
                 match engine.apply_acoustic_recognition(&resolved.cluster_id) {
                     Some(rec) if rec.profile_id == *truth => c += 1,
                     Some(_) => w += 1,
-                    None => r += 1,
+                    None => {
+                        r += 1;
+                        // Why was it refused? A refusal driven by a tight
+                        // cohort is a different thing from a weak match, and
+                        // only the second one is the engine being right.
+                        let mut sims: Vec<f32> = library
+                            .iter()
+                            .map(|(_, v)| super::gates::cosine_similarity(&e, v))
+                            .collect();
+                        let truth_cos = library
+                            .iter()
+                            .find(|(id, _)| id == truth)
+                            .map(|(_, v)| super::gates::cosine_similarity(&e, v))
+                            .unwrap_or(0.0);
+                        sims.sort_by(|a, b| b.partial_cmp(a).unwrap());
+                        let best = sims[0];
+                        let others: Vec<f32> = sims[1..].to_vec();
+                        let z = super::gates::cohort_z_score(best, &others).unwrap_or(f32::NAN);
+                        println!(
+                            "      refused: truth {truth} turn {turn}  cos_to_truth {truth_cos:.3}  best {best:.3}  runner {:.3}  z {z:.2}",
+                            sims.get(1).copied().unwrap_or(0.0)
+                        );
+                    }
                 }
             }
         }
