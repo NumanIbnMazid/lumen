@@ -2,6 +2,7 @@ pub mod validation;
 pub mod voiceprint_sync;
 
 pub mod account_profile;
+pub mod calendar;
 pub mod cloud_platform;
 pub mod cloud_sync;
 pub mod devices;

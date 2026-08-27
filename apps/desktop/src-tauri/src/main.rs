@@ -6,6 +6,7 @@ mod app_menu;
 mod assemblyai_gateway_recap;
 mod audio;
 mod batch_transcript_persist;
+mod calendar;
 mod cloud;
 mod cross_meeting_chat;
 mod cross_meeting_search;
@@ -694,6 +695,9 @@ fn main() {
             get_live_captions_block,
             get_transcript_segments,
             get_transcript_segments_since,
+            crate::ipc::calendar::list_todays_events,
+            crate::ipc::calendar::get_calendar_url,
+            crate::ipc::calendar::set_calendar_url,
             crate::ipc::organisation::list_folders,
             crate::ipc::organisation::create_folder,
             crate::ipc::organisation::delete_folder,
