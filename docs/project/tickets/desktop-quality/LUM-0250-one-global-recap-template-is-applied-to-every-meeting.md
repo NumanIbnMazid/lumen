@@ -1,6 +1,6 @@
 # LUM-0250 — One global recap template is applied to every meeting
 
-**Status:** Todo
+**Status:** In Progress
 **Track:** desktop-quality
 **Priority:** P2
 **Type:** feature
@@ -54,3 +54,37 @@ choosing. Note that `session_chat_ai.rs` and the recap path already have model p
 
 A held-out set of real meetings with the correct template labelled by hand, and a reported
 per-class accuracy — plus the behaviour on the degenerate cases above. A number, not a claim.
+
+## What shipped, and what is still unproven
+
+`recap_template_selection.rs` scores the transcript against distinctive phrases per template and
+returns a `TemplateChoice` carrying the slug, a reason, and `from_content` — so a guess is never
+presented as a finding. It is resolved in `post_meeting.rs` at the single point every recap path
+reaches, which is also the first point the transcript exists.
+
+Three refusals are deliberate, and each has a test:
+
+- **Under 120 words → generic recap.** A twenty-second recording is not a lecture whatever words are
+  in it.
+- **No clear winner → generic recap.** A meeting that is genuinely half standup and half sales call
+  scores both, fails the 1.5x margin, and gets the generic template. That is the right answer, not
+  a failure to classify.
+- **Repetition is not evidence.** Scoring counts *distinct* phrases, not occurrences. The first
+  implementation counted occurrences and the test caught it: forty repeats of the single weak word
+  "idea" classified a meeting as a brainstorm workshop. Saying one thing loudly is one piece of
+  evidence, not forty.
+
+A fourth test asserts the reason string never contains transcript content, since it is logged.
+
+**Opt-in, not default.** Selection runs only when `summaryTemplate` is `auto`, offered in Settings
+as "Choose automatically per meeting". Nobody's existing summaries change until they ask.
+
+### The gap that keeps this out of "Done"
+
+**Per-class accuracy on real meetings has not been measured.** There is no labelled corpus here, and
+the ticket asks for a number rather than a claim. The tests above prove the refusals behave and that
+clear-cut cases land, which is what makes it safe to *offer* — not enough to make it the default.
+
+To close it: hand-label the template for a set of real meetings, run the selector over their
+transcripts, and report per-class accuracy plus the false-positive rate on the generic class. Only
+then is making `auto` the default defensible.

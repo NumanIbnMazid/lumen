@@ -59,7 +59,6 @@ type WsSource = SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>;
 
 const SONIOX_WS_URL: &str = "wss://stt-rt.soniox.com/transcribe-websocket";
 const SONIOX_MODEL: &str = "stt-rt-v5";
-const RECONNECT_MAX_ATTEMPTS: u32 = 6;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const UPLINK_WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 /// The endpoint-detection sentinel Soniox emits to close a segment.
