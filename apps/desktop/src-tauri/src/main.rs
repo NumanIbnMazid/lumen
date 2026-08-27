@@ -24,6 +24,7 @@ mod playback_http;
 mod post_meeting;
 #[cfg(test)]
 mod recap_outcome_ledger;
+mod recap_template_selection;
 mod recording_cleanup;
 mod runtime_paths;
 mod session_chat_ai;
