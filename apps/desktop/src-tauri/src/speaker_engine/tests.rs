@@ -946,10 +946,20 @@ fn voice_a_take2() -> Vec<f32> {
 /// they are genuinely two people, not one person enrolled twice. This is the
 /// shape the runner-up margin exists to refuse.
 fn rival_one() -> Vec<f32> {
-    vec![0.7071, 0.7071, 0.0, 0.0]
+    vec![
+        std::f32::consts::FRAC_1_SQRT_2,
+        std::f32::consts::FRAC_1_SQRT_2,
+        0.0,
+        0.0,
+    ]
 }
 fn rival_two() -> Vec<f32> {
-    vec![0.7071, 0.0, 0.7071, 0.0]
+    vec![
+        std::f32::consts::FRAC_1_SQRT_2,
+        0.0,
+        std::f32::consts::FRAC_1_SQRT_2,
+        0.0,
+    ]
 }
 
 #[test]
@@ -1611,7 +1621,7 @@ fn d_spk_2_library_match_confidence_gate() {
     // Two near-tied enrolled entries that are the SAME person enrolled twice →
     // NAME them (LUM-0245). There is no choice between two people to refuse
     // here, and refusing is how a real speaker becomes permanently unnameable:
-    // measured on the owner's library, two profiles sit at cosine 0.972, and a
+    // Measured on a 32-voice field library, two profiles sit at cosine 0.972, and a
     // 472.9 s / 155-turn speaker was refused at margin 0.010 and had to be
     // named by hand. `voice_a_take2` is a second take of `voice_a` (≈ 0.99).
     let duplicated = engine();
@@ -2515,7 +2525,7 @@ fn profile_of(e: &SpeakerEngine, cluster_id: &str) -> Option<String> {
 
 #[test]
 fn a_settled_auto_name_is_withdrawn_once_the_audio_refutes_it() {
-    // The defect this pins, measured on the owner's own saved meetings: three
+    // The defect this pins, measured across a five-meeting field replay: three
     // automatic names survived to the end of a meeting while their cluster's
     // own centroid scored 0.361, 0.158 and 0.043 against the profile they
     // carried. `eligible_for_acoustic_naming` re-checks only Anonymous and
@@ -2610,7 +2620,12 @@ fn fragment_of_a() -> Vec<f32> {
 }
 /// Exactly between A and B: cosine ≈ 0.71 to each, so no decisive preference.
 fn fragment_between_a_and_b() -> Vec<f32> {
-    vec![0.7071, 0.7071, 0.0, 0.0]
+    vec![
+        std::f32::consts::FRAC_1_SQRT_2,
+        std::f32::consts::FRAC_1_SQRT_2,
+        0.0,
+        0.0,
+    ]
 }
 
 fn established(e: &SpeakerEngine, label: &str, voice: &[f32]) -> String {
@@ -2635,7 +2650,7 @@ fn cluster_ids(e: &SpeakerEngine) -> Vec<String> {
 fn a_thin_fragment_rejoins_the_room_voice_it_decisively_resembles() {
     // The defect: a fragment belonging to somebody NOT in the voice library
     // had no path back to them, so it lived out the meeting as its own
-    // "Speaker N". Measured on one of the owner's meetings, 23 of 32 speaker
+    // "Speaker N". Measured on one field recording, 23 of 32 speaker
     // rows were fragments carrying between 1 and 8 rows each.
     let e = engine();
     let a = established(&e, "S1", &voice_a());

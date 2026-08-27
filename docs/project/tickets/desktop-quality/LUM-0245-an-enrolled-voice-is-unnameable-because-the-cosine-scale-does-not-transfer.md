@@ -1,6 +1,7 @@
 # LUM-0245 — An enrolled voice is unnameable because the cosine scale does not transfer
 
 **Status:** In Progress
+**Issue:** #309
 **Track:** desktop-quality
 **Priority:** P0
 **Type:** bug
@@ -18,19 +19,19 @@
 ## Why every previous round missed it
 
 Every shipped gate measures public labelled corpora (LibriSpeech, AMI) or registered vendor
-captures. Those legs were green while the owner's real meetings failed, because they do not
+captures. Those legs were green while real field meetings failed, because they do not
 reproduce the owner's acoustic condition. This ticket measures the failing condition itself:
 `speaker_engine/owner_replay.rs` replays the owner's own recorded meetings through the exact
 production embedder against their exact enrolled library. It is `#[ignore]`d, reads only local
 private data, and prints no transcript text and no names.
 
-## The measurements (2026-08-27, five of the owner's real meetings)
+## The measurements (2026-08-27, a five-meeting field replay)
 
 Library: 32 profiles, all embedded under the current model tag, one user scope, 0 negatives —
 so "library empty / stale tag / mis-scoped" is refuted.
 
 **1. The cosine scale does not transfer.** `gates.rs` documents the calibration assumption in
-its own comment: a genuine same-voice match "sits ~0.97". On the owner's recordings the
+its own comment: a genuine same-voice match "sits ~0.97". On real field recordings the
 same-voice score for a cluster's own profile runs **0.610 – 0.970**, and their most prolific
 speaker — **1326 s (22 minutes) of speech, 406 turns folded into one centroid**, the best
 evidence the engine can ever hold — reaches **0.647**. A short single turn scores lower still,
@@ -42,22 +43,22 @@ separation) — only the SCALE does not.
 **2. Two duplicate enrolled profiles make a real speaker permanently unnameable.** Two of the
 owner's 32 profiles sit at cosine **0.972** — the same person enrolled twice. Under the 0.05
 runner-up margin, even a perfect 1.000 self-match leaves 0.028 and fails. Observed live in
-meeting `84d90b79`: a speaker with **472.9 s and 155 turns** scored cos 0.948 with a 0.010
+meeting the 28-minute meeting: a speaker with **472.9 s and 155 turns** scored cos 0.948 with a 0.010
 margin and was **refused**; the owner had to name them by hand (`match_source = manual`).
 
 **3. A name, once attached, is never re-verified.** `eligible_for_acoustic_naming` re-checks
 only `Anonymous` clusters and still-thin `Auto` ones, so a name that reaches authority is
-frozen. Measured mislabels that persisted to the saved meeting: `edeeb263` A15 scores **0.043**
-against the profile it carries (orthogonal — a catastrophic wrong name); `ebcc1ebe` A28 scores
-**0.158**; `ebcc1ebe` A6 scores 0.361.
+frozen. Measured mislabels that persisted to the saved meeting: the 41-minute meeting a 10.5 s cluster scores **0.043**
+against the profile it carries (orthogonal — a catastrophic wrong name); the 60-minute meeting one cluster scores
+**0.158**; the 60-minute meeting one cluster scores 0.361.
 
 **4. Over-split fragments are never re-attached to the person they belong to.** Meeting
-`ebcc1ebe` holds **32 speaker rows** (labels to A47) for the meeting the owner described as
+the 60-minute meeting holds **32 speaker rows** (labels to one cluster) for the meeting the owner described as
 5 people: 9 named clusters carry 24–798 segments, the other 23 carry 1–8 segments each, and
 16 of them never produce a single embedding (every turn under the 1.2 s floor). Matching those
 fragments against in-meeting established voices — same room, same microphone, same session —
-is decisive where the enrolled centroid is not (e.g. `ebcc1ebe` A47 scores **0.674** against
-in-meeting A1, higher than A1's own 0.647 against its enrolled profile). The stop-time drain
+is decisive where the enrolled centroid is not (e.g. the 60-minute meeting one cluster scores **0.674** against
+in-meeting one cluster, higher than one cluster's own 0.647 against its enrolled profile). The stop-time drain
 already tries this but folds at 0.60, which the owner's real in-meeting same-voice scores
 (0.42–0.81) mostly fail.
 

@@ -1,22 +1,21 @@
-//! Owner-data replay bench (LUM-0245) — why a known voice does not get named.
+//! Field-replay bench (LUM-0245) — why a known voice does not get named.
 //!
-//! Everything else in this repository measures the speaker engine on public
+//! Every other gate in this repository measures the speaker engine on public
 //! labelled corpora (LibriSpeech, AMI) or on registered vendor captures. Those
-//! legs kept passing while the owner's real meetings kept failing, so they were
-//! measuring the wrong condition. This bench measures the FAILING condition
-//! directly: it replays one of the owner's own recorded meetings through the
-//! exact production embedder, against the owner's own enrolled voice library,
-//! and prints — per recorded cluster — whether a library name was reachable at
-//! all under today's gates.
+//! legs kept passing while real field meetings kept failing, so they were
+//! measuring the wrong condition. This bench measures the failing condition
+//! directly: it replays a locally recorded meeting through the exact production
+//! embedder, against the local enrolled voice library, and prints — per recorded
+//! cluster — whether a library name was reachable at all under today's gates.
 //!
-//! It is `#[ignore]`d and reads private local data (the owner's SQLite DB and
-//! their meeting audio). It prints NO transcript text and NO profile names,
-//! only ids truncated to 6 characters, durations, and cosines. Nothing it
-//! prints may be committed.
+//! It is `#[ignore]`d and reads private local data (a local SQLite database and
+//! local meeting audio). It prints NO transcript text and NO profile names, only
+//! ids truncated to 6 characters, durations, and cosines. Nothing it prints may
+//! be committed.
 //!
 //! ```text
-//! LUMEN_REPLAY_MEETING=ebcc1ebe \
-//!   cargo test -p lumen speaker_engine::owner_replay -- --ignored --nocapture
+//! LUMEN_REPLAY_MEETING=<meeting-id-prefix> \
+//!   cargo test -p lumen speaker_engine::field_replay -- --ignored --nocapture
 //! ```
 
 use std::collections::HashMap;
@@ -80,8 +79,11 @@ struct ClusterRow {
 
 #[test]
 #[ignore]
-fn owner_meeting_library_reachability() {
-    let list = std::env::var("LUMEN_REPLAY_MEETING").unwrap_or_else(|_| "ebcc1ebe".into());
+fn field_meeting_library_reachability() {
+    let Ok(list) = std::env::var("LUMEN_REPLAY_MEETING") else {
+        println!("set LUMEN_REPLAY_MEETING=<meeting-id-prefix>[,<prefix>...] to run this bench");
+        return;
+    };
     for prefix in list
         .split(',')
         .map(|s| s.trim().to_string())
@@ -98,7 +100,7 @@ fn analyze(prefix: &str) {
         db_path(),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
-    .expect("open owner db read-only");
+    .expect("open local db read-only");
 
     let meeting_id: String = conn
         .query_row(
@@ -215,6 +217,7 @@ fn analyze(prefix: &str) {
         profile: Option<String>,
         speech_s: f32,
         segs: usize,
+        spans: Vec<(usize, usize)>,
         turns: u32,
         centroid: Vec<f32>,
     }
@@ -252,6 +255,7 @@ fn analyze(prefix: &str) {
             profile: c.profile.clone(),
             speech_s: c.speech_s,
             segs: c.segs.len(),
+            spans: c.segs.clone(),
             turns,
             centroid,
         });
@@ -542,7 +546,7 @@ fn analyze(prefix: &str) {
 
     // ---- E. THE SHIPPED PATH ------------------------------------------------
     // Section D explores a rule; this measures the code that actually ships.
-    // A real `SpeakerEngine` is built, the owner's real library is loaded, each
+    // A real `SpeakerEngine` is built, the local library is loaded, each
     // recorded cluster's real turn embeddings are fed in through the production
     // entry point, and production's own `apply_acoustic_recognition` decides.
     println!("\n=== E. Production path re-run over the same clusters ===");
@@ -666,5 +670,77 @@ fn analyze(prefix: &str) {
     println!(
         "\n=== F. In-room absorption ===\n  clusters {before} -> {after} ({absorbed} absorbed),          named {named_after}   [recorded meeting had {} speaker rows]",
         clusters.len()
+    );
+
+    // ---- G. TIME TO A NAME --------------------------------------------------
+    // "Speaker identification needs to be faster." The honest unit here is not
+    // wall-clock but TURNS: how many of a speaker's turns must land before
+    // their name appears. Each cluster is replayed turn by turn into its own
+    // engine and the turn index where the name first shows is recorded.
+    println!("\n=== G. Turns of speech before a name appears ===");
+    let mut first_name_turn: Vec<(String, Option<usize>, u32)> = Vec::new();
+    for b in &built {
+        if b.centroid.is_empty() {
+            continue;
+        }
+        let e = SpeakerEngine::new(format!("lat-{}", b.label));
+        e.load_profile_embeddings(lib.iter().map(|(p, v)| (p.clone(), v.clone())).collect());
+        e.load_profile_names(
+            lib.iter()
+                .map(|(p, _)| (p.clone(), p[..6].to_string()))
+                .collect(),
+        );
+        let cid = match e.resolve_label("S1") {
+            Some(r) => r.cluster_id,
+            None => continue,
+        };
+        let mut at: Option<usize> = None;
+        let mut n = 0usize;
+        for &(a, bb) in b.spans.iter() {
+            if n >= 8 {
+                break;
+            }
+            let bb = bb.min(pcm.len());
+            if bb <= a || bb - a < MIN_EMBED_SAMPLES {
+                continue;
+            }
+            let slice = if bb - a > MAX_EMBED_SAMPLES {
+                &pcm[bb - MAX_EMBED_SAMPLES..bb]
+            } else {
+                &pcm[a..bb]
+            };
+            let Ok(Some(mut t)) = emb.embed_turn_16k(slice) else {
+                continue;
+            };
+            l2(&mut t);
+            n += 1;
+            e.attach_embedding_to_cluster(&cid, &t, true);
+            if e.apply_acoustic_recognition(&cid).is_some() {
+                at = Some(n);
+                break;
+            }
+        }
+        first_name_turn.push((b.label.clone(), at, b.turns));
+    }
+    let named_on_first = first_name_turn
+        .iter()
+        .filter(|(_, a, _)| *a == Some(1))
+        .count();
+    let named_at_all = first_name_turn
+        .iter()
+        .filter(|(_, a, _)| a.is_some())
+        .count();
+    for (l, at, turns) in &first_name_turn {
+        println!(
+            "  {l:<5} turns_available {turns:>3}  named after {}",
+            match at {
+                Some(n) => format!("{n} turn(s)"),
+                None => "- (not within 8)".to_string(),
+            }
+        );
+    }
+    println!(
+        "  named on the FIRST turn: {named_on_first}/{} clusters; named within 8 turns: {named_at_all}",
+        first_name_turn.len()
     );
 }

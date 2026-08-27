@@ -153,9 +153,9 @@ pub struct Cluster {
     /// Before this existed, an automatic name that reached authority was
     /// frozen: `eligible_for_acoustic_naming` re-checks only `Anonymous`
     /// clusters and still-thin `Auto` ones, so however much contradicting
-    /// audio arrived afterwards, the name stayed. Measured on the owner's own
-    /// saved meetings, three names survived to the end of the meeting whose
-    /// own centroid scored 0.361, 0.158 and **0.043** against the profile they
+    /// audio arrived afterwards, the name stayed. Across a five-meeting field
+    /// replay, three names survived to the end of a recording whose own
+    /// centroid scored 0.361, 0.158 and **0.043** against the profile they
     /// carried — the last is very nearly orthogonal, a real person's name
     /// printed on somebody else's row for an hour.
     ///
@@ -2395,7 +2395,7 @@ impl SpeakerEngine {
     /// `eligible_for_acoustic_naming` re-checks only `Anonymous` clusters and
     /// still-thin `Auto` ones, so an automatic name that reached authority used
     /// to be frozen for the rest of the meeting no matter what arrived
-    /// afterwards. On the owner's saved meetings three names survived to the end
+    /// afterwards. On field recordings three names survived to the end
     /// scoring 0.361, 0.158 and 0.043 against the profile they carried — the
     /// last is very nearly orthogonal.
     ///
@@ -3260,8 +3260,8 @@ impl SpeakerEngine {
     /// another cluster holds. A fragment belonging to somebody who is not in
     /// the library — or whose library match is not decisive — had no path back
     /// at all, so it lived out the meeting as its own "Speaker N" or as an
-    /// Unknown row. Measured on the owner's real meetings, that is most of the
-    /// extra speakers: one 32-row meeting held 9 substantial clusters and 23
+    /// Unknown row. Across a five-meeting field replay that is most of the
+    /// extra speakers: one 32-row recording held 9 substantial clusters and 23
     /// carrying between 1 and 8 rows each.
     ///
     /// Three properties keep this away from the merge trap above:
@@ -4078,7 +4078,7 @@ mod der_eval;
 mod degenerate_audio;
 
 #[cfg(test)]
-mod owner_replay;
+mod field_replay;
 
 /// Test-only record of what the online clustering actually decided, turn by turn.
 ///
