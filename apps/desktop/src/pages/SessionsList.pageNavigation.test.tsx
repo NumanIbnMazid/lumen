@@ -12,15 +12,25 @@ import { SessionsList } from './SessionsList.js';
 // real hook over a controllable `invoke` so that gap is present, because the gap is
 // where page navigation used to die.
 type Deferred = { resolve: (value: unknown) => void };
-const requests: Array<{ args: Record<string, unknown>; deferred: Deferred }> = [];
+const requests: Array<{ command: string; args: Record<string, unknown>; deferred: Deferred }> = [];
+
+/**
+ * The page is not the only thing on screen that calls `invoke` — the folder and
+ * tag filters load their own lists (LUM-0258). These tests are about paging, so
+ * they look only at the page query rather than at whatever happened to be last.
+ */
+const pageRequests = () => requests.filter((r) => r.command === 'search_meetings_page');
 
 vi.mock('@tauri-apps/api/core', () => ({
-  invoke: vi.fn((_command: string, args: Record<string, unknown>) => {
+  invoke: vi.fn((command: string, args: Record<string, unknown>) => {
+    // The organisation lists resolve immediately and empty: they are not what
+    // these tests are measuring, and leaving them pending would hang the render.
+    if (command === 'list_folders' || command === 'list_tags') return Promise.resolve([]);
     let resolve!: (value: unknown) => void;
     const promise = new Promise<unknown>((done) => {
       resolve = done;
     });
-    requests.push({ args, deferred: { resolve } });
+    requests.push({ command, args, deferred: { resolve } });
     return promise;
   }),
 }));
@@ -99,7 +109,7 @@ async function flush() {
 
 /** Settle the newest in-flight request with the page it actually asked for. */
 async function settleLatest() {
-  const latest = requests.at(-1);
+  const latest = pageRequests().at(-1);
   const page = Number(latest?.args.page ?? 1);
   await act(async () => latest?.deferred.resolve(response(page)));
   await flush();
@@ -121,7 +131,7 @@ function clickPageNumber(page: number) {
 }
 
 function requestedPages() {
-  return requests.map((request) => Number(request.args.page ?? 1));
+  return pageRequests().map((request) => Number(request.args.page ?? 1));
 }
 
 describe('SessionsList page navigation against a fetch that trails the click', () => {

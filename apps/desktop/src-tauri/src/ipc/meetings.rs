@@ -30,9 +30,11 @@ pub fn search_meetings_page(
     sort: Option<String>,
     page: Option<i64>,
     page_size: Option<i64>,
+    folder_id: Option<String>,
+    tag_id: Option<String>,
     db: State<'_, Arc<DbHandle>>,
 ) -> Result<MeetingSearchPage, String> {
-    db.search_meetings_page(
+    db.search_meetings_page_filtered(
         query.as_deref(),
         from_ms,
         to_ms,
@@ -40,6 +42,10 @@ pub fn search_meetings_page(
         sort.as_deref().unwrap_or("newest"),
         page.unwrap_or(1),
         page_size.unwrap_or(20),
+        // Empty string is what an unset select sends; treat it as no filter
+        // rather than as a folder whose id is the empty string.
+        folder_id.as_deref().filter(|id| !id.is_empty()),
+        tag_id.as_deref().filter(|id| !id.is_empty()),
     )
     .map_err(|e| e.to_string())
 }

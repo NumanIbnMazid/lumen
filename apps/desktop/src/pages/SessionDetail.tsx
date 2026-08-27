@@ -11,6 +11,7 @@ import { ExportMenu } from '../components/ExportMenu.js';
 import { LanguageChip } from '../components/LanguageChip.js';
 import { LiveCaptionsQuotaBanner } from '../components/LiveCaptionsQuotaBanner.js';
 import { LiveTranscript } from '../components/LiveTranscript.js';
+import { MeetingOrganisation } from '../components/MeetingOrganisation.js';
 import { ParticipantAvatars } from '../components/ParticipantAvatars.js';
 import { SessionAssistant } from '../components/SessionAssistant.js';
 import { SessionRecapTab } from '../components/SessionRecapTab.js';
@@ -1876,7 +1877,13 @@ function PlaybackTab({
           {/* LUM-0251: the moment a reader notices a wrong word is the moment
               they can fix it for next time. A vocabulary that can only be filled
               from a settings page stays empty. */}
-          <AddSelectionToVocabulary />
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <AddSelectionToVocabulary />
+            {/* LUM-0258: this is where tags come from. There is no separate
+                manage-tags screen to visit first, because a filing system
+                nobody fills in is how these features normally die. */}
+            <MeetingOrganisation meetingId={meetingId} />
+          </div>
           <LiveTranscript
             meetingId={meetingId}
             onSeek={(ms) => seek(ms, true)}
