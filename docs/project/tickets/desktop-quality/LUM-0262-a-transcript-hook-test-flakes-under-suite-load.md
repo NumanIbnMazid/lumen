@@ -15,7 +15,9 @@
 `useTranscript speaker-heal live bypass > retries a rejected listener before snapshot readiness and
 visibility cannot bypass the barrier` fails intermittently.
 
-Measured: it failed once in three full-suite runs, and **zero times in six runs in isolation**. Two
+Measured: it failed once in three full-suite runs, then **zero times in four further full-suite
+runs**, and **zero times in six runs in isolation**. So one failure in seven full-suite runs — the
+first sample of one-in-three was luck, and the real rate is lower and harder to catch. Two
 `pnpm ci:parity` runs on the identical commit `57fc5dff` disagreed — the first reported
 `Test (TS) … failed — 1 failed | 2619 passed`, the second `passed — 2620 passed`. Nothing changed
 between them.
@@ -41,6 +43,17 @@ Run the whole desktop suite repeatedly; it does not appear when the file is run 
 ```bash
 cd apps/desktop && for i in 1 2 3 4 5; do npx vitest run 2>&1 | grep -E "Tests  "; done
 ```
+
+## Why this is still filed rather than fixed
+
+Seven full-suite runs did not reproduce it a second time, so the failing assertion has not been
+captured. Changing the test on the strength of its name would be guessing, and LUM-0247 was wrong
+twice about causes inferred that way — once about the relay sharing a defect it did not have, once
+about a classifier counting occurrences rather than distinct phrases. A rare flake fixed blind
+usually becomes a rare flake plus a weakened assertion.
+
+Catching it will likely need a loop of twenty or more full-suite runs, or `--reporter=verbose` with
+the output retained, which is cheap to run unattended and expensive to run interactively.
 
 ## Evidence required
 
