@@ -941,6 +941,16 @@ fn voice_b() -> Vec<f32> {
 fn voice_a_take2() -> Vec<f32> {
     vec![0.98, 0.05, 0.1, 0.05]
 }
+/// Two DIFFERENT voices that are near-tied against an A-shaped centroid:
+/// each sits at cosine ≈ 0.71 to voice A, and only ≈ 0.5 to each other — so
+/// they are genuinely two people, not one person enrolled twice. This is the
+/// shape the runner-up margin exists to refuse.
+fn rival_one() -> Vec<f32> {
+    vec![0.7071, 0.7071, 0.0, 0.0]
+}
+fn rival_two() -> Vec<f32> {
+    vec![0.7071, 0.0, 0.7071, 0.0]
+}
 
 #[test]
 fn turn_embedding_builds_centroid_never_creates_cluster() {
@@ -1582,19 +1592,40 @@ fn d_spk_2_library_match_confidence_gate() {
         LibraryMatchVerdict::Unknown
     );
 
-    // Two near-tied enrolled voices → ambiguous → Unknown.
+    // Two near-tied enrolled voices that are DIFFERENT people → ambiguous →
+    // Unknown. This is what the runner-up margin is for: naming either one
+    // would be a coin flip printed as a real person's name.
     let tied = engine();
     let tied_cluster = tied.resolve_label("S1").expect("r").cluster_id;
     let _ = tied.observe_turn_embedding("S1", &voice_a());
     let _ = tied.observe_turn_embedding("S1", &voice_a_take2());
     tied.load_profile_embeddings(vec![
-        ("vp-a".into(), voice_a()),
-        ("vp-a2".into(), voice_a_take2()),
+        ("vp-rival-1".into(), rival_one()),
+        ("vp-rival-2".into(), rival_two()),
     ]);
     assert_eq!(
         tied.seeded_acoustic_library_match(&tied_cluster),
         LibraryMatchVerdict::Unknown
     );
+
+    // Two near-tied enrolled entries that are the SAME person enrolled twice →
+    // NAME them (LUM-0245). There is no choice between two people to refuse
+    // here, and refusing is how a real speaker becomes permanently unnameable:
+    // measured on the owner's library, two profiles sit at cosine 0.972, and a
+    // 472.9 s / 155-turn speaker was refused at margin 0.010 and had to be
+    // named by hand. `voice_a_take2` is a second take of `voice_a` (≈ 0.99).
+    let duplicated = engine();
+    let duplicated_cluster = duplicated.resolve_label("S1").expect("r").cluster_id;
+    let _ = duplicated.observe_turn_embedding("S1", &voice_a());
+    let _ = duplicated.observe_turn_embedding("S1", &voice_a_take2());
+    duplicated.load_profile_embeddings(vec![
+        ("vp-a".into(), voice_a()),
+        ("vp-a2".into(), voice_a_take2()),
+    ]);
+    match duplicated.seeded_acoustic_library_match(&duplicated_cluster) {
+        LibraryMatchVerdict::Match { cosine, .. } => assert!(cosine > 0.9),
+        other => panic!("a voice enrolled twice must still be nameable, got {other:?}"),
+    }
 }
 
 #[test]
@@ -1609,9 +1640,14 @@ fn voice_library_unknown_decisions_have_no_routine_log_path() {
     assert!(ambiguous.register_manual_cluster(ambiguous_cluster, "S1", None, None));
     assert!(ambiguous.attach_embedding_to_cluster(ambiguous_cluster, &voice_a(), true));
     assert!(ambiguous.attach_embedding_to_cluster(ambiguous_cluster, &voice_a_take2(), true));
+    // Two DIFFERENT enrolled voices, near-tied against this centroid: the
+    // genuinely ambiguous shape, which is the one that returns Unknown after
+    // every eligible turn and so is the log-amplification risk. (Two takes of
+    // ONE voice now resolve to a name — LUM-0245 — so they no longer exercise
+    // this branch.)
     ambiguous.load_profile_embeddings(vec![
-        ("profile-private-a".into(), voice_a()),
-        ("profile-private-b".into(), voice_a_take2()),
+        ("profile-private-a".into(), rival_one()),
+        ("profile-private-b".into(), rival_two()),
     ]);
     for _ in 0..32 {
         assert_eq!(
