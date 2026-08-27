@@ -573,3 +573,38 @@ came back at 71-79%.
 
 So the dwell table above is a latency story for the median row and a hard-residue story for the
 tail, and the two want different work. Neither is a tuning knob.
+
+
+### 2026-08-27 — the last 3.3% is not a threshold, demonstrated
+
+With identification measurable, the two turns the gate still refuses at 1.3 s were examined
+individually rather than argued about. In both, the CORRECT reader is already the top match:
+
+| refused turn | cos to truth | runner-up | margin | z |
+| --- | ---: | ---: | ---: | ---: |
+| reader 1188 | 0.453 | 0.372 | 0.081 | 2.83 |
+| reader 3729 | 0.362 | 0.286 | 0.076 | **3.37** |
+
+Set against the name from a real field recording that the audio flatly refutes — the one the
+cohort bar exists to reject:
+
+| refuted name | cos to the name it carried | margin | z |
+| --- | ---: | ---: | ---: |
+| field cluster | 0.361 | 0.116 | **3.12** |
+
+**They are the same case on every feature available.** Cosine 0.362 versus 0.361. Margins 0.076
+versus 0.116 — the WRONG one has the larger margin. z 3.37 versus 3.12, a gap of 0.25 with
+nothing but noise between them. No threshold on cosine, on margin, or on the normalised score
+separates a correct short-turn match from a wrong one at this end of the range.
+
+That settles the question this ticket kept circling. The remaining 3.3% at the shortest chunk is
+not a bar set too high; it is two points that the current feature space cannot tell apart.
+Lowering any bar far enough to admit them admits the wrong name with them, and the product's rule
+(LUM-0230) decides that direction.
+
+**What this does and does not license.** It closes threshold work on library matching: there is
+no setting left that is better on both datasets, and this is the counterexample that proves it
+rather than another sweep that failed to find one. What it points at is representation — a better
+speaker embedding, where two voices this close stop being this close. That is the same conclusion
+`DECISION-overlap-crediting.md` reached from the other direction, and the model lever scoped above
+is the one piece of work both roads end at.
