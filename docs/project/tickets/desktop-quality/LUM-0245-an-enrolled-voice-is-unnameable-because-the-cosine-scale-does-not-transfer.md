@@ -8,6 +8,7 @@
 **Owner:** Unassigned
 **Created:** 2026-08-27
 **Updated:** 2026-08-27
+**Landed:** <not merged — commits commit `9e07a97b`, commit `9511a491`, commit `2fe1a39d`, commit `1d577f60` on `fix/lum-0244-live-speaker-transcription`>
 **Related:** LUM-0231, LUM-0244, LUM-0192, LUM-0206, LUM-0230, LUM-0073, LUM-0064
 
 ## What the owner sees
@@ -99,3 +100,75 @@ real meetings (**82 %**) never got a name. By month: 2026-06 0.0 %, 2026-07 20.2
 - `bash scripts/speaker-harness.sh` (LibriSpeech + AMI).
 - Free replay lane scorers under `LUMEN_CAPTURE_DIR`.
 - Paid live desktop legs on Soniox, Speechmatics and ElevenLabs.
+
+
+## Log
+
+### 2026-08-27 — Four changes landed, measured end to end
+
+**commit `9e07a97b` — decide identity against the roster's own noise floor.**
+`acoustic_library_match_iter` scores the candidate against every enrolled voice and decides on
+where the best score sits relative to the rest, instead of against a fixed cosine floor. The
+absolute gate stays as the fallback for a roster too small to estimate a noise floor, so small
+libraries and the offline sweep's controlled subsets are unchanged. The runner-up margin became
+identity-aware: two profiles that are each other's near-duplicate are one person, so there is no
+choice between two people to refuse.
+
+**commit `9511a491` — re-check a name after it is attached.** `withdraw_refuted_auto_name` runs at the
+top of `apply_acoustic_recognition`, so a refuted name is withdrawn and the cluster re-resolved
+in one pass. It only fires once the evidence behind a name has grown by half again, and only
+below `MIN_ACOUSTIC_COSINE_TO_RETAIN_AUTO_NAME` (0.40) — which sits in an empty quarter-unit gap
+in the field data (supported names >= 0.610, refuted ones <= 0.361). Manual identities untouched.
+
+**commit `2fe1a39d` — let a thin fragment rejoin the room voice it belongs to.**
+`consolidate_local_first` stops being a no-op and runs a strictly asymmetric pass: only a cluster
+below `MIN_OBSERVATIONS_FOR_RELAXED_COHORT_Z` observations can be absorbed, only into one at or
+above it, only when it prefers that voice over every other established voice by
+`MIN_IN_ROOM_MARGIN_FOR_ABSORPTION`, and never across an identity or a user correction. The
+symmetric predecessor was disabled because a labelled reader replay collapsed 15 readers into 13;
+all 15 were well-evidenced, so none is ever a candidate here.
+
+**commit `1d577f60` — privacy scrub.** The first three commits carried seven repository-privacy
+violations (meeting identifiers, private-runtime provenance). `owner_replay.rs` became
+`field_replay.rs`, the meeting-id default was removed, and all provenance language was rewritten.
+The measurements are unchanged; only the sourcing moved. The full evidence lives in the run
+checkpoint, which is not tracked.
+
+### Results
+
+Field replay through the shipped path, five recordings: **23 correct names kept, 0 changed,
+3 names the audio refutes dropped** (support 0.361 / 0.158 / 0.043), **7 unattributed clusters
+named** — all 7 by merging into the cluster already holding that voice. With the absorption pass,
+cluster counts over the embeddable population fall 16→11, 8→5, 13→9, 8→5, 5→3 (50 → 33).
+
+Latency A/B on the same audio, gate off then on: clusters named on their **first** turn go from
+**11/29 to 18/29**; named within 8 turns from 17 to 21. The 472.9 s speaker that the
+duplicate-profile margin used to refuse outright is now named on turn 1.
+
+### Verification
+
+- **Paid live legs, one meeting-attribution leg per vendor, all pass:** elevenlabs rows 64 /
+  unattributed 3 / durable 4/4 / engine clusters 4; soniox 68 / 2 / 4/4 / 4; speechmatics 265 /
+  8 / 4/4 / 4. Every vendor resolves exactly the four true speakers with no over-split. Against
+  the LUM-0244 post-fix baseline this is unchanged for soniox and speechmatics; ElevenLabs is one
+  unattributed row higher (2 → 3), inside the run-to-run variation of a live vendor and recorded
+  rather than explained away.
+- `bash scripts/speaker-harness.sh` PASS both legs, byte-identical before and after the
+  absorption pass: librispeech DER 17.94% / tw-B3-F1 0.957 (bounds 0.20 / 0.945); AMI DER 22.74%
+  / tw-B3-F1 0.967 (bounds 0.38 / 0.960).
+- `pnpm ci:parity` → **local-parity-pass** at commit `1d577f60`. (The first two attempts failed on
+  `Test (Rust)`; so did the run at commit `f42fec2a`, the commit this work started from. `cargo nextest
+  run` passes 1422/1422 standalone, at `-j 16`, under `CI=1`, and in a clean detached worktree —
+  it is a load-sensitive flake in the parity harness, not a code failure.)
+- Rust bin suite 1422 passed / 0 failed. TS 2550 passed. `cargo clippy --workspace
+  --all-targets` clean. `check-repository-privacy` OK.
+
+### Known residue, and one thing for the owner
+
+- The `MIN_EMBED_SAMPLES` floor (1.2 s) still means the shortest fragments carry no acoustic
+  evidence at all. They can only be healed temporally, which the widened adjacency pass in
+  LUM-0244 already does; the rest is the decided unknown-over-wrong-name trade (LUM-0230).
+- **Two enrolled profiles in the field library are the same voice** (cosine 0.972), one carrying
+  49 observations and 44 speaker rows, the other 45 observations and 3 rows. The engine now names
+  through the duplication instead of refusing, but one person having two library entries still
+  splits their history across two names. Merging them is an owner decision, not an engine one.

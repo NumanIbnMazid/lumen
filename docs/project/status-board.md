@@ -1,10 +1,37 @@
 # Lumen ticket status board
 
-**Updated:** 2026-08-21
+**Updated:** 2026-08-27
 
 This board is a compact status index. Detailed scope, acceptance criteria, and verification evidence live in each ticket. Repository evidence must use registered public-labelled or fully synthetic fixtures; private runtime data and raw agent handoffs are prohibited.
 
 **Rule:** Update the ticket, GitHub issue, Project fields, and this board together whenever status changes.
+
+## Speaker identity is decided against the roster's own noise floor — 2026-08-27
+
+The reason every earlier round of "speaker identification is wrong" survived its own gates: every
+gate here measures public labelled corpora or registered vendor captures, and none of them
+reproduces the acoustic condition of a real room. A field replay of five real recordings through
+the exact production embedder, against a real 32-voice enrolled library, found the actual defect.
+
+`gates.rs` documents its own calibration assumption — a genuine same-voice match "sits ~0.97". On
+real field recordings that is false: same-voice scores run 0.610–0.926, and the most prolific
+speaker, with 22 minutes of speech folded into one centroid, reaches **0.647** against their own
+enrolled profile. So `MIN_ACOUSTIC_COSINE_FOR_SINGLE_OBS_MATCH = 0.60` asked a two-second
+utterance to beat what 22 minutes achieves. The cosine ORDERING transfers between the enrollment
+condition and the room; only the SCALE does not.
+
+Three more defects fell out of the same replay: two enrolled profiles that are the same voice
+(cosine 0.972) made **both** permanently unnameable, so a 472.9 s / 155-turn speaker was refused
+at a 0.010 margin and had to be named by hand; an automatic name that reached authority was never
+re-checked, and three names survived to the end of a recording scoring 0.361, 0.158 and **0.043**
+against the profile they carried; and a fragment belonging to a voice already in the room had no
+path back to it.
+
+Fixed in LUM-0245 (#309, four commits, not yet merged). Through the shipped path: 23 correct names
+kept, 0 changed, 3 refuted names dropped, 7 unattributed clusters named — every one by merging
+into the cluster already holding that voice. Clusters named on their FIRST turn go from 11/29 to
+18/29. Paid live legs pass on all three vendors with exactly the four true speakers and no
+over-split. Speaker-harness DER gates byte-identical; `pnpm ci:parity` local-parity-pass.
 
 ## The reader's live-meeting findings are already measured here — 2026-08-19
 
