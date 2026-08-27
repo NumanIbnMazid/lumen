@@ -213,6 +213,24 @@ impl SpeakerReplaySource for EngineReplay {
         let _ = buffer.finalize_provider_correlated_fragments();
         let _ = buffer.finalize_adjacent_unattributed_fragments();
 
+        // Who the engine decided each cluster is. Without carrying this out,
+        // every cluster the replay recognised would be minted anonymously
+        // downstream and render as "Speaker N" (LUM-0245).
+        let identities: std::collections::HashMap<String, (Option<String>, Option<String>)> =
+            buffer
+                .snapshot_speakers()
+                .into_iter()
+                .map(|speaker| {
+                    (
+                        speaker.id,
+                        (
+                            speaker.name.filter(|n| !n.trim().is_empty()),
+                            speaker.voice_profile_id.filter(|p| !p.trim().is_empty()),
+                        ),
+                    )
+                })
+                .collect();
+
         let snapshot = buffer.snapshot_segments();
         let by_buffer_id: std::collections::HashMap<&str, &crate::db::TranscriptSegmentRow> =
             snapshot.iter().map(|row| (row.id.as_str(), row)).collect();
@@ -230,6 +248,16 @@ impl SpeakerReplaySource for EngineReplay {
                         .turn_key
                         .clone()
                         .unwrap_or_else(|| format!("row:{buffer_id}")),
+                    recognised_name: row
+                        .speaker_id
+                        .as_ref()
+                        .and_then(|id| identities.get(id))
+                        .and_then(|(name, _)| name.clone()),
+                    recognised_profile_id: row
+                        .speaker_id
+                        .as_ref()
+                        .and_then(|id| identities.get(id))
+                        .and_then(|(_, profile)| profile.clone()),
                     cluster_id: row.speaker_id.clone(),
                 })
             })
