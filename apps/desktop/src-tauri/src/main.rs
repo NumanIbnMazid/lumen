@@ -36,6 +36,7 @@ mod sync_util;
 mod theme_surface;
 mod transcript_reliability;
 mod transcription;
+mod vocabulary;
 
 /// App display name — kept as a single constant so it can be referenced from
 /// the AI assistant system prompt without hardcoding "Lumen" in multiple places.
@@ -692,6 +693,9 @@ fn main() {
             get_live_captions_block,
             get_transcript_segments,
             get_transcript_segments_since,
+            crate::ipc::vocabulary::get_custom_vocabulary,
+            crate::ipc::vocabulary::save_custom_vocabulary,
+            crate::ipc::vocabulary::add_custom_vocabulary_term,
             open_overlay_window,
             show_overlay_window,
             close_overlay_window,

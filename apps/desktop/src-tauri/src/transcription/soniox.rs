@@ -177,7 +177,7 @@ impl SonioxStreamer {
         ring: Arc<AudioRingBuffer>,
         native_rate: u32,
         language: Option<String>,
-        _db: Arc<DbHandle>,
+        db: Arc<DbHandle>,
         live_buffer: Option<Arc<LiveTranscriptBuffer>>,
         stop_rx: mpsc::Receiver<()>,
     ) {
@@ -186,6 +186,25 @@ impl SonioxStreamer {
             .enable_time()
             .build()
             .expect("soniox tokio rt");
+
+        // LUM-0251: bias recognition toward this user's own names and jargon.
+        // Read once per session, not per reconnect — the library does not change
+        // mid-meeting, and a failure to read it must never stop a recording.
+        let vocabulary_context = {
+            let terms = db
+                .load_vocabulary(crate::sync::supabase_auth::session_user_id().as_deref())
+                .unwrap_or_default();
+            let built = crate::vocabulary::soniox_context(&terms);
+            if built.truncated() {
+                // Counts only — never the terms themselves.
+                log::warn!(
+                    "[soniox] custom vocabulary too large for one request: sending {} terms, {} left out",
+                    built.included,
+                    built.dropped
+                );
+            }
+            built.payload
+        };
 
         if let Err(e) = rt.block_on(stream_with_reconnect(
             self.api_key,
@@ -200,6 +219,7 @@ impl SonioxStreamer {
             self.endpointing,
             live_buffer,
             stop_rx,
+            vocabulary_context,
         )) {
             log::error!("[soniox] stream failed: {e}");
             emit_nonblocking(&app, "transcription-error", e);
@@ -221,6 +241,7 @@ pub(crate) async fn stream_with_reconnect<R: tauri::Runtime>(
     endpointing: Option<SonioxEndpointing>,
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     stop_rx: mpsc::Receiver<()>,
+    vocabulary_context: Option<String>,
 ) -> Result<(), String> {
     // Bridge the sync stop channel onto an async watch the loops can select on.
     let stop_thread_exit = Arc::new(AtomicBool::new(false));
@@ -261,6 +282,7 @@ pub(crate) async fn stream_with_reconnect<R: tauri::Runtime>(
             live_buffer.clone(),
             &mut stop_signal,
             carried_data.clone(),
+            vocabulary_context.clone(),
         )
         .await;
 
@@ -488,6 +510,7 @@ async fn stream_once<R: tauri::Runtime>(
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     stop_signal: &mut tokio::sync::watch::Receiver<bool>,
     carried_data: Arc<AtomicBool>,
+    vocabulary_context: Option<String>,
 ) -> Result<StreamExit, String> {
     let endpoint = managed_wss_url.as_deref().unwrap_or(SONIOX_WS_URL);
     let connect = tokio::time::timeout(CONNECT_TIMEOUT, connect_soniox_ws(endpoint));
@@ -516,6 +539,11 @@ async fn stream_once<R: tauri::Runtime>(
         .filter(|l| !l.is_empty() && *l != "auto")
     {
         config["language_hints"] = json!([lang]);
+    }
+    // Absent rather than empty when there is no library, so a user without one
+    // gets exactly the request they got before this existed.
+    if let Some(context) = vocabulary_context.as_deref().filter(|c| !c.is_empty()) {
+        config["context"] = json!(context);
     }
     let send_config = tokio::time::timeout(
         UPLINK_WRITE_TIMEOUT,
@@ -3065,6 +3093,7 @@ mod uplink_replay {
                 None,
                 Some(Arc::clone(&live_buffer)),
                 stop_rx,
+                None,
             ),
         )
         .await;
@@ -3303,6 +3332,7 @@ mod uplink_replay {
                 None,
                 Some(Arc::clone(&live_buffer)),
                 stop_rx,
+                None,
             ),
         )
         .await;

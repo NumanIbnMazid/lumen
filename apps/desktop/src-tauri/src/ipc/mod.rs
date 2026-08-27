@@ -19,3 +19,4 @@ pub mod settings;
 pub mod supabase_auth;
 pub mod sync_queue;
 pub mod transcription;
+pub mod vocabulary;
