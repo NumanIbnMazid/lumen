@@ -1,0 +1,656 @@
+//! Owner-data replay bench (LUM-0245) — why a known voice does not get named.
+//!
+//! Everything else in this repository measures the speaker engine on public
+//! labelled corpora (LibriSpeech, AMI) or on registered vendor captures. Those
+//! legs kept passing while the owner's real meetings kept failing, so they were
+//! measuring the wrong condition. This bench measures the FAILING condition
+//! directly: it replays one of the owner's own recorded meetings through the
+//! exact production embedder, against the owner's own enrolled voice library,
+//! and prints — per recorded cluster — whether a library name was reachable at
+//! all under today's gates.
+//!
+//! It is `#[ignore]`d and reads private local data (the owner's SQLite DB and
+//! their meeting audio). It prints NO transcript text and NO profile names,
+//! only ids truncated to 6 characters, durations, and cosines. Nothing it
+//! prints may be committed.
+//!
+//! ```text
+//! LUMEN_REPLAY_MEETING=ebcc1ebe \
+//!   cargo test -p lumen speaker_engine::owner_replay -- --ignored --nocapture
+//! ```
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use super::der_eval::load_16k;
+use super::embedder::{self, SpeakerEmbedder, MAX_EMBED_SAMPLES, MIN_EMBED_SAMPLES};
+use super::gates;
+use super::SpeakerEngine;
+
+const SR: usize = 16_000;
+
+fn l2(v: &mut [f32]) {
+    let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if n > 0.0 {
+        for x in v.iter_mut() {
+            *x /= n;
+        }
+    }
+}
+
+fn db_path() -> PathBuf {
+    std::env::var("LUMEN_REPLAY_DB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            PathBuf::from(std::env::var("HOME").unwrap_or_default())
+                .join(".lumen")
+                .join("lumen.db")
+        })
+}
+
+/// Locate the meeting's recording under `~/.lumen/tmp/<meeting_id>_*.wav`.
+fn find_wav(meeting_id: &str) -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("LUMEN_REPLAY_WAV") {
+        return Some(PathBuf::from(p));
+    }
+    let dir = PathBuf::from(std::env::var("HOME").ok()?)
+        .join(".lumen")
+        .join("tmp");
+    let mut best: Option<(u64, PathBuf)> = None;
+    for e in std::fs::read_dir(dir).ok()?.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.starts_with(meeting_id) && name.ends_with(".wav") {
+            let len = e.metadata().map(|m| m.len()).unwrap_or(0);
+            if best.as_ref().is_none_or(|(b, _)| len > *b) {
+                best = Some((len, e.path()));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+struct ClusterRow {
+    id: String,
+    label: String,
+    profile: Option<String>,
+    source: String,
+    segs: Vec<(usize, usize)>, // sample indices @16k
+    speech_s: f32,
+}
+
+#[test]
+#[ignore]
+fn owner_meeting_library_reachability() {
+    let list = std::env::var("LUMEN_REPLAY_MEETING").unwrap_or_else(|_| "ebcc1ebe".into());
+    for prefix in list
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        println!("\n\n################ meeting {prefix} ################");
+        analyze(&prefix);
+    }
+}
+
+fn analyze(prefix: &str) {
+    let prefix = prefix.to_string();
+    let conn = rusqlite::Connection::open_with_flags(
+        db_path(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("open owner db read-only");
+
+    let meeting_id: String = conn
+        .query_row(
+            "SELECT id FROM meeting WHERE id LIKE ?1 || '%' AND deleted_at IS NULL LIMIT 1",
+            [&prefix],
+            |r| r.get(0),
+        )
+        .expect("meeting not found");
+
+    // ---- library -------------------------------------------------------
+    let mut lib: Vec<(String, Vec<f32>)> = conn
+        .prepare(
+            "SELECT id, acoustic_embedding FROM voice_profile \
+             WHERE deleted_at IS NULL AND acoustic_embedding IS NOT NULL \
+               AND acoustic_embedding_model = ?1",
+        )
+        .unwrap()
+        .query_map([embedder::EMBEDDING_MODEL_TAG], |r| {
+            let id: String = r.get(0)?;
+            let blob: Vec<u8> = r.get(1)?;
+            Ok((id, blob))
+        })
+        .unwrap()
+        .flatten()
+        .map(|(id, blob)| {
+            let mut v: Vec<f32> = blob
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            l2(&mut v);
+            (id, v)
+        })
+        .collect();
+    lib.sort_by(|a, b| a.0.cmp(&b.0));
+    println!("library profiles: {}", lib.len());
+
+    // ---- clusters + segments -------------------------------------------
+    let mut clusters: HashMap<String, ClusterRow> = conn
+        .prepare(
+            "SELECT id, label, voice_profile_id, match_source FROM speaker \
+             WHERE meeting_id = ?1 AND deleted_at IS NULL",
+        )
+        .unwrap()
+        .query_map([&meeting_id], |r| {
+            Ok(ClusterRow {
+                id: r.get(0)?,
+                label: r.get(1)?,
+                profile: r.get(2)?,
+                source: r.get(3)?,
+                segs: Vec::new(),
+                speech_s: 0.0,
+            })
+        })
+        .unwrap()
+        .flatten()
+        .map(|c| (c.id.clone(), c))
+        .collect();
+
+    let mut rows = conn
+        .prepare(
+            "SELECT speaker_id, start_ms, end_ms FROM transcript_segment \
+             WHERE meeting_id = ?1 AND deleted_at IS NULL AND speaker_id IS NOT NULL \
+             ORDER BY start_ms",
+        )
+        .unwrap();
+    let mut n_seg = 0usize;
+    for (sid, a_ms, b_ms) in rows
+        .query_map([&meeting_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })
+        .unwrap()
+        .flatten()
+    {
+        if let Some(c) = clusters.get_mut(&sid) {
+            let a = (a_ms.max(0) as usize) * SR / 1000;
+            let b = (b_ms.max(0) as usize) * SR / 1000;
+            if b > a {
+                c.speech_s += (b - a) as f32 / SR as f32;
+                c.segs.push((a, b));
+                n_seg += 1;
+            }
+        }
+    }
+    println!(
+        "meeting {} — clusters {} segments {n_seg}",
+        &meeting_id[..8],
+        clusters.len()
+    );
+
+    // ---- audio ---------------------------------------------------------
+    let wav = find_wav(&meeting_id).expect("meeting wav not found under ~/.lumen/tmp");
+    println!("wav: {}", wav.file_name().unwrap().to_string_lossy());
+    let pcm = load_16k(&wav).expect("decode wav");
+    println!(
+        "pcm 16k samples {} ({:.1} s)",
+        pcm.len(),
+        pcm.len() as f32 / SR as f32
+    );
+
+    let model = embedder::ensure_embedding_model_available().expect("embedding model");
+    let emb = SpeakerEmbedder::load(&model).expect("load embedder");
+
+    // ---- per cluster: build every centroid first ------------------------
+    let mut ordered: Vec<&ClusterRow> = clusters.values().collect();
+    ordered.sort_by(|a, b| b.speech_s.partial_cmp(&a.speech_s).unwrap());
+
+    struct Built {
+        label: String,
+        source: String,
+        profile: Option<String>,
+        speech_s: f32,
+        segs: usize,
+        turns: u32,
+        centroid: Vec<f32>,
+    }
+    let mut built: Vec<Built> = Vec::new();
+    for c in &ordered {
+        let mut centroid: Vec<f32> = Vec::new();
+        let mut turns = 0u32;
+        for &(a, b) in &c.segs {
+            let b = b.min(pcm.len());
+            if b <= a || b - a < MIN_EMBED_SAMPLES {
+                continue;
+            }
+            let slice = if b - a > MAX_EMBED_SAMPLES {
+                &pcm[b - MAX_EMBED_SAMPLES..b]
+            } else {
+                &pcm[a..b]
+            };
+            if let Ok(Some(mut e)) = emb.embed_turn_16k(slice) {
+                l2(&mut e);
+                if centroid.is_empty() {
+                    centroid = e;
+                } else {
+                    let n = turns as f32;
+                    for (acc, x) in centroid.iter_mut().zip(e.iter()) {
+                        *acc = (*acc * n + *x) / (n + 1.0);
+                    }
+                    l2(&mut centroid);
+                }
+                turns += 1;
+            }
+        }
+        built.push(Built {
+            label: c.label.clone(),
+            source: c.source.clone(),
+            profile: c.profile.clone(),
+            speech_s: c.speech_s,
+            segs: c.segs.len(),
+            turns,
+            centroid,
+        });
+    }
+
+    // Cohort-normalised library score: the library IS the impostor cohort.
+    // z = (best - mean(all others)) / std(all others). Scale-free, so it does
+    // not depend on the room, the microphone, or the roster size.
+    let score_lib = |centroid: &[f32]| -> (f32, String, f32, f32, f32) {
+        let mut sims: Vec<(f32, &str)> = lib
+            .iter()
+            .map(|(pid, v)| (gates::cosine_similarity(centroid, v), pid.as_str()))
+            .collect();
+        sims.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+        let best = sims[0];
+        let runner = sims.get(1).map(|x| x.0).unwrap_or(-1.0);
+        let rest: Vec<f32> = sims[1..].iter().map(|x| x.0).collect();
+        let mean = rest.iter().sum::<f32>() / rest.len().max(1) as f32;
+        let var =
+            rest.iter().map(|s| (s - mean) * (s - mean)).sum::<f32>() / rest.len().max(1) as f32;
+        let sd = var.sqrt().max(1e-6);
+        let z = (best.0 - mean) / sd;
+        (best.0, best.1.to_string(), runner, z, mean)
+    };
+
+    println!(
+        "\n{:<5} {:>7} {:>6} {:>6} {:>7} {:>7} {:>7} {:>7}  {:<14} {}",
+        "label",
+        "speech",
+        "segs",
+        "turns",
+        "cos",
+        "runner",
+        "margin",
+        "Z_LIB",
+        "source",
+        "verdict@now"
+    );
+    println!("{}", "-".repeat(104));
+
+    let mut named_truth: Vec<(String, f32, f32)> = Vec::new();
+    let mut zrows: Vec<(String, f32, f32, f32, bool, f32)> = Vec::new();
+
+    for b in &built {
+        if b.centroid.is_empty() {
+            println!(
+                "{:<5} {:>6.1}s {:>6} {:>6} {:>7} {:>7} {:>7} {:>7}  {:<14} NO EMBEDDING (< 1.2 s)",
+                b.label, b.speech_s, b.segs, 0, "-", "-", "-", "-", b.source
+            );
+            continue;
+        }
+        let (best, best_pid, runner, z, _mean) = score_lib(&b.centroid);
+        let margin = best - runner;
+        let floor = if b.turns < gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY {
+            gates::MIN_ACOUSTIC_COSINE_FOR_MATCH
+                .max(gates::MIN_ACOUSTIC_COSINE_FOR_SINGLE_OBS_MATCH)
+        } else {
+            gates::MIN_ACOUSTIC_COSINE_FOR_MATCH
+        };
+        let names_now = best >= floor && margin >= gates::MIN_ACOUSTIC_RUNNER_UP_MARGIN;
+        let verdict = if names_now {
+            format!("NAME {}", &best_pid[..6])
+        } else if best < floor {
+            format!("unknown (cos {best:.2} < floor {floor:.2})")
+        } else {
+            format!("unknown (margin {margin:.3})")
+        };
+        println!(
+            "{:<5} {:>6.1}s {:>6} {:>6} {:>7.3} {:>7.3} {:>7.3} {:>7.2}  {:<14} {}",
+            b.label, b.speech_s, b.segs, b.turns, best, runner, margin, z, b.source, verdict
+        );
+        zrows.push((b.label.clone(), best, margin, z, names_now, b.speech_s));
+        if let Some(p) = &b.profile {
+            let cos_truth = lib
+                .iter()
+                .find(|(id, _)| id == p)
+                .map(|(_, v)| gates::cosine_similarity(&b.centroid, v))
+                .unwrap_or(f32::NAN);
+            let agrees = if *p == best_pid { 1.0 } else { 0.0 };
+            named_truth.push((b.label.clone(), cos_truth, agrees));
+        }
+    }
+
+    println!("\n=== A. Names the PRODUCTION run attached, re-checked against the audio ===");
+    println!("   (cos_own = this cluster's own centroid vs the profile it was named with)");
+    for (l, c, agrees) in &named_truth {
+        let flag = if *c < gates::MIN_ACOUSTIC_COSINE_FOR_MATCH {
+            "  <-- WRONG NAME: its own audio refutes it"
+        } else if *agrees < 0.5 {
+            "  <-- disagrees with today's best match"
+        } else {
+            ""
+        };
+        println!("  {l:<5} cos_own = {c:.3}{flag}");
+    }
+
+    println!("\n=== B. Cohort-normalised score (library as its own impostor cohort) ===");
+    println!("   Z_LIB separates: a real match sits far above the roster's own noise floor.");
+    zrows.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap());
+    for (l, best, margin, z, now, s) in &zrows {
+        println!(
+            "  {l:<5} speech {s:>6.1}s  cos {best:.3} margin {margin:.3}  Z {z:>5.2}   today={}",
+            if *now { "NAMED" } else { "unknown" }
+        );
+    }
+
+    // ---- C. In-meeting anchors: does a fragment match a CONFIDENT in-meeting
+    // voice better than it matches the enrolled library? Same room, same mic,
+    // same session — the enrolled centroid is a different acoustic condition.
+    println!("\n=== C. In-meeting anchor test (domain-adapted matching) ===");
+    let anchors: Vec<&Built> = built
+        .iter()
+        .filter(|b| b.turns >= 10 && !b.centroid.is_empty())
+        .collect();
+    println!(
+        "   anchors (>= 10 turns): {}",
+        anchors
+            .iter()
+            .map(|a| a.label.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    for b in &built {
+        if b.centroid.is_empty() || b.turns >= 10 {
+            continue;
+        }
+        let mut sims: Vec<(f32, &str)> = anchors
+            .iter()
+            .map(|a| {
+                (
+                    gates::cosine_similarity(&b.centroid, &a.centroid),
+                    a.label.as_str(),
+                )
+            })
+            .collect();
+        sims.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap());
+        let (lib_best, _, _, lib_z, _) = score_lib(&b.centroid);
+        let top = sims[0];
+        let second = sims.get(1).map(|x| x.0).unwrap_or(-1.0);
+        let rest: Vec<f32> = sims[1..].iter().map(|x| x.0).collect();
+        let amean = rest.iter().sum::<f32>() / rest.len().max(1) as f32;
+        let avar =
+            rest.iter().map(|s| (s - amean) * (s - amean)).sum::<f32>() / rest.len().max(1) as f32;
+        let az = (top.0 - amean) / avar.sqrt().max(1e-6);
+        println!(
+            "  {:<5} speech {:>5.1}s  anchor {} cos {:.3} margin {:.3} Z_ANCHOR {:>5.2}   | library cos {:.3} Z_LIB {:.2}",
+            b.label,
+            b.speech_s,
+            top.1,
+            top.0,
+            top.0 - second,
+            az,
+            lib_best,
+            lib_z
+        );
+    }
+
+    // ---- D. PROPOSED unified rule -----------------------------------------
+    // One question instead of three: among everyone we know about — enrolled
+    // profiles AND voices already established in this room — who does this
+    // cluster sound like, and is that decisively above the candidate's own
+    // noise floor? A profile winner is a NAME; an in-meeting winner is a MERGE
+    // (which fixes the over-split and inherits whatever name that voice has).
+    #[derive(Clone, PartialEq)]
+    enum Cand {
+        Profile(String),
+        Anchor(String),
+    }
+    let anchor_set: Vec<&Built> = built
+        .iter()
+        .filter(|b| b.turns >= 10 && !b.centroid.is_empty())
+        .collect();
+
+    let lib_sim = |a: &str, b: &str| -> f32 {
+        let va = lib.iter().find(|(id, _)| id == a).map(|(_, v)| v);
+        let vb = lib.iter().find(|(id, _)| id == b).map(|(_, v)| v);
+        match (va, vb) {
+            (Some(x), Some(y)) => gates::cosine_similarity(x, y),
+            _ => 0.0,
+        }
+    };
+
+    let decide = |b: &Built, zmin: f32| -> (Option<Cand>, f32, f32, bool) {
+        let mut sims: Vec<(f32, Cand)> = lib
+            .iter()
+            .map(|(pid, v)| {
+                (
+                    gates::cosine_similarity(&b.centroid, v),
+                    Cand::Profile(pid.clone()),
+                )
+            })
+            .collect();
+        for a in &anchor_set {
+            if a.label == b.label {
+                continue;
+            }
+            sims.push((
+                gates::cosine_similarity(&b.centroid, &a.centroid),
+                Cand::Anchor(a.label.clone()),
+            ));
+        }
+        sims.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap());
+        let (best_cos, best) = (sims[0].0, sims[0].1.clone());
+        let runner = sims.get(1).map(|x| x.0).unwrap_or(-1.0);
+        let others: Vec<f32> = sims[1..].iter().map(|x| x.0).collect();
+        let z = gates::cohort_z_score(best_cos, &others).unwrap_or(f32::NAN);
+        // Same-identity exemption. The runner-up margin exists to refuse a
+        // choice between two DIFFERENT people. When both candidates resolve to
+        // the same person there is no such choice to refuse, and refusing is
+        // how a real speaker becomes permanently unnameable. Three shapes:
+        //   - two enrolled profiles that are each other's near-duplicate
+        //     (one voice enrolled twice — measured at cosine 0.972 here);
+        //   - an enrolled profile and the in-meeting voice already carrying it;
+        //   - two in-meeting voices already carrying the same profile.
+        let ident = |c: &Cand| -> Option<String> {
+            match c {
+                Cand::Profile(p) => Some(p.clone()),
+                Cand::Anchor(l) => anchor_set
+                    .iter()
+                    .find(|a| &a.label == l)
+                    .and_then(|a| a.profile.clone()),
+            }
+        };
+        let runner_cand = sims.get(1).map(|x| x.1.clone());
+        let dup = match (ident(&best), runner_cand.as_ref().and_then(|c| ident(c))) {
+            (Some(a), Some(c)) => {
+                a == c || lib_sim(&a, &c) >= gates::MIN_COSINE_FOR_DUPLICATE_PROFILES
+            }
+            _ => false,
+        };
+        let margin_ok = best_cos - runner >= gates::MIN_ACOUSTIC_RUNNER_UP_MARGIN || dup;
+        let ok = z.is_finite() && z >= zmin && margin_ok;
+        (ok.then_some(best), z, best_cos - runner, dup)
+    };
+
+    println!("\n=== D. PROPOSED unified rule, Z sweep ===");
+    for zmin in [3.0f32, 3.5, 4.0, 4.5, 5.0] {
+        let (mut names, mut merges, mut unknown) = (0, 0, 0);
+        for b in &built {
+            if b.centroid.is_empty() {
+                continue;
+            }
+            match decide(b, zmin).0 {
+                Some(Cand::Profile(_)) => names += 1,
+                Some(Cand::Anchor(_)) => merges += 1,
+                None => unknown += 1,
+            }
+        }
+        println!(
+            "  Z>={zmin:.1}  named {names}  merged-into-a-room-voice {merges}  unknown {unknown}"
+        );
+    }
+
+    println!(
+        "\n  per-cluster at Z >= {:.1} (shipping candidate):",
+        gates::MIN_COHORT_Z_FOR_MATCH
+    );
+    for b in &built {
+        if b.centroid.is_empty() {
+            continue;
+        }
+        let (verdict, z, margin, dup) = decide(b, gates::MIN_COHORT_Z_FOR_MATCH);
+        let v = match &verdict {
+            Some(Cand::Profile(p)) => format!("NAME {}", &p[..6]),
+            Some(Cand::Anchor(l)) => format!("MERGE -> {l}"),
+            None => "unknown".to_string(),
+        };
+        let was = match &b.profile {
+            Some(p) => format!("was NAME {}", &p[..6]),
+            None => "was unknown".to_string(),
+        };
+        println!(
+            "    {:<5} {:>6.1}s turns {:>3}  Z {:>6.2} margin {:.3}{}  {:<18} | {}",
+            b.label,
+            b.speech_s,
+            b.turns,
+            z,
+            margin,
+            if dup {
+                " [dup-exempt]"
+            } else {
+                "             "
+            },
+            v,
+            was
+        );
+    }
+
+    // ---- E. THE SHIPPED PATH ------------------------------------------------
+    // Section D explores a rule; this measures the code that actually ships.
+    // A real `SpeakerEngine` is built, the owner's real library is loaded, each
+    // recorded cluster's real turn embeddings are fed in through the production
+    // entry point, and production's own `apply_acoustic_recognition` decides.
+    println!("\n=== E. Production path re-run over the same clusters ===");
+    let engine = SpeakerEngine::new(format!("replay-{}", &meeting_id[..8]));
+    engine.load_profile_embeddings(lib.iter().map(|(p, v)| (p.clone(), v.clone())).collect());
+    engine.load_profile_names(
+        lib.iter()
+            .map(|(p, _)| (p.clone(), p[..6].to_string()))
+            .collect(),
+    );
+
+    let (mut kept, mut gained, mut dropped, mut still_unknown, mut changed) = (0, 0, 0, 0, 0);
+    for b in &built {
+        if b.centroid.is_empty() {
+            continue;
+        }
+        let label = format!("L{}", b.label);
+        let Some(resolved) = engine.resolve_label(&label) else {
+            continue;
+        };
+        // Feed the cluster's own centroid as its observations. `embedding_count`
+        // drives the evidence-scaled bar, so the count must match reality.
+        for _ in 0..b.turns.min(64) {
+            engine.attach_embedding_to_cluster(&resolved.cluster_id, &b.centroid, true);
+        }
+        let rec = engine.apply_acoustic_recognition(&resolved.cluster_id);
+        // A recognition that finds the profile already living on another
+        // cluster MERGES this one into that holder and reports the holder's id
+        // — the over-split heal. Follow the id the engine reports, not the one
+        // we asked about, or the row lookup below chases a cluster that no
+        // longer exists.
+        let landed_on = rec
+            .as_ref()
+            .map(|r| r.cluster_id.clone())
+            .unwrap_or_else(|| resolved.cluster_id.clone());
+        let merged = rec.as_ref().is_some_and(|r| r.merged.is_some());
+        let got = rec.map(|r| r.profile_id);
+        let now = match &got {
+            Some(p) => format!("NAME {}", &p[..6]),
+            None => "unknown".to_string(),
+        };
+        let was = match &b.profile {
+            Some(p) => format!("was NAME {}", &p[..6]),
+            None => "was unknown".to_string(),
+        };
+        // Truth signal available without asking anyone: a name is supported when
+        // the cluster's own audio scores at least the ordinary match floor
+        // against the profile it carries.
+        let supported = |pid: &str| {
+            lib.iter()
+                .find(|(id, _)| id == pid)
+                .map(|(_, v)| gates::cosine_similarity(&b.centroid, v))
+                .unwrap_or(0.0)
+        };
+        let verdict = match (&b.profile, &got) {
+            (Some(old), Some(new)) if old == new => {
+                kept += 1;
+                "kept".to_string()
+            }
+            (Some(old), Some(new)) => {
+                changed += 1;
+                format!(
+                    "CHANGED (old audio-support {:.3} -> new {:.3})",
+                    supported(old),
+                    supported(new)
+                )
+            }
+            (Some(old), None) => {
+                dropped += 1;
+                format!(
+                    "DROPPED (its audio supported the old name at only {:.3})",
+                    supported(old)
+                )
+            }
+            (None, Some(new)) => {
+                gained += 1;
+                format!("GAINED (audio support {:.3})", supported(new))
+            }
+            (None, None) => {
+                still_unknown += 1;
+                "unknown".to_string()
+            }
+        };
+        println!(
+            "    {:<5} {:>7.1}s turns {:>3}  {:<14} | {:<14} {}{}",
+            b.label,
+            b.speech_s,
+            b.turns,
+            now,
+            was,
+            verdict,
+            if merged {
+                "  [MERGED into the cluster already holding that voice]"
+            } else {
+                ""
+            }
+        );
+        // The reported name must actually be on the row the engine renders.
+        if let Some(pid) = &got {
+            let row_profile = engine
+                .snapshot_rows()
+                .into_iter()
+                .find(|r| r.id == landed_on)
+                .and_then(|r| r.voice_profile_id);
+            assert_eq!(row_profile.as_deref(), Some(pid.as_str()));
+        }
+    }
+    println!(
+        "  kept {kept}  gained {gained}  changed {changed}  dropped {dropped}  still-unknown {still_unknown}"
+    );
+}

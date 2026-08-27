@@ -2150,16 +2150,24 @@ impl SpeakerEngine {
 
         let mut best: Option<(f32, &str)> = None;
         let mut second: f32 = -1.0;
+        let mut second_profile: Option<&str> = None;
+        // Every similarity is kept, not just the top two: they are the impostor
+        // cohort that turns an absolute cosine into a scale-free decision
+        // (LUM-0245). Computing them is free — the scan already visits each.
+        let mut all: Vec<(f32, &str)> = Vec::with_capacity(candidate_count);
         for (profile_id, stored) in candidates {
             let cos = gates::cosine_similarity(centroid, stored);
+            all.push((cos, profile_id));
             match best {
-                Some((b, _)) if cos > b => {
+                Some((b, bp)) if cos > b => {
                     second = b;
+                    second_profile = Some(bp);
                     best = Some((cos, profile_id));
                 }
                 Some(_) => {
                     if cos > second {
                         second = cos;
+                        second_profile = Some(profile_id);
                     }
                 }
                 None => best = Some((cos, profile_id)),
@@ -2177,12 +2185,66 @@ impl SpeakerEngine {
             }
         }
 
-        match gates::acoustic_match(
+        // Two enrolled profiles that are each other's near-duplicate are one
+        // person enrolled twice, so the runner-up margin has no choice to
+        // refuse between them (LUM-0245).
+        let runner_up_is_same_identity = second_profile.is_some_and(|sp| {
+            match (
+                st.profile_embeddings.get(best_profile),
+                st.profile_embeddings.get(sp),
+            ) {
+                (Some(a), Some(b)) => {
+                    gates::cosine_similarity(a, b) >= gates::MIN_COSINE_FOR_DUPLICATE_PROFILES
+                }
+                _ => false,
+            }
+        });
+
+        // The impostor cohort: every other enrolled voice, minus any that is a
+        // duplicate of the best (a duplicate is not an impostor and would
+        // inflate the noise floor this candidate is measured against).
+        let cohort: Vec<f32> = all
+            .iter()
+            .filter(|(_, pid)| *pid != best_profile)
+            .filter(|(_, pid)| {
+                match (
+                    st.profile_embeddings.get(best_profile),
+                    st.profile_embeddings.get(*pid),
+                ) {
+                    (Some(a), Some(b)) => {
+                        gates::cosine_similarity(a, b) < gates::MIN_COSINE_FOR_DUPLICATE_PROFILES
+                    }
+                    _ => true,
+                }
+            })
+            .map(|(cos, _)| *cos)
+            .collect();
+
+        // Preferred path: decide where the best score sits relative to this
+        // candidate's OWN noise floor. The absolute-cosine gate below stays as
+        // the fallback for a roster too small to estimate that floor, and for
+        // the offline sweep's controlled candidate subsets.
+        let verdict = gates::cohort_normalised_match(
             best_cos,
             second,
-            effective_floor,
-            gates::MIN_ACOUSTIC_RUNNER_UP_MARGIN,
-        ) {
+            &cohort,
+            c.embedding_count,
+            gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT,
+            runner_up_is_same_identity,
+        )
+        .unwrap_or_else(|| {
+            if runner_up_is_same_identity {
+                gates::acoustic_match(best_cos, -1.0, effective_floor, 0.0)
+            } else {
+                gates::acoustic_match(
+                    best_cos,
+                    second,
+                    effective_floor,
+                    gates::MIN_ACOUSTIC_RUNNER_UP_MARGIN,
+                )
+            }
+        });
+        match verdict {
             gates::AcousticVerdict::Match => LibraryMatchVerdict::Match {
                 profile_id: best_profile.to_string(),
                 cosine: best_cos,
@@ -3800,6 +3862,9 @@ mod der_eval;
 
 #[cfg(test)]
 mod degenerate_audio;
+
+#[cfg(test)]
+mod owner_replay;
 
 /// Test-only record of what the online clustering actually decided, turn by turn.
 ///
