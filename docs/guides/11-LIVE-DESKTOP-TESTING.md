@@ -1212,6 +1212,31 @@ The simulator uses synthetic content and 12 synthetic speaker IDs. Use it for:
 - partial-to-final rendering, speaker heal, scroll-follow, and empty/error UI;
 - daybreak and dark-theme screenshots.
 
+#### Surfaces added 2026-08-28 — check these too
+
+New surfaces an operator would not think to look for, which is exactly the gap
+this section exists to close:
+
+- **Meetings toolbar — Folder and Tag filters** (LUM-0258). Both *hide
+  themselves when nothing exists to filter by*, so an empty library makes them
+  invisible rather than broken-looking. The dev bridge seeds two folders and two
+  tags so the lane can reach them at all; without that seed this surface cannot
+  be tested here. Check they wrap rather than overflow at tablet width — the row
+  now carries five selects.
+- **Session detail — folder picker and tag chips** (LUM-0258), on the Audio
+  Playback tab. Typing a name and pressing Add creates the tag if it is new.
+- **Audio Playback — volume slider and mute** (LUM-0255), left of the speed
+  picker. The icon distinguishes muted from turned-all-the-way-down.
+- **AI Assistant is a rail, not a takeover** (LUM-0254). With it open the tab
+  content must remain visible and tab clicks must still switch tabs. Both were
+  broken before; a regression here looks exactly like the old behaviour.
+
+**Harness note.** A synthetic `Return` keypress does *not* trigger native
+implicit form submission in the browser pane. The tag input submits correctly
+via its Add button and via `form.requestSubmit()`; if Enter appears not to work
+here, verify with `requestSubmit()` before filing it as a defect. This was
+nearly reported as a bug that did not exist.
+
 Browser panes can report the page as hidden, which throttles timers and causes
 the app to skip hidden-page polling. Record visibility state before measuring
 cadence. If a test overrides it to `visible`, disclose that intervention; the
