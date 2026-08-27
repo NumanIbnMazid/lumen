@@ -1,11 +1,11 @@
 # LUM-0035 — Meeting calendar and app integrations
 
-**Status:** Done
+**Status:** Todo
 **Track:** dashboard-landing  
 **Priority:** P1  
 **Owner:** Unassigned  
 **Created:** 2026-07-05  
-**Updated:** 2026-07-05  
+**Updated:** 2026-08-28  
 **Issue:** #75
 **Related:** `docs/project/redesign/2026-lumen-ai-meeting-platform-redesign.md`
 
@@ -89,3 +89,16 @@ None for planning. Any implementation ticket that changes data shapes must updat
   settings/permission flows, mute documentation) satisfied by the doc.
 
 - 2026-07-25 — **Owner reviewed → Done.** Delivered via PR #152 (merged `3424542`).
+
+
+## Status corrected, 2026-08-28
+
+This ticket read **Done**. Nothing here was built.
+
+Searching `eventkit`, `caldav`, `calendar` and `attendees` across `apps/desktop/src` and
+`apps/desktop/src-tauri/src` finds only date-label formatting, a template emoji id, and a Gregorian
+date helper. There is no event table in the schema, no EventKit binding in `Cargo.toml`, and no ICS
+reader. What was merged in PR #152 was the *requirements document*, not the feature.
+
+This is the exact failure LUM-0147 exists to catch — a ticket marked done-but-unshipped — so the
+status is now Todo. The work itself, and the argument for why it is worth doing, is in LUM-0259.
