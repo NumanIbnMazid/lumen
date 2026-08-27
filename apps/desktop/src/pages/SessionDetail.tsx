@@ -9,6 +9,7 @@ import {
 import { ExportMenu } from '../components/ExportMenu.js';
 import { LanguageChip } from '../components/LanguageChip.js';
 import { LiveCaptionsQuotaBanner } from '../components/LiveCaptionsQuotaBanner.js';
+import { AddSelectionToVocabulary } from '../components/AddSelectionToVocabulary.js';
 import { LiveTranscript } from '../components/LiveTranscript.js';
 import { ParticipantAvatars } from '../components/ParticipantAvatars.js';
 import { SessionAssistant } from '../components/SessionAssistant.js';
@@ -1811,6 +1812,10 @@ function PlaybackTab({
           style={{ borderColor: 'var(--lumen-glass-border)' }}
           aria-label="Playback transcript"
         >
+          {/* LUM-0251: the moment a reader notices a wrong word is the moment
+              they can fix it for next time. A vocabulary that can only be filled
+              from a settings page stays empty. */}
+          <AddSelectionToVocabulary />
           <LiveTranscript
             meetingId={meetingId}
             onSeek={(ms) => seek(ms, true)}
