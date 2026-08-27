@@ -324,6 +324,175 @@ pub fn acoustic_match(
     AcousticVerdict::Match
 }
 
+/// Cohort-normalised acoustic match. `others` are the candidate's similarities
+/// to every enrolled voice EXCEPT the best one and except any near-duplicate of
+/// the best — an impostor cohort must contain only impostors, and a duplicate
+/// enrollment of the same person is not an impostor.
+///
+/// `runner_up_is_same_identity` releases the runner-up margin: that margin
+/// exists to refuse a choice between two DIFFERENT people, and when both
+/// candidates are the same person there is no such choice. Without it a voice
+/// enrolled twice is unnameable forever (measured: two profiles in a 32-voice field library
+/// sit at cosine 0.972, and a 472.9 s speaker was refused at margin 0.010).
+///
+/// Returns `None` when the cohort cannot support a normalised decision, so the
+/// caller falls back to the absolute-cosine gate rather than guessing.
+pub fn cohort_normalised_match(
+    best_cosine: f32,
+    second_cosine: f32,
+    others: &[f32],
+    observations: u32,
+    sanity_floor: f32,
+    runner_up_is_same_identity: bool,
+) -> Option<AcousticVerdict> {
+    let z = cohort_z_score(best_cosine, others)?;
+    // Never name on a similarity the engine itself calls confidently different.
+    // A tight cohort can make a meaningless cosine look like a large z.
+    if best_cosine < sanity_floor {
+        return Some(AcousticVerdict::Unknown);
+    }
+    if !runner_up_is_same_identity && best_cosine - second_cosine < MIN_ACOUSTIC_RUNNER_UP_MARGIN {
+        return Some(AcousticVerdict::Unknown);
+    }
+    let bar = if observations >= MIN_OBSERVATIONS_FOR_RELAXED_COHORT_Z {
+        MIN_COHORT_Z_FOR_WELL_EVIDENCED_MATCH
+    } else {
+        MIN_COHORT_Z_FOR_MATCH
+    };
+    Some(if z >= bar {
+        AcousticVerdict::Match
+    } else {
+        AcousticVerdict::Unknown
+    })
+}
+
+/// Smallest impostor cohort that can estimate a trustworthy noise floor.
+///
+/// The cohort-normalised score below divides by the standard deviation of the
+/// candidate's similarity to every OTHER enrolled voice. With only a handful of
+/// profiles that estimate is itself noise, so a library smaller than this keeps
+/// the absolute-cosine decision.
+pub const MIN_COHORT_FOR_NORMALISED_MATCH: usize = 5;
+
+/// How far above the roster's own noise floor a match must sit to be trusted,
+/// in standard deviations.
+///
+/// **Why a normalised score at all.** The absolute-cosine floors
+/// ([`MIN_ACOUSTIC_COSINE_FOR_MATCH`], [`MIN_ACOUSTIC_COSINE_FOR_SINGLE_OBS_MATCH`])
+/// assume a fixed cosine scale — the comment on the latter states a genuine
+/// same-voice match "sits ~0.97". Measured on real field recordings
+/// (`field_replay.rs`, 2026-08-27) that assumption does not hold: their most
+/// prolific speaker, with **22 minutes** of speech folded into one centroid —
+/// the best evidence this engine can ever hold — scores **0.647** against their
+/// own enrolled profile. Same-voice scores across that meeting ran 0.647–0.926.
+/// A single short turn scores lower still, so a 0.60 single-observation floor
+/// asks a 2-second utterance to beat what 22 minutes achieves. That is why an
+/// enrolled person renders as "Speaker N".
+///
+/// The cosine SCALE does not transfer between the enrollment condition and the
+/// meeting room (different microphone, distance, noise, codec). The cosine
+/// ORDERING transfers fine. So the decision is made on where the best score
+/// sits relative to the same candidate's scores against every other enrolled
+/// voice — a per-candidate, per-condition noise floor that costs nothing extra
+/// to compute, because those similarities are already being calculated.
+///
+/// **Why 3.5 and not 4.0.** The bar shipped at 4.0 and was swept against both
+/// datasets rather than reasoned about. On held-out LibriSpeech at the shortest
+/// chunk the engine will attempt (1.3 s), lowering it recovers refusals and
+/// costs nothing: 91.7% correct at 4.0, 96.7% at 3.5, 98.3% at 3.0, 100% at
+/// 2.5 — with **zero wrong names at every level**. Those refusals were buying
+/// no precision on that data.
+///
+/// They do on harder data, which is what stops this going lower. Replayed over
+/// real field recordings, two names the audio flatly refutes sit at z = 3.12
+/// and z = 2.06; anything at or below 3.0 admits them. 3.5 clears both, keeps
+/// every correct name, and additionally CORRECTS a third — a cluster carrying a
+/// name its own audio scored 0.043 against is re-matched to the voice it scores
+/// 0.540 against, instead of merely being withdrawn.
+pub const MIN_COHORT_Z_FOR_MATCH: f32 = 3.5;
+
+/// Observations after which a cluster's centroid is well enough evidenced to
+/// be trusted at the relaxed bar below. Far above
+/// [`MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY`] on purpose: authority decides
+/// whether a centroid may veto a merge, this decides whether a moderate
+/// separation from the roster is believable.
+pub const MIN_OBSERVATIONS_FOR_RELAXED_COHORT_Z: u32 = 10;
+
+/// Relaxed bar for a cluster carrying [`MIN_OBSERVATIONS_FOR_RELAXED_COHORT_Z`]
+/// observations or more.
+///
+/// Chosen from a five-meeting field replay, not from a sweep on public
+/// audio. Every name whose own audio supports it scored at or above **3.44**
+/// (the weakest was a 188.9 s / 53-turn speaker at 3.44); every name the audio
+/// refutes scored at or below **3.12** (a 15.7 s / 4-turn cluster; the worst
+/// mislabel, 1.5 s, scored 2.06). Placing the relaxed bar at 3.3 keeps every
+/// true name and drops every false one, and the bar only relaxes for clusters
+/// with enough observations that a moderate separation is not noise — the two
+/// refuted names both sat far below the observation floor.
+pub const MIN_COHORT_Z_FOR_WELL_EVIDENCED_MATCH: f32 = 3.3;
+
+/// Two enrolled profiles this alike are the same person enrolled twice.
+///
+/// The runner-up margin exists to refuse a choice between two DIFFERENT people.
+/// When the best and the runner-up are each other's near-duplicate, there is no
+/// such choice to refuse — both names point at one voice. Without this, a
+/// duplicate enrollment makes BOTH profiles permanently unnameable: measured on
+/// a 32-voice field library, two profiles sit at cosine 0.972, so even a perfect
+/// 1.000 self-match leaves a 0.028 margin and fails the 0.05 gate forever.
+pub const MIN_COSINE_FOR_DUPLICATE_PROFILES: f32 = 0.90;
+
+/// Below this, a cluster's own centroid no longer supports the automatic name
+/// it carries, and that name is withdrawn (LUM-0245).
+///
+/// A deliberately generous floor, and deliberately NOT the operator-configurable
+/// match threshold: withdrawing is a correction, so it must fire only when the
+/// audio actively refutes the name, never merely because a centroid drifted near
+/// a decision boundary. Measured across a five-meeting field replay, every name its
+/// own audio supports scored **0.610 or better**, while the three names that
+/// survived to the end of a meeting wrongly scored **0.361, 0.158 and 0.043** —
+/// a quarter-of-a-unit gap with nothing in it.
+pub const MIN_ACOUSTIC_COSINE_TO_RETAIN_AUTO_NAME: f32 = 0.40;
+
+/// How decisively a thin, unnamed cluster must prefer ONE established voice in
+/// the room before it is absorbed into it (LUM-0245).
+///
+/// The absolute similarity between two clusters recorded in the same room does
+/// not transfer any better than the library one does — measured across a
+/// five-meeting field replay, a fragment that genuinely belongs to an established voice scores
+/// anywhere from 0.42 to 0.81 against it, which is why the 0.60 fold bar in the
+/// stop-time drain catches almost none of them. The MARGIN does transfer, and
+/// cleanly: across five meetings every fragment that belonged to an established
+/// voice preferred it by **0.251 or more**, and every fragment that belonged to
+/// nobody preferred its nearest by **0.127 or less**. Nothing landed in between.
+pub const MIN_IN_ROOM_MARGIN_FOR_ABSORPTION: f32 = 0.20;
+
+/// Where the best score sits relative to the candidate's own similarity
+/// distribution against the rest of the roster, in standard deviations.
+///
+/// `other_cosines` must EXCLUDE the best score itself. Returns `None` when the
+/// cohort is too small, or degenerate (zero spread), to say anything — callers
+/// then fall back to the absolute-cosine decision rather than guessing.
+pub fn cohort_z_score(best_cosine: f32, other_cosines: &[f32]) -> Option<f32> {
+    if other_cosines.len() < MIN_COHORT_FOR_NORMALISED_MATCH {
+        return None;
+    }
+    let n = other_cosines.len() as f32;
+    let mean = other_cosines.iter().sum::<f32>() / n;
+    let var = other_cosines
+        .iter()
+        .map(|s| (s - mean) * (s - mean))
+        .sum::<f32>()
+        / n;
+    let sd = var.sqrt();
+    // A degenerate spread would divide a real difference by ~0 and report
+    // certainty from no evidence. Non-finite inputs must never become a match.
+    if !sd.is_finite() || sd <= 1e-6 || !mean.is_finite() || !best_cosine.is_finite() {
+        return None;
+    }
+    let z = (best_cosine - mean) / sd;
+    z.is_finite().then_some(z)
+}
+
 /// True when two embeddings are the same physical voice at the given threshold.
 /// The D-SPK-1 acoustic-over-string invariant; kept as a named helper for the
 /// gate tests that pin it (production inlines the same comparison).
@@ -836,5 +1005,149 @@ mod tests {
             &[],
             MIN_ACOUSTIC_COSINE_FOR_MATCH
         ));
+    }
+
+    // -----------------------------------------------------------------
+    // Cohort-normalised matching (LUM-0245)
+    // -----------------------------------------------------------------
+
+    /// A cohort of impostor scores with the given mean and spread.
+    fn cohort(mean: f32, spread: f32, n: usize) -> Vec<f32> {
+        (0..n)
+            .map(|i| {
+                let s = if i % 2 == 0 { 1.0 } else { -1.0 };
+                mean + s * spread
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_cohort_too_small_or_too_flat_refuses_to_normalise() {
+        // Fewer impostors than the floor: no trustworthy noise estimate.
+        assert!(cohort_z_score(0.9, &[0.1, 0.2, 0.3, 0.4]).is_none());
+        // Zero spread would divide a real difference by ~0 and manufacture
+        // certainty out of nothing.
+        assert!(cohort_z_score(0.9, &[0.1; 12]).is_none());
+        // Non-finite inputs must never become a match.
+        assert!(cohort_z_score(f32::NAN, &cohort(0.1, 0.05, 12)).is_none());
+        assert!(cohort_z_score(0.9, &[0.1, f32::NAN, 0.2, 0.3, 0.4, 0.5]).is_none());
+    }
+
+    #[test]
+    fn the_score_is_where_the_best_sits_above_the_rosters_own_noise() {
+        // mean 0.10, sd 0.05 → 0.60 is ten standard deviations clear.
+        let z = cohort_z_score(0.60, &cohort(0.10, 0.05, 20)).expect("z");
+        assert!((z - 10.0).abs() < 0.01, "z = {z}");
+        // The SAME separation at a different absolute scale scores the same.
+        // This is the whole point: real rooms depress every cosine, and
+        // a fixed floor reads that as "no match" while the ordering is intact.
+        let z_low = cohort_z_score(0.30, &cohort(0.05, 0.025, 20)).expect("z");
+        assert!((z_low - 10.0).abs() < 0.01, "z = {z_low}");
+    }
+
+    #[test]
+    fn a_meaningless_cosine_cannot_be_rescued_by_a_tight_cohort() {
+        // A very tight impostor cohort makes a tiny absolute similarity look
+        // like a huge z. Below the confidently-different bound it is still not
+        // a person, whatever the normalised score says.
+        let others = cohort(0.001, 0.0005, 20);
+        let z = cohort_z_score(0.20, &others).expect("z");
+        assert!(z > 100.0, "the cohort really is that tight: {z}");
+        assert_eq!(
+            cohort_normalised_match(
+                0.20,
+                0.05,
+                &others,
+                50,
+                MAX_ACOUSTIC_COSINE_FOR_DISTINCT,
+                false
+            ),
+            Some(AcousticVerdict::Unknown)
+        );
+    }
+
+    #[test]
+    fn the_bar_relaxes_only_for_a_well_evidenced_centroid() {
+        // Construct a candidate sitting at z ≈ 3.5: above the relaxed bar,
+        // below the thin one.
+        // z ~ 3.4: above the relaxed bar, below the thin one.
+        let others = cohort(0.10, 0.10, 20);
+        let best = 0.10 + 3.4 * 0.10;
+        let z = cohort_z_score(best, &others).expect("z");
+        assert!((z - 3.4).abs() < 0.01, "z = {z}");
+        assert_eq!(
+            cohort_normalised_match(
+                best,
+                0.20,
+                &others,
+                MIN_OBSERVATIONS_FOR_RELAXED_COHORT_Z,
+                MAX_ACOUSTIC_COSINE_FOR_DISTINCT,
+                false
+            ),
+            Some(AcousticVerdict::Match)
+        );
+        // One observation short of the relaxed tier, the same candidate is
+        // refused: z 3.5 is below the thin bar.
+        assert!(
+            MIN_COHORT_Z_FOR_MATCH > z,
+            "the thin bar must sit above this z"
+        );
+        assert_eq!(
+            cohort_normalised_match(
+                best,
+                0.20,
+                &others,
+                MIN_OBSERVATIONS_FOR_RELAXED_COHORT_Z - 1,
+                MAX_ACOUSTIC_COSINE_FOR_DISTINCT,
+                false
+            ),
+            Some(AcousticVerdict::Unknown)
+        );
+    }
+
+    #[test]
+    fn a_voice_enrolled_twice_is_still_nameable() {
+        // The exact shape Measured on a 32-voice field library: two profiles at
+        // cosine 0.972, so a real speaker scores 0.948 against one and 0.938
+        // against the other — a 0.010 margin. Without the exemption the margin
+        // gate refuses forever and a 472.9 s speaker never gets their name.
+        let others = cohort(0.15, 0.08, 20);
+        assert_eq!(
+            cohort_normalised_match(
+                0.948,
+                0.938,
+                &others,
+                150,
+                MAX_ACOUSTIC_COSINE_FOR_DISTINCT,
+                false
+            ),
+            Some(AcousticVerdict::Unknown),
+            "two different people this close must stay ambiguous"
+        );
+        assert_eq!(
+            cohort_normalised_match(
+                0.948,
+                0.938,
+                &others,
+                150,
+                MAX_ACOUSTIC_COSINE_FOR_DISTINCT,
+                true
+            ),
+            Some(AcousticVerdict::Match),
+            "one person enrolled twice must be named"
+        );
+    }
+
+    #[test]
+    fn without_a_cohort_the_caller_is_told_to_fall_back() {
+        assert!(cohort_normalised_match(
+            0.99,
+            0.10,
+            &[0.1, 0.2],
+            50,
+            MAX_ACOUSTIC_COSINE_FOR_DISTINCT,
+            false
+        )
+        .is_none());
     }
 }

@@ -262,7 +262,9 @@ export function normalizeSettingsInbound(s: Settings): Settings {
   const liveTranscriptMode: 'speed' | 'balanced' | 'accuracy' = (() => {
     const raw =
       typeof s.liveTranscriptMode === 'string' ? s.liveTranscriptMode.trim().toLowerCase() : '';
-    return raw === 'speed' || raw === 'balanced' || raw === 'accuracy' ? raw : 'accuracy';
+    // LUM-0244: the out-of-box preset is `speed`, matching the backend
+    // default (`ipc/settings.rs`); `accuracy` stays selectable.
+    return raw === 'speed' || raw === 'balanced' || raw === 'accuracy' ? raw : 'speed';
   })();
   const uplinkMaxRaw = Number(s.liveTranscriptUplinkMaxSeconds);
   const liveTranscriptUplinkMaxSeconds =
@@ -299,8 +301,12 @@ export function normalizeSettingsInbound(s: Settings): Settings {
     speakerMatchThreshold: parseSpeakerThreshold(s.speakerMatchThreshold),
     maxSpeakers: parseMaxSpeakers(s.maxSpeakers),
     captureSystemAudio: Boolean(s.captureSystemAudio),
+    // Off by default: a recording that silently starts muted reads as a
+    // recording that is not working, and the words lost before somebody
+    // notices are unrecoverable. Muting is one click away; unspoken audio is
+    // not. A config that already carries a choice keeps it.
     meetingMutePrivacyEnabled:
-      s.meetingMutePrivacyEnabled !== undefined ? Boolean(s.meetingMutePrivacyEnabled) : true,
+      s.meetingMutePrivacyEnabled !== undefined ? Boolean(s.meetingMutePrivacyEnabled) : false,
     summaryTemplate: normalizeRecapTemplateId(s.summaryTemplate ?? 'smart_recap'),
     speechmaticsRegion: region,
     liveTranscriptionBackend,

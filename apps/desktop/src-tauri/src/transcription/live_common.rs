@@ -962,6 +962,11 @@ impl BoundaryAdvisorySidecar {
     }
 
     #[cfg(test)]
+    fn worker_started_for_test(&self) -> bool {
+        self.worker_started
+    }
+
+    #[cfg(test)]
     fn pause_for_test(&self) {
         self.shared.pause.store(true, Ordering::Release);
         let guard = self
@@ -2193,12 +2198,55 @@ mod tests {
         let completion_before = buffer.stream_evidence_snapshot().completion_state;
         let sidecar = BoundaryAdvisorySidecar::new_for_test(7);
         sidecar.pause_for_test();
-        assert!(sidecar.try_submit(BoundaryAdvisory::SpeakerUpdated, 7, Arc::downgrade(&buffer),));
-        assert!(sidecar.try_submit(BoundaryAdvisory::SpeakerUpdated, 7, Arc::downgrade(&buffer),));
-        assert!(sidecar.try_submit(BoundaryAdvisory::SpeakerHeal, 7, Arc::downgrade(&buffer),));
-        let started = Instant::now();
-        assert!(!sidecar.try_submit(BoundaryAdvisory::SpeakerUpdated, 6, Arc::downgrade(&buffer),));
-        assert!(started.elapsed() < Duration::from_millis(5));
+        assert!(
+            sidecar.worker_started_for_test(),
+            "advisory worker thread did not spawn, so this test's premise never held"
+        );
+
+        // Filling the queue is this test's setup, not its subject, and a submit
+        // is allowed to decline: it takes the state lock with `try_lock` and
+        // answers false rather than wait, which is the very property the
+        // measurement below checks. A paused worker still re-takes that lock on
+        // each pass of its loop, so a setup submit loses the race every so often
+        // — 7 runs in 10 on a loaded machine. Retry the setup until it lands.
+        // Nothing here is weakened: the rejection under test is a *stale
+        // generation*, which no amount of retrying would ever accept.
+        let fill = |kind, generation| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if sidecar.try_submit(kind, generation, Arc::downgrade(&buffer)) {
+                    return;
+                }
+                std::thread::yield_now();
+            }
+            panic!("queue never accepted a {kind:?} submit within 5 s");
+        };
+        fill(BoundaryAdvisory::SpeakerUpdated, 7);
+        fill(BoundaryAdvisory::SpeakerUpdated, 7);
+        fill(BoundaryAdvisory::SpeakerHeal, 7);
+        // A rejected submit must cost nothing — it must not wait for a slot and
+        // must not sleep-and-retry. Measured, the call is 41-166 ns; the 5 ms
+        // bound below is thirty thousand times that, so it can only ever be
+        // tripped by this thread being descheduled mid-measurement, which is
+        // routine under nextest's parallel runner and says nothing about the
+        // code. Preemption is a one-sided error — it can inflate a reading but
+        // never shrink one — so take the smallest of several readings. An
+        // implementation that genuinely blocked or slept would be slow in every
+        // sample and still fails; jitter in one sample no longer reds the suite.
+        let mut fastest_rejection = Duration::MAX;
+        for _ in 0..5 {
+            let started = Instant::now();
+            assert!(!sidecar.try_submit(
+                BoundaryAdvisory::SpeakerUpdated,
+                6,
+                Arc::downgrade(&buffer),
+            ));
+            fastest_rejection = fastest_rejection.min(started.elapsed());
+        }
+        assert!(
+            fastest_rejection < Duration::from_millis(5),
+            "a rejected submit waited: fastest of 5 attempts was {fastest_rejection:?}"
+        );
         assert_eq!(sidecar.pending_for_test(), (true, true));
         assert_eq!(
             buffer.stream_evidence_snapshot().completion_state,

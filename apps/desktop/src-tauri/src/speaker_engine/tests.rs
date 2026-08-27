@@ -941,6 +941,26 @@ fn voice_b() -> Vec<f32> {
 fn voice_a_take2() -> Vec<f32> {
     vec![0.98, 0.05, 0.1, 0.05]
 }
+/// Two DIFFERENT voices that are near-tied against an A-shaped centroid:
+/// each sits at cosine ≈ 0.71 to voice A, and only ≈ 0.5 to each other — so
+/// they are genuinely two people, not one person enrolled twice. This is the
+/// shape the runner-up margin exists to refuse.
+fn rival_one() -> Vec<f32> {
+    vec![
+        std::f32::consts::FRAC_1_SQRT_2,
+        std::f32::consts::FRAC_1_SQRT_2,
+        0.0,
+        0.0,
+    ]
+}
+fn rival_two() -> Vec<f32> {
+    vec![
+        std::f32::consts::FRAC_1_SQRT_2,
+        0.0,
+        std::f32::consts::FRAC_1_SQRT_2,
+        0.0,
+    ]
+}
 
 #[test]
 fn turn_embedding_builds_centroid_never_creates_cluster() {
@@ -1564,7 +1584,9 @@ fn d_spk_2_library_match_confidence_gate() {
     e.load_profile_embeddings(vec![("vp-b".into(), voice_b())]);
     // Confident single match.
     match e.seeded_acoustic_library_match(&r.cluster_id) {
-        LibraryMatchVerdict::Match { profile_id, cosine } => {
+        LibraryMatchVerdict::Match {
+            profile_id, cosine, ..
+        } => {
             assert_eq!(profile_id, "vp-a");
             assert!(cosine > 0.9);
         }
@@ -1582,19 +1604,81 @@ fn d_spk_2_library_match_confidence_gate() {
         LibraryMatchVerdict::Unknown
     );
 
-    // Two near-tied enrolled voices → ambiguous → Unknown.
+    // Two near-tied enrolled voices that are DIFFERENT people → ambiguous →
+    // Unknown. This is what the runner-up margin is for: naming either one
+    // would be a coin flip printed as a real person's name.
     let tied = engine();
     let tied_cluster = tied.resolve_label("S1").expect("r").cluster_id;
     let _ = tied.observe_turn_embedding("S1", &voice_a());
     let _ = tied.observe_turn_embedding("S1", &voice_a_take2());
     tied.load_profile_embeddings(vec![
-        ("vp-a".into(), voice_a()),
-        ("vp-a2".into(), voice_a_take2()),
+        ("vp-rival-1".into(), rival_one()),
+        ("vp-rival-2".into(), rival_two()),
     ]);
     assert_eq!(
         tied.seeded_acoustic_library_match(&tied_cluster),
         LibraryMatchVerdict::Unknown
     );
+
+    // Two near-tied enrolled entries that are the SAME person enrolled twice →
+    // NAME them (LUM-0245). There is no choice between two people to refuse
+    // here, and refusing is how a real speaker becomes permanently unnameable:
+    // Measured on a 32-voice field library, two profiles sit at cosine 0.972, and a
+    // 472.9 s / 155-turn speaker was refused at margin 0.010 and had to be
+    // named by hand. `voice_a_take2` is a second take of `voice_a` (≈ 0.99).
+    let duplicated = engine();
+    let duplicated_cluster = duplicated.resolve_label("S1").expect("r").cluster_id;
+    let _ = duplicated.observe_turn_embedding("S1", &voice_a());
+    let _ = duplicated.observe_turn_embedding("S1", &voice_a_take2());
+    duplicated.load_profile_embeddings(vec![
+        ("vp-a".into(), voice_a()),
+        ("vp-a2".into(), voice_a_take2()),
+    ]);
+    match duplicated.seeded_acoustic_library_match(&duplicated_cluster) {
+        LibraryMatchVerdict::Match { cosine, .. } => assert!(cosine > 0.9),
+        other => panic!("a voice enrolled twice must still be nameable, got {other:?}"),
+    }
+}
+
+/// LUM-0245. The duplicate exemption lets one voice enrolled twice be named at
+/// all — but leaves which of the two names gets printed to whichever vector
+/// scored a hair higher, and between profiles 0.97 alike that is noise. One
+/// person could then appear under both names inside a single meeting, which is
+/// the "same person, two speakers" shape the whole ticket exists to remove.
+///
+/// A duplicate already established in this meeting wins. The library keeps both
+/// entries — merging them is the owner's call — but the meeting stays
+/// internally consistent.
+#[test]
+fn a_duplicate_pair_keeps_one_name_within_a_meeting() {
+    let e = engine();
+    e.load_profile_embeddings(vec![
+        ("vp-a".into(), voice_a()),
+        ("vp-a2".into(), voice_a_take2()),
+    ]);
+    e.load_profile_names(vec![
+        ("vp-a".into(), "Ada".into()),
+        ("vp-a2".into(), "Ada (second enrolment)".into()),
+    ]);
+
+    // One cluster is already established under the SECOND entry.
+    let first = e.resolve_label("S1").expect("r").cluster_id;
+    assert!(e.attach_embedding_to_cluster(&first, &voice_a_take2(), true));
+    assert!(e.link_profile(&first, "vp-a2"));
+
+    // A new cluster of the same voice arrives. Whichever entry scores higher on
+    // this turn, the meeting must not gain a second name for one person.
+    let second = e.resolve_label("S2").expect("r").cluster_id;
+    assert!(e.attach_embedding_to_cluster(&second, &voice_a(), true));
+    assert!(e.attach_embedding_to_cluster(&second, &voice_a_take2(), true));
+
+    match e.seeded_acoustic_library_match(&second) {
+        LibraryMatchVerdict::Match { profile_id, .. } => assert_eq!(
+            profile_id, "vp-a2",
+            "the duplicate already in this meeting must win, or one voice gets two names"
+        ),
+        other => panic!("a voice enrolled twice must still be nameable, got {other:?}"),
+    }
 }
 
 #[test]
@@ -1609,9 +1693,14 @@ fn voice_library_unknown_decisions_have_no_routine_log_path() {
     assert!(ambiguous.register_manual_cluster(ambiguous_cluster, "S1", None, None));
     assert!(ambiguous.attach_embedding_to_cluster(ambiguous_cluster, &voice_a(), true));
     assert!(ambiguous.attach_embedding_to_cluster(ambiguous_cluster, &voice_a_take2(), true));
+    // Two DIFFERENT enrolled voices, near-tied against this centroid: the
+    // genuinely ambiguous shape, which is the one that returns Unknown after
+    // every eligible turn and so is the log-amplification risk. (Two takes of
+    // ONE voice now resolve to a name — LUM-0245 — so they no longer exercise
+    // this branch.)
     ambiguous.load_profile_embeddings(vec![
-        ("profile-private-a".into(), voice_a()),
-        ("profile-private-b".into(), voice_a_take2()),
+        ("profile-private-a".into(), rival_one()),
+        ("profile-private-b".into(), rival_two()),
     ]);
     for _ in 0..32 {
         assert_eq!(
@@ -1696,7 +1785,10 @@ fn lum_0025_correction_negative_blocks_repeat_mistake() {
             cosine: e3
                 .embedding_for_cluster(&r3.cluster_id)
                 .map(|(c, _)| gates::cosine_similarity(&c, &voice_a()))
-                .unwrap_or(0.0)
+                .unwrap_or(0.0),
+            // One profile is far too small a roster to estimate a noise floor,
+            // so this is the absolute-cosine fallback, not a normalised match.
+            normalised: false,
         }
     );
 }
@@ -1804,6 +1896,160 @@ fn acoustic_first_clustering_separates_two_label_less_voices() {
     let labels: std::collections::HashSet<String> =
         e.snapshot_rows().into_iter().map(|r| r.label).collect();
     assert!(labels.contains("A1") && labels.contains("A2"));
+}
+
+// ---------------------------------------------------------------------
+// LUM-0244 — corroborated origination (the live path's gate)
+// ---------------------------------------------------------------------
+
+#[test]
+fn a_first_sighting_of_a_new_voice_does_not_originate_when_gated() {
+    // One odd window used to mint a phantom `A{n}` on the spot. Gated, the
+    // first sighting is only remembered — no cluster, no roster entry.
+    let e = engine();
+    let verdict = e.assign_turn_acoustically_corroborated(&[1.0, 0.0, 0.0, 0.0]);
+    assert!(matches!(
+        verdict,
+        crate::speaker_engine::AcousticAssignment::PendingFirstSighting
+    ));
+    assert!(
+        e.snapshot_rows().is_empty(),
+        "a first sighting must not create a cluster"
+    );
+}
+
+#[test]
+fn a_second_resembling_sighting_originates_the_voice() {
+    // The second sighting is the corroboration a single window cannot fake:
+    // the voice is born one sighting later, and from then on it matches.
+    let e = engine();
+    let v1 = vec![1.0f32, 0.0, 0.0, 0.0];
+    // cosine(v1, v2) = 0.8 — inside the [0.40, 0.90) corroboration band.
+    let v2 = vec![0.8f32, 0.6, 0.0, 0.0];
+    assert!(matches!(
+        e.assign_turn_acoustically_corroborated(&v1),
+        crate::speaker_engine::AcousticAssignment::PendingFirstSighting
+    ));
+    let born = e.assign_turn_acoustically_corroborated(&v2);
+    let crate::speaker_engine::AcousticAssignment::Originated(id) = born else {
+        panic!("the second sighting must originate the voice, got {born:?}");
+    };
+    // cosine(close, v2) ≈ 1.0 → folds into the born cluster.
+    let close = vec![0.85f32, 0.53, 0.0, 0.0];
+    let folded = e.assign_turn_acoustically_corroborated(&close);
+    assert!(
+        matches!(
+            folded,
+            crate::speaker_engine::AcousticAssignment::Matched(ref matched) if *matched == id
+        ),
+        "a resembling turn must fold into the born cluster, got {folded:?}"
+    );
+    assert_eq!(e.snapshot_rows().len(), 1, "exactly one acoustic speaker");
+}
+
+#[test]
+fn a_gray_zone_sighting_is_refused_and_never_remembered() {
+    // 0.30–0.40 from a known voice is where same-voice drift lives: refused,
+    // and NOT remembered as a pending voice — otherwise drift would
+    // corroborate itself into a phantom on the next drifted window.
+    let e = engine();
+    // Establish the known voice through the legacy ungated path (test setup,
+    // not the behaviour under test).
+    let known = e.assign_turn_acoustically(&voice_a()).expect("known voice");
+    let gray = vec![0.35f32, 0.937, 0.0, 0.0]; // cosine(gray, voice_a) ≈ 0.35
+    let first = e.assign_turn_acoustically_corroborated(&gray);
+    assert!(
+        matches!(first, crate::speaker_engine::AcousticAssignment::Refused),
+        "the gray zone must refuse outright, got {first:?}"
+    );
+    let second = e.assign_turn_acoustically_corroborated(&gray);
+    assert!(
+        matches!(second, crate::speaker_engine::AcousticAssignment::Refused),
+        "a forgotten sighting can never corroborate itself, got {second:?}"
+    );
+    assert_eq!(
+        e.snapshot_rows().len(),
+        1,
+        "only the established voice may exist"
+    );
+    assert_eq!(
+        e.snapshot_rows()[0].id,
+        known,
+        "the established voice is untouched"
+    );
+}
+
+#[test]
+fn the_legacy_ungated_entry_still_originates_on_first_sighting() {
+    // The offline sweep and the older engine tests are written against
+    // first-sighting origination; the live gate must not change that
+    // baseline.
+    let e = engine();
+    assert!(e.assign_turn_acoustically(&voice_a()).is_some());
+    assert_eq!(e.snapshot_rows().len(), 1);
+}
+
+#[test]
+fn originate_pending_voice_is_stop_time_origination_with_the_distinct_floor() {
+    // LUM-0244's stop-time drain: a clearly-distinct one-shot voice gets its
+    // cluster for the record; a gray-zone sighting still does not become a
+    // person; a sighting that now matches an established voice folds there.
+    let e = engine();
+    let known = e.assign_turn_acoustically(&voice_a()).expect("known voice");
+
+    // Distinct (cosine 0.0 vs the known voice): originates immediately,
+    // bypassing the second-sighting requirement — the meeting is over.
+    let one_shot = e
+        .originate_pending_voice(&[0.0, 0.0, 1.0, 0.0])
+        .expect("distinct one-shot voice originates at stop");
+    assert_ne!(one_shot, known);
+
+    // Gray zone (cosine ≈ 0.35 vs the known voice): refused even at stop.
+    assert!(e
+        .originate_pending_voice(&[0.35, 0.937, 0.0, 0.0])
+        .is_none());
+
+    // A sighting matching the known voice folds there instead of duplicating.
+    let folded = e.originate_pending_voice(&voice_a_take2());
+    assert_eq!(folded.as_deref(), Some(known.as_str()));
+    assert_eq!(
+        e.snapshot_rows().len(),
+        2,
+        "no duplicate of the known voice may appear"
+    );
+}
+
+#[test]
+fn the_gate_does_not_refuse_a_second_distinct_voice() {
+    // Two voices alternating from the start: each originates on its own
+    // second sighting, neither blocks the other.
+    let e = engine();
+    let a = vec![1.0f32, 0.0, 0.0, 0.0];
+    let b = vec![0.0f32, 0.0, 1.0, 0.0];
+    // Second sightings: cosine 0.85 against their own first sightings
+    // (inside the band), 0.0 against each other's (stays distinct).
+    let a2 = vec![0.85f32, 0.527, 0.0, 0.0];
+    let b2 = vec![0.0f32, 0.0, 0.85, 0.527];
+    assert!(matches!(
+        e.assign_turn_acoustically_corroborated(&a),
+        crate::speaker_engine::AcousticAssignment::PendingFirstSighting
+    ));
+    assert!(matches!(
+        e.assign_turn_acoustically_corroborated(&b),
+        crate::speaker_engine::AcousticAssignment::PendingFirstSighting
+    ));
+    let a2_verdict = e.assign_turn_acoustically_corroborated(&a2);
+    let b2_verdict = e.assign_turn_acoustically_corroborated(&b2);
+    let ida = match a2_verdict {
+        crate::speaker_engine::AcousticAssignment::Originated(id) => id,
+        other => panic!("voice a must originate on its second sighting: {other:?}"),
+    };
+    let idb = match b2_verdict {
+        crate::speaker_engine::AcousticAssignment::Originated(id) => id,
+        other => panic!("voice b must originate on its second sighting: {other:?}"),
+    };
+    assert_ne!(ida, idb);
+    assert_eq!(e.snapshot_rows().len(), 2);
 }
 
 #[test]
@@ -2303,4 +2549,224 @@ fn voice_library_match_synthetic_scale() {
             borrowed_elapsed.as_nanos() / decisions as u128,
         );
     }
+}
+
+// ---------------------------------------------------------------------
+// A settled automatic name is re-checked against later audio (LUM-0245)
+// ---------------------------------------------------------------------
+
+/// Drive one cluster the way the acoustic worker does: fold a turn embedding,
+/// then give recognition a chance to act on the new centroid.
+fn feed_turn(e: &SpeakerEngine, cluster_id: &str, emb: &[f32]) {
+    assert!(e.attach_embedding_to_cluster(cluster_id, emb, true));
+    let _ = e.apply_acoustic_recognition(cluster_id);
+}
+
+fn profile_of(e: &SpeakerEngine, cluster_id: &str) -> Option<String> {
+    e.snapshot_rows()
+        .into_iter()
+        .find(|r| r.id == cluster_id)
+        .and_then(|r| r.voice_profile_id)
+}
+
+#[test]
+fn a_settled_auto_name_is_withdrawn_once_the_audio_refutes_it() {
+    // The defect this pins, measured across a five-meeting field replay: three
+    // automatic names survived to the end of a meeting while their cluster's
+    // own centroid scored 0.361, 0.158 and 0.043 against the profile they
+    // carried. `eligible_for_acoustic_naming` re-checks only Anonymous and
+    // still-thin Auto clusters, so once a name reached authority no amount of
+    // contradicting audio could move it.
+    let e = engine();
+    e.load_profile_embeddings(vec![("vp-a".into(), voice_a())]);
+    e.load_profile_names(vec![("vp-a".into(), "Ada".into())]);
+    let cluster = e.resolve_label("S1").expect("resolved").cluster_id;
+
+    // Two agreeing turns of voice A: named at authority, so it is settled —
+    // NOT the still-thin below-authority case LUM-0231 already handled.
+    feed_turn(&e, &cluster, &voice_a());
+    feed_turn(&e, &cluster, &voice_a_take2());
+    assert_eq!(profile_of(&e, &cluster).as_deref(), Some("vp-a"));
+    assert!(
+        !e.acoustic_match_is_below_authority(&cluster),
+        "the name must be settled for this test to mean anything"
+    );
+
+    // Now the cluster keeps collecting a DIFFERENT voice. The centroid walks
+    // away from voice A; the name must not walk with it.
+    for _ in 0..8 {
+        feed_turn(&e, &cluster, &voice_b());
+    }
+    assert_eq!(
+        profile_of(&e, &cluster),
+        None,
+        "a name its own audio no longer supports must be withdrawn"
+    );
+}
+
+#[test]
+fn a_supported_name_survives_and_a_manual_one_is_never_touched() {
+    // Retention: more of the SAME voice must never cost a cluster its name.
+    let steady = engine();
+    steady.load_profile_embeddings(vec![("vp-a".into(), voice_a())]);
+    steady.load_profile_names(vec![("vp-a".into(), "Ada".into())]);
+    let c = steady.resolve_label("S1").expect("r").cluster_id;
+    feed_turn(&steady, &c, &voice_a());
+    feed_turn(&steady, &c, &voice_a_take2());
+    for _ in 0..12 {
+        feed_turn(&steady, &c, &voice_a());
+    }
+    assert_eq!(profile_of(&steady, &c).as_deref(), Some("vp-a"));
+
+    // A user assertion is terminal: even audio that flatly contradicts it is
+    // not grounds for the engine to overrule the person who typed the name.
+    let manual = engine();
+    manual.load_profile_embeddings(vec![("vp-a".into(), voice_a())]);
+    manual.load_profile_names(vec![("vp-a".into(), "Ada".into())]);
+    let m = manual.resolve_label("S1").expect("r").cluster_id;
+    feed_turn(&manual, &m, &voice_a());
+    assert!(manual.link_profile(&m, "vp-a"));
+    assert!(manual.rename(&m, "Ada"));
+    for _ in 0..12 {
+        feed_turn(&manual, &m, &voice_b());
+    }
+    assert_eq!(
+        profile_of(&manual, &m).as_deref(),
+        Some("vp-a"),
+        "a manual identity must survive any acoustic disagreement"
+    );
+}
+
+#[test]
+fn re_checking_waits_for_materially_new_evidence() {
+    // Without a growth milestone the check would run on every single turn, and
+    // a centroid wobbling near the retention floor would flip the name back
+    // and forth in front of the reader. One turn after the name settles is not
+    // enough new evidence to overturn it.
+    let e = engine();
+    e.load_profile_embeddings(vec![("vp-a".into(), voice_a())]);
+    e.load_profile_names(vec![("vp-a".into(), "Ada".into())]);
+    let c = e.resolve_label("S1").expect("r").cluster_id;
+    feed_turn(&e, &c, &voice_a());
+    feed_turn(&e, &c, &voice_a_take2());
+    assert_eq!(profile_of(&e, &c).as_deref(), Some("vp-a"));
+    // One contradicting turn: the centroid is still overwhelmingly voice A,
+    // and the name stays.
+    feed_turn(&e, &c, &voice_b());
+    assert_eq!(profile_of(&e, &c).as_deref(), Some("vp-a"));
+}
+
+// ---------------------------------------------------------------------
+// A thin fragment rejoins the voice it belongs to (LUM-0245)
+// ---------------------------------------------------------------------
+
+/// Near-voice-A: cosine ≈ 0.97 to A, ≈ 0.22 to B.
+fn fragment_of_a() -> Vec<f32> {
+    vec![0.9, 0.2, 0.1, 0.0]
+}
+/// Exactly between A and B: cosine ≈ 0.71 to each, so no decisive preference.
+fn fragment_between_a_and_b() -> Vec<f32> {
+    vec![
+        std::f32::consts::FRAC_1_SQRT_2,
+        std::f32::consts::FRAC_1_SQRT_2,
+        0.0,
+        0.0,
+    ]
+}
+
+fn established(e: &SpeakerEngine, label: &str, voice: &[f32]) -> String {
+    let id = e.resolve_label(label).expect("resolved").cluster_id;
+    for _ in 0..gates::MIN_OBSERVATIONS_FOR_RELAXED_COHORT_Z {
+        assert!(e.attach_embedding_to_cluster(&id, voice, true));
+    }
+    id
+}
+
+fn thin(e: &SpeakerEngine, label: &str, voice: &[f32]) -> String {
+    let id = e.resolve_label(label).expect("resolved").cluster_id;
+    assert!(e.attach_embedding_to_cluster(&id, voice, true));
+    id
+}
+
+fn cluster_ids(e: &SpeakerEngine) -> Vec<String> {
+    e.snapshot_rows().into_iter().map(|r| r.id).collect()
+}
+
+#[test]
+fn a_thin_fragment_rejoins_the_room_voice_it_decisively_resembles() {
+    // The defect: a fragment belonging to somebody NOT in the voice library
+    // had no path back to them, so it lived out the meeting as its own
+    // "Speaker N". Measured on one field recording, 23 of 32 speaker
+    // rows were fragments carrying between 1 and 8 rows each.
+    let e = engine();
+    let a = established(&e, "S1", &voice_a());
+    let b = established(&e, "S2", &voice_b());
+    let fragment = thin(&e, "S3", &fragment_of_a());
+
+    assert!(
+        !e.consolidate_local_first().is_empty(),
+        "expected an absorption"
+    );
+    let ids = cluster_ids(&e);
+    assert!(
+        !ids.contains(&fragment),
+        "the fragment must no longer be its own speaker"
+    );
+    assert!(
+        ids.contains(&a) && ids.contains(&b),
+        "both real voices survive"
+    );
+}
+
+#[test]
+fn a_fragment_that_prefers_nobody_decisively_is_left_alone() {
+    // Unknown-over-wrong-name (LUM-0230): a fragment sitting between two
+    // voices must stay unattributed rather than be assigned by coin flip.
+    let e = engine();
+    let _a = established(&e, "S1", &voice_a());
+    let _b = established(&e, "S2", &voice_b());
+    let fragment = thin(&e, "S3", &fragment_between_a_and_b());
+
+    assert!(e.consolidate_local_first().is_empty());
+    assert!(cluster_ids(&e).contains(&fragment));
+}
+
+#[test]
+fn a_well_evidenced_voice_is_never_absorbed() {
+    // The exact failure that made symmetric consolidation a no-op: on a
+    // labelled reader replay, 15 readers collapsed into 13. Every one of them
+    // was well-evidenced, and this pass can only ever absorb a thin cluster —
+    // so however alike two established voices are, neither disappears.
+    let e = engine();
+    let a = established(&e, "S1", &voice_a());
+    let b = established(&e, "S2", &voice_b());
+    // A third established voice that looks a great deal like A.
+    let lookalike = established(&e, "S3", &fragment_of_a());
+
+    assert!(e.consolidate_local_first().is_empty());
+    let ids = cluster_ids(&e);
+    for id in [&a, &b, &lookalike] {
+        assert!(ids.contains(id), "every established voice survives");
+    }
+}
+
+#[test]
+fn absorption_needs_a_runner_up_and_never_overrules_a_person() {
+    // One established voice means there is no runner-up, so "decisively
+    // prefers this one" cannot be evidenced — everything would simply fold
+    // into whoever spoke most.
+    let lonely = engine();
+    let _a = established(&lonely, "S1", &voice_a());
+    let fragment = thin(&lonely, "S2", &fragment_of_a());
+    assert!(lonely.consolidate_local_first().is_empty());
+    assert!(cluster_ids(&lonely).contains(&fragment));
+
+    // A fragment somebody has already named is theirs, however it scores.
+    let named = engine();
+    let _a = established(&named, "S1", &voice_a());
+    let _b = established(&named, "S2", &voice_b());
+    let mine = thin(&named, "S3", &fragment_of_a());
+    assert!(named.rename(&mine, "Ada"));
+    assert!(named.consolidate_local_first().is_empty());
+    assert!(cluster_ids(&named).contains(&mine));
 }

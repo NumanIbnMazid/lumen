@@ -97,10 +97,20 @@ describe('normalizeSettingsInbound', () => {
     ).toBe('us');
   });
 
-  it('defaults meeting mute privacy on for older configs', () => {
+  it('leaves the mic unmuted for a config that never chose', () => {
+    // A recording that silently starts muted reads as one that is not working,
+    // and the speech lost before somebody notices cannot be recovered. Muting
+    // is one click away at any time; the audio is not.
     const { meetingMutePrivacyEnabled: _legacyField, ...legacy } = baseSettings();
     const n = normalizeSettingsInbound(legacy as Settings);
-    expect(n.meetingMutePrivacyEnabled).toBe(true);
+    expect(n.meetingMutePrivacyEnabled).toBe(false);
+  });
+
+  it('keeps a choice the config already carries', () => {
+    expect(
+      normalizeSettingsInbound(baseSettings({ meetingMutePrivacyEnabled: true }))
+        .meetingMutePrivacyEnabled
+    ).toBe(true);
   });
 
   it('filters sys- templates and dedupes ids', () => {
@@ -217,11 +227,11 @@ describe('normalizeSettingsInbound', () => {
       expect(n.liveTranscriptSkipToLiveKeepMs).toBe(300);
     });
 
-    it('defaults live transcript mode to accuracy', () => {
+    it('defaults live transcript mode to speed', () => {
       const n = normalizeSettingsInbound(
         baseSettings({ liveTranscriptMode: undefined as unknown as Settings['liveTranscriptMode'] })
       );
-      expect(n.liveTranscriptMode).toBe('accuracy');
+      expect(n.liveTranscriptMode).toBe('speed');
     });
   });
 });

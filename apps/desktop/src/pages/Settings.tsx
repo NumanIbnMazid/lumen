@@ -758,7 +758,7 @@ export function SettingsPage() {
                         <select
                           className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm outline-none focus:glass-input-focus"
                           style={{ color: 'var(--lumen-text-primary)' }}
-                          value={form.liveTranscriptMode || 'accuracy'}
+                          value={form.liveTranscriptMode || 'speed'}
                           onChange={(e) => {
                             const v = e.target.value;
                             set(

@@ -2283,7 +2283,19 @@ fn discover_recordings(dir: &Path, max: usize) -> Vec<PathBuf> {
 #[test]
 #[ignore = "real-audio eval — needs the on-disk ONNX embedding model; run with --ignored"]
 fn real_audio_cross_session_identity() {
-    let model = embedder::embedding_model_path().expect("no home dir for model path");
+    // `LUMEN_EVAL_EMBED_MODEL` above swaps the embedder for the DIAGNOSTIC
+    // sections only; the gated pipeline leg below runs the production
+    // `SpeakerEmbedder`, so a candidate model could never be scored on the
+    // number that actually gates. `LUMEN_EVAL_EMBEDDER` swaps that one too, so
+    // a model swap can be judged on DER and B3-F1 and not only on the
+    // pairwise diagnostics. Same variable the identification gate uses.
+    let model = match std::env::var("LUMEN_EVAL_EMBEDDER") {
+        Ok(path) if !path.trim().is_empty() => {
+            println!("### PIPELINE embedder overridden: {path} ###");
+            PathBuf::from(path)
+        }
+        _ => embedder::embedding_model_path().expect("no home dir for model path"),
+    };
     assert!(
         model.is_file(),
         "embedding model missing at {} — run the desktop app once so it downloads, then retry",
@@ -2350,7 +2362,9 @@ fn real_audio_cross_session_identity() {
         .expect("first turn creates a cluster");
     engine.observe_turn_embedding(&cid, &jfk_b2);
     match engine.acoustic_library_match(&cid, &[("jfk-enrolled".to_string(), jfk_a.clone())]) {
-        super::LibraryMatchVerdict::Match { profile_id, cosine } => {
+        super::LibraryMatchVerdict::Match {
+            profile_id, cosine, ..
+        } => {
             println!("engine recognised cluster {cid} as '{profile_id}' (cos {cosine:.3})");
             assert_eq!(profile_id, "jfk-enrolled");
         }
@@ -2448,7 +2462,9 @@ fn offline_reembed_voiceprint_is_library_matchable() {
         .expect("first turn creates a cluster");
     engine.observe_turn_embedding(&cid, &b2);
     match engine.acoustic_library_match(&cid, &[("jfk-offline".to_string(), enrolled.clone())]) {
-        super::LibraryMatchVerdict::Match { profile_id, cosine } => {
+        super::LibraryMatchVerdict::Match {
+            profile_id, cosine, ..
+        } => {
             println!("engine recognised cluster {cid} as '{profile_id}' (cos {cosine:.3})");
             assert_eq!(profile_id, "jfk-offline");
         }
@@ -4471,7 +4487,17 @@ fn threshold_eval() {
         .ok()
         .and_then(|v| v.parse::<usize>().ok());
 
-    let model = embedder::embedding_model_path().expect("no home dir for model path");
+    // `LUMEN_EVAL_EMBED_MODEL` above swaps the embedder for the DIAGNOSTIC
+    // sections only; the gated pipeline leg below runs whatever this loads, so
+    // without an override here a candidate model could never be scored on the
+    // numbers that actually gate. Same variable the identification gate uses.
+    let model = match std::env::var("LUMEN_EVAL_EMBEDDER") {
+        Ok(path) if !path.trim().is_empty() => {
+            println!("### PIPELINE embedder overridden: {path} ###");
+            PathBuf::from(path)
+        }
+        _ => embedder::embedding_model_path().expect("no home dir for model path"),
+    };
     assert!(
         model.is_file(),
         "embedding model missing at {} — run the desktop app once so it downloads, then retry",

@@ -613,7 +613,42 @@ const FINALIZE_ADJACENCY_GAP_MS: i64 = 750;
 /// Only heal a genuinely tiny stop-tail/start-head run. Without this duration
 /// cap, contiguous word finals could chain an old speaker across an entire new
 /// turn simply because every adjacent token has zero gap.
-const FINALIZE_MAX_UNATTRIBUTED_RUN_MS: i64 = 1_200;
+///
+/// 2.0 s (widened from 1.2 s, LUM-0244): measured on the 2026-08-27 live AMI
+/// vendor captures, every run in the 1.2–2.0 s band with the same resolved
+/// speaker on both sides healed *correctly* against word-level truth (4/4
+/// runs, 10 rows, Speechmatics; ElevenLabs added none), and nothing beyond
+/// 2.0 s was healable at all. The two refusal guards below — the acoustic
+/// timeline naming a different voice, or the vendor withholding the exact
+/// claim — are unchanged, so this only ever names more of the rows the
+/// evidence already agreed on.
+const FINALIZE_MAX_UNATTRIBUTED_RUN_MS: i64 = 2_000;
+
+/// Longest unattributed run that is too short to be anyone's turn — a word
+/// sliver, not an utterance (LUM-0245).
+///
+/// The gap allowance below is duration-scaled because the risk is, and the old
+/// uniform rule was wrong in both directions. Measured over six field
+/// recordings, asking how often a row sandwiched between the SAME resolved
+/// speaker really is that speaker:
+///
+/// | row length | neighbours <= 750 ms | 0.75-2 s | 2-5 s |
+/// | --- | ---: | ---: | ---: |
+/// | < 150 ms | 98.7% | **95.7%** | 90.9% |
+/// | 250 ms - 1 s | 97.7% | **81.0%** | 74.4% |
+///
+/// The 250 ms - 1 s band is where somebody else's "Yeah" lives — exactly the
+/// case LUM-0193 recorded, where a widened rule dissolved a quiet participant
+/// into whoever they interrupted. Below 150 ms nothing is a turn at all: it is
+/// a piece of a word, and a word does not change speaker halfway through.
+const MAX_WORD_SLIVER_RUN_MS: i64 = 150;
+
+/// Gap allowance for a run under [`MAX_WORD_SLIVER_RUN_MS`]. Held to the same
+/// bound as the run cap, and still 95.7% correct at that distance — better than
+/// nothing, and close to what the shipped 750 ms rule achieves at 98.7%. The
+/// acoustic refusal guard below is unchanged and still overrules this whenever
+/// the timeline names a different voice.
+const FINALIZE_SLIVER_ADJACENCY_GAP_MS: i64 = 2_000;
 
 /// A provider label may help split short local acoustic fragments only after
 /// it has independently overlapped one durable local speaker for a meaningful
@@ -1887,9 +1922,11 @@ pub struct TurnEvidence {
     /// (`transcription/live_vendor_session.rs`) forbids regardless of how
     /// correct the rejoin itself is. The fix was to stop Soniox from ever
     /// creating the split it was repairing — `soniox.rs`'s duration-cap flush
-    /// now defers, bounded, until the seam is a real word boundary — so
-    /// Soniox now always passes `false` here too, and the field is
-    /// unreachable-as-true from that path (see
+    /// is now cut at the last provable word boundary inside the accumulation
+    /// (`SegmentAccum::last_word_boundary_index`, LUM-0244, against the
+    /// whitespace convention a live session measured) — so Soniox now always
+    /// passes `false` here too, and the field is unreachable-as-true from
+    /// that path (see
     /// `soniox::the_deferral_ceiling_never_lets_soniox_signal_a_word_continuation`).
     ///
     /// The field and the merge branch below are kept rather than deleted:
@@ -5340,9 +5377,21 @@ impl LiveTranscriptBuffer {
             self.finish_soniox_boundary_stop();
         }
 
+        // LUM-0244: after the tail context and before the drain barrier, give
+        // every remembered first sighting its record. FIFO order guarantees
+        // all queued contexts land first; the barrier below waits for the
+        // pass to complete, so `acoustic_finalized` only flips once the
+        // stop-time promotion snapshot can see the drained clusters. The
+        // enqueue is retried to the same deadline — a dropped finalize would
+        // otherwise flip `acoustic_finalized` over a snapshot that never saw
+        // the sightings.
+        let finalize_enqueued = sender.finalize_pending_sightings(
+            deadline.saturating_duration_since(std::time::Instant::now()),
+        );
+
         let fifo_complete =
             sender.drain(deadline.saturating_duration_since(std::time::Instant::now()));
-        let complete = tail_complete && fifo_complete;
+        let complete = finalize_enqueued && tail_complete && fifo_complete;
         if complete {
             self.acoustic_finalized.store(true, Ordering::Relaxed);
         }
@@ -6143,6 +6192,27 @@ impl LiveTranscriptBuffer {
         self.engine.assign_turn_acoustically(embedding)
     }
 
+    /// [`crate::speaker_engine::SpeakerEngine::assign_turn_acoustically_corroborated`]
+    /// — the live path's origination-gated variant (LUM-0244).
+    pub fn assign_turn_acoustically_corroborated(
+        &self,
+        embedding: &[f32],
+    ) -> crate::speaker_engine::AcousticAssignment {
+        self.engine.assign_turn_acoustically_corroborated(embedding)
+    }
+
+    /// [`crate::speaker_engine::SpeakerEngine::originate_pending_voice`] —
+    /// stop-time-only origination for a remembered first sighting (LUM-0244).
+    pub fn originate_pending_voice(&self, embedding: &[f32]) -> Option<String> {
+        self.engine.originate_pending_voice(embedding)
+    }
+
+    /// [`crate::speaker_engine::SpeakerEngine::nearest_cluster_cosine`] —
+    /// read-only nearest-cluster lookup for the stop-time drain's fold bar.
+    pub fn nearest_cluster_cosine(&self, embedding: &[f32]) -> Option<(String, f32)> {
+        self.engine.nearest_cluster_cosine(embedding)
+    }
+
     /// Match-only attribution for evidence that must not create a person —
     /// see [`crate::speaker_engine::SpeakerEngine::attribute_turn_to_known_voice`].
     pub fn attribute_turn_to_known_voice(&self, embedding: &[f32]) -> Option<String> {
@@ -6187,6 +6257,17 @@ impl LiveTranscriptBuffer {
     #[cfg(test)]
     pub(crate) fn embedding_count_for_cluster(&self, cluster_id: &str) -> u32 {
         self.engine.embedding_count_for_cluster(cluster_id)
+    }
+
+    /// Test-observable: the local speaker timeline's raw spans.
+    #[cfg(test)]
+    pub(crate) fn local_timeline_snapshot_for_test(&self) -> Vec<(i64, i64, String)> {
+        self.local_timeline
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|s| (s.start_ms, s.end_ms, s.cluster_id.clone()))
+            .collect()
     }
 
     /// Point one committed segment at `speaker_id` (LUM-0066 late binding: a
@@ -6706,17 +6787,26 @@ impl LiveTranscriptBuffer {
                 .end_ms
                 .saturating_sub(segments[run_start].start_ms);
             if run_duration <= FINALIZE_MAX_UNATTRIBUTED_RUN_MS {
+                // How far a resolved neighbour may sit depends on how long the
+                // run is, because that is what the risk depends on: an
+                // interjection-length run really can belong to somebody else,
+                // and a word sliver cannot (LUM-0245).
+                let gap_allowance = if run_duration <= MAX_WORD_SLIVER_RUN_MS {
+                    FINALIZE_SLIVER_ADJACENCY_GAP_MS
+                } else {
+                    FINALIZE_ADJACENCY_GAP_MS
+                };
                 let previous = run_start.checked_sub(1).and_then(|candidate| {
                     let row = &segments[candidate];
                     row.speaker_id.as_ref().and_then(|speaker_id| {
                         let gap = segments[run_start].start_ms.saturating_sub(row.end_ms);
-                        (gap <= FINALIZE_ADJACENCY_GAP_MS).then(|| speaker_id.clone())
+                        (gap <= gap_allowance).then(|| speaker_id.clone())
                     })
                 });
                 let next = segments.get(run_end + 1).and_then(|row| {
                     row.speaker_id.as_ref().and_then(|speaker_id| {
                         let gap = row.start_ms.saturating_sub(segments[run_end].end_ms);
-                        (gap <= FINALIZE_ADJACENCY_GAP_MS).then(|| speaker_id.clone())
+                        (gap <= gap_allowance).then(|| speaker_id.clone())
                     })
                 });
                 let inherited = match (previous, next) {
@@ -7123,17 +7213,65 @@ impl LiveTranscriptBuffer {
                     .is_none_or(|p| p.trim().is_empty())
                 && row.match_source == "unknown";
             let embedding_count = self.engine.embedding_count_for_cluster(&row.id);
-            // A library name attached while the cluster was still below
-            // acoustic authority is a hypothesis, not a confirmed identity
-            // (LUM-0231): the single-observation shortcut (LUM-0073) can name
-            // a real enrolled person off one short, noisy embedding, which
-            // must not outrank the evidence a bare "Speaker N" placeholder
-            // has to earn. Once the match reaches authority (or was always
-            // at/above it) the name keeps showing immediately — this only
-            // gates the below-authority window `apply_acoustic_recognition`
-            // tracks on the cluster.
+            // LUM-0231 made a below-authority library name earn the same
+            // evidence budget a bare "Speaker N" placeholder earns, because the
+            // matcher of the day could "name a real enrolled person off one
+            // short, noisy embedding" — a fixed 0.60 cosine floor that a short
+            // or wrong-voice embedding could clear.
+            //
+            // That premise is no longer true, and holding a recognised person
+            // behind a placeholder's budget now costs the reader more than it
+            // saves. The match is cohort-normalised (LUM-0245) and measured:
+            // across 140 held-out LibriSpeech turns at 1.3 s, 2 s, 3 s and 5 s
+            // chunks, **zero** were named as the wrong reader; replayed over
+            // five real field recordings it changed no correct name and dropped
+            // three the audio refutes. What the old rule bought is not being
+            // bought any more.
+            //
+            // What it costs is the whole reason this was reported: a person the
+            // engine has just RECOGNISED sits under "Unknown speaker" until
+            // they have produced 5 s across three finals, on top of a settle
+            // watermark that withholds the most recent 4 s — a floor near 9 s
+            // before their own name appears.
+            //
+            // The safety net that made LUM-0231 a display rule rather than a
+            // matching rule is unchanged and is what makes this safe to drop:
+            // the name stays `auto_named_below_authority`, so it remains
+            // revisable, and `withdraw_refuted_auto_name` actively removes it
+            // if later audio stops supporting it. A rare wrong name now
+            // corrects itself instead of being prevented by making every right
+            // one wait.
+            //
+            // The placeholder budget below is untouched for genuinely
+            // unattributed clusters, which is the case it was designed for.
+            // LUM-0231 made a below-authority library name earn the same
+            // evidence budget a bare "Speaker N" placeholder earns, because the
+            // matcher of the day could "name a real enrolled person off one
+            // short, noisy embedding" — a fixed cosine floor a short or
+            // wrong-voice embedding could clear.
+            //
+            // That is still true of the absolute-cosine fallback, which runs
+            // when the library is too small to estimate a noise floor, so the
+            // rule stands there. It is measurably NOT true of the
+            // cohort-normalised path (LUM-0245): across 140 held-out turns at
+            // 1.3 s, 2 s, 3 s and 5 s chunks, zero came back as the wrong
+            // person, and replayed over five real field recordings it changed
+            // no correct name and dropped three the audio refutes.
+            //
+            // Holding those behind a placeholder's budget is what the reader
+            // experiences as the defect: a person the engine has just
+            // RECOGNISED sits under "Unknown speaker" until they produce 5 s
+            // across three finals, on top of a settle watermark withholding the
+            // most recent 4 s — a floor near 9 s before their own name appears.
+            //
+            // The safety net is unchanged and is what makes this safe: the name
+            // stays `auto_named_below_authority`, so it remains revisable, and
+            // `withdraw_refuted_auto_name` removes it if later audio stops
+            // supporting it. A rare wrong name corrects itself rather than
+            // being prevented by making every right one wait.
             let thin_library_match = row.match_source == "voice_library"
-                && self.engine.acoustic_match_is_below_authority(&row.id);
+                && self.engine.acoustic_match_is_below_authority(&row.id)
+                && !self.engine.acoustic_match_was_cohort_normalised(&row.id);
             let local_hypothesis = (unattributed || thin_library_match)
                 // Only local acoustic hypotheses get this treatment. A vendor
                 // row with no embedding evidence must not disappear merely
@@ -7465,6 +7603,13 @@ impl LiveTranscriptBuffer {
     /// Seed persisted negative examples ("this voice is NOT profile X").
     pub fn load_profile_negative_examples(&self, negatives: Vec<(String, Vec<f32>)>) {
         self.engine.load_profile_negatives(negatives)
+    }
+
+    /// How many enrolled voices this session's engine can currently match
+    /// against. Diagnostic, and the observable the mid-session enrollment
+    /// re-seed is pinned on (LUM-0245).
+    pub fn enrolled_profile_count(&self) -> usize {
+        self.engine.profile_count()
     }
 
     /// Seed the canonical voice-library embeddings (one per profile) —
@@ -10533,6 +10678,102 @@ mod tests {
         assert_eq!(repaired.speaker_id.as_deref(), Some("host"));
     }
 
+    /// LUM-0245. A word sliver — under 150 ms, too short to be anyone's turn —
+    /// sandwiched between the SAME resolved speaker belongs to that speaker even
+    /// when the neighbours are further away than the ordinary 750 ms allowance.
+    /// Measured over six field recordings, that inheritance is right 95.7% of
+    /// the time at this distance, against 98.7% inside 750 ms.
+    #[test]
+    fn a_word_sliver_inherits_across_a_wider_gap_than_an_utterance_may() {
+        let b = LiveTranscriptBuffer::new("m-sliver".into());
+        b.set_local_first(true);
+
+        let (before, _) =
+            b.push_final_segment(0, 4_000, "the host talking".into(), None, None, None);
+        // 90 ms, and 1.5 s from each neighbour: outside the ordinary allowance.
+        let (sliver, _) = b.push_final_segment(5_500, 5_590, "ing".into(), None, None, None);
+        let (after, _) = b.push_final_segment(
+            7_090,
+            11_000,
+            "the host continuing".into(),
+            None,
+            None,
+            None,
+        );
+
+        assert!(b.assign_segment_speaker(&before.id, "host", "local_first_window"));
+        assert!(b.assign_segment_speaker(&after.id, "host", "local_first_window"));
+
+        assert_eq!(b.finalize_adjacent_unattributed_fragments(), 1);
+        let rows = b.snapshot_segments();
+        let repaired = rows.iter().find(|row| row.id == sliver.id).expect("sliver");
+        assert_eq!(repaired.speaker_id.as_deref(), Some("host"));
+    }
+
+    /// The other half of the same rule, and the reason it is keyed on duration.
+    /// An interjection-length run at the same distance is only 81% likely to be
+    /// the surrounding speaker — that is somebody else's "Yeah", and inheriting
+    /// it is the LUM-0193 failure where a quiet participant was dissolved into
+    /// whoever they interrupted. It must stay unattributed.
+    #[test]
+    fn an_interjection_length_run_still_refuses_the_wider_gap() {
+        let b = LiveTranscriptBuffer::new("m-interjection".into());
+        b.set_local_first(true);
+
+        let (before, _) =
+            b.push_final_segment(0, 4_000, "the host talking".into(), None, None, None);
+        // 400 ms — long enough to be a different person's turn.
+        let (interjection, _) =
+            b.push_final_segment(5_500, 5_900, "absolutely".into(), None, None, None);
+        let (after, _) = b.push_final_segment(
+            7_400,
+            11_000,
+            "the host continuing".into(),
+            None,
+            None,
+            None,
+        );
+
+        assert!(b.assign_segment_speaker(&before.id, "host", "local_first_window"));
+        assert!(b.assign_segment_speaker(&after.id, "host", "local_first_window"));
+
+        assert_eq!(b.finalize_adjacent_unattributed_fragments(), 0);
+        let rows = b.snapshot_segments();
+        let untouched = rows
+            .iter()
+            .find(|row| row.id == interjection.id)
+            .expect("interjection");
+        assert_eq!(untouched.speaker_id, None);
+    }
+
+    /// A sliver between two DIFFERENT speakers has no adjacency answer at all,
+    /// whatever the gap. Widening the allowance must not turn a real handoff
+    /// into a coin flip.
+    #[test]
+    fn a_sliver_at_a_real_handoff_is_left_unattributed() {
+        let b = LiveTranscriptBuffer::new("m-sliver-handoff".into());
+        b.set_local_first(true);
+
+        let (before, _) =
+            b.push_final_segment(0, 4_000, "the host talking".into(), None, None, None);
+        let (sliver, _) = b.push_final_segment(5_500, 5_590, "ing".into(), None, None, None);
+        let (after, _) =
+            b.push_final_segment(7_090, 11_000, "the guest replying".into(), None, None, None);
+
+        assert!(b.assign_segment_speaker(&before.id, "host", "local_first_window"));
+        assert!(b.assign_segment_speaker(&after.id, "guest", "local_first_window"));
+
+        assert_eq!(b.finalize_adjacent_unattributed_fragments(), 0);
+        let rows = b.snapshot_segments();
+        assert_eq!(
+            rows.iter()
+                .find(|row| row.id == sliver.id)
+                .unwrap()
+                .speaker_id,
+            None
+        );
+    }
+
     #[test]
     fn finalize_splits_a_mixed_provisional_cluster_by_unique_provider_anchors() {
         let b = LiveTranscriptBuffer::new("m-final-provider-correlation".into());
@@ -12581,6 +12822,63 @@ mod tests {
             b.snapshot_speakers_for_ui()[0].match_source,
             "provisional",
             "sole-voice numbering must not shortcut a below-authority library name"
+        );
+    }
+
+    /// The other side of LUM-0231, added by LUM-0245. Its rule was written for
+    /// a matcher that could name the wrong enrolled person off one short
+    /// embedding, and that is still the absolute-cosine fallback — which is why
+    /// the test below is unchanged. It is measurably not the cohort-normalised
+    /// path, and holding THAT behind a placeholder's evidence budget is what a
+    /// reader experiences as "the name I enrolled shows as Unknown speaker for
+    /// ten seconds".
+    ///
+    /// With a roster big enough to estimate a noise floor, a recognised person
+    /// prints at once. The name stays revisable, and `withdraw_refuted_auto_name`
+    /// takes it back if later audio stops supporting it.
+    #[test]
+    fn a_normalised_library_match_prints_at_once_on_a_real_roster() {
+        let b = LiveTranscriptBuffer::new("m-normalised-library".into());
+        // A roster large enough for the cohort path to run, and — this is the
+        // part a tidier fixture gets wrong — with REAL spread among the
+        // impostors. Voices that all score exactly 0.0 against the target have
+        // zero standard deviation, and `cohort_z_score` correctly refuses to
+        // divide by that, so a too-clean library silently falls back to the
+        // absolute path and tests the wrong branch.
+        let mut library = vec![("vp-host".to_string(), vec![1.0, 0.0, 0.0, 0.0])];
+        for (i, v) in [
+            [0.05, 0.998, 0.0, 0.0],
+            [0.12, 0.0, 0.992, 0.0],
+            [0.08, 0.0, 0.0, 0.996],
+            [0.15, 0.7, 0.7, 0.0],
+            [0.02, 0.707, 0.0, 0.707],
+            [0.19, 0.0, 0.69, 0.69],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            library.push((format!("vp-other-{i}"), v.to_vec()));
+        }
+        b.load_profile_embeddings(library);
+        b.load_profile_names(vec![("vp-host".into(), "Gitlab Host".into())]);
+
+        let (segment, _) =
+            b.push_final_segment(0, 1_200, "hi there".into(), None, None, Some("S1"));
+        assert!(segment.speaker_id.is_some());
+
+        // ONE observation — nowhere near the placeholder evidence budget.
+        let _ = b.observe_turn_embedding_for_label("S1", &[1.0, 0.0, 0.0, 0.0]);
+        let rec = b
+            .try_acoustic_recognition_for_label("S1")
+            .expect("named on the thin single observation");
+        assert_eq!(rec.name, "Gitlab Host");
+
+        let ui = b.snapshot_speakers_for_ui();
+        assert_eq!(ui.len(), 1);
+        assert_eq!(
+            ui[0].match_source, "voice_library",
+            "a recognised person must not wait behind a placeholder's evidence \
+             budget when the match was measured against a real roster"
         );
     }
 

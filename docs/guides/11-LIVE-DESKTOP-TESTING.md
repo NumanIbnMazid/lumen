@@ -1110,6 +1110,16 @@ complete run must contain exactly these three result lines, each with nonzero
 [live elevenlabs] rows=...
 ```
 
+Since 2026-08-27 the lane installs a stderr logger (nothing in the test binary
+installed one before, so every `log::info!` from the adapters was silently
+dropped — including the LUM-0227 token-whitespace-shape answer a live Soniox
+leg exists to read). Expect `INFO: [...]` lines interleaved with the result
+lines — `[speaker-engine] acoustic-first cluster ...`,
+`[speaker-embedder] ...`, and once per Soniox stream end
+`[soniox] token whitespace shape (LUM-0227): total=... leading=... trailing=...`.
+They are diagnostics, not failures; a leg still passes/fails on its result
+lines and assertions.
+
 Record rows, characters, unattributed rows, and durable speakers versus
 four-speaker truth from those lines. The harness also prints `session_elapsed`,
 which is the wall clock from the first sample fed to the streamer having

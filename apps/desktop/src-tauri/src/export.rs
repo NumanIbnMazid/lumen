@@ -475,14 +475,14 @@ impl ExportTurn {
     /// `groupIntoSentencesWithSpans` use to build the on-screen row, so an
     /// exported turn reads exactly like its live/saved rendering.
     ///
-    /// That rule is safe here for the reason it is safe there: LUM-0227 rules
+    /// That rule is safe here for the reason it is safe there: LUM-0244 rules
     /// out a vendor sub-word split reaching this file as two `texts` entries
-    /// to join at all. The Soniox adapter now knows which segment boundary it
+    /// to join at all. The Soniox adapter knows which segment boundary it
     /// invented itself (`SonioxFlushReason::DurationCap` in `soniox.rs`,
-    /// versus a boundary the vendor or the stream declared) and merges a
-    /// fragment that resumes a word onto the previous row before either ever
-    /// reaches persistence (`continues_previous_word` in
-    /// `live_transcript_buffer.rs`). Two `TranscriptSegmentRow`s read back
+    /// versus a boundary the vendor or the stream declared) and cuts it at
+    /// the last provable word boundary inside the accumulation
+    /// (`SegmentAccum::last_word_boundary_index`), so the committed prefix
+    /// always holds complete words. Two `TranscriptSegmentRow`s read back
     /// from SQLite are therefore always two distinct words.
     fn joined_text(&self) -> String {
         self.texts.join(" ")
