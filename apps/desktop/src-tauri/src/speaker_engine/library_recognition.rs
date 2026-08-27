@@ -107,14 +107,18 @@ const TURN_LENGTHS_MS: &[usize] = &[1_300, 2_000, 3_000, 5_000];
 /// Refusing is correct, and a gate demanding perfection would be failed by the
 /// very caution this engine is built around.
 ///
-/// Calibrated between two measured points rather than picked. On these fixtures
-/// the shortest chunk (1.3 s) scores **91.7%** with cohort-normalised matching,
-/// and **73.3%** with it disabled — the defect this leg exists to catch, where
-/// a known voice is refused because a fixed cosine floor does not transfer.
-/// 0.85 sits clear of both: 6.7 points of headroom above today, and it fails
-/// the regression by nearly 12. The measurement is deterministic — committed
-/// audio, pinned model — so that headroom is not absorbing noise.
-const MIN_CORRECTLY_NAMED_SHARE: f64 = 0.85;
+/// Calibrated between measured points rather than picked, and ratcheted once.
+/// At the shortest chunk (1.3 s) this scores **96.7%** today; with
+/// cohort-normalised matching disabled it scores **73.3%** — the defect this
+/// leg exists to catch, where a known voice is refused because a fixed cosine
+/// floor does not transfer between the enrollment condition and the room.
+///
+/// 0.90 sits clear of both: 6.7 points of headroom above today, and it fails
+/// that regression by nearly 17. The measurement is deterministic — committed
+/// audio, pinned model, fixed split — so the headroom is not absorbing noise,
+/// and the floor is meant to move up with the number rather than stay where it
+/// was first set.
+const MIN_CORRECTLY_NAMED_SHARE: f64 = 0.90;
 
 /// A wrong name is a different failure from a refusal, and far worse: it puts
 /// words in somebody's mouth. Held separately and much tighter.
