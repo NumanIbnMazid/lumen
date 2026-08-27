@@ -5,7 +5,19 @@ export interface SummaryBuiltinTemplateOption {
   label: string;
 }
 
+/**
+ * Opt in to per-meeting selection (LUM-0250). Every other id here is applied to
+ * every meeting; this one asks each meeting's own content which to use, and
+ * falls back to Smart Recap whenever the content does not clearly say.
+ *
+ * Deliberately not the default: choosing wrongly reads as a broken summary
+ * rather than a wrong setting, and the selection has not yet been measured
+ * against hand-labelled meetings.
+ */
+export const SUMMARY_TEMPLATE_AUTO_ID = 'auto';
+
 export const SUMMARY_BUILTIN_TEMPLATE_OPTIONS: SummaryBuiltinTemplateOption[] = [
+  { id: SUMMARY_TEMPLATE_AUTO_ID, label: 'Choose automatically per meeting' },
   { id: 'smart_recap', label: 'Smart Recap' },
   { id: 'meeting_minutes', label: 'Meeting Minutes' },
   { id: 'one_on_one', label: '1:1' },

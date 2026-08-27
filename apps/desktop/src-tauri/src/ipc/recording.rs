@@ -775,6 +775,28 @@ pub fn minimize_pulse_window(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Keep the recording window above other applications, or stop doing so.
+///
+/// On one screen the recording window is only useful while the user works in
+/// something else, and until this existed it sank behind whatever they clicked
+/// (LUM-0249). Deliberately a toggle rather than a permanent property: a window
+/// that will not get out of the way is its own kind of nuisance.
+#[tauri::command]
+pub fn set_pulse_always_on_top(app: tauri::AppHandle, pinned: bool) -> Result<(), String> {
+    let Some(w) = app.get_webview_window("pulse") else {
+        return Err("recording window is not open".to_string());
+    };
+    w.set_always_on_top(pinned).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn is_pulse_always_on_top(app: tauri::AppHandle) -> Result<bool, String> {
+    let Some(w) = app.get_webview_window("pulse") else {
+        return Ok(false);
+    };
+    w.is_always_on_top().map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub fn is_pulse_window_hidden(app: tauri::AppHandle) -> Result<bool, String> {
     let Some(w) = app.get_webview_window("pulse") else {
