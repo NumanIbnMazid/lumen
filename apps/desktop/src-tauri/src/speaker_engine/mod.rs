@@ -2227,6 +2227,23 @@ impl SpeakerEngine {
         // Two enrolled profiles that are each other's near-duplicate are one
         // person enrolled twice, so the runner-up margin has no choice to
         // refuse between them (LUM-0245).
+        // When the two candidates ARE the same person enrolled twice, which of
+        // the two names gets printed is decided by whichever vector scored a
+        // hair higher — noise, between profiles that are 0.97 alike. Left
+        // alone, one voice could be printed under both names inside a single
+        // meeting, which is the "same person, two speakers" shape this ticket
+        // exists to remove.
+        //
+        // So when a duplicate is already established on a cluster in THIS
+        // meeting, that one wins. The library keeps both entries (merging them
+        // is the owner's call, not the engine's); the meeting stays internally
+        // consistent, and the existing heal can then fold the new cluster into
+        // the one already holding that voice.
+        let profile_already_in_meeting = |pid: &str| {
+            st.clusters
+                .values()
+                .any(|c| c.identity.profile_id() == Some(pid))
+        };
         let runner_up_is_same_identity = second_profile.is_some_and(|sp| {
             match (
                 st.profile_embeddings.get(best_profile),
@@ -2286,11 +2303,23 @@ impl SpeakerEngine {
             }
         });
         match verdict {
-            gates::AcousticVerdict::Match => LibraryMatchVerdict::Match {
-                profile_id: best_profile.to_string(),
-                cosine: best_cos,
-                normalised,
-            },
+            gates::AcousticVerdict::Match => {
+                let chosen = match second_profile {
+                    Some(sp)
+                        if runner_up_is_same_identity
+                            && !profile_already_in_meeting(best_profile)
+                            && profile_already_in_meeting(sp) =>
+                    {
+                        sp
+                    }
+                    _ => best_profile,
+                };
+                LibraryMatchVerdict::Match {
+                    profile_id: chosen.to_string(),
+                    cosine: best_cos,
+                    normalised,
+                }
+            }
             // Routine Unknown decisions can repeat after every eligible turn.
             // Keep this path silent: cluster and profile ids are linkable
             // meeting/participant identifiers, while even identifier-free

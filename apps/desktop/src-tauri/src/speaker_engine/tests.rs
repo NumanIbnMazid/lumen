@@ -1640,6 +1640,47 @@ fn d_spk_2_library_match_confidence_gate() {
     }
 }
 
+/// LUM-0245. The duplicate exemption lets one voice enrolled twice be named at
+/// all — but leaves which of the two names gets printed to whichever vector
+/// scored a hair higher, and between profiles 0.97 alike that is noise. One
+/// person could then appear under both names inside a single meeting, which is
+/// the "same person, two speakers" shape the whole ticket exists to remove.
+///
+/// A duplicate already established in this meeting wins. The library keeps both
+/// entries — merging them is the owner's call — but the meeting stays
+/// internally consistent.
+#[test]
+fn a_duplicate_pair_keeps_one_name_within_a_meeting() {
+    let e = engine();
+    e.load_profile_embeddings(vec![
+        ("vp-a".into(), voice_a()),
+        ("vp-a2".into(), voice_a_take2()),
+    ]);
+    e.load_profile_names(vec![
+        ("vp-a".into(), "Ada".into()),
+        ("vp-a2".into(), "Ada (second enrolment)".into()),
+    ]);
+
+    // One cluster is already established under the SECOND entry.
+    let first = e.resolve_label("S1").expect("r").cluster_id;
+    assert!(e.attach_embedding_to_cluster(&first, &voice_a_take2(), true));
+    assert!(e.link_profile(&first, "vp-a2"));
+
+    // A new cluster of the same voice arrives. Whichever entry scores higher on
+    // this turn, the meeting must not gain a second name for one person.
+    let second = e.resolve_label("S2").expect("r").cluster_id;
+    assert!(e.attach_embedding_to_cluster(&second, &voice_a(), true));
+    assert!(e.attach_embedding_to_cluster(&second, &voice_a_take2(), true));
+
+    match e.seeded_acoustic_library_match(&second) {
+        LibraryMatchVerdict::Match { profile_id, .. } => assert_eq!(
+            profile_id, "vp-a2",
+            "the duplicate already in this meeting must win, or one voice gets two names"
+        ),
+        other => panic!("a voice enrolled twice must still be nameable, got {other:?}"),
+    }
+}
+
 #[test]
 fn voice_library_unknown_decisions_have_no_routine_log_path() {
     // Both routine Unknown branches can run after every eligible turn. Exercise
