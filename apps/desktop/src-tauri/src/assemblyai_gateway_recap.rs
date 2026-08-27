@@ -442,6 +442,7 @@ pub fn summarize_transcript_via_assembly_gateway(
     coverage: crate::transcript_reliability::TranscriptCoverage,
     vocabulary_block: Option<String>,
     notes_block: Option<String>,
+    roster_block: Option<String>,
     should_abort: &mut impl FnMut() -> bool,
 ) -> Result<GatewayRecapOut, String> {
     if crate::cloud::api_client::cloud_platform_configured()
@@ -522,6 +523,11 @@ pub fn summarize_transcript_via_assembly_gateway(
     // user notes" since before notes had any consumer at all; this is the first
     // time that sentence is true.
     let sys = match notes_block {
+        Some(block) if !block.trim().is_empty() => sys + "\n\n" + &block,
+        _ => sys,
+    };
+    // LUM-0261: who the invite said would be here, for spelling only.
+    let sys = match roster_block {
         Some(block) if !block.trim().is_empty() => sys + "\n\n" + &block,
         _ => sys,
     };

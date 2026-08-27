@@ -71,10 +71,30 @@ refused.
 Verified in the browser design-QA lane: the Settings field renders under General, and the home card
 stays invisible with no calendar subscribed.
 
-## Not done
+## The roster now reaches a consumer — the weak half of what it is worth
 
-The roster does **not** yet reach the speaker engine, and that is the entire reason LUM-0259 ranked
-this first. Passing the attendee list in as a closed roster — and measuring whether it moves named,
-mislabelled and unnamed row counts — is the next piece and the one that carries the value. This
-ticket delivers the calendar; it does not yet deliver the speaker-naming improvement, and should
-not be read as doing so.
+Recording a meeting from the Today card starts it through the same `start()` the main button uses,
+then titles it from the event and attaches the invite's roster to the meeting. The recap prompt gets
+that roster.
+
+The block is careful about what a roster is evidence *for*. It says the names are for spelling and
+for preferring a listed name over an invented one, and that they are **not** evidence anyone spoke —
+an invitee may not have attended, and somebody may have joined who was never invited. A recap that
+puts words in an absent invitee's mouth because their name was on a calendar entry is worse than one
+that never saw the list. Tested.
+
+The roster is stored **on the meeting**, not re-read from the calendar later, because an invite can
+be edited or deleted after the meeting happened and the recap would then be built from a list that
+no longer matches the recording.
+
+## Still not done — the strong half
+
+The roster does **not** reach the speaker engine as a closed candidate set. That is the argument
+that ranked this work first: four names turns open-set clustering into closed-set assignment, which
+is the shape of problem the engine is bad at. Doing it means changing matching logic that has forty
+tickets of tuning and a DER gate behind it, and it must be measured — named, mislabelled and
+unnamed row counts with and without a roster — not assumed.
+
+Two things I nearly got wrong wiring even the weak half, both worth knowing before the strong half
+is attempted: `begin_recording` is a private function, not a command, and `start_recording` takes no
+title and returns no id. The meeting has to exist before it can be titled or rostered.

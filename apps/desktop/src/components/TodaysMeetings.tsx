@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useCallback, useEffect, useState } from 'react';
+import { useRecording } from '../hooks/useRecording.js';
 
 /**
  * Today's calendar, on the home screen (LUM-0259).
@@ -28,12 +29,9 @@ function timeLabel(startMs: number | null): string {
   return d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
 }
 
-interface Props {
-  /** Start a recording pre-titled with the event, and pre-rostered from it. */
-  onRecord?: (event: CalendarEvent) => void;
-}
-
-export function TodaysMeetings({ onRecord }: Props) {
+export function TodaysMeetings() {
+  const { start } = useRecording();
+  const [starting, setStarting] = useState<string | null>(null);
   const [events, setEvents] = useState<CalendarEvent[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
@@ -54,6 +52,46 @@ export function TodaysMeetings({ onRecord }: Props) {
   useEffect(() => {
     void load();
   }, [load]);
+
+  /**
+   * Start this meeting's recording, then title it and attach the invite's
+   * roster (LUM-0261).
+   *
+   * Goes through the same `start()` the main button uses rather than invoking
+   * `start_recording` directly, so the recording state, the Pulse window and
+   * the error handling all behave identically. The title and roster are applied
+   * afterwards because `start_recording` takes neither — the meeting has to
+   * exist first.
+   */
+  const record = useCallback(
+    async (event: CalendarEvent) => {
+      if (starting) return;
+      setStarting(event.uid);
+      try {
+        await start();
+        // `start()` resolves void, so ask the backend which meeting it just
+        // created rather than racing the hook's state into this closure.
+        const meetingId = await invoke<string | null>('get_active_meeting_id').catch(() => null);
+        if (meetingId) {
+          await invoke<void>('rename_meeting', { id: meetingId, title: event.title }).catch(
+            () => {}
+          );
+          if (event.attendees.length > 0) {
+            await invoke<void>('set_meeting_attendees', {
+              meetingId,
+              attendees: event.attendees,
+            }).catch(() => {});
+          }
+        }
+      } catch {
+        // Recording from the calendar is a convenience; the ordinary Start
+        // button is still there, and this must never take the home screen down.
+      } finally {
+        setStarting(null);
+      }
+    },
+    [start, starting]
+  );
 
   // Nothing subscribed, or nothing today: say nothing.
   if (!loaded || (events.length === 0 && !error)) return null;
@@ -91,17 +129,16 @@ export function TodaysMeetings({ onRecord }: Props) {
                   </span>
                 ) : null}
               </span>
-              {onRecord ? (
-                <button
-                  type="button"
-                  onClick={() => onRecord(event)}
-                  aria-label={`Record ${event.title}`}
-                  className="shrink-0 rounded-lg px-2 py-1 text-xs font-medium lumen-interactive-hover"
-                  style={{ color: 'var(--lumen-text-secondary)' }}
-                >
-                  Record
-                </button>
-              ) : null}
+              <button
+                type="button"
+                onClick={() => void record(event)}
+                disabled={starting !== null}
+                aria-label={`Record ${event.title}`}
+                className="shrink-0 rounded-lg px-2 py-1 text-xs font-medium lumen-interactive-hover disabled:opacity-40"
+                style={{ color: 'var(--lumen-text-secondary)' }}
+              >
+                {starting === event.uid ? 'Starting…' : 'Record'}
+              </button>
             </li>
           ))}
         </ul>
