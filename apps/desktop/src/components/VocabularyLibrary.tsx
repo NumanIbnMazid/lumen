@@ -107,7 +107,7 @@ export function VocabularyLibrary() {
             aria-label="Vocabulary term"
             className="rounded-lg px-2 py-1 text-sm"
             style={{
-              background: 'var(--lumen-surface-2)',
+              background: 'var(--lumen-glass-fill)',
               color: 'var(--lumen-text-primary)',
             }}
           />
@@ -126,7 +126,7 @@ export function VocabularyLibrary() {
             aria-label="Sounds like"
             className="rounded-lg px-2 py-1 text-sm"
             style={{
-              background: 'var(--lumen-surface-2)',
+              background: 'var(--lumen-glass-fill)',
               color: 'var(--lumen-text-primary)',
             }}
           />
@@ -160,7 +160,7 @@ export function VocabularyLibrary() {
               key={entry.term}
               className="flex items-center gap-2 rounded-lg px-2 py-1 text-xs"
               style={{
-                background: 'var(--lumen-surface-2)',
+                background: 'var(--lumen-glass-fill)',
                 color: 'var(--lumen-text-primary)',
               }}
             >
