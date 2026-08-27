@@ -8,7 +8,7 @@
 **Owner:** Unassigned
 **Created:** 2026-08-27
 **Updated:** 2026-08-27
-**Landed:** <not merged — commits commit `9e07a97b`, commit `9511a491`, commit `2fe1a39d`, commit `1d577f60` on `fix/lum-0244-live-speaker-transcription`>
+**Landed:** <not merged — six commits through commit `469ec99e` on `fix/lum-0244-live-speaker-transcription`>
 **Related:** LUM-0231, LUM-0244, LUM-0192, LUM-0206, LUM-0230, LUM-0073, LUM-0064
 
 ## What the owner sees
@@ -192,3 +192,59 @@ acoustic evidence at all and can only be healed temporally.
   49 observations and 44 speaker rows, the other 45 observations and 3 rows. The engine now names
   through the duplication instead of refusing, but one person having two library entries still
   splits their history across two names. Merging them is an owner decision, not an engine one.
+
+
+### 2026-08-27 (later) — the "Unknown speaker" rows, taken apart properly
+
+The first pass measured row coverage over rows that carry acoustic evidence and reported 95.1%.
+That was the wrong denominator: it excluded exactly the rows the reader complains about. Counted
+honestly over six field recordings, **6.8% to 36.7% of transcript rows read as "Unknown
+speaker"**.
+
+**What those rows are.** Of 566 unknown rows, 498 are under 0.4 s and 364 carry five characters
+or fewer at a mean of **84 ms**. They are word fragments, not unidentified people — and 1,442
+rows of the same length DID get a name, so short audio is not the obstacle. Splitting them by
+what surrounds them: 226 have the SAME speaker resolved on both sides (an answer exists), 324
+sit at a real handoff between two different speakers (adjacency has no answer), 16 are at the
+edges.
+
+**Two acoustic rescues were built, measured and rejected.** Both are kept in the bench so nobody
+re-derives them:
+
+- Widen a short row's audio window until the embedder accepts it, then match against the
+  established voices. Agreement with independent evidence: **79%**. A 0.3 s row widened to 1.4 s
+  is mostly the neighbours' voices, so the embedding describes them, not it.
+- Widen only into audio no other row claims. Fixes the contamination, agrees **71%**, and 321 of
+  570 rows have no unclaimed audio at all.
+
+Neither clears the unknown-over-wrong-name trade (LUM-0230), so neither ships. The word-seam
+signal was checked too: stored text has leading whitespace stripped and exactly one unknown row
+touches its predecessor, so sub-word continuation is not recoverable from persisted data.
+
+**What did work.** Asking how often a row sandwiched between the SAME resolved speaker really is
+that speaker, by run length and neighbour distance:
+
+| run length | neighbours <= 750 ms | 0.75-2 s | 2-5 s |
+| --- | ---: | ---: | ---: |
+| < 150 ms | 98.7% | **95.7%** | 90.9% |
+| 250 ms - 1 s | 97.7% | **81.0%** | 74.4% |
+
+The uniform 750 ms allowance is wrong in both directions. The 250 ms - 1 s band is somebody
+else's "Yeah" — the LUM-0193 failure — and below 150 ms nothing is a turn at all. The allowance
+is now keyed on run duration (commit `469ec99e`): 2 s for a word sliver, the unchanged 750 ms for
+anything that could be an utterance, acoustic refusal guard untouched. It reaches **108 of 663
+unknown rows (16.3%) at a measured 95.7%**, against the 98.7% of the rule it extends.
+
+**Live confirmation, paid legs, all three vendors, before → after this change:** ElevenLabs
+unattributed 3 → **2**; Soniox 2 → **1**; Speechmatics 8 → 8. Every leg still 4/4 durable
+speakers with exactly 4 engine clusters. ElevenLabs' ledger shows the new heal firing
+("stop-time repair: 0 provider-correlated, 1 adjacent").
+
+### The honest ceiling
+
+The remaining unknown rows are overwhelmingly the 324 that sit at a real handoff between two
+speakers. Adjacency cannot answer them by definition, and both acoustic routes were measured at
+71-79% — below the bar this product has decided on. Closing them needs evidence this repository
+does not currently have: overlap-aware diarization that can attribute a fragment shorter than the
+embedding floor. That is a different piece of work, not a threshold change, and it should not be
+attempted by loosening a gate.
