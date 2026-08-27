@@ -95,6 +95,19 @@ pub struct ReplayedRow {
     /// Replay-local voice identity. `None` means the engine formed no opinion,
     /// which is not the same as "nobody" — such a row keeps its stored speaker.
     pub cluster_id: Option<String>,
+    /// Who the replay engine RECOGNISED this cluster as, if anyone (LUM-0245).
+    ///
+    /// Without this the replay's whole recognition result was discarded at this
+    /// boundary: a cluster the engine had matched to an enrolled voice arrived
+    /// here as a bare id, was minted as an anonymous `S<n>`, and rendered as
+    /// "Speaker N". Measured end to end across five real recordings, the named
+    /// speaker count was IDENTICAL before and after every re-derivation — the
+    /// engine was recognising people and the plan was throwing the names away.
+    ///
+    /// Only ever used to name a speaker row this run CREATES. An existing
+    /// speaker row is still never renamed or relinked.
+    pub recognised_name: Option<String>,
+    pub recognised_profile_id: Option<String>,
 }
 
 /// One row the run intends to rewrite. Absent fields are left alone.
@@ -109,20 +122,50 @@ pub struct RowRewrite {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RederivationPlan {
     pub rewrites: Vec<RowRewrite>,
-    /// `(id, label)` speaker rows to insert before the rewrites land. Existing
-    /// speaker rows are never renamed, relinked, or deleted.
-    pub new_speakers: Vec<(String, String)>,
+    /// Speaker rows to insert before the rewrites land: `(id, label, name,
+    /// voice_profile_id)`. The name and profile are carried so a cluster the
+    /// engine recognised is created AS that person rather than as another
+    /// anonymous "Speaker N" (LUM-0245). Existing speaker rows are still never
+    /// renamed, relinked, or deleted.
+    pub new_speakers: Vec<NewSpeaker>,
+    /// EXISTING speaker rows that have never carried a name and that the engine
+    /// has now recognised (LUM-0245).
+    ///
+    /// LUM-0224 AC1 is "a meeting recorded before a speaker fix, re-derived
+    /// after it, shows the fixed result". Without this the fixed result could
+    /// not show: a cluster the engine recognised usually maps onto a speaker row
+    /// that already exists, and refusing to touch ANY existing row meant the
+    /// name never landed — measured across five real recordings, the named
+    /// speaker count was identical before and after every run.
+    ///
+    /// AC2 — "a row the reader corrected by hand keeps their correction" — is
+    /// what the refusal exists to protect, and it still holds: only a row with
+    /// NO name, NO linked profile and a non-manual `match_source` may be named,
+    /// and the guard is re-applied inside the write transaction. An existing
+    /// name is never changed and an existing profile link is never moved.
+    pub named_speakers: Vec<NewSpeaker>,
     /// Rows left untouched because they carry a `manual_*` reason.
     pub protected_rows: usize,
     /// Stored rows the plan considered.
     pub examined_rows: usize,
 }
 
+/// A speaker row a re-derivation intends to create.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewSpeaker {
+    pub id: String,
+    pub label: String,
+    /// Set only when the replay engine recognised this cluster as an enrolled
+    /// voice. `None` mints the ordinary anonymous speaker.
+    pub name: Option<String>,
+    pub voice_profile_id: Option<String>,
+}
+
 impl RederivationPlan {
     /// A plan that writes nothing. The whole run then skips the transaction,
     /// the document snapshot, `meeting.updated_at`, and the sync queue.
     pub fn is_empty(&self) -> bool {
-        self.rewrites.is_empty() && self.new_speakers.is_empty()
+        self.rewrites.is_empty() && self.new_speakers.is_empty() && self.named_speakers.is_empty()
     }
 }
 
@@ -308,6 +351,45 @@ pub fn plan_rederivation(
     // ---- cluster to speaker ---------------------------------------------
     let cluster_owner = map_clusters_to_speakers(stored, replayed, &by_id, &protected);
 
+    // An existing row the engine recognised, which nobody has ever named, may
+    // take that name (LUM-0245 / LUM-0224 AC1). Never a named row, never a
+    // linked row, never a manual one.
+    let nameable: HashMap<&str, &SpeakerRow> = existing_speakers
+        .iter()
+        .filter(|speaker| speaker.name.as_ref().is_none_or(|n| n.trim().is_empty()))
+        .filter(|speaker| {
+            speaker
+                .voice_profile_id
+                .as_ref()
+                .is_none_or(|p| p.trim().is_empty())
+        })
+        .filter(|speaker| speaker.match_source != "manual")
+        .map(|speaker| (speaker.id.as_str(), speaker))
+        .collect();
+    for (cluster, owner) in cluster_owner.iter() {
+        let Some(existing) = nameable.get(owner.as_str()) else {
+            continue;
+        };
+        let Some(row) = replayed
+            .iter()
+            .find(|row| row.cluster_id.as_deref() == Some(*cluster))
+        else {
+            continue;
+        };
+        let (Some(name), Some(profile)) = (
+            row.recognised_name.clone(),
+            row.recognised_profile_id.clone(),
+        ) else {
+            continue;
+        };
+        plan.named_speakers.push(NewSpeaker {
+            id: existing.id.clone(),
+            label: existing.label.clone(),
+            name: Some(name),
+            voice_profile_id: Some(profile),
+        });
+    }
+
     let mut next_label = next_free_speaker_label(existing_speakers);
     let mut minted: HashMap<&str, String> = HashMap::new();
     for cluster in ordered_clusters(replayed) {
@@ -321,7 +403,17 @@ pub fn plan_rederivation(
         let id = Uuid::new_v4().to_string();
         let label = format!("S{next_label}");
         next_label += 1;
-        plan.new_speakers.push((id.clone(), label));
+        // If the engine recognised this cluster, create it as that person. Any
+        // row of the cluster carries the verdict; they agree by construction.
+        let recognised = replayed
+            .iter()
+            .find(|row| row.cluster_id.as_deref() == Some(cluster));
+        plan.new_speakers.push(NewSpeaker {
+            id: id.clone(),
+            label,
+            name: recognised.and_then(|row| row.recognised_name.clone()),
+            voice_profile_id: recognised.and_then(|row| row.recognised_profile_id.clone()),
+        });
         minted.insert(cluster, id);
     }
 
@@ -392,7 +484,7 @@ pub fn plan_rederivation(
         .filter_map(|rewrite| rewrite.speaker_id.as_deref())
         .collect();
     plan.new_speakers
-        .retain(|(id, _)| used.contains(id.as_str()));
+        .retain(|speaker| used.contains(speaker.id.as_str()));
 
     plan
 }
@@ -684,7 +776,12 @@ pub fn run_rederivation(
         })
         .collect();
     let applied = db
-        .apply_speaker_rederivation(meeting_id, &plan.new_speakers, &rewrites)
+        .apply_speaker_rederivation(
+            meeting_id,
+            &plan.new_speakers,
+            &plan.named_speakers,
+            &rewrites,
+        )
         .map_err(|error| RederiveError::new("write_failed", error.to_string()))?;
     let Some(applied) = applied else {
         return Err(RederiveError::new(

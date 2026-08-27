@@ -2208,7 +2208,8 @@ impl DbHandle {
     /// driven against a seeded directory in a test without mutating `HOME` or
     /// `LUMEN_TEST_DATA_DIR`, which are process-global and would race the rest
     /// of the parallel suite (LUM-0166).
-    fn open_at(path: PathBuf) -> Result<Self, DbError> {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn open_at(path: PathBuf) -> Result<Self, DbError> {
         if let Some(p) = path.parent() {
             std::fs::create_dir_all(p)?;
         }
@@ -9272,10 +9273,11 @@ impl DbHandle {
     pub fn apply_speaker_rederivation(
         &self,
         meeting_id: &str,
-        new_speakers: &[(String, String)],
+        new_speakers: &[crate::speaker_rederivation::NewSpeaker],
+        named_speakers: &[crate::speaker_rederivation::NewSpeaker],
         rewrites: &[SpeakerRederivationRewrite],
     ) -> Result<Option<SpeakerRederivationApplied>, DbError> {
-        if rewrites.is_empty() && new_speakers.is_empty() {
+        if rewrites.is_empty() && new_speakers.is_empty() && named_speakers.is_empty() {
             return Ok(Some(SpeakerRederivationApplied::default()));
         }
         let now = now_ms();
@@ -9306,13 +9308,55 @@ impl DbHandle {
             }
         }
 
+        // An existing row that has NEVER carried a name may take the one the
+        // engine recognised (LUM-0245). The WHERE clause repeats the planner's
+        // guard inside the transaction, so a row that gained a name or a manual
+        // correction between planning and writing is left exactly as it is —
+        // LUM-0224 AC2 holds atomically, not merely by inspection.
+        for speaker in named_speakers {
+            tx.execute(
+                "UPDATE speaker
+                    SET name = ?1, voice_profile_id = ?2, match_source = 'voice_library',
+                        updated_at = ?3, row_version = row_version + 1
+                  WHERE id = ?4 AND meeting_id = ?5
+                    AND (name IS NULL OR TRIM(name) = '')
+                    AND (voice_profile_id IS NULL OR TRIM(voice_profile_id) = '')
+                    AND match_source <> 'manual'",
+                params![
+                    speaker.name,
+                    speaker.voice_profile_id,
+                    now,
+                    speaker.id,
+                    meeting_id
+                ],
+            )?;
+        }
+
         let mut speakers_created = 0usize;
-        for (speaker_id, label) in new_speakers {
+        for speaker in new_speakers {
+            // A cluster the replay engine recognised is created AS that person.
+            // Before this the columns were hard-coded NULL, so a re-derivation
+            // could only ever mint anonymous rows and the engine's recognition
+            // was discarded on the way to the database (LUM-0245). This names
+            // rows the run CREATES; existing rows are still never renamed.
+            let match_source = if speaker.voice_profile_id.is_some() {
+                "voice_library"
+            } else {
+                "unknown"
+            };
             speakers_created += tx.execute(
                 "INSERT OR IGNORE INTO speaker
                  (id, meeting_id, label, name, voice_profile_id, match_source, created_at)
-                 VALUES (?1, ?2, ?3, NULL, NULL, 'unknown', ?4)",
-                params![speaker_id, meeting_id, label, now],
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    speaker.id,
+                    meeting_id,
+                    speaker.label,
+                    speaker.name,
+                    speaker.voice_profile_id,
+                    match_source,
+                    now
+                ],
             )?;
         }
 
