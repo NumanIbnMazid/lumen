@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { AddSelectionToVocabulary } from '../components/AddSelectionToVocabulary.js';
 import {
   ConversationAnalyticsPanel,
   conversationInsightSpeakerName,
@@ -9,7 +10,6 @@ import {
 import { ExportMenu } from '../components/ExportMenu.js';
 import { LanguageChip } from '../components/LanguageChip.js';
 import { LiveCaptionsQuotaBanner } from '../components/LiveCaptionsQuotaBanner.js';
-import { AddSelectionToVocabulary } from '../components/AddSelectionToVocabulary.js';
 import { LiveTranscript } from '../components/LiveTranscript.js';
 import { ParticipantAvatars } from '../components/ParticipantAvatars.js';
 import { SessionAssistant } from '../components/SessionAssistant.js';
