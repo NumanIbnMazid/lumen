@@ -41,10 +41,10 @@ use super::live_common::{
     acknowledge_pending_audio, emit_nonblocking, emit_ordered_lossless, emit_ordered_partial,
     new_pending_audio, note_pending_audio, parse_bounded_provider_json, pcm16le_bytes,
     record_cancelled_pending_audio, report_hard_limit_drops, report_terminal_audio_loss,
-    samples_to_ms, should_shed_uplink, stream_was_productive, uplink_ring_cap_seconds,
-    uplink_ring_ceiling_seconds, wall_clock_ms, BacklogWarningGate, PartialEvent, ReconnectBudget,
-    SegmentEvent, UplinkDrainMeter, RECONNECT_MAX_CONSECUTIVE, SAFETY_WAKE_MS,
-    UPLINK_SHED_KEEP_FRACTION,
+    samples_to_ms, should_shed_uplink, starts_with_combining_mark, stream_was_productive,
+    uplink_ring_cap_seconds, uplink_ring_ceiling_seconds, wall_clock_ms, BacklogWarningGate,
+    PartialEvent, ReconnectBudget, SegmentEvent, UplinkDrainMeter, RECONNECT_MAX_CONSECUTIVE,
+    SAFETY_WAKE_MS, UPLINK_SHED_KEEP_FRACTION,
 };
 use crate::{
     audio::AudioRingBuffer,
@@ -1345,10 +1345,29 @@ impl SegmentAccum {
     /// Soniox uses the leading one, measured on a live session (LUM-0244):
     /// `total=139 leading=78 trailing=0 both=0 neither=61`. A token with no
     /// whitespace on either side continues a word and is never a boundary.
+    /// The newest index this accumulation can be cut at without splitting a
+    /// word — or a grapheme.
+    ///
+    /// Whitespace alone proved insufficient. Soniox tokenises Bengali *below*
+    /// the grapheme cluster, emitting a consonant and its vowel sign as
+    /// separate tokens, so a cut that whitespace called safe could still land
+    /// between `জ` and `া` and commit a row beginning with a bare vowel sign
+    /// (LUM-0253). A cut is only offered here when the remainder can stand on
+    /// its own.
     fn last_word_boundary_index(&self) -> Option<usize> {
-        (1..self.tokens.len())
-            .rev()
-            .find(|&i| self.tokens[i - 1].trailing_ws || self.tokens[i].leading_ws)
+        (1..self.tokens.len()).rev().find(|&i| {
+            let whitespace_separated = self.tokens[i - 1].trailing_ws || self.tokens[i].leading_ws;
+            whitespace_separated && !self.cut_would_orphan_a_mark(i)
+        })
+    }
+
+    /// Whether cutting before token `i` would leave the remainder starting with
+    /// a character that cannot begin text.
+    fn cut_would_orphan_a_mark(&self, index: usize) -> bool {
+        let cut_byte = self.tokens[index].start_byte;
+        self.text
+            .get(cut_byte..)
+            .is_some_and(starts_with_combining_mark)
     }
     /// True when the accumulation ends on a provable word boundary all by
     /// itself: the newest token carried trailing whitespace, so nothing after
@@ -3830,6 +3849,53 @@ mod tests {
         assert_eq!(config["endpoint_latency_adjustment_level"], 2);
         assert_eq!(config["endpoint_sensitivity"], 0.3);
         assert_eq!(config["max_endpoint_delay_ms"], 1_500);
+    }
+
+    /// LUM-0253 red-proof. Soniox tokenises Bengali below the grapheme
+    /// cluster, so whitespace can call a cut safe that still lands between a
+    /// consonant and its vowel sign. The owner's report was a row that began
+    /// with U+09BE and left its `জ` on the row above.
+    #[test]
+    fn a_cut_that_would_orphan_a_vowel_sign_is_refused() {
+        let mut seg = SegmentAccum::default();
+        // "জ" then "ানেন" — the split Soniox actually emits. The second token
+        // is marked as whitespace-separated, which is what used to make this
+        // cut look safe.
+        seg.push_token("আমি ", Some(0), Some(400), None);
+        seg.push_token("জ", Some(400), Some(600), None);
+        seg.push_token("ানেন", Some(600), Some(900), None);
+        // Force the whitespace claim that the old rule trusted.
+        seg.tokens[2].leading_ws = true;
+
+        let index = seg.last_word_boundary_index();
+        assert_ne!(
+            index,
+            Some(2),
+            "cutting before the vowel sign would commit a row starting with U+09BE"
+        );
+
+        // Whatever index it does offer must leave a remainder that can stand
+        // on its own — that is the whole invariant.
+        if let Some(index) = index {
+            let cut = seg.tokens[index].start_byte;
+            assert!(
+                !starts_with_combining_mark(&seg.text[cut..]),
+                "offered cut leaves {:?}, which cannot start a row",
+                &seg.text[cut..]
+            );
+        }
+    }
+
+    /// The guard must not make ordinary text uncuttable, or captions stall.
+    #[test]
+    fn an_ordinary_word_boundary_is_still_offered() {
+        let mut seg = SegmentAccum::default();
+        seg.push_token("we ", Some(0), Some(200), None);
+        seg.push_token("shipped ", Some(200), Some(400), None);
+        seg.push_token("it", Some(400), Some(600), None);
+        seg.tokens[1].leading_ws = true;
+        seg.tokens[2].leading_ws = true;
+        assert_eq!(seg.last_word_boundary_index(), Some(2));
     }
 
     #[test]
