@@ -41,12 +41,13 @@ use tokio_tungstenite::{
 };
 
 use super::live_common::{
-    acknowledge_pending_audio, emit_nonblocking, emit_ordered_lossless, emit_ordered_partial,
-    is_auth_error, new_pending_audio, note_pending_audio, parse_bounded_provider_json,
-    pcm16le_bytes, record_cancelled_pending_audio, report_hard_limit_drops,
-    report_terminal_audio_loss, should_shed_uplink, stream_was_productive, uplink_ring_cap_seconds,
-    uplink_ring_ceiling_seconds, wall_clock_ms, PartialEvent, ReconnectBudget, SegmentEvent,
-    RECONNECT_MAX_CONSECUTIVE, SAFETY_WAKE_MS, UPLINK_SHED_KEEP_FRACTION,
+    acknowledge_pending_audio, backoff_for_class, classify_live_error, emit_nonblocking,
+    emit_ordered_lossless, emit_ordered_partial, is_auth_error, new_pending_audio,
+    note_pending_audio, parse_bounded_provider_json, pcm16le_bytes, record_cancelled_pending_audio,
+    report_hard_limit_drops, report_terminal_audio_loss, should_shed_uplink, stream_was_productive,
+    uplink_ring_cap_seconds, uplink_ring_ceiling_seconds, wall_clock_ms, LiveErrorClass,
+    PartialEvent, ReconnectBudget, SegmentEvent, RECONNECT_MAX_CONSECUTIVE, SAFETY_WAKE_MS,
+    UPLINK_SHED_KEEP_FRACTION,
 };
 use crate::{
     audio::AudioRingBuffer,
@@ -222,6 +223,7 @@ async fn stream_with_reconnect<R: tauri::Runtime>(
 
     // Consecutive failures, not a per-meeting allowance (LUM-0248).
     let mut budget = ReconnectBudget::new(RECONNECT_MAX_CONSECUTIVE);
+    let mut last_error_class = LiveErrorClass::Transient;
     let result = 'stream: loop {
         if *stop_signal.borrow() {
             break Ok(());
@@ -259,7 +261,12 @@ async fn stream_with_reconnect<R: tauri::Runtime>(
                 if is_auth_error(&err) {
                     break Err(err);
                 }
-                log::warn!("[elevenlabs] live stream dropped: {err}");
+                last_error_class = classify_live_error(&err);
+                if last_error_class == LiveErrorClass::Capacity {
+                    log::warn!("[elevenlabs] at concurrency limit; backing off: {err}");
+                } else {
+                    log::warn!("[elevenlabs] live stream dropped: {err}");
+                }
             }
         }
 
@@ -272,7 +279,10 @@ async fn stream_with_reconnect<R: tauri::Runtime>(
                 budget.consecutive_failures()
             ));
         }
-        let backoff = budget.next_backoff_ms();
+        // A capacity refusal waits far longer than a dropped socket: retrying
+        // a full account every 500 ms is queue-jumping against the very limit
+        // that is the problem (LUM-0257).
+        let backoff = backoff_for_class(last_error_class, budget.next_backoff_ms());
         let sleep = tokio::time::sleep(Duration::from_millis(backoff));
         tokio::pin!(sleep);
         tokio::select! {
@@ -337,7 +347,10 @@ async fn stream_with_reconnect<R: tauri::Runtime>(
                             budget.consecutive_failures()
                         ));
                         }
-                        let backoff = budget.next_backoff_ms();
+                        // A capacity refusal waits far longer than a dropped socket: retrying
+                        // a full account every 500 ms is queue-jumping against the very limit
+                        // that is the problem (LUM-0257).
+                        let backoff = backoff_for_class(last_error_class, budget.next_backoff_ms());
                         let sleep = tokio::time::sleep(Duration::from_millis(backoff));
                         tokio::pin!(sleep);
                         tokio::select! {

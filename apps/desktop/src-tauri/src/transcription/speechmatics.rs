@@ -27,11 +27,11 @@ type WsSink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
 type WsSource = SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>;
 
 use super::live_common::{
-    acknowledge_pending_audio, emit_nonblocking, emit_ordered_lossless, emit_ordered_partial,
-    new_pending_audio, note_pending_audio, parse_bounded_provider_json,
-    record_cancelled_pending_audio, report_hard_limit_drops, report_terminal_audio_loss,
-    should_shed_uplink, stream_was_productive, uplink_ring_cap_seconds,
-    uplink_ring_ceiling_seconds, ReconnectBudget, RECONNECT_MAX_CONSECUTIVE,
+    acknowledge_pending_audio, backoff_for_class, classify_live_error, emit_nonblocking,
+    emit_ordered_lossless, emit_ordered_partial, new_pending_audio, note_pending_audio,
+    parse_bounded_provider_json, record_cancelled_pending_audio, report_hard_limit_drops,
+    report_terminal_audio_loss, should_shed_uplink, stream_was_productive, uplink_ring_cap_seconds,
+    uplink_ring_ceiling_seconds, LiveErrorClass, ReconnectBudget, RECONNECT_MAX_CONSECUTIVE,
     UPLINK_SHED_KEEP_FRACTION,
 };
 use super::TranscriptSegmentEvent;
@@ -326,6 +326,7 @@ async fn stream_with_reconnect<R: tauri::Runtime>(
 
     // Consecutive failures, not a per-meeting allowance (LUM-0248).
     let mut budget = ReconnectBudget::new(RECONNECT_MAX_CONSECUTIVE);
+    let mut last_error_class = LiveErrorClass::Transient;
     'reconnect: loop {
         if *stop_signal.borrow() {
             break;
@@ -380,7 +381,12 @@ async fn stream_with_reconnect<R: tauri::Runtime>(
                     let _ = stop_thread.join();
                     return Err(err);
                 }
-                log::warn!("[speechmatics] live stream dropped: {}", err);
+                last_error_class = classify_live_error(&err);
+                if last_error_class == LiveErrorClass::Capacity {
+                    log::warn!("[speechmatics] at concurrency limit; backing off: {}", err);
+                } else {
+                    log::warn!("[speechmatics] live stream dropped: {}", err);
+                }
             }
         }
 
@@ -403,7 +409,10 @@ async fn stream_with_reconnect<R: tauri::Runtime>(
             ));
         }
 
-        let backoff = budget.next_backoff_ms();
+        // A capacity refusal waits far longer than a dropped socket: retrying
+        // a full account every 500 ms is queue-jumping against the very limit
+        // that is the problem (LUM-0257).
+        let backoff = backoff_for_class(last_error_class, budget.next_backoff_ms());
         let sleep = tokio::time::sleep(Duration::from_millis(backoff));
         tokio::pin!(sleep);
         tokio::select! {
@@ -1458,14 +1467,10 @@ fn reconnect_backoff_ms(attempt: u32) -> u64 {
     (RECONNECT_BASE_BACKOFF_MS.saturating_mul(factor)).min(RECONNECT_MAX_BACKOFF_MS)
 }
 
+/// Only a credential problem is terminal. A capacity refusal is retryable, but
+/// on a much longer interval — see `backoff_for_class` (LUM-0257).
 fn is_non_retryable_error(err: &str) -> bool {
-    let lower = err.to_ascii_lowercase();
-    lower.contains("401")
-        || lower.contains("403")
-        || lower.contains("unauthorized")
-        || lower.contains("not authorized")
-        || lower.contains("forbidden")
-        || lower.contains("invalid speechmatics api key")
+    classify_live_error(err) == LiveErrorClass::Auth
 }
 
 /// Build the explicitly consented `speakers` enrollment array. Each selected

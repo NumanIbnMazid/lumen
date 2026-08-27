@@ -1739,6 +1739,84 @@ pub fn starts_with_combining_mark(text: &str) -> bool {
     )
 }
 
+/// A vendor refusing because its concurrency limit is reached is not a network
+/// blip, and must not be retried like one.
+///
+/// The retry ceiling here — 40 consecutive attempts at up to 8 s — was sized for
+/// "a Wi-Fi handover, a VPN reconnect or a laptop waking up". A capacity cap is
+/// none of those: it will very likely still be full in five minutes, and every
+/// attempt in between is another request against the limit that is already the
+/// problem (LUM-0257).
+///
+/// Speechmatics' own guidance for its over-quota close is a client retry
+/// interval of at least 5-10 seconds, which is far longer than this loop's
+/// 500 ms opening step.
+pub const CAPACITY_MIN_BACKOFF_MS: u64 = 10_000;
+
+/// What kind of "no" the vendor said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveErrorClass {
+    /// The credential is wrong. Retrying cannot fix it.
+    Auth,
+    /// The account is at its concurrent-session limit. Retrying might fix it,
+    /// but only slowly, and hammering makes it worse.
+    Capacity,
+    /// Anything else: a dropped socket, a timeout, a transient server fault.
+    Transient,
+}
+
+/// Classify a vendor error string.
+///
+/// Checked in this order deliberately: a message can carry both a status code
+/// and a capacity phrase, and being wrong about auth is worse — it would retry
+/// a bad key forty times.
+pub fn classify_live_error(err: &str) -> LiveErrorClass {
+    let lower = err.to_ascii_lowercase();
+
+    // `not_authorised` is Speechmatics' own spelling, and the classifiers that
+    // predate this only tested the American `not authorized` with a space —
+    // so a genuinely bad Speechmatics key was retried forty times.
+    let auth = lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("unauthorized")
+        || lower.contains("unauthorised")
+        || lower.contains("not authorized")
+        || lower.contains("not authorised")
+        || lower.contains("not_authorized")
+        || lower.contains("not_authorised")
+        || lower.contains("forbidden")
+        || lower.contains("invalid api key")
+        || lower.contains("invalid speechmatics api key");
+    if auth {
+        return LiveErrorClass::Auth;
+    }
+
+    // Soniox reports HTTP 429 with `error_type: "limit_exceeded"`; Speechmatics
+    // uses error type `quota_exceeded` and websocket close code 4005. All three
+    // of those strings already reach the error text and were being ignored.
+    let capacity = lower.contains("429")
+        || lower.contains("limit_exceeded")
+        || lower.contains("limit exceeded")
+        || lower.contains("quota_exceeded")
+        || lower.contains("quota exceeded")
+        || lower.contains("4005")
+        || lower.contains("too many requests")
+        || lower.contains("concurrent");
+    if capacity {
+        return LiveErrorClass::Capacity;
+    }
+
+    LiveErrorClass::Transient
+}
+
+/// The delay before the next attempt, given what kind of "no" this was.
+pub fn backoff_for_class(class: LiveErrorClass, budget_backoff_ms: u64) -> u64 {
+    match class {
+        LiveErrorClass::Capacity => budget_backoff_ms.max(CAPACITY_MIN_BACKOFF_MS),
+        _ => budget_backoff_ms,
+    }
+}
+
 /// How long a stream must survive, having carried vendor traffic, before it
 /// counts as a working connection rather than one leg of a connect/drop loop.
 /// Without a floor here a vendor that accepts the socket, says one word and
@@ -1965,6 +2043,90 @@ mod tests {
                 "{sample:?} is ordinary text and must stay cuttable"
             );
         }
+    }
+
+    /// LUM-0257. The vendors already say why they refused, in strings that
+    /// already reach these classifiers. Nothing read them.
+    #[test]
+    fn a_vendor_at_capacity_is_not_a_network_blip() {
+        for message in [
+            // Soniox: HTTP 429 with error_type limit_exceeded — this is the
+            // exact shape soniox.rs already builds.
+            "soniox error limit_exceeded: too many concurrent sessions",
+            "soniox error 429: rate limited",
+            // Speechmatics: error type quota_exceeded, close code 4005.
+            "Speechmatics: quota_exceeded",
+            "speechmatics socket closed with 4005",
+            "429 Too Many Requests",
+            "concurrent session limit reached",
+        ] {
+            assert_eq!(
+                classify_live_error(message),
+                LiveErrorClass::Capacity,
+                "{message}"
+            );
+        }
+    }
+
+    /// The bug this found on the way past: Speechmatics spells it the British
+    /// way, and the classifier only knew the American spelling — so a genuinely
+    /// bad key was retried forty times instead of failing at once.
+    #[test]
+    fn a_bad_key_is_recognised_in_either_spelling() {
+        for message in [
+            "Speechmatics: not_authorised",
+            "Speechmatics: not authorised",
+            "Speechmatics: not authorized",
+            "401 Unauthorized",
+            "403 Forbidden",
+            "invalid api key",
+            "unauthorised",
+        ] {
+            assert_eq!(
+                classify_live_error(message),
+                LiveErrorClass::Auth,
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_ordinary_drop_is_still_transient() {
+        for message in [
+            "soniox recv: connection reset by peer",
+            "connect timed out after 10s",
+            "websocket closed unexpectedly",
+            "500 Internal Server Error",
+        ] {
+            assert_eq!(
+                classify_live_error(message),
+                LiveErrorClass::Transient,
+                "{message}"
+            );
+        }
+    }
+
+    /// Auth is checked before capacity on purpose: being wrong about auth means
+    /// retrying a credential that can never work.
+    #[test]
+    fn auth_wins_when_a_message_could_read_as_either() {
+        assert_eq!(
+            classify_live_error("403 Forbidden: concurrent session limit"),
+            LiveErrorClass::Auth
+        );
+    }
+
+    /// Retrying a full account every 500 ms is not waiting, it is queue-jumping
+    /// against the very limit that is the problem.
+    #[test]
+    fn capacity_waits_far_longer_than_a_dropped_socket_would() {
+        assert_eq!(
+            backoff_for_class(LiveErrorClass::Capacity, 500),
+            CAPACITY_MIN_BACKOFF_MS
+        );
+        assert_eq!(backoff_for_class(LiveErrorClass::Transient, 500), 500);
+        // Once the ordinary backoff has grown past the floor it is left alone.
+        assert_eq!(backoff_for_class(LiveErrorClass::Capacity, 30_000), 30_000);
     }
 
     #[test]

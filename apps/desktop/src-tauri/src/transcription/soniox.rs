@@ -38,13 +38,14 @@ use tokio_tungstenite::{
 };
 
 use super::live_common::{
-    acknowledge_pending_audio, emit_nonblocking, emit_ordered_lossless, emit_ordered_partial,
-    new_pending_audio, note_pending_audio, parse_bounded_provider_json, pcm16le_bytes,
-    record_cancelled_pending_audio, report_hard_limit_drops, report_terminal_audio_loss,
-    samples_to_ms, should_shed_uplink, starts_with_combining_mark, stream_was_productive,
-    uplink_ring_cap_seconds, uplink_ring_ceiling_seconds, wall_clock_ms, BacklogWarningGate,
-    PartialEvent, ReconnectBudget, SegmentEvent, UplinkDrainMeter, RECONNECT_MAX_CONSECUTIVE,
-    SAFETY_WAKE_MS, UPLINK_SHED_KEEP_FRACTION,
+    acknowledge_pending_audio, backoff_for_class, classify_live_error, emit_nonblocking,
+    emit_ordered_lossless, emit_ordered_partial, new_pending_audio, note_pending_audio,
+    parse_bounded_provider_json, pcm16le_bytes, record_cancelled_pending_audio,
+    report_hard_limit_drops, report_terminal_audio_loss, samples_to_ms, should_shed_uplink,
+    starts_with_combining_mark, stream_was_productive, uplink_ring_cap_seconds,
+    uplink_ring_ceiling_seconds, wall_clock_ms, BacklogWarningGate, LiveErrorClass, PartialEvent,
+    ReconnectBudget, SegmentEvent, UplinkDrainMeter, RECONNECT_MAX_CONSECUTIVE, SAFETY_WAKE_MS,
+    UPLINK_SHED_KEEP_FRACTION,
 };
 use crate::{
     audio::AudioRingBuffer,
@@ -263,6 +264,7 @@ pub(crate) async fn stream_with_reconnect<R: tauri::Runtime>(
     // whole budget, so a long call that survives several blips is not one blip
     // away from losing its transcript (LUM-0248).
     let mut budget = ReconnectBudget::new(RECONNECT_MAX_CONSECUTIVE);
+    let mut last_error_class = LiveErrorClass::Transient;
     let result = 'stream: loop {
         if *stop_signal.borrow() {
             break Ok(());
@@ -304,7 +306,12 @@ pub(crate) async fn stream_with_reconnect<R: tauri::Runtime>(
                 if is_non_retryable_error(&err) {
                     break Err(err);
                 }
-                log::warn!("[soniox] live stream dropped: {err}");
+                last_error_class = classify_live_error(&err);
+                if last_error_class == LiveErrorClass::Capacity {
+                    log::warn!("[soniox] at concurrency limit; backing off: {err}");
+                } else {
+                    log::warn!("[soniox] live stream dropped: {err}");
+                }
             }
         }
 
@@ -318,7 +325,10 @@ pub(crate) async fn stream_with_reconnect<R: tauri::Runtime>(
             ));
         }
 
-        let backoff = budget.next_backoff_ms();
+        // A capacity refusal waits far longer than a dropped socket: retrying
+        // a full account every 500 ms is queue-jumping against the very limit
+        // that is the problem (LUM-0257).
+        let backoff = backoff_for_class(last_error_class, budget.next_backoff_ms());
         let sleep = tokio::time::sleep(Duration::from_millis(backoff));
         tokio::pin!(sleep);
         tokio::select! {
@@ -384,7 +394,10 @@ pub(crate) async fn stream_with_reconnect<R: tauri::Runtime>(
                             budget.consecutive_failures()
                         ));
                         }
-                        let backoff = budget.next_backoff_ms();
+                        // A capacity refusal waits far longer than a dropped socket: retrying
+                        // a full account every 500 ms is queue-jumping against the very limit
+                        // that is the problem (LUM-0257).
+                        let backoff = backoff_for_class(last_error_class, budget.next_backoff_ms());
                         let sleep = tokio::time::sleep(Duration::from_millis(backoff));
                         tokio::pin!(sleep);
                         tokio::select! {
@@ -419,13 +432,10 @@ enum StreamExit {
 }
 
 /// A 4xx auth/config error must not be retried — it will just fail identically.
+/// Only a credential problem is terminal. A capacity refusal is retryable, but
+/// on a much longer interval — see `backoff_for_class` (LUM-0257).
 fn is_non_retryable_error(err: &str) -> bool {
-    let e = err.to_ascii_lowercase();
-    e.contains("401")
-        || e.contains("403")
-        || e.contains("unauthorized")
-        || e.contains("invalid api key")
-        || e.contains("api key")
+    classify_live_error(err) == LiveErrorClass::Auth
 }
 
 fn soniox_meeting_config(api_key: &str, endpointing: Option<&SonioxEndpointing>) -> Value {
