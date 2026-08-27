@@ -262,7 +262,9 @@ export function normalizeSettingsInbound(s: Settings): Settings {
   const liveTranscriptMode: 'speed' | 'balanced' | 'accuracy' = (() => {
     const raw =
       typeof s.liveTranscriptMode === 'string' ? s.liveTranscriptMode.trim().toLowerCase() : '';
-    return raw === 'speed' || raw === 'balanced' || raw === 'accuracy' ? raw : 'accuracy';
+    // LUM-0244: the out-of-box preset is `speed`, matching the backend
+    // default (`ipc/settings.rs`); `accuracy` stays selectable.
+    return raw === 'speed' || raw === 'balanced' || raw === 'accuracy' ? raw : 'speed';
   })();
   const uplinkMaxRaw = Number(s.liveTranscriptUplinkMaxSeconds);
   const liveTranscriptUplinkMaxSeconds =

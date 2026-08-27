@@ -822,11 +822,18 @@ pub fn normalize_live_transcript_max_delay(raw: f64) -> f64 {
 }
 
 fn default_live_transcript_mode() -> String {
-    "accuracy".to_string()
+    // `speed` (0.7 s fixed) is the out-of-box preset (LUM-0244): it restores
+    // the hard-coded handshake the setting replaced, and it is what the
+    // field's own doc comment has always stated. The previous compiled
+    // default, `accuracy`, silently moved every install that never opened
+    // Settings from 0.7 s to ~3–4 s of vendor hold-back per final — the
+    // owner's "live transcription feels slow" report. `accuracy` and
+    // `balanced` remain selectable for users who trade latency for quality.
+    "speed".to_string()
 }
 
 /// Validates a `live_transcript_mode` string. Unknown / blank values fall back
-/// to [`default_live_transcript_mode`] (`accuracy`).
+/// to [`default_live_transcript_mode`] (`speed`).
 pub fn normalize_live_transcript_mode(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "speed" => "speed".to_string(),
@@ -1594,9 +1601,12 @@ mod live_caption_mode_tests {
     }
 
     #[test]
-    fn live_transcript_mode_default_is_accuracy() {
-        assert_eq!(default_live_transcript_mode(), "accuracy");
-        assert_eq!(Settings::default().live_transcript_mode, "accuracy");
+    fn live_transcript_mode_default_is_speed() {
+        // LUM-0244: the out-of-box preset is `speed` (0.7 s fixed), restoring
+        // the hard-coded handshake the setting replaced; `accuracy` stays
+        // selectable, not compiled-in for every install.
+        assert_eq!(default_live_transcript_mode(), "speed");
+        assert_eq!(Settings::default().live_transcript_mode, "speed");
     }
 
     #[test]
@@ -1604,8 +1614,8 @@ mod live_caption_mode_tests {
         assert_eq!(normalize_live_transcript_mode("speed"), "speed");
         assert_eq!(normalize_live_transcript_mode("BALANCED"), "balanced");
         assert_eq!(normalize_live_transcript_mode("  Accuracy  "), "accuracy");
-        assert_eq!(normalize_live_transcript_mode("nonsense"), "accuracy");
-        assert_eq!(normalize_live_transcript_mode(""), "accuracy");
+        assert_eq!(normalize_live_transcript_mode("nonsense"), "speed");
+        assert_eq!(normalize_live_transcript_mode(""), "speed");
     }
 
     #[test]

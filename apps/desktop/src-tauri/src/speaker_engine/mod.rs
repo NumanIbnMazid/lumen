@@ -726,6 +726,51 @@ pub struct SpeakerEngine {
     state: RwLock<EngineState>,
 }
 
+/// The internal outcome of one acoustic assignment decision.
+enum InnerAssignment {
+    /// Folded into an existing voice.
+    Matched(String),
+    /// Originated a new cluster.
+    Originated(String),
+    /// Origination was refused. `remembered` is true when the embedding was
+    /// distinct enough to be remembered as a pending voice (a second
+    /// resembling sighting can still originate it), false when it fell in
+    /// the gray zone between the match and distinct floors and was forgotten
+    /// outright — same-voice drift lives there.
+    Refused { remembered: bool },
+}
+
+impl InnerAssignment {
+    fn cluster_id(self) -> Option<String> {
+        match self {
+            Self::Matched(id) | Self::Originated(id) => Some(id),
+            Self::Refused { .. } => None,
+        }
+    }
+}
+
+/// What a corroborated acoustic assignment decided (LUM-0244) — the live
+/// path's richer answer, so the embedding worker can tell "a voice was born"
+/// apart from "a voice was only suspected", and keep the first sighting's
+/// span for the re-point that makes the suspicion retroactively useful.
+#[derive(Debug)]
+pub enum AcousticAssignment {
+    /// The turn folded into an existing voice.
+    Matched(String),
+    /// A new cluster was created — only after the voice was seen twice (or a
+    /// cannot-link verdict stood in for the second sighting).
+    Originated(String),
+    /// Clearly a new voice, but seen for the first time: remembered as a
+    /// pending voice; a second resembling sighting originates it. The caller
+    /// should remember this turn's span so the first sighting's rows can be
+    /// re-pointed to the cluster once the voice is born.
+    PendingFirstSighting,
+    /// In the gray zone between the match and distinct floors: refused and
+    /// forgotten — the decided trade prefers an unattributed row over an
+    /// invented participant.
+    Refused,
+}
+
 impl SpeakerEngine {
     /// Compiled-default constructor. Production resolves the managed threshold
     /// and calls [`Self::with_threshold`]; only tests use this convenience.
@@ -988,6 +1033,14 @@ impl SpeakerEngine {
                 }
             }
 
+            // Only padded inputs are corroboration-gated here. An unpadded
+            // boundary inference still originates on first sighting, and that
+            // is deliberate (LUM-0244): this job exists because the vendor
+            // itself signalled a boundary, and that signal is the
+            // corroboration analog pyannote's cannot-link verdict provides on
+            // the worker path. The signal-free 4 s clock contexts are where
+            // uncorroborated origination minted phantoms; that gate lives in
+            // `assign_turn_acoustically_corroborated`, not here.
             if input.padded {
                 let corroborated = pending_voices.iter().position(|pending| {
                     pending.as_slice().len() == input.embedding.as_slice().len()
@@ -1602,7 +1655,74 @@ impl SpeakerEngine {
     /// quiet turns are already filtered upstream (the embedder returns `None`),
     /// so this only ever sees turns that carry a real voice signature.
     pub fn assign_turn_acoustically(&self, embedding: &[f32]) -> Option<String> {
-        self.assign_turn_acoustically_inner(embedding, false, false)
+        self.assign_turn_acoustically_inner(embedding, false, false, false)
+            .cluster_id()
+    }
+
+    /// [`Self::assign_turn_acoustically`] with origination gated on
+    /// corroboration (LUM-0244). Before this gate existed, one odd embedding —
+    /// a boundary-mixed 4 s context, a cough, music — minted a new `A{n}`
+    /// cluster on the spot, and with in-session consolidation a deliberate
+    /// no-op every phantom lived for the rest of the meeting and could be
+    /// promoted into a numbered "Speaker N" (owner's 2026-08-26 report: 5
+    /// people rendered as 9–10 speakers). Distinctness alone cannot tell a
+    /// new voice from a bad window; a second sighting can. A real participant
+    /// speaks more than once, so the second turn arrives one context later,
+    /// while a phantom never recurs in the same shape.
+    ///
+    /// The legacy ungated entry point stays: it is the baseline the offline
+    /// sweep and most engine tests are written against. Live paths (the
+    /// embedding worker, and the offline legs that model it) use this one.
+    pub fn assign_turn_acoustically_corroborated(&self, embedding: &[f32]) -> AcousticAssignment {
+        match self.assign_turn_acoustically_inner(embedding, false, false, true) {
+            InnerAssignment::Matched(id) => AcousticAssignment::Matched(id),
+            InnerAssignment::Originated(id) => AcousticAssignment::Originated(id),
+            InnerAssignment::Refused { remembered: true } => {
+                AcousticAssignment::PendingFirstSighting
+            }
+            InnerAssignment::Refused { remembered: false } => AcousticAssignment::Refused,
+        }
+    }
+
+    /// Stop-time-only origination for a remembered first sighting (LUM-0244):
+    /// the meeting is over, so no second sighting can ever corroborate this
+    /// one. A clearly-distinct pending voice gets its cluster for the record;
+    /// the gray zone stays refused, because stop-time does not turn
+    /// same-voice drift into a person either. A match still folds (and
+    /// teaches — this is unpadded evidence), so a sighting that turns out to
+    /// belong to a voice established later lands where it belongs instead of
+    /// duplicating it.
+    pub fn originate_pending_voice(&self, embedding: &[f32]) -> Option<String> {
+        self.assign_turn_acoustically_inner(embedding, false, true, true)
+            .cluster_id()
+    }
+
+    /// The nearest cluster centroid and its cosine to this embedding,
+    /// read-only: no fold, no teach, no originate. Exists for callers that
+    /// must apply their own bar to the match (LUM-0244's stop-time drain
+    /// folds only at the single-observation bar, below which a weak match
+    /// would merge one person into another's cluster).
+    pub fn nearest_cluster_cosine(&self, embedding: &[f32]) -> Option<(String, f32)> {
+        if self.legacy_cluster_state_over_capacity() || !is_usable_embedding(embedding) {
+            return None;
+        }
+        let mut incoming = embedding.to_vec();
+        l2_normalize(&mut incoming);
+        let st = self.read();
+        let mut best: Option<(f32, String)> = None;
+        for c in st.clusters.values() {
+            let Some(centroid) = c.embedding.as_deref() else {
+                continue;
+            };
+            if centroid.len() != incoming.len() {
+                continue;
+            }
+            let cos = gates::cosine_similarity(centroid, &incoming);
+            if best.as_ref().is_none_or(|(b, _)| cos > *b) {
+                best = Some((cos, c.id.clone()));
+            }
+        }
+        best.map(|(cos, id)| (id, cos))
     }
 
     /// Attribute a turn to an existing voice, but never originate a new one.
@@ -1612,8 +1732,7 @@ impl SpeakerEngine {
     /// embedding window had to be padded with its neighbours' audio (LUM-0192).
     /// The asymmetry is the point: a wrong match mislabels one row, while a
     /// wrong new cluster invents a participant that then attracts more rows and
-    /// shows up in the speaker strip as somebody who was never in the meeting.
-    ///
+    /// shows up in the speaker strip as somebody who was never in the meeting.    ///
     /// **Letting clearly-distinct padded evidence originate was tried and
     /// rejected** (LUM-0193). On the brief-speaker fixture that evidence sits at
     /// cosine 0.294, 0.174, 0.226 and 0.266 to the nearest known voice — below
@@ -1635,7 +1754,8 @@ impl SpeakerEngine {
     /// and wants the cluster to learn from it says so through
     /// `attach_embedding_to_cluster`'s explicit `teach`.
     pub fn attribute_turn_to_known_voice(&self, embedding: &[f32]) -> Option<String> {
-        self.assign_turn_acoustically_inner(embedding, true, false)
+        self.assign_turn_acoustically_inner(embedding, true, false, false)
+            .cluster_id()
     }
 
     /// [`Self::attribute_turn_to_known_voice`], plus one more door: when the
@@ -1710,7 +1830,8 @@ impl SpeakerEngine {
         embedding: &[f32],
         cannot_link: Option<bool>,
     ) -> Option<String> {
-        self.assign_turn_acoustically_inner(embedding, true, cannot_link == Some(false))
+        self.assign_turn_acoustically_inner(embedding, true, cannot_link == Some(false), false)
+            .cluster_id()
     }
 
     /// Bind a turn to a cluster somebody else already chose, and optionally let
@@ -1801,19 +1922,28 @@ impl SpeakerEngine {
     /// [`Self::attribute_turn_with_cannot_link`]. `assign_turn_acoustically`
     /// and `attribute_turn_to_known_voice` always pass `false`, which keeps
     /// this identical to the corroboration this function has always required.
+    ///
+    /// `gate_unpadded` (LUM-0244) applies the same distinct+corroborated gate
+    /// to *unpadded* evidence, and is what
+    /// [`Self::assign_turn_acoustically_corroborated`] passes. The legacy
+    /// ungated spelling (`false`) stays for the offline sweep and the engine
+    /// tests written against first-sighting origination.
     fn assign_turn_acoustically_inner(
         &self,
         embedding: &[f32],
         padded_window: bool,
         cannot_link: bool,
-    ) -> Option<String> {
+        gate_unpadded: bool,
+    ) -> InnerAssignment {
         if self.legacy_cluster_state_over_capacity() || !is_usable_embedding(embedding) {
-            return None;
+            return InnerAssignment::Refused { remembered: false };
         }
         let mut incoming = embedding.to_vec();
         l2_normalize(&mut incoming);
 
-        let mut st = self.write_assignment()?;
+        let Some(mut st) = self.write_assignment() else {
+            return InnerAssignment::Refused { remembered: false };
+        };
         // Nearest existing cluster by centroid cosine.
         let mut best: Option<(f32, String)> = None;
         for c in st.clusters.values() {
@@ -1840,7 +1970,9 @@ impl SpeakerEngine {
                 if let Some(c) = st.clusters.get_mut(&id).filter(|_| !padded_window) {
                     match c.embedding.as_mut() {
                         Some(centroid) if centroid.len() == incoming.len() => {
-                            let next_count = c.embedding_count.checked_add(1)?;
+                            let Some(next_count) = c.embedding_count.checked_add(1) else {
+                                return InnerAssignment::Refused { remembered: false };
+                            };
                             let n = c.embedding_count as f32;
                             for (acc, x) in centroid.iter_mut().zip(incoming.iter()) {
                                 *acc = (*acc * n + *x) / (n + 1.0);
@@ -1861,14 +1993,15 @@ impl SpeakerEngine {
                     matched: true,
                     refused: false,
                 });
-                return Some(id);
+                return InnerAssignment::Matched(id);
             }
         }
 
         // Padded evidence needs two things before it may assert a new person:
         // to be clearly unlike everyone known, AND to have happened before —
         // OR to carry the segmenter's own word that it happened before,
-        // which is what `cannot_link` is.
+        // which is what `cannot_link` is. `gate_unpadded` holds unpadded
+        // evidence to the same standard (LUM-0244).
         //
         // Distinctness alone is not enough. One padded window can come out odd
         // for reasons that have nothing to do with a new voice — a bad boundary,
@@ -1887,7 +2020,7 @@ impl SpeakerEngine {
         // today would not. See the "Known risk" paragraphs on
         // `attribute_turn_with_cannot_link`).
         let nearest = best.as_ref().map(|(cosine, _)| *cosine).unwrap_or(-1.0);
-        if padded_window {
+        if padded_window || gate_unpadded {
             let distinct = nearest < gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT;
             let corroborated = distinct && (cannot_link || st.corroborate_pending_voice(&incoming));
             if !distinct || !corroborated {
@@ -1897,17 +2030,28 @@ impl SpeakerEngine {
                     matched: false,
                     refused: true,
                 });
-                return None;
+                // `distinct` is exactly the case `corroborate_pending_voice`
+                // ran and remembered this embedding as a pending sighting;
+                // the gray zone below the distinct floor is forgotten
+                // outright, because same-voice drift lives there.
+                return InnerAssignment::Refused {
+                    remembered: distinct,
+                };
             }
         }
 
         // No same-voice cluster — originate a new acoustic identity.
         if st.clusters.len() >= MAX_AUTOMATIC_SESSION_CLUSTERS {
-            return None;
+            return InnerAssignment::Refused { remembered: false };
         }
-        st.next_acoustic_ordinal = st.next_acoustic_ordinal.checked_add(1)?;
+        let Some(next_ordinal) = st.next_acoustic_ordinal.checked_add(1) else {
+            return InnerAssignment::Refused { remembered: false };
+        };
+        st.next_acoustic_ordinal = next_ordinal;
         let label = format!("A{}", st.next_acoustic_ordinal);
-        let id = Self::insert_automatic_cluster(&mut st, &label, Identity::Anonymous)?;
+        let Some(id) = Self::insert_automatic_cluster(&mut st, &label, Identity::Anonymous) else {
+            return InnerAssignment::Refused { remembered: false };
+        };
         if let Some(c) = st.clusters.get_mut(&id) {
             c.embedding = Some(incoming);
             c.embedding_count = 1;
@@ -1919,7 +2063,7 @@ impl SpeakerEngine {
             matched: false,
             refused: false,
         });
-        Some(id)
+        InnerAssignment::Originated(id)
     }
 
     /// The cluster's acoustic centroid and observation count, when present.

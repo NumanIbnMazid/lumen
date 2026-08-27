@@ -2826,6 +2826,32 @@ pub(super) fn assert_acoustic_engine_was_alive(label: &str, outcome: &SessionOut
     );
 }
 
+/// Nothing in this crate installs a logger for tests, and the adapters log
+/// their diagnostics through `log::info!` — so in this lane those lines were
+/// silently dropped, including the LUM-0227 token whitespace shape answer a
+/// live Soniox leg exists to read. Install a plain stderr logger once per
+/// process; another test's logger (e.g. the capturing one in `ipc::recording`)
+/// winning the race is fine, it captures the same lines.
+fn install_leg_logger() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        struct StderrLogger;
+        impl log::Log for StderrLogger {
+            fn enabled(&self, metadata: &log::Metadata) -> bool {
+                metadata.level() <= log::Level::Info
+            }
+            fn log(&self, record: &log::Record) {
+                if self.enabled(record.metadata()) {
+                    eprintln!("{}: {}", record.level(), record.args());
+                }
+            }
+            fn flush(&self) {}
+        }
+        let _ = log::set_boxed_logger(Box::new(StderrLogger));
+        log::set_max_level(log::LevelFilter::Info);
+    });
+}
+
 pub(super) fn session_scaffold(
     meeting: &str,
 ) -> (
@@ -2833,6 +2859,7 @@ pub(super) fn session_scaffold(
     Arc<LiveTranscriptBuffer>,
     Arc<DbHandle>,
 ) {
+    install_leg_logger();
     let ring = Arc::new(AudioRingBuffer::new());
     // `LUMEN_ACOUSTIC_MATCH_THRESHOLD` reaches a real recording through
     // `audio::mod`, which these legs bypass — so the harness could not measure
