@@ -112,6 +112,19 @@ pub fn set_meeting_attendees(
         .map_err(|e| e.to_string())
 }
 
+/// The invite's roster for one meeting (LUM-0261).
+///
+/// Read by the speaker picker so naming offers "which of these four?" instead
+/// of a blank field. Returns an empty list rather than an error for a meeting
+/// that never came from a calendar, because that is the ordinary case.
+#[tauri::command]
+pub fn meeting_attendees(
+    meeting_id: String,
+    db: State<'_, Arc<DbHandle>>,
+) -> Result<Vec<String>, String> {
+    db.meeting_attendees(&meeting_id).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
