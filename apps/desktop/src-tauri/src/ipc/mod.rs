@@ -8,6 +8,7 @@ pub mod devices;
 pub mod diagnostics;
 pub mod margins;
 pub mod meetings;
+pub mod organisation;
 pub mod pipeline;
 pub mod recap_prompt;
 pub mod recap_summary;

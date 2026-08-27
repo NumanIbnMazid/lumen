@@ -17,6 +17,8 @@ pub(crate) use document_codec::transcript_content_fingerprint;
 mod long_text_backfill;
 mod long_text_codec;
 mod materialised_view;
+mod organisation;
+pub use organisation::{FolderRow, TagRow};
 mod summary_custom_template;
 pub(crate) mod transcript_document;
 mod vocabulary_store;
@@ -344,7 +346,12 @@ CREATE TABLE IF NOT EXISTS meeting (
     origin_device_id        TEXT,
     row_version             INTEGER NOT NULL DEFAULT 1,
     declared_language       TEXT,
-    detected_language       TEXT
+    detected_language       TEXT,
+    -- Library organisation (LUM-0258). Present here for a new database and
+    -- added to an existing one by the defensive ALTER list below, which is how
+    -- every post-v101 column has arrived. Both are needed: CREATE TABLE IF NOT
+    -- EXISTS does not alter a table that already exists.
+    folder_id               TEXT
 );
 
 CREATE TABLE IF NOT EXISTS recording (
@@ -529,6 +536,60 @@ CREATE TABLE IF NOT EXISTS summary_timestamp (
     origin_device_id    TEXT,
     row_version         INTEGER NOT NULL DEFAULT 1
 );
+
+-- Library organisation (LUM-0258).
+--
+-- Added as new tables rather than behind a schema-version bump on purpose:
+-- `SCHEMA` runs on every open and every statement here is IF NOT EXISTS, so
+-- these materialise on an existing database with no data loss. Bumping
+-- LUMEN_SCHEMA_VERSION would take the backup-and-recreate path above and
+-- destroy every local-only library.
+--
+-- Folders and tags are deliberately different shapes. A meeting sits in at most
+-- one folder, the way a file sits in one directory, so that is a column on the
+-- meeting. A meeting carries any number of tags, so that is a join table.
+-- Modelling both as tags would have made the question of which folder a
+-- meeting is in one with no single answer.
+CREATE TABLE IF NOT EXISTS folder (
+    id                  TEXT PRIMARY KEY,
+    name                TEXT NOT NULL,
+    -- Nullable so a signed-out library still works; matches how the rest of
+    -- this schema scopes rows.
+    user_id             TEXT,
+    created_at          INTEGER NOT NULL,
+    updated_at          INTEGER NOT NULL DEFAULT 0,
+    deleted_at          INTEGER,
+    origin_device_id    TEXT,
+    row_version         INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS tag (
+    id                  TEXT PRIMARY KEY,
+    name                TEXT NOT NULL,
+    color               TEXT,
+    user_id             TEXT,
+    created_at          INTEGER NOT NULL,
+    updated_at          INTEGER NOT NULL DEFAULT 0,
+    deleted_at          INTEGER,
+    origin_device_id    TEXT,
+    row_version         INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS meeting_tag (
+    meeting_id          TEXT NOT NULL REFERENCES meeting(id) ON DELETE CASCADE,
+    tag_id              TEXT NOT NULL REFERENCES tag(id) ON DELETE CASCADE,
+    created_at          INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (meeting_id, tag_id)
+);
+
+-- One name per library, case-insensitively. Client and client being two
+-- different tags is a filing system that fights the person using it.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_folder_name_per_user
+    ON folder(COALESCE(user_id, ''), name COLLATE NOCASE) WHERE deleted_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tag_name_per_user
+    ON tag(COALESCE(user_id, ''), name COLLATE NOCASE) WHERE deleted_at IS NULL;
+-- The filter asks which meetings carry a tag, so index that direction too.
+CREATE INDEX IF NOT EXISTS idx_meeting_tag_tag ON meeting_tag(tag_id);
 
 CREATE TABLE IF NOT EXISTS private_note (
     id                      TEXT PRIMARY KEY,
@@ -2272,6 +2333,8 @@ impl DbHandle {
             "ALTER TABLE session_chat_message ADD COLUMN origin_device_id TEXT",
             "ALTER TABLE session_chat_message ADD COLUMN row_version INTEGER NOT NULL DEFAULT 1",
             // model column added to summary and transcript_document (brief 0022).
+            // Library organisation (LUM-0258): the folder a meeting sits in.
+            "ALTER TABLE meeting ADD COLUMN folder_id TEXT",
             "ALTER TABLE summary ADD COLUMN model TEXT",
             "ALTER TABLE transcript_document ADD COLUMN model TEXT",
             // speaker table v2 (brief 0024): aliases the speaker engine
@@ -6319,6 +6382,12 @@ impl DbHandle {
         }
         // Manual deletes must respect foreign keys: `private_note.transcript_segment_id` references
         // `transcript_segment`, and `speaker_embedding` references `speaker`.
+        // Library organisation (LUM-0258): a deleted meeting must not leave its
+        // tag links behind. The folder is a column and goes with the row.
+        conn.execute(
+            "DELETE FROM meeting_tag WHERE meeting_id = ?1",
+            params![meeting_id],
+        )?;
         conn.execute(
             "DELETE FROM meeting_search WHERE meeting_id = ?1",
             params![meeting_id],
@@ -14115,6 +14184,7 @@ mod overlapping_schema_migration_tests {
             meeting_scoped,
             vec![
                 "export_log",
+                "meeting_tag",
                 "private_note",
                 "private_notes_document",
                 "recording",
