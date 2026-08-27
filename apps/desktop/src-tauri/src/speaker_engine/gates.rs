@@ -332,7 +332,7 @@ pub fn acoustic_match(
 /// `runner_up_is_same_identity` releases the runner-up margin: that margin
 /// exists to refuse a choice between two DIFFERENT people, and when both
 /// candidates are the same person there is no such choice. Without it a voice
-/// enrolled twice is unnameable forever (measured: two of the owner's profiles
+/// enrolled twice is unnameable forever (measured: two profiles in a 32-voice field library
 /// sit at cosine 0.972, and a 472.9 s speaker was refused at margin 0.010).
 ///
 /// Returns `None` when the cohort cannot support a normalised decision, so the
@@ -380,8 +380,8 @@ pub const MIN_COHORT_FOR_NORMALISED_MATCH: usize = 5;
 /// **Why a normalised score at all.** The absolute-cosine floors
 /// ([`MIN_ACOUSTIC_COSINE_FOR_MATCH`], [`MIN_ACOUSTIC_COSINE_FOR_SINGLE_OBS_MATCH`])
 /// assume a fixed cosine scale — the comment on the latter states a genuine
-/// same-voice match "sits ~0.97". Measured on the owner's own recordings
-/// (`owner_replay.rs`, 2026-08-27) that assumption does not hold: their most
+/// same-voice match "sits ~0.97". Measured on real field recordings
+/// (`field_replay.rs`, 2026-08-27) that assumption does not hold: their most
 /// prolific speaker, with **22 minutes** of speech folded into one centroid —
 /// the best evidence this engine can ever hold — scores **0.647** against their
 /// own enrolled profile. Same-voice scores across that meeting ran 0.647–0.926.
@@ -407,7 +407,7 @@ pub const MIN_OBSERVATIONS_FOR_RELAXED_COHORT_Z: u32 = 10;
 /// Relaxed bar for a cluster carrying [`MIN_OBSERVATIONS_FOR_RELAXED_COHORT_Z`]
 /// observations or more.
 ///
-/// Chosen from the owner's five replayed meetings, not from a sweep on public
+/// Chosen from a five-meeting field replay, not from a sweep on public
 /// audio. Every name whose own audio supports it scored at or above **3.44**
 /// (the weakest was a 188.9 s / 53-turn speaker at 3.44); every name the audio
 /// refutes scored at or below **3.12** (a 15.7 s / 4-turn cluster; the worst
@@ -423,7 +423,7 @@ pub const MIN_COHORT_Z_FOR_WELL_EVIDENCED_MATCH: f32 = 3.3;
 /// When the best and the runner-up are each other's near-duplicate, there is no
 /// such choice to refuse — both names point at one voice. Without this, a
 /// duplicate enrollment makes BOTH profiles permanently unnameable: measured on
-/// the owner's library, two profiles sit at cosine 0.972, so even a perfect
+/// a 32-voice field library, two profiles sit at cosine 0.972, so even a perfect
 /// 1.000 self-match leaves a 0.028 margin and fails the 0.05 gate forever.
 pub const MIN_COSINE_FOR_DUPLICATE_PROFILES: f32 = 0.90;
 
@@ -433,7 +433,7 @@ pub const MIN_COSINE_FOR_DUPLICATE_PROFILES: f32 = 0.90;
 /// A deliberately generous floor, and deliberately NOT the operator-configurable
 /// match threshold: withdrawing is a correction, so it must fire only when the
 /// audio actively refutes the name, never merely because a centroid drifted near
-/// a decision boundary. Measured on the owner's saved meetings, every name their
+/// a decision boundary. Measured across a five-meeting field replay, every name its
 /// own audio supports scored **0.610 or better**, while the three names that
 /// survived to the end of a meeting wrongly scored **0.361, 0.158 and 0.043** —
 /// a quarter-of-a-unit gap with nothing in it.
@@ -443,8 +443,8 @@ pub const MIN_ACOUSTIC_COSINE_TO_RETAIN_AUTO_NAME: f32 = 0.40;
 /// the room before it is absorbed into it (LUM-0245).
 ///
 /// The absolute similarity between two clusters recorded in the same room does
-/// not transfer any better than the library one does — measured on the owner's
-/// meetings, a fragment that genuinely belongs to an established voice scores
+/// not transfer any better than the library one does — measured across a
+/// five-meeting field replay, a fragment that genuinely belongs to an established voice scores
 /// anywhere from 0.42 to 0.81 against it, which is why the 0.60 fold bar in the
 /// stop-time drain catches almost none of them. The MARGIN does transfer, and
 /// cleanly: across five meetings every fragment that belonged to an established
@@ -1025,7 +1025,7 @@ mod tests {
         let z = cohort_z_score(0.60, &cohort(0.10, 0.05, 20)).expect("z");
         assert!((z - 10.0).abs() < 0.01, "z = {z}");
         // The SAME separation at a different absolute scale scores the same.
-        // This is the whole point: the owner's rooms depress every cosine, and
+        // This is the whole point: real rooms depress every cosine, and
         // a fixed floor reads that as "no match" while the ordering is intact.
         let z_low = cohort_z_score(0.30, &cohort(0.05, 0.025, 20)).expect("z");
         assert!((z_low - 10.0).abs() < 0.01, "z = {z_low}");
@@ -1086,7 +1086,7 @@ mod tests {
 
     #[test]
     fn a_voice_enrolled_twice_is_still_nameable() {
-        // The exact shape measured on the owner's library: two profiles at
+        // The exact shape Measured on a 32-voice field library: two profiles at
         // cosine 0.972, so a real speaker scores 0.948 against one and 0.938
         // against the other — a 0.010 margin. Without the exemption the margin
         // gate refuses forever and a 472.9 s speaker never gets their name.
