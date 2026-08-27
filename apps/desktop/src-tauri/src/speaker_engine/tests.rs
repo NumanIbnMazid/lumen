@@ -2599,3 +2599,113 @@ fn re_checking_waits_for_materially_new_evidence() {
     feed_turn(&e, &c, &voice_b());
     assert_eq!(profile_of(&e, &c).as_deref(), Some("vp-a"));
 }
+
+// ---------------------------------------------------------------------
+// A thin fragment rejoins the voice it belongs to (LUM-0245)
+// ---------------------------------------------------------------------
+
+/// Near-voice-A: cosine ≈ 0.97 to A, ≈ 0.22 to B.
+fn fragment_of_a() -> Vec<f32> {
+    vec![0.9, 0.2, 0.1, 0.0]
+}
+/// Exactly between A and B: cosine ≈ 0.71 to each, so no decisive preference.
+fn fragment_between_a_and_b() -> Vec<f32> {
+    vec![0.7071, 0.7071, 0.0, 0.0]
+}
+
+fn established(e: &SpeakerEngine, label: &str, voice: &[f32]) -> String {
+    let id = e.resolve_label(label).expect("resolved").cluster_id;
+    for _ in 0..gates::MIN_OBSERVATIONS_FOR_RELAXED_COHORT_Z {
+        assert!(e.attach_embedding_to_cluster(&id, voice, true));
+    }
+    id
+}
+
+fn thin(e: &SpeakerEngine, label: &str, voice: &[f32]) -> String {
+    let id = e.resolve_label(label).expect("resolved").cluster_id;
+    assert!(e.attach_embedding_to_cluster(&id, voice, true));
+    id
+}
+
+fn cluster_ids(e: &SpeakerEngine) -> Vec<String> {
+    e.snapshot_rows().into_iter().map(|r| r.id).collect()
+}
+
+#[test]
+fn a_thin_fragment_rejoins_the_room_voice_it_decisively_resembles() {
+    // The defect: a fragment belonging to somebody NOT in the voice library
+    // had no path back to them, so it lived out the meeting as its own
+    // "Speaker N". Measured on one of the owner's meetings, 23 of 32 speaker
+    // rows were fragments carrying between 1 and 8 rows each.
+    let e = engine();
+    let a = established(&e, "S1", &voice_a());
+    let b = established(&e, "S2", &voice_b());
+    let fragment = thin(&e, "S3", &fragment_of_a());
+
+    assert!(
+        !e.consolidate_local_first().is_empty(),
+        "expected an absorption"
+    );
+    let ids = cluster_ids(&e);
+    assert!(
+        !ids.contains(&fragment),
+        "the fragment must no longer be its own speaker"
+    );
+    assert!(
+        ids.contains(&a) && ids.contains(&b),
+        "both real voices survive"
+    );
+}
+
+#[test]
+fn a_fragment_that_prefers_nobody_decisively_is_left_alone() {
+    // Unknown-over-wrong-name (LUM-0230): a fragment sitting between two
+    // voices must stay unattributed rather than be assigned by coin flip.
+    let e = engine();
+    let _a = established(&e, "S1", &voice_a());
+    let _b = established(&e, "S2", &voice_b());
+    let fragment = thin(&e, "S3", &fragment_between_a_and_b());
+
+    assert!(e.consolidate_local_first().is_empty());
+    assert!(cluster_ids(&e).contains(&fragment));
+}
+
+#[test]
+fn a_well_evidenced_voice_is_never_absorbed() {
+    // The exact failure that made symmetric consolidation a no-op: on a
+    // labelled reader replay, 15 readers collapsed into 13. Every one of them
+    // was well-evidenced, and this pass can only ever absorb a thin cluster —
+    // so however alike two established voices are, neither disappears.
+    let e = engine();
+    let a = established(&e, "S1", &voice_a());
+    let b = established(&e, "S2", &voice_b());
+    // A third established voice that looks a great deal like A.
+    let lookalike = established(&e, "S3", &fragment_of_a());
+
+    assert!(e.consolidate_local_first().is_empty());
+    let ids = cluster_ids(&e);
+    for id in [&a, &b, &lookalike] {
+        assert!(ids.contains(id), "every established voice survives");
+    }
+}
+
+#[test]
+fn absorption_needs_a_runner_up_and_never_overrules_a_person() {
+    // One established voice means there is no runner-up, so "decisively
+    // prefers this one" cannot be evidenced — everything would simply fold
+    // into whoever spoke most.
+    let lonely = engine();
+    let _a = established(&lonely, "S1", &voice_a());
+    let fragment = thin(&lonely, "S2", &fragment_of_a());
+    assert!(lonely.consolidate_local_first().is_empty());
+    assert!(cluster_ids(&lonely).contains(&fragment));
+
+    // A fragment somebody has already named is theirs, however it scores.
+    let named = engine();
+    let _a = established(&named, "S1", &voice_a());
+    let _b = established(&named, "S2", &voice_b());
+    let mine = thin(&named, "S3", &fragment_of_a());
+    assert!(named.rename(&mine, "Ada"));
+    assert!(named.consolidate_local_first().is_empty());
+    assert!(cluster_ids(&named).contains(&mine));
+}

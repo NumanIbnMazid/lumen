@@ -3235,17 +3235,113 @@ impl SpeakerEngine {
     /// still go through recognition or the normal
     /// [`Self::consolidate_with_row_evidence`] path.
     pub fn consolidate_local_first(&self) -> Vec<MergeEffect> {
+        // A symmetric centroid-to-centroid merge stays refused.
         // `assign_turn_acoustically` is already the local-first cluster
         // decision: it compares each context with the current centroids at the
-        // session's managed threshold. Re-running a centroid-to-centroid merge
-        // afterwards is not an independent confirmation. In particular, two
+        // session's managed threshold, so re-running the same comparison
+        // afterwards is not independent confirmation. In particular, two
         // adjacent people can each have several internally consistent contexts
         // yet still be close enough to collapse here, as the labelled native
-        // Soniox replay demonstrated (15 readers became 13). Preserve the
-        // original acoustic boundaries. A user-named/profiled voice still
-        // reconciles across vendors through `apply_acoustic_recognition`, which
-        // has its own profile and runner-up guards.
-        Vec::new()
+        // Soniox replay demonstrated (15 readers became 13).
+        //
+        // What runs instead is strictly ASYMMETRIC — see
+        // [`Self::absorb_thin_clusters_into_established_voices`]. It can only
+        // move a thin, unnamed cluster into a well-evidenced one, so the
+        // 15-readers failure cannot recur: every one of those readers was
+        // well-evidenced, and a well-evidenced cluster is never absorbed.
+        self.absorb_thin_clusters_into_established_voices()
+    }
+
+    /// Absorb a thin, unnamed cluster into the one established voice in this
+    /// room that it decisively resembles (LUM-0245).
+    ///
+    /// This is the other half of the over-split. `apply_acoustic_recognition`
+    /// already heals a fragment whose voice matches an ENROLLED profile that
+    /// another cluster holds. A fragment belonging to somebody who is not in
+    /// the library — or whose library match is not decisive — had no path back
+    /// at all, so it lived out the meeting as its own "Speaker N" or as an
+    /// Unknown row. Measured on the owner's real meetings, that is most of the
+    /// extra speakers: one 32-row meeting held 9 substantial clusters and 23
+    /// carrying between 1 and 8 rows each.
+    ///
+    /// Three properties keep this away from the merge trap above:
+    ///
+    /// - **Asymmetric.** Only a cluster below
+    ///   [`gates::MIN_OBSERVATIONS_FOR_RELAXED_COHORT_Z`] observations can be
+    ///   absorbed, and only into one at or above it. The 15 readers were all
+    ///   well-evidenced, so none of them was ever a candidate to disappear.
+    /// - **Decisive, not merely near.** The fragment must prefer its winner
+    ///   over every other established voice by
+    ///   [`gates::MIN_IN_ROOM_MARGIN_FOR_ABSORPTION`]. Two adjacent people who
+    ///   are simply close do not produce that gap.
+    /// - **Never overrules a person.** A cluster with any identity, and either
+    ///   side of a user correction, is left alone.
+    fn absorb_thin_clusters_into_established_voices(&self) -> Vec<MergeEffect> {
+        if self.legacy_cluster_state_over_capacity() {
+            return Vec::new();
+        }
+        let mut effects = Vec::new();
+        loop {
+            let Some(mut st) = self.write_assignment() else {
+                break;
+            };
+            let established: Vec<(String, Vec<f32>)> = st
+                .clusters
+                .values()
+                .filter(|c| c.embedding_count >= gates::MIN_OBSERVATIONS_FOR_RELAXED_COHORT_Z)
+                .filter(|c| !st.correction_detached.contains(&c.id))
+                .filter_map(|c| c.embedding.clone().map(|e| (c.id.clone(), e)))
+                .collect();
+            // With one established voice there is no runner-up, so "decisively
+            // prefers this one" cannot be evidenced and everything would fold
+            // into whoever spoke most.
+            if established.len() < 2 {
+                break;
+            }
+            let candidate = st
+                .clusters
+                .values()
+                .filter(|c| matches!(c.identity, Identity::Anonymous))
+                .filter(|c| c.embedding_count < gates::MIN_OBSERVATIONS_FOR_RELAXED_COHORT_Z)
+                .filter(|c| !st.correction_detached.contains(&c.id))
+                .filter_map(|c| c.embedding.as_deref().map(|e| (c.id.clone(), e)))
+                .filter_map(|(id, centroid)| {
+                    let mut best = (-1.0f32, String::new());
+                    let mut second = -1.0f32;
+                    for (other_id, other) in &established {
+                        if *other_id == id || other.len() != centroid.len() {
+                            continue;
+                        }
+                        let cos = gates::cosine_similarity(centroid, other);
+                        if cos > best.0 {
+                            second = best.0;
+                            best = (cos, other_id.clone());
+                        } else if cos > second {
+                            second = cos;
+                        }
+                    }
+                    let decisive = best.0 > gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT
+                        && second >= 0.0
+                        && best.0 - second >= gates::MIN_IN_ROOM_MARGIN_FOR_ABSORPTION;
+                    decisive.then_some((best.0 - second, id, best.1))
+                })
+                // Settle the most clear-cut fragment first; the next pass sees
+                // the centroid it just taught.
+                .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            let Some((_, thin_id, into_id)) = candidate else {
+                break;
+            };
+            match Self::merge_inner(&mut st, &thin_id, &into_id, "in_room_absorption", false) {
+                Some(effect) => {
+                    log::info!(
+                        "[speaker-engine] absorbed thin cluster {thin_id} into established                          voice {into_id} (LUM-0245)"
+                    );
+                    effects.push(effect);
+                }
+                None => break,
+            }
+        }
+        effects
     }
 
     fn consolidate_with_single_observation_heal(
