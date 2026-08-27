@@ -145,6 +145,26 @@ Latency A/B on the same audio, gate off then on: clusters named on their **first
 **11/29 to 18/29**; named within 8 turns from 17 to 21. The 472.9 s speaker that the
 duplicate-profile margin used to refuse outright is now named on turn 1.
 
+### What a reader actually sees (added 2026-08-27)
+
+Cluster counts overstate the defect: 17 unnamed clusters can be 30 lines out of 1400. Measured
+over the 4,238 transcript rows in the five recordings that carry acoustic evidence:
+
+| | rows under a name | rows under a name **the audio supports** | rows under a name it **contradicts** |
+| --- | ---: | ---: | ---: |
+| before | 4,018 (94.8%) | 3,980 (93.9%) | **38** |
+| after  | 4,031 (95.1%) | 4,029 (95.1%) | **2** |
+
+The gap between "named" and "correctly named" essentially closes. Per recording the correctly
+named share moves 92.2 → 94.8%, 96.4 → 96.4%, 93.8 → 94.1%, 95.2 → 95.2%, and 80.8 → 98.1%.
+
+The one recording where the named share *falls* (97.5 → 96.4%) is the right outcome: those rows
+belonged to the cluster scoring 0.043 against the name it carried, so they were withdrawn rather
+than kept under a stranger's name. Correctness there is unchanged at 96.4%.
+
+The residual ~5% is rows whose clusters never clear the 1.2 s embedding floor. They carry no
+acoustic evidence at all and can only be healed temporally.
+
 ### Verification
 
 - **Paid live legs, one meeting-attribution leg per vendor, all pass:** elevenlabs rows 64 /
