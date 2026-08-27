@@ -24,6 +24,7 @@ mod playback_http;
 mod post_meeting;
 #[cfg(test)]
 mod recap_outcome_ledger;
+mod recap_template_selection;
 mod recording_cleanup;
 mod runtime_paths;
 mod session_chat_ai;
@@ -35,6 +36,7 @@ mod sync_util;
 mod theme_surface;
 mod transcript_reliability;
 mod transcription;
+mod vocabulary;
 
 /// App display name — kept as a single constant so it can be referenced from
 /// the AI assistant system prompt without hardcoding "Lumen" in multiple places.
@@ -80,10 +82,11 @@ use ipc::{
     recording::{
         check_screen_recording_permission, focus_main_window, get_acoustic_diagnostics,
         get_active_meeting_id, get_audio_level, get_recording_duration_ms, hide_pulse_window,
-        is_pulse_window_hidden, is_recording_active, is_recording_muted, list_audio_input_devices,
-        minimize_pulse_window, mute_audio, open_cloud_sync_settings, open_pulse_window,
-        pause_recording, request_screen_recording_permission, resize_pulse_window,
-        resume_recording, set_capture_system_audio_live, start_recording, stop_recording,
+        is_pulse_always_on_top, is_pulse_window_hidden, is_recording_active, is_recording_muted,
+        list_audio_input_devices, minimize_pulse_window, mute_audio, open_cloud_sync_settings,
+        open_pulse_window, pause_recording, request_screen_recording_permission,
+        resize_pulse_window, resume_recording, set_capture_system_audio_live,
+        set_pulse_always_on_top, start_recording, stop_recording,
     },
     recovery::{meeting_recovery_status, retranscribe_meeting},
     rederive::{rederive_speakers, rederive_speakers_cancel, rederive_speakers_status},
@@ -678,6 +681,8 @@ fn main() {
             resize_pulse_window,
             hide_pulse_window,
             minimize_pulse_window,
+            set_pulse_always_on_top,
+            is_pulse_always_on_top,
             is_pulse_window_hidden,
             focus_main_window,
             open_cloud_sync_settings,
@@ -688,6 +693,9 @@ fn main() {
             get_live_captions_block,
             get_transcript_segments,
             get_transcript_segments_since,
+            crate::ipc::vocabulary::get_custom_vocabulary,
+            crate::ipc::vocabulary::save_custom_vocabulary,
+            crate::ipc::vocabulary::add_custom_vocabulary_term,
             open_overlay_window,
             show_overlay_window,
             close_overlay_window,

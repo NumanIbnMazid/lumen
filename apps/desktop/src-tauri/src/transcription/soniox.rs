@@ -40,10 +40,11 @@ use tokio_tungstenite::{
 use super::live_common::{
     acknowledge_pending_audio, emit_nonblocking, emit_ordered_lossless, emit_ordered_partial,
     new_pending_audio, note_pending_audio, parse_bounded_provider_json, pcm16le_bytes,
-    reconnect_backoff_ms, record_cancelled_pending_audio, report_hard_limit_drops,
-    report_terminal_audio_loss, samples_to_ms, should_shed_uplink, uplink_ring_cap_seconds,
-    uplink_ring_ceiling_seconds, wall_clock_ms, BacklogWarningGate, PartialEvent, SegmentEvent,
-    UplinkDrainMeter, SAFETY_WAKE_MS, UPLINK_SHED_KEEP_FRACTION,
+    record_cancelled_pending_audio, report_hard_limit_drops, report_terminal_audio_loss,
+    samples_to_ms, should_shed_uplink, stream_was_productive, uplink_ring_cap_seconds,
+    uplink_ring_ceiling_seconds, wall_clock_ms, BacklogWarningGate, PartialEvent, ReconnectBudget,
+    SegmentEvent, UplinkDrainMeter, RECONNECT_MAX_CONSECUTIVE, SAFETY_WAKE_MS,
+    UPLINK_SHED_KEEP_FRACTION,
 };
 use crate::{
     audio::AudioRingBuffer,
@@ -58,7 +59,6 @@ type WsSource = SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>;
 
 const SONIOX_WS_URL: &str = "wss://stt-rt.soniox.com/transcribe-websocket";
 const SONIOX_MODEL: &str = "stt-rt-v5";
-const RECONNECT_MAX_ATTEMPTS: u32 = 6;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const UPLINK_WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 /// The endpoint-detection sentinel Soniox emits to close a segment.
@@ -177,7 +177,7 @@ impl SonioxStreamer {
         ring: Arc<AudioRingBuffer>,
         native_rate: u32,
         language: Option<String>,
-        _db: Arc<DbHandle>,
+        db: Arc<DbHandle>,
         live_buffer: Option<Arc<LiveTranscriptBuffer>>,
         stop_rx: mpsc::Receiver<()>,
     ) {
@@ -186,6 +186,25 @@ impl SonioxStreamer {
             .enable_time()
             .build()
             .expect("soniox tokio rt");
+
+        // LUM-0251: bias recognition toward this user's own names and jargon.
+        // Read once per session, not per reconnect — the library does not change
+        // mid-meeting, and a failure to read it must never stop a recording.
+        let vocabulary_context = {
+            let terms = db
+                .load_vocabulary(crate::sync::supabase_auth::session_user_id().as_deref())
+                .unwrap_or_default();
+            let built = crate::vocabulary::soniox_context(&terms);
+            if built.truncated() {
+                // Counts only — never the terms themselves.
+                log::warn!(
+                    "[soniox] custom vocabulary too large for one request: sending {} terms, {} left out",
+                    built.included,
+                    built.dropped
+                );
+            }
+            built.payload
+        };
 
         if let Err(e) = rt.block_on(stream_with_reconnect(
             self.api_key,
@@ -200,6 +219,7 @@ impl SonioxStreamer {
             self.endpointing,
             live_buffer,
             stop_rx,
+            vocabulary_context,
         )) {
             log::error!("[soniox] stream failed: {e}");
             emit_nonblocking(&app, "transcription-error", e);
@@ -221,6 +241,7 @@ pub(crate) async fn stream_with_reconnect<R: tauri::Runtime>(
     endpointing: Option<SonioxEndpointing>,
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     stop_rx: mpsc::Receiver<()>,
+    vocabulary_context: Option<String>,
 ) -> Result<(), String> {
     // Bridge the sync stop channel onto an async watch the loops can select on.
     let stop_thread_exit = Arc::new(AtomicBool::new(false));
@@ -238,12 +259,17 @@ pub(crate) async fn stream_with_reconnect<R: tauri::Runtime>(
         }
     });
 
-    let mut reconnect_attempt = 0u32;
+    // Consecutive failures, not a per-meeting allowance: a recovery returns the
+    // whole budget, so a long call that survives several blips is not one blip
+    // away from losing its transcript (LUM-0248).
+    let mut budget = ReconnectBudget::new(RECONNECT_MAX_CONSECUTIVE);
     let result = 'stream: loop {
         if *stop_signal.borrow() {
             break Ok(());
         }
-        match stream_once(
+        let carried_data = Arc::new(AtomicBool::new(false));
+        let attempt_started = std::time::Instant::now();
+        let attempt_outcome = stream_once(
             api_key.clone(),
             managed_wss_url.clone(),
             app.clone(),
@@ -255,9 +281,20 @@ pub(crate) async fn stream_with_reconnect<R: tauri::Runtime>(
             endpointing.clone(),
             live_buffer.clone(),
             &mut stop_signal,
+            carried_data.clone(),
+            vocabulary_context.clone(),
         )
-        .await
-        {
+        .await;
+
+        // Decide *before* branching on the outcome, so a reconnect and an error
+        // are judged by the same rule: did this connection actually work?
+        let productive = stream_was_productive(
+            carried_data.load(Ordering::Acquire),
+            attempt_started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+        );
+        budget.attempt_finished(productive);
+
+        match attempt_outcome {
             Ok(StreamExit::Stopped) => break Ok(()),
             Ok(StreamExit::Reconnect) => {}
             Err(err) => {
@@ -274,14 +311,14 @@ pub(crate) async fn stream_with_reconnect<R: tauri::Runtime>(
         if *stop_signal.borrow() {
             break Ok(());
         }
-        if reconnect_attempt >= RECONNECT_MAX_ATTEMPTS {
+        if budget.exhausted() {
             break Err(format!(
-                "Soniox reconnect exhausted after {RECONNECT_MAX_ATTEMPTS} attempts"
+                "Soniox reconnect exhausted after {} consecutive attempts",
+                budget.consecutive_failures()
             ));
         }
-        reconnect_attempt += 1;
 
-        let backoff = reconnect_backoff_ms(reconnect_attempt);
+        let backoff = budget.next_backoff_ms();
         let sleep = tokio::time::sleep(Duration::from_millis(backoff));
         tokio::pin!(sleep);
         tokio::select! {
@@ -334,15 +371,20 @@ pub(crate) async fn stream_with_reconnect<R: tauri::Runtime>(
                     Ok(None) => break,
                     Err(e) => {
                         log::warn!(
-                            "[soniox] managed re-grant failed (attempt {reconnect_attempt}): {e}"
+                            "[soniox] managed re-grant failed (attempt {}): {e}",
+                            budget.consecutive_failures()
                         );
-                        if reconnect_attempt >= RECONNECT_MAX_ATTEMPTS {
+                        // A re-grant failure is a failed reconnect like any
+                        // other — during an outage the API is unreachable too
+                        // (LUM-0121) — so it spends from the same budget.
+                        budget.attempt_finished(false);
+                        if budget.exhausted() {
                             break 'stream Err(format!(
-                            "Soniox reconnect exhausted after {RECONNECT_MAX_ATTEMPTS} attempts (managed re-grant failing: {e})"
+                            "Soniox reconnect exhausted after {} consecutive attempts (managed re-grant failing: {e})",
+                            budget.consecutive_failures()
                         ));
                         }
-                        reconnect_attempt += 1;
-                        let backoff = reconnect_backoff_ms(reconnect_attempt);
+                        let backoff = budget.next_backoff_ms();
                         let sleep = tokio::time::sleep(Duration::from_millis(backoff));
                         tokio::pin!(sleep);
                         tokio::select! {
@@ -467,6 +509,8 @@ async fn stream_once<R: tauri::Runtime>(
     endpointing: Option<SonioxEndpointing>,
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     stop_signal: &mut tokio::sync::watch::Receiver<bool>,
+    carried_data: Arc<AtomicBool>,
+    vocabulary_context: Option<String>,
 ) -> Result<StreamExit, String> {
     let endpoint = managed_wss_url.as_deref().unwrap_or(SONIOX_WS_URL);
     let connect = tokio::time::timeout(CONNECT_TIMEOUT, connect_soniox_ws(endpoint));
@@ -495,6 +539,11 @@ async fn stream_once<R: tauri::Runtime>(
         .filter(|l| !l.is_empty() && *l != "auto")
     {
         config["language_hints"] = json!([lang]);
+    }
+    // Absent rather than empty when there is no library, so a user without one
+    // gets exactly the request they got before this existed.
+    if let Some(context) = vocabulary_context.as_deref().filter(|c| !c.is_empty()) {
+        config["context"] = json!(context);
     }
     let send_config = tokio::time::timeout(
         UPLINK_WRITE_TIMEOUT,
@@ -534,6 +583,7 @@ async fn stream_once<R: tauri::Runtime>(
         live_buffer.clone(),
         vendor_epoch.clone(),
         finalize_sent_rx,
+        carried_data,
     ));
 
     let send = send_audio_loop(
@@ -1940,6 +1990,7 @@ async fn receive_loop<R: tauri::Runtime>(
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     vendor_epoch: Option<VendorEpoch>,
     mut finalize_sent: tokio::sync::watch::Receiver<bool>,
+    carried_data: Arc<AtomicBool>,
 ) -> Result<(), String> {
     let mut seg = SegmentAccum::default();
     let mut active_provider_token: Option<String> = None;
@@ -2029,7 +2080,13 @@ async fn receive_loop<R: tauri::Runtime>(
             }
         };
         let text = match msg {
-            Message::Text(t) => t,
+            Message::Text(t) => {
+                // Evidence that this connection actually worked, which is what
+                // decides whether a later drop is a fresh outage or the
+                // continuation of one (LUM-0248).
+                carried_data.store(true, Ordering::Release);
+                t
+            }
             Message::Close(_) => {
                 if let Some(buffer) = live_buffer.as_ref() {
                     if drain_deadline.is_some() {
@@ -3036,6 +3093,7 @@ mod uplink_replay {
                 None,
                 Some(Arc::clone(&live_buffer)),
                 stop_rx,
+                None,
             ),
         )
         .await;
@@ -3274,6 +3332,7 @@ mod uplink_replay {
                 None,
                 Some(Arc::clone(&live_buffer)),
                 stop_rx,
+                None,
             ),
         )
         .await;
@@ -3599,6 +3658,7 @@ mod tests {
             Some(Arc::clone(&buffer)),
             Some(epoch),
             finalize_rx,
+            Arc::new(AtomicBool::new(false)),
         )
         .await
         .expect("Soniox raw replay");
@@ -3650,6 +3710,7 @@ mod tests {
             Some(Arc::clone(&buffer)),
             Some(reconnect_epoch),
             finalize_rx,
+            Arc::new(AtomicBool::new(false)),
         )
         .await
         .expect("Soniox reconnect replay");
@@ -3712,6 +3773,7 @@ mod tests {
                 Some(Arc::clone(&fallback)),
                 Some(fallback_epoch),
                 finalize_rx,
+                Arc::new(AtomicBool::new(false)),
             )
             .await
             .expect("Soniox invalid-cut replay");
@@ -4316,6 +4378,7 @@ mod tests {
             Some(Arc::clone(&buffer)),
             Some(epoch),
             finalize_rx,
+            Arc::new(AtomicBool::new(false)),
         )
         .await
         .expect("Soniox mid-word replay");

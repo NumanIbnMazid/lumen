@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { AddSelectionToVocabulary } from '../components/AddSelectionToVocabulary.js';
 import {
   ConversationAnalyticsPanel,
   conversationInsightSpeakerName,
@@ -1811,6 +1812,10 @@ function PlaybackTab({
           style={{ borderColor: 'var(--lumen-glass-border)' }}
           aria-label="Playback transcript"
         >
+          {/* LUM-0251: the moment a reader notices a wrong word is the moment
+              they can fix it for next time. A vocabulary that can only be filled
+              from a settings page stays empty. */}
+          <AddSelectionToVocabulary />
           <LiveTranscript
             meetingId={meetingId}
             onSeek={(ms) => seek(ms, true)}

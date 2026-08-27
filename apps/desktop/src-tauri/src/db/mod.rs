@@ -19,6 +19,7 @@ mod long_text_codec;
 mod materialised_view;
 mod summary_custom_template;
 pub(crate) mod transcript_document;
+mod vocabulary_store;
 
 pub use summary_custom_template::SummaryTemplatePrefs;
 pub use transcript_document::{

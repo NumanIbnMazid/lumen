@@ -22,6 +22,7 @@ import {
   resolvePulseMeetingId,
   shouldResetPulseDisclosure,
 } from '../lib/pulseMeetingIdentity.js';
+import { readPinPreference, writePinPreference } from '../lib/pulsePinPreference.js';
 import {
   TRANSCRIPTION_LANGUAGE_AUTO_HINT,
   TRANSCRIPTION_LANGUAGE_OPTIONS,
@@ -261,6 +262,30 @@ export function Pulse() {
     () => pulseExpandedWindowHeight(showRecordingChrome),
     [showRecordingChrome]
   );
+
+  // LUM-0249: the window the user can already open now stays above other
+  // applications on request, which is what "not hampering other workflow" on a
+  // single screen actually needs. Re-applied on mount because a rebuilt Pulse
+  // webview starts unpinned.
+  const [pinned, setPinned] = useState(() =>
+    readPinPreference(typeof localStorage === 'undefined' ? null : localStorage)
+  );
+
+  useEffect(() => {
+    if (!pinned) return;
+    void invoke<void>('set_pulse_always_on_top', { pinned: true }).catch(() => {});
+  }, [pinned]);
+
+  const togglePinned = useCallback(async () => {
+    const next = !pinned;
+    try {
+      await invoke<void>('set_pulse_always_on_top', { pinned: next });
+    } catch {
+      return; // the window is gone; leave the toggle where it was
+    }
+    setPinned(next);
+    writePinPreference(typeof localStorage === 'undefined' ? null : localStorage, next);
+  }, [pinned]);
 
   /** Serialized so overlapping invokes (expand transcript vs collapse) finish in order — last wins. */
   const resizeChainRef = useRef(Promise.resolve());
@@ -603,6 +628,12 @@ export function Pulse() {
                 disabled={isStopping}
               >
                 {isIdle ? <CloseIcon /> : <StopIcon />}
+              </CompactCtrlButton>
+              <CompactCtrlButton
+                onClick={() => void togglePinned()}
+                ariaLabel={pinned ? 'Unpin from top' : 'Keep on top of other windows'}
+              >
+                <PinIcon pinned={pinned} />
               </CompactCtrlButton>
               <CompactCtrlButton
                 onClick={() => void minimizeAndFocusMain()}
@@ -1046,6 +1077,20 @@ function CloseIcon() {
       aria-hidden="true"
     >
       <path d="M6.28 5.22a.75.75 0 0 0-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 1 0 1.06 1.06L10 11.06l3.72 3.72a.75.75 0 1 0 1.06-1.06L11.06 10l3.72-3.72a.75.75 0 0 0-1.06-1.06L10 8.94 6.28 5.22z" />
+    </svg>
+  );
+}
+
+function PinIcon({ pinned }: { pinned: boolean }) {
+  return (
+    <svg
+      viewBox="0 0 20 20"
+      fill="currentColor"
+      className="h-3.5 w-3.5 shrink-0"
+      aria-hidden="true"
+      style={{ opacity: pinned ? 1 : 0.55 }}
+    >
+      <path d="M12.2 2.4a1 1 0 0 1 1.42 0l4 4a1 1 0 0 1-.71 1.7h-1.3l-2.5 2.5.35 2.1a1 1 0 0 1-1.7.87l-2.4-2.4-3.5 3.5a.75.75 0 0 1-1.06-1.06l3.5-3.5-2.4-2.4a1 1 0 0 1 .87-1.7l2.1.35 2.5-2.5V2.4Z" />
     </svg>
   );
 }

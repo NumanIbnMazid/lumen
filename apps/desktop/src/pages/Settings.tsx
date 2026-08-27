@@ -28,6 +28,7 @@ import { PlanUsagePanel } from '../components/PlanUsagePanel.js';
 import { RecapTemplatePicker } from '../components/RecapTemplatePicker.js';
 import { SummaryTemplateManagerModal } from '../components/SummaryTemplateManagerModal.js';
 import { ThemePicker } from '../components/ThemePicker.js';
+import { VocabularyLibrary } from '../components/VocabularyLibrary.js';
 import { PageHeader } from '../components/ui/index.js';
 import { useCloudEntitlements } from '../hooks/useCloudEntitlements.js';
 import { type Settings, normalizeSettingsInbound, useSettings } from '../hooks/useSettings.js';
@@ -457,6 +458,7 @@ export function SettingsPage() {
             {activeTab === 'transcription' ? (
               <>
                 {hideByokKeys ? <ManagedConfigPanel /> : null}
+                <VocabularyLibrary />
                 <Section
                   title="Transcription"
                   description={

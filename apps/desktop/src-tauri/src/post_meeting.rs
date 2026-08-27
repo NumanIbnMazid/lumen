@@ -440,6 +440,13 @@ fn run_recap_and_persist(
         recap_detail,
         transcript_lines,
         coverage,
+        // LUM-0251: the transcript now gets these names right; the summary built
+        // on top of it should too, or the recap re-misspells what the
+        // vocabulary just fixed.
+        crate::vocabulary::recap_prompt_block(
+            &db.load_vocabulary(crate::sync::supabase_auth::session_user_id().as_deref())
+                .unwrap_or_default(),
+        ),
         &mut should_abort_recap,
     )?;
 
@@ -811,6 +818,30 @@ pub fn run_post_meeting_with_options(
         }
     };
     let coverage = recap_coverage_for_source(recap_uses_batch_transcript, stream_evidence.as_ref());
+
+    // LUM-0250: `auto` asks this meeting's own content which template to use,
+    // instead of applying whichever one the user last picked globally. Resolved
+    // here because it is the single point every recap path reaches, and because
+    // the transcript it reads only exists by now. An uncertain answer resolves
+    // to the generic recap rather than guessing.
+    let recap_tpl = if recap_tpl == "auto" {
+        let joined = transcript_lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let choice = crate::recap_template_selection::select_recap_template(&joined);
+        // The reason is built from template slugs and counts only, never from
+        // transcript content, so it is safe to log.
+        log::info!(
+            "[recap] template auto-selected for this meeting: {} ({})",
+            choice.slug,
+            choice.reason
+        );
+        crate::db::sanitize_recap_template_id(&choice.slug)
+    } else {
+        recap_tpl
+    };
 
     run_recap_and_persist(
         meeting_id,
