@@ -46,6 +46,16 @@ import {
   resolvePlaybackSrcBlob,
   revokePlaybackSrc,
 } from '../lib/playbackPath.js';
+import {
+  PLAYBACK_RATES,
+  audioSettings,
+  readMuted,
+  readRate,
+  readVolume,
+  writeMuted,
+  writeRate,
+  writeVolume,
+} from '../lib/playbackPreferences.js';
 import { buildChapterMarkers } from '../lib/playbackTranscriptHighlight.js';
 import {
   type SessionDetailLocationState,
@@ -949,7 +959,12 @@ function PlaybackTab({
     void exportFullAudio(meetingId, sessionTitle).finally(() => setExportingAudio(false));
   }, [meetingId, exportingAudio, sessionTitle]);
   const [isPlaying, setIsPlaying] = useState(false);
-  const [playbackRate, setPlaybackRate] = useState(1);
+  // LUM-0255: these describe how this person listens, not which recording is
+  // playing, so they outlive the tab unmounting.
+  const playbackStorage = typeof localStorage === 'undefined' ? null : localStorage;
+  const [playbackRate, setPlaybackRate] = useState(() => readRate(playbackStorage));
+  const [volume, setVolume] = useState(() => readVolume(playbackStorage));
+  const [muted, setMuted] = useState(() => readMuted(playbackStorage));
   const playbackHotkeyScopeRef = useRef<HTMLDivElement | null>(null);
   /** Live DOM node behind the session tape — karaoke samples this directly (`useHtmlMediaClock`). */
   const [tapeAudioEl, setTapeAudioEl] = useState<HTMLAudioElement | null>(null);
@@ -1482,7 +1497,18 @@ function PlaybackTab({
     const audio = audioRef.current;
     if (!audio) return;
     audio.playbackRate = playbackRate;
-  }, [playbackRate]);
+    writeRate(playbackStorage, playbackRate);
+  }, [playbackRate, playbackStorage]);
+
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    const settings = audioSettings(volume, muted);
+    audio.volume = settings.volume;
+    audio.muted = settings.muted;
+    writeVolume(playbackStorage, volume);
+    writeMuted(playbackStorage, muted);
+  }, [volume, muted, playbackStorage]);
 
   useEffect(() => {
     const scope = playbackHotkeyScopeRef.current;
@@ -1562,6 +1588,37 @@ function PlaybackTab({
               </p>
             </div>
             <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setMuted((m) => !m)}
+                  aria-label={muted ? 'Unmute' : 'Mute'}
+                  aria-pressed={muted}
+                  className="rounded-lg px-2 py-1 text-xs lumen-interactive-hover"
+                  style={{ color: 'var(--lumen-text-secondary)' }}
+                >
+                  <SpeakerIcon muted={muted} level={volume} />
+                </button>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.01}
+                  value={muted ? 0 : volume}
+                  onChange={(e) => {
+                    const next = Number(e.target.value);
+                    setVolume(next);
+                    // Dragging the slider is an unambiguous request to hear
+                    // something, so it lifts mute rather than moving a level
+                    // the listener cannot hear.
+                    if (next > 0 && muted) setMuted(false);
+                  }}
+                  aria-label="Volume"
+                  aria-valuetext={`${Math.round((muted ? 0 : volume) * 100)}%`}
+                  className="w-20 accent-current"
+                  style={{ color: 'var(--lumen-text-secondary)' }}
+                />
+              </div>
               <select
                 aria-label="Playback speed"
                 value={String(playbackRate)}
@@ -1569,11 +1626,11 @@ function PlaybackTab({
                 className="rounded-lg px-2 py-1 text-xs glass-input"
                 style={{ color: 'var(--lumen-text-secondary)' }}
               >
-                <option value="0.75">0.75x</option>
-                <option value="1">1x</option>
-                <option value="1.25">1.25x</option>
-                <option value="1.5">1.5x</option>
-                <option value="2">2x</option>
+                {PLAYBACK_RATES.map((rate) => (
+                  <option key={rate} value={String(rate)}>
+                    {rate}x
+                  </option>
+                ))}
               </select>
               <button
                 type="button"
@@ -2348,5 +2405,34 @@ function NoteCard({
         )}
       </div>
     </div>
+  );
+}
+
+/**
+ * Shows mute and rough level in one glyph, so the state is readable without
+ * looking at the slider — and distinguishes "muted" from "turned all the way
+ * down", which sound identical but mean different things.
+ */
+function SpeakerIcon({ muted, level }: { muted: boolean; level: number }) {
+  const bars = muted || level === 0 ? 0 : level < 0.34 ? 1 : level < 0.67 ? 2 : 3;
+  return (
+    <svg viewBox="0 0 20 20" fill="currentColor" className="h-3.5 w-3.5" aria-hidden="true">
+      <path d="M9.5 3.2a.6.6 0 0 1 .9.5v12.6a.6.6 0 0 1-.98.46L5.9 13.8H3.4a.9.9 0 0 1-.9-.9V7.1a.9.9 0 0 1 .9-.9h2.5l3.6-3z" />
+      {muted ? (
+        <path d="M13.3 7.5a.7.7 0 0 1 1 0L16 9.2l1.7-1.7a.7.7 0 1 1 1 1L17 10.2l1.7 1.7a.7.7 0 0 1-1 1L16 11.2l-1.7 1.7a.7.7 0 0 1-1-1l1.7-1.7-1.7-1.7a.7.7 0 0 1 0-1z" />
+      ) : (
+        <>
+          {bars >= 1 && (
+            <path d="M12.7 7.6a.6.6 0 0 1 .85.1 3.7 3.7 0 0 1 0 4.6.6.6 0 1 1-.95-.74 2.5 2.5 0 0 0 0-3.12.6.6 0 0 1 .1-.84z" />
+          )}
+          {bars >= 2 && (
+            <path d="M14.7 5.7a.6.6 0 0 1 .84.12 6.2 6.2 0 0 1 0 8.36.6.6 0 1 1-.9-.8 5 5 0 0 0 0-6.76.6.6 0 0 1 .06-.92z" />
+          )}
+          {bars >= 3 && (
+            <path d="M16.7 3.8a.6.6 0 0 1 .84.1 8.7 8.7 0 0 1 0 12.2.6.6 0 1 1-.88-.82 7.5 7.5 0 0 0 0-10.56.6.6 0 0 1 .04-.92z" />
+          )}
+        </>
+      )}
+    </svg>
   );
 }
