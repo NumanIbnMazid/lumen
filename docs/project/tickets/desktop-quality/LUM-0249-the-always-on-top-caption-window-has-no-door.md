@@ -1,12 +1,13 @@
 # LUM-0249 — The always-on-top caption window has no door
 
-**Status:** Todo
+**Status:** In Review
 **Track:** desktop-quality
 **Priority:** P2
 **Type:** bug
 **Owner:** Numan Ibn Mazid
 **Created:** 2026-08-27
 **Updated:** 2026-08-27
+**Landed:** commit 40783056
 **Issue:** #314
 **Related:** LUM-0196
 
