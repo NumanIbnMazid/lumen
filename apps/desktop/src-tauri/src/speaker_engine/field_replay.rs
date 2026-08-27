@@ -743,4 +743,64 @@ fn analyze(prefix: &str) {
         "  named on the FIRST turn: {named_on_first}/{} clusters; named within 8 turns: {named_at_all}",
         first_name_turn.len()
     );
+
+    // ---- H. ROW COVERAGE ----------------------------------------------------
+    // Cluster counts overstate what a reader sees: 17 unnamed clusters can be
+    // 30 lines out of 1400. The number that matters is what share of the
+    // transcript ends up under a name the audio actually supports.
+    let seg_total: usize = built.iter().map(|b| b.segs).sum();
+    let supported = |c: &Built, pid: &str| -> f32 {
+        lib.iter()
+            .find(|(id, _)| id == pid)
+            .map(|(_, v)| gates::cosine_similarity(&c.centroid, v))
+            .unwrap_or(0.0)
+    };
+    let (mut was_named, mut was_named_right) = (0usize, 0usize);
+    for b in &built {
+        if let Some(p) = &b.profile {
+            was_named += b.segs;
+            if !b.centroid.is_empty()
+                && supported(b, p) >= gates::MIN_ACOUSTIC_COSINE_TO_RETAIN_AUTO_NAME
+            {
+                was_named_right += b.segs;
+            }
+        }
+    }
+    // After: re-resolve each cluster against the shipped path once more and
+    // count the rows that land under a name its own audio supports.
+    let (mut now_named, mut now_named_right) = (0usize, 0usize);
+    let after = SpeakerEngine::new(format!("cov-{}", &meeting_id[..8]));
+    after.load_profile_embeddings(lib.iter().map(|(p, v)| (p.clone(), v.clone())).collect());
+    after.load_profile_names(
+        lib.iter()
+            .map(|(p, _)| (p.clone(), p[..6].to_string()))
+            .collect(),
+    );
+    for b in &built {
+        if b.centroid.is_empty() {
+            continue;
+        }
+        let Some(r) = after.resolve_label(&format!("C{}", b.label)) else {
+            continue;
+        };
+        for _ in 0..b.turns.min(64) {
+            after.attach_embedding_to_cluster(&r.cluster_id, &b.centroid, true);
+        }
+        if let Some(rec) = after.apply_acoustic_recognition(&r.cluster_id) {
+            now_named += b.segs;
+            if supported(b, &rec.profile_id) >= gates::MIN_ACOUSTIC_COSINE_TO_RETAIN_AUTO_NAME {
+                now_named_right += b.segs;
+            }
+        }
+    }
+    let pct = |n: usize| 100.0 * n as f32 / seg_total.max(1) as f32;
+    println!(
+        "\n=== H. Transcript rows under a name ({seg_total} rows with acoustic evidence) ===\n  \
+         before: named {was_named} ({:.1}%), of which the audio supports {was_named_right} ({:.1}%)\n  \
+         after:  named {now_named} ({:.1}%), of which the audio supports {now_named_right} ({:.1}%)",
+        pct(was_named),
+        pct(was_named_right),
+        pct(now_named),
+        pct(now_named_right)
+    );
 }
