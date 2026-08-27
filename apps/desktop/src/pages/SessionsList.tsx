@@ -6,6 +6,7 @@ import { LanguageChip } from '../components/LanguageChip.js';
 import { LibraryAskPanel } from '../components/LibraryAskPanel.js';
 import { ParticipantAvatars } from '../components/ParticipantAvatars.js';
 import { PageHeader } from '../components/ui/index.js';
+import { useOrganisation } from '../hooks/useOrganisation.js';
 import {
   type SessionRow,
   type SessionsFilter,
@@ -75,11 +76,16 @@ export function SessionsList() {
   });
   const [page, setPage] = useState(1);
   const [languageFilter, setLanguageFilter] = useState('');
+  const [folderFilter, setFolderFilter] = useState('');
+  const [tagFilter, setTagFilter] = useState('');
+  const { folders, tags } = useOrganisation();
   const filters: SessionsFilter = {
     query,
     fromMs: fromDate ? startOfDayMs(fromDate) : null,
     toMs: toDate ? endOfDayMs(toDate) : null,
     language: languageFilter,
+    folderId: folderFilter,
+    tagId: tagFilter,
     sort: sortMode,
     page,
     pageSize,
@@ -100,7 +106,7 @@ export function SessionsList() {
   const [bulkDeleteIds, setBulkDeleteIds] = useState<string[] | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [deleting, setDeleting] = useState(false);
-  const selectionScope = `${query}\u001f${fromDate}\u001f${toDate}\u001f${languageFilter}`;
+  const selectionScope = `${query}\u001f${fromDate}\u001f${toDate}\u001f${languageFilter}\u001f${folderFilter}\u001f${tagFilter}`;
   const selectionScopeRef = useRef(selectionScope);
   const availableLanguages = useMemo(
     () =>
@@ -113,6 +119,8 @@ export function SessionsList() {
     setFromDate('');
     setToDate('');
     setLanguageFilter('');
+    setFolderFilter('');
+    setTagFilter('');
     setPage(1);
   }, []);
   const applyDatePreset = useCallback((days: 0 | 7 | 30) => {
@@ -370,6 +378,57 @@ export function SessionsList() {
                   </select>
                 </label>
               )}
+              {/* LUM-0258. Only offered once something exists to filter by —
+                  an empty Folder select teaches the reader the feature is
+                  broken rather than unused. */}
+              {folders.length > 0 && (
+                <label
+                  className="inline-flex items-center gap-2 text-xs"
+                  style={{ color: 'var(--lumen-text-tertiary)' }}
+                >
+                  Folder
+                  <select
+                    value={folderFilter}
+                    onChange={(e) => {
+                      setFolderFilter(e.target.value);
+                      setPage(1);
+                    }}
+                    className="glass-input rounded-lg px-2 py-1 text-xs outline-none focus:glass-input-focus"
+                    style={{ color: 'var(--lumen-text-primary)' }}
+                  >
+                    <option value="">All folders</option>
+                    {folders.map((folder) => (
+                      <option key={folder.id} value={folder.id}>
+                        {folder.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              {tags.length > 0 && (
+                <label
+                  className="inline-flex items-center gap-2 text-xs"
+                  style={{ color: 'var(--lumen-text-tertiary)' }}
+                >
+                  Tag
+                  <select
+                    value={tagFilter}
+                    onChange={(e) => {
+                      setTagFilter(e.target.value);
+                      setPage(1);
+                    }}
+                    className="glass-input rounded-lg px-2 py-1 text-xs outline-none focus:glass-input-focus"
+                    style={{ color: 'var(--lumen-text-primary)' }}
+                  >
+                    <option value="">All tags</option>
+                    {tags.map((tag) => (
+                      <option key={tag.id} value={tag.id}>
+                        {tag.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
               <label
                 className="inline-flex items-center gap-2 text-xs"
                 style={{ color: 'var(--lumen-text-tertiary)' }}
@@ -423,7 +482,10 @@ export function SessionsList() {
           // A search/date filter that matches nothing is NOT first-run: show a
           // distinct "no results" state with a way out, so an existing library
           // never masquerades as an empty one (competitor teardown gap).
-          hasActiveSessionFilter(query, fromDate, toDate) || languageFilter ? (
+          hasActiveSessionFilter(query, fromDate, toDate) ||
+          languageFilter ||
+          folderFilter ||
+          tagFilter ? (
             <NoResultsState onClear={clearAllFilters} />
           ) : (
             <EmptyState />

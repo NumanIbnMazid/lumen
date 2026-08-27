@@ -48,6 +48,9 @@ export interface SessionsFilter {
   toMs?: number | null;
   language?: string;
   sort?: SessionSortMode;
+  /** Narrow to one folder / one tag (LUM-0258). Empty means no filter. */
+  folderId?: string;
+  tagId?: string;
   page?: number;
   pageSize?: number;
 }
@@ -78,6 +81,8 @@ export function useSessions(filter: SessionsFilter = {}): UseSessionsReturn {
   const toMs = filter.toMs ?? null;
   const language = filter.language?.trim() ?? '';
   const sort = filter.sort ?? 'newest';
+  const folderId = filter.folderId ?? '';
+  const tagId = filter.tagId ?? '';
   const page = Math.max(1, Math.trunc(filter.page ?? 1));
   const pageSize = Math.max(1, Math.trunc(filter.pageSize ?? 20));
 
@@ -92,6 +97,10 @@ export function useSessions(filter: SessionsFilter = {}): UseSessionsReturn {
         to_ms: toMs,
         toMs,
         language: language.length ? language : null,
+        folder_id: folderId.length ? folderId : null,
+        folderId: folderId.length ? folderId : null,
+        tag_id: tagId.length ? tagId : null,
+        tagId: tagId.length ? tagId : null,
         sort,
         page,
         page_size: pageSize,
@@ -109,7 +118,7 @@ export function useSessions(filter: SessionsFilter = {}): UseSessionsReturn {
     } finally {
       if (requestEpoch === requestEpochRef.current) setLoading(false);
     }
-  }, [fromMs, language, page, pageSize, query, sort, toMs]);
+  }, [folderId, fromMs, language, page, pageSize, query, sort, tagId, toMs]);
 
   useEffect(() => {
     void reload();
