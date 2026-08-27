@@ -624,6 +624,32 @@ const FINALIZE_ADJACENCY_GAP_MS: i64 = 750;
 /// evidence already agreed on.
 const FINALIZE_MAX_UNATTRIBUTED_RUN_MS: i64 = 2_000;
 
+/// Longest unattributed run that is too short to be anyone's turn — a word
+/// sliver, not an utterance (LUM-0245).
+///
+/// The gap allowance below is duration-scaled because the risk is, and the old
+/// uniform rule was wrong in both directions. Measured over six field
+/// recordings, asking how often a row sandwiched between the SAME resolved
+/// speaker really is that speaker:
+///
+/// | row length | neighbours <= 750 ms | 0.75-2 s | 2-5 s |
+/// | --- | ---: | ---: | ---: |
+/// | < 150 ms | 98.7% | **95.7%** | 90.9% |
+/// | 250 ms - 1 s | 97.7% | **81.0%** | 74.4% |
+///
+/// The 250 ms - 1 s band is where somebody else's "Yeah" lives — exactly the
+/// case LUM-0193 recorded, where a widened rule dissolved a quiet participant
+/// into whoever they interrupted. Below 150 ms nothing is a turn at all: it is
+/// a piece of a word, and a word does not change speaker halfway through.
+const MAX_WORD_SLIVER_RUN_MS: i64 = 150;
+
+/// Gap allowance for a run under [`MAX_WORD_SLIVER_RUN_MS`]. Held to the same
+/// bound as the run cap, and still 95.7% correct at that distance — better than
+/// nothing, and close to what the shipped 750 ms rule achieves at 98.7%. The
+/// acoustic refusal guard below is unchanged and still overrules this whenever
+/// the timeline names a different voice.
+const FINALIZE_SLIVER_ADJACENCY_GAP_MS: i64 = 2_000;
+
 /// A provider label may help split short local acoustic fragments only after
 /// it has independently overlapped one durable local speaker for a meaningful
 /// amount of finalized speech. A single token/acknowledgement is not an anchor.
@@ -6761,17 +6787,26 @@ impl LiveTranscriptBuffer {
                 .end_ms
                 .saturating_sub(segments[run_start].start_ms);
             if run_duration <= FINALIZE_MAX_UNATTRIBUTED_RUN_MS {
+                // How far a resolved neighbour may sit depends on how long the
+                // run is, because that is what the risk depends on: an
+                // interjection-length run really can belong to somebody else,
+                // and a word sliver cannot (LUM-0245).
+                let gap_allowance = if run_duration <= MAX_WORD_SLIVER_RUN_MS {
+                    FINALIZE_SLIVER_ADJACENCY_GAP_MS
+                } else {
+                    FINALIZE_ADJACENCY_GAP_MS
+                };
                 let previous = run_start.checked_sub(1).and_then(|candidate| {
                     let row = &segments[candidate];
                     row.speaker_id.as_ref().and_then(|speaker_id| {
                         let gap = segments[run_start].start_ms.saturating_sub(row.end_ms);
-                        (gap <= FINALIZE_ADJACENCY_GAP_MS).then(|| speaker_id.clone())
+                        (gap <= gap_allowance).then(|| speaker_id.clone())
                     })
                 });
                 let next = segments.get(run_end + 1).and_then(|row| {
                     row.speaker_id.as_ref().and_then(|speaker_id| {
                         let gap = row.start_ms.saturating_sub(segments[run_end].end_ms);
-                        (gap <= FINALIZE_ADJACENCY_GAP_MS).then(|| speaker_id.clone())
+                        (gap <= gap_allowance).then(|| speaker_id.clone())
                     })
                 });
                 let inherited = match (previous, next) {
@@ -10586,6 +10621,102 @@ mod tests {
             .find(|row| row.id == filler.id)
             .expect("filler row");
         assert_eq!(repaired.speaker_id.as_deref(), Some("host"));
+    }
+
+    /// LUM-0245. A word sliver — under 150 ms, too short to be anyone's turn —
+    /// sandwiched between the SAME resolved speaker belongs to that speaker even
+    /// when the neighbours are further away than the ordinary 750 ms allowance.
+    /// Measured over six field recordings, that inheritance is right 95.7% of
+    /// the time at this distance, against 98.7% inside 750 ms.
+    #[test]
+    fn a_word_sliver_inherits_across_a_wider_gap_than_an_utterance_may() {
+        let b = LiveTranscriptBuffer::new("m-sliver".into());
+        b.set_local_first(true);
+
+        let (before, _) =
+            b.push_final_segment(0, 4_000, "the host talking".into(), None, None, None);
+        // 90 ms, and 1.5 s from each neighbour: outside the ordinary allowance.
+        let (sliver, _) = b.push_final_segment(5_500, 5_590, "ing".into(), None, None, None);
+        let (after, _) = b.push_final_segment(
+            7_090,
+            11_000,
+            "the host continuing".into(),
+            None,
+            None,
+            None,
+        );
+
+        assert!(b.assign_segment_speaker(&before.id, "host", "local_first_window"));
+        assert!(b.assign_segment_speaker(&after.id, "host", "local_first_window"));
+
+        assert_eq!(b.finalize_adjacent_unattributed_fragments(), 1);
+        let rows = b.snapshot_segments();
+        let repaired = rows.iter().find(|row| row.id == sliver.id).expect("sliver");
+        assert_eq!(repaired.speaker_id.as_deref(), Some("host"));
+    }
+
+    /// The other half of the same rule, and the reason it is keyed on duration.
+    /// An interjection-length run at the same distance is only 81% likely to be
+    /// the surrounding speaker — that is somebody else's "Yeah", and inheriting
+    /// it is the LUM-0193 failure where a quiet participant was dissolved into
+    /// whoever they interrupted. It must stay unattributed.
+    #[test]
+    fn an_interjection_length_run_still_refuses_the_wider_gap() {
+        let b = LiveTranscriptBuffer::new("m-interjection".into());
+        b.set_local_first(true);
+
+        let (before, _) =
+            b.push_final_segment(0, 4_000, "the host talking".into(), None, None, None);
+        // 400 ms — long enough to be a different person's turn.
+        let (interjection, _) =
+            b.push_final_segment(5_500, 5_900, "absolutely".into(), None, None, None);
+        let (after, _) = b.push_final_segment(
+            7_400,
+            11_000,
+            "the host continuing".into(),
+            None,
+            None,
+            None,
+        );
+
+        assert!(b.assign_segment_speaker(&before.id, "host", "local_first_window"));
+        assert!(b.assign_segment_speaker(&after.id, "host", "local_first_window"));
+
+        assert_eq!(b.finalize_adjacent_unattributed_fragments(), 0);
+        let rows = b.snapshot_segments();
+        let untouched = rows
+            .iter()
+            .find(|row| row.id == interjection.id)
+            .expect("interjection");
+        assert_eq!(untouched.speaker_id, None);
+    }
+
+    /// A sliver between two DIFFERENT speakers has no adjacency answer at all,
+    /// whatever the gap. Widening the allowance must not turn a real handoff
+    /// into a coin flip.
+    #[test]
+    fn a_sliver_at_a_real_handoff_is_left_unattributed() {
+        let b = LiveTranscriptBuffer::new("m-sliver-handoff".into());
+        b.set_local_first(true);
+
+        let (before, _) =
+            b.push_final_segment(0, 4_000, "the host talking".into(), None, None, None);
+        let (sliver, _) = b.push_final_segment(5_500, 5_590, "ing".into(), None, None, None);
+        let (after, _) =
+            b.push_final_segment(7_090, 11_000, "the guest replying".into(), None, None, None);
+
+        assert!(b.assign_segment_speaker(&before.id, "host", "local_first_window"));
+        assert!(b.assign_segment_speaker(&after.id, "guest", "local_first_window"));
+
+        assert_eq!(b.finalize_adjacent_unattributed_fragments(), 0);
+        let rows = b.snapshot_segments();
+        assert_eq!(
+            rows.iter()
+                .find(|row| row.id == sliver.id)
+                .unwrap()
+                .speaker_id,
+            None
+        );
     }
 
     #[test]
