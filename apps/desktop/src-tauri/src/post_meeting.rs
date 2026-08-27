@@ -447,6 +447,11 @@ fn run_recap_and_persist(
             &db.load_vocabulary(crate::sync::supabase_auth::session_user_id().as_deref())
                 .unwrap_or_default(),
         ),
+        // LUM-0256: what the reader thought was worth writing down, with the
+        // moment they wrote it, so the recap can weight toward it.
+        crate::recap_notes::recap_notes_block(
+            &db.list_private_notes(meeting_id).unwrap_or_default(),
+        ),
         &mut should_abort_recap,
     )?;
 

@@ -22,6 +22,7 @@ mod observability;
 mod pipeline;
 mod playback_http;
 mod post_meeting;
+mod recap_notes;
 #[cfg(test)]
 mod recap_outcome_ledger;
 mod recap_template_selection;
