@@ -696,3 +696,41 @@ download, because the other 29 repair themselves.
 
 That is the whole model question, reduced to one actionable item. Nothing else about the swap is
 unresolved: identification, purity, DER and cost are all measured above.
+
+
+### 2026-08-27 — the identification number does not transfer, and what that does and does not mean
+
+The headline from the identification gate — 96.7% correct and 0% wrong at 1.3 s — is measured on
+LibriSpeech read speech. A claim that does not survive the move to real audio is not a claim, so
+the same experiment now runs on field recordings and their own library (`field_replay.rs`, §J2).
+
+Same production path, 1.3 s chunks, three recordings:
+
+| | correct | wrong | refused |
+| --- | ---: | ---: | ---: |
+| LibriSpeech, 20 readers | 96.7% | **0%** | 2 / 60 |
+| field recording A | 76.9% | 0% | 9 / 39 |
+| field recording B | 60.0% | 5.0% | 7 / 20 |
+| field recording C | 65.0% | **27.5%** | 3 / 40 |
+
+**So the clean-audio number overstates short-chunk recognition on real meetings.** That is worth
+having written down next to it.
+
+**Two things it does NOT mean.** First, the bar is not the problem, which the sweep settles:
+raising the thin bar from 3.5 to 4.0 leaves the wrong-name count identical at 12 of 99 while
+dropping correct answers from 68 to 57. Those wrong matches are not low-score cases the bar could
+filter — they score high and are wrong. The 3.5 choice made earlier on LibriSpeech plus
+field centroids is therefore right on field short chunks too, now measured directly rather than
+transferred.
+
+Second, this is harsher than what the product does. §J2 classifies an arbitrary 1.3 s slice taken
+from the START of an attributed span, and in conversation that opening routinely carries the
+previous speaker's tail or crosstalk — the audio genuinely is not one voice. Production never
+does this: it embeds pyannote-segmented single-speaker turns and accumulates a centroid across
+them, which is why the same recordings replayed through the real path (§E) produce 23 correct
+names kept, 0 changed and 0 wrong.
+
+The honest reading is that **the gate's number is a ceiling under clean conditions, not a field
+expectation**, and that the residual failure on genuinely short, boundary-contaminated audio is
+the same overlap-and-handoff territory closed elsewhere in this ticket — not a threshold that has
+been left mis-set.
