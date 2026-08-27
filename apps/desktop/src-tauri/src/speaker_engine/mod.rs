@@ -30,6 +30,7 @@ pub mod embedding_worker;
 pub mod fbank;
 pub mod gates;
 pub mod offline_enroll;
+pub mod reference_cohort;
 pub mod segmentation;
 pub mod turn_audio;
 pub mod vad;
@@ -2275,6 +2276,44 @@ impl SpeakerEngine {
             })
             .map(|(cos, _)| *cos)
             .collect();
+
+        // A small library cannot supply a noise floor: below
+        // `MIN_COHORT_FOR_NORMALISED_MATCH` there is nothing to estimate from
+        // and the decision falls back to the absolute-cosine gate this replaced.
+        // Measured on held-out audio at 1.3 s chunks, that fallback scores
+        // 58.3% correct with 4 enrolled voices against 96.7% with 20 — so
+        // somebody who has enrolled three colleagues gets the old behaviour,
+        // and most people start there.
+        //
+        // Pad with reference voices that ship with the app. They are impostors
+        // and nothing else: they widen the distribution the best score is
+        // judged against, and can never be matched, named, or taught to a
+        // cluster. Ignored outright when they belong to a different embedding
+        // model than the one in use.
+        let mut cohort = cohort;
+        if cohort.len() < gates::MIN_COHORT_FOR_NORMALISED_MATCH {
+            let references = reference_cohort::reference_cohort_for(embedder::EMBEDDING_MODEL_TAG);
+            let best_vector = st.profile_embeddings.get(best_profile);
+            cohort.extend(
+                references
+                    .iter()
+                    // An impostor cohort must contain only impostors. A
+                    // reference voice that resembles the candidate's OWN
+                    // enrolled profile is not one: it would raise the noise
+                    // floor with what is effectively the right answer and
+                    // suppress the very match it is meant to help judge. Rare
+                    // in the field and certain in a test whose fixtures come
+                    // from the same corpus as the references, which is how this
+                    // was found.
+                    .filter(|reference| {
+                        best_vector.is_none_or(|best| {
+                            gates::cosine_similarity(best, reference)
+                                < gates::MIN_COSINE_FOR_DUPLICATE_PROFILES
+                        })
+                    })
+                    .map(|reference| gates::cosine_similarity(centroid, reference)),
+            );
+        }
 
         // Preferred path: decide where the best score sits relative to this
         // candidate's OWN noise floor. The absolute-cosine gate below stays as

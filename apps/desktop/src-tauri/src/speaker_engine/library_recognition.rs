@@ -253,6 +253,56 @@ fn an_enrolled_voice_is_recognised_by_name_on_held_out_audio() {
         refused += r;
     }
 
+    // Does recognition hold as the library GROWS? The whole case for
+    // cohort-normalised matching is that it is scale-free — the old fixed
+    // cosine floor was not, and "one threshold cannot encode expected roster
+    // size" is on record as a reason it failed. A field library is already 32
+    // voices and only ever grows, so this is the claim that has to hold.
+    println!("\n=== recognition vs library size, at the shortest chunk ===");
+    let short_samples = TURN_LENGTHS_MS[0] * SR / 1000;
+    for roster in [4usize, 8, 12, 16, 20] {
+        if roster > library.len() {
+            continue;
+        }
+        let subset: Vec<(String, Vec<f32>)> = library[..roster].to_vec();
+        let subset_names: Vec<(String, String)> = names[..roster].to_vec();
+        let engine = SpeakerEngine::new(format!("roster-{roster}"));
+        engine.load_profile_embeddings(subset.clone());
+        engine.load_profile_names(subset_names);
+        let (mut c, mut w, mut r) = (0usize, 0usize, 0usize);
+        // Only readers actually IN this roster can be recognised; scoring the
+        // others would measure "refuses a stranger", a different question.
+        for (index, (truth, pcm)) in held_out.iter().enumerate().take(roster) {
+            for (turn, chunk) in pcm.chunks(short_samples).enumerate() {
+                if chunk.len() < MIN_EMBED_SAMPLES {
+                    continue;
+                }
+                let Ok(Some(mut e)) = emb.embed_turn_16k(chunk) else {
+                    continue;
+                };
+                l2(&mut e);
+                let label = format!("RS{roster}-{index}-{turn}");
+                let Some(resolved) = engine.resolve_label(&label) else {
+                    continue;
+                };
+                engine.attach_embedding_to_cluster(&resolved.cluster_id, &e, true);
+                match engine.apply_acoustic_recognition(&resolved.cluster_id) {
+                    Some(rec) if rec.profile_id == *truth => c += 1,
+                    Some(_) => w += 1,
+                    None => r += 1,
+                }
+            }
+        }
+        let n = c + w + r;
+        if n > 0 {
+            println!(
+                "  {roster:>2} enrolled voices: {n:>3} turns, correct {:.1}%, wrong {:.1}%",
+                100.0 * c as f64 / n as f64,
+                100.0 * w as f64 / n as f64
+            );
+        }
+    }
+
     let total = correct + wrong + refused;
     assert!(total > 0, "no held-out turn was long enough to test");
     let named_share = correct as f64 / total as f64;
@@ -290,4 +340,58 @@ fn an_enrolled_voice_is_recognised_by_name_on_held_out_audio() {
         100.0 * worst_named,
         100.0 * MIN_CORRECTLY_NAMED_SHARE
     );
+}
+
+/// Regenerates `reference_cohort.rs`'s vectors. Run this when — and only when —
+/// the embedding model changes: those vectors live in one model's space and are
+/// refused outright by `reference_cohort_for` if the tag no longer matches.
+///
+/// Prints `ROW <comma-separated f32>` per reference; paste them into the
+/// `REFERENCE_COHORT` table. Deliberately reads only the FIRST half of each
+/// excerpt, the same half the identification gate enrols from, so no reference
+/// ever contains audio that gate holds out.
+#[test]
+#[ignore = "regenerates the bundled cohort; only needed on an embedder change"]
+fn generate_reference_cohort() {
+    use super::der_eval::load_16k;
+    use super::embedder::{self, SpeakerEmbedder, MAX_EMBED_SAMPLES, MIN_EMBED_SAMPLES};
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let dir = root.join("fixtures/audio/librispeech");
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "wav"))
+        .collect();
+    files.sort();
+    let model = embedder::ensure_embedding_model_available().unwrap();
+    let emb = SpeakerEmbedder::load(&model).unwrap();
+    let mut out = Vec::new();
+    for f in files.iter().take(16) {
+        let pcm = load_16k(f).unwrap();
+        // First half only — the same half the identification gate ENROLS from,
+        // so the cohort never contains audio the gate holds out.
+        let half = &pcm[..pcm.len() / 2];
+        let take = half.len().min(MAX_EMBED_SAMPLES);
+        if take < MIN_EMBED_SAMPLES {
+            continue;
+        }
+        if let Ok(Some(mut v)) = emb.embed_turn_16k(&half[..take]) {
+            let n: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            for x in v.iter_mut() {
+                *x /= n;
+            }
+            out.push(v);
+        }
+    }
+    println!("COHORT_COUNT {}", out.len());
+    for v in &out {
+        println!(
+            "ROW {}",
+            v.iter()
+                .map(|x| format!("{x:.4}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+    }
 }
