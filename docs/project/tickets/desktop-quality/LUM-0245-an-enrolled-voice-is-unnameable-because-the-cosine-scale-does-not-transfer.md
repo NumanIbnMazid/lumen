@@ -780,8 +780,29 @@ better shape for a reader.
 engine: the replay drives the same stored vendor finals through today's pipeline, so the movement
 is attributable to this ticket's changes and not to a different vendor session.
 
-**What still fails: 19 of 264.** Every one is in the two families this ticket closed with
-evidence — rows left unattributed, and interjections at turn boundaries. None is a naming error
-of the kind this work set out to fix: no test reports a library name lost to a placeholder, and
-the row-truth mislabel failures are the vendor-mixed-final shape LUM-0223 concluded no engine
-change can pass honestly.
+**What still fails: 19 of 264 — and reading them individually rather than by title changes what
+they say.** The row-truth scorer prints its own counts:
+
+| vendor | named rows | mislabelled | **unnamed** | vendor-mixed |
+| --- | ---: | ---: | ---: | ---: |
+| speechmatics | 13 | 1 | **0** | 0 |
+| soniox | 12 | 0 | **0** | 0 |
+| elevenlabs | 8 | 0 | **0** | 0 |
+
+**Zero unnamed rows on all three vendors**, and one mislabel in thirty-three named rows. Against
+this file's own recorded baseline for the same scorers — soniox 8 unknown runs at a 9.4 s median
+and 28.1 s worst, speechmatics 12 runs and 2 mislabels, elevenlabs unattributed fragments
+inheriting the open row's speaker — that is the originally reported defect measured as gone on
+this fixture.
+
+The 19 break down as:
+
+- **rows mixing finals attributed to two different people** (5 / 2 / 1) — the vendor-mixed-final
+  floor LUM-0223 concluded no engine change passes honestly; the vendor put two voices in one
+  final and the row is not divisible below it.
+- **interjections no row separates** (2 / 2 / 1) — the overlap family, closed six times.
+- **one genuine mislabel** on speechmatics.
+- **tests that fail because the defect they measure is gone.** "no monologue is rendered as more
+  than one row, so nothing here can be split: expected 0 to be greater than 0" is a guard on the
+  denominator: the over-split it exists to grade no longer occurs, so it cannot grade it. That is
+  a green result printed in red, and worth knowing before anyone reads the count as regression.
