@@ -422,13 +422,55 @@ static REEMBED_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 /// past-session rename can block for a few seconds on a long meeting (once per
 /// profile — the guard no-ops afterwards). Moving it to a background task is a
 /// tracked follow-up (LUM-0089 note); it is not a correctness issue.
+/// Does this profile need its voiceprint rebuilt from audio? (LUM-0245)
+///
+/// `None` is the obvious gap. A tag that is not the CURRENT
+/// [`embedder::EMBEDDING_MODEL_TAG`] is the non-obvious one: that constant
+/// exists so vectors from two embedding models are never cosine-compared, so
+/// such a voiceprint is invisible to matching — the person is enrolled, their
+/// name is in the library, and they can never be recognised. Treating it as
+/// present left it that way permanently.
+///
+/// Rebuilding it is what makes changing the embedding model a migration rather
+/// than an erasure of everyone's enrolled voices, which is otherwise the
+/// blocker on adopting any better model.
+fn voiceprint_needs_rebuild(stored_model_tag: Option<&str>) -> bool {
+    match stored_model_tag {
+        None => true,
+        Some(tag) => tag != crate::speaker_engine::embedder::EMBEDDING_MODEL_TAG,
+    }
+}
+
 fn reembed_profile_from_past_recording(db: &DbHandle, meeting_id: &str, profile_id: &str) -> bool {
     use crate::speaker_engine::{embedder, offline_enroll};
 
-    // Only fill the gap — never re-weight or disturb an existing voiceprint.
+    // Only fill the gap — never re-weight or disturb a voiceprint that is
+    // usable today.
+    //
+    // A voiceprint stored under a DIFFERENT embedding model is not usable
+    // today: `EMBEDDING_MODEL_TAG` exists precisely so vectors from two models
+    // are never cosine-compared, so such a profile is invisible to matching and
+    // the person is silently unrecognisable. Treating it as present left it
+    // that way forever. It counts as a gap, and rebuilding it here is what
+    // makes changing the embedding model a migration rather than an erasure of
+    // everyone's enrolled voices (LUM-0245). `save_voice_profile_acoustic_
+    // embedding` already replaces rather than count-merges when the tag
+    // differs, so the rebuild cannot blend two models' vectors.
     match db.get_voice_profile_acoustic_blob(profile_id) {
-        Ok(Some(_)) => return false,
-        Ok(None) => {}
+        Ok(existing) => {
+            if let Some((_, stale)) = existing
+                .as_ref()
+                .filter(|(_, tag)| tag != embedder::EMBEDDING_MODEL_TAG)
+            {
+                log::info!(
+                    "[lumen] reembed: voiceprint was stored under model '{stale}' and cannot be \
+                     matched against the current one; rebuilding from the recording"
+                );
+            }
+            if !voiceprint_needs_rebuild(existing.as_ref().map(|(_, tag)| tag.as_str())) {
+                return false;
+            }
+        }
         Err(e) => {
             log::warn!("[lumen] reembed: voiceprint presence check failed: {e}");
             return false;
@@ -3191,6 +3233,69 @@ mod reembed_past_session_tests {
             "PASS: past-session rename stamped a vendor-neutral voiceprint ({} ranges).",
             ranges.len()
         );
+    }
+}
+
+#[cfg(test)]
+mod stale_voiceprint_tests {
+    use super::*;
+
+    /// LUM-0245. `EMBEDDING_MODEL_TAG` exists so vectors from two embedding
+    /// models are never cosine-compared. The consequence nobody had handled:
+    /// a profile whose voiceprint predates a model change is INVISIBLE to
+    /// matching — the person is enrolled, their name is in the library, and
+    /// they can never be recognised. The gap-filling re-embed treated that
+    /// voiceprint as present and left it that way permanently.
+    ///
+    /// It counts as a gap. Rebuilding it is what makes changing the embedding
+    /// model a migration rather than an erasure of everyone's enrolled voices —
+    /// which is otherwise the blocker on adopting any better model.
+    #[test]
+    fn a_voiceprint_from_an_older_model_is_treated_as_missing() {
+        let db = DbHandle::open_in_memory().expect("db");
+        let profile = db.upsert_voice_profile_by_name("Ada").expect("profile");
+        db.save_voice_profile_acoustic_embedding(
+            &profile,
+            &[1.0, 0.0, 0.0, 0.0],
+            "an-older-model",
+            4,
+        )
+        .expect("stale voiceprint");
+
+        // The presence check must not report this as usable: it cannot be
+        // compared against anything the engine produces today.
+        let (_, tag) = db
+            .get_voice_profile_acoustic_blob(&profile)
+            .expect("query")
+            .expect("stored");
+        assert_ne!(tag, crate::speaker_engine::embedder::EMBEDDING_MODEL_TAG);
+
+        assert!(
+            voiceprint_needs_rebuild(Some(&tag)),
+            "a voiceprint from another model must be treated as missing"
+        );
+        assert!(voiceprint_needs_rebuild(None), "no voiceprint is a gap too");
+    }
+
+    /// The other half: a voiceprint under the CURRENT model is usable, and must
+    /// never be re-weighted or rebuilt by this path.
+    #[test]
+    fn a_current_model_voiceprint_is_left_exactly_alone() {
+        let db = DbHandle::open_in_memory().expect("db");
+        let profile = db.upsert_voice_profile_by_name("Ada").expect("profile");
+        let tag = crate::speaker_engine::embedder::EMBEDDING_MODEL_TAG;
+        db.save_voice_profile_acoustic_embedding(&profile, &[1.0, 0.0, 0.0, 0.0], tag, 4)
+            .expect("voiceprint");
+        let stored = db
+            .get_voice_profile_acoustic_blob(&profile)
+            .expect("q")
+            .expect("stored");
+        assert_eq!(stored.1, tag);
+        assert!(
+            !voiceprint_needs_rebuild(Some(&stored.1)),
+            "a usable voiceprint must never be rebuilt or re-weighted"
+        );
+        assert!(!reembed_profile_from_past_recording(&db, "m-any", &profile));
     }
 }
 
