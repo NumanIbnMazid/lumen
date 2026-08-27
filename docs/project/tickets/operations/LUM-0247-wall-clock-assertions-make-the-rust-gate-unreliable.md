@@ -1,12 +1,13 @@
 # LUM-0247 — Wall-clock assertions make the Rust gate unreliable
 
-**Status:** In Progress
+**Status:** In Review
 **Track:** operations
 **Priority:** P1
 **Type:** quality
 **Owner:** Numan Ibn Mazid
 **Created:** 2026-08-27
 **Updated:** 2026-08-27
+**Landed:** commit 48dccd5c
 **Issue:** #311
 **Related:** LUM-0187, LUM-0246
 
