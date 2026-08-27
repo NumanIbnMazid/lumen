@@ -301,8 +301,12 @@ export function normalizeSettingsInbound(s: Settings): Settings {
     speakerMatchThreshold: parseSpeakerThreshold(s.speakerMatchThreshold),
     maxSpeakers: parseMaxSpeakers(s.maxSpeakers),
     captureSystemAudio: Boolean(s.captureSystemAudio),
+    // Off by default: a recording that silently starts muted reads as a
+    // recording that is not working, and the words lost before somebody
+    // notices are unrecoverable. Muting is one click away; unspoken audio is
+    // not. A config that already carries a choice keeps it.
     meetingMutePrivacyEnabled:
-      s.meetingMutePrivacyEnabled !== undefined ? Boolean(s.meetingMutePrivacyEnabled) : true,
+      s.meetingMutePrivacyEnabled !== undefined ? Boolean(s.meetingMutePrivacyEnabled) : false,
     summaryTemplate: normalizeRecapTemplateId(s.summaryTemplate ?? 'smart_recap'),
     speechmaticsRegion: region,
     liveTranscriptionBackend,

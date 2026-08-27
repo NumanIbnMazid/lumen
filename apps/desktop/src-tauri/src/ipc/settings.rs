@@ -282,10 +282,17 @@ pub struct Settings {
     /// platform-native loopback API. No extra software required.
     #[serde(default)]
     pub capture_system_audio: bool,
-    /// Privacy default for meeting apps: when system audio capture is enabled,
-    /// start Lumen's local mic muted so muting in Google Meet / Zoom does not
-    /// still record the user's private aside through Lumen. Users can unmute
-    /// Lumen explicitly during recording, or disable this setting.
+    /// Opt-in privacy behaviour for meeting apps: when system audio capture is
+    /// enabled, start Lumen's local mic muted, so muting in Google Meet / Zoom
+    /// does not still record a private aside through Lumen.
+    ///
+    /// **Off by default.** It was on, and the cost of that outweighed what it
+    /// bought: a recording that silently starts muted looks like a recording
+    /// that is not working, and the words lost while somebody notices are gone
+    /// for good. Starting unmuted is the behaviour a person expects from
+    /// pressing record, and muting is one click away at any time — whereas
+    /// speech that was never captured cannot be recovered. Anyone who wants the
+    /// old behaviour turns this on and it is remembered.
     #[serde(default = "default_meeting_mute_privacy_enabled")]
     pub meeting_mute_privacy_enabled: bool,
     /// UI theme. "system" (default) follows the OS preference.
@@ -942,7 +949,7 @@ fn default_max_speakers() -> u32 {
     20
 }
 fn default_meeting_mute_privacy_enabled() -> bool {
-    true
+    false
 }
 
 impl Default for Settings {
