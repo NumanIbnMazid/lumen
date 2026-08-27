@@ -803,4 +803,235 @@ fn analyze(prefix: &str) {
         pct(now_named),
         pct(now_named_right)
     );
+
+    // ---- I. UNKNOWN-ROW RESCUE, and whether it can be trusted ---------------
+    //
+    // The rows a reader actually complains about are the ones that never got a
+    // name at all. They are overwhelmingly short, and the finalize heal can only
+    // reach them when the SAME speaker is resolved within 750 ms on both sides.
+    // Acoustic evidence outranks textual adjacency, and it is available: a
+    // window centred on the row can be widened from the recording until the
+    // embedder will accept it. That evidence is match-only — it must never
+    // originate or teach a voice — so a noisy short window can lose a speaker
+    // its identity but never invent one.
+    //
+    // The trust question is answered inside the same pass. Rows with the SAME
+    // speaker resolved on both sides have an independent, non-acoustic answer.
+    // If the acoustic verdict AGREES with adjacency on those, the same verdict
+    // can be believed on the handoff rows, where adjacency has no answer at all.
+    println!("\n=== I. Can acoustic evidence rescue the rows that never got a name? ===");
+    let anchors: Vec<(&Built, &str)> = built
+        .iter()
+        .filter(|b| b.turns >= 10 && !b.centroid.is_empty())
+        .map(|b| (b, b.label.as_str()))
+        .collect();
+    if anchors.len() < 2 {
+        println!("  fewer than two established voices — nothing to match against");
+        return;
+    }
+    // Every row in meeting order with its recorded owner, named or not.
+    let mut ordered = conn
+        .prepare(
+            "SELECT t.start_ms, t.end_ms, t.speaker_id, s.name FROM transcript_segment t \
+             LEFT JOIN speaker s ON s.id = t.speaker_id \
+             WHERE t.meeting_id = ?1 AND t.deleted_at IS NULL ORDER BY t.start_ms",
+        )
+        .unwrap();
+    let all: Vec<(i64, i64, Option<String>, bool)> = ordered
+        .query_map([&meeting_id], |r| {
+            let name: Option<String> = r.get(3)?;
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                name.is_some_and(|n| !n.trim().is_empty()),
+            ))
+        })
+        .unwrap()
+        .flatten()
+        .collect();
+    // Which cluster label owns each recorded speaker id, so an acoustic verdict
+    // can be compared with the adjacency one.
+    let label_of: HashMap<String, String> = clusters
+        .values()
+        .map(|c| (c.id.clone(), c.label.clone()))
+        .collect();
+
+    // Widen a row's span until the embedder will take it, but ONLY into audio
+    // no other row claims. Padding across a neighbour's speech was measured
+    // first and is a trap: a 0.3 s row widened to 1.4 s is mostly somebody
+    // else's voice, so the embedding describes the neighbour and the verdict
+    // agrees with independent evidence only ~79% of the time. Clipping at the
+    // neighbours' boundaries means the window is this row plus silence, and
+    // silence does not sound like anyone.
+    let embed_window = |a_ms: i64, b_ms: i64, floor_ms: i64, ceil_ms: i64| -> Option<Vec<f32>> {
+        let to_s = |ms: i64| (ms.max(0) as usize) * SR / 1000;
+        let (lo_limit, hi_limit) = (to_s(floor_ms), to_s(ceil_ms).min(pcm.len()));
+        let centre = to_s((a_ms + b_ms) / 2);
+        let half = MIN_EMBED_SAMPLES.div_ceil(2) + SR / 5;
+        let lo = centre.saturating_sub(half).max(lo_limit);
+        let hi = (centre + half).min(hi_limit);
+        if hi <= lo || hi - lo < MIN_EMBED_SAMPLES {
+            return None;
+        }
+        let slice = &pcm[lo..hi.min(lo + MAX_EMBED_SAMPLES)];
+        match emb.embed_turn_16k(slice) {
+            Ok(Some(mut e)) => {
+                l2(&mut e);
+                Some(e)
+            }
+            _ => None,
+        }
+    };
+
+    let (mut checked, mut resolved, mut refused, mut no_audio) = (0, 0, 0, 0);
+    let (mut agree, mut disagree) = (0, 0);
+    for (i, (a, b, _sid, named)) in all.iter().enumerate() {
+        if *named {
+            continue;
+        }
+        checked += 1;
+        // Audio no other row claims: from the previous row's end to the next
+        // row's start.
+        let floor_ms = all[..i].last().map(|(_, pe, _, _)| *pe).unwrap_or(0);
+        let ceil_ms = all
+            .get(i + 1)
+            .map(|(ns, _, _, _)| *ns)
+            .unwrap_or(*b + 10_000);
+        let Some(e) = embed_window(*a, *b, floor_ms, ceil_ms) else {
+            no_audio += 1;
+            continue;
+        };
+        let mut sims: Vec<(f32, &str)> = anchors
+            .iter()
+            .map(|(x, l)| (gates::cosine_similarity(&e, &x.centroid), *l))
+            .collect();
+        sims.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap());
+        let best = sims[0];
+        let second = sims.get(1).map(|x| x.0).unwrap_or(-1.0);
+        let decisive = best.0 > gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT
+            && best.0 - second >= gates::MIN_IN_ROOM_MARGIN_FOR_ABSORPTION;
+        if !decisive {
+            refused += 1;
+            continue;
+        }
+        resolved += 1;
+        // Independent check: same named speaker on both sides?
+        let left = all[..i]
+            .iter()
+            .rev()
+            .find(|(_, _, s, n)| *n && s.is_some())
+            .and_then(|(_, _, s, _)| s.clone());
+        let right = all[i + 1..]
+            .iter()
+            .find(|(_, _, s, n)| *n && s.is_some())
+            .and_then(|(_, _, s, _)| s.clone());
+        if let (Some(l), Some(r)) = (left, right) {
+            if l == r {
+                let expected = label_of.get(&l).map(|x| x.as_str());
+                if expected == Some(best.1) {
+                    agree += 1;
+                } else {
+                    disagree += 1;
+                }
+            }
+        }
+    }
+    println!(
+        "  unnamed rows {checked}: acoustic verdict DECISIVE for {resolved}, refused {refused}, \
+         no usable audio {no_audio}"
+    );
+    println!(
+        "  trust check on the unambiguous subset (same speaker resolved both sides): \
+         acoustic AGREES {agree}, disagrees {disagree}"
+    );
+
+    // ---- J. Is textual adjacency trustworthy beyond 750 ms? -----------------
+    //
+    // The finalize heal inherits a speaker only when the SAME speaker is
+    // resolved within 750 ms on both sides. Most rows that never get a name
+    // have their neighbours further away than that. Widening the window is the
+    // obvious move and the code refuses it for a measured reason (LUM-0193):
+    // one person's filler and somebody else's interjection have identical
+    // shape, so a widened rule silently dissolves a quiet participant into
+    // whoever they interrupted.
+    //
+    // That fear is testable. Take rows long enough to embed WITHOUT padding —
+    // so the acoustic verdict is trustworthy on its own — that have the same
+    // named speaker on both sides, and ask how often adjacency's answer matches
+    // the audio, as the gap to those neighbours grows. If agreement holds out
+    // to several seconds, widening is justified by evidence rather than hope.
+    println!("\n=== J. Adjacency vs audio, by distance to the nearest named neighbour ===");
+    let mut bands: Vec<(&str, i64, i64, usize, usize)> = vec![
+        ("<=750ms", 0, 750, 0, 0),
+        ("0.75-2s", 750, 2_000, 0, 0),
+        ("2-5s", 2_000, 5_000, 0, 0),
+        ("5-10s", 5_000, 10_000, 0, 0),
+        (">10s", 10_000, i64::MAX, 0, 0),
+    ];
+    for (i, (a, b, _sid, _named)) in all.iter().enumerate() {
+        // Trustworthy embedding only: the row's own audio, no padding at all.
+        let (lo, hi) = (
+            (*a).max(0) as usize * SR / 1000,
+            (*b).max(0) as usize * SR / 1000,
+        );
+        let hi = hi.min(pcm.len());
+        if hi <= lo || hi - lo < MIN_EMBED_SAMPLES {
+            continue;
+        }
+        let left = all[..i]
+            .iter()
+            .rev()
+            .find(|(_, _, s, n)| *n && s.is_some())
+            .cloned();
+        let right = all[i + 1..]
+            .iter()
+            .find(|(_, _, s, n)| *n && s.is_some())
+            .cloned();
+        let (Some(l), Some(r)) = (left, right) else {
+            continue;
+        };
+        if l.2 != r.2 {
+            continue; // adjacency has no answer here
+        }
+        let gap = (a - l.1).max(r.0 - b);
+        let Some(expected) = l.2.as_ref().and_then(|id| label_of.get(id)) else {
+            continue;
+        };
+        let slice = &pcm[lo..hi.min(lo + MAX_EMBED_SAMPLES)];
+        let Ok(Some(mut e)) = emb.embed_turn_16k(slice) else {
+            continue;
+        };
+        l2(&mut e);
+        let mut sims: Vec<(f32, &str)> = anchors
+            .iter()
+            .map(|(x, lab)| (gates::cosine_similarity(&e, &x.centroid), *lab))
+            .collect();
+        sims.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap());
+        let best = sims[0];
+        let second = sims.get(1).map(|x| x.0).unwrap_or(-1.0);
+        // Only count rows where the audio has a confident opinion; a row the
+        // audio cannot call says nothing about whether adjacency was right.
+        if best.0 - second < gates::MIN_IN_ROOM_MARGIN_FOR_ABSORPTION {
+            continue;
+        }
+        for band in bands.iter_mut() {
+            if gap >= band.1 && gap < band.2 {
+                band.3 += 1;
+                if best.1 == expected.as_str() {
+                    band.4 += 1;
+                }
+            }
+        }
+    }
+    for (name, _, _, n, ok) in &bands {
+        if *n == 0 {
+            println!("  {name:<9} no rows");
+        } else {
+            println!(
+                "  {name:<9} {ok}/{n} adjacency agreed with the audio ({:.0}%)",
+                100.0 * *ok as f32 / *n as f32
+            );
+        }
+    }
 }
