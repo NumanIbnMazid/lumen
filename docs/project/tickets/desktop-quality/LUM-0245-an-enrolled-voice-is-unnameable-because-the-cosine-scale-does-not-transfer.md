@@ -723,14 +723,26 @@ filter — they score high and are wrong. The 3.5 choice made earlier on LibriSp
 field centroids is therefore right on field short chunks too, now measured directly rather than
 transferred.
 
-Second, this is harsher than what the product does. §J2 classifies an arbitrary 1.3 s slice taken
-from the START of an attributed span, and in conversation that opening routinely carries the
-previous speaker's tail or crosstalk — the audio genuinely is not one voice. Production never
-does this: it embeds pyannote-segmented single-speaker turns and accumulates a centroid across
-them, which is why the same recordings replayed through the real path (§E) produce 23 correct
-names kept, 0 changed and 0 wrong.
+Second, this is harsher than what the product does — and that was an assertion until it was
+tested. §J2 classifies a 1.3 s slice taken from the START of an attributed span, and in
+conversation that opening routinely carries the previous speaker's tail. Moving the cut to the
+MIDDLE of the same spans, changing nothing else — same recording, same chunks, same engine:
 
-The honest reading is that **the gate's number is a ceiling under clean conditions, not a field
-expectation**, and that the residual failure on genuinely short, boundary-contaminated audio is
-the same overlap-and-handoff territory closed elsewhere in this ticket — not a threshold that has
-been left mis-set.
+| slice position | correct | wrong | refused |
+| --- | ---: | ---: | ---: |
+| span opening | 65.0% | **27.5%** | 3 / 40 |
+| span middle | **95.0%** | **0%** | 2 / 40 |
+
+Every wrong name came from where the cut was made, not from the matcher. Given audio that really
+is one voice, the engine is right 95% of the time at 1.3 s with nothing wrong.
+
+That is also why production does not see this: it embeds pyannote-segmented single-speaker turns
+and accumulates a centroid across them, so its cuts land on acoustic boundaries rather than on
+vendor word boundaries. The segmentation stage is what stands between a transcript span and a
+contaminated embedding, and this measures how much it is worth. The same recordings replayed
+through the real path (§E) produce 23 correct names kept, 0 changed and 0 wrong.
+
+The honest reading is that **the gate's number is a ceiling under clean conditions**, that field
+audio cut on acoustic boundaries lands close to it (95% at 1.3 s, nothing wrong), and that the
+gap between the two is boundary contamination — the same overlap-and-handoff territory closed
+elsewhere in this ticket, not a threshold left mis-set.

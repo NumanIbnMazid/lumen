@@ -1086,7 +1086,20 @@ fn analyze(prefix: &str) {
                 if e <= a || e - a < want.max(MIN_EMBED_SAMPLES) {
                     continue;
                 }
-                let slice = &pcm[a..(a + want).min(e).min(a + MAX_EMBED_SAMPLES)];
+                // Slice position is the variable, not a detail. Taking the
+                // opening of a span means taking whatever the previous speaker
+                // left behind; taking the middle means taking this speaker.
+                // If boundary contamination is the explanation for wrong names
+                // here, the two must differ sharply — and if they do not, the
+                // explanation is wrong and something else is.
+                let from_middle = std::env::var("LUMEN_REPLAY_SLICE").as_deref() == Ok("middle");
+                let span = e - a;
+                let start = if from_middle && span > want {
+                    a + (span - want) / 2
+                } else {
+                    a
+                };
+                let slice = &pcm[start..(start + want).min(e).min(start + MAX_EMBED_SAMPLES)];
                 let Ok(Some(mut emb_v)) = emb.embed_turn_16k(slice) else {
                     continue;
                 };
