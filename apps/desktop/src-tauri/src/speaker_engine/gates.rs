@@ -395,7 +395,21 @@ pub const MIN_COHORT_FOR_NORMALISED_MATCH: usize = 5;
 /// sits relative to the same candidate's scores against every other enrolled
 /// voice — a per-candidate, per-condition noise floor that costs nothing extra
 /// to compute, because those similarities are already being calculated.
-pub const MIN_COHORT_Z_FOR_MATCH: f32 = 4.0;
+///
+/// **Why 3.5 and not 4.0.** The bar shipped at 4.0 and was swept against both
+/// datasets rather than reasoned about. On held-out LibriSpeech at the shortest
+/// chunk the engine will attempt (1.3 s), lowering it recovers refusals and
+/// costs nothing: 91.7% correct at 4.0, 96.7% at 3.5, 98.3% at 3.0, 100% at
+/// 2.5 — with **zero wrong names at every level**. Those refusals were buying
+/// no precision on that data.
+///
+/// They do on harder data, which is what stops this going lower. Replayed over
+/// real field recordings, two names the audio flatly refutes sit at z = 3.12
+/// and z = 2.06; anything at or below 3.0 admits them. 3.5 clears both, keeps
+/// every correct name, and additionally CORRECTS a third — a cluster carrying a
+/// name its own audio scored 0.043 against is re-matched to the voice it scores
+/// 0.540 against, instead of merely being withdrawn.
+pub const MIN_COHORT_Z_FOR_MATCH: f32 = 3.5;
 
 /// Observations after which a cluster's centroid is well enough evidenced to
 /// be trusted at the relaxed bar below. Far above
@@ -1056,10 +1070,11 @@ mod tests {
     fn the_bar_relaxes_only_for_a_well_evidenced_centroid() {
         // Construct a candidate sitting at z ≈ 3.5: above the relaxed bar,
         // below the thin one.
+        // z ~ 3.4: above the relaxed bar, below the thin one.
         let others = cohort(0.10, 0.10, 20);
-        let best = 0.10 + 3.5 * 0.10;
+        let best = 0.10 + 3.4 * 0.10;
         let z = cohort_z_score(best, &others).expect("z");
-        assert!((z - 3.5).abs() < 0.01, "z = {z}");
+        assert!((z - 3.4).abs() < 0.01, "z = {z}");
         assert_eq!(
             cohort_normalised_match(
                 best,
@@ -1070,6 +1085,12 @@ mod tests {
                 false
             ),
             Some(AcousticVerdict::Match)
+        );
+        // One observation short of the relaxed tier, the same candidate is
+        // refused: z 3.5 is below the thin bar.
+        assert!(
+            MIN_COHORT_Z_FOR_MATCH > z,
+            "the thin bar must sit above this z"
         );
         assert_eq!(
             cohort_normalised_match(
