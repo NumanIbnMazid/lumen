@@ -513,3 +513,43 @@ mod tests {
         assert_eq!(meetings, 1, "the library must survive gaining the tables");
     }
 }
+
+impl DbHandle {
+    /// Remember who the invite said would be in the room (LUM-0261).
+    ///
+    /// Stored on the meeting rather than looked up later, because a calendar
+    /// entry can be edited or deleted after the meeting has happened and the
+    /// recap would then be built from a roster that no longer matches what was
+    /// recorded.
+    pub fn set_meeting_attendees(
+        &self,
+        meeting_id: &str,
+        attendees: &[String],
+    ) -> Result<(), DbError> {
+        let json = serde_json::to_string(attendees).unwrap_or_else(|_| "[]".to_string());
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "UPDATE meeting SET calendar_attendees = ?2 WHERE id = ?1",
+            params![meeting_id, json],
+        )?;
+        Ok(())
+    }
+
+    /// The invite's roster, or empty when the meeting did not come from one.
+    pub fn meeting_attendees(&self, meeting_id: &str) -> Result<Vec<String>, DbError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT calendar_attendees FROM meeting WHERE id = ?1",
+                params![meeting_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        // A corrupt value reads as no roster. Losing a roster must never be why
+        // a recap fails to generate.
+        Ok(raw
+            .and_then(|json| serde_json::from_str::<Vec<String>>(&json).ok())
+            .unwrap_or_default())
+    }
+}

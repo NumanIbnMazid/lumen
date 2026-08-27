@@ -406,3 +406,67 @@ mod tests {
         );
     }
 }
+
+/// Tell the recap who the invite said would be in the room (LUM-0261).
+///
+/// This is the roster reaching a consumer. It is the *weak* half of what a
+/// roster is worth — the strong half is handing it to the speaker engine as a
+/// closed candidate set, which turns open-set clustering into closed-set
+/// assignment and is not done yet. Naming the difference here so this block is
+/// not mistaken for that work.
+///
+/// The instruction is careful about what a roster is and is not evidence for:
+/// an invitee may never have spoken, and someone may have joined who was never
+/// invited. A recap that puts words in an absent invitee's mouth because their
+/// name was on a calendar entry is worse than one that never saw the list.
+pub fn roster_prompt_block(attendees: &[String]) -> Option<String> {
+    let names: Vec<&str> = attendees
+        .iter()
+        .map(|n| n.trim())
+        .filter(|n| !n.is_empty())
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "The calendar invite for this meeting listed these people: {}.\n\n\
+         Use this only to spell names correctly and to prefer a listed name over \
+         inventing one. It is not evidence that any of them spoke: an invitee may \
+         not have attended, and somebody may have joined who was never invited. \
+         Never attribute a statement to someone because their name appears here — \
+         attribute only from the transcript.",
+        names.join(", ")
+    ))
+}
+
+#[cfg(test)]
+mod roster_tests {
+    use super::*;
+
+    #[test]
+    fn no_roster_means_no_block() {
+        assert_eq!(roster_prompt_block(&[]), None);
+        assert_eq!(
+            roster_prompt_block(&["".to_string(), "   ".to_string()]),
+            None
+        );
+    }
+
+    #[test]
+    fn the_roster_is_offered_as_spelling_not_as_attendance() {
+        let block =
+            roster_prompt_block(&["Ada Lovelace".to_string(), "Grace Hopper".to_string()]).unwrap();
+        assert!(block.contains("Ada Lovelace, Grace Hopper"));
+        // The guard that keeps a recap from inventing who spoke.
+        assert!(block.contains("not evidence that any of them spoke"));
+        assert!(block.contains("Never attribute a statement to someone because their name appears"));
+    }
+
+    #[test]
+    fn blank_names_are_dropped_rather_than_listed_as_gaps() {
+        let block =
+            roster_prompt_block(&["Ada".to_string(), "  ".to_string(), "Grace".to_string()])
+                .unwrap();
+        assert!(block.contains("Ada, Grace"), "{block}");
+    }
+}

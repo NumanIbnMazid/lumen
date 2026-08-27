@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { HomeLiveCaptions } from '../components/HomeLiveCaptions.js';
 import { TodaysMeetings } from '../components/TodaysMeetings.js';
+
 import { GlassCard, Section, Stat } from '../components/ui/index.js';
 import { useRecording, useRecordingStable } from '../hooks/useRecording.js';
 import { formatDuration, formatSessionDate, useSessions } from '../hooks/useSessions.js';

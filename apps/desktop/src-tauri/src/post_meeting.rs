@@ -452,6 +452,9 @@ fn run_recap_and_persist(
         crate::recap_notes::recap_notes_block(
             &db.list_private_notes(meeting_id).unwrap_or_default(),
         ),
+        // LUM-0261: the calendar roster, for spelling names rather than for
+        // deciding who spoke.
+        crate::calendar::roster_prompt_block(&db.meeting_attendees(meeting_id).unwrap_or_default()),
         &mut should_abort_recap,
     )?;
 

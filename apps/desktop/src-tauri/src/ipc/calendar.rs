@@ -97,6 +97,21 @@ pub async fn list_todays_events(
     Ok(events_for_day(&parse_ics(&body), now_ms()))
 }
 
+/// Attach the invite's roster to a meeting (LUM-0261).
+///
+/// Called when a recording is started from a calendar event. Stored on the
+/// meeting rather than re-read later, because a calendar entry can be edited or
+/// deleted after the meeting happened.
+#[tauri::command]
+pub fn set_meeting_attendees(
+    meeting_id: String,
+    attendees: Vec<String>,
+    db: State<'_, Arc<DbHandle>>,
+) -> Result<(), String> {
+    db.set_meeting_attendees(&meeting_id, &attendees)
+        .map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
