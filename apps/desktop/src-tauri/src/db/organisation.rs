@@ -386,6 +386,116 @@ mod tests {
         assert!(db.list_tags().unwrap().is_empty());
     }
 
+    /// A tag nobody can filter by is decoration. These prove the page query
+    /// actually narrows, including that the count and the rows agree — a filter
+    /// that narrows the rows but not the total produces a pager to nowhere.
+    #[test]
+    fn the_library_page_narrows_to_one_tag_and_the_count_agrees() {
+        let db = db();
+        seed_meeting(&db, "m-1");
+        seed_meeting(&db, "m-2");
+        seed_meeting(&db, "m-3");
+        let urgent = db.create_tag("Urgent", None, 0).unwrap();
+        db.attach_tag("m-1", &urgent.id, 0).unwrap();
+        db.attach_tag("m-3", &urgent.id, 0).unwrap();
+
+        let all = db
+            .search_meetings_page(None, None, None, None, "newest", 1, 50)
+            .unwrap();
+        assert_eq!(all.total, 3);
+
+        let tagged = db
+            .search_meetings_page_filtered(
+                None,
+                None,
+                None,
+                None,
+                "newest",
+                1,
+                50,
+                None,
+                Some(&urgent.id),
+            )
+            .unwrap();
+        assert_eq!(tagged.total, 2, "the count must narrow, not just the rows");
+        assert_eq!(tagged.items.len(), 2);
+        let ids: Vec<&str> = tagged.items.iter().map(|m| m.id.as_str()).collect();
+        assert!(ids.contains(&"m-1") && ids.contains(&"m-3"));
+        assert!(!ids.contains(&"m-2"));
+    }
+
+    #[test]
+    fn the_library_page_narrows_to_one_folder() {
+        let db = db();
+        seed_meeting(&db, "m-1");
+        seed_meeting(&db, "m-2");
+        let clients = db.create_folder("Clients", 0).unwrap();
+        db.set_meeting_folder("m-1", Some(&clients.id)).unwrap();
+
+        let filed = db
+            .search_meetings_page_filtered(
+                None,
+                None,
+                None,
+                None,
+                "newest",
+                1,
+                50,
+                Some(&clients.id),
+                None,
+            )
+            .unwrap();
+        assert_eq!(filed.total, 1);
+        assert_eq!(filed.items[0].id, "m-1");
+    }
+
+    /// Both at once must intersect rather than union, or "Clients tagged Urgent"
+    /// silently returns everything in either.
+    #[test]
+    fn a_folder_and_a_tag_together_intersect() {
+        let db = db();
+        for id in ["m-1", "m-2", "m-3"] {
+            seed_meeting(&db, id);
+        }
+        let clients = db.create_folder("Clients", 0).unwrap();
+        let urgent = db.create_tag("Urgent", None, 0).unwrap();
+        db.set_meeting_folder("m-1", Some(&clients.id)).unwrap();
+        db.set_meeting_folder("m-2", Some(&clients.id)).unwrap();
+        db.attach_tag("m-1", &urgent.id, 0).unwrap();
+        db.attach_tag("m-3", &urgent.id, 0).unwrap();
+
+        let both = db
+            .search_meetings_page_filtered(
+                None,
+                None,
+                None,
+                None,
+                "newest",
+                1,
+                50,
+                Some(&clients.id),
+                Some(&urgent.id),
+            )
+            .unwrap();
+        assert_eq!(both.total, 1, "only the meeting in both");
+        assert_eq!(both.items[0].id, "m-1");
+    }
+
+    /// The unfiltered call is the one every existing caller makes, and it must
+    /// keep meaning "everything".
+    #[test]
+    fn no_filter_still_means_the_whole_library() {
+        let db = db();
+        seed_meeting(&db, "m-1");
+        seed_meeting(&db, "m-2");
+        let tag = db.create_tag("Urgent", None, 0).unwrap();
+        db.attach_tag("m-1", &tag.id, 0).unwrap();
+        let page = db
+            .search_meetings_page_filtered(None, None, None, None, "newest", 1, 50, None, None)
+            .unwrap();
+        assert_eq!(page.total, 2);
+    }
+
     /// The reason these are new tables rather than a schema-version bump: a
     /// bump takes the backup-and-recreate path and destroys every local-only
     /// library. Opening an existing database must simply gain the tables.

@@ -1563,6 +1563,9 @@ const MEETING_PAGE_SEARCH_BASE_CTE: &str = "WITH scored AS (
           AND (?2 IS NULL OR m.created_at <= ?2)
           AND r.best_score IS NOT NULL
           AND (?7 = '' OR TRIM(COALESCE(m.user_id, '')) = '' OR m.user_id = ?7)
+          AND (?11 IS NULL OR m.folder_id = ?11)
+          AND (?12 IS NULL OR EXISTS (
+                SELECT 1 FROM meeting_tag mt WHERE mt.meeting_id = m.id AND mt.tag_id = ?12))
      )";
 
 // The ordinary Home/Sessions path deliberately has no scored/ranked/FTS
@@ -1581,6 +1584,9 @@ const MEETING_PAGE_LIST_BASE_CTE: &str = "WITH filtered AS (
           AND (?1 IS NULL OR m.created_at >= ?1)
           AND (?2 IS NULL OR m.created_at <= ?2)
           AND (?7 = '' OR TRIM(COALESCE(m.user_id, '')) = '' OR m.user_id = ?7)
+          AND (?11 IS NULL OR m.folder_id = ?11)
+          AND (?12 IS NULL OR EXISTS (
+                SELECT 1 FROM meeting_tag mt WHERE mt.meeting_id = m.id AND mt.tag_id = ?12))
      )";
 
 const MEETING_PAGE_LANGUAGE_FILTER: &str = "(?8 IS NULL
@@ -6062,6 +6068,39 @@ impl DbHandle {
         requested_page: i64,
         requested_page_size: i64,
     ) -> Result<MeetingSearchPage, DbError> {
+        self.search_meetings_page_filtered(
+            query,
+            from_ms,
+            to_ms,
+            language,
+            sort,
+            requested_page,
+            requested_page_size,
+            None,
+            None,
+        )
+    }
+
+    /// The same page, narrowed to one folder and/or one tag (LUM-0258).
+    ///
+    /// `None` for either means "do not filter by it", which is why the
+    /// predicates are written as `?n IS NULL OR …` rather than being added to
+    /// the SQL conditionally — the statement shape stays constant, so the three
+    /// generated statements keep identical bind indices and the query plan tests
+    /// keep grading one shape rather than four.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_meetings_page_filtered(
+        &self,
+        query: Option<&str>,
+        from_ms: Option<i64>,
+        to_ms: Option<i64>,
+        language: Option<&str>,
+        sort: &str,
+        requested_page: i64,
+        requested_page_size: i64,
+        folder_id: Option<&str>,
+        tag_id: Option<&str>,
+    ) -> Result<MeetingSearchPage, DbError> {
         if query.is_some_and(|query| {
             query.len() > MEETING_QUERY_MAX_BYTES
                 || query.chars().nth(MEETING_QUERY_MAX_CHARS).is_some()
@@ -6093,7 +6132,14 @@ impl DbHandle {
                 fts_phrase.as_deref(),
                 fts_broad.as_deref(),
                 scope_uid,
-                language.as_deref()
+                language.as_deref(),
+                // ?9 and ?10 are the page's LIMIT/OFFSET and are unreferenced
+                // here; the binds still have to be supplied because the shared
+                // CTE pushes this statement's highest index to ?12.
+                Option::<i64>::None,
+                Option::<i64>::None,
+                folder_id,
+                tag_id
             ],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
@@ -6116,7 +6162,12 @@ impl DbHandle {
                     q_like.as_deref(),
                     fts_phrase.as_deref(),
                     fts_broad.as_deref(),
-                    scope_uid
+                    scope_uid,
+                    Option::<&str>::None,
+                    Option::<i64>::None,
+                    Option::<i64>::None,
+                    folder_id,
+                    tag_id
                 ],
                 |row| row.get::<_, String>(0),
             )?
@@ -6141,7 +6192,9 @@ impl DbHandle {
                     scope_uid,
                     language.as_deref(),
                     page_size,
-                    offset
+                    offset,
+                    folder_id,
+                    tag_id
                 ],
                 |row| {
                     let declared_language = row.get::<_, Option<String>>(13)?;
