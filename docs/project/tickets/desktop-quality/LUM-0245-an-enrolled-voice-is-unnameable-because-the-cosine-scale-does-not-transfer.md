@@ -472,5 +472,22 @@ three adapters writing it at ingest (Soniox and Speechmatics stamp a speaker per
 ElevenLabs sends none and would store NULL, which is honest), and `ReplayRequest` carrying it
 instead of `turn_key`.
 
-Not started. It is a schema migration on a table that syncs (`user_id`, `row_version`,
-`origin_device_id`), so it wants its own ticket and the owner's awareness before it lands.
+**Correction, after reading how the label is actually held.** The paragraph above treats this as
+a schema addition. It is not, and the design says so on purpose.
+
+A provider label never exists in a storable form. `LiveTurnLedger::opaque_evidence_token` hashes
+it with an `evidence_salt` generated from a fresh `Uuid::new_v4()` in `LiveTurnLedger::default()`,
+and `ScopedProviderTurn` keeps only that hash. The salt lives in memory, is never written to disk,
+and is regenerated for every ledger — so a persisted token would be meaningless to any later
+session, and the raw label is deliberately not retained at all. `ScopedProviderTurn`'s own doc
+states the intent: *"Provider diarization is boundary evidence, not participant identity. The same
+raw label may be recycled after reconnect, so it is never stored without its vendor epoch."*
+
+So making re-derivation as strong as the live run does not need a column. It needs a decision to
+**retain vendor diarization labels across sessions**, reversing a deliberate privacy property. The
+labels themselves are ordinary (`S1`, `S2`); the property being given up is that they cannot be
+correlated between sessions or between meetings.
+
+That is the owner's call, not an engine detail, and it is the honest reason a saved meeting cannot
+currently be repaired to the standard of the run that produced it. Nothing else in this ticket is
+blocked on it.
