@@ -2294,8 +2294,12 @@ function MarginsTab({
           style={{ color: 'var(--lumen-text-primary)' }}
         />
         <div className="flex items-center justify-between">
+          {/* This used to read "Private — never shared". Notes now reach the
+              recap so the summary can reflect what you thought mattered
+              (LUM-0256), which means they are sent to the recap model. Saying
+              otherwise would be a promise the product no longer keeps. */}
           <span className="text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
-            Private — never shared
+            Private to you — not shown to other participants. Used to write your recap.
           </span>
           <button
             type="button"

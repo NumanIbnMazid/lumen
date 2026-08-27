@@ -441,6 +441,7 @@ pub fn summarize_transcript_via_assembly_gateway(
     transcript: &[TranscriptLineJson],
     coverage: crate::transcript_reliability::TranscriptCoverage,
     vocabulary_block: Option<String>,
+    notes_block: Option<String>,
     should_abort: &mut impl FnMut() -> bool,
 ) -> Result<GatewayRecapOut, String> {
     if crate::cloud::api_client::cloud_platform_configured()
@@ -514,6 +515,13 @@ pub fn summarize_transcript_via_assembly_gateway(
     // the user's own terms, and tells the model not to introduce one that was
     // not said, because biasing a summary invites precisely that.
     let sys = match vocabulary_block {
+        Some(block) if !block.trim().is_empty() => sys + "\n\n" + &block,
+        _ => sys,
+    };
+    // LUM-0256. The system prompt has claimed to receive "the transcript and
+    // user notes" since before notes had any consumer at all; this is the first
+    // time that sentence is true.
+    let sys = match notes_block {
         Some(block) if !block.trim().is_empty() => sys + "\n\n" + &block,
         _ => sys,
     };
