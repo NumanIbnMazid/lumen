@@ -1,13 +1,13 @@
 # LUM-0246 — Meetings pagination snaps back to page one
 
-**Status:** In Review
+**Status:** In Progress
 **Track:** desktop-quality
 **Priority:** P2
 **Type:** bug
 **Owner:** Numan Ibn Mazid
 **Created:** 2026-08-27
 **Updated:** 2026-08-27
-**Issue:** —
+**Issue:** #310
 **Related:** LUM-0034
 
 ## What happens
@@ -89,7 +89,15 @@ Red-proofed both ways against the shipped code:
 | goes back to the previous page | pass (vacuously — already stuck on page 1) | pass |
 | pulls the reader back when their page no longer exists | n/a (new guard) | pass, and FAILS with the clamp removed |
 
-`pnpm verify` passes.
+Suite state, stated exactly. `cargo test` is 1438 passed / 0 failed. `pnpm ci:parity` — which runs
+in a detached clean worktree, the way CI would — reports **Test (TS) passed, 2556 passed / 84
+skipped**.
+
+A `pnpm verify` in the owner's own working tree instead shows 16 failures, all in the speaker
+capture-replay lane (`meetingCaptionQuality.test.ts`, `meetingRowTruth.test.ts`). Those tests read
+`.qa-fixtures/`, which is gitignored, so they skip in a clean tree and only run where the owner's
+paid captures sit on disk. They are unrelated to this change — failing before this commit and
+unchanged by it. See LUM-0245 for what they measure and why the captures are stale.
 
 ## Scope checked, not assumed
 
