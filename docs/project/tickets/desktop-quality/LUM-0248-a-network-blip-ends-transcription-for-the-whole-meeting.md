@@ -1,12 +1,13 @@
 # LUM-0248 — A network blip ends transcription for the whole meeting
 
-**Status:** In Progress
+**Status:** In Review
 **Track:** desktop-quality
 **Priority:** P1
 **Type:** bug
 **Owner:** Numan Ibn Mazid
 **Created:** 2026-08-27
 **Updated:** 2026-08-27
+**Landed:** commit 84a58995
 **Issue:** #313
 **Related:** LUM-0121
 

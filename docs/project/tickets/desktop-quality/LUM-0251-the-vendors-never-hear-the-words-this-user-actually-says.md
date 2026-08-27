@@ -1,12 +1,13 @@
 # LUM-0251 — The vendors never hear the words this user actually says
 
-**Status:** In Progress
+**Status:** In Review
 **Track:** desktop-quality
 **Priority:** P2
 **Type:** feature
 **Owner:** Numan Ibn Mazid
 **Created:** 2026-08-27
 **Updated:** 2026-08-27
+**Landed:** commit d040294a
 **Issue:** #316
 **Related:** LUM-0250
 
