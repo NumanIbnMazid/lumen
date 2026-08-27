@@ -135,7 +135,18 @@ fn an_enrolled_voice_is_recognised_by_name_on_held_out_audio() {
         readers.len()
     );
 
-    let model = embedder::ensure_embedding_model_available().expect("embedding model");
+    // A candidate embedder can be scored against the shipped one without
+    // touching the product: same fixtures, same split, same assertions, so the
+    // only thing that moved is the model. `LUMEN_EVAL_EMBEDDER` is a path to an
+    // alternative ONNX export (the token-free sherpa-onnx speaker-recognition
+    // release publishes several). Unset, this scores what ships.
+    let model = match std::env::var("LUMEN_EVAL_EMBEDDER") {
+        Ok(path) if !path.trim().is_empty() => {
+            println!("scoring CANDIDATE embedder: {path}");
+            std::path::PathBuf::from(path)
+        }
+        _ => embedder::ensure_embedding_model_available().expect("embedding model"),
+    };
     let emb = SpeakerEmbedder::load(&model).expect("load embedder");
 
     let mut library: Vec<(String, Vec<f32>)> = Vec::new();

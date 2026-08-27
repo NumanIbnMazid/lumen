@@ -608,3 +608,39 @@ rather than another sweep that failed to find one. What it points at is represen
 speaker embedding, where two voices this close stop being this close. That is the same conclusion
 `DECISION-overlap-crediting.md` reached from the other direction, and the model lever scoped above
 is the one piece of work both roads end at.
+
+
+### 2026-08-27 — the model lever, measured rather than argued
+
+Threshold work closed with a counterexample, and both roads pointed at the embedder. With an
+identification gate now in the tree, that stopped being a research proposal and became a
+measurement: same fixtures, same held-out split, same assertions, only the model moves.
+`LUMEN_EVAL_EMBEDDER=<path>` scores any alternative ONNX export against the shipped one.
+
+First candidate: `wespeaker_en_voxceleb_resnet293_LM` — same family as the shipped
+`resnet34_LM`, so the same 80-mel kaldi fbank front end and the same 256-d output, and the same
+token-free sherpa-onnx release. A drop-in, not a port.
+
+| | 1.3 s | 2 s | 3 s | 5 s | overall | wrong |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| resnet34_LM (shipped, 25 MB) | 96.7% | 100% | 100% | 100% | 98.6% | 0% |
+| resnet293_LM (candidate, 109 MB) | **98.3%** | 100% | 100% | 100% | **99.3%** | 0% |
+
+The gain lands exactly where the complaint is — the shortest chunk — and costs no precision.
+The one remaining refusal is the same reader in both, and its cosine to its own profile improves
+0.362 → 0.405 under the larger model, so the direction is right even where it does not yet clear
+the bar.
+
+**The cost, measured on the same run:** 7.34 s → 26.02 s for identical audio, so roughly **3.5x
+the CPU per embedding**. Both stay far inside real time — the shipped model measures ~0.02x RTF
+(LUM-0244), putting the candidate near 0.07x, still around fourteen times faster than the audio
+it is listening to. Plus **109 MB instead of 25 MB** downloaded on every install.
+
+**What is decided and what is not.** Decided: the model lever is real, it is the only remaining
+route after threshold work closed, and a drop-in candidate improves the reported symptom with no
+precision cost. Not decided, because it is not an engine question: whether +1.6 points at 1.3 s
+justifies 3.5x the CPU, four times the download, and the battery that follows on a laptop.
+
+Before adoption it also needs the DER legs re-run under the candidate — this gate scores
+identification only, and a model that identifies better could still cluster differently. That
+plumbing does not exist yet; `LUMEN_EVAL_EMBEDDER` covers this leg alone.
