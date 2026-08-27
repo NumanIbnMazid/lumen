@@ -2362,7 +2362,9 @@ fn real_audio_cross_session_identity() {
         .expect("first turn creates a cluster");
     engine.observe_turn_embedding(&cid, &jfk_b2);
     match engine.acoustic_library_match(&cid, &[("jfk-enrolled".to_string(), jfk_a.clone())]) {
-        super::LibraryMatchVerdict::Match { profile_id, cosine } => {
+        super::LibraryMatchVerdict::Match {
+            profile_id, cosine, ..
+        } => {
             println!("engine recognised cluster {cid} as '{profile_id}' (cos {cosine:.3})");
             assert_eq!(profile_id, "jfk-enrolled");
         }
@@ -2460,7 +2462,9 @@ fn offline_reembed_voiceprint_is_library_matchable() {
         .expect("first turn creates a cluster");
     engine.observe_turn_embedding(&cid, &b2);
     match engine.acoustic_library_match(&cid, &[("jfk-offline".to_string(), enrolled.clone())]) {
-        super::LibraryMatchVerdict::Match { profile_id, cosine } => {
+        super::LibraryMatchVerdict::Match {
+            profile_id, cosine, ..
+        } => {
             println!("engine recognised cluster {cid} as '{profile_id}' (cos {cosine:.3})");
             assert_eq!(profile_id, "jfk-offline");
         }
