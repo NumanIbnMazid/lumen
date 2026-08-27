@@ -30,6 +30,7 @@ pub mod embedding_worker;
 pub mod fbank;
 pub mod gates;
 pub mod offline_enroll;
+pub mod reference_cohort;
 pub mod segmentation;
 pub mod turn_audio;
 pub mod vad;
@@ -147,6 +148,35 @@ pub struct Cluster {
     /// recognition path (`recognize`), and never by `Identity::Manual` (a
     /// user assertion is terminal and this flag is meaningless on it).
     pub auto_named_below_authority: bool,
+    /// `embedding_count` at the moment this cluster's `Identity::Auto` name
+    /// was last checked against the audio (LUM-0245).
+    ///
+    /// Before this existed, an automatic name that reached authority was
+    /// frozen: `eligible_for_acoustic_naming` re-checks only `Anonymous`
+    /// clusters and still-thin `Auto` ones, so however much contradicting
+    /// audio arrived afterwards, the name stayed. Across a five-meeting field
+    /// replay, three names survived to the end of a recording whose own
+    /// centroid scored 0.361, 0.158 and **0.043** against the profile they
+    /// carried — the last is very nearly orthogonal, a real person's name
+    /// printed on somebody else's row for an hour.
+    ///
+    /// Re-checking on every turn would let a centroid wobbling near a decision
+    /// boundary flip the name back and forth, so a name is only re-checked
+    /// once the evidence behind it has grown by half again. Each re-check
+    /// therefore sees materially new audio, and at most one change can happen
+    /// per growth step.
+    pub auto_name_verified_at: u32,
+    /// True when this cluster's `Identity::Auto` name was decided by the
+    /// cohort-normalised path rather than the absolute-cosine fallback
+    /// (LUM-0245).
+    ///
+    /// The two are not equally trustworthy and the display layer needs to tell
+    /// them apart. A normalised decision measured a real roster: across 140
+    /// held-out turns at four chunk lengths, zero came back as the wrong
+    /// person. The fallback runs when the library is too small to estimate a
+    /// noise floor at all, which is exactly the thin single-observation match
+    /// LUM-0231 was written to distrust — and it is still right to distrust it.
+    pub auto_name_cohort_normalised: bool,
     pub created_at: i64,
     pub updated_at: Option<i64>,
 }
@@ -207,7 +237,13 @@ pub struct TurnEmbeddingOutcome {
 #[derive(Debug, Clone, PartialEq)]
 pub enum LibraryMatchVerdict {
     /// Confident, unambiguous acoustic match against one enrolled profile.
-    Match { profile_id: String, cosine: f32 },
+    Match {
+        profile_id: String,
+        cosine: f32,
+        /// True when the cohort-normalised path decided this, false when the
+        /// absolute-cosine fallback did (LUM-0245).
+        normalised: bool,
+    },
     /// Candidates exist but none clears the confidence gate (or the best is
     /// blocked by negative evidence / too close to the runner-up).
     Unknown,
@@ -726,6 +762,51 @@ pub struct SpeakerEngine {
     state: RwLock<EngineState>,
 }
 
+/// The internal outcome of one acoustic assignment decision.
+enum InnerAssignment {
+    /// Folded into an existing voice.
+    Matched(String),
+    /// Originated a new cluster.
+    Originated(String),
+    /// Origination was refused. `remembered` is true when the embedding was
+    /// distinct enough to be remembered as a pending voice (a second
+    /// resembling sighting can still originate it), false when it fell in
+    /// the gray zone between the match and distinct floors and was forgotten
+    /// outright — same-voice drift lives there.
+    Refused { remembered: bool },
+}
+
+impl InnerAssignment {
+    fn cluster_id(self) -> Option<String> {
+        match self {
+            Self::Matched(id) | Self::Originated(id) => Some(id),
+            Self::Refused { .. } => None,
+        }
+    }
+}
+
+/// What a corroborated acoustic assignment decided (LUM-0244) — the live
+/// path's richer answer, so the embedding worker can tell "a voice was born"
+/// apart from "a voice was only suspected", and keep the first sighting's
+/// span for the re-point that makes the suspicion retroactively useful.
+#[derive(Debug)]
+pub enum AcousticAssignment {
+    /// The turn folded into an existing voice.
+    Matched(String),
+    /// A new cluster was created — only after the voice was seen twice (or a
+    /// cannot-link verdict stood in for the second sighting).
+    Originated(String),
+    /// Clearly a new voice, but seen for the first time: remembered as a
+    /// pending voice; a second resembling sighting originates it. The caller
+    /// should remember this turn's span so the first sighting's rows can be
+    /// re-pointed to the cluster once the voice is born.
+    PendingFirstSighting,
+    /// In the gray zone between the match and distinct floors: refused and
+    /// forgotten — the decided trade prefers an unattributed row over an
+    /// invented participant.
+    Refused,
+}
+
 impl SpeakerEngine {
     /// Compiled-default constructor. Production resolves the managed threshold
     /// and calls [`Self::with_threshold`]; only tests use this convenience.
@@ -988,6 +1069,14 @@ impl SpeakerEngine {
                 }
             }
 
+            // Only padded inputs are corroboration-gated here. An unpadded
+            // boundary inference still originates on first sighting, and that
+            // is deliberate (LUM-0244): this job exists because the vendor
+            // itself signalled a boundary, and that signal is the
+            // corroboration analog pyannote's cannot-link verdict provides on
+            // the worker path. The signal-free 4 s clock contexts are where
+            // uncorroborated origination minted phantoms; that gate lives in
+            // `assign_turn_acoustically_corroborated`, not here.
             if input.padded {
                 let corroborated = pending_voices.iter().position(|pending| {
                     pending.as_slice().len() == input.embedding.as_slice().len()
@@ -1028,6 +1117,8 @@ impl SpeakerEngine {
                 embedding: Some(input.embedding.as_slice().to_vec()),
                 embedding_count: 1,
                 auto_named_below_authority: false,
+                auto_name_verified_at: 0,
+                auto_name_cohort_normalised: false,
                 created_at: now_ms(),
                 updated_at: None,
             };
@@ -1298,6 +1389,8 @@ impl SpeakerEngine {
                 embedding: None,
                 embedding_count: 0,
                 auto_named_below_authority: false,
+                auto_name_verified_at: 0,
+                auto_name_cohort_normalised: false,
                 created_at: now_ms(),
                 updated_at: None,
             },
@@ -1602,7 +1695,74 @@ impl SpeakerEngine {
     /// quiet turns are already filtered upstream (the embedder returns `None`),
     /// so this only ever sees turns that carry a real voice signature.
     pub fn assign_turn_acoustically(&self, embedding: &[f32]) -> Option<String> {
-        self.assign_turn_acoustically_inner(embedding, false, false)
+        self.assign_turn_acoustically_inner(embedding, false, false, false)
+            .cluster_id()
+    }
+
+    /// [`Self::assign_turn_acoustically`] with origination gated on
+    /// corroboration (LUM-0244). Before this gate existed, one odd embedding —
+    /// a boundary-mixed 4 s context, a cough, music — minted a new `A{n}`
+    /// cluster on the spot, and with in-session consolidation a deliberate
+    /// no-op every phantom lived for the rest of the meeting and could be
+    /// promoted into a numbered "Speaker N" (owner's 2026-08-26 report: 5
+    /// people rendered as 9–10 speakers). Distinctness alone cannot tell a
+    /// new voice from a bad window; a second sighting can. A real participant
+    /// speaks more than once, so the second turn arrives one context later,
+    /// while a phantom never recurs in the same shape.
+    ///
+    /// The legacy ungated entry point stays: it is the baseline the offline
+    /// sweep and most engine tests are written against. Live paths (the
+    /// embedding worker, and the offline legs that model it) use this one.
+    pub fn assign_turn_acoustically_corroborated(&self, embedding: &[f32]) -> AcousticAssignment {
+        match self.assign_turn_acoustically_inner(embedding, false, false, true) {
+            InnerAssignment::Matched(id) => AcousticAssignment::Matched(id),
+            InnerAssignment::Originated(id) => AcousticAssignment::Originated(id),
+            InnerAssignment::Refused { remembered: true } => {
+                AcousticAssignment::PendingFirstSighting
+            }
+            InnerAssignment::Refused { remembered: false } => AcousticAssignment::Refused,
+        }
+    }
+
+    /// Stop-time-only origination for a remembered first sighting (LUM-0244):
+    /// the meeting is over, so no second sighting can ever corroborate this
+    /// one. A clearly-distinct pending voice gets its cluster for the record;
+    /// the gray zone stays refused, because stop-time does not turn
+    /// same-voice drift into a person either. A match still folds (and
+    /// teaches — this is unpadded evidence), so a sighting that turns out to
+    /// belong to a voice established later lands where it belongs instead of
+    /// duplicating it.
+    pub fn originate_pending_voice(&self, embedding: &[f32]) -> Option<String> {
+        self.assign_turn_acoustically_inner(embedding, false, true, true)
+            .cluster_id()
+    }
+
+    /// The nearest cluster centroid and its cosine to this embedding,
+    /// read-only: no fold, no teach, no originate. Exists for callers that
+    /// must apply their own bar to the match (LUM-0244's stop-time drain
+    /// folds only at the single-observation bar, below which a weak match
+    /// would merge one person into another's cluster).
+    pub fn nearest_cluster_cosine(&self, embedding: &[f32]) -> Option<(String, f32)> {
+        if self.legacy_cluster_state_over_capacity() || !is_usable_embedding(embedding) {
+            return None;
+        }
+        let mut incoming = embedding.to_vec();
+        l2_normalize(&mut incoming);
+        let st = self.read();
+        let mut best: Option<(f32, String)> = None;
+        for c in st.clusters.values() {
+            let Some(centroid) = c.embedding.as_deref() else {
+                continue;
+            };
+            if centroid.len() != incoming.len() {
+                continue;
+            }
+            let cos = gates::cosine_similarity(centroid, &incoming);
+            if best.as_ref().is_none_or(|(b, _)| cos > *b) {
+                best = Some((cos, c.id.clone()));
+            }
+        }
+        best.map(|(cos, id)| (id, cos))
     }
 
     /// Attribute a turn to an existing voice, but never originate a new one.
@@ -1612,8 +1772,7 @@ impl SpeakerEngine {
     /// embedding window had to be padded with its neighbours' audio (LUM-0192).
     /// The asymmetry is the point: a wrong match mislabels one row, while a
     /// wrong new cluster invents a participant that then attracts more rows and
-    /// shows up in the speaker strip as somebody who was never in the meeting.
-    ///
+    /// shows up in the speaker strip as somebody who was never in the meeting.    ///
     /// **Letting clearly-distinct padded evidence originate was tried and
     /// rejected** (LUM-0193). On the brief-speaker fixture that evidence sits at
     /// cosine 0.294, 0.174, 0.226 and 0.266 to the nearest known voice — below
@@ -1635,7 +1794,8 @@ impl SpeakerEngine {
     /// and wants the cluster to learn from it says so through
     /// `attach_embedding_to_cluster`'s explicit `teach`.
     pub fn attribute_turn_to_known_voice(&self, embedding: &[f32]) -> Option<String> {
-        self.assign_turn_acoustically_inner(embedding, true, false)
+        self.assign_turn_acoustically_inner(embedding, true, false, false)
+            .cluster_id()
     }
 
     /// [`Self::attribute_turn_to_known_voice`], plus one more door: when the
@@ -1710,7 +1870,8 @@ impl SpeakerEngine {
         embedding: &[f32],
         cannot_link: Option<bool>,
     ) -> Option<String> {
-        self.assign_turn_acoustically_inner(embedding, true, cannot_link == Some(false))
+        self.assign_turn_acoustically_inner(embedding, true, cannot_link == Some(false), false)
+            .cluster_id()
     }
 
     /// Bind a turn to a cluster somebody else already chose, and optionally let
@@ -1801,19 +1962,28 @@ impl SpeakerEngine {
     /// [`Self::attribute_turn_with_cannot_link`]. `assign_turn_acoustically`
     /// and `attribute_turn_to_known_voice` always pass `false`, which keeps
     /// this identical to the corroboration this function has always required.
+    ///
+    /// `gate_unpadded` (LUM-0244) applies the same distinct+corroborated gate
+    /// to *unpadded* evidence, and is what
+    /// [`Self::assign_turn_acoustically_corroborated`] passes. The legacy
+    /// ungated spelling (`false`) stays for the offline sweep and the engine
+    /// tests written against first-sighting origination.
     fn assign_turn_acoustically_inner(
         &self,
         embedding: &[f32],
         padded_window: bool,
         cannot_link: bool,
-    ) -> Option<String> {
+        gate_unpadded: bool,
+    ) -> InnerAssignment {
         if self.legacy_cluster_state_over_capacity() || !is_usable_embedding(embedding) {
-            return None;
+            return InnerAssignment::Refused { remembered: false };
         }
         let mut incoming = embedding.to_vec();
         l2_normalize(&mut incoming);
 
-        let mut st = self.write_assignment()?;
+        let Some(mut st) = self.write_assignment() else {
+            return InnerAssignment::Refused { remembered: false };
+        };
         // Nearest existing cluster by centroid cosine.
         let mut best: Option<(f32, String)> = None;
         for c in st.clusters.values() {
@@ -1840,7 +2010,9 @@ impl SpeakerEngine {
                 if let Some(c) = st.clusters.get_mut(&id).filter(|_| !padded_window) {
                     match c.embedding.as_mut() {
                         Some(centroid) if centroid.len() == incoming.len() => {
-                            let next_count = c.embedding_count.checked_add(1)?;
+                            let Some(next_count) = c.embedding_count.checked_add(1) else {
+                                return InnerAssignment::Refused { remembered: false };
+                            };
                             let n = c.embedding_count as f32;
                             for (acc, x) in centroid.iter_mut().zip(incoming.iter()) {
                                 *acc = (*acc * n + *x) / (n + 1.0);
@@ -1861,14 +2033,15 @@ impl SpeakerEngine {
                     matched: true,
                     refused: false,
                 });
-                return Some(id);
+                return InnerAssignment::Matched(id);
             }
         }
 
         // Padded evidence needs two things before it may assert a new person:
         // to be clearly unlike everyone known, AND to have happened before —
         // OR to carry the segmenter's own word that it happened before,
-        // which is what `cannot_link` is.
+        // which is what `cannot_link` is. `gate_unpadded` holds unpadded
+        // evidence to the same standard (LUM-0244).
         //
         // Distinctness alone is not enough. One padded window can come out odd
         // for reasons that have nothing to do with a new voice — a bad boundary,
@@ -1887,7 +2060,7 @@ impl SpeakerEngine {
         // today would not. See the "Known risk" paragraphs on
         // `attribute_turn_with_cannot_link`).
         let nearest = best.as_ref().map(|(cosine, _)| *cosine).unwrap_or(-1.0);
-        if padded_window {
+        if padded_window || gate_unpadded {
             let distinct = nearest < gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT;
             let corroborated = distinct && (cannot_link || st.corroborate_pending_voice(&incoming));
             if !distinct || !corroborated {
@@ -1897,17 +2070,28 @@ impl SpeakerEngine {
                     matched: false,
                     refused: true,
                 });
-                return None;
+                // `distinct` is exactly the case `corroborate_pending_voice`
+                // ran and remembered this embedding as a pending sighting;
+                // the gray zone below the distinct floor is forgotten
+                // outright, because same-voice drift lives there.
+                return InnerAssignment::Refused {
+                    remembered: distinct,
+                };
             }
         }
 
         // No same-voice cluster — originate a new acoustic identity.
         if st.clusters.len() >= MAX_AUTOMATIC_SESSION_CLUSTERS {
-            return None;
+            return InnerAssignment::Refused { remembered: false };
         }
-        st.next_acoustic_ordinal = st.next_acoustic_ordinal.checked_add(1)?;
+        let Some(next_ordinal) = st.next_acoustic_ordinal.checked_add(1) else {
+            return InnerAssignment::Refused { remembered: false };
+        };
+        st.next_acoustic_ordinal = next_ordinal;
         let label = format!("A{}", st.next_acoustic_ordinal);
-        let id = Self::insert_automatic_cluster(&mut st, &label, Identity::Anonymous)?;
+        let Some(id) = Self::insert_automatic_cluster(&mut st, &label, Identity::Anonymous) else {
+            return InnerAssignment::Refused { remembered: false };
+        };
         if let Some(c) = st.clusters.get_mut(&id) {
             c.embedding = Some(incoming);
             c.embedding_count = 1;
@@ -1919,7 +2103,7 @@ impl SpeakerEngine {
             matched: false,
             refused: false,
         });
-        Some(id)
+        InnerAssignment::Originated(id)
     }
 
     /// The cluster's acoustic centroid and observation count, when present.
@@ -2006,16 +2190,24 @@ impl SpeakerEngine {
 
         let mut best: Option<(f32, &str)> = None;
         let mut second: f32 = -1.0;
+        let mut second_profile: Option<&str> = None;
+        // Every similarity is kept, not just the top two: they are the impostor
+        // cohort that turns an absolute cosine into a scale-free decision
+        // (LUM-0245). Computing them is free — the scan already visits each.
+        let mut all: Vec<(f32, &str)> = Vec::with_capacity(candidate_count);
         for (profile_id, stored) in candidates {
             let cos = gates::cosine_similarity(centroid, stored);
+            all.push((cos, profile_id));
             match best {
-                Some((b, _)) if cos > b => {
+                Some((b, bp)) if cos > b => {
                     second = b;
+                    second_profile = Some(bp);
                     best = Some((cos, profile_id));
                 }
                 Some(_) => {
                     if cos > second {
                         second = cos;
+                        second_profile = Some(profile_id);
                     }
                 }
                 None => best = Some((cos, profile_id)),
@@ -2033,16 +2225,140 @@ impl SpeakerEngine {
             }
         }
 
-        match gates::acoustic_match(
+        // Two enrolled profiles that are each other's near-duplicate are one
+        // person enrolled twice, so the runner-up margin has no choice to
+        // refuse between them (LUM-0245).
+        // When the two candidates ARE the same person enrolled twice, which of
+        // the two names gets printed is decided by whichever vector scored a
+        // hair higher — noise, between profiles that are 0.97 alike. Left
+        // alone, one voice could be printed under both names inside a single
+        // meeting, which is the "same person, two speakers" shape this ticket
+        // exists to remove.
+        //
+        // So when a duplicate is already established on a cluster in THIS
+        // meeting, that one wins. The library keeps both entries (merging them
+        // is the owner's call, not the engine's); the meeting stays internally
+        // consistent, and the existing heal can then fold the new cluster into
+        // the one already holding that voice.
+        let profile_already_in_meeting = |pid: &str| {
+            st.clusters
+                .values()
+                .any(|c| c.identity.profile_id() == Some(pid))
+        };
+        let runner_up_is_same_identity = second_profile.is_some_and(|sp| {
+            match (
+                st.profile_embeddings.get(best_profile),
+                st.profile_embeddings.get(sp),
+            ) {
+                (Some(a), Some(b)) => {
+                    gates::cosine_similarity(a, b) >= gates::MIN_COSINE_FOR_DUPLICATE_PROFILES
+                }
+                _ => false,
+            }
+        });
+
+        // The impostor cohort: every other enrolled voice, minus any that is a
+        // duplicate of the best (a duplicate is not an impostor and would
+        // inflate the noise floor this candidate is measured against).
+        let cohort: Vec<f32> = all
+            .iter()
+            .filter(|(_, pid)| *pid != best_profile)
+            .filter(|(_, pid)| {
+                match (
+                    st.profile_embeddings.get(best_profile),
+                    st.profile_embeddings.get(*pid),
+                ) {
+                    (Some(a), Some(b)) => {
+                        gates::cosine_similarity(a, b) < gates::MIN_COSINE_FOR_DUPLICATE_PROFILES
+                    }
+                    _ => true,
+                }
+            })
+            .map(|(cos, _)| *cos)
+            .collect();
+
+        // A small library cannot supply a noise floor: below
+        // `MIN_COHORT_FOR_NORMALISED_MATCH` there is nothing to estimate from
+        // and the decision falls back to the absolute-cosine gate this replaced.
+        // Measured on held-out audio at 1.3 s chunks, that fallback scores
+        // 58.3% correct with 4 enrolled voices against 96.7% with 20 — so
+        // somebody who has enrolled three colleagues gets the old behaviour,
+        // and most people start there.
+        //
+        // Pad with reference voices that ship with the app. They are impostors
+        // and nothing else: they widen the distribution the best score is
+        // judged against, and can never be matched, named, or taught to a
+        // cluster. Ignored outright when they belong to a different embedding
+        // model than the one in use.
+        let mut cohort = cohort;
+        if cohort.len() < gates::MIN_COHORT_FOR_NORMALISED_MATCH {
+            let references = reference_cohort::reference_cohort_for(embedder::EMBEDDING_MODEL_TAG);
+            let best_vector = st.profile_embeddings.get(best_profile);
+            cohort.extend(
+                references
+                    .iter()
+                    // An impostor cohort must contain only impostors. A
+                    // reference voice that resembles the candidate's OWN
+                    // enrolled profile is not one: it would raise the noise
+                    // floor with what is effectively the right answer and
+                    // suppress the very match it is meant to help judge. Rare
+                    // in the field and certain in a test whose fixtures come
+                    // from the same corpus as the references, which is how this
+                    // was found.
+                    .filter(|reference| {
+                        best_vector.is_none_or(|best| {
+                            gates::cosine_similarity(best, reference)
+                                < gates::MIN_COSINE_FOR_DUPLICATE_PROFILES
+                        })
+                    })
+                    .map(|reference| gates::cosine_similarity(centroid, reference)),
+            );
+        }
+
+        // Preferred path: decide where the best score sits relative to this
+        // candidate's OWN noise floor. The absolute-cosine gate below stays as
+        // the fallback for a roster too small to estimate that floor, and for
+        // the offline sweep's controlled candidate subsets.
+        let mut normalised = true;
+        let verdict = gates::cohort_normalised_match(
             best_cos,
             second,
-            effective_floor,
-            gates::MIN_ACOUSTIC_RUNNER_UP_MARGIN,
-        ) {
-            gates::AcousticVerdict::Match => LibraryMatchVerdict::Match {
-                profile_id: best_profile.to_string(),
-                cosine: best_cos,
-            },
+            &cohort,
+            c.embedding_count,
+            gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT,
+            runner_up_is_same_identity,
+        )
+        .unwrap_or_else(|| {
+            normalised = false;
+            if runner_up_is_same_identity {
+                gates::acoustic_match(best_cos, -1.0, effective_floor, 0.0)
+            } else {
+                gates::acoustic_match(
+                    best_cos,
+                    second,
+                    effective_floor,
+                    gates::MIN_ACOUSTIC_RUNNER_UP_MARGIN,
+                )
+            }
+        });
+        match verdict {
+            gates::AcousticVerdict::Match => {
+                let chosen = match second_profile {
+                    Some(sp)
+                        if runner_up_is_same_identity
+                            && !profile_already_in_meeting(best_profile)
+                            && profile_already_in_meeting(sp) =>
+                    {
+                        sp
+                    }
+                    _ => best_profile,
+                };
+                LibraryMatchVerdict::Match {
+                    profile_id: chosen.to_string(),
+                    cosine: best_cos,
+                    normalised,
+                }
+            }
             // Routine Unknown decisions can repeat after every eligible turn.
             // Keep this path silent: cluster and profile ids are linkable
             // meeting/participant identifiers, while even identifier-free
@@ -2163,10 +2479,103 @@ impl SpeakerEngine {
     /// Returns the attached identity when a name was attached or changed (so
     /// the caller can refresh the UI), else `None` — including when a thin
     /// name was withdrawn, which is a removal, not an attachment.
+    /// Re-check a settled automatic name against the cluster's own, larger
+    /// centroid, and withdraw it when the audio now refutes it (LUM-0245).
+    ///
+    /// `eligible_for_acoustic_naming` re-checks only `Anonymous` clusters and
+    /// still-thin `Auto` ones, so an automatic name that reached authority used
+    /// to be frozen for the rest of the meeting no matter what arrived
+    /// afterwards. On field recordings three names survived to the end
+    /// scoring 0.361, 0.158 and 0.043 against the profile they carried — the
+    /// last is very nearly orthogonal.
+    ///
+    /// Two guards keep this a correction rather than a source of churn:
+    /// it only runs once the evidence behind the name has grown by half again
+    /// (so every re-check sees materially new audio, and at most one change can
+    /// happen per growth step), and it withdraws only below
+    /// [`gates::MIN_ACOUSTIC_COSINE_TO_RETAIN_AUTO_NAME`], which sits in the
+    /// empty quarter-unit gap between every supported name and every refuted
+    /// one. A `Manual` identity is a user assertion and is never touched.
+    ///
+    /// Returns true when a name was withdrawn — the caller may then re-resolve
+    /// the now-anonymous cluster in the same pass.
+    fn withdraw_refuted_auto_name(&self, cluster_id: &str) -> bool {
+        // Cheap read-only pre-check: the common case is "nothing to do", and it
+        // must not take the write lock to discover that.
+        {
+            let st = self.read();
+            let Some(c) = st.clusters.get(cluster_id) else {
+                return false;
+            };
+            let Some(profile_id) = c.identity.profile_id() else {
+                return false;
+            };
+            if !matches!(c.identity, Identity::Auto { .. })
+                || c.auto_named_below_authority
+                || c.embedding_count < gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY
+            {
+                return false;
+            }
+            // Evidence must have grown by half again since the last check.
+            // `saturating_add` keeps a pathological count from wrapping the
+            // milestone backwards and re-checking every turn.
+            let milestone = c
+                .auto_name_verified_at
+                .saturating_add(c.auto_name_verified_at / 2)
+                .max(c.auto_name_verified_at.saturating_add(1));
+            if c.embedding_count < milestone {
+                return false;
+            }
+            let (Some(centroid), Some(stored)) = (
+                c.embedding.as_deref(),
+                st.profile_embeddings.get(profile_id),
+            ) else {
+                // No acoustic evidence on one side or the other: nothing to
+                // refute the name with, so the name stands.
+                return false;
+            };
+            if gates::cosine_similarity(centroid, stored)
+                >= gates::MIN_ACOUSTIC_COSINE_TO_RETAIN_AUTO_NAME
+            {
+                drop(st);
+                if let Some(mut w) = self.write_assignment() {
+                    if let Some(c) = w.clusters.get_mut(cluster_id) {
+                        c.auto_name_verified_at = c.embedding_count;
+                    }
+                }
+                return false;
+            }
+        }
+        let Some(mut st) = self.write_assignment() else {
+            return false;
+        };
+        let Some(c) = st.clusters.get_mut(cluster_id) else {
+            return false;
+        };
+        // Re-verify under the write lock: the identity may have been confirmed,
+        // corrected, or made Manual since the read above.
+        if !matches!(c.identity, Identity::Auto { .. }) || c.auto_named_below_authority {
+            return false;
+        }
+        c.identity = Identity::Anonymous;
+        c.auto_named_below_authority = false;
+        c.auto_name_verified_at = 0;
+        c.updated_at = Some(now_ms());
+        log::info!(
+            "[speaker-engine] withdrew automatic name from cluster {cluster_id}: its own \
+             centroid no longer supports the enrolled voice it carried (LUM-0245)",
+        );
+        true
+    }
+
     pub fn apply_acoustic_recognition(&self, cluster_id: &str) -> Option<AcousticRecognition> {
         if self.legacy_cluster_state_over_capacity() {
             return None;
         }
+        // A settled automatic name that the growing centroid now refutes is
+        // withdrawn first, so the rest of this call can re-resolve the cluster
+        // in the same pass instead of leaving a wrong name up (LUM-0245).
+        self.withdraw_refuted_auto_name(cluster_id);
         // Cheap pre-check, and remember whether this is a re-evaluation of an
         // existing (still-thin) `Auto` name rather than a first naming — an
         // Unknown verdict means different things for the two cases below.
@@ -2176,8 +2585,13 @@ impl SpeakerEngine {
             }
             _ => return None,
         };
-        let (profile_id, cosine) = match self.seeded_acoustic_library_match(cluster_id) {
-            LibraryMatchVerdict::Match { profile_id, cosine } => (profile_id, cosine),
+        let (profile_id, cosine, normalised) = match self.seeded_acoustic_library_match(cluster_id)
+        {
+            LibraryMatchVerdict::Match {
+                profile_id,
+                cosine,
+                normalised,
+            } => (profile_id, cosine, normalised),
             LibraryMatchVerdict::Unknown | LibraryMatchVerdict::NoEvidence => {
                 return if revisiting_thin_match {
                     self.withdraw_thin_acoustic_name(cluster_id)
@@ -2260,6 +2674,9 @@ impl SpeakerEngine {
             name: name.clone(),
         };
         c.auto_named_below_authority = below_authority;
+        c.auto_name_cohort_normalised = normalised;
+        // The name has just been checked against exactly this much evidence.
+        c.auto_name_verified_at = c.embedding_count;
         c.updated_at = Some(now_ms());
         log::info!(
             "[speaker-engine] acoustic recognition: cluster {cluster_id} named '{name}' \
@@ -2684,6 +3101,8 @@ impl SpeakerEngine {
                         embedding: None,
                         embedding_count: 0,
                         auto_named_below_authority: false,
+                        auto_name_verified_at: 0,
+                        auto_name_cohort_normalised: false,
                         created_at: now_ms(),
                         updated_at: None,
                     },
@@ -2913,17 +3332,113 @@ impl SpeakerEngine {
     /// still go through recognition or the normal
     /// [`Self::consolidate_with_row_evidence`] path.
     pub fn consolidate_local_first(&self) -> Vec<MergeEffect> {
+        // A symmetric centroid-to-centroid merge stays refused.
         // `assign_turn_acoustically` is already the local-first cluster
         // decision: it compares each context with the current centroids at the
-        // session's managed threshold. Re-running a centroid-to-centroid merge
-        // afterwards is not an independent confirmation. In particular, two
+        // session's managed threshold, so re-running the same comparison
+        // afterwards is not independent confirmation. In particular, two
         // adjacent people can each have several internally consistent contexts
         // yet still be close enough to collapse here, as the labelled native
-        // Soniox replay demonstrated (15 readers became 13). Preserve the
-        // original acoustic boundaries. A user-named/profiled voice still
-        // reconciles across vendors through `apply_acoustic_recognition`, which
-        // has its own profile and runner-up guards.
-        Vec::new()
+        // Soniox replay demonstrated (15 readers became 13).
+        //
+        // What runs instead is strictly ASYMMETRIC — see
+        // [`Self::absorb_thin_clusters_into_established_voices`]. It can only
+        // move a thin, unnamed cluster into a well-evidenced one, so the
+        // 15-readers failure cannot recur: every one of those readers was
+        // well-evidenced, and a well-evidenced cluster is never absorbed.
+        self.absorb_thin_clusters_into_established_voices()
+    }
+
+    /// Absorb a thin, unnamed cluster into the one established voice in this
+    /// room that it decisively resembles (LUM-0245).
+    ///
+    /// This is the other half of the over-split. `apply_acoustic_recognition`
+    /// already heals a fragment whose voice matches an ENROLLED profile that
+    /// another cluster holds. A fragment belonging to somebody who is not in
+    /// the library — or whose library match is not decisive — had no path back
+    /// at all, so it lived out the meeting as its own "Speaker N" or as an
+    /// Unknown row. Across a five-meeting field replay that is most of the
+    /// extra speakers: one 32-row recording held 9 substantial clusters and 23
+    /// carrying between 1 and 8 rows each.
+    ///
+    /// Three properties keep this away from the merge trap above:
+    ///
+    /// - **Asymmetric.** Only a cluster below
+    ///   [`gates::MIN_OBSERVATIONS_FOR_RELAXED_COHORT_Z`] observations can be
+    ///   absorbed, and only into one at or above it. The 15 readers were all
+    ///   well-evidenced, so none of them was ever a candidate to disappear.
+    /// - **Decisive, not merely near.** The fragment must prefer its winner
+    ///   over every other established voice by
+    ///   [`gates::MIN_IN_ROOM_MARGIN_FOR_ABSORPTION`]. Two adjacent people who
+    ///   are simply close do not produce that gap.
+    /// - **Never overrules a person.** A cluster with any identity, and either
+    ///   side of a user correction, is left alone.
+    fn absorb_thin_clusters_into_established_voices(&self) -> Vec<MergeEffect> {
+        if self.legacy_cluster_state_over_capacity() {
+            return Vec::new();
+        }
+        let mut effects = Vec::new();
+        loop {
+            let Some(mut st) = self.write_assignment() else {
+                break;
+            };
+            let established: Vec<(String, Vec<f32>)> = st
+                .clusters
+                .values()
+                .filter(|c| c.embedding_count >= gates::MIN_OBSERVATIONS_FOR_RELAXED_COHORT_Z)
+                .filter(|c| !st.correction_detached.contains(&c.id))
+                .filter_map(|c| c.embedding.clone().map(|e| (c.id.clone(), e)))
+                .collect();
+            // With one established voice there is no runner-up, so "decisively
+            // prefers this one" cannot be evidenced and everything would fold
+            // into whoever spoke most.
+            if established.len() < 2 {
+                break;
+            }
+            let candidate = st
+                .clusters
+                .values()
+                .filter(|c| matches!(c.identity, Identity::Anonymous))
+                .filter(|c| c.embedding_count < gates::MIN_OBSERVATIONS_FOR_RELAXED_COHORT_Z)
+                .filter(|c| !st.correction_detached.contains(&c.id))
+                .filter_map(|c| c.embedding.as_deref().map(|e| (c.id.clone(), e)))
+                .filter_map(|(id, centroid)| {
+                    let mut best = (-1.0f32, String::new());
+                    let mut second = -1.0f32;
+                    for (other_id, other) in &established {
+                        if *other_id == id || other.len() != centroid.len() {
+                            continue;
+                        }
+                        let cos = gates::cosine_similarity(centroid, other);
+                        if cos > best.0 {
+                            second = best.0;
+                            best = (cos, other_id.clone());
+                        } else if cos > second {
+                            second = cos;
+                        }
+                    }
+                    let decisive = best.0 > gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT
+                        && second >= 0.0
+                        && best.0 - second >= gates::MIN_IN_ROOM_MARGIN_FOR_ABSORPTION;
+                    decisive.then_some((best.0 - second, id, best.1))
+                })
+                // Settle the most clear-cut fragment first; the next pass sees
+                // the centroid it just taught.
+                .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            let Some((_, thin_id, into_id)) = candidate else {
+                break;
+            };
+            match Self::merge_inner(&mut st, &thin_id, &into_id, "in_room_absorption", false) {
+                Some(effect) => {
+                    log::info!(
+                        "[speaker-engine] absorbed thin cluster {thin_id} into established                          voice {into_id} (LUM-0245)"
+                    );
+                    effects.push(effect);
+                }
+                None => break,
+            }
+        }
+        effects
     }
 
     fn consolidate_with_single_observation_heal(
@@ -3242,6 +3757,17 @@ impl SpeakerEngine {
     /// bare placeholder must earn, instead of printing it on the strength of
     /// one short observation. `false` for an unknown cluster, an `Anonymous`
     /// one, a confirmed `Auto` match, or a `Manual` (user) identity.
+    /// True when this cluster's automatic name was decided by the
+    /// cohort-normalised path (LUM-0245), which is measurably a different
+    /// grade of evidence from the absolute-cosine fallback. Presentation code
+    /// uses it to decide whether a below-authority name may print at once.
+    pub fn acoustic_match_was_cohort_normalised(&self, cluster_id: &str) -> bool {
+        self.read()
+            .clusters
+            .get(cluster_id)
+            .is_some_and(|c| c.auto_name_cohort_normalised)
+    }
+
     pub fn acoustic_match_is_below_authority(&self, cluster_id: &str) -> bool {
         self.read()
             .clusters
@@ -3351,6 +3877,8 @@ impl SpeakerEngine {
                     embedding: None,
                     embedding_count: 0,
                     auto_named_below_authority: false,
+                    auto_name_verified_at: 0,
+                    auto_name_cohort_normalised: false,
                     created_at: 0,
                     updated_at: None,
                 },
@@ -3378,6 +3906,8 @@ impl SpeakerEngine {
                     embedding: Some(embedding),
                     embedding_count: 1,
                     auto_named_below_authority: false,
+                    auto_name_verified_at: 0,
+                    auto_name_cohort_normalised: false,
                     created_at: 0,
                     updated_at: None,
                 },
@@ -3656,6 +4186,12 @@ mod der_eval;
 
 #[cfg(test)]
 mod degenerate_audio;
+
+#[cfg(test)]
+mod field_replay;
+
+#[cfg(test)]
+mod library_recognition;
 
 /// Test-only record of what the online clustering actually decided, turn by turn.
 ///

@@ -48,6 +48,34 @@ impl SpeakerReplaySource for ScriptedReplay {
     }
 }
 
+/// Captures what the replay was actually handed, so the library seed can be
+/// asserted on rather than assumed (LUM-0245).
+struct CapturingReplay {
+    seen_embeddings: std::sync::Mutex<Vec<(String, Vec<f32>)>>,
+    seen_names: std::sync::Mutex<Vec<(String, String)>>,
+}
+
+impl CapturingReplay {
+    fn new() -> Self {
+        Self {
+            seen_embeddings: std::sync::Mutex::new(Vec::new()),
+            seen_names: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl SpeakerReplaySource for CapturingReplay {
+    fn replay(
+        &self,
+        request: &ReplayRequest<'_>,
+        _cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<ReplayedRow>, RederiveError> {
+        *self.seen_embeddings.lock().unwrap() = request.profile_embeddings.clone();
+        *self.seen_names.lock().unwrap() = request.profile_names.clone();
+        Ok(Vec::new())
+    }
+}
+
 struct FailingReplay(&'static str);
 
 impl SpeakerReplaySource for FailingReplay {
@@ -92,6 +120,26 @@ fn replayed(segment_id: &str, turn_group: &str, cluster_id: Option<&str>) -> Rep
         segment_id: segment_id.to_string(),
         turn_group: turn_group.to_string(),
         cluster_id: cluster_id.map(str::to_string),
+        recognised_name: None,
+        recognised_profile_id: None,
+    }
+}
+
+/// The same row, but the replay engine recognised the cluster as an enrolled
+/// voice (LUM-0245).
+fn replayed_recognised(
+    segment_id: &str,
+    turn_group: &str,
+    cluster_id: &str,
+    name: &str,
+    profile_id: &str,
+) -> ReplayedRow {
+    ReplayedRow {
+        segment_id: segment_id.to_string(),
+        turn_group: turn_group.to_string(),
+        cluster_id: Some(cluster_id.to_string()),
+        recognised_name: Some(name.to_string()),
+        recognised_profile_id: Some(profile_id.to_string()),
     }
 }
 
@@ -340,6 +388,7 @@ fn the_write_refuses_a_rewrite_aimed_at_a_corrected_row() {
     let applied = db
         .apply_speaker_rederivation(
             mid,
+            &[],
             &[],
             &[crate::db::SpeakerRederivationRewrite {
                 segment_id: "r1".to_string(),
@@ -908,6 +957,7 @@ fn a_rederivation_never_touches_another_meeting() {
         .apply_speaker_rederivation(
             "m-target",
             &[],
+            &[],
             &[
                 crate::db::SpeakerRederivationRewrite {
                     segment_id: "t1".to_string(),
@@ -1087,5 +1137,405 @@ fn a_rederived_row_is_not_marked_as_auto_corrected() {
     assert!(
         !text[start..end].contains(REDERIVED_SPEAKER_REASON),
         "`{REDERIVED_SPEAKER_REASON}` must stay out of AUTO_HEAL_REASONS"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// LUM-0245 — a re-derivation must be able to recognise enrolled voices
+// ---------------------------------------------------------------------------
+
+/// The defect: `EngineReplay` was handed only the audio and the stored finals,
+/// so the throwaway buffer it builds had ZERO enrolled candidates. Every
+/// cluster came back anonymous, `acoustic_library_match_iter` returned
+/// `NoEvidence` for all of them, and re-deriving a saved meeting could produce
+/// `Speaker 1`, `Speaker 2`, … and nothing else — however plainly the audio
+/// matched somebody in the library. The live session has always seeded this
+/// (`ipc/transcription.rs::seed_acoustic_voice_library`); the replay claims to
+/// be "the current engine" and was missing the library that engine depends on.
+#[test]
+fn a_rederivation_is_handed_the_enrolled_voice_library() {
+    let db = DbHandle::open_in_memory().unwrap();
+    let mid = "m-rederive-library";
+    let ids = seed_meeting(&db, mid, &["S1"]);
+    seed_rows(
+        &db,
+        mid,
+        &[segment(
+            "r1",
+            0,
+            1_000,
+            Some(&ids[0]),
+            Some(&key('a')),
+            None,
+        )],
+    );
+    let _audio = with_audio(&db, mid);
+
+    let profile = db.upsert_voice_profile_by_name("Ada").expect("profile");
+    db.save_voice_profile_acoustic_embedding(
+        &profile,
+        &[1.0, 0.0, 0.0, 0.0],
+        crate::speaker_engine::embedder::EMBEDDING_MODEL_TAG,
+        4,
+    )
+    .expect("embedding");
+
+    let replay = CapturingReplay::new();
+    let _ = run_rederivation(&db, mid, &replay);
+
+    let embeddings = replay.seen_embeddings.lock().unwrap().clone();
+    let names = replay.seen_names.lock().unwrap().clone();
+    assert_eq!(
+        embeddings.len(),
+        1,
+        "the replay must receive the enrolled library, or it can never print a real name"
+    );
+    assert_eq!(embeddings[0].0, profile);
+    assert_eq!(names.len(), 1);
+    assert_eq!(names[0].1, "Ada");
+}
+
+/// A library stored under a DIFFERENT embedding model is not comparable to
+/// today's centroids, and handing it over would invite exactly the silent
+/// cross-model comparison `EMBEDDING_MODEL_TAG` exists to prevent.
+#[test]
+fn a_rederivation_ignores_a_library_from_another_embedding_model() {
+    let db = DbHandle::open_in_memory().unwrap();
+    let mid = "m-rederive-stale-tag";
+    let ids = seed_meeting(&db, mid, &["S1"]);
+    seed_rows(
+        &db,
+        mid,
+        &[segment(
+            "r1",
+            0,
+            1_000,
+            Some(&ids[0]),
+            Some(&key('a')),
+            None,
+        )],
+    );
+    let _audio = with_audio(&db, mid);
+
+    let profile = db.upsert_voice_profile_by_name("Ada").expect("profile");
+    db.save_voice_profile_acoustic_embedding(
+        &profile,
+        &[1.0, 0.0, 0.0, 0.0],
+        "some-older-model",
+        4,
+    )
+    .expect("embedding");
+
+    let replay = CapturingReplay::new();
+    let _ = run_rederivation(&db, mid, &replay);
+
+    assert!(
+        replay.seen_embeddings.lock().unwrap().is_empty(),
+        "a library from another model must not be handed to the replay"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// LUM-0245 — a recognised cluster is created AS that person
+// ---------------------------------------------------------------------------
+
+/// Measured end to end across five real recordings, the named-speaker count was
+/// IDENTICAL before and after every re-derivation. The engine was recognising
+/// people and the plan was discarding the verdict: `ReplayedRow` carried only a
+/// bare cluster id, `new_speakers` carried only `(id, label)`, and the INSERT
+/// hard-coded `name = NULL, voice_profile_id = NULL, match_source = 'unknown'`.
+/// So a cluster the engine had matched to an enrolled voice was minted as
+/// another anonymous `S<n>` and rendered as "Speaker N".
+#[test]
+fn a_cluster_the_engine_recognised_is_created_under_that_persons_name() {
+    let db = DbHandle::open_in_memory().unwrap();
+    let mid = "m-rederive-names-new";
+    let ids = seed_meeting(&db, mid, &["S1"]);
+    seed_rows(
+        &db,
+        mid,
+        &[
+            segment("r1", 0, 1_000, Some(&ids[0]), Some(&key('a')), None),
+            segment("r2", 1_000, 2_000, Some(&ids[0]), Some(&key('a')), None),
+        ],
+    );
+    let _audio = with_audio(&db, mid);
+    let profile = db.upsert_voice_profile_by_name("Ada").expect("profile");
+
+    // The engine hears a second voice it has no row for, and recognises it.
+    let replay = ScriptedReplay::new(vec![
+        replayed("r1", "g1", Some("c1")),
+        replayed_recognised("r2", "g2", "c2", "Ada", &profile),
+    ]);
+    let outcome = run_rederivation(&db, mid, &replay).expect("run");
+    assert_eq!(outcome.status, "changed");
+    assert_eq!(outcome.speakers_created, 1);
+
+    let created = db
+        .get_speakers(mid)
+        .expect("speakers")
+        .into_iter()
+        .find(|s| !ids.contains(&s.id))
+        .expect("the new speaker");
+    assert_eq!(created.name.as_deref(), Some("Ada"));
+    assert_eq!(created.voice_profile_id.as_deref(), Some(profile.as_str()));
+    assert_eq!(created.match_source, "voice_library");
+}
+
+/// The safety property, stated as what it actually protects. LUM-0224 AC2 is
+/// "a row the reader corrected by hand keeps their correction" — so a speaker
+/// row somebody has NAMED, or linked to a profile, or asserted manually, is
+/// never renamed or relinked, however confident the engine is. A row that has
+/// never carried a name has no correction to protect, and AC1 requires it to be
+/// able to show the fixed result.
+#[test]
+fn a_rederivation_never_overwrites_a_name_somebody_already_gave() {
+    let db = DbHandle::open_in_memory().unwrap();
+    let mid = "m-rederive-no-rename";
+    let ids = seed_meeting(&db, mid, &["S1"]);
+    db.update_speaker_name(&ids[0], "Bernard").expect("named");
+    seed_rows(
+        &db,
+        mid,
+        &[segment(
+            "r1",
+            0,
+            1_000,
+            Some(&ids[0]),
+            Some(&key('a')),
+            None,
+        )],
+    );
+    let _audio = with_audio(&db, mid);
+    let profile = db.upsert_voice_profile_by_name("Ada").expect("profile");
+
+    // The engine is certain this cluster is Ada. Bernard is the reader's word.
+    let replay = ScriptedReplay::new(vec![replayed_recognised("r1", "g1", "c1", "Ada", &profile)]);
+    let _ = run_rederivation(&db, mid, &replay);
+
+    let after = db.get_speakers(mid).expect("speakers");
+    let original = after.iter().find(|s| s.id == ids[0]).expect("speaker");
+    assert_eq!(original.name.as_deref(), Some("Bernard"));
+    assert_eq!(original.voice_profile_id, None);
+}
+
+/// And the other half: a row nobody ever named DOES take the engine's verdict,
+/// which is what makes LUM-0224 AC1 — "shows the fixed result" — true at all.
+/// Measured before this, the named speaker count was identical before and after
+/// every re-derivation of five real recordings.
+#[test]
+fn a_row_nobody_ever_named_takes_the_engines_verdict() {
+    let db = DbHandle::open_in_memory().unwrap();
+    let mid = "m-rederive-names-existing";
+    let ids = seed_meeting(&db, mid, &["S1"]);
+    seed_rows(
+        &db,
+        mid,
+        &[segment(
+            "r1",
+            0,
+            1_000,
+            Some(&ids[0]),
+            Some(&key('a')),
+            None,
+        )],
+    );
+    let _audio = with_audio(&db, mid);
+    let profile = db.upsert_voice_profile_by_name("Ada").expect("profile");
+
+    let replay = ScriptedReplay::new(vec![replayed_recognised("r1", "g1", "c1", "Ada", &profile)]);
+    let _ = run_rederivation(&db, mid, &replay);
+
+    let after = db.get_speakers(mid).expect("speakers");
+    let original = after.iter().find(|s| s.id == ids[0]).expect("speaker");
+    assert_eq!(original.name.as_deref(), Some("Ada"));
+    assert_eq!(original.voice_profile_id.as_deref(), Some(profile.as_str()));
+    assert_eq!(original.match_source, "voice_library");
+}
+
+// ---------------------------------------------------------------------------
+// LUM-0245 — end-to-end re-derivation against a copy of a real database
+// ---------------------------------------------------------------------------
+
+/// The one number this work otherwise lacks: what a reader's transcript looks
+/// like BEFORE and AFTER a re-derivation through the current engine.
+///
+/// Everything else measures a component. This runs the whole shipped path —
+/// `run_rederivation` with the real `EngineReplay`, the real audio, the real
+/// library, and the real write-back — and counts the rows a reader would see
+/// as "Unknown speaker" on each side.
+///
+/// It runs against a COPY of the database, made by the caller, so the real one
+/// is never touched. `#[ignore]`d and driven by env vars because it needs local
+/// private data and an on-disk recording; it prints no transcript text and no
+/// names.
+///
+/// ```text
+/// cp ~/.lumen/lumen.db /tmp/probe.db
+/// LUMEN_REDERIVE_DB=/tmp/probe.db LUMEN_REDERIVE_MEETING=<prefix> \
+///   cargo test -p lumen --bin lumen speaker_rederivation::tests::rederiving_a_real_meeting \
+///   -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore]
+fn rederiving_a_real_meeting_changes_what_the_reader_sees() {
+    let Ok(db_path) = std::env::var("LUMEN_REDERIVE_DB") else {
+        println!("set LUMEN_REDERIVE_DB to a COPY of a database, never the real one");
+        return;
+    };
+    let prefix = std::env::var("LUMEN_REDERIVE_MEETING").unwrap_or_default();
+    let db = DbHandle::open_at(std::path::PathBuf::from(&db_path)).expect("open db copy");
+
+    let meeting_id: String = {
+        let all = db.list_meetings().expect("meetings");
+        all.into_iter()
+            .find(|m| m.id.starts_with(&prefix))
+            .map(|m| m.id)
+            .expect("meeting not found")
+    };
+
+    let roster = |db: &DbHandle| -> (usize, usize, usize) {
+        let rows = db.get_transcript_segments(&meeting_id).expect("segments");
+        let speakers = db.get_speakers(&meeting_id).expect("speakers");
+        let owned: std::collections::HashMap<&str, usize> = rows
+            .iter()
+            .filter_map(|r| r.speaker_id.as_deref())
+            .fold(std::collections::HashMap::new(), |mut acc, id| {
+                *acc.entry(id).or_insert(0) += 1;
+                acc
+            });
+        let empty = speakers
+            .iter()
+            .filter(|s| owned.get(s.id.as_str()).copied().unwrap_or(0) == 0)
+            .count();
+        let tiny = speakers
+            .iter()
+            .filter(|s| (1..=2).contains(&owned.get(s.id.as_str()).copied().unwrap_or(0)))
+            .count();
+        (speakers.len(), empty, tiny)
+    };
+
+    let unknown_rows = |db: &DbHandle| -> (usize, usize) {
+        let rows = db.get_transcript_segments(&meeting_id).expect("segments");
+        let speakers = db.get_speakers(&meeting_id).expect("speakers");
+        let named: std::collections::HashSet<String> = speakers
+            .iter()
+            .filter(|s| s.name.as_ref().is_some_and(|n| !n.trim().is_empty()))
+            .map(|s| s.id.clone())
+            .collect();
+        let unknown = rows
+            .iter()
+            .filter(|r| {
+                r.speaker_id
+                    .as_ref()
+                    .is_none_or(|id| !named.contains(id.as_str()))
+            })
+            .count();
+        (rows.len(), unknown)
+    };
+
+    let (total_before, unknown_before) = unknown_rows(&db);
+    let named_speakers_before = db
+        .get_speakers(&meeting_id)
+        .expect("speakers")
+        .iter()
+        .filter(|s| s.name.as_ref().is_some_and(|n| !n.trim().is_empty()))
+        .count();
+
+    let (roster_before, empty_before, tiny_before) = roster(&db);
+    println!(
+        "BEFORE  rows {total_before}  unknown {unknown_before} ({:.1}%)  named speakers {named_speakers_before}  roster {roster_before} (empty {empty_before}, 1-2 rows {tiny_before})",
+        100.0 * unknown_before as f32 / total_before.max(1) as f32
+    );
+
+    // Look inside the replay before the plan touches it: how many enrolled
+    // voices reached the engine, and how many clusters it actually recognised.
+    {
+        let tag = crate::speaker_engine::embedder::EMBEDDING_MODEL_TAG;
+        let lib = db
+            .get_voice_profile_acoustic_embeddings(tag)
+            .unwrap_or_default();
+        println!("library visible to the run: {} profile(s)", lib.len());
+        let stored = db.get_transcript_segments(&meeting_id).expect("segments");
+        let audio = crate::speaker_rederivation::resolve_audio(&db, &meeting_id).expect("audio");
+        let names: Vec<(String, String)> =
+            lib.iter().map(|(i, n, _)| (i.clone(), n.clone())).collect();
+        let embs: Vec<(String, Vec<f32>)> = lib.into_iter().map(|(i, _, e)| (i, e)).collect();
+        let rows = crate::speaker_rederivation::engine_replay::EngineReplay
+            .replay(
+                &ReplayRequest {
+                    meeting_id: &meeting_id,
+                    audio_path: audio,
+                    finals: &stored,
+                    profile_embeddings: embs,
+                    profile_names: names,
+                    profile_negatives: Vec::new(),
+                },
+                &|| false,
+            )
+            .expect("replay");
+        let recognised = rows.iter().filter(|r| r.recognised_name.is_some()).count();
+        let clusters: std::collections::HashSet<&str> = rows
+            .iter()
+            .filter_map(|r| r.cluster_id.as_deref())
+            .collect();
+        let named_clusters: std::collections::HashSet<&str> = rows
+            .iter()
+            .filter(|r| r.recognised_name.is_some())
+            .filter_map(|r| r.cluster_id.as_deref())
+            .collect();
+        let no_opinion = rows.iter().filter(|r| r.cluster_id.is_none()).count();
+        // How the replay's own attribution is distributed across its clusters.
+        let mut per_cluster: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
+        for r in rows.iter().filter_map(|r| r.cluster_id.as_deref()) {
+            *per_cluster.entry(r).or_insert(0) += 1;
+        }
+        let mut sizes: Vec<usize> = per_cluster.values().copied().collect();
+        sizes.sort_unstable_by(|a, b| b.cmp(a));
+        println!(
+            "replay: {} rows, {} clusters, {} rows recognised across {} cluster(s)",
+            rows.len(),
+            clusters.len(),
+            recognised,
+            named_clusters.len()
+        );
+        println!(
+            "replay attribution: {} rows attributed, {} rows NO OPINION ({:.1}%); cluster sizes {:?}",
+            rows.len() - no_opinion,
+            no_opinion,
+            100.0 * no_opinion as f32 / rows.len().max(1) as f32,
+            sizes
+        );
+    }
+
+    let started = std::time::Instant::now();
+    let outcome = run_rederivation(
+        &db,
+        &meeting_id,
+        &crate::speaker_rederivation::engine_replay::EngineReplay,
+    )
+    .expect("rederivation");
+    println!(
+        "run: status {} examined {} rewritten {} protected {} speakers_created {} in {:.1}s",
+        outcome.status,
+        outcome.rows_examined,
+        outcome.rows_rewritten,
+        outcome.rows_protected,
+        outcome.speakers_created,
+        started.elapsed().as_secs_f32()
+    );
+
+    let (total_after, unknown_after) = unknown_rows(&db);
+    let named_speakers_after = db
+        .get_speakers(&meeting_id)
+        .expect("speakers")
+        .iter()
+        .filter(|s| s.name.as_ref().is_some_and(|n| !n.trim().is_empty()))
+        .count();
+    let (roster_after, empty_after, tiny_after) = roster(&db);
+    println!(
+        "AFTER   rows {total_after}  unknown {unknown_after} ({:.1}%)  named speakers {named_speakers_after}  roster {roster_after} (empty {empty_after}, 1-2 rows {tiny_after})",
+        100.0 * unknown_after as f32 / total_after.max(1) as f32
     );
 }

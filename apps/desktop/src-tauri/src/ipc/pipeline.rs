@@ -422,13 +422,55 @@ static REEMBED_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 /// past-session rename can block for a few seconds on a long meeting (once per
 /// profile — the guard no-ops afterwards). Moving it to a background task is a
 /// tracked follow-up (LUM-0089 note); it is not a correctness issue.
+/// Does this profile need its voiceprint rebuilt from audio? (LUM-0245)
+///
+/// `None` is the obvious gap. A tag that is not the CURRENT
+/// [`embedder::EMBEDDING_MODEL_TAG`] is the non-obvious one: that constant
+/// exists so vectors from two embedding models are never cosine-compared, so
+/// such a voiceprint is invisible to matching — the person is enrolled, their
+/// name is in the library, and they can never be recognised. Treating it as
+/// present left it that way permanently.
+///
+/// Rebuilding it is what makes changing the embedding model a migration rather
+/// than an erasure of everyone's enrolled voices, which is otherwise the
+/// blocker on adopting any better model.
+fn voiceprint_needs_rebuild(stored_model_tag: Option<&str>) -> bool {
+    match stored_model_tag {
+        None => true,
+        Some(tag) => tag != crate::speaker_engine::embedder::EMBEDDING_MODEL_TAG,
+    }
+}
+
 fn reembed_profile_from_past_recording(db: &DbHandle, meeting_id: &str, profile_id: &str) -> bool {
     use crate::speaker_engine::{embedder, offline_enroll};
 
-    // Only fill the gap — never re-weight or disturb an existing voiceprint.
+    // Only fill the gap — never re-weight or disturb a voiceprint that is
+    // usable today.
+    //
+    // A voiceprint stored under a DIFFERENT embedding model is not usable
+    // today: `EMBEDDING_MODEL_TAG` exists precisely so vectors from two models
+    // are never cosine-compared, so such a profile is invisible to matching and
+    // the person is silently unrecognisable. Treating it as present left it
+    // that way forever. It counts as a gap, and rebuilding it here is what
+    // makes changing the embedding model a migration rather than an erasure of
+    // everyone's enrolled voices (LUM-0245). `save_voice_profile_acoustic_
+    // embedding` already replaces rather than count-merges when the tag
+    // differs, so the rebuild cannot blend two models' vectors.
     match db.get_voice_profile_acoustic_blob(profile_id) {
-        Ok(Some(_)) => return false,
-        Ok(None) => {}
+        Ok(existing) => {
+            if let Some((_, stale)) = existing
+                .as_ref()
+                .filter(|(_, tag)| tag != embedder::EMBEDDING_MODEL_TAG)
+            {
+                log::info!(
+                    "[lumen] reembed: voiceprint was stored under model '{stale}' and cannot be \
+                     matched against the current one; rebuilding from the recording"
+                );
+            }
+            if !voiceprint_needs_rebuild(existing.as_ref().map(|(_, tag)| tag.as_str())) {
+                return false;
+            }
+        }
         Err(e) => {
             log::warn!("[lumen] reembed: voiceprint presence check failed: {e}");
             return false;
@@ -571,6 +613,30 @@ fn enroll_speaker_voice_prints(
                     log::warn!("[lumen] saving acoustic voiceprint on enrollment failed: {e}");
                 } else {
                     seal_voiceprint_for_sync(db, profile_id);
+                    // Tell the RUNNING session about the voice it just learned
+                    // (LUM-0245). The library is otherwise seeded exactly once,
+                    // at record start, so without this the engine spends the
+                    // rest of the meeting unable to recognise somebody the user
+                    // has just named: if that person's cluster forks later — a
+                    // vendor relabel, a gap, a fresh context — it comes back as
+                    // another "Speaker N" while their name sits in the library.
+                    //
+                    // Read the merged vector back rather than reusing the
+                    // cluster centroid: the DB save is a count-weighted merge
+                    // across sessions, and the canonical library vector is what
+                    // every other session would match against.
+                    let tag = crate::speaker_engine::embedder::EMBEDDING_MODEL_TAG;
+                    if let Ok(rows) = db.get_voice_profile_acoustic_embeddings(tag) {
+                        if let Some((id, name, merged)) =
+                            rows.into_iter().find(|(id, _, _)| id == profile_id)
+                        {
+                            buf.load_profile_embeddings(vec![(id.clone(), merged)]);
+                            buf.load_profile_names(vec![(id, name)]);
+                            log::info!(
+                                "[lumen] enrolled voice is now live in this session's engine"
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -3167,5 +3233,142 @@ mod reembed_past_session_tests {
             "PASS: past-session rename stamped a vendor-neutral voiceprint ({} ranges).",
             ranges.len()
         );
+    }
+}
+
+#[cfg(test)]
+mod stale_voiceprint_tests {
+    use super::*;
+
+    /// LUM-0245. `EMBEDDING_MODEL_TAG` exists so vectors from two embedding
+    /// models are never cosine-compared. The consequence nobody had handled:
+    /// a profile whose voiceprint predates a model change is INVISIBLE to
+    /// matching — the person is enrolled, their name is in the library, and
+    /// they can never be recognised. The gap-filling re-embed treated that
+    /// voiceprint as present and left it that way permanently.
+    ///
+    /// It counts as a gap. Rebuilding it is what makes changing the embedding
+    /// model a migration rather than an erasure of everyone's enrolled voices —
+    /// which is otherwise the blocker on adopting any better model.
+    #[test]
+    fn a_voiceprint_from_an_older_model_is_treated_as_missing() {
+        let db = DbHandle::open_in_memory().expect("db");
+        let profile = db.upsert_voice_profile_by_name("Ada").expect("profile");
+        db.save_voice_profile_acoustic_embedding(
+            &profile,
+            &[1.0, 0.0, 0.0, 0.0],
+            "an-older-model",
+            4,
+        )
+        .expect("stale voiceprint");
+
+        // The presence check must not report this as usable: it cannot be
+        // compared against anything the engine produces today.
+        let (_, tag) = db
+            .get_voice_profile_acoustic_blob(&profile)
+            .expect("query")
+            .expect("stored");
+        assert_ne!(tag, crate::speaker_engine::embedder::EMBEDDING_MODEL_TAG);
+
+        assert!(
+            voiceprint_needs_rebuild(Some(&tag)),
+            "a voiceprint from another model must be treated as missing"
+        );
+        assert!(voiceprint_needs_rebuild(None), "no voiceprint is a gap too");
+    }
+
+    /// The other half: a voiceprint under the CURRENT model is usable, and must
+    /// never be re-weighted or rebuilt by this path.
+    #[test]
+    fn a_current_model_voiceprint_is_left_exactly_alone() {
+        let db = DbHandle::open_in_memory().expect("db");
+        let profile = db.upsert_voice_profile_by_name("Ada").expect("profile");
+        let tag = crate::speaker_engine::embedder::EMBEDDING_MODEL_TAG;
+        db.save_voice_profile_acoustic_embedding(&profile, &[1.0, 0.0, 0.0, 0.0], tag, 4)
+            .expect("voiceprint");
+        let stored = db
+            .get_voice_profile_acoustic_blob(&profile)
+            .expect("q")
+            .expect("stored");
+        assert_eq!(stored.1, tag);
+        assert!(
+            !voiceprint_needs_rebuild(Some(&stored.1)),
+            "a usable voiceprint must never be rebuilt or re-weighted"
+        );
+        assert!(!reembed_profile_from_past_recording(&db, "m-any", &profile));
+    }
+}
+
+#[cfg(test)]
+mod enrollment_reseed_tests {
+    use super::*;
+    use crate::live_transcript_buffer::LiveTranscriptBuffer;
+
+    /// LUM-0245. The enrolled library is seeded into a live session exactly
+    /// once, at record start (`ipc/recording.rs`). Naming a speaker mid-meeting
+    /// writes their voiceprint to the library — and, before this, the running
+    /// engine never heard about it. For the rest of that meeting Lumen could
+    /// not recognise somebody the user had just named: if their cluster forked
+    /// later (a vendor relabel, a gap, a fresh acoustic context) it came back
+    /// as another "Speaker N" while their name sat in the library. That is the
+    /// reported symptom, inside a single meeting.
+    #[test]
+    fn naming_a_speaker_mid_meeting_makes_that_voice_matchable_immediately() {
+        let db = Arc::new(DbHandle::open_in_memory().expect("db"));
+        let buf = LiveTranscriptBuffer::new("m-live-enroll".into());
+
+        // A cluster the user is about to name, with real acoustic evidence.
+        let row = crate::db::SpeakerRow {
+            id: "spk-1".into(),
+            meeting_id: "m-live-enroll".into(),
+            label: "S1".into(),
+            name: None,
+            voice_profile_id: None,
+            match_source: "unknown".into(),
+            created_at: 0,
+            updated_at: None,
+        };
+        assert!(buf.register_manual_speaker(row));
+        assert!(buf.attach_embedding_to_cluster("spk-1", &[1.0, 0.0, 0.0, 0.0], true));
+        assert!(buf.attach_embedding_to_cluster("spk-1", &[0.98, 0.05, 0.1, 0.05], true));
+
+        // Nothing enrolled yet: the engine has no candidate to match anybody.
+        assert_eq!(buf.enrolled_profile_count(), 0);
+
+        let profile = db.upsert_voice_profile_by_name("Ada").expect("profile");
+        enroll_speaker_voice_prints(&db, "spk-1", &profile, Some(&buf));
+
+        assert_eq!(
+            buf.enrolled_profile_count(),
+            1,
+            "the voice just enrolled must be matchable for the rest of this meeting"
+        );
+    }
+
+    /// The claim is once per (cluster, profile) per session, because the DB
+    /// save is a count-weighted merge. A repeat must not re-enrol — and must
+    /// not leave the session's library in a different state either.
+    #[test]
+    fn a_repeated_enrollment_does_not_grow_the_session_library_twice() {
+        let db = Arc::new(DbHandle::open_in_memory().expect("db"));
+        let buf = LiveTranscriptBuffer::new("m-live-enroll-twice".into());
+        let row = crate::db::SpeakerRow {
+            id: "spk-1".into(),
+            meeting_id: "m-live-enroll-twice".into(),
+            label: "S1".into(),
+            name: None,
+            voice_profile_id: None,
+            match_source: "unknown".into(),
+            created_at: 0,
+            updated_at: None,
+        };
+        assert!(buf.register_manual_speaker(row));
+        assert!(buf.attach_embedding_to_cluster("spk-1", &[1.0, 0.0, 0.0, 0.0], true));
+
+        let profile = db.upsert_voice_profile_by_name("Ada").expect("profile");
+        enroll_speaker_voice_prints(&db, "spk-1", &profile, Some(&buf));
+        enroll_speaker_voice_prints(&db, "spk-1", &profile, Some(&buf));
+
+        assert_eq!(buf.enrolled_profile_count(), 1);
     }
 }

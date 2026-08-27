@@ -111,6 +111,17 @@ impl SpeakerReplaySource for EngineReplay {
         ));
         buffer.set_local_first(true);
         buffer.activate_audio_clock_contexts();
+        // Seed the enrolled library before any audio is fed, so a cluster can
+        // be recognised on the turn it becomes eligible rather than after the
+        // whole meeting has gone past (LUM-0245). Without this the replay had
+        // no candidates at all and could only ever produce `Speaker N`.
+        if !request.profile_embeddings.is_empty() {
+            buffer.load_profile_embeddings(request.profile_embeddings.clone());
+            buffer.load_profile_names(request.profile_names.clone());
+        }
+        if !request.profile_negatives.is_empty() {
+            buffer.load_profile_negative_examples(request.profile_negatives.clone());
+        }
         let tap = Arc::new(TurnAudioTap::new(16_000, 180));
         buffer.attach_turn_tap(Arc::clone(&tap));
         let sender = spawn_embedding_worker(Arc::downgrade(&buffer), Arc::clone(&tap));
@@ -202,6 +213,24 @@ impl SpeakerReplaySource for EngineReplay {
         let _ = buffer.finalize_provider_correlated_fragments();
         let _ = buffer.finalize_adjacent_unattributed_fragments();
 
+        // Who the engine decided each cluster is. Without carrying this out,
+        // every cluster the replay recognised would be minted anonymously
+        // downstream and render as "Speaker N" (LUM-0245).
+        let identities: std::collections::HashMap<String, (Option<String>, Option<String>)> =
+            buffer
+                .snapshot_speakers()
+                .into_iter()
+                .map(|speaker| {
+                    (
+                        speaker.id,
+                        (
+                            speaker.name.filter(|n| !n.trim().is_empty()),
+                            speaker.voice_profile_id.filter(|p| !p.trim().is_empty()),
+                        ),
+                    )
+                })
+                .collect();
+
         let snapshot = buffer.snapshot_segments();
         let by_buffer_id: std::collections::HashMap<&str, &crate::db::TranscriptSegmentRow> =
             snapshot.iter().map(|row| (row.id.as_str(), row)).collect();
@@ -219,6 +248,16 @@ impl SpeakerReplaySource for EngineReplay {
                         .turn_key
                         .clone()
                         .unwrap_or_else(|| format!("row:{buffer_id}")),
+                    recognised_name: row
+                        .speaker_id
+                        .as_ref()
+                        .and_then(|id| identities.get(id))
+                        .and_then(|(name, _)| name.clone()),
+                    recognised_profile_id: row
+                        .speaker_id
+                        .as_ref()
+                        .and_then(|id| identities.get(id))
+                        .and_then(|(_, profile)| profile.clone()),
                     cluster_id: row.speaker_id.clone(),
                 })
             })

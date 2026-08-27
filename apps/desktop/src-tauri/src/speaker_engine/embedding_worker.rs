@@ -341,6 +341,149 @@ fn emit_speaker_heal(buffer: &LiveTranscriptBuffer) {
     }
 }
 
+/// A voice seen once, clearly new, not yet allowed to exist (LUM-0244).
+///
+/// The engine's pending-voice list remembers the *embedding*; the worker
+/// remembers the *span* too, so that when the second sighting originates the
+/// voice, the first sighting's rows can be re-pointed to the new cluster
+/// instead of reading "Unknown speaker" for the rest of the meeting. Bounded
+/// like the engine's own pending list — a meeting with more genuinely new
+/// voices than this in flight at once is not a meeting, it is a crowd.
+const MAX_PENDING_FIRST_SIGHTINGS: usize = 8;
+
+struct PendingFirstSighting {
+    embedding: Vec<f32>,
+    start_ms: i64,
+    end_ms: i64,
+}
+
+/// Take the remembered first sighting this embedding corroborates, if any.
+/// The band is the engine's own corroboration band: a floor because two
+/// sightings of one person must actually resemble each other, a ceiling
+/// because they must not resemble each other *too* much (room tone matches
+/// itself perfectly — LUM-0204).
+fn take_corroborating_sighting(
+    pending: &mut Vec<PendingFirstSighting>,
+    embedding: &[f32],
+) -> Option<PendingFirstSighting> {
+    let index = pending.iter().position(|sighting| {
+        sighting.embedding.len() == embedding.len()
+            && (crate::speaker_engine::gates::MIN_ACOUSTIC_COSINE_FOR_MATCH
+                ..crate::speaker_engine::gates::MAX_ACOUSTIC_COSINE_FOR_CORROBORATION)
+                .contains(&crate::speaker_engine::gates::cosine_similarity(
+                    &sighting.embedding,
+                    embedding,
+                ))
+    })?;
+    Some(pending.remove(index))
+}
+
+fn remember_first_sighting(
+    pending: &mut Vec<PendingFirstSighting>,
+    sighting: PendingFirstSighting,
+) {
+    if pending.len() >= MAX_PENDING_FIRST_SIGHTINGS {
+        pending.remove(0);
+    }
+    pending.push(sighting);
+}
+
+/// Give every remembered first sighting its record (LUM-0244, stop-time
+/// only): fold it into the voice it turns out to match, or originate when it
+/// is clearly distinct, then record its span and re-point its rows. A
+/// phantom sighting still cannot promote — one short span and one
+/// observation clears no promotion bar — so draining cannot resurrect the
+/// over-splitting the gate exists to prevent.
+///
+/// Scope note: the span record and row re-point run on the local acoustic
+/// timeline, so they exist only in the local-first lane (the compiled
+/// default). In the vendor-authority rollback lane the cluster is still
+/// created/matched, but its rows are bound by that lane's own dominant-turn
+/// mechanism, and `attribute_segments_to_local_speakers_in_range` is a no-op
+/// there by its own early return.
+fn drain_pending_first_sightings(
+    buf: &Arc<LiveTranscriptBuffer>,
+    pending: &mut Vec<PendingFirstSighting>,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let total = pending.len();
+    // Decide every sighting against the SAME roster state. Evaluating and
+    // folding in one loop lets each fold pull the centroid toward the folded
+    // sighting, so the next sighting clears the bar against a centroid the
+    // previous fold moved — a merge attractor (measured: three band
+    // sightings cascaded into one cluster). Decisions frozen first, applied
+    // after: the roster the drain reasons about is the roster the meeting
+    // actually ended with.
+    enum DrainDecision {
+        Fold(String),
+        Originate,
+        Skip,
+    }
+    let decisions: Vec<DrainDecision> = pending
+        .iter()
+        .map(|sighting| {
+            // Fold only at the single-observation identity bar, and originate
+            // only when the sighting is clearly distinct from everyone.
+            // Between the two — the [0.30, 0.60) band — the honest end state
+            // is rows that stay unattributed: folding there would merge this
+            // sighting's person into somebody else's cluster and teach their
+            // centroid the merger, which is exactly the wrong-name outcome
+            // the decided trade exists to avoid. The nearest-cosine lookup
+            // must gate the originate call too, because
+            // `originate_pending_voice`'s own match path folds at the
+            // ordinary 0.40 bar — fine for the engine's contract, too weak
+            // for stop-time.
+            match buf.nearest_cluster_cosine(&sighting.embedding) {
+                Some((matched, cosine))
+                    if cosine
+                        >= crate::speaker_engine::gates::MIN_ACOUSTIC_COSINE_FOR_SINGLE_OBS_MATCH =>
+                {
+                    DrainDecision::Fold(matched)
+                }
+                Some((_, cosine))
+                    if cosine < crate::speaker_engine::gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT =>
+                {
+                    DrainDecision::Originate
+                }
+                Some(_) => DrainDecision::Skip,
+                None => DrainDecision::Originate,
+            }
+        })
+        .collect();
+    let mut assigned = 0usize;
+    let mut any_assigned = false;
+    for (sighting, decision) in pending.drain(..).zip(decisions) {
+        let id = match decision {
+            DrainDecision::Fold(matched) => {
+                buf.attach_embedding_to_cluster(&matched, &sighting.embedding, true);
+                Some(matched)
+            }
+            DrainDecision::Originate => buf.originate_pending_voice(&sighting.embedding),
+            DrainDecision::Skip => None,
+        };
+        let Some(id) = id else {
+            continue;
+        };
+        assigned += 1;
+        any_assigned = true;
+        buf.record_local_speaker_segment(sighting.start_ms, sighting.end_ms, id.clone());
+        let (_clusters, reassigned) =
+            buf.attribute_segments_to_local_speakers_in_range(sighting.start_ms, sighting.end_ms);
+        if reassigned > 0 {
+            emit_speaker_heal(buf);
+        }
+    }
+    log::info!(
+        "[speaker-engine] stop-time drain: {assigned}/{total} remembered first sighting(s) recorded, {} refused (gray zone or unusable)",
+        total - assigned
+    );
+    if any_assigned {
+        emit_speaker_updated(buf);
+    }
+}
+
 /// One committed final segment to embed.
 #[derive(Debug, Clone)]
 pub struct TurnJob {
@@ -392,7 +535,14 @@ impl AcousticJob {
 /// so persistence cannot race speaker assignment.
 enum EmbeddingWorkerMessage {
     Job(TurnJob),
-    LocalCadence { end_ms: i64 },
+    LocalCadence {
+        end_ms: i64,
+    },
+    /// Stop-time only (LUM-0244): give every remembered first sighting its
+    /// record before the acoustic drain barrier acks — see
+    /// `drain_pending_first_sightings`. Travels on the normal FIFO so every
+    /// queued context lands first.
+    FinalizePendingSightings,
     Drain(mpsc::Sender<()>),
 }
 
@@ -743,6 +893,34 @@ impl EmbeddingJobSender {
         }
     }
 
+    /// Stop-time only (LUM-0244): ask the worker to record every remembered
+    /// first sighting, on the normal FIFO so every queued context lands
+    /// first. Callers follow with `drain(...)` to wait for completion. Like
+    /// the drain barrier itself, a full queue is retried to the deadline —
+    /// silently dropping this message would flip `acoustic_finalized` while
+    /// the promotion snapshot never sees the sightings.
+    pub fn finalize_pending_sightings(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self
+                .tx
+                .try_send(EmbeddingWorkerMessage::FinalizePendingSightings)
+            {
+                Ok(()) => return true,
+                Err(TrySendError::Full(_)) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(TrySendError::Full(_)) => {
+                    log::warn!(
+                        "[speaker-embedder] finalize-pending-sightings timed out while enqueueing"
+                    );
+                    return false;
+                }
+                Err(TrySendError::Disconnected(_)) => return false,
+            }
+        }
+    }
+
     /// Boundary work owns a separate low-priority four-job lane. Saturation
     /// drops the incoming hint and cannot consume cadence or stop-tail slots.
     pub fn enqueue_boundary(&self, job: LocalBoundaryJob) -> bool {
@@ -852,7 +1030,8 @@ impl CapturedJobs {
                     start_ms: 0,
                     end_ms,
                 }),
-                EmbeddingWorkerMessage::Drain(_) => {}
+                EmbeddingWorkerMessage::Drain(_)
+                | EmbeddingWorkerMessage::FinalizePendingSightings => {}
             }
         }
         jobs
@@ -1117,6 +1296,11 @@ fn worker_loop(
         }
     };
     let mut consecutive_errors = 0u32;
+    // First sightings of voices that have not yet earned a cluster
+    // (LUM-0244). Session-scoped: a voice's second sighting usually arrives
+    // one or two contexts after its first, and this list is what lets the
+    // first sighting's rows heal when the voice is finally born.
+    let mut pending_first_sightings: Vec<PendingFirstSighting> = Vec::new();
     while let Some(input) =
         receive_next_work_or_plan(&rx, &priority_rx, &boundary_rx, boundary_planner.results())
     {
@@ -1190,6 +1374,14 @@ fn worker_loop(
                 let _ = done.send(());
                 continue;
             }
+            WorkerInput::Normal(EmbeddingWorkerMessage::FinalizePendingSightings) => {
+                // Stop-time (LUM-0244): FIFO-ordered after every queued
+                // context, followed by the drain barrier the caller waits on.
+                if let Some(buf) = buffer.upgrade() {
+                    drain_pending_first_sightings(&buf, &mut pending_first_sightings);
+                }
+                continue;
+            }
             WorkerInput::Priority(PriorityEmbeddingWorkerMessage::Tail(job, done)) => {
                 (job, vec![done])
             }
@@ -1226,6 +1418,7 @@ fn worker_loop(
         // "Identifying". Process every deliberately coalesced local context in
         // chronological order; the 4 s scheduler cadence bounds this work.
         let mut acoustic_job = first;
+        let mut finalize_pending_after_job = false;
         if !buf.local_first() {
             let mut skipped = 0u32;
             while let Ok(message) = rx.try_recv() {
@@ -1237,6 +1430,11 @@ fn worker_loop(
                     EmbeddingWorkerMessage::LocalCadence { end_ms } => {
                         acoustic_job = AcousticJob::LocalCadence { end_ms };
                         skipped += 1;
+                    }
+                    EmbeddingWorkerMessage::FinalizePendingSightings => {
+                        // Must run *after* the job being coalesced to, not
+                        // before it — defer it to the end of this iteration.
+                        finalize_pending_after_job = true;
                     }
                     EmbeddingWorkerMessage::Drain(done) => {
                         // Preserve FIFO semantics: acknowledge only after the
@@ -1581,7 +1779,85 @@ fn worker_loop(
                                     )
                                 })
                             } else {
-                                buf.assign_turn_acoustically(&embedding)
+                                // LUM-0244: unpadded origination is gated on
+                                // corroboration now — one odd window (a mixed
+                                // boundary, a cough) no longer mints a phantom
+                                // `A{n}` that lives for the rest of the
+                                // meeting. A genuinely new voice speaks again
+                                // one context later and originates then, and
+                                // this first sighting's span is re-pointed to
+                                // the cluster at that moment instead of
+                                // staying "Unknown speaker" forever.
+                                match buf.assign_turn_acoustically_corroborated(&embedding) {
+                                    crate::speaker_engine::AcousticAssignment::Matched(id) => {
+                                        Some(id)
+                                    }
+                                    crate::speaker_engine::AcousticAssignment::Originated(id) => {
+                                        if let Some(sighting) =
+                                            take_corroborating_sighting(
+                                                &mut pending_first_sightings,
+                                                &embedding,
+                                            )
+                                        {
+                                            // The born cluster must not start
+                                            // life at one observation when the
+                                            // voice was already heard twice:
+                                            // fold the corroborated first
+                                            // sighting in, so the cluster
+                                            // carries the same evidence it
+                                            // would have had without the gate
+                                            // — the authority-grade bars (and
+                                            // the acoustically-distinct
+                                            // promotion escape) measure it
+                                            // fairly.
+                                            buf.attach_embedding_to_cluster(
+                                                &id,
+                                                &sighting.embedding,
+                                                true,
+                                            );
+                                            buf.record_local_speaker_segment(
+                                                sighting.start_ms,
+                                                sighting.end_ms,
+                                                id.clone(),
+                                            );
+                                            let (_clusters, reassigned) = buf
+                                                .attribute_segments_to_local_speakers_in_range(
+                                                    sighting.start_ms, sighting.end_ms,
+                                                );
+                                            if reassigned > 0 {
+                                                emit_speaker_heal(&buf);
+                                            }
+                                        }
+                                        Some(id)
+                                    }
+                                    crate::speaker_engine::AcousticAssignment::PendingFirstSighting => {
+                                        remember_first_sighting(
+                                            &mut pending_first_sightings,
+                                            PendingFirstSighting {
+                                                embedding: embedding.clone(),
+                                                start_ms: acoustic_start_ms + (a as i64) / 16,
+                                                end_ms: acoustic_start_ms + (b as i64) / 16,
+                                            },
+                                        );
+                                        buf.record_unresolved_local_speaker_segment(
+                                            acoustic_start_ms + (a as i64) / 16,
+                                            acoustic_start_ms + (b as i64) / 16,
+                                        );
+                                        None
+                                    }
+                                    crate::speaker_engine::AcousticAssignment::Refused => {
+                                        // The gray zone can never name this
+                                        // speaker, but the segmenter and the
+                                        // embedder agree someone spoke here —
+                                        // the same unresolved marker the
+                                        // padded neither-door path records.
+                                        buf.record_unresolved_local_speaker_segment(
+                                            acoustic_start_ms + (a as i64) / 16,
+                                            acoustic_start_ms + (b as i64) / 16,
+                                        );
+                                        None
+                                    }
+                                }
                             };
                             if let Some(id) = decided.clone() {
                                 group_cluster.push((segmented.origin, id));
@@ -1700,6 +1976,10 @@ fn worker_loop(
                 emit_speaker_updated(&buf);
                 emit_speaker_heal(&buf);
             }
+            if finalize_pending_after_job {
+                drain_pending_first_sightings(&buf, &mut pending_first_sightings);
+                finalize_pending_after_job = false;
+            }
             acknowledge_pending_drains(&mut pending_drain_acks);
             continue;
         }
@@ -1754,7 +2034,19 @@ fn worker_loop(
             emit_speaker_updated(&buf);
             emit_speaker_heal(&buf);
         }
+        if finalize_pending_after_job {
+            drain_pending_first_sightings(&buf, &mut pending_first_sightings);
+            finalize_pending_after_job = false;
+        }
         acknowledge_pending_drains(&mut pending_drain_acks);
+    }
+
+    // Stop-time backstop (LUM-0244): if the session is being torn down without
+    // a `FinalizePendingSightings` pass (app quit mid-meeting), the recorded
+    // one-shot voices still get their record here. Normally the list is
+    // already empty by the time the loop ends.
+    if let Some(buf) = buffer.upgrade() {
+        drain_pending_first_sightings(&buf, &mut pending_first_sightings);
     }
 }
 
@@ -2461,6 +2753,7 @@ fn exercise_paused_planner_with_real_worker_for_test(
                 let _ = done.send(());
                 break;
             }
+            WorkerInput::Normal(EmbeddingWorkerMessage::FinalizePendingSightings) => {}
             WorkerInput::BoundaryPlan(_) => panic!("cancelled planner must not publish"),
             WorkerInput::Normal(
                 EmbeddingWorkerMessage::Job(_) | EmbeddingWorkerMessage::LocalCadence { .. },
@@ -3558,15 +3851,15 @@ mod worker_tests {
 
     use super::{
         apply_and_publish_local_boundary_result, attribute_padded_turn_via_cannot_link_door,
-        cannot_link_verdict_from_group, dominant_turn, install_boundary_apply_test_barrier,
-        local_cadence_start_ms, local_context_start_ms, pump_local_context_clock_once,
-        receive_next_work, record_boundary_commit_attempt, record_boundary_commit_outcome,
-        record_boundary_inference_outcome, record_boundary_job_consumption,
-        refuse_match_bound_to_a_cannot_link_sibling, select_boundary_ranges, test_job_channel,
-        AcousticEngineStatus, AcousticJob, BoundaryCommitCounterOutcome, BoundaryInputs,
-        EmbeddingJobSender, EmbeddingWorkerMessage, LocalBoundaryEmbedding, LocalBoundaryJob,
-        LocalContextClock, PriorityEmbeddingWorkerMessage, TurnJob, WorkerInput,
-        EARLY_FIRST_CONTEXT_MS,
+        cannot_link_verdict_from_group, dominant_turn, drain_pending_first_sightings,
+        install_boundary_apply_test_barrier, local_cadence_start_ms, local_context_start_ms,
+        pump_local_context_clock_once, receive_next_work, record_boundary_commit_attempt,
+        record_boundary_commit_outcome, record_boundary_inference_outcome,
+        record_boundary_job_consumption, refuse_match_bound_to_a_cannot_link_sibling,
+        select_boundary_ranges, test_job_channel, AcousticEngineStatus, AcousticJob,
+        BoundaryCommitCounterOutcome, BoundaryInputs, EmbeddingJobSender, EmbeddingWorkerMessage,
+        LocalBoundaryEmbedding, LocalBoundaryJob, LocalContextClock, PendingFirstSighting,
+        PriorityEmbeddingWorkerMessage, TurnJob, WorkerInput, EARLY_FIRST_CONTEXT_MS,
     };
     use crate::live_transcript_buffer::{
         BoundaryStability, LiveTranscriptBuffer, SonioxBoundaryPipelineCounter,
@@ -3578,6 +3871,76 @@ mod worker_tests {
     // needed: `attribute_turn_to_known_voice` and `assign_turn_acoustically`
     // take raw embedding vectors directly, so a hand-built vector stands in
     // for a real embedder). See `refuse_match_bound_to_a_cannot_link_sibling`.
+
+    /// LUM-0244: the stop-time drain folds a remembered sighting only at the
+    /// single-observation identity bar, originates only when the sighting is
+    /// clearly distinct, and leaves the band between them unattributed — the
+    /// wrong-name merge the decided trade exists to avoid.
+    #[test]
+    fn the_stop_time_drain_folds_only_at_the_identity_bar_and_leaves_the_band_unknown() {
+        let buffer = Arc::new(LiveTranscriptBuffer::new("drain-fold-bar".into()));
+        // Established voice A, set up through the legacy ungated path.
+        let voice_a = vec![1.0f32, 0.0, 0.0, 0.0];
+        let cluster_a = buffer
+            .assign_turn_acoustically(&voice_a)
+            .expect("cluster a");
+
+        let mut pending = vec![
+            // cos ≈ 0.85 vs A: at the identity bar — folds into A.
+            PendingFirstSighting {
+                embedding: vec![0.85, 0.527, 0.0, 0.0],
+                start_ms: 0,
+                end_ms: 1_000,
+            },
+            // cos = 0.5 vs A: the band — stays unattributed (no fold, no originate).
+            PendingFirstSighting {
+                embedding: vec![0.5, 0.866, 0.0, 0.0],
+                start_ms: 2_000,
+                end_ms: 3_000,
+            },
+            // cos ≈ 0.35 vs A: also the band — stays unattributed.
+            PendingFirstSighting {
+                embedding: vec![0.35, 0.937, 0.0, 0.0],
+                start_ms: 4_000,
+                end_ms: 5_000,
+            },
+            // Distinct from everyone: originates for the record.
+            PendingFirstSighting {
+                embedding: vec![0.0, 0.0, 1.0, 0.0],
+                start_ms: 6_000,
+                end_ms: 7_000,
+            },
+        ];
+        drain_pending_first_sightings(&buffer, &mut pending);
+
+        // Exactly two clusters exist: A, and the one the distinct sighting
+        // earned. Neither band sighting became a person, and neither was
+        // folded into A.
+        let clusters = buffer.snapshot_speakers();
+        assert_eq!(clusters.len(), 2, "A plus the distinct one-shot voice");
+        let distinct_id = clusters
+            .iter()
+            .find(|row| row.id != cluster_a)
+            .map(|row| row.id.clone())
+            .expect("the distinct sighting originated");
+        // The folded sighting's span belongs to A; the distinct sighting's to
+        // the new cluster; the band sightings own no span at all.
+        assert_eq!(
+            buffer.local_speaker_at(0, 1_000).as_deref(),
+            Some(cluster_a.as_str())
+        );
+        assert_eq!(
+            buffer.local_speaker_at(6_000, 7_000).as_deref(),
+            Some(distinct_id.as_str())
+        );
+        for (start, end) in [(2_000, 3_000), (4_000, 5_000)] {
+            assert_ne!(
+                buffer.local_speaker_at(start, end).as_deref(),
+                Some(cluster_a.as_str()),
+                "a band sighting must not be merged into A"
+            );
+        }
+    }
 
     #[test]
     fn padded_match_is_refused_when_a_cannot_link_sibling_holds_the_cluster() {
@@ -4876,7 +5239,8 @@ mod worker_tests {
                     EmbeddingWorkerMessage::Job(job) => {
                         processed_in_worker.lock().unwrap().push(job.segment_id);
                     }
-                    EmbeddingWorkerMessage::LocalCadence { .. } => {}
+                    EmbeddingWorkerMessage::LocalCadence { .. }
+                    | EmbeddingWorkerMessage::FinalizePendingSightings => {}
                     EmbeddingWorkerMessage::Drain(done) => {
                         let _ = done.send(());
                     }
@@ -4946,7 +5310,9 @@ mod worker_tests {
             }
             match rx.recv().expect("regular context") {
                 EmbeddingWorkerMessage::Job(job) => processed.push(job.segment_id),
-                EmbeddingWorkerMessage::LocalCadence { .. } | EmbeddingWorkerMessage::Drain(_) => {
+                EmbeddingWorkerMessage::LocalCadence { .. }
+                | EmbeddingWorkerMessage::Drain(_)
+                | EmbeddingWorkerMessage::FinalizePendingSightings => {
                     panic!("unexpected message")
                 }
             }
@@ -5577,6 +5943,7 @@ mod worker_tests {
                     let _ = done.send(());
                     break;
                 }
+                WorkerInput::Normal(EmbeddingWorkerMessage::FinalizePendingSightings) => {}
                 WorkerInput::Normal(
                     EmbeddingWorkerMessage::Job(_) | EmbeddingWorkerMessage::LocalCadence { .. },
                 ) => panic!("no ordinary work was queued before stop"),
