@@ -493,6 +493,22 @@ pub struct ReplayRequest<'a> {
     pub meeting_id: &'a str,
     pub audio_path: PathBuf,
     pub finals: &'a [TranscriptSegmentRow],
+    /// The enrolled voice library, exactly as the live path seeds it
+    /// (LUM-0245).
+    ///
+    /// Without this a replay has ZERO candidates to recognise anybody against,
+    /// so `acoustic_library_match_iter` returns `NoEvidence` for every cluster
+    /// and re-deriving a saved meeting could only ever produce `Speaker 1`,
+    /// `Speaker 2`, … — never a real name, however clearly the audio matches an
+    /// enrolled voice. The live session seeds all three of these
+    /// (`ipc/transcription.rs::seed_acoustic_voice_library`); the replay must
+    /// see the same library or it is not "the current engine" at all.
+    ///
+    /// Loaded by the caller because this layer has the DB and the replay does
+    /// not — the same split the audio layer uses.
+    pub profile_embeddings: Vec<(String, Vec<f32>)>,
+    pub profile_names: Vec<(String, String)>,
+    pub profile_negatives: Vec<(String, Vec<f32>)>,
 }
 
 /// Drives a meeting's own audio through the current engine.
@@ -602,11 +618,33 @@ pub fn run_rederivation(
         return Ok(stopped(stored.len(), protected_rows));
     }
 
+    // The enrolled library, read here because this layer has the DB. A failure
+    // degrades to "no acoustic library" exactly as the live seed does — it must
+    // never block a re-derivation that would still improve clustering.
+    let model_tag = crate::speaker_engine::embedder::EMBEDDING_MODEL_TAG;
+    let library = db
+        .get_voice_profile_acoustic_embeddings(model_tag)
+        .unwrap_or_default();
+    let profile_names: Vec<(String, String)> = library
+        .iter()
+        .map(|(id, name, _)| (id.clone(), name.clone()))
+        .collect();
+    let profile_embeddings: Vec<(String, Vec<f32>)> = library
+        .into_iter()
+        .map(|(id, _, embedding)| (id, embedding))
+        .collect();
+    let profile_negatives = db
+        .list_voice_profile_negative_embeddings(model_tag)
+        .unwrap_or_default();
+
     let replayed = replay.replay(
         &ReplayRequest {
             meeting_id,
             audio_path,
             finals: &stored,
+            profile_embeddings,
+            profile_names,
+            profile_negatives,
         },
         &cancelled,
     )?;

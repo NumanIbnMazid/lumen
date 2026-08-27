@@ -48,6 +48,34 @@ impl SpeakerReplaySource for ScriptedReplay {
     }
 }
 
+/// Captures what the replay was actually handed, so the library seed can be
+/// asserted on rather than assumed (LUM-0245).
+struct CapturingReplay {
+    seen_embeddings: std::sync::Mutex<Vec<(String, Vec<f32>)>>,
+    seen_names: std::sync::Mutex<Vec<(String, String)>>,
+}
+
+impl CapturingReplay {
+    fn new() -> Self {
+        Self {
+            seen_embeddings: std::sync::Mutex::new(Vec::new()),
+            seen_names: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl SpeakerReplaySource for CapturingReplay {
+    fn replay(
+        &self,
+        request: &ReplayRequest<'_>,
+        _cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<ReplayedRow>, RederiveError> {
+        *self.seen_embeddings.lock().unwrap() = request.profile_embeddings.clone();
+        *self.seen_names.lock().unwrap() = request.profile_names.clone();
+        Ok(Vec::new())
+    }
+}
+
 struct FailingReplay(&'static str);
 
 impl SpeakerReplaySource for FailingReplay {
@@ -1087,5 +1115,100 @@ fn a_rederived_row_is_not_marked_as_auto_corrected() {
     assert!(
         !text[start..end].contains(REDERIVED_SPEAKER_REASON),
         "`{REDERIVED_SPEAKER_REASON}` must stay out of AUTO_HEAL_REASONS"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// LUM-0245 — a re-derivation must be able to recognise enrolled voices
+// ---------------------------------------------------------------------------
+
+/// The defect: `EngineReplay` was handed only the audio and the stored finals,
+/// so the throwaway buffer it builds had ZERO enrolled candidates. Every
+/// cluster came back anonymous, `acoustic_library_match_iter` returned
+/// `NoEvidence` for all of them, and re-deriving a saved meeting could produce
+/// `Speaker 1`, `Speaker 2`, … and nothing else — however plainly the audio
+/// matched somebody in the library. The live session has always seeded this
+/// (`ipc/transcription.rs::seed_acoustic_voice_library`); the replay claims to
+/// be "the current engine" and was missing the library that engine depends on.
+#[test]
+fn a_rederivation_is_handed_the_enrolled_voice_library() {
+    let db = DbHandle::open_in_memory().unwrap();
+    let mid = "m-rederive-library";
+    let ids = seed_meeting(&db, mid, &["S1"]);
+    seed_rows(
+        &db,
+        mid,
+        &[segment(
+            "r1",
+            0,
+            1_000,
+            Some(&ids[0]),
+            Some(&key('a')),
+            None,
+        )],
+    );
+    let _audio = with_audio(&db, mid);
+
+    let profile = db.upsert_voice_profile_by_name("Ada").expect("profile");
+    db.save_voice_profile_acoustic_embedding(
+        &profile,
+        &[1.0, 0.0, 0.0, 0.0],
+        crate::speaker_engine::embedder::EMBEDDING_MODEL_TAG,
+        4,
+    )
+    .expect("embedding");
+
+    let replay = CapturingReplay::new();
+    let _ = run_rederivation(&db, mid, &replay);
+
+    let embeddings = replay.seen_embeddings.lock().unwrap().clone();
+    let names = replay.seen_names.lock().unwrap().clone();
+    assert_eq!(
+        embeddings.len(),
+        1,
+        "the replay must receive the enrolled library, or it can never print a real name"
+    );
+    assert_eq!(embeddings[0].0, profile);
+    assert_eq!(names.len(), 1);
+    assert_eq!(names[0].1, "Ada");
+}
+
+/// A library stored under a DIFFERENT embedding model is not comparable to
+/// today's centroids, and handing it over would invite exactly the silent
+/// cross-model comparison `EMBEDDING_MODEL_TAG` exists to prevent.
+#[test]
+fn a_rederivation_ignores_a_library_from_another_embedding_model() {
+    let db = DbHandle::open_in_memory().unwrap();
+    let mid = "m-rederive-stale-tag";
+    let ids = seed_meeting(&db, mid, &["S1"]);
+    seed_rows(
+        &db,
+        mid,
+        &[segment(
+            "r1",
+            0,
+            1_000,
+            Some(&ids[0]),
+            Some(&key('a')),
+            None,
+        )],
+    );
+    let _audio = with_audio(&db, mid);
+
+    let profile = db.upsert_voice_profile_by_name("Ada").expect("profile");
+    db.save_voice_profile_acoustic_embedding(
+        &profile,
+        &[1.0, 0.0, 0.0, 0.0],
+        "some-older-model",
+        4,
+    )
+    .expect("embedding");
+
+    let replay = CapturingReplay::new();
+    let _ = run_rederivation(&db, mid, &replay);
+
+    assert!(
+        replay.seen_embeddings.lock().unwrap().is_empty(),
+        "a library from another model must not be handed to the replay"
     );
 }

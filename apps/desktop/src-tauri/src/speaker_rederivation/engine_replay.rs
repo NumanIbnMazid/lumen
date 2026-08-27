@@ -111,6 +111,17 @@ impl SpeakerReplaySource for EngineReplay {
         ));
         buffer.set_local_first(true);
         buffer.activate_audio_clock_contexts();
+        // Seed the enrolled library before any audio is fed, so a cluster can
+        // be recognised on the turn it becomes eligible rather than after the
+        // whole meeting has gone past (LUM-0245). Without this the replay had
+        // no candidates at all and could only ever produce `Speaker N`.
+        if !request.profile_embeddings.is_empty() {
+            buffer.load_profile_embeddings(request.profile_embeddings.clone());
+            buffer.load_profile_names(request.profile_names.clone());
+        }
+        if !request.profile_negatives.is_empty() {
+            buffer.load_profile_negative_examples(request.profile_negatives.clone());
+        }
         let tap = Arc::new(TurnAudioTap::new(16_000, 180));
         buffer.attach_turn_tap(Arc::clone(&tap));
         let sender = spawn_embedding_worker(Arc::downgrade(&buffer), Arc::clone(&tap));
