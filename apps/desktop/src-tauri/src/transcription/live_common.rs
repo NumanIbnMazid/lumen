@@ -1693,6 +1693,52 @@ pub fn reconnect_backoff_ms(attempt: u32) -> u64 {
         .min(8_000)
 }
 
+/// True when `text` begins with a Unicode combining/dependent mark — a
+/// character that can only follow a base letter and cannot start anything.
+///
+/// A row that begins with one is proof that text was cut between a consonant
+/// and its vowel sign. The owner's report was a Bengali row reading
+/// `ানেন। তবে আপনি...`, which starts with U+09BE BENGALI VOWEL SIGN AA and
+/// whose `জ` was stranded on the row above (LUM-0253).
+///
+/// Hand-written ranges rather than a Unicode crate, deliberately. This answers
+/// one narrow question — "can this character start a word?" — over the scripts
+/// Lumen transcribes, and it is a guard on a cut point rather than a
+/// segmentation algorithm. Being conservative is safe in exactly one direction:
+/// a mark this list misses means a cut that could have been refused was
+/// allowed, which is today's behaviour. A false positive would move a cut that
+/// was fine, so the list contains only characters that genuinely cannot begin
+/// text.
+pub fn starts_with_combining_mark(text: &str) -> bool {
+    let Some(first) = text.chars().next() else {
+        return false;
+    };
+    matches!(first as u32,
+        // Generic combining diacriticals, and the enclosing/supplement blocks.
+        0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20F0 | 0xFE20..=0xFE2F
+        // Hebrew points, Arabic marks and Quranic annotation.
+        | 0x0591..=0x05BD | 0x05BF | 0x05C1..=0x05C2 | 0x05C4..=0x05C5 | 0x05C7
+        | 0x0610..=0x061A | 0x064B..=0x065F | 0x0670 | 0x06D6..=0x06DC | 0x06DF..=0x06E4
+        | 0x06E7..=0x06E8 | 0x06EA..=0x06ED
+        // Devanagari, Bengali, Gurmukhi, Gujarati, Oriya.
+        | 0x0900..=0x0903 | 0x093A..=0x094F | 0x0951..=0x0957 | 0x0962..=0x0963
+        | 0x0981..=0x0983 | 0x09BC | 0x09BE..=0x09CD | 0x09D7 | 0x09E2..=0x09E3
+        | 0x0A01..=0x0A03 | 0x0A3C | 0x0A3E..=0x0A4D | 0x0A81..=0x0A83 | 0x0ABC
+        | 0x0ABE..=0x0ACD | 0x0B01..=0x0B03 | 0x0B3C | 0x0B3E..=0x0B4D | 0x0B56..=0x0B57
+        // Tamil, Telugu, Kannada, Malayalam, Sinhala.
+        | 0x0B82 | 0x0BBE..=0x0BCD | 0x0BD7 | 0x0C00..=0x0C04 | 0x0C3E..=0x0C56
+        | 0x0C81..=0x0C83 | 0x0CBC | 0x0CBE..=0x0CD6 | 0x0D00..=0x0D03 | 0x0D3B..=0x0D4D
+        | 0x0D57 | 0x0D81..=0x0D83 | 0x0DCA | 0x0DCF..=0x0DDF
+        // Thai, Lao, Tibetan, Myanmar vowel signs and tone marks.
+        | 0x0E31 | 0x0E34..=0x0E3A | 0x0E47..=0x0E4E | 0x0EB1 | 0x0EB4..=0x0EBC
+        | 0x0EC8..=0x0ECD | 0x0F71..=0x0F84 | 0x0F86..=0x0F87 | 0x102B..=0x103E
+        // Hangul jamo that can only follow, and CJK/Japanese voicing marks.
+        | 0x1160..=0x11FF | 0x3099..=0x309A
+        // Variation selectors and zero-width joiners, which never start text.
+        | 0x200D | 0xFE00..=0xFE0F
+    )
+}
+
 /// How long a stream must survive, having carried vendor traffic, before it
 /// counts as a working connection rather than one leg of a connect/drop loop.
 /// Without a floor here a vendor that accepts the socket, says one word and
@@ -1860,6 +1906,66 @@ pub fn is_auth_error(err: &str) -> bool {
 mod tests {
 
     use super::*;
+
+    /// LUM-0253. The owner's report was a Bengali transcript row beginning
+    /// `ানেন। তবে আপনি...` — U+09BE, a vowel sign whose consonant was stranded
+    /// on the row above. A row that starts with a mark is proof of a cut
+    /// between a letter and its mark.
+    #[test]
+    fn a_bengali_vowel_sign_cannot_start_text() {
+        // The exact reported string.
+        assert!(starts_with_combining_mark("ানেন। তবে আপনি আমাকে বলতে চান,"));
+        // The whole consonant it was torn from is fine.
+        assert!(!starts_with_combining_mark("জানেন। তবে আপনি"));
+    }
+
+    #[test]
+    fn marks_from_the_scripts_lumen_transcribes_are_all_caught() {
+        for (script, sample) in [
+            ("Bengali vowel sign AA", "\u{09BE}"),
+            ("Bengali virama", "\u{09CD}"),
+            ("Devanagari vowel sign I", "\u{093F}"),
+            ("Devanagari nukta", "\u{093C}"),
+            ("Arabic fatha", "\u{064E}"),
+            ("Hebrew point", "\u{05B4}"),
+            ("Tamil vowel sign", "\u{0BBE}"),
+            ("Telugu vowel sign", "\u{0C3E}"),
+            ("Thai vowel sign", "\u{0E34}"),
+            ("Japanese dakuten", "\u{3099}"),
+            ("combining acute", "\u{0301}"),
+            ("zero-width joiner", "\u{200D}"),
+        ] {
+            assert!(
+                starts_with_combining_mark(sample),
+                "{script} must not be allowed to start a row"
+            );
+        }
+    }
+
+    /// A false positive would move a cut that was fine, so ordinary text — in
+    /// every script — has to stay cuttable.
+    #[test]
+    fn ordinary_text_can_always_start_a_row() {
+        for sample in [
+            "We shipped it.",
+            "জানেন",       // Bengali consonant
+            "আমি",        // Bengali independent vowel
+            "हम",         // Devanagari consonant
+            "我们发布了", // Chinese
+            "こんにちは", // Japanese kana
+            "مرحبا",      // Arabic letter
+            "שלום",       // Hebrew letter
+            "Ελλάδα",     // Greek
+            "0123",
+            " leading space",
+            "",
+        ] {
+            assert!(
+                !starts_with_combining_mark(sample),
+                "{sample:?} is ordinary text and must stay cuttable"
+            );
+        }
+    }
 
     #[test]
     fn backoff_is_bounded_exponential() {
