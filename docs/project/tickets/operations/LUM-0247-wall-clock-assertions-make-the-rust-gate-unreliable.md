@@ -13,8 +13,8 @@
 ## What happens
 
 `cargo nextest run` fails intermittently on a clean tree with no code change. Two consecutive full
-runs gave `1436 passed; 2 failed` and then `1438 passed; 0 failed`. A `pnpm ci:parity` run at
-`c5d450cd` reported **Test (Rust) passed, 1438/1438**; the next run, at `6ed84f6d`, reported
+runs gave `1436 passed; 2 failed` and then `1438 passed; 0 failed`. A `pnpm ci:parity` run at commit
+`c5d450cd` reported **Test (Rust) passed, 1438/1438**; the next run, at commit `6ed84f6d`, reported
 **Test (Rust) failed** — same tree, different verdict.
 
 That makes the gate unusable for its one job. While hosted CI is blocked (LUM-0187), the parity
