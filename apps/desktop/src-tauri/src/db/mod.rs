@@ -15055,6 +15055,12 @@ mod streaming_insert_tests {
                 Value::Null,
                 Value::Integer(50),
                 Value::Integer(0),
+                // ?11 folder, ?12 tag — the organisation filter (LUM-0258).
+                // The base CTE is shared text, so its highest bind index sets
+                // how many every generated statement needs, whether or not that
+                // statement mentions it.
+                Value::Null,
+                Value::Null,
             ];
             let explain = |statement: &str, values: &[Value]| {
                 let mut stmt = conn
@@ -15068,8 +15074,8 @@ mod streaming_insert_tests {
                 .expect("collect exact production plan")
             };
             (
-                explain(&sql.count, &params[..8]),
-                explain(&sql.languages, &params[..7]),
+                explain(&sql.count, &params),
+                explain(&sql.languages, &params),
                 explain(&sql.page, &params),
             )
         };
