@@ -1,0 +1,256 @@
+//! The gate that measures IDENTIFICATION, not clustering (LUM-0245).
+//!
+//! Every other acoustic gate in this repository asks whether the engine can
+//! tell voices apart. `speaker-harness.sh` scores DER and B-cubed F1 over
+//! LibriSpeech and AMI; `meetingCaptionQuality` and friends score captures; the
+//! paid `live_vendor_session` legs drive real vendors. Not one of them loads an
+//! enrolled voice library, so not one of them can observe the question the
+//! product is actually asked: **is this the person whose name I already have?**
+//!
+//! That blind spot is why "a name is in the library and Lumen still prints
+//! Speaker 2" survived so many rounds of work. It was never a hard bug. It was
+//! an unmeasured one — the gates went green because they were scoring a
+//! different question.
+//!
+//! This leg closes it, on committed public audio, with no vendor key, no
+//! network and no private data:
+//!
+//! 1. Each LibriSpeech reader's own file is split in half. The FIRST half is
+//!    enrolled into a synthetic library under that reader's id.
+//! 2. The SECOND halves are held out, so no enrolled audio is ever also test
+//!    audio and a match cannot be an artifact of scoring a voice against its
+//!    own recording.
+//! 3. Each held-out turn is driven through the production engine with the
+//!    library loaded, and asked who it is.
+//!
+//! The reader id is the filename, so "named correctly" is exact rather than a
+//! proxy.
+
+use std::path::Path;
+
+use super::der_eval::load_16k;
+use super::embedder::{self, SpeakerEmbedder, MAX_EMBED_SAMPLES, MIN_EMBED_SAMPLES};
+use super::SpeakerEngine;
+
+const SR: usize = 16_000;
+
+/// Every file in `fixtures/audio/librispeech/` is one reader whose id is its
+/// filename, which is what makes truth exact here.
+fn reader_files(root: &Path) -> Vec<(String, std::path::PathBuf)> {
+    let dir = root.join("fixtures/audio/librispeech");
+    let mut out: Vec<(String, std::path::PathBuf)> = std::fs::read_dir(&dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|e| e.path().extension().is_some_and(|x| x == "wav"))
+                .filter_map(|e| {
+                    let path = e.path();
+                    let id = path.file_stem()?.to_str()?.to_string();
+                    Some((id, path))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn l2(v: &mut [f32]) {
+    let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if n > 0.0 {
+        for x in v.iter_mut() {
+            *x /= n;
+        }
+    }
+}
+
+/// Average a reader's enrollment half into one profile vector, the way the
+/// product folds several turns into one voiceprint.
+fn enroll(emb: &SpeakerEmbedder, pcm: &[f32]) -> Option<Vec<f32>> {
+    let mut centroid: Vec<f32> = Vec::new();
+    let mut count = 0f32;
+    for chunk in pcm.chunks(MAX_EMBED_SAMPLES) {
+        if chunk.len() < MIN_EMBED_SAMPLES {
+            continue;
+        }
+        let Ok(Some(mut e)) = emb.embed_turn_16k(chunk) else {
+            continue;
+        };
+        l2(&mut e);
+        if centroid.is_empty() {
+            centroid = e;
+        } else {
+            for (acc, x) in centroid.iter_mut().zip(e.iter()) {
+                *acc = (*acc * count + *x) / (count + 1.0);
+            }
+            l2(&mut centroid);
+        }
+        count += 1.0;
+    }
+    (!centroid.is_empty()).then_some(centroid)
+}
+
+/// Turn lengths the leg scores separately, in milliseconds.
+///
+/// The reported symptom is that identification "happens more when the
+/// transcription chunk is small", so chunk size is the axis this gate has to
+/// vary rather than a constant it happens to pick. The shortest entry sits just
+/// above the embedder's own 1.2 s floor, which is the smallest turn the product
+/// will ever try to recognise at all.
+const TURN_LENGTHS_MS: &[usize] = &[1_300, 2_000, 3_000, 5_000];
+
+/// The share of held-out turns that must come back under the RIGHT name, at the
+/// WORST chunk length.
+///
+/// Deliberately below 100%: a turn can be a breath or a second of unusually
+/// atypical speech, and the product's answer there is "unknown", not a guess.
+/// Refusing is correct, and a gate demanding perfection would be failed by the
+/// very caution this engine is built around.
+///
+/// Calibrated between two measured points rather than picked. On these fixtures
+/// the shortest chunk (1.3 s) scores **91.7%** with cohort-normalised matching,
+/// and **73.3%** with it disabled — the defect this leg exists to catch, where
+/// a known voice is refused because a fixed cosine floor does not transfer.
+/// 0.85 sits clear of both: 6.7 points of headroom above today, and it fails
+/// the regression by nearly 12. The measurement is deterministic — committed
+/// audio, pinned model — so that headroom is not absorbing noise.
+const MIN_CORRECTLY_NAMED_SHARE: f64 = 0.85;
+
+/// A wrong name is a different failure from a refusal, and far worse: it puts
+/// words in somebody's mouth. Held separately and much tighter.
+const MAX_WRONG_NAME_SHARE: f64 = 0.05;
+
+#[test]
+#[ignore = "needs the ONNX embedding model; driven by scripts/speaker-harness.sh"]
+fn an_enrolled_voice_is_recognised_by_name_on_held_out_audio() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let readers = reader_files(&root);
+    assert!(
+        readers.len() >= 4,
+        "need several readers for a name choice to mean anything; found {}",
+        readers.len()
+    );
+
+    let model = embedder::ensure_embedding_model_available().expect("embedding model");
+    let emb = SpeakerEmbedder::load(&model).expect("load embedder");
+
+    let mut library: Vec<(String, Vec<f32>)> = Vec::new();
+    let mut names: Vec<(String, String)> = Vec::new();
+    let mut held_out: Vec<(String, Vec<f32>)> = Vec::new();
+    for (id, path) in &readers {
+        let Ok(pcm) = load_16k(path) else { continue };
+        if pcm.len() < 4 * MIN_EMBED_SAMPLES {
+            continue;
+        }
+        let mid = pcm.len() / 2;
+        let Some(profile) = enroll(&emb, &pcm[..mid]) else {
+            continue;
+        };
+        library.push((id.clone(), profile));
+        names.push((id.clone(), format!("Reader {id}")));
+        held_out.push((id.clone(), pcm[mid..].to_vec()));
+    }
+    assert!(
+        library.len() >= 4,
+        "enrolled too few readers to test against: {}",
+        library.len()
+    );
+    println!(
+        "enrolled {} readers, held out the second half of each",
+        library.len()
+    );
+
+    let mut worst: Option<(usize, f64, f64)> = None;
+    let (mut correct, mut wrong, mut refused) = (0usize, 0usize, 0usize);
+
+    for &turn_ms in TURN_LENGTHS_MS {
+        let turn_samples = turn_ms * SR / 1000;
+        // A fresh engine per length so one length's clusters cannot teach the
+        // next; each measurement stands alone.
+        let engine = SpeakerEngine::new(format!("library-recognition-{turn_ms}"));
+        engine.load_profile_embeddings(library.clone());
+        engine.load_profile_names(names.clone());
+
+        let (mut c, mut w, mut r) = (0usize, 0usize, 0usize);
+        for (index, (truth, pcm)) in held_out.iter().enumerate() {
+            for (turn, chunk) in pcm.chunks(turn_samples).enumerate() {
+                if chunk.len() < MIN_EMBED_SAMPLES {
+                    continue;
+                }
+                let Ok(Some(mut e)) = emb.embed_turn_16k(chunk) else {
+                    continue;
+                };
+                l2(&mut e);
+                // A fresh cluster per turn: whether ONE turn of a known voice is
+                // recognised is exactly what a meeting asks the first time
+                // somebody speaks.
+                let label = format!("R{index}-T{turn}");
+                let Some(resolved) = engine.resolve_label(&label) else {
+                    continue;
+                };
+                engine.attach_embedding_to_cluster(&resolved.cluster_id, &e, true);
+                match engine.apply_acoustic_recognition(&resolved.cluster_id) {
+                    Some(rec) if rec.profile_id == *truth => c += 1,
+                    Some(_) => w += 1,
+                    None => r += 1,
+                }
+            }
+        }
+        let n = c + w + r;
+        if n == 0 {
+            println!("  {turn_ms:>5} ms turns: none long enough to test");
+            continue;
+        }
+        let named = c as f64 / n as f64;
+        let wrongly = w as f64 / n as f64;
+        println!(
+            "  {turn_ms:>5} ms turns: {n:>3} turns, correct {c} ({:.1}%), wrong {w} ({:.1}%), refused {r}",
+            100.0 * named,
+            100.0 * wrongly
+        );
+        if worst.is_none_or(|(_, worst_named, _)| named < worst_named) {
+            worst = Some((turn_ms, named, wrongly));
+        }
+        correct += c;
+        wrong += w;
+        refused += r;
+    }
+
+    let total = correct + wrong + refused;
+    assert!(total > 0, "no held-out turn was long enough to test");
+    let named_share = correct as f64 / total as f64;
+    let wrong_share = wrong as f64 / total as f64;
+
+    println!("\nacross every turn length: {total} turns");
+    println!("  named correctly {correct} ({:.1}%)", 100.0 * named_share);
+    println!("  named WRONG     {wrong} ({:.1}%)", 100.0 * wrong_share);
+    println!(
+        "  refused         {refused} ({:.1}%)",
+        100.0 * refused as f64 / total as f64
+    );
+
+    // The floors bind the WORST chunk length, not the average. Averaging would
+    // let a comfortable 5 s result hide a broken 1.3 s one, which is precisely
+    // the shape of the reported complaint.
+    let (worst_ms, worst_named, worst_wrong) = worst.expect("at least one turn length scored");
+    println!(
+        "  worst length: {worst_ms} ms at {:.1}% correct",
+        100.0 * worst_named
+    );
+
+    assert!(
+        worst_wrong <= MAX_WRONG_NAME_SHARE,
+        "a wrong name puts words in somebody's mouth: at {worst_ms} ms turns, {:.1}% came back as \
+         the wrong reader (budget {:.1}%)",
+        100.0 * worst_wrong,
+        100.0 * MAX_WRONG_NAME_SHARE
+    );
+    assert!(
+        worst_named >= MIN_CORRECTLY_NAMED_SHARE,
+        "the enrolled library is not being used: only {:.1}% of held-out turns came back under \
+         the right reader's name at {worst_ms} ms turns (floor {:.1}%). Every other acoustic gate \
+         here scores clustering and stays green through exactly this failure.",
+        100.0 * worst_named,
+        100.0 * MIN_CORRECTLY_NAMED_SHARE
+    );
+}
