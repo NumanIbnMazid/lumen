@@ -1,13 +1,14 @@
 # LUM-0244 — Live meetings: speaker over-splitting, unknown short chunks, broken words, slow speaker ID
 
-**Status:** In Progress
+**Status:** In Review
 **Issue:** #307
 **Track:** desktop-quality
 **Priority:** P1
 **Type:** bug
 **Owner:** Unassigned
 **Created:** 2026-08-26
-**Updated:** 2026-08-26
+**Updated:** 2026-08-27
+**Landed:** `e0d6762a` on `fix/lum-0244-live-speaker-transcription` (PR #308)
 **Related:** LUM-0192, LUM-0227, LUM-0232, LUM-0103, LUM-0205, LUM-0206, LUM-0214, LUM-0230, LUM-0231
 
 ## Problem statement and user impact
