@@ -335,3 +335,36 @@ number alone — that is exactly the mistake the 53% row precision already caugh
 
 This is a new model dependency, a new attribution obligation, an extra model download for every
 install, and additional CPU per session. It is an owner decision, not an engine one.
+
+
+### 2026-08-27 — the fix that reaches meetings already recorded
+
+Everything above changes the next meeting. Nothing above changed the 361 already on disk, and
+there is a shipped button for exactly that: `rederive_speakers` replays a saved meeting's own
+audio and stored finals through the current engine and writes the result back
+(LUM-0224).
+
+**It could not print a real name. Not rarely — never.** `EngineReplay` builds a throwaway
+`LiveTranscriptBuffer` and was handed only `{meeting_id, audio_path, finals}`. Nothing called
+`load_profile_embeddings` on it, so the engine ran with **zero enrolled candidates**,
+`acoustic_library_match_iter` returned `NoEvidence` for every cluster, and a re-derivation could
+only ever produce `Speaker 1`, `Speaker 2`, … however plainly the audio matched an enrolled
+voice. That is the owner's reported symptom, in its own dedicated code path, with a 100% failure
+rate.
+
+The live path has always seeded the library (`ipc/transcription.rs::seed_acoustic_voice_library`,
+embeddings + names + correction negatives, before the first final). The replay calls itself "the
+current engine" and was missing the one input that engine needs to recognise a person, so the two
+were never the same engine.
+
+Fixed in commit `ab722d83`: `ReplayRequest` carries the library, loaded by `run_rederivation`
+because that layer holds the DB and the replay deliberately does not — the same split the audio
+layer uses. A DB read failure degrades to "no acoustic library" exactly as the live seed does, so
+a missing library never blocks a re-derivation that would still improve clustering. The load goes
+through `get_voice_profile_acoustic_embeddings(EMBEDDING_MODEL_TAG)`, so a library stored under an
+older embedding model is still refused rather than silently cross-compared.
+
+Consequence for the owner: every meeting already on disk with its audio retained can now be
+re-derived and pick up all of this ticket's work — the cohort-normalised matching, the duplicate
+exemption, the name re-verification, the in-room absorption and the sliver inheritance — instead
+of only future recordings benefiting.
