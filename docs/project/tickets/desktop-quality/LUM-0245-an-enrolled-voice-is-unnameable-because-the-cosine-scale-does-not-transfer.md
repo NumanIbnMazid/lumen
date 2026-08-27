@@ -240,11 +240,47 @@ unattributed 3 → **2**; Soniox 2 → **1**; Speechmatics 8 → 8. Every leg st
 speakers with exactly 4 engine clusters. ElevenLabs' ledger shows the new heal firing
 ("stop-time repair: 0 provider-correlated, 1 adjacent").
 
-### The honest ceiling
+### The honest ceiling — corrected after reading the prior work properly
 
-The remaining unknown rows are overwhelmingly the 324 that sit at a real handoff between two
-speakers. Adjacency cannot answer them by definition, and both acoustic routes were measured at
-71-79% — below the bar this product has decided on. Closing them needs evidence this repository
-does not currently have: overlap-aware diarization that can attribute a fragment shorter than the
-embedding floor. That is a different piece of work, not a threshold change, and it should not be
-attempted by loosening a gate.
+An earlier draft of this section said the remaining rows need "overlap-aware diarization that can
+attribute a fragment shorter than the embedding floor". That is wrong in an important way, and
+the repository already knows better.
+
+The remaining unknown rows are overwhelmingly the 324 at a real handoff between two speakers.
+Adjacency cannot answer them by definition, and both acoustic routes measured here reached only
+71-79%. But the deeper reason is already settled, in
+`.plumbline/runs/20260819-vendor-diarization-and-transcript-readability/`:
+
+**Where the loss is.** `measure-miss-decomposition.md` decomposes AMI miss with a zero residual.
+The largest single cause is `segmentation.rs`'s `run_mask = if is_single(m) { m } else { 0 }`:
+every frame where pyannote hears two people becomes nobody's turn. That is **19.13
+speaker-seconds, 13.72 DER points, 54% of all missed speech**. A further 32% is pyannote
+under-detecting overlap. Overlap in both forms is **85.9% of all miss**. The 1.2 s embedding
+floor costs 1.23%.
+
+**It was already built, and it was rejected on precision, not on ideas.**
+`DECISION-overlap-crediting.md` records six attempts and three independently designed gates, each
+measured on its own paid capture: precision **46%, 58%, 55%** — at n ≈ 12 the standard error is
+about 14 points, so all three are indistinguishable from a coin flip. Crediting the audio back
+does improve the acoustic gate a great deal (overlap-aware DER 27.65% → 18.34%), which is exactly
+why it is tempting. LUM-0230's rule decides it: at a coin flip Lumen genuinely cannot tell, so
+the row stays unattributed.
+
+**And the real blocker is not identification at all.** Every credit the best gate kept was
+cross-checked against AMI truth and **all 7 were correct**. The finals still went wrong because
+"the credit is narrow and the row is wide": during overlap two people genuinely are speaking, and
+**a transcript row cannot be divided below the vendor's own final** — the same floor LUM-0223
+reached independently. If the vendor packed two voices into one final, no engine change separates
+them.
+
+So the remaining work is not a rule, a threshold, or a gate. It is better diarization under
+overlap — the segmentation and embedding models themselves — scored against
+`scripts/speaker-harness.sh`'s published floors. The two gated implementations are preserved on
+`spike/overlap-precision-gate` (commit `7d5bfa9b`, commit `deba18c3`) so they can be re-tested cheaply the day
+the underlying precision changes.
+
+**Do not** attempt this by loosening a gate, by re-feeding pyannote's local slots into clustering
+(approach 9, eliminated with measurement in LUM-0223: slots were traced assigning the same slot
+to two different people twice and different slots to one person once — "no tenth approach on this
+evidence source"), or by widening the fragment inheritance beyond the duration-scaled bound
+measured above.
