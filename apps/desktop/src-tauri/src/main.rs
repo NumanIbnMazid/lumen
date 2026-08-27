@@ -699,6 +699,7 @@ fn main() {
             crate::ipc::calendar::get_calendar_url,
             crate::ipc::calendar::set_calendar_url,
             crate::ipc::calendar::set_meeting_attendees,
+            crate::ipc::calendar::meeting_attendees,
             crate::ipc::organisation::list_folders,
             crate::ipc::organisation::create_folder,
             crate::ipc::organisation::delete_folder,

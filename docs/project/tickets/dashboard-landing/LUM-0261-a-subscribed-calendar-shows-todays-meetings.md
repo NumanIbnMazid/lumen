@@ -87,6 +87,20 @@ The roster is stored **on the meeting**, not re-read from the calendar later, be
 be edited or deleted after the meeting happened and the recap would then be built from a list that
 no longer matches the recording.
 
+## The roster reaches the naming UI
+
+The speaker picker now offers a **From the invite** section: the attendees who are not already a
+named speaker in this meeting or a profile in the voice library. That is the *"which of these
+four?"* benefit delivered to the person doing the naming rather than to the matcher — a short list
+of the right names instead of a blank field.
+
+Two things keep this safe. The options route through the existing `new_name` target, the same path
+the free-text box already uses, so there is no new assignment logic to get wrong. And names already
+present as a speaker or a profile are filtered out, because offering the same person twice makes
+them look like two different choices.
+
+It touches no acoustic threshold.
+
 ## Still not done — the strong half
 
 The roster does **not** reach the speaker engine as a closed candidate set. That is the argument
