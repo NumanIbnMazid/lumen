@@ -1584,7 +1584,9 @@ fn d_spk_2_library_match_confidence_gate() {
     e.load_profile_embeddings(vec![("vp-b".into(), voice_b())]);
     // Confident single match.
     match e.seeded_acoustic_library_match(&r.cluster_id) {
-        LibraryMatchVerdict::Match { profile_id, cosine } => {
+        LibraryMatchVerdict::Match {
+            profile_id, cosine, ..
+        } => {
             assert_eq!(profile_id, "vp-a");
             assert!(cosine > 0.9);
         }
@@ -1742,7 +1744,10 @@ fn lum_0025_correction_negative_blocks_repeat_mistake() {
             cosine: e3
                 .embedding_for_cluster(&r3.cluster_id)
                 .map(|(c, _)| gates::cosine_similarity(&c, &voice_a()))
-                .unwrap_or(0.0)
+                .unwrap_or(0.0),
+            // One profile is far too small a roster to estimate a noise floor,
+            // so this is the absolute-cosine fallback, not a normalised match.
+            normalised: false,
         }
     );
 }

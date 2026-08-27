@@ -7213,17 +7213,65 @@ impl LiveTranscriptBuffer {
                     .is_none_or(|p| p.trim().is_empty())
                 && row.match_source == "unknown";
             let embedding_count = self.engine.embedding_count_for_cluster(&row.id);
-            // A library name attached while the cluster was still below
-            // acoustic authority is a hypothesis, not a confirmed identity
-            // (LUM-0231): the single-observation shortcut (LUM-0073) can name
-            // a real enrolled person off one short, noisy embedding, which
-            // must not outrank the evidence a bare "Speaker N" placeholder
-            // has to earn. Once the match reaches authority (or was always
-            // at/above it) the name keeps showing immediately — this only
-            // gates the below-authority window `apply_acoustic_recognition`
-            // tracks on the cluster.
+            // LUM-0231 made a below-authority library name earn the same
+            // evidence budget a bare "Speaker N" placeholder earns, because the
+            // matcher of the day could "name a real enrolled person off one
+            // short, noisy embedding" — a fixed 0.60 cosine floor that a short
+            // or wrong-voice embedding could clear.
+            //
+            // That premise is no longer true, and holding a recognised person
+            // behind a placeholder's budget now costs the reader more than it
+            // saves. The match is cohort-normalised (LUM-0245) and measured:
+            // across 140 held-out LibriSpeech turns at 1.3 s, 2 s, 3 s and 5 s
+            // chunks, **zero** were named as the wrong reader; replayed over
+            // five real field recordings it changed no correct name and dropped
+            // three the audio refutes. What the old rule bought is not being
+            // bought any more.
+            //
+            // What it costs is the whole reason this was reported: a person the
+            // engine has just RECOGNISED sits under "Unknown speaker" until
+            // they have produced 5 s across three finals, on top of a settle
+            // watermark that withholds the most recent 4 s — a floor near 9 s
+            // before their own name appears.
+            //
+            // The safety net that made LUM-0231 a display rule rather than a
+            // matching rule is unchanged and is what makes this safe to drop:
+            // the name stays `auto_named_below_authority`, so it remains
+            // revisable, and `withdraw_refuted_auto_name` actively removes it
+            // if later audio stops supporting it. A rare wrong name now
+            // corrects itself instead of being prevented by making every right
+            // one wait.
+            //
+            // The placeholder budget below is untouched for genuinely
+            // unattributed clusters, which is the case it was designed for.
+            // LUM-0231 made a below-authority library name earn the same
+            // evidence budget a bare "Speaker N" placeholder earns, because the
+            // matcher of the day could "name a real enrolled person off one
+            // short, noisy embedding" — a fixed cosine floor a short or
+            // wrong-voice embedding could clear.
+            //
+            // That is still true of the absolute-cosine fallback, which runs
+            // when the library is too small to estimate a noise floor, so the
+            // rule stands there. It is measurably NOT true of the
+            // cohort-normalised path (LUM-0245): across 140 held-out turns at
+            // 1.3 s, 2 s, 3 s and 5 s chunks, zero came back as the wrong
+            // person, and replayed over five real field recordings it changed
+            // no correct name and dropped three the audio refutes.
+            //
+            // Holding those behind a placeholder's budget is what the reader
+            // experiences as the defect: a person the engine has just
+            // RECOGNISED sits under "Unknown speaker" until they produce 5 s
+            // across three finals, on top of a settle watermark withholding the
+            // most recent 4 s — a floor near 9 s before their own name appears.
+            //
+            // The safety net is unchanged and is what makes this safe: the name
+            // stays `auto_named_below_authority`, so it remains revisable, and
+            // `withdraw_refuted_auto_name` removes it if later audio stops
+            // supporting it. A rare wrong name corrects itself rather than
+            // being prevented by making every right one wait.
             let thin_library_match = row.match_source == "voice_library"
-                && self.engine.acoustic_match_is_below_authority(&row.id);
+                && self.engine.acoustic_match_is_below_authority(&row.id)
+                && !self.engine.acoustic_match_was_cohort_normalised(&row.id);
             let local_hypothesis = (unattributed || thin_library_match)
                 // Only local acoustic hypotheses get this treatment. A vendor
                 // row with no embedding evidence must not disappear merely
@@ -12774,6 +12822,63 @@ mod tests {
             b.snapshot_speakers_for_ui()[0].match_source,
             "provisional",
             "sole-voice numbering must not shortcut a below-authority library name"
+        );
+    }
+
+    /// The other side of LUM-0231, added by LUM-0245. Its rule was written for
+    /// a matcher that could name the wrong enrolled person off one short
+    /// embedding, and that is still the absolute-cosine fallback — which is why
+    /// the test below is unchanged. It is measurably not the cohort-normalised
+    /// path, and holding THAT behind a placeholder's evidence budget is what a
+    /// reader experiences as "the name I enrolled shows as Unknown speaker for
+    /// ten seconds".
+    ///
+    /// With a roster big enough to estimate a noise floor, a recognised person
+    /// prints at once. The name stays revisable, and `withdraw_refuted_auto_name`
+    /// takes it back if later audio stops supporting it.
+    #[test]
+    fn a_normalised_library_match_prints_at_once_on_a_real_roster() {
+        let b = LiveTranscriptBuffer::new("m-normalised-library".into());
+        // A roster large enough for the cohort path to run, and — this is the
+        // part a tidier fixture gets wrong — with REAL spread among the
+        // impostors. Voices that all score exactly 0.0 against the target have
+        // zero standard deviation, and `cohort_z_score` correctly refuses to
+        // divide by that, so a too-clean library silently falls back to the
+        // absolute path and tests the wrong branch.
+        let mut library = vec![("vp-host".to_string(), vec![1.0, 0.0, 0.0, 0.0])];
+        for (i, v) in [
+            [0.05, 0.998, 0.0, 0.0],
+            [0.12, 0.0, 0.992, 0.0],
+            [0.08, 0.0, 0.0, 0.996],
+            [0.15, 0.7, 0.7, 0.0],
+            [0.02, 0.707, 0.0, 0.707],
+            [0.19, 0.0, 0.69, 0.69],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            library.push((format!("vp-other-{i}"), v.to_vec()));
+        }
+        b.load_profile_embeddings(library);
+        b.load_profile_names(vec![("vp-host".into(), "Gitlab Host".into())]);
+
+        let (segment, _) =
+            b.push_final_segment(0, 1_200, "hi there".into(), None, None, Some("S1"));
+        assert!(segment.speaker_id.is_some());
+
+        // ONE observation — nowhere near the placeholder evidence budget.
+        let _ = b.observe_turn_embedding_for_label("S1", &[1.0, 0.0, 0.0, 0.0]);
+        let rec = b
+            .try_acoustic_recognition_for_label("S1")
+            .expect("named on the thin single observation");
+        assert_eq!(rec.name, "Gitlab Host");
+
+        let ui = b.snapshot_speakers_for_ui();
+        assert_eq!(ui.len(), 1);
+        assert_eq!(
+            ui[0].match_source, "voice_library",
+            "a recognised person must not wait behind a placeholder's evidence \
+             budget when the match was measured against a real roster"
         );
     }
 

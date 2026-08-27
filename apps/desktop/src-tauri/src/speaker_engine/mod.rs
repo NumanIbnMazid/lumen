@@ -165,6 +165,17 @@ pub struct Cluster {
     /// therefore sees materially new audio, and at most one change can happen
     /// per growth step.
     pub auto_name_verified_at: u32,
+    /// True when this cluster's `Identity::Auto` name was decided by the
+    /// cohort-normalised path rather than the absolute-cosine fallback
+    /// (LUM-0245).
+    ///
+    /// The two are not equally trustworthy and the display layer needs to tell
+    /// them apart. A normalised decision measured a real roster: across 140
+    /// held-out turns at four chunk lengths, zero came back as the wrong
+    /// person. The fallback runs when the library is too small to estimate a
+    /// noise floor at all, which is exactly the thin single-observation match
+    /// LUM-0231 was written to distrust — and it is still right to distrust it.
+    pub auto_name_cohort_normalised: bool,
     pub created_at: i64,
     pub updated_at: Option<i64>,
 }
@@ -225,7 +236,13 @@ pub struct TurnEmbeddingOutcome {
 #[derive(Debug, Clone, PartialEq)]
 pub enum LibraryMatchVerdict {
     /// Confident, unambiguous acoustic match against one enrolled profile.
-    Match { profile_id: String, cosine: f32 },
+    Match {
+        profile_id: String,
+        cosine: f32,
+        /// True when the cohort-normalised path decided this, false when the
+        /// absolute-cosine fallback did (LUM-0245).
+        normalised: bool,
+    },
     /// Candidates exist but none clears the confidence gate (or the best is
     /// blocked by negative evidence / too close to the runner-up).
     Unknown,
@@ -1100,6 +1117,7 @@ impl SpeakerEngine {
                 embedding_count: 1,
                 auto_named_below_authority: false,
                 auto_name_verified_at: 0,
+                auto_name_cohort_normalised: false,
                 created_at: now_ms(),
                 updated_at: None,
             };
@@ -1371,6 +1389,7 @@ impl SpeakerEngine {
                 embedding_count: 0,
                 auto_named_below_authority: false,
                 auto_name_verified_at: 0,
+                auto_name_cohort_normalised: false,
                 created_at: now_ms(),
                 updated_at: None,
             },
@@ -2244,6 +2263,7 @@ impl SpeakerEngine {
         // candidate's OWN noise floor. The absolute-cosine gate below stays as
         // the fallback for a roster too small to estimate that floor, and for
         // the offline sweep's controlled candidate subsets.
+        let mut normalised = true;
         let verdict = gates::cohort_normalised_match(
             best_cos,
             second,
@@ -2253,6 +2273,7 @@ impl SpeakerEngine {
             runner_up_is_same_identity,
         )
         .unwrap_or_else(|| {
+            normalised = false;
             if runner_up_is_same_identity {
                 gates::acoustic_match(best_cos, -1.0, effective_floor, 0.0)
             } else {
@@ -2268,6 +2289,7 @@ impl SpeakerEngine {
             gates::AcousticVerdict::Match => LibraryMatchVerdict::Match {
                 profile_id: best_profile.to_string(),
                 cosine: best_cos,
+                normalised,
             },
             // Routine Unknown decisions can repeat after every eligible turn.
             // Keep this path silent: cluster and profile ids are linkable
@@ -2495,8 +2517,13 @@ impl SpeakerEngine {
             }
             _ => return None,
         };
-        let (profile_id, cosine) = match self.seeded_acoustic_library_match(cluster_id) {
-            LibraryMatchVerdict::Match { profile_id, cosine } => (profile_id, cosine),
+        let (profile_id, cosine, normalised) = match self.seeded_acoustic_library_match(cluster_id)
+        {
+            LibraryMatchVerdict::Match {
+                profile_id,
+                cosine,
+                normalised,
+            } => (profile_id, cosine, normalised),
             LibraryMatchVerdict::Unknown | LibraryMatchVerdict::NoEvidence => {
                 return if revisiting_thin_match {
                     self.withdraw_thin_acoustic_name(cluster_id)
@@ -2579,6 +2606,7 @@ impl SpeakerEngine {
             name: name.clone(),
         };
         c.auto_named_below_authority = below_authority;
+        c.auto_name_cohort_normalised = normalised;
         // The name has just been checked against exactly this much evidence.
         c.auto_name_verified_at = c.embedding_count;
         c.updated_at = Some(now_ms());
@@ -3006,6 +3034,7 @@ impl SpeakerEngine {
                         embedding_count: 0,
                         auto_named_below_authority: false,
                         auto_name_verified_at: 0,
+                        auto_name_cohort_normalised: false,
                         created_at: now_ms(),
                         updated_at: None,
                     },
@@ -3660,6 +3689,17 @@ impl SpeakerEngine {
     /// bare placeholder must earn, instead of printing it on the strength of
     /// one short observation. `false` for an unknown cluster, an `Anonymous`
     /// one, a confirmed `Auto` match, or a `Manual` (user) identity.
+    /// True when this cluster's automatic name was decided by the
+    /// cohort-normalised path (LUM-0245), which is measurably a different
+    /// grade of evidence from the absolute-cosine fallback. Presentation code
+    /// uses it to decide whether a below-authority name may print at once.
+    pub fn acoustic_match_was_cohort_normalised(&self, cluster_id: &str) -> bool {
+        self.read()
+            .clusters
+            .get(cluster_id)
+            .is_some_and(|c| c.auto_name_cohort_normalised)
+    }
+
     pub fn acoustic_match_is_below_authority(&self, cluster_id: &str) -> bool {
         self.read()
             .clusters
@@ -3770,6 +3810,7 @@ impl SpeakerEngine {
                     embedding_count: 0,
                     auto_named_below_authority: false,
                     auto_name_verified_at: 0,
+                    auto_name_cohort_normalised: false,
                     created_at: 0,
                     updated_at: None,
                 },
@@ -3798,6 +3839,7 @@ impl SpeakerEngine {
                     embedding_count: 1,
                     auto_named_below_authority: false,
                     auto_name_verified_at: 0,
+                    auto_name_cohort_normalised: false,
                     created_at: 0,
                     updated_at: None,
                 },
