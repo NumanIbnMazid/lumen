@@ -666,3 +666,33 @@ unchanged; 3.5x the CPU; 109 MB instead of 25 MB per install. Better where the c
 marginally worse on one metric that is dominated by a cause the model cannot reach, at four times
 the download and three and a half times the compute. Owner decision, with nothing left to
 measure.
+
+
+### 2026-08-27 — adoption is blocked by three voices, and now we know which
+
+A model swap bumps `EMBEDDING_MODEL_TAG`, and by design that makes every stored voiceprint
+unreadable. `voiceprint_needs_rebuild` turns that from an erasure into a migration: a profile
+whose vector predates the change is treated as a gap and rebuilt from a retained recording, by
+machinery that already existed for filling gaps.
+
+The migration only reaches a profile that has attributed segments in a meeting whose audio is
+still on disk. Measured against the field library:
+
+| | profiles |
+| --- | ---: |
+| carrying a voiceprint | 32 |
+| **rebuildable from a retained recording** | **29** |
+| named in meetings whose audio is gone | **3** |
+| never linked to a speaker row | 0 |
+
+**So adopting a new embedder today would permanently lose three enrolled voices.** Not degrade
+them — lose them, with no audio anywhere to rebuild from. That is the honest reason not to adopt,
+and it is a measurement rather than a preference: trading three people out of the library to gain
+1.6 points at 1.3 s chunks is a bad trade, and an irreversible one.
+
+**The precondition is now specific.** Those three profiles need either their audio restored or a
+fresh enrollment before any model change. Once they do, adoption costs nothing but CPU and
+download, because the other 29 repair themselves.
+
+That is the whole model question, reduced to one actionable item. Nothing else about the swap is
+unresolved: identification, purity, DER and cost are all measured above.
