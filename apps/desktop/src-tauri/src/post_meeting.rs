@@ -440,6 +440,13 @@ fn run_recap_and_persist(
         recap_detail,
         transcript_lines,
         coverage,
+        // LUM-0251: the transcript now gets these names right; the summary built
+        // on top of it should too, or the recap re-misspells what the
+        // vocabulary just fixed.
+        crate::vocabulary::recap_prompt_block(
+            &db.load_vocabulary(crate::sync::supabase_auth::session_user_id().as_deref())
+                .unwrap_or_default(),
+        ),
         &mut should_abort_recap,
     )?;
 
