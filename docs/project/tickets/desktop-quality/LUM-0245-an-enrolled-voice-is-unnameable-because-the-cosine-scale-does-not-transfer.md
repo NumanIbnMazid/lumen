@@ -368,3 +368,33 @@ Consequence for the owner: every meeting already on disk with its audio retained
 re-derived and pick up all of this ticket's work — the cohort-normalised matching, the duplicate
 exemption, the name re-verification, the in-room absorption and the sliver inheritance — instead
 of only future recordings benefiting.
+
+
+### 2026-08-27 — the same question, asked of every path that builds an engine
+
+The re-derivation gap was found by asking "does this path have what the live path has?". Asked
+systematically, it found a second one.
+
+**A voice enrolled mid-meeting was invisible for the rest of that meeting.** The library is
+seeded into a live session exactly once, at record start (`ipc/recording.rs`). Naming a speaker
+during a meeting DOES write their acoustic voiceprint to the library —
+`enroll_speaker_voice_prints` saves the cluster centroid against the profile — and the running
+engine was never told. So minutes after the user did exactly what the product asked of them, if
+that person's cluster forked (a vendor relabel, a gap, a fresh acoustic context — any ordinary
+reason a new cluster is born) it came back as another "Speaker N", with their name sitting in a
+library the engine was not reading.
+
+Fixed in commit `d4542b88`: after a successful enrollment the profile is pushed into the live
+engine's library, reading the merged vector back from the database rather than reusing the
+cluster centroid, because the save is a count-weighted merge across sessions and the canonical
+library vector is what every other session matches against.
+
+**The audit is complete for this class.** Exactly two production sites construct a
+`LiveTranscriptBuffer` — `audio/mod.rs` (live, seeded by `ipc/recording.rs`) and
+`speaker_rederivation/engine_replay.rs` (fixed in commit `ab722d83`). Both now seed the library,
+and the live one now also refreshes it when the library grows underneath it. The batch
+Speechmatics path builds no buffer and uses vendor-side diarization, so it is not in this class.
+
+Both of these were **100% failure**, not intermittent, in code paths whose whole purpose is to put
+a known name on a known voice. Neither would ever have been caught by measuring the live path,
+which is what every existing gate measures.
