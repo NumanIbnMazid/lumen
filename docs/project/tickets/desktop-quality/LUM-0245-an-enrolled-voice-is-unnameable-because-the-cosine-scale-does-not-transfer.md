@@ -284,3 +284,54 @@ the underlying precision changes.
 to two different people twice and different slots to one person once — "no tenth approach on this
 evidence source"), or by widening the fragment inheritance beyond the duration-scaled bound
 measured above.
+
+
+### 2026-08-27 — the model lever, researched and scoped (not started)
+
+`DECISION-overlap-crediting.md` ends by naming the only remaining lever: better diarization under
+overlap, in the segmentation and embedding models themselves. That was taken seriously here
+rather than left as a sentence.
+
+**Why the current model caps this.** pyannote segmentation-3.0 emits a 7-class powerset —
+silence, three singletons, three PAIRS — so its mask can express at most **two** simultaneous
+speakers, and `measure-miss-decomposition.md` shows the last 0.22 DER points on AMI are
+unreachable through the mask alone where three or four people overlap. More importantly Lumen
+discards the pair classes entirely (`run_mask = if is_single(m) { m } else { 0 }`).
+
+**The candidate.** NVIDIA `diar_streaming_sortformer_4spk-v2` is an end-to-end STREAMING diarizer
+that emits a `T x 4` matrix of per-speaker activity probabilities — multiple speakers active in
+the same frame is its native output, not a class it has to choose between. Licence **CC-BY-4.0**,
+the same posture as the WeSpeaker embedder already shipped. 16 kHz mono. Frame resolution 80 ms,
+which is COARSER than pyannote's 16.875 ms and matters for the sub-150 ms sliver population.
+A third-party ONNX export exists (`Scrybl/diar_streaming_sortformer_4spk-v2.1`) with a stateful
+contract — `chunk`/`spkcache`/`fifo` in, `spkcache_fifo_chunk_preds (B,T,4)` out — because
+NVIDIA's own export path fails on dynamic slicing. That export is unverified and its correctness
+would have to be established before anything is believed.
+
+**The part that decides whether this is worth doing, and it is not the DER.** A better overlap
+model raises DER a lot on paper: the arithmetic ceiling for crediting overlap is 14.15% against
+the 22.74% shipped, and a real implementation reached 18.34%. But DER is not what the reader
+sees. The row-level result of that same implementation was ~53% precision, and the reason was
+**not** bad identification — all 7 credits checked against AMI truth were correct. It was that
+"the credit is narrow and the row is wide": rows come from the vendor's finals, and a better
+diarizer does not make a vendor final divisible.
+
+So the expected value splits by vendor, and this is the finding:
+
+- **Soniox and Speechmatics own their own segmentation.** Soniox already flushes a final on
+  `SonioxFlushReason::SpeakerSwitch`; Speechmatics stamps a speaker per word. Where the vendor
+  labelled two people's words under one tag, that is vendor misrecognition and no local model
+  reaches it. A better diarizer helps these paths **least**.
+- **ElevenLabs sends no diarization at all** (`elevenlabs.rs`: "segments carry no speaker label"),
+  so Lumen owns the segmentation and `commit_segment` splits by `local_speaker_at`. Here a better
+  overlap model improves row splitting **directly**, and ElevenLabs is the vendor with the worst
+  unattributed counts. The same applies to the local-first path generally.
+
+**Recommendation.** Scope it as an ElevenLabs / local-first experiment first, where the row
+boundary is ours to move, and gate it on the bars already pre-registered: harness overlap-aware
+DER falls with confusion flat and LibriSpeech byte-identical, and every newly named final right
+at least 18 times in 20 against AMI truth. Do not adopt it for the vendor-labelled paths on a DER
+number alone — that is exactly the mistake the 53% row precision already caught once.
+
+This is a new model dependency, a new attribution obligation, an extra model download for every
+install, and additional CPU per session. It is an owner decision, not an engine one.
