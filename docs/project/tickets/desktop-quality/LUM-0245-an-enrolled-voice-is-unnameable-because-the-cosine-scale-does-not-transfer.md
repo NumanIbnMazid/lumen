@@ -641,6 +641,28 @@ route after threshold work closed, and a drop-in candidate improves the reported
 precision cost. Not decided, because it is not an engine question: whether +1.6 points at 1.3 s
 justifies 3.5x the CPU, four times the download, and the battery that follows on a laptop.
 
-Before adoption it also needs the DER legs re-run under the candidate — this gate scores
-identification only, and a model that identifies better could still cluster differently. That
-plumbing does not exist yet; `LUMEN_EVAL_EMBEDDER` covers this leg alone.
+**The DER legs, now run under the candidate too.** `LUMEN_EVAL_EMBED_MODEL` already existed but
+only swapped the embedder for the harness's DIAGNOSTIC sections — the gated pipeline leg kept
+running the production embedder, so no candidate could ever be scored on the numbers that gate.
+`LUMEN_EVAL_EMBEDDER` now reaches that leg as well, and the answer is genuinely mixed:
+
+| leg | metric | shipped | candidate |
+| --- | --- | ---: | ---: |
+| librispeech-20spk | DER | 17.94% | 17.94% |
+| | tw-B3-F1 | 0.957 | 0.957 |
+| ami-es2004a | DER | 22.74% | **23.51%** |
+| | tw-B3-F1 | 0.967 | **0.976** |
+| | count-B3-F1 | 0.881 | **0.904** |
+
+So the candidate is better at telling people apart — purity up on both B3-F1 measures — and
+**0.77 points worse on AMI DER**, which still passes its 0.38 bound comfortably. LibriSpeech does
+not move at all. That is consistent with the miss decomposition already on file: AMI DER here is
+92% missed speech, and miss is upstream of the embedder, so a better embedder cannot fix it and
+can shift it slightly by making different assignments.
+
+**The complete picture for the decision, then.** Identification at the shortest chunk 96.7% →
+98.3%; cluster purity up on AMI; AMI DER 0.77 points worse but inside its bound; LibriSpeech
+unchanged; 3.5x the CPU; 109 MB instead of 25 MB per install. Better where the complaint is,
+marginally worse on one metric that is dominated by a cause the model cannot reach, at four times
+the download and three and a half times the compute. Owner decision, with nothing left to
+measure.
