@@ -598,45 +598,16 @@ export function SessionDetail() {
         </div>
       </div>
 
-      <div className="mt-6 flex min-h-0 flex-1 gap-0 overflow-hidden">
+      <div className="mt-6 flex min-h-0 flex-1 gap-4 overflow-hidden">
         {/* Main tab content */}
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          {(showAssistant || assistantAnimOut) && id ? (
-            <div
-              className={`min-h-0 flex-1 overflow-hidden rounded-2xl border max-[640px]:fixed max-[640px]:inset-2 max-[640px]:z-[200] ${assistantAnimOut ? 'lumen-assistant-exit' : 'lumen-assistant-enter'}`}
-              style={{
-                background: 'var(--lumen-bg-deep)',
-                borderColor: 'var(--lumen-glass-border)',
-              }}
-            >
-              <SessionAssistant
-                meetingId={id}
-                isLive={isLive}
-                captureDurationMs={session?.durationMs ?? null}
-                onClose={closeAssistant}
-                onJumpToTranscript={(startMs) => {
-                  const t = Math.max(0, Math.floor(startMs));
-                  const previousState =
-                    location.state != null && typeof location.state === 'object'
-                      ? { ...(location.state as Record<string, unknown>) }
-                      : {};
-                  closeAssistant();
-                  navigate(`/sessions/${id}/echo?t=${t}`, {
-                    state: { ...previousState, recapJumpMs: t },
-                  });
-                }}
-              />
-            </div>
-          ) : null}
           {/* Tab content — recap stays mounted (hidden off-tab) so summary pipeline UI survives tab switches */}
           {id && (
             <div
               className={
-                activeTab === 'summary' && !showAssistant && !assistantAnimOut
-                  ? 'flex min-h-0 flex-1 flex-col overflow-y-auto'
-                  : 'hidden'
+                activeTab === 'summary' ? 'flex min-h-0 flex-1 flex-col overflow-y-auto' : 'hidden'
               }
-              aria-hidden={activeTab !== 'summary' || showAssistant || assistantAnimOut}
+              aria-hidden={activeTab !== 'summary'}
             >
               {/* Recap reads as a document — a generous reading column (LUM-0092:
                   widened from 3xl→5xl so it uses the horizontal space instead of
@@ -661,7 +632,7 @@ export function SessionDetail() {
               </div>
             </div>
           )}
-          {activeTab === 'transcript' && !showAssistant && !assistantAnimOut && (
+          {activeTab === 'transcript' && (
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
               <EchoTab
                 meetingId={id ?? null}
@@ -672,7 +643,7 @@ export function SessionDetail() {
               />
             </div>
           )}
-          {activeTab === 'notes' && !showAssistant && !assistantAnimOut && (
+          {activeTab === 'notes' && (
             <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
               {/* Notes are a document too — same reading-column constraint. */}
               <div className="mx-auto w-full max-w-5xl">
@@ -680,7 +651,7 @@ export function SessionDetail() {
               </div>
             </div>
           )}
-          {activeTab === 'audioPlayback' && !showAssistant && !assistantAnimOut && (
+          {activeTab === 'audioPlayback' && (
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
               <PlaybackTab
                 meetingId={id ?? null}
@@ -690,13 +661,46 @@ export function SessionDetail() {
               />
             </div>
           )}
-          {activeTab === 'videoPlayback' && !showAssistant && !assistantAnimOut && (
+          {activeTab === 'videoPlayback' && (
             <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
               <VideoPlaybackTab />
             </div>
           )}
         </div>
         {/* end main tab content */}
+        {(showAssistant || assistantAnimOut) && id ? (
+          <aside
+            aria-label="AI assistant"
+            // A rail, not a takeover (LUM-0254). The whole complaint was that
+            // asking a question hid the thing you were asking about, and a
+            // centred modal would hide it just as thoroughly. Fixed width so
+            // the transcript keeps the rest; below 640px there is no room for
+            // two columns, so it becomes the overlay it always was there.
+            className={`min-h-0 w-[380px] shrink-0 overflow-hidden rounded-2xl border max-[640px]:fixed max-[640px]:inset-2 max-[640px]:z-[200] max-[640px]:w-auto ${assistantAnimOut ? 'lumen-assistant-exit' : 'lumen-assistant-enter'}`}
+            style={{
+              background: 'var(--lumen-bg-deep)',
+              borderColor: 'var(--lumen-glass-border)',
+            }}
+          >
+            <SessionAssistant
+              meetingId={id}
+              isLive={isLive}
+              captureDurationMs={session?.durationMs ?? null}
+              onClose={closeAssistant}
+              onJumpToTranscript={(startMs) => {
+                const t = Math.max(0, Math.floor(startMs));
+                const previousState =
+                  location.state != null && typeof location.state === 'object'
+                    ? { ...(location.state as Record<string, unknown>) }
+                    : {};
+                closeAssistant();
+                navigate(`/sessions/${id}/echo?t=${t}`, {
+                  state: { ...previousState, recapJumpMs: t },
+                });
+              }}
+            />
+          </aside>
+        ) : null}
       </div>
       {showDeleteConfirm && (
         <dialog

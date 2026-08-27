@@ -573,7 +573,10 @@ export function SessionAssistant({
 
   return (
     <section
-      className="mx-auto flex h-full w-full max-w-6xl flex-col overflow-hidden"
+      // `@container` rather than a viewport breakpoint: this now lives in a
+      // 380px rail on a wide screen, where `sm:`/`lg:` still fire off the
+      // window and would lay a narrow column out as if it were the page.
+      className="@container mx-auto flex h-full w-full max-w-6xl flex-col overflow-hidden"
       aria-label="AI Assistant"
     >
       <header
@@ -691,7 +694,7 @@ export function SessionAssistant({
         </div>
       ) : null}
 
-      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-6 sm:px-6 lg:px-10">
+      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-6 @md:px-6 @2xl:px-10">
         {historyLoading ? (
           <output
             className="mx-auto max-w-4xl rounded-2xl p-5 text-sm"
@@ -777,7 +780,7 @@ export function SessionAssistant({
               </span>
             </div>
 
-            <div className="mt-8 grid gap-3 sm:grid-cols-2">
+            <div className="mt-8 grid gap-3 @lg:grid-cols-2">
               {ASSISTANT_STARTERS.map((starter) => (
                 <button
                   key={starter.title}
