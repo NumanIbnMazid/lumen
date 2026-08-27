@@ -613,7 +613,16 @@ const FINALIZE_ADJACENCY_GAP_MS: i64 = 750;
 /// Only heal a genuinely tiny stop-tail/start-head run. Without this duration
 /// cap, contiguous word finals could chain an old speaker across an entire new
 /// turn simply because every adjacent token has zero gap.
-const FINALIZE_MAX_UNATTRIBUTED_RUN_MS: i64 = 1_200;
+///
+/// 2.0 s (widened from 1.2 s, LUM-0244): measured on the 2026-08-27 live AMI
+/// vendor captures, every run in the 1.2–2.0 s band with the same resolved
+/// speaker on both sides healed *correctly* against word-level truth (4/4
+/// runs, 10 rows, Speechmatics; ElevenLabs added none), and nothing beyond
+/// 2.0 s was healable at all. The two refusal guards below — the acoustic
+/// timeline naming a different voice, or the vendor withholding the exact
+/// claim — are unchanged, so this only ever names more of the rows the
+/// evidence already agreed on.
+const FINALIZE_MAX_UNATTRIBUTED_RUN_MS: i64 = 2_000;
 
 /// A provider label may help split short local acoustic fragments only after
 /// it has independently overlapped one durable local speaker for a meaningful
@@ -1887,9 +1896,11 @@ pub struct TurnEvidence {
     /// (`transcription/live_vendor_session.rs`) forbids regardless of how
     /// correct the rejoin itself is. The fix was to stop Soniox from ever
     /// creating the split it was repairing — `soniox.rs`'s duration-cap flush
-    /// now defers, bounded, until the seam is a real word boundary — so
-    /// Soniox now always passes `false` here too, and the field is
-    /// unreachable-as-true from that path (see
+    /// is now cut at the last provable word boundary inside the accumulation
+    /// (`SegmentAccum::last_word_boundary_index`, LUM-0244, against the
+    /// whitespace convention a live session measured) — so Soniox now always
+    /// passes `false` here too, and the field is unreachable-as-true from
+    /// that path (see
     /// `soniox::the_deferral_ceiling_never_lets_soniox_signal_a_word_continuation`).
     ///
     /// The field and the merge branch below are kept rather than deleted:
@@ -5340,9 +5351,21 @@ impl LiveTranscriptBuffer {
             self.finish_soniox_boundary_stop();
         }
 
+        // LUM-0244: after the tail context and before the drain barrier, give
+        // every remembered first sighting its record. FIFO order guarantees
+        // all queued contexts land first; the barrier below waits for the
+        // pass to complete, so `acoustic_finalized` only flips once the
+        // stop-time promotion snapshot can see the drained clusters. The
+        // enqueue is retried to the same deadline — a dropped finalize would
+        // otherwise flip `acoustic_finalized` over a snapshot that never saw
+        // the sightings.
+        let finalize_enqueued = sender.finalize_pending_sightings(
+            deadline.saturating_duration_since(std::time::Instant::now()),
+        );
+
         let fifo_complete =
             sender.drain(deadline.saturating_duration_since(std::time::Instant::now()));
-        let complete = tail_complete && fifo_complete;
+        let complete = finalize_enqueued && tail_complete && fifo_complete;
         if complete {
             self.acoustic_finalized.store(true, Ordering::Relaxed);
         }
@@ -6143,6 +6166,27 @@ impl LiveTranscriptBuffer {
         self.engine.assign_turn_acoustically(embedding)
     }
 
+    /// [`crate::speaker_engine::SpeakerEngine::assign_turn_acoustically_corroborated`]
+    /// — the live path's origination-gated variant (LUM-0244).
+    pub fn assign_turn_acoustically_corroborated(
+        &self,
+        embedding: &[f32],
+    ) -> crate::speaker_engine::AcousticAssignment {
+        self.engine.assign_turn_acoustically_corroborated(embedding)
+    }
+
+    /// [`crate::speaker_engine::SpeakerEngine::originate_pending_voice`] —
+    /// stop-time-only origination for a remembered first sighting (LUM-0244).
+    pub fn originate_pending_voice(&self, embedding: &[f32]) -> Option<String> {
+        self.engine.originate_pending_voice(embedding)
+    }
+
+    /// [`crate::speaker_engine::SpeakerEngine::nearest_cluster_cosine`] —
+    /// read-only nearest-cluster lookup for the stop-time drain's fold bar.
+    pub fn nearest_cluster_cosine(&self, embedding: &[f32]) -> Option<(String, f32)> {
+        self.engine.nearest_cluster_cosine(embedding)
+    }
+
     /// Match-only attribution for evidence that must not create a person —
     /// see [`crate::speaker_engine::SpeakerEngine::attribute_turn_to_known_voice`].
     pub fn attribute_turn_to_known_voice(&self, embedding: &[f32]) -> Option<String> {
@@ -6187,6 +6231,17 @@ impl LiveTranscriptBuffer {
     #[cfg(test)]
     pub(crate) fn embedding_count_for_cluster(&self, cluster_id: &str) -> u32 {
         self.engine.embedding_count_for_cluster(cluster_id)
+    }
+
+    /// Test-observable: the local speaker timeline's raw spans.
+    #[cfg(test)]
+    pub(crate) fn local_timeline_snapshot_for_test(&self) -> Vec<(i64, i64, String)> {
+        self.local_timeline
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|s| (s.start_ms, s.end_ms, s.cluster_id.clone()))
+            .collect()
     }
 
     /// Point one committed segment at `speaker_id` (LUM-0066 late binding: a

@@ -119,22 +119,23 @@ const MAX_FRAMES_PER_WAKE: usize = 10;
 /// for the whole utterance. Flush finalized runs once they are long enough to
 /// carry an acoustic embedding; endpoint/finished still flushes any tail.
 const MAX_FINAL_RUN_MS_BEFORE_FLUSH: i64 = 1_200;
-/// LUM-0227 (never cut mid-word): extra time `flush_segment` may keep
-/// accumulating past `MAX_FINAL_RUN_MS_BEFORE_FLUSH` when the cap lands on a
-/// token with no trailing whitespace — the one shape that means the cut could
-/// fall inside a word (see `SonioxFlushReason::may_land_mid_word`).
+/// LUM-0244 (never cut mid-word): extra time `flush_segment` may keep
+/// accumulating past `MAX_FINAL_RUN_MS_BEFORE_FLUSH` when the accumulation
+/// has no internal word boundary at all — one long word still in flight,
+/// the only case the boundary cut cannot settle (see
+/// `SegmentAccum::last_word_boundary_index`).
 ///
 /// 400 ms is roughly one more word at a typical speaking rate (150 wpm ⇒
 /// ~400 ms/word): enough for the vendor's next final token to arrive and
-/// settle whether the seam already closed, without the wait becoming
-/// perceptible against the 1.2 s a viewer already waits between duration-cap
-/// flushes. A live Soniox session measured first partial at 1.40 s and first
-/// final at 6.50 s (LUM-0191), so 400 ms is small next to either number — the
-/// owner has separately reported live transcription as slow, and this budget
-/// is sized to not add to that complaint. Past this ceiling, `flush_segment`
-/// flushes regardless, so a stream that happens to never yield whitespace
-/// cannot stall the caption indefinitely; the resulting split is a rare
-/// cosmetic artefact, never a rewrite of an already-committed row (see
+/// open a new word, without the wait becoming perceptible against the 1.2 s
+/// a viewer already waits between duration-cap flushes. A live Soniox
+/// session measured first partial at 1.40 s and first final at 6.50 s
+/// (LUM-0191), so 400 ms is small next to either number — the owner has
+/// separately reported live transcription as slow, and this budget is sized
+/// to not add to that complaint. Past this ceiling, `flush_segment` flushes
+/// regardless, so a stream that happens to never yield whitespace cannot
+/// stall the caption indefinitely; the resulting split is a rare cosmetic
+/// artefact, never a rewrite of an already-committed row (see
 /// `push_final_segment_with_turn_evidence`'s `continues_previous_word`,
 /// which this file now always answers `false`).
 const MAX_MID_WORD_DEFER_MS: i64 = 400;
@@ -1195,11 +1196,44 @@ impl TokenShapeCounts {
     }
 }
 
+/// One final token's extent inside the accumulator's `text`, kept so a
+/// duration-cap flush can cut at the last provable word boundary instead of
+/// wherever the clock happens to land (LUM-0244).
+#[derive(Clone)]
+struct AccumToken {
+    /// Byte offset where this token starts inside `text`.
+    start_byte: usize,
+    /// Provider-normalized timing, when the vendor carried any.
+    start_ms: Option<i64>,
+    end_ms: Option<i64>,
+    leading_ws: bool,
+    trailing_ws: bool,
+    confidence: Option<f64>,
+}
+
+/// What a boundary flush commits: everything before the cut, with the timing,
+/// confidence and lexical evidence that belong to the prefix only. The
+/// accumulator keeps the remainder and continues accumulating into it.
+struct FlushedPrefix {
+    text: String,
+    start_ms: Option<i64>,
+    end_ms: Option<i64>,
+    speaker: Option<String>,
+    language: Option<String>,
+    confidence: Option<f64>,
+    lexical_evidence: Vec<crate::db::TranscriptLexicalEvidenceJson>,
+}
+
 /// In-flight segment accumulated from Soniox final tokens until an endpoint
 /// (`<end>`), a speaker change, or a long-enough already-final run closes it.
 #[derive(Default)]
 struct SegmentAccum {
     text: String,
+    /// Per-token extents inside `text`, in arrival order. This is the raw
+    /// fact the flushed row used to lose: `text` is trimmed at flush, so
+    /// without per-token whitespace shapes there is no way to tell a word
+    /// boundary from a mid-word cut once the seam has passed.
+    tokens: std::collections::VecDeque<AccumToken>,
     start_ms: Option<i64>,
     end_ms: Option<i64>,
     /// Strictly validated normalized end retained only for boundary control.
@@ -1210,16 +1244,6 @@ struct SegmentAccum {
     confidence_sum: f64,
     confidence_count: usize,
     lexical_evidence: Vec<crate::db::TranscriptLexicalEvidenceJson>,
-    /// Whitespace shape of the first and last final token pushed into `text`,
-    /// `None` until a real (non-empty, non-control) token has been seen.
-    ///
-    /// LUM-0227: this is the raw fact `TokenShapeCounts` deliberately does not
-    /// keep per-boundary — whether *this specific* seam carries whitespace on
-    /// either side, which is what decides whether a duration-cap flush landed
-    /// mid-word. `text` is already trimmed by the time a segment is flushed,
-    /// so without these the shape is gone before `flush_segment` ever runs.
-    first_token_leading_whitespace: Option<bool>,
-    last_token_trailing_whitespace: Option<bool>,
 }
 
 impl SegmentAccum {
@@ -1238,24 +1262,137 @@ impl SegmentAccum {
     fn confidence(&self) -> Option<f64> {
         super::live_common::mean_provider_confidence(self.confidence_sum, self.confidence_count)
     }
-    /// Record one final token's whitespace shape, keeping only the first and
-    /// last seen since those are the two edges of this segment's eventual
-    /// seams. Mirrors `TokenShapeCounts::observe`'s control/empty filtering so
-    /// the two stay in agreement about what counts as a real token.
-    fn observe_token_shape(&mut self, token: &str) {
-        if token.is_empty() || token == ENDPOINT_TOKEN || token == FINALIZE_TOKEN {
+    /// Append one final token verbatim, recording its extent and whitespace
+    /// shape. Control tokens never reach this: the receive loop handles
+    /// `<end>`/`<fin>` before the final-token branch.
+    fn push_token(
+        &mut self,
+        token: &str,
+        start_ms: Option<i64>,
+        end_ms: Option<i64>,
+        confidence: Option<f64>,
+    ) {
+        if token.is_empty() {
             return;
         }
-        if self.first_token_leading_whitespace.is_none() {
-            self.first_token_leading_whitespace = Some(token.starts_with(char::is_whitespace));
+        let start_byte = self.text.len();
+        self.text.push_str(token);
+        self.tokens.push_back(AccumToken {
+            start_byte,
+            start_ms,
+            end_ms,
+            leading_ws: token.starts_with(char::is_whitespace),
+            trailing_ws: token.ends_with(char::is_whitespace),
+            confidence,
+        });
+    }
+    /// Index of the first token *after* the last provable word boundary, if
+    /// one exists inside the accumulation.
+    ///
+    /// A boundary before token `i` is provable under either vendor whitespace
+    /// convention: token `i - 1` ended with whitespace (trailing convention),
+    /// or token `i` begins with whitespace (leading convention). Production
+    /// Soniox uses the leading one, measured on a live session (LUM-0244):
+    /// `total=139 leading=78 trailing=0 both=0 neither=61`. A token with no
+    /// whitespace on either side continues a word and is never a boundary.
+    fn last_word_boundary_index(&self) -> Option<usize> {
+        (1..self.tokens.len())
+            .rev()
+            .find(|&i| self.tokens[i - 1].trailing_ws || self.tokens[i].leading_ws)
+    }
+    /// True when the accumulation ends on a provable word boundary all by
+    /// itself: the newest token carried trailing whitespace, so nothing after
+    /// it can still be mid-word. Under the leading convention this is always
+    /// false, which is what the boundary *index* above is for.
+    fn ends_at_word_boundary(&self) -> bool {
+        self.tokens.back().is_some_and(|token| token.trailing_ws)
+    }
+    /// Split at `last_word_boundary_index`: the returned prefix is complete
+    /// words only, ready to commit; `self` keeps the remainder — the last
+    /// word still in flight — with its own timing, confidence and evidence.
+    fn split_for_boundary_flush(&mut self, index: usize) -> FlushedPrefix {
+        let cut_byte = self.tokens[index].start_byte;
+        let flushed_text = self.text[..cut_byte].to_string();
+        let remainder_text = self.text[cut_byte..].to_string();
+        let flushed_tokens: Vec<AccumToken> = self.tokens.drain(..index).collect();
+        // The prefix ends with its own last token, not the accumulation's.
+        let prefix_end = flushed_tokens
+            .iter()
+            .rev()
+            .find_map(|token| token.end_ms)
+            .or(self.end_ms);
+        let remainder_start = self
+            .tokens
+            .front()
+            .and_then(|token| token.start_ms)
+            .or(self.start_ms);
+        let mut prefix_sum = 0.0f64;
+        let mut prefix_count = 0usize;
+        for token in &flushed_tokens {
+            if let Some(confidence) = token.confidence {
+                prefix_sum += confidence;
+                prefix_count += 1;
+            }
         }
-        self.last_token_trailing_whitespace = Some(token.ends_with(char::is_whitespace));
+        self.confidence_sum -= prefix_sum;
+        self.confidence_count -= prefix_count;
+        // Evidence is per-token and starts at the boundary token's start:
+        // everything earlier belongs to the prefix.
+        let boundary_start = self.tokens.front().and_then(|token| token.start_ms);
+        let flushed_evidence = match boundary_start {
+            Some(boundary) => {
+                let (flushed, remainder): (Vec<_>, Vec<_>) =
+                    std::mem::take(&mut self.lexical_evidence)
+                        .into_iter()
+                        .partition(|e| e.start_ms < boundary);
+                self.lexical_evidence = remainder;
+                flushed
+            }
+            None => std::mem::take(&mut self.lexical_evidence),
+        };
+        let prefix = FlushedPrefix {
+            text: flushed_text,
+            start_ms: self.start_ms,
+            end_ms: prefix_end,
+            speaker: self.speaker.clone(),
+            language: self.language.clone(),
+            confidence: super::live_common::mean_provider_confidence(prefix_sum, prefix_count),
+            lexical_evidence: flushed_evidence,
+        };
+        self.text = remainder_text;
+        self.start_ms = remainder_start;
+        // `end_ms`/`boundary_end_ms` describe the newest token either way, so
+        // they stay; `speaker`/`language` stay because a duration-cap split
+        // happens inside one vendor-declared speaker run.
+        prefix
+    }
+}
+
+#[cfg(test)]
+impl SegmentAccum {
+    /// Build an accumulator the way the receive loop builds it — token by
+    /// token — so tests exercise the same boundary bookkeeping production
+    /// does. Timings are per token; the segment-level start/end come from
+    /// the first and last token.
+    fn for_test(tokens: &[(&str, i64, i64)]) -> SegmentAccum {
+        let mut seg = SegmentAccum {
+            speaker: Some("1".into()),
+            language: Some("en".into()),
+            ..Default::default()
+        };
+        for (text, start, end) in tokens {
+            seg.push_token(text, Some(*start), Some(*end), None);
+        }
+        seg.start_ms = tokens.first().map(|(_, start, _)| *start);
+        seg.end_ms = tokens.last().map(|(_, _, end)| *end);
+        seg.boundary_end_ms = seg.end_ms;
+        seg
     }
 }
 
 /// Why `flush_segment` is closing the in-flight run right now.
 ///
-/// LUM-0227's mid-word deferral hinges entirely on this: exactly one of these
+/// LUM-0244's mid-word handling hinges entirely on this: exactly one of these
 /// reasons is a boundary Lumen invented rather than one the vendor or the
 /// stream itself declared, and only an invented boundary can fall inside a
 /// word. Soniox says a word ended at an `<end>` endpoint, at the `<fin>`
@@ -1263,9 +1400,10 @@ impl SegmentAccum {
 /// it is ending is stronger evidence still. `DurationCap` — the
 /// `MAX_FINAL_RUN_MS_BEFORE_FLUSH` storage-only flush — is the only one of
 /// these Lumen chose, and it is chosen by a clock, not by anything the vendor
-/// or the speaker said about the word underneath it. `flush_segment` defers
-/// exactly this one reason, bounded by `MAX_MID_WORD_DEFER_MS`, instead of
-/// cutting and repairing the cut afterwards — see that constant and
+/// or the speaker said about the word underneath it. `flush_segment` cuts it
+/// at the last provable word boundary inside the accumulation, deferring only
+/// a boundary-free single word and only up to `MAX_MID_WORD_DEFER_MS` — see
+/// that constant, `SegmentAccum::last_word_boundary_index`, and
 /// `push_final_segment_with_turn_evidence`'s `continues_previous_word`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SonioxFlushReason {
@@ -2134,31 +2272,31 @@ async fn receive_loop<R: tauri::Runtime>(
                         }
                     }
                     token_shape.observe(tok_text);
-                    seg.observe_token_shape(tok_text);
-                    seg.text.push_str(tok_text);
-                    if seg.start_ms.is_none() {
-                        seg.start_ms = tok.get("start_ms").and_then(|m| m.as_i64()).map(|time| {
-                            match (live_buffer.as_ref(), vendor_epoch.as_ref()) {
-                                (Some(buffer), Some(epoch)) => {
-                                    buffer.normalize_provider_ms(epoch, time)
-                                }
-                                _ => time,
+                    let token_start_ms = tok.get("start_ms").and_then(|m| m.as_i64()).map(|time| {
+                        match (live_buffer.as_ref(), vendor_epoch.as_ref()) {
+                            (Some(buffer), Some(epoch)) => {
+                                buffer.normalize_provider_ms(epoch, time)
                             }
-                        });
-                    }
-                    if let Some(end) = tok.get("end_ms").and_then(|m| m.as_i64()) {
-                        seg.end_ms = Some(match (live_buffer.as_ref(), vendor_epoch.as_ref()) {
+                            _ => time,
+                        }
+                    });
+                    let token_end_raw = tok.get("end_ms").and_then(|m| m.as_i64());
+                    let token_end_ms = token_end_raw.map(|end| {
+                        match (live_buffer.as_ref(), vendor_epoch.as_ref()) {
                             (Some(buffer), Some(epoch)) => buffer.normalize_provider_ms(epoch, end),
                             _ => end,
-                        });
-                        seg.boundary_end_ms = (end >= 0).then(|| {
-                            match (live_buffer.as_ref(), vendor_epoch.as_ref()) {
-                                (Some(buffer), Some(epoch)) => {
-                                    buffer.normalize_provider_ms(epoch, end)
-                                }
-                                _ => end,
-                            }
-                        });
+                        }
+                    });
+                    let token_confidence = super::live_common::provider_confidence(
+                        tok.get("confidence").and_then(Value::as_f64),
+                    );
+                    seg.push_token(tok_text, token_start_ms, token_end_ms, token_confidence);
+                    if seg.start_ms.is_none() {
+                        seg.start_ms = token_start_ms;
+                    }
+                    if let (Some(end), Some(raw)) = (token_end_ms, token_end_raw) {
+                        seg.end_ms = Some(end);
+                        seg.boundary_end_ms = (raw >= 0).then_some(end);
                     }
                     if speaker.is_some() {
                         active_provider_token.clone_from(&speaker);
@@ -2167,11 +2305,15 @@ async fn receive_loop<R: tauri::Runtime>(
                     if let Some(lang) = tok.get("language").and_then(|l| l.as_str()) {
                         seg.language = Some(lang.to_string());
                     }
-                    if let Some(confidence) = super::live_common::provider_confidence(
-                        tok.get("confidence").and_then(Value::as_f64),
-                    ) {
-                        seg.confidence_sum += confidence;
-                        seg.confidence_count += 1;
+                    // `push_token` drops empty tokens, so the seg-level sums
+                    // must skip them too — otherwise a later boundary split
+                    // subtracts a different set of confidences than it added
+                    // and the remainder's mean drifts.
+                    if !tok_text.is_empty() {
+                        if let Some(confidence) = token_confidence {
+                            seg.confidence_sum += confidence;
+                            seg.confidence_count += 1;
+                        }
                     }
                     if let Some(mut evidence) = lexical_evidence_from_final_token(tok) {
                         if let (Some(buffer), Some(epoch)) =
@@ -2192,8 +2334,9 @@ async fn receive_loop<R: tauri::Runtime>(
             // reservation so the following same-speaker fragment keeps one
             // immutable logical turn. This is the one boundary Lumen invents
             // rather than the vendor or the stream declaring it — see
-            // `SonioxFlushReason::DurationCap` — so `flush_segment` may defer
-            // it (LUM-0227) rather than act on it immediately.
+            // `SonioxFlushReason::DurationCap` — so `flush_segment` cuts it at
+            // the last provable word boundary (LUM-0244) rather than wherever
+            // the clock lands.
             flush_segment(
                 &app,
                 &meeting_id,
@@ -2472,16 +2615,22 @@ fn resolve_partial_speaker(
 
 /// Commit the accumulated segment to the live buffer + emit `transcript-segment`.
 ///
-/// LUM-0227 (never cut mid-word): before doing anything else, this defers
-/// instead of flushing when `flush_reason` is the one boundary Lumen invents
-/// (`SonioxFlushReason::may_land_mid_word`) and this segment's own last token
-/// carries no trailing whitespace — the shape that means the cap landed
-/// inside a word rather than at its end. Deferring leaves `seg` untouched for
-/// the caller to keep accumulating into on the next final token, bounded by
-/// `MAX_MID_WORD_DEFER_MS` so a stream that never yields whitespace still
-/// flushes. Every vendor- or stream-signalled reason (`Endpoint`, `Finalize`,
-/// `SpeakerSwitch`, `StreamEnd`) always proceeds, because a word certainly
-/// ended there.
+/// LUM-0244 (never cut mid-word, measured): the one boundary this file
+/// invents — `SonioxFlushReason::DurationCap` — no longer cuts where the
+/// clock lands. It cuts at the last provable word boundary *inside* the
+/// accumulation (`SegmentAccum::last_word_boundary_index`), commits the
+/// complete-words prefix, and leaves the final in-flight word in the
+/// accumulator for the next flush. A boundary is provable under either
+/// vendor whitespace convention (whitespace trailing the old token or
+/// leading the new one); production Soniox uses the leading convention,
+/// measured on a live session: `total=139 leading=78 trailing=0 both=0
+/// neither=61` — which also means the deferral this replaces was true for
+/// 100% of real tokens and could only ever buy 400 ms before cutting blind.
+/// The only case still deferred is an accumulation with no internal boundary
+/// at all (one long word), bounded by `MAX_MID_WORD_DEFER_MS` so a stream
+/// that never yields whitespace still flushes. Every vendor- or
+/// stream-signalled reason (`Endpoint`, `Finalize`, `SpeakerSwitch`,
+/// `StreamEnd`) always proceeds, because a word certainly ended there.
 ///
 /// This replaces the earlier rejoin: `continues_previous_word` used to be
 /// computed here from whether the *previous* flush left this exact seam open,
@@ -2501,31 +2650,78 @@ fn flush_segment<R: tauri::Runtime>(
     active_provider_token: Option<&str>,
     flush_reason: SonioxFlushReason,
 ) {
-    if flush_reason.may_land_mid_word()
-        && seg.last_token_trailing_whitespace == Some(false)
-        && seg.duration_ms() < MAX_FINAL_RUN_MS_BEFORE_FLUSH + MAX_MID_WORD_DEFER_MS
-    {
-        return;
+    if flush_reason.may_land_mid_word() {
+        if seg.ends_at_word_boundary() {
+            // The newest token itself closed the word: flush whole, no split.
+        } else if let Some(index) = seg.last_word_boundary_index() {
+            let prefix = seg.split_for_boundary_flush(index);
+            commit_segment_part(
+                app,
+                meeting_id,
+                live_buffer,
+                prefix,
+                vendor_epoch,
+                active_provider_token,
+            );
+            return;
+        } else if seg.duration_ms() < MAX_FINAL_RUN_MS_BEFORE_FLUSH + MAX_MID_WORD_DEFER_MS {
+            // No internal boundary at all: one long word still growing. Defer,
+            // bounded, so a whitespace-free stream can never stall the caption.
+            return;
+        }
+        // Past the deferral ceiling with no boundary in sight: flush whole
+        // (the rare pathological case; the next fragment keeps its own row).
     }
-
     if seg.is_empty() {
         seg.reset();
         return;
     }
-    let start_ms = seg.start_ms.unwrap_or(0);
-    let end_ms = seg.end_ms.unwrap_or(start_ms);
+    let whole = FlushedPrefix {
+        text: std::mem::take(&mut seg.text),
+        start_ms: seg.start_ms,
+        end_ms: seg.end_ms,
+        speaker: seg.speaker.clone(),
+        language: seg.language.clone(),
+        confidence: seg.confidence(),
+        lexical_evidence: std::mem::take(&mut seg.lexical_evidence),
+    };
+    commit_segment_part(
+        app,
+        meeting_id,
+        live_buffer,
+        whole,
+        vendor_epoch,
+        active_provider_token,
+    );
+    seg.reset();
+}
 
-    let text = seg.text.trim().to_string();
-    let language = seg.language.clone();
-    let confidence = seg.confidence();
-    let lexical_evidence = std::mem::take(&mut seg.lexical_evidence);
+/// Push one flushed fragment (whole segment or complete-words prefix) into
+/// the live buffer and emit its `transcript-segment` event.
+fn commit_segment_part<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    meeting_id: &str,
+    live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
+    part: FlushedPrefix,
+    vendor_epoch: Option<&VendorEpoch>,
+    active_provider_token: Option<&str>,
+) {
+    let start_ms = part.start_ms.unwrap_or(0);
+    let end_ms = part.end_ms.unwrap_or(start_ms);
+
+    let text = part.text.trim().to_string();
+    if text.is_empty() {
+        return;
+    }
+    let language = part.language.clone();
+    let confidence = part.confidence;
+    let lexical_evidence = part.lexical_evidence;
     let provider_token = LiveTranscriptBuffer::validated_provider_label_for_vendor(
         "soniox",
-        seg.speaker.as_deref().or(active_provider_token),
+        part.speaker.as_deref().or(active_provider_token),
     );
 
     let Some(buf) = live_buffer else {
-        seg.reset();
         return;
     };
     let local_evidence = buf.local_range_evidence(start_ms, end_ms);
@@ -2534,7 +2730,8 @@ fn flush_segment<R: tauri::Runtime>(
         provider_token: provider_token.map(str::to_string),
         local_evidence: local_evidence.clone(),
         // Always false: this file no longer ever cuts mid-word (see the
-        // deferral above), so there is never a split for this to repair.
+        // boundary cut in `flush_segment`), so there is never a split for
+        // this to repair.
         continues_previous_word: false,
     });
     // Cloned before the move below: the event carries this exact fragment,
@@ -2604,7 +2801,6 @@ fn flush_segment<R: tauri::Runtime>(
             server_emitted_at_ms: wall_clock_ms(),
         },
     );
-    seg.reset();
 }
 
 /// Native uplink replay (LUM-0090). Not a unit test: it runs the real
@@ -3714,16 +3910,22 @@ mod tests {
         let app = tauri::test::mock_app();
         let buffer = Arc::new(LiveTranscriptBuffer::new("soniox-duration-turn".into()));
         let epoch = buffer.begin_vendor_epoch("soniox");
-        let segment = |text: &str, start_ms: i64, end_ms: i64| SegmentAccum {
-            text: text.to_string(),
-            start_ms: Some(start_ms),
-            end_ms: Some(end_ms),
-            speaker: Some("1".to_string()),
-            language: Some("en".to_string()),
-            ..Default::default()
+        let segment = |texts: [&str; 3], start_ms: i64| {
+            let tokens: Vec<(&str, i64, i64)> = texts
+                .iter()
+                .enumerate()
+                .map(|(i, text)| {
+                    (
+                        *text,
+                        start_ms + i as i64 * 400,
+                        start_ms + (i as i64 + 1) * 400,
+                    )
+                })
+                .collect();
+            SegmentAccum::for_test(&tokens)
         };
 
-        let mut first = segment("first storage chunk", 0, MAX_FINAL_RUN_MS_BEFORE_FLUSH);
+        let mut first = segment([" first", " storage", " chunk "], 0);
         assert!(should_flush_final_run(&first, true));
         flush_segment(
             app.handle(),
@@ -3734,7 +3936,7 @@ mod tests {
             Some("1"),
             SonioxFlushReason::DurationCap,
         );
-        let mut second = segment("second storage chunk", 1_200, 2_400);
+        let mut second = segment([" second", " storage", " chunk "], 1_200);
         flush_segment(
             app.handle(),
             "soniox-duration-turn",
@@ -3751,7 +3953,7 @@ mod tests {
         assert_eq!(rows[1].turn_key.as_deref(), Some(active_key));
 
         buffer.close_epoch_turns(&epoch, "soniox_endpoint");
-        let mut after_endpoint = segment("new logical turn", 2_400, 3_600);
+        let mut after_endpoint = segment([" new", " logical", " turn "], 2_400);
         flush_segment(
             app.handle(),
             "soniox-duration-turn",
@@ -3769,29 +3971,26 @@ mod tests {
         ));
     }
 
-    /// LUM-0227 (never cut mid-word). A duration-cap flush whose last token
-    /// carries no trailing whitespace must defer — leave `seg` untouched
-    /// rather than cutting a row — until a later token's own trailing
-    /// whitespace says the word actually closed. There is no repair path to
-    /// prove here: that was the defect a live Soniox session caught
-    /// (`assert_no_committed_row_was_rewritten` forbids mutating a committed
-    /// row's words), and the fix is that the split never happens, so the
-    /// eventual row holds the whole word from a single flush.
+    /// LUM-0244 (never cut mid-word, measured): a duration-cap flush with no
+    /// provable word boundary inside the accumulation must defer — leave `seg`
+    /// untouched rather than cutting a row — and once a later token opens a
+    /// new word, the flush cuts *there*: the completed word lands whole in one
+    /// row and the next word stays in the accumulator. The convention here is
+    /// the one production Soniox was measured to use — whitespace leads the
+    /// new word (`total=139 leading=78 trailing=0 both=0 neither=61`) — so
+    /// "lik" + "e" carry no whitespace on either side: word continuations.
+    /// There is no repair path to prove here: that was the defect a live
+    /// Soniox session caught (`assert_no_committed_row_was_rewritten` forbids
+    /// mutating a committed row's words), and the fix is that the split never
+    /// happens, so the eventual row holds the whole word from a single flush.
     #[test]
     fn a_duration_cap_reached_mid_word_defers_until_the_word_closes() {
         let app = tauri::test::mock_app();
         let buffer = Arc::new(LiveTranscriptBuffer::new("soniox-midword-defer".into()));
         let epoch = buffer.begin_vendor_epoch("soniox");
 
-        let mut seg = SegmentAccum {
-            text: "lik".into(),
-            start_ms: Some(0),
-            end_ms: Some(MAX_FINAL_RUN_MS_BEFORE_FLUSH),
-            speaker: Some("1".into()),
-            language: Some("en".into()),
-            last_token_trailing_whitespace: Some(false),
-            ..Default::default()
-        };
+        let mut seg =
+            SegmentAccum::for_test(&[("lik", 0, 600), ("e", 600, MAX_FINAL_RUN_MS_BEFORE_FLUSH)]);
         flush_segment(
             app.handle(),
             "soniox-midword-defer",
@@ -3803,18 +4002,24 @@ mod tests {
         );
         assert!(
             buffer.snapshot_segments().is_empty(),
-            "a mid-word cap must defer, not cut a row"
+            "no internal boundary: a one-word accumulation must defer, not cut"
         );
         assert_eq!(
-            seg.text, "lik",
+            seg.text, "like",
             "the accumulator must survive the deferred flush untouched"
         );
 
-        // The next final token arrives and settles the seam: its own
-        // trailing whitespace says the word is now complete.
-        seg.text.push_str("e ");
+        // The next final token opens a *new* word (leading whitespace, the
+        // measured Soniox convention): the word "like" is now provably
+        // complete, so the flush commits it and keeps the new word in flight.
+        seg.push_token(
+            " and",
+            Some(MAX_FINAL_RUN_MS_BEFORE_FLUSH),
+            Some(MAX_FINAL_RUN_MS_BEFORE_FLUSH + 200),
+            None,
+        );
         seg.end_ms = Some(MAX_FINAL_RUN_MS_BEFORE_FLUSH + 200);
-        seg.observe_token_shape("e ");
+        seg.boundary_end_ms = seg.end_ms;
         flush_segment(
             app.handle(),
             "soniox-midword-defer",
@@ -3828,6 +4033,89 @@ mod tests {
         let rows = buffer.snapshot_segments();
         assert_eq!(rows.len(), 1, "the whole word must land in exactly one row");
         assert_eq!(rows[0].text, "like");
+        assert_eq!(
+            seg.text, " and",
+            "the word still in flight stays in the accumulator for the next flush"
+        );
+        assert_eq!(seg.start_ms, Some(MAX_FINAL_RUN_MS_BEFORE_FLUSH));
+        assert!(super::super::live_common::drain_ordered_events(
+            &buffer,
+            Duration::from_secs(2)
+        ));
+    }
+
+    /// Two consecutive duration-cap flushes must each cut at their own last
+    /// provable boundary — the remainder of the first cut is the input of the
+    /// second — and multi-byte UTF-8 must never be sliced mid-codepoint (the
+    /// measured leading-whitespace convention: " thé" leads a new word, "é"
+    /// continues one).
+    #[test]
+    fn consecutive_boundary_flushes_cut_cleanly_across_remainders_and_utf8() {
+        let app = tauri::test::mock_app();
+        let buffer = Arc::new(LiveTranscriptBuffer::new("soniox-consec-split".into()));
+        let epoch = buffer.begin_vendor_epoch("soniox");
+
+        let mut seg =
+            SegmentAccum::for_test(&[(" thé", 0, 300), (" quick", 300, 600), (" brown", 600, 900)]);
+        seg.end_ms = Some(900);
+        flush_segment(
+            app.handle(),
+            "soniox-consec-split",
+            Some(&buffer),
+            &mut seg,
+            Some(&epoch),
+            Some("1"),
+            SonioxFlushReason::DurationCap,
+        );
+        let rows = buffer.snapshot_segments();
+        assert_eq!(
+            rows.len(),
+            1,
+            "the first cut commits the complete-words prefix"
+        );
+        assert_eq!(rows[0].text, "thé quick");
+        assert_eq!(
+            rows[0].end_ms, 600,
+            "the prefix ends with its own last token"
+        );
+        assert_eq!(seg.text, " brown", "the remainder keeps the in-flight word");
+        assert_eq!(seg.start_ms, Some(600));
+
+        // The remainder keeps accumulating; the next cap cuts at the *new*
+        // last boundary, never re-slicing the first cut's input.
+        seg.push_token(" fox", Some(900), Some(1200), None);
+        seg.push_token(" jumps", Some(1200), Some(1500), None);
+        seg.end_ms = Some(1500);
+        flush_segment(
+            app.handle(),
+            "soniox-consec-split",
+            Some(&buffer),
+            &mut seg,
+            Some(&epoch),
+            Some("1"),
+            SonioxFlushReason::DurationCap,
+        );
+        let rows = buffer.snapshot_segments();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].text, "brown fox");
+        assert_eq!(
+            rows[1].start_ms, 600,
+            "the second row starts at its own first token"
+        );
+        assert_eq!(rows[1].end_ms, 1200);
+
+        flush_segment(
+            app.handle(),
+            "soniox-consec-split",
+            Some(&buffer),
+            &mut seg,
+            Some(&epoch),
+            Some("1"),
+            SonioxFlushReason::Endpoint,
+        );
+        let rows = buffer.snapshot_segments();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2].text, "jumps");
         assert!(super::super::live_common::drain_ordered_events(
             &buffer,
             Duration::from_secs(2)
@@ -3847,15 +4135,7 @@ mod tests {
         ));
         let epoch = buffer.begin_vendor_epoch("soniox");
 
-        let mut first = SegmentAccum {
-            text: "lik".into(),
-            start_ms: Some(0),
-            end_ms: Some(600),
-            speaker: Some("1".into()),
-            language: Some("en".into()),
-            last_token_trailing_whitespace: Some(false),
-            ..Default::default()
-        };
+        let mut first = SegmentAccum::for_test(&[("lik", 0, 600)]);
         flush_segment(
             app.handle(),
             "soniox-speaker-switch-seam",
@@ -3866,15 +4146,8 @@ mod tests {
             SonioxFlushReason::SpeakerSwitch,
         );
 
-        let mut second = SegmentAccum {
-            text: "e".into(),
-            start_ms: Some(600),
-            end_ms: Some(800),
-            speaker: Some("2".into()),
-            language: Some("en".into()),
-            first_token_leading_whitespace: Some(false),
-            ..Default::default()
-        };
+        let mut second = SegmentAccum::for_test(&[("e", 600, 800)]);
+        second.speaker = Some("2".into());
         flush_segment(
             app.handle(),
             "soniox-speaker-switch-seam",
@@ -3908,15 +4181,7 @@ mod tests {
         let buffer = Arc::new(LiveTranscriptBuffer::new("soniox-endpoint-seam".into()));
         let epoch = buffer.begin_vendor_epoch("soniox");
 
-        let mut first = SegmentAccum {
-            text: "lik".into(),
-            start_ms: Some(0),
-            end_ms: Some(600),
-            speaker: Some("1".into()),
-            language: Some("en".into()),
-            last_token_trailing_whitespace: Some(false),
-            ..Default::default()
-        };
+        let mut first = SegmentAccum::for_test(&[("lik", 0, 600)]);
         flush_segment(
             app.handle(),
             "soniox-endpoint-seam",
@@ -3927,15 +4192,7 @@ mod tests {
             SonioxFlushReason::Endpoint,
         );
 
-        let mut second = SegmentAccum {
-            text: "e".into(),
-            start_ms: Some(600),
-            end_ms: Some(800),
-            speaker: Some("1".into()),
-            language: Some("en".into()),
-            first_token_leading_whitespace: Some(false),
-            ..Default::default()
-        };
+        let mut second = SegmentAccum::for_test(&[("e", 600, 800)]);
         flush_segment(
             app.handle(),
             "soniox-endpoint-seam",
@@ -3971,17 +4228,7 @@ mod tests {
         let buffer = Arc::new(LiveTranscriptBuffer::new("soniox-ordinary-boundary".into()));
         let epoch = buffer.begin_vendor_epoch("soniox");
 
-        let mut first = SegmentAccum {
-            text: "quick ".into(),
-            start_ms: Some(0),
-            end_ms: Some(MAX_FINAL_RUN_MS_BEFORE_FLUSH),
-            speaker: Some("1".into()),
-            language: Some("en".into()),
-            // A real trailing space: this run hit the cap on an ordinary word
-            // boundary, not mid-word.
-            last_token_trailing_whitespace: Some(true),
-            ..Default::default()
-        };
+        let mut first = SegmentAccum::for_test(&[("quick ", 0, MAX_FINAL_RUN_MS_BEFORE_FLUSH)]);
         flush_segment(
             app.handle(),
             "soniox-ordinary-boundary",
@@ -3997,15 +4244,11 @@ mod tests {
             "a true word boundary must flush on this call, not defer to the next"
         );
 
-        let mut second = SegmentAccum {
-            text: "brown".into(),
-            start_ms: Some(MAX_FINAL_RUN_MS_BEFORE_FLUSH),
-            end_ms: Some(MAX_FINAL_RUN_MS_BEFORE_FLUSH + 400),
-            speaker: Some("1".into()),
-            language: Some("en".into()),
-            first_token_leading_whitespace: Some(false),
-            ..Default::default()
-        };
+        let mut second = SegmentAccum::for_test(&[(
+            "brown",
+            MAX_FINAL_RUN_MS_BEFORE_FLUSH,
+            MAX_FINAL_RUN_MS_BEFORE_FLUSH + 400,
+        )]);
         flush_segment(
             app.handle(),
             "soniox-ordinary-boundary",
@@ -4100,26 +4343,19 @@ mod tests {
         );
     }
 
-    /// LUM-0227's deferral is bounded by `MAX_MID_WORD_DEFER_MS`: a stream
-    /// that keeps extending the same seam and never once yields trailing
-    /// whitespace must still flush once the segment's own duration passes the
-    /// ceiling, so a live caption can never stall indefinitely behind a word
-    /// that never seems to end.
+    /// The single-word deferral is bounded by `MAX_MID_WORD_DEFER_MS`: a
+    /// stream that keeps extending the same word — never once yielding a
+    /// provable word boundary under either whitespace convention — must still
+    /// flush once the segment's own duration passes the ceiling, so a live
+    /// caption can never stall indefinitely behind a word that never seems
+    /// to end.
     #[test]
     fn the_mid_word_deferral_ceiling_forces_a_flush_even_without_whitespace() {
         let app = tauri::test::mock_app();
         let buffer = Arc::new(LiveTranscriptBuffer::new("soniox-defer-ceiling".into()));
         let epoch = buffer.begin_vendor_epoch("soniox");
 
-        let mut seg = SegmentAccum {
-            text: "neverend".into(),
-            start_ms: Some(0),
-            end_ms: Some(MAX_FINAL_RUN_MS_BEFORE_FLUSH),
-            speaker: Some("1".into()),
-            language: Some("en".into()),
-            last_token_trailing_whitespace: Some(false),
-            ..Default::default()
-        };
+        let mut seg = SegmentAccum::for_test(&[("neverend", 0, MAX_FINAL_RUN_MS_BEFORE_FLUSH)]);
         flush_segment(
             app.handle(),
             "soniox-defer-ceiling",
@@ -4134,12 +4370,17 @@ mod tests {
             "still inside the deferral ceiling"
         );
 
-        // The stream keeps extending the same seam — still with no trailing
-        // whitespace on any token — until the segment's own duration reaches
+        // The stream keeps extending the same word — still no whitespace on
+        // either side of any token — until the segment's own duration reaches
         // the ceiling.
-        seg.text.push_str("ingtoken");
+        seg.push_token(
+            "ingtoken",
+            Some(MAX_FINAL_RUN_MS_BEFORE_FLUSH),
+            Some(MAX_FINAL_RUN_MS_BEFORE_FLUSH + MAX_MID_WORD_DEFER_MS),
+            None,
+        );
         seg.end_ms = Some(MAX_FINAL_RUN_MS_BEFORE_FLUSH + MAX_MID_WORD_DEFER_MS);
-        seg.last_token_trailing_whitespace = Some(false);
+        seg.boundary_end_ms = seg.end_ms;
         flush_segment(
             app.handle(),
             "soniox-defer-ceiling",
@@ -4163,10 +4404,11 @@ mod tests {
         ));
     }
 
-    /// LUM-0227: even in the one edge case where a mid-word landing can still
-    /// happen — the deferral ceiling forcing a flush before the seam closed —
-    /// Soniox must never claim the next fragment continues this one's word.
-    /// That claim is what used to make `push_final_segment_with_turn_evidence`
+    /// LUM-0244: even in the one edge case where a mid-word landing can still
+    /// happen — the deferral ceiling forcing a flush with no provable word
+    /// boundary — Soniox must never claim the next fragment continues this
+    /// one's word. That claim is what used to make
+    /// `push_final_segment_with_turn_evidence`
     /// rewrite an already-committed row's text in place, which a live Soniox
     /// session proved `assert_no_committed_row_was_rewritten` forbids. Soniox
     /// answers `continues_previous_word: false` unconditionally now (see
@@ -4180,15 +4422,11 @@ mod tests {
         ));
         let epoch = buffer.begin_vendor_epoch("soniox");
 
-        let mut first = SegmentAccum {
-            text: "rub".into(),
-            start_ms: Some(0),
-            end_ms: Some(MAX_FINAL_RUN_MS_BEFORE_FLUSH + MAX_MID_WORD_DEFER_MS),
-            speaker: Some("1".into()),
-            language: Some("en".into()),
-            last_token_trailing_whitespace: Some(false),
-            ..Default::default()
-        };
+        let mut first = SegmentAccum::for_test(&[(
+            "rub",
+            0,
+            MAX_FINAL_RUN_MS_BEFORE_FLUSH + MAX_MID_WORD_DEFER_MS,
+        )]);
         flush_segment(
             app.handle(),
             "soniox-ceiling-no-continuation",
@@ -4199,15 +4437,11 @@ mod tests {
             SonioxFlushReason::DurationCap,
         );
 
-        let mut second = SegmentAccum {
-            text: "y".into(),
-            start_ms: Some(MAX_FINAL_RUN_MS_BEFORE_FLUSH + MAX_MID_WORD_DEFER_MS),
-            end_ms: Some(MAX_FINAL_RUN_MS_BEFORE_FLUSH + MAX_MID_WORD_DEFER_MS + 200),
-            speaker: Some("1".into()),
-            language: Some("en".into()),
-            first_token_leading_whitespace: Some(false),
-            ..Default::default()
-        };
+        let mut second = SegmentAccum::for_test(&[(
+            "y",
+            MAX_FINAL_RUN_MS_BEFORE_FLUSH + MAX_MID_WORD_DEFER_MS,
+            MAX_FINAL_RUN_MS_BEFORE_FLUSH + MAX_MID_WORD_DEFER_MS + 200,
+        )]);
         flush_segment(
             app.handle(),
             "soniox-ceiling-no-continuation",

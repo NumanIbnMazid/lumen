@@ -1806,6 +1806,160 @@ fn acoustic_first_clustering_separates_two_label_less_voices() {
     assert!(labels.contains("A1") && labels.contains("A2"));
 }
 
+// ---------------------------------------------------------------------
+// LUM-0244 — corroborated origination (the live path's gate)
+// ---------------------------------------------------------------------
+
+#[test]
+fn a_first_sighting_of_a_new_voice_does_not_originate_when_gated() {
+    // One odd window used to mint a phantom `A{n}` on the spot. Gated, the
+    // first sighting is only remembered — no cluster, no roster entry.
+    let e = engine();
+    let verdict = e.assign_turn_acoustically_corroborated(&[1.0, 0.0, 0.0, 0.0]);
+    assert!(matches!(
+        verdict,
+        crate::speaker_engine::AcousticAssignment::PendingFirstSighting
+    ));
+    assert!(
+        e.snapshot_rows().is_empty(),
+        "a first sighting must not create a cluster"
+    );
+}
+
+#[test]
+fn a_second_resembling_sighting_originates_the_voice() {
+    // The second sighting is the corroboration a single window cannot fake:
+    // the voice is born one sighting later, and from then on it matches.
+    let e = engine();
+    let v1 = vec![1.0f32, 0.0, 0.0, 0.0];
+    // cosine(v1, v2) = 0.8 — inside the [0.40, 0.90) corroboration band.
+    let v2 = vec![0.8f32, 0.6, 0.0, 0.0];
+    assert!(matches!(
+        e.assign_turn_acoustically_corroborated(&v1),
+        crate::speaker_engine::AcousticAssignment::PendingFirstSighting
+    ));
+    let born = e.assign_turn_acoustically_corroborated(&v2);
+    let crate::speaker_engine::AcousticAssignment::Originated(id) = born else {
+        panic!("the second sighting must originate the voice, got {born:?}");
+    };
+    // cosine(close, v2) ≈ 1.0 → folds into the born cluster.
+    let close = vec![0.85f32, 0.53, 0.0, 0.0];
+    let folded = e.assign_turn_acoustically_corroborated(&close);
+    assert!(
+        matches!(
+            folded,
+            crate::speaker_engine::AcousticAssignment::Matched(ref matched) if *matched == id
+        ),
+        "a resembling turn must fold into the born cluster, got {folded:?}"
+    );
+    assert_eq!(e.snapshot_rows().len(), 1, "exactly one acoustic speaker");
+}
+
+#[test]
+fn a_gray_zone_sighting_is_refused_and_never_remembered() {
+    // 0.30–0.40 from a known voice is where same-voice drift lives: refused,
+    // and NOT remembered as a pending voice — otherwise drift would
+    // corroborate itself into a phantom on the next drifted window.
+    let e = engine();
+    // Establish the known voice through the legacy ungated path (test setup,
+    // not the behaviour under test).
+    let known = e.assign_turn_acoustically(&voice_a()).expect("known voice");
+    let gray = vec![0.35f32, 0.937, 0.0, 0.0]; // cosine(gray, voice_a) ≈ 0.35
+    let first = e.assign_turn_acoustically_corroborated(&gray);
+    assert!(
+        matches!(first, crate::speaker_engine::AcousticAssignment::Refused),
+        "the gray zone must refuse outright, got {first:?}"
+    );
+    let second = e.assign_turn_acoustically_corroborated(&gray);
+    assert!(
+        matches!(second, crate::speaker_engine::AcousticAssignment::Refused),
+        "a forgotten sighting can never corroborate itself, got {second:?}"
+    );
+    assert_eq!(
+        e.snapshot_rows().len(),
+        1,
+        "only the established voice may exist"
+    );
+    assert_eq!(
+        e.snapshot_rows()[0].id,
+        known,
+        "the established voice is untouched"
+    );
+}
+
+#[test]
+fn the_legacy_ungated_entry_still_originates_on_first_sighting() {
+    // The offline sweep and the older engine tests are written against
+    // first-sighting origination; the live gate must not change that
+    // baseline.
+    let e = engine();
+    assert!(e.assign_turn_acoustically(&voice_a()).is_some());
+    assert_eq!(e.snapshot_rows().len(), 1);
+}
+
+#[test]
+fn originate_pending_voice_is_stop_time_origination_with_the_distinct_floor() {
+    // LUM-0244's stop-time drain: a clearly-distinct one-shot voice gets its
+    // cluster for the record; a gray-zone sighting still does not become a
+    // person; a sighting that now matches an established voice folds there.
+    let e = engine();
+    let known = e.assign_turn_acoustically(&voice_a()).expect("known voice");
+
+    // Distinct (cosine 0.0 vs the known voice): originates immediately,
+    // bypassing the second-sighting requirement — the meeting is over.
+    let one_shot = e
+        .originate_pending_voice(&[0.0, 0.0, 1.0, 0.0])
+        .expect("distinct one-shot voice originates at stop");
+    assert_ne!(one_shot, known);
+
+    // Gray zone (cosine ≈ 0.35 vs the known voice): refused even at stop.
+    assert!(e
+        .originate_pending_voice(&[0.35, 0.937, 0.0, 0.0])
+        .is_none());
+
+    // A sighting matching the known voice folds there instead of duplicating.
+    let folded = e.originate_pending_voice(&voice_a_take2());
+    assert_eq!(folded.as_deref(), Some(known.as_str()));
+    assert_eq!(
+        e.snapshot_rows().len(),
+        2,
+        "no duplicate of the known voice may appear"
+    );
+}
+
+#[test]
+fn the_gate_does_not_refuse_a_second_distinct_voice() {
+    // Two voices alternating from the start: each originates on its own
+    // second sighting, neither blocks the other.
+    let e = engine();
+    let a = vec![1.0f32, 0.0, 0.0, 0.0];
+    let b = vec![0.0f32, 0.0, 1.0, 0.0];
+    // Second sightings: cosine 0.85 against their own first sightings
+    // (inside the band), 0.0 against each other's (stays distinct).
+    let a2 = vec![0.85f32, 0.527, 0.0, 0.0];
+    let b2 = vec![0.0f32, 0.0, 0.85, 0.527];
+    assert!(matches!(
+        e.assign_turn_acoustically_corroborated(&a),
+        crate::speaker_engine::AcousticAssignment::PendingFirstSighting
+    ));
+    assert!(matches!(
+        e.assign_turn_acoustically_corroborated(&b),
+        crate::speaker_engine::AcousticAssignment::PendingFirstSighting
+    ));
+    let a2_verdict = e.assign_turn_acoustically_corroborated(&a2);
+    let b2_verdict = e.assign_turn_acoustically_corroborated(&b2);
+    let ida = match a2_verdict {
+        crate::speaker_engine::AcousticAssignment::Originated(id) => id,
+        other => panic!("voice a must originate on its second sighting: {other:?}"),
+    };
+    let idb = match b2_verdict {
+        crate::speaker_engine::AcousticAssignment::Originated(id) => id,
+        other => panic!("voice b must originate on its second sighting: {other:?}"),
+    };
+    assert_ne!(ida, idb);
+    assert_eq!(e.snapshot_rows().len(), 2);
+}
+
 #[test]
 fn configurable_match_threshold_controls_fold_vs_split() {
     // LUM-0056: the acoustic match cutoff is server/dashboard-tunable. Two

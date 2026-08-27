@@ -265,3 +265,25 @@ long after this change stopped being the obvious suspect.
 
 The reader still sees "inc lined". What is left is one recorded session: run a meeting on Soniox,
 read the shape line out of the log, and switch the adapter on.
+
+### 2026-08-27 — the session ran, the answer is in, the mechanism shipped (LUM-0244)
+
+The recorded session happened, twice, on the paid headless lane: `total=139 leading=78
+trailing=0 both=0 neither=61`, then `total=141 leading=77 trailing=0 both=0 neither=64`,
+then `total=691 leading=390 trailing=0 both=0 neither=301`. The convention is settled:
+**Soniox leads whitespace on the first token of the new word**; 44 % of final tokens are
+sub-word continuations. It also turned out the line had never been reachable before —
+nothing in the test binary installed a logger, so every `log::info!` from the paid legs
+was silently dropped; `session_scaffold` now installs one.
+
+With the convention measured, the fix shipped in LUM-0244 is **not** the rejoin this
+ticket had waiting behind `continues_previous_word` — that stays unconditionally
+`false`, because `assert_no_committed_row_was_rewritten` forbids the in-place merge it
+drove. Instead the duration-cap flush now cuts at the last provable word boundary
+*inside* the accumulation (`SegmentAccum::last_word_boundary_index` in `soniox.rs`):
+the complete-words prefix commits, the in-flight word stays buffered, and no mid-word
+split is created in the first place (the deferred-400 ms blind cut it replaces was
+true for 100 % of real tokens — `trailing=0` — so it only ever bought time, never
+correctness). Live-verified on the Soniox legs: every row boundary lands on a whole
+word. Residual to re-measure on the next corpus pass: the 23/172 in-row class
+(Speechmatics space-gluing at ingest) is untouched by this mechanism.

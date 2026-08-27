@@ -365,27 +365,26 @@ export function appendSegmentsToSentences(
       //
       // It used to be hardcoded rather than answered, because the answer was
       // not available here. Soniox streams sub-word tokens where the space
-      // belongs to the first token of a new word, and that leading space is
-      // the only signal that distinguishes the two cases — it was trimmed off
-      // before the row was persisted, so every stored row was byte-identical in
-      // shape whichever it was, and no display rule could invent the bit back
-      // without gluing legitimate words together.
+      // belongs to the first token of a new word (measured on a live session:
+      // 78 leading, 0 trailing, 61 neither of 139 final tokens), and that
+      // leading space is the only signal that distinguishes the two cases —
+      // it was trimmed off before the row was persisted, so every stored row
+      // was byte-identical in shape whichever it was, and no display rule
+      // could invent the bit back without gluing legitimate words together.
       //
-      // LUM-0227 repaired this at ingest instead, which is where the comment
+      // LUM-0244 repaired this at ingest instead, which is where the comment
       // above said it belonged. The Soniox adapter (`flush_segment` in
-      // `soniox.rs`) now knows *why* each segment boundary closed —
+      // `soniox.rs`) knows *why* each segment boundary closed —
       // `SonioxFlushReason` — and only one reason, the duration-cap flush this
       // file invents rather than the vendor or the stream declaring a word
-      // over, is ever eligible to have landed mid-word. When that boundary's
-      // last token carried no trailing whitespace and the next segment's first
-      // token carries no leading whitespace either, the fragment is merged
-      // onto the previous row — with no separator — before it is ever
-      // persisted (`continues_previous_word` in `live_transcript_buffer.rs`'s
-      // `push_final_segment_with_turn_evidence`). A genuine mid-word split
-      // therefore never reaches this file as two segments to join in the
-      // first place; two segments arriving here are always two distinct words,
-      // so the unconditional space stays correct and no per-row flag is needed
-      // on this side.
+      // over, is ever eligible to have landed mid-word. That boundary is now
+      // cut at the last provable word boundary inside the accumulation
+      // (`SegmentAccum::last_word_boundary_index`): the complete-words prefix
+      // is committed and the word still in flight stays in the accumulator,
+      // so a genuine mid-word split never reaches this file as two segments
+      // to join in the first place. Two segments arriving here are always two
+      // distinct words, so the unconditional space stays correct and no
+      // per-row flag is needed on this side.
       c.text = `${c.text} ${text}`;
       c.endMs = endMsSafe;
       applyKeyedSpeakerChrome(c, seg, turnSpeakerId);
@@ -654,9 +653,10 @@ export function groupIntoSentencesWithSpans(
       const c = current as Sentence;
       // One space, unconditionally — the identical join in
       // `appendSegmentsToSentences` above carries the full explanation,
-      // including why a vendor sub-word split (LUM-0227) can no longer land
-      // here as two segments to join: it is merged at ingest, before
-      // persistence, in the Soniox adapter.
+      // including why a vendor sub-word split (LUM-0244) can no longer land
+      // here as two segments to join: the duration-cap boundary is cut at the
+      // last provable word boundary inside the accumulation, at ingest, in
+      // the Soniox adapter.
       c.text = `${c.text} ${text}`;
       c.endMs = endMsSafe;
       applyKeyedSpeakerChrome(c, seg, turnSpeakerId);

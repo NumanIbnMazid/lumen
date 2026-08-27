@@ -217,11 +217,11 @@ describe('normalizeSettingsInbound', () => {
       expect(n.liveTranscriptSkipToLiveKeepMs).toBe(300);
     });
 
-    it('defaults live transcript mode to accuracy', () => {
+    it('defaults live transcript mode to speed', () => {
       const n = normalizeSettingsInbound(
         baseSettings({ liveTranscriptMode: undefined as unknown as Settings['liveTranscriptMode'] })
       );
-      expect(n.liveTranscriptMode).toBe('accuracy');
+      expect(n.liveTranscriptMode).toBe('speed');
     });
   });
 });
