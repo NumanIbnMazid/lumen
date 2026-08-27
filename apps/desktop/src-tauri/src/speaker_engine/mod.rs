@@ -4080,6 +4080,9 @@ mod degenerate_audio;
 #[cfg(test)]
 mod field_replay;
 
+#[cfg(test)]
+mod library_recognition;
+
 /// Test-only record of what the online clustering actually decided, turn by turn.
 ///
 /// The live path and the offline DER harness can disagree by a whole speaker on

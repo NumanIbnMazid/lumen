@@ -6,6 +6,7 @@
 #   scripts/speaker-harness.sh            # both legs (LibriSpeech + AMI)
 #   scripts/speaker-harness.sh nspk       # committed-fixture N-speaker leg only
 #   scripts/speaker-harness.sh ami        # owner-hosted natural-meeting leg only
+#   scripts/speaker-harness.sh library    # identification-only leg (no network)
 #
 # Legs:
 #   nspk        — concatenates the 20 committed CC BY 4.0 LibriSpeech excerpts
@@ -184,6 +185,34 @@ if [ "$LEG" = "all" ] || [ "$LEG" = "ami" ]; then
   run_gate "$OUT/ami-es2004a-720-840.wav" \
     "$OUT/ami-es2004a-720-840.segments.json" "$AMI_DER_MAX" "$AMI_TW_B3F1_MIN" \
     "ami-es2004a-720-840"
+fi
+
+# ---------------------------------------------------------------------------
+# 3. Identification, not clustering (LUM-0245).
+#
+# Every gate above scores whether the engine can tell voices APART. None of
+# them loads an enrolled voice library, so none can observe the question the
+# product is actually asked — "is this the person whose name I already have?"
+# That blind spot is why a library name losing to "Speaker 2" survived so many
+# rounds: the gates were green because they scored a different question.
+#
+# This leg enrols each committed LibriSpeech reader from the first half of
+# their own file and scores the held-out second half, at four chunk lengths,
+# because the reported symptom is that recognition gets worse on short chunks.
+# No vendor key, no network, no private data.
+# ---------------------------------------------------------------------------
+if [ "$LEG" = "all" ] || [ "$LEG" = "library" ]; then
+  echo "== identification gate [librispeech-held-out]"
+  LOG="$OUT/gate-library-recognition.log"
+  if ( cd "$TAURI" && cargo test --bin lumen \
+      speaker_engine::library_recognition -- --ignored --nocapture ) > "$LOG" 2>&1; then
+    grep -E "enrolled |ms turns|named correctly|named WRONG|worst length" "$LOG" || true
+    echo "  identification gate PASS"
+  else
+    tail -30 "$LOG"
+    echo "!! identification gate FAILED — full log: $LOG"
+    exit 1
+  fi
 fi
 
 echo "== speaker harness PASS"
