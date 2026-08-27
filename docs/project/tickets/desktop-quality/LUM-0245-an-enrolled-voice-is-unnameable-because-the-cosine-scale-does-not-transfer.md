@@ -398,3 +398,40 @@ Speechmatics path builds no buffer and uses vendor-side diarization, so it is no
 Both of these were **100% failure**, not intermittent, in code paths whose whole purpose is to put
 a known name on a known voice. Neither would ever have been caught by measuring the live path,
 which is what every existing gate measures.
+
+
+### 2026-08-27 — the end-to-end number, and why the roster does not shrink
+
+Measured through the SHIPPED re-derivation path against COPIES of a real database (never the
+original), five recordings:
+
+| recording | rows | unknown before | unknown after | named before/after | roster before/after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 3 min | 52 | 10 (19.2%) | **7 (13.5%)** | 3 / 3 | 6 / 8 |
+| 28 min | 666 | 97 (14.6%) | 98 (14.7%) | 5 / 5 | 17 / 18 |
+| 41 min | 1053 | 72 (6.8%) | **69 (6.6%)** | 5 / 5 | 16 / 19 |
+| 42 min | 1269 | 209 (16.5%) | 216 (17.0%) | 4 / 4 | 17 / 21 |
+| 60 min | 1630 | 264 (16.2%) | 266 (16.3%) | 9 / 9 | 32 / 33 |
+
+**The replay engine itself is working.** On the 60-minute recording it loads all 32 enrolled
+voices, collapses the meeting into **14 clusters** (against a stored roster of 32), and
+recognises **576 rows across 7 clusters**. The engine's opinion is good.
+
+**Almost none of that reaches the reader, and the reason is structural.** `plan_rederivation`
+only rewrites a row when the replay has an opinion about it: `cluster_id: None` is deliberately
+read as "no opinion", not "nobody", so the row keeps its stored owner rather than having a
+visible name cleared. On the 60-minute recording that leaves 1,466 of 1,630 rows untouched, every
+one of the original 32 speaker rows still owning transcript, and the 14-cluster consolidation
+invisible. The roster also cannot shrink because the plan never deletes a speaker row.
+
+That conservatism is correct as written — clearing a name the reader can see, on the strength of
+a replay that formed no opinion, would be a worse failure than the one it is fixing. Making a
+re-derivation consolidate a roster is a different feature: it means moving many rows at once in a
+saved meeting and retiring speaker rows the reader may recognise. That is a product decision with
+its own acceptance criteria, not an engine detail, and it is **owner-gated**.
+
+**What this means for the fixes in this ticket.** The library and identity fixes above are
+necessary — without them a re-derivation actively replaces real names with numbers — but they do
+not make an old meeting good. The work in this ticket lands on **new recordings**, where every
+fix acts from the first turn: cohort-normalised matching, the duplicate exemption, name
+re-verification, in-room absorption, the sliver rule, and the mid-session enrollment re-seed.

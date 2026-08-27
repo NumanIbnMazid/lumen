@@ -1394,6 +1394,27 @@ fn rederiving_a_real_meeting_changes_what_the_reader_sees() {
             .expect("meeting not found")
     };
 
+    let roster = |db: &DbHandle| -> (usize, usize, usize) {
+        let rows = db.get_transcript_segments(&meeting_id).expect("segments");
+        let speakers = db.get_speakers(&meeting_id).expect("speakers");
+        let owned: std::collections::HashMap<&str, usize> = rows
+            .iter()
+            .filter_map(|r| r.speaker_id.as_deref())
+            .fold(std::collections::HashMap::new(), |mut acc, id| {
+                *acc.entry(id).or_insert(0) += 1;
+                acc
+            });
+        let empty = speakers
+            .iter()
+            .filter(|s| owned.get(s.id.as_str()).copied().unwrap_or(0) == 0)
+            .count();
+        let tiny = speakers
+            .iter()
+            .filter(|s| (1..=2).contains(&owned.get(s.id.as_str()).copied().unwrap_or(0)))
+            .count();
+        (speakers.len(), empty, tiny)
+    };
+
     let unknown_rows = |db: &DbHandle| -> (usize, usize) {
         let rows = db.get_transcript_segments(&meeting_id).expect("segments");
         let speakers = db.get_speakers(&meeting_id).expect("speakers");
@@ -1421,8 +1442,9 @@ fn rederiving_a_real_meeting_changes_what_the_reader_sees() {
         .filter(|s| s.name.as_ref().is_some_and(|n| !n.trim().is_empty()))
         .count();
 
+    let (roster_before, empty_before, tiny_before) = roster(&db);
     println!(
-        "BEFORE  rows {total_before}  unknown {unknown_before} ({:.1}%)  named speakers {named_speakers_before}",
+        "BEFORE  rows {total_before}  unknown {unknown_before} ({:.1}%)  named speakers {named_speakers_before}  roster {roster_before} (empty {empty_before}, 1-2 rows {tiny_before})",
         100.0 * unknown_before as f32 / total_before.max(1) as f32
     );
 
@@ -1495,8 +1517,9 @@ fn rederiving_a_real_meeting_changes_what_the_reader_sees() {
         .iter()
         .filter(|s| s.name.as_ref().is_some_and(|n| !n.trim().is_empty()))
         .count();
+    let (roster_after, empty_after, tiny_after) = roster(&db);
     println!(
-        "AFTER   rows {total_after}  unknown {unknown_after} ({:.1}%)  named speakers {named_speakers_after}",
+        "AFTER   rows {total_after}  unknown {unknown_after} ({:.1}%)  named speakers {named_speakers_after}  roster {roster_after} (empty {empty_after}, 1-2 rows {tiny_after})",
         100.0 * unknown_after as f32 / total_after.max(1) as f32
     );
 }
