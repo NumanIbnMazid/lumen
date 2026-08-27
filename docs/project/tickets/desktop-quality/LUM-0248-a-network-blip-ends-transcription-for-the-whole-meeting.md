@@ -1,6 +1,6 @@
 # LUM-0248 — A network blip ends transcription for the whole meeting
 
-**Status:** Todo
+**Status:** In Progress
 **Track:** desktop-quality
 **Priority:** P1
 **Type:** bug
@@ -64,3 +64,22 @@ simply where it was noticed.
 
 A test that survives a simulated outage longer than the current 23.5 s window and resumes, and a
 test that a genuinely dead endpoint still terminates rather than retrying forever.
+
+## Done, and one correction
+
+`ReconnectBudget` (`live_common.rs`) replaces the per-meeting counter in **Soniox**, **ElevenLabs**
+and **Speechmatics**. A recovery returns the whole budget; the ceiling is 40 consecutive failures,
+roughly five minutes at the 8 s backoff cap against about 23 s before. A recovery counts only if the
+stream carried vendor traffic *and* lasted five seconds, so a socket that opens and dies cannot
+refill the budget forever. Each vendor's managed re-grant failure spends from the same budget, since
+during an outage the credential API is unreachable too.
+
+**The relay was not affected, and this ticket said it was.** Re-reading `relay.rs`: every successful
+connection leaves the loop (`ConnectedThenClosed` and `ConnectedError` both break), so the loop only
+iterates on pre-connection failures and its counter was already a consecutive-failure count. The
+original claim came from matching the shape of the code rather than its control flow. Its window is
+still the shorter one, but that is a separate question from this defect and has been left alone
+rather than changed without a reason to.
+
+Five tests on the budget itself, including 500 blip-and-recover cycles that never exhaust it, a dead
+endpoint that still terminates, and an assertion that the retry window outlasts four minutes.

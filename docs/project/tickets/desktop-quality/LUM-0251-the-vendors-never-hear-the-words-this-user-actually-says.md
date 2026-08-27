@@ -108,3 +108,23 @@ however well the plumbing works. This is the next thing to build, not the last.
 
 The before/after accuracy on real meetings — including the false-positive count for terms that were
 never spoken — has not been run. That was named as the ship condition and it still is.
+
+## Vendor coverage, finished where it can be
+
+| vendor | parameter | state |
+| --- | --- | --- |
+| Soniox | `context` | wired |
+| Speechmatics | `additional_vocab` | wired, with a test asserting terms and `sounds_like` reach the request |
+| ElevenLabs | `keyterms` | **not wired — deliberately** |
+
+ElevenLabs configures a realtime session through **URL query parameters**, not a JSON config
+message. The payload builder and its tests exist, but the exact parameter name and encoding for
+keyterms on that endpoint cannot be verified from here, and guessing has two bad outcomes: the
+parameter is ignored and the feature quietly does nothing, or the request is rejected and
+transcription breaks entirely. Either is worse than the honest gap. Closing it needs one look at the
+current realtime API reference.
+
+The recap prompt is now wired too: `recap_prompt_block` is built in `post_meeting` and passed into
+the gateway, so the summary spells what the transcript now gets right instead of re-misspelling it.
+The block is passed as a parameter rather than read from a global, because the gateway has no
+database handle and inventing one to reach it would have been the wrong shape.

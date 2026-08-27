@@ -440,6 +440,7 @@ pub fn summarize_transcript_via_assembly_gateway(
     detail_level: &str,
     transcript: &[TranscriptLineJson],
     coverage: crate::transcript_reliability::TranscriptCoverage,
+    vocabulary_block: Option<String>,
     should_abort: &mut impl FnMut() -> bool,
 ) -> Result<GatewayRecapOut, String> {
     if crate::cloud::api_client::cloud_platform_configured()
@@ -506,6 +507,15 @@ pub fn summarize_transcript_via_assembly_gateway(
         sys
     } else {
         sys + &format!("\n\nAdditional user instructions:\n{extras}")
+    };
+    // LUM-0251: the transcript now gets these names right, so the summary built
+    // on top of it should too — otherwise the recap keeps re-misspelling exactly
+    // what the vocabulary just fixed. The block names no meeting content, only
+    // the user's own terms, and tells the model not to introduce one that was
+    // not said, because biasing a summary invites precisely that.
+    let sys = match vocabulary_block {
+        Some(block) if !block.trim().is_empty() => sys + "\n\n" + &block,
+        _ => sys,
     };
     let sys = add_transcript_coverage_instruction(sys, coverage);
     let chunks = chunk_transcript_for_recap(&transcript_txt, 100_000, 8_000);

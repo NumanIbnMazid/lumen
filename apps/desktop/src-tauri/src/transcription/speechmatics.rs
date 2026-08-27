@@ -30,7 +30,8 @@ use super::live_common::{
     acknowledge_pending_audio, emit_nonblocking, emit_ordered_lossless, emit_ordered_partial,
     new_pending_audio, note_pending_audio, parse_bounded_provider_json,
     record_cancelled_pending_audio, report_hard_limit_drops, report_terminal_audio_loss,
-    should_shed_uplink, uplink_ring_cap_seconds, uplink_ring_ceiling_seconds,
+    should_shed_uplink, stream_was_productive, uplink_ring_cap_seconds,
+    uplink_ring_ceiling_seconds, ReconnectBudget, RECONNECT_MAX_CONSECUTIVE,
     UPLINK_SHED_KEEP_FRACTION,
 };
 use super::TranscriptSegmentEvent;
@@ -87,7 +88,6 @@ const SAFETY_WAKE_MS: u64 = 200;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const RECONNECT_BASE_BACKOFF_MS: u64 = 500;
 const RECONNECT_MAX_BACKOFF_MS: u64 = 8_000;
-const RECONNECT_MAX_ATTEMPTS: u32 = 8;
 /// Keep control-plane renewal comfortably inside recording stop's 30 s ASR
 /// drain allowance. The async request is also dropped immediately when stop
 /// wins, so runtime teardown never waits on detached blocking HTTP work.
@@ -324,13 +324,16 @@ async fn stream_with_reconnect<R: tauri::Runtime>(
         }
     });
 
-    let mut reconnect_attempt = 0u32;
+    // Consecutive failures, not a per-meeting allowance (LUM-0248).
+    let mut budget = ReconnectBudget::new(RECONNECT_MAX_CONSECUTIVE);
     'reconnect: loop {
         if *stop_signal.borrow() {
             break;
         }
 
-        match stream_once(
+        let carried_data = Arc::new(AtomicBool::new(false));
+        let attempt_started = std::time::Instant::now();
+        let attempt_outcome = stream_once(
             api_key.clone(),
             managed_wss_url.clone(),
             app.clone(),
@@ -348,9 +351,17 @@ async fn stream_with_reconnect<R: tauri::Runtime>(
             db.clone(),
             live_buffer.clone(),
             &mut stop_signal,
+            carried_data.clone(),
         )
-        .await
-        {
+        .await;
+
+        let productive = stream_was_productive(
+            carried_data.load(Ordering::Acquire),
+            attempt_started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+        );
+        budget.attempt_finished(productive);
+
+        match attempt_outcome {
             Ok(StreamExit::Stopped) => break,
             Ok(StreamExit::Reconnect) => {}
             Err(err) => {
@@ -376,7 +387,7 @@ async fn stream_with_reconnect<R: tauri::Runtime>(
         if *stop_signal.borrow() {
             break;
         }
-        if reconnect_attempt >= RECONNECT_MAX_ATTEMPTS {
+        if budget.exhausted() {
             report_terminal_audio_loss(
                 &ring,
                 live_buffer.as_ref(),
@@ -387,13 +398,12 @@ async fn stream_with_reconnect<R: tauri::Runtime>(
             stop_thread_exit.store(true, Ordering::Relaxed);
             let _ = stop_thread.join();
             return Err(format!(
-                "Speechmatics reconnect exhausted after {} attempts",
-                RECONNECT_MAX_ATTEMPTS
+                "Speechmatics reconnect exhausted after {} consecutive attempts",
+                budget.consecutive_failures()
             ));
         }
-        reconnect_attempt += 1;
 
-        let backoff = reconnect_backoff_ms(reconnect_attempt);
+        let backoff = budget.next_backoff_ms();
         let sleep = tokio::time::sleep(Duration::from_millis(backoff));
         tokio::pin!(sleep);
         tokio::select! {
@@ -416,7 +426,7 @@ async fn stream_with_reconnect<R: tauri::Runtime>(
         ) {
             match refresh_managed_speechmatics_credential(
                 &renewal,
-                &mut reconnect_attempt,
+                &mut budget,
                 &mut stop_signal,
                 |meeting_id| async move { remint_speechmatics_session_token(&meeting_id).await },
                 |attempt| Duration::from_millis(reconnect_backoff_ms(attempt)),
@@ -537,7 +547,7 @@ async fn remint_speechmatics_session_token(
 /// this future, so stop cancels either one without leaving Tokio work behind.
 async fn refresh_managed_speechmatics_credential<M, F, B>(
     renewal: &crate::cloud::types::LiveCredentialRenewal,
-    reconnect_attempt: &mut u32,
+    budget: &mut ReconnectBudget,
     stop_signal: &mut tokio::sync::watch::Receiver<bool>,
     mut mint: M,
     backoff: B,
@@ -577,15 +587,19 @@ where
             Ok(fresh) => return Ok(ManagedCredentialRefresh::Fresh(fresh)),
             Err(error) => {
                 log::warn!(
-                    "[speechmatics] managed re-grant failed (attempt {reconnect_attempt}): {error}"
+                    "[speechmatics] managed re-grant failed (attempt {}): {error}",
+                    budget.consecutive_failures()
                 );
-                if *reconnect_attempt >= RECONNECT_MAX_ATTEMPTS {
+                // A re-grant failure is a failed reconnect: during an outage the
+                // credential API is unreachable too.
+                budget.attempt_finished(false);
+                if budget.exhausted() {
                     return Err(format!(
-                        "Speechmatics reconnect exhausted after {RECONNECT_MAX_ATTEMPTS} attempts"
+                        "Speechmatics reconnect exhausted after {} consecutive attempts",
+                        budget.consecutive_failures()
                     ));
                 }
-                *reconnect_attempt += 1;
-                let sleep = tokio::time::sleep(backoff(*reconnect_attempt));
+                let sleep = tokio::time::sleep(backoff(budget.consecutive_failures()));
                 tokio::pin!(sleep);
                 tokio::select! {
                     _ = &mut sleep => {}
@@ -661,6 +675,7 @@ async fn stream_once<R: tauri::Runtime>(
     db: Arc<DbHandle>,
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     stop_signal: &mut tokio::sync::watch::Receiver<bool>,
+    carried_data: Arc<AtomicBool>,
 ) -> Result<StreamExit, String> {
     // Use the caller-supplied language as the primary, ignoring stale "auto"
     // values. Fall back to "en" when nothing is set.
@@ -797,6 +812,25 @@ async fn stream_once<R: tauri::Runtime>(
     //     "accuracy over speed" — bigger caption chunks are an acceptable cost).
     let effective_operating_point = operating_point.as_str();
 
+    // Bias recognition toward this user's own names and jargon (LUM-0251).
+    // Read here rather than per reconnect: the library does not change
+    // mid-meeting, and failing to read it must never stop a recording.
+    let vocabulary_additional_vocab = {
+        let terms = db
+            .load_vocabulary(crate::sync::supabase_auth::session_user_id().as_deref())
+            .unwrap_or_default();
+        let built = crate::vocabulary::speechmatics_additional_vocab(&terms);
+        if built.truncated() {
+            // Counts only — never the terms themselves.
+            log::warn!(
+                "[speechmatics] custom vocabulary too large for one request: sending {} terms, {} left out",
+                built.included,
+                built.dropped
+            );
+        }
+        built.payload
+    };
+
     let start_recognition = tokio::time::timeout(
         UPLINK_WRITE_TIMEOUT,
         ws_tx.send(Message::Text(
@@ -806,6 +840,7 @@ async fn stream_once<R: tauri::Runtime>(
                 diarization_cfg,
                 max_delay,
                 max_delay_mode.as_str(),
+                vocabulary_additional_vocab.clone(),
             )
             .to_string(),
         )),
@@ -901,6 +936,7 @@ async fn stream_once<R: tauri::Runtime>(
         live_buffer.clone(),
         vendor_epoch.clone(),
         stop_signal,
+        carried_data.clone(),
     );
     tokio::pin!(recv_messages);
 
@@ -973,8 +1009,9 @@ fn start_recognition_message(
     diarization_cfg: Value,
     max_delay: f64,
     max_delay_mode: &str,
+    additional_vocab: Option<Value>,
 ) -> Value {
-    json!({
+    let mut message = json!({
         "message": "StartRecognition",
         "audio_format": {
             "type": "raw",
@@ -990,7 +1027,13 @@ fn start_recognition_message(
             "max_delay": max_delay,
             "max_delay_mode": max_delay_mode
         }
-    })
+    });
+    // Absent rather than empty when there is no library, so a user without one
+    // sends exactly the request they sent before this existed (LUM-0251).
+    if let Some(vocab) = additional_vocab {
+        message["transcription_config"]["additional_vocab"] = vocab;
+    }
+    message
 }
 
 /// The first audio accumulated while the realtime connection is negotiating is
@@ -1285,6 +1328,7 @@ async fn recv_messages_loop<R: tauri::Runtime>(
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     vendor_epoch: Option<VendorEpoch>,
     stop_signal: &mut tokio::sync::watch::Receiver<bool>,
+    carried_data: Arc<AtomicBool>,
 ) -> Result<StreamExit, String> {
     // Last partial text we forwarded to the WebView. Speechmatics re-emits
     // partials on its own internal cadence — when no new word has been
@@ -1302,6 +1346,8 @@ async fn recv_messages_loop<R: tauri::Runtime>(
         let next_message = ws_rx.next().await;
         match next_message {
             Some(Ok(Message::Text(t))) => {
+                // Evidence this connection worked (LUM-0248).
+                carried_data.store(true, Ordering::Release);
                 let Ok(v) = parse_bounded_provider_json(&t) else {
                     if let Some(buffer) = live_buffer.as_ref() {
                         buffer.mark_stream_incomplete("speechmatics_provider_event_rejected");
@@ -3162,11 +3208,11 @@ mod tests {
         let calls = Arc::new(TestAtomicUsize::new(0));
         let calls_for_mint = Arc::clone(&calls);
         let (_stop_tx, mut stop_signal) = tokio::sync::watch::channel(false);
-        let mut reconnect_attempt = 1;
+        let mut budget = ReconnectBudget::new(RECONNECT_MAX_CONSECUTIVE);
 
         let result = refresh_managed_speechmatics_credential(
             &renewal,
-            &mut reconnect_attempt,
+            &mut budget,
             &mut stop_signal,
             move |_| {
                 let calls = Arc::clone(&calls_for_mint);
@@ -3180,16 +3226,16 @@ mod tests {
         .await;
 
         assert!(
-            result
-                .as_ref()
-                .is_err_and(|error| error.contains("exhausted after 8 attempts")),
+            result.as_ref().is_err_and(|error| error.contains(&format!(
+                "exhausted after {RECONNECT_MAX_CONSECUTIVE} consecutive"
+            ))),
             "managed remint failures must exhaust the bounded budget"
         );
-        assert_eq!(reconnect_attempt, RECONNECT_MAX_ATTEMPTS);
+        assert!(budget.exhausted());
         assert_eq!(
             calls.load(TestOrdering::SeqCst),
-            RECONNECT_MAX_ATTEMPTS as usize,
-            "the eighth failed mint is terminal; there must be no ninth request"
+            RECONNECT_MAX_CONSECUTIVE as usize,
+            "the last failed mint is terminal; there must be no request after it"
         );
     }
 
@@ -3201,11 +3247,11 @@ mod tests {
         let (stop_tx, mut stop_signal) = tokio::sync::watch::channel(false);
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let started_tx = Arc::new(TestMutex::new(Some(started_tx)));
-        let mut reconnect_attempt = 1;
+        let mut budget = ReconnectBudget::new(RECONNECT_MAX_CONSECUTIVE);
 
         let refresh = refresh_managed_speechmatics_credential(
             &renewal,
-            &mut reconnect_attempt,
+            &mut budget,
             &mut stop_signal,
             move |_| {
                 let started_tx = Arc::clone(&started_tx);
@@ -3795,8 +3841,33 @@ mod tests {
             json!({ "get_speakers": true }),
             1.5,
             "fixed",
+            None,
         );
         let config = &payload["transcription_config"];
+        assert!(
+            config.get("additional_vocab").is_none(),
+            "a user with no vocabulary must send exactly the request they sent before"
+        );
+
+        // ...and when there is one, it reaches the request the vendor actually
+        // reads, which is the whole point of the feature (LUM-0251).
+        let with_vocab = start_recognition_message(
+            "en",
+            "standard",
+            json!({ "get_speakers": true }),
+            1.5,
+            "fixed",
+            crate::vocabulary::speechmatics_additional_vocab(&[
+                crate::vocabulary::VocabularyTerm {
+                    term: "Northwind".to_string(),
+                    sounds_like: vec!["north wind".to_string()],
+                },
+            ])
+            .payload,
+        );
+        let vocab = &with_vocab["transcription_config"]["additional_vocab"];
+        assert_eq!(vocab[0]["content"], "Northwind");
+        assert_eq!(vocab[0]["sounds_like"][0], "north wind");
         assert_eq!(config["model"], "standard");
         assert!(config.get("operating_point").is_none());
         assert_eq!(config["max_delay"], 1.5);
@@ -5280,6 +5351,7 @@ mod tests {
             Some(Arc::clone(&buffer)),
             Some(epoch),
             &mut stop_rx,
+            Arc::new(AtomicBool::new(false)),
         )
         .await
         .expect("Speechmatics raw replay");
@@ -5640,7 +5712,8 @@ mod latency_probe {
             "prefer_current_speaker": true,
             "max_speakers": 8,
         });
-        let start = start_recognition_message("en", "enhanced", diarization_cfg, 0.7, "fixed");
+        let start =
+            start_recognition_message("en", "enhanced", diarization_cfg, 0.7, "fixed", None);
         tx.send(Message::Text(start.to_string()))
             .await
             .expect("send StartRecognition");

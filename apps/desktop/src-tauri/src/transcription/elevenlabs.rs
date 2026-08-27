@@ -43,10 +43,10 @@ use tokio_tungstenite::{
 use super::live_common::{
     acknowledge_pending_audio, emit_nonblocking, emit_ordered_lossless, emit_ordered_partial,
     is_auth_error, new_pending_audio, note_pending_audio, parse_bounded_provider_json,
-    pcm16le_bytes, reconnect_backoff_ms, record_cancelled_pending_audio, report_hard_limit_drops,
-    report_terminal_audio_loss, should_shed_uplink, uplink_ring_cap_seconds,
-    uplink_ring_ceiling_seconds, wall_clock_ms, PartialEvent, SegmentEvent, SAFETY_WAKE_MS,
-    UPLINK_SHED_KEEP_FRACTION,
+    pcm16le_bytes, record_cancelled_pending_audio, report_hard_limit_drops,
+    report_terminal_audio_loss, should_shed_uplink, stream_was_productive, uplink_ring_cap_seconds,
+    uplink_ring_ceiling_seconds, wall_clock_ms, PartialEvent, ReconnectBudget, SegmentEvent,
+    RECONNECT_MAX_CONSECUTIVE, SAFETY_WAKE_MS, UPLINK_SHED_KEEP_FRACTION,
 };
 use crate::{
     audio::AudioRingBuffer,
@@ -62,7 +62,6 @@ const ELEVENLABS_WS_BASE: &str = "wss://api.elevenlabs.io/v1/speech-to-text/real
 const ELEVENLABS_MODEL: &str = "scribe_v2_realtime";
 const UPLINK_WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const RECONNECT_MAX_ATTEMPTS: u32 = 6;
 /// Budget for the vendor's terminal `committed_transcript` **only**.
 ///
 /// It used to be armed the instant Stop was pressed, concurrently with
@@ -221,12 +220,15 @@ async fn stream_with_reconnect<R: tauri::Runtime>(
         }
     });
 
-    let mut reconnect_attempt = 0u32;
+    // Consecutive failures, not a per-meeting allowance (LUM-0248).
+    let mut budget = ReconnectBudget::new(RECONNECT_MAX_CONSECUTIVE);
     let result = 'stream: loop {
         if *stop_signal.borrow() {
             break Ok(());
         }
-        match stream_once(
+        let carried_data = Arc::new(AtomicBool::new(false));
+        let attempt_started = std::time::Instant::now();
+        let attempt_outcome = stream_once(
             auth.clone(),
             managed_wss_url.clone(),
             app.clone(),
@@ -237,9 +239,17 @@ async fn stream_with_reconnect<R: tauri::Runtime>(
             uplink,
             live_buffer.clone(),
             &mut stop_signal,
+            carried_data.clone(),
         )
-        .await
-        {
+        .await;
+
+        let productive = stream_was_productive(
+            carried_data.load(Ordering::Acquire),
+            attempt_started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+        );
+        budget.attempt_finished(productive);
+
+        match attempt_outcome {
             Ok(StreamExit::Stopped) => break Ok(()),
             Ok(StreamExit::Reconnect) => {}
             Err(err) => {
@@ -256,13 +266,13 @@ async fn stream_with_reconnect<R: tauri::Runtime>(
         if *stop_signal.borrow() {
             break Ok(());
         }
-        if reconnect_attempt >= RECONNECT_MAX_ATTEMPTS {
+        if budget.exhausted() {
             break Err(format!(
-                "ElevenLabs reconnect exhausted after {RECONNECT_MAX_ATTEMPTS} attempts"
+                "ElevenLabs reconnect exhausted after {} consecutive attempts",
+                budget.consecutive_failures()
             ));
         }
-        reconnect_attempt += 1;
-        let backoff = reconnect_backoff_ms(reconnect_attempt);
+        let backoff = budget.next_backoff_ms();
         let sleep = tokio::time::sleep(Duration::from_millis(backoff));
         tokio::pin!(sleep);
         tokio::select! {
@@ -315,15 +325,19 @@ async fn stream_with_reconnect<R: tauri::Runtime>(
                     Ok(None) => break,
                     Err(e) => {
                         log::warn!(
-                        "[elevenlabs] managed re-grant failed (attempt {reconnect_attempt}): {e}"
-                    );
-                        if reconnect_attempt >= RECONNECT_MAX_ATTEMPTS {
+                            "[elevenlabs] managed re-grant failed (attempt {}): {e}",
+                            budget.consecutive_failures()
+                        );
+                        // A re-grant failure is a failed reconnect: during an
+                        // outage the credential API is unreachable too.
+                        budget.attempt_finished(false);
+                        if budget.exhausted() {
                             break 'stream Err(format!(
-                            "ElevenLabs reconnect exhausted after {RECONNECT_MAX_ATTEMPTS} attempts (managed re-grant failing: {e})"
+                            "ElevenLabs reconnect exhausted after {} consecutive attempts (managed re-grant failing: {e})",
+                            budget.consecutive_failures()
                         ));
                         }
-                        reconnect_attempt += 1;
-                        let backoff = reconnect_backoff_ms(reconnect_attempt);
+                        let backoff = budget.next_backoff_ms();
                         let sleep = tokio::time::sleep(Duration::from_millis(backoff));
                         tokio::pin!(sleep);
                         tokio::select! {
@@ -367,6 +381,7 @@ async fn stream_once<R: tauri::Runtime>(
     uplink: LiveTranscriptUplinkSettings,
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     stop_signal: &mut tokio::sync::watch::Receiver<bool>,
+    carried_data: Arc<AtomicBool>,
 ) -> Result<StreamExit, String> {
     // BYO key → xi-api-key header. Managed token → `?token=` query param (the
     // account key never reaches the client).
@@ -438,6 +453,7 @@ async fn stream_once<R: tauri::Runtime>(
         live_buffer.clone(),
         vendor_epoch.clone(),
         commit_sent_rx,
+        carried_data.clone(),
     ));
 
     let send = send_audio_loop(
@@ -905,6 +921,7 @@ async fn receive_loop<R: tauri::Runtime>(
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     vendor_epoch: Option<VendorEpoch>,
     mut commit_sent: tokio::sync::watch::Receiver<bool>,
+    carried_data: Arc<AtomicBool>,
 ) -> Result<(), String> {
     // With timestamps enabled ElevenLabs sends a bare committed event followed
     // by the timestamped representation of the same utterance. Hold the bare
@@ -993,7 +1010,12 @@ async fn receive_loop<R: tauri::Runtime>(
             }
         };
         let text = match msg {
-            Message::Text(t) => t,
+            Message::Text(t) => {
+                // Evidence this connection worked, which decides whether a later
+                // drop starts a fresh outage or continues one (LUM-0248).
+                carried_data.store(true, Ordering::Release);
+                t
+            }
             Message::Close(_) => {
                 if let Some(buffer) = live_buffer.as_ref() {
                     if drain_deadline.is_some() {
@@ -1717,6 +1739,7 @@ mod tests {
             Some(Arc::clone(&buffer)),
             None,
             commit_sent_rx,
+            Arc::new(AtomicBool::new(false)),
         ));
         let flush = flush_and_commit(
             &mut sink,
@@ -1810,6 +1833,7 @@ mod tests {
             Some(Arc::clone(&buffer)),
             Some(epoch),
             commit_sent_rx,
+            Arc::new(AtomicBool::new(false)),
         )
         .await
         .expect("scripted vendor must close cleanly");
@@ -2056,6 +2080,7 @@ mod tests {
             Some(Arc::clone(&buffer)),
             Some(epoch),
             commit_rx,
+            Arc::new(AtomicBool::new(false)),
         )
         .await
         .expect("ElevenLabs raw replay");
@@ -2128,6 +2153,7 @@ mod tests {
                 Some(Arc::clone(&buffer)),
                 Some(epoch),
                 commit_sent_rx,
+                Arc::new(AtomicBool::new(false)),
             )
             .await;
             let _ = vendor.await;
