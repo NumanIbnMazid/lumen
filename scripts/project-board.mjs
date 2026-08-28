@@ -43,7 +43,7 @@ function issueNodeId(number) {
       'api',
       'graphql',
       '-f',
-      `query=query($owner:String!,$name:String!,$number:Int!){ repository(owner:$owner,name:$name){ issue(number:$number){ id title } } }`,
+      'query=query($owner:String!,$name:String!,$number:Int!){ repository(owner:$owner,name:$name){ issue(number:$number){ id title } } }',
       '-f',
       `owner=${REPO_OWNER}`,
       '-f',
@@ -64,7 +64,7 @@ function addToBoard(contentId) {
       'api',
       'graphql',
       '-f',
-      `query=mutation($project:ID!,$content:ID!){ addProjectV2ItemById(input:{projectId:$project,contentId:$content}){ item{ id } } }`,
+      'query=mutation($project:ID!,$content:ID!){ addProjectV2ItemById(input:{projectId:$project,contentId:$content}){ item{ id } } }',
       '-f',
       `project=${PROJECT_ID}`,
       '-f',
@@ -77,13 +77,15 @@ function addToBoard(contentId) {
 function setStatus(itemId, status) {
   const optionId = STATUS_OPTIONS[status];
   if (!optionId) {
-    throw new Error(`unknown status "${status}" — expected one of ${Object.keys(STATUS_OPTIONS).join(', ')}`);
+    throw new Error(
+      `unknown status "${status}" — expected one of ${Object.keys(STATUS_OPTIONS).join(', ')}`
+    );
   }
   gh([
     'api',
     'graphql',
     '-f',
-    `query=mutation($project:ID!,$item:ID!,$field:ID!,$option:String!){ updateProjectV2ItemFieldValue(input:{projectId:$project,itemId:$item,fieldId:$field,value:{singleSelectOptionId:$option}}){ projectV2Item{ id } } }`,
+    'query=mutation($project:ID!,$item:ID!,$field:ID!,$option:String!){ updateProjectV2ItemFieldValue(input:{projectId:$project,itemId:$item,fieldId:$field,value:{singleSelectOptionId:$option}}){ projectV2Item{ id } } }',
     '-f',
     `project=${PROJECT_ID}`,
     '-f',

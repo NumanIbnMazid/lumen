@@ -351,7 +351,11 @@ CREATE TABLE IF NOT EXISTS meeting (
     -- added to an existing one by the defensive ALTER list below, which is how
     -- every post-v101 column has arrived. Both are needed: CREATE TABLE IF NOT
     -- EXISTS does not alter a table that already exists.
-    folder_id               TEXT
+    folder_id               TEXT,
+    -- Who the invite said would be here (LUM-0261). JSON array of display
+    -- names. Stored on the meeting rather than looked up later because a
+    -- calendar entry can change or vanish after the meeting happens.
+    calendar_attendees      TEXT
 );
 
 CREATE TABLE IF NOT EXISTS recording (
@@ -2341,6 +2345,8 @@ impl DbHandle {
             // model column added to summary and transcript_document (brief 0022).
             // Library organisation (LUM-0258): the folder a meeting sits in.
             "ALTER TABLE meeting ADD COLUMN folder_id TEXT",
+            // Calendar roster (LUM-0261).
+            "ALTER TABLE meeting ADD COLUMN calendar_attendees TEXT",
             "ALTER TABLE summary ADD COLUMN model TEXT",
             "ALTER TABLE transcript_document ADD COLUMN model TEXT",
             // speaker table v2 (brief 0024): aliases the speaker engine

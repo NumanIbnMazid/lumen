@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { HomeLiveCaptions } from '../components/HomeLiveCaptions.js';
+import { TodaysMeetings } from '../components/TodaysMeetings.js';
+
 import { GlassCard, Section, Stat } from '../components/ui/index.js';
 import { useRecording, useRecordingStable } from '../hooks/useRecording.js';
 import { formatDuration, formatSessionDate, useSessions } from '../hooks/useSessions.js';
@@ -93,6 +95,12 @@ export function Home() {
 
           {/* Speaker library stats. */}
           <VoicesLibraryOverviewCard />
+
+          {/* LUM-0259: today's calendar. Renders nothing when no calendar is
+              subscribed, so this costs an empty card to nobody. */}
+          <div className="min-w-0 lg:col-span-2">
+            <TodaysMeetings />
+          </div>
 
           {/* Recent sessions — wide supporting tile. */}
           <div className="min-w-0 lg:col-span-2">
