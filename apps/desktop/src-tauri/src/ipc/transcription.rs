@@ -1141,8 +1141,30 @@ pub fn get_active_transcription_backend(
 
 #[tauri::command]
 pub fn open_overlay_window(app: tauri::AppHandle, meeting_id: String) -> Result<(), String> {
+    // Reuse the window; never close and rebuild it (LUM-0266).
+    //
+    // `close()` is asynchronous — it asks the window to go away and returns
+    // before the label is free. Building "overlay" again on the next line
+    // therefore raced the teardown and failed with a label-already-exists
+    // error, which reached the owner as an UNEXPECTED error report the second
+    // time they clicked the captions button. The first click always worked,
+    // which is exactly why browser design QA could not see it: there is no
+    // window to collide with until one exists.
+    //
+    // This is the shape `start_recording` already uses for Pulse
+    // (`recording.rs`, "no new WebView2 is created here, so there is no
+    // cold-start race"). Rebinding to another session goes over an event, the
+    // same way `pulse-set-meeting-id` does, because a live window cannot be
+    // handed a new URL.
     if let Some(w) = app.get_webview_window("overlay") {
-        let _ = w.close();
+        let _ = app.emit_to("overlay", "overlay-set-meeting-id", meeting_id.clone());
+        let _ = w.unminimize();
+        w.show().map_err(|e| e.to_string())?;
+        // LUM-0237: never take focus during a background replay.
+        if crate::sync::supabase_auth::background_replay_active() {
+            return Ok(());
+        }
+        return w.set_focus().map_err(|e| e.to_string());
     }
 
     let url = format!("/?overlay=true&meeting_id={meeting_id}");

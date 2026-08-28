@@ -1,3 +1,5 @@
+import { listen } from '@tauri-apps/api/event';
+import { useEffect, useMemo, useState } from 'react';
 import { BrowserRouter, Route, Routes } from 'react-router-dom';
 import { AppBootShell } from './components/AppBootShell.js';
 import { FirstRunWizard } from './components/FirstRunWizard.js';
@@ -63,10 +65,36 @@ function GatedAppBody() {
   );
 }
 
+/**
+ * The captions overlay window, bound to a session that can change under it.
+ *
+ * LUM-0266: `open_overlay_window` used to close and rebuild this window on
+ * every click, which raced its own teardown and failed. It now reuses an open
+ * window and emits `overlay-set-meeting-id` to point it at another session —
+ * a live window cannot be handed a new URL, so the meeting id has to arrive as
+ * an event. Same arrangement as `pulse-set-meeting-id`.
+ */
+function OverlayWindow() {
+  const initialMeetingId = useMemo(() => params.get('meeting_id'), []);
+  const [meetingId, setMeetingId] = useState<string | null>(initialMeetingId);
+
+  useEffect(() => {
+    const subscription = listen<string>('overlay-set-meeting-id', (event) => {
+      const next = event.payload;
+      if (!next) return;
+      setMeetingId((previous) => (previous === next ? previous : next));
+    });
+    return () => {
+      void subscription.then((unlisten) => unlisten());
+    };
+  }, []);
+
+  return <TranscriptOverlay meetingId={meetingId} />;
+}
+
 export default function App() {
   if (isOverlay) {
-    const meetingId = params.get('meeting_id');
-    return <TranscriptOverlay meetingId={meetingId} />;
+    return <OverlayWindow />;
   }
   if (isPulse) {
     return <Pulse />;
