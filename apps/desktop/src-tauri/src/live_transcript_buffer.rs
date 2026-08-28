@@ -6188,6 +6188,8 @@ impl LiveTranscriptBuffer {
     /// Acoustic-first assignment for a label-less turn (LUM-0066): fold the
     /// embedding into the nearest same-voice cluster or originate a new one,
     /// returning the owning cluster id.
+    /// Test-only: production binds through the worker's corroborated path.
+    #[cfg(test)]
     pub fn assign_turn_acoustically(&self, embedding: &[f32]) -> Option<String> {
         self.engine.assign_turn_acoustically(embedding)
     }
@@ -7608,6 +7610,8 @@ impl LiveTranscriptBuffer {
     /// How many enrolled voices this session's engine can currently match
     /// against. Diagnostic, and the observable the mid-session enrollment
     /// re-seed is pinned on (LUM-0245).
+    /// Test-only: read by the enrollment tests in `ipc/pipeline.rs`.
+    #[cfg(test)]
     pub fn enrolled_profile_count(&self) -> usize {
         self.engine.profile_count()
     }
