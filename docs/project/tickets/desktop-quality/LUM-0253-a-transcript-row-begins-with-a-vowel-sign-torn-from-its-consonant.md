@@ -1,12 +1,13 @@
 # LUM-0253 — A transcript row begins with a vowel sign torn from its consonant
 
-**Status:** In Progress
+**Status:** In Review
 **Track:** desktop-quality
 **Priority:** P1
 **Type:** bug
 **Owner:** Numan Ibn Mazid
 **Created:** 2026-08-28
 **Updated:** 2026-08-28
+**Landed:** commit 8b9bb21f
 **Issue:** #320
 **Related:** LUM-0227, LUM-0244, LUM-0252
 

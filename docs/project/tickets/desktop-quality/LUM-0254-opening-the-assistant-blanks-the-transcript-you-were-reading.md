@@ -1,12 +1,13 @@
 # LUM-0254 — Opening the assistant blanks the transcript you were reading
 
-**Status:** In Progress
+**Status:** In Review
 **Track:** desktop-quality
 **Priority:** P1
 **Type:** bug
 **Owner:** Numan Ibn Mazid
 **Created:** 2026-08-28
 **Updated:** 2026-08-28
+**Landed:** commit b5907dfa
 **Issue:** #321
 **Related:** LUM-0092, LUM-0114
 
