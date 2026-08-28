@@ -1,6 +1,6 @@
 # LUM-0265 — Absence of acoustic evidence is spent as evidence
 
-**Status:** In Progress
+**Status:** Blocked — measured regression, do not merge as it stands
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned
@@ -139,10 +139,53 @@ of progress is per-defect: attribution accuracy on the first words after a
 speaker change, accuracy bucketed by segment duration, and DER split into
 missed / false alarm / confusion rather than one aggregate number.
 
+## MEASURED OUTCOME — the fix is half a fix, and half is worse than none
+
+Nine live Speechmatics runs on the AMI ES2004a 720–840 s slice, same fixture
+every time. `main` was run four times and is **stable**: rows 267, unattributed
+8, wrong-name 1, Unknown 3 — identical in all four.
+
+| build | rows mixing two people | rows with wrong name | rows stayed Unknown |
+|---|---|---|---|
+| main (4 runs) | 5, 5, 4, 4 | 1, 1, 1, 1 | 3, 3, 3, 3 |
+| this branch (5 runs) | 4, 4, 4, 4, 4 | 2, 2, 2, 2, 3 | 4, 5, 5, 5, 4 |
+
+- rows mixing two people **4.5 → 4.0** — the defect this ticket targets, slightly
+  improved.
+- rows with the wrong name **1 → 2.2** — more than doubled, every run.
+- rows that stayed Unknown **3 → 4.6** — worse, every run.
+
+The mechanism is legible in those three numbers together. Stopping the incoming
+speaker's words being buried in the previous speaker's row means they open their
+own row instead — and that row is short, and short rows are where identity is
+least reliable. It then gets the wrong name or no name. **The error was moved
+out of the "mixing" column into the "wrong name" and "Unknown" columns, and the
+move costs more than it saves.**
+
+Splitting at an unproven handoff is right and is not sufficient alone. It needs
+the second half: naming the newly-opened row correctly once the embedding lands,
+i.e. a revision / late-attribution window (recommendation 1 in the run's
+`research-diarization.md`; diart measures 2.9 DER points on AMI from look-back
+alone). Until that exists, these commits stay unmerged.
+
+Also note: a single live run proves nothing. The first branch/main pair looked
+like "unattributed 8 → 4"; three further branch runs gave 8, 8, 8.
+
 ## Notes / updates
 
 - 2026-08-29 — Both sites fixed and committed. The offline harness cannot
   measure either; a live leg is the outstanding evidence.
+- 2026-08-29 — An adversarial review found a **high-severity defect in the fix
+  itself**: the frontier read only the store of spans the engine could NAME, so
+  "analysed and unnameable" was reported as "not yet analysed" and the deferral
+  never lifted. Since the stop-time flush is the last automatic pass, those rows
+  were persisted with no speaker at all — permanently, where before they
+  inherited. Corrected in `56d9c366`. The unit tests were green throughout; only
+  review and live measurement caught it.
+- 2026-08-29 — **Blocked on measurement, not on code.** See the measured outcome
+  above. The reachability work that shared this branch was cherry-picked onto
+  `feat/lum-0258-0251-reachable-features` and merged as #337; the speaker commits
+  remain here, unmerged, with their evidence.
 - 2026-08-29 — Two further causes identified but not fixed here, both feeding
   the "wrong speaker" and "Unknown" symptoms and both larger than this ticket:
   padding a sub-1.2 s segment borrows neighbouring audio and
