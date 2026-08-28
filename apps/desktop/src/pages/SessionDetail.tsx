@@ -67,6 +67,7 @@ import { clampSeekSeconds } from '../lib/seekClamp.js';
 import { boundedMeetingTitleInput } from '../lib/sessionNameCollation.js';
 import { speakerNumberingOrder } from '../lib/speakerDisplay.js';
 import { type Sentence, groupIntoSentences, speakerColor } from '../lib/transcript.js';
+import { editTranscriptLineText } from '../lib/transcriptTextEdit.js';
 import { userMessageForQuotaReason } from '../lib/userFacingError.js';
 
 type Tab = 'summary' | 'transcript' | 'notes' | 'audioPlayback' | 'videoPlayback';
@@ -794,6 +795,23 @@ function EchoTab({
     },
     [meetingId, sessionTitle]
   );
+  // LUM-0251/owner report: correct a mis-transcribed line's text in place.
+  // Throws on backend refusal so the row's own inline editor stays open with
+  // its error shown — `invokeWithFeedback` has already surfaced the reason
+  // (e.g. "still recording") in the global error dialog.
+  const handleEditText = useCallback(
+    async (sentence: Sentence, nextText: string) => {
+      if (!meetingId) return;
+      const ok = await editTranscriptLineText(
+        meetingId,
+        sentence.startMs,
+        sentence.endMs,
+        nextText
+      );
+      if (!ok) throw new Error('Could not save transcript edit.');
+    },
+    [meetingId]
+  );
   const anchorParam = searchParams.get('t');
   const transcriptAnchorMs = useMemo(() => {
     const fromState = readRecapJumpMsFromLocationState(location.state);
@@ -892,6 +910,7 @@ function EchoTab({
           meetingId={meetingId}
           onSeek={onSeek}
           {...(!isLive && meetingId ? { onExportClip: handleExportClip } : {})}
+          {...(!isLive && meetingId ? { onEditText: handleEditText } : {})}
           activeMs={transcriptAnchorMs}
           transcriptJumpAnchorPending={transcriptJumpAnchorPending}
           isFollowingLiveRecording={isLive}

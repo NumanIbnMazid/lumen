@@ -100,6 +100,14 @@ function useLiveTranscriptShellHeightPx(enabled: boolean): number {
 interface Props {
   /** Review-mode per-row clip export (LUM-0120); omit during live capture. */
   onExportClip?: ((sentence: Sentence) => void) | undefined;
+  /**
+   * Review-mode per-line text correction (LUM-0251/owner report): the reader
+   * fixes a mis-transcribed word straight from the row. Omit during live
+   * capture — a hand edit racing the live engine's own rewrite of the same
+   * row has no safe place to arbitrate, so the caller only wires this once
+   * the meeting has stopped recording.
+   */
+  onEditText?: ((sentence: Sentence, nextText: string) => void | Promise<void>) | undefined;
   meetingId: string | null;
   onSeek?: (ms: number) => void;
   activeMs?: number | null;
@@ -191,6 +199,7 @@ function shouldSortByTimestamp(sentences: Sentence[]): boolean {
 
 export function LiveTranscript({
   onExportClip,
+  onEditText,
   meetingId,
   onSeek,
   activeMs = null,
@@ -1230,6 +1239,7 @@ export function LiveTranscript({
         isNewRow,
         ...(speakerCorrection ? { speakerCorrection } : {}),
         ...(onExportClip && s.isComplete ? { onExportClip } : {}),
+        ...(onEditText && s.isComplete ? { onEditText } : {}),
       };
     },
     [
@@ -1237,6 +1247,7 @@ export function LiveTranscript({
       inFilePlaybackSync,
       isFollowingLiveRecording,
       onExportClip,
+      onEditText,
       onSeek,
       order,
       playbackHighlightIdx,

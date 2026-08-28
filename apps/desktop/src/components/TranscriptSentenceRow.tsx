@@ -1,4 +1,4 @@
-import { type Ref, memo, useLayoutEffect, useRef } from 'react';
+import { type Ref, memo, useLayoutEffect, useRef, useState } from 'react';
 import { isUnknownSpeakerLabel } from '../lib/speakerDisplay.js';
 import { type Sentence, type SpeakerChrome, isAutoHealedSentence } from '../lib/transcript.js';
 import type { TranscriptParagraphDisplayLine } from '../lib/transcriptParagraphReflow.js';
@@ -41,6 +41,8 @@ export interface TranscriptSentenceRowProps {
   speakerLabelRevision?: string;
   /** Review-mode clip export (LUM-0120). Stable identity — memo-compared. */
   onExportClip?: ((sentence: Sentence) => void) | undefined;
+  /** Review-mode text correction (LUM-0251/owner report). Stable identity — memo-compared. */
+  onEditText?: ((sentence: Sentence, nextText: string) => void | Promise<void>) | undefined;
 }
 
 function TranscriptSentenceRowInner({
@@ -415,7 +417,16 @@ export function TranscriptParagraphLineFragment({
   speakerCorrection,
   isNewRow = false,
   onExportClip,
+  onEditText,
 }: TranscriptParagraphLineFragmentProps) {
+  // Editing needs a clean 1:1 handle on exactly one `transcript_segment` row:
+  // a merged row (`isMerged`) draws its text from more than one turn, and a
+  // split row (`!isFirstChunkOfGroup || !isFinalChunkOfGroup`) is only part of
+  // one turn's text. Both are excluded rather than half-supported.
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState('');
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
   const accentColor =
     typeof color.labelStyle.color === 'string'
       ? color.labelStyle.color
@@ -442,6 +453,35 @@ export function TranscriptParagraphLineFragment({
   const showMeta = displayLine.isFirstChunkOfGroup;
   // Only the group's last row can still be waiting on more words.
   const showCursor = displayLine.isFinalChunkOfGroup && !lastSentence.isComplete;
+  const editable =
+    Boolean(onEditText) &&
+    !isMerged &&
+    displayLine.isFirstChunkOfGroup &&
+    displayLine.isFinalChunkOfGroup;
+
+  const startEdit = () => {
+    setDraft(displayLine.text);
+    setEditError(null);
+    setEditing(true);
+  };
+  const cancelEdit = () => {
+    setEditing(false);
+    setEditError(null);
+  };
+  const saveEdit = async () => {
+    const next = draft.trim();
+    if (!next || savingEdit || !onEditText) return;
+    setSavingEdit(true);
+    setEditError(null);
+    try {
+      await onEditText(sentence, next);
+      setEditing(false);
+    } catch {
+      setEditError('Could not save this edit.');
+    } finally {
+      setSavingEdit(false);
+    }
+  };
 
   const singleLineCorrectionControl =
     speakerCorrection && showMeta && !isMerged ? (
@@ -568,6 +608,26 @@ export function TranscriptParagraphLineFragment({
           </svg>
         </button>
       ) : null}
+      {editable && !editing ? (
+        <button
+          type="button"
+          className="lumen-transcript-paragraph-clip-action lumen-interactive-hover rounded px-1"
+          style={{ color: 'var(--lumen-text-muted)', lineHeight: 1 }}
+          title="Edit this line's text"
+          aria-label={`Edit text for transcript line ${displayLine.sourceIndex + 1}`}
+          onClick={() => startEdit()}
+        >
+          <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path
+              d="M11.013 1.427a1.75 1.75 0 012.474 0l.086.086a1.75 1.75 0 010 2.474l-8.61 8.61a.75.75 0 01-.38.21l-3 .75a.75.75 0 01-.916-.915l.75-3a.75.75 0 01.21-.38l8.61-8.61z"
+              stroke="currentColor"
+              strokeWidth="1.2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
+        </button>
+      ) : null}
       {singleLineCorrectionControl}
       {mergedLineCorrectionControl}
       <span
@@ -613,12 +673,66 @@ export function TranscriptParagraphLineFragment({
     >
       {meta}
       <span className="sr-only lumen-sr-separator">, </span>
-      <span className={`lumen-transcript-paragraph-line-text ${bodyClass} ${textClass}`}>
-        {liveTextRef ? <span ref={liveTextRef} /> : displayLine.text}
-        {showCursor ? (
-          <span className="transcript-cursor ml-0.5 inline-block align-middle" aria-hidden="true" />
-        ) : null}
-      </span>
+      {editing ? (
+        <span className="lumen-transcript-paragraph-line-edit inline-flex w-full flex-col gap-1.5 py-0.5">
+          <textarea
+            // biome-ignore lint/a11y/noAutofocus: user chose to edit this line, focus is expected
+            autoFocus
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                e.stopPropagation();
+                cancelEdit();
+              }
+              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                e.preventDefault();
+                void saveEdit();
+              }
+            }}
+            rows={2}
+            maxLength={4000}
+            aria-label={`Edit text for transcript line ${displayLine.sourceIndex + 1}`}
+            className={`glass-input w-full rounded-lg px-2 py-1 outline-none focus:glass-input-focus ${bodyClass}`}
+            style={{ color: 'var(--lumen-text-primary)' }}
+          />
+          <span className="inline-flex flex-wrap items-center gap-2 text-[11px]">
+            <button
+              type="button"
+              onClick={() => void saveEdit()}
+              disabled={savingEdit || !draft.trim()}
+              className="rounded-lg px-2 py-1 font-medium lumen-interactive-hover disabled:opacity-40"
+              style={{ color: 'var(--lumen-text-secondary)' }}
+            >
+              {savingEdit ? 'Saving…' : 'Save'}
+            </button>
+            <button
+              type="button"
+              onClick={cancelEdit}
+              className="rounded-lg px-2 py-1 font-medium lumen-interactive-hover"
+              style={{ color: 'var(--lumen-text-muted)' }}
+            >
+              Cancel
+            </button>
+            <span style={{ color: 'var(--lumen-text-muted)' }}>
+              ⌘/Ctrl+Enter to save · Esc to cancel
+            </span>
+            {editError ? (
+              <output style={{ color: 'var(--lumen-text-muted)' }}>{editError}</output>
+            ) : null}
+          </span>
+        </span>
+      ) : (
+        <span className={`lumen-transcript-paragraph-line-text ${bodyClass} ${textClass}`}>
+          {liveTextRef ? <span ref={liveTextRef} /> : displayLine.text}
+          {showCursor ? (
+            <span
+              className="transcript-cursor ml-0.5 inline-block align-middle"
+              aria-hidden="true"
+            />
+          ) : null}
+        </span>
+      )}
     </span>
   );
 }
