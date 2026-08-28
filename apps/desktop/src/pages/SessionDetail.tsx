@@ -67,6 +67,7 @@ import { clampSeekSeconds } from '../lib/seekClamp.js';
 import { boundedMeetingTitleInput } from '../lib/sessionNameCollation.js';
 import { speakerNumberingOrder } from '../lib/speakerDisplay.js';
 import { type Sentence, groupIntoSentences, speakerColor } from '../lib/transcript.js';
+import { editTranscriptLineText } from '../lib/transcriptTextEdit.js';
 import { userMessageForQuotaReason } from '../lib/userFacingError.js';
 
 type Tab = 'summary' | 'transcript' | 'notes' | 'audioPlayback' | 'videoPlayback';
@@ -521,6 +522,16 @@ export function SessionDetail() {
               </button>
             )}
           </div>
+          {/* LUM-0258: filing lives in the header, not tucked inside one
+              playback tab, so it is reachable no matter which tab is open.
+              This is where tags come from — there is no separate manage-tags
+              screen to visit first, because a filing system nobody fills in
+              is how these features normally die. */}
+          {id && !inTrash && (
+            <div className="flex flex-wrap items-center gap-3">
+              <MeetingOrganisation meetingId={id} />
+            </div>
+          )}
           {/* Overview bar — the session's key properties as a scannable glass
               strip, carrying the bento language onto the reading surface. */}
           <div className="glass mt-1.5 flex flex-wrap items-center gap-x-8 gap-y-3 rounded-2xl px-5 py-3">
@@ -784,6 +795,23 @@ function EchoTab({
     },
     [meetingId, sessionTitle]
   );
+  // LUM-0251/owner report: correct a mis-transcribed line's text in place.
+  // Throws on backend refusal so the row's own inline editor stays open with
+  // its error shown — `invokeWithFeedback` has already surfaced the reason
+  // (e.g. "still recording") in the global error dialog.
+  const handleEditText = useCallback(
+    async (sentence: Sentence, nextText: string) => {
+      if (!meetingId) return;
+      const ok = await editTranscriptLineText(
+        meetingId,
+        sentence.startMs,
+        sentence.endMs,
+        nextText
+      );
+      if (!ok) throw new Error('Could not save transcript edit.');
+    },
+    [meetingId]
+  );
   const anchorParam = searchParams.get('t');
   const transcriptAnchorMs = useMemo(() => {
     const fromState = readRecapJumpMsFromLocationState(location.state);
@@ -882,6 +910,7 @@ function EchoTab({
           meetingId={meetingId}
           onSeek={onSeek}
           {...(!isLive && meetingId ? { onExportClip: handleExportClip } : {})}
+          {...(!isLive && meetingId ? { onEditText: handleEditText } : {})}
           activeMs={transcriptAnchorMs}
           transcriptJumpAnchorPending={transcriptJumpAnchorPending}
           isFollowingLiveRecording={isLive}
@@ -1877,12 +1906,8 @@ function PlaybackTab({
           {/* LUM-0251: the moment a reader notices a wrong word is the moment
               they can fix it for next time. A vocabulary that can only be filled
               from a settings page stays empty. */}
-          <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-3">
             <AddSelectionToVocabulary />
-            {/* LUM-0258: this is where tags come from. There is no separate
-                manage-tags screen to visit first, because a filing system
-                nobody fills in is how these features normally die. */}
-            <MeetingOrganisation meetingId={meetingId} />
           </div>
           <LiveTranscript
             meetingId={meetingId}

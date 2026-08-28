@@ -983,6 +983,24 @@ export function refreshTranscriptDelta(meetingId: string | null): void {
   }
 }
 
+/**
+ * Force a full transcript refetch — used after a manual line-text edit
+ * (LUM-0251/owner report). The incremental delta cursor watches
+ * `created_at`/`speaker_updated_at`, not a plain text rewrite, so relying on
+ * it here would leave the corrected line invisible until something else
+ * happened to move the cursor. A full `get_transcript_segments` read is the
+ * same one-time cost the initial mount already pays.
+ */
+export function refreshTranscriptFull(meetingId: string | null): void {
+  if (!meetingId) return;
+  const store = stores.get(meetingId);
+  if (store) {
+    void ensureStoreSubscriptions(store).then((ready) => {
+      if (ready && stores.get(meetingId) === store) void fetchSnapshot(store);
+    });
+  }
+}
+
 /** Finals-only subscription — stable while partials stream (~3 Hz). */
 export function useTranscriptFinals(
   meetingId: string | null,
