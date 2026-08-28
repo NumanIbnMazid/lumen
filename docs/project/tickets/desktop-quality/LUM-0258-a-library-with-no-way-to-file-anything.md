@@ -78,3 +78,26 @@ Both are next, in this ticket:
   bind `?1`–`?10`; new binds must be appended so existing positions do not shift, and the tag filter
   must not drag the FTS branch into the no-query browse path, which exists precisely to avoid it.
 - A folder picker and tag chips on the session list and detail.
+
+
+## Verified on a real database, not just in memory
+
+The claim that these tables materialise on an existing library without a schema-version bump was
+originally proven only by re-running `SCHEMA` inside an in-memory test. It has now been checked
+against a real one.
+
+Native interactive lane, guarded replay (`LUMEN_TEST_REPLAY=1`) on a fresh disposable data root:
+
+| check | result |
+| --- | --- |
+| `folder`, `tag`, `meeting_tag` created on a fresh on-disk database | all three present |
+| `meeting.folder_id`, `meeting.calendar_attendees` | both present |
+| the developer's own `~/.lumen/lumen.db` | mtime unchanged by the run |
+
+That last row is the one that mattered: it proves the replay guard isolated the data root, which is
+the control LUM-0162 added after three tests were found writing into a live meeting store.
+
+**The interactive half of this lane was not run.** Screen-control access was denied at the approval
+dialog. Per the runbook a denied permission is a result rather than an obstacle, so it is recorded
+here and nothing was done to work around it. What is proven above is startup, schema and isolation;
+buttons, recording lifecycle and post-meeting UI are not.
