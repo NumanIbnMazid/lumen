@@ -5099,13 +5099,40 @@ impl LiveTranscriptBuffer {
     /// move — so "no contradiction yet" was being read as "no contradiction".
     ///
     /// Returns `None` when nothing has been analysed at all.
+    ///
+    /// **It must read both span stores.** `local_timeline` holds only spans the
+    /// engine could NAME. Audio it analysed and could not name goes to
+    /// [`Self::unresolved_local_spans`] instead, and deliberately so (see
+    /// [`UnresolvedLocalSpan`] — keeping unnameable evidence out of the owner
+    /// timeline is what stops a sentinel leaking into a transcript row's
+    /// `speaker_id`). Asking only the named store would reproduce the exact
+    /// conflation this frontier exists to remove, one level down: "the engine
+    /// listened here and found nobody it could name" would read as "the engine
+    /// has not reached here yet", and the caller would wait for a verdict that
+    /// has already been delivered.
+    ///
+    /// Reading the unresolved store here does not breach its rule. That rule is
+    /// about selecting an OWNER; this asks only how far the engine has looked,
+    /// which is the one question its own doc comment says a caller may put to
+    /// it — "was there evidence, not who".
     fn local_timeline_analysed_to_ms(&self) -> Option<i64> {
-        self.local_timeline
+        let named = self
+            .local_timeline
             .read()
             .unwrap_or_else(|error| error.into_inner())
             .iter()
             .map(|segment| segment.end_ms)
-            .max()
+            .max();
+        let unresolved = self
+            .unresolved_local_spans
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .map(|span| span.end_ms)
+            .max();
+        // `None` sorts below `Some`, so this is "the later of the two, if
+        // either exists".
+        named.max(unresolved)
     }
 
     /// Whether the acoustic timeline has been analysed far enough to have an
@@ -6753,6 +6780,10 @@ impl LiveTranscriptBuffer {
             .iter()
             .cloned()
             .collect();
+        // How far the engine has actually LOOKED, which is not the same as how
+        // far it could name (LUM-0265). Snapshotted here, beside the timeline
+        // and before the segments lock, to keep the timeline -> segments order.
+        let analysed_to_ms = self.local_timeline_analysed_to_ms();
         let mut segments = self
             .segments_write()
             .expect("segments content epoch exhausted");
@@ -6978,7 +7009,7 @@ impl LiveTranscriptBuffer {
                 // grow an opinion, so waiting for one waits forever and this
                 // rule would simply stop existing there. That is the behaviour
                 // before this change, and it stays.
-                let run_examined = match timeline.iter().map(|segment| segment.end_ms).max() {
+                let run_examined = match analysed_to_ms {
                     None => true,
                     Some(analysed_to) => analysed_to >= segments[run_end].end_ms,
                 };
@@ -10937,6 +10968,57 @@ mod tests {
         // the best evidence there is.
         b.record_local_speaker_segment(7_090, 11_000, "host".into());
         assert_eq!(b.finalize_adjacent_unattributed_fragments(), 1);
+        let rows = b.snapshot_segments();
+        let repaired = rows.iter().find(|row| row.id == sliver.id).expect("sliver");
+        assert_eq!(repaired.speaker_id.as_deref(), Some("host"));
+    }
+
+    /// Analysed-and-unnameable is not the same as not-yet-analysed (LUM-0265).
+    ///
+    /// This is the defect an adversarial review of the first version of the
+    /// deferral found, and the live legs then corroborated: rows that used to
+    /// inherit were staying "Unknown speaker" instead.
+    ///
+    /// The frontier asks how far the engine has LOOKED. Reading it off
+    /// `local_timeline` alone answers a different question — how far the engine
+    /// could NAME — because audio it analysed and could not attribute is
+    /// deliberately kept in `unresolved_local_spans` instead. A meeting whose
+    /// last stretch is all sub-1.2 s turns produces exactly that: unresolved
+    /// spans and no named ones. The frontier froze, the deferral never lifted,
+    /// and since the stop-time flush is the LAST automatic pass, those rows
+    /// were written to disk with no speaker at all — permanently, where before
+    /// the change they inherited the speaker standing on both sides of them.
+    #[test]
+    fn a_run_covered_only_by_unresolved_evidence_still_inherits() {
+        let b = LiveTranscriptBuffer::new("m-unresolved-frontier".into());
+        b.set_local_first(true);
+
+        let (before, _) =
+            b.push_final_segment(0, 4_000, "the host talking".into(), None, None, None);
+        let (sliver, _) = b.push_final_segment(5_500, 5_590, "ing".into(), None, None, None);
+        let (after, _) = b.push_final_segment(
+            7_090,
+            11_000,
+            "the host continuing".into(),
+            None,
+            None,
+            None,
+        );
+        assert!(b.assign_segment_speaker(&before.id, "host", "local_first_window"));
+        assert!(b.assign_segment_speaker(&after.id, "host", "local_first_window"));
+
+        // The engine listened right across the sliver and past it, and could
+        // not name any of it — every turn there was too brief to embed. Nothing
+        // lands in `local_timeline`; the evidence lands in the unresolved store.
+        b.record_local_speaker_segment(0, 4_000, "host".into());
+        b.record_unresolved_local_speaker_segment(5_400, 11_000);
+
+        assert_eq!(
+            b.finalize_adjacent_unattributed_fragments(),
+            1,
+            "the engine HAS looked here and reported nobody nameable; that is a \
+             verdict, not a pending answer, and the inheritance must proceed"
+        );
         let rows = b.snapshot_segments();
         let repaired = rows.iter().find(|row| row.id == sliver.id).expect("sliver");
         assert_eq!(repaired.speaker_id.as_deref(), Some("host"));
