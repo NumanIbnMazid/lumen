@@ -6,7 +6,7 @@
 **Owner:** Unassigned
 **Created:** 2026-08-29
 **Updated:** 2026-08-29
-**Issue:**
+**Issue:** #336
 **Landed:**
 **Related:** LUM-0202 (attribution arriving late moves words), LUM-0192
 (short-turn attribution latency), LUM-0193 (a brief participant is merged into
