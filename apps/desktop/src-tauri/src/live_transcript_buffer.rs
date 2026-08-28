@@ -1969,6 +1969,15 @@ struct ReservationContext {
     /// not name the span outright — `None` when it heard nobody, or more than
     /// one. See [`LiveTranscriptBuffer::sole_voice_heard_in`].
     sole_voice_heard: Option<String>,
+    /// Whether the acoustic timeline had been analysed as far as this span's
+    /// end when the reservation was taken (LUM-0265).
+    ///
+    /// `sole_voice_heard: None` means "heard nobody", which is true both of a
+    /// span the timeline finished and found empty and of a span it has not
+    /// reached. Only the first is evidence. This field is what lets the reuse
+    /// rule tell them apart. See
+    /// [`LiveTranscriptBuffer::local_timeline_has_reached`].
+    timeline_reached_span_end: bool,
 }
 
 #[derive(Clone)]
@@ -2132,6 +2141,7 @@ impl LiveTurnLedger {
             owner_run_open_since_ms,
             another_voice_heard_before,
             sole_voice_heard,
+            timeline_reached_span_end,
         } = context;
         let local_owner = match local_evidence {
             LocalRangeEvidence::Unique(owner) => Some(owner.as_str()),
@@ -2286,11 +2296,35 @@ impl LiveTurnLedger {
                 //   * that voice is somebody else — we positively heard the
                 //     floor change. An unchanged vendor label does not outrank
                 //     hearing a different person. Split.
-                //   * nobody was heard at all — a genuine hole, no acoustic
-                //     opinion either way. Fall back to the provider token
-                //     exactly as before, which is what keeps
-                //     `cross_vendor_acceptance_unknown_breaks_local_only_membership_and_late_heal_is_owner_only`
-                //     splitting A/unknown/A on a local-only stream.
+                //   * nobody was heard at all — and this is where LUM-0265
+                //     lived, because "nobody was heard" is two different facts
+                //     wearing one answer:
+                //
+                //       - the timeline COVERED this span and heard nobody: a
+                //         genuine hole, no acoustic opinion either way. Fall
+                //         back to the provider token exactly as before, which
+                //         is what keeps
+                //         `cross_vendor_acceptance_unknown_breaks_local_only_membership_and_late_heal_is_owner_only`
+                //         splitting A/unknown/A on a local-only stream.
+                //
+                //       - the timeline has NOT REACHED this span: the embedding
+                //         is late, which is the normal state of the live edge.
+                //         Falling back to the provider token here is what filed
+                //         an incoming speaker's first words under the outgoing
+                //         speaker's name, because the handoff Soniox and
+                //         Speechmatics decline to label is precisely the one
+                //         where the token does not move
+                //         (soniox.rs:`an_unlabelled_handoff_still_opens_a_row`).
+                //         Absence of evidence was being spent as evidence of
+                //         absence.
+                //
+                //     So the fallback is now conditioned on the timeline having
+                //     actually got here. This errs toward splitting, which is
+                //     the same trade this file makes two arms above and for the
+                //     same reason: a split sentence is cosmetic and self-
+                //     corrects as the reader reads, while two people folded
+                //     into one row under one name cannot be corrected at all —
+                //     nothing in the product splits a turn key once assigned.
                 //
                 // Note the arm is only consulted when the incoming evidence was
                 // `None`. `Ambiguous` and `SweepContradiction` have already
@@ -2298,7 +2332,11 @@ impl LiveTurnLedger {
                 // be a coin-flip between two people.
                 (None, Some(current)) => match sole_voice_heard.as_deref() {
                     Some(heard) => heard == current,
-                    None => provider_turn.is_some() && active.provider_turn.is_some(),
+                    None => {
+                        timeline_reached_span_end
+                            && provider_turn.is_some()
+                            && active.provider_turn.is_some()
+                    }
                 },
             };
             provider_compatible && acoustic_compatible
@@ -4363,6 +4401,8 @@ impl LiveTranscriptBuffer {
             self.another_voice_heard_before(&local_evidence, start_ms.max(0));
         let sole_voice_heard =
             self.sole_voice_heard_in(start_ms.max(0), end_ms.max(start_ms.max(0)));
+        let timeline_reached_span_end =
+            self.local_timeline_has_reached(end_ms.max(start_ms.max(0)));
         let mut ledger = self
             .turn_ledger
             .write()
@@ -4379,6 +4419,7 @@ impl LiveTranscriptBuffer {
                 owner_run_open_since_ms,
                 another_voice_heard_before,
                 sole_voice_heard,
+                timeline_reached_span_end,
             },
         )
     }
@@ -5041,6 +5082,42 @@ impl LiveTranscriptBuffer {
             .min()
     }
 
+    /// How far the acoustic timeline has actually been analysed, in stream ms.
+    ///
+    /// This exists to separate two things [`Self::sole_voice_heard_in`] reports
+    /// identically and which mean opposite things (LUM-0265):
+    ///
+    ///   * **the timeline covered this span and heard nobody** — a genuine
+    ///     hole. There is no acoustic opinion to have, and never will be.
+    ///   * **the timeline has not reached this span yet** — the embedding is
+    ///     merely late. An opinion is coming; it has not arrived.
+    ///
+    /// Both come back `None`, and the reuse rule used to treat both as
+    /// permission to fall back to the vendor's token. That is safe for the
+    /// first and wrong for the second, because the handoff Soniox and
+    /// Speechmatics do not label is exactly the one where the token does not
+    /// move — so "no contradiction yet" was being read as "no contradiction".
+    ///
+    /// Returns `None` when nothing has been analysed at all.
+    fn local_timeline_analysed_to_ms(&self) -> Option<i64> {
+        self.local_timeline
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .map(|segment| segment.end_ms)
+            .max()
+    }
+
+    /// Whether the acoustic timeline has been analysed far enough to have an
+    /// opinion about a span ending at `end_ms`.
+    ///
+    /// Conservative on purpose: an unanalysed timeline answers `false`, which
+    /// withholds the vendor-token fallback rather than granting it.
+    fn local_timeline_has_reached(&self, end_ms: i64) -> bool {
+        self.local_timeline_analysed_to_ms()
+            .is_some_and(|analysed_to| analysed_to >= end_ms)
+    }
+
     /// The one voice the acoustic timeline heard inside `[start_ms, end_ms)`,
     /// when it heard exactly one.
     ///
@@ -5550,6 +5627,7 @@ impl LiveTranscriptBuffer {
         let owner_run_open_since_ms = self.local_owner_run_open_at(&local_evidence, start_ms);
         let another_voice_heard_before = self.another_voice_heard_before(&local_evidence, start_ms);
         let sole_voice_heard = self.sole_voice_heard_in(start_ms, end_ms);
+        let timeline_reached_span_end = self.local_timeline_has_reached(end_ms);
 
         // The single critical section is ledger -> segments. Exact positioned
         // replay is rejected before key/row UUID allocation and before any
@@ -5636,6 +5714,7 @@ impl LiveTranscriptBuffer {
                 owner_run_open_since_ms,
                 another_voice_heard_before,
                 sole_voice_heard,
+                timeline_reached_span_end,
             },
         );
         let turn_key: Arc<str> = Arc::from(
