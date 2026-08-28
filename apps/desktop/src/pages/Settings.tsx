@@ -20,6 +20,7 @@ import {
   GlassLevelControl,
   TransparencySlider,
 } from '../components/AppearancePanel.js';
+import { CalendarSubscription } from '../components/CalendarSubscription.js';
 import { CloudSyncSettingsPanel } from '../components/CloudSyncSettingsPanel.js';
 import { DevicesSettingsPanel } from '../components/DevicesSettingsPanel.js';
 import { HelpDiagnosticsPanel } from '../components/HelpDiagnosticsPanel.js';
@@ -447,6 +448,17 @@ export function SettingsPage() {
                     Changing this only affects <strong className="font-medium">new</strong>{' '}
                     recordings; files already saved stay in their previous location.
                   </p>
+                </Section>
+                {/* LUM-0259. Deliberately in General rather than beside the
+                    vocabulary under Transcription, which is where this first
+                    landed: a calendar is not a transcription setting, and a
+                    feature filed where nobody looks for it is the failure this
+                    branch has spent its life removing. */}
+                <Section
+                  title="Calendar"
+                  description="Show today's meetings, and use who was invited to help name speakers."
+                >
+                  <CalendarSubscription />
                 </Section>
               </>
             ) : null}

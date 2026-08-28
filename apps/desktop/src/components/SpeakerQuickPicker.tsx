@@ -1,3 +1,4 @@
+import { invoke } from '@tauri-apps/api/core';
 import {
   type ReactNode,
   useCallback,
@@ -74,7 +75,7 @@ type QuickOption = {
   label: string;
   accent?: string | undefined;
   target: SpeakerAssignTarget;
-  section: 'meeting' | 'library';
+  section: 'meeting' | 'library' | 'invite';
 };
 
 function QuickOptionRow({
@@ -380,6 +381,37 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
       ? props.currentSpeakerId
       : null;
 
+  /**
+   * Names from the calendar invite (LUM-0261).
+   *
+   * This is the roster reaching the person doing the naming: "which of these
+   * four?" instead of a blank field. It deliberately does **not** touch
+   * acoustic matching — that is a change to logic with forty tickets of tuning
+   * behind it and has to be measured, not assumed.
+   *
+   * They route through the existing `new_name` target, the same one the
+   * free-text box uses, so there is no new assignment path to get wrong.
+   */
+  const [inviteNames, setInviteNames] = useState<string[]>([]);
+  useEffect(() => {
+    let cancelled = false;
+    if (!meetingId) {
+      setInviteNames([]);
+      return;
+    }
+    void invoke<string[]>('meeting_attendees', { meetingId })
+      .then((names) => {
+        if (!cancelled) setInviteNames(names ?? []);
+      })
+      .catch(() => {
+        // No calendar, or an older meeting. The picker simply offers one fewer
+        // section; it must never fail to open because of this.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [meetingId]);
+
   const { meetingOptions, libraryOptions } = useMemo(() => {
     const linked = new Set<string>();
     for (const s of speakers) {
@@ -414,6 +446,27 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
       }));
     return { meetingOptions: meeting, libraryOptions: library };
   }, [speakers, voiceLibraryProfiles, excludeSpeakerId, speakerOrder]);
+
+  const inviteOptions: QuickOption[] = useMemo(() => {
+    // A name already on a speaker here, or already in the library, is offered
+    // by the sections above. Repeating it would make the same person look like
+    // two different choices.
+    const taken = new Set(
+      [
+        ...speakers.map((s) => s.name?.trim().toLowerCase()),
+        ...voiceLibraryProfiles.map((vp) => vp.name?.trim().toLowerCase()),
+      ].filter(Boolean) as string[]
+    );
+    return inviteNames
+      .map((n) => n.trim())
+      .filter((n) => n.length > 0 && !taken.has(n.toLowerCase()))
+      .map((name) => ({
+        key: `inv-${name}`,
+        label: name,
+        target: { kind: 'new_name' as const, displayName: name },
+        section: 'invite' as const,
+      }));
+  }, [inviteNames, speakers, voiceLibraryProfiles]);
 
   const finish = useCallback(
     (ok: boolean, movedEveryLine: boolean) => {
@@ -626,7 +679,8 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
       : clusterSpeaker && speakerIsUnidentified(clusterSpeaker)
         ? 'Or type a new name…'
         : 'Rename…';
-  const hasOptions = meetingOptions.length > 0 || libraryOptions.length > 0;
+  const hasOptions =
+    meetingOptions.length > 0 || libraryOptions.length > 0 || inviteOptions.length > 0;
 
   return createPortal(
     <>
@@ -767,6 +821,12 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
             <OptionSection
               title="Voice library"
               options={libraryOptions}
+              busy={busy}
+              onPick={requestTarget}
+            />
+            <OptionSection
+              title="From the invite"
+              options={inviteOptions}
               busy={busy}
               onPick={requestTarget}
             />
