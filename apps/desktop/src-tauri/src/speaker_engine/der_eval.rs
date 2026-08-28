@@ -1681,6 +1681,7 @@ fn evaluate_pipeline_der_with_turns(
             end,
             embed_start: start,
             embed_end: end,
+            embed_crossed_speaker: false,
         })
         .collect();
     evaluate_pipeline_der_with_spans(label, spans, embed, pcm, ref_segs)

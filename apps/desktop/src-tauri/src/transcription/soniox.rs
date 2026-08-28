@@ -4672,6 +4672,83 @@ mod tests {
         ));
     }
 
+    /// The same handoff, but with the embedding still in flight (LUM-0265).
+    ///
+    /// `an_unlabelled_handoff_still_opens_a_row` above records the guest's
+    /// acoustic segment *before* the guest's final arrives, so the timeline can
+    /// already say "somebody else". That is the kind half of the problem. The
+    /// live edge is the unkind half: a final is committed the moment the vendor
+    /// sends it, and the embedding covering those same milliseconds has not run
+    /// yet. The timeline is silent — not because nobody spoke, but because
+    /// nobody has listened yet.
+    ///
+    /// The reuse rule used to spend that silence as permission: no acoustic
+    /// contradiction, an unchanged Soniox token, therefore the same speaker.
+    /// Both premises are about the absence of information. This is the owner's
+    /// report — "when John X is talking and suddenly John Y starts, the first
+    /// line of John Y falls under John X" — and it fires on every handoff
+    /// Soniox declines to relabel, which is most of the short ones.
+    #[test]
+    fn a_handoff_opens_a_row_even_before_the_embedding_lands() {
+        let app = tauri::test::mock_app();
+        let buffer = Arc::new(LiveTranscriptBuffer::new("soniox-handoff-race".into()));
+        buffer.set_local_first(true);
+        let epoch = buffer.begin_vendor_epoch("soniox");
+        let segment = |text: &str, start_ms: i64, end_ms: i64| SegmentAccum {
+            text: text.to_string(),
+            start_ms: Some(start_ms),
+            end_ms: Some(end_ms),
+            speaker: Some("1".to_string()),
+            language: Some("en".to_string()),
+            ..Default::default()
+        };
+
+        // The host is heard, named, and holds the row.
+        buffer.record_local_speaker_segment(0, 4_000, "host".into());
+        let mut held_floor = segment("so that is where we landed.", 0, 4_000);
+        flush_segment(
+            app.handle(),
+            "soniox-handoff-race",
+            Some(&buffer),
+            &mut held_floor,
+            Some(&epoch),
+            Some("1"),
+            SonioxFlushReason::SpeakerSwitch,
+        );
+
+        // The guest takes the floor. Soniox keeps the token at "1", and no
+        // acoustic segment has been recorded past 4 000 ms — the embedding
+        // worker has not caught up. Nothing here says "somebody else"; the
+        // point is that nothing says "the same person" either.
+        let mut took_over = segment("Actually, can I jump in there?", 4_000, 10_000);
+        flush_segment(
+            app.handle(),
+            "soniox-handoff-race",
+            Some(&buffer),
+            &mut took_over,
+            Some(&epoch),
+            Some("1"),
+            SonioxFlushReason::SpeakerSwitch,
+        );
+
+        let rows = buffer.snapshot_segments();
+        assert_eq!(
+            rows.len(),
+            2,
+            "the guest's opening words must not be swallowed by the host's row \
+             just because the embedding covering them had not run yet"
+        );
+        assert_ne!(
+            rows[1].turn_key, rows[0].turn_key,
+            "an unchanged vendor token is not evidence of continuity across a \
+             span the acoustic timeline has never examined"
+        );
+        assert!(super::super::live_common::drain_ordered_events(
+            &buffer,
+            Duration::from_secs(2)
+        ));
+    }
+
     #[test]
     fn provisional_tail_keeps_live_timing_after_final_flush() {
         let seg = SegmentAccum::default();

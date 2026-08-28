@@ -1527,6 +1527,7 @@ fn worker_loop(
                 end: pcm_16k.len(),
                 embed_start: 0,
                 embed_end: pcm_16k.len(),
+                embed_crossed_speaker: false,
             },
             origin: crate::speaker_engine::segmentation::TurnOrigin {
                 window: 0,
@@ -1708,7 +1709,13 @@ fn worker_loop(
                                 )
                                 .then_some(cluster)
                             };
-                            match buf.attribute_turn_to_known_voice(&embedding) {
+                            // The group's prior verdict — from a sibling that
+                            // did not need to borrow another voice — stays
+                            // authoritative instead of being overridable by
+                            // this turn's own audio when that audio is not
+                            // trustworthy (LUM-0265; see
+                            // `acoustic_candidate_for_turn`).
+                            match acoustic_candidate_for_turn(&buf, &embedding, turn) {
                                 Some(recognised) => bind(recognised),
                                 None => bind(id),
                             }
@@ -1723,7 +1730,14 @@ fn worker_loop(
                                 // that sibling's audio, so acoustic resemblance to
                                 // their cluster is what padding produces by
                                 // construction, not evidence about who this is.
-                                let candidate = buf.attribute_turn_to_known_voice(&embedding);
+                                //
+                                // `acoustic_candidate_for_turn` additionally refuses
+                                // the recognition attempt outright when the window
+                                // crossed into a DIFFERENT local speaker's frames
+                                // (LUM-0265) — the cannot-link origination door below
+                                // is untouched, since it can only mint a NEW cluster,
+                                // and only when pyannote's own verdict says so.
+                                let candidate = acoustic_candidate_for_turn(&buf, &embedding, turn);
                                 let refused = refuse_match_bound_to_a_cannot_link_sibling(
                                     candidate,
                                     segmented.origin,
@@ -2458,6 +2472,7 @@ fn process_local_boundary_job(
             end: pcm_16k.len(),
             embed_start: 0,
             embed_end: pcm_16k.len(),
+            embed_crossed_speaker: false,
         },
         origin: crate::speaker_engine::segmentation::TurnOrigin {
             window: 0,
@@ -2661,6 +2676,7 @@ fn boundary_planning_request_fixture(
                     end: 48_000,
                     embed_start: 16_000,
                     embed_end: 48_000,
+                    embed_crossed_speaker: false,
                 },
                 embedding: FixedBoundaryEmbedding::from_slice(&{
                     let mut embedding = vec![0.0; 256];
@@ -3736,6 +3752,39 @@ pub(crate) fn dominant_turn(
         .max_by(|a, b| (a.end.saturating_sub(a.start)).cmp(&(b.end.saturating_sub(b.start))))
 }
 
+/// Whether a padded turn's own embedding is trustworthy enough to even
+/// ATTEMPT acoustic recognition against the session's clusters (LUM-0265).
+///
+/// `segmentation::embedding_window` grows a short run's embedding window
+/// preferring silence or this run's own local speaker, but when neither is
+/// available on either side it falls back to a symmetric window with no mask
+/// check — [`segmentation::SpeakerTurn::embed_crossed_speaker`] is `true`
+/// exactly then. Such a window is not "this speaker plus a little padding";
+/// it can be substantially a DIFFERENT local speaker's audio, so whichever
+/// cluster it resembles most is what that contamination produces, not
+/// evidence about who actually spoke here. Attempting recognition on it risks
+/// exactly the defect the owner reported: a short chunk of one person's voice
+/// gets embedded from audio that is mostly somebody else's, and matches that
+/// somebody else.
+///
+/// Refuses the ATTEMPT outright rather than calling
+/// `attribute_turn_to_known_voice` and hoping the match happens to be
+/// correct: a wrong match here would look identical to a right one to every
+/// caller. The turn is still not lost — the caller falls back to the group's
+/// prior verdict (a sibling that did not need to borrow another voice) or, if
+/// no prior verdict exists, to the pyannote-cannot-link origination door,
+/// neither of which trusts this turn's own contaminated embedding either.
+fn acoustic_candidate_for_turn(
+    buf: &LiveTranscriptBuffer,
+    embedding: &[f32],
+    turn: &segmentation::SpeakerTurn,
+) -> Option<String> {
+    if turn.embed_crossed_speaker {
+        return None;
+    }
+    buf.attribute_turn_to_known_voice(embedding)
+}
+
 /// Refuse an acoustic candidate that is a cluster this same job already
 /// bound to a sibling turn pyannote says, inside this window, is a
 /// DIFFERENT local speaker from the one being decided now.
@@ -3848,16 +3897,17 @@ mod worker_tests {
     };
 
     use super::{
-        apply_and_publish_local_boundary_result, attribute_padded_turn_via_cannot_link_door,
-        cannot_link_verdict_from_group, dominant_turn, drain_pending_first_sightings,
-        install_boundary_apply_test_barrier, local_cadence_start_ms, local_context_start_ms,
-        pump_local_context_clock_once, receive_next_work, record_boundary_commit_attempt,
-        record_boundary_commit_outcome, record_boundary_inference_outcome,
-        record_boundary_job_consumption, refuse_match_bound_to_a_cannot_link_sibling,
-        select_boundary_ranges, test_job_channel, AcousticEngineStatus, AcousticJob,
-        BoundaryCommitCounterOutcome, BoundaryInputs, EmbeddingJobSender, EmbeddingWorkerMessage,
-        LocalBoundaryEmbedding, LocalBoundaryJob, LocalContextClock, PendingFirstSighting,
-        PriorityEmbeddingWorkerMessage, TurnJob, WorkerInput, EARLY_FIRST_CONTEXT_MS,
+        acoustic_candidate_for_turn, apply_and_publish_local_boundary_result,
+        attribute_padded_turn_via_cannot_link_door, cannot_link_verdict_from_group, dominant_turn,
+        drain_pending_first_sightings, install_boundary_apply_test_barrier, local_cadence_start_ms,
+        local_context_start_ms, pump_local_context_clock_once, receive_next_work,
+        record_boundary_commit_attempt, record_boundary_commit_outcome,
+        record_boundary_inference_outcome, record_boundary_job_consumption,
+        refuse_match_bound_to_a_cannot_link_sibling, select_boundary_ranges, test_job_channel,
+        AcousticEngineStatus, AcousticJob, BoundaryCommitCounterOutcome, BoundaryInputs,
+        EmbeddingJobSender, EmbeddingWorkerMessage, LocalBoundaryEmbedding, LocalBoundaryJob,
+        LocalContextClock, PendingFirstSighting, PriorityEmbeddingWorkerMessage, TurnJob,
+        WorkerInput, EARLY_FIRST_CONTEXT_MS,
     };
     use crate::live_transcript_buffer::{
         BoundaryStability, LiveTranscriptBuffer, SonioxBoundaryPipelineCounter,
@@ -3980,6 +4030,67 @@ mod worker_tests {
         assert_eq!(
             decided, None,
             "a cannot-link sibling already holding this cluster must refuse the match"
+        );
+    }
+
+    /// LUM-0265 (owner report: "John X's voice is detecting as John Y").
+    ///
+    /// This is the failure `acoustic_candidate_for_turn` exists to prevent,
+    /// caught with no `group_cluster` / cannot-link evidence in play at all —
+    /// unlike `padded_match_is_refused_when_a_cannot_link_sibling_holds_the_
+    /// cluster` above, which needs pyannote's own cannot-link verdict to
+    /// refuse the match. A turn whose embedding window had to cross into a
+    /// different LOCAL speaker's frames (`embed_crossed_speaker`) must never
+    /// even be offered to `attribute_turn_to_known_voice`, because the
+    /// embedding genuinely, correctly resembles the neighbour it borrowed
+    /// from — that is not a false alarm to be caught downstream, it is
+    /// contamination the gate refuses to trust at the source.
+    #[test]
+    fn a_turn_that_crossed_into_a_different_speaker_is_never_offered_for_recognition() {
+        let buffer = LiveTranscriptBuffer::new("m-crossed-speaker-refusal".into());
+        // Establishes "John Y"'s cluster from clean, unpadded audio.
+        let john_y_embedding = vec![0.0625_f32; 256];
+        let john_y_cluster = buffer
+            .assign_turn_acoustically(&john_y_embedding)
+            .expect("john y cluster");
+
+        // "John X"'s short turn: its padded embedding window is dominated by
+        // John Y's audio (the exact shape `embedding_window`'s unmasked
+        // fallback produces), so on its own merits it is closest to John Y.
+        let john_x_padded_embedding = vec![0.0625_f32; 256];
+        let unguarded = buffer.attribute_turn_to_known_voice(&john_x_padded_embedding);
+        assert_eq!(
+            unguarded,
+            Some(john_y_cluster.clone()),
+            "the padded embedding must actually be closest to John Y's cluster \
+             for this test to exercise the fix rather than something else"
+        );
+
+        let turn = SpeakerTurn {
+            start: 0,
+            end: 8_000,
+            embed_start: 0,
+            embed_end: 19_200,
+            embed_crossed_speaker: true,
+        };
+        let guarded = acoustic_candidate_for_turn(&buffer, &john_x_padded_embedding, &turn);
+        assert_eq!(
+            guarded, None,
+            "a turn that crossed into a different speaker's frames must never \
+             be named against the session's clusters, however closely its \
+             contaminated embedding resembles one"
+        );
+
+        // The same embedding, from a turn that did NOT have to cross a
+        // speaker boundary, is still trustworthy — the gate is targeted, not
+        // a blanket refusal of every padded turn.
+        let clean_turn = SpeakerTurn {
+            embed_crossed_speaker: false,
+            ..turn
+        };
+        assert_eq!(
+            acoustic_candidate_for_turn(&buffer, &john_x_padded_embedding, &clean_turn),
+            Some(john_y_cluster),
         );
     }
 
@@ -4675,6 +4786,7 @@ mod worker_tests {
             end: ((source.end_ms - job.start_ms) * 16) as usize,
             embed_start: ((source.start_ms - job.start_ms) * 16) as usize,
             embed_end: ((source.end_ms - job.start_ms) * 16) as usize,
+            embed_crossed_speaker: false,
         };
         let mut inferred = super::BoundaryInputs::new();
         assert!(inferred.try_push(LocalBoundaryEmbedding {
@@ -4719,6 +4831,7 @@ mod worker_tests {
             end: ((source.end_ms - job.start_ms) * 16) as usize,
             embed_start: ((source.start_ms - job.start_ms) * 16) as usize,
             embed_end: ((source.end_ms - job.start_ms) * 16) as usize,
+            embed_crossed_speaker: false,
         };
         let mut inferred = super::BoundaryInputs::new();
         assert!(inferred.try_push(LocalBoundaryEmbedding {
@@ -5419,6 +5532,7 @@ mod worker_tests {
             end: 48_000,
             embed_start: 34_400,
             embed_end: 53_600,
+            embed_crossed_speaker: false,
         };
         assert_eq!(
             dominant_turn(&[padded, turn(60_000, 79_200)]),
@@ -5701,6 +5815,7 @@ mod worker_tests {
                     end: ((inference_end - job.start_ms) * 16) as usize,
                     embed_start: ((inference_start - job.start_ms) * 16) as usize,
                     embed_end: ((inference_end - job.start_ms) * 16) as usize,
+                    embed_crossed_speaker: false,
                 },
                 embedding: crate::speaker_engine::FixedBoundaryEmbedding::from_slice(&basis(2))
                     .expect("fixed boundary embedding"),
@@ -5913,6 +6028,7 @@ mod worker_tests {
                             end: 64_000,
                             embed_start: 0,
                             embed_end: 64_000,
+                            embed_crossed_speaker: false,
                         },
                         embedding: crate::speaker_engine::FixedBoundaryEmbedding::from_slice(
                             &vec![0.0625; 256],
@@ -6029,6 +6145,7 @@ mod worker_tests {
             end,
             embed_start: start,
             embed_end: end,
+            embed_crossed_speaker: false,
         }
     }
 }
