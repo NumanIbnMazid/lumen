@@ -1,6 +1,6 @@
 # LUM-0265 — Absence of acoustic evidence is spent as evidence
 
-**Status:** Blocked — measured regression, do not merge as it stands
+**Status:** Merged by owner decision, with the regression below accepted and open
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned
@@ -139,6 +139,14 @@ of progress is per-defect: attribution accuracy on the first words after a
 speaker change, accuracy bucketed by segment duration, and DER split into
 missed / false alarm / confusion rather than one aggregate number.
 
+## OWNER DECISION, 2026-08-29
+
+The measurement below was put to the owner with the recommendation not to merge.
+The owner directed that it be merged anyway. It is merged. **The regression is
+accepted, not resolved** — the numbers in the next section still stand, and the
+missing second half (naming the newly-opened row once the embedding lands) is
+still the work that would make this a net win. This ticket stays open for it.
+
 ## MEASURED OUTCOME — the fix is half a fix, and half is worse than none
 
 Nine live Speechmatics runs on the AMI ES2004a 720–840 s slice, same fixture
@@ -171,6 +179,13 @@ alone). Until that exists, these commits stay unmerged.
 Also note: a single live run proves nothing. The first branch/main pair looked
 like "unattributed 8 → 4"; three further branch runs gave 8, 8, 8.
 
+**What to watch now that this is on main.** The three numbers above are the
+regression signature. Re-running
+`speechmatics_meeting_attribution_of_turn_openings` on the AMI slice and scoring
+`meetingRowTruth.test.ts` / `meetingCaptionQuality.test.ts` should show
+wrong-name back at 1 and Unknown back at 3 once the revision window lands. If it
+does not, this change should be reverted rather than built on.
+
 ## Notes / updates
 
 - 2026-08-29 — Both sites fixed and committed. The offline harness cannot
@@ -184,8 +199,10 @@ like "unattributed 8 → 4"; three further branch runs gave 8, 8, 8.
   review and live measurement caught it.
 - 2026-08-29 — **Blocked on measurement, not on code.** See the measured outcome
   above. The reachability work that shared this branch was cherry-picked onto
-  `feat/lum-0258-0251-reachable-features` and merged as #337; the speaker commits
-  remain here, unmerged, with their evidence.
+  `feat/lum-0258-0251-reachable-features` and merged as #337.
+- 2026-08-29 — Owner reviewed the measurement and directed the merge. Rebased
+  onto main (the four reachability commits dropped as already upstream) and
+  merged. Ticket stays open on the accepted regression.
 - 2026-08-29 — Two further causes identified but not fixed here, both feeding
   the "wrong speaker" and "Unknown" symptoms and both larger than this ticket:
   padding a sub-1.2 s segment borrows neighbouring audio and
