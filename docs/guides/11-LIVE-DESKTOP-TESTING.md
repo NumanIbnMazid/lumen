@@ -1212,6 +1212,24 @@ The simulator uses synthetic content and 12 synthetic speaker IDs. Use it for:
 - partial-to-final rendering, speaker heal, scroll-follow, and empty/error UI;
 - daybreak and dark-theme screenshots.
 
+#### Where the replay credentials actually live
+
+The replay tuple is in **`.env.replay.local`** at the repository root — mode 0600 and gitignored,
+exactly as §II.4 prescribes. Source it rather than passing values on a command line:
+
+```bash
+set -a && . ./.env.replay.local && set +a
+export LUMEN_DEV_LIVE_TEST_USER_ID="$LUMEN_TEST_API_USER_ID"   # the API side wants the same uuid
+```
+
+Named here because a whole session was spent reporting the native lane as "blocked on credentials"
+after checking `.env.local` and `.env.test` and never trying this filename. `LUMEN_TEST_API_TOKEN`
+is also not a secret — §II.4 already says `tok-live-test` is the repository's fixed non-production
+bearer.
+
+Also: `pnpm dev:cloud` must be running first, and it needs the `LUMEN_DEV_LIVE_TEST_USER_ID`
+mapping in its own environment or the replay bearer resolves to nobody.
+
 #### Surfaces added 2026-08-28 — check these too
 
 New surfaces an operator would not think to look for, which is exactly the gap
