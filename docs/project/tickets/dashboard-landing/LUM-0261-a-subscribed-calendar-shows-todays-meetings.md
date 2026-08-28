@@ -1,12 +1,13 @@
 # LUM-0261 — A subscribed calendar shows today's meetings
 
-**Status:** In Progress
+**Status:** In Review
 **Track:** dashboard-landing
 **Priority:** P1
 **Type:** feature
 **Owner:** Numan Ibn Mazid
 **Created:** 2026-08-28
 **Updated:** 2026-08-28
+**Landed:** commit 57fc5dff
 **Issue:** #329
 **Related:** LUM-0035, LUM-0259
 

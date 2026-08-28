@@ -1,12 +1,13 @@
 # LUM-0260 — Lumen asks for a permission it never uses
 
-**Status:** In Progress
+**Status:** In Review
 **Track:** desktop-quality
 **Priority:** P2
 **Type:** bug
 **Owner:** Numan Ibn Mazid
 **Created:** 2026-08-28
 **Updated:** 2026-08-28
+**Landed:** commit a4b0b758
 **Issue:** #327
 **Related:** LUM-0259
 

@@ -1,12 +1,13 @@
 # LUM-0258 — A library with no way to file anything
 
-**Status:** In Progress
+**Status:** In Review
 **Track:** desktop-quality
 **Priority:** P2
 **Type:** feature
 **Owner:** Numan Ibn Mazid
 **Created:** 2026-08-28
 **Updated:** 2026-08-28
+**Landed:** commit 88b764c2
 **Issue:** #325
 **Related:** LUM-0034
 

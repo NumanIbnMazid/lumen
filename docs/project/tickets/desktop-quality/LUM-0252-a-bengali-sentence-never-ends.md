@@ -1,12 +1,13 @@
 # LUM-0252 — A Bengali sentence never ends
 
-**Status:** In Progress
+**Status:** In Review
 **Track:** desktop-quality
 **Priority:** P1
 **Type:** bug
 **Owner:** Numan Ibn Mazid
 **Created:** 2026-08-28
 **Updated:** 2026-08-28
+**Landed:** commit 63a590cc
 **Issue:** #319
 **Related:** LUM-0202, LUM-0227, LUM-0244
 
