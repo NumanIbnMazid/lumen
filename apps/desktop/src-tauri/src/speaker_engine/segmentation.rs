@@ -87,6 +87,15 @@ pub struct SpeakerTurn {
     /// shorter than the embedding floor.
     pub embed_start: usize,
     pub embed_end: usize,
+    /// True when [`embedding_window`] could not reach the embedding floor by
+    /// borrowing only silence or this run's own local speaker, and fell back
+    /// to a symmetric window with no mask check (LUM-0265). That fallback can
+    /// hand the embedder audio that pyannote itself marked as a DIFFERENT
+    /// local speaker, which is a stronger contamination than the ordinary
+    /// same-speaker/silence padding [`Self::is_padded`] already allows for —
+    /// see `embedding_window`'s doc comment. Always `false` when
+    /// [`Self::is_padded`] is `false`.
+    pub embed_crossed_speaker: bool,
 }
 
 impl SpeakerTurn {
@@ -510,6 +519,7 @@ fn push_turn(
                 end: b,
                 embed_start: a,
                 embed_end: b,
+                embed_crossed_speaker: false,
             },
             origin,
         });
@@ -518,7 +528,7 @@ fn push_turn(
     if b - a < MIN_TURN_SAMPLES / 3 {
         return;
     }
-    let (embed_start, embed_end) =
+    let (embed_start, embed_end, embed_crossed_speaker) =
         embedding_window(win_start, f_start, f_end, total, masks, run_mask);
     if embed_end.saturating_sub(embed_start) < MIN_TURN_SAMPLES {
         return;
@@ -529,6 +539,7 @@ fn push_turn(
             end: b,
             embed_start,
             embed_end,
+            embed_crossed_speaker,
         },
         origin,
     });
@@ -547,7 +558,10 @@ fn push_turn(
 /// frames to inspect; and an interjection with no silence around it, where both
 /// neighbours are other voices — which is the case this whole function exists
 /// for. Both fall back to a symmetric window with no mask check, so a recovered
-/// turn's embedding can be dominated by whoever spoke either side of it.
+/// turn's embedding can be dominated by whoever spoke either side of it. The
+/// caller is told which case happened (the returned `bool`), because a match
+/// downstream is only as trustworthy as the audio it was computed from
+/// (LUM-0265) — see [`SpeakerTurn::embed_crossed_speaker`].
 ///
 /// That is a deliberate trade, not an oversight. The alternative is dropping the
 /// turn, which is a guaranteed "Unknown speaker" row; padding gets it a vote
@@ -557,6 +571,11 @@ fn push_turn(
 /// by a neighbour costs at most one mislabelled row and can never invent a
 /// participant. Measured on the meeting-shaped fixture, recovering these turns
 /// left wrong-speaker attribution unchanged at 1.08% — see LUM-0192.
+///
+/// Returns `(embed_start, embed_end, crossed_speaker)`: `crossed_speaker` is
+/// `true` iff the safe walk (silence or this run's own local speaker only)
+/// could not alone reach the embedding floor, so the returned window includes
+/// audio the mask check never approved.
 fn embedding_window(
     win_start: usize,
     f_start: usize,
@@ -564,7 +583,7 @@ fn embedding_window(
     total: usize,
     masks: &[u8],
     run_mask: u8,
-) -> (usize, usize) {
+) -> (usize, usize, bool) {
     let borrowable = |frame: usize| -> bool {
         masks
             .get(frame)
@@ -596,7 +615,7 @@ fn embedding_window(
     let clean_start = win_start + lo * FRAME_SHIFT;
     let clean_end = (win_start + hi * FRAME_SHIFT).min(total);
     if clean_end.saturating_sub(clean_start) >= MIN_TURN_SAMPLES {
-        return (clean_start, clean_end);
+        return (clean_start, clean_end, false);
     }
 
     let a = win_start + f_start * FRAME_SHIFT;
@@ -605,7 +624,7 @@ fn embedding_window(
     let mut start = a.saturating_sub(missing / 2);
     let end = (start + MIN_TURN_SAMPLES).min(total);
     start = end.saturating_sub(MIN_TURN_SAMPLES);
-    (start, end)
+    (start, end, true)
 }
 
 #[cfg(test)]
@@ -640,6 +659,10 @@ mod tests {
         assert_eq!(turn.start, 100 * FRAME_SHIFT);
         assert_eq!(turn.end, 140 * FRAME_SHIFT);
         assert!(turn.embed_start <= turn.start && turn.embed_end >= turn.end);
+        assert!(
+            !turn.embed_crossed_speaker,
+            "padding drawn entirely from silence must not be flagged as contaminated"
+        );
     }
 
     #[test]
@@ -651,6 +674,29 @@ mod tests {
         let turn = turns[0].turn;
         assert!(!turn.is_padded());
         assert_eq!((turn.embed_start, turn.embed_end), (turn.start, turn.end));
+        assert!(!turn.embed_crossed_speaker);
+    }
+
+    #[test]
+    fn push_turn_flags_a_recovered_turn_padded_from_a_different_speaker() {
+        // Same shape as `padding_falls_back_symmetrically_when_both_neighbours_
+        // are_other_voices`, but through `push_turn` end-to-end so the flag
+        // that reaches `SpeakerTurn` — what the matching code downstream
+        // actually sees — is asserted, not just the helper's raw return.
+        let mut turns = Vec::new();
+        let mut masks = vec![0b010u8; 300];
+        for m in masks.iter_mut().take(140).skip(100) {
+            *m = 0b001;
+        }
+        push_turn(&mut turns, 0, 100, 140, 300 * FRAME_SHIFT, &masks, 0b001);
+        assert_eq!(turns.len(), 1);
+        let turn = turns[0].turn;
+        assert!(turn.is_padded());
+        assert!(
+            turn.embed_crossed_speaker,
+            "recovered from audio pyannote marked as a different speaker on both \
+             sides — must be flagged so downstream matching can distrust it"
+        );
     }
 
     #[test]
@@ -664,13 +710,18 @@ mod tests {
         for m in masks.iter_mut().take(300).skip(140) {
             *m = 0;
         }
-        let (start, end) = embedding_window(0, 100, 140, 300 * FRAME_SHIFT, &masks, 0b001);
+        let (start, end, crossed_speaker) =
+            embedding_window(0, 100, 140, 300 * FRAME_SHIFT, &masks, 0b001);
         assert_eq!(
             start,
             100 * FRAME_SHIFT,
             "must not grow left into another voice"
         );
         assert!(end - start >= MIN_TURN_SAMPLES);
+        assert!(
+            !crossed_speaker,
+            "safe walk alone reached the floor — must not be flagged as contaminated"
+        );
     }
 
     #[test]
@@ -682,9 +733,14 @@ mod tests {
         for m in masks.iter_mut().take(140).skip(100) {
             *m = 0b001;
         }
-        let (start, end) = embedding_window(0, 100, 140, 300 * FRAME_SHIFT, &masks, 0b001);
+        let (start, end, crossed_speaker) =
+            embedding_window(0, 100, 140, 300 * FRAME_SHIFT, &masks, 0b001);
         assert!(end - start >= MIN_TURN_SAMPLES);
         assert!(start < 100 * FRAME_SHIFT, "fallback widens past the run");
+        assert!(
+            crossed_speaker,
+            "the unmasked fallback ran — must be flagged as contaminated"
+        );
     }
 
     #[test]

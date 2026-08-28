@@ -1969,6 +1969,15 @@ struct ReservationContext {
     /// not name the span outright — `None` when it heard nobody, or more than
     /// one. See [`LiveTranscriptBuffer::sole_voice_heard_in`].
     sole_voice_heard: Option<String>,
+    /// Whether the acoustic timeline had been analysed as far as this span's
+    /// end when the reservation was taken (LUM-0265).
+    ///
+    /// `sole_voice_heard: None` means "heard nobody", which is true both of a
+    /// span the timeline finished and found empty and of a span it has not
+    /// reached. Only the first is evidence. This field is what lets the reuse
+    /// rule tell them apart. See
+    /// [`LiveTranscriptBuffer::local_timeline_has_reached`].
+    timeline_reached_span_end: bool,
 }
 
 #[derive(Clone)]
@@ -2132,6 +2141,7 @@ impl LiveTurnLedger {
             owner_run_open_since_ms,
             another_voice_heard_before,
             sole_voice_heard,
+            timeline_reached_span_end,
         } = context;
         let local_owner = match local_evidence {
             LocalRangeEvidence::Unique(owner) => Some(owner.as_str()),
@@ -2286,11 +2296,35 @@ impl LiveTurnLedger {
                 //   * that voice is somebody else — we positively heard the
                 //     floor change. An unchanged vendor label does not outrank
                 //     hearing a different person. Split.
-                //   * nobody was heard at all — a genuine hole, no acoustic
-                //     opinion either way. Fall back to the provider token
-                //     exactly as before, which is what keeps
-                //     `cross_vendor_acceptance_unknown_breaks_local_only_membership_and_late_heal_is_owner_only`
-                //     splitting A/unknown/A on a local-only stream.
+                //   * nobody was heard at all — and this is where LUM-0265
+                //     lived, because "nobody was heard" is two different facts
+                //     wearing one answer:
+                //
+                //       - the timeline COVERED this span and heard nobody: a
+                //         genuine hole, no acoustic opinion either way. Fall
+                //         back to the provider token exactly as before, which
+                //         is what keeps
+                //         `cross_vendor_acceptance_unknown_breaks_local_only_membership_and_late_heal_is_owner_only`
+                //         splitting A/unknown/A on a local-only stream.
+                //
+                //       - the timeline has NOT REACHED this span: the embedding
+                //         is late, which is the normal state of the live edge.
+                //         Falling back to the provider token here is what filed
+                //         an incoming speaker's first words under the outgoing
+                //         speaker's name, because the handoff Soniox and
+                //         Speechmatics decline to label is precisely the one
+                //         where the token does not move
+                //         (soniox.rs:`an_unlabelled_handoff_still_opens_a_row`).
+                //         Absence of evidence was being spent as evidence of
+                //         absence.
+                //
+                //     So the fallback is now conditioned on the timeline having
+                //     actually got here. This errs toward splitting, which is
+                //     the same trade this file makes two arms above and for the
+                //     same reason: a split sentence is cosmetic and self-
+                //     corrects as the reader reads, while two people folded
+                //     into one row under one name cannot be corrected at all —
+                //     nothing in the product splits a turn key once assigned.
                 //
                 // Note the arm is only consulted when the incoming evidence was
                 // `None`. `Ambiguous` and `SweepContradiction` have already
@@ -2298,7 +2332,11 @@ impl LiveTurnLedger {
                 // be a coin-flip between two people.
                 (None, Some(current)) => match sole_voice_heard.as_deref() {
                     Some(heard) => heard == current,
-                    None => provider_turn.is_some() && active.provider_turn.is_some(),
+                    None => {
+                        timeline_reached_span_end
+                            && provider_turn.is_some()
+                            && active.provider_turn.is_some()
+                    }
                 },
             };
             provider_compatible && acoustic_compatible
@@ -4363,6 +4401,8 @@ impl LiveTranscriptBuffer {
             self.another_voice_heard_before(&local_evidence, start_ms.max(0));
         let sole_voice_heard =
             self.sole_voice_heard_in(start_ms.max(0), end_ms.max(start_ms.max(0)));
+        let timeline_reached_span_end =
+            self.local_timeline_has_reached(end_ms.max(start_ms.max(0)));
         let mut ledger = self
             .turn_ledger
             .write()
@@ -4379,6 +4419,7 @@ impl LiveTranscriptBuffer {
                 owner_run_open_since_ms,
                 another_voice_heard_before,
                 sole_voice_heard,
+                timeline_reached_span_end,
             },
         )
     }
@@ -5041,6 +5082,69 @@ impl LiveTranscriptBuffer {
             .min()
     }
 
+    /// How far the acoustic timeline has actually been analysed, in stream ms.
+    ///
+    /// This exists to separate two things [`Self::sole_voice_heard_in`] reports
+    /// identically and which mean opposite things (LUM-0265):
+    ///
+    ///   * **the timeline covered this span and heard nobody** — a genuine
+    ///     hole. There is no acoustic opinion to have, and never will be.
+    ///   * **the timeline has not reached this span yet** — the embedding is
+    ///     merely late. An opinion is coming; it has not arrived.
+    ///
+    /// Both come back `None`, and the reuse rule used to treat both as
+    /// permission to fall back to the vendor's token. That is safe for the
+    /// first and wrong for the second, because the handoff Soniox and
+    /// Speechmatics do not label is exactly the one where the token does not
+    /// move — so "no contradiction yet" was being read as "no contradiction".
+    ///
+    /// Returns `None` when nothing has been analysed at all.
+    ///
+    /// **It must read both span stores.** `local_timeline` holds only spans the
+    /// engine could NAME. Audio it analysed and could not name goes to
+    /// [`Self::unresolved_local_spans`] instead, and deliberately so (see
+    /// [`UnresolvedLocalSpan`] — keeping unnameable evidence out of the owner
+    /// timeline is what stops a sentinel leaking into a transcript row's
+    /// `speaker_id`). Asking only the named store would reproduce the exact
+    /// conflation this frontier exists to remove, one level down: "the engine
+    /// listened here and found nobody it could name" would read as "the engine
+    /// has not reached here yet", and the caller would wait for a verdict that
+    /// has already been delivered.
+    ///
+    /// Reading the unresolved store here does not breach its rule. That rule is
+    /// about selecting an OWNER; this asks only how far the engine has looked,
+    /// which is the one question its own doc comment says a caller may put to
+    /// it — "was there evidence, not who".
+    fn local_timeline_analysed_to_ms(&self) -> Option<i64> {
+        let named = self
+            .local_timeline
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .map(|segment| segment.end_ms)
+            .max();
+        let unresolved = self
+            .unresolved_local_spans
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .map(|span| span.end_ms)
+            .max();
+        // `None` sorts below `Some`, so this is "the later of the two, if
+        // either exists".
+        named.max(unresolved)
+    }
+
+    /// Whether the acoustic timeline has been analysed far enough to have an
+    /// opinion about a span ending at `end_ms`.
+    ///
+    /// Conservative on purpose: an unanalysed timeline answers `false`, which
+    /// withholds the vendor-token fallback rather than granting it.
+    fn local_timeline_has_reached(&self, end_ms: i64) -> bool {
+        self.local_timeline_analysed_to_ms()
+            .is_some_and(|analysed_to| analysed_to >= end_ms)
+    }
+
     /// The one voice the acoustic timeline heard inside `[start_ms, end_ms)`,
     /// when it heard exactly one.
     ///
@@ -5550,6 +5654,7 @@ impl LiveTranscriptBuffer {
         let owner_run_open_since_ms = self.local_owner_run_open_at(&local_evidence, start_ms);
         let another_voice_heard_before = self.another_voice_heard_before(&local_evidence, start_ms);
         let sole_voice_heard = self.sole_voice_heard_in(start_ms, end_ms);
+        let timeline_reached_span_end = self.local_timeline_has_reached(end_ms);
 
         // The single critical section is ledger -> segments. Exact positioned
         // replay is rejected before key/row UUID allocation and before any
@@ -5636,6 +5741,7 @@ impl LiveTranscriptBuffer {
                 owner_run_open_since_ms,
                 another_voice_heard_before,
                 sole_voice_heard,
+                timeline_reached_span_end,
             },
         );
         let turn_key: Arc<str> = Arc::from(
@@ -6674,6 +6780,10 @@ impl LiveTranscriptBuffer {
             .iter()
             .cloned()
             .collect();
+        // How far the engine has actually LOOKED, which is not the same as how
+        // far it could name (LUM-0265). Snapshotted here, beside the timeline
+        // and before the segments lock, to keep the timeline -> segments order.
+        let analysed_to_ms = self.local_timeline_analysed_to_ms();
         let mut segments = self
             .segments_write()
             .expect("segments content epoch exhausted");
@@ -6871,8 +6981,41 @@ impl LiveTranscriptBuffer {
                     })
                 });
 
-                if let Some(speaker_id) =
-                    inherited.filter(|_| !acoustically_contradicted && !vendor_contradicted)
+                // LUM-0265: and the run must have been LOOKED AT before its
+                // silence counts for anything.
+                //
+                // Both guards above are refusals, so both are false when the
+                // acoustic timeline has nothing to say. That is correct when
+                // the timeline has finished with this stretch and found no
+                // voice worth a segment — a 150 ms sliver can never earn its
+                // own embedding, and inheriting it from the identical speaker
+                // on both sides is right 95.7% of the time
+                // (`a_word_sliver_inherits_across_a_wider_gap_than_an_utterance_may`).
+                //
+                // It is not correct while the embedding covering the run is
+                // still in flight. There the guards are quiet because nobody
+                // has listened yet, and inheriting on that quiet is how
+                // somebody else's short interjection gets published under the
+                // name of whoever they interrupted — the owner's "some small
+                // chunks are identified under wrong speaker".
+                //
+                // Deferring costs a pass, not a decision: this runs on a
+                // heartbeat, the run stays visibly unattributed until then, and
+                // the next pass decides with the evidence actually in hand.
+                // An empty timeline is the third case, and it must not be
+                // folded into the second. A session whose acoustic engine
+                // produced nothing at all — no embedder, a local-only stream,
+                // the first seconds before the first window lands — will never
+                // grow an opinion, so waiting for one waits forever and this
+                // rule would simply stop existing there. That is the behaviour
+                // before this change, and it stays.
+                let run_examined = match analysed_to_ms {
+                    None => true,
+                    Some(analysed_to) => analysed_to >= segments[run_end].end_ms,
+                };
+
+                if let Some(speaker_id) = inherited
+                    .filter(|_| run_examined && !acoustically_contradicted && !vendor_contradicted)
                 {
                     for index in run_start..=run_end {
                         if !Self::advance_row_speaker_revision(&mut segments[index]) {
@@ -8471,6 +8614,52 @@ mod tests {
                 2,
                 "{vendor}: a voice that was not already speaking is a new turn, \
                  whatever the vendor's label says"
+            );
+        }
+    }
+
+    /// The same handoff before the embedding lands, on every vendor (LUM-0265).
+    ///
+    /// The test above gives the incoming voice a timeline entry and an
+    /// evidence verdict, so the engine can say "somebody else took the floor".
+    /// Live, that verdict is the one thing that has NOT arrived when the
+    /// vendor's final does — the embedding covering those milliseconds has not
+    /// run. Nothing contradicts continuity, and the rule used to read that as
+    /// continuity.
+    ///
+    /// It has to hold on all three vendors and for different reasons.
+    /// Speechmatics and Soniox both keep their label across a short handoff, so
+    /// the token agrees with the wrong answer. ElevenLabs emits no token at all,
+    /// so there is nothing to agree with. In every case the honest answer is
+    /// that the floor is unproven, and an unproven floor may not swallow the
+    /// incoming speaker.
+    #[test]
+    fn an_unproven_handoff_opens_a_row_on_every_vendor() {
+        const SCRIPT: [ScriptedFinal; 2] = [
+            ScriptedFinal {
+                start_ms: 3_000,
+                end_ms: 6_000,
+                timeline: &[(3_000, 6_000, "host")],
+                evidence: Some("host"),
+                text: "so that is where we landed.",
+            },
+            // No timeline entry and no evidence: the acoustic engine has not
+            // reached these words yet. This is the live edge, every time.
+            ScriptedFinal {
+                start_ms: 6_000,
+                end_ms: 10_000,
+                timeline: &[],
+                evidence: None,
+                text: "Actually, can I jump in there?",
+            },
+        ];
+
+        for (vendor, token) in TURN_CONTINUITY_VENDORS {
+            assert_eq!(
+                rows_per_continuous_turn(vendor, token, &SCRIPT),
+                2,
+                "{vendor}: words the engine has not listened to yet must not be \
+                 filed under the speaker who happened to be talking before them"
             );
         }
     }
@@ -10709,6 +10898,127 @@ mod tests {
         assert!(b.assign_segment_speaker(&after.id, "host", "local_first_window"));
 
         assert_eq!(b.finalize_adjacent_unattributed_fragments(), 1);
+        let rows = b.snapshot_segments();
+        let repaired = rows.iter().find(|row| row.id == sliver.id).expect("sliver");
+        assert_eq!(repaired.speaker_id.as_deref(), Some("host"));
+    }
+
+    /// A run the acoustic timeline has not reached yet waits for it (LUM-0265).
+    ///
+    /// The two refusal guards above are both false when the timeline has
+    /// nothing to say, so an interjection whose embedding is still in flight
+    /// used to be handed straight to the surrounding speaker. That is the
+    /// owner's "some small chunks are identified under wrong speaker": the
+    /// guards were quiet because nobody had listened, and quiet was read as
+    /// consent.
+    ///
+    /// The run must stay unattributed until the timeline has actually passed
+    /// it, and must then resolve on the next pass. A heartbeat runs this, so
+    /// waiting costs a pass rather than an answer.
+    #[test]
+    fn a_run_the_timeline_has_not_reached_waits_for_it() {
+        let b = LiveTranscriptBuffer::new("m-unexamined".into());
+        b.set_local_first(true);
+
+        let (before, _) =
+            b.push_final_segment(0, 4_000, "the host talking".into(), None, None, None);
+        let (sliver, _) = b.push_final_segment(5_500, 5_590, "ing".into(), None, None, None);
+        let (after, _) = b.push_final_segment(
+            7_090,
+            11_000,
+            "the host continuing".into(),
+            None,
+            None,
+            None,
+        );
+        assert!(b.assign_segment_speaker(&before.id, "host", "local_first_window"));
+        assert!(b.assign_segment_speaker(&after.id, "host", "local_first_window"));
+
+        // The engine is alive and has analysed the host's opening, but has not
+        // yet reached the sliver. Nothing here contradicts the inheritance;
+        // nothing here supports it either.
+        b.record_local_speaker_segment(0, 4_000, "host".into());
+        // State the precondition rather than trusting it: the frontier stops
+        // at 4 000 ms and the sliver ends at 5 590 ms, so the run really is
+        // ahead of the analysis. Without this the test could pass because the
+        // inheritance was refused for some entirely different reason.
+        assert_eq!(
+            b.local_timeline_snapshot_for_test()
+                .iter()
+                .map(|(_, end_ms, _)| *end_ms)
+                .max(),
+            Some(4_000),
+            "precondition: the timeline has not reached the sliver"
+        );
+        assert_eq!(
+            b.finalize_adjacent_unattributed_fragments(),
+            0,
+            "an unexamined run must not be named on the silence of an engine \
+             that has not got to it yet"
+        );
+        let rows = b.snapshot_segments();
+        let waiting = rows.iter().find(|row| row.id == sliver.id).expect("sliver");
+        assert_eq!(
+            waiting.speaker_id, None,
+            "it stays visibly unattributed, which a reader can see and fix"
+        );
+
+        // The window covering the sliver lands. Now the silence is a measured
+        // fact — too brief to embed, nobody else heard — and the inheritance is
+        // the best evidence there is.
+        b.record_local_speaker_segment(7_090, 11_000, "host".into());
+        assert_eq!(b.finalize_adjacent_unattributed_fragments(), 1);
+        let rows = b.snapshot_segments();
+        let repaired = rows.iter().find(|row| row.id == sliver.id).expect("sliver");
+        assert_eq!(repaired.speaker_id.as_deref(), Some("host"));
+    }
+
+    /// Analysed-and-unnameable is not the same as not-yet-analysed (LUM-0265).
+    ///
+    /// This is the defect an adversarial review of the first version of the
+    /// deferral found, and the live legs then corroborated: rows that used to
+    /// inherit were staying "Unknown speaker" instead.
+    ///
+    /// The frontier asks how far the engine has LOOKED. Reading it off
+    /// `local_timeline` alone answers a different question — how far the engine
+    /// could NAME — because audio it analysed and could not attribute is
+    /// deliberately kept in `unresolved_local_spans` instead. A meeting whose
+    /// last stretch is all sub-1.2 s turns produces exactly that: unresolved
+    /// spans and no named ones. The frontier froze, the deferral never lifted,
+    /// and since the stop-time flush is the LAST automatic pass, those rows
+    /// were written to disk with no speaker at all — permanently, where before
+    /// the change they inherited the speaker standing on both sides of them.
+    #[test]
+    fn a_run_covered_only_by_unresolved_evidence_still_inherits() {
+        let b = LiveTranscriptBuffer::new("m-unresolved-frontier".into());
+        b.set_local_first(true);
+
+        let (before, _) =
+            b.push_final_segment(0, 4_000, "the host talking".into(), None, None, None);
+        let (sliver, _) = b.push_final_segment(5_500, 5_590, "ing".into(), None, None, None);
+        let (after, _) = b.push_final_segment(
+            7_090,
+            11_000,
+            "the host continuing".into(),
+            None,
+            None,
+            None,
+        );
+        assert!(b.assign_segment_speaker(&before.id, "host", "local_first_window"));
+        assert!(b.assign_segment_speaker(&after.id, "host", "local_first_window"));
+
+        // The engine listened right across the sliver and past it, and could
+        // not name any of it — every turn there was too brief to embed. Nothing
+        // lands in `local_timeline`; the evidence lands in the unresolved store.
+        b.record_local_speaker_segment(0, 4_000, "host".into());
+        b.record_unresolved_local_speaker_segment(5_400, 11_000);
+
+        assert_eq!(
+            b.finalize_adjacent_unattributed_fragments(),
+            1,
+            "the engine HAS looked here and reported nobody nameable; that is a \
+             verdict, not a pending answer, and the inheritance must proceed"
+        );
         let rows = b.snapshot_segments();
         let repaired = rows.iter().find(|row| row.id == sliver.id).expect("sliver");
         assert_eq!(repaired.speaker_id.as_deref(), Some("host"));
@@ -14152,6 +14462,9 @@ mod tests {
         );
     }
 
+    /// LUM-0265: this lost its `#[test]` at some point and stopped running.
+    /// Nothing failed, because nothing was executing it.
+    #[test]
     fn a_named_speaker_keeps_its_name_when_a_later_cluster_lands_in_the_gray_zone() {
         let b = LiveTranscriptBuffer::new("m-scratch-promotion-revocation".into());
 
