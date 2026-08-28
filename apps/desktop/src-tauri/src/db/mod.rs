@@ -6064,6 +6064,12 @@ impl DbHandle {
     /// history. Only the selected page performs transcript/speaker/device
     /// enrichment; count and language metadata stay narrow meeting-table reads.
     #[allow(clippy::too_many_arguments)]
+    /// The unfiltered page, kept because roughly seventeen tests read it and
+    /// churning them all to pass two `None`s would obscure what those tests are
+    /// actually about. Production goes through
+    /// `search_meetings_page_filtered`, so this is a test convenience and is
+    /// compiled as one (LUM-0258).
+    #[cfg(test)]
     pub fn search_meetings_page(
         &self,
         query: Option<&str>,

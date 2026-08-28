@@ -1694,6 +1694,8 @@ impl SpeakerEngine {
     /// no vendor label there is nothing else to seed identity from. Short /
     /// quiet turns are already filtered upstream (the embedder returns `None`),
     /// so this only ever sees turns that carry a real voice signature.
+    /// Test-only: production uses `assign_turn_acoustically_corroborated`.
+    #[cfg(test)]
     pub fn assign_turn_acoustically(&self, embedding: &[f32]) -> Option<String> {
         self.assign_turn_acoustically_inner(embedding, false, false, false)
             .cluster_id()

@@ -1978,7 +1978,6 @@ fn worker_loop(
             }
             if finalize_pending_after_job {
                 drain_pending_first_sightings(&buf, &mut pending_first_sightings);
-                finalize_pending_after_job = false;
             }
             acknowledge_pending_drains(&mut pending_drain_acks);
             continue;
@@ -2036,7 +2035,6 @@ fn worker_loop(
         }
         if finalize_pending_after_job {
             drain_pending_first_sightings(&buf, &mut pending_first_sightings);
-            finalize_pending_after_job = false;
         }
         acknowledge_pending_drains(&mut pending_drain_acks);
     }

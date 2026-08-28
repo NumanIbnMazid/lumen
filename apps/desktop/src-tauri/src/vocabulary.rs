@@ -39,6 +39,13 @@ const MAX_TERM_CHARS: usize = 64;
 /// measurement, not a number to guess upward.
 const SONIOX_MAX_TERMS: usize = 100;
 const SPEECHMATICS_MAX_TERMS: usize = 200;
+// Not test scaffolding: this and `elevenlabs_keyterms` are finished, tested
+// production code with no caller yet, because ElevenLabs configures a realtime
+// session through URL query parameters and the exact keyterms parameter could
+// not be verified (LUM-0251). Guessing it either does nothing silently or
+// breaks transcription outright. `allow` rather than `cfg(test)` so the next
+// person sees code awaiting a caller, not a test helper.
+#[allow(dead_code)]
 const ELEVENLABS_MAX_TERMS: usize = 100;
 
 /// Soniox takes free text, so cap the whole payload as well as the term count.
@@ -184,6 +191,7 @@ pub fn speechmatics_additional_vocab(
 }
 
 /// ElevenLabs `keyterms`: plain strings, no pronunciation channel.
+#[allow(dead_code)]
 pub fn elevenlabs_keyterms(terms: &[VocabularyTerm]) -> VocabularyPayload<Vec<String>> {
     let usable = usable_terms(terms);
     if usable.is_empty() {
