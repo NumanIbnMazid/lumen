@@ -195,7 +195,7 @@ does not, this change should be reverted rather than built on.
   "analysed and unnameable" was reported as "not yet analysed" and the deferral
   never lifted. Since the stop-time flush is the last automatic pass, those rows
   were persisted with no speaker at all — permanently, where before they
-  inherited. Corrected in `56d9c366`. The unit tests were green throughout; only
+  inherited. Corrected in commit `56d9c366`. The unit tests were green throughout; only
   review and live measurement caught it.
 - 2026-08-29 — **Blocked on measurement, not on code.** See the measured outcome
   above. The reachability work that shared this branch was cherry-picked onto
