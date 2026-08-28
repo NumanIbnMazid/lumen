@@ -8587,6 +8587,52 @@ mod tests {
         }
     }
 
+    /// The same handoff before the embedding lands, on every vendor (LUM-0265).
+    ///
+    /// The test above gives the incoming voice a timeline entry and an
+    /// evidence verdict, so the engine can say "somebody else took the floor".
+    /// Live, that verdict is the one thing that has NOT arrived when the
+    /// vendor's final does — the embedding covering those milliseconds has not
+    /// run. Nothing contradicts continuity, and the rule used to read that as
+    /// continuity.
+    ///
+    /// It has to hold on all three vendors and for different reasons.
+    /// Speechmatics and Soniox both keep their label across a short handoff, so
+    /// the token agrees with the wrong answer. ElevenLabs emits no token at all,
+    /// so there is nothing to agree with. In every case the honest answer is
+    /// that the floor is unproven, and an unproven floor may not swallow the
+    /// incoming speaker.
+    #[test]
+    fn an_unproven_handoff_opens_a_row_on_every_vendor() {
+        const SCRIPT: [ScriptedFinal; 2] = [
+            ScriptedFinal {
+                start_ms: 3_000,
+                end_ms: 6_000,
+                timeline: &[(3_000, 6_000, "host")],
+                evidence: Some("host"),
+                text: "so that is where we landed.",
+            },
+            // No timeline entry and no evidence: the acoustic engine has not
+            // reached these words yet. This is the live edge, every time.
+            ScriptedFinal {
+                start_ms: 6_000,
+                end_ms: 10_000,
+                timeline: &[],
+                evidence: None,
+                text: "Actually, can I jump in there?",
+            },
+        ];
+
+        for (vendor, token) in TURN_CONTINUITY_VENDORS {
+            assert_eq!(
+                rows_per_continuous_turn(vendor, token, &SCRIPT),
+                2,
+                "{vendor}: words the engine has not listened to yet must not be \
+                 filed under the speaker who happened to be talking before them"
+            );
+        }
+    }
+
     /// A merged acoustic run must not let the escape glue two people into one
     /// row. Reported by independent review as a regression of the escape above.
     ///
