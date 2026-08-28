@@ -9305,6 +9305,54 @@ impl DbHandle {
         Ok(())
     }
 
+    /// Correct the text of the transcript line covering the half-open span
+    /// `[start_ms, end_ms)` (LUM-0251/owner report: line editing).
+    ///
+    /// A line on screen is not always one row: a turn that took more than one
+    /// ASR final to settle can still be several `transcript_segment` rows
+    /// sharing a turn key, the same reason [`Self::assign_speaker_for_range_restricted`]
+    /// takes a span rather than a row id. There is no correct way to split one
+    /// edited string back across several old rows, so the earliest-starting
+    /// row in the span takes the whole corrected text and any other rows the
+    /// span covers are emptied out — `groupIntoSentencesWithSpans` on the
+    /// frontend already skips empty-text rows when it rebuilds sentences from
+    /// segments, so an emptied row simply stops printing rather than needing
+    /// to be deleted.
+    pub fn edit_transcript_segment_text(
+        &self,
+        meeting_id: &str,
+        start_ms: i64,
+        end_ms: i64,
+        text: &str,
+    ) -> Result<(), DbError> {
+        let now = now_ms();
+        {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare(
+                "SELECT id FROM transcript_segment
+                 WHERE meeting_id = ?1
+                   AND NOT (end_ms <= ?2 OR start_ms >= ?3)
+                 ORDER BY start_ms ASC, id ASC",
+            )?;
+            let rows = stmt.query_map(params![meeting_id, start_ms, end_ms], |row| row.get(0))?;
+            let ids: Vec<String> = rows.collect::<Result<Vec<_>, _>>()?;
+            if let Some((first_id, rest)) = ids.split_first() {
+                conn.execute(
+                    "UPDATE transcript_segment SET text = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![text, now, first_id],
+                )?;
+                for id in rest {
+                    conn.execute(
+                        "UPDATE transcript_segment SET text = '', updated_at = ?1 WHERE id = ?2",
+                        params![now, id],
+                    )?;
+                }
+            }
+        }
+        self.sync_transcript_document_snapshot(meeting_id, "manual_text_edit")?;
+        Ok(())
+    }
+
     /// Most common `speaker_id` among persisted segments inside the half-open
     /// span `[start_ms, end_ms)`.
     ///
@@ -16235,6 +16283,80 @@ mod streaming_insert_tests {
             segments[0].turn_key.as_deref(),
             Some("turn-0123456789abcdef0123456789abcdef")
         );
+    }
+
+    #[test]
+    fn edit_transcript_segment_text_replaces_a_single_matching_row() {
+        let (db, mid) = fresh_db_with_meeting();
+        let seg = db
+            .insert_transcript_segment(&mid, 1_000, 2_000, "mis-heard line", None, None)
+            .expect("segment");
+
+        db.edit_transcript_segment_text(&mid, 1_000, 2_000, "corrected line")
+            .expect("edit text");
+
+        let segs = db.get_transcript_segments(&mid).expect("segments");
+        let edited = segs
+            .iter()
+            .find(|row| row.id == seg.id)
+            .expect("edited row still present");
+        assert_eq!(edited.text, "corrected line");
+    }
+
+    #[test]
+    fn edit_transcript_segment_text_collapses_a_multi_row_turn_into_one() {
+        // Two rows sharing one on-screen line (the shape a turn that took more
+        // than one ASR final to settle can leave behind) — the edited text must
+        // land on exactly one row so the reader's rewrite is not duplicated,
+        // and the frontend's sentence grouping already drops empty-text rows.
+        let (db, mid) = fresh_db_with_meeting();
+        let first = db
+            .insert_transcript_segment(&mid, 1_000, 1_400, "mis-heard", None, None)
+            .expect("first segment");
+        let second = db
+            .insert_transcript_segment(&mid, 1_400, 2_000, "line here", None, None)
+            .expect("second segment");
+
+        db.edit_transcript_segment_text(&mid, 1_000, 2_000, "corrected whole line")
+            .expect("edit text");
+
+        let segs = db.get_transcript_segments(&mid).expect("segments");
+        let first_after = segs
+            .iter()
+            .find(|row| row.id == first.id)
+            .expect("first row still present");
+        let second_after = segs
+            .iter()
+            .find(|row| row.id == second.id)
+            .expect("second row still present");
+        assert_eq!(first_after.text, "corrected whole line");
+        assert_eq!(
+            second_after.text, "",
+            "the swallowed row must be emptied, not left stale"
+        );
+    }
+
+    #[test]
+    fn edit_transcript_segment_text_leaves_neighbouring_rows_untouched() {
+        let (db, mid) = fresh_db_with_meeting();
+        let before = db
+            .insert_transcript_segment(&mid, 0, 1_000, "earlier line", None, None)
+            .expect("earlier segment");
+        let target = db
+            .insert_transcript_segment(&mid, 1_000, 2_000, "target line", None, None)
+            .expect("target segment");
+        let after = db
+            .insert_transcript_segment(&mid, 2_000, 3_000, "later line", None, None)
+            .expect("later segment");
+
+        db.edit_transcript_segment_text(&mid, 1_000, 2_000, "edited target line")
+            .expect("edit text");
+
+        let segs = db.get_transcript_segments(&mid).expect("segments");
+        let text_of = |id: &str| segs.iter().find(|r| r.id == id).unwrap().text.clone();
+        assert_eq!(text_of(&before.id), "earlier line");
+        assert_eq!(text_of(&target.id), "edited target line");
+        assert_eq!(text_of(&after.id), "later line");
     }
 
     #[test]
