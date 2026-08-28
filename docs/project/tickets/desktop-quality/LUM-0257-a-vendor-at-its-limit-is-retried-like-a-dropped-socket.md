@@ -1,12 +1,13 @@
 # LUM-0257 — A vendor at its limit is retried like a dropped socket
 
-**Status:** In Progress
+**Status:** In Review
 **Track:** desktop-quality
 **Priority:** P1
 **Type:** bug
 **Owner:** Numan Ibn Mazid
 **Created:** 2026-08-28
 **Updated:** 2026-08-28
+**Landed:** commit d34fd93f
 **Issue:** #324
 **Related:** LUM-0004, LUM-0065, LUM-0138, LUM-0144, LUM-0248
 
