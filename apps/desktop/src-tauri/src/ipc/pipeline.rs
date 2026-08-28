@@ -1167,6 +1167,55 @@ fn apply_sentence_speaker_range_only(
     Ok(())
 }
 
+/// A transcript line is a reading surface, not just a speaker label — the
+/// owner has asked repeatedly to be able to fix a mis-transcribed word
+/// without waiting for the next meeting's vocabulary to happen to be right
+/// (LUM-0251 covers the vocabulary half; this is the other half).
+const MAX_TRANSCRIPT_LINE_TEXT_CHARS: usize = 4000;
+
+/// Correct the text of one transcript line, identified the same way
+/// [`speaker_correct_lines`] identifies one: by the half-open span
+/// `[start_ms, end_ms)` it covers, not by a row id — a line on screen can be
+/// backed by more than one `transcript_segment` row sharing a turn key, and
+/// the span is the only handle the reader ever had on it.
+///
+/// Finalized rows only. While a meeting is still recording, the live engine
+/// keeps rewriting a row's own text as later audio arrives and corrects it —
+/// a hand edit racing that would either be silently overwritten or would
+/// itself clobber a correction the engine was mid-way through applying, and
+/// there is no safe place to arbitrate that fight without reaching into the
+/// live buffer. So this rejects the call outright while the meeting it
+/// targets is still live; the owner can edit the instant recording stops.
+#[tauri::command]
+pub fn edit_transcript_line_text(
+    meeting_id: String,
+    start_ms: i64,
+    end_ms: i64,
+    text: String,
+    db: tauri::State<'_, Arc<DbHandle>>,
+    audio: tauri::State<'_, Arc<crate::audio::RecordingHandle>>,
+) -> Result<(), String> {
+    crate::ipc::validation::validate_meeting_id(&meeting_id)?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("Transcript text must not be empty.".into());
+    }
+    if trimmed.chars().count() > MAX_TRANSCRIPT_LINE_TEXT_CHARS {
+        return Err("Transcript line is too long.".into());
+    }
+    if end_ms < start_ms {
+        return Err("Invalid line span.".into());
+    }
+    if audio.live_transcript_if_matches(&meeting_id).is_some() {
+        return Err(
+            "This meeting is still recording — stop the recording before editing its transcript."
+                .into(),
+        );
+    }
+    db.edit_transcript_segment_text(&meeting_id, start_ms, end_ms, trimmed)
+        .map_err(|e| e.to_string())
+}
+
 /// After the user corrects a mis-tagged line, enroll any Speechmatics voice-prints
 /// that were stashed on the *source* diarization cluster into the chosen profile so
 /// future sessions can recognise that voice.

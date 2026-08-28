@@ -965,6 +965,24 @@ function mockInvoke(cmd: string, args?: unknown): Promise<unknown> {
     emitEvent('speaker-updated', meetingId);
     return Promise.resolve({ ok: true });
   }
+  // LUM-0251/owner report: transcript line text edit (design-QA). Mirrors the
+  // real command's span-overlap rule — the earliest matching row takes the
+  // corrected text, any others in the span are emptied — against the
+  // in-memory fixture so a Save in the browser lane is actually visible on
+  // reload of the row, not just a Tauri call that vanishes into the mock.
+  if (cmd === 'edit_transcript_line_text') {
+    const a = (args ?? {}) as Record<string, unknown>;
+    const startMs = Number(a.start_ms ?? a.startMs ?? 0);
+    const endMs = Number(a.end_ms ?? a.endMs ?? 0);
+    const text = String(a.text ?? '').trim();
+    const matches = MOCK_TRANSCRIPT.filter(
+      (seg) => !(seg.end_ms <= startMs || seg.start_ms >= endMs)
+    ).sort((x, y) => x.start_ms - y.start_ms);
+    matches.forEach((seg, i) => {
+      seg.text = i === 0 ? text : '';
+    });
+    return Promise.resolve(null);
+  }
   // Voice-library profiles so the Speaker Studio list renders populated.
   if (cmd === 'list_voice_library_profiles') return Promise.resolve(MOCK_VOICE_PROFILES);
   // Full transcript for design QA; the incremental "since" poll has nothing new.

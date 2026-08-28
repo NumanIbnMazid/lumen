@@ -287,6 +287,17 @@ export function Pulse() {
     writePinPreference(typeof localStorage === 'undefined' ? null : localStorage, next);
   }, [pinned]);
 
+  // Owner report: `open_overlay_window` / `show_overlay_window` existed with
+  // nothing in the UI that ever called them — the always-on-top caption
+  // overlay was unreachable. Pulse is the live-recording surface, so this is
+  // where a reader would look for it. `open_overlay_window` always tears down
+  // any existing overlay window and rebuilds it, so this is a plain "open",
+  // not a toggle — closing is the window's own titlebar control.
+  const openCaptionsOverlay = useCallback(async () => {
+    if (!meetingId) return;
+    await invokeWithFeedback<void>('open_overlay_window', { meetingId });
+  }, [meetingId]);
+
   /** Serialized so overlapping invokes (expand transcript vs collapse) finish in order — last wins. */
   const resizeChainRef = useRef(Promise.resolve());
 
@@ -628,6 +639,13 @@ export function Pulse() {
                 disabled={isStopping}
               >
                 {isIdle ? <CloseIcon /> : <StopIcon />}
+              </CompactCtrlButton>
+              <CompactCtrlButton
+                onClick={() => void openCaptionsOverlay()}
+                ariaLabel="Open captions overlay"
+                disabled={!meetingId}
+              >
+                <CaptionsOverlayIcon />
               </CompactCtrlButton>
               <CompactCtrlButton
                 onClick={() => void togglePinned()}
@@ -1077,6 +1095,25 @@ function CloseIcon() {
       aria-hidden="true"
     >
       <path d="M6.28 5.22a.75.75 0 0 0-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 1 0 1.06 1.06L10 11.06l3.72 3.72a.75.75 0 1 0 1.06-1.06L11.06 10l3.72-3.72a.75.75 0 0 0-1.06-1.06L10 8.94 6.28 5.22z" />
+    </svg>
+  );
+}
+
+/** A small captions/subtitle rectangle — opens the always-on-top overlay window. */
+function CaptionsOverlayIcon() {
+  return (
+    <svg
+      viewBox="0 0 20 20"
+      fill="none"
+      className="h-3.5 w-3.5 shrink-0"
+      stroke="currentColor"
+      strokeWidth="1.4"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <rect x="2.5" y="4.5" width="15" height="11" rx="1.8" />
+      <path d="M5.5 9h4M5.5 11.5h7M12 9h2.5" />
     </svg>
   );
 }
