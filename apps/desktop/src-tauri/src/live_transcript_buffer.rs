@@ -6950,8 +6950,41 @@ impl LiveTranscriptBuffer {
                     })
                 });
 
-                if let Some(speaker_id) =
-                    inherited.filter(|_| !acoustically_contradicted && !vendor_contradicted)
+                // LUM-0265: and the run must have been LOOKED AT before its
+                // silence counts for anything.
+                //
+                // Both guards above are refusals, so both are false when the
+                // acoustic timeline has nothing to say. That is correct when
+                // the timeline has finished with this stretch and found no
+                // voice worth a segment — a 150 ms sliver can never earn its
+                // own embedding, and inheriting it from the identical speaker
+                // on both sides is right 95.7% of the time
+                // (`a_word_sliver_inherits_across_a_wider_gap_than_an_utterance_may`).
+                //
+                // It is not correct while the embedding covering the run is
+                // still in flight. There the guards are quiet because nobody
+                // has listened yet, and inheriting on that quiet is how
+                // somebody else's short interjection gets published under the
+                // name of whoever they interrupted — the owner's "some small
+                // chunks are identified under wrong speaker".
+                //
+                // Deferring costs a pass, not a decision: this runs on a
+                // heartbeat, the run stays visibly unattributed until then, and
+                // the next pass decides with the evidence actually in hand.
+                // An empty timeline is the third case, and it must not be
+                // folded into the second. A session whose acoustic engine
+                // produced nothing at all — no embedder, a local-only stream,
+                // the first seconds before the first window lands — will never
+                // grow an opinion, so waiting for one waits forever and this
+                // rule would simply stop existing there. That is the behaviour
+                // before this change, and it stays.
+                let run_examined = match timeline.iter().map(|segment| segment.end_ms).max() {
+                    None => true,
+                    Some(analysed_to) => analysed_to >= segments[run_end].end_ms,
+                };
+
+                if let Some(speaker_id) = inherited
+                    .filter(|_| run_examined && !acoustically_contradicted && !vendor_contradicted)
                 {
                     for index in run_start..=run_end {
                         if !Self::advance_row_speaker_revision(&mut segments[index]) {
@@ -10787,6 +10820,64 @@ mod tests {
         assert!(b.assign_segment_speaker(&before.id, "host", "local_first_window"));
         assert!(b.assign_segment_speaker(&after.id, "host", "local_first_window"));
 
+        assert_eq!(b.finalize_adjacent_unattributed_fragments(), 1);
+        let rows = b.snapshot_segments();
+        let repaired = rows.iter().find(|row| row.id == sliver.id).expect("sliver");
+        assert_eq!(repaired.speaker_id.as_deref(), Some("host"));
+    }
+
+    /// A run the acoustic timeline has not reached yet waits for it (LUM-0265).
+    ///
+    /// The two refusal guards above are both false when the timeline has
+    /// nothing to say, so an interjection whose embedding is still in flight
+    /// used to be handed straight to the surrounding speaker. That is the
+    /// owner's "some small chunks are identified under wrong speaker": the
+    /// guards were quiet because nobody had listened, and quiet was read as
+    /// consent.
+    ///
+    /// The run must stay unattributed until the timeline has actually passed
+    /// it, and must then resolve on the next pass. A heartbeat runs this, so
+    /// waiting costs a pass rather than an answer.
+    #[test]
+    fn a_run_the_timeline_has_not_reached_waits_for_it() {
+        let b = LiveTranscriptBuffer::new("m-unexamined".into());
+        b.set_local_first(true);
+
+        let (before, _) =
+            b.push_final_segment(0, 4_000, "the host talking".into(), None, None, None);
+        let (sliver, _) = b.push_final_segment(5_500, 5_590, "ing".into(), None, None, None);
+        let (after, _) = b.push_final_segment(
+            7_090,
+            11_000,
+            "the host continuing".into(),
+            None,
+            None,
+            None,
+        );
+        assert!(b.assign_segment_speaker(&before.id, "host", "local_first_window"));
+        assert!(b.assign_segment_speaker(&after.id, "host", "local_first_window"));
+
+        // The engine is alive and has analysed the host's opening, but has not
+        // yet reached the sliver. Nothing here contradicts the inheritance;
+        // nothing here supports it either.
+        b.record_local_speaker_segment(0, 4_000, "host".into());
+        assert_eq!(
+            b.finalize_adjacent_unattributed_fragments(),
+            0,
+            "an unexamined run must not be named on the silence of an engine \
+             that has not got to it yet"
+        );
+        let rows = b.snapshot_segments();
+        let waiting = rows.iter().find(|row| row.id == sliver.id).expect("sliver");
+        assert_eq!(
+            waiting.speaker_id, None,
+            "it stays visibly unattributed, which a reader can see and fix"
+        );
+
+        // The window covering the sliver lands. Now the silence is a measured
+        // fact — too brief to embed, nobody else heard — and the inheritance is
+        // the best evidence there is.
+        b.record_local_speaker_segment(7_090, 11_000, "host".into());
         assert_eq!(b.finalize_adjacent_unattributed_fragments(), 1);
         let rows = b.snapshot_segments();
         let repaired = rows.iter().find(|row| row.id == sliver.id).expect("sliver");
