@@ -521,6 +521,16 @@ export function SessionDetail() {
               </button>
             )}
           </div>
+          {/* LUM-0258: filing lives in the header, not tucked inside one
+              playback tab, so it is reachable no matter which tab is open.
+              This is where tags come from — there is no separate manage-tags
+              screen to visit first, because a filing system nobody fills in
+              is how these features normally die. */}
+          {id && !inTrash && (
+            <div className="flex flex-wrap items-center gap-3">
+              <MeetingOrganisation meetingId={id} />
+            </div>
+          )}
           {/* Overview bar — the session's key properties as a scannable glass
               strip, carrying the bento language onto the reading surface. */}
           <div className="glass mt-1.5 flex flex-wrap items-center gap-x-8 gap-y-3 rounded-2xl px-5 py-3">
@@ -1877,12 +1887,8 @@ function PlaybackTab({
           {/* LUM-0251: the moment a reader notices a wrong word is the moment
               they can fix it for next time. A vocabulary that can only be filled
               from a settings page stays empty. */}
-          <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-3">
             <AddSelectionToVocabulary />
-            {/* LUM-0258: this is where tags come from. There is no separate
-                manage-tags screen to visit first, because a filing system
-                nobody fills in is how these features normally die. */}
-            <MeetingOrganisation meetingId={meetingId} />
           </div>
           <LiveTranscript
             meetingId={meetingId}

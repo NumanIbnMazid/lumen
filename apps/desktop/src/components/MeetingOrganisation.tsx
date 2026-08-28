@@ -16,13 +16,18 @@ interface Props {
   currentFolderId?: string | null;
 }
 
+/** Sentinel select value that opens the "name a new folder" affordance. */
+const NEW_FOLDER = '__new__';
+
 export function MeetingOrganisation({ meetingId, currentFolderId = null }: Props) {
-  const { folders, reload: reloadLibrary } = useOrganisation();
+  const { folders, createFolder, reload: reloadLibrary } = useOrganisation();
   const { tags, addTag, removeTag, setFolder } = useMeetingTags(meetingId);
   const [draft, setDraft] = useState('');
   const [folderId, setFolderId] = useState<string>(currentFolderId ?? '');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [newFolderName, setNewFolderName] = useState('');
+  const [creatingFolder, setCreatingFolder] = useState(false);
 
   if (!meetingId) return null;
 
@@ -46,6 +51,10 @@ export function MeetingOrganisation({ meetingId, currentFolderId = null }: Props
   };
 
   const chooseFolder = async (next: string) => {
+    if (next === NEW_FOLDER) {
+      setCreatingFolder(true);
+      return;
+    }
     setFolderId(next);
     try {
       await setFolder(next === '' ? null : next);
@@ -54,30 +63,91 @@ export function MeetingOrganisation({ meetingId, currentFolderId = null }: Props
     }
   };
 
+  const submitNewFolder = async (event: FormEvent) => {
+    event.preventDefault();
+    const name = newFolderName.trim();
+    if (!name || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const folder = await createFolder(name);
+      setNewFolderName('');
+      setCreatingFolder(false);
+      await chooseFolder(folder.id);
+    } catch {
+      setError('That folder name cannot be used.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="flex flex-wrap items-center gap-2 text-xs">
-      {folders.length > 0 && (
-        <label
-          className="inline-flex items-center gap-2"
-          style={{ color: 'var(--lumen-text-tertiary)' }}
+      {/* The select is always here, even with zero folders, because it is also
+          the only place a first folder can be created — a picker that stays
+          hidden until a folder already exists can never produce one. */}
+      <label
+        className="inline-flex items-center gap-2"
+        style={{ color: 'var(--lumen-text-tertiary)' }}
+      >
+        Folder
+        <select
+          value={creatingFolder ? NEW_FOLDER : folderId}
+          onChange={(e) => void chooseFolder(e.target.value)}
+          aria-label="Folder"
+          className="glass-input rounded-lg px-2 py-1 text-xs outline-none focus:glass-input-focus"
+          style={{ color: 'var(--lumen-text-primary)' }}
         >
-          Folder
-          <select
-            value={folderId}
-            onChange={(e) => void chooseFolder(e.target.value)}
-            aria-label="Folder"
-            className="glass-input rounded-lg px-2 py-1 text-xs outline-none focus:glass-input-focus"
+          <option value="">No folder</option>
+          {folders.map((folder: Folder) => (
+            <option key={folder.id} value={folder.id}>
+              {folder.name}
+            </option>
+          ))}
+          <option value={NEW_FOLDER}>+ New folder…</option>
+        </select>
+      </label>
+
+      {creatingFolder ? (
+        <form onSubmit={submitNewFolder} className="inline-flex items-center gap-1">
+          <input
+            // biome-ignore lint/a11y/noAutofocus: user chose "New folder…", focus is expected
+            autoFocus
+            value={newFolderName}
+            onChange={(e) => setNewFolderName(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                setCreatingFolder(false);
+                setNewFolderName('');
+              }
+            }}
+            placeholder="Folder name"
+            aria-label="New folder name"
+            maxLength={60}
+            className="glass-input w-28 rounded-lg px-2 py-1 text-xs outline-none focus:glass-input-focus"
             style={{ color: 'var(--lumen-text-primary)' }}
+          />
+          <button
+            type="submit"
+            disabled={busy || !newFolderName.trim()}
+            className="rounded-lg px-2 py-1 font-medium lumen-interactive-hover disabled:opacity-40"
+            style={{ color: 'var(--lumen-text-secondary)' }}
           >
-            <option value="">No folder</option>
-            {folders.map((folder: Folder) => (
-              <option key={folder.id} value={folder.id}>
-                {folder.name}
-              </option>
-            ))}
-          </select>
-        </label>
-      )}
+            Create
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setCreatingFolder(false);
+              setNewFolderName('');
+            }}
+            className="rounded-lg px-2 py-1 font-medium lumen-interactive-hover"
+            style={{ color: 'var(--lumen-text-muted)' }}
+          >
+            Cancel
+          </button>
+        </form>
+      ) : null}
 
       {tags.map((tag) => (
         <span
