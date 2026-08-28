@@ -6,7 +6,7 @@
 **Owner:** Unassigned
 **Created:** 2026-08-29
 **Updated:** 2026-08-29
-**Issue:**
+**Issue:** #339
 **Landed:**
 **Related:** LUM-0251 (the button that made the overlay reachable), LUM-0237
 (background replay must never steal focus)
