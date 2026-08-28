@@ -1,12 +1,13 @@
 # LUM-0255 — Playback has no volume, and forgets your speed
 
-**Status:** In Progress
+**Status:** In Review
 **Track:** desktop-quality
 **Priority:** P2
 **Type:** bug
 **Owner:** Numan Ibn Mazid
 **Created:** 2026-08-28
 **Updated:** 2026-08-28
+**Landed:** commit 3ecc42df
 **Issue:** #322
 **Related:** LUM-0254
 
