@@ -10861,6 +10861,18 @@ mod tests {
         // yet reached the sliver. Nothing here contradicts the inheritance;
         // nothing here supports it either.
         b.record_local_speaker_segment(0, 4_000, "host".into());
+        // State the precondition rather than trusting it: the frontier stops
+        // at 4 000 ms and the sliver ends at 5 590 ms, so the run really is
+        // ahead of the analysis. Without this the test could pass because the
+        // inheritance was refused for some entirely different reason.
+        assert_eq!(
+            b.local_timeline_snapshot_for_test()
+                .iter()
+                .map(|(_, end_ms, _)| *end_ms)
+                .max(),
+            Some(4_000),
+            "precondition: the timeline has not reached the sliver"
+        );
         assert_eq!(
             b.finalize_adjacent_unattributed_fragments(),
             0,
@@ -14322,6 +14334,9 @@ mod tests {
         );
     }
 
+    /// LUM-0265: this lost its `#[test]` at some point and stopped running.
+    /// Nothing failed, because nothing was executing it.
+    #[test]
     fn a_named_speaker_keeps_its_name_when_a_later_cluster_lands_in_the_gray_zone() {
         let b = LiveTranscriptBuffer::new("m-scratch-promotion-revocation".into());
 
