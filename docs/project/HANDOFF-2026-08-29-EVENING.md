@@ -270,18 +270,45 @@ Two halves, and neither works alone:
   unchanged; the winner must also hold twice the runner-up, so a row split
   anywhere near evenly still stays unknown.
 
+A per-row trace (`LUMEN_LIVE_REPLAY_TRACE_WRONG=1`, each wrong row printed
+beside the acoustic spans underneath it) then found three more, one of them
+inside the fix above:
+
+- **The floor was on one arm of a two-armed writer.** Both the commit-time claim
+  and the rolling sweep stamp `local_first_window`; only the first got it. The
+  sweep was naming a 6 500 ms row from a single 1 569 ms span — 24% of itself.
+  Arriving later means having *more* evidence, not being excused from having
+  any. Its bar is deliberately lower (a third, not half): the sweep runs
+  *because* a covering window finished embedding, so an uncovered remainder
+  there is much more often a real pause inside a sentence, and a row with two
+  long pauses cannot reach half however clearly one person owns it.
+- **Half was a tie.** The last boundary row had 600 ms of a 1 200 ms row and no
+  evidence at all about its first 600 — the mirror of the bug above, the
+  incoming speaker's run reaching back rather than the outgoing speaker's tail
+  lapping forward. A majority is required now in all three places that hold a
+  bar. Refusing it at the acoustic writer alone was not enough: the textual
+  adjacency repair inherited the same wrong name from a neighbour, so
+  `unambiguous_local_speaker_at` applies the same bar, and no longer compares
+  the *largest single span* against the row.
+- **Coverage was summed, so it could exceed 100%.** Two spans of one cluster
+  over the same audio — the rolling window's and the boundary planner's after
+  re-analysing the region — summed to 1 772 ms of a 1 200 ms row. Every coverage
+  rule divides by the row's own length, so that does not round oddly, it turns
+  the rule off, on exactly the paced lane where both writers run. `union_ms`
+  counts audio once. Score-neutral and kept anyway: a rule that does not mean
+  what it says is a defect whether or not it moves a number today.
+
 | | correct | wrong | unnamed | readers |
 | --- | --- | --- | --- | --- |
 | unpaced, at the reported symptom | — | 23.3% | — | — |
-| unpaced, after the guard above | 70.0% | 16.7% | 13.3% | 4/4 |
-| **unpaced, now** | **76.7%** | **13.3%** | **10.0%** | 4/4 |
+| **unpaced, now** | **76.7%** | **6.7%** | 16.7% | 4/4 |
 | paced, at the reported symptom | 73.3% | 26.7% | — | 3/4 |
 | **paced, now** | **83.3%** | **13.3%** | **3.3%** | 4/4 |
 
-Both directions moved at once, so this does not spend the authorised "fewer
-wrong names, more unnamed" trade. The fifth phantom transcript owner is gone
-(4 = truth). Gates tightened to hold it: unpaced wrong ≤14% and unnamed ≤11%;
-paced wrong ≤14% and unnamed ≤4%.
+The fifth phantom transcript owner is gone (4 = truth). Unpaced spends the
+authorised "fewer wrong names, more unnamed" trade — two wrong rows for two
+unnamed — and paced pays nothing for it. Gates: unpaced wrong ≤8% (was 18) and
+unnamed ≤18%; paced wrong ≤14% (was 15) and unnamed ≤4% (was 6).
 
 **AMI was not over-splitting.** The 6-clusters-against-a-roster-of-4 figure that
 stayed open across two attempts was measuring the wrong clusterer. The offline
@@ -313,17 +340,25 @@ that reads the local *timeline*, and that span was written by whichever worker
 arm decided the turn, so the lookup never runs; early on there is also no named
 cluster to prefer); and raising the coverage floor from a half to two thirds.
 
-**Where the last four rows are.** Two explanations ruled out rather than
-assumed. Not shared rows — the replay reports that split now
-(`wrong rows that are one person's: 4  rows shared by two speakers: 0`), so
-there is a right answer for each. Not thin evidence — two thirds changes
-nothing, so the wrong cluster covers most of each row rather than edging it.
-With every cluster matching its reader in the library at cosine 0.95–0.96, that
-leaves the audio-to-cluster step. What follows is a stop-time re-clustering pass
-against final centroids — the coverage floor's own insight one layer down — but
-`LocalSpeakerSegment` carries no embedding, so it needs per-span embeddings kept
-for the session and it would relabel rows a reader has already read. Its own
-ticket; the instrument to judge it by already exists and costs four seconds.
+**What is left, named exactly.** Both remaining unpaced rows, and three of the
+four paced ones, are the same thing: a stretch of one reader's audio whose
+embeddings landed on another reader's centroid, covering 85–100% of the row. No
+attribution rule can help — the timeline itself is wrong there. What follows is
+a stop-time re-clustering pass against final centroids (the coverage floor's own
+insight one layer down), but `LocalSpeakerSegment` carries no embedding, so it
+needs per-span embeddings kept for the session and it would relabel rows a
+reader has already read. Its own ticket; the instrument already exists and costs
+four seconds.
+
+The fourth paced row is not that. C covers 1 315 ms of it, D covers 1 299 ms, D
+holds it, and the relabel bar refuses a challenger with one supporting window.
+Truth is C, and C leads by **16 ms**. That bar exists to stop a visible name
+flip-flopping on one window's evidence, and a 16 ms lead is exactly the evidence
+it should refuse. Left alone deliberately.
+
+**Run the trace before theorising.** `LUMEN_LIVE_REPLAY_TRACE_WRONG=1` on either
+live leg turned one percentage into four separate diagnoses in a single run,
+after five experiments had guessed at the same number and moved nothing.
 
 Offline baseline to move against: AMI ES2004a DER **22.74%**, B3-F1
 time-weighted **0.967**, identification 138 correct (98.6%), 0 wrong.
