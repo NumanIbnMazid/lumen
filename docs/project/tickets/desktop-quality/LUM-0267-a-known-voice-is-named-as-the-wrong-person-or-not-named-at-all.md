@@ -120,3 +120,119 @@ Refresh every vendor capture before scoring — the scorers read
 vendor response through the live buffer. Today every end-to-end measurement
 costs a paid, non-deterministic session, which is why the LUM-0265 verdict
 needed nine of them.
+
+## Update — 2026-08-29: the symptom is now measurable offline, for free
+
+The prerequisite this ticket named ("worth building first: a deterministic
+replay") turned out to have a cheaper answer than replaying vendor traffic. The
+identification gate already existed and was already deterministic; it simply
+could not reach the failing condition.
+
+**Why every gate stayed green.** `library_recognition`'s four chunk lengths all
+sit above the embedder's 1.2 s floor, on the recorded reasoning that this is
+"the smallest turn the product will ever try to recognise at all". That is true
+of a clean corpus and false of a meeting: the median real turn is 0.94 s, and
+the product does not refuse those — `segmentation.rs` pads them up to the floor.
+So the gate scored 98.6% correct and 0.0% wrong while the owner reported the
+opposite, because it never tested a padded turn.
+
+**The new leg, and the cliff it found.** `borrowed_audio_below_a_third_of_the_-
+window_never_produces_a_wrong_name` pads a short turn to the floor with a second
+*enrolled* reader's voice, so a wrong name is possible rather than merely a
+miss. Committed LibriSpeech, no network, no vendor key, deterministic:
+
+| true speech | borrowed | correct | named as the padding voice | unnamed |
+| --- | --- | --- | --- | --- |
+| 600 ms | 600 ms (50%) | 31.2% | **21 of 80 (26%)** | 34 (42%) |
+| 900 ms | 300 ms (25%) | 77.5% | 0 | 18 (22%) |
+| 1100 ms | 100 ms (8%) | 91.5% | 0 | 5 (8%) |
+
+The 600 ms row is both owner symptoms at once — a quarter of turns come back
+under someone else's name, and four in ten come back with no name. The cliff
+sits between a quarter and a half of the window borrowed.
+
+**What this does and does not prove.** The leg calls the engine directly, so it
+sits beneath `acoustic_candidate_for_turn`, which already refuses recognition
+when `embed_crossed_speaker` is set (that is LUM-0265's guard). The 50% row is
+therefore not a live defect on the local acoustic path; it is the size of what
+that guard is holding back. The leg asserts only the safe region — below a third
+borrowed, zero wrong names — which is a genuine regression gate on ordinary
+padding and does not pretend to gate a path it cannot see.
+
+### The next step this points at
+
+**The existing guard keys on a boolean, not on a fraction.**
+`embed_crossed_speaker` answers "did the window-growing walk have to include
+frames the mask never approved?" It does not answer "how much of this window is
+not this speaker?" The table above says those are different questions with
+different answers.
+
+That gap is reachable in production. A window can be half borrowed entirely from
+mask-*approved* frames whenever pyannote's mask is wrong — and the repository's
+own measurement is that 92% of diarization error is missed speech, with 86% of
+that being overlap, on a corpus carrying ~19% overlap. Missed speech in the mask
+is indistinguishable, at the point of borrowing, from silence that is safe to
+take.
+
+So the proposal is a fraction-aware guard alongside the boolean one: a turn
+whose embedding window is more than roughly a third borrowed does not get to
+decide identity on its own evidence, whatever the mask said about the frames it
+took. Combined with the revision window (item 1 above), such a turn does not
+become an "Unknown" row either — it stays provisional and is named from its
+cluster's clean evidence when that arrives. That ordering matters, because
+refusing more without the revision window is precisely the trade LUM-0265 made,
+and it is what moved errors into the Unknown column.
+
+**Measure the guard before shipping it.** The sub-floor leg scores the engine,
+not the row binding, and the acceptance numbers in this ticket are still live
+AMI runs. What is different now is that the first half can be iterated for free
+and deterministically, instead of every attempt costing a paid non-deterministic
+session.
+
+### Still blocked on the owner
+
+The paid legs are authorized but not runnable here: `LUMEN_SPEECHMATICS_API_KEY`
+is not set on this machine and the local config carries no vendor keys. The
+captures under `.qa-fixtures/live-sequence/` did not survive the reinstall, so
+`meetingRowTruth` and `meetingCaptionQuality` currently skip rather than score —
+honestly, and loudly, which is to their credit.
+
+```bash
+LUMEN_SPEECHMATICS_API_KEY=… cargo test --config 'env.LUMEN_LIVE_VENDOR_LEGS="1"' \
+  --manifest-path apps/desktop/src-tauri/Cargo.toml --bins \
+  speechmatics_meeting_attribution_of_turn_openings -- --ignored --nocapture --test-threads=1
+```
+
+Three runs per side, minimum. One proves nothing — that is on record here at the
+cost of nine sessions.
+
+## Offline baseline — 2026-08-29, `scripts/speaker-harness.sh` (all legs)
+
+Recorded so the next change has something to move against. Free,
+deterministic, no vendor key.
+
+| leg | result | gate |
+| --- | --- | --- |
+| LibriSpeech N-speaker | PASS | — |
+| AMI ES2004a 720–840 s | DER **22.74%**, B3-F1 time-weighted **0.967** | max_der 0.38, min_b3f1_tw 0.960 |
+| Identification (clean, ≥1.3 s) | 138 named correctly (98.6%), **0 wrong** | ≥90% correct, ≤5% wrong |
+| Identification (sub-floor, new) | 50% borrowed → 31.2% correct, **26% named as the padding voice**, 42% unnamed | safe region ≤⅓ borrowed asserts 0 wrong |
+
+### The line worth staring at
+
+```
+OVER-SPLIT WATCH: clusters 6 vs truth roster 4 => spurious 2
+  <- MORE speakers reported than the fixture contains
+```
+
+Four people in the room, six clusters out of the pipeline. That is a watched
+diagnostic rather than a gate, and it is a candidate mechanism for the owner's
+*second* symptom that is independent of contamination: when one person's speech
+splits across two clusters, only one of them can carry the name. The other
+renders as "Speaker N" no matter how good identification is — the voice was
+recognised, just not on that cluster.
+
+Worth checking before assuming the revision window covers it. Splitting and
+contamination produce the same visible symptom and would need different fixes,
+and this leg can see over-splitting for free while it cannot see the row
+binding at all.

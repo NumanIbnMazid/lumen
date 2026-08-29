@@ -395,3 +395,220 @@ fn generate_reference_cohort() {
         );
     }
 }
+
+/// True speech lengths for the sub-floor leg, in milliseconds.
+///
+/// All three are BELOW [`MIN_EMBED_SAMPLES`] (1.2 s). That is the point. The
+/// leg above starts at 1.3 s because that was taken to be "the smallest turn
+/// the product will ever try to recognise at all" — and in a clean corpus it
+/// is. In a real meeting it is not: the AMI truth layer puts the **median turn
+/// at 0.94 s**, so more than half of all real turns land here, and the product
+/// does not refuse them. `segmentation.rs` pads them up to the floor, and its
+/// own comment says the fallback "can hand the embedder audio that pyannote
+/// itself marked as a DIFFERENT local speaker".
+///
+/// So the gate above is green partly because it never reaches the case that
+/// fails. This one reaches it.
+const SUB_FLOOR_TURN_MS: &[usize] = &[600, 900, 1_100];
+
+/// Builds the contaminated window `embedding_window` produces when a run is
+/// shorter than the floor and the only audio available to borrow belongs to
+/// somebody else: the real speech, then a neighbour's voice appended until the
+/// window reaches [`MIN_EMBED_SAMPLES`].
+///
+/// This is `embed_crossed_speaker == true` — the strong contamination LUM-0265
+/// named, not the benign silence/same-speaker padding.
+fn pad_across_speaker(speech: &[f32], neighbour: &[f32]) -> Option<Vec<f32>> {
+    if speech.len() >= MIN_EMBED_SAMPLES {
+        return None;
+    }
+    let needed = MIN_EMBED_SAMPLES - speech.len();
+    if neighbour.len() < needed {
+        return None;
+    }
+    let mut window = Vec::with_capacity(MIN_EMBED_SAMPLES);
+    window.extend_from_slice(speech);
+    window.extend_from_slice(&neighbour[..needed]);
+    Some(window)
+}
+
+/// How much borrowed audio it takes to make the engine name the wrong person.
+///
+/// The owner reports two symptoms — "identifying one speaker as another wrong
+/// speaker" and "saying just Speaker 1 instead of the name" — and neither
+/// reproduces on the clean leg above, which scores 0.0% wrong at every length
+/// it tests. This leg supplies the missing condition and finds the boundary.
+///
+/// **What this measures, precisely.** It calls the engine directly, so it sits
+/// BENEATH `embedding_worker::acoustic_candidate_for_turn`, which already
+/// refuses recognition when `SpeakerTurn::embed_crossed_speaker` is set
+/// (LUM-0265). So a number here is not by itself a product defect: on the local
+/// acoustic path that guard stands in front of it. What the number IS, is the
+/// size of the thing that guard is holding back — and therefore how much rides
+/// on the guard's premise being right.
+///
+/// **The premise, and why it is worth pinning.** That guard keys on a boolean:
+/// did the window-growing walk have to include frames the mask never approved?
+/// It does not key on *how much* was borrowed. This leg shows those are
+/// different questions. At 25% borrowed the engine is still correct 77.5% of
+/// the time and names the wrong person **zero** times; at 50% borrowed, correct
+/// collapses to 31.2% and the *padding voice's own name* comes back on 26% of
+/// turns. The cliff is between them.
+///
+/// That matters because a window can be heavily padded with mask-APPROVED
+/// frames — pyannote saying "silence" or "same speaker" — and pyannote is
+/// fallible in exactly the conditions meetings are made of. AMI carries ~19%
+/// overlap, and a repository measurement found 92% of diarization error is
+/// missed speech with 86% of that being overlap. Missed speech in the mask is
+/// indistinguishable, here, from silence to borrow.
+///
+/// So the assertion is the safe-region one: below a third borrowed, no wrong
+/// names. That is a real regression gate — it fails if the embedder, the
+/// cohort normalisation, or the floor ever moves in a way that makes ordinary
+/// padding unsafe — and it does not pretend to gate a path this leg cannot see.
+/// The 50% row is recorded as evidence for the fraction-aware guard proposed in
+/// LUM-0267, not asserted as a live defect.
+#[test]
+#[ignore = "needs the ONNX embedding model; driven by scripts/speaker-harness.sh"]
+fn borrowed_audio_below_a_third_of_the_window_never_produces_a_wrong_name() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let readers = reader_files(&root);
+    let model = embedder::ensure_embedding_model_available().expect("embedding model");
+    let emb = SpeakerEmbedder::load(&model).expect("load embedder");
+
+    let mut library: Vec<(String, Vec<f32>)> = Vec::new();
+    let mut names: Vec<(String, String)> = Vec::new();
+    let mut held_out: Vec<(String, Vec<f32>)> = Vec::new();
+    for (id, path) in &readers {
+        let Ok(pcm) = load_16k(path) else { continue };
+        if pcm.len() < 4 * MIN_EMBED_SAMPLES {
+            continue;
+        }
+        let mid = pcm.len() / 2;
+        let Some(profile) = enroll(&emb, &pcm[..mid]) else {
+            continue;
+        };
+        library.push((id.clone(), profile));
+        names.push((id.clone(), format!("Reader {id}")));
+        held_out.push((id.clone(), pcm[mid..].to_vec()));
+    }
+    assert!(
+        library.len() >= 4,
+        "enrolled too few readers: {}",
+        library.len()
+    );
+    println!(
+        "enrolled {} readers; scoring turns BELOW the {} ms embedding floor",
+        library.len(),
+        MIN_EMBED_SAMPLES * 1000 / SR
+    );
+
+    let mut stole_the_neighbours_name = 0usize;
+    /// Wrong names inside the region ordinary padding occupies. Anything at or
+    /// under a third borrowed is a window the product routinely builds and does
+    /// not specially distrust, so a wrong name here would be reachable in
+    /// production rather than held back by the LUM-0265 guard.
+    const SAFE_BORROW_FRACTION: f64 = 1.0 / 3.0;
+    let mut stole_in_safe_region = 0usize;
+    let mut worst_correct: Option<(usize, f64)> = None;
+
+    for &turn_ms in SUB_FLOOR_TURN_MS {
+        let speech_samples = turn_ms * SR / 1000;
+        let engine = SpeakerEngine::new(format!("sub-floor-{turn_ms}"));
+        engine.load_profile_embeddings(library.clone());
+        engine.load_profile_names(names.clone());
+
+        let (mut correct, mut neighbour, mut other_wrong, mut refused) = (0usize, 0, 0, 0);
+        for (index, (truth, pcm)) in held_out.iter().enumerate() {
+            // The neighbour is the next reader round the ring: a different,
+            // ALSO ENROLLED voice, which is what makes a wrong name possible
+            // rather than merely a miss.
+            let (neighbour_id, neighbour_pcm) = &held_out[(index + 1) % held_out.len()];
+            for (turn, chunk) in pcm.chunks(speech_samples).enumerate().take(4) {
+                if chunk.len() < speech_samples {
+                    continue;
+                }
+                let Some(window) = pad_across_speaker(chunk, neighbour_pcm) else {
+                    continue;
+                };
+                let Ok(Some(mut e)) = emb.embed_turn_16k(&window) else {
+                    continue;
+                };
+                l2(&mut e);
+                let label = format!("SF{index}-T{turn}");
+                let Some(resolved) = engine.resolve_label(&label) else {
+                    continue;
+                };
+                engine.attach_embedding_to_cluster(&resolved.cluster_id, &e, true);
+                match engine.apply_acoustic_recognition(&resolved.cluster_id) {
+                    Some(rec) if rec.profile_id == *truth => correct += 1,
+                    Some(rec) if rec.profile_id == *neighbour_id => {
+                        neighbour += 1;
+                        println!(
+                            "      STOLE: {turn_ms} ms of {truth} padded with {neighbour_id} \
+                             came back as {neighbour_id}"
+                        );
+                    }
+                    Some(rec) => {
+                        other_wrong += 1;
+                        println!(
+                            "      WRONG: {turn_ms} ms of {truth} came back as {}",
+                            rec.profile_id
+                        );
+                    }
+                    None => refused += 1,
+                }
+            }
+        }
+        let n = correct + neighbour + other_wrong + refused;
+        if n == 0 {
+            println!("  {turn_ms:>5} ms speech: nothing testable at this length");
+            continue;
+        }
+        let share = correct as f64 / n as f64;
+        println!(
+            "  {turn_ms:>5} ms speech + {:>4} ms of a neighbour: {n:>3} turns, \
+             correct {correct} ({:.1}%), neighbour's name {neighbour}, other wrong {other_wrong}, \
+             unnamed {refused}",
+            (MIN_EMBED_SAMPLES - speech_samples) * 1000 / SR,
+            100.0 * share,
+        );
+        stole_the_neighbours_name += neighbour;
+        let borrowed_fraction =
+            (MIN_EMBED_SAMPLES - speech_samples) as f64 / MIN_EMBED_SAMPLES as f64;
+        if borrowed_fraction <= SAFE_BORROW_FRACTION {
+            stole_in_safe_region += neighbour;
+        }
+        if worst_correct.is_none_or(|(_, w)| share < w) {
+            worst_correct = Some((turn_ms, share));
+        }
+    }
+
+    if let Some((ms, share)) = worst_correct {
+        println!(
+            "  worst sub-floor length: {ms} ms at {:.1}% correct",
+            100.0 * share
+        );
+    }
+    println!(
+        "  named as the padding voice, all lengths: {stole_the_neighbours_name} \
+         (safe region asserted separately below)"
+    );
+
+    assert_eq!(
+        stole_in_safe_region, 0,
+        "a turn with less than a third of its embedding window borrowed came back \
+         under the PADDING voice's name. That is the owner's 'speaker X identified \
+         as speaker Y', and it happened inside the region ordinary padding lives \
+         in — where `embed_crossed_speaker` is not necessarily set and nothing \
+         downstream is holding it back. Being unsure is an acceptable answer here; \
+         naming the wrong person is not."
+    );
+    assert!(
+        stole_the_neighbours_name > 0,
+        "no length produced a wrong name at all, so this leg is no longer reaching \
+         the condition it exists to measure — check that the sub-floor lengths are \
+         still below the {} ms embedding floor",
+        MIN_EMBED_SAMPLES * 1000 / SR
+    );
+}

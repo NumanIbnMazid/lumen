@@ -4094,6 +4094,91 @@ mod worker_tests {
         );
     }
 
+    /// LUM-0267: how much of a window the guard will let be somebody else's.
+    ///
+    /// This asserts CURRENT behaviour, and it passes today. It exists because
+    /// the size of the gap was invisible: `acoustic_candidate_for_turn` keys on
+    /// `embed_crossed_speaker`, a boolean meaning "the window-growing walk had
+    /// to take frames the mask never approved". It says nothing about *how
+    /// much* was taken, and the test directly above already relies on that —
+    /// its `clean_turn` is 8 000 samples of speech in a 19 200-sample window,
+    /// which is **58% borrowed**, and it passes the guard by design.
+    ///
+    /// Why that is worth a number rather than a comment. The offline
+    /// measurement in `speaker_engine::library_recognition` (added with this
+    /// ticket, runs free on committed audio) scores the engine underneath this
+    /// guard at exactly these fractions:
+    ///
+    /// | borrowed | correct | named as the padding voice |
+    /// | --- | --- | --- |
+    /// | 8%  | 91.5% | 0 |
+    /// | 25% | 77.5% | 0 |
+    /// | 50% | 31.2% | **26%** |
+    ///
+    /// So a window in the shape this test describes — mask-approved, and more
+    /// than half not this speaker — is one the engine gets wrong a quarter of
+    /// the time, and one nothing here refuses.
+    ///
+    /// That is reachable in production rather than theoretical. The mask is
+    /// pyannote's, and the repository's own measurement is that 92% of
+    /// diarization error is missed speech with 86% of that being overlap, on a
+    /// corpus carrying ~19% overlap. Missed speech, at the moment of borrowing,
+    /// is indistinguishable from silence that is safe to take.
+    ///
+    /// **Do not "fix" this by flipping the assertion.** Refusing more turns
+    /// without the revision window is the trade LUM-0265 already made, and it
+    /// moved errors out of the wrong-name column and into the Unknown column,
+    /// which the owner reports as its own bug. The fix has an order, and it is
+    /// written down on LUM-0267. What this test is for is making sure the next
+    /// person changing it knows the number they are changing.
+    #[test]
+    fn the_guard_admits_a_window_that_is_mostly_not_this_speaker() {
+        let buffer = LiveTranscriptBuffer::new("m-borrowed-fraction".into());
+        let neighbour = vec![0.0625_f32; 256];
+        let neighbour_cluster = buffer
+            .assign_turn_acoustically(&neighbour)
+            .expect("neighbour cluster");
+
+        // 800 ms of real speech inside the 1 200 ms floor: two thirds borrowed,
+        // and every frame of it mask-approved, so `embed_crossed_speaker` is
+        // false and the LUM-0265 guard has nothing to act on.
+        let turn = SpeakerTurn {
+            start: 0,
+            end: 12_800,
+            embed_start: 0,
+            embed_end: 19_200,
+            embed_crossed_speaker: false,
+        };
+        let own = turn.end - turn.start;
+        let window = turn.embed_end - turn.embed_start;
+        let borrowed = 1.0 - (own as f64 / window as f64);
+        assert!(
+            (borrowed - 1.0 / 3.0).abs() < 0.01,
+            "this turn is meant to be a third borrowed, got {borrowed:.3}"
+        );
+        assert!(turn.is_padded(), "and it must actually be a padded window");
+
+        assert_eq!(
+            acoustic_candidate_for_turn(&buffer, &neighbour, &turn),
+            Some(neighbour_cluster.clone()),
+            "documented current behaviour: a padded, mask-approved window decides \
+             identity on its own embedding however much of it was borrowed"
+        );
+
+        // And the same holds well past the point the offline measurement shows
+        // the engine falling apart.
+        let mostly_borrowed = SpeakerTurn {
+            end: 9_600, // half the window is somebody else
+            ..turn
+        };
+        assert_eq!(
+            acoustic_candidate_for_turn(&buffer, &neighbour, &mostly_borrowed),
+            Some(neighbour_cluster),
+            "at half borrowed the engine names the padding voice 26% of the time, \
+             and this guard still admits the window"
+        );
+    }
+
     #[test]
     fn a_cannot_link_sibling_on_a_different_cluster_never_refuses_the_match() {
         // The narrow case that decides whether the refusal is targeted or

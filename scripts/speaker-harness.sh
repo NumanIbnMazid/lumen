@@ -200,13 +200,22 @@ fi
 # their own file and scores the held-out second half, at four chunk lengths,
 # because the reported symptom is that recognition gets worse on short chunks.
 # No vendor key, no network, no private data.
+#
+# LUM-0267 added a second gate here, below the embedding floor. The four chunk
+# lengths above all sit ABOVE 1.2 s, which was taken to be the smallest turn the
+# product would ever try to recognise — but AMI puts the median real turn at
+# 0.94 s, so most real turns are shorter than that and get padded rather than
+# refused. The sub-floor gate scores what the engine answers when a turn is
+# padded with a DIFFERENT enrolled voice, and pins the region where ordinary
+# padding must stay safe. It is why this leg can now see the reported symptom at
+# all; the clean lengths above score 0.0% wrong and always did.
 # ---------------------------------------------------------------------------
 if [ "$LEG" = "all" ] || [ "$LEG" = "library" ]; then
   echo "== identification gate [librispeech-held-out]"
   LOG="$OUT/gate-library-recognition.log"
   if ( cd "$TAURI" && cargo test --bin lumen \
       speaker_engine::library_recognition -- --ignored --nocapture ) > "$LOG" 2>&1; then
-    grep -E "enrolled |ms turns|named correctly|named WRONG|worst length" "$LOG" || true
+    grep -E "enrolled |ms turns|ms speech|named correctly|named WRONG|worst length|worst sub-floor|named as the padding" "$LOG" || true
     echo "  identification gate PASS"
   else
     tail -30 "$LOG"
