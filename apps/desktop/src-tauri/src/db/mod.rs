@@ -7025,6 +7025,34 @@ impl DbHandle {
             )
             .into());
         }
+        // LUM-0267. Before any repair reads the acoustic timeline, give the
+        // timeline itself a last look: a span assigned early, against a
+        // centroid that was one window wide, is judged again against the
+        // centroid the whole meeting produced. Every pass below this one reads
+        // the timeline and cannot see past it, so a stretch sitting under the
+        // wrong cluster is invisible to all of them — which is exactly what the
+        // live measurement's last wrong rows turned out to be.
+        //
+        // First, and only at save time: it needs the acoustic queue settled
+        // (the centroids have to be final for "final centroids" to mean
+        // anything) and it must not run mid-session, where it would rewrite
+        // names a reader is looking at on evidence that is still moving.
+        let recluster = buffer.reconcile_local_timeline_against_final_centroids();
+        if let Some((start_ms, end_ms)) = recluster.changed_extent {
+            // Re-run the ordinary attribution over exactly what moved — never
+            // wider. Every guard on replacing a visible name still applies, so
+            // re-clustering cannot become a back door around them, and rows the
+            // pass did not touch keep whatever the live writers decided.
+            let (_, repointed) =
+                buffer.attribute_segments_to_local_speakers_in_range(start_ms, end_ms);
+            log::info!(
+                "[live-finalize] re-clustered {} acoustic span(s) against final centroids for \
+                 {meeting_id}: {} row(s) lost a name that lost its evidence, {repointed} \
+                 re-pointed",
+                recluster.spans_changed,
+                recluster.rows_cleared
+            );
+        }
         let provider_correlated = buffer.finalize_provider_correlated_fragments();
         if provider_correlated > 0 {
             log::info!(

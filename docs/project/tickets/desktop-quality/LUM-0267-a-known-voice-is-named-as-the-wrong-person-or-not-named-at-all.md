@@ -962,3 +962,104 @@ it and D covers 1 299 ms, D holds it, and the relabel bar refuses a challenger
 with one supporting window. Truth is C, and C leads by **16 ms**. That bar exists
 to stop a visible name flip-flopping on one window's evidence, and a 16 ms lead
 is exactly the evidence it should refuse. Left alone deliberately.
+
+## Update — 2026-08-30 (final): the stop-time pass, and what it actually found
+
+The re-clustering pass described above as "its own ticket" was built. It needed
+per-span embeddings kept for the session, so they are — in their own store, not
+on `LocalSpeakerSegment`, whose owned bytes are asserted on the boundary
+planner's hot path and which would have gained ~8 MB to serve a pass that runs
+once and reads none of it there.
+
+### It disproved its own premise, which is the point of building it
+
+The premise was that spans decided early, against centroids that barely existed,
+are sitting on the wrong cluster. `LUMEN_DEBUG_RECLUSTER=1` prints every span
+with both cosines. On the meeting-shaped replay, **every single span's nearest
+centroid is the cluster it is already on.** Not one span moved. Re-clustering
+against final centroids was the wrong hypothesis, and now that is measured
+rather than assumed.
+
+What the same output made obvious is what the hypothesis had been hiding:
+
+```
+span=48000..51493 … cos=0.941      span=78176..79999 … cos=0.584
+span=68000..71999 … cos=0.975      span=80000..83999 … cos=0.556
+span=88000..91999 … cos=0.963      span=92000..95999 … cos=0.738
+```
+
+Confident spans sit at 0.85–0.97. A handful sit at 0.48–0.58. That is not the
+tail of one distribution, it is a second population — spans the embedder
+half-recognised — and the two at 0.556 and 0.584 were the **entire evidence**
+for the largest remaining wrong row: 4 500 ms of one reader named for another.
+
+### So the pass demotes rather than moves
+
+A span whose best cosine against any centroid is below the single-observation
+identity bar (0.60 — the bar this codebase already uses for "this is that
+person" on thin evidence) is removed from the named timeline and recorded as
+**unresolved**: the engine heard speech here and cannot say whose. That is a
+fact the unresolved store exists to hold, and keeping it distinct from silence
+is what `analysed_to_ms` and its callers depend on.
+
+Only at stop time, where a span's weakness is final. Mid-session the same span
+may simply be early.
+
+### A name has to die with its evidence
+
+Demotion alone made things *worse*, and the trace said why in one line:
+
+```
+row 77500..82000 (4500ms) truth=B got=…(A) reason=local_first_window spans=[]
+```
+
+The row kept its name after both spans under it were demoted — the worst of the
+three outcomes: not a right name, not an honest blank, but a confident wrong
+name with nothing at all behind it. The window writers read the acoustic
+timeline and nothing else, so when the timeline stops saying anything about a
+row they wrote, their claim is void. Those rows are cleared, stamped
+`recluster_evidence_withdrawn` so a reader can tell them from a row nobody ever
+named. Scoped to those two reasons: a name a human chose, or that recognition or
+a merge chose, does not read the timeline and is not this pass's to withdraw.
+
+One more thing the trace caught, in the wiring rather than the pass: re-running
+attribution over the *whole* retained extent put a wrong name back onto a row
+that was honestly unnamed, because the sweep it re-runs has a lower coverage bar
+than the commit path. It re-runs over the changed extent only.
+
+### Measured
+
+| live replay | at the reported symptom | before this pass | now |
+|---|---|---|---|
+| rows wrong, unpaced | 23.3% | 6.7% | **3.3%** |
+| rows correct, unpaced | — | 76.7% | 73.3% |
+| rows unnamed, unpaced | — | 16.7% | 23.3% |
+| rows wrong, paced | 26.7% | 13.3% | **10.0%** |
+| rows correct, paced | 73.3% | 83.3% | **86.7%** |
+| rows unnamed, paced | — | 3.3% | 3.3% |
+
+**Paced improves on every count** — more correct, fewer wrong, no more unnamed —
+which is the lane that runs at real time and the one to weigh most. Unpaced
+halves its wrong rows and pays one correct row for it, which is the trade on
+record.
+
+Gates: unpaced wrong ≤5% (was 18% this morning), unnamed ≤25%; paced wrong ≤11%
+(was 15%), unnamed ≤4%.
+
+### The one row left, and why it stays
+
+```
+row 94700..96700 (2000ms) truth=C got=…(D)
+  spans=[92000..95999 …(D) +1299ms, 95385..96735 …(C) +1315ms]
+```
+
+C covers 1 315 ms of it, D covers 1 299 ms, and D holds it. Truth is C — by
+**16 ms**. The relabel bar refuses a challenger with one supporting window,
+which is exactly what it is for: a visible name must not flip on a hair's-breadth
+lead. Both spans clear the confidence bar, so neither is demotable, and both
+cover a majority of the row because they overlap each other.
+
+This one is not a defect with a fix being deferred. Every rule in the file gives
+the right answer for the right reason and the answer is still wrong, because the
+row genuinely resembles two people and one of them leads by less than a
+hundredth of a second. Left deliberately.

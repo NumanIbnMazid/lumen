@@ -1595,7 +1595,11 @@ fn worker_loop(
         // holds a handful of sub-turns, so the linear scan costs nothing.
         let mut group_cluster: Vec<(crate::speaker_engine::segmentation::TurnOrigin, String)> =
             Vec::new();
-        let mut pending_spans: Vec<(i64, i64, String)> = Vec::new();
+        // Carries the embedding that decided each span so the buffer can keep
+        // it for the stop-time re-clustering pass (LUM-0267). `Arc` because
+        // this vector is drained into the buffer and the embedding is already
+        // cloned for the pending-sighting list on the same iteration.
+        let mut pending_spans: Vec<(i64, i64, String, std::sync::Arc<[f32]>)> = Vec::new();
         let ranges: Vec<crate::speaker_engine::segmentation::SegmentedTurn> =
             if job.label.is_empty() && ranges.len() > 1 {
                 // Groups in the order they start; within a group, strongest first
@@ -1914,6 +1918,7 @@ fn worker_loop(
                             acoustic_start_ms + (a as i64) / 16,
                             acoustic_start_ms + (b as i64) / 16,
                             cluster_id.clone(),
+                            std::sync::Arc::from(embedding.as_slice()),
                         ));
                         if job.label.is_empty() {
                             let len = b - a;
@@ -3727,10 +3732,10 @@ pub(crate) fn report_public_ami_boundary_outcome_for_test(outcome: &PublicAmiBou
 /// One function because there are two exits: the ordinary end of a job, and the
 /// give-up return after twenty consecutive embedding failures, where these are
 /// the last spans the session will ever record.
-fn flush_spans(buf: &Arc<LiveTranscriptBuffer>, spans: &mut Vec<(i64, i64, String)>) {
-    spans.sort_by_key(|(start_ms, end_ms, _)| (*start_ms, *end_ms));
-    for (start_ms, end_ms, cluster_id) in spans.drain(..) {
-        buf.record_local_speaker_segment(start_ms, end_ms, cluster_id);
+fn flush_spans(buf: &Arc<LiveTranscriptBuffer>, spans: &mut Vec<(i64, i64, String, Arc<[f32]>)>) {
+    spans.sort_by_key(|(start_ms, end_ms, _, _)| (*start_ms, *end_ms));
+    for (start_ms, end_ms, cluster_id, embedding) in spans.drain(..) {
+        buf.record_local_speaker_segment_with_embedding(start_ms, end_ms, cluster_id, embedding);
     }
 }
 

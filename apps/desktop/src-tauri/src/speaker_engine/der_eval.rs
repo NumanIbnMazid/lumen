@@ -3867,6 +3867,18 @@ fn captured_live_local_first_replay() {
     if let Some(epoch) = vendor_epoch.as_ref() {
         buffer.retire_soniox_boundary_epoch(epoch);
     }
+    // The stop-time sequence production runs, in its order
+    // (`db/mod.rs::flush_live_transcript_buffer`). Re-clustering leads: every
+    // repair below it reads the acoustic timeline, so the timeline gets its own
+    // last look first.
+    let recluster = buffer.reconcile_local_timeline_against_final_centroids();
+    if let Some((start_ms, end_ms)) = recluster.changed_extent {
+        let _ = buffer.attribute_segments_to_local_speakers_in_range(start_ms, end_ms);
+    }
+    println!(
+        "recluster: {} span(s) changed, {} row(s) lost a name that lost its evidence",
+        recluster.spans_changed, recluster.rows_cleared
+    );
     let provider_correlated = buffer.finalize_provider_correlated_fragments();
     let _ = buffer.finalize_adjacent_unattributed_fragments();
 
