@@ -3548,6 +3548,40 @@ impl LiveTranscriptBuffer {
         Ok((expected, rows, visits))
     }
 
+    /// Whether the local boundary pass may revisit a row's speaker.
+    ///
+    /// This is the revision window LUM-0267 asks for, and it already ships.
+    /// Local-first attribution is the production default
+    /// (`audio::resolve_speaker_identity_source` returns `true` unless an env
+    /// or managed value says `vendor`); rows first attributed by the rolling
+    /// window carry [`LOCAL_FIRST_WINDOW`]; and a later boundary pass with
+    /// better evidence replaces them under [`LOCAL_FIRST_RELABEL`], which
+    /// `AUTO_HEAL_REASONS` in `apps/desktop/src/lib/transcript.ts` renders as
+    /// an "auto-corrected" marker. Rows are mutable after display — that part
+    /// was built.
+    ///
+    /// Extracted and named because LUM-0267's fraction guard depends on it.
+    /// That guard makes a turn whose embedding window is mostly somebody
+    /// else's voice decline to name anyone, and declining is only the right
+    /// answer if the resulting row can still be claimed later. Both outcomes
+    /// it can produce are in this set: a row left with no speaker at all, and
+    /// a row carrying the group's `LOCAL_FIRST_WINDOW` verdict. Neither is
+    /// final, which is what makes refusing cheap.
+    ///
+    /// What is deliberately **not** repairable is a vendor-labelled row
+    /// (`speechmatics_live`). In vendor-first mode the vendor owns attribution
+    /// by configuration, and letting local acoustics overwrite it would invert
+    /// the meaning of that setting rather than fix a bug — an owner decision,
+    /// not a repair.
+    fn row_is_repairable_by_boundary_pass(has_speaker: bool, reason: Option<&str>) -> bool {
+        !has_speaker || matches!(reason, Some(LOCAL_FIRST_WINDOW) | Some(LOCAL_FIRST_RELABEL))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn row_is_repairable_for_test(has_speaker: bool, reason: Option<&str>) -> bool {
+        Self::row_is_repairable_by_boundary_pass(has_speaker, reason)
+    }
+
     fn snapshot_boundary_rows_chunk_into(
         &self,
         job: &crate::speaker_engine::embedding_worker::LocalBoundaryJob,
@@ -3568,11 +3602,10 @@ impl LiveTranscriptBuffer {
         let chunk_len = remaining.min(64);
         for offset in 0..chunk_len {
             let row = &segments[cursor + offset];
-            let repairable = row.speaker_id.is_none()
-                || matches!(
-                    row.speaker_update_reason.as_deref(),
-                    Some(LOCAL_FIRST_WINDOW) | Some(LOCAL_FIRST_RELABEL)
-                );
+            let repairable = Self::row_is_repairable_by_boundary_pass(
+                row.speaker_id.is_some(),
+                row.speaker_update_reason.as_deref(),
+            );
             if !repairable || row.end_ms <= job.start_ms || row.start_ms >= job.end_ms {
                 continue;
             }

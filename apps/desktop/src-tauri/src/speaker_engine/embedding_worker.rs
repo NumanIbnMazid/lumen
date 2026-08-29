@@ -4246,6 +4246,49 @@ mod worker_tests {
         );
     }
 
+    /// LUM-0267: refusing is only safe because the row stays claimable.
+    ///
+    /// The fraction guard's whole defence is that declining to name somebody is
+    /// cheaper than naming the wrong one. That holds only if a declined row can
+    /// still be corrected, so this pins the two states a refusal can leave
+    /// against the predicate the local boundary pass actually uses.
+    ///
+    /// Both are repairable, and a vendor-labelled row is not — which is why the
+    /// guard is the right place for this and a change to vendor-first
+    /// attribution would not be.
+    #[test]
+    fn every_state_a_refusal_can_leave_is_one_the_boundary_pass_revisits() {
+        // No speaker at all: the padded arm's `record_unresolved_local_speaker_segment`
+        // outcome, where the segmenter and embedder agree somebody spoke but
+        // nobody was named.
+        assert!(
+            LiveTranscriptBuffer::row_is_repairable_for_test(false, None),
+            "an unnamed row must stay claimable, or refusing would cost a name \
+             permanently and the guard's trade would not hold"
+        );
+
+        // The group's prior verdict: what `bind(id)` writes when
+        // `acoustic_candidate_for_turn` declines and the group already decided.
+        assert!(LiveTranscriptBuffer::row_is_repairable_for_test(
+            true,
+            Some(crate::live_transcript_buffer::LOCAL_FIRST_WINDOW)
+        ));
+
+        // An already-corrected row can be corrected again.
+        assert!(LiveTranscriptBuffer::row_is_repairable_for_test(
+            true,
+            Some(crate::live_transcript_buffer::LOCAL_FIRST_RELABEL)
+        ));
+
+        // And the boundary between "repair" and "override the owner's
+        // configuration": a vendor-labelled row is left alone.
+        assert!(
+            !LiveTranscriptBuffer::row_is_repairable_for_test(true, Some("speechmatics_live")),
+            "in vendor-first mode the vendor owns attribution by configuration; \
+             overwriting it is an owner decision, not a repair"
+        );
+    }
+
     #[test]
     fn a_cannot_link_sibling_on_a_different_cluster_never_refuses_the_match() {
         // The narrow case that decides whether the refusal is targeted or
