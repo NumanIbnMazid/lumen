@@ -7,6 +7,7 @@
 #   scripts/speaker-harness.sh nspk       # committed-fixture N-speaker leg only
 #   scripts/speaker-harness.sh meeting    # meeting-shaped committed fixture only
 #   scripts/speaker-harness.sh live       # the LIVE row-binding path, no vendor
+#   scripts/speaker-harness.sh live-paced # + the second relabel writer (~110 s)
 #   scripts/speaker-harness.sh ami        # owner-hosted natural-meeting leg only
 #   scripts/speaker-harness.sh library    # identification-only leg (no network)
 #
@@ -277,11 +278,82 @@ PROFILES
       LUMEN_LIVE_REPLAY_MAX_UNNAMED_PCT="${LIVE_MAX_UNNAMED_PCT:-15}" \
       cargo test --bin lumen speaker_engine::der_eval::captured_live_local_first_replay \
       -- --ignored --nocapture ) > "$LOG" 2>&1; then
-    grep -E "captured live|audio=|distinct transcript owners|relabel writers|live row truth|median row length|enrolled .* voice profiles|library recognition|^  \"A" "$LOG" || true
+    grep -E "captured live|audio=|distinct transcript owners|relabel writers|live row truth|median row length|wrong rows took|wrong rows by writer|correct rows by writer|enrolled .* voice profiles|library recognition|^  \"A" "$LOG" || true
     echo "  live-path gate PASS"
   else
     tail -30 "$LOG"
     echo "!! live-path gate FAILED — full log: $LOG"
+    exit 1
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# 2d. Leg: the SECOND relabel writer, paced (LUM-0267). Opt-in: `live-paced`.
+#
+# The leg above drives one of the two writers that can replace a visible
+# speaker name. The bounded boundary planner is the other, and it only commits
+# under real-time pacing — in fast mode the buffer mutates continuously and
+# every plan is stale by the time it returns. So this leg costs the clip's wall
+# clock (~110 s) and is not in `all`; run it before and after any change to
+# attribution, because it is the only thing here that exercises the revision
+# window end to end.
+#
+# It earns its runtime. When it was first made runnable it exposed a real
+# defect: the session named every row and lost a whole reader, 3 of 4 covered.
+# That is now fixed, and the paced numbers are BETTER than the unpaced ones —
+# correct 83.3% against 70.0%, unnamed 3.3% against 13.3% — which is the
+# measured case for the second writer being worth having.
+# ---------------------------------------------------------------------------
+if [ "$LEG" = "live-paced" ]; then
+  echo "== live-path replay, PACED + boundary lane [meeting-shaped-4spk]"
+  PACED_PATHS="$(LUMEN_MEETING_FIXTURE_ONLY=1 bash "$ROOT/scripts/der-meeting-turn-benchmark.sh" | tail -2)"
+  PACED_WAV="$(printf '%s\n' "$PACED_PATHS" | head -1)"
+  PACED_JSON="$(printf '%s\n' "$PACED_PATHS" | tail -1)"
+  PACED_FINALS="$(dirname "$PACED_WAV")/finals.json"
+  PACED_PROFILES="$(dirname "$PACED_WAV")/profiles.json"
+  python3 - "$PACED_JSON" "$PACED_FINALS" <<'PYEOF'
+import json, sys
+segments = json.load(open(sys.argv[1]))
+json.dump(
+    [
+        {
+            "start_ms": int(round(s["start"] * 1000)),
+            "end_ms": int(round(s["end"] * 1000)),
+            "text": f"turn {i}",
+            "language": "en",
+            "turn_key": f"t{i}",
+        }
+        for i, s in enumerate(segments)
+    ],
+    open(sys.argv[2], "w"),
+)
+PYEOF
+  cat > "$PACED_PROFILES" <<PROFILES
+{"A":"$ROOT/fixtures/audio/librispeech/1089.wav",
+ "B":"$ROOT/fixtures/audio/librispeech/1188.wav",
+ "C":"$ROOT/fixtures/audio/librispeech/121.wav",
+ "D":"$ROOT/fixtures/audio/librispeech/1221.wav"}
+PROFILES
+  LOG="$OUT/gate-live-paced.log"
+  if ( cd "$TAURI" && env \
+      LUMEN_LIVE_REPLAY_WAV="$PACED_WAV" \
+      LUMEN_LIVE_REPLAY_FINALS="$PACED_FINALS" \
+      LUMEN_LIVE_REPLAY_TRUTH_SEGMENTS="$PACED_JSON" \
+      LUMEN_LIVE_REPLAY_PROFILES="$PACED_PROFILES" \
+      LUMEN_LIVE_REPLAY_TRUTH=4 \
+      LUMEN_LIVE_REPLAY_MAX_SPURIOUS=0 \
+      LUMEN_LIVE_REPLAY_MAX_WRONG_PCT="${PACED_MAX_WRONG_PCT:-15}" \
+      LUMEN_LIVE_REPLAY_MAX_UNNAMED_PCT="${PACED_MAX_UNNAMED_PCT:-6}" \
+      LUMEN_LIVE_REPLAY_VENDOR_BOUNDARIES=1 \
+      LUMEN_LIVE_REPLAY_REALTIME=1 \
+      LUMEN_LIVE_REPLAY_ASSERT_SECOND_WRITER=1 \
+      cargo test --bin lumen speaker_engine::der_eval::captured_live_local_first_replay \
+      -- --ignored --nocapture ) > "$LOG" 2>&1; then
+    grep -E "boundary lane:|relabel writers|distinct transcript owners|live row truth" "$LOG" || true
+    echo "  paced live-path gate PASS"
+  else
+    tail -30 "$LOG"
+    echo "!! paced live-path gate FAILED — full log: $LOG"
     exit 1
   fi
 fi

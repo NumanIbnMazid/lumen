@@ -3993,6 +3993,44 @@ fn captured_live_local_first_replay() {
                 *wrong_reasons.entry(reason).or_default() += 1;
             }
         }
+        // Is a wrong row taking the PREVIOUS speaker's name, the NEXT one's, or
+        // somebody who is not adjacent at all? Attribution lag, a boundary
+        // overshoot and a plain mismatch look identical in a total and need
+        // different fixes.
+        let mut took_previous = 0usize;
+        let mut took_next = 0usize;
+        let mut took_unrelated = 0usize;
+        let ordered: Vec<_> = segments.iter().collect();
+        for (index, segment) in ordered.iter().enumerate() {
+            let (Some(truth_speaker), Some(cluster)) = (
+                truth_for(segment.start_ms, segment.end_ms),
+                segment.speaker_id.as_deref(),
+            ) else {
+                continue;
+            };
+            let Some(assigned) = dominant.get(cluster) else {
+                continue;
+            };
+            if *assigned == truth_speaker {
+                continue;
+            }
+            let neighbour_truth = |offset: isize| -> Option<&str> {
+                let position = index as isize + offset;
+                let row = ordered.get(usize::try_from(position).ok()?)?;
+                truth_for(row.start_ms, row.end_ms)
+            };
+            if neighbour_truth(-1) == Some(*assigned) {
+                took_previous += 1;
+            } else if neighbour_truth(1) == Some(*assigned) {
+                took_next += 1;
+            } else {
+                took_unrelated += 1;
+            }
+        }
+        println!(
+            "  wrong rows took: previous speaker={took_previous} next={took_next} \
+             unrelated={took_unrelated}"
+        );
         println!("  wrong rows by writer:   {wrong_reasons:?}");
         println!("  correct rows by writer: {correct_reasons:?}");
         if let Ok(max_wrong) = std::env::var("LUMEN_LIVE_REPLAY_MAX_WRONG_PCT") {
