@@ -219,6 +219,13 @@ fi
 # time-weighted, so a wrong one-second interjection barely moves it, while a
 # reader sees one wrong row in four. That gap is how every offline gate in this
 # repository stayed green through repeated reports of wrong names.
+#
+# The leg also enrols the four readers as a voice library, and that settles
+# where the remaining error is NOT. Every cluster is named correctly, each
+# matching its own reader at cosine 0.92-0.96 with the runner-up far below. So
+# the wrong rows are not misnamed clusters; they are rows assigned to the wrong
+# cluster. Anyone reducing the 23.3% should start at row/turn assignment, not at
+# the voice library.
 # ---------------------------------------------------------------------------
 if [ "$LEG" = "all" ] || [ "$LEG" = "live" ]; then
   echo "== live-path replay [meeting-shaped-4spk]: max_spurious=${LIVE_MAX_SPURIOUS:-0}"
@@ -247,18 +254,30 @@ json.dump(
     open(sys.argv[2], "w"),
 )
 PYEOF
+  # The same four pinned readers the meeting builder uses, enrolled from the
+  # first half of each excerpt so the session hears audio the library has never
+  # seen. Without a library this leg measures clustering only, and the reported
+  # symptom is about names.
+  LIVE_PROFILES="$(dirname "$LIVE_WAV")/profiles.json"
+  cat > "$LIVE_PROFILES" <<PROFILES
+{"A":"$ROOT/fixtures/audio/librispeech/1089.wav",
+ "B":"$ROOT/fixtures/audio/librispeech/1188.wav",
+ "C":"$ROOT/fixtures/audio/librispeech/121.wav",
+ "D":"$ROOT/fixtures/audio/librispeech/1221.wav"}
+PROFILES
   LOG="$OUT/gate-live-meeting.log"
   if ( cd "$TAURI" && env \
       LUMEN_LIVE_REPLAY_WAV="$LIVE_WAV" \
       LUMEN_LIVE_REPLAY_FINALS="$LIVE_FINALS" \
       LUMEN_LIVE_REPLAY_TRUTH_SEGMENTS="$LIVE_JSON" \
+      LUMEN_LIVE_REPLAY_PROFILES="$LIVE_PROFILES" \
       LUMEN_LIVE_REPLAY_TRUTH=4 \
       LUMEN_LIVE_REPLAY_MAX_SPURIOUS="${LIVE_MAX_SPURIOUS:-0}" \
       LUMEN_LIVE_REPLAY_MAX_WRONG_PCT="${LIVE_MAX_WRONG_PCT:-25}" \
       LUMEN_LIVE_REPLAY_MAX_UNNAMED_PCT="${LIVE_MAX_UNNAMED_PCT:-12}" \
       cargo test --bin lumen speaker_engine::der_eval::captured_live_local_first_replay \
       -- --ignored --nocapture ) > "$LOG" 2>&1; then
-    grep -E "captured live|audio=|distinct transcript owners|relabel writers|live row truth" "$LOG" || true
+    grep -E "captured live|audio=|distinct transcript owners|relabel writers|live row truth|enrolled .* voice profiles|library recognition|^  \"A" "$LOG" || true
     echo "  live-path gate PASS"
   else
     tail -30 "$LOG"

@@ -3390,7 +3390,77 @@ fn captured_live_local_first_replay() {
         match_threshold,
         cadence_ms,
     ));
+    let mut enrolled_library: Vec<(String, Vec<f32>)> = Vec::new();
     buffer.set_local_first(true);
+    // LUM-0267: enrol a voice library before the session, the way a real one
+    // starts with the owner's saved voices loaded.
+    //
+    // Without this the replay measures clustering — "are these turns the same
+    // person" — and the reported symptom is about NAMING: a voice already in
+    // the library coming back as somebody else, or as "Speaker 1". Those are
+    // different questions and the first was the only one this harness could
+    // ask. `LUMEN_LIVE_REPLAY_PROFILES` is a JSON map of profile id to a wav
+    // whose first half is enrolled, matching how `library_recognition` builds
+    // its library, so the held-out half is what the session actually hears.
+    if let Ok(profiles_path) = std::env::var("LUMEN_LIVE_REPLAY_PROFILES") {
+        let map: std::collections::BTreeMap<String, String> = serde_json::from_slice(
+            &std::fs::read(&profiles_path).expect("read replay profile map"),
+        )
+        .expect("parse replay profile map");
+        let model = embedder::ensure_embedding_model_available().expect("embedding model");
+        let enroller = embedder::SpeakerEmbedder::load(&model).expect("load embedder");
+        let mut library = Vec::new();
+        let mut names = Vec::new();
+        for (profile_id, wav_path) in &map {
+            let pcm = load_16k(std::path::Path::new(wav_path)).expect("read enrolment wav");
+            // First half enrols, so the session hears audio the library has
+            // never seen — otherwise this measures memorisation.
+            let half = &pcm[..pcm.len() / 2];
+            let mut centroid: Vec<f32> = Vec::new();
+            let mut folded = 0f32;
+            for chunk in half.chunks(embedder::MAX_EMBED_SAMPLES) {
+                if chunk.len() < embedder::MIN_EMBED_SAMPLES {
+                    continue;
+                }
+                let Ok(Some(mut e)) = enroller.embed_turn_16k(chunk) else {
+                    continue;
+                };
+                let norm = e.iter().map(|x| x * x).sum::<f32>().sqrt();
+                if norm > 0.0 {
+                    for x in e.iter_mut() {
+                        *x /= norm;
+                    }
+                }
+                if centroid.is_empty() {
+                    centroid = e;
+                } else {
+                    for (acc, x) in centroid.iter_mut().zip(e.iter()) {
+                        *acc = (*acc * folded + *x) / (folded + 1.0);
+                    }
+                }
+                folded += 1.0;
+            }
+            assert!(
+                !centroid.is_empty(),
+                "profile {profile_id} produced no enrolment embedding from {wav_path}"
+            );
+            let norm = centroid.iter().map(|x| x * x).sum::<f32>().sqrt();
+            if norm > 0.0 {
+                for x in centroid.iter_mut() {
+                    *x /= norm;
+                }
+            }
+            library.push((profile_id.clone(), centroid));
+            names.push((profile_id.clone(), profile_id.clone()));
+        }
+        println!(
+            "enrolled {} voice profiles before the session",
+            library.len()
+        );
+        enrolled_library = library.clone();
+        buffer.load_profile_embeddings(library);
+        buffer.load_profile_names(names);
+    }
     buffer.activate_audio_clock_contexts();
     let tap = Arc::new(TurnAudioTap::new(tap_rate, 180));
     buffer.attach_turn_tap(Arc::clone(&tap));
@@ -3896,6 +3966,35 @@ fn captured_live_local_first_replay() {
                 pct(unnamed) <= bar,
                 "live rows left without a name: {:.1}% (ceiling {bar:.1}%)",
                 pct(unnamed)
+            );
+        }
+    }
+    if !enrolled_library.is_empty() {
+        // Names are the reported symptom, so when the library is loaded, say
+        // for every cluster how close it came and to whom. A run where nothing
+        // is named and nothing is close is a different problem from one where
+        // everything is close and the gate refused.
+        println!("library recognition, per cluster:");
+        for speaker in &ui_speakers {
+            let Some((centroid, observations)) = buffer.embedding_for_speaker(&speaker.id) else {
+                println!("  {:?}: no centroid", speaker.label);
+                continue;
+            };
+            let mut scored: Vec<(f32, &str)> = enrolled_library
+                .iter()
+                .map(|(id, profile)| (gates::cosine_similarity(&centroid, profile), id.as_str()))
+                .collect();
+            scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            let (best, best_id) = scored[0];
+            let runner_up = scored.get(1).map(|(c, _)| *c).unwrap_or(f32::NAN);
+            println!(
+                "  {:?}: obs={observations} best={best_id} cos={best:.3} runner_up={runner_up:.3} \
+                 named={:?} match_source={} (match floor {:.2}, single-obs floor {:.2})",
+                speaker.label,
+                speaker.name,
+                speaker.match_source,
+                gates::MIN_ACOUSTIC_COSINE_FOR_MATCH,
+                gates::MIN_ACOUSTIC_COSINE_FOR_SINGLE_OBS_MATCH,
             );
         }
     }
