@@ -196,10 +196,26 @@ threshold balanced between them, not one set too high. AMI is the fixture with
 fix above does not touch it — that lives in the live buffer, and AMI's number
 comes from the offline pipeline.
 
-**One blind spot to know about:** the live leg drives the rolling-window writer
-only. It reports `relabel writers: rolling local window=0 bounded boundary
-planner=0`, so the revision window did not fire on that fixture at all. The
-planner only commits under real-time pacing.
+**Read these two numbers together before doing any more speaker work.** On the
+same meeting audio: the offline leg reports conf% **1.08%**, the live leg reports
+**23.3%** of rows carrying somebody else's name. Both are right. The offline
+number is time-weighted, so a wrong one-second interjection barely moves it,
+while a reader sees one wrong row in four. That is how every gate in this
+repository stayed green through repeated reports of wrong names.
+
+**And the residue is not where LUM-0267 assumed.** With the four readers
+enrolled as a voice library, every cluster is named correctly (cosine 0.92–0.96,
+runner-up far below), and the wrong rows have a median length of 2000 ms — well
+above the embedder's 1.2 s floor. Bypassing the fraction guard gives identical
+counts. So it is neither the library nor the sub-floor turns: a row's speaker
+comes from a timeline lookup over segmentation spans rather than from that row's
+own embedding, so a row whose boundaries sit slightly off a span's takes its
+neighbour's owner. **Turn-boundary work, not threshold work** — start there.
+
+**The paced lane** reaches the second relabel writer (16 plans committed) and
+names every row, unnamed 0.0% — but wrong rises to 26.7% and one real reader
+disappears, 3 of 4 covered. Pre-existing, confirmed with this work's changes
+disabled. Not in the default run; the command is in the leg's comment.
 
 Offline baseline to move against: AMI ES2004a DER **22.74%**, B3-F1
 time-weighted **0.967**, identification 138 correct (98.6%), 0 wrong.
