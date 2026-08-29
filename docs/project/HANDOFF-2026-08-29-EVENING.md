@@ -99,7 +99,7 @@ in Settings, and no amount of passphrase changes it.
 
 ---
 
-## 5. Speaker identity: the gate could not see the bug, and now the fix is measured
+## 5. Speaker identity: the gate could not see the bug, and the fix is measured
 
 The identification gate scored 98.6% correct and 0.0% wrong through every round
 of the owner reporting the opposite, because its shortest chunk is 1.3 s and
@@ -242,21 +242,88 @@ That is fixed, and paced now beats unpaced on every count:
 Run it before and after any change to attribution. It is the only thing in the
 repository that exercises the revision window end to end.
 
-**Four experiments that did not move the residue**, each measured and reverted,
+**The residue is fixed too, and it was a timing bug.** Five experiments went
+after *which* cluster a row should prefer and none of them moved the number,
+because the measurement pointed elsewhere: the wrong rows were **as long as the
+correct ones** (3 000 ms median — not slivers, not interjections, not sub-floor
+turns), written by the live commit-time path, and mostly carrying the name of
+whoever spoke *before* them.
+
+A vendor final commits the moment its words are final. The embedder needs 1.2 s
+of audio plus its queue before it can have an opinion about the same span. So
+when a three-second row commits, the acoustic timeline often holds exactly one
+span touching it — the tail of the outgoing speaker's run, lapping past the
+boundary — and max-overlap hands them the row unopposed, because the person
+actually talking has no span there yet to oppose it with. The right cluster was
+never a losing candidate. It was not a candidate.
+
+Two halves, and neither works alone:
+
+- `local_first_window_candidate` requires the winner to cover **half the row**
+  before a fresh claim may name it — the bar stop-time repair always had and
+  the live path never did. Withholding is cheap: the rolling sweep names the
+  row as soon as the covering window is embedded.
+- `dominant_local_speaker_at` replaces stop-time **unanimity** with
+  **dominance**. Unanimity is right while the timeline is filling in and wrong
+  once the drain has completed, and it refuses exactly the rows that need
+  repair, on the strength of the outgoing speaker's last 100 ms. Coverage bar
+  unchanged; the winner must also hold twice the runner-up, so a row split
+  anywhere near evenly still stays unknown.
+
+| | correct | wrong | unnamed | readers |
+| --- | --- | --- | --- | --- |
+| unpaced, at the reported symptom | — | 23.3% | — | — |
+| unpaced, after the guard above | 70.0% | 16.7% | 13.3% | 4/4 |
+| **unpaced, now** | **76.7%** | **13.3%** | **10.0%** | 4/4 |
+| paced, at the reported symptom | 73.3% | 26.7% | — | 3/4 |
+| **paced, now** | **83.3%** | **13.3%** | **3.3%** | 4/4 |
+
+Both directions moved at once, so this does not spend the authorised "fewer
+wrong names, more unnamed" trade. The fifth phantom transcript owner is gone
+(4 = truth). Gates tightened to hold it: unpaced wrong ≤14% and unnamed ≤11%;
+paced wrong ≤14% and unnamed ≤4%.
+
+**AMI was not over-splitting.** The 6-clusters-against-a-roster-of-4 figure that
+stayed open across two attempts was measuring the wrong clusterer. The offline
+sweep assigns greedily — anything failing to match founds a cluster on the spot
+— and production stopped originating that way at LUM-0244, which wants a window
+clearly unlike everyone known (0.30, well under the 0.40 match bar) **and**
+corroborated by an earlier unmatched window resembling it, with uncorroborated
+sightings settled at stop time against the roster the meeting ended with. Same
+AMI turns through the shipped rule: **4 against 4.** The two "spurious
+participants" are windows that looked like new people while the roster was still
+empty and sit in the 0.30–0.60 gray band once it is complete. `cluster_as_shipped`
+mirrors the production rule, both counts print every run, the gate asserts the
+as-shipped one, and **AMI's exemption is lifted**.
+
+| leg | greedy sweep | as shipped | roster |
+| --- | --- | --- | --- |
+| librispeech-20spk | 18 | 15 | 20 |
+| meeting-shaped-4spk | 4 | 4 | 4 |
+| ami-es2004a-720-840 | 6 | **4** | 4 |
+
+**Six experiments that did not move the residue**, each measured and reverted,
 because knowing what is ruled out is worth as much as the fixes: absorption
 requiring authority-grade evidence; preferring evidence heard *inside* a row over
-a span sweeping across it (no change at all — so the previous speaker's span is
-not overshooting, the engine genuinely puts this turn's audio on that cluster);
-embedding only the solo stretch of a run (the survival budget is ~0.39 s against
-a ≥1.2 s run, so the solo stretch is nearly the whole run already); and raising
-the adjacency bar to the embedding floor.
+a span sweeping across it; embedding only the solo stretch of a run (survival
+budget ~0.39 s against a ≥1.2 s run, so the solo stretch is nearly the whole run
+already); raising the adjacency bar to the embedding floor; routing a turn
+against the library when one exists (inert — the wrong rows come from the writer
+that reads the local *timeline*, and that span was written by whichever worker
+arm decided the turn, so the lookup never runs; early on there is also no named
+cluster to prefer); and raising the coverage floor from a half to two thirds.
 
-**The lever the numbers point at.** These wrong turns are 2–3 s. Against an
-enrolled *library profile* the identification leg gets that length right
-96.7–100% of the time; against a *cluster centroid* built from meeting audio it
-does not. Turn attribution goes through the centroid, which is the weaker
-reference. Routing turns against the library when one exists is architectural,
-wants its own ticket, and now has an instrument that costs four seconds.
+**Where the last four rows are.** Two explanations ruled out rather than
+assumed. Not shared rows — the replay reports that split now
+(`wrong rows that are one person's: 4  rows shared by two speakers: 0`), so
+there is a right answer for each. Not thin evidence — two thirds changes
+nothing, so the wrong cluster covers most of each row rather than edging it.
+With every cluster matching its reader in the library at cosine 0.95–0.96, that
+leaves the audio-to-cluster step. What follows is a stop-time re-clustering pass
+against final centroids — the coverage floor's own insight one layer down — but
+`LocalSpeakerSegment` carries no embedding, so it needs per-span embeddings kept
+for the session and it would relabel rows a reader has already read. Its own
+ticket; the instrument to judge it by already exists and costs four seconds.
 
 Offline baseline to move against: AMI ES2004a DER **22.74%**, B3-F1
 time-weighted **0.967**, identification 138 correct (98.6%), 0 wrong.
