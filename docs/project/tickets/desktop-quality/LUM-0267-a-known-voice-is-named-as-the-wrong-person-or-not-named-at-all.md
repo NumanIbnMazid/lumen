@@ -314,3 +314,61 @@ gate 98.6% correct, 0 wrong.
    `LUMEN_SPEECHMATICS_API_KEY`, which is not set on this machine.
 4. **Over-splitting is untouched** — six clusters for a four-person fixture,
    still printed and still not gated.
+
+## Update — 2026-08-29 (later): item 1 was largely already built
+
+The ticket lists the revision window as item 1 and the highest-value change
+available, described as "rows must become mutable after display, which reaches
+the UI". Most of that ships today, and the ticket did not record it:
+
+- `audio::resolve_speaker_identity_source` returns `true` unless an env or
+  managed value says `vendor`, so **local-first attribution is the production
+  default**.
+- Rows first attributed by the rolling window carry `LOCAL_FIRST_WINDOW`.
+- A later boundary pass with better evidence replaces them under
+  `LOCAL_FIRST_RELABEL`.
+- `AUTO_HEAL_REASONS` in `apps/desktop/src/lib/transcript.ts` renders that as an
+  **"auto-corrected"** marker.
+
+So rows are mutable after display and the correction reaches the UI. What was
+missing was not the window; it was the link between it and the guard. The
+fraction guard's whole defence is that declining to name somebody costs less
+than naming the wrong person, and that only holds if a declined row can still be
+claimed. The predicate the boundary pass uses is now a named function carrying
+that reasoning, with a test pinning both states a refusal can leave — a row with
+no speaker at all (the padded arm's `record_unresolved_local_speaker_segment`)
+and a row carrying the group's `LOCAL_FIRST_WINDOW` verdict. Neither is final.
+
+**What remains of item 1 is one owner decision, not code.** A vendor-labelled
+row (`speechmatics_live`) is deliberately not repairable. Extending the pass to
+overwrite it would invert the meaning of vendor-first mode rather than fix a
+defect, and it cannot be measured here. That boundary is now written at the line
+where somebody would otherwise cross it by accident.
+
+## Over-splitting: gated where it can be, and why not where it cannot
+
+`scripts/speaker-harness.sh` now asserts the over-split gate on the
+committed-fixture leg, where it passes with room — 18 clusters against a roster
+of 20. The gate already existed (`LUMEN_EVAL_ASSERT_NO_OVERSPLIT`, used by two
+other benchmark scripts) and had simply never been wired into the harness that
+is the CI entry and the release gate. A change that starts inventing people now
+fails a gate instead of moving a line in a log nobody blocks on.
+
+AMI stays watched: 6 clusters against a roster of 4, so the gate would fail on
+arrival. That gap is the second mechanism behind "says Speaker 1 instead of the
+name" — a person split across two clusters can only have the name on one of
+them.
+
+It was not closed, and the reason is in the numbers rather than in caution:
+
+| fixture | clusters | truth roster | direction |
+| --- | --- | --- | --- |
+| LibriSpeech 20-speaker | 18 | 20 | **under**-split by 2 |
+| AMI ES2004a | 6 | 4 | **over**-split by 2 |
+
+Both from the same shipped 0.40 threshold, pulling opposite ways. That is
+evidence the threshold is already balanced between them, not set too high.
+Consolidation (LUM-0070) also already runs and 6-vs-4 is the *post*-merge count,
+so the cheap knob is spent. Making merging more aggressive trades over-splitting
+for one person's words landing on another — the owner's *other* symptom, and the
+same shape of trade LUM-0265 made. It needs its own measurement first.
