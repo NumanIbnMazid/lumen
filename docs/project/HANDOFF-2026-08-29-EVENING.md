@@ -203,14 +203,30 @@ number is time-weighted, so a wrong one-second interjection barely moves it,
 while a reader sees one wrong row in four. That is how every gate in this
 repository stayed green through repeated reports of wrong names.
 
-**And the residue is not where LUM-0267 assumed.** With the four readers
-enrolled as a voice library, every cluster is named correctly (cosine 0.92–0.96,
-runner-up far below), and the wrong rows have a median length of 2000 ms — well
-above the embedder's 1.2 s floor. Bypassing the fraction guard gives identical
-counts. So it is neither the library nor the sub-floor turns: a row's speaker
-comes from a timeline lookup over segmentation spans rather than from that row's
-own embedding, so a row whose boundaries sit slightly off a span's takes its
-neighbour's owner. **Turn-boundary work, not threshold work** — start there.
+**The residue was not where LUM-0267 assumed, and attributing it by writer
+found two more fixes.** With the four readers enrolled as a voice library, every
+cluster is named correctly (cosine 0.92–0.96) — so the wrong rows were never
+misnamed clusters, they were rows on the wrong cluster. Breaking them down by
+the writer that stamped them named the culprit: `finalize_adjacent` was wrong on
+**every row it wrote**, giving a short unattributed run the speaker on both
+sides of it.
+
+Two fixes followed. Overlap is now compared **per cluster rather than per span**
+— the old code let a single 600 ms span beat a cluster holding 800 ms across two
+spans, and the timeline fragments speech routinely, so the systematic loser was
+whoever actually held the row. And above a word sliver, inheriting now needs
+evidence **for** the candidate rather than merely none against them:
+
+| | correct | wrong | unnamed |
+| --- | --- | --- | --- |
+| before | 66.7% | **23.3%** | 10.0% |
+| after | **70.0%** | **16.7%** | 13.3% |
+
+That second one **reverses LUM-0206** and the owner took the trade explicitly,
+on the standing preference that an unattributed row beats a wrong name. **Known
+cost: the reader's own short fillers now go unnamed when no window covered
+them.** Two carve-outs are tested — a 150 ms sliver, and a session with no
+acoustic engine at all.
 
 **The paced lane** reaches the second relabel writer (16 plans committed) and
 names every row, unnamed 0.0% — but wrong rises to 26.7% and one real reader
