@@ -824,3 +824,42 @@ over-splitting by 2 — and concluded the shipped 0.40 threshold was already
 balanced between them. Under the shipped rule both fixtures under-count, so
 there is no tension to balance and nothing here argues about the threshold
 either way.
+
+## Where the last four rows are, and why they need a different fix
+
+13.3% is four rows in thirty. The instrument now says what they are, and two
+plausible explanations are ruled out rather than assumed.
+
+**They are not shared rows.** A vendor final that spans a turn boundary carries
+two people's words, and scoring it against one dominant truth speaker makes it
+wrong whichever name it gets — a real defect, but one that wants the row split,
+not the attribution changed. The replay now reports that split directly:
+
+```
+wrong rows that are one person's: 4  rows shared by two speakers: 0
+```
+
+All four are one person's speech. There is a right answer for each of them.
+
+**They are not thin evidence.** Raising the commit-time coverage floor from a
+half to two thirds changes nothing — same four rows, same readers. So the wrong
+cluster does not merely edge these rows; it covers at least two thirds of them.
+
+That makes the residue a **clustering** error, not a routing one: a long stretch
+of one reader's audio whose embeddings landed on another reader's centroid.
+Consistent with everything else on this leg — all four clusters exist, and each
+matches its reader in the voice library at cosine 0.95–0.96, so naming is
+perfect and it is the audio-to-cluster step that is wrong.
+
+The fix that follows is a stop-time re-clustering pass: centroids at the end of
+a session are far better estimated than the ones an early span was judged
+against, so re-assigning spans against final centroids should recover exactly
+the spans decided too early. Same insight as the coverage floor, one layer down.
+
+It is not a small change. `LocalSpeakerSegment` holds `start_ms`, `end_ms` and
+`cluster_id` and no embedding, so re-assignment has nothing to re-assign
+*from* — it needs per-span embeddings retained for the session, which is a
+memory and lifecycle decision, and it would relabel rows a reader has already
+read, which this file gates deliberately. That is its own ticket with its own
+measurement, and the instrument to judge it by already exists and costs four
+seconds.
