@@ -298,17 +298,41 @@ inside the fix above:
   counts audio once. Score-neutral and kept anyway: a rule that does not mean
   what it says is a defect whether or not it moves a number today.
 
+**The stop-time re-clustering pass exists now**, and it disproved its own
+premise — which is why it was worth building. The premise was that spans decided
+early, against centroids that barely existed, sit on the wrong cluster.
+`LUMEN_DEBUG_RECLUSTER=1` prints every span with both cosines: **every span's
+nearest centroid is the cluster it is already on.** Not one moved.
+
+What that output made obvious is what the hypothesis had been hiding. Confident
+spans sit at cosine 0.85–0.97; a handful sit at 0.48–0.58 — not one
+distribution's tail but a second population, spans the embedder half-recognised.
+Two of them, at 0.556 and 0.584, were the *entire* evidence for the largest
+remaining wrong row. So the pass **demotes** rather than moves: a span no
+centroid recognises at the single-observation identity bar (0.60) leaves the
+named timeline and becomes unresolved — the engine heard speech and cannot say
+whose.
+
+And **a name dies with its evidence**. Demotion alone made things worse, and the
+trace said why in one line: `row 77500..82000 … reason=local_first_window
+spans=[]` — the row kept its name after both spans under it were gone. Not a
+right name, not an honest blank, but a confident wrong name with nothing behind
+it. Rows the window writers own that lose all their evidence are cleared and
+stamped `recluster_evidence_withdrawn`. A name a human, recognition or a merge
+chose does not read the timeline and is untouched.
+
 | | correct | wrong | unnamed | readers |
 | --- | --- | --- | --- | --- |
 | unpaced, at the reported symptom | — | 23.3% | — | — |
-| **unpaced, now** | **76.7%** | **6.7%** | 16.7% | 4/4 |
+| **unpaced, now** | 73.3% | **3.3%** | 23.3% | 4/4 |
 | paced, at the reported symptom | 73.3% | 26.7% | — | 3/4 |
-| **paced, now** | **83.3%** | **13.3%** | **3.3%** | 4/4 |
+| **paced, now** | **86.7%** | **10.0%** | **3.3%** | 4/4 |
 
-The fifth phantom transcript owner is gone (4 = truth). Unpaced spends the
-authorised "fewer wrong names, more unnamed" trade — two wrong rows for two
-unnamed — and paced pays nothing for it. Gates: unpaced wrong ≤8% (was 18) and
-unnamed ≤18%; paced wrong ≤14% (was 15) and unnamed ≤4% (was 6).
+Paced improves on every count and is the lane that runs at real time. Unpaced
+halves its wrong rows again and pays one correct row, which is the trade on
+record. The fifth phantom transcript owner is gone (4 = truth). Gates: unpaced
+wrong ≤5% (was 18) and unnamed ≤25%; paced wrong ≤11% (was 15) and unnamed ≤4%
+(was 6).
 
 **AMI was not over-splitting.** The 6-clusters-against-a-roster-of-4 figure that
 stayed open across two attempts was measuring the wrong clusterer. The offline
@@ -340,25 +364,19 @@ that reads the local *timeline*, and that span was written by whichever worker
 arm decided the turn, so the lookup never runs; early on there is also no named
 cluster to prefer); and raising the coverage floor from a half to two thirds.
 
-**What is left, named exactly.** Both remaining unpaced rows, and three of the
-four paced ones, are the same thing: a stretch of one reader's audio whose
-embeddings landed on another reader's centroid, covering 85–100% of the row. No
-attribution rule can help — the timeline itself is wrong there. What follows is
-a stop-time re-clustering pass against final centroids (the coverage floor's own
-insight one layer down), but `LocalSpeakerSegment` carries no embedding, so it
-needs per-span embeddings kept for the session and it would relabel rows a
-reader has already read. Its own ticket; the instrument already exists and costs
-four seconds.
-
-The fourth paced row is not that. C covers 1 315 ms of it, D covers 1 299 ms, D
-holds it, and the relabel bar refuses a challenger with one supporting window.
-Truth is C, and C leads by **16 ms**. That bar exists to stop a visible name
-flip-flopping on one window's evidence, and a 16 ms lead is exactly the evidence
-it should refuse. Left alone deliberately.
+**One row is left, and it stays.** C covers 1 315 ms of it, D covers 1 299 ms,
+D holds it, truth is C — by **16 ms**. The relabel bar refuses a challenger with
+one supporting window, which is exactly what that bar is for; both spans clear
+the confidence bar so neither is demotable, and both cover a majority of the row
+because they overlap each other. Every rule gives the right answer for the right
+reason and the answer is still wrong, because the row genuinely resembles two
+people. Not a deferred fix — a tie.
 
 **Run the trace before theorising.** `LUMEN_LIVE_REPLAY_TRACE_WRONG=1` on either
-live leg turned one percentage into four separate diagnoses in a single run,
-after five experiments had guessed at the same number and moved nothing.
+live leg, and `LUMEN_DEBUG_RECLUSTER=1` for the span cosines. Between them they
+turned one percentage into four separate diagnoses in a single run, after five
+experiments had guessed at that same number and moved nothing. Three of the four
+were defects nobody had seen, and one was in the fix committed an hour earlier.
 
 Offline baseline to move against: AMI ES2004a DER **22.74%**, B3-F1
 time-weighted **0.967**, identification 138 correct (98.6%), 0 wrong.
