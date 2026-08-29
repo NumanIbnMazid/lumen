@@ -3972,6 +3972,29 @@ fn captured_live_local_first_replay() {
             median(&mut wrong_ms),
             median(&mut unnamed_ms),
         );
+        // Which writer put the wrong name there. Every row carries the reason
+        // it was last stamped with, and that names the code path to look at
+        // instead of guessing between the three that can write one.
+        let mut wrong_reasons: std::collections::BTreeMap<&str, usize> =
+            std::collections::BTreeMap::new();
+        let mut correct_reasons: std::collections::BTreeMap<&str, usize> =
+            std::collections::BTreeMap::new();
+        for segment in &segments {
+            let Some(truth_speaker) = truth_for(segment.start_ms, segment.end_ms) else {
+                continue;
+            };
+            let Some(cluster) = segment.speaker_id.as_deref() else {
+                continue;
+            };
+            let reason = segment.speaker_update_reason.as_deref().unwrap_or("(none)");
+            if dominant.get(cluster) == Some(&truth_speaker) {
+                *correct_reasons.entry(reason).or_default() += 1;
+            } else {
+                *wrong_reasons.entry(reason).or_default() += 1;
+            }
+        }
+        println!("  wrong rows by writer:   {wrong_reasons:?}");
+        println!("  correct rows by writer: {correct_reasons:?}");
         if let Ok(max_wrong) = std::env::var("LUMEN_LIVE_REPLAY_MAX_WRONG_PCT") {
             let bar: f64 = max_wrong
                 .trim()

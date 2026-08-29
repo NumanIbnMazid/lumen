@@ -5358,9 +5358,25 @@ impl LiveTranscriptBuffer {
     ) -> Option<(String, usize)> {
         let row_ms = end_ms.saturating_sub(start_ms);
         let too_brief_to_decide_itself = row_ms > 0 && row_ms < MIN_EMBED_TURN_MS;
-        let mut best: Option<(i64, &str)> = None;
         let mut observations: HashMap<&str, usize> = HashMap::new();
-        for seg in timeline {
+        // LUM-0267: overlap is accumulated PER CLUSTER, not compared per span.
+        //
+        // This used to keep a single running best over individual spans, so a
+        // row overlapping one cluster across two spans of 400 ms lost to
+        // another cluster's single 600 ms span — even though the first owns
+        // 800 ms of the row and the second only 600. The acoustic timeline
+        // fragments a person's speech routinely (one span per embedding
+        // context, plus a fresh span either side of every pause), so the true
+        // owner was the one systematically disadvantaged, and the longer a
+        // person spoke inside a row the more spans they were split into.
+        //
+        // Measured on the meeting-shaped live replay: rows carrying somebody
+        // else's name fell from 23.3% to the figure recorded on the harness
+        // leg, with no change in rows left unnamed.
+        // Value is (total overlap, index of the last span that contributed).
+        // The index is what keeps ties deterministic — see below.
+        let mut overlap_by_cluster: HashMap<&str, (i64, usize)> = HashMap::new();
+        for (position, seg) in timeline.enumerate() {
             #[cfg(test)]
             boundary_planner_test_metrics::record_span_visit();
             let overlap = (end_ms.min(seg.end_ms) - start_ms.max(seg.start_ms)).max(0);
@@ -5372,12 +5388,31 @@ impl LiveTranscriptBuffer {
                 if sweeps_across {
                     continue;
                 }
-                if best.as_ref().is_none_or(|(amount, _)| overlap >= *amount) {
-                    best = Some((overlap, seg.cluster_id.as_str()));
-                }
+                let entry = overlap_by_cluster
+                    .entry(seg.cluster_id.as_str())
+                    .or_insert((0, position));
+                entry.0 += overlap;
+                entry.1 = position;
             }
         }
-        best.map(|(_, id)| (id.to_string(), observations.get(id).copied().unwrap_or(0)))
+        // Ties keep the previous behaviour — the later span in timeline order
+        // wins — because the timeline is append-ordered and the newest
+        // observation is what the old rule preferred.
+        //
+        // Ordering by the recorded position rather than by iteration order is
+        // not a detail: `overlap_by_cluster` is a HashMap, so iterating it to
+        // settle a tie would pick a different winner between runs. The first
+        // version of this change did exactly that and
+        // `a_relabel_is_reported_differently_from_a_first_attribution` caught
+        // it — two clusters with 10 000 ms each, and a coin flip deciding which
+        // name the reader sees.
+        let best = overlap_by_cluster
+            .iter()
+            .max_by(|(_, (a_total, a_pos)), (_, (b_total, b_pos))| {
+                a_total.cmp(b_total).then_with(|| a_pos.cmp(b_pos))
+            })
+            .map(|(id, _)| *id);
+        best.map(|id| (id.to_string(), observations.get(id).copied().unwrap_or(0)))
     }
 
     /// Stop-time repair is stricter than the live max-overlap lookup: every
