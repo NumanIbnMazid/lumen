@@ -4095,6 +4095,18 @@ fn captured_live_local_first_replay() {
             }
             best.map(|(_, speaker)| speaker)
         };
+        // How many milliseconds of `[start_ms, end_ms)` one truth speaker owns.
+        let truth_coverage_ms = |start_ms: i64, end_ms: i64, speaker: &str| -> i64 {
+            spans
+                .iter()
+                .filter(|span| span.speaker == speaker)
+                .map(|span| {
+                    let s = (span.start * 1000.0) as i64;
+                    let e = (span.end * 1000.0) as i64;
+                    end_ms.min(e).saturating_sub(start_ms.max(s)).max(0)
+                })
+                .sum()
+        };
         // A cluster stands for whichever real person it covers most. Scoring a
         // cluster id against a reader name directly would just measure that the
         // two naming schemes differ.
@@ -4240,6 +4252,42 @@ fn captured_live_local_first_replay() {
         println!(
             "  wrong rows took: previous speaker={took_previous} next={took_next} \
              unrelated={took_unrelated}"
+        );
+        // How much of each wrong row is actually its own truth speaker's.
+        //
+        // A row is scored against ONE dominant truth speaker, which is only
+        // fair when the row is mostly one person. A vendor final that spans a
+        // turn boundary carries two people's words in one row, and no
+        // attribution can be right about it: naming either speaker is half
+        // wrong, and the defect is that the row exists at all. Those need
+        // splitting the row, not choosing better — a different fix in a
+        // different place — so the split is reported rather than left inside a
+        // single "wrong" total where it looks like more of the same.
+        let mut mixed_truth_rows = 0usize;
+        let mut single_truth_rows = 0usize;
+        for segment in &segments {
+            let (Some(cluster), Some(truth_speaker)) = (
+                segment.speaker_id.as_deref(),
+                truth_for(segment.start_ms, segment.end_ms),
+            ) else {
+                continue;
+            };
+            if dominant.get(cluster) == Some(&truth_speaker) {
+                continue;
+            }
+            let row_ms = segment.end_ms.saturating_sub(segment.start_ms);
+            let own_ms = truth_coverage_ms(segment.start_ms, segment.end_ms, truth_speaker);
+            // The same bar the attribution path applies to itself: at or above
+            // half the row is one person's row, below it is a shared one.
+            if row_ms > 0 && own_ms.saturating_mul(2) < row_ms {
+                mixed_truth_rows += 1;
+            } else {
+                single_truth_rows += 1;
+            }
+        }
+        println!(
+            "  wrong rows that are one person's: {single_truth_rows}  \
+             rows shared by two speakers (unattributable as one row): {mixed_truth_rows}"
         );
         println!("  wrong rows by writer:   {wrong_reasons:?}");
         println!("  correct rows by writer: {correct_reasons:?}");

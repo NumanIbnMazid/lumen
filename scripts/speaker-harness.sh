@@ -284,7 +284,7 @@ PROFILES
       LUMEN_LIVE_REPLAY_MAX_UNNAMED_PCT="${LIVE_MAX_UNNAMED_PCT:-11}" \
       cargo test --bin lumen speaker_engine::der_eval::captured_live_local_first_replay \
       -- --ignored --nocapture ) > "$LOG" 2>&1; then
-    grep -E "captured live|audio=|distinct transcript owners|relabel writers|live row truth|median row length|wrong rows took|wrong rows by writer|correct rows by writer|enrolled .* voice profiles|library recognition|^  \"A" "$LOG" || true
+    grep -E "captured live|audio=|distinct transcript owners|relabel writers|live row truth|median row length|wrong rows took|wrong rows that are|wrong rows by writer|correct rows by writer|enrolled .* voice profiles|library recognition|^  \"A" "$LOG" || true
     echo "  live-path gate PASS"
   else
     tail -30 "$LOG"
