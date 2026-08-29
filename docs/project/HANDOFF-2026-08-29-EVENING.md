@@ -63,12 +63,16 @@ protects the future; it does not recover the past.
 
 | PR | ticket | state |
 | --- | --- | --- |
-| [#345](https://github.com/NumanIbnMazid/lumen/pull/345) | LUM-0269 | sealed transcript sync — `local-parity-pass` |
+| [#349](https://github.com/NumanIbnMazid/lumen/pull/349) | — | flaky tests + `pnpm lint` — `local-parity-pass` |
 | [#346](https://github.com/NumanIbnMazid/lumen/pull/346) | LUM-0267 | speaker measurement, test+docs only — `local-parity-pass` |
-| [#347](https://github.com/NumanIbnMazid/lumen/pull/347) | LUM-0264 | folders and tags sync — **stacked on #345** |
+| [#350](https://github.com/NumanIbnMazid/lumen/pull/350) | LUM-0267 | the speaker fix — **stacked on #346** — `local-parity-pass` |
+| [#345](https://github.com/NumanIbnMazid/lumen/pull/345) | LUM-0269 | sealed transcript sync — `local-parity-pass` |
+| [#347](https://github.com/NumanIbnMazid/lumen/pull/347) | LUM-0264 | folders and tags sync — **stacked on #345** — `local-parity-pass` |
+| [#348](https://github.com/NumanIbnMazid/lumen/pull/348) | — | this document |
 
-#346 is independent and carries no behaviour change; it can go any time. #345
-then #347, in that order — #347 contains #345's commits.
+**Order.** #349 first: it makes the suite and the lint command trustworthy, and
+everything else is easier to judge afterwards. Then #346 → #350 (the fix is
+stacked on its own measurement). Then #345 → #347. #348 any time.
 
 **The one thing to weigh on #345 and #347 before merging:** neither has had a
 real two-device walk. #345 tests the key lifecycle with two directories
@@ -95,7 +99,7 @@ in Settings, and no amount of passphrase changes it.
 
 ---
 
-## 5. Speaker identity: the gate could not see the bug
+## 5. Speaker identity: the gate could not see the bug, and now the fix is measured
 
 The identification gate scored 98.6% correct and 0.0% wrong through every round
 of the owner reporting the opposite, because its shortest chunk is 1.3 s and
@@ -113,21 +117,52 @@ The new sub-floor leg does, free and deterministically:
 
 The 600 ms row is both reported symptoms at once.
 
-**No fix shipped, deliberately.** Only the paid live legs reach
-`acoustic_candidate_for_turn`, and shipping a speaker change no local gate can
-see is what LUM-0265 did. The gap that row points at: the guard keys on
-*whether* the mask approved the borrowed frames, not *how much* was borrowed,
-and those come apart wherever pyannote misses overlapped speech — 86% of its
-error. `the_guard_admits_a_window_that_is_mostly_not_this_speaker` names the
-number without changing it, and carries a warning not to "fix" it by flipping
-the assertion.
+**The fix is #350**, and it is measured on the product path rather than on the
+engine underneath it. `acoustic_candidate_for_turn` now refuses a turn whose
+embedding window is more than a third borrowed, whatever the mask said about
+those frames — the LUM-0265 guard asks *whether* the walk took unapproved
+frames, which is a different question from *how much* it took, and they come
+apart wherever pyannote misses overlapped speech.
 
-**Second lead, unexplored.** The harness prints and does not gate:
-`OVER-SPLIT WATCH: clusters 6 vs truth roster 4`. Four people, six clusters.
-When one person splits across two clusters only one can carry the name and the
-other reads "Speaker N" however well identification worked. That is a different
-mechanism from contamination with the same appearance on screen, and it needs a
-different fix. Separate them before assuming the revision window covers both.
+| true speech | borrowed | guard off | guard on |
+| --- | --- | --- | --- |
+| 600 ms | 50% | correct 37, **wrong 26**, refused 17 | correct 0, **wrong 0**, refused 80 |
+| 900 ms | 25% | correct 65, wrong 3, refused 12 | unchanged |
+| 1100 ms | 8% | correct 53, wrong 3, refused 3 | unchanged |
+
+26 of 32 wrong names gone, DER gates unmoved (AMI 22.74%, B3-F1 tw 0.967).
+
+**Read this before "improving" it.** The obvious cheaper design — keep deciding
+but demand a stronger score — cannot work, and that is measured too: on a
+half-borrowed window the wrong answers score *more* confidently than the best
+right one (z up to 7.56 against 6.10). When half the window is somebody else's
+voice the embedding genuinely resembles them, so there is no threshold to tune.
+`no_score_threshold_can_separate_a_half_borrowed_window` keeps that finding
+alive in case a future embedder changes it.
+
+And the threshold compares integers, not floats: a turn exactly a third borrowed
+is 12 800 samples in 19 200, and `1.0 - 12800.0/19200.0` is `0.33333333333333337`
+— above `1/3`, so the float form refused the case the threshold was chosen to
+admit.
+
+**Second lead, deliberately not attempted.** The harness prints and does not
+gate: `OVER-SPLIT WATCH: clusters 6 vs truth roster 4`. Four people, six
+clusters. When one person splits across two clusters only one can carry the
+name and the other reads "Speaker N" however well identification worked — a
+different mechanism from contamination with the same appearance on screen.
+
+Two reasons it was left alone rather than tuned. Consolidation already runs
+(LUM-0070) and 6-vs-4 is the *post*-merge count, so the cheap knob is spent;
+and the threshold sweep already puts the shipped 0.40 at the best B3-F1 the
+fixture offers, so there is no free setting to move to. Making consolidation
+more aggressive trades over-splitting for under-splitting — one person's words
+landing on another — which is the owner's *first* symptom. That is the same
+shape of trade LUM-0265 made, and it needs its own measurement before anyone
+makes it.
+
+**The revision window (item 1 on LUM-0267) is still unwritten.** It is the half
+that turns a refusal into a corrected label rather than a deferral, and it
+reaches the UI because rows must become mutable after display.
 
 Offline baseline to move against: AMI ES2004a DER **22.74%**, B3-F1
 time-weighted **0.967**, identification 138 correct (98.6%), 0 wrong.
@@ -157,19 +192,25 @@ Written up properly in `docs/guides/12-FRESH-MACHINE-SETUP.md`. The short list:
 
 ## 7. Things that will bite you
 
-**The Rust suite is not reliably green under plain `cargo test`.** Three
-consecutive full runs on `origin/main` in a clean worktree gave 1, 2 and 1
-failures — `ipc::cloud_sync::tests::unconfigured_url_reports_fully_disabled_and_calm`
-and two `speaker_engine::embedding_worker` paused-planner tests — each passing
-in isolation. **Under `nextest` it is 1567/1567.** So `ci:parity` is unaffected,
-and a bare `cargo test` failure is probably not yours. Shared-process state;
-filed separately.
+**Two of these are fixed in #349 and described here in case you are on a branch
+that predates it.**
 
-**`pnpm lint` fails and it is not a gate.** Two pre-existing
-`lint/a11y/useSemanticElements` errors in `RecapTemplatePicker.tsx`. That is
-`turbo lint` running the desktop package's `biome check --write src/`;
-parity's lint job runs `biome check .` at the root and passes. Do not
-"fix" the component to make the developer command quiet.
+*The Rust suite failing at random under plain `cargo test`* — one to three
+tests per run, each passing alone — was three shared-global collisions: four
+modules writing the same replay env vars under different locks or none, two
+injector tests never removing them, and a reader that took no lock because its
+comment said it was env-free. Plus `BOUNDARY_PLANNING_TEST_BARRIER`, a single
+global slot that a second test would overwrite, dropping the first's sender so
+the wait returned `Disconnected` — which reads as a product deadlock. Fixed:
+15 consecutive clean runs. If you see it again, check whether your branch has
+`sync_util::TestEnvVars`.
+
+*`pnpm lint` failing* was not the component. An override for exactly that file
+and rule already existed; its glob was repo-root-relative and `turbo lint` runs
+biome from `apps/desktop/`, where it never matched. Do not "fix"
+`RecapTemplatePicker.tsx` — it is a deliberate custom combobox with a complete
+ARIA contract, and a *bare* comment inside its JSX opening tag makes the rule
+stop firing entirely, which looks like a fix and is an analyzer quirk.
 
 **The repository privacy scanner reads possessives as provenance.** A code
 comment describing a transcript with a possessive that names the account holder
