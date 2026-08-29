@@ -145,24 +145,40 @@ is 12 800 samples in 19 200, and `1.0 - 12800.0/19200.0` is `0.33333333333333337
 — above `1/3`, so the float form refused the case the threshold was chosen to
 admit.
 
-**Second lead, deliberately not attempted.** The harness prints and does not
-gate: `OVER-SPLIT WATCH: clusters 6 vs truth roster 4`. Four people, six
-clusters. When one person splits across two clusters only one can carry the
-name and the other reads "Speaker N" however well identification worked — a
-different mechanism from contamination with the same appearance on screen.
+**The revision window (item 1 on LUM-0267) turned out to be largely built.**
+The ticket calls it the highest-value change available and unwritten; it is on
+by default. `audio::resolve_speaker_identity_source` returns `true` unless an
+env or managed value says `vendor`, so local-first is the production default;
+rolling-window rows carry `LOCAL_FIRST_WINDOW`; a later boundary pass replaces
+them under `LOCAL_FIRST_RELABEL`; and `AUTO_HEAL_REASONS` in `transcript.ts`
+renders that as an "auto-corrected" marker. Rows are mutable after display and
+the correction reaches the reader.
 
-Two reasons it was left alone rather than tuned. Consolidation already runs
-(LUM-0070) and 6-vs-4 is the *post*-merge count, so the cheap knob is spent;
-and the threshold sweep already puts the shipped 0.40 at the best B3-F1 the
-fixture offers, so there is no free setting to move to. Making consolidation
-more aggressive trades over-splitting for under-splitting — one person's words
-landing on another — which is the owner's *first* symptom. That is the same
-shape of trade LUM-0265 made, and it needs its own measurement before anyone
-makes it.
+What was missing was the link to the guard — refusing is only cheap if a refused
+row can still be claimed — which is now a named predicate with a test pinning
+both states a refusal can leave. **One real owner decision is left:** a
+vendor-labelled row (`speechmatics_live`) is deliberately not repairable, and
+making it so would invert the meaning of vendor-first mode rather than fix a
+defect. That boundary is written at the line where somebody would otherwise
+cross it by accident.
 
-**The revision window (item 1 on LUM-0267) is still unwritten.** It is the half
-that turns a refusal into a corrected label rather than a deferral, and it
-reaches the UI because rows must become mutable after display.
+**Over-splitting is now gated where the roster is known complete.** The gate
+already existed (`LUMEN_EVAL_ASSERT_NO_OVERSPLIT`) and had never been wired into
+`speaker-harness.sh`, which is the CI entry. It is on for the committed fixture,
+where it passes with room. AMI stays watched, and the reason it was not closed
+is in the numbers rather than in caution:
+
+| fixture | clusters | roster | direction |
+| --- | --- | --- | --- |
+| LibriSpeech 20-speaker | 18 | 20 | **under**-split by 2 |
+| AMI ES2004a | 6 | 4 | **over**-split by 2 |
+
+Same shipped 0.40 threshold, opposite directions — which is evidence it is
+balanced between the two fixtures rather than set too high. Consolidation
+(LUM-0070) also already runs and 6-vs-4 is the *post*-merge count, so the cheap
+knob is spent. Making merging more aggressive trades over-splitting for one
+person's words landing on another, which is the *other* reported symptom and the
+same shape of trade LUM-0265 made.
 
 Offline baseline to move against: AMI ES2004a DER **22.74%**, B3-F1
 time-weighted **0.967**, identification 138 correct (98.6%), 0 wrong.
