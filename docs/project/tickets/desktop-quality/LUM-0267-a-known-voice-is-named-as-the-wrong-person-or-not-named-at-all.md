@@ -443,3 +443,84 @@ part that is a bug. What ships is correct, and is now tested.
    worth knowing before assuming it covers the short-turn cases.
 3. **The acceptance numbers in this ticket are still live AMI vendor runs.**
    Much less is riding on them now, but they are not the same measurement.
+
+## Update — 2026-08-29 (last): the live path, measured properly, and where the error actually is
+
+`scripts/speaker-harness.sh live` now scores **every row against the fixture's
+own reference**, with the four readers enrolled as a voice library. Free,
+deterministic, no vendor key. Three things came out of it that change where this
+ticket should point.
+
+### 1. Counting speakers is not measuring correctness
+
+The leg first reported 4 durable speakers against a roster of 4 — and was wrong.
+It had merged two real readers *and* minted two fragments, so the errors
+cancelled. Rows are now scored individually, and the leg reports how many
+distinct readers the clusters actually cover, which a merge cannot hide.
+
+### 2. The offline gates could not have caught this
+
+| | wrong | unnamed |
+| --- | --- | --- |
+| meeting-shaped **offline** leg (same audio) | conf% **1.08%** | miss% 11.71% |
+| meeting-shaped **live** leg | **23.3%** | 10.0% |
+
+Both are correct. The offline number is **time-weighted**, so a wrong
+one-second interjection barely moves it; a reader sees one wrong row in four.
+That is how every gate in this repository stayed green through repeated reports
+of wrong names, and it is why the live leg scores rows rather than seconds.
+
+### 3. It is not the voice library, and it is not the sub-floor turns
+
+With the library enrolled, every cluster is named **correctly**:
+
+```
+"A1": obs=15 best=A cos=0.950 runner_up=0.402 named=A
+"A2": obs=7  best=C cos=0.964 runner_up=0.272 named=C
+"A3": obs=6  best=D cos=0.959 runner_up=0.293 named=D
+"A4": obs=2  best=B cos=0.924 runner_up=0.166 named=B
+```
+
+So the wrong rows are **not misnamed clusters** — they are rows assigned to the
+wrong cluster. And they are not the sub-floor cases either:
+
+```
+median row length: correct=3500ms wrong=2000ms unnamed=2200ms
+```
+
+Two seconds is comfortably above the 1.2 s floor, and the identification leg
+handles that length at ~100% when a turn is matched on its own audio. The
+fraction guard makes no difference here, measured by bypassing it — identical
+counts. Consistent, not disappointing: that guard governs library matching,
+which this fixture shows already works.
+
+**Where the residue is.** A row's speaker comes from a timeline lookup over
+segmentation spans, not from that row's own embedding. A row whose boundaries
+sit slightly off a span's can take its neighbour's owner while the cluster it
+lands on is perfectly well named. That is turn-boundary work — the same
+territory as LUM-0265 — and it is where the next person should start.
+
+**This reorders the ticket's approach list.** Item 4 (short-turn identity) is
+done and measured. Item 1 (the revision window) was already built. The residual
+error is not in either, nor in the thresholds item 4 was about: it is in row and
+turn assignment.
+
+### The paced lane, and what it costs
+
+Running paced with the vendor boundary lane reaches the second relabel writer
+(16 plans committed, 4 rows swapped) and names **every** row — unnamed drops to
+0.0%. But wrong rises to 26.7% and one real reader disappears entirely (3 of 4
+covered). Naming everything is not the same as naming it right. Confirmed
+pre-existing by re-running with this ticket's changes disabled. Not in the
+default harness run; the command is in the leg's comment.
+
+### Gates now in place
+
+| gate | value |
+| --- | --- |
+| live rows carrying somebody else's name | ≤ 25% (at 23.3%) |
+| live rows with no name | ≤ 12% (at 10.0%) |
+| live spurious speakers | 0 |
+| over-split, committed fixture | asserted |
+| over-split, meeting fixture | asserted |
+| over-split, AMI | watched (6 vs 4) |
