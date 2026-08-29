@@ -372,3 +372,74 @@ Consolidation (LUM-0070) also already runs and 6-vs-4 is the *post*-merge count,
 so the cheap knob is spent. Making merging more aggressive trades over-splitting
 for one person's words landing on another — the owner's *other* symptom, and the
 same shape of trade LUM-0265 made. It needs its own measurement first.
+
+## Update — 2026-08-29 (final): the live path is measurable, and it had a bug
+
+### The paid-legs dependency is largely gone
+
+This ticket, and the handoff before it, recorded that only the paid vendor legs
+reach the row binding a reader actually sees. That was true while
+`captured_live_local_first_replay` needed a captured meeting. It does not need a
+vendor — it needs a wav and a list of finals, and the LUM-0192 meeting builder
+produces both.
+
+`scripts/speaker-harness.sh live` now drives the real live buffer, the real
+embedding worker and the real rolling-window writer over a four-reader fixture
+with exact ground truth, free and deterministically, and reports what a reader
+would recognise: how many people the session thinks were in the room, and how
+many rows have no name.
+
+### What it found immediately
+
+Five durable speakers on a four-reader fixture — where the **offline** pipeline
+scores the same audio at exactly 4. The fifth was one 1.0 s turn, one
+observation, centroid at most 0.204 from every real cluster.
+
+`MAX_ACOUSTIC_COSINE_FOR_DISTINCT` (0.30) is calibrated for authority-grade
+centroids: two or more turns averaged. A single embedding is not that, and a
+single embedding from a turn near the 1.2 s floor is the least reliable vector
+this system produces — the sub-floor leg measures a 600 ms turn matching its own
+enrolled speaker 31% of the time. **A vector that resembles nobody is the
+expected output of too little audio, not evidence of somebody new.**
+
+A one-observation cluster now has to be markedly further from the roster before
+"acoustically distinct" mints a person from it. Not a duration rule: duration is
+the wrong proxy for somebody brief, which is LUM-0193's whole point.
+
+| | durable speakers | truth | visible-unidentified |
+| --- | --- | --- | --- |
+| before | **5** | 4 | 3/30 (10.0%) |
+| after | **4** | 4 | 3/30 (10.0%) |
+
+The spurious participant is gone and **the unidentified rate did not move** —
+which is the thing to check on any future change here, because removing a
+spurious person by refusing to name anyone is easy and worthless.
+
+Everything else is unchanged: LibriSpeech DER 17.94% / B3-F1 tw 0.957, the
+meeting fixture 14.87% / 1.000, AMI 22.74% / 0.967, identification 98.6% correct
+and 0 wrong.
+
+### The vendor-row question is not an open decision
+
+Earlier notes left "should a vendor-labelled row be repairable" hanging. It is
+not open. Local-first is the production default; vendor mode is an explicit
+opt-in in which the vendor owns attribution **by the owner's choice**. Letting
+local acoustics overwrite a vendor label would make that setting mean nothing.
+A vendor row with *no* label is already repairable, because the predicate keys
+on "has a speaker" — so local acoustics already fill vendor gaps, which is the
+part that is a bug. What ships is correct, and is now tested.
+
+### What is genuinely still open
+
+1. **AMI's offline over-split** — 6 clusters against a roster of 4. Untouched by
+   the fix above, which lives in the live buffer; AMI's number comes from the
+   offline pipeline. AMI is the fixture with real far-field overlap (~19%), and
+   that is approach item 3 on this ticket, not a threshold that was set wrong.
+   The other two fixtures are clean at the same threshold.
+2. **The live leg has one blind spot**: it drives the rolling-window writer, not
+   the bounded boundary planner, which only commits under real-time pacing. The
+   run reports `relabel writers: rolling local window=0 bounded boundary
+   planner=0`, so the revision window did not fire on this fixture at all —
+   worth knowing before assuming it covers the short-turn cases.
+3. **The acceptance numbers in this ticket are still live AMI vendor runs.**
+   Much less is riding on them now, but they are not the same measurement.
