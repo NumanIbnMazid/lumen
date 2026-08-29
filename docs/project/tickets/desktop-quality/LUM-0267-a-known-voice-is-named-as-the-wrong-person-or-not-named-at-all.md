@@ -1,11 +1,11 @@
 # LUM-0267 — A known voice is named as the wrong person, or not named at all
 
-**Status:** Ready — next immediate task
+**Status:** In Progress — the symptom is now measurable offline; the fix is not written
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-08-29
-**Updated:** 2026-08-29
+**Updated:** 2026-08-29 (measurement landed in PR #346)
 **Issue:** #340
 **Landed:**
 **Related:** LUM-0265 (merged, and measured worse on exactly these two
