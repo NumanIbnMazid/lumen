@@ -81,13 +81,27 @@ fi
   exit 1
 }
 
-run_gate() { # wav rttm der_max tw_b3f1_min label
-  local wav="$1" rttm="$2" der_max="$3" tw_b3f1_min="$4" label="$5"
+# `no_oversplit` (6th arg, "1" to assert): fails the leg when the pipeline
+# reports MORE speakers than the fixture contains. LUM-0267 turned this on for
+# the committed-fixture leg, where it already passes with room to spare — 18
+# clusters against a roster of 20 — so a change that starts inventing people
+# fails here instead of being read off a watch line nobody blocks on.
+#
+# AMI is deliberately NOT asserted: it reports 6 clusters against a roster of 4
+# today, so the gate would fail on arrival. The two fixtures also pull in
+# opposite directions — LibriSpeech under-splits by 2, AMI over-splits by 2 —
+# which is the evidence that the shipped 0.40 threshold is already balanced
+# between them rather than simply set too high. Closing the AMI gap needs its
+# own measurement, not a threshold nudge that would open the LibriSpeech one.
+run_gate() { # wav rttm der_max tw_b3f1_min label no_oversplit
+  local wav="$1" rttm="$2" der_max="$3" tw_b3f1_min="$4" label="$5" no_oversplit="${6:-}"
   local log="$OUT/gate-$label.log"
-  echo "== DER gate [$label]: max_der=$der_max min_b3f1_tw=${tw_b3f1_min:-none}"
+  echo "== DER gate [$label]: max_der=$der_max min_b3f1_tw=${tw_b3f1_min:-none}\
+ oversplit_asserted=${no_oversplit:-0}"
   if ( cd "$TAURI" && \
     env LUMEN_EVAL_WAV="$wav" LUMEN_EVAL_RTTM="$rttm" LUMEN_EVAL_SEG=pyannote \
     LUMEN_EVAL_ASSERT_DER_MAX="$der_max" \
+    ${no_oversplit:+LUMEN_EVAL_ASSERT_NO_OVERSPLIT="$no_oversplit"} \
     ${tw_b3f1_min:+LUMEN_EVAL_ASSERT_MIN_B3F1_TW="$tw_b3f1_min"} \
     cargo test --bin lumen speaker_engine::der_eval::threshold_eval -- --ignored --nocapture ) \
     > "$log" 2>&1; then
@@ -127,7 +141,7 @@ if [ "$LEG" = "all" ] || [ "$LEG" = "nspk" ]; then
   printf '%s]' "$RTTM" > "$OUT/nspk.segments.json"
   ffmpeg -y -f concat -safe 0 -i "$OUT/concat.txt" -c copy "$OUT/nspk.wav" 2>/dev/null
   echo "== $n-speaker fixture: ${cursor}s total"
-  run_gate "$OUT/nspk.wav" "$OUT/nspk.segments.json" "$NSPK_DER_MAX" "$NSPK_TW_B3F1_MIN" "librispeech-${n}spk"
+  run_gate "$OUT/nspk.wav" "$OUT/nspk.segments.json" "$NSPK_DER_MAX" "$NSPK_TW_B3F1_MIN" "librispeech-${n}spk" 1
 fi
 
 # ---------------------------------------------------------------------------
