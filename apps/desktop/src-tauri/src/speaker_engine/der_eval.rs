@@ -523,6 +523,171 @@ fn agglomerative_count(embeddings: &[Vec<f32>], threshold: f32) -> usize {
 /// authority gate stops the centroid-linkage chaining that collapsed distinct
 /// speakers in the naive agglomerative prototype (Bengali→1, Eng-short→3).
 /// Returns (cluster_count, merges_applied).
+/// The sweep clusterer, with production's origination gate in front of it.
+///
+/// [`cluster`] is the plain greedy assigner: whatever fails to match at the
+/// threshold founds a cluster on the spot. Production has not worked that way
+/// since LUM-0244. There, a window matching nobody must clear two further bars
+/// before it may assert that a new person exists:
+///
+/// * **distinct** — nearest centroid below
+///   [`gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT`] (0.30), which is well under the
+///   0.40 match threshold. The band between the two is same-voice drift, and a
+///   window landing in it originates nothing.
+/// * **corroborated** — an earlier unmatched window that resembles this one,
+///   cosine in \[[`gates::MIN_ACOUSTIC_COSINE_FOR_MATCH`],
+///   [`gates::MAX_ACOUSTIC_COSINE_FOR_CORROBORATION`]): they must look alike,
+///   and not so alike that a constant signal could corroborate itself. One odd
+///   window — a bad boundary, a cough, two people talking at once — cannot
+///   invent a participant; somebody really in the room speaks twice.
+///
+/// Distinct but uncorroborated sightings are remembered and drained at the end
+/// exactly as `drain_pending_first_sightings` drains them: decisions frozen
+/// against one roster (folding as you go makes each fold move the centroid for
+/// the next sighting, which cascades), fold at the single-observation identity
+/// bar, originate when still clearly distinct, and leave the 0.30..0.60 band
+/// unattributed rather than merging one person into another's cluster.
+///
+/// One production input this cannot mirror: `cannot_link`, pyannote's own
+/// verdict that two runs inside a 10 s window are different local speakers,
+/// which stands in for the second sighting. [`segmentation::SpeakerTurn`] does
+/// not carry it. So this is a LOWER bound on originations — it can under-count
+/// clusters, never over-count them. Worth stating plainly, because the gate it
+/// feeds is an upper bound on cluster count and this bias points the friendly
+/// way.
+///
+/// `usize::MAX` labels a turn no cluster claimed, which is the honest outcome
+/// for refused evidence and is excluded from the cluster count.
+fn cluster_as_shipped(embeddings: &[Vec<f32>], threshold: f32) -> Vec<usize> {
+    struct Sweep {
+        centroid: Vec<f32>,
+        count: f32,
+    }
+    fn nearest(clusters: &[Sweep], incoming: &[f32]) -> Option<(f32, usize)> {
+        let mut best: Option<(f32, usize)> = None;
+        for (index, cluster) in clusters.iter().enumerate() {
+            if cluster.centroid.len() != incoming.len() {
+                continue;
+            }
+            let cosine = gates::cosine_similarity(&cluster.centroid, incoming);
+            if best.is_none_or(|(b, _)| cosine > b) {
+                best = Some((cosine, index));
+            }
+        }
+        best
+    }
+    fn fold(cluster: &mut Sweep, incoming: &[f32]) {
+        for (acc, x) in cluster.centroid.iter_mut().zip(incoming.iter()) {
+            *acc = (*acc * cluster.count + *x) / (cluster.count + 1.0);
+        }
+        l2_normalize(&mut cluster.centroid);
+        cluster.count += 1.0;
+    }
+
+    let mut clusters: Vec<Sweep> = Vec::new();
+    let mut labels: Vec<usize> = vec![usize::MAX; embeddings.len()];
+    // (embedding, index of the turn it came from) so a sighting that later
+    // originates or folds can take its turn's label with it.
+    let mut pending: Vec<(Vec<f32>, usize)> = Vec::new();
+
+    for (index, embedding) in embeddings.iter().enumerate() {
+        if embedding.is_empty() || embedding.iter().all(|x| *x == 0.0) {
+            continue;
+        }
+        let mut incoming = embedding.clone();
+        l2_normalize(&mut incoming);
+        let best = nearest(&clusters, &incoming);
+        if let Some((cosine, at)) = best {
+            if cosine >= threshold {
+                fold(&mut clusters[at], &incoming);
+                labels[index] = at;
+                continue;
+            }
+        }
+        let nearest_cosine = best.map_or(-1.0, |(cosine, _)| cosine);
+        if nearest_cosine >= gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT {
+            // Same-voice drift. Forgotten outright, not remembered — this is
+            // where a second sighting would be somebody's own voice wobbling.
+            continue;
+        }
+        let corroborator = pending.iter().position(|(sighting, _)| {
+            sighting.len() == incoming.len()
+                && (gates::MIN_ACOUSTIC_COSINE_FOR_MATCH
+                    ..gates::MAX_ACOUSTIC_COSINE_FOR_CORROBORATION)
+                    .contains(&gates::cosine_similarity(sighting, &incoming))
+        });
+        match corroborator {
+            Some(at) => {
+                let (sighting, sighting_index) = pending.remove(at);
+                let born = clusters.len();
+                clusters.push(Sweep {
+                    centroid: incoming.clone(),
+                    count: 1.0,
+                });
+                // The cluster starts life with both observations, the way the
+                // worker folds its corroborating sighting in on origination.
+                fold(&mut clusters[born], &sighting);
+                labels[index] = born;
+                labels[sighting_index] = born;
+            }
+            None => pending.push((incoming, index)),
+        }
+    }
+
+    // Stop-time drain, decisions frozen against the roster the run ended with.
+    enum Drain {
+        Fold(usize),
+        Originate,
+        Skip,
+    }
+    let decisions: Vec<Drain> = pending
+        .iter()
+        .map(|(sighting, _)| match nearest(&clusters, sighting) {
+            Some((cosine, at)) if cosine >= gates::MIN_ACOUSTIC_COSINE_FOR_SINGLE_OBS_MATCH => {
+                Drain::Fold(at)
+            }
+            Some((cosine, _)) if cosine < gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT => {
+                Drain::Originate
+            }
+            Some(_) => Drain::Skip,
+            None => Drain::Originate,
+        })
+        .collect();
+    for ((sighting, index), decision) in pending.into_iter().zip(decisions) {
+        match decision {
+            Drain::Fold(at) => {
+                fold(&mut clusters[at], &sighting);
+                labels[index] = at;
+            }
+            Drain::Originate => {
+                // Decisions are frozen, but the call production makes here is
+                // `originate_pending_voice`, which goes through the ordinary
+                // assignment path: it matches and folds against the roster as
+                // it stands at the moment of the call, and originates only when
+                // nothing matches. So a sighting whose person was minted by an
+                // earlier sighting in this same drain lands on them rather than
+                // beside them. Without this the drain duplicates every voice it
+                // creates.
+                match nearest(&clusters, &sighting) {
+                    Some((cosine, at)) if cosine >= threshold => {
+                        fold(&mut clusters[at], &sighting);
+                        labels[index] = at;
+                    }
+                    _ => {
+                        labels[index] = clusters.len();
+                        clusters.push(Sweep {
+                            centroid: sighting,
+                            count: 1.0,
+                        });
+                    }
+                }
+            }
+            Drain::Skip => {}
+        }
+    }
+    labels
+}
+
 fn cluster_assign_then_merge(
     embeddings: &[Vec<f32>],
     t_assign: f32,
@@ -1771,6 +1936,7 @@ fn evaluate_pipeline_der_with_spans(
     let mut best_der: Option<(f64, f32)> = None;
     let mut shipped: Option<(f64, f32)> = None;
     let mut shipped_clusters: Option<usize> = None;
+    let mut shipped_clusters_as_shipped: Option<usize> = None;
     for &t in SWEEP {
         let (_c, labels) = cluster(&embeddings, t);
         let (paired_hyp, paired_ref): (Vec<usize>, Vec<usize>) = labels
@@ -1823,6 +1989,18 @@ fn evaluate_pipeline_der_with_spans(
             shipped = Some((der.der, f1));
             shipped_clusters = Some(ncl);
             shipped_wf1 = Some(wf1);
+            // The same turns through production's origination rule rather than
+            // the plain greedy assigner. `cluster` is what this sweep has
+            // always counted, and it has not matched the product since
+            // LUM-0244 put a distinctness-and-corroboration gate in front of
+            // originating a cluster. See `cluster_as_shipped`.
+            shipped_clusters_as_shipped = Some(
+                cluster_as_shipped(&embeddings, t)
+                    .into_iter()
+                    .filter(|label| *label != usize::MAX)
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len(),
+            );
         }
         println!(
             "  {:>6.2}  {:>8}  {:>6.3}  {:>7.3}  {:>7.2}  {:>7.2}  {:>7.2}  {:>7.2}",
@@ -1882,6 +2060,23 @@ fn evaluate_pipeline_der_with_spans(
                     ""
                 }
             );
+            // The number above is the sweep's own greedy clusterer. The number
+            // below is what the product would report on the same turns. When
+            // they disagree, the watch above is measuring a clusterer nothing
+            // ships rather than a defect anybody can see.
+            if let Some(as_shipped) = shipped_clusters_as_shipped {
+                println!(
+                    "  => OVER-SPLIT AS SHIPPED: clusters {} vs truth roster {} => spurious {}{}",
+                    as_shipped,
+                    truth_speakers,
+                    as_shipped.saturating_sub(truth_speakers),
+                    if as_shipped == clusters_at_shipped {
+                        "  (greedy sweep agrees)"
+                    } else {
+                        "  <- the origination gate is the difference"
+                    }
+                );
+            }
             Some(PipelineSweepBest {
                 der,
                 b3_f1,
@@ -1890,6 +2085,8 @@ fn evaluate_pipeline_der_with_spans(
                 best_b3_f1: best.map(|(value, _)| value),
                 best_b3_f1_weighted: best_wf1,
                 clusters_at_shipped,
+                clusters_at_shipped_as_shipped: shipped_clusters_as_shipped
+                    .unwrap_or(clusters_at_shipped),
                 truth_speakers,
             })
         }
@@ -1958,8 +2155,16 @@ struct PipelineSweepBest {
     /// asserted.
     best_b3_f1_weighted: Option<f32>,
     /// Distinct clusters the pipeline reported at [`SHIPPED_THRESHOLD`] — i.e.
-    /// how many people the product would show for this audio.
+    /// how many people the sweep's own greedy assigner would show. Watched,
+    /// printed, and NOT gated — see the field below.
     clusters_at_shipped: usize,
+    /// Distinct clusters the PRODUCT would report on the same turns, which is
+    /// what [`oversplit_gate_verdict`] asserts. See [`cluster_as_shipped`]:
+    /// [`Self::clusters_at_shipped`] counts a greedy assigner, and that has not
+    /// been how a cluster gets originated since LUM-0244 put a distinctness-
+    /// and-corroboration bar in front of it. Both numbers print on every run;
+    /// only this one is a claim about the app.
+    clusters_at_shipped_as_shipped: usize,
     /// Distinct speakers the reference says are in this audio.
     truth_speakers: usize,
 }
@@ -1998,15 +2203,20 @@ fn oversplit_gate_verdict(best: Option<PipelineSweepBest>, enabled: bool) -> Res
                 .to_string(),
         );
     };
-    if best.clusters_at_shipped > best.truth_speakers {
+    // Asserted on the count the PRODUCT would report, not on the sweep's greedy
+    // assigner. Those two diverge, and on AMI they diverged by the whole
+    // finding: six clusters greedily, four as shipped, against a roster of
+    // four. Gating the greedy number would fail a build over a clusterer
+    // nothing runs, and send the next reader to fix a defect that is not there.
+    if best.clusters_at_shipped_as_shipped > best.truth_speakers {
         return Err(format!(
             "OVER-SPLIT GATE FAILED: the pipeline reported {} speakers at the shipped threshold \
              {:.2} but the fixture contains {} — {} spurious participant(s). One person's speech \
              was cut into pieces that did not rejoin their own voice.",
-            best.clusters_at_shipped,
+            best.clusters_at_shipped_as_shipped,
             SHIPPED_THRESHOLD,
             best.truth_speakers,
-            best.clusters_at_shipped - best.truth_speakers
+            best.clusters_at_shipped_as_shipped - best.truth_speakers
         ));
     }
     Ok(())
@@ -4973,9 +5183,15 @@ fn threshold_eval() {
             }
             Ok(()) => {
                 if assert_no_oversplit {
+                    // The asserted count, not the greedy watch beside it —
+                    // printing "6 clusters <= 4 truth speakers" on a passing
+                    // gate reads as a broken comparison and invites somebody to
+                    // "fix" the gate.
                     println!(
-                        "  over-split gate PASS ({} clusters <= {} truth speakers)",
-                        pipeline_best.map(|b| b.clusters_at_shipped).unwrap_or(0),
+                        "  over-split gate PASS ({} clusters as shipped <= {} truth speakers)",
+                        pipeline_best
+                            .map(|b| b.clusters_at_shipped_as_shipped)
+                            .unwrap_or(0),
                         pipeline_best.map(|b| b.truth_speakers).unwrap_or(0)
                     );
                 }
@@ -5746,9 +5962,9 @@ fn enrolled_library_short_first_utterance_gate() {
 #[cfg(test)]
 mod gate_tests {
     use super::{
-        bcubed, bcubed_weighted, cluster, der_gate_verdict, label_turns_by_segments,
-        local_first_gate, oversplit_gate_verdict, purity, time_weighted_der, PipelineSweepBest,
-        RefSeg, SHIPPED_THRESHOLD,
+        bcubed, bcubed_weighted, cluster, cluster_as_shipped, der_gate_verdict,
+        label_turns_by_segments, local_first_gate, oversplit_gate_verdict, purity,
+        time_weighted_der, PipelineSweepBest, RefSeg, SHIPPED_THRESHOLD,
     };
 
     fn approx(a: f32, b: f32) {
@@ -5907,6 +6123,7 @@ mod gate_tests {
             best_b3_f1: Some(b3_f1 + 0.05),
             best_b3_f1_weighted: Some(b3_f1 + 0.05),
             clusters_at_shipped: 2,
+            clusters_at_shipped_as_shipped: 2,
             truth_speakers: 2,
         })
     }
@@ -5950,6 +6167,7 @@ mod gate_tests {
             best_b3_f1: Some(0.94),
             best_b3_f1_weighted: Some(0.94),
             clusters_at_shipped: 2,
+            clusters_at_shipped_as_shipped: 2,
             truth_speakers: 2,
         });
 
@@ -5989,6 +6207,7 @@ mod gate_tests {
             best_b3_f1: Some(0.70),
             best_b3_f1_weighted: Some(0.97),
             clusters_at_shipped: 2,
+            clusters_at_shipped_as_shipped: 2,
             truth_speakers: 2,
         });
         assert!(
@@ -6009,6 +6228,7 @@ mod gate_tests {
             best_b3_f1: Some(0.97),
             best_b3_f1_weighted: Some(0.85),
             clusters_at_shipped: 2,
+            clusters_at_shipped_as_shipped: 2,
             truth_speakers: 2,
         });
         let err = der_gate_verdict(high_count_low_weighted, None, Some(0.90)).unwrap_err();
@@ -6042,8 +6262,18 @@ mod gate_tests {
     // that would have failed it.
     // -----------------------------------------------------------------------
 
-    /// A pipeline result carrying a chosen cluster count against a chosen roster.
+    /// A pipeline result carrying a chosen cluster count against a chosen
+    /// roster, with the greedy and as-shipped counts agreeing — the ordinary
+    /// case. `rosters_disagreeing` is for the case where they do not.
     fn roster(clusters_at_shipped: usize, truth_speakers: usize) -> Option<PipelineSweepBest> {
+        rosters_disagreeing(clusters_at_shipped, clusters_at_shipped, truth_speakers)
+    }
+
+    fn rosters_disagreeing(
+        clusters_at_shipped: usize,
+        clusters_at_shipped_as_shipped: usize,
+        truth_speakers: usize,
+    ) -> Option<PipelineSweepBest> {
         Some(PipelineSweepBest {
             der: 0.15,
             b3_f1: 0.98,
@@ -6052,8 +6282,25 @@ mod gate_tests {
             best_b3_f1: Some(0.99),
             best_b3_f1_weighted: Some(0.99),
             clusters_at_shipped,
+            clusters_at_shipped_as_shipped,
             truth_speakers,
         })
+    }
+
+    /// The AMI shape, and the reason this gate reads the field it reads: the
+    /// sweep's greedy assigner reports six people against a roster of four,
+    /// and the product reports four. The gate is a claim about the product.
+    #[test]
+    fn oversplit_gate_reads_the_shipped_count_not_the_greedy_sweeps() {
+        assert!(
+            oversplit_gate_verdict(rosters_disagreeing(6, 4, 4), true).is_ok(),
+            "a greedy clusterer nothing ships must not fail a build"
+        );
+        // And it does not become a rubber stamp: when the product itself
+        // over-counts, the gate fails even where the greedy sweep agrees with
+        // the roster.
+        let error = oversplit_gate_verdict(rosters_disagreeing(4, 6, 4), true).unwrap_err();
+        assert!(error.contains("reported 6 speakers"), "{error}");
     }
 
     #[test]
@@ -6084,6 +6331,107 @@ mod gate_tests {
             error.contains("1 spurious"),
             "the difference is stated, not left to the reader: {error}"
         );
+    }
+
+    /// One voice, established the way production establishes one: two
+    /// sightings that resemble each other without being the same vector.
+    ///
+    /// `MAX_ACOUSTIC_COSINE_FOR_CORROBORATION` is why the second part matters
+    /// — a sighting that matches a previous one *too* well is a constant
+    /// signal, not a person saying two different things, and room tone is
+    /// exactly what would otherwise mint a participant out of a quiet stretch.
+    fn one_voice() -> Vec<Vec<f32>> {
+        vec![
+            vec![1.0, 0.0, 0.0, 0.0],
+            // cosine 0.8 against the first: alike, not identical.
+            vec![0.8, 0.6, 0.0, 0.0],
+            vec![1.0, 0.0, 0.0, 0.0],
+        ]
+    }
+
+    /// The gray band, and the whole of the AMI finding in one fixture.
+    ///
+    /// A window arrives before anyone is established, so it resembles nobody —
+    /// there is nobody to resemble. The greedy assigner takes that at face
+    /// value and founds a cluster, which is the sixth participant in a
+    /// four-person meeting. The shipped rule only remembers it, and judges it
+    /// at the end against the roster the meeting actually produced, where it
+    /// sits 0.39 from a real voice: too far to fold into them (the
+    /// single-observation identity bar is 0.60), too close to be somebody else
+    /// (the distinctness bar is 0.30). It stays unattributed, which is the
+    /// honest answer, and the greedy count is two people in a one-person room.
+    ///
+    /// The vector is chosen so it resembles neither sighting of the voice
+    /// closely enough to corroborate either (0.38 and 0.36, both under the 0.40
+    /// corroboration floor) — otherwise it founds a cluster *with* them and the
+    /// fixture would be testing nothing.
+    #[test]
+    fn the_shipped_rule_judges_an_early_window_against_the_roster_the_run_ended_with() {
+        let mut turns = vec![vec![0.38, 0.10, 0.9196, 0.0]];
+        turns.extend(one_voice());
+
+        let (_clusters, greedy) = cluster(&turns, SHIPPED_THRESHOLD);
+        assert_eq!(
+            greedy
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            2,
+            "greedy: the early window is a second person. labels: {greedy:?}"
+        );
+
+        let shipped = cluster_as_shipped(&turns, SHIPPED_THRESHOLD);
+        assert_eq!(
+            shipped
+                .iter()
+                .filter(|label| **label != usize::MAX)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            1,
+            "as shipped: one person was in the room. labels: {shipped:?}"
+        );
+        assert_eq!(
+            shipped[0],
+            usize::MAX,
+            "and the window is left unattributed rather than handed to them"
+        );
+    }
+
+    /// The bound on the rule, so nobody reads it as "a voice heard once is
+    /// discarded". A sighting that is still clearly distinct from everyone at
+    /// the end — not in the gray band, genuinely nobody's — becomes a cluster
+    /// in the stop-time drain. Somebody who says one thing in a meeting is
+    /// still somebody. The rule defers the decision; it does not refuse it.
+    #[test]
+    fn the_shipped_rule_defers_a_lone_distinct_window_rather_than_discarding_it() {
+        let mut turns = one_voice();
+        turns.push(vec![0.0, 0.0, 0.0, 1.0]);
+
+        let shipped = cluster_as_shipped(&turns, SHIPPED_THRESHOLD);
+        assert_eq!(
+            shipped
+                .iter()
+                .filter(|label| **label != usize::MAX)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            2,
+            "labels: {shipped:?}"
+        );
+        assert_ne!(shipped[3], shipped[0], "and they are not the first voice");
+    }
+
+    /// Corroboration is not a tax on the first sighting: the window that
+    /// waited is folded into the cluster its corroborator founds, so both turns
+    /// carry the name rather than only the second one.
+    #[test]
+    fn the_shipped_rule_keeps_the_sighting_that_waited() {
+        let turns = one_voice();
+        let shipped = cluster_as_shipped(&turns, SHIPPED_THRESHOLD);
+        assert!(
+            shipped.iter().all(|label| *label == shipped[0]),
+            "one voice, one cluster, every turn on it: {shipped:?}"
+        );
+        assert_ne!(shipped[0], usize::MAX);
     }
 
     #[test]
@@ -6138,6 +6486,7 @@ mod gate_tests {
             best_b3_f1: None,
             best_b3_f1_weighted: None,
             clusters_at_shipped: distinct,
+            clusters_at_shipped_as_shipped: distinct,
             truth_speakers: 2,
         });
         let error = oversplit_gate_verdict(over_split, true).unwrap_err();

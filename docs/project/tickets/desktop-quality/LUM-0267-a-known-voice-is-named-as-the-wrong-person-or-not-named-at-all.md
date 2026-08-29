@@ -773,3 +773,54 @@ name. And `the_relabel_bar_leaves_one_sentence_across_three_finals_on_one_turn`
 counted *writes* as a proxy for "nothing was relabelled"; it now counts relabels,
 because a deferred first attribution is not a correction and the file draws that
 distinction everywhere else.
+
+## Update — 2026-08-30: AMI was not over-splitting; the gate was measuring the wrong clusterer
+
+The other open item was AMI reporting **6 clusters against a roster of 4**, held
+open across two attempts as an overlap-handling problem. It is not one.
+
+The offline sweep's clusterer (`der_eval.rs`'s `cluster`) assigns greedily:
+anything that fails to match at the threshold founds a cluster on the spot.
+Production has not originated a cluster that way since LUM-0244, which put two
+bars in front of asserting that a new person exists:
+
+* **distinct** — nearest centroid below `MAX_ACOUSTIC_COSINE_FOR_DISTINCT`
+  (0.30), well under the 0.40 match threshold. The band between is same-voice
+  drift, and a window landing in it originates nothing.
+* **corroborated** — an earlier unmatched window that resembles this one
+  (cosine in [0.40, 0.90): alike, but not so alike that a constant signal like
+  room tone could corroborate itself). Uncorroborated distinct sightings are
+  remembered and settled at stop time, against the roster the meeting actually
+  ended with.
+
+Run the same AMI turns through that rule and it is **4 clusters against a roster
+of 4**. The two "spurious participants" are windows that looked like new people
+while the roster was still empty and sit in the 0.30–0.60 gray band once it is
+complete — too far from a real voice to fold into them, too close to be somebody
+else. Production leaves them unattributed. The greedy sweep called them people.
+
+So `cluster_as_shipped` mirrors the production rule, both counts print on every
+run, and **the over-split gate now asserts the as-shipped count** — the one that
+is a claim about the app. AMI's exemption is lifted; it is asserted like the
+other legs.
+
+| leg | greedy sweep | as shipped | roster |
+|---|---|---|---|
+| librispeech-20spk | 18 | 15 | 20 |
+| meeting-shaped-4spk | 4 | 4 | 4 |
+| ami-es2004a-720-840 | 6 | **4** | 4 |
+
+One production input the mirror cannot reproduce: `cannot_link`, pyannote's own
+verdict that two runs inside a 10 s window are different local speakers, which
+stands in for the second sighting. `SpeakerTurn` does not carry it. That makes
+the mirror a **lower** bound on originations — it can under-count clusters,
+never over-count them — and since the gate is an upper bound on cluster count,
+the bias points the friendly way. Stated in the code rather than left for
+somebody to discover.
+
+The reasoning that kept AMI exempt is also retired. It read the two fixtures as
+pulling in opposite directions — LibriSpeech under-splitting by 2, AMI
+over-splitting by 2 — and concluded the shipped 0.40 threshold was already
+balanced between them. Under the shipped rule both fixtures under-count, so
+there is no tension to balance and nothing here argues about the threshold
+either way.

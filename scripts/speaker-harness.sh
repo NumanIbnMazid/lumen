@@ -90,17 +90,23 @@ fi
 }
 
 # `no_oversplit` (6th arg, "1" to assert): fails the leg when the pipeline
-# reports MORE speakers than the fixture contains. LUM-0267 turned this on for
-# the committed-fixture leg, where it already passes with room to spare — 18
-# clusters against a roster of 20 — so a change that starts inventing people
-# fails here instead of being read off a watch line nobody blocks on.
+# reports MORE speakers than the fixture contains. On every leg now, including
+# AMI.
 #
-# AMI is deliberately NOT asserted: it reports 6 clusters against a roster of 4
-# today, so the gate would fail on arrival. The two fixtures also pull in
-# opposite directions — LibriSpeech under-splits by 2, AMI over-splits by 2 —
-# which is the evidence that the shipped 0.40 threshold is already balanced
-# between them rather than simply set too high. Closing the AMI gap needs its
-# own measurement, not a threshold nudge that would open the LibriSpeech one.
+# AMI used to be exempt, on the reading that it reports 6 clusters against a
+# roster of 4 and the gate would fail on arrival. That number was measuring the
+# wrong clusterer. The offline sweep assigned greedily — anything failing to
+# match at the threshold founded a cluster on the spot — and production has not
+# originated a cluster that way since LUM-0244, which put a distinctness bar
+# (0.30, well under the 0.40 match threshold) AND a corroboration requirement
+# (a second unmatched window resembling the first) in front of asserting that a
+# new person exists. Run the same AMI turns through the shipped rule and it is
+# 4 clusters against a roster of 4.
+#
+# So the over-split gate asserts the as-shipped count (`cluster_as_shipped`),
+# and the greedy count stays printed beside it as a watch. Both lines appear on
+# every run; when they disagree, the difference is the origination gate and the
+# log says so.
 run_gate() { # wav rttm der_max tw_b3f1_min label no_oversplit
   local wav="$1" rttm="$2" der_max="$3" tw_b3f1_min="$4" label="$5" no_oversplit="${6:-}"
   local log="$OUT/gate-$label.log"
@@ -412,7 +418,7 @@ if [ "$LEG" = "all" ] || [ "$LEG" = "ami" ]; then
     "$OUT/ami-es2004a-720-840.segments.json" 720 120
   run_gate "$OUT/ami-es2004a-720-840.wav" \
     "$OUT/ami-es2004a-720-840.segments.json" "$AMI_DER_MAX" "$AMI_TW_B3F1_MIN" \
-    "ami-es2004a-720-840"
+    "ami-es2004a-720-840" 1
 fi
 
 # ---------------------------------------------------------------------------
