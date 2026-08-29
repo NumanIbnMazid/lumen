@@ -174,6 +174,16 @@ short=$(printf '%s\n' "${TURNS[@]}" | awk '{ if ($2 < 2.0) n++ } END { print n+0
 echo "=== meeting-shaped DER (profile=$PROFILE, seg=$SEG_MODE, ${#TURNS[@]} turns, 4 speakers, ${total}s) ==="
 echo "    $short of ${#TURNS[@]} turns are under 2 s — these are the rows that read"
 echo "    \"Unknown speaker\" in the app. miss% is that rate; conf% is wrong-speaker."
+# Build-only mode (LUM-0267): `speaker-harness.sh` reuses this fixture as a
+# gated leg, and duplicating a 150-line turn-by-turn builder into the harness is
+# how two fixtures drift into disagreeing about what a meeting looks like. When
+# asked, print the two paths and stop.
+if [ "${LUMEN_MEETING_FIXTURE_ONLY:-}" = "1" ]; then
+  echo "$OUT/meeting.wav"
+  echo "$OUT/segments.json"
+  exit 0
+fi
+
 cd "$TAURI"
 # LUM-0192 over-split gate is ON here: this fixture is built turn by turn from
 # exactly four pinned readers, so its reference lists every voice in the audio

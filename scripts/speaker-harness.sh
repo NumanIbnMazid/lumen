@@ -5,6 +5,7 @@
 #
 #   scripts/speaker-harness.sh            # both legs (LibriSpeech + AMI)
 #   scripts/speaker-harness.sh nspk       # committed-fixture N-speaker leg only
+#   scripts/speaker-harness.sh meeting    # meeting-shaped committed fixture only
 #   scripts/speaker-harness.sh ami        # owner-hosted natural-meeting leg only
 #   scripts/speaker-harness.sh library    # identification-only leg (no network)
 #
@@ -12,6 +13,11 @@
 #   nspk        — concatenates the 20 committed CC BY 4.0 LibriSpeech excerpts
 #                 (fixtures/audio/librispeech/, exact synthetic ground truth) and
 #                 asserts the sweep-best zero-collar DER / B3-F1 bounds.
+#   meeting     — the LUM-0192 meeting-shaped fixture: four pinned readers cut
+#                 into long explanations and one-second interjections, which is
+#                 the shape the reported symptoms live in and neither other leg
+#                 has. Reports miss% ("Unknown speaker") and conf% ("that was
+#                 not me") and asserts no over-split.
 #   ami         — the deterministic 720–840 s window of AMI ES2004a scored
 #                 against truth derived from the official manual words layer.
 #                 Audio and annotations come only from AMI owner endpoints.
@@ -108,7 +114,10 @@ run_gate() { # wav rttm der_max tw_b3f1_min label no_oversplit
     # OVER-SPLIT WATCH and SHIPPED carry the two numbers that track the
     # reported symptom — how many speakers we invent, and what the gate asserts.
     # They were being filtered out of the summary and read only from the raw log.
-    grep -E "###|ref speakers|=> best|=> SHIPPED|OVER-SPLIT|DER gate" "$log" || true
+    # The shipped-threshold table row carries miss% and conf% — the two numbers
+    # the reported symptoms map onto ("Unknown speaker" and "that was not me").
+    # They were computed on every run and printed only into the raw log.
+    grep -E "###|ref speakers|=> best|=> SHIPPED|OVER-SPLIT|over-split gate|DER gate|^ +thresh +clusters|^ +0\.40 " "$log" || true
   else
     tail -40 "$log"
     echo "!! DER gate FAILED [$label] — full log: $log"
@@ -142,6 +151,39 @@ if [ "$LEG" = "all" ] || [ "$LEG" = "nspk" ]; then
   ffmpeg -y -f concat -safe 0 -i "$OUT/concat.txt" -c copy "$OUT/nspk.wav" 2>/dev/null
   echo "== $n-speaker fixture: ${cursor}s total"
   run_gate "$OUT/nspk.wav" "$OUT/nspk.segments.json" "$NSPK_DER_MAX" "$NSPK_TW_B3F1_MIN" "librispeech-${n}spk" 1
+fi
+
+# ---------------------------------------------------------------------------
+# 2b. Leg: meeting-shaped fixture (LUM-0192 builder, gated here by LUM-0267).
+#
+# The two legs around this one measure clean read speech and one real meeting.
+# Neither is the shape the reported symptoms live in: a meeting mixes long
+# explanations with one-second interjections from several people, and those
+# interjections are the rows that read "Unknown speaker".
+#
+# `der-meeting-turn-benchmark.sh` already builds exactly that fixture from the
+# same committed, checksum-pinned readers, and prints the two numbers the
+# symptoms map onto -- miss% (attributed to nobody) and conf% (attributed to the
+# wrong person). It was a benchmark nobody blocked on. This runs it as a gate.
+#
+# The builder is reused rather than copied: two fixtures that drift apart about
+# what a meeting looks like is worse than one that is a little awkward to share.
+# ---------------------------------------------------------------------------
+if [ "$LEG" = "all" ] || [ "$LEG" = "meeting" ]; then
+  echo "== building meeting-shaped fixture (LUM-0192 builder)"
+  MEETING_PATHS="$(LUMEN_MEETING_FIXTURE_ONLY=1 bash "$ROOT/scripts/der-meeting-turn-benchmark.sh" | tail -2)"
+  MEETING_WAV="$(printf '%s\n' "$MEETING_PATHS" | head -1)"
+  MEETING_JSON="$(printf '%s\n' "$MEETING_PATHS" | tail -1)"
+  [ -f "$MEETING_WAV" ] && [ -f "$MEETING_JSON" ] || {
+    echo "meeting fixture build failed: $MEETING_PATHS"
+    exit 1
+  }
+  # Baselines measured 2026-08-29 on this fixture: DER 14.87%, B3-F1
+  # time-weighted 1.000, 4 clusters against a roster of 4. The bounds carry
+  # headroom for a change that is merely different, not for noise -- committed
+  # audio, pinned model, fixed turn list, so a move here is a real move.
+  run_gate "$MEETING_WAV" "$MEETING_JSON" "${MEETING_DER_MAX:-0.18}" \
+    "${MEETING_TW_B3F1_MIN:-0.98}" "meeting-shaped-4spk" 1
 fi
 
 # ---------------------------------------------------------------------------
