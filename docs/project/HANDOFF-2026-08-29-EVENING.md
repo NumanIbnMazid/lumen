@@ -228,10 +228,35 @@ cost: the reader's own short fillers now go unnamed when no window covered
 them.** Two carve-outs are tested — a 150 ms sliver, and a session with no
 acoustic engine at all.
 
-**The paced lane** reaches the second relabel writer (16 plans committed) and
-names every row, unnamed 0.0% — but wrong rises to 26.7% and one real reader
-disappears, 3 of 4 covered. Pre-existing, confirmed with this work's changes
-disabled. Not in the default run; the command is in the leg's comment.
+**The paced lane is now a gated leg** (`speaker-harness.sh live-paced`, opt-in,
+~110 s) and it is the best evidence here. It reaches the second relabel writer —
+16 plans committed, 5 rows swapped — and when it first became runnable it
+exposed a real defect: every row named, and a whole reader gone, 3 of 4 covered.
+That is fixed, and paced now beats unpaced on every count:
+
+| | correct | wrong | unnamed | readers |
+| --- | --- | --- | --- | --- |
+| unpaced | 70.0% | 16.7% | 13.3% | 4/4 |
+| **paced** | **83.3%** | **13.3%** | **3.3%** | 4/4 |
+
+Run it before and after any change to attribution. It is the only thing in the
+repository that exercises the revision window end to end.
+
+**Four experiments that did not move the residue**, each measured and reverted,
+because knowing what is ruled out is worth as much as the fixes: absorption
+requiring authority-grade evidence; preferring evidence heard *inside* a row over
+a span sweeping across it (no change at all — so the previous speaker's span is
+not overshooting, the engine genuinely puts this turn's audio on that cluster);
+embedding only the solo stretch of a run (the survival budget is ~0.39 s against
+a ≥1.2 s run, so the solo stretch is nearly the whole run already); and raising
+the adjacency bar to the embedding floor.
+
+**The lever the numbers point at.** These wrong turns are 2–3 s. Against an
+enrolled *library profile* the identification leg gets that length right
+96.7–100% of the time; against a *cluster centroid* built from meeting audio it
+does not. Turn attribution goes through the centroid, which is the weaker
+reference. Routing turns against the library when one exists is architectural,
+wants its own ticket, and now has an instrument that costs four seconds.
 
 Offline baseline to move against: AMI ES2004a DER **22.74%**, B3-F1
 time-weighted **0.967**, identification 138 correct (98.6%), 0 wrong.
