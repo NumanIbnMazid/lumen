@@ -524,3 +524,52 @@ default harness run; the command is in the leg's comment.
 | over-split, committed fixture | asserted |
 | over-split, meeting fixture | asserted |
 | over-split, AMI | watched (6 vs 4) |
+
+## Owner decision needed: `finalize_adjacent` and the interjection coin-flip
+
+The live row score attributes the residual wrong rows to three writers:
+
+```
+wrong rows by writer:   {"finalize_adjacent": 2, "finalize_local_timeline": 1, "local_first_window": 4}
+correct rows by writer: {"finalize_local_timeline": 5, "local_first_window": 15}
+```
+
+`finalize_adjacent` was **wrong on every row it wrote** — 2 of 2 — while the two
+writers either side of it were right 83% and 79% of the time.
+
+### Why it cannot be fixed by tightening
+
+That writer inherits a short unattributed run from the speaker on **both** sides.
+Its own comment names the risk exactly: right for that person's own filler
+("yeah", "mm hmm"), catastrophic for somebody else's interjection, *which has
+exactly the same shape*. I tried three discriminators against the live leg:
+
+| attempt | result |
+| --- | --- |
+| require acoustic support above sliver length (150 ms) | wrong 23.3% → **16.7%**, unnamed 10.0% → 13.3%; breaks LUM-0206's test |
+| scope that to sessions with acoustics running | same, still breaks LUM-0206 |
+| raise the bar to the embedding floor (1200 ms) | no effect — these runs are *below* the floor |
+
+The runs are sub-floor, so the embedder never had enough audio to name them.
+Length does not separate the two cases, and neither does the gap on either side.
+The only thing that separates them is acoustic evidence, and by construction
+there is none.
+
+### The trade, and why I did not take it unilaterally
+
+Requiring positive acoustic support turns those wrong rows into unnamed ones:
+**wrong 23.3% → 16.7%, unnamed 10.0% → 13.3%** on this fixture, and one of the
+two rows was picked up correctly by a later writer rather than going unnamed.
+
+Two things pull against it. LUM-0206 deliberately decided that unresolved
+evidence must not veto this inheritance, and
+`finalize_still_inherits_a_run_only_unresolved_evidence_covers` encodes that.
+And a real meeting is full of the host's own fillers, which would become
+unnamed rows — a cost this 30-row fixture cannot size.
+
+Against that sits the recorded owner preference (LUM-0230 finding 3/8): **an
+unattributed row beats a wrong name.**
+
+That is a product decision with real cost on both sides and a two-row sample, so
+it is the owner's, not mine. The change itself is three lines and the
+measurement to re-check it is one command.
