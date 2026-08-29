@@ -207,8 +207,8 @@ fi
 # `gates.rs`), so the ceiling is 0 — where it belongs.
 #
 # Current: 4 durable speakers against a roster of 4, and every row scored
-# against the fixture's own reference — correct 66.7%, wrong 23.3%, unnamed
-# 10.0%, all four readers covered by a distinct cluster.
+# against the fixture's own reference — correct 70.0%, wrong 16.7%, unnamed
+# 13.3%, all four readers covered by a distinct cluster.
 #
 # The row score exists because the speaker COUNT is not trustworthy alone: a run
 # that merges two real readers and mints two fragments reports the right number,
@@ -273,8 +273,8 @@ PROFILES
       LUMEN_LIVE_REPLAY_PROFILES="$LIVE_PROFILES" \
       LUMEN_LIVE_REPLAY_TRUTH=4 \
       LUMEN_LIVE_REPLAY_MAX_SPURIOUS="${LIVE_MAX_SPURIOUS:-0}" \
-      LUMEN_LIVE_REPLAY_MAX_WRONG_PCT="${LIVE_MAX_WRONG_PCT:-25}" \
-      LUMEN_LIVE_REPLAY_MAX_UNNAMED_PCT="${LIVE_MAX_UNNAMED_PCT:-12}" \
+      LUMEN_LIVE_REPLAY_MAX_WRONG_PCT="${LIVE_MAX_WRONG_PCT:-18}" \
+      LUMEN_LIVE_REPLAY_MAX_UNNAMED_PCT="${LIVE_MAX_UNNAMED_PCT:-15}" \
       cargo test --bin lumen speaker_engine::der_eval::captured_live_local_first_replay \
       -- --ignored --nocapture ) > "$LOG" 2>&1; then
     grep -E "captured live|audio=|distinct transcript owners|relabel writers|live row truth|median row length|enrolled .* voice profiles|library recognition|^  \"A" "$LOG" || true

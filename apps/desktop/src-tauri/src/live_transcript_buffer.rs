@@ -7082,7 +7082,52 @@ impl LiveTranscriptBuffer {
                     Some(analysed_to) => analysed_to >= segments[run_end].end_ms,
                 };
 
+                // LUM-0267: above a word sliver, inheriting needs acoustic
+                // evidence FOR the candidate, not merely the absence of
+                // evidence against them.
+                //
+                // Every other guard here is a refusal, so all of them stay
+                // quiet when the timeline has no opinion — and that is exactly
+                // the shape somebody else's interjection has: too short and too
+                // surrounded to earn its own window, bounded by the same person
+                // on both sides. This writer's own comment predicted it ("right
+                // for that person's own filler and catastrophic for somebody
+                // else's interjection, which has exactly the same shape"), and
+                // the live replay measured it: wrong on 2 of the 2 rows it
+                // wrote, while the writers either side were right 83% and 79%
+                // of the time.
+                //
+                // **This reverses LUM-0206**, which decided that unresolved
+                // evidence must not veto a correct inheritance. The owner took
+                // that decision on 2026-08-29 with the trade measured in front
+                // of them: rows carrying somebody else's name 23.3% -> 16.7%,
+                // rows left unnamed 10.0% -> 13.3%, on the meeting-shaped live
+                // fixture. The standing preference it rests on is that an
+                // unattributed row beats a wrong name (LUM-0230 finding 3/8) —
+                // an unknown row is visibly uncertain and a reader can fix it;
+                // a confident wrong name is a quote in somebody's mouth.
+                //
+                // The known cost is the reader's own fillers: those now go
+                // unnamed when no window covered them. A 150 ms sliver is
+                // exempt and keeps its measured 95.7%, and so does a session
+                // with no acoustic opinion at all — no embedder, a local-only
+                // stream, the seconds before the first window lands. Demanding
+                // support there would not defer the decision, it would delete
+                // the rule, because that timeline will never grow an opinion.
+                let support_required =
+                    run_duration > MAX_WORD_SLIVER_RUN_MS && analysed_to_ms.is_some();
+                let acoustically_supported = inherited.as_ref().is_some_and(|candidate| {
+                    (run_start..=run_end).any(|index| {
+                        Self::unambiguous_local_speaker_at(
+                            timeline.iter(),
+                            segments[index].start_ms,
+                            segments[index].end_ms,
+                        )
+                        .is_some_and(|observed| observed == *candidate)
+                    })
+                });
                 if let Some(speaker_id) = inherited
+                    .filter(|_| !support_required || acoustically_supported)
                     .filter(|_| run_examined && !acoustically_contradicted && !vendor_contradicted)
                 {
                     for index in run_start..=run_end {
@@ -10918,15 +10963,29 @@ mod tests {
         assert_eq!(repaired.speaker_id.as_deref(), Some("host"));
     }
 
-    /// LUM-0206 review (2026-08-12), BLOCK 2 / PROBE-B: before unresolved
-    /// spans had their own store, this call site's own
-    /// `unambiguous_local_speaker_at` read the sentinel as an unambiguous —
-    /// and different — candidate, so evidence that only proves somebody
-    /// spoke vetoed a correct textual inheritance exactly like a real second
-    /// voice would. Identical fixture to the test above but for the one
-    /// added line: the outcome must not change.
+    /// LUM-0206 review (2026-08-12) asserted the opposite of what this now
+    /// checks, and the reversal is deliberate.
+    ///
+    /// Its point was that unresolved evidence — "somebody spoke here, we do not
+    /// know who" — must not veto a correct textual inheritance the way a real
+    /// second voice would. That reasoning is still sound about *vetoes*, and
+    /// `acoustically_contradicted` still treats unresolved spans as no
+    /// contradiction.
+    ///
+    /// What changed is that inheriting above a word sliver now needs evidence
+    /// FOR the candidate rather than merely nothing against them. Unresolved
+    /// coverage is not that evidence, so this fixture — a 1 s filler with only
+    /// an unresolved span over it — is now left unnamed.
+    ///
+    /// The owner took that trade on 2026-08-29 with both numbers in front of
+    /// them: rows carrying somebody else's name 23.3% -> 16.7%, rows left
+    /// unnamed 10.0% -> 13.3%, measured on the meeting-shaped live replay. The
+    /// cost is exactly this test's case — the reader's own filler goes unnamed
+    /// — and the benefit is that somebody else's interjection, which has the
+    /// identical shape and no acoustic evidence either, stops being published
+    /// under the wrong name.
     #[test]
-    fn finalize_still_inherits_a_run_only_unresolved_evidence_covers() {
+    fn finalize_leaves_an_unsupported_run_unnamed_even_when_nothing_contradicts() {
         let b = LiveTranscriptBuffer::new("m-final-own-filler-unresolved".into());
         b.set_local_first(true);
 
@@ -10938,17 +10997,85 @@ mod tests {
 
         assert!(b.assign_segment_speaker(&before.id, "host", "local_first_window"));
         assert!(b.assign_segment_speaker(&after.id, "host", "local_first_window"));
-        // Evidence that somebody spoke during the filler, without naming who,
-        // must not read as a contradicting second voice.
+        // Evidence that somebody spoke during the filler, without naming who.
+        // It is still not a contradiction — and it is not support either.
         b.record_unresolved_local_speaker_segment(4_200, 5_200);
 
-        assert_eq!(b.finalize_adjacent_unattributed_fragments(), 1);
+        assert_eq!(
+            b.finalize_adjacent_unattributed_fragments(),
+            0,
+            "a one-second run with no acoustic evidence naming anyone must not \
+             inherit: the reader's own filler and somebody else's interjection \
+             have the same shape here, and only one of them is safe to guess"
+        );
         let rows = b.snapshot_segments();
         let repaired = rows
             .iter()
             .find(|row| row.id == filler.id)
             .expect("filler row");
-        assert_eq!(repaired.speaker_id.as_deref(), Some("host"));
+        assert_eq!(repaired.speaker_id.as_deref(), None);
+    }
+
+    /// The two carve-outs, which are what keeps the rule from being a blanket
+    /// refusal.
+    ///
+    /// A supported run is normally claimed before adjacency is reached at all —
+    /// the timeline pass earlier in `finalize_adjacent_unattributed_fragments`
+    /// uses the same `unambiguous_local_speaker_at` predicate — so in practice
+    /// this rule reads as "above a sliver, with acoustics running, an
+    /// unsupported run stays unnamed". These are the cases where it must not.
+    #[test]
+    fn finalize_still_inherits_a_sliver_and_a_session_without_acoustics() {
+        // 1. A word sliver, too short to earn its own embedding, inherits even
+        //    with the acoustic engine running and no opinion about it.
+        let sliver = LiveTranscriptBuffer::new("m-final-sliver".into());
+        sliver.set_local_first(true);
+        // Analysed all the way past the sliver — otherwise `run_examined`
+        // refuses it for a different reason and this proves nothing — but with
+        // only unresolved evidence over the sliver itself, so there is nothing
+        // naming anybody there.
+        sliver.record_local_speaker_segment(0, 4_000, "host".into());
+        sliver.record_unresolved_local_speaker_segment(4_000, 9_000);
+        let (before, _) =
+            sliver.push_final_segment(0, 4_000, "the host talking".into(), None, None, None);
+        let (tiny, _) = sliver.push_final_segment(4_100, 4_200, "uh".into(), None, None, None);
+        let (after, _) =
+            sliver.push_final_segment(4_300, 9_000, "still the host".into(), None, None, None);
+        let _ = sliver.assign_segment_speaker(&before.id, "host", "local_first_window");
+        let _ = sliver.assign_segment_speaker(&after.id, "host", "local_first_window");
+        sliver.finalize_adjacent_unattributed_fragments();
+        assert_eq!(
+            sliver
+                .snapshot_segments()
+                .into_iter()
+                .find(|row| row.id == tiny.id)
+                .and_then(|row| row.speaker_id),
+            Some("host".to_string()),
+            "a 100 ms sliver keeps the measured 95.7% inheritance"
+        );
+
+        // 2. A session whose acoustic engine produced nothing at all still
+        //    inherits, or the rule would simply not exist there.
+        let silent = LiveTranscriptBuffer::new("m-final-no-acoustics".into());
+        silent.set_local_first(true);
+        let (before, _) =
+            silent.push_final_segment(0, 4_000, "the host talking".into(), None, None, None);
+        let (filler, _) =
+            silent.push_final_segment(4_200, 5_200, "mm hmm".into(), None, None, None);
+        let (after, _) =
+            silent.push_final_segment(5_400, 9_000, "the host continuing".into(), None, None, None);
+        assert!(silent.assign_segment_speaker(&before.id, "host", "local_first_window"));
+        assert!(silent.assign_segment_speaker(&after.id, "host", "local_first_window"));
+        assert_eq!(silent.finalize_adjacent_unattributed_fragments(), 1);
+        assert_eq!(
+            silent
+                .snapshot_segments()
+                .into_iter()
+                .find(|row| row.id == filler.id)
+                .and_then(|row| row.speaker_id),
+            Some("host".to_string()),
+            "with no acoustic opinion anywhere, waiting for support waits forever"
+        );
     }
 
     /// LUM-0245. A word sliver — under 150 ms, too short to be anyone's turn —
