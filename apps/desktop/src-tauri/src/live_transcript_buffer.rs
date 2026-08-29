@@ -643,6 +643,16 @@ const FINALIZE_MAX_UNATTRIBUTED_RUN_MS: i64 = 2_000;
 /// a piece of a word, and a word does not change speaker halfway through.
 const MAX_WORD_SLIVER_RUN_MS: i64 = 150;
 
+/// How much of a transcript row the winning acoustic cluster must actually
+/// cover before a commit-time `local_first_window` claim may put a name on it,
+/// as numerator/denominator so the check stays integer math on the commit path.
+///
+/// Half the row, which is the bar stop-time repair
+/// ([`LiveTranscriptBuffer::unambiguous_local_speaker_at`]) has always applied.
+/// The live path had no bar at all until LUM-0267.
+const MIN_LOCAL_WINDOW_COVERAGE_NUM: i64 = 1;
+const MIN_LOCAL_WINDOW_COVERAGE_DEN: i64 = 2;
+
 /// Gap allowance for a run under [`MAX_WORD_SLIVER_RUN_MS`]. Held to the same
 /// bound as the run cap, and still 95.7% correct at that distance — better than
 /// nothing, and close to what the shipped 750 ms rule achieves at 98.7%. The
@@ -5007,7 +5017,8 @@ impl LiveTranscriptBuffer {
             .local_timeline
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        let resolved = Self::local_speaker_evidence(t.iter(), start_ms, end_ms).map(|(id, _)| id);
+        let resolved =
+            Self::local_speaker_evidence(t.iter(), start_ms, end_ms).map(|(id, _, _)| id);
         // A miss is the interesting case: it is the difference between "the
         // embedder produced nothing here" and "it produced a window owned by
         // someone else". Report the timeline's own extent so a replay log shows
@@ -5022,6 +5033,65 @@ impl LiveTranscriptBuffer {
             ));
         }
         resolved
+    }
+
+    /// The cluster a *fresh* `local_first_window` claim may name, or `None`
+    /// when the acoustic timeline has not yet heard enough of the row to say.
+    ///
+    /// [`Self::local_speaker_at`] answers "who has the most overlap here",
+    /// which is the right question once the analysis has covered the row and
+    /// the wrong one at the moment the row commits. A vendor final commits as
+    /// soon as its words are final; the embedder needs [`MIN_EMBED_TURN_MS`] of
+    /// audio plus its own queue before it can have an opinion about the same
+    /// span. So at commit time the spans touching a three-second row are
+    /// routinely just the tail of the PREVIOUS speaker's run, and max-overlap
+    /// hands the row to them on a sliver of evidence -- unopposed, because the
+    /// person actually talking has no span here yet to oppose it with.
+    ///
+    /// That shape is what the LUM-0267 row-level measurement found: the rows
+    /// carrying somebody else's name were as long as the correct ones (3 000 ms
+    /// median, so not slivers), were stamped by this writer, and mostly carried
+    /// the previous speaker's name. Five preceding experiments each asked a
+    /// different version of *which* cluster to prefer, and none of them moved
+    /// the number, because the right cluster was not yet a candidate.
+    ///
+    /// So the winner must cover [`MIN_LOCAL_WINDOW_COVERAGE_NUM`] /
+    /// [`MIN_LOCAL_WINDOW_COVERAGE_DEN`] of the row before it may name it --
+    /// the same bar [`Self::unambiguous_local_speaker_at`] applies at stop
+    /// time. Withholding is cheap here in a way it is not at stop time: the row
+    /// stays unnamed for the moment, and
+    /// [`Self::attribute_segments_to_local_speakers_in_range`] revisits every
+    /// row it has not named as soon as the window covering it is embedded, by
+    /// which point the evidence exists. The trade is a wrong name now for a
+    /// correct one a beat later, which is the preference on record.
+    ///
+    /// A zero-length row keeps the old answer: there is no fraction of it to
+    /// require, and the callers that produce one are not the ones this guards.
+    fn local_first_window_candidate(&self, start_ms: i64, end_ms: i64) -> Option<String> {
+        let row_ms = end_ms.saturating_sub(start_ms);
+        let timeline = self
+            .local_timeline
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let (cluster_id, _observations, overlap_ms) =
+            Self::local_speaker_evidence(timeline.iter(), start_ms, end_ms)?;
+        drop(timeline);
+        if row_ms > 0
+            && overlap_ms.saturating_mul(MIN_LOCAL_WINDOW_COVERAGE_DEN)
+                < row_ms.saturating_mul(MIN_LOCAL_WINDOW_COVERAGE_NUM)
+        {
+            // The counterpart of `local_speaker_at`'s miss log: a withhold and
+            // a miss are different events and a replay that cannot tell them
+            // apart cannot explain an unattributed row.
+            if Self::speaker_timeline_debug() {
+                Self::speaker_timeline_log(&format!(
+                    "[speaker-timeline] withheld query={start_ms}..{end_ms} \
+                     winner={cluster_id} covered={overlap_ms}ms of {row_ms}ms"
+                ));
+            }
+            return None;
+        }
+        Some(cluster_id)
     }
 
     /// Classify the complete interval without collapsing contradiction into a
@@ -5351,11 +5421,18 @@ impl LiveTranscriptBuffer {
     /// it is the rewrite hysteresis that
     /// `attribute_segments_to_local_speakers_in_range` reads, and shrinking it
     /// would let one late window churn a row that had already settled.
+    ///
+    /// The third element of the answer is how many milliseconds of the row the
+    /// winner actually covers. A caller deciding a row the analysis may not
+    /// have reached yet needs that number: "the most overlap of anyone" and
+    /// "enough of this row to name it" are different claims, and only the
+    /// second is safe at commit time. See
+    /// [`Self::local_first_window_candidate`].
     fn local_speaker_evidence<'a>(
         timeline: impl Iterator<Item = &'a LocalSpeakerSegment>,
         start_ms: i64,
         end_ms: i64,
-    ) -> Option<(String, usize)> {
+    ) -> Option<(String, usize, i64)> {
         let row_ms = end_ms.saturating_sub(start_ms);
         let too_brief_to_decide_itself = row_ms > 0 && row_ms < MIN_EMBED_TURN_MS;
         let mut observations: HashMap<&str, usize> = HashMap::new();
@@ -5411,8 +5488,14 @@ impl LiveTranscriptBuffer {
             .max_by(|(_, (a_total, a_pos)), (_, (b_total, b_pos))| {
                 a_total.cmp(b_total).then_with(|| a_pos.cmp(b_pos))
             })
-            .map(|(id, _)| *id);
-        best.map(|id| (id.to_string(), observations.get(id).copied().unwrap_or(0)))
+            .map(|(id, (total, _))| (*id, *total));
+        best.map(|(id, overlap_ms)| {
+            (
+                id.to_string(),
+                observations.get(id).copied().unwrap_or(0),
+                overlap_ms,
+            )
+        })
     }
 
     /// Stop-time repair is stricter than the live max-overlap lookup: every
@@ -5445,6 +5528,67 @@ impl LiveTranscriptBuffer {
             return None;
         }
         candidate.map(ToString::to_string)
+    }
+
+    /// Complete-timeline repair for a row no live writer would name: the one
+    /// cluster that both covers the row and clearly out-covers every other.
+    ///
+    /// [`Self::unambiguous_local_speaker_at`] asks for unanimity -- one voice
+    /// heard inside the row and no other, at all. That is the right bar while
+    /// the timeline is still filling in, because a second voice appearing later
+    /// could overturn the answer. It is the wrong bar once the drain has
+    /// completed and the timeline is whole, and it fails on exactly the rows
+    /// that need repair most: a row sitting on a real turn boundary carries the
+    /// outgoing speaker's last 100 ms alongside the incoming speaker's 2 500,
+    /// and unanimity refuses it on the strength of the 100.
+    ///
+    /// So this asks for dominance instead of purity. The winner must still
+    /// cover half the row -- the same coverage bar, unchanged -- and must also
+    /// hold at least twice as much of it as the runner-up. A genuine boundary
+    /// row, split anywhere near evenly, fails the second test and stays
+    /// unknown; a row that is one person's speech with somebody else's tail on
+    /// it passes both, which is the answer a reader would give.
+    ///
+    /// Only ever called where the timeline is complete. On a partial timeline
+    /// this would be the commit-time mistake in a different costume: dominance
+    /// over the spans that happen to exist yet is not dominance.
+    fn dominant_local_speaker_at<'a>(
+        timeline: impl Iterator<Item = &'a LocalSpeakerSegment>,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Option<String> {
+        let duration_ms = end_ms.saturating_sub(start_ms);
+        if duration_ms <= 0 {
+            return None;
+        }
+        // Accumulated per cluster for the same reason `local_speaker_evidence`
+        // does it: the acoustic timeline splits one person's speech across a
+        // span per embedding context, so comparing individual spans
+        // systematically understates whoever spoke longest.
+        let mut covered: HashMap<&str, i64> = HashMap::new();
+        for segment in timeline {
+            let overlap_ms = (end_ms.min(segment.end_ms) - start_ms.max(segment.start_ms)).max(0);
+            if overlap_ms > 0 {
+                *covered.entry(segment.cluster_id.as_str()).or_default() += overlap_ms;
+            }
+        }
+        // Sorted by (coverage, cluster id) so the winner never depends on
+        // HashMap iteration order -- the same non-determinism trap
+        // `local_speaker_evidence` documents, which a test caught there once
+        // already.
+        let mut ranked: Vec<(&str, i64)> = covered.into_iter().collect();
+        ranked.sort_by(|(a_id, a_ms), (b_id, b_ms)| b_ms.cmp(a_ms).then_with(|| a_id.cmp(b_id)));
+        let (winner, winner_ms) = *ranked.first()?;
+        if winner_ms.saturating_mul(MIN_LOCAL_WINDOW_COVERAGE_DEN)
+            < duration_ms.saturating_mul(MIN_LOCAL_WINDOW_COVERAGE_NUM)
+        {
+            return None;
+        }
+        let runner_up_ms = ranked.get(1).map_or(0, |(_, ms)| *ms);
+        if winner_ms < runner_up_ms.saturating_mul(2) {
+            return None;
+        }
+        Some(winner.to_string())
     }
 
     /// Shared acoustic-engine status handle for the embedding worker (LUM-0073c).
@@ -5854,7 +5998,7 @@ impl LiveTranscriptBuffer {
                 row.speaker_updated_at = Some(now);
                 row.speaker_update_reason = Some("speechmatics_live".to_string());
             }
-        } else if let Some(cluster_id) = self.local_speaker_at(start_ms, end_ms) {
+        } else if let Some(cluster_id) = self.local_first_window_candidate(start_ms, end_ms) {
             // Preserve the existing live-owner policy (including its newest
             // equal-overlap tie-break). Membership remains stricter: an
             // ambiguous interval gets a new unresolved key even when legacy
@@ -6545,7 +6689,7 @@ impl LiveTranscriptBuffer {
             // observation count is deliberately dropped: the relabel rule counts
             // supporting windows itself, from the same spans, so there is one
             // counter behind the decision rather than two that can disagree.
-            let Some((cluster_id, _observations)) =
+            let Some((cluster_id, _observations, _overlap_ms)) =
                 Self::local_speaker_evidence(timeline.iter(), row.start_ms, row.end_ms)
             else {
                 continue;
@@ -6869,8 +7013,12 @@ impl LiveTranscriptBuffer {
 
         if self.local_first() && !timeline.is_empty() {
             for row in segments.iter_mut().filter(|row| row.speaker_id.is_none()) {
+                // Dominance, not unanimity: the worker drain has completed
+                // above, so this is the whole timeline and a lone 100 ms tail
+                // from the outgoing speaker is not a reason to leave a row
+                // unknown. See `dominant_local_speaker_at`.
                 let Some(speaker_id) =
-                    Self::unambiguous_local_speaker_at(timeline.iter(), row.start_ms, row.end_ms)
+                    Self::dominant_local_speaker_at(timeline.iter(), row.start_ms, row.end_ms)
                 else {
                     continue;
                 };
@@ -9710,7 +9858,7 @@ mod tests {
         ];
         assert_eq!(
             LiveTranscriptBuffer::local_speaker_evidence(timeline.iter(), 2_800, 3_200),
-            Some(("cInterjector".to_string(), 1))
+            Some(("cInterjector".to_string(), 1, 300))
         );
     }
 
@@ -9808,6 +9956,193 @@ mod tests {
                 .collect::<Vec<_>>(),
             settled,
             "repeated passes must not change what the first one decided"
+        );
+    }
+
+    /// LUM-0267. The reported symptom, reproduced at its source: a vendor
+    /// final commits the moment its words are final, and the embedder needs
+    /// 1.2 s of audio plus its own queue before it can say anything about the
+    /// same span. So at commit time the only acoustic span touching a fresh
+    /// three-second row is routinely the OUTGOING speaker's tail -- and
+    /// max-overlap hands the row to them, unopposed, because the person
+    /// actually talking has no span here yet to oppose it with.
+    ///
+    /// The row waits instead. The sweep names it a beat later, correctly.
+    #[test]
+    fn a_row_the_previous_speaker_only_laps_into_waits_instead_of_taking_their_name() {
+        let b = LiveTranscriptBuffer::new("m-coverage-floor-lag".into());
+        b.set_local_first(true);
+        // The outgoing speaker's run, ending 400 ms into the next row.
+        b.record_local_speaker_segment(0, 6_400, "outgoing".into());
+
+        let (row, _) = b.push_final_segment(
+            6_000,
+            9_000,
+            "the next person speaking".into(),
+            None,
+            None,
+            None,
+        );
+        assert!(
+            row.speaker_id.is_none(),
+            "400 ms of a 3 000 ms row is not enough of it to put a name on"
+        );
+
+        // The embedding covering the row lands.
+        b.record_local_speaker_segment(6_400, 9_200, "incoming".into());
+        let (_, rewrites) = b.attribute_segments_to_local_speakers_in_range(6_400, 9_200);
+        assert_eq!(rewrites, 1);
+        assert_eq!(
+            b.snapshot_segments()[0].speaker_id.as_deref(),
+            Some("incoming"),
+            "the deferred decision is the correct one"
+        );
+    }
+
+    /// The other half of the floor's contract, so nobody reads it as a general
+    /// tax on attribution: a row its speaker actually covers is still named on
+    /// the spot, with no wait and no sweep.
+    #[test]
+    fn the_coverage_floor_still_names_a_row_on_the_spot_when_the_evidence_covers_it() {
+        let b = LiveTranscriptBuffer::new("m-coverage-floor-clears".into());
+        b.set_local_first(true);
+        b.record_local_speaker_segment(6_000, 8_600, "incoming".into());
+        let (row, _) = b.push_final_segment(6_000, 9_000, "well covered".into(), None, None, None);
+        assert_eq!(row.speaker_id.as_deref(), Some("incoming"));
+        assert_eq!(
+            row.speaker_update_reason.as_deref(),
+            Some(LOCAL_FIRST_WINDOW)
+        );
+    }
+
+    /// Exactly one millisecond either side of the bar, pinned, because "half"
+    /// is the whole rule and a rounding slip in it is invisible in a total.
+    #[test]
+    fn the_coverage_floor_sits_at_exactly_half_the_row() {
+        let short = LiveTranscriptBuffer::new("m-coverage-floor-under".into());
+        short.set_local_first(true);
+        short.record_local_speaker_segment(0, 5_499, "outgoing".into());
+        let (under, _) =
+            short.push_final_segment(4_000, 7_000, "one ms short".into(), None, None, None);
+        assert!(under.speaker_id.is_none(), "1 499 of 3 000 is under half");
+
+        let exact = LiveTranscriptBuffer::new("m-coverage-floor-exact".into());
+        exact.set_local_first(true);
+        exact.record_local_speaker_segment(0, 5_500, "outgoing".into());
+        let (at, _) =
+            exact.push_final_segment(4_000, 7_000, "exactly half".into(), None, None, None);
+        assert_eq!(
+            at.speaker_id.as_deref(),
+            Some("outgoing"),
+            "1 500 of 3 000 is half, and half is enough"
+        );
+    }
+
+    /// Stop-time repair asks for dominance, not purity: once the drain has
+    /// completed the timeline is whole, and a lone 100 ms tail from the
+    /// outgoing speaker is not a reason to leave a row unknown for good.
+    #[test]
+    fn stop_time_repair_names_a_row_one_voice_dominates_despite_a_tail() {
+        let timeline = vec![
+            LocalSpeakerSegment {
+                start_ms: 0,
+                end_ms: 4_100,
+                cluster_id: "outgoing".into(),
+            },
+            LocalSpeakerSegment {
+                start_ms: 4_100,
+                end_ms: 7_000,
+                cluster_id: "incoming".into(),
+            },
+        ];
+        assert_eq!(
+            LiveTranscriptBuffer::dominant_local_speaker_at(timeline.iter(), 4_000, 7_000)
+                .as_deref(),
+            Some("incoming"),
+            "2 900 ms against 100 ms is not a contested row"
+        );
+        // Unanimity refuses the same row, which is why the two rules exist.
+        assert_eq!(
+            LiveTranscriptBuffer::unambiguous_local_speaker_at(timeline.iter(), 4_000, 7_000),
+            None
+        );
+    }
+
+    /// And the bar it must not fall below: a row genuinely split between two
+    /// voices stays unknown. Dominance is twice the runner-up, so anything
+    /// near even fails it.
+    #[test]
+    fn stop_time_repair_leaves_a_genuinely_split_row_unknown() {
+        let even = vec![
+            LocalSpeakerSegment {
+                start_ms: 0,
+                end_ms: 5_500,
+                cluster_id: "first".into(),
+            },
+            LocalSpeakerSegment {
+                start_ms: 5_500,
+                end_ms: 9_000,
+                cluster_id: "second".into(),
+            },
+        ];
+        assert_eq!(
+            LiveTranscriptBuffer::dominant_local_speaker_at(even.iter(), 4_000, 7_000),
+            None,
+            "1 500 against 1 500 is a real boundary, not a tail"
+        );
+        // A row that merely leans is not a row one voice dominates either.
+        let leaning = vec![
+            LocalSpeakerSegment {
+                start_ms: 0,
+                end_ms: 5_650,
+                cluster_id: "first".into(),
+            },
+            LocalSpeakerSegment {
+                start_ms: 5_650,
+                end_ms: 9_000,
+                cluster_id: "second".into(),
+            },
+        ];
+        assert_eq!(
+            LiveTranscriptBuffer::dominant_local_speaker_at(leaning.iter(), 4_000, 7_000),
+            None,
+            "1 650 against 1 350 clears half the row but not twice the runner-up"
+        );
+        // The bar itself, pinned: two thirds against one third is exactly
+        // twice, and is admitted. A row this lopsided has an owner.
+        let lopsided = vec![
+            LocalSpeakerSegment {
+                start_ms: 0,
+                end_ms: 6_000,
+                cluster_id: "first".into(),
+            },
+            LocalSpeakerSegment {
+                start_ms: 6_000,
+                end_ms: 9_000,
+                cluster_id: "second".into(),
+            },
+        ];
+        assert_eq!(
+            LiveTranscriptBuffer::dominant_local_speaker_at(lopsided.iter(), 4_000, 7_000)
+                .as_deref(),
+            Some("first")
+        );
+    }
+
+    /// Coverage is still required after dominance: a row that is mostly silence
+    /// is not named by the one short voice inside it, however alone that voice
+    /// is. This is the rule `unambiguous_local_speaker_at` already had, kept.
+    #[test]
+    fn stop_time_repair_still_refuses_a_row_that_is_mostly_silence() {
+        let sparse = vec![LocalSpeakerSegment {
+            start_ms: 4_000,
+            end_ms: 4_800,
+            cluster_id: "lone".into(),
+        }];
+        assert_eq!(
+            LiveTranscriptBuffer::dominant_local_speaker_at(sparse.iter(), 4_000, 7_000),
+            None,
+            "800 ms of a 3 000 ms row names nothing, uncontested or not"
         );
     }
 
@@ -10185,6 +10520,13 @@ mod tests {
     /// than wrong, per the owner's recorded preference that an unattributed
     /// row beats a wrong name (LUM-0230 finding 3/8).
     #[test]
+    /// The lagging window in this family runs to 36 000 ms so it covers 600 ms
+    /// of the 800 ms row. That is above the LUM-0267 commit-time coverage floor
+    /// (`local_first_window_candidate`) on purpose: these tests are about the
+    /// provider-token guard, and a fixture the floor withholds first would
+    /// assert the guard's outcome while proving nothing about the guard.
+    /// Thinner coverage is exercised where it belongs, on the floor's own
+    /// tests.
     fn local_first_window_claim_is_withheld_when_a_novel_provider_token_contradicts_the_candidate_cluster(
     ) {
         let buffer = LiveTranscriptBuffer::new("m-window-claim-withhold".into());
@@ -10206,7 +10548,7 @@ mod tests {
 
         // The lagging rolling window still partially overlaps the new
         // speaker's span with `cluster-d`'s just-ended speech.
-        buffer.record_local_speaker_segment(34_000, 35_600, "cluster-d".into());
+        buffer.record_local_speaker_segment(34_000, 36_000, "cluster-d".into());
 
         // A brand-new voice, first ever in this epoch, on a brand-new token
         // "S2" -- the vendor asserting "different mouth" right here.
@@ -10257,7 +10599,7 @@ mod tests {
         );
         assert_eq!(established.speaker_id.as_deref(), Some("cluster-d"));
 
-        buffer.record_local_speaker_segment(34_000, 35_600, "cluster-d".into());
+        buffer.record_local_speaker_segment(34_000, 36_000, "cluster-d".into());
         let interjection = commit_with_turn(
             &buffer,
             &epoch,
@@ -10383,7 +10725,7 @@ mod tests {
         assert_eq!(established.speaker_id.as_deref(), Some("cluster-b"));
 
         // The lagging window overlaps `cluster-b`'s just-ended speech again.
-        buffer.record_local_speaker_segment(34_000, 35_600, "cluster-b".into());
+        buffer.record_local_speaker_segment(34_000, 36_000, "cluster-b".into());
 
         // Token "S1" reappears -- a provider boundary (a different token was
         // active), but NOT novel: it was already committed under `first_use`'s
@@ -10436,7 +10778,7 @@ mod tests {
         // The lagging window overlaps `cluster-d`'s just-ended speech,
         // exactly as in the withheld case above -- but ElevenLabs realtime
         // sends no provider token at all.
-        buffer.record_local_speaker_segment(34_000, 35_600, "cluster-d".into());
+        buffer.record_local_speaker_segment(34_000, 36_000, "cluster-d".into());
 
         let interjection = commit_with_turn(
             &buffer,
@@ -10506,7 +10848,7 @@ mod tests {
         // The rolling acoustic window now catches up -- partially overlapping
         // `cluster-d`'s just-ended speech, below `cluster-d`'s own
         // established token history.
-        buffer.record_local_speaker_segment(34_000, 35_600, "cluster-d".into());
+        buffer.record_local_speaker_segment(34_000, 36_000, "cluster-d".into());
 
         let (_owners, reassigned) =
             buffer.attribute_segments_to_local_speakers_in_range(30_000, 40_000);
@@ -10562,7 +10904,7 @@ mod tests {
         // The lagging window overlaps `cluster-d`'s own just-ended speech
         // again -- this time genuinely `cluster-d` returning after the
         // reconnect, not a different voice.
-        buffer.record_local_speaker_segment(34_000, 35_600, "cluster-d".into());
+        buffer.record_local_speaker_segment(34_000, 36_000, "cluster-d".into());
         let returns = commit_with_turn(
             &buffer,
             &epoch_two,
@@ -10622,7 +10964,7 @@ mod tests {
         // agree at reservation time, so the turn opens with
         // `TurnAssignmentReason::ProviderAcousticAgreement`, never
         // `ProviderBoundary`.
-        buffer.record_local_speaker_segment(34_000, 35_600, "cluster-d".into());
+        buffer.record_local_speaker_segment(34_000, 36_000, "cluster-d".into());
         let interjection = commit_with_turn(
             &buffer,
             &epoch,
@@ -10671,7 +11013,7 @@ mod tests {
         );
         assert_eq!(stray.speaker_id.as_deref(), Some("cluster-d"));
 
-        buffer.record_local_speaker_segment(34_000, 35_600, "cluster-d".into());
+        buffer.record_local_speaker_segment(34_000, 36_000, "cluster-d".into());
         let interjection = commit_with_turn(
             &buffer,
             &epoch,
@@ -10741,7 +11083,7 @@ mod tests {
             assert_eq!(row.speaker_id.as_deref(), Some("cluster-d"));
         }
 
-        buffer.record_local_speaker_segment(34_000, 35_600, "cluster-d".into());
+        buffer.record_local_speaker_segment(34_000, 36_000, "cluster-d".into());
         let interjection = commit_with_turn(
             &buffer,
             &epoch,
@@ -12367,13 +12709,28 @@ mod tests {
             "one sentence, one turn — D2's fixture must not split again"
         );
 
-        // Every rewrite pass over the region leaves all three finals alone.
+        // Every rewrite pass over the region leaves all three finals with the
+        // host. What this fixture is about is that no pass TAKES A NAME AWAY,
+        // so it counts relabels rather than writes.
+        //
+        // The two are not the same, and since LUM-0267 this fixture shows why:
+        // the middle final (7 140..9 540) commits while the only acoustic span
+        // on the timeline is 4 000..8 000, which covers 860 ms of its 2 400 --
+        // under the commit-time coverage floor, so the row waits instead of
+        // being named on a third of itself. The sweep below names it, correctly
+        // and for the first time. That is a deferred first attribution, not a
+        // correction, and counting writes cannot tell them apart.
         let (_, first) = buffer.attribute_segments_to_local_speakers_in_range(4_000, 8_000);
         let (_, second) = buffer.attribute_segments_to_local_speakers_in_range(8_000, 12_000);
+        assert!(
+            first + second <= 1,
+            "at most the one deferred first attribution, never a sweep of rewrites"
+        );
+        let (window_relabels, boundary_relabels) = buffer.relabel_writer_counts_for_test();
         assert_eq!(
-            first + second,
-            0,
-            "the host already owns these rows; nothing to rewrite"
+            (window_relabels, boundary_relabels),
+            (0, 0),
+            "the host already owns these rows; nothing to relabel"
         );
 
         let stored = buffer.snapshot_segments();

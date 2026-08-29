@@ -686,3 +686,90 @@ other two fixtures are clean at the same threshold (LibriSpeech under-splits by
 2, the meeting fixture is exact), so it is not a mis-set threshold. AMI is the
 one with ~19% real far-field overlap. Attempt 3 above was the cheap version of
 the overlap work and did not move it; the real version is approach item 3.
+
+## Update — 2026-08-30: the residue was a timing bug, and it is fixed
+
+Five experiments failed because all five asked the same question — *which*
+cluster should this row prefer? The measurement was pointing somewhere else the
+whole time, and re-reading it plainly gave the answer in three lines:
+
+```
+median row length: correct=3000ms wrong=3000ms unnamed=2200ms
+wrong rows took: previous speaker=3 next=1 unrelated=1
+wrong rows by writer: {"finalize_local_timeline": 1, "local_first_window": 4}
+```
+
+The wrong rows are **as long as the correct ones**. They are not slivers, not
+interjections, not sub-floor turns — all the shapes previous work went after.
+They are ordinary full-length rows, written by the live commit-time path, and
+most of them carry the name of the person who spoke *before* them.
+
+### The cause
+
+A vendor final commits the moment its words are final. The embedder cannot have
+an opinion about the same audio until it has 1.2 s of it plus its own queue
+time. So at the instant a three-second row commits, the acoustic timeline
+frequently contains exactly one span touching it: the **tail of the outgoing
+speaker's run**, lapping a few hundred milliseconds past the turn boundary.
+
+`local_speaker_at` answers "who has the most overlap here". With one span
+present, the outgoing speaker has the most overlap by default — they are
+unopposed, because the person actually talking has no span here yet to oppose
+them with. The row is named, wrongly, on a fraction of itself.
+
+That is why every "prefer a different cluster" experiment was inert. The right
+cluster was not a losing candidate. It was not a candidate.
+
+### The fix, in two halves
+
+**Commit time — require coverage before naming.** `local_first_window_candidate`
+only lets a fresh claim name a row when the winner covers at least half of it.
+That is the same bar stop-time repair has always applied; the live path had no
+bar at all. Withholding is cheap here: the row waits, and the rolling sweep
+(`attribute_segments_to_local_speakers_in_range`) names it as soon as the window
+covering it is embedded — by which point the evidence exists.
+
+**Stop time — ask for dominance, not purity.** That floor alone traded one wrong
+row for one unnamed row, because the stop-time repair that should have caught it
+demanded *unanimity*: one voice inside the row and no other, at all. That is the
+right bar while the timeline is still filling in and the wrong one once the drain
+has completed — and it fails on exactly the rows that need it most, refusing a
+row on the strength of the outgoing speaker's last 100 ms.
+`dominant_local_speaker_at` keeps the coverage bar and replaces unanimity with
+dominance: the winner must also hold twice what the runner-up holds. A row split
+anywhere near evenly still stays unknown; a row that is one person's speech with
+somebody else's tail on it gets named.
+
+Neither half works alone. The floor without dominance moves a wrong row to
+unnamed; dominance without the floor never sees the row, because the live path
+already named it.
+
+### Measured
+
+| live replay | at the reported symptom | after LUM-0267's earlier work | now |
+|---|---|---|---|
+| rows correct, unpaced | — | 70.0% | **76.7%** |
+| rows wrong, unpaced | 23.3% | 16.7% | **13.3%** |
+| rows unnamed, unpaced | — | 13.3% | **10.0%** |
+| rows correct, paced | 73.3% | 83.3% | 83.3% |
+| rows wrong, paced | 26.7% | 13.3% | 13.3% |
+| rows unnamed, paced | — | 3.3% | 3.3% |
+| phantom transcript owners, unpaced | — | 5 | **4** (= truth) |
+
+Both directions moved at once, which is the part worth noting: this is not the
+authorised "fewer wrong names, more unnamed" trade being spent. Fewer rows carry
+the wrong name *and* fewer rows carry no name.
+
+Gates tightened to hold it: unpaced wrong ≤14% (was 18) and unnamed ≤11% (was
+15); paced wrong ≤14% (was 15) and unnamed ≤4% (was 6).
+
+### What the tests had been hiding
+
+Nine fixtures in the LUM-0232 provider-token family used a lagging window
+covering 200 ms of an 800 ms row — the exact shape this fixes. They were
+asserting the token guard's outcome on rows the coverage floor now withholds
+first, so they were extended to clear the floor and go on testing the guard they
+name. And `the_relabel_bar_leaves_one_sentence_across_three_finals_on_one_turn`
+counted *writes* as a proxy for "nothing was relabelled"; it now counts relabels,
+because a deferred first attribution is not a correction and the file draws that
+distinction everywhere else.

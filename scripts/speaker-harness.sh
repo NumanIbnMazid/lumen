@@ -274,8 +274,8 @@ PROFILES
       LUMEN_LIVE_REPLAY_PROFILES="$LIVE_PROFILES" \
       LUMEN_LIVE_REPLAY_TRUTH=4 \
       LUMEN_LIVE_REPLAY_MAX_SPURIOUS="${LIVE_MAX_SPURIOUS:-0}" \
-      LUMEN_LIVE_REPLAY_MAX_WRONG_PCT="${LIVE_MAX_WRONG_PCT:-18}" \
-      LUMEN_LIVE_REPLAY_MAX_UNNAMED_PCT="${LIVE_MAX_UNNAMED_PCT:-15}" \
+      LUMEN_LIVE_REPLAY_MAX_WRONG_PCT="${LIVE_MAX_WRONG_PCT:-14}" \
+      LUMEN_LIVE_REPLAY_MAX_UNNAMED_PCT="${LIVE_MAX_UNNAMED_PCT:-11}" \
       cargo test --bin lumen speaker_engine::der_eval::captured_live_local_first_replay \
       -- --ignored --nocapture ) > "$LOG" 2>&1; then
     grep -E "captured live|audio=|distinct transcript owners|relabel writers|live row truth|median row length|wrong rows took|wrong rows by writer|correct rows by writer|enrolled .* voice profiles|library recognition|^  \"A" "$LOG" || true
@@ -342,8 +342,8 @@ PROFILES
       LUMEN_LIVE_REPLAY_PROFILES="$PACED_PROFILES" \
       LUMEN_LIVE_REPLAY_TRUTH=4 \
       LUMEN_LIVE_REPLAY_MAX_SPURIOUS=0 \
-      LUMEN_LIVE_REPLAY_MAX_WRONG_PCT="${PACED_MAX_WRONG_PCT:-15}" \
-      LUMEN_LIVE_REPLAY_MAX_UNNAMED_PCT="${PACED_MAX_UNNAMED_PCT:-6}" \
+      LUMEN_LIVE_REPLAY_MAX_WRONG_PCT="${PACED_MAX_WRONG_PCT:-14}" \
+      LUMEN_LIVE_REPLAY_MAX_UNNAMED_PCT="${PACED_MAX_UNNAMED_PCT:-4}" \
       LUMEN_LIVE_REPLAY_VENDOR_BOUNDARIES=1 \
       LUMEN_LIVE_REPLAY_REALTIME=1 \
       LUMEN_LIVE_REPLAY_ASSERT_SECOND_WRITER=1 \
