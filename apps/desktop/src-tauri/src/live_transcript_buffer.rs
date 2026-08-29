@@ -7672,7 +7672,19 @@ impl LiveTranscriptBuffer {
             compared += 1;
             let cosine =
                 crate::speaker_engine::gates::cosine_similarity(&centroid, &other_centroid);
-            if cosine >= crate::speaker_engine::gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT {
+            // LUM-0267: a centroid built from ONE embedding is not the
+            // authority-grade thing 0.30 was calibrated for, and a single
+            // embedding from a turn near the embedder's floor is the least
+            // reliable vector here — it resembles nobody because there was not
+            // enough audio, not because somebody new spoke.
+            let bar = if observations
+                < crate::speaker_engine::gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY
+            {
+                crate::speaker_engine::gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT_SINGLE_OBS
+            } else {
+                crate::speaker_engine::gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT
+            };
+            if cosine >= bar {
                 return false;
             }
         }

@@ -201,18 +201,18 @@ fi
 # reports the two numbers a reader would recognise: how many people the session
 # thinks were in the room, and how many rows are left without a name.
 #
-# Baseline measured 2026-08-29: 5 durable speakers against a roster of 4, and
-# 3 of 30 rows visibly unidentified (10.0%). The offline pipeline scores the
-# SAME fixture at exactly 4 clusters, so that fifth speaker is specific to the
-# live path — which is the whole reason this leg is worth its runtime.
+# This leg found a real defect the moment it could run: the session minted a
+# FIFTH participant from one 1.0 s turn, on a fixture the offline pipeline
+# scores at exactly 4. That is fixed (the single-observation distinctness bar in
+# `gates.rs`), so the ceiling is 0 — where it belongs.
 #
-# The ceiling is set at the measured baseline rather than at the ideal. A leg
-# gated at 0 spurious would be permanently red and would tell nobody anything
-# they cannot read here; gated at 1 it stops the number getting worse while the
-# gap is worked. Under-detection is never tolerated at any ceiling.
+# Current: 4 durable speakers against a roster of 4, 3 of 30 rows visibly
+# unidentified (10.0%). The unidentified rate did NOT move when the fifth
+# speaker went away, which is the part worth checking on any future change
+# here: it is easy to remove a spurious person by refusing to name anyone.
 # ---------------------------------------------------------------------------
 if [ "$LEG" = "all" ] || [ "$LEG" = "live" ]; then
-  echo "== live-path replay [meeting-shaped-4spk]: max_spurious=${LIVE_MAX_SPURIOUS:-1}"
+  echo "== live-path replay [meeting-shaped-4spk]: max_spurious=${LIVE_MAX_SPURIOUS:-0}"
   LIVE_PATHS="$(LUMEN_MEETING_FIXTURE_ONLY=1 bash "$ROOT/scripts/der-meeting-turn-benchmark.sh" | tail -2)"
   LIVE_WAV="$(printf '%s\n' "$LIVE_PATHS" | head -1)"
   LIVE_JSON="$(printf '%s\n' "$LIVE_PATHS" | tail -1)"
