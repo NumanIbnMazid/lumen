@@ -653,6 +653,63 @@ const MAX_WORD_SLIVER_RUN_MS: i64 = 150;
 const MIN_LOCAL_WINDOW_COVERAGE_NUM: i64 = 1;
 const MIN_LOCAL_WINDOW_COVERAGE_DEN: i64 = 2;
 
+/// The same bar for the rolling sweep
+/// ([`LiveTranscriptBuffer::attribute_segments_to_local_speakers_in_range`]),
+/// set lower — a third of the row rather than half.
+///
+/// Lower on purpose, and this is the one place the two arms of
+/// `local_first_window` should differ. The commit path decides while the
+/// embedder is still behind the words, so a row's uncovered remainder is very
+/// likely audio nobody has looked at yet, and half is the least it can ask
+/// for. The sweep runs *because* a window covering this region finished
+/// embedding, so an uncovered remainder there is much more often real silence —
+/// a pause inside a sentence, which no speaker should be penalised for. A row
+/// with two long pauses in it cannot reach half however clearly one person owns
+/// it (`a_better_supported_challenger_still_takes_a_row_that_is_mostly_pause`).
+///
+/// A third is still a bar, and it is the one that matters: the measurement
+/// found this sweep naming a 6 500 ms row from a single 1 569 ms span — 24% of
+/// itself — which is not a pause-shaped row, it is a row nobody had listened
+/// to. Between a quarter and a third is exactly where those two cases separate.
+const MIN_SWEEP_COVERAGE_NUM: i64 = 1;
+const MIN_SWEEP_COVERAGE_DEN: i64 = 3;
+
+/// How much of a row a set of already-clipped spans covers, counting audio
+/// once however many spans cover it.
+///
+/// The acoustic timeline can hold two spans of one cluster over the same
+/// audio — the rolling window writes one and the bounded boundary planner
+/// writes its own after re-analysing the region — and adding them up says a
+/// 1 200 ms row was covered for 1 772 ms. Every coverage rule in this file
+/// compares against the row's own length, so an inflated numerator does not
+/// merely round oddly: it silently disables the rule on exactly the lane where
+/// two writers are active.
+///
+/// Sorts in place; the caller owns the vector and does not reuse the order.
+fn union_ms(spans: &mut [(i64, i64)]) -> i64 {
+    spans.sort_unstable();
+    let mut total = 0i64;
+    let mut open: Option<(i64, i64)> = None;
+    for &(start, end) in spans.iter() {
+        match open {
+            // Touching counts as joined: two spans meeting exactly at 8 000 ms
+            // are one stretch of speech, not two with a zero-length gap.
+            Some((open_start, open_end)) if start <= open_end => {
+                open = Some((open_start, open_end.max(end)));
+            }
+            Some((open_start, open_end)) => {
+                total = total.saturating_add(open_end.saturating_sub(open_start));
+                open = Some((start, end));
+            }
+            None => open = Some((start, end)),
+        }
+    }
+    if let Some((open_start, open_end)) = open {
+        total = total.saturating_add(open_end.saturating_sub(open_start));
+    }
+    total
+}
+
 /// Gap allowance for a run under [`MAX_WORD_SLIVER_RUN_MS`]. Held to the same
 /// bound as the run cap, and still 95.7% correct at that distance — better than
 /// nothing, and close to what the shipped 750 ms rule achieves at 98.7%. The
@@ -5078,7 +5135,7 @@ impl LiveTranscriptBuffer {
         drop(timeline);
         if row_ms > 0
             && overlap_ms.saturating_mul(MIN_LOCAL_WINDOW_COVERAGE_DEN)
-                < row_ms.saturating_mul(MIN_LOCAL_WINDOW_COVERAGE_NUM)
+                <= row_ms.saturating_mul(MIN_LOCAL_WINDOW_COVERAGE_NUM)
         {
             // The counterpart of `local_speaker_at`'s miss log: a withhold and
             // a miss are different events and a replay that cannot tell them
@@ -5436,6 +5493,13 @@ impl LiveTranscriptBuffer {
         let row_ms = end_ms.saturating_sub(start_ms);
         let too_brief_to_decide_itself = row_ms > 0 && row_ms < MIN_EMBED_TURN_MS;
         let mut observations: HashMap<&str, usize> = HashMap::new();
+        // Clipped spans per cluster, unioned below. Summing them is wrong the
+        // moment one cluster has two spans covering the same audio, which the
+        // paced lane produces routinely: the boundary planner re-analyses a
+        // region and writes its own span beside the rolling window's. Two A
+        // spans over a 1 200 ms row summed to 1 772 ms — 148% of the row — and
+        // a coverage bar reading that number is not a bar at all.
+        let mut spans_by_cluster: HashMap<&str, Vec<(i64, i64)>> = HashMap::new();
         // LUM-0267: overlap is accumulated PER CLUSTER, not compared per span.
         //
         // This used to keep a single running best over individual spans, so a
@@ -5465,10 +5529,13 @@ impl LiveTranscriptBuffer {
                 if sweeps_across {
                     continue;
                 }
+                spans_by_cluster
+                    .entry(seg.cluster_id.as_str())
+                    .or_default()
+                    .push((start_ms.max(seg.start_ms), end_ms.min(seg.end_ms)));
                 let entry = overlap_by_cluster
                     .entry(seg.cluster_id.as_str())
                     .or_insert((0, position));
-                entry.0 += overlap;
                 entry.1 = position;
             }
         }
@@ -5483,6 +5550,11 @@ impl LiveTranscriptBuffer {
         // `a_relabel_is_reported_differently_from_a_first_attribution` caught
         // it — two clusters with 10 000 ms each, and a coin flip deciding which
         // name the reader sees.
+        for (cluster, (total, _)) in overlap_by_cluster.iter_mut() {
+            if let Some(spans) = spans_by_cluster.get_mut(cluster) {
+                *total = union_ms(spans);
+            }
+        }
         let best = overlap_by_cluster
             .iter()
             .max_by(|(_, (a_total, a_pos)), (_, (b_total, b_pos))| {
@@ -5512,7 +5584,15 @@ impl LiveTranscriptBuffer {
             return None;
         }
         let mut candidate: Option<&str> = None;
-        let mut max_overlap_ms = 0i64;
+        // Accumulated, not the largest single span. The acoustic timeline
+        // splits one person's speech across a span per embedding context plus a
+        // fresh one after every pause, so comparing the biggest single span
+        // against the row systematically understates whoever spoke longest —
+        // the same defect `local_speaker_evidence` carried until LUM-0267, in a
+        // function that had unanimity to hide it: two 400 ms spans of the one
+        // voice present covered 800 ms of a 1 000 ms row and were refused on
+        // the strength of 400.
+        let mut clipped: Vec<(i64, i64)> = Vec::new();
         for segment in timeline {
             let overlap_ms = (end_ms.min(segment.end_ms) - start_ms.max(segment.start_ms)).max(0);
             if overlap_ms == 0 {
@@ -5522,9 +5602,12 @@ impl LiveTranscriptBuffer {
                 return None;
             }
             candidate = Some(segment.cluster_id.as_str());
-            max_overlap_ms = max_overlap_ms.max(overlap_ms);
+            clipped.push((start_ms.max(segment.start_ms), end_ms.min(segment.end_ms)));
         }
-        if max_overlap_ms.saturating_mul(2) < duration_ms {
+        let covered_ms = union_ms(&mut clipped);
+        if covered_ms.saturating_mul(MIN_LOCAL_WINDOW_COVERAGE_DEN)
+            <= duration_ms.saturating_mul(MIN_LOCAL_WINDOW_COVERAGE_NUM)
+        {
             return None;
         }
         candidate.map(ToString::to_string)
@@ -5565,13 +5648,21 @@ impl LiveTranscriptBuffer {
         // does it: the acoustic timeline splits one person's speech across a
         // span per embedding context, so comparing individual spans
         // systematically understates whoever spoke longest.
-        let mut covered: HashMap<&str, i64> = HashMap::new();
+        let mut spans: HashMap<&str, Vec<(i64, i64)>> = HashMap::new();
         for segment in timeline {
             let overlap_ms = (end_ms.min(segment.end_ms) - start_ms.max(segment.start_ms)).max(0);
             if overlap_ms > 0 {
-                *covered.entry(segment.cluster_id.as_str()).or_default() += overlap_ms;
+                spans
+                    .entry(segment.cluster_id.as_str())
+                    .or_default()
+                    .push((start_ms.max(segment.start_ms), end_ms.min(segment.end_ms)));
             }
         }
+        // Unioned, not summed — see `union_ms`.
+        let covered: HashMap<&str, i64> = spans
+            .into_iter()
+            .map(|(cluster, mut clipped)| (cluster, union_ms(&mut clipped)))
+            .collect();
         // Sorted by (coverage, cluster id) so the winner never depends on
         // HashMap iteration order -- the same non-determinism trap
         // `local_speaker_evidence` documents, which a test caught there once
@@ -5580,7 +5671,7 @@ impl LiveTranscriptBuffer {
         ranked.sort_by(|(a_id, a_ms), (b_id, b_ms)| b_ms.cmp(a_ms).then_with(|| a_id.cmp(b_id)));
         let (winner, winner_ms) = *ranked.first()?;
         if winner_ms.saturating_mul(MIN_LOCAL_WINDOW_COVERAGE_DEN)
-            < duration_ms.saturating_mul(MIN_LOCAL_WINDOW_COVERAGE_NUM)
+            <= duration_ms.saturating_mul(MIN_LOCAL_WINDOW_COVERAGE_NUM)
         {
             return None;
         }
@@ -6689,11 +6780,29 @@ impl LiveTranscriptBuffer {
             // observation count is deliberately dropped: the relabel rule counts
             // supporting windows itself, from the same spans, so there is one
             // counter behind the decision rather than two that can disagree.
-            let Some((cluster_id, _observations, _overlap_ms)) =
+            let Some((cluster_id, _observations, overlap_ms)) =
                 Self::local_speaker_evidence(timeline.iter(), row.start_ms, row.end_ms)
             else {
                 continue;
             };
+            // The same coverage bar the commit-time claim clears
+            // (`local_first_window_candidate`), because this is the same claim
+            // by the same writer — both stamp `local_first_window`, and a rule
+            // that holds on one arm and not the other is not a rule.
+            //
+            // It was missing here, and the measurement found it: a 6 500 ms row
+            // named on a single 1 569 ms span, 24% of itself, by this sweep.
+            // Arriving later than the commit path means having MORE evidence,
+            // not being excused from having any: a span covering a quarter of a
+            // row is as thin an argument at the end of a turn as at the start
+            // of one.
+            let row_ms = row.end_ms.saturating_sub(row.start_ms);
+            if row_ms > 0
+                && overlap_ms.saturating_mul(MIN_SWEEP_COVERAGE_DEN)
+                    < row_ms.saturating_mul(MIN_SWEEP_COVERAGE_NUM)
+            {
+                continue;
+            }
             owners.insert(cluster_id.clone());
             if row.speaker_id.as_deref() != Some(cluster_id.as_str()) {
                 // Everything this path used to decide here lives in
@@ -9006,7 +9115,15 @@ mod tests {
                 .find(|segment| segment.id == id)
                 .and_then(|segment| segment.speaker_id)
         };
-        assert_eq!(speaker_of(&row.id).as_deref(), Some("host"));
+        // LUM-0267 changed this line. 900 ms is 22% of a four-second row, and
+        // the sweep now wants a third of one before putting a name on it — the
+        // measurement caught this same sweep naming a 6 500 ms row from a
+        // single 1 569 ms span. Bleed no longer wins a row by being the only
+        // thing anyone has looked at yet.
+        assert!(
+            speaker_of(&row.id).is_none(),
+            "900 ms of a 4 000 ms row is bleed, not an owner"
+        );
 
         b.record_local_speaker_segment(11_000, 12_000, "guest".into());
         b.record_local_speaker_segment(12_000, 12_800, "guest".into());
@@ -9014,10 +9131,43 @@ mod tests {
 
         assert_eq!(
             reassigned, 1,
-            "1 800 ms of real speech must outrank 900 ms of bleed, even though \
-             neither reaches half of a row that is mostly pause"
+            "1 800 ms of real speech owns this row, even though it does not \
+             reach half of one that is mostly pause"
         );
         assert_eq!(speaker_of(&row.id).as_deref(), Some("guest"));
+
+        // The relabel this fixture used to cover, with an incumbent holding its
+        // row on evidence rather than on having been first: the challenger
+        // still has to out-cover them, and does.
+        let contested = LiveTranscriptBuffer::new("m-mostly-pause-contested".into());
+        contested.set_local_first(true);
+        contested.record_local_speaker_segment(10_000, 11_500, "host".into());
+        let (held, _) = contested.push_final_segment(
+            10_000,
+            14_000,
+            "and then... the other thing.".into(),
+            None,
+            None,
+            None,
+        );
+        let _ = contested.attribute_segments_to_local_speakers_in_range(10_000, 11_500);
+        let held_by = |id: &str| -> Option<String> {
+            contested
+                .snapshot_segments()
+                .into_iter()
+                .find(|segment| segment.id == id)
+                .and_then(|segment| segment.speaker_id)
+        };
+        assert_eq!(
+            held_by(&held.id).as_deref(),
+            Some("host"),
+            "1 500 ms of 4 000 clears the sweep's third"
+        );
+        contested.record_local_speaker_segment(11_500, 12_500, "guest".into());
+        contested.record_local_speaker_segment(12_500, 13_400, "guest".into());
+        let (_, swapped) = contested.attribute_segments_to_local_speakers_in_range(11_500, 14_000);
+        assert_eq!(swapped, 1, "1 900 ms outranks 1 500 ms");
+        assert_eq!(held_by(&held.id).as_deref(), Some("guest"));
     }
 
     /// A merged run that swallows a whole previous turn must not glue it to the
@@ -10015,26 +10165,90 @@ mod tests {
         );
     }
 
-    /// Exactly one millisecond either side of the bar, pinned, because "half"
+    /// Exactly one millisecond either side of the bar, pinned, because the bar
     /// is the whole rule and a rounding slip in it is invisible in a total.
+    ///
+    /// The bar is a MAJORITY of the row, not a tie. An even split is two
+    /// people's row, and naming it for either is a coin flip dressed as a
+    /// decision — which is what it was: the last boundary row on the live
+    /// measurement was decided on exactly half, and decided wrong.
     #[test]
-    fn the_coverage_floor_sits_at_exactly_half_the_row() {
-        let short = LiveTranscriptBuffer::new("m-coverage-floor-under".into());
-        short.set_local_first(true);
-        short.record_local_speaker_segment(0, 5_499, "outgoing".into());
-        let (under, _) =
-            short.push_final_segment(4_000, 7_000, "one ms short".into(), None, None, None);
-        assert!(under.speaker_id.is_none(), "1 499 of 3 000 is under half");
-
-        let exact = LiveTranscriptBuffer::new("m-coverage-floor-exact".into());
-        exact.set_local_first(true);
-        exact.record_local_speaker_segment(0, 5_500, "outgoing".into());
+    fn the_coverage_floor_wants_a_majority_of_the_row_not_a_tie() {
+        let tied = LiveTranscriptBuffer::new("m-coverage-floor-tied".into());
+        tied.set_local_first(true);
+        tied.record_local_speaker_segment(0, 5_500, "outgoing".into());
         let (at, _) =
-            exact.push_final_segment(4_000, 7_000, "exactly half".into(), None, None, None);
+            tied.push_final_segment(4_000, 7_000, "exactly half".into(), None, None, None);
+        assert!(
+            at.speaker_id.is_none(),
+            "1 500 of 3 000 is a tie, and a tie names nobody"
+        );
+
+        let majority = LiveTranscriptBuffer::new("m-coverage-floor-majority".into());
+        majority.set_local_first(true);
+        majority.record_local_speaker_segment(0, 5_501, "outgoing".into());
+        let (over, _) =
+            majority.push_final_segment(4_000, 7_000, "one ms over".into(), None, None, None);
         assert_eq!(
-            at.speaker_id.as_deref(),
+            over.speaker_id.as_deref(),
             Some("outgoing"),
-            "1 500 of 3 000 is half, and half is enough"
+            "1 501 of 3 000 is a majority, and a majority decides"
+        );
+    }
+
+    /// `union_ms` counts audio once however many spans cover it, and the paced
+    /// lane is why it has to: two writers analyse the same region and each
+    /// records its own span, so summing them reported a 1 200 ms row as covered
+    /// for 1 772 ms. Every coverage rule here divides by the row's own length,
+    /// so a numerator that can exceed it does not round oddly — it turns the
+    /// rule off, on precisely the lane where both writers are running.
+    #[test]
+    fn coverage_counts_overlapping_spans_of_one_voice_once() {
+        // The measured shape: two A spans over a 1 200 ms row, 600 ms and
+        // 1 172 ms, overlapping between 8 000 and 8 572.
+        let mut doubled = [(8_000, 8_600), (7_400, 8_572)];
+        assert_eq!(union_ms(&mut doubled), 1_200, "the row, not 1 772");
+
+        // Disjoint spans still add up, which is the case the union must not
+        // break: one person split across two contexts owns both stretches.
+        let mut disjoint = [(0, 400), (900, 1_500)];
+        assert_eq!(union_ms(&mut disjoint), 1_000);
+
+        // Touching counts as joined — two spans meeting exactly at a boundary
+        // are one stretch of speech, not two with a zero-length gap.
+        let mut touching = [(0, 400), (400, 900)];
+        assert_eq!(union_ms(&mut touching), 900);
+
+        // Fully engulfed contributes nothing of its own.
+        let mut engulfed = [(0, 2_000), (500, 900)];
+        assert_eq!(union_ms(&mut engulfed), 2_000);
+
+        // Unsorted input, because the timeline is append-ordered by when a span
+        // was WRITTEN, not by when the audio happened — the boundary planner
+        // routinely appends a span that starts earlier than the one before it.
+        let mut unsorted = [(900, 1_500), (0, 400), (300, 950)];
+        assert_eq!(union_ms(&mut unsorted), 1_500);
+
+        assert_eq!(union_ms(&mut []), 0);
+    }
+
+    /// The rule that bug defeated, end to end: a row whose only real evidence
+    /// is a minority of it stays unnamed even when a second writer has recorded
+    /// its own overlapping span of the same voice.
+    #[test]
+    fn a_second_writers_duplicate_span_does_not_buy_a_row_more_coverage() {
+        let b = LiveTranscriptBuffer::new("m-duplicate-span-coverage".into());
+        b.set_local_first(true);
+        // Two spans of one cluster covering the same 1 400 ms of a 3 000 ms
+        // row. Summed they are 2 700 ms and clear half; unioned they are
+        // 1 400 ms and do not.
+        b.record_local_speaker_segment(2_600, 4_000, "outgoing".into());
+        b.record_local_speaker_segment(2_700, 4_000, "outgoing".into());
+        let (row, _) =
+            b.push_final_segment(2_600, 5_600, "the next person".into(), None, None, None);
+        assert!(
+            row.speaker_id.is_none(),
+            "1 400 ms of a 3 000 ms row, recorded twice, is still 1 400 ms"
         );
     }
 

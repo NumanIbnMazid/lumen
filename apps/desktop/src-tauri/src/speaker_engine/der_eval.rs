@@ -4289,6 +4289,47 @@ fn captured_live_local_first_replay() {
             "  wrong rows that are one person's: {single_truth_rows}  \
              rows shared by two speakers (unattributable as one row): {mixed_truth_rows}"
         );
+        // `LUMEN_LIVE_REPLAY_TRACE_WRONG=1` prints each wrong row beside the
+        // acoustic spans underneath it. A percentage says how much is wrong;
+        // this says what is wrong, which is the difference between guessing at
+        // a fix and choosing one. Off by default — it is per-row output on a
+        // gate that otherwise prints six lines.
+        if std::env::var("LUMEN_LIVE_REPLAY_TRACE_WRONG").is_ok() {
+            let timeline = buffer.local_timeline_snapshot_for_test();
+            println!("  --- wrong rows in detail ---");
+            for segment in &segments {
+                let (Some(truth_speaker), Some(cluster)) = (
+                    truth_for(segment.start_ms, segment.end_ms),
+                    segment.speaker_id.as_deref(),
+                ) else {
+                    continue;
+                };
+                let Some(assigned) = dominant.get(cluster) else {
+                    continue;
+                };
+                if *assigned == truth_speaker {
+                    continue;
+                }
+                let spans: Vec<String> = timeline
+                    .iter()
+                    .filter(|(start, end, _)| *start < segment.end_ms && *end > segment.start_ms)
+                    .map(|(start, end, id)| {
+                        let overlap = segment.end_ms.min(*end) - segment.start_ms.max(*start);
+                        let reader = dominant.get(id.as_str()).copied().unwrap_or("?");
+                        format!("{start}..{end} {id}({reader}) +{overlap}ms")
+                    })
+                    .collect();
+                println!(
+                    "  row {}..{} ({}ms) truth={truth_speaker} got={cluster}({assigned}) \
+                     reason={} spans=[{}]",
+                    segment.start_ms,
+                    segment.end_ms,
+                    segment.end_ms - segment.start_ms,
+                    segment.speaker_update_reason.as_deref().unwrap_or("(none)"),
+                    spans.join(", ")
+                );
+            }
+        }
         println!("  wrong rows by writer:   {wrong_reasons:?}");
         println!("  correct rows by writer: {correct_reasons:?}");
         if let Ok(max_wrong) = std::env::var("LUMEN_LIVE_REPLAY_MAX_WRONG_PCT") {

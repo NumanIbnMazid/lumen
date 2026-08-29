@@ -863,3 +863,102 @@ memory and lifecycle decision, and it would relabel rows a reader has already
 read, which this file gates deliberately. That is its own ticket with its own
 measurement, and the instrument to judge it by already exists and costs four
 seconds.
+
+## Update — 2026-08-30 (later): the per-row trace, and three more defects it found
+
+Percentages say *how much* is wrong. `LUMEN_LIVE_REPLAY_TRACE_WRONG=1` says
+*what* is wrong: each wrong row beside the acoustic spans underneath it, with
+each span's overlap and which reader its cluster stands for. Four rows became
+four separate diagnoses in one run, and three of them were defects nobody had
+seen — including one in the fix committed an hour earlier.
+
+```
+row 35600..42100 (6500ms) truth=B got=…(A) reason=local_first_window
+  spans=[40000..41569 …(A) +1569ms]
+```
+
+A 6 500 ms row named from a single 1 569 ms span — 24% of itself.
+
+### 1. The coverage floor was on one arm of a two-armed writer
+
+`local_first_window` is stamped by two paths: the commit-time claim and the
+rolling sweep. The floor went on the first. The sweep — which arrives *later*,
+with more evidence, and is therefore not excused from having any — had no
+coverage bar at all. That is the row above.
+
+The sweep's bar is deliberately lower than the commit path's: a third of the row
+rather than half. The commit path decides while the embedder is still behind the
+words, so a row's uncovered remainder is probably audio nobody has looked at
+yet. The sweep runs *because* a covering window finished embedding, so an
+uncovered remainder there is much more often a real pause inside a sentence — and
+a row with two long pauses cannot reach half however clearly one person owns it
+(`a_better_supported_challenger_still_takes_a_row_that_is_mostly_pause`, which
+is now the fixture pinning both halves of that). Between a quarter and a third
+is where the pause-shaped row and the nobody-listened-to row separate.
+
+### 2. Half was a tie, and a tie was being resolved as a decision
+
+```
+row 7400..8600 (1200ms) truth=B got=…(A) spans=[8000..11999 …(A) +600ms]
+```
+
+Exactly half the row, and no evidence at all about its first 600 ms — the mirror
+of the bug already fixed here: not the outgoing speaker's tail lapping forward,
+but the incoming speaker's run reaching back. `≥ half` admitted it. The bar is a
+majority now, in all three places that hold one, and an even split names nobody.
+
+Refusing it at the acoustic writer alone was not enough: the textual adjacency
+repair simply inherited the row from a neighbour and produced the same wrong
+name under a different reason. `unambiguous_local_speaker_at`, which is what
+that repair asks for support, now applies the same majority bar — and no longer
+compares the *largest single span* against the row, which was the same
+understating defect `local_speaker_evidence` carried until earlier today, hidden
+here behind the unanimity requirement.
+
+### 3. Coverage was summed, so it could exceed 100%
+
+The one found in the fix itself, and only visible in the paced lane:
+
+```
+row 7400..8600 (1200ms) spans=[8000..11999 (A) +600ms, 5400..8572 (A) +1172ms]
+```
+
+Two spans of one cluster over the same audio — the rolling window wrote one, the
+bounded boundary planner wrote its own after re-analysing the region — summing to
+1 772 ms of a 1 200 ms row. Every coverage rule divides by the row's own length,
+so an inflated numerator does not round oddly, it **turns the rule off**, on
+exactly the lane where two writers are running. `union_ms` counts audio once.
+
+Score-neutral on both lanes, and kept anyway: this is not a tuning change
+chasing a number, it is a rule that did not mean what it said.
+
+### Measured
+
+| live replay | at the reported symptom | this morning | now |
+|---|---|---|---|
+| rows wrong, unpaced | 23.3% | 13.3% | **6.7%** |
+| rows unnamed, unpaced | — | 10.0% | 16.7% |
+| rows correct, unpaced | — | 76.7% | 76.7% |
+| rows wrong, paced | 26.7% | 13.3% | 13.3% |
+| rows unnamed, paced | — | 3.3% | 3.3% |
+| rows correct, paced | 73.3% | 83.3% | 83.3% |
+
+Unpaced trades two wrong rows for two unnamed ones, which is the decision on
+record — an unattributed row is visibly uncertain and a reader can fix it; a
+confident wrong name is a quote in somebody's mouth. Paced pays nothing. Gates:
+unpaced wrong ≤8% (was 18 this morning), unnamed ≤18%; paced unchanged at
+wrong ≤14%, unnamed ≤4%.
+
+### What is left, named exactly
+
+Both remaining unpaced rows, and three of the four paced ones, are the same
+thing: a stretch of one reader's audio whose embeddings landed on another
+reader's centroid, covering 85–100% of the row. No attribution rule can help —
+the timeline itself is wrong there, and it needs the re-clustering pass described
+above.
+
+The fourth paced row is not that. It is a genuine near-tie: C covers 1 315 ms of
+it and D covers 1 299 ms, D holds it, and the relabel bar refuses a challenger
+with one supporting window. Truth is C, and C leads by **16 ms**. That bar exists
+to stop a visible name flip-flopping on one window's evidence, and a 16 ms lead
+is exactly the evidence it should refuse. Left alone deliberately.

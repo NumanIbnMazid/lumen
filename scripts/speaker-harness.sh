@@ -280,11 +280,11 @@ PROFILES
       LUMEN_LIVE_REPLAY_PROFILES="$LIVE_PROFILES" \
       LUMEN_LIVE_REPLAY_TRUTH=4 \
       LUMEN_LIVE_REPLAY_MAX_SPURIOUS="${LIVE_MAX_SPURIOUS:-0}" \
-      LUMEN_LIVE_REPLAY_MAX_WRONG_PCT="${LIVE_MAX_WRONG_PCT:-14}" \
-      LUMEN_LIVE_REPLAY_MAX_UNNAMED_PCT="${LIVE_MAX_UNNAMED_PCT:-11}" \
+      LUMEN_LIVE_REPLAY_MAX_WRONG_PCT="${LIVE_MAX_WRONG_PCT:-8}" \
+      LUMEN_LIVE_REPLAY_MAX_UNNAMED_PCT="${LIVE_MAX_UNNAMED_PCT:-18}" \
       cargo test --bin lumen speaker_engine::der_eval::captured_live_local_first_replay \
       -- --ignored --nocapture ) > "$LOG" 2>&1; then
-    grep -E "captured live|audio=|distinct transcript owners|relabel writers|live row truth|median row length|wrong rows took|wrong rows that are|wrong rows by writer|correct rows by writer|enrolled .* voice profiles|library recognition|^  \"A" "$LOG" || true
+    grep -E "captured live|audio=|distinct transcript owners|relabel writers|live row truth|median row length|wrong rows took|wrong rows that are|wrong rows in detail|^  row [0-9]|wrong rows by writer|correct rows by writer|enrolled .* voice profiles|library recognition|^  \"A" "$LOG" || true
     echo "  live-path gate PASS"
   else
     tail -30 "$LOG"
@@ -355,7 +355,7 @@ PROFILES
       LUMEN_LIVE_REPLAY_ASSERT_SECOND_WRITER=1 \
       cargo test --bin lumen speaker_engine::der_eval::captured_live_local_first_replay \
       -- --ignored --nocapture ) > "$LOG" 2>&1; then
-    grep -E "boundary lane:|relabel writers|distinct transcript owners|live row truth" "$LOG" || true
+    grep -E "boundary lane:|relabel writers|distinct transcript owners|live row truth|median row length|wrong rows took|wrong rows that are|wrong rows in detail|^  row [0-9]|wrong rows by writer|correct rows by writer" "$LOG" || true
     echo "  paced live-path gate PASS"
   else
     tail -30 "$LOG"
