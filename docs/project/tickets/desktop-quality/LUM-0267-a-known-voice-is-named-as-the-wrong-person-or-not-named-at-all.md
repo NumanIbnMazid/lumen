@@ -631,7 +631,7 @@ wrong rows took: previous speaker=3 next=1 unrelated=1
 wrong rows by writer: {"finalize_local_timeline": 1, "local_first_window": 4}
 ```
 
-Four bounded experiments, each measured and each reverted:
+Five bounded experiments, each measured and each reverted:
 
 1. **Absorption needs authority-grade evidence** — required a thin cluster to
    carry ≥2 observations before its centroid could "decisively prefer" an
@@ -650,17 +650,33 @@ Four bounded experiments, each measured and each reverted:
    bar. No effect — those runs are *below* the floor, which is why no acoustic
    evidence exists either way.
 
-### The one lever the measurement points at
+### Attempt 5, and the one lever that remains
 
 These wrong turns are 2–3 s. Matched against an enrolled **library profile**,
 the identification leg gets that length right 96.7–100% of the time. Matched
 against a **cluster centroid** built from meeting audio, it does not. The
 centroid is the weaker reference, and turn attribution goes through it.
 
-**Routing a turn against the library when one exists** is the next thing to try.
-It is an architectural change rather than a tweak — clustering and identification
-are deliberately separate, and a library may be absent — so it wants its own
-ticket and its own measurement. The instrument now exists and costs four seconds.
+**Routing a turn against the library when one exists** was the next thing to try,
+and it is attempt 5. Implemented as `cluster_bound_to_confident_library_match`:
+a turn whose own embedding clears the single-observation match floor against one
+profile, with the runner-up a clear distance behind, prefers the cluster already
+bound to that profile over nearest-centroid. Narrow by construction — it could
+only ever return a cluster that already carried the profile, never create or
+rename one.
+
+**No measurable effect, unpaced or paced.** Reverted rather than shipped, and
+the reason it did nothing is instructive: the wrong rows come from
+`local_first_window`, which reads the local *timeline*, and the timeline span
+was written earlier by whichever arm of the worker decided that turn. When that
+arm is the origination path rather than `acoustic_candidate_for_turn`, this
+lookup never runs. Early in a session there is also no named cluster to prefer
+yet, because recognition needs observations first — so the turns most likely to
+be wrong are exactly the ones this cannot help.
+
+Doing it properly means moving the library into the turn→cluster decision
+itself, not layering a preference in front of one of its arms. That is
+architectural, and it wants its own ticket.
 
 ### AMI's offline over-split stays open
 
