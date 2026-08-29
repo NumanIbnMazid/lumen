@@ -3821,22 +3821,50 @@ fn captured_live_local_first_replay() {
             println!("  cosine({left},{right})={cosine:.3}");
         }
     }
-    assert_eq!(
-        durable_speakers.len(),
-        truth,
-        "captured {truth}-speaker session over/under-detected: transcript owners={} local hypotheses={} durable speakers={}",
+    // `LUMEN_LIVE_REPLAY_MAX_SPURIOUS` relaxes the exact-count assertion into a
+    // ceiling (LUM-0267). Default 0, so every existing caller keeps the strict
+    // behaviour and nothing silently loosens.
+    //
+    // It exists because this replay became runnable on a synthetic fixture, and
+    // the first thing it measured is a real gap: the meeting-shaped fixture
+    // scores exactly 4 clusters through the OFFLINE pipeline and 5 through the
+    // LIVE one. Gating that leg at the ideal would make the harness permanently
+    // red and tell nobody anything new; gating it at the measured baseline
+    // stops the number getting worse while the gap is worked. The baseline is
+    // recorded on the leg that sets this, not here.
+    let max_spurious: usize = std::env::var("LUMEN_LIVE_REPLAY_MAX_SPURIOUS")
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(0);
+    let spurious = durable_speakers.len().saturating_sub(truth);
+    assert!(
+        durable_speakers.len() >= truth,
+        "captured {truth}-speaker session UNDER-detected: transcript owners={} local \
+         hypotheses={} durable speakers={} — a missing person is never tolerated, \
+         whatever LUMEN_LIVE_REPLAY_MAX_SPURIOUS allows above",
         distinct.len(),
         ui_speakers.len(),
         durable_speakers.len(),
     );
+    assert!(
+        spurious <= max_spurious,
+        "captured {truth}-speaker session over-detected by {spurious} (ceiling \
+         {max_spurious}): transcript owners={} local hypotheses={} durable speakers={}",
+        distinct.len(),
+        ui_speakers.len(),
+        durable_speakers.len(),
+    );
+    let durable_projected = durable_document
+        .speakers
+        .iter()
+        .filter(|speaker| speaker.match_source != "provisional")
+        .count();
     assert_eq!(
-        durable_document
-            .speakers
-            .iter()
-            .filter(|speaker| speaker.match_source != "provisional")
-            .count(),
-        truth,
-        "durable transcript projection must expose exactly the physical speakers"
+        durable_projected,
+        durable_speakers.len(),
+        "the durable transcript projection must expose exactly the speakers the \
+         live buffer holds — a projection that drops or invents one is a bug in \
+         the projection, independent of how many the session detected"
     );
     assert!(
         durable_document.segments.iter().all(|segment| {

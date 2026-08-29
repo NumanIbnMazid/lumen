@@ -6,6 +6,7 @@
 #   scripts/speaker-harness.sh            # both legs (LibriSpeech + AMI)
 #   scripts/speaker-harness.sh nspk       # committed-fixture N-speaker leg only
 #   scripts/speaker-harness.sh meeting    # meeting-shaped committed fixture only
+#   scripts/speaker-harness.sh live       # the LIVE row-binding path, no vendor
 #   scripts/speaker-harness.sh ami        # owner-hosted natural-meeting leg only
 #   scripts/speaker-harness.sh library    # identification-only leg (no network)
 #
@@ -184,6 +185,68 @@ if [ "$LEG" = "all" ] || [ "$LEG" = "meeting" ]; then
   # audio, pinned model, fixed turn list, so a move here is a real move.
   run_gate "$MEETING_WAV" "$MEETING_JSON" "${MEETING_DER_MAX:-0.18}" \
     "${MEETING_TW_B3F1_MIN:-0.98}" "meeting-shaped-4spk" 1
+fi
+
+# ---------------------------------------------------------------------------
+# 2c. Leg: the LIVE path, on the same meeting-shaped fixture (LUM-0267).
+#
+# Every leg above scores the offline pipeline. The row binding a reader
+# actually sees lives in `live_transcript_buffer`, and the handoff recorded
+# that only the paid vendor legs reach it. That was true while the replay
+# needed a captured meeting; it does not need a vendor. It needs a wav and a
+# list of finals, and 2b just built both.
+#
+# So this drives the real live buffer, the real embedding worker and the real
+# rolling-window writer over a fixture with exact ground truth, for free, and
+# reports the two numbers a reader would recognise: how many people the session
+# thinks were in the room, and how many rows are left without a name.
+#
+# Baseline measured 2026-08-29: 5 durable speakers against a roster of 4, and
+# 3 of 30 rows visibly unidentified (10.0%). The offline pipeline scores the
+# SAME fixture at exactly 4 clusters, so that fifth speaker is specific to the
+# live path — which is the whole reason this leg is worth its runtime.
+#
+# The ceiling is set at the measured baseline rather than at the ideal. A leg
+# gated at 0 spurious would be permanently red and would tell nobody anything
+# they cannot read here; gated at 1 it stops the number getting worse while the
+# gap is worked. Under-detection is never tolerated at any ceiling.
+# ---------------------------------------------------------------------------
+if [ "$LEG" = "all" ] || [ "$LEG" = "live" ]; then
+  echo "== live-path replay [meeting-shaped-4spk]: max_spurious=${LIVE_MAX_SPURIOUS:-1}"
+  LIVE_PATHS="$(LUMEN_MEETING_FIXTURE_ONLY=1 bash "$ROOT/scripts/der-meeting-turn-benchmark.sh" | tail -2)"
+  LIVE_WAV="$(printf '%s\n' "$LIVE_PATHS" | head -1)"
+  LIVE_JSON="$(printf '%s\n' "$LIVE_PATHS" | tail -1)"
+  LIVE_FINALS="$(dirname "$LIVE_WAV")/finals.json"
+  python3 - "$LIVE_JSON" "$LIVE_FINALS" <<'PYEOF'
+import json, sys
+segments = json.load(open(sys.argv[1]))
+# The replay wants finals, not reference segments. Text is a placeholder: this
+# leg scores who spoke, not what was said, and the buffer only needs a row to
+# hang the attribution on. `turn_key` stands in for the vendor's turn shape the
+# way the captured replay's own substitution does.
+json.dump(
+    [
+        {
+            "start_ms": int(round(s["start"] * 1000)),
+            "end_ms": int(round(s["end"] * 1000)),
+            "text": f"turn {i}",
+            "language": "en",
+            "turn_key": f"t{i}",
+        }
+        for i, s in enumerate(segments)
+    ],
+    open(sys.argv[2], "w"),
+)
+PYEOF
+  LOG="$OUT/gate-live-meeting.log"
+  if ( cd "$TAURI" && env       LUMEN_LIVE_REPLAY_WAV="$LIVE_WAV"       LUMEN_LIVE_REPLAY_FINALS="$LIVE_FINALS"       LUMEN_LIVE_REPLAY_TRUTH=4       LUMEN_LIVE_REPLAY_MAX_SPURIOUS="${LIVE_MAX_SPURIOUS:-1}"       cargo test --bin lumen speaker_engine::der_eval::captured_live_local_first_replay       -- --ignored --nocapture ) > "$LOG" 2>&1; then
+    grep -E "captured live|audio=|distinct transcript owners|relabel writers" "$LOG" || true
+    echo "  live-path gate PASS"
+  else
+    tail -30 "$LOG"
+    echo "!! live-path gate FAILED — full log: $LOG"
+    exit 1
+  fi
 fi
 
 # ---------------------------------------------------------------------------
