@@ -206,10 +206,19 @@ fi
 # scores at exactly 4. That is fixed (the single-observation distinctness bar in
 # `gates.rs`), so the ceiling is 0 — where it belongs.
 #
-# Current: 4 durable speakers against a roster of 4, 3 of 30 rows visibly
-# unidentified (10.0%). The unidentified rate did NOT move when the fifth
-# speaker went away, which is the part worth checking on any future change
-# here: it is easy to remove a spurious person by refusing to name anyone.
+# Current: 4 durable speakers against a roster of 4, and every row scored
+# against the fixture's own reference — correct 66.7%, wrong 23.3%, unnamed
+# 10.0%, all four readers covered by a distinct cluster.
+#
+# The row score exists because the speaker COUNT is not trustworthy alone: a run
+# that merges two real readers and mints two fragments reports the right number,
+# because the errors cancel. That happened here before the fix.
+#
+# Read the 23.3% next to the meeting-shaped offline leg above, which reports
+# conf% 1.08% on the SAME audio. Both are correct. The offline number is
+# time-weighted, so a wrong one-second interjection barely moves it, while a
+# reader sees one wrong row in four. That gap is how every offline gate in this
+# repository stayed green through repeated reports of wrong names.
 # ---------------------------------------------------------------------------
 if [ "$LEG" = "all" ] || [ "$LEG" = "live" ]; then
   echo "== live-path replay [meeting-shaped-4spk]: max_spurious=${LIVE_MAX_SPURIOUS:-0}"
@@ -239,8 +248,17 @@ json.dump(
 )
 PYEOF
   LOG="$OUT/gate-live-meeting.log"
-  if ( cd "$TAURI" && env       LUMEN_LIVE_REPLAY_WAV="$LIVE_WAV"       LUMEN_LIVE_REPLAY_FINALS="$LIVE_FINALS"       LUMEN_LIVE_REPLAY_TRUTH=4       LUMEN_LIVE_REPLAY_MAX_SPURIOUS="${LIVE_MAX_SPURIOUS:-1}"       cargo test --bin lumen speaker_engine::der_eval::captured_live_local_first_replay       -- --ignored --nocapture ) > "$LOG" 2>&1; then
-    grep -E "captured live|audio=|distinct transcript owners|relabel writers" "$LOG" || true
+  if ( cd "$TAURI" && env \
+      LUMEN_LIVE_REPLAY_WAV="$LIVE_WAV" \
+      LUMEN_LIVE_REPLAY_FINALS="$LIVE_FINALS" \
+      LUMEN_LIVE_REPLAY_TRUTH_SEGMENTS="$LIVE_JSON" \
+      LUMEN_LIVE_REPLAY_TRUTH=4 \
+      LUMEN_LIVE_REPLAY_MAX_SPURIOUS="${LIVE_MAX_SPURIOUS:-0}" \
+      LUMEN_LIVE_REPLAY_MAX_WRONG_PCT="${LIVE_MAX_WRONG_PCT:-25}" \
+      LUMEN_LIVE_REPLAY_MAX_UNNAMED_PCT="${LIVE_MAX_UNNAMED_PCT:-12}" \
+      cargo test --bin lumen speaker_engine::der_eval::captured_live_local_first_replay \
+      -- --ignored --nocapture ) > "$LOG" 2>&1; then
+    grep -E "captured live|audio=|distinct transcript owners|relabel writers|live row truth" "$LOG" || true
     echo "  live-path gate PASS"
   else
     tail -30 "$LOG"

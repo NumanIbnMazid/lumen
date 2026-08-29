@@ -3779,6 +3779,126 @@ fn captured_live_local_first_replay() {
         segments.len(),
         visible_unidentified_rate * 100.0,
     );
+    // LUM-0267: score every row against the fixture's own reference, not just
+    // count speakers.
+    //
+    // The count alone is not trustworthy, and this replay proved it: a run that
+    // merged two real readers together AND minted two fragments reported the
+    // right number of speakers, because the errors cancelled. miss% and conf%
+    // are the numbers the offline meeting benchmark already reports and the two
+    // the owner's symptoms map onto — a row with no name, and a row with
+    // somebody else's name.
+    //
+    // Optional: without `LUMEN_LIVE_REPLAY_TRUTH_SEGMENTS` nothing here runs, so
+    // every existing caller of this replay is unchanged.
+    if let Ok(truth_path) = std::env::var("LUMEN_LIVE_REPLAY_TRUTH_SEGMENTS") {
+        #[derive(serde::Deserialize)]
+        struct TruthSpan {
+            start: f64,
+            end: f64,
+            speaker: String,
+        }
+        let spans: Vec<TruthSpan> = serde_json::from_slice(
+            &std::fs::read(&truth_path).expect("read replay truth segments"),
+        )
+        .expect("parse replay truth segments");
+        // Whose speech does this row mostly cover?
+        let truth_for = |start_ms: i64, end_ms: i64| -> Option<&str> {
+            let mut best: Option<(i64, &str)> = None;
+            for span in &spans {
+                let s = (span.start * 1000.0) as i64;
+                let e = (span.end * 1000.0) as i64;
+                let overlap = end_ms.min(e).saturating_sub(start_ms.max(s));
+                if overlap > 0 && best.is_none_or(|(b, _)| overlap > b) {
+                    best = Some((overlap, span.speaker.as_str()));
+                }
+            }
+            best.map(|(_, speaker)| speaker)
+        };
+        // A cluster stands for whichever real person it covers most. Scoring a
+        // cluster id against a reader name directly would just measure that the
+        // two naming schemes differ.
+        let mut cluster_truth_ms: HashMap<(&str, &str), i64> = HashMap::new();
+        for segment in &segments {
+            let (Some(cluster), Some(truth_speaker)) = (
+                segment.speaker_id.as_deref(),
+                truth_for(segment.start_ms, segment.end_ms),
+            ) else {
+                continue;
+            };
+            *cluster_truth_ms
+                .entry((cluster, truth_speaker))
+                .or_default() += segment.end_ms.saturating_sub(segment.start_ms);
+        }
+        let mut dominant: HashMap<&str, &str> = HashMap::new();
+        for ((cluster, truth_speaker), ms) in &cluster_truth_ms {
+            let better = dominant
+                .get(cluster)
+                .and_then(|current| cluster_truth_ms.get(&(*cluster, *current)))
+                .is_none_or(|best| ms > best);
+            if better {
+                dominant.insert(cluster, truth_speaker);
+            }
+        }
+        let (mut correct, mut wrong, mut unnamed, mut unscorable) = (0usize, 0, 0, 0);
+        for segment in &segments {
+            let Some(truth_speaker) = truth_for(segment.start_ms, segment.end_ms) else {
+                unscorable += 1;
+                continue;
+            };
+            match segment.speaker_id.as_deref() {
+                None => unnamed += 1,
+                Some(cluster) => {
+                    if dominant.get(cluster) == Some(&truth_speaker) {
+                        correct += 1;
+                    } else {
+                        wrong += 1;
+                    }
+                }
+            }
+        }
+        let scored = correct + wrong + unnamed;
+        let pct = |n: usize| {
+            if scored == 0 {
+                0.0
+            } else {
+                n as f64 * 100.0 / scored as f64
+            }
+        };
+        // Distinct readers actually covered, which is the count a merge cannot
+        // hide: two readers folded into one cluster show up here as one.
+        let covered: HashSet<&str> = dominant.values().copied().collect();
+        println!(
+            "live row truth: rows={scored} correct={correct} ({:.1}%) wrong={wrong} ({:.1}%) \
+             unnamed={unnamed} ({:.1}%) unscorable={unscorable} distinct-readers-covered={}/{truth}",
+            pct(correct),
+            pct(wrong),
+            pct(unnamed),
+            covered.len(),
+        );
+        if let Ok(max_wrong) = std::env::var("LUMEN_LIVE_REPLAY_MAX_WRONG_PCT") {
+            let bar: f64 = max_wrong
+                .trim()
+                .parse()
+                .expect("MAX_WRONG_PCT must be a number");
+            assert!(
+                pct(wrong) <= bar,
+                "live rows carrying somebody else's name: {:.1}% (ceiling {bar:.1}%)",
+                pct(wrong)
+            );
+        }
+        if let Ok(max_unnamed) = std::env::var("LUMEN_LIVE_REPLAY_MAX_UNNAMED_PCT") {
+            let bar: f64 = max_unnamed
+                .trim()
+                .parse()
+                .expect("MAX_UNNAMED_PCT must be a number");
+            assert!(
+                pct(unnamed) <= bar,
+                "live rows left without a name: {:.1}% (ceiling {bar:.1}%)",
+                pct(unnamed)
+            );
+        }
+    }
     for speaker in &ui_speakers {
         let owned: Vec<_> = segments
             .iter()
