@@ -525,7 +525,7 @@ default harness run; the command is in the leg's comment.
 | over-split, meeting fixture | asserted |
 | over-split, AMI | watched (6 vs 4) |
 
-## Owner decision needed: `finalize_adjacent` and the interjection coin-flip
+## Owner decision taken (2026-08-29): `finalize_adjacent` and the interjection coin-flip
 
 The live row score attributes the residual wrong rows to three writers:
 
@@ -570,6 +570,34 @@ unnamed rows — a cost this 30-row fixture cannot size.
 Against that sits the recorded owner preference (LUM-0230 finding 3/8): **an
 unattributed row beats a wrong name.**
 
-That is a product decision with real cost on both sides and a two-row sample, so
-it is the owner's, not mine. The change itself is three lines and the
-measurement to re-check it is one command.
+### Decided: fewer wrong names, more unnamed
+
+The owner chose the trade on 2026-08-29 with both numbers in front of them.
+Shipped, measured on the meeting-shaped live replay:
+
+| | correct | wrong | unnamed |
+| --- | --- | --- | --- |
+| before | 66.7% | **23.3%** | 10.0% |
+| after | **70.0%** | **16.7%** | 13.3% |
+
+Rows carrying somebody else's name fall by **28% relative**. Correct rises
+rather than merely holding, because one of the two rows was picked up correctly
+by a later writer instead of going unnamed.
+
+`finalize_still_inherits_a_run_only_unresolved_evidence_covers` asserted the
+reversed behaviour and now asserts the new one under a name that says what it
+checks, with the decision and its date recorded on it. Two carve-outs keep the
+rule from being a blanket refusal and both are tested: a 150 ms sliver, which
+can never earn its own embedding and keeps its measured 95.7%; and a session
+whose acoustic engine produced nothing at all, where waiting for support would
+wait forever.
+
+The known cost, stated plainly because nobody should rediscover it as a bug: the
+reader's own short fillers now go unnamed when no window covered them.
+
+### Live-path gates now
+| gate | value |
+| --- | --- |
+| rows carrying somebody else's name | ≤ 18% (at 16.7%) |
+| rows left with no name | ≤ 15% (at 13.3%) |
+| spurious durable speakers | 0 |
