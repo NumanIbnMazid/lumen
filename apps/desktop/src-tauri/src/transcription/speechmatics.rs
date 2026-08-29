@@ -3321,10 +3321,13 @@ mod tests {
         let api_hits = Arc::new(TestAtomicUsize::new(0));
         let api = run_reconnect_token_api(api_listener, Arc::clone(&api_hits), vendor_url.clone());
 
-        std::env::set_var("LUMEN_TEST_REPLAY", "1");
-        std::env::set_var("LUMEN_TEST_DATA_DIR", &data_dir);
-        std::env::set_var("LUMEN_TEST_API_TOKEN", "synthetic-bearer");
-        std::env::set_var("LUMEN_TEST_API_USER_ID", "synthetic-user");
+        // Removed again when `_env` drops; see `TestEnvVars`.
+        let _env = crate::sync_util::TestEnvVars::set(&[
+            ("LUMEN_TEST_REPLAY", "1".to_string()),
+            ("LUMEN_TEST_DATA_DIR", data_dir.display().to_string()),
+            ("LUMEN_TEST_API_TOKEN", "synthetic-bearer".to_string()),
+            ("LUMEN_TEST_API_USER_ID", "synthetic-user".to_string()),
+        ]);
         std::env::set_var("LUMEN_TEST_API_URL", &api_url);
         assert!(crate::sync::supabase_auth::seed_debug_api_session_from_env());
 
@@ -3432,10 +3435,13 @@ mod tests {
             disconnected_tx,
         );
 
-        std::env::set_var("LUMEN_TEST_REPLAY", "1");
-        std::env::set_var("LUMEN_TEST_DATA_DIR", &data_dir);
-        std::env::set_var("LUMEN_TEST_API_TOKEN", "synthetic-bearer");
-        std::env::set_var("LUMEN_TEST_API_USER_ID", "synthetic-user");
+        // Removed again when `_env` drops; see `TestEnvVars`.
+        let _env = crate::sync_util::TestEnvVars::set(&[
+            ("LUMEN_TEST_REPLAY", "1".to_string()),
+            ("LUMEN_TEST_DATA_DIR", data_dir.display().to_string()),
+            ("LUMEN_TEST_API_TOKEN", "synthetic-bearer".to_string()),
+            ("LUMEN_TEST_API_USER_ID", "synthetic-user".to_string()),
+        ]);
         std::env::set_var("LUMEN_TEST_API_URL", &api_url);
         assert!(crate::sync::supabase_auth::seed_debug_api_session_from_env());
 

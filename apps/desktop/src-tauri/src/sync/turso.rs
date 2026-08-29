@@ -3074,18 +3074,21 @@ async fn fetch_private_notes_changed_since_remote_on_conn(
 
 #[cfg(test)]
 mod remote_credentials_tests {
-    use std::sync::Mutex;
-
     use super::super::supabase_auth;
     use super::remote_credentials;
 
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    /// Crate-wide, not module-private (`crate::sync_util::test_env_lock`).
+    /// A lock only this module holds does not stop a test in another module
+    /// from reading the env vars these tests set.
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        crate::sync_util::test_env_lock()
+    }
 
     // ---- LUM-0087 decision (2026-07-26): default-ON flag semantics --------
 
     #[test]
     fn occ_guard_defaults_on_for_loop_safe_pair_and_env_overrides() {
-        let _g = ENV_LOCK.lock().expect("env test lock");
+        let _g = env_lock();
         std::env::remove_var("LUMEN_SYNC_OCC_GUARD");
         // Unset env → the loop-safe pair is ON, everything else OFF.
         assert!(super::occ_guard_enabled("voice_profile"));
@@ -3103,7 +3106,7 @@ mod remote_credentials_tests {
 
     #[test]
     fn composite_cursor_defaults_on_for_all_and_env_overrides() {
-        let _g = ENV_LOCK.lock().expect("env test lock");
+        let _g = env_lock();
         std::env::remove_var("LUMEN_SYNC_COMPOSITE_CURSOR");
         assert!(super::composite_cursor_enabled("recording"));
         assert!(super::composite_cursor_enabled("user_preferences"));
@@ -3140,7 +3143,7 @@ mod remote_credentials_tests {
 
     #[test]
     fn tombstone_purge_enabled_reads_env_default_off() {
-        let _g = ENV_LOCK.lock().expect("env test lock");
+        let _g = env_lock();
         std::env::remove_var("LUMEN_SYNC_TOMBSTONE_PURGE");
         assert!(!super::tombstone_purge_enabled());
         std::env::set_var("LUMEN_SYNC_TOMBSTONE_PURGE", "1");
@@ -3313,7 +3316,7 @@ mod remote_credentials_tests {
 
     #[test]
     fn prefers_lumen_cloud_sync_auth_token_over_supabase_access_jwt() {
-        let _g = ENV_LOCK.lock().expect("env test lock");
+        let _g = env_lock();
         let _session = supabase_auth::test_session_guard();
         supabase_auth::test_reset_session_and_disk();
         std::env::set_var("LUMEN_CLOUD_SYNC_URL", "libsql://example.turso.io");
@@ -3329,7 +3332,7 @@ mod remote_credentials_tests {
 
     #[test]
     fn env_token_without_signin_requires_headless_flag() {
-        let _g = ENV_LOCK.lock().expect("env test lock");
+        let _g = env_lock();
         let _session = supabase_auth::test_session_guard();
         supabase_auth::test_reset_session_and_disk();
         std::env::set_var("LUMEN_CLOUD_SYNC_URL", "libsql://example.turso.io");
@@ -3350,7 +3353,7 @@ mod remote_credentials_tests {
 
     #[test]
     fn falls_back_to_supabase_when_env_token_missing() {
-        let _g = ENV_LOCK.lock().expect("env test lock");
+        let _g = env_lock();
         let _session = supabase_auth::test_session_guard();
         supabase_auth::test_reset_session_and_disk();
         std::env::set_var("LUMEN_CLOUD_SYNC_URL", "libsql://example.turso.io");
@@ -3363,7 +3366,7 @@ mod remote_credentials_tests {
 
     #[test]
     fn isolated_debug_replay_never_exposes_remote_credentials() {
-        let _g = ENV_LOCK.lock().expect("env test lock");
+        let _g = env_lock();
         let _session = supabase_auth::test_session_guard();
         supabase_auth::test_reset_session_and_disk();
         std::env::set_var("LUMEN_CLOUD_SYNC_URL", "libsql://example.turso.io");
@@ -3394,7 +3397,7 @@ mod remote_credentials_tests {
 
     #[test]
     fn uses_env_token_flag_trims_empty() {
-        let _g = ENV_LOCK.lock().expect("env test lock");
+        let _g = env_lock();
         std::env::set_var("LUMEN_CLOUD_SYNC_AUTH_TOKEN", "not-empty");
         assert!(super::uses_env_token_as_turso_bearer());
         std::env::set_var("LUMEN_CLOUD_SYNC_AUTH_TOKEN", "   ");

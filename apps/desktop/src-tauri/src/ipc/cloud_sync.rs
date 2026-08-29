@@ -329,16 +329,24 @@ pub fn reconcile_local_library_cloud_push(db: State<'_, Arc<DbHandle>>) -> Resul
 #[cfg(test)]
 mod tests {
     // LUM-0023 (owner-commissioned): hermetic coverage for the sync-status
-    // command layer. Only the env-free path is exercised here — the
-    // env-mutating paths (replay isolation, URL cache reload) belong to the
-    // serialized-env suite once LUM-0111's isolation work lands, so these
-    // tests can never contribute to the documented parallel-run flake class.
+    // command layer.
+    //
+    // This module used to claim it was env-free and so "can never contribute to
+    // the documented parallel-run flake class". That was not true, and it was
+    // the flake: `build_status_summary` reaches `isolated_debug_replay_active()`,
+    // which reads four env vars, so while another module's test had them set
+    // the summary came back as the replay message rather than `None`. Measured
+    // at one to three failures per full run, each passing in isolation.
+    //
+    // Reading env is enough to need the lock. Holding it here is what makes the
+    // claim above finally true.
     use super::build_status_summary;
     use crate::db::DbHandle;
     use crate::sync::{AuthHealth, QueueHealth, RemoteHealth, SyncUserStatus};
 
     #[test]
     fn unconfigured_url_reports_fully_disabled_and_calm() {
+        let _env = crate::sync_util::test_env_lock();
         let db = DbHandle::open_in_memory().expect("db");
         let summary = build_status_summary(&db, false).expect("summary");
         assert_eq!(summary.status, SyncUserStatus::Disabled);

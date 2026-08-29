@@ -950,30 +950,10 @@ mod start_recording_logging_tests {
         });
     }
 
-    struct EnvVarGuard(Vec<(&'static str, Option<String>)>);
-    impl EnvVarGuard {
-        fn set(pairs: &[(&'static str, &str)]) -> Self {
-            let saved = pairs
-                .iter()
-                .map(|(k, v)| {
-                    let prev = std::env::var(k).ok();
-                    std::env::set_var(k, v);
-                    (*k, prev)
-                })
-                .collect();
-            EnvVarGuard(saved)
-        }
-    }
-    impl Drop for EnvVarGuard {
-        fn drop(&mut self) {
-            for (k, prev) in &self.0 {
-                match prev {
-                    Some(v) => std::env::set_var(k, v),
-                    None => std::env::remove_var(k),
-                }
-            }
-        }
-    }
+    // The local EnvVarGuard this module used to define did the same
+    // save-and-restore, but under a lock only this module held — so it could
+    // still run alongside a test in another module that reads the same
+    // variables. `TestEnvVars` is the crate-wide one.
 
     #[test]
     fn a_bad_replay_audio_file_fails_start_recording_and_now_logs_it() {
@@ -989,12 +969,12 @@ mod start_recording_logging_tests {
         std::fs::create_dir_all(&data_root).expect("scratch data root");
         let bogus_audio = data_root.join("missing-fixture-lum-0236.wav");
 
-        let _env = EnvVarGuard::set(&[
-            ("LUMEN_TEST_REPLAY", "1"),
-            ("LUMEN_TEST_DATA_DIR", data_root.to_str().unwrap()),
-            ("LUMEN_TEST_API_TOKEN", "lum-0236-test-token"),
-            ("LUMEN_TEST_API_USER_ID", "lum-0236-test-user"),
-            ("LUMEN_TEST_AUDIO_FILE", bogus_audio.to_str().unwrap()),
+        let _env = crate::sync_util::TestEnvVars::set(&[
+            ("LUMEN_TEST_REPLAY", "1".to_string()),
+            ("LUMEN_TEST_DATA_DIR", data_root.display().to_string()),
+            ("LUMEN_TEST_API_TOKEN", "lum-0236-test-token".to_string()),
+            ("LUMEN_TEST_API_USER_ID", "lum-0236-test-user".to_string()),
+            ("LUMEN_TEST_AUDIO_FILE", bogus_audio.display().to_string()),
         ]);
 
         // The precondition this test actually exercises: replay is genuinely
