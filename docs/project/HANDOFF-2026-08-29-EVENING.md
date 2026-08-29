@@ -162,23 +162,44 @@ making it so would invert the meaning of vendor-first mode rather than fix a
 defect. That boundary is written at the line where somebody would otherwise
 cross it by accident.
 
-**Over-splitting is now gated where the roster is known complete.** The gate
-already existed (`LUMEN_EVAL_ASSERT_NO_OVERSPLIT`) and had never been wired into
-`speaker-harness.sh`, which is the CI entry. It is on for the committed fixture,
-where it passes with room. AMI stays watched, and the reason it was not closed
-is in the numbers rather than in caution:
+**The harness has five legs now, and one of them is the live path.** That is the
+biggest change here. `captured_live_local_first_replay` needed a *captured*
+meeting, not a vendor — a wav and a list of finals — and the LUM-0192 meeting
+builder produces both. So `speaker-harness.sh live` drives the real live buffer,
+embedding worker and rolling-window writer over a four-reader fixture with exact
+ground truth, free, and reports how many people the session thinks were present
+and how many rows have no name. **The paid-legs dependency for iterating on the
+live path is gone.**
+
+It found a defect on its first run: five durable speakers on a four-reader
+fixture, where the offline pipeline scores exactly four. The fifth was one 1.0 s
+turn whose centroid sat at most 0.204 from every real cluster — "distinct" at
+the 0.30 bar, and simply noise. That bar is calibrated for authority-grade
+centroids; a single embedding near the 1.2 s floor is the least reliable vector
+this system makes. Fixed, and the unidentified rate did not move (3/30 before
+and after), which is the number to watch: removing a spurious person by refusing
+to name anyone is easy and worthless.
+
+**Over-splitting is gated where the roster is known complete** — the gate
+existed and had never been wired into the harness. AMI stays watched, and the
+reason is in the numbers rather than in caution:
 
 | fixture | clusters | roster | direction |
 | --- | --- | --- | --- |
 | LibriSpeech 20-speaker | 18 | 20 | **under**-split by 2 |
+| meeting-shaped 4-speaker | 4 | 4 | exact |
 | AMI ES2004a | 6 | 4 | **over**-split by 2 |
 
-Same shipped 0.40 threshold, opposite directions — which is evidence it is
-balanced between the two fixtures rather than set too high. Consolidation
-(LUM-0070) also already runs and 6-vs-4 is the *post*-merge count, so the cheap
-knob is spent. Making merging more aggressive trades over-splitting for one
-person's words landing on another, which is the *other* reported symptom and the
-same shape of trade LUM-0265 made.
+Same 0.40 threshold; two fixtures clean, one over, one under. That is a
+threshold balanced between them, not one set too high. AMI is the fixture with
+~19% real far-field overlap, which is approach item 3 on the ticket. The live
+fix above does not touch it — that lives in the live buffer, and AMI's number
+comes from the offline pipeline.
+
+**One blind spot to know about:** the live leg drives the rolling-window writer
+only. It reports `relabel writers: rolling local window=0 bounded boundary
+planner=0`, so the revision window did not fire on that fixture at all. The
+planner only commits under real-time pacing.
 
 Offline baseline to move against: AMI ES2004a DER **22.74%**, B3-F1
 time-weighted **0.967**, identification 138 correct (98.6%), 0 wrong.
