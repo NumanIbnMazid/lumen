@@ -215,7 +215,7 @@ if [ "$LEG" = "all" ] || [ "$LEG" = "library" ]; then
   LOG="$OUT/gate-library-recognition.log"
   if ( cd "$TAURI" && cargo test --bin lumen \
       speaker_engine::library_recognition -- --ignored --nocapture ) > "$LOG" 2>&1; then
-    grep -E "enrolled |ms turns|ms speech|named correctly|named WRONG|worst length|worst sub-floor|named as the padding" "$LOG" || true
+    grep -E "enrolled |ms turns|ms speech|named correctly|named WRONG|worst length|worst sub-floor|named as the padding|guard o|threshold:|top-1 is" "$LOG" || true
     echo "  identification gate PASS"
   else
     tail -30 "$LOG"
