@@ -3911,22 +3911,42 @@ fn captured_live_local_first_replay() {
             }
         }
         let (mut correct, mut wrong, mut unnamed, mut unscorable) = (0usize, 0, 0, 0);
+        // Row length next to the verdict, because "which rows" is the question
+        // that decides where to look next. A wrong row that is two seconds long
+        // is a different defect from a wrong row that is six hundred
+        // milliseconds.
+        let mut wrong_ms: Vec<i64> = Vec::new();
+        let mut correct_ms: Vec<i64> = Vec::new();
+        let mut unnamed_ms: Vec<i64> = Vec::new();
         for segment in &segments {
+            let len = segment.end_ms.saturating_sub(segment.start_ms);
             let Some(truth_speaker) = truth_for(segment.start_ms, segment.end_ms) else {
                 unscorable += 1;
                 continue;
             };
             match segment.speaker_id.as_deref() {
-                None => unnamed += 1,
+                None => {
+                    unnamed += 1;
+                    unnamed_ms.push(len);
+                }
                 Some(cluster) => {
                     if dominant.get(cluster) == Some(&truth_speaker) {
                         correct += 1;
+                        correct_ms.push(len);
                     } else {
                         wrong += 1;
+                        wrong_ms.push(len);
                     }
                 }
             }
         }
+        let median = |v: &mut Vec<i64>| -> i64 {
+            if v.is_empty() {
+                return 0;
+            }
+            v.sort_unstable();
+            v[v.len() / 2]
+        };
         let scored = correct + wrong + unnamed;
         let pct = |n: usize| {
             if scored == 0 {
@@ -3945,6 +3965,12 @@ fn captured_live_local_first_replay() {
             pct(wrong),
             pct(unnamed),
             covered.len(),
+        );
+        println!(
+            "  median row length: correct={}ms wrong={}ms unnamed={}ms",
+            median(&mut correct_ms),
+            median(&mut wrong_ms),
+            median(&mut unnamed_ms),
         );
         if let Ok(max_wrong) = std::env::var("LUMEN_LIVE_REPLAY_MAX_WRONG_PCT") {
             let bar: f64 = max_wrong
