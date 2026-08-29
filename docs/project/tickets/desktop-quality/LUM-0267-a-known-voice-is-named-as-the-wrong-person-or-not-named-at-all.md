@@ -601,3 +601,72 @@ reader's own short fillers now go unnamed when no window covered them.
 | rows carrying somebody else's name | ≤ 18% (at 16.7%) |
 | rows left with no name | ≤ 15% (at 13.3%) |
 | spurious durable speakers | 0 |
+
+## Update — 2026-08-29 (final): what is fixed, and the four attempts that were not
+
+### Fixed and gated
+
+| | before | after |
+| --- | --- | --- |
+| live rows, unpaced — wrong | 23.3% | **16.7%** |
+| live rows, unpaced — correct | 66.7% | **70.0%** |
+| live rows, **paced** — wrong | 26.7% | **13.3%** |
+| live rows, **paced** — correct | 73.3% | **83.3%** |
+| live rows, paced — unnamed | 0.0% | 3.3% |
+| paced durable speakers | **3** of 4 | **4** of 4 |
+| unpaced durable speakers | 5 (one spurious) | 4 |
+| identification, wrong names on contaminated windows | 32 of 187 | **6 of 187** |
+
+The paced reader loss — a whole participant vanishing while every row got a
+name — is gone, fixed by changes that were not aimed at it. Paced attribution is
+now better than unpaced on every count, which is the measured case for the
+second relabel writer being worth its cost.
+
+### The residue, and four attempts that did not move it
+
+**16.7% unpaced / 13.3% paced.** Broken down:
+
+```
+wrong rows took: previous speaker=3 next=1 unrelated=1
+wrong rows by writer: {"finalize_local_timeline": 1, "local_first_window": 4}
+```
+
+Four bounded experiments, each measured and each reverted:
+
+1. **Absorption needs authority-grade evidence** — required a thin cluster to
+   carry ≥2 observations before its centroid could "decisively prefer" an
+   established voice. No change: the absorbed cluster was not single-observation.
+2. **Prefer evidence heard inside the row** over a span sweeping across it, to
+   catch attribution lag or a boundary overshoot. **No change at all**, which is
+   informative: the previous speaker's span is not overshooting. The engine is
+   genuinely putting this turn's own audio on that cluster.
+3. **Embed only the solo stretch of a run.** `turns_from_masks` extends a run
+   through bounded overlap, which is right about ownership and wrong about the
+   embedding — those frames carry two voices. Narrowing `embed_start..embed_end`
+   to the longest stretch where the mask is this speaker alone moved AMI not at
+   all: the survival budget is ~0.39 s against a ≥1.2 s run, so the solo stretch
+   is nearly the whole run already.
+4. **Raise the adjacency bar to the embedding floor** rather than the sliver
+   bar. No effect — those runs are *below* the floor, which is why no acoustic
+   evidence exists either way.
+
+### The one lever the measurement points at
+
+These wrong turns are 2–3 s. Matched against an enrolled **library profile**,
+the identification leg gets that length right 96.7–100% of the time. Matched
+against a **cluster centroid** built from meeting audio, it does not. The
+centroid is the weaker reference, and turn attribution goes through it.
+
+**Routing a turn against the library when one exists** is the next thing to try.
+It is an architectural change rather than a tweak — clustering and identification
+are deliberately separate, and a library may be absent — so it wants its own
+ticket and its own measurement. The instrument now exists and costs four seconds.
+
+### AMI's offline over-split stays open
+
+6 clusters against a roster of 4, unmoved by everything above, because all of it
+lives in the live buffer and AMI's number comes from the offline pipeline. The
+other two fixtures are clean at the same threshold (LibriSpeech under-splits by
+2, the meeting fixture is exact), so it is not a mis-set threshold. AMI is the
+one with ~19% real far-field overlap. Attempt 3 above was the cheap version of
+the overlap work and did not move it; the real version is approach item 3.
