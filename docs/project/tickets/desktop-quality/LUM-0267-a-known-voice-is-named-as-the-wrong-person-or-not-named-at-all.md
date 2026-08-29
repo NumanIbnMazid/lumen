@@ -236,3 +236,81 @@ Worth checking before assuming the revision window covers it. Splitting and
 contamination produce the same visible symptom and would need different fixes,
 and this leg can see over-splitting for free while it cannot see the row
 binding at all.
+
+## Update — 2026-08-29: the first half of the fix, measured
+
+Approach item 4 (short-turn identity) landed ahead of item 1 (the revision
+window), because it is the half that could be measured here.
+
+### What changed
+
+`acoustic_candidate_for_turn` now refuses a turn whose embedding window is more
+than a third borrowed, whatever the mask said about the borrowed frames.
+LUM-0265's guard asks *whether* the walk took unapproved frames; this asks *how
+much* was taken. They come apart wherever pyannote is wrong, which is most of
+where it is wrong at all.
+
+### Measured on the product path
+
+Committed LibriSpeech, twenty enrolled voices, each turn padded to the 1.2 s
+floor with a second enrolled reader — the mask-approved case LUM-0265 does not
+cover:
+
+| true speech | borrowed | guard off | guard on |
+| --- | --- | --- | --- |
+| 600 ms | 50% | correct 37, **wrong 26**, refused 17 | correct 0, **wrong 0**, refused 80 |
+| 900 ms | 25% | correct 65, wrong 3, refused 12 | unchanged |
+| 1100 ms | 8% | correct 53, wrong 3, refused 3 | unchanged |
+| **total** | | correct 155, **wrong 32**, refused 32 | correct 118, **wrong 6**, refused 95 |
+
+**26 of 32 wrong names gone.** The remaining six sit at a quarter and a twelfth
+borrowed, where the window is mostly the right speaker and the engine simply
+mismatched. Widening the threshold to reach them refuses most sub-floor turns,
+which is exactly the trade LUM-0265 made and this ticket exists to undo.
+
+### Why it refuses instead of demanding a better score
+
+The cheaper design — keep deciding, but require a stronger match — assumes the
+score separates right from wrong. On a half-borrowed window it does not:
+
+```text
+top-1 is the true speaker : n=38 cos[med 0.496] z[min 2.29 med 4.05 max 6.10]
+top-1 is somebody else    : n=42 cos[med 0.468] z[min 1.75 med 3.52 max 7.56]
+```
+
+The wrong answers are *more* confident than the best right one. That is not a
+calibration failure: when half the window is somebody else's voice, the
+embedding genuinely resembles that person, and the scorer is correctly
+answering the wrong question. There is no threshold to tune. Kept as a test
+(`no_score_threshold_can_separate_a_half_borrowed_window`) so a future embedder
+that does separate them tells us.
+
+### Why this is not LUM-0265's Unknown trade
+
+Refusing here returns the caller to `bind(id)` — the group's prior verdict from
+a sibling that did not need to borrow anyone. It reaches an unnamed row only
+when the group has no verdict at all, meaning an isolated run under 0.8 s, and
+there a refusal is the better failure. A wrong name puts words in somebody's
+mouth; an unnamed row does not. That asymmetry is already why
+`MAX_WRONG_NAME_SHARE` is a tighter gate than `MIN_CORRECTLY_NAMED_SHARE`.
+
+### No regression in clustering
+
+`scripts/speaker-harness.sh`, all legs, against the baseline recorded earlier
+today: AMI ES2004a DER **22.74%** and B3-F1 time-weighted **0.967**, both
+identical. LibriSpeech N-speaker DER 17.94%, B3-F1 tw 0.957. Identification
+gate 98.6% correct, 0 wrong.
+
+### Still not done
+
+1. **The revision window** (item 1) is unwritten. It is what turns a refusal
+   into a corrected label rather than a deferral, and it is the half that
+   addresses "Speaker 1 instead of the name" directly.
+2. **The live row binding is unmeasured.** Only the paid vendor legs reach it.
+   What landed here is measured on the decision function those rows are built
+   from, with real audio and real contamination — closer than anything
+   available before, and not the same thing.
+3. **The acceptance numbers in this ticket are still live AMI runs.** They need
+   `LUMEN_SPEECHMATICS_API_KEY`, which is not set on this machine.
+4. **Over-splitting is untouched** — six clusters for a four-person fixture,
+   still printed and still not gated.
