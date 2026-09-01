@@ -1,14 +1,14 @@
 # LUM-0272 — The landed-state guard is red on every pull request
 
-**Status:** In Progress
+**Status:** Done
 **Track:** operations
 **Priority:** P1
 **Type:** bug
 **Owner:** Numan Ibn Mazid
 **Created:** 2026-09-02
-**Updated:** 2026-09-02
+**Updated:** 2026-09-02 (merged in PR #355)
 **Issue:** #354
-**Landed:**
+**Landed:** commit 55cba7e8
 **Related:** LUM-0147 (the guard this breaks), LUM-0113 (repair the PR CI merge
 gate)
 
