@@ -339,6 +339,7 @@ this queue true at once.
 | [LUM-0203](./tickets/desktop-quality/LUM-0203-a-vendor-that-rarely-commits-renders-as-one-wall-of-text.md) | A vendor that rarely commits renders as one wall of text | desktop-quality | P1 | #264 |
 | [LUM-0272](./tickets/operations/LUM-0272-the-landed-state-guard-is-red-on-every-pull-request.md) | The landed-state guard is red on every pull request (65 false violations from a base ref CI cannot resolve) | operations | P1 | #354 |
 | [LUM-0273](./tickets/desktop-quality/LUM-0273-a-boundary-plan-is-visible-before-it-is-counted.md) | A boundary plan is visible before it is counted (fixed in LUM-0272's PR: the counters are an at-rest measure and the test was asserting at the instant of arrival) | desktop-quality | P2 | #356 |
+| [LUM-0270](./tickets/desktop-quality/LUM-0270-a-meeting-records-with-the-microphone-only-and-lumen-never-says-so.md) | A meeting records with the microphone only, and Lumen never says so | desktop-quality | P0 | #351 |
 
 ## In Review
 
