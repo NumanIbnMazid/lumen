@@ -364,6 +364,7 @@ this queue true at once.
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
 | [LUM-0241](./tickets/desktop-quality/LUM-0241-the-unknown-speaker-assertions-contradict-the-decided-rendering-rule.md) | The Unknown speaker assertions contradict the decided rendering rule (scorer vs policy; needs independent review) | desktop-quality | P2 | #303 |
+| [LUM-0273](./tickets/desktop-quality/LUM-0273-a-boundary-plan-is-visible-before-it-is-counted.md) | A boundary plan is visible before it is counted (a real ordering defect behind an intermittent CI failure) | desktop-quality | P2 | #356 |
 | [LUM-0222](./tickets/operations/LUM-0222-two-live-common-tests-alternate-pass-and-fail-on-an-identical-tree.md) | Two `live_common` tests alternate pass and fail on an identical tree | operations | P1 | #284 |
 | [LUM-0190](./tickets/dashboard-landing/LUM-0190-dashboard-narrow-width-navigation-and-form-accessibility.md) | Dashboard narrow-width navigation and form accessibility | dashboard-landing | P1 | #251 |
 | [LUM-0039](./tickets/cloud-platform/LUM-0039-payment-gateway-and-global-subscription-review.md) | Payment gateway and global subscription review | cloud-platform | P0 | #79 |
