@@ -6,14 +6,22 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
+const dismissSystemAudioWarning = vi.fn();
+
 const recordingState = {
   status: 'idle' as 'idle' | 'recording' | 'paused' | 'stopping',
   meetingId: null as string | null,
   liveCaptionsWarning: null as string | null,
+  systemAudioWarning: null as string | null,
+  dismissSystemAudioWarning,
 };
 
 vi.mock('../hooks/useRecording.js', () => ({
   useRecording: () => recordingState,
+}));
+
+vi.mock('../lib/invokeWithFeedback.js', () => ({
+  invokeWithFeedback: vi.fn(async () => ({ ok: true, data: false })),
 }));
 
 /**
@@ -60,6 +68,8 @@ beforeEach(() => {
   recordingState.status = 'idle';
   recordingState.meetingId = null;
   recordingState.liveCaptionsWarning = null;
+  recordingState.systemAudioWarning = null;
+  dismissSystemAudioWarning.mockClear();
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
@@ -361,6 +371,67 @@ describe('HomeLiveCaptions (LUM-0197)', () => {
 
     expect(liveRegion()?.textContent).toContain('Live captions are off');
     expect(liveRegion()?.textContent).toContain('need an active Lumen plan');
+  });
+
+  /**
+   * LUM-0270. A 39-minute meeting was recorded from the microphone alone and
+   * the app said nothing; the warning existed in state the whole time with
+   * nothing rendering it.
+   */
+  describe('system-audio warning (LUM-0270)', () => {
+    const REASON = 'macOS Screen Recording permission not granted — open System Settings…';
+
+    it('is absent on the healthy path', () => {
+      recordingState.status = 'recording';
+      recordingState.meetingId = 'meeting-1';
+      render();
+      expect(container?.querySelector('[data-testid="system-audio-notice"]')).toBeNull();
+    });
+
+    it('shows the warning while recording', () => {
+      recordingState.status = 'recording';
+      recordingState.meetingId = 'meeting-1';
+      recordingState.systemAudioWarning = REASON;
+      render();
+      expect(container?.querySelector('[data-testid="system-audio-notice"]')).not.toBeNull();
+      expect(container?.textContent).toContain('Other people in this meeting will not be');
+    });
+
+    it('shows it with the captions panel collapsed', () => {
+      recordingState.status = 'recording';
+      recordingState.meetingId = 'meeting-1';
+      recordingState.systemAudioWarning = REASON;
+      render();
+      act(() => toggleButton().click());
+
+      expect(toggleButton().getAttribute('aria-expanded')).toBe('false');
+      // The panel underneath is empty *because* of this. Collapsing the
+      // symptom must not collapse the explanation.
+      expect(container?.querySelector('[data-testid="system-audio-notice"]')).not.toBeNull();
+    });
+
+    it('announces it to a reader who is not looking here', () => {
+      recordingState.status = 'recording';
+      recordingState.meetingId = 'meeting-1';
+      recordingState.systemAudioWarning = REASON;
+      render();
+      expect(container?.querySelector('output')?.textContent).toContain(
+        'Only your microphone is being recorded'
+      );
+    });
+
+    it('routes dismissal to the recording store, which scopes it to this session', () => {
+      recordingState.status = 'recording';
+      recordingState.meetingId = 'meeting-1';
+      recordingState.systemAudioWarning = REASON;
+      render();
+      (
+        container?.querySelector(
+          '[aria-label="Dismiss system audio notice"]'
+        ) as HTMLButtonElement | null
+      )?.click();
+      expect(dismissSystemAudioWarning).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('still offers captions while paused', () => {

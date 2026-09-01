@@ -8,6 +8,7 @@ import { flushSync } from 'react-dom';
 import { CaptureAnnouncer } from '../components/CaptureAnnouncer.js';
 import { PulseCaptureProgress } from '../components/PulseCaptureProgress.js';
 import { PulsePlanNotice } from '../components/PulsePlanNotice.js';
+import { SystemAudioNotice } from '../components/SystemAudioNotice.js';
 import { vendorLabel } from '../components/VendorIndicator.js';
 import { useCloudEntitlements } from '../hooks/useCloudEntitlements.js';
 import { useRecording, useRecordingStable } from '../hooks/useRecording.js';
@@ -73,8 +74,10 @@ export function Pulse() {
     liveCaptionsWarning,
     liveCaptionsBlockedReason,
     liveCaptionsWarningDismissed,
+    systemAudioWarning,
     dismissError,
     dismissLiveCaptionsWarning,
+    dismissSystemAudioWarning,
     transcriptionBackend,
   } = useRecording();
   const { meetingId: recordingMeetingId, status: recordingStatus } = useRecordingStable();
@@ -510,14 +513,24 @@ export function Pulse() {
 
   const liveSession = status === 'recording' || status === 'paused';
 
+  // LUM-0270: the OS can refuse this, and the refusal used to go nowhere —
+  // invoked as `<void>`, the returned status discarded, so a toggle that had
+  // just failed looked exactly like one that worked. The recorder answers with
+  // what it actually managed to do and also emits `system-audio-live-changed`,
+  // which `useRecording` turns into `systemAudioWarning`; that is what the
+  // banner above reads. The stored preference deliberately stays on: it means
+  // "capture system audio whenever the OS allows it", and quietly switching it
+  // off here would leave the next meeting mic-only even after the permission
+  // was granted.
   const setCaptureSystemAudio = async (enabled: boolean) => {
     if (!settings) return;
     const prev = settings.captureSystemAudio;
-    const next = { ...settings, captureSystemAudio: enabled };
-    await save(next);
-    if (enabled !== prev && liveSession) {
-      await invokeWithFeedback<void>('set_capture_system_audio_live', { enabled });
-    }
+    await save({ ...settings, captureSystemAudio: enabled });
+    if (enabled === prev || !liveSession) return;
+    await invokeWithFeedback<{
+      systemAudioActive: boolean;
+      systemAudioWarning: string | null;
+    }>('set_capture_system_audio_live', { enabled });
   };
 
   const setMeetingMutePrivacy = async (enabled: boolean) => {
@@ -855,6 +868,14 @@ export function Pulse() {
             onDismiss={dismissLiveCaptionsWarning}
             onGoToCloudSync={openCloudSyncSettings}
           />
+        ) : null}
+
+        {/* LUM-0270: the same rule as the error above — a recording that cannot
+            hear anyone but you is never a detail. */}
+        {systemAudioWarning ? (
+          <div className="px-5 pt-3">
+            <SystemAudioNotice reason={systemAudioWarning} onDismiss={dismissSystemAudioWarning} />
+          </div>
         ) : null}
 
         {/* Progressive disclosure: the recording transport above never disappears. */}

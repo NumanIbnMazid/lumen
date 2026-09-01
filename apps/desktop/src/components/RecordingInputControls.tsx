@@ -9,6 +9,7 @@ import {
 } from '../lib/transcriptionLanguageOptions.js';
 import { RecapTemplatePicker } from './RecapTemplatePicker.js';
 import { SummaryTemplateManagerModal } from './SummaryTemplateManagerModal.js';
+import { SYSTEM_AUDIO_PREFLIGHT_HEADLINE, SystemAudioNotice } from './SystemAudioNotice.js';
 import { VendorIndicator } from './VendorIndicator.js';
 
 interface AudioDeviceRow {
@@ -85,6 +86,14 @@ export function RecordingInputControls({ className = '' }: { className?: string 
   const [templateModalCreate, setTemplateModalCreate] = useState(false);
   const [recapTemplateError, setRecapTemplateError] = useState<string | null>(null);
 
+  /**
+   * LUM-0270 — macOS refused system-audio capture when the box was switched on
+   * outside a recording. Local to this control: it is a fact about a setting
+   * the user just changed, not about a session, so it must not be written into
+   * the recording store where the live banner reads from.
+   */
+  const [systemAudioPreflight, setSystemAudioPreflight] = useState(false);
+
   const liveSession = status === 'recording' || status === 'paused';
   const lockInputs = liveSession;
 
@@ -94,15 +103,34 @@ export function RecordingInputControls({ className = '' }: { className?: string 
     const next = { ...settings, ...partial };
     await save(next);
 
-    if (
-      partial.captureSystemAudio !== undefined &&
-      partial.captureSystemAudio !== prevCapture &&
-      liveSession
-    ) {
-      await invokeWithFeedback<void>('set_capture_system_audio_live', {
-        enabled: next.captureSystemAudio,
-      });
+    if (partial.captureSystemAudio === undefined || partial.captureSystemAudio === prevCapture) {
+      return;
     }
+
+    if (liveSession) {
+      // LUM-0270: the recorder can refuse. Its answer also arrives as
+      // `system-audio-live-changed`, which `useRecording` turns into
+      // `systemAudioWarning` for the live banner; this call is no longer typed
+      // `<void>` so the refusal is not thrown away here either.
+      await invokeWithFeedback<{
+        systemAudioActive: boolean;
+        systemAudioWarning: string | null;
+      }>('set_capture_system_audio_live', { enabled: next.captureSystemAudio });
+      return;
+    }
+
+    // LUM-0270: outside a recording there is no recorder to ask, so ask macOS
+    // directly. `check_screen_recording_permission` has existed — and said in
+    // its own doc comment that it is "for the Settings UI to proactively guide
+    // the user" — since before this control shipped, and the Settings UI had
+    // never called it. Turning the box on and finding out 39 minutes into a
+    // meeting is the whole defect.
+    if (!next.captureSystemAudio) {
+      setSystemAudioPreflight(false);
+      return;
+    }
+    const granted = await invokeWithFeedback<boolean>('check_screen_recording_permission');
+    setSystemAudioPreflight(granted.ok && granted.data === false);
   };
 
   const refreshDevices = useCallback(() => {
@@ -395,6 +423,13 @@ export function RecordingInputControls({ className = '' }: { className?: string 
           Capture system audio
         </span>
       </label>
+
+      {systemAudioPreflight ? (
+        <SystemAudioNotice
+          headline={SYSTEM_AUDIO_PREFLIGHT_HEADLINE}
+          onDismiss={() => setSystemAudioPreflight(false)}
+        />
+      ) : null}
 
       {settings?.captureSystemAudio ? (
         <label

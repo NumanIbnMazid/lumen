@@ -575,6 +575,27 @@ let voiceprintSyncMockState = {
   escrowSet: false,
 };
 
+/**
+ * LUM-0270 — make the mic-only failure reachable in the design-QA lane.
+ *
+ * The browser cannot revoke a macOS Screen Recording grant, so the state that
+ * produced a 39-minute mic-only recording had no way to be looked at here at
+ * all. `?sysaudio=blocked` makes `start_recording` and the live toggle answer
+ * the way the recorder answers when the OS refuses, which is enough to review
+ * the banner in both themes. It changes nothing else, and like the rest of this
+ * file it exists only in a dev browser build.
+ */
+function systemAudioBlockedInQaLane(): boolean {
+  try {
+    return new URLSearchParams(globalThis.location?.search ?? '').get('sysaudio') === 'blocked';
+  } catch {
+    return false;
+  }
+}
+
+const QA_SYSTEM_AUDIO_REASON =
+  'macOS Screen Recording permission not granted — open System Settings → Privacy & Security → Screen & System Audio Recording, enable Lumen, then restart the app.';
+
 function mockInvoke(cmd: string, args?: unknown): Promise<unknown> {
   // Event plugin: `listen` records the (event → handler-id) mapping so the live
   // simulator can dispatch to it; the rest are inert.
@@ -593,11 +614,28 @@ function mockInvoke(cmd: string, args?: unknown): Promise<unknown> {
   // Live-session lifecycle → drive the simulator.
   if (cmd === 'start_recording') {
     startLiveSim();
+    const blocked = systemAudioBlockedInQaLane();
     return Promise.resolve({
       meetingId: LIVE_MEETING_ID,
-      systemAudioActive: true,
-      systemAudioWarning: null,
+      systemAudioActive: !blocked,
+      systemAudioWarning: blocked ? QA_SYSTEM_AUDIO_REASON : null,
     });
+  }
+  if (cmd === 'check_screen_recording_permission') {
+    return Promise.resolve(!systemAudioBlockedInQaLane());
+  }
+  if (cmd === 'request_screen_recording_permission') {
+    return Promise.resolve(false);
+  }
+  if (cmd === 'set_capture_system_audio_live') {
+    const enabled = ((args ?? {}) as { enabled?: boolean }).enabled === true;
+    const blocked = enabled && systemAudioBlockedInQaLane();
+    const payload = {
+      systemAudioActive: enabled && !blocked,
+      systemAudioWarning: blocked ? QA_SYSTEM_AUDIO_REASON : null,
+    };
+    emitEvent('system-audio-live-changed', payload);
+    return Promise.resolve(payload);
   }
   if (cmd === 'stop_recording') {
     stopLiveSim();
