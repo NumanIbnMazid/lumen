@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import { useRecording } from '../hooks/useRecording.js';
 import { MANAGED_SIGNIN_REQUIRED_MESSAGE } from '../lib/userFacingError.js';
 import { LiveTranscript } from './LiveTranscript.js';
+import { SystemAudioNotice } from './SystemAudioNotice.js';
 
 /**
  * Session-scoped memory for the disclosure. Deliberately `sessionStorage`, not
@@ -77,7 +78,8 @@ function writeStoredChoice(expanded: boolean): void {
  * being told to close is worse than one that never opens at all.
  */
 export function HomeLiveCaptions() {
-  const { status, meetingId, liveCaptionsWarning } = useRecording();
+  const { status, meetingId, liveCaptionsWarning, systemAudioWarning, dismissSystemAudioWarning } =
+    useRecording();
   const [explicitChoice, setExplicitChoice] = useState<boolean | null>(readStoredChoice);
 
   const toggle = useCallback(() => {
@@ -188,8 +190,24 @@ export function HomeLiveCaptions() {
         implicitly, and polite is right here — this is important, but not worth
         cutting across whatever the reader is in the middle of.
       */}
+      {/*
+        LUM-0270: outside the disclosure on purpose. A meeting that can hear
+        nobody but you has to be visible whether or not the reader has this
+        panel open — it is the reason the panel underneath is empty, and
+        hiding the explanation behind the same collapse that hides the symptom
+        is how a 39-minute mic-only recording went unnoticed.
+      */}
+      {systemAudioWarning ? (
+        <div className="px-5 pb-3">
+          <SystemAudioNotice reason={systemAudioWarning} onDismiss={dismissSystemAudioWarning} />
+        </div>
+      ) : null}
+
       <output className="sr-only">
         {blockedReason ? `Live captions are off. ${blockedReason}` : ''}
+        {systemAudioWarning
+          ? ' Only your microphone is being recorded. Other people in this meeting will not be transcribed.'
+          : ''}
       </output>
 
       {expanded && (
