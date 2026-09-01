@@ -4719,7 +4719,23 @@ mod worker_tests {
             !planner.try_submit(third),
             "occupied result keeps the single planner slot claimed"
         );
-        let counts = buffer.soniox_boundary_pipeline_snapshot_for_test();
+        // LUM-0273: the planner publishes the result and *then* records the
+        // completion, so a snapshot read at the instant the result arrives can
+        // legitimately not count it yet. That is not a defect — these counters
+        // are an at-rest measure, and the only production reader takes them
+        // after the acoustic settlement barrier (`live_vendor_session.rs`:
+        // "boundary pipeline counters apply only to settled Soniox sessions").
+        // Asserting on the instant of arrival is what made this pass on an idle
+        // laptop and fail under CI load. Wait for the completion to land; if it
+        // never does, the assertions below still say so.
+        let settle_by = Instant::now() + Duration::from_secs(2);
+        let counts = loop {
+            let counts = buffer.soniox_boundary_pipeline_snapshot_for_test();
+            if counts.plans_completed == 1 || Instant::now() >= settle_by {
+                break counts;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
         assert_eq!(counts.plans_offered, 3);
         assert_eq!(counts.plans_accepted, 1);
         assert_eq!(counts.plans_rejected, 2);

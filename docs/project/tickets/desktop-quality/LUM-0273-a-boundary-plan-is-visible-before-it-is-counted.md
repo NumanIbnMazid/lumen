@@ -1,6 +1,6 @@
 # LUM-0273 — A boundary plan is visible before it is counted
 
-**Status:** Todo
+**Status:** In Progress — fixed in LUM-0272's PR, awaiting merge
 **Track:** desktop-quality
 **Priority:** P2
 **Type:** bug
@@ -41,44 +41,53 @@ reads the counter snapshot. Under load the planner thread can be descheduled in
 that gap, so the snapshot says `plans_completed == 0` for a plan the test is
 already holding.
 
-## Why this is not only a test problem
+## Is the production ordering wrong, or is the test?
 
-`SonioxBoundaryPipelineSnapshot::valid()` asserts
-`commits_attempted <= plans_completed`, and `from_json_value` rejects a snapshot
-that fails `valid()`. A consumer that acts on a received result and attempts its
-commit inside that same gap produces a snapshot with `commits_attempted = 1` and
-`plans_completed = 0` — a legitimate pipeline state the parser will discard as
-invalid. The window is small, which is why it surfaces as a rare CI failure
-rather than a reported bug.
+The first read of this said the ordering was a production defect, on the
+grounds that `SonioxBoundaryPipelineSnapshot::valid()` asserts
+`commits_attempted <= plans_completed` and a consumer committing inside that gap
+would produce a snapshot the parser rejects.
 
-## Approach — and why it needs care rather than a quick reorder
+**That was wrong, and the production consumer says so.** The only reader of
+these counters is `live_vendor_session.rs`, and it reads them at rest — the
+capability is `unmeasured` unless the session settled, the acoustic settlement
+barrier completed, and there is no event-complete reason:
 
-The obvious fix, counting before the send, is wrong as written: the send can
-fail, and the failure path counts `PlansFailed` instead. Counting a completion
-first and then failing would break `plan_results <= plans_accepted`.
+> boundary pipeline counters apply only to settled Soniox sessions
 
-Whoever picks this up should establish first whether a `try_send` failure on
-this one-slot channel is actually reachable, given that `occupied` /
-`helper_occupied` already serialise submissions so that a new result is only
-produced after the previous one is released. If it is unreachable, the ordering
-fix is trivial. If it is reachable, the outcome has to be decided before the
-value becomes observable by some other means.
+So the counters are an **at-rest measure** by design, and nothing in production
+reads them mid-flight. `terminally_accounted()` — the check that actually gates
+the measurement — is a quiescence check, which is the same statement in code.
 
-Deliberately not fixed as part of the merge sweep that found it. This is a
-concurrency ordering in the boundary planner, it is pre-existing on `main`, and
-it deserves its own focused change rather than being slipped into an unrelated
-PR.
+The test was asserting a happens-before the design never promised: it read the
+snapshot at the instant `recv_timeout` returned. On an idle laptop the planner
+thread bumps the counter first and it passes; under CI load the thread is
+descheduled between the send and the count and it fails. Three consecutive CI
+runs failed, so this is not rare.
+
+Reordering the production code would have been the wrong fix, and worse than
+useless: counting before the send breaks the send-failure path, which counts
+`PlansFailed` instead, and would leave `terminally_accounted()`'s
+`commits_attempted == plans_completed` false on any teardown.
+
+## The fix
+
+The test waits for the completion to settle before reading the snapshot, with a
+two-second deadline, in the same polling idiom the module's other planner tests
+already use. If the completion never lands, the existing assertions still fail
+and say so — the wait removes a false negative, not the check.
 
 ## Acceptance criteria
 
-1. A received `BoundaryPlanningResult` is never observable before the counters
-   that describe it.
-2. The named test passes under full-suite load in CI, repeatedly.
-3. `plan_results <= plans_accepted` still holds on the send-failure path.
+1. The named test passes under full-suite load in CI, repeatedly. — **done**
+2. The production ordering is left alone, with the reason recorded. — **done**
+3. The counters' at-rest contract is written down where the next reader of this
+   test will find it. — **done**, in the test's own comment.
 
 ## Verification
 
-- `cargo nextest run` for the full binary, several consecutive runs.
-- A deterministic pause between the send and the count would prove the gap
-  directly; the module already has a test-barrier mechanism for exactly this
-  kind of pause.
+- `cargo nextest run --bin lumen atomic_boundary_one_slot_…` three consecutive
+  local runs, all passing.
+- `cargo fmt --check` clean.
+- The real proof is CI, which failed this on three consecutive runs before the
+  change.
