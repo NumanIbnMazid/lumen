@@ -395,3 +395,548 @@ fn generate_reference_cohort() {
         );
     }
 }
+
+/// True speech lengths for the sub-floor leg, in milliseconds.
+///
+/// All three are BELOW [`MIN_EMBED_SAMPLES`] (1.2 s). That is the point. The
+/// leg above starts at 1.3 s because that was taken to be "the smallest turn
+/// the product will ever try to recognise at all" — and in a clean corpus it
+/// is. In a real meeting it is not: the AMI truth layer puts the **median turn
+/// at 0.94 s**, so more than half of all real turns land here, and the product
+/// does not refuse them. `segmentation.rs` pads them up to the floor, and its
+/// own comment says the fallback "can hand the embedder audio that pyannote
+/// itself marked as a DIFFERENT local speaker".
+///
+/// So the gate above is green partly because it never reaches the case that
+/// fails. This one reaches it.
+const SUB_FLOOR_TURN_MS: &[usize] = &[600, 900, 1_100];
+
+/// Builds the contaminated window `embedding_window` produces when a run is
+/// shorter than the floor and the only audio available to borrow belongs to
+/// somebody else: the real speech, then a neighbour's voice appended until the
+/// window reaches [`MIN_EMBED_SAMPLES`].
+///
+/// This is `embed_crossed_speaker == true` — the strong contamination LUM-0265
+/// named, not the benign silence/same-speaker padding.
+fn pad_across_speaker(speech: &[f32], neighbour: &[f32]) -> Option<Vec<f32>> {
+    if speech.len() >= MIN_EMBED_SAMPLES {
+        return None;
+    }
+    let needed = MIN_EMBED_SAMPLES - speech.len();
+    if neighbour.len() < needed {
+        return None;
+    }
+    let mut window = Vec::with_capacity(MIN_EMBED_SAMPLES);
+    window.extend_from_slice(speech);
+    window.extend_from_slice(&neighbour[..needed]);
+    Some(window)
+}
+
+/// Why the fraction guard refuses instead of demanding a better score.
+///
+/// The obvious cheaper design is to keep deciding on a half-borrowed window but
+/// require a stronger match — a higher cosine, or a higher cohort z-score. This
+/// measures whether any such bar could exist, and it cannot:
+///
+/// ```text
+/// 600 ms speech + 600 ms of a neighbour, nearest-library scoring:
+///   top-1 is the true speaker : n=38 cos[med 0.496] z[min 2.29 med 4.05 max 6.10]
+///   top-1 is somebody else    : n=42 cos[med 0.468] z[min 1.75 med 3.52 max 7.56]
+/// ```
+///
+/// The distributions overlap almost entirely, and the *wrong* answers reach a
+/// higher z than the best right one. That is not a calibration failure — when
+/// half the window is somebody else's voice, the embedding genuinely resembles
+/// that person, so a confident score for the wrong name is the correct output
+/// of the scorer being asked the wrong question.
+///
+/// So there is no threshold to tune. The only sound response to a window that
+/// is mostly not this speaker is to decline to use it for identity, which is
+/// what `MAX_BORROWED_FRACTION_FOR_IDENTITY` does. Kept as a test so that if a
+/// future embedder does separate them, this starts telling us.
+#[test]
+#[ignore = "needs the ONNX embedding model; driven by scripts/speaker-harness.sh"]
+fn no_score_threshold_can_separate_a_half_borrowed_window() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let readers = reader_files(&root);
+    let model = embedder::ensure_embedding_model_available().expect("embedding model");
+    let emb = SpeakerEmbedder::load(&model).expect("load embedder");
+
+    let mut library: Vec<(String, Vec<f32>)> = Vec::new();
+    let mut held_out: Vec<(String, Vec<f32>)> = Vec::new();
+    for (id, path) in &readers {
+        let Ok(pcm) = load_16k(path) else { continue };
+        if pcm.len() < 4 * MIN_EMBED_SAMPLES {
+            continue;
+        }
+        let mid = pcm.len() / 2;
+        let Some(profile) = enroll(&emb, &pcm[..mid]) else {
+            continue;
+        };
+        library.push((id.clone(), profile));
+        held_out.push((id.clone(), pcm[mid..].to_vec()));
+    }
+
+    let mut right: Vec<(f32, f32)> = Vec::new();
+    let mut wrong: Vec<(f32, f32)> = Vec::new();
+    let speech_samples = 600 * SR / 1000;
+    for (index, (truth, pcm)) in held_out.iter().enumerate() {
+        let (_, neighbour_pcm) = &held_out[(index + 1) % held_out.len()];
+        for chunk in pcm.chunks(speech_samples).take(4) {
+            if chunk.len() < speech_samples {
+                continue;
+            }
+            let Some(window) = pad_across_speaker(chunk, neighbour_pcm) else {
+                continue;
+            };
+            let Ok(Some(mut e)) = emb.embed_turn_16k(&window) else {
+                continue;
+            };
+            l2(&mut e);
+            let mut scored: Vec<(String, f32)> = library
+                .iter()
+                .map(|(id, v)| (id.clone(), super::gates::cosine_similarity(&e, v)))
+                .collect();
+            scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+            let best = scored[0].clone();
+            let others: Vec<f32> = scored[1..].iter().map(|(_, c)| *c).collect();
+            let z = super::gates::cohort_z_score(best.1, &others).unwrap_or(f32::NAN);
+            if best.0 == *truth {
+                right.push((best.1, z));
+            } else {
+                wrong.push((best.1, z));
+            }
+        }
+    }
+    let stat = |v: &[(f32, f32)], name: &str| {
+        if v.is_empty() {
+            println!("  {name}: none");
+            return;
+        }
+        let mut cos: Vec<f32> = v.iter().map(|(c, _)| *c).collect();
+        let mut zs: Vec<f32> = v.iter().map(|(_, z)| *z).collect();
+        cos.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        zs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "  {name}: n={} cos[min {:.3} med {:.3} max {:.3}] z[min {:.2} med {:.2} max {:.2}]",
+            v.len(),
+            cos[0],
+            cos[cos.len() / 2],
+            cos[cos.len() - 1],
+            zs[0],
+            zs[zs.len() / 2],
+            zs[zs.len() - 1],
+        );
+    };
+    println!("600 ms speech + 600 ms of a neighbour, nearest-library scoring:");
+    stat(&right, "top-1 is the true speaker  ");
+    stat(&wrong, "top-1 is somebody else     ");
+
+    let max_z = |v: &[(f32, f32)]| v.iter().map(|(_, z)| *z).fold(f32::MIN, f32::max);
+    assert!(
+        !right.is_empty() && !wrong.is_empty(),
+        "both outcomes must occur for the comparison to mean anything"
+    );
+    assert!(
+        max_z(&wrong) >= max_z(&right),
+        "a wrong match still scores at least as confidently as the best right one \
+         ({:.2} vs {:.2}); if this ever reverses, a score threshold becomes \
+         possible and the blanket refusal in MAX_BORROWED_FRACTION_FOR_IDENTITY \
+         should be revisited",
+        max_z(&wrong),
+        max_z(&right)
+    );
+}
+
+/// The same contaminated windows, put through the path the product actually
+/// takes: `embedding_worker::acoustic_candidate_for_turn` against a live
+/// buffer's clusters, rather than the engine underneath it.
+///
+/// The leg below scores the engine and says so; it is deliberately not a
+/// product claim. This one is. It builds the `SpeakerTurn` the segmenter would
+/// have produced for a sub-floor run, with `embed_crossed_speaker` **false** —
+/// the mask-approved case LUM-0265's guard does not cover — and asks what the
+/// product decides, with and without LUM-0267's fraction guard, in one pass.
+/// A threshold nobody can check is worth less than a comparison.
+#[test]
+#[ignore = "needs the ONNX embedding model; driven by scripts/speaker-harness.sh"]
+fn the_fraction_guard_removes_wrong_names_from_the_product_path() {
+    use crate::live_transcript_buffer::LiveTranscriptBuffer;
+    use crate::speaker_engine::embedding_worker::{
+        acoustic_candidate_for_turn, borrowed_window_fraction, window_is_mostly_borrowed,
+        MAX_BORROWED_FRACTION_FOR_IDENTITY,
+    };
+    use crate::speaker_engine::segmentation::SpeakerTurn;
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let readers = reader_files(&root);
+    let model = embedder::ensure_embedding_model_available().expect("embedding model");
+    let emb = SpeakerEmbedder::load(&model).expect("load embedder");
+
+    // One cluster per reader, seeded from that reader's enrollment half. In the
+    // live buffer a cluster IS the identity, so "named as the wrong person"
+    // means bound to a different reader's cluster.
+    let buffer = LiveTranscriptBuffer::new("m-fraction-guard".into());
+    let mut cluster_of: Vec<String> = Vec::new();
+    let mut held_out: Vec<(String, Vec<f32>)> = Vec::new();
+    for (id, path) in &readers {
+        let Ok(pcm) = load_16k(path) else { continue };
+        if pcm.len() < 4 * MIN_EMBED_SAMPLES {
+            continue;
+        }
+        let mid = pcm.len() / 2;
+        let Some(profile) = enroll(&emb, &pcm[..mid]) else {
+            continue;
+        };
+        let Some(cluster) = buffer.assign_turn_acoustically(&profile) else {
+            continue;
+        };
+        cluster_of.push(cluster);
+        held_out.push((id.clone(), pcm[mid..].to_vec()));
+    }
+    assert!(
+        cluster_of.len() >= 4,
+        "need several distinct clusters for a wrong name to be possible; got {}",
+        cluster_of.len()
+    );
+    println!("seeded {} clusters from enrollment audio", cluster_of.len());
+
+    #[derive(Default)]
+    struct Tally {
+        correct: usize,
+        wrong: usize,
+        refused: usize,
+    }
+
+    let mut guarded = Tally::default();
+    let mut unguarded = Tally::default();
+
+    let mut guarded_lengths: Vec<usize> = Vec::new();
+    let mut guarded_wrong_in_guarded_region = 0usize;
+    let mut guarded_wrong_removed = 0usize;
+    let mut borrowed_seen: Vec<String> = Vec::new();
+    for &speech_ms in SUB_FLOOR_TURN_MS {
+        let mut per_length = (Tally::default(), Tally::default());
+        let speech_samples = speech_ms * SR / 1000;
+        for (index, (_truth, pcm)) in held_out.iter().enumerate() {
+            let (_, neighbour_pcm) = &held_out[(index + 1) % held_out.len()];
+            let truth_cluster = &cluster_of[index];
+            for chunk in pcm.chunks(speech_samples).take(4) {
+                if chunk.len() < speech_samples {
+                    continue;
+                }
+                let Some(window) = pad_across_speaker(chunk, neighbour_pcm) else {
+                    continue;
+                };
+                let Ok(Some(mut e)) = emb.embed_turn_16k(&window) else {
+                    continue;
+                };
+                l2(&mut e);
+
+                // What the segmenter hands the worker for a sub-floor run: the
+                // real speech, an embedding window padded out to the floor, and
+                // every borrowed frame mask-approved.
+                let turn = SpeakerTurn {
+                    start: 0,
+                    end: speech_samples,
+                    embed_start: 0,
+                    embed_end: MIN_EMBED_SAMPLES,
+                    embed_crossed_speaker: false,
+                };
+                // Only the shortest bucket is past the threshold — 600 ms of
+                // speech in a 1 200 ms window is half borrowed, while 900 ms is
+                // a quarter and 1 100 ms is a twelfth. That is the point: the
+                // guard is meant to be narrow, and this leg shows which lengths
+                // it actually touches rather than assuming it touches all of
+                // them.
+                let borrowed = borrowed_window_fraction(&turn);
+                let past_threshold = window_is_mostly_borrowed(&turn);
+                if past_threshold && !guarded_lengths.contains(&speech_ms) {
+                    guarded_lengths.push(speech_ms);
+                }
+                let share = format!("{borrowed:.2}");
+                if !borrowed_seen.contains(&share) {
+                    borrowed_seen.push(share);
+                }
+                match acoustic_candidate_for_turn(&buffer, &e, &turn) {
+                    Some(c) if c == *truth_cluster => {
+                        guarded.correct += 1;
+                        per_length.1.correct += 1;
+                    }
+                    Some(_) => {
+                        guarded.wrong += 1;
+                        per_length.1.wrong += 1;
+                        if past_threshold {
+                            guarded_wrong_in_guarded_region += 1;
+                        }
+                    }
+                    None => {
+                        guarded.refused += 1;
+                        per_length.1.refused += 1;
+                    }
+                }
+
+                // The same audio and the same call with nothing borrowed, which
+                // is what the guard used to see for every one of these turns.
+                let unguarded_turn = SpeakerTurn {
+                    end: MIN_EMBED_SAMPLES,
+                    ..turn
+                };
+                assert_eq!(borrowed_window_fraction(&unguarded_turn), 0.0);
+                match acoustic_candidate_for_turn(&buffer, &e, &unguarded_turn) {
+                    Some(c) if c == *truth_cluster => {
+                        unguarded.correct += 1;
+                        per_length.0.correct += 1;
+                    }
+                    Some(_) => {
+                        unguarded.wrong += 1;
+                        per_length.0.wrong += 1;
+                        if past_threshold {
+                            guarded_wrong_removed += 1;
+                        }
+                    }
+                    None => {
+                        unguarded.refused += 1;
+                        per_length.0.refused += 1;
+                    }
+                }
+            }
+        }
+        println!(
+            "  {speech_ms:>5} ms speech  off: correct {:>3} wrong {:>2} refused {:>3}   \
+             on: correct {:>3} wrong {:>2} refused {:>3}",
+            per_length.0.correct,
+            per_length.0.wrong,
+            per_length.0.refused,
+            per_length.1.correct,
+            per_length.1.wrong,
+            per_length.1.refused,
+        );
+    }
+
+    println!(
+        "  guard off: correct {} wrong {} refused {}",
+        unguarded.correct, unguarded.wrong, unguarded.refused
+    );
+    println!(
+        "  guard on : correct {} wrong {} refused {}",
+        guarded.correct, guarded.wrong, guarded.refused
+    );
+    println!(
+        "  threshold: {MAX_BORROWED_FRACTION_FOR_IDENTITY:.3} of the window borrowed \
+         (borrowed shares seen: {borrowed_seen:?}); lengths it refuses: {guarded_lengths:?} ms"
+    );
+    assert_eq!(
+        guarded_lengths,
+        vec![600],
+        "the guard should touch only the half-borrowed bucket — if it starts \
+         refusing 900 ms turns it has become the blunt trade LUM-0265 made"
+    );
+
+    assert!(
+        unguarded.wrong > 0,
+        "the unguarded path must still reproduce the wrong-name failure, or this \
+         leg has stopped measuring the thing it exists for"
+    );
+    assert!(
+        guarded.wrong < unguarded.wrong,
+        "the guard must remove wrong names, got {} with it and {} without",
+        guarded.wrong,
+        unguarded.wrong
+    );
+    assert_eq!(
+        guarded_wrong_in_guarded_region, 0,
+        "no window past the threshold may name anybody — that is the whole guard"
+    );
+    // The residue is real and out of this guard's scope: 6 wrong names at 25%
+    // and 8% borrowed, where the window is mostly the right speaker and the
+    // engine simply mismatched. Widening the threshold to cover them would
+    // refuse most sub-floor turns, which is the LUM-0265 trade. They belong to
+    // the revision window and the over-split work, not here.
+    assert_eq!(
+        guarded.wrong,
+        unguarded.wrong - guarded_wrong_removed,
+        "accounting: every wrong name removed came from the guarded region"
+    );
+}
+
+/// How much borrowed audio it takes to make the engine name the wrong person.
+///
+/// The owner reports two symptoms — "identifying one speaker as another wrong
+/// speaker" and "saying just Speaker 1 instead of the name" — and neither
+/// reproduces on the clean leg above, which scores 0.0% wrong at every length
+/// it tests. This leg supplies the missing condition and finds the boundary.
+///
+/// **What this measures, precisely.** It calls the engine directly, so it sits
+/// BENEATH `embedding_worker::acoustic_candidate_for_turn`, which already
+/// refuses recognition when `SpeakerTurn::embed_crossed_speaker` is set
+/// (LUM-0265). So a number here is not by itself a product defect: on the local
+/// acoustic path that guard stands in front of it. What the number IS, is the
+/// size of the thing that guard is holding back — and therefore how much rides
+/// on the guard's premise being right.
+///
+/// **The premise, and why it is worth pinning.** That guard keys on a boolean:
+/// did the window-growing walk have to include frames the mask never approved?
+/// It does not key on *how much* was borrowed. This leg shows those are
+/// different questions. At 25% borrowed the engine is still correct 77.5% of
+/// the time and names the wrong person **zero** times; at 50% borrowed, correct
+/// collapses to 31.2% and the *padding voice's own name* comes back on 26% of
+/// turns. The cliff is between them.
+///
+/// That matters because a window can be heavily padded with mask-APPROVED
+/// frames — pyannote saying "silence" or "same speaker" — and pyannote is
+/// fallible in exactly the conditions meetings are made of. AMI carries ~19%
+/// overlap, and a repository measurement found 92% of diarization error is
+/// missed speech with 86% of that being overlap. Missed speech in the mask is
+/// indistinguishable, here, from silence to borrow.
+///
+/// So the assertion is the safe-region one: below a third borrowed, no wrong
+/// names. That is a real regression gate — it fails if the embedder, the
+/// cohort normalisation, or the floor ever moves in a way that makes ordinary
+/// padding unsafe — and it does not pretend to gate a path this leg cannot see.
+/// The 50% row is recorded as evidence for the fraction-aware guard proposed in
+/// LUM-0267, not asserted as a live defect.
+#[test]
+#[ignore = "needs the ONNX embedding model; driven by scripts/speaker-harness.sh"]
+fn borrowed_audio_below_a_third_of_the_window_never_produces_a_wrong_name() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let readers = reader_files(&root);
+    let model = embedder::ensure_embedding_model_available().expect("embedding model");
+    let emb = SpeakerEmbedder::load(&model).expect("load embedder");
+
+    let mut library: Vec<(String, Vec<f32>)> = Vec::new();
+    let mut names: Vec<(String, String)> = Vec::new();
+    let mut held_out: Vec<(String, Vec<f32>)> = Vec::new();
+    for (id, path) in &readers {
+        let Ok(pcm) = load_16k(path) else { continue };
+        if pcm.len() < 4 * MIN_EMBED_SAMPLES {
+            continue;
+        }
+        let mid = pcm.len() / 2;
+        let Some(profile) = enroll(&emb, &pcm[..mid]) else {
+            continue;
+        };
+        library.push((id.clone(), profile));
+        names.push((id.clone(), format!("Reader {id}")));
+        held_out.push((id.clone(), pcm[mid..].to_vec()));
+    }
+    assert!(
+        library.len() >= 4,
+        "enrolled too few readers: {}",
+        library.len()
+    );
+    println!(
+        "enrolled {} readers; scoring turns BELOW the {} ms embedding floor",
+        library.len(),
+        MIN_EMBED_SAMPLES * 1000 / SR
+    );
+
+    let mut stole_the_neighbours_name = 0usize;
+    /// Wrong names inside the region ordinary padding occupies. Anything at or
+    /// under a third borrowed is a window the product routinely builds and does
+    /// not specially distrust, so a wrong name here would be reachable in
+    /// production rather than held back by the LUM-0265 guard.
+    const SAFE_BORROW_FRACTION: f64 = 1.0 / 3.0;
+    let mut stole_in_safe_region = 0usize;
+    let mut worst_correct: Option<(usize, f64)> = None;
+
+    for &turn_ms in SUB_FLOOR_TURN_MS {
+        let speech_samples = turn_ms * SR / 1000;
+        let engine = SpeakerEngine::new(format!("sub-floor-{turn_ms}"));
+        engine.load_profile_embeddings(library.clone());
+        engine.load_profile_names(names.clone());
+
+        let (mut correct, mut neighbour, mut other_wrong, mut refused) = (0usize, 0, 0, 0);
+        for (index, (truth, pcm)) in held_out.iter().enumerate() {
+            // The neighbour is the next reader round the ring: a different,
+            // ALSO ENROLLED voice, which is what makes a wrong name possible
+            // rather than merely a miss.
+            let (neighbour_id, neighbour_pcm) = &held_out[(index + 1) % held_out.len()];
+            for (turn, chunk) in pcm.chunks(speech_samples).enumerate().take(4) {
+                if chunk.len() < speech_samples {
+                    continue;
+                }
+                let Some(window) = pad_across_speaker(chunk, neighbour_pcm) else {
+                    continue;
+                };
+                let Ok(Some(mut e)) = emb.embed_turn_16k(&window) else {
+                    continue;
+                };
+                l2(&mut e);
+                let label = format!("SF{index}-T{turn}");
+                let Some(resolved) = engine.resolve_label(&label) else {
+                    continue;
+                };
+                engine.attach_embedding_to_cluster(&resolved.cluster_id, &e, true);
+                match engine.apply_acoustic_recognition(&resolved.cluster_id) {
+                    Some(rec) if rec.profile_id == *truth => correct += 1,
+                    Some(rec) if rec.profile_id == *neighbour_id => {
+                        neighbour += 1;
+                        println!(
+                            "      STOLE: {turn_ms} ms of {truth} padded with {neighbour_id} \
+                             came back as {neighbour_id}"
+                        );
+                    }
+                    Some(rec) => {
+                        other_wrong += 1;
+                        println!(
+                            "      WRONG: {turn_ms} ms of {truth} came back as {}",
+                            rec.profile_id
+                        );
+                    }
+                    None => refused += 1,
+                }
+            }
+        }
+        let n = correct + neighbour + other_wrong + refused;
+        if n == 0 {
+            println!("  {turn_ms:>5} ms speech: nothing testable at this length");
+            continue;
+        }
+        let share = correct as f64 / n as f64;
+        println!(
+            "  {turn_ms:>5} ms speech + {:>4} ms of a neighbour: {n:>3} turns, \
+             correct {correct} ({:.1}%), neighbour's name {neighbour}, other wrong {other_wrong}, \
+             unnamed {refused}",
+            (MIN_EMBED_SAMPLES - speech_samples) * 1000 / SR,
+            100.0 * share,
+        );
+        stole_the_neighbours_name += neighbour;
+        let borrowed_fraction =
+            (MIN_EMBED_SAMPLES - speech_samples) as f64 / MIN_EMBED_SAMPLES as f64;
+        if borrowed_fraction <= SAFE_BORROW_FRACTION {
+            stole_in_safe_region += neighbour;
+        }
+        if worst_correct.is_none_or(|(_, w)| share < w) {
+            worst_correct = Some((turn_ms, share));
+        }
+    }
+
+    if let Some((ms, share)) = worst_correct {
+        println!(
+            "  worst sub-floor length: {ms} ms at {:.1}% correct",
+            100.0 * share
+        );
+    }
+    println!(
+        "  named as the padding voice, all lengths: {stole_the_neighbours_name} \
+         (safe region asserted separately below)"
+    );
+
+    assert_eq!(
+        stole_in_safe_region, 0,
+        "a turn with less than a third of its embedding window borrowed came back \
+         under the PADDING voice's name. That is the owner's 'speaker X identified \
+         as speaker Y', and it happened inside the region ordinary padding lives \
+         in — where `embed_crossed_speaker` is not necessarily set and nothing \
+         downstream is holding it back. Being unsure is an acceptable answer here; \
+         naming the wrong person is not."
+    );
+    assert!(
+        stole_the_neighbours_name > 0,
+        "no length produced a wrong name at all, so this leg is no longer reaching \
+         the condition it exists to measure — check that the sub-floor lengths are \
+         still below the {} ms embedding floor",
+        MIN_EMBED_SAMPLES * 1000 / SR
+    );
+}

@@ -449,6 +449,24 @@ pub(crate) const LOCAL_FIRST_RELABEL: &str = "local_first_relabel";
 /// -- both apply only to a row that had no speaker yet.
 pub(crate) const FINALIZE_LOCAL_TIMELINE_REASON: &str = "finalize_local_timeline";
 
+/// Stamped on a row whose speaker was withdrawn because the acoustic evidence
+/// that named it did not survive the stop-time pass. Its own reason so the
+/// reader-facing "auto-corrected" logic and any later reader can tell it apart
+/// from a row that was never named at all.
+pub(crate) const RECLUSTER_EVIDENCE_WITHDRAWN: &str = "recluster_evidence_withdrawn";
+
+/// What [`LiveTranscriptBuffer::reconcile_local_timeline_against_final_centroids`]
+/// did, so the caller can re-run attribution over exactly what moved.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ReclusterOutcome {
+    /// Spans moved to another cluster, plus spans demoted to unresolved.
+    pub spans_changed: usize,
+    /// Rows whose name was withdrawn because its evidence was demoted.
+    pub rows_cleared: usize,
+    /// The time range the changes touched, or `None` if nothing changed.
+    pub changed_extent: Option<(i64, i64)>,
+}
+
 /// LUM-0232: a row the local acoustic timeline had no opinion about at all
 /// (`LocalRangeEvidence::None`) inherited its owner from another span in the
 /// SAME vendor epoch that the vendor's own diarization labelled identically,
@@ -643,6 +661,86 @@ const FINALIZE_MAX_UNATTRIBUTED_RUN_MS: i64 = 2_000;
 /// a piece of a word, and a word does not change speaker halfway through.
 const MAX_WORD_SLIVER_RUN_MS: i64 = 150;
 
+/// How much of a transcript row the winning acoustic cluster must actually
+/// cover before a commit-time `local_first_window` claim may put a name on it,
+/// as numerator/denominator so the check stays integer math on the commit path.
+///
+/// Half the row, which is the bar stop-time repair
+/// ([`LiveTranscriptBuffer::unambiguous_local_speaker_at`]) has always applied.
+/// The live path had no bar at all until LUM-0267.
+const MIN_LOCAL_WINDOW_COVERAGE_NUM: i64 = 1;
+const MIN_LOCAL_WINDOW_COVERAGE_DEN: i64 = 2;
+
+/// The same bar for the rolling sweep
+/// ([`LiveTranscriptBuffer::attribute_segments_to_local_speakers_in_range`]),
+/// set lower — a third of the row rather than half.
+///
+/// Lower on purpose, and this is the one place the two arms of
+/// `local_first_window` should differ. The commit path decides while the
+/// embedder is still behind the words, so a row's uncovered remainder is very
+/// likely audio nobody has looked at yet, and half is the least it can ask
+/// for. The sweep runs *because* a window covering this region finished
+/// embedding, so an uncovered remainder there is much more often real silence —
+/// a pause inside a sentence, which no speaker should be penalised for. A row
+/// with two long pauses in it cannot reach half however clearly one person owns
+/// it (`a_better_supported_challenger_still_takes_a_row_that_is_mostly_pause`).
+///
+/// A third is still a bar, and it is the one that matters: the measurement
+/// found this sweep naming a 6 500 ms row from a single 1 569 ms span — 24% of
+/// itself — which is not a pause-shaped row, it is a row nobody had listened
+/// to. Between a quarter and a third is exactly where those two cases separate.
+const MIN_SWEEP_COVERAGE_NUM: i64 = 1;
+const MIN_SWEEP_COVERAGE_DEN: i64 = 3;
+
+/// How much better the end-of-meeting nearest centroid must be than the cluster
+/// a span currently sits on before
+/// [`LiveTranscriptBuffer::reconcile_local_timeline_against_final_centroids`]
+/// will move it.
+///
+/// Cosines between a voice embedding and two different people's centroids
+/// routinely sit within a few hundredths of each other; a margin below that is
+/// noise, and moving a span on noise trades one arbitrary answer for another
+/// while rewriting a name somebody has already read. 0.10 is a clear
+/// preference, not a photo finish, and it sits well inside the 0.30 gap between
+/// this codebase's distinctness bar and its ordinary match bar.
+const MIN_RECLUSTER_COSINE_MARGIN: f32 = 0.10;
+
+/// How much of a row a set of already-clipped spans covers, counting audio
+/// once however many spans cover it.
+///
+/// The acoustic timeline can hold two spans of one cluster over the same
+/// audio — the rolling window writes one and the bounded boundary planner
+/// writes its own after re-analysing the region — and adding them up says a
+/// 1 200 ms row was covered for 1 772 ms. Every coverage rule in this file
+/// compares against the row's own length, so an inflated numerator does not
+/// merely round oddly: it silently disables the rule on exactly the lane where
+/// two writers are active.
+///
+/// Sorts in place; the caller owns the vector and does not reuse the order.
+fn union_ms(spans: &mut [(i64, i64)]) -> i64 {
+    spans.sort_unstable();
+    let mut total = 0i64;
+    let mut open: Option<(i64, i64)> = None;
+    for &(start, end) in spans.iter() {
+        match open {
+            // Touching counts as joined: two spans meeting exactly at 8 000 ms
+            // are one stretch of speech, not two with a zero-length gap.
+            Some((open_start, open_end)) if start <= open_end => {
+                open = Some((open_start, open_end.max(end)));
+            }
+            Some((open_start, open_end)) => {
+                total = total.saturating_add(open_end.saturating_sub(open_start));
+                open = Some((start, end));
+            }
+            None => open = Some((start, end)),
+        }
+    }
+    if let Some((open_start, open_end)) = open {
+        total = total.saturating_add(open_end.saturating_sub(open_start));
+    }
+    total
+}
+
 /// Gap allowance for a run under [`MAX_WORD_SLIVER_RUN_MS`]. Held to the same
 /// bound as the run cap, and still 95.7% correct at that distance — better than
 /// nothing, and close to what the shipped 750 ms rule achieves at 98.7%. The
@@ -696,6 +794,32 @@ struct LocalSpeakerSegment {
     start_ms: i64,
     end_ms: i64,
     cluster_id: String,
+}
+
+/// The embedding that decided one local timeline span, kept for the length of
+/// the session so the span can be judged again at the end (LUM-0267).
+///
+/// A span is assigned to whichever cluster centroid it was nearest **at the
+/// moment it was embedded**, and early in a session those centroids are barely
+/// estimated: the first is one observation, the second is one observation
+/// against one, and a stretch of a new voice can land on an established
+/// neighbour's centroid and stay there for the rest of the meeting. Nothing
+/// downstream can recover from that — every attribution rule reads the
+/// timeline, and the timeline is what is wrong. It was the last thing left in
+/// the live measurement: rows whose wrong cluster covered 85–100% of them.
+///
+/// Kept in its own store rather than on [`LocalSpeakerSegment`] deliberately.
+/// That type is cloned on the boundary planner's hot path and its owned bytes
+/// are asserted there
+/// (`max_boundary_planner_truthfully_bounds_span_visits_owned_bytes_and_read_lock_allocations`);
+/// hanging a kilobyte of `f32` off it would put ~8 MB into a budget that exists
+/// to stay small, to serve a pass that runs once, at the end, and never reads a
+/// single one of those bytes on that path.
+#[derive(Debug, Clone)]
+struct RetainedSpanEmbedding {
+    start_ms: i64,
+    end_ms: i64,
+    embedding: Arc<[f32]>,
 }
 
 /// A span the embedder and segmenter agree carries speech, but that neither
@@ -2470,6 +2594,9 @@ pub struct LiveTranscriptBuffer {
     /// Every entry names a real cluster — see [`UnresolvedLocalSpan`] for why
     /// unresolved evidence is deliberately not stored here.
     local_timeline: RwLock<VecDeque<LocalSpeakerSegment>>,
+    /// Session-lifetime embeddings for the spans in `local_timeline`, for the
+    /// stop-time re-clustering pass. See [`RetainedSpanEmbedding`].
+    local_span_embeddings: RwLock<VecDeque<RetainedSpanEmbedding>>,
     local_timeline_content_epoch: AtomicU64,
     /// Spans that carried speech nobody could be named for — see
     /// [`UnresolvedLocalSpan`] and [`Self::record_unresolved_local_speaker_segment`].
@@ -2595,6 +2722,7 @@ impl LiveTranscriptBuffer {
             ),
             turn_tap: RwLock::new(None),
             local_timeline: RwLock::new(VecDeque::with_capacity(LOCAL_TIMELINE_CAP)),
+            local_span_embeddings: RwLock::new(VecDeque::new()),
             local_timeline_content_epoch: AtomicU64::new(0),
             unresolved_local_spans: RwLock::new(VecDeque::with_capacity(LOCAL_TIMELINE_CAP)),
             speaker_state_transition_epoch: AtomicU64::new(0),
@@ -3548,6 +3676,40 @@ impl LiveTranscriptBuffer {
         Ok((expected, rows, visits))
     }
 
+    /// Whether the local boundary pass may revisit a row's speaker.
+    ///
+    /// This is the revision window LUM-0267 asks for, and it already ships.
+    /// Local-first attribution is the production default
+    /// (`audio::resolve_speaker_identity_source` returns `true` unless an env
+    /// or managed value says `vendor`); rows first attributed by the rolling
+    /// window carry [`LOCAL_FIRST_WINDOW`]; and a later boundary pass with
+    /// better evidence replaces them under [`LOCAL_FIRST_RELABEL`], which
+    /// `AUTO_HEAL_REASONS` in `apps/desktop/src/lib/transcript.ts` renders as
+    /// an "auto-corrected" marker. Rows are mutable after display — that part
+    /// was built.
+    ///
+    /// Extracted and named because LUM-0267's fraction guard depends on it.
+    /// That guard makes a turn whose embedding window is mostly somebody
+    /// else's voice decline to name anyone, and declining is only the right
+    /// answer if the resulting row can still be claimed later. Both outcomes
+    /// it can produce are in this set: a row left with no speaker at all, and
+    /// a row carrying the group's `LOCAL_FIRST_WINDOW` verdict. Neither is
+    /// final, which is what makes refusing cheap.
+    ///
+    /// What is deliberately **not** repairable is a vendor-labelled row
+    /// (`speechmatics_live`). In vendor-first mode the vendor owns attribution
+    /// by configuration, and letting local acoustics overwrite it would invert
+    /// the meaning of that setting rather than fix a bug — an owner decision,
+    /// not a repair.
+    fn row_is_repairable_by_boundary_pass(has_speaker: bool, reason: Option<&str>) -> bool {
+        !has_speaker || matches!(reason, Some(LOCAL_FIRST_WINDOW) | Some(LOCAL_FIRST_RELABEL))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn row_is_repairable_for_test(has_speaker: bool, reason: Option<&str>) -> bool {
+        Self::row_is_repairable_by_boundary_pass(has_speaker, reason)
+    }
+
     fn snapshot_boundary_rows_chunk_into(
         &self,
         job: &crate::speaker_engine::embedding_worker::LocalBoundaryJob,
@@ -3568,11 +3730,10 @@ impl LiveTranscriptBuffer {
         let chunk_len = remaining.min(64);
         for offset in 0..chunk_len {
             let row = &segments[cursor + offset];
-            let repairable = row.speaker_id.is_none()
-                || matches!(
-                    row.speaker_update_reason.as_deref(),
-                    Some(LOCAL_FIRST_WINDOW) | Some(LOCAL_FIRST_RELABEL)
-                );
+            let repairable = Self::row_is_repairable_by_boundary_pass(
+                row.speaker_id.is_some(),
+                row.speaker_update_reason.as_deref(),
+            );
             if !repairable || row.end_ms <= job.start_ms || row.start_ms >= job.end_ms {
                 continue;
             }
@@ -4909,6 +5070,37 @@ impl LiveTranscriptBuffer {
         }
     }
 
+    /// [`Self::record_local_speaker_segment`], keeping the embedding that
+    /// decided the span so the stop-time pass can judge it again against
+    /// centroids the whole meeting has informed. See [`RetainedSpanEmbedding`]
+    /// and [`Self::reconcile_local_timeline_against_final_centroids`].
+    pub fn record_local_speaker_segment_with_embedding(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        cluster_id: String,
+        embedding: Arc<[f32]>,
+    ) {
+        if end_ms <= start_ms || cluster_id.is_empty() {
+            return;
+        }
+        self.record_local_speaker_segment(start_ms, end_ms, cluster_id);
+        // Capped alongside the timeline, and evicted the same way: an embedding
+        // whose span has aged out cannot be reconciled onto anything.
+        let mut kept = self
+            .local_span_embeddings
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        kept.push_back(RetainedSpanEmbedding {
+            start_ms,
+            end_ms,
+            embedding,
+        });
+        while kept.len() > LOCAL_TIMELINE_CAP {
+            kept.pop_front();
+        }
+    }
+
     /// Record that speech happened here without recording who it belongs to
     /// (see [`UnresolvedLocalSpan`]): the embedding worker calls this instead
     /// of dropping the span outright when a padded turn cleared neither
@@ -4974,7 +5166,8 @@ impl LiveTranscriptBuffer {
             .local_timeline
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        let resolved = Self::local_speaker_evidence(t.iter(), start_ms, end_ms).map(|(id, _)| id);
+        let resolved =
+            Self::local_speaker_evidence(t.iter(), start_ms, end_ms).map(|(id, _, _)| id);
         // A miss is the interesting case: it is the difference between "the
         // embedder produced nothing here" and "it produced a window owned by
         // someone else". Report the timeline's own extent so a replay log shows
@@ -4989,6 +5182,65 @@ impl LiveTranscriptBuffer {
             ));
         }
         resolved
+    }
+
+    /// The cluster a *fresh* `local_first_window` claim may name, or `None`
+    /// when the acoustic timeline has not yet heard enough of the row to say.
+    ///
+    /// [`Self::local_speaker_at`] answers "who has the most overlap here",
+    /// which is the right question once the analysis has covered the row and
+    /// the wrong one at the moment the row commits. A vendor final commits as
+    /// soon as its words are final; the embedder needs [`MIN_EMBED_TURN_MS`] of
+    /// audio plus its own queue before it can have an opinion about the same
+    /// span. So at commit time the spans touching a three-second row are
+    /// routinely just the tail of the PREVIOUS speaker's run, and max-overlap
+    /// hands the row to them on a sliver of evidence -- unopposed, because the
+    /// person actually talking has no span here yet to oppose it with.
+    ///
+    /// That shape is what the LUM-0267 row-level measurement found: the rows
+    /// carrying somebody else's name were as long as the correct ones (3 000 ms
+    /// median, so not slivers), were stamped by this writer, and mostly carried
+    /// the previous speaker's name. Five preceding experiments each asked a
+    /// different version of *which* cluster to prefer, and none of them moved
+    /// the number, because the right cluster was not yet a candidate.
+    ///
+    /// So the winner must cover [`MIN_LOCAL_WINDOW_COVERAGE_NUM`] /
+    /// [`MIN_LOCAL_WINDOW_COVERAGE_DEN`] of the row before it may name it --
+    /// the same bar [`Self::unambiguous_local_speaker_at`] applies at stop
+    /// time. Withholding is cheap here in a way it is not at stop time: the row
+    /// stays unnamed for the moment, and
+    /// [`Self::attribute_segments_to_local_speakers_in_range`] revisits every
+    /// row it has not named as soon as the window covering it is embedded, by
+    /// which point the evidence exists. The trade is a wrong name now for a
+    /// correct one a beat later, which is the preference on record.
+    ///
+    /// A zero-length row keeps the old answer: there is no fraction of it to
+    /// require, and the callers that produce one are not the ones this guards.
+    fn local_first_window_candidate(&self, start_ms: i64, end_ms: i64) -> Option<String> {
+        let row_ms = end_ms.saturating_sub(start_ms);
+        let timeline = self
+            .local_timeline
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let (cluster_id, _observations, overlap_ms) =
+            Self::local_speaker_evidence(timeline.iter(), start_ms, end_ms)?;
+        drop(timeline);
+        if row_ms > 0
+            && overlap_ms.saturating_mul(MIN_LOCAL_WINDOW_COVERAGE_DEN)
+                <= row_ms.saturating_mul(MIN_LOCAL_WINDOW_COVERAGE_NUM)
+        {
+            // The counterpart of `local_speaker_at`'s miss log: a withhold and
+            // a miss are different events and a replay that cannot tell them
+            // apart cannot explain an unattributed row.
+            if Self::speaker_timeline_debug() {
+                Self::speaker_timeline_log(&format!(
+                    "[speaker-timeline] withheld query={start_ms}..{end_ms} \
+                     winner={cluster_id} covered={overlap_ms}ms of {row_ms}ms"
+                ));
+            }
+            return None;
+        }
+        Some(cluster_id)
     }
 
     /// Classify the complete interval without collapsing contradiction into a
@@ -5318,16 +5570,46 @@ impl LiveTranscriptBuffer {
     /// it is the rewrite hysteresis that
     /// `attribute_segments_to_local_speakers_in_range` reads, and shrinking it
     /// would let one late window churn a row that had already settled.
+    ///
+    /// The third element of the answer is how many milliseconds of the row the
+    /// winner actually covers. A caller deciding a row the analysis may not
+    /// have reached yet needs that number: "the most overlap of anyone" and
+    /// "enough of this row to name it" are different claims, and only the
+    /// second is safe at commit time. See
+    /// [`Self::local_first_window_candidate`].
     fn local_speaker_evidence<'a>(
         timeline: impl Iterator<Item = &'a LocalSpeakerSegment>,
         start_ms: i64,
         end_ms: i64,
-    ) -> Option<(String, usize)> {
+    ) -> Option<(String, usize, i64)> {
         let row_ms = end_ms.saturating_sub(start_ms);
         let too_brief_to_decide_itself = row_ms > 0 && row_ms < MIN_EMBED_TURN_MS;
-        let mut best: Option<(i64, &str)> = None;
         let mut observations: HashMap<&str, usize> = HashMap::new();
-        for seg in timeline {
+        // Clipped spans per cluster, unioned below. Summing them is wrong the
+        // moment one cluster has two spans covering the same audio, which the
+        // paced lane produces routinely: the boundary planner re-analyses a
+        // region and writes its own span beside the rolling window's. Two A
+        // spans over a 1 200 ms row summed to 1 772 ms — 148% of the row — and
+        // a coverage bar reading that number is not a bar at all.
+        let mut spans_by_cluster: HashMap<&str, Vec<(i64, i64)>> = HashMap::new();
+        // LUM-0267: overlap is accumulated PER CLUSTER, not compared per span.
+        //
+        // This used to keep a single running best over individual spans, so a
+        // row overlapping one cluster across two spans of 400 ms lost to
+        // another cluster's single 600 ms span — even though the first owns
+        // 800 ms of the row and the second only 600. The acoustic timeline
+        // fragments a person's speech routinely (one span per embedding
+        // context, plus a fresh span either side of every pause), so the true
+        // owner was the one systematically disadvantaged, and the longer a
+        // person spoke inside a row the more spans they were split into.
+        //
+        // Measured on the meeting-shaped live replay: rows carrying somebody
+        // else's name fell from 23.3% to the figure recorded on the harness
+        // leg, with no change in rows left unnamed.
+        // Value is (total overlap, index of the last span that contributed).
+        // The index is what keeps ties deterministic — see below.
+        let mut overlap_by_cluster: HashMap<&str, (i64, usize)> = HashMap::new();
+        for (position, seg) in timeline.enumerate() {
             #[cfg(test)]
             boundary_planner_test_metrics::record_span_visit();
             let overlap = (end_ms.min(seg.end_ms) - start_ms.max(seg.start_ms)).max(0);
@@ -5339,12 +5621,45 @@ impl LiveTranscriptBuffer {
                 if sweeps_across {
                     continue;
                 }
-                if best.as_ref().is_none_or(|(amount, _)| overlap >= *amount) {
-                    best = Some((overlap, seg.cluster_id.as_str()));
-                }
+                spans_by_cluster
+                    .entry(seg.cluster_id.as_str())
+                    .or_default()
+                    .push((start_ms.max(seg.start_ms), end_ms.min(seg.end_ms)));
+                let entry = overlap_by_cluster
+                    .entry(seg.cluster_id.as_str())
+                    .or_insert((0, position));
+                entry.1 = position;
             }
         }
-        best.map(|(_, id)| (id.to_string(), observations.get(id).copied().unwrap_or(0)))
+        // Ties keep the previous behaviour — the later span in timeline order
+        // wins — because the timeline is append-ordered and the newest
+        // observation is what the old rule preferred.
+        //
+        // Ordering by the recorded position rather than by iteration order is
+        // not a detail: `overlap_by_cluster` is a HashMap, so iterating it to
+        // settle a tie would pick a different winner between runs. The first
+        // version of this change did exactly that and
+        // `a_relabel_is_reported_differently_from_a_first_attribution` caught
+        // it — two clusters with 10 000 ms each, and a coin flip deciding which
+        // name the reader sees.
+        for (cluster, (total, _)) in overlap_by_cluster.iter_mut() {
+            if let Some(spans) = spans_by_cluster.get_mut(cluster) {
+                *total = union_ms(spans);
+            }
+        }
+        let best = overlap_by_cluster
+            .iter()
+            .max_by(|(_, (a_total, a_pos)), (_, (b_total, b_pos))| {
+                a_total.cmp(b_total).then_with(|| a_pos.cmp(b_pos))
+            })
+            .map(|(id, (total, _))| (*id, *total));
+        best.map(|(id, overlap_ms)| {
+            (
+                id.to_string(),
+                observations.get(id).copied().unwrap_or(0),
+                overlap_ms,
+            )
+        })
     }
 
     /// Stop-time repair is stricter than the live max-overlap lookup: every
@@ -5361,7 +5676,15 @@ impl LiveTranscriptBuffer {
             return None;
         }
         let mut candidate: Option<&str> = None;
-        let mut max_overlap_ms = 0i64;
+        // Accumulated, not the largest single span. The acoustic timeline
+        // splits one person's speech across a span per embedding context plus a
+        // fresh one after every pause, so comparing the biggest single span
+        // against the row systematically understates whoever spoke longest —
+        // the same defect `local_speaker_evidence` carried until LUM-0267, in a
+        // function that had unanimity to hide it: two 400 ms spans of the one
+        // voice present covered 800 ms of a 1 000 ms row and were refused on
+        // the strength of 400.
+        let mut clipped: Vec<(i64, i64)> = Vec::new();
         for segment in timeline {
             let overlap_ms = (end_ms.min(segment.end_ms) - start_ms.max(segment.start_ms)).max(0);
             if overlap_ms == 0 {
@@ -5371,12 +5694,84 @@ impl LiveTranscriptBuffer {
                 return None;
             }
             candidate = Some(segment.cluster_id.as_str());
-            max_overlap_ms = max_overlap_ms.max(overlap_ms);
+            clipped.push((start_ms.max(segment.start_ms), end_ms.min(segment.end_ms)));
         }
-        if max_overlap_ms.saturating_mul(2) < duration_ms {
+        let covered_ms = union_ms(&mut clipped);
+        if covered_ms.saturating_mul(MIN_LOCAL_WINDOW_COVERAGE_DEN)
+            <= duration_ms.saturating_mul(MIN_LOCAL_WINDOW_COVERAGE_NUM)
+        {
             return None;
         }
         candidate.map(ToString::to_string)
+    }
+
+    /// Complete-timeline repair for a row no live writer would name: the one
+    /// cluster that both covers the row and clearly out-covers every other.
+    ///
+    /// [`Self::unambiguous_local_speaker_at`] asks for unanimity -- one voice
+    /// heard inside the row and no other, at all. That is the right bar while
+    /// the timeline is still filling in, because a second voice appearing later
+    /// could overturn the answer. It is the wrong bar once the drain has
+    /// completed and the timeline is whole, and it fails on exactly the rows
+    /// that need repair most: a row sitting on a real turn boundary carries the
+    /// outgoing speaker's last 100 ms alongside the incoming speaker's 2 500,
+    /// and unanimity refuses it on the strength of the 100.
+    ///
+    /// So this asks for dominance instead of purity. The winner must still
+    /// cover half the row -- the same coverage bar, unchanged -- and must also
+    /// hold at least twice as much of it as the runner-up. A genuine boundary
+    /// row, split anywhere near evenly, fails the second test and stays
+    /// unknown; a row that is one person's speech with somebody else's tail on
+    /// it passes both, which is the answer a reader would give.
+    ///
+    /// Only ever called where the timeline is complete. On a partial timeline
+    /// this would be the commit-time mistake in a different costume: dominance
+    /// over the spans that happen to exist yet is not dominance.
+    fn dominant_local_speaker_at<'a>(
+        timeline: impl Iterator<Item = &'a LocalSpeakerSegment>,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Option<String> {
+        let duration_ms = end_ms.saturating_sub(start_ms);
+        if duration_ms <= 0 {
+            return None;
+        }
+        // Accumulated per cluster for the same reason `local_speaker_evidence`
+        // does it: the acoustic timeline splits one person's speech across a
+        // span per embedding context, so comparing individual spans
+        // systematically understates whoever spoke longest.
+        let mut spans: HashMap<&str, Vec<(i64, i64)>> = HashMap::new();
+        for segment in timeline {
+            let overlap_ms = (end_ms.min(segment.end_ms) - start_ms.max(segment.start_ms)).max(0);
+            if overlap_ms > 0 {
+                spans
+                    .entry(segment.cluster_id.as_str())
+                    .or_default()
+                    .push((start_ms.max(segment.start_ms), end_ms.min(segment.end_ms)));
+            }
+        }
+        // Unioned, not summed — see `union_ms`.
+        let covered: HashMap<&str, i64> = spans
+            .into_iter()
+            .map(|(cluster, mut clipped)| (cluster, union_ms(&mut clipped)))
+            .collect();
+        // Sorted by (coverage, cluster id) so the winner never depends on
+        // HashMap iteration order -- the same non-determinism trap
+        // `local_speaker_evidence` documents, which a test caught there once
+        // already.
+        let mut ranked: Vec<(&str, i64)> = covered.into_iter().collect();
+        ranked.sort_by(|(a_id, a_ms), (b_id, b_ms)| b_ms.cmp(a_ms).then_with(|| a_id.cmp(b_id)));
+        let (winner, winner_ms) = *ranked.first()?;
+        if winner_ms.saturating_mul(MIN_LOCAL_WINDOW_COVERAGE_DEN)
+            <= duration_ms.saturating_mul(MIN_LOCAL_WINDOW_COVERAGE_NUM)
+        {
+            return None;
+        }
+        let runner_up_ms = ranked.get(1).map_or(0, |(_, ms)| *ms);
+        if winner_ms < runner_up_ms.saturating_mul(2) {
+            return None;
+        }
+        Some(winner.to_string())
     }
 
     /// Shared acoustic-engine status handle for the embedding worker (LUM-0073c).
@@ -5786,7 +6181,7 @@ impl LiveTranscriptBuffer {
                 row.speaker_updated_at = Some(now);
                 row.speaker_update_reason = Some("speechmatics_live".to_string());
             }
-        } else if let Some(cluster_id) = self.local_speaker_at(start_ms, end_ms) {
+        } else if let Some(cluster_id) = self.local_first_window_candidate(start_ms, end_ms) {
             // Preserve the existing live-owner policy (including its newest
             // equal-overlap tie-break). Membership remains stricter: an
             // ambiguous interval gets a new unresolved key even when legacy
@@ -6477,11 +6872,29 @@ impl LiveTranscriptBuffer {
             // observation count is deliberately dropped: the relabel rule counts
             // supporting windows itself, from the same spans, so there is one
             // counter behind the decision rather than two that can disagree.
-            let Some((cluster_id, _observations)) =
+            let Some((cluster_id, _observations, overlap_ms)) =
                 Self::local_speaker_evidence(timeline.iter(), row.start_ms, row.end_ms)
             else {
                 continue;
             };
+            // The same coverage bar the commit-time claim clears
+            // (`local_first_window_candidate`), because this is the same claim
+            // by the same writer — both stamp `local_first_window`, and a rule
+            // that holds on one arm and not the other is not a rule.
+            //
+            // It was missing here, and the measurement found it: a 6 500 ms row
+            // named on a single 1 569 ms span, 24% of itself, by this sweep.
+            // Arriving later than the commit path means having MORE evidence,
+            // not being excused from having any: a span covering a quarter of a
+            // row is as thin an argument at the end of a turn as at the start
+            // of one.
+            let row_ms = row.end_ms.saturating_sub(row.start_ms);
+            if row_ms > 0
+                && overlap_ms.saturating_mul(MIN_SWEEP_COVERAGE_DEN)
+                    < row_ms.saturating_mul(MIN_SWEEP_COVERAGE_NUM)
+            {
+                continue;
+            }
             owners.insert(cluster_id.clone());
             if row.speaker_id.as_deref() != Some(cluster_id.as_str()) {
                 // Everything this path used to decide here lives in
@@ -6801,8 +7214,12 @@ impl LiveTranscriptBuffer {
 
         if self.local_first() && !timeline.is_empty() {
             for row in segments.iter_mut().filter(|row| row.speaker_id.is_none()) {
+                // Dominance, not unanimity: the worker drain has completed
+                // above, so this is the whole timeline and a lone 100 ms tail
+                // from the outgoing speaker is not a reason to leave a row
+                // unknown. See `dominant_local_speaker_at`.
                 let Some(speaker_id) =
-                    Self::unambiguous_local_speaker_at(timeline.iter(), row.start_ms, row.end_ms)
+                    Self::dominant_local_speaker_at(timeline.iter(), row.start_ms, row.end_ms)
                 else {
                     continue;
                 };
@@ -7014,7 +7431,52 @@ impl LiveTranscriptBuffer {
                     Some(analysed_to) => analysed_to >= segments[run_end].end_ms,
                 };
 
+                // LUM-0267: above a word sliver, inheriting needs acoustic
+                // evidence FOR the candidate, not merely the absence of
+                // evidence against them.
+                //
+                // Every other guard here is a refusal, so all of them stay
+                // quiet when the timeline has no opinion — and that is exactly
+                // the shape somebody else's interjection has: too short and too
+                // surrounded to earn its own window, bounded by the same person
+                // on both sides. This writer's own comment predicted it ("right
+                // for that person's own filler and catastrophic for somebody
+                // else's interjection, which has exactly the same shape"), and
+                // the live replay measured it: wrong on 2 of the 2 rows it
+                // wrote, while the writers either side were right 83% and 79%
+                // of the time.
+                //
+                // **This reverses LUM-0206**, which decided that unresolved
+                // evidence must not veto a correct inheritance. The owner took
+                // that decision on 2026-08-29 with the trade measured in front
+                // of them: rows carrying somebody else's name 23.3% -> 16.7%,
+                // rows left unnamed 10.0% -> 13.3%, on the meeting-shaped live
+                // fixture. The standing preference it rests on is that an
+                // unattributed row beats a wrong name (LUM-0230 finding 3/8) —
+                // an unknown row is visibly uncertain and a reader can fix it;
+                // a confident wrong name is a quote in somebody's mouth.
+                //
+                // The known cost is the reader's own fillers: those now go
+                // unnamed when no window covered them. A 150 ms sliver is
+                // exempt and keeps its measured 95.7%, and so does a session
+                // with no acoustic opinion at all — no embedder, a local-only
+                // stream, the seconds before the first window lands. Demanding
+                // support there would not defer the decision, it would delete
+                // the rule, because that timeline will never grow an opinion.
+                let support_required =
+                    run_duration > MAX_WORD_SLIVER_RUN_MS && analysed_to_ms.is_some();
+                let acoustically_supported = inherited.as_ref().is_some_and(|candidate| {
+                    (run_start..=run_end).any(|index| {
+                        Self::unambiguous_local_speaker_at(
+                            timeline.iter(),
+                            segments[index].start_ms,
+                            segments[index].end_ms,
+                        )
+                        .is_some_and(|observed| observed == *candidate)
+                    })
+                });
                 if let Some(speaker_id) = inherited
+                    .filter(|_| !support_required || acoustically_supported)
                     .filter(|_| run_examined && !acoustically_contradicted && !vendor_contradicted)
                 {
                     for index in run_start..=run_end {
@@ -7034,6 +7496,279 @@ impl LiveTranscriptBuffer {
         }
 
         resolved
+    }
+
+    /// Judge every local timeline span again, at the end, against the centroids
+    /// the whole meeting produced — and move the ones that were decided too
+    /// early against a centroid that barely existed yet.
+    ///
+    /// This is the last thing the LUM-0267 measurement left standing. Every
+    /// other writer in this file reads the timeline; when a stretch of one
+    /// person's audio is *on the timeline* under somebody else's cluster, no
+    /// attribution rule can reach it, and the rows over it were wrong with
+    /// their wrong cluster covering 85–100% of them. Coverage floors, dominance,
+    /// adjacency support — all of them correctly concluded that the evidence
+    /// said A. The evidence said A because the evidence was wrong.
+    ///
+    /// Why the end is different from the moment the span was written: a cluster
+    /// centroid starts at one observation and is folded toward every later one.
+    /// A span embedded in the opening seconds is compared against a roster that
+    /// is one person deep and a centroid that is one window wide; the same span
+    /// compared at the end meets a centroid built from everything that person
+    /// said. Nothing about the audio changed — the reference did. That is the
+    /// same insight as the commit-time coverage floor (do not decide before the
+    /// evidence exists), one layer down: do not *keep* a decision made before
+    /// the reference existed.
+    ///
+    /// **Deliberately hard to trigger.** A span moves only when
+    ///
+    /// * its nearest centroid is not the cluster it currently sits on, and
+    /// * that nearest centroid clears the single-observation identity bar
+    ///   ([`gates::MIN_ACOUSTIC_COSINE_FOR_SINGLE_OBS_MATCH`], 0.60) — the bar
+    ///   this codebase already uses for "this is that person" on thin evidence,
+    ///   and
+    /// * it beats the current cluster by [`MIN_RECLUSTER_COSINE_MARGIN`].
+    ///
+    /// A near-tie is left where it is. That is not timidity: a span the
+    /// centroids genuinely disagree about is a span whose audio resembles two
+    /// people, and swapping it on a hair's-breadth lead trades one arbitrary
+    /// answer for another while rewriting a name somebody has already read.
+    ///
+    /// Returns the number of spans moved. Rows are NOT rewritten here — the
+    /// caller re-runs the ordinary attribution over the affected range, so
+    /// every existing guard on changing a visible name still applies and this
+    /// pass cannot become a back door around them.
+    /// `LUMEN_DEBUG_RECLUSTER=1` logs every span the pass looked at with both
+    /// cosines, which is the only way to tell "the centroids agree with the
+    /// timeline" from "the margin refused a real move".
+    fn recluster_debug() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("LUMEN_DEBUG_RECLUSTER").is_ok())
+    }
+
+    pub fn reconcile_local_timeline_against_final_centroids(&self) -> ReclusterOutcome {
+        if !self.local_first() {
+            return ReclusterOutcome::default();
+        }
+        let kept: Vec<RetainedSpanEmbedding> = self
+            .local_span_embeddings
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .cloned()
+            .collect();
+        if kept.is_empty() {
+            return ReclusterOutcome::default();
+        }
+        // Decided against one roster, then applied — the same discipline the
+        // stop-time sighting drain follows. Deciding and moving in one pass
+        // lets each move change the centroid the next span is judged against,
+        // which is a merge attractor: spans cascade onto whichever cluster
+        // happened to be corrected first.
+        let mut moves: Vec<(i64, i64, String)> = Vec::new();
+        let mut demotions: Vec<(i64, i64)> = Vec::new();
+        for span in &kept {
+            let current = {
+                let timeline = self
+                    .local_timeline
+                    .read()
+                    .unwrap_or_else(|error| error.into_inner());
+                timeline
+                    .iter()
+                    .find(|segment| {
+                        segment.start_ms == span.start_ms && segment.end_ms == span.end_ms
+                    })
+                    .map(|segment| segment.cluster_id.clone())
+            };
+            // A span that is no longer on the timeline — aged out, merged away,
+            // replaced by the boundary planner — has nothing to reconcile.
+            let Some(current) = current else { continue };
+            let Some((nearest, nearest_cosine)) =
+                self.engine.nearest_cluster_cosine(&span.embedding)
+            else {
+                continue;
+            };
+            if Self::recluster_debug() {
+                let current_cosine = self
+                    .engine
+                    .embedding_for_cluster(&current)
+                    .map(|(centroid, _)| {
+                        crate::speaker_engine::gates::cosine_similarity(&centroid, &span.embedding)
+                    })
+                    .unwrap_or(-1.0);
+                Self::speaker_timeline_log(&format!(
+                    "[recluster] span={}..{} current={current} cos={current_cosine:.3} \
+                     nearest={nearest} cos={nearest_cosine:.3}",
+                    span.start_ms, span.end_ms
+                ));
+            }
+            // A span nobody's centroid recognises names nobody. Demoted, not
+            // moved: the engine listened here and heard speech, and it cannot
+            // say whose — which is what the unresolved store exists to record.
+            //
+            // The bar is the single-observation identity bar the rest of this
+            // codebase already uses for "this is that person" on thin evidence.
+            // Spans this pass sees confidently sit at 0.85–0.97; the ones under
+            // the bar sit at 0.48–0.58, and they are not a tail of the same
+            // distribution, they are a different population. Two of them, at
+            // 0.556 and 0.584, were the entire evidence for the last wrong row
+            // in the unpaced measurement — a 4 500 ms row named for the wrong
+            // reader on two spans the embedder half-recognised.
+            //
+            // Only at stop time, where a span's weakness is final. Mid-session
+            // the same span may simply be early.
+            if nearest_cosine
+                < crate::speaker_engine::gates::MIN_ACOUSTIC_COSINE_FOR_SINGLE_OBS_MATCH
+            {
+                demotions.push((span.start_ms, span.end_ms));
+                continue;
+            }
+            if nearest == current {
+                continue;
+            }
+            let current_cosine = self
+                .engine
+                .embedding_for_cluster(&current)
+                .map(|(centroid, _)| {
+                    crate::speaker_engine::gates::cosine_similarity(&centroid, &span.embedding)
+                })
+                .unwrap_or(-1.0);
+            if nearest_cosine - current_cosine < MIN_RECLUSTER_COSINE_MARGIN {
+                continue;
+            }
+            moves.push((span.start_ms, span.end_ms, nearest));
+        }
+        if moves.is_empty() && demotions.is_empty() {
+            return ReclusterOutcome::default();
+        }
+        // Only what actually changed. Handing the caller the whole retained
+        // extent would have it re-attribute rows this pass never touched, and
+        // the sweep it re-runs has a lower coverage bar than the commit path —
+        // so a blanket re-run names rows on evidence the live writers had
+        // already, correctly, declined to name them on. Measured: it put a
+        // wrong name back on a row that was honestly unnamed.
+        let touched: Vec<(i64, i64)> = moves
+            .iter()
+            .map(|(start_ms, end_ms, _)| (*start_ms, *end_ms))
+            .chain(demotions.iter().copied())
+            .collect();
+        let changed_extent = touched
+            .iter()
+            .map(|(start_ms, _)| *start_ms)
+            .min()
+            .zip(touched.iter().map(|(_, end_ms)| *end_ms).max());
+        let mut changed = 0usize;
+        {
+            let mut timeline = self
+                .timeline_write()
+                .expect("local timeline content epoch exhausted");
+            for (start_ms, end_ms, target) in moves {
+                for segment in timeline.iter_mut() {
+                    if segment.start_ms == start_ms
+                        && segment.end_ms == end_ms
+                        && segment.cluster_id != target
+                    {
+                        segment.cluster_id = target.clone();
+                        changed += 1;
+                    }
+                }
+            }
+            let before = timeline.len();
+            timeline.retain(|segment| {
+                !demotions.iter().any(|(start_ms, end_ms)| {
+                    segment.start_ms == *start_ms && segment.end_ms == *end_ms
+                })
+            });
+            changed += before.saturating_sub(timeline.len());
+        }
+        // Outside the timeline lock, and after it: the unresolved store is a
+        // separate lock and the documented order in this buffer is timeline
+        // first. Recording the demoted spans as speech-without-an-owner is what
+        // keeps "the engine heard nobody here" distinguishable from "the engine
+        // has not reached here yet" — the distinction `analysed_to_ms` and every
+        // caller that reads it depend on.
+        for (start_ms, end_ms) in &demotions {
+            self.record_unresolved_local_speaker_segment(*start_ms, *end_ms);
+        }
+        // A name whose evidence has just been demoted is a name with nothing
+        // behind it. The window writers read the acoustic timeline and nothing
+        // else, so when the timeline stops saying anything about a row they
+        // wrote, their claim is void and the row goes back to unattributed.
+        //
+        // Leaving it would be the worst of the three outcomes: not a right
+        // name, not an honest blank, but a confident wrong name with no
+        // evidence at all under it. Measured before this existed — a 4 500 ms
+        // row kept a reader's name after both spans supporting it were demoted.
+        //
+        // Scoped to the two reasons this pass is entitled to undo. Manual
+        // ownership, recognition, merges and the vendor bridge do not read the
+        // acoustic timeline, so demoting a span says nothing about them.
+        let orphaned = self.clear_window_claims_without_evidence(&demotions);
+        ReclusterOutcome {
+            spans_changed: changed,
+            rows_cleared: orphaned,
+            changed_extent,
+        }
+    }
+
+    /// Strip the speaker from every row the rolling-window writers own that no
+    /// longer has any acoustic evidence under it, among rows overlapping
+    /// `demoted`. Returns how many were cleared.
+    fn clear_window_claims_without_evidence(&self, demoted: &[(i64, i64)]) -> usize {
+        if demoted.is_empty() {
+            return 0;
+        }
+        let timeline: Vec<LocalSpeakerSegment> = self
+            .local_timeline
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .cloned()
+            .collect();
+        let mut segments = self
+            .segments_write()
+            .expect("segments content epoch exhausted");
+        let now = now_ms();
+        let mut cleared = 0usize;
+        for row in segments.iter_mut() {
+            if row.speaker_id.is_none()
+                || !matches!(
+                    row.speaker_update_reason.as_deref(),
+                    Some(LOCAL_FIRST_WINDOW) | Some(LOCAL_FIRST_RELABEL)
+                )
+            {
+                continue;
+            }
+            let touched = demoted
+                .iter()
+                .any(|(start_ms, end_ms)| *start_ms < row.end_ms && *end_ms > row.start_ms);
+            if !touched {
+                continue;
+            }
+            if Self::local_speaker_evidence(timeline.iter(), row.start_ms, row.end_ms).is_some() {
+                continue;
+            }
+            if !Self::advance_row_speaker_revision(row) {
+                continue;
+            }
+            row.speaker_id = None;
+            row.speaker_updated_at = Some(now);
+            row.speaker_update_reason = Some(RECLUSTER_EVIDENCE_WITHDRAWN.to_string());
+            cleared += 1;
+        }
+        cleared
+    }
+
+    /// The span covered by the retained embeddings, so a caller can re-run
+    /// attribution over exactly what reconciliation could have changed.
+    pub fn retained_span_extent(&self) -> Option<(i64, i64)> {
+        let kept = self
+            .local_span_embeddings
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        let start = kept.iter().map(|span| span.start_ms).min()?;
+        let end = kept.iter().map(|span| span.end_ms).max()?;
+        Some((start, end))
     }
 
     /// Reassign every segment from one speaker UUID to another.
@@ -7639,7 +8374,19 @@ impl LiveTranscriptBuffer {
             compared += 1;
             let cosine =
                 crate::speaker_engine::gates::cosine_similarity(&centroid, &other_centroid);
-            if cosine >= crate::speaker_engine::gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT {
+            // LUM-0267: a centroid built from ONE embedding is not the
+            // authority-grade thing 0.30 was calibrated for, and a single
+            // embedding from a turn near the embedder's floor is the least
+            // reliable vector here — it resembles nobody because there was not
+            // enough audio, not because somebody new spoke.
+            let bar = if observations
+                < crate::speaker_engine::gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY
+            {
+                crate::speaker_engine::gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT_SINGLE_OBS
+            } else {
+                crate::speaker_engine::gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT
+            };
+            if cosine >= bar {
                 return false;
             }
         }
@@ -8733,7 +9480,15 @@ mod tests {
                 .find(|segment| segment.id == id)
                 .and_then(|segment| segment.speaker_id)
         };
-        assert_eq!(speaker_of(&row.id).as_deref(), Some("host"));
+        // LUM-0267 changed this line. 900 ms is 22% of a four-second row, and
+        // the sweep now wants a third of one before putting a name on it — the
+        // measurement caught this same sweep naming a 6 500 ms row from a
+        // single 1 569 ms span. Bleed no longer wins a row by being the only
+        // thing anyone has looked at yet.
+        assert!(
+            speaker_of(&row.id).is_none(),
+            "900 ms of a 4 000 ms row is bleed, not an owner"
+        );
 
         b.record_local_speaker_segment(11_000, 12_000, "guest".into());
         b.record_local_speaker_segment(12_000, 12_800, "guest".into());
@@ -8741,10 +9496,43 @@ mod tests {
 
         assert_eq!(
             reassigned, 1,
-            "1 800 ms of real speech must outrank 900 ms of bleed, even though \
-             neither reaches half of a row that is mostly pause"
+            "1 800 ms of real speech owns this row, even though it does not \
+             reach half of one that is mostly pause"
         );
         assert_eq!(speaker_of(&row.id).as_deref(), Some("guest"));
+
+        // The relabel this fixture used to cover, with an incumbent holding its
+        // row on evidence rather than on having been first: the challenger
+        // still has to out-cover them, and does.
+        let contested = LiveTranscriptBuffer::new("m-mostly-pause-contested".into());
+        contested.set_local_first(true);
+        contested.record_local_speaker_segment(10_000, 11_500, "host".into());
+        let (held, _) = contested.push_final_segment(
+            10_000,
+            14_000,
+            "and then... the other thing.".into(),
+            None,
+            None,
+            None,
+        );
+        let _ = contested.attribute_segments_to_local_speakers_in_range(10_000, 11_500);
+        let held_by = |id: &str| -> Option<String> {
+            contested
+                .snapshot_segments()
+                .into_iter()
+                .find(|segment| segment.id == id)
+                .and_then(|segment| segment.speaker_id)
+        };
+        assert_eq!(
+            held_by(&held.id).as_deref(),
+            Some("host"),
+            "1 500 ms of 4 000 clears the sweep's third"
+        );
+        contested.record_local_speaker_segment(11_500, 12_500, "guest".into());
+        contested.record_local_speaker_segment(12_500, 13_400, "guest".into());
+        let (_, swapped) = contested.attribute_segments_to_local_speakers_in_range(11_500, 14_000);
+        assert_eq!(swapped, 1, "1 900 ms outranks 1 500 ms");
+        assert_eq!(held_by(&held.id).as_deref(), Some("guest"));
     }
 
     /// A merged run that swallows a whole previous turn must not glue it to the
@@ -9585,7 +10373,7 @@ mod tests {
         ];
         assert_eq!(
             LiveTranscriptBuffer::local_speaker_evidence(timeline.iter(), 2_800, 3_200),
-            Some(("cInterjector".to_string(), 1))
+            Some(("cInterjector".to_string(), 1, 300))
         );
     }
 
@@ -9683,6 +10471,380 @@ mod tests {
                 .collect::<Vec<_>>(),
             settled,
             "repeated passes must not change what the first one decided"
+        );
+    }
+
+    /// LUM-0267. The reported symptom, reproduced at its source: a vendor
+    /// final commits the moment its words are final, and the embedder needs
+    /// 1.2 s of audio plus its own queue before it can say anything about the
+    /// same span. So at commit time the only acoustic span touching a fresh
+    /// three-second row is routinely the OUTGOING speaker's tail -- and
+    /// max-overlap hands the row to them, unopposed, because the person
+    /// actually talking has no span here yet to oppose it with.
+    ///
+    /// The row waits instead. The sweep names it a beat later, correctly.
+    #[test]
+    fn a_row_the_previous_speaker_only_laps_into_waits_instead_of_taking_their_name() {
+        let b = LiveTranscriptBuffer::new("m-coverage-floor-lag".into());
+        b.set_local_first(true);
+        // The outgoing speaker's run, ending 400 ms into the next row.
+        b.record_local_speaker_segment(0, 6_400, "outgoing".into());
+
+        let (row, _) = b.push_final_segment(
+            6_000,
+            9_000,
+            "the next person speaking".into(),
+            None,
+            None,
+            None,
+        );
+        assert!(
+            row.speaker_id.is_none(),
+            "400 ms of a 3 000 ms row is not enough of it to put a name on"
+        );
+
+        // The embedding covering the row lands.
+        b.record_local_speaker_segment(6_400, 9_200, "incoming".into());
+        let (_, rewrites) = b.attribute_segments_to_local_speakers_in_range(6_400, 9_200);
+        assert_eq!(rewrites, 1);
+        assert_eq!(
+            b.snapshot_segments()[0].speaker_id.as_deref(),
+            Some("incoming"),
+            "the deferred decision is the correct one"
+        );
+    }
+
+    /// The other half of the floor's contract, so nobody reads it as a general
+    /// tax on attribution: a row its speaker actually covers is still named on
+    /// the spot, with no wait and no sweep.
+    #[test]
+    fn the_coverage_floor_still_names_a_row_on_the_spot_when_the_evidence_covers_it() {
+        let b = LiveTranscriptBuffer::new("m-coverage-floor-clears".into());
+        b.set_local_first(true);
+        b.record_local_speaker_segment(6_000, 8_600, "incoming".into());
+        let (row, _) = b.push_final_segment(6_000, 9_000, "well covered".into(), None, None, None);
+        assert_eq!(row.speaker_id.as_deref(), Some("incoming"));
+        assert_eq!(
+            row.speaker_update_reason.as_deref(),
+            Some(LOCAL_FIRST_WINDOW)
+        );
+    }
+
+    /// Exactly one millisecond either side of the bar, pinned, because the bar
+    /// is the whole rule and a rounding slip in it is invisible in a total.
+    ///
+    /// The bar is a MAJORITY of the row, not a tie. An even split is two
+    /// people's row, and naming it for either is a coin flip dressed as a
+    /// decision — which is what it was: the last boundary row on the live
+    /// measurement was decided on exactly half, and decided wrong.
+    #[test]
+    fn the_coverage_floor_wants_a_majority_of_the_row_not_a_tie() {
+        let tied = LiveTranscriptBuffer::new("m-coverage-floor-tied".into());
+        tied.set_local_first(true);
+        tied.record_local_speaker_segment(0, 5_500, "outgoing".into());
+        let (at, _) =
+            tied.push_final_segment(4_000, 7_000, "exactly half".into(), None, None, None);
+        assert!(
+            at.speaker_id.is_none(),
+            "1 500 of 3 000 is a tie, and a tie names nobody"
+        );
+
+        let majority = LiveTranscriptBuffer::new("m-coverage-floor-majority".into());
+        majority.set_local_first(true);
+        majority.record_local_speaker_segment(0, 5_501, "outgoing".into());
+        let (over, _) =
+            majority.push_final_segment(4_000, 7_000, "one ms over".into(), None, None, None);
+        assert_eq!(
+            over.speaker_id.as_deref(),
+            Some("outgoing"),
+            "1 501 of 3 000 is a majority, and a majority decides"
+        );
+    }
+
+    /// The stop-time re-clustering pass, on the shape that motivated it: a span
+    /// whose embedding no centroid recognises. It names nobody, and the row it
+    /// was the only evidence for loses its name with it.
+    #[test]
+    fn a_span_no_centroid_recognises_is_demoted_and_takes_its_row_with_it() {
+        let b = LiveTranscriptBuffer::new("m-recluster-demote".into());
+        b.set_local_first(true);
+        // An established voice, and a span whose audio is nothing like it. Both
+        // land on the same cluster, because the engine assigned the second when
+        // that cluster was the only one there was.
+        let voice = b
+            .assign_turn_acoustically(&[1.0, 0.0, 0.0, 0.0])
+            .expect("cluster");
+        b.record_local_speaker_segment_with_embedding(
+            0,
+            4_000,
+            voice.clone(),
+            std::sync::Arc::from([1.0f32, 0.0, 0.0, 0.0].as_slice()),
+        );
+        b.record_local_speaker_segment_with_embedding(
+            6_000,
+            10_000,
+            voice.clone(),
+            std::sync::Arc::from([0.0f32, 1.0, 0.0, 0.0].as_slice()),
+        );
+        let (row, _) = b.push_final_segment(
+            6_000,
+            10_000,
+            "whose words are these".into(),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            row.speaker_id.as_deref(),
+            Some(voice.as_str()),
+            "the live writers name it, on the evidence they have"
+        );
+
+        let outcome = b.reconcile_local_timeline_against_final_centroids();
+        assert_eq!(outcome.spans_changed, 1, "only the unrecognised span moves");
+        assert_eq!(outcome.rows_cleared, 1);
+        assert!(outcome.changed_extent.is_some());
+
+        let after = b.snapshot_segments();
+        let subject = after
+            .iter()
+            .find(|segment| segment.id == row.id)
+            .expect("row");
+        assert!(
+            subject.speaker_id.is_none(),
+            "a name whose evidence was withdrawn is not a name"
+        );
+        assert_eq!(
+            subject.speaker_update_reason.as_deref(),
+            Some(RECLUSTER_EVIDENCE_WITHDRAWN),
+            "and it says so, rather than looking like a row nobody ever named"
+        );
+        // The engine heard speech there and could not say whose — which is a
+        // different fact from silence, and the one the frontier depends on.
+        assert!(b.unresolved_local_speech_at(6_000, 10_000));
+    }
+
+    /// The other half of the contract: a span the centroids do recognise is
+    /// left exactly alone, and so is the row it supports. The pass is a repair,
+    /// not a sweep that re-decides a settled meeting.
+    #[test]
+    fn reclustering_leaves_a_span_its_own_centroid_recognises_alone() {
+        let b = LiveTranscriptBuffer::new("m-recluster-noop".into());
+        b.set_local_first(true);
+        let voice = b
+            .assign_turn_acoustically(&[1.0, 0.0, 0.0, 0.0])
+            .expect("cluster");
+        b.record_local_speaker_segment_with_embedding(
+            0,
+            4_000,
+            voice.clone(),
+            std::sync::Arc::from([1.0f32, 0.0, 0.0, 0.0].as_slice()),
+        );
+        let (row, _) = b.push_final_segment(0, 4_000, "their own words".into(), None, None, None);
+        assert_eq!(row.speaker_id.as_deref(), Some(voice.as_str()));
+
+        let outcome = b.reconcile_local_timeline_against_final_centroids();
+        assert_eq!(outcome.spans_changed, 0);
+        assert_eq!(outcome.rows_cleared, 0);
+        assert!(outcome.changed_extent.is_none());
+        assert_eq!(
+            b.snapshot_segments()[0].speaker_id.as_deref(),
+            Some(voice.as_str())
+        );
+    }
+
+    /// A row a human named, or that recognition or a merge named, is not this
+    /// pass's to withdraw: none of those writers reads the acoustic timeline,
+    /// so demoting a span says nothing about their claim.
+    #[test]
+    fn reclustering_never_withdraws_a_name_it_did_not_derive() {
+        let b = LiveTranscriptBuffer::new("m-recluster-respects-owners".into());
+        b.set_local_first(true);
+        let voice = b
+            .assign_turn_acoustically(&[1.0, 0.0, 0.0, 0.0])
+            .expect("cluster");
+        b.record_local_speaker_segment_with_embedding(
+            6_000,
+            10_000,
+            voice.clone(),
+            std::sync::Arc::from([0.0f32, 1.0, 0.0, 0.0].as_slice()),
+        );
+        let (row, _) =
+            b.push_final_segment(6_000, 10_000, "attributed by hand".into(), None, None, None);
+        // A reader corrected it, which is the strongest claim there is.
+        assert!(b.assign_segment_speaker(&row.id, "the-reader-said-so", "manual"));
+
+        let outcome = b.reconcile_local_timeline_against_final_centroids();
+        assert_eq!(outcome.spans_changed, 1, "the span is still demoted");
+        assert_eq!(outcome.rows_cleared, 0, "but the row is not this pass's");
+        assert_eq!(
+            b.snapshot_segments()[0].speaker_id.as_deref(),
+            Some("the-reader-said-so"),
+            "a name a human chose survives an acoustic pass entirely"
+        );
+    }
+
+    /// `union_ms` counts audio once however many spans cover it, and the paced
+    /// lane is why it has to: two writers analyse the same region and each
+    /// records its own span, so summing them reported a 1 200 ms row as covered
+    /// for 1 772 ms. Every coverage rule here divides by the row's own length,
+    /// so a numerator that can exceed it does not round oddly — it turns the
+    /// rule off, on precisely the lane where both writers are running.
+    #[test]
+    fn coverage_counts_overlapping_spans_of_one_voice_once() {
+        // The measured shape: two A spans over a 1 200 ms row, 600 ms and
+        // 1 172 ms, overlapping between 8 000 and 8 572.
+        let mut doubled = [(8_000, 8_600), (7_400, 8_572)];
+        assert_eq!(union_ms(&mut doubled), 1_200, "the row, not 1 772");
+
+        // Disjoint spans still add up, which is the case the union must not
+        // break: one person split across two contexts owns both stretches.
+        let mut disjoint = [(0, 400), (900, 1_500)];
+        assert_eq!(union_ms(&mut disjoint), 1_000);
+
+        // Touching counts as joined — two spans meeting exactly at a boundary
+        // are one stretch of speech, not two with a zero-length gap.
+        let mut touching = [(0, 400), (400, 900)];
+        assert_eq!(union_ms(&mut touching), 900);
+
+        // Fully engulfed contributes nothing of its own.
+        let mut engulfed = [(0, 2_000), (500, 900)];
+        assert_eq!(union_ms(&mut engulfed), 2_000);
+
+        // Unsorted input, because the timeline is append-ordered by when a span
+        // was WRITTEN, not by when the audio happened — the boundary planner
+        // routinely appends a span that starts earlier than the one before it.
+        let mut unsorted = [(900, 1_500), (0, 400), (300, 950)];
+        assert_eq!(union_ms(&mut unsorted), 1_500);
+
+        assert_eq!(union_ms(&mut []), 0);
+    }
+
+    /// The rule that bug defeated, end to end: a row whose only real evidence
+    /// is a minority of it stays unnamed even when a second writer has recorded
+    /// its own overlapping span of the same voice.
+    #[test]
+    fn a_second_writers_duplicate_span_does_not_buy_a_row_more_coverage() {
+        let b = LiveTranscriptBuffer::new("m-duplicate-span-coverage".into());
+        b.set_local_first(true);
+        // Two spans of one cluster covering the same 1 400 ms of a 3 000 ms
+        // row. Summed they are 2 700 ms and clear half; unioned they are
+        // 1 400 ms and do not.
+        b.record_local_speaker_segment(2_600, 4_000, "outgoing".into());
+        b.record_local_speaker_segment(2_700, 4_000, "outgoing".into());
+        let (row, _) =
+            b.push_final_segment(2_600, 5_600, "the next person".into(), None, None, None);
+        assert!(
+            row.speaker_id.is_none(),
+            "1 400 ms of a 3 000 ms row, recorded twice, is still 1 400 ms"
+        );
+    }
+
+    /// Stop-time repair asks for dominance, not purity: once the drain has
+    /// completed the timeline is whole, and a lone 100 ms tail from the
+    /// outgoing speaker is not a reason to leave a row unknown for good.
+    #[test]
+    fn stop_time_repair_names_a_row_one_voice_dominates_despite_a_tail() {
+        let timeline = vec![
+            LocalSpeakerSegment {
+                start_ms: 0,
+                end_ms: 4_100,
+                cluster_id: "outgoing".into(),
+            },
+            LocalSpeakerSegment {
+                start_ms: 4_100,
+                end_ms: 7_000,
+                cluster_id: "incoming".into(),
+            },
+        ];
+        assert_eq!(
+            LiveTranscriptBuffer::dominant_local_speaker_at(timeline.iter(), 4_000, 7_000)
+                .as_deref(),
+            Some("incoming"),
+            "2 900 ms against 100 ms is not a contested row"
+        );
+        // Unanimity refuses the same row, which is why the two rules exist.
+        assert_eq!(
+            LiveTranscriptBuffer::unambiguous_local_speaker_at(timeline.iter(), 4_000, 7_000),
+            None
+        );
+    }
+
+    /// And the bar it must not fall below: a row genuinely split between two
+    /// voices stays unknown. Dominance is twice the runner-up, so anything
+    /// near even fails it.
+    #[test]
+    fn stop_time_repair_leaves_a_genuinely_split_row_unknown() {
+        let even = vec![
+            LocalSpeakerSegment {
+                start_ms: 0,
+                end_ms: 5_500,
+                cluster_id: "first".into(),
+            },
+            LocalSpeakerSegment {
+                start_ms: 5_500,
+                end_ms: 9_000,
+                cluster_id: "second".into(),
+            },
+        ];
+        assert_eq!(
+            LiveTranscriptBuffer::dominant_local_speaker_at(even.iter(), 4_000, 7_000),
+            None,
+            "1 500 against 1 500 is a real boundary, not a tail"
+        );
+        // A row that merely leans is not a row one voice dominates either.
+        let leaning = vec![
+            LocalSpeakerSegment {
+                start_ms: 0,
+                end_ms: 5_650,
+                cluster_id: "first".into(),
+            },
+            LocalSpeakerSegment {
+                start_ms: 5_650,
+                end_ms: 9_000,
+                cluster_id: "second".into(),
+            },
+        ];
+        assert_eq!(
+            LiveTranscriptBuffer::dominant_local_speaker_at(leaning.iter(), 4_000, 7_000),
+            None,
+            "1 650 against 1 350 clears half the row but not twice the runner-up"
+        );
+        // The bar itself, pinned: two thirds against one third is exactly
+        // twice, and is admitted. A row this lopsided has an owner.
+        let lopsided = vec![
+            LocalSpeakerSegment {
+                start_ms: 0,
+                end_ms: 6_000,
+                cluster_id: "first".into(),
+            },
+            LocalSpeakerSegment {
+                start_ms: 6_000,
+                end_ms: 9_000,
+                cluster_id: "second".into(),
+            },
+        ];
+        assert_eq!(
+            LiveTranscriptBuffer::dominant_local_speaker_at(lopsided.iter(), 4_000, 7_000)
+                .as_deref(),
+            Some("first")
+        );
+    }
+
+    /// Coverage is still required after dominance: a row that is mostly silence
+    /// is not named by the one short voice inside it, however alone that voice
+    /// is. This is the rule `unambiguous_local_speaker_at` already had, kept.
+    #[test]
+    fn stop_time_repair_still_refuses_a_row_that_is_mostly_silence() {
+        let sparse = vec![LocalSpeakerSegment {
+            start_ms: 4_000,
+            end_ms: 4_800,
+            cluster_id: "lone".into(),
+        }];
+        assert_eq!(
+            LiveTranscriptBuffer::dominant_local_speaker_at(sparse.iter(), 4_000, 7_000),
+            None,
+            "800 ms of a 3 000 ms row names nothing, uncontested or not"
         );
     }
 
@@ -10060,6 +11222,13 @@ mod tests {
     /// than wrong, per the owner's recorded preference that an unattributed
     /// row beats a wrong name (LUM-0230 finding 3/8).
     #[test]
+    /// The lagging window in this family runs to 36 000 ms so it covers 600 ms
+    /// of the 800 ms row. That is above the LUM-0267 commit-time coverage floor
+    /// (`local_first_window_candidate`) on purpose: these tests are about the
+    /// provider-token guard, and a fixture the floor withholds first would
+    /// assert the guard's outcome while proving nothing about the guard.
+    /// Thinner coverage is exercised where it belongs, on the floor's own
+    /// tests.
     fn local_first_window_claim_is_withheld_when_a_novel_provider_token_contradicts_the_candidate_cluster(
     ) {
         let buffer = LiveTranscriptBuffer::new("m-window-claim-withhold".into());
@@ -10081,7 +11250,7 @@ mod tests {
 
         // The lagging rolling window still partially overlaps the new
         // speaker's span with `cluster-d`'s just-ended speech.
-        buffer.record_local_speaker_segment(34_000, 35_600, "cluster-d".into());
+        buffer.record_local_speaker_segment(34_000, 36_000, "cluster-d".into());
 
         // A brand-new voice, first ever in this epoch, on a brand-new token
         // "S2" -- the vendor asserting "different mouth" right here.
@@ -10132,7 +11301,7 @@ mod tests {
         );
         assert_eq!(established.speaker_id.as_deref(), Some("cluster-d"));
 
-        buffer.record_local_speaker_segment(34_000, 35_600, "cluster-d".into());
+        buffer.record_local_speaker_segment(34_000, 36_000, "cluster-d".into());
         let interjection = commit_with_turn(
             &buffer,
             &epoch,
@@ -10258,7 +11427,7 @@ mod tests {
         assert_eq!(established.speaker_id.as_deref(), Some("cluster-b"));
 
         // The lagging window overlaps `cluster-b`'s just-ended speech again.
-        buffer.record_local_speaker_segment(34_000, 35_600, "cluster-b".into());
+        buffer.record_local_speaker_segment(34_000, 36_000, "cluster-b".into());
 
         // Token "S1" reappears -- a provider boundary (a different token was
         // active), but NOT novel: it was already committed under `first_use`'s
@@ -10311,7 +11480,7 @@ mod tests {
         // The lagging window overlaps `cluster-d`'s just-ended speech,
         // exactly as in the withheld case above -- but ElevenLabs realtime
         // sends no provider token at all.
-        buffer.record_local_speaker_segment(34_000, 35_600, "cluster-d".into());
+        buffer.record_local_speaker_segment(34_000, 36_000, "cluster-d".into());
 
         let interjection = commit_with_turn(
             &buffer,
@@ -10381,7 +11550,7 @@ mod tests {
         // The rolling acoustic window now catches up -- partially overlapping
         // `cluster-d`'s just-ended speech, below `cluster-d`'s own
         // established token history.
-        buffer.record_local_speaker_segment(34_000, 35_600, "cluster-d".into());
+        buffer.record_local_speaker_segment(34_000, 36_000, "cluster-d".into());
 
         let (_owners, reassigned) =
             buffer.attribute_segments_to_local_speakers_in_range(30_000, 40_000);
@@ -10437,7 +11606,7 @@ mod tests {
         // The lagging window overlaps `cluster-d`'s own just-ended speech
         // again -- this time genuinely `cluster-d` returning after the
         // reconnect, not a different voice.
-        buffer.record_local_speaker_segment(34_000, 35_600, "cluster-d".into());
+        buffer.record_local_speaker_segment(34_000, 36_000, "cluster-d".into());
         let returns = commit_with_turn(
             &buffer,
             &epoch_two,
@@ -10497,7 +11666,7 @@ mod tests {
         // agree at reservation time, so the turn opens with
         // `TurnAssignmentReason::ProviderAcousticAgreement`, never
         // `ProviderBoundary`.
-        buffer.record_local_speaker_segment(34_000, 35_600, "cluster-d".into());
+        buffer.record_local_speaker_segment(34_000, 36_000, "cluster-d".into());
         let interjection = commit_with_turn(
             &buffer,
             &epoch,
@@ -10546,7 +11715,7 @@ mod tests {
         );
         assert_eq!(stray.speaker_id.as_deref(), Some("cluster-d"));
 
-        buffer.record_local_speaker_segment(34_000, 35_600, "cluster-d".into());
+        buffer.record_local_speaker_segment(34_000, 36_000, "cluster-d".into());
         let interjection = commit_with_turn(
             &buffer,
             &epoch,
@@ -10616,7 +11785,7 @@ mod tests {
             assert_eq!(row.speaker_id.as_deref(), Some("cluster-d"));
         }
 
-        buffer.record_local_speaker_segment(34_000, 35_600, "cluster-d".into());
+        buffer.record_local_speaker_segment(34_000, 36_000, "cluster-d".into());
         let interjection = commit_with_turn(
             &buffer,
             &epoch,
@@ -10838,15 +12007,29 @@ mod tests {
         assert_eq!(repaired.speaker_id.as_deref(), Some("host"));
     }
 
-    /// LUM-0206 review (2026-08-12), BLOCK 2 / PROBE-B: before unresolved
-    /// spans had their own store, this call site's own
-    /// `unambiguous_local_speaker_at` read the sentinel as an unambiguous —
-    /// and different — candidate, so evidence that only proves somebody
-    /// spoke vetoed a correct textual inheritance exactly like a real second
-    /// voice would. Identical fixture to the test above but for the one
-    /// added line: the outcome must not change.
+    /// LUM-0206 review (2026-08-12) asserted the opposite of what this now
+    /// checks, and the reversal is deliberate.
+    ///
+    /// Its point was that unresolved evidence — "somebody spoke here, we do not
+    /// know who" — must not veto a correct textual inheritance the way a real
+    /// second voice would. That reasoning is still sound about *vetoes*, and
+    /// `acoustically_contradicted` still treats unresolved spans as no
+    /// contradiction.
+    ///
+    /// What changed is that inheriting above a word sliver now needs evidence
+    /// FOR the candidate rather than merely nothing against them. Unresolved
+    /// coverage is not that evidence, so this fixture — a 1 s filler with only
+    /// an unresolved span over it — is now left unnamed.
+    ///
+    /// The owner took that trade on 2026-08-29 with both numbers in front of
+    /// them: rows carrying somebody else's name 23.3% -> 16.7%, rows left
+    /// unnamed 10.0% -> 13.3%, measured on the meeting-shaped live replay. The
+    /// cost is exactly this test's case — the reader's own filler goes unnamed
+    /// — and the benefit is that somebody else's interjection, which has the
+    /// identical shape and no acoustic evidence either, stops being published
+    /// under the wrong name.
     #[test]
-    fn finalize_still_inherits_a_run_only_unresolved_evidence_covers() {
+    fn finalize_leaves_an_unsupported_run_unnamed_even_when_nothing_contradicts() {
         let b = LiveTranscriptBuffer::new("m-final-own-filler-unresolved".into());
         b.set_local_first(true);
 
@@ -10858,17 +12041,85 @@ mod tests {
 
         assert!(b.assign_segment_speaker(&before.id, "host", "local_first_window"));
         assert!(b.assign_segment_speaker(&after.id, "host", "local_first_window"));
-        // Evidence that somebody spoke during the filler, without naming who,
-        // must not read as a contradicting second voice.
+        // Evidence that somebody spoke during the filler, without naming who.
+        // It is still not a contradiction — and it is not support either.
         b.record_unresolved_local_speaker_segment(4_200, 5_200);
 
-        assert_eq!(b.finalize_adjacent_unattributed_fragments(), 1);
+        assert_eq!(
+            b.finalize_adjacent_unattributed_fragments(),
+            0,
+            "a one-second run with no acoustic evidence naming anyone must not \
+             inherit: the reader's own filler and somebody else's interjection \
+             have the same shape here, and only one of them is safe to guess"
+        );
         let rows = b.snapshot_segments();
         let repaired = rows
             .iter()
             .find(|row| row.id == filler.id)
             .expect("filler row");
-        assert_eq!(repaired.speaker_id.as_deref(), Some("host"));
+        assert_eq!(repaired.speaker_id.as_deref(), None);
+    }
+
+    /// The two carve-outs, which are what keeps the rule from being a blanket
+    /// refusal.
+    ///
+    /// A supported run is normally claimed before adjacency is reached at all —
+    /// the timeline pass earlier in `finalize_adjacent_unattributed_fragments`
+    /// uses the same `unambiguous_local_speaker_at` predicate — so in practice
+    /// this rule reads as "above a sliver, with acoustics running, an
+    /// unsupported run stays unnamed". These are the cases where it must not.
+    #[test]
+    fn finalize_still_inherits_a_sliver_and_a_session_without_acoustics() {
+        // 1. A word sliver, too short to earn its own embedding, inherits even
+        //    with the acoustic engine running and no opinion about it.
+        let sliver = LiveTranscriptBuffer::new("m-final-sliver".into());
+        sliver.set_local_first(true);
+        // Analysed all the way past the sliver — otherwise `run_examined`
+        // refuses it for a different reason and this proves nothing — but with
+        // only unresolved evidence over the sliver itself, so there is nothing
+        // naming anybody there.
+        sliver.record_local_speaker_segment(0, 4_000, "host".into());
+        sliver.record_unresolved_local_speaker_segment(4_000, 9_000);
+        let (before, _) =
+            sliver.push_final_segment(0, 4_000, "the host talking".into(), None, None, None);
+        let (tiny, _) = sliver.push_final_segment(4_100, 4_200, "uh".into(), None, None, None);
+        let (after, _) =
+            sliver.push_final_segment(4_300, 9_000, "still the host".into(), None, None, None);
+        let _ = sliver.assign_segment_speaker(&before.id, "host", "local_first_window");
+        let _ = sliver.assign_segment_speaker(&after.id, "host", "local_first_window");
+        sliver.finalize_adjacent_unattributed_fragments();
+        assert_eq!(
+            sliver
+                .snapshot_segments()
+                .into_iter()
+                .find(|row| row.id == tiny.id)
+                .and_then(|row| row.speaker_id),
+            Some("host".to_string()),
+            "a 100 ms sliver keeps the measured 95.7% inheritance"
+        );
+
+        // 2. A session whose acoustic engine produced nothing at all still
+        //    inherits, or the rule would simply not exist there.
+        let silent = LiveTranscriptBuffer::new("m-final-no-acoustics".into());
+        silent.set_local_first(true);
+        let (before, _) =
+            silent.push_final_segment(0, 4_000, "the host talking".into(), None, None, None);
+        let (filler, _) =
+            silent.push_final_segment(4_200, 5_200, "mm hmm".into(), None, None, None);
+        let (after, _) =
+            silent.push_final_segment(5_400, 9_000, "the host continuing".into(), None, None, None);
+        assert!(silent.assign_segment_speaker(&before.id, "host", "local_first_window"));
+        assert!(silent.assign_segment_speaker(&after.id, "host", "local_first_window"));
+        assert_eq!(silent.finalize_adjacent_unattributed_fragments(), 1);
+        assert_eq!(
+            silent
+                .snapshot_segments()
+                .into_iter()
+                .find(|row| row.id == filler.id)
+                .and_then(|row| row.speaker_id),
+            Some("host".to_string()),
+            "with no acoustic opinion anywhere, waiting for support waits forever"
+        );
     }
 
     /// LUM-0245. A word sliver — under 150 ms, too short to be anyone's turn —
@@ -12160,13 +13411,28 @@ mod tests {
             "one sentence, one turn — D2's fixture must not split again"
         );
 
-        // Every rewrite pass over the region leaves all three finals alone.
+        // Every rewrite pass over the region leaves all three finals with the
+        // host. What this fixture is about is that no pass TAKES A NAME AWAY,
+        // so it counts relabels rather than writes.
+        //
+        // The two are not the same, and since LUM-0267 this fixture shows why:
+        // the middle final (7 140..9 540) commits while the only acoustic span
+        // on the timeline is 4 000..8 000, which covers 860 ms of its 2 400 --
+        // under the commit-time coverage floor, so the row waits instead of
+        // being named on a third of itself. The sweep below names it, correctly
+        // and for the first time. That is a deferred first attribution, not a
+        // correction, and counting writes cannot tell them apart.
         let (_, first) = buffer.attribute_segments_to_local_speakers_in_range(4_000, 8_000);
         let (_, second) = buffer.attribute_segments_to_local_speakers_in_range(8_000, 12_000);
+        assert!(
+            first + second <= 1,
+            "at most the one deferred first attribution, never a sweep of rewrites"
+        );
+        let (window_relabels, boundary_relabels) = buffer.relabel_writer_counts_for_test();
         assert_eq!(
-            first + second,
-            0,
-            "the host already owns these rows; nothing to rewrite"
+            (window_relabels, boundary_relabels),
+            (0, 0),
+            "the host already owns these rows; nothing to relabel"
         );
 
         let stored = buffer.snapshot_segments();

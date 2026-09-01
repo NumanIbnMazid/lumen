@@ -5,6 +5,9 @@
 #
 #   scripts/speaker-harness.sh            # both legs (LibriSpeech + AMI)
 #   scripts/speaker-harness.sh nspk       # committed-fixture N-speaker leg only
+#   scripts/speaker-harness.sh meeting    # meeting-shaped committed fixture only
+#   scripts/speaker-harness.sh live       # the LIVE row-binding path, no vendor
+#   scripts/speaker-harness.sh live-paced # + the second relabel writer (~110 s)
 #   scripts/speaker-harness.sh ami        # owner-hosted natural-meeting leg only
 #   scripts/speaker-harness.sh library    # identification-only leg (no network)
 #
@@ -12,6 +15,11 @@
 #   nspk        — concatenates the 20 committed CC BY 4.0 LibriSpeech excerpts
 #                 (fixtures/audio/librispeech/, exact synthetic ground truth) and
 #                 asserts the sweep-best zero-collar DER / B3-F1 bounds.
+#   meeting     — the LUM-0192 meeting-shaped fixture: four pinned readers cut
+#                 into long explanations and one-second interjections, which is
+#                 the shape the reported symptoms live in and neither other leg
+#                 has. Reports miss% ("Unknown speaker") and conf% ("that was
+#                 not me") and asserts no over-split.
 #   ami         — the deterministic 720–840 s window of AMI ES2004a scored
 #                 against truth derived from the official manual words layer.
 #                 Audio and annotations come only from AMI owner endpoints.
@@ -81,20 +89,43 @@ fi
   exit 1
 }
 
-run_gate() { # wav rttm der_max tw_b3f1_min label
-  local wav="$1" rttm="$2" der_max="$3" tw_b3f1_min="$4" label="$5"
+# `no_oversplit` (6th arg, "1" to assert): fails the leg when the pipeline
+# reports MORE speakers than the fixture contains. On every leg now, including
+# AMI.
+#
+# AMI used to be exempt, on the reading that it reports 6 clusters against a
+# roster of 4 and the gate would fail on arrival. That number was measuring the
+# wrong clusterer. The offline sweep assigned greedily — anything failing to
+# match at the threshold founded a cluster on the spot — and production has not
+# originated a cluster that way since LUM-0244, which put a distinctness bar
+# (0.30, well under the 0.40 match threshold) AND a corroboration requirement
+# (a second unmatched window resembling the first) in front of asserting that a
+# new person exists. Run the same AMI turns through the shipped rule and it is
+# 4 clusters against a roster of 4.
+#
+# So the over-split gate asserts the as-shipped count (`cluster_as_shipped`),
+# and the greedy count stays printed beside it as a watch. Both lines appear on
+# every run; when they disagree, the difference is the origination gate and the
+# log says so.
+run_gate() { # wav rttm der_max tw_b3f1_min label no_oversplit
+  local wav="$1" rttm="$2" der_max="$3" tw_b3f1_min="$4" label="$5" no_oversplit="${6:-}"
   local log="$OUT/gate-$label.log"
-  echo "== DER gate [$label]: max_der=$der_max min_b3f1_tw=${tw_b3f1_min:-none}"
+  echo "== DER gate [$label]: max_der=$der_max min_b3f1_tw=${tw_b3f1_min:-none}\
+ oversplit_asserted=${no_oversplit:-0}"
   if ( cd "$TAURI" && \
     env LUMEN_EVAL_WAV="$wav" LUMEN_EVAL_RTTM="$rttm" LUMEN_EVAL_SEG=pyannote \
     LUMEN_EVAL_ASSERT_DER_MAX="$der_max" \
+    ${no_oversplit:+LUMEN_EVAL_ASSERT_NO_OVERSPLIT="$no_oversplit"} \
     ${tw_b3f1_min:+LUMEN_EVAL_ASSERT_MIN_B3F1_TW="$tw_b3f1_min"} \
     cargo test --bin lumen speaker_engine::der_eval::threshold_eval -- --ignored --nocapture ) \
     > "$log" 2>&1; then
     # OVER-SPLIT WATCH and SHIPPED carry the two numbers that track the
     # reported symptom — how many speakers we invent, and what the gate asserts.
     # They were being filtered out of the summary and read only from the raw log.
-    grep -E "###|ref speakers|=> best|=> SHIPPED|OVER-SPLIT|DER gate" "$log" || true
+    # The shipped-threshold table row carries miss% and conf% — the two numbers
+    # the reported symptoms map onto ("Unknown speaker" and "that was not me").
+    # They were computed on every run and printed only into the raw log.
+    grep -E "###|ref speakers|=> best|=> SHIPPED|OVER-SPLIT|over-split gate|DER gate|^ +thresh +clusters|^ +0\.40 " "$log" || true
   else
     tail -40 "$log"
     echo "!! DER gate FAILED [$label] — full log: $log"
@@ -127,7 +158,210 @@ if [ "$LEG" = "all" ] || [ "$LEG" = "nspk" ]; then
   printf '%s]' "$RTTM" > "$OUT/nspk.segments.json"
   ffmpeg -y -f concat -safe 0 -i "$OUT/concat.txt" -c copy "$OUT/nspk.wav" 2>/dev/null
   echo "== $n-speaker fixture: ${cursor}s total"
-  run_gate "$OUT/nspk.wav" "$OUT/nspk.segments.json" "$NSPK_DER_MAX" "$NSPK_TW_B3F1_MIN" "librispeech-${n}spk"
+  run_gate "$OUT/nspk.wav" "$OUT/nspk.segments.json" "$NSPK_DER_MAX" "$NSPK_TW_B3F1_MIN" "librispeech-${n}spk" 1
+fi
+
+# ---------------------------------------------------------------------------
+# 2b. Leg: meeting-shaped fixture (LUM-0192 builder, gated here by LUM-0267).
+#
+# The two legs around this one measure clean read speech and one real meeting.
+# Neither is the shape the reported symptoms live in: a meeting mixes long
+# explanations with one-second interjections from several people, and those
+# interjections are the rows that read "Unknown speaker".
+#
+# `der-meeting-turn-benchmark.sh` already builds exactly that fixture from the
+# same committed, checksum-pinned readers, and prints the two numbers the
+# symptoms map onto -- miss% (attributed to nobody) and conf% (attributed to the
+# wrong person). It was a benchmark nobody blocked on. This runs it as a gate.
+#
+# The builder is reused rather than copied: two fixtures that drift apart about
+# what a meeting looks like is worse than one that is a little awkward to share.
+# ---------------------------------------------------------------------------
+if [ "$LEG" = "all" ] || [ "$LEG" = "meeting" ]; then
+  echo "== building meeting-shaped fixture (LUM-0192 builder)"
+  MEETING_PATHS="$(LUMEN_MEETING_FIXTURE_ONLY=1 bash "$ROOT/scripts/der-meeting-turn-benchmark.sh" | tail -2)"
+  MEETING_WAV="$(printf '%s\n' "$MEETING_PATHS" | head -1)"
+  MEETING_JSON="$(printf '%s\n' "$MEETING_PATHS" | tail -1)"
+  [ -f "$MEETING_WAV" ] && [ -f "$MEETING_JSON" ] || {
+    echo "meeting fixture build failed: $MEETING_PATHS"
+    exit 1
+  }
+  # Baselines measured 2026-08-29 on this fixture: DER 14.87%, B3-F1
+  # time-weighted 1.000, 4 clusters against a roster of 4. The bounds carry
+  # headroom for a change that is merely different, not for noise -- committed
+  # audio, pinned model, fixed turn list, so a move here is a real move.
+  run_gate "$MEETING_WAV" "$MEETING_JSON" "${MEETING_DER_MAX:-0.18}" \
+    "${MEETING_TW_B3F1_MIN:-0.98}" "meeting-shaped-4spk" 1
+fi
+
+# ---------------------------------------------------------------------------
+# 2c. Leg: the LIVE path, on the same meeting-shaped fixture (LUM-0267).
+#
+# Every leg above scores the offline pipeline. The row binding a reader
+# actually sees lives in `live_transcript_buffer`, and the handoff recorded
+# that only the paid vendor legs reach it. That was true while the replay
+# needed a captured meeting; it does not need a vendor. It needs a wav and a
+# list of finals, and 2b just built both.
+#
+# So this drives the real live buffer, the real embedding worker and the real
+# rolling-window writer over a fixture with exact ground truth, for free, and
+# reports the two numbers a reader would recognise: how many people the session
+# thinks were in the room, and how many rows are left without a name.
+#
+# This leg found a real defect the moment it could run: the session minted a
+# FIFTH participant from one 1.0 s turn, on a fixture the offline pipeline
+# scores at exactly 4. That is fixed (the single-observation distinctness bar in
+# `gates.rs`), so the ceiling is 0 — where it belongs.
+#
+# Current: 4 durable speakers against a roster of 4, and every row scored
+# against the fixture's own reference — correct 70.0%, wrong 16.7%, unnamed
+# 13.3%, all four readers covered by a distinct cluster.
+#
+# The row score exists because the speaker COUNT is not trustworthy alone: a run
+# that merges two real readers and mints two fragments reports the right number,
+# because the errors cancel. That happened here before the fix.
+#
+# Read the 23.3% next to the meeting-shaped offline leg above, which reports
+# conf% 1.08% on the SAME audio. Both are correct. The offline number is
+# time-weighted, so a wrong one-second interjection barely moves it, while a
+# reader sees one wrong row in four. That gap is how every offline gate in this
+# repository stayed green through repeated reports of wrong names.
+#
+# The leg also enrols the four readers as a voice library, and that settles
+# where the remaining error is NOT. Every cluster is named correctly, each
+# matching its own reader at cosine 0.92-0.96 with the runner-up far below. So
+# the wrong rows are not misnamed clusters; they are rows assigned to the wrong
+# cluster. Anyone reducing the 23.3% should start at row/turn assignment, not at
+# the voice library.
+# ---------------------------------------------------------------------------
+if [ "$LEG" = "all" ] || [ "$LEG" = "live" ]; then
+  echo "== live-path replay [meeting-shaped-4spk]: max_spurious=${LIVE_MAX_SPURIOUS:-0}"
+  LIVE_PATHS="$(LUMEN_MEETING_FIXTURE_ONLY=1 bash "$ROOT/scripts/der-meeting-turn-benchmark.sh" | tail -2)"
+  LIVE_WAV="$(printf '%s\n' "$LIVE_PATHS" | head -1)"
+  LIVE_JSON="$(printf '%s\n' "$LIVE_PATHS" | tail -1)"
+  LIVE_FINALS="$(dirname "$LIVE_WAV")/finals.json"
+  python3 - "$LIVE_JSON" "$LIVE_FINALS" <<'PYEOF'
+import json, sys
+segments = json.load(open(sys.argv[1]))
+# The replay wants finals, not reference segments. Text is a placeholder: this
+# leg scores who spoke, not what was said, and the buffer only needs a row to
+# hang the attribution on. `turn_key` stands in for the vendor's turn shape the
+# way the captured replay's own substitution does.
+json.dump(
+    [
+        {
+            "start_ms": int(round(s["start"] * 1000)),
+            "end_ms": int(round(s["end"] * 1000)),
+            "text": f"turn {i}",
+            "language": "en",
+            "turn_key": f"t{i}",
+        }
+        for i, s in enumerate(segments)
+    ],
+    open(sys.argv[2], "w"),
+)
+PYEOF
+  # The same four pinned readers the meeting builder uses, enrolled from the
+  # first half of each excerpt so the session hears audio the library has never
+  # seen. Without a library this leg measures clustering only, and the reported
+  # symptom is about names.
+  LIVE_PROFILES="$(dirname "$LIVE_WAV")/profiles.json"
+  cat > "$LIVE_PROFILES" <<PROFILES
+{"A":"$ROOT/fixtures/audio/librispeech/1089.wav",
+ "B":"$ROOT/fixtures/audio/librispeech/1188.wav",
+ "C":"$ROOT/fixtures/audio/librispeech/121.wav",
+ "D":"$ROOT/fixtures/audio/librispeech/1221.wav"}
+PROFILES
+  LOG="$OUT/gate-live-meeting.log"
+  if ( cd "$TAURI" && env \
+      LUMEN_LIVE_REPLAY_WAV="$LIVE_WAV" \
+      LUMEN_LIVE_REPLAY_FINALS="$LIVE_FINALS" \
+      LUMEN_LIVE_REPLAY_TRUTH_SEGMENTS="$LIVE_JSON" \
+      LUMEN_LIVE_REPLAY_PROFILES="$LIVE_PROFILES" \
+      LUMEN_LIVE_REPLAY_TRUTH=4 \
+      LUMEN_LIVE_REPLAY_MAX_SPURIOUS="${LIVE_MAX_SPURIOUS:-0}" \
+      LUMEN_LIVE_REPLAY_MAX_WRONG_PCT="${LIVE_MAX_WRONG_PCT:-5}" \
+      LUMEN_LIVE_REPLAY_MAX_UNNAMED_PCT="${LIVE_MAX_UNNAMED_PCT:-25}" \
+      cargo test --bin lumen speaker_engine::der_eval::captured_live_local_first_replay \
+      -- --ignored --nocapture ) > "$LOG" 2>&1; then
+    grep -E "^recluster:|\[recluster\]|captured live|audio=|distinct transcript owners|relabel writers|live row truth|median row length|wrong rows took|wrong rows that are|wrong rows in detail|^  row [0-9]|wrong rows by writer|correct rows by writer|enrolled .* voice profiles|library recognition|^  \"A" "$LOG" || true
+    echo "  live-path gate PASS"
+  else
+    tail -30 "$LOG"
+    echo "!! live-path gate FAILED — full log: $LOG"
+    exit 1
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# 2d. Leg: the SECOND relabel writer, paced (LUM-0267). Opt-in: `live-paced`.
+#
+# The leg above drives one of the two writers that can replace a visible
+# speaker name. The bounded boundary planner is the other, and it only commits
+# under real-time pacing — in fast mode the buffer mutates continuously and
+# every plan is stale by the time it returns. So this leg costs the clip's wall
+# clock (~110 s) and is not in `all`; run it before and after any change to
+# attribution, because it is the only thing here that exercises the revision
+# window end to end.
+#
+# It earns its runtime. When it was first made runnable it exposed a real
+# defect: the session named every row and lost a whole reader, 3 of 4 covered.
+# That is now fixed, and the paced numbers are BETTER than the unpaced ones —
+# correct 83.3% against 70.0%, unnamed 3.3% against 13.3% — which is the
+# measured case for the second writer being worth having.
+# ---------------------------------------------------------------------------
+if [ "$LEG" = "live-paced" ]; then
+  echo "== live-path replay, PACED + boundary lane [meeting-shaped-4spk]"
+  PACED_PATHS="$(LUMEN_MEETING_FIXTURE_ONLY=1 bash "$ROOT/scripts/der-meeting-turn-benchmark.sh" | tail -2)"
+  PACED_WAV="$(printf '%s\n' "$PACED_PATHS" | head -1)"
+  PACED_JSON="$(printf '%s\n' "$PACED_PATHS" | tail -1)"
+  PACED_FINALS="$(dirname "$PACED_WAV")/finals.json"
+  PACED_PROFILES="$(dirname "$PACED_WAV")/profiles.json"
+  python3 - "$PACED_JSON" "$PACED_FINALS" <<'PYEOF'
+import json, sys
+segments = json.load(open(sys.argv[1]))
+json.dump(
+    [
+        {
+            "start_ms": int(round(s["start"] * 1000)),
+            "end_ms": int(round(s["end"] * 1000)),
+            "text": f"turn {i}",
+            "language": "en",
+            "turn_key": f"t{i}",
+        }
+        for i, s in enumerate(segments)
+    ],
+    open(sys.argv[2], "w"),
+)
+PYEOF
+  cat > "$PACED_PROFILES" <<PROFILES
+{"A":"$ROOT/fixtures/audio/librispeech/1089.wav",
+ "B":"$ROOT/fixtures/audio/librispeech/1188.wav",
+ "C":"$ROOT/fixtures/audio/librispeech/121.wav",
+ "D":"$ROOT/fixtures/audio/librispeech/1221.wav"}
+PROFILES
+  LOG="$OUT/gate-live-paced.log"
+  if ( cd "$TAURI" && env \
+      LUMEN_LIVE_REPLAY_WAV="$PACED_WAV" \
+      LUMEN_LIVE_REPLAY_FINALS="$PACED_FINALS" \
+      LUMEN_LIVE_REPLAY_TRUTH_SEGMENTS="$PACED_JSON" \
+      LUMEN_LIVE_REPLAY_PROFILES="$PACED_PROFILES" \
+      LUMEN_LIVE_REPLAY_TRUTH=4 \
+      LUMEN_LIVE_REPLAY_MAX_SPURIOUS=0 \
+      LUMEN_LIVE_REPLAY_MAX_WRONG_PCT="${PACED_MAX_WRONG_PCT:-11}" \
+      LUMEN_LIVE_REPLAY_MAX_UNNAMED_PCT="${PACED_MAX_UNNAMED_PCT:-4}" \
+      LUMEN_LIVE_REPLAY_VENDOR_BOUNDARIES=1 \
+      LUMEN_LIVE_REPLAY_REALTIME=1 \
+      LUMEN_LIVE_REPLAY_ASSERT_SECOND_WRITER=1 \
+      cargo test --bin lumen speaker_engine::der_eval::captured_live_local_first_replay \
+      -- --ignored --nocapture ) > "$LOG" 2>&1; then
+    grep -E "^recluster:|boundary lane:|relabel writers|distinct transcript owners|live row truth|median row length|wrong rows took|wrong rows that are|wrong rows in detail|^  row [0-9]|wrong rows by writer|correct rows by writer" "$LOG" || true
+    echo "  paced live-path gate PASS"
+  else
+    tail -30 "$LOG"
+    echo "!! paced live-path gate FAILED — full log: $LOG"
+    exit 1
+  fi
 fi
 
 # ---------------------------------------------------------------------------
@@ -184,7 +418,7 @@ if [ "$LEG" = "all" ] || [ "$LEG" = "ami" ]; then
     "$OUT/ami-es2004a-720-840.segments.json" 720 120
   run_gate "$OUT/ami-es2004a-720-840.wav" \
     "$OUT/ami-es2004a-720-840.segments.json" "$AMI_DER_MAX" "$AMI_TW_B3F1_MIN" \
-    "ami-es2004a-720-840"
+    "ami-es2004a-720-840" 1
 fi
 
 # ---------------------------------------------------------------------------
@@ -200,13 +434,22 @@ fi
 # their own file and scores the held-out second half, at four chunk lengths,
 # because the reported symptom is that recognition gets worse on short chunks.
 # No vendor key, no network, no private data.
+#
+# LUM-0267 added a second gate here, below the embedding floor. The four chunk
+# lengths above all sit ABOVE 1.2 s, which was taken to be the smallest turn the
+# product would ever try to recognise — but AMI puts the median real turn at
+# 0.94 s, so most real turns are shorter than that and get padded rather than
+# refused. The sub-floor gate scores what the engine answers when a turn is
+# padded with a DIFFERENT enrolled voice, and pins the region where ordinary
+# padding must stay safe. It is why this leg can now see the reported symptom at
+# all; the clean lengths above score 0.0% wrong and always did.
 # ---------------------------------------------------------------------------
 if [ "$LEG" = "all" ] || [ "$LEG" = "library" ]; then
   echo "== identification gate [librispeech-held-out]"
   LOG="$OUT/gate-library-recognition.log"
   if ( cd "$TAURI" && cargo test --bin lumen \
       speaker_engine::library_recognition -- --ignored --nocapture ) > "$LOG" 2>&1; then
-    grep -E "enrolled |ms turns|named correctly|named WRONG|worst length" "$LOG" || true
+    grep -E "enrolled |ms turns|ms speech|named correctly|named WRONG|worst length|worst sub-floor|named as the padding|guard o|threshold:|top-1 is" "$LOG" || true
     echo "  identification gate PASS"
   else
     tail -30 "$LOG"
