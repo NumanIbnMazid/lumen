@@ -366,6 +366,7 @@ this queue true at once.
 | --- | --- | --- | --- | --- |
 | [LUM-0241](./tickets/desktop-quality/LUM-0241-the-unknown-speaker-assertions-contradict-the-decided-rendering-rule.md) | The Unknown speaker assertions contradict the decided rendering rule (scorer vs policy; needs independent review) | desktop-quality | P2 | #303 |
 | [LUM-0274](./tickets/desktop-quality/LUM-0274-one-test-file-needs-three-and-a-half-gigabytes.md) | One test file needs three and a half gigabytes (CI heap cap raised as a mitigation; the weight itself remains) | desktop-quality | P2 | #357 |
+| [LUM-0275](./tickets/desktop-quality/LUM-0275-a-starvation-test-encodes-a-macos-socket-buffer.md) | A starvation test encodes a macOS socket buffer as a general truth (deterministic Linux-only failure; the last check red on every PR) | desktop-quality | P1 | #358 |
 | [LUM-0222](./tickets/operations/LUM-0222-two-live-common-tests-alternate-pass-and-fail-on-an-identical-tree.md) | Two `live_common` tests alternate pass and fail on an identical tree | operations | P1 | #284 |
 | [LUM-0190](./tickets/dashboard-landing/LUM-0190-dashboard-narrow-width-navigation-and-form-accessibility.md) | Dashboard narrow-width navigation and form accessibility | dashboard-landing | P1 | #251 |
 | [LUM-0039](./tickets/cloud-platform/LUM-0039-payment-gateway-and-global-subscription-review.md) | Payment gateway and global subscription review | cloud-platform | P0 | #79 |
