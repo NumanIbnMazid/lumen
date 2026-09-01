@@ -104,7 +104,16 @@ jobs:
           node-version: 20
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      # LUM-0274: one desktop test file needs ~3.5 GB of old-space on its own
+      # (`LiveTranscriptAllSurfacesParagraph.test.tsx` builds 10k–16k-sentence
+      # windows and renders them). A developer machine's default limit is
+      # ~4.1 GB so it passes there; the runner's is lower, the fork hit V8's
+      # heap limit, and vitest reported only "Worker exited unexpectedly" with
+      # every test that had run so far green — which read as a flake and was
+      # failing every PR. The cap is a ceiling, not a reservation.
       - run: pnpm test -- --coverage
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
       - name: Upload TypeScript coverage (diagnostic)
         uses: actions/upload-artifact@v4
         if: always()

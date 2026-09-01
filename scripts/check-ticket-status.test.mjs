@@ -5,6 +5,7 @@ import {
   EXEMPT_STATUSES,
   STATUSES_REQUIRING_LANDED,
   TICKETS_DIR,
+  baseRefCandidates,
   evaluate,
   extractShas,
   idFromFilename,
@@ -12,6 +13,7 @@ import {
   normalizeStatus,
   parseStatusBoard,
   parseTicketFile,
+  resolveBaseRef,
 } from './check-ticket-status.mjs';
 
 const ticket = (over = {}) => ({
@@ -281,4 +283,69 @@ test('violation keys are stable so the baseline ratchet can match them', () => {
   const b = run([ticket()])[0].key;
   assert.equal(a, b);
   assert.equal(a, 'LUM-0001:missing-landed');
+});
+
+// ── LUM-0272: the guard was red on every pull request ──────────────────────
+//
+// A developer clone has a local `main`, so the bare name resolved and this all
+// worked. A CI checkout does not, git will not resolve a bare `main` against
+// `refs/remotes/origin/main`, and every landed commit was therefore reported as
+// unmerged — 65 false violations, on every PR, drowning any real one.
+
+test('the base ref resolves against the local branch when there is one', () => {
+  const exists = (ref) => ref === 'main';
+  assert.equal(resolveBaseRef('main', exists), 'main');
+});
+
+test('falls back to the remote-tracking ref, which is the CI case', () => {
+  // Exactly a fresh `actions/checkout`: full history, no local `main`.
+  const exists = (ref) => ref === 'origin/main';
+  assert.equal(resolveBaseRef('main', exists), 'origin/main');
+});
+
+test('falls back to the fully-qualified remote ref', () => {
+  const exists = (ref) => ref === 'refs/remotes/origin/main';
+  assert.equal(resolveBaseRef('main', exists), 'refs/remotes/origin/main');
+});
+
+test('prefers the local branch over the remote-tracking copy', () => {
+  const exists = () => true;
+  assert.equal(resolveBaseRef('main', exists), 'main');
+});
+
+test('an unresolvable base ref answers null, not a guess', () => {
+  assert.equal(
+    resolveBaseRef('main', () => false),
+    null
+  );
+});
+
+test('an explicit --base falls back within its own name only', () => {
+  assert.deepEqual(baseRefCandidates('release/1.x'), [
+    'release/1.x',
+    'origin/release/1.x',
+    'refs/remotes/origin/release/1.x',
+  ]);
+  assert.equal(
+    resolveBaseRef('release/1.x', (ref) => ref === 'origin/release/1.x'),
+    'origin/release/1.x'
+  );
+});
+
+test('an unresolvable base ref must not manufacture not-merged violations', () => {
+  // The caller skips ancestry entirely in this case. Modelled here as the
+  // permissive `isAncestor` the caller passes, because "I cannot tell" and
+  // "the work is missing" are different answers and only one is honest.
+  const v = run([ticket({ landedRaw: 'commit abc1234', landedShas: ['abc1234'] })], new Map(), {
+    isAncestor: () => true,
+  });
+  assert.deepEqual(v, []);
+});
+
+test('a real violation is still caught once the base ref does resolve', () => {
+  const v = run([ticket({ landedRaw: 'commit abc1234', landedShas: ['abc1234'] })], new Map(), {
+    isAncestor: () => false,
+  });
+  assert.equal(v.length, 1);
+  assert.equal(v[0].kind, 'not-merged');
 });
