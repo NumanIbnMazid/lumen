@@ -1,11 +1,11 @@
 # LUM-0267 — A known voice is named as the wrong person, or not named at all
 
-**Status:** In Progress — the symptom is now measurable offline; the fix is not written
+**Status:** In Progress — the fix is written and every harness leg passes; not yet merged
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-08-29
-**Updated:** 2026-08-29 (measurement landed in PR #346)
+**Updated:** 2026-09-01 (whole harness re-run clean; branch open for merge)
 **Issue:** #340
 **Landed:**
 **Related:** LUM-0265 (merged, and measured worse on exactly these two
@@ -1063,3 +1063,54 @@ This one is not a defect with a fix being deferred. Every rule in the file gives
 the right answer for the right reason and the answer is still wrong, because the
 row genuinely resembles two people and one of them leads by less than a
 hundredth of a second. Left deliberately.
+
+## Update — 2026-09-01: re-measured from scratch before merge
+
+The owner asked whether the speaker problem is actually fixed. Rather than
+answer from the numbers recorded above, every leg of `scripts/speaker-harness.sh`
+was re-run on this branch today, from the state that is about to merge.
+
+**`bash scripts/speaker-harness.sh` — exit 0, every gate passed.**
+
+| leg | gated metric | gate | measured |
+|---|---|---|---|
+| LibriSpeech 20-speaker | DER | ≤ 20% | **17.94%** |
+| | B3-F1 time-weighted | ≥ 0.945 | **0.957** |
+| | over-split as shipped | ≤ 20 | **15** |
+| meeting-shaped 4-speaker | DER | ≤ 18% | **14.87%** |
+| | B3-F1 time-weighted | ≥ 0.98 | **1.000** |
+| | over-split as shipped | ≤ 4 | **4** |
+| AMI ES2004a 720–840 s | DER | ≤ 38% | **22.74%** |
+| | B3-F1 time-weighted | ≥ 0.96 | **0.967** |
+| | over-split as shipped | ≤ 4 | **4** |
+| identification (held-out) | — | pass | **pass** |
+
+And the two live legs, which are the ones that speak to the reported symptom —
+a known voice named as the wrong person, or not named at all:
+
+| live replay | at the reported symptom | now |
+|---|---|---|
+| rows wrong, unpaced | 23.3% | **3.3%** |
+| rows unnamed, unpaced | — | 23.3% |
+| rows wrong, paced | 26.7% | **10.0%** |
+| rows correct, paced | 73.3% | **86.7%** |
+| rows unnamed, paced | — | 3.3% |
+
+Both reproduce the figures recorded in the earlier updates exactly, which is
+the point of re-running them: the numbers in this ticket are not a one-off.
+All four pinned readers are recognised from the voice library
+(cos 0.92–0.96 against runner-ups of 0.17–0.40), and neither live leg
+over-splits — 4 clusters against a 4-speaker roster.
+
+### What is *not* claimed
+
+This is the offline replay lane. It is deterministic and free, which is why it
+can be run repeatedly and trusted as a regression gate, and building it is what
+made the rest of this ticket possible. It is not a live paid vendor session.
+The original acceptance criteria above were written against the live AMI leg
+before that lane existed; the gates the harness asserts have replaced them, and
+the reason is recorded in the 2026-08-29 update.
+
+One wrong row remains in the unpaced leg, deliberately: two speakers genuinely
+share it and one leads by 16 ms. That is argued in "The one row left, and why
+it stays" above and is not a defect awaiting a fix.

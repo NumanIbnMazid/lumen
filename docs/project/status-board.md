@@ -340,6 +340,7 @@ this queue true at once.
 | [LUM-0272](./tickets/operations/LUM-0272-the-landed-state-guard-is-red-on-every-pull-request.md) | The landed-state guard is red on every pull request (65 false violations from a base ref CI cannot resolve) | operations | P1 | #354 |
 | [LUM-0273](./tickets/desktop-quality/LUM-0273-a-boundary-plan-is-visible-before-it-is-counted.md) | A boundary plan is visible before it is counted (fixed in LUM-0272's PR: the counters are an at-rest measure and the test was asserting at the instant of arrival) | desktop-quality | P2 | #356 |
 | [LUM-0270](./tickets/desktop-quality/LUM-0270-a-meeting-records-with-the-microphone-only-and-lumen-never-says-so.md) | A meeting records with the microphone only, and Lumen never says so | desktop-quality | P0 | #351 |
+| [LUM-0267](./tickets/desktop-quality/LUM-0267-a-known-voice-is-named-as-the-wrong-person-or-not-named-at-all.md) | A known voice is named as the wrong person, or not named at all (fix written and measured; whole speaker harness re-run clean 2026-09-01 — wrong rows 23.3% → 3.3% unpaced, 26.7% → 10.0% paced. Awaiting merge) | desktop-quality | P0 | #340 |
 
 ## In Review
 
@@ -368,6 +369,7 @@ this queue true at once.
 | [LUM-0241](./tickets/desktop-quality/LUM-0241-the-unknown-speaker-assertions-contradict-the-decided-rendering-rule.md) | The Unknown speaker assertions contradict the decided rendering rule (scorer vs policy; needs independent review) | desktop-quality | P2 | #303 |
 | [LUM-0274](./tickets/desktop-quality/LUM-0274-one-test-file-needs-three-and-a-half-gigabytes.md) | One test file needs three and a half gigabytes (CI heap cap raised as a mitigation; the weight itself remains) | desktop-quality | P2 | #357 |
 | [LUM-0275](./tickets/desktop-quality/LUM-0275-a-starvation-test-encodes-a-macos-socket-buffer.md) | A starvation test encodes a macOS socket buffer as a general truth (deterministic Linux-only failure; the last check red on every PR) | desktop-quality | P1 | #358 |
+| [LUM-0271](./tickets/cloud-platform/LUM-0271-the-batch-fallback-answers-a-failed-meeting-with-a-500.md) | The fallback that should rescue a failed meeting answers with a 500 (needs the API logs for the recorded correlation ids) | cloud-platform | P1 | #353 |
 | [LUM-0222](./tickets/operations/LUM-0222-two-live-common-tests-alternate-pass-and-fail-on-an-identical-tree.md) | Two `live_common` tests alternate pass and fail on an identical tree | operations | P1 | #284 |
 | [LUM-0190](./tickets/dashboard-landing/LUM-0190-dashboard-narrow-width-navigation-and-form-accessibility.md) | Dashboard narrow-width navigation and form accessibility | dashboard-landing | P1 | #251 |
 | [LUM-0039](./tickets/cloud-platform/LUM-0039-payment-gateway-and-global-subscription-review.md) | Payment gateway and global subscription review | cloud-platform | P0 | #79 |
