@@ -516,6 +516,30 @@ pub const MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY: u32 = 2;
 /// match boundary and a same-voice turn dipping to ~0.44 could read as distinct.
 pub const MAX_ACOUSTIC_COSINE_FOR_DISTINCT: f32 = 0.30;
 
+/// The same bar for a cluster that has **one** embedding behind it (LUM-0267).
+///
+/// [`MAX_ACOUSTIC_COSINE_FOR_DISTINCT`] is calibrated for authority-grade
+/// centroids — two or more turns averaged together. A single embedding is not
+/// that, and a single embedding from a turn near the embedder's 1.2 s floor is
+/// the least reliable vector this system produces: measured on committed audio,
+/// a 600 ms turn padded to the floor matches its own enrolled speaker only 31%
+/// of the time. A vector that resembles nobody is the *expected* output of too
+/// little audio, not evidence of somebody new.
+///
+/// Measured on the meeting-shaped live replay, four pinned readers: the session
+/// minted a fifth participant from one 1.0 s turn whose centroid sat at most
+/// 0.204 from every real cluster — comfortably "distinct" at 0.30, and simply
+/// noise. Requiring a 1-observation cluster to be markedly further from the
+/// roster than an authority-grade one keeps the LUM-0193 case (a person who
+/// only ever says short things, whose turns really do cluster away from
+/// everyone) while dropping the vector that resembles nothing because it is
+/// nothing.
+///
+/// Deliberately not a duration rule. Duration is the wrong proxy for somebody
+/// brief, which is the whole point of LUM-0193; this asks the direct question
+/// instead, and only asks it more firmly when the answer rests on one sample.
+pub const MAX_ACOUSTIC_COSINE_FOR_DISTINCT_SINGLE_OBS: f32 = 0.15;
+
 /// Upper bound on how alike two sightings may be and still corroborate a new
 /// voice (LUM-0204).
 ///

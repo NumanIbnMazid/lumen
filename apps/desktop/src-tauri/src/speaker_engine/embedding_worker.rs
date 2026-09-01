@@ -1595,7 +1595,11 @@ fn worker_loop(
         // holds a handful of sub-turns, so the linear scan costs nothing.
         let mut group_cluster: Vec<(crate::speaker_engine::segmentation::TurnOrigin, String)> =
             Vec::new();
-        let mut pending_spans: Vec<(i64, i64, String)> = Vec::new();
+        // Carries the embedding that decided each span so the buffer can keep
+        // it for the stop-time re-clustering pass (LUM-0267). `Arc` because
+        // this vector is drained into the buffer and the embedding is already
+        // cloned for the pending-sighting list on the same iteration.
+        let mut pending_spans: Vec<(i64, i64, String, std::sync::Arc<[f32]>)> = Vec::new();
         let ranges: Vec<crate::speaker_engine::segmentation::SegmentedTurn> =
             if job.label.is_empty() && ranges.len() > 1 {
                 // Groups in the order they start; within a group, strongest first
@@ -1914,6 +1918,7 @@ fn worker_loop(
                             acoustic_start_ms + (a as i64) / 16,
                             acoustic_start_ms + (b as i64) / 16,
                             cluster_id.clone(),
+                            std::sync::Arc::from(embedding.as_slice()),
                         ));
                         if job.label.is_empty() {
                             let len = b - a;
@@ -3727,10 +3732,10 @@ pub(crate) fn report_public_ami_boundary_outcome_for_test(outcome: &PublicAmiBou
 /// One function because there are two exits: the ordinary end of a job, and the
 /// give-up return after twenty consecutive embedding failures, where these are
 /// the last spans the session will ever record.
-fn flush_spans(buf: &Arc<LiveTranscriptBuffer>, spans: &mut Vec<(i64, i64, String)>) {
-    spans.sort_by_key(|(start_ms, end_ms, _)| (*start_ms, *end_ms));
-    for (start_ms, end_ms, cluster_id) in spans.drain(..) {
-        buf.record_local_speaker_segment(start_ms, end_ms, cluster_id);
+fn flush_spans(buf: &Arc<LiveTranscriptBuffer>, spans: &mut Vec<(i64, i64, String, Arc<[f32]>)>) {
+    spans.sort_by_key(|(start_ms, end_ms, _, _)| (*start_ms, *end_ms));
+    for (start_ms, end_ms, cluster_id, embedding) in spans.drain(..) {
+        buf.record_local_speaker_segment_with_embedding(start_ms, end_ms, cluster_id, embedding);
     }
 }
 
@@ -3774,7 +3779,7 @@ pub(crate) fn dominant_turn(
 /// prior verdict (a sibling that did not need to borrow another voice) or, if
 /// no prior verdict exists, to the pyannote-cannot-link origination door,
 /// neither of which trusts this turn's own contaminated embedding either.
-fn acoustic_candidate_for_turn(
+pub(crate) fn acoustic_candidate_for_turn(
     buf: &LiveTranscriptBuffer,
     embedding: &[f32],
     turn: &segmentation::SpeakerTurn,
@@ -3782,8 +3787,78 @@ fn acoustic_candidate_for_turn(
     if turn.embed_crossed_speaker {
         return None;
     }
+    if window_is_mostly_borrowed(turn) {
+        return None;
+    }
     buf.attribute_turn_to_known_voice(embedding)
 }
+
+/// True when more than [`MAX_BORROWED_FRACTION_FOR_IDENTITY`] of the embedding
+/// window is not this turn's own speech.
+///
+/// Integer arithmetic, not a float comparison against the constant. A turn of
+/// 12 800 samples in a 19 200-sample window is exactly a third borrowed, and
+/// `1.0 - 12800.0 / 19200.0` is `0.33333333333333337` — a hair above `1/3`, so
+/// the float form refused the very case the threshold was chosen to admit. The
+/// samples are integers and the ratio is exact: `own/window < 2/3` is the same
+/// question with no representation error.
+pub(crate) fn window_is_mostly_borrowed(turn: &segmentation::SpeakerTurn) -> bool {
+    let window = turn.embed_end.saturating_sub(turn.embed_start);
+    if window == 0 {
+        return false;
+    }
+    let own = turn.end.saturating_sub(turn.start).min(window);
+    own * 3 < window * 2
+}
+
+/// The share of a turn's embedding window that is not this turn's own speech.
+///
+/// Reporting only — [`window_is_mostly_borrowed`] is what decides. `0.0` for an
+/// unpadded turn; `0.5` means half of what the embedder saw belongs to whoever
+/// spoke either side of it.
+#[cfg(test)]
+pub(crate) fn borrowed_window_fraction(turn: &segmentation::SpeakerTurn) -> f64 {
+    let window = turn.embed_end.saturating_sub(turn.embed_start);
+    if window == 0 {
+        return 0.0;
+    }
+    let own = turn.end.saturating_sub(turn.start).min(window);
+    1.0 - (own as f64 / window as f64)
+}
+
+/// How much of an embedding window may be borrowed before the turn stops being
+/// allowed to decide identity on its own evidence (LUM-0267).
+///
+/// LUM-0265 added the guard above, which asks whether the window-growing walk
+/// had to take frames pyannote's mask never approved. That is a different
+/// question from *how much* was taken, and the two come apart precisely where
+/// the mask is wrong — which is most of where it is wrong at all: 92% of
+/// diarization error is missed speech, 86% of that overlap, on a corpus
+/// carrying ~19% overlap. Missed speech, at the moment of borrowing, is
+/// indistinguishable from silence that is safe to take.
+///
+/// Measured on committed LibriSpeech audio against a library of enrolled
+/// voices (`library_recognition`, free and deterministic):
+///
+/// | borrowed | correct | named as the padding voice |
+/// | --- | --- | --- |
+/// | 8%  | 91.5% | 0 |
+/// | 25% | 77.5% | 0 |
+/// | 50% | 31.2% | **26%** |
+///
+/// The cliff sits between a quarter and a half. A third is inside the region
+/// that measured clean and below the one that collapsed.
+///
+/// **This does not turn a turn into an "Unknown speaker" row.** Refusing here
+/// returns the caller to `bind(id)` — the group's prior verdict, from a sibling
+/// that did not need to borrow anyone. It reaches an unnamed row only when the
+/// group has no verdict at all, which means an isolated run shorter than 0.8 s;
+/// and there a refusal is the better failure, because a wrong name puts words
+/// in somebody's mouth and an unnamed row does not. That asymmetry is already
+/// why `MAX_WRONG_NAME_SHARE` is a tighter gate than
+/// `MIN_CORRECTLY_NAMED_SHARE`.
+#[cfg(test)]
+pub(crate) const MAX_BORROWED_FRACTION_FOR_IDENTITY: f64 = 1.0 / 3.0;
 
 /// Refuse an acoustic candidate that is a cluster this same job already
 /// bound to a sibling turn pyannote says, inside this window, is a
@@ -3898,16 +3973,17 @@ mod worker_tests {
 
     use super::{
         acoustic_candidate_for_turn, apply_and_publish_local_boundary_result,
-        attribute_padded_turn_via_cannot_link_door, cannot_link_verdict_from_group, dominant_turn,
-        drain_pending_first_sightings, install_boundary_apply_test_barrier, local_cadence_start_ms,
-        local_context_start_ms, pump_local_context_clock_once, receive_next_work,
-        record_boundary_commit_attempt, record_boundary_commit_outcome,
-        record_boundary_inference_outcome, record_boundary_job_consumption,
-        refuse_match_bound_to_a_cannot_link_sibling, select_boundary_ranges, test_job_channel,
-        AcousticEngineStatus, AcousticJob, BoundaryCommitCounterOutcome, BoundaryInputs,
-        EmbeddingJobSender, EmbeddingWorkerMessage, LocalBoundaryEmbedding, LocalBoundaryJob,
-        LocalContextClock, PendingFirstSighting, PriorityEmbeddingWorkerMessage, TurnJob,
-        WorkerInput, EARLY_FIRST_CONTEXT_MS,
+        attribute_padded_turn_via_cannot_link_door, borrowed_window_fraction,
+        cannot_link_verdict_from_group, dominant_turn, drain_pending_first_sightings,
+        install_boundary_apply_test_barrier, local_cadence_start_ms, local_context_start_ms,
+        pump_local_context_clock_once, receive_next_work, record_boundary_commit_attempt,
+        record_boundary_commit_outcome, record_boundary_inference_outcome,
+        record_boundary_job_consumption, refuse_match_bound_to_a_cannot_link_sibling,
+        select_boundary_ranges, test_job_channel, AcousticEngineStatus, AcousticJob,
+        BoundaryCommitCounterOutcome, BoundaryInputs, EmbeddingJobSender, EmbeddingWorkerMessage,
+        LocalBoundaryEmbedding, LocalBoundaryJob, LocalContextClock, PendingFirstSighting,
+        PriorityEmbeddingWorkerMessage, TurnJob, WorkerInput, EARLY_FIRST_CONTEXT_MS,
+        MAX_BORROWED_FRACTION_FOR_IDENTITY,
     };
     use crate::live_transcript_buffer::{
         BoundaryStability, LiveTranscriptBuffer, SonioxBoundaryPipelineCounter,
@@ -4084,13 +4160,137 @@ mod worker_tests {
         // The same embedding, from a turn that did NOT have to cross a
         // speaker boundary, is still trustworthy — the gate is targeted, not
         // a blanket refusal of every padded turn.
+        //
+        // LUM-0267 moved `end` from 8 000 to 12 800. At 8 000 this turn was 58%
+        // borrowed, and the fraction guard added by that ticket now refuses it
+        // for a separate and equally good reason — which would have made this
+        // assertion pass for the wrong one. 12 800 is exactly a third borrowed:
+        // still padded, still inside the region measured clean, so it isolates
+        // the `embed_crossed_speaker` gate this test is about.
         let clean_turn = SpeakerTurn {
             embed_crossed_speaker: false,
+            end: 12_800,
             ..turn
         };
+        assert!(clean_turn.is_padded(), "still a padded window");
         assert_eq!(
             acoustic_candidate_for_turn(&buffer, &john_x_padded_embedding, &clean_turn),
             Some(john_y_cluster),
+        );
+    }
+
+    /// LUM-0267: a window that is mostly somebody else does not get to decide.
+    ///
+    /// This asserted the opposite until the guard landed, and the number it
+    /// asserted was the defect: `acoustic_candidate_for_turn` keyed only on
+    /// `embed_crossed_speaker` — whether the walk took frames the mask never
+    /// approved — and said nothing about *how much* was taken. The test
+    /// directly above still relies on that distinction, and its `clean_turn` is
+    /// 8 000 samples of speech in a 19 200-sample window: 58% borrowed, and
+    /// still admitted, because nothing there crossed a speaker the mask knew
+    /// about.
+    ///
+    /// Measured on the product path with committed audio
+    /// (`library_recognition::the_fraction_guard_removes_wrong_names_from_the_product_path`):
+    /// at half the window borrowed, 26 of 80 turns came back under another
+    /// enrolled speaker's name. With the guard, none do.
+    #[test]
+    fn a_window_that_is_mostly_not_this_speaker_decides_nothing() {
+        let buffer = LiveTranscriptBuffer::new("m-borrowed-fraction".into());
+        let neighbour = vec![0.0625_f32; 256];
+        let neighbour_cluster = buffer
+            .assign_turn_acoustically(&neighbour)
+            .expect("neighbour cluster");
+
+        // 800 ms of real speech inside the 1 200 ms floor: a third borrowed,
+        // every frame of it mask-approved, so `embed_crossed_speaker` is false
+        // and the LUM-0265 guard has nothing to act on.
+        let at_threshold = SpeakerTurn {
+            start: 0,
+            end: 12_800,
+            embed_start: 0,
+            embed_end: 19_200,
+            embed_crossed_speaker: false,
+        };
+        assert!(
+            (borrowed_window_fraction(&at_threshold) - MAX_BORROWED_FRACTION_FOR_IDENTITY).abs()
+                < 0.01,
+            "this turn is meant to sit exactly on the threshold"
+        );
+        assert_eq!(
+            acoustic_candidate_for_turn(&buffer, &neighbour, &at_threshold),
+            Some(neighbour_cluster.clone()),
+            "the threshold is inclusive: a third borrowed still decides, because \
+             that is the region measured clean"
+        );
+
+        // Half the window is somebody else. This is where identification
+        // collapsed, and where a score threshold cannot help — see
+        // `no_score_threshold_can_separate_a_half_borrowed_window`.
+        let mostly_borrowed = SpeakerTurn {
+            end: 9_600,
+            ..at_threshold
+        };
+        assert!(borrowed_window_fraction(&mostly_borrowed) > MAX_BORROWED_FRACTION_FOR_IDENTITY);
+        assert_eq!(
+            acoustic_candidate_for_turn(&buffer, &neighbour, &mostly_borrowed),
+            None,
+            "a window that is mostly the neighbour's voice must not name the \
+             neighbour, however closely it resembles them"
+        );
+
+        // And an ordinary unpadded turn is untouched: the guard is narrow.
+        let clean = SpeakerTurn {
+            end: 19_200,
+            ..at_threshold
+        };
+        assert_eq!(borrowed_window_fraction(&clean), 0.0);
+        assert_eq!(
+            acoustic_candidate_for_turn(&buffer, &neighbour, &clean),
+            Some(neighbour_cluster),
+        );
+    }
+
+    /// LUM-0267: refusing is only safe because the row stays claimable.
+    ///
+    /// The fraction guard's whole defence is that declining to name somebody is
+    /// cheaper than naming the wrong one. That holds only if a declined row can
+    /// still be corrected, so this pins the two states a refusal can leave
+    /// against the predicate the local boundary pass actually uses.
+    ///
+    /// Both are repairable, and a vendor-labelled row is not — which is why the
+    /// guard is the right place for this and a change to vendor-first
+    /// attribution would not be.
+    #[test]
+    fn every_state_a_refusal_can_leave_is_one_the_boundary_pass_revisits() {
+        // No speaker at all: the padded arm's `record_unresolved_local_speaker_segment`
+        // outcome, where the segmenter and embedder agree somebody spoke but
+        // nobody was named.
+        assert!(
+            LiveTranscriptBuffer::row_is_repairable_for_test(false, None),
+            "an unnamed row must stay claimable, or refusing would cost a name \
+             permanently and the guard's trade would not hold"
+        );
+
+        // The group's prior verdict: what `bind(id)` writes when
+        // `acoustic_candidate_for_turn` declines and the group already decided.
+        assert!(LiveTranscriptBuffer::row_is_repairable_for_test(
+            true,
+            Some(crate::live_transcript_buffer::LOCAL_FIRST_WINDOW)
+        ));
+
+        // An already-corrected row can be corrected again.
+        assert!(LiveTranscriptBuffer::row_is_repairable_for_test(
+            true,
+            Some(crate::live_transcript_buffer::LOCAL_FIRST_RELABEL)
+        ));
+
+        // And the boundary between "repair" and "override the owner's
+        // configuration": a vendor-labelled row is left alone.
+        assert!(
+            !LiveTranscriptBuffer::row_is_repairable_for_test(true, Some("speechmatics_live")),
+            "in vendor-first mode the vendor owns attribution by configuration; \
+             overwriting it is an owner decision, not a repair"
         );
     }
 
