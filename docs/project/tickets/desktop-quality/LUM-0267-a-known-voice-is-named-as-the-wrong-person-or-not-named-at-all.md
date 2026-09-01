@@ -1,13 +1,13 @@
 # LUM-0267 — A known voice is named as the wrong person, or not named at all
 
-**Status:** In Progress — the fix is written and every harness leg passes; not yet merged
+**Status:** In Review — landed on main; the superseded acceptance criteria need the owner's confirmation
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-08-29
-**Updated:** 2026-09-01 (whole harness re-run clean; branch open for merge)
+**Updated:** 2026-09-02 (merged in PR #350)
 **Issue:** #340
-**Landed:**
+**Landed:** commit 9cb3b2cf
 **Related:** LUM-0265 (merged, and measured worse on exactly these two
 symptoms), LUM-0192, LUM-0193, LUM-0206, LUM-0199
 

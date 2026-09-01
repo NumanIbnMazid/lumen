@@ -1,6 +1,6 @@
 # LUM-0273 — A boundary plan is visible before it is counted
 
-**Status:** In Progress — fixed in LUM-0272's PR, awaiting merge
+**Status:** Done
 **Track:** desktop-quality
 **Priority:** P2
 **Type:** bug
@@ -8,7 +8,7 @@
 **Created:** 2026-09-02
 **Updated:** 2026-09-02
 **Issue:** #356
-**Landed:**
+**Landed:** commit 55cba7e8
 **Related:** LUM-0272 (found while making the CI gates trustworthy), LUM-0262
 (a transcript hook test flakes under suite load)
 

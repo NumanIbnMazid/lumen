@@ -1,14 +1,14 @@
 # LUM-0270 — A meeting records with the microphone only, and Lumen never says so
 
-**Status:** In Progress
+**Status:** In Review — landed on main; the native click-through is still outstanding
 **Track:** desktop-quality
 **Priority:** P0
 **Type:** bug
 **Owner:** Numan Ibn Mazid
 **Created:** 2026-09-01
-**Updated:** 2026-09-01
+**Updated:** 2026-09-02 (merged in PR #352)
 **Issue:** #351
-**Landed:**
+**Landed:** commit de5c4763
 **Related:** LUM-0174 (an error during a recording is never a detail), LUM-0248
 (a network blip ends transcription for the whole meeting), LUM-0257 (a vendor at
 its limit)
