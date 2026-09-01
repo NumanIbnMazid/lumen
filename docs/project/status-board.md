@@ -337,15 +337,13 @@ this queue true at once.
 | [LUM-0138](./tickets/cloud-platform/LUM-0138-reconnect-blocked-by-own-concurrency-slot.md) | A mid-meeting reconnect is blocked by the concurrency slot it already holds | cloud-platform | P0 | #179 |
 | [LUM-0142](./tickets/dashboard-landing/LUM-0142-admin-table-false-row-interaction-hint.md) | Admin tables advertise unavailable row interaction | dashboard-landing | P2 | #183 |
 | [LUM-0203](./tickets/desktop-quality/LUM-0203-a-vendor-that-rarely-commits-renders-as-one-wall-of-text.md) | A vendor that rarely commits renders as one wall of text | desktop-quality | P1 | #264 |
-| [LUM-0272](./tickets/operations/LUM-0272-the-landed-state-guard-is-red-on-every-pull-request.md) | The landed-state guard is red on every pull request (65 false violations from a base ref CI cannot resolve) | operations | P1 | #354 |
-| [LUM-0273](./tickets/desktop-quality/LUM-0273-a-boundary-plan-is-visible-before-it-is-counted.md) | A boundary plan is visible before it is counted (fixed in LUM-0272's PR: the counters are an at-rest measure and the test was asserting at the instant of arrival) | desktop-quality | P2 | #356 |
-| [LUM-0270](./tickets/desktop-quality/LUM-0270-a-meeting-records-with-the-microphone-only-and-lumen-never-says-so.md) | A meeting records with the microphone only, and Lumen never says so | desktop-quality | P0 | #351 |
-| [LUM-0267](./tickets/desktop-quality/LUM-0267-a-known-voice-is-named-as-the-wrong-person-or-not-named-at-all.md) | A known voice is named as the wrong person, or not named at all (fix written and measured; whole speaker harness re-run clean 2026-09-01 — wrong rows 23.3% → 3.3% unpaced, 26.7% → 10.0% paced. Awaiting merge) | desktop-quality | P0 | #340 |
 
 ## In Review
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
+| [LUM-0270](./tickets/desktop-quality/LUM-0270-a-meeting-records-with-the-microphone-only-and-lumen-never-says-so.md) | A meeting records with the microphone only, and Lumen never says so (landed in commit `de5c4763`; the native click-through on a machine actually missing the permission is still outstanding) | desktop-quality | P0 | #351 |
+| [LUM-0267](./tickets/desktop-quality/LUM-0267-a-known-voice-is-named-as-the-wrong-person-or-not-named-at-all.md) | A known voice is named as the wrong person, or not named at all (fix written and measured; whole speaker harness re-run clean 2026-09-01 — wrong rows 23.3% → 3.3% unpaced, 26.7% → 10.0% paced. landed in commit `9cb3b2cf`; the superseded acceptance criteria need the owner's confirmation) | desktop-quality | P0 | #340 |
 | [LUM-0022](./tickets/operations/LUM-0022-observability-and-diagnostics.md) | Observability and diagnostics | operations | P1 | #62 |
 | [LUM-0025](./tickets/desktop-quality/LUM-0025-speaker-correction-negative-learning.md) | Speaker correction: negative learning (un-teach wrong matches) | desktop-quality | P0 | #65 |
 | [LUM-0041](./tickets/operations/LUM-0041-privacy-security-compliance-redesign-review.md) | Privacy, security, and compliance redesign review | operations | P0 | #81 |
@@ -419,6 +417,8 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
+| [LUM-0273](./tickets/desktop-quality/LUM-0273-a-boundary-plan-is-visible-before-it-is-counted.md) | A boundary plan is visible before it is counted (landed in commit `55cba7e8`; the test no longer fails in CI) | desktop-quality | P2 | #356 |
+| [LUM-0272](./tickets/operations/LUM-0272-the-landed-state-guard-is-red-on-every-pull-request.md) | The landed-state guard is red on every pull request (landed in commit `55cba7e8`; the check went green in real CI) | operations | P1 | #354 |
 | [LUM-0001](./tickets/cloud-platform/LUM-0001-production-auth-fail-closed.md) | Production auth must fail closed | cloud-platform | P0 | #41 |
 | [LUM-0002](./tickets/cloud-platform/LUM-0002-signed-entitlements-and-config.md) | Signed entitlement/config snapshots | cloud-platform | P0 | #42 |
 | [LUM-0003](./tickets/cloud-platform/LUM-0003-user-status-enforcement.md) | Enforce suspended/deleted user status | cloud-platform | P0 | #43 |
