@@ -337,6 +337,7 @@ this queue true at once.
 | [LUM-0138](./tickets/cloud-platform/LUM-0138-reconnect-blocked-by-own-concurrency-slot.md) | A mid-meeting reconnect is blocked by the concurrency slot it already holds | cloud-platform | P0 | #179 |
 | [LUM-0142](./tickets/dashboard-landing/LUM-0142-admin-table-false-row-interaction-hint.md) | Admin tables advertise unavailable row interaction | dashboard-landing | P2 | #183 |
 | [LUM-0203](./tickets/desktop-quality/LUM-0203-a-vendor-that-rarely-commits-renders-as-one-wall-of-text.md) | A vendor that rarely commits renders as one wall of text | desktop-quality | P1 | #264 |
+| [LUM-0272](./tickets/operations/LUM-0272-the-landed-state-guard-is-red-on-every-pull-request.md) | The landed-state guard is red on every pull request (65 false violations from a base ref CI cannot resolve) | operations | P1 | #354 |
 
 ## In Review
 

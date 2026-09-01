@@ -227,6 +227,47 @@ const realIsAncestor = (sha, baseRef) => {
   }
 };
 
+/**
+ * Candidate spellings of the integration branch, most specific first.
+ *
+ * LUM-0272: this guard asked about the bare name `main` and had been red on
+ * every pull request for it. A developer clone has a local `main`, so it
+ * resolved and the guard worked. A CI checkout does not — `actions/checkout`
+ * creates a branch only for the ref it checks out, and for a pull request that
+ * is the merge ref. Git resolves a bare name against `refs/heads/`,
+ * `refs/tags/`, `refs/remotes/<name>` and `refs/remotes/<name>/HEAD`, but not
+ * against `refs/remotes/origin/main`. So `merge-base --is-ancestor` failed with
+ * "unknown revision", every landed commit was reported as not merged, and 65
+ * false violations drowned any real one.
+ */
+export function baseRefCandidates(baseRef) {
+  return [baseRef, `origin/${baseRef}`, `refs/remotes/origin/${baseRef}`];
+}
+
+const realResolveRef = (ref) => {
+  try {
+    execFileSync('git', ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], {
+      cwd: REPO_ROOT,
+      stdio: 'ignore',
+    });
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * The first candidate that names a real commit, or `null` when none does.
+ *
+ * `null` is not the same answer as "not merged". A guard that cannot see the
+ * integration branch does not know the work is missing — it knows it cannot
+ * tell, and saying the first when you mean the second is what made this guard
+ * unreadable.
+ */
+export function resolveBaseRef(baseRef, refExists) {
+  return baseRefCandidates(baseRef).find((candidate) => refExists(candidate)) ?? null;
+}
+
 function loadBaseline() {
   if (!existsSync(BASELINE_PATH)) return { known: [] };
   try {
@@ -258,12 +299,22 @@ export function main(argv = process.argv.slice(2)) {
   if (!haveGit) {
     process.stdout.write('check-ticket-status: no git repository — commit checks skipped\n');
   }
+  const resolvedBase = haveGit ? resolveBaseRef(baseRef, realResolveRef) : null;
+  if (haveGit && !resolvedBase) {
+    process.stdout.write(
+      `check-ticket-status: no ref resolves for "${baseRef}" ` +
+        `(tried ${baseRefCandidates(baseRef).join(', ')}) — ancestry checks skipped\n`
+    );
+  } else if (haveGit && resolvedBase !== baseRef) {
+    process.stdout.write(`check-ticket-status: base ref "${baseRef}" → ${resolvedBase}\n`);
+  }
+  const checkAncestry = haveGit && resolvedBase !== null;
   const violations = evaluate({
     tickets,
     board,
     commitExists: haveGit ? realCommitExists : () => true,
-    isAncestor: haveGit ? realIsAncestor : () => true,
-    baseRef,
+    isAncestor: checkAncestry ? realIsAncestor : () => true,
+    baseRef: resolvedBase ?? baseRef,
   });
 
   if (updateBaseline) {
