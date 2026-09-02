@@ -295,7 +295,7 @@ PROFILES
       LUMEN_LIVE_REPLAY_MAX_UNNAMED_PCT="${LIVE_MAX_UNNAMED_PCT:-25}" \
       cargo test --bin lumen speaker_engine::der_eval::captured_live_local_first_replay \
       -- --ignored --nocapture ) > "$LOG" 2>&1; then
-    grep -E "^recluster:|\[recluster\]|captured live|audio=|distinct transcript owners|relabel writers|live row truth|median row length|wrong rows took|wrong rows that are|wrong rows in detail|^  row [0-9]|wrong rows by writer|correct rows by writer|enrolled .* voice profiles|library recognition|^  \"A" "$LOG" || true
+    grep -E "^recluster:|\[recluster\]|captured live|audio=|unidentified split|distinct transcript owners|relabel writers|live row truth|median row length|wrong rows took|wrong rows that are|wrong rows in detail|^  row [0-9]|wrong rows by writer|correct rows by writer|enrolled .* voice profiles|library recognition|^  \"A" "$LOG" || true
     echo "  live-path gate PASS"
   else
     tail -30 "$LOG"
@@ -373,7 +373,7 @@ PROFILES
       LUMEN_LIVE_REPLAY_MAX_UNNAMED_PCT="${CONF_MAX_UNNAMED_PCT:-50}" \
       cargo test --bin lumen speaker_engine::der_eval::captured_live_local_first_replay \
       -- --ignored --nocapture ) > "$LOG" 2>&1; then
-    grep -E "live row truth|distinct transcript owners|library recognition|^  \"A" "$LOG" || true
+    grep -E "live row truth|unidentified split|distinct transcript owners|library recognition|^  \"A" "$LOG" || true
     # Coverage is the point of this leg, so assert it here rather than trusting
     # the shared row gate: the reported bug was a participant who never existed,
     # and every row can be right about the three people who did.
