@@ -2,6 +2,7 @@ pub mod buffer;
 pub mod loopback;
 pub mod mic;
 pub mod mixer;
+pub mod provenance;
 pub mod system;
 pub mod wav_slice;
 
@@ -21,6 +22,7 @@ use crate::{crypto, live_transcript_buffer::LiveTranscriptBuffer};
 
 pub use buffer::AudioRingBuffer;
 pub use mixer::{Mixer, SharedWriter};
+pub use provenance::{ChannelProvenance, ChannelVerdict};
 
 #[derive(Debug, Error)]
 pub enum AudioError {
@@ -275,6 +277,10 @@ impl RecordingHandle {
             crate::cloud::entitlements::trusted_config().and_then(|c| c.speaker_identity_source);
         let local_first =
             resolve_speaker_identity_source(identity_env.as_deref(), managed_identity.as_deref());
+        // LUM-0277: hand the engine the one signal that says who is at this
+        // machine and who is on the far end. The mixer has been computing it
+        // per tick all along and discarding it.
+        live_transcript.set_channel_provenance(mixer.provenance());
         live_transcript.set_local_first(local_first);
         if local_first {
             log::info!("[lumen] speaker identity source: LOCAL (vendor labels ignored)");
