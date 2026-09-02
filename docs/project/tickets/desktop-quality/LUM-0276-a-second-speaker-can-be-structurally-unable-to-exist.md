@@ -456,3 +456,29 @@ establish which before writing anything:
   spans may simply not cover enough of a row to claim it.
 
 Both are testable cheaply, and neither is what this attempt assumed.
+
+### Tested, and it is the second one — measured, not guessed
+
+`visible_unidentified` now reports which of the two failures it is, because the
+sum was sending attempts at the wrong half:
+
+```text
+conference (degraded): 13 row(s) with no owner at all, 0 owned by a cluster that has no name
+live (clean):           7 row(s) with no owner at all, 0 owned by a cluster that has no name
+```
+
+**Every unnamed row on both fixtures is unowned.** Not one is a row whose
+cluster exists and lacks a name. The library-naming hypothesis above — which
+this ticket listed first, on the strength of `A3` sitting at `named=None` — is
+wrong: `A3` has a name-less cluster, but no *row* depends on it.
+
+So the whole unnamed rate is an attribution problem: rows the acoustic timeline
+does not cover enough of to claim. That also explains why promoting refused
+spans moved nothing. It put nine spans on the timeline, and coverage still did
+not reach whatever bar the row writers hold — placing evidence is not the same
+as covering a row, and this attempt conflated them.
+
+The next attempt should start at the coverage bar itself
+(`attribute_segments_to_local_speakers_in_range`, and LUM-0267's note that the
+re-run sweep holds a lower bar than the commit path), not at assignment and not
+at naming. Both of those are now ruled out by measurement.
