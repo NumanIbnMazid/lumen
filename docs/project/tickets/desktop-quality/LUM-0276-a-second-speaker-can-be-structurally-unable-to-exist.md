@@ -926,3 +926,56 @@ they agree — which is what the diagnostic added in #364 and #369 makes cheap.
 Reverted. What stays is the correction: `Unique` from the diagnostic is not a
 promise that the writer would claim the row, and any future pass built on that
 assumption will claim nothing, exactly as this one did.
+
+## The five unowned rows: six hypotheses eliminated, and the anomaly stated exactly
+
+The correction above ended by saying the next attempt should print both verdicts
+for the same row rather than assume they agree. Done, and it turned the question
+into a much sharper one.
+
+```text
+TWO-VERDICTS row=1000ms range=Unique writer=Some(obs=1, overlap=661ms,  66%) refused_by_bar=false
+TWO-VERDICTS row=3000ms range=Unique writer=Some(obs=1, overlap=2396ms, 80%) refused_by_bar=false
+TWO-VERDICTS row=1500ms range=Unique writer=Some(obs=1, overlap=1500ms, 100%) refused_by_bar=false
+TWO-VERDICTS row=1000ms range=Unique writer=Some(obs=1, overlap=600ms,  60%) refused_by_bar=false
+```
+
+**Four rows where both rules agree and neither refuses** — one at 100% coverage
+— and every one of them ends the meeting with no owner. This is no longer "the
+coverage bars disagree". Coverage is not involved at all.
+
+### What has been eliminated, by measurement
+
+- **All three coverage bars.** `local_range_evidence` (1/2), the commit-time
+  writer (1/2), and the sweep (1/3). The rows clear every one of them; the sweep's
+  is the most permissive and they clear it by 2-3x.
+- **The relabel evidence gate.** `may_replace_visible_speaker` returns `true`
+  immediately when there is no incumbent, which is the case for an unowned row.
+- **The provider-token withhold.** `local_first_window_claim_withheld` returns
+  early without a provider turn, and this fixture has none.
+- **The revision counter.** `advance_row_speaker_revision` only fails on integer
+  overflow.
+- **Pass ordering.** A fill pass restricted to unowned rows was run both before
+  and after every finalize pass. Neither position claims them.
+- **The timeline extent.** First attempt computed it from `front()`/`back()` of a
+  deque in push order; corrected to min/max. No change, so that was a defect in
+  the probe rather than the explanation.
+
+A fill pass over the whole timeline, restricted to rows with no owner so it could
+only add and never revise, moves the count **14 → 13** when run early and
+**12 → 12** when run last. The one row it does claim is recovered anyway by
+`finalize_adjacent_unattributed_fragments`, which is why no metric ever moved.
+
+### What is left
+
+Something between "the sweep evaluates this row" and "the row is assigned" that
+none of the six above accounts for — or the sweep is not evaluating these rows
+at all, for a reason that is not the extent check. The next probe is a print
+*inside* the sweep loop, for each unowned row, saying which `continue` it took.
+That is a five-line change and it will end the question, where six inferences
+from outside the loop did not.
+
+Nothing shipped from this investigation. What it produces is the elimination
+list: the next person does not need to re-test coverage, relabel evidence,
+withholding, revisions, ordering, or extent, all of which look plausible from
+the outside and are all wrong.
