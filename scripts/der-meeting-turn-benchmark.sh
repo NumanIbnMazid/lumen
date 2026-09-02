@@ -42,13 +42,14 @@ LIB="$ROOT/fixtures/audio/librispeech"
 sha256() { if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
 
 # Four readers, pinned. A drifting fixture is a drifting measurement.
-declare -a SPK_ID=(A B C D)
-declare -a SPK_SRC=("$LIB/1089.wav" "$LIB/1188.wav" "$LIB/121.wav" "$LIB/1221.wav")
+declare -a SPK_ID=(A B C D E)
+declare -a SPK_SRC=("$LIB/1089.wav" "$LIB/1188.wav" "$LIB/121.wav" "$LIB/1221.wav" "$LIB/1284.wav")
 declare -a SPK_SHA=(
   "91f6e52902fd6448a5ff1516e24c076847a445e041d1a4301f7dbec092b425c5"
   "f515999c50c7681a38ff592cb2378c1450b23ce44a3eb1e8fdfc05f49029f8d8"
   "bee00d291f78865ff29c60ad0cb33ffc14d274d186fe4738ceb851a926736468"
   "9b46b4b276e758fb5982ea9b1dfa901ce9c1843bdcb2d09ab7519e05deaa2ee6"
+  "83a39ad1675c3900c295091f452eaaa200185a99cf13d6c8dd0b8ca8195e7fc4"
 )
 # Every reader is pinned, not just the first two. Half a pin is not a pin: an
 # unverified path is one substituted file away from producing numbers derived
@@ -112,6 +113,19 @@ TURNS_BALANCED=(
   "3 1.5 0.3"  "2 2.0 0.5"  "0 6.0 0.4"  "3 1.0 0.2"  "0 3.5 0.0"
 )
 
+# The balanced call plus reader E, who says one thing and is never heard again.
+# Deliberately a single short turn: two would corroborate each other and the
+# sighting would never reach the drain.
+TURNS_SINGLE_TURN=(
+  "0 7.0 0.4"  "1 1.2 0.3"  "0 4.5 0.5"  "2 6.0 0.4"  "1 0.9 0.2"
+  "2 2.5 0.6"  "3 5.5 0.4"  "0 1.4 0.3"  "3 3.0 0.5"  "1 6.5 0.4"
+  "2 1.1 0.2"  "1 2.0 0.7"  "0 5.0 0.4"  "3 1.6 0.3"  "0 2.8 0.5"
+  "4 1.3 0.4"
+  "2 4.0 0.4"  "1 1.0 0.2"  "2 3.5 0.6"  "3 6.0 0.4"  "0 1.3 0.3"
+  "3 2.2 0.5"  "1 4.5 0.4"  "0 0.8 0.2"  "1 3.0 0.6"  "2 5.5 0.4"
+  "3 1.5 0.3"  "2 2.0 0.5"  "0 6.0 0.4"  "3 1.0 0.2"  "0 3.5 0.0"
+)
+
 TURNS_BRIEF_SPEAKER=(
   "0 7.0 0.4"  "1 1.2 0.3"  "0 4.5 0.5"  "2 6.0 0.4"  "1 0.9 0.2"
   "2 2.5 0.6"  "1 5.5 0.4"  "0 1.4 0.3"  "3 1.1 0.5"  "1 6.5 0.4"
@@ -125,7 +139,13 @@ case "$PROFILE" in
   balanced)      TURNS=("${TURNS_BALANCED[@]}") ;;
   brief-speaker) TURNS=("${TURNS_BRIEF_SPEAKER[@]}") ;;
   conference)    TURNS=("${TURNS_BALANCED[@]}") ;;
-  *) echo "unknown PROFILE '$PROFILE' (balanced | brief-speaker | conference)"; exit 1 ;;
+  # LUM-0276: a participant who speaks EXACTLY ONCE. Their first sighting is
+  # remembered and never corroborated, which is the only way to reach the
+  # stop-time drain of remembered sightings — the code path whose gray zone the
+  # reported session's own log caught refusing a speaker ("1 refused (gray zone
+  # or unusable)") and which no other fixture here executes at all.
+  single-turn)   TURNS=("${TURNS_SINGLE_TURN[@]}") ;;
+  *) echo "unknown PROFILE '$PROFILE' (balanced | brief-speaker | conference | single-turn)"; exit 1 ;;
 esac
 
 # Which reader sits on the local microphone. Everyone else is the far end.
@@ -145,7 +165,7 @@ pad_other() { # pad_other <list> <seconds> <tag>
   ffmpeg -y -f lavfi -i anullsrc=r=16000:cl=mono -t "$secs" -c:a pcm_s16le "$f" 2>/dev/null
   printf "file '%s'\n" "$f" >> "$list"
 }
-declare -a OFFSET=(0 0 0 0)
+declare -a OFFSET=(0 0 0 0 0)
 seg_json="["
 t=0.0
 first=1
