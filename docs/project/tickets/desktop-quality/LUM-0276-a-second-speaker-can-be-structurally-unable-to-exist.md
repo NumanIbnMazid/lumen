@@ -601,22 +601,48 @@ thresh  clusters   B3-F1   purity     DER%    miss%      FA%    conf%
   0.50         9   0.845    1.000    26.23    16.84     1.95     7.44
 ```
 
-Purity 0.818 at the shipped threshold. Purity is the measure of whether a
-cluster contains one person, and the only way it can fall while the embedder
-scores 1.000 on the same audio is that the **segments themselves contain more
-than one speaker**. The boundaries are in the wrong places.
+Purity 0.818 at the shipped threshold.
+
+**The paragraph that stood here was wrong**, and the correction matters more
+than the original claim. It read the drop in purity as proof that the segments
+themselves span two speakers — that the boundaries are in the wrong places. They
+are not, and the same table says so two rows down:
+
+```text
+thresh  clusters   B3-F1   purity     DER%   conf%
+  0.40         5   0.855    0.818    39.41   20.61
+  0.45         7   0.770    0.818    43.39   24.59
+  0.50         9   0.845    1.000    26.23    7.44
+  0.60        12   0.789    1.000    28.67    9.88
+  0.90        37   0.249    1.000    67.37   48.57
+```
+
+Purity reaches **1.000 at 0.50 and holds there for every threshold above it**. A
+segment containing two speakers would pollute whichever cluster it landed in at
+*any* threshold, so purity could never reach 1.000 — the segments are pure, and
+the impurity at 0.40 is the **clusterer merging two different people**.
 
 ### What this rules out and what it points at
 
 - **A better embedder buys nothing here.** It is already perfect on this
   material given correct boundaries. That project can be closed before it is
   started, which is the most expensive thing this measurement saves.
-- **Decision rules are exhausted**, as the updates above established: nothing
-  ambiguous, no plumbing failure, no pass fighting another.
-- **The remaining error is speaker-change detection.** `pyannote` segmentation
-  degrades on narrowband coded audio in a way the embedder does not, and every
-  downstream number inherits it. A segment spanning two people cannot be
-  attributed correctly by any clusterer, any threshold, or any channel signal.
+- **Decision rules are exhausted at the row level**, as the updates above
+  established: nothing ambiguous, no plumbing failure, no pass fighting another.
+- **There is no good fixed threshold on pipeline segments.** With *reference*
+  boundaries, 0.40 is perfect. With the pipeline's own, 0.40 merges people
+  (purity 0.818, confusion 20.6%) and 0.50 stops merging only by over-splitting
+  four speakers into nine. The pipeline's segments are shorter and offset from
+  the true boundaries, which makes their embeddings noisier and compresses the
+  similarity scale — the same compression a codec causes, arriving by a
+  different route.
+
+That last point is the useful one, and it is the opposite of a dead end: a scale
+that shifts with segment quality is exactly what a fixed cosine cannot follow and
+what a cohort-normalised score is for. The fix that landed in this ticket already
+does that for cluster assignment. Extending the same treatment to the decisions
+that still use a raw floor is a better-supported next step than rebuilding
+segmentation, and it is cheaper.
 
 One more thing the same table says, which is a free consistency check on the
 work that landed: at the shipped 0.40 the pipeline scores DER 39.41% with
@@ -627,7 +653,19 @@ in the right direction rather than merely a safe one.
 
 ### The next ticket
 
-Segmentation quality on band-limited, lossily-coded speech. Not the embedder,
-not the thresholds, not the attribution passes. Measurable today on this
-fixture, because the gap between the two tables above is exactly the size of the
-prize.
+Not segmentation, and not the embedder. The gap between the two tables is real
+and is the size of the prize, but it is a *scale* problem rather than a boundary
+problem: the same voices that separate perfectly on reference segments merge on
+pipeline segments at the shipped floor, and separate again at a floor that
+over-splits. No constant sits in between.
+
+Extending cohort normalisation to the remaining raw-floor decisions is the
+cheapest thing that addresses that directly, and this fixture measures it.
+
+### On the correction
+
+This update originally concluded the opposite — that segmentation draws
+boundaries through speaker changes — and would have sent the next person to
+rebuild a component that is not at fault. The evidence against it was in the
+same table, two rows below the one being read. Worth recording as a reminder
+that a single row of a sweep is not a finding; the shape of the whole sweep is.
