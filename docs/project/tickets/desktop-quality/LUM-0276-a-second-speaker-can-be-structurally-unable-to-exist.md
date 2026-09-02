@@ -566,3 +566,68 @@ is merely mis-set. They are the honest price of refusing to guess:
 Winning them back requires naming rows the engine cannot justify naming, which
 is the trade this ticket declined and which is the owner's to make, not this
 ticket's.
+
+---
+
+## Update — 2026-09-02: it is not the embedder, and that was worth checking before believing it
+
+Every decision-rule avenue is now closed by measurement, so the next suspect was
+the model: three far-end voices sharing one codec that the embedder cannot
+separate. "Integrate a better embedder" is the obvious next project, it is
+expensive, and it would have been started on an assumption.
+
+The assumption is wrong. Run the threshold sweep on the degraded conference
+fixture with **reference** segment boundaries — the embedder judged on its own,
+with segmentation removed from the picture:
+
+```text
+thresh  clusters   B3-P    B3-R   B3-F1   purity
+  0.40         4   1.000   1.000   1.000    1.000
+  0.50         4   1.000   1.000   1.000    1.000
+  0.60         4   1.000   1.000   1.000    1.000
+=> best B3-F1 1.000 @ thresh 0.40  (ref speakers=4)
+```
+
+**Perfect.** Four clusters for four readers, purity 1.000, across the whole
+usable threshold band — on 8 kbit/s narrowband audio that has been through Opus.
+The embedder is not confused by these voices at all.
+
+Now the same audio with the pipeline's own boundaries:
+
+```text
+[PIPELINE seg=pyannote emb=wespeaker-resnet34-lm-v1] 44 turns → 44 embedded
+thresh  clusters   B3-F1   purity     DER%    miss%      FA%    conf%
+  0.40         5   0.855    0.818    39.41    16.84     1.95    20.61
+  0.50         9   0.845    1.000    26.23    16.84     1.95     7.44
+```
+
+Purity 0.818 at the shipped threshold. Purity is the measure of whether a
+cluster contains one person, and the only way it can fall while the embedder
+scores 1.000 on the same audio is that the **segments themselves contain more
+than one speaker**. The boundaries are in the wrong places.
+
+### What this rules out and what it points at
+
+- **A better embedder buys nothing here.** It is already perfect on this
+  material given correct boundaries. That project can be closed before it is
+  started, which is the most expensive thing this measurement saves.
+- **Decision rules are exhausted**, as the updates above established: nothing
+  ambiguous, no plumbing failure, no pass fighting another.
+- **The remaining error is speaker-change detection.** `pyannote` segmentation
+  degrades on narrowband coded audio in a way the embedder does not, and every
+  downstream number inherits it. A segment spanning two people cannot be
+  attributed correctly by any clusterer, any threshold, or any channel signal.
+
+One more thing the same table says, which is a free consistency check on the
+work that landed: at the shipped 0.40 the pipeline scores DER 39.41% with
+confusion 20.61%, and at 0.50 it scores DER 26.23% with confusion 7.44%. A
+*higher* effective bar is better on degraded audio — which is precisely what
+cohort normalisation does adaptively, and independent confirmation that it moves
+in the right direction rather than merely a safe one.
+
+### The next ticket
+
+Segmentation quality on band-limited, lossily-coded speech. Not the embedder,
+not the thresholds, not the attribution passes. Measurable today on this
+fixture, because the gap between the two tables above is exactly the size of the
+prize.
