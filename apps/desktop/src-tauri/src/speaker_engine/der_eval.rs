@@ -3908,6 +3908,12 @@ fn captured_live_local_first_replay() {
         "recluster: {} span(s) changed, {} row(s) lost a name that lost its evidence",
         recluster.spans_changed, recluster.rows_cleared
     );
+    // LUM-0276: every cluster that owns a row gets one last chance at a name.
+    // Recognition is otherwise only offered to clusters the sweep hands back.
+    let late_named = buffer.recognise_unnamed_row_owners();
+    if late_named > 0 {
+        println!("late recognition: {late_named} cluster(s) named at stop time");
+    }
     let provider_correlated = buffer.finalize_provider_correlated_fragments();
     let _ = buffer.finalize_adjacent_unattributed_fragments();
 
