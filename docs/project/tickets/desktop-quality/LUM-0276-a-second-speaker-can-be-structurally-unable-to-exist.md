@@ -534,3 +534,35 @@ attempt knows there are exactly four rows in this fixture with a unique owner
 going unused, that ambiguity is not involved anywhere, and that the remaining
 five are beyond any decision rule because there is no evidence under them at
 all. That is a much smaller and better-specified problem than "43% unnamed".
+
+### Closing the loose end: nothing was clearing the row
+
+The note above said the filled row "did not survive the finalize passes", which
+implied a pass was undoing legitimate work. That was an assumption, and it was
+wrong. Traced:
+
+```text
+after recluster+sweep:      15 unowned
+fill claimed 1
+after fill:                 14 unowned
+after provider-correlated:  14 unowned
+after adjacent-fragments:   13 unowned
+```
+
+Nothing clears anything. `finalize_adjacent_unattributed_fragments` recovers the
+row the fill would have recovered — the two passes reach the same endpoint,
+because the existing pipeline already handles that case. **The fill was
+redundant, not defeated**, and there is no defect hiding behind it.
+
+That closes the question the way it should be closed. The remaining unnamed rows
+are not a plumbing failure, not a pass fighting another pass, and not a bar that
+is merely mis-set. They are the honest price of refusing to guess:
+
+- **5 rows** have no acoustic evidence under them at all,
+- **9** are covered too thinly for any writer to claim,
+- **0** are ambiguous,
+- and the 4 with a unique owner are already reached by the pipeline that exists.
+
+Winning them back requires naming rows the engine cannot justify naming, which
+is the trade this ticket declined and which is the owner's to make, not this
+ticket's.
