@@ -726,3 +726,51 @@ A correct row gained and an unnamed row lost on the degraded leg, wrong rows
 still at zero, and nothing else moved at all. No trade — which is the first time
 that has been true since the ticket's original fix, and it is only true because
 the rescue is bounded by the constant instead of replacing it.
+
+## Follow-on — a third gray zone, found by the same pattern, and not fixed here
+
+The two fixes on this ticket share one shape: **a constant doing a job a
+constant cannot do**. Assignment had one; the stop-time demotion had one. An
+audit for others found a third, in the stop-time drain of remembered first
+sightings (`embedding_worker.rs`):
+
+```rust
+cosine >= MIN_ACOUSTIC_COSINE_FOR_SINGLE_OBS_MATCH  (0.60) => Fold
+cosine <  MAX_ACOUSTIC_COSINE_FOR_DISTINCT          (0.30) => Originate
+otherwise                                                  => Skip
+```
+
+The band between them is a dead zone: a remembered sighting landing there is
+discarded outright. The drain's own log says so, from the reported session
+itself:
+
+```text
+[speaker-engine] stop-time drain: 3/4 remembered first sighting(s) recorded,
+                 1 refused (gray zone or unusable)
+```
+
+On a degraded leg every cosine compresses into that band, so the brief speaker
+this drain exists to rescue is exactly the one it throws away.
+
+### Why it is not fixed here
+
+The rescue was written — fold a sighting that is weak but unambiguous, using the
+same `settled_span_still_belongs` rule the demotion now uses, with `Originate`
+deliberately unreachable from that band because minting a participant on a
+vector close to a known voice is the expensive direction.
+
+**No fixture executes this path.** Both live legs are byte-identical with and
+without it, and the drain logs nothing at all during a replay: there are no
+remembered first sightings to drain. Shipping it would mean changing a live
+decision nothing here can exercise, which is worse than an ineffective change —
+it is an untested one.
+
+So it is reverted, and what stays is the location and the evidence. Unlike the
+other dead ends on this ticket, **this one has a real-world sighting**: the log
+line above is from an actual meeting rather than a fixture, which is why it is
+worth writing down rather than dismissing.
+
+The fixture it needs is one where a speaker's first sighting is remembered and
+never corroborated — a brief participant whose only turns are short. The
+`brief-speaker` profile already builds that shape; what does not exist is a
+replay lane that drives the drain.
