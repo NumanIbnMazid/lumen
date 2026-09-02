@@ -3996,8 +3996,21 @@ fn captured_live_local_first_replay() {
         }
         println!(
             "refusal reason: {ambiguous} ambiguous (two clusters), {thin} thin/absent coverage, \
-             {swept} swept-across, {other} had a unique owner the writer still did not use"
+             {swept} swept-across, {other} the range rule alone calls unique"
         );
+        // LUM-0276: that last bucket used to read "had a unique owner the
+        // writer still did not use", which claimed more than it knew. It is
+        // `local_range_evidence`'s verdict, and that is NOT the rule any writer
+        // applies — measured, the sweep reaches, evaluates and assigns rows
+        // under exactly these conditions, so a row in this bucket is not
+        // evidence of a recoverable row. Three passes were built on the older
+        // wording before that was established, and every one of them was
+        // redundant with `finalize_adjacent_unattributed_fragments`.
+        //
+        // Kept as a watched diagnostic under an honest name rather than
+        // deleted: the range rule and the writers disagreeing on the same
+        // timeline is a real thing to know about, it is just not a count of
+        // rows anyone can go and claim.
     }
     let owned_but_unnamed_rows = visible_unidentified.saturating_sub(unowned_rows);
     let durable_document = crate::db::transcript_document::transcript_json_from_live_buffer(

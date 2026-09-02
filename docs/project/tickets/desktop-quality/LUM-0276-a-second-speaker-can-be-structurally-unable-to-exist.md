@@ -1039,3 +1039,23 @@ coverage bar, not ambiguity, and not the embedder. It is rows the acoustic
 timeline genuinely does not cover well enough for any of the three existing
 writers to claim without guessing — which is the trade this ticket declined at
 the outset, and which remains the owner's to make.
+
+## The diagnostic now says what it measures
+
+One loose end from the above was mine to clean up rather than research.
+
+The counter added while investigating this read **"had a unique owner the writer
+still did not use"**. That claimed more than it knew. It reports
+`local_range_evidence`'s verdict, which is not the rule any writer applies — and
+once the in-loop probe showed the sweep reaching, evaluating and assigning rows
+under exactly those conditions, the wording became actively misleading: it reads
+as a count of recoverable rows, and it is not one.
+
+Three passes were built on that reading before it was disproved, and all three
+were redundant with `finalize_adjacent_unattributed_fragments`. A measurement
+that sends work in the wrong direction three times is worse than no measurement.
+
+Renamed to **"the range rule alone calls unique"**, which is exactly what it
+counts. Kept rather than deleted: the range rule and the writers disagreeing on
+the same timeline is a real thing to know about. It is just not a list of rows
+anybody can go and claim.
