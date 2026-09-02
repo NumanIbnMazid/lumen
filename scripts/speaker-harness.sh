@@ -354,6 +354,32 @@ json.dump(
     open(sys.argv[2], "w"),
 )
 PYEOF
+  # LUM-0277: the real provenance signal, measured off the fixture's own two
+  # channels at the mixer's 20 ms cadence. Not a synthetic label — the same RMS
+  # pair `Mixer::drain_one_chunk` computes, from the same audio, before the sum.
+  CONF_PROVENANCE="$(dirname "$CONF_WAV")/conf-provenance.json"
+  python3 - "$(dirname "$CONF_WAV")/mic.wav" "$(dirname "$CONF_WAV")/sys.wav" "$CONF_PROVENANCE" <<'PYEOF'
+import json, math, struct, sys, wave
+
+def read(path):
+    with wave.open(path) as w:
+        return struct.unpack(f"<{w.getnframes()}h", w.readframes(w.getnframes())), w.getframerate()
+
+mic, rate = read(sys.argv[1])
+sysd, _ = read(sys.argv[2])
+tick = rate // 50  # 20 ms, the mixer's cadence
+out = []
+for start in range(0, max(len(mic), len(sysd)), tick):
+    def rms(d):
+        chunk = d[start : start + tick]
+        if not chunk:
+            return 0.0
+        # Normalised to the same -1..1 scale the mixer works in, so the
+        # silence floor and dominance ratio mean the same thing here.
+        return math.sqrt(sum((x / 32768.0) ** 2 for x in chunk) / len(chunk))
+    out.append([rms(mic), rms(sysd)])
+json.dump(out, open(sys.argv[3], "w"))
+PYEOF
   CONF_PROFILES="$(dirname "$CONF_WAV")/conf-profiles.json"
   cat > "$CONF_PROFILES" <<PROFILES
 {"A":"$ROOT/fixtures/audio/librispeech/1089.wav",
@@ -367,13 +393,14 @@ PROFILES
       LUMEN_LIVE_REPLAY_FINALS="$CONF_FINALS" \
       LUMEN_LIVE_REPLAY_TRUTH_SEGMENTS="$CONF_JSON" \
       LUMEN_LIVE_REPLAY_PROFILES="$CONF_PROFILES" \
+      LUMEN_LIVE_REPLAY_PROVENANCE="$CONF_PROVENANCE" \
       LUMEN_LIVE_REPLAY_TRUTH=4 \
       LUMEN_LIVE_REPLAY_MAX_SPURIOUS="${CONF_MAX_SPURIOUS:-2}" \
       LUMEN_LIVE_REPLAY_MAX_WRONG_PCT="${CONF_MAX_WRONG_PCT:-5}" \
       LUMEN_LIVE_REPLAY_MAX_UNNAMED_PCT="${CONF_MAX_UNNAMED_PCT:-50}" \
       cargo test --bin lumen speaker_engine::der_eval::captured_live_local_first_replay \
       -- --ignored --nocapture ) > "$LOG" 2>&1; then
-    grep -E "live row truth|unidentified split|distinct transcript owners|library recognition|^  \"A" "$LOG" || true
+    grep -E "live row truth|unidentified split|provenance track|distinct transcript owners|library recognition|^  \"A" "$LOG" || true
     # Coverage is the point of this leg, so assert it here rather than trusting
     # the shared row gate: the reported bug was a participant who never existed,
     # and every row can be right about the three people who did.

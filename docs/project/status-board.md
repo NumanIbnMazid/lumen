@@ -337,6 +337,7 @@ this queue true at once.
 | [LUM-0138](./tickets/cloud-platform/LUM-0138-reconnect-blocked-by-own-concurrency-slot.md) | A mid-meeting reconnect is blocked by the concurrency slot it already holds | cloud-platform | P0 | #179 |
 | [LUM-0142](./tickets/dashboard-landing/LUM-0142-admin-table-false-row-interaction-hint.md) | Admin tables advertise unavailable row interaction | dashboard-landing | P2 | #183 |
 | [LUM-0203](./tickets/desktop-quality/LUM-0203-a-vendor-that-rarely-commits-renders-as-one-wall-of-text.md) | A vendor that rarely commits renders as one wall of text | desktop-quality | P1 | #264 |
+| [LUM-0277](./tickets/desktop-quality/LUM-0277-the-device-owner-is-known-and-the-engine-has-to-guess.md) | The device owner is known, and the engine still has to guess (channel provenance is correct on 30/30 turns and is discarded 50x/second) | desktop-quality | P0 | #365 |
 
 ## In Review
 

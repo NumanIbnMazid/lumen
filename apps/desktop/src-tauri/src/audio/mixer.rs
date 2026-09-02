@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 use hound::WavWriter;
 
+use crate::audio::provenance::ChannelProvenance;
 use crate::audio::AudioRingBuffer;
 
 /// Mixer / WAV-storage sample rate.
@@ -66,6 +67,12 @@ pub const MIXED_RATE: u32 = 48_000;
 /// `disable_nagle` flag on the WebSocket connect, not from shrinking the tick.
 const TICK_MS: u64 = 20;
 const TICK_SAMPLES: usize = (MIXED_RATE as u64 * TICK_MS / 1000) as usize; // 960 @ 48 kHz
+/// How much provenance history to retain, in seconds.
+///
+/// Matched to the turn tap's own window rather than the whole meeting:
+/// provenance for a moment whose audio has aged out of the tap cannot be used
+/// for anything, and keeping it would be a leak that grows with meeting length.
+const PROVENANCE_WINDOW_SECS: u32 = 120;
 /// Search far enough back to catch speaker-output → microphone loopback without
 /// treating unrelated long-latency audio as a duplicate path.
 const MAX_DEECHO_DELAY_MS: u32 = 80;
@@ -117,6 +124,11 @@ struct MixerState {
 
     writer: SharedWriter,
     output_ring: Arc<AudioRingBuffer>,
+    /// Which channel carried each tick (LUM-0277). Written here because this is
+    /// the only place both levels exist before they are summed away; read by
+    /// the speaker engine, which otherwise cannot tell the person at this
+    /// machine from somebody on the far end.
+    provenance: Arc<ChannelProvenance>,
     rms_out: Arc<Mutex<f32>>,
 
     // Smoothed AGC gain per source (in linear units, multiplied with f32 PCM).
@@ -150,6 +162,11 @@ impl Mixer {
             stop_flag: AtomicBool::new(false),
             writer,
             output_ring,
+            provenance: Arc::new(ChannelProvenance::new(
+                MIXED_RATE,
+                PROVENANCE_WINDOW_SECS,
+                TICK_SAMPLES,
+            )),
             rms_out,
             mic_gain: Mutex::new(1.0),
             sys_gain: Mutex::new(1.0),
@@ -254,6 +271,11 @@ impl Mixer {
             writer.finalize()?;
         }
         Ok(())
+    }
+
+    /// The channel-provenance track for this recording (LUM-0277).
+    pub fn provenance(&self) -> Arc<ChannelProvenance> {
+        Arc::clone(&self.state.provenance)
     }
 
     pub fn mic_rms(&self) -> f32 {
@@ -447,6 +469,11 @@ fn drain_one_chunk(
     };
     *state.mic_rms_out.lock().unwrap() = mic_rms;
     *state.sys_rms_out.lock().unwrap() = sys_rms;
+    // The one place both levels are known before the sum erases the
+    // difference. Pushed per tick so the provenance clock advances in lockstep
+    // with the samples handed to `output_ring` — the same clock the turn tap
+    // and every vendor timestamp are on.
+    state.provenance.push_tick(TICK_SAMPLES, mic_rms, sys_rms);
 
     let sum_sq: f32 = mixed.iter().map(|x| x * x).sum();
     let rms = (sum_sq / mixed.len() as f32).sqrt();
@@ -476,6 +503,10 @@ fn drain_one_chunk(
 fn write_silence_tick(state: &MixerState, i16_mixed: &mut Vec<i16>) {
     i16_mixed.clear();
     i16_mixed.resize(TICK_SAMPLES, 0);
+    // A silent tick still advances the clock. Skipping it here would slide
+    // every later provenance answer against the audio by however much silence
+    // the meeting contained, which on a real call is most of it.
+    state.provenance.push_tick(TICK_SAMPLES, 0.0, 0.0);
     if let Some(w) = state.writer.lock().unwrap().as_mut() {
         for &s in i16_mixed.iter() {
             if w.write_sample(s).is_err() {
