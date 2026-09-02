@@ -1,6 +1,6 @@
 # LUM-0276 — A second speaker can be structurally unable to exist
 
-**Status:** In Progress
+**Status:** In Review — landed on main; needs a real call to confirm
 **Track:** desktop-quality
 **Priority:** P0
 **Type:** bug
@@ -8,7 +8,7 @@
 **Created:** 2026-09-02
 **Updated:** 2026-09-02 (cause corrected after measurement)
 **Issue:** #360
-**Landed:**
+**Landed:** commit c83e3bc0
 **Related:** LUM-0137 (clean fixtures hide natural-meeting accuracy), LUM-0267
 (the row-level attribution fix that landed on top of this), LUM-0071
 (the threshold this ticket argues was calibrated on the wrong distribution)
