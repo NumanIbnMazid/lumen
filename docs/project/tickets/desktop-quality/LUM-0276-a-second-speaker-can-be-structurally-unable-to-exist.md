@@ -482,3 +482,55 @@ The next attempt should start at the coverage bar itself
 (`attribute_segments_to_local_speakers_in_range`, and LUM-0267's note that the
 re-run sweep holds a lower bar than the commit path), not at assignment and not
 at naming. Both of those are now ruled out by measurement.
+
+---
+
+## Update — 2026-09-02 (final): where the unnamed rows actually are
+
+The unnamed rate is what the fix paid for its accuracy, and two attempts at
+winning it back both moved nothing. This is the third measurement, and unlike
+the attempts it produced a precise answer rather than another dead end.
+
+Two diagnostics, both now printed on every run of the live legs:
+
+```text
+unowned split:   5 row(s) the timeline never covered, 8 covered but refused by the bars
+refusal reason:  0 ambiguous (two clusters), 9 thin/absent coverage, 0 swept-across,
+                 4 had a unique owner the writer still did not use
+```
+
+Three things fall out of that, and the third is the one worth acting on.
+
+**Nothing is ambiguous.** Zero rows are refused because two clusters contest
+them. Every idea aimed at disambiguation — including the channel-provenance
+constraint in LUM-0277, whose whole job is removing impossible candidates — has
+nothing to bite on here. That is why it changed no number.
+
+**Five rows have no acoustic evidence at all.** Nothing downstream can name
+them; they would need attribution to reach further, not a bar to relax.
+
+**Four rows have a unique, unambiguous owner that the writer never used.** These
+are not a bar being careful. `local_range_evidence` and the commit-time writer
+apply the *same* 50% coverage bar, so a row that reads `Unique` at the end
+should have been claimable — and was not, because it was decided while the
+timeline was still being built. The stop-time sweep after re-clustering only
+revisits the extent that *changed*, so a row whose evidence arrived from
+somewhere else is never looked at again.
+
+### The attempt, and why it is not shipped either
+
+A "fill the blanks" pass was built: one sweep at stop time over the whole
+retained extent, restricted to rows with **no owner at all**. That restriction
+is what makes it safe — LUM-0267 scoped its re-run because a wide sweep put a
+wrong name back onto an honestly unnamed row, and that risk lives entirely in
+*revising*; a pass that can only fill a blank cannot reintroduce it.
+
+It claimed **1 row of the 4**, and the row did not survive the finalize passes
+that run after it. No metric moved. Reverted, on the same standard as the two
+attempts before it.
+
+What is left behind is the measurement, which is the part with value: the next
+attempt knows there are exactly four rows in this fixture with a unique owner
+going unused, that ambiguity is not involved anywhere, and that the remaining
+five are beyond any decision rule because there is no evidence under them at
+all. That is a much smaller and better-specified problem than "43% unnamed".
