@@ -1986,8 +1986,10 @@ impl SpeakerEngine {
         let Some(mut st) = self.write_assignment() else {
             return InnerAssignment::Refused { remembered: false };
         };
-        // Nearest existing cluster by centroid cosine.
+        // Nearest existing cluster by centroid cosine, and the similarity to
+        // every other cluster — that spread is this turn's own noise floor.
         let mut best: Option<(f32, String)> = None;
+        let mut cohort: Vec<f32> = Vec::new();
         for c in st.clusters.values() {
             let Some(centroid) = c.embedding.as_deref() else {
                 continue;
@@ -1996,13 +1998,68 @@ impl SpeakerEngine {
                 continue;
             }
             let cos = gates::cosine_similarity(centroid, &incoming);
-            if best.as_ref().is_none_or(|(b, _)| cos > *b) {
+            if let Some((b, _)) = best.as_ref() {
+                if cos > *b {
+                    let (prev, _) = best.replace((cos, c.id.clone())).expect("checked");
+                    cohort.push(prev);
+                } else {
+                    cohort.push(cos);
+                }
+            } else {
                 best = Some((cos, c.id.clone()));
             }
         }
 
+        // LUM-0276. A raw cosine floor does not transfer between recording
+        // conditions, and this is the decision that suffers most for it —
+        // "which existing person is this", asked before origination is ever
+        // reached, so a wrong answer here merges two people and no later gate
+        // can undo it.
+        //
+        // Measured on a conference fixture at 8 kbit/s narrowband, which is an
+        // ordinary VoIP leg: every cosine compresses upward, and a cluster
+        // scored best=0.568 against a runner-up of 0.525. Both clear the 0.40
+        // floor comfortably, so the floor matches whichever happened to be
+        // nearer — and one cluster absorbed thirteen turns while a fourth
+        // speaker never appeared at all. That is the owner's report exactly:
+        // one cluster holding the meeting, and a person who cannot be named
+        // because they were never allowed to exist separately.
+        //
+        // The answer is the one this file already trusts for the *naming*
+        // decision (`acoustic_library_match_iter`): judge the best score
+        // against this candidate's own noise floor rather than against a
+        // constant. 0.568 is decisive when its rivals sit near 0.2; it is a
+        // coin flip when they sit at 0.525, and only a normalised score can
+        // tell those apart. The reference cohort fills in when too few clusters
+        // exist to estimate a floor, and when normalisation is impossible the
+        // absolute gate below stays exactly as it was.
+        let normalised_refusal = best.as_ref().is_some_and(|(cos, _)| {
+            if *cos < self.match_threshold {
+                return false;
+            }
+            let mut cohort = cohort.clone();
+            if cohort.len() < gates::MIN_COHORT_FOR_NORMALISED_MATCH {
+                cohort.extend(
+                    reference_cohort::reference_cohort_for(embedder::EMBEDDING_MODEL_TAG)
+                        .iter()
+                        .map(|reference| gates::cosine_similarity(&incoming, reference)),
+                );
+            }
+            // The z bar is this decision's own, not the library matcher's.
+            // Naming somebody across sessions is a claim that outlives the
+            // meeting and is rightly held to 3.5; deciding which of the voices
+            // already in *this* room a turn belongs to is cheaper to get wrong
+            // in one direction — a refusal costs one unnamed row, which the
+            // stop-time passes can still resolve — and far more expensive in
+            // the other, where a wrong match welds two people together for the
+            // rest of the meeting. At 3.5 this refused 60% of rows; the bar
+            // below was swept on the conference fixture.
+            gates::cohort_z_score(*cos, &cohort)
+                .is_some_and(|z| z < gates::MIN_COHORT_Z_FOR_CLUSTER_MATCH)
+        });
+
         if let Some((cos, id)) = best.clone() {
-            if cos >= self.match_threshold {
+            if cos >= self.match_threshold && !normalised_refusal {
                 // A padded window recognises but never teaches — see
                 // `attribute_turn_to_known_voice`. The guard sits on the whole
                 // block, not just the averaging arm: the arm under it *replaces*

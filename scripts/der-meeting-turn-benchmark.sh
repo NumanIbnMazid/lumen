@@ -78,7 +78,30 @@ probe_duration() { ffprobe -v error -show_entries format=duration -of csv=p=0 "$
 # acoustic bar and fails the promotion bar (5 s of speech and 3 finals, or 8 s
 # contiguous), so no amount of segmentation work can name them. This profile is
 # the only fixture that puts that person in the room.
+#
+# PROFILE=conference (LUM-0276) — the same call, rendered the way Lumen actually
+# records one: reader A is the LOCAL MICROPHONE (clean, close, full band) and
+# readers B/C/D are the FAR END, band-limited and codec round-tripped the way a
+# conference call delivers them, then summed into one mono stream exactly as
+# `Mixer::drain_one_chunk` sums them. The turn table and therefore the ground
+# truth are identical to `balanced`, so the two scores are directly comparable
+# and the difference between them is the cost of the recording condition alone.
+#
+# This profile exists because every other fixture in this repository is stitched
+# single-channel read speech. Such a fixture has no channel structure to lose
+# and no codec degradation, so it cannot express the failure the owner reports —
+# which is how the gates stayed green while the product merged two people.
 PROFILE="${PROFILE:-balanced}"
+
+# Far-end chain for PROFILE=conference. A VoIP leg is band-limited and lossily
+# coded; both change the spectrum an embedder sees. Opus at 24 kbit/s mono is a
+# normal conference bitrate, and the 200-3800 Hz band is the usual wideband-ish
+# telephony passband.
+FAREND_BAND="${FAREND_BAND:-highpass=f=200,lowpass=f=3800}"
+FAREND_BITRATE="${FAREND_BITRATE:-24k}"
+# Far-end level relative to the local mic. A remote talker is normally quieter
+# than the person wearing the headset.
+FAREND_GAIN="${FAREND_GAIN:-0.7}"
 
 TURNS_BALANCED=(
   "0 7.0 0.4"  "1 1.2 0.3"  "0 4.5 0.5"  "2 6.0 0.4"  "1 0.9 0.2"
@@ -101,10 +124,27 @@ TURNS_BRIEF_SPEAKER=(
 case "$PROFILE" in
   balanced)      TURNS=("${TURNS_BALANCED[@]}") ;;
   brief-speaker) TURNS=("${TURNS_BRIEF_SPEAKER[@]}") ;;
-  *) echo "unknown PROFILE '$PROFILE' (balanced | brief-speaker)"; exit 1 ;;
+  conference)    TURNS=("${TURNS_BALANCED[@]}") ;;
+  *) echo "unknown PROFILE '$PROFILE' (balanced | brief-speaker | conference)"; exit 1 ;;
 esac
 
+# Which reader sits on the local microphone. Everyone else is the far end.
+LOCAL_SPK="${LOCAL_SPK:-0}"
+
 : > "$OUT/concat.txt"
+: > "$OUT/mic_concat.txt"
+: > "$OUT/sys_concat.txt"
+# Every turn and every gap is written to BOTH channel lists — the real audio to
+# the channel that owns it and an equal-length silence to the other — so the two
+# tracks share one timeline and their sum lines up with segments.json sample for
+# sample. Building them independently is how a mixed fixture drifts against its
+# own truth.
+pad_other() { # pad_other <list> <seconds> <tag>
+  local list="$1" secs="$2" tag="$3"
+  local f="$OUT/pad_${tag}.wav"
+  ffmpeg -y -f lavfi -i anullsrc=r=16000:cl=mono -t "$secs" -c:a pcm_s16le "$f" 2>/dev/null
+  printf "file '%s'\n" "$f" >> "$list"
+}
 declare -a OFFSET=(0 0 0 0)
 seg_json="["
 t=0.0
@@ -135,6 +175,15 @@ for row in "${TURNS[@]}"; do
   seg="$OUT/t${idx}_${SPK_ID[$spk]}.wav"
   ffmpeg -y -ss "$off" -i "$src" -t "$dur" -ac 1 -ar 16000 -c:a pcm_s16le "$seg" 2>/dev/null
   printf "file '%s'\n" "$seg" >> "$OUT/concat.txt"
+  if [ "$PROFILE" = "conference" ]; then
+    if [ "$spk" = "$LOCAL_SPK" ]; then
+      printf "file '%s'\n" "$seg" >> "$OUT/mic_concat.txt"
+      pad_other "$OUT/sys_concat.txt" "$dur" "s$idx"
+    else
+      printf "file '%s'\n" "$seg" >> "$OUT/sys_concat.txt"
+      pad_other "$OUT/mic_concat.txt" "$dur" "m$idx"
+    fi
+  fi
 
   # Take the length from the file that was actually written. A requested
   # duration is an intention; the truth has to describe the audio.
@@ -154,12 +203,45 @@ for row in "${TURNS[@]}"; do
     ffmpeg -y -f lavfi -i anullsrc=r=16000:cl=mono -t "$gap" -c:a pcm_s16le "$gapfile" 2>/dev/null
     t=$(awk -v s="$t" -v g="$(probe_duration "$gapfile")" 'BEGIN{printf "%.3f", s+g}')
     printf "file '%s'\n" "$gapfile" >> "$OUT/concat.txt"
+    if [ "$PROFILE" = "conference" ]; then
+      printf "file '%s'\n" "$gapfile" >> "$OUT/mic_concat.txt"
+      printf "file '%s'\n" "$gapfile" >> "$OUT/sys_concat.txt"
+    fi
   fi
   idx=$((idx + 1))
 done
 seg_json+="]"
 printf '%s' "$seg_json" > "$OUT/segments.json"
 ffmpeg -y -f concat -safe 0 -i "$OUT/concat.txt" -c copy "$OUT/meeting.wav" 2>/dev/null
+
+if [ "$PROFILE" = "conference" ]; then
+  # Two tracks, one timeline. The mic track is left alone — a close-talking
+  # headset is the cleanest signal in the room and the product should be able to
+  # rely on it. The far-end track goes through what a conference call actually
+  # does to a voice.
+  ffmpeg -y -f concat -safe 0 -i "$OUT/mic_concat.txt" -c copy "$OUT/mic.wav" 2>/dev/null
+  ffmpeg -y -f concat -safe 0 -i "$OUT/sys_concat.txt" -c copy "$OUT/sys_raw.wav" 2>/dev/null
+
+  # Band-limit, then a real lossy round trip. Filters alone would model the
+  # passband but not the coding artifacts, and it is the artifacts that move an
+  # embedding.
+  ffmpeg -y -i "$OUT/sys_raw.wav" -af "$FAREND_BAND" -c:a libopus -b:a "$FAREND_BITRATE" \
+    -ac 1 -ar 16000 "$OUT/sys_coded.opus" 2>/dev/null || {
+      echo "libopus unavailable — ffmpeg must be built with Opus for PROFILE=conference"; exit 1; }
+  # Opus decodes with priming latency, so the round trip does not return the
+  # length it was given. Trim and pad back to the exact timeline; a far-end
+  # track that is 6 ms short would slide every later turn against the truth.
+  ffmpeg -y -i "$OUT/sys_coded.opus" \
+    -af "apad,atrim=0:${t},asetpts=N/SR/TB,volume=${FAREND_GAIN}" \
+    -ac 1 -ar 16000 -c:a pcm_s16le "$OUT/sys.wav" 2>/dev/null
+
+  # Sum, do not average: `normalize=0` is the whole point. amix's default
+  # halves every input, which would model a quieter room rather than the mixer.
+  ffmpeg -y -i "$OUT/mic.wav" -i "$OUT/sys.wav" \
+    -filter_complex "[0:a][1:a]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.95" \
+    -ac 1 -ar 16000 -c:a pcm_s16le "$OUT/meeting_conf.wav" 2>/dev/null
+  mv "$OUT/meeting_conf.wav" "$OUT/meeting.wav"
+fi
 
 # The truth must describe this file, not a plan for it. Anything above a frame
 # of slack means the boundaries have drifted and the numbers are meaningless.
