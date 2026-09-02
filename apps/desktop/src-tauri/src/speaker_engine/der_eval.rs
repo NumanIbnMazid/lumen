@@ -3910,6 +3910,19 @@ fn captured_live_local_first_replay() {
     } else {
         visible_unidentified as f64 / segments.len() as f64
     };
+    // LUM-0276: "unidentified" is two different failures wearing one number,
+    // and they have opposite fixes. A row with NO owner is an attribution
+    // problem — the acoustic timeline said nothing about it. A row whose owner
+    // exists but is still provisional is a *naming* problem: the engine knows
+    // perfectly well that these rows are one person, and cannot put a name to
+    // them. Reporting the sum sent one attempt at this ticket chasing the wrong
+    // half (promoting refused spans placed 9 of 9 and moved nothing, because
+    // those rows already had owners).
+    let unowned_rows = segments
+        .iter()
+        .filter(|segment| segment.speaker_id.is_none())
+        .count();
+    let owned_but_unnamed_rows = visible_unidentified.saturating_sub(unowned_rows);
     let durable_document = crate::db::transcript_document::transcript_json_from_live_buffer(
         &buffer,
         "captured_live_replay",
@@ -3918,6 +3931,10 @@ fn captured_live_local_first_replay() {
     .expect("captured replay transcript document");
     let diagnostics = buffer.acoustic_diagnostics();
     println!("\n### captured live local-first replay ###");
+    println!(
+        "unidentified split: {unowned_rows} row(s) with no owner at all, \
+         {owned_but_unnamed_rows} owned by a cluster that has no name"
+    );
     println!(
         "audio={:.3}s finals={} embedded={} extract_misses={} cadence={}ms threshold={match_threshold:.2} paced={realtime_paced} native_frames={native_frame_paced}",
         tap_pcm.len() as f64 / tap_rate as f64,
