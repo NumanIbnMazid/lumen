@@ -1,6 +1,6 @@
 # LUM-0277 — The device owner is known, and the engine still has to guess
 
-**Status:** In Progress — built and enforced; no scored metric moves on today's fixtures, and that is explained below
+**Status:** In Review — landed on main; the guarantee is enforced, the overlap fixture that would let it pay is not built
 **Track:** desktop-quality
 **Priority:** P0
 **Type:** bug
@@ -8,7 +8,7 @@
 **Created:** 2026-09-02
 **Updated:** 2026-09-02
 **Issue:** #365
-**Landed:**
+**Landed:** commit 6e795cd8
 **Related:** LUM-0276 (the cohort-normalised assignment this builds on, and
 where the provenance signal was first measured and set aside)
 
