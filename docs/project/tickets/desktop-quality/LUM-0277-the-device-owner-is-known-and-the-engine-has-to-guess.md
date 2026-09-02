@@ -195,3 +195,65 @@ An overlap fixture. When the owner talks over a remote participant the two
 voices genuinely blend in the summed stream, and provenance is the only signal
 that still separates them. Nothing here models that yet, and it is the next
 thing worth building for this ticket.
+
+---
+
+## Update — 2026-09-02 (last): four fixtures, and why none of them pays
+
+The update above said an overlap fixture was what would let this show a benefit.
+Three more were built first, because they are cheaper and each tests a different
+reason the local speaker might be confusable. None moved a number, and together
+they explain why.
+
+| fixture | local speaker | with vs without provenance |
+|---|---|---|
+| conference 24k | clean mic, 33% of speech | identical |
+| conference 8k | clean mic, 33% of speech | identical |
+| degraded local mic (200-4000 Hz + pink noise at -26 dB) | noisy mic, 33% of speech | identical |
+| brief local speaker | noisy mic, **4.0 s of 108 s** | identical |
+
+The last one was the most promising and the most conclusive. It models the
+person who mostly listens — "yeah", "agreed", "wait, which one?" — which is the
+host on most calls and the hardest speaker in a room to keep separate, because a
+brief speaker forms a weak cluster late and that is exactly when a stronger one
+absorbs them.
+
+It did not fail for the reason it was built to test. The instrumented tally
+shows the machinery working on the case it was supposed to struggle with:
+
+```text
+clusters=4 sole_local=Some(<local cluster>)
+  <local>:   l3/r0  = Local     <- 3 observations from 4 seconds of speech, correct
+  <remote1>: l0/r30 = Remote
+  <remote2>: l0/r12 = Remote
+  <remote3>: l0/r1  = None
+```
+
+The local speaker is identified, the rule fires, and no row changes.
+
+### The finding
+
+**In every fixture that can be built from this corpus, the local speaker is
+handled correctly by acoustics alone.** Every failure is a far-end confusion:
+three readers sharing one channel and one codec, which provenance cannot divide
+and never claimed to. The signal is correct — 30 of 30 turns even with a
+degraded, noisy microphone, because it does not depend on audio quality at all —
+and it is correct about something these fixtures never get wrong.
+
+That is not a reason to remove it. The guarantee it enforces is real, is tested
+against its own removal, and describes a failure that was actually reported. But
+it is a reason to stop trying to demonstrate it here, and to say plainly that
+its value is currently unmeasured rather than implied.
+
+### What would actually test it
+
+Genuine overlap: somebody talking **over** a remote participant, so two voices
+blend in the summed stream rather than alternating in it. Every fixture in this
+repository, including all four above, has exactly one person speaking at a
+time — so the sum never destroys anything and there is nothing for provenance to
+recover. Building that means a reference with concurrent segments and a
+row-truth lane that can express a row two people share, which the scorer already
+half-anticipates ("rows shared by two speakers (unattributable as one row)").
+
+That is the next piece of work for this ticket, and it is a fixture problem
+rather than an engine one.
