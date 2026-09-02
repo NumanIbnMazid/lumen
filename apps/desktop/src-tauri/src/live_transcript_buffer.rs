@@ -2597,6 +2597,18 @@ pub struct LiveTranscriptBuffer {
     /// Session-lifetime embeddings for the spans in `local_timeline`, for the
     /// stop-time re-clustering pass. See [`RetainedSpanEmbedding`].
     local_span_embeddings: RwLock<VecDeque<RetainedSpanEmbedding>>,
+    /// Which channel carried each moment of this recording (LUM-0277), when a
+    /// mixer is producing one. `None` for replays and tests that feed the
+    /// buffer directly, and every read is written to cope with that.
+    channel_provenance: RwLock<Option<Arc<crate::audio::ChannelProvenance>>>,
+    /// Per cluster, how many spans arrived on each channel.
+    ///
+    /// A cluster is not a channel — a person can be on either, and on a real
+    /// call the far end is several people sharing one. But a cluster whose
+    /// every observation arrived on the microphone is the device owner, and
+    /// one whose every observation arrived on system audio is not, and that is
+    /// enough to refuse a claim that would put a row from one on the other.
+    cluster_channel_tally: RwLock<HashMap<String, (u32, u32)>>,
     local_timeline_content_epoch: AtomicU64,
     /// Spans that carried speech nobody could be named for — see
     /// [`UnresolvedLocalSpan`] and [`Self::record_unresolved_local_speaker_segment`].
@@ -2723,6 +2735,8 @@ impl LiveTranscriptBuffer {
             turn_tap: RwLock::new(None),
             local_timeline: RwLock::new(VecDeque::with_capacity(LOCAL_TIMELINE_CAP)),
             local_span_embeddings: RwLock::new(VecDeque::new()),
+            channel_provenance: RwLock::new(None),
+            cluster_channel_tally: RwLock::new(HashMap::new()),
             local_timeline_content_epoch: AtomicU64::new(0),
             unresolved_local_spans: RwLock::new(VecDeque::with_capacity(LOCAL_TIMELINE_CAP)),
             speaker_state_transition_epoch: AtomicU64::new(0),
@@ -5047,6 +5061,81 @@ impl LiveTranscriptBuffer {
 
     /// Record one locally-derived single-speaker segment (LUM-0073a1). Called by
     /// the embedding worker for each embedded sub-turn; no-op for empty spans.
+    /// Attach the channel-provenance track for this recording (LUM-0277).
+    ///
+    /// Optional by design. Replays and unit tests drive this buffer directly
+    /// with no mixer behind them, and every read below treats an absent track
+    /// as "no opinion" rather than as evidence of anything.
+    pub fn set_channel_provenance(&self, provenance: Arc<crate::audio::ChannelProvenance>) {
+        *self
+            .channel_provenance
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = Some(provenance);
+    }
+
+    fn channel_verdict_for(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Option<crate::audio::ChannelVerdict> {
+        let track = self
+            .channel_provenance
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        track.as_ref()?.verdict_for_range_ms(start_ms, end_ms)
+    }
+
+    /// The channel a cluster's observations have consistently arrived on, or
+    /// `None` when they have not been consistent enough to say (LUM-0277).
+    ///
+    /// Deliberately demanding: a supermajority AND a minimum number of
+    /// observations. This answer is used to *refuse* attributions, so being
+    /// wrong here suppresses a correct row — which is why one stray span on the
+    /// other channel is not enough to establish anything, and why a cluster
+    /// with a mixed history is left with no affinity at all rather than a
+    /// narrow one.
+    fn cluster_channel_affinity(&self, cluster_id: &str) -> Option<crate::audio::ChannelVerdict> {
+        const MIN_OBSERVATIONS: u32 = 3;
+        const SUPERMAJORITY_NUMERATOR: u32 = 4;
+        const SUPERMAJORITY_DENOMINATOR: u32 = 5;
+        let tally = self
+            .cluster_channel_tally
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        let (local, remote) = tally.get(cluster_id).copied()?;
+        let total = local.checked_add(remote)?;
+        if total < MIN_OBSERVATIONS {
+            return None;
+        }
+        if local * SUPERMAJORITY_DENOMINATOR >= total * SUPERMAJORITY_NUMERATOR {
+            return Some(crate::audio::ChannelVerdict::Local);
+        }
+        if remote * SUPERMAJORITY_DENOMINATOR >= total * SUPERMAJORITY_NUMERATOR {
+            return Some(crate::audio::ChannelVerdict::Remote);
+        }
+        None
+    }
+
+    /// Record which channel a span arrived on, against the cluster that claimed
+    /// it. Only definite verdicts count: overlapping speech and silence say
+    /// nothing about whose cluster this is.
+    fn tally_cluster_channel(&self, start_ms: i64, end_ms: i64, cluster_id: &str) {
+        let verdict = match self.channel_verdict_for(start_ms, end_ms) {
+            Some(verdict) => verdict,
+            None => return,
+        };
+        let mut tally = self
+            .cluster_channel_tally
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        let entry = tally.entry(cluster_id.to_string()).or_insert((0, 0));
+        match verdict {
+            crate::audio::ChannelVerdict::Local => entry.0 = entry.0.saturating_add(1),
+            crate::audio::ChannelVerdict::Remote => entry.1 = entry.1.saturating_add(1),
+            crate::audio::ChannelVerdict::Indeterminate => {}
+        }
+    }
+
     pub fn record_local_speaker_segment(&self, start_ms: i64, end_ms: i64, cluster_id: String) {
         if end_ms <= start_ms || cluster_id.is_empty() {
             return;
@@ -5057,6 +5146,7 @@ impl LiveTranscriptBuffer {
                 end_ms - start_ms
             ));
         }
+        self.tally_cluster_channel(start_ms, end_ms, &cluster_id);
         let mut t = self
             .timeline_write()
             .expect("local timeline content epoch exhausted");
@@ -5222,13 +5312,46 @@ impl LiveTranscriptBuffer {
             .local_timeline
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        let (cluster_id, _observations, overlap_ms) =
-            Self::local_speaker_evidence(timeline.iter(), start_ms, end_ms)?;
+        let evidence = Self::local_speaker_evidence(timeline.iter(), start_ms, end_ms);
         drop(timeline);
+        // LUM-0277. The microphone carries one person, so a window it carried
+        // has an owner whether or not the embedder managed to place a turn
+        // inside it. Every unnamed row measured on both fixtures was this case
+        // — no acoustic span at all, nothing for a coverage bar to weigh — and
+        // it is unreachable by any amount of clustering work because there is
+        // nothing there to cluster.
+        //
+        // Applied only when exactly one cluster holds the microphone, so a
+        // shared room falls back to silence rather than naming a housemate.
+        let sole_local = self.sole_local_owner_for(start_ms, end_ms);
+        let Some((cluster_id, _observations, overlap_ms)) = evidence else {
+            return sole_local;
+        };
+        // The guarantee, and it applies however well the evidence covers the
+        // row: a window one channel carried cannot belong to a cluster whose
+        // every observation arrived on the other. Coverage measures how much of
+        // the row an overlap explains; it says nothing about whether the
+        // explanation is possible. Without this a far-end cluster whose span
+        // laps fully across a row the microphone carried takes it outright,
+        // which is the shape of "detects another speaker as one speaker".
+        if let Some(verdict) = self.channel_verdict_for(start_ms, end_ms) {
+            if verdict != crate::audio::ChannelVerdict::Indeterminate
+                && self
+                    .cluster_channel_affinity(&cluster_id)
+                    .is_some_and(|affinity| affinity != verdict)
+            {
+                return sole_local;
+            }
+        }
         if row_ms > 0
             && overlap_ms.saturating_mul(MIN_LOCAL_WINDOW_COVERAGE_DEN)
                 <= row_ms.saturating_mul(MIN_LOCAL_WINDOW_COVERAGE_NUM)
         {
+            // Thin coverage asks "might the rest of this row be somebody
+            // else?". On the microphone it cannot be.
+            if sole_local.as_deref() == Some(cluster_id.as_str()) {
+                return Some(cluster_id);
+            }
             // The counterpart of `local_speaker_at`'s miss log: a withhold and
             // a miss are different events and a replay that cannot tell them
             // apart cannot explain an unattributed row.
@@ -5454,7 +5577,15 @@ impl LiveTranscriptBuffer {
             .local_timeline
             .read()
             .unwrap_or_else(|error| error.into_inner());
-        Self::local_range_evidence_over(timeline.iter(), start_ms, end_ms)
+        let admits = self.channel_admits_for(start_ms, end_ms);
+        let sole_local = self.sole_local_owner_for(start_ms, end_ms);
+        Self::local_range_evidence_over(
+            timeline.iter(),
+            start_ms,
+            end_ms,
+            admits.as_ref().map(|f| f as &dyn Fn(&str) -> bool),
+            sole_local.as_deref(),
+        )
     }
 
     /// Same rule as [`Self::local_range_evidence`], evaluated against an
@@ -5466,10 +5597,75 @@ impl LiveTranscriptBuffer {
     /// timeline before it takes `segments_write()`, and its LUM-0232
     /// vendor-epoch-bridge pass needs this exact classification while that
     /// write lock is held, so it must not re-enter the timeline lock.
+    /// A predicate that admits only clusters whose channel history is
+    /// compatible with the channel that carried `[start_ms, end_ms)`, or `None`
+    /// when provenance has no opinion here (LUM-0277).
+    ///
+    /// `None` covers three cases that must all behave identically: no mixer
+    /// behind this buffer, a window outside the retained track, and
+    /// overlapping speech. In every one of them the caller should decide
+    /// exactly as it did before this existed.
+    /// The single cluster that owns the local microphone, when exactly one
+    /// does (LUM-0277).
+    ///
+    /// There is one person at this machine. That is the whole claim, and it is
+    /// what makes a coverage bar unnecessary for a window the microphone
+    /// carried: whatever the acoustic timeline failed to cover inside such a
+    /// row is either that same person or silence, because nobody else is on
+    /// that channel.
+    ///
+    /// Guarded by "exactly one": two people sharing a room and a microphone is
+    /// a real situation, and there the claim is false. When two clusters both
+    /// have local affinity this answers `None` and the ordinary bars decide, so
+    /// the rule disables itself precisely when its premise stops holding.
+    fn sole_local_channel_cluster(&self) -> Option<String> {
+        let tally = self
+            .cluster_channel_tally
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        let ids: Vec<String> = tally.keys().cloned().collect();
+        drop(tally);
+        let mut sole: Option<String> = None;
+        for id in ids {
+            if self.cluster_channel_affinity(&id) == Some(crate::audio::ChannelVerdict::Local) {
+                if sole.is_some() {
+                    return None;
+                }
+                sole = Some(id);
+            }
+        }
+        sole
+    }
+
+    /// [`Self::sole_local_channel_cluster`], but only when the window in
+    /// question was itself carried by the microphone. A local-only cluster
+    /// says nothing about a window the far end carried.
+    fn sole_local_owner_for(&self, start_ms: i64, end_ms: i64) -> Option<String> {
+        if self.channel_verdict_for(start_ms, end_ms)? != crate::audio::ChannelVerdict::Local {
+            return None;
+        }
+        self.sole_local_channel_cluster()
+    }
+
+    fn channel_admits_for(&self, start_ms: i64, end_ms: i64) -> Option<impl Fn(&str) -> bool + '_> {
+        let verdict = self.channel_verdict_for(start_ms, end_ms)?;
+        if verdict == crate::audio::ChannelVerdict::Indeterminate {
+            return None;
+        }
+        Some(move |cluster_id: &str| {
+            self.cluster_channel_affinity(cluster_id)
+                .is_none_or(|affinity| affinity == verdict)
+        })
+    }
+
     fn local_range_evidence_over<'a>(
         timeline: impl Iterator<Item = &'a LocalSpeakerSegment>,
         start_ms: i64,
         end_ms: i64,
+        channel_admits: Option<&dyn Fn(&str) -> bool>,
+        // The cluster that solely owns the microphone, when the window the
+        // caller is asking about was carried by it. `None` everywhere else.
+        sole_local_owner: Option<&str>,
     ) -> LocalRangeEvidence {
         let duration_ms = end_ms.saturating_sub(start_ms);
         if duration_ms <= 0 {
@@ -5495,21 +5691,66 @@ impl LiveTranscriptBuffer {
                 .and_modify(|coverage| *coverage = (*coverage).max(overlap_ms))
                 .or_insert(overlap_ms);
         }
+        // LUM-0277. Which channel carried this window is a fact, not a
+        // similarity score, and it is the one piece of evidence here that does
+        // not degrade when the audio does. Used only to REMOVE candidates that
+        // cannot be right: a row the microphone carried cannot belong to a
+        // cluster every observation of which arrived from the far end. It never
+        // adds a candidate and never lowers a bar, so it cannot manufacture an
+        // owner — it can only stop the engine being confused by one it already
+        // had reason to doubt.
+        //
+        // Silence and overlapping speech both read as `Indeterminate` and are
+        // skipped: two people talking at once is exactly when the channels stop
+        // separating, and pretending otherwise there would be the guess this is
+        // built to avoid.
+        if candidates.len() > 1 {
+            if let Some(admits) = channel_admits {
+                candidates.retain(|cluster_id, _| admits(cluster_id));
+            }
+        }
         if candidates.len() > 1 {
             return LocalRangeEvidence::Ambiguous;
         }
         if let Some((owner, coverage_ms)) = candidates.into_iter().next() {
-            return if coverage_ms.saturating_mul(2) >= duration_ms {
-                LocalRangeEvidence::Unique(owner.to_string())
-            } else {
-                LocalRangeEvidence::None
-            };
+            if coverage_ms.saturating_mul(2) >= duration_ms {
+                return LocalRangeEvidence::Unique(owner.to_string());
+            }
+            // LUM-0277. The coverage bar asks "might the rest of this row be
+            // somebody else?", and on the local microphone the answer is no:
+            // there is one person at this machine, so the uncovered remainder
+            // is either them or silence. This is not the bar being lowered —
+            // it is a different question being answerable, and only where the
+            // premise holds. `sole_local_owner` is `None` the moment two
+            // clusters share the microphone, and the ordinary bar decides then.
+            if let Some(sole) = sole_local_owner {
+                if sole == owner {
+                    return LocalRangeEvidence::Unique(owner.to_string());
+                }
+            }
+            return LocalRangeEvidence::None;
         }
         if swept {
-            LocalRangeEvidence::SweepContradiction
-        } else {
-            LocalRangeEvidence::None
+            return LocalRangeEvidence::SweepContradiction;
         }
+        // LUM-0277. No acoustic span covers this row at all — the case that
+        // accounts for every unnamed row on both fixtures, and the one neither
+        // a coverage bar nor a better cluster decision can reach, because there
+        // is nothing here to decide between.
+        //
+        // Provenance can answer it, and only here does it answer alone: the
+        // microphone carried this window, and one person is at this machine.
+        // That is not an inference from similarity, it is where the sound came
+        // from. The engine failing to embed a turn does not make the owner of
+        // the channel any less certain.
+        //
+        // Still bounded by the same premise as everywhere else — `None` the
+        // moment two clusters share the microphone — so a shared room falls
+        // back to saying nothing rather than naming the wrong housemate.
+        if let Some(sole) = sole_local_owner {
+            return LocalRangeEvidence::Unique(sole.to_string());
+        }
+        LocalRangeEvidence::None
     }
 
     /// Find the strongest single overlapping observation, preferring recency
@@ -6560,7 +6801,18 @@ impl LiveTranscriptBuffer {
                 continue;
             };
             let still_corroborated = matches!(
-                Self::local_range_evidence_over(local_timeline.clone(), row.start_ms, row.end_ms),
+                // No channel constraint here: the vendor-epoch bridge is a
+                // static helper with no buffer to ask, and it answers a
+                // different question — whether a row can inherit an owner from
+                // a sibling in the same vendor epoch, which provenance has
+                // nothing to say about.
+                Self::local_range_evidence_over(
+                    local_timeline.clone(),
+                    row.start_ms,
+                    row.end_ms,
+                    None,
+                    None,
+                ),
                 LocalRangeEvidence::Unique(owner_id) if owner_id == candidate
             );
             if !still_corroborated {
@@ -7263,8 +7515,15 @@ impl LiveTranscriptBuffer {
         if self.local_first() {
             let donor_snapshot: Vec<LiveTranscriptSegment> = segments.iter().cloned().collect();
             for row in segments.iter_mut().filter(|row| row.speaker_id.is_none()) {
-                if Self::local_range_evidence_over(timeline.iter(), row.start_ms, row.end_ms)
-                    != LocalRangeEvidence::None
+                let admits = self.channel_admits_for(row.start_ms, row.end_ms);
+                let sole_local = self.sole_local_owner_for(row.start_ms, row.end_ms);
+                if Self::local_range_evidence_over(
+                    timeline.iter(),
+                    row.start_ms,
+                    row.end_ms,
+                    admits.as_ref().map(|f| f as &dyn Fn(&str) -> bool),
+                    sole_local.as_deref(),
+                ) != LocalRangeEvidence::None
                 {
                     continue;
                 }
@@ -10271,6 +10530,62 @@ mod tests {
         let d = b.acoustic_diagnostics();
         assert_eq!(d.last_arrival_lag_ms, 2_000);
         assert_eq!(d.max_arrival_lag_ms, 2_000);
+    }
+
+    /// LUM-0277 — the guarantee this ticket exists to make.
+    ///
+    /// The microphone carries the person at this machine and nobody else. A row
+    /// it carried must never be attributed to a cluster whose every observation
+    /// arrived from the far end, however the acoustic evidence happens to
+    /// overlap. That is not a confidence judgement to be tuned; it is where the
+    /// sound came from.
+    ///
+    /// This is the class of error the owner reported as "detects another
+    /// speaker as one speaker" — their own voice and a remote participant in
+    /// one cluster — and it is the one thing here that no threshold can fix,
+    /// because a raw cosine cannot know which cable a sound arrived on.
+    #[test]
+    fn a_microphone_row_is_never_given_to_a_far_end_cluster() {
+        const RATE: u32 = 16_000;
+        const TICK: usize = RATE as usize / 50; // 20 ms
+
+        let b = LiveTranscriptBuffer::new("m-provenance".into());
+        b.set_local_first(true);
+        let provenance = Arc::new(crate::audio::ChannelProvenance::new(RATE, 600, TICK));
+        // 0–4 s far end, 4–8 s microphone.
+        for _ in 0..200 {
+            provenance.push_tick(TICK, 0.0, 0.20);
+        }
+        for _ in 0..200 {
+            provenance.push_tick(TICK, 0.20, 0.0);
+        }
+        b.set_channel_provenance(Arc::clone(&provenance));
+
+        // A far-end cluster earns its affinity honestly, on far-end audio.
+        for i in 0..4 {
+            let start = i * 900;
+            b.record_local_speaker_segment(start, start + 800, "remote-cluster".into());
+        }
+        assert_eq!(
+            b.cluster_channel_affinity("remote-cluster"),
+            Some(crate::audio::ChannelVerdict::Remote),
+            "the fixture must establish a far-end cluster or it proves nothing"
+        );
+
+        // Now that same cluster's evidence laps FULLY across a row the
+        // microphone carried — the exact shape that merges two people today.
+        // Full coverage on purpose: a partial overlap would be refused by the
+        // coverage bar for reasons that have nothing to do with provenance,
+        // and the test would pass without proving anything. (It did, until
+        // this was checked against the rule removed.)
+        b.record_local_speaker_segment(4_000, 4_800, "remote-cluster".into());
+
+        let owner = b.local_first_window_candidate(4_000, 4_800);
+        assert_ne!(
+            owner.as_deref(),
+            Some("remote-cluster"),
+            "a row the microphone carried was handed to a far-end cluster"
+        );
     }
 
     #[test]
