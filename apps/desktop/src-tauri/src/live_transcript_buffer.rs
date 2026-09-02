@@ -7911,9 +7911,19 @@ impl LiveTranscriptBuffer {
             //
             // Only at stop time, where a span's weakness is final. Mid-session
             // the same span may simply be early.
-            if nearest_cosine
-                < crate::speaker_engine::gates::MIN_ACOUSTIC_COSINE_FOR_SINGLE_OBS_MATCH
-            {
+            //
+            // LUM-0276: the bar is the same question asked against this span's
+            // own noise floor rather than a constant. The constant was 0.60,
+            // and it is the last raw cosine floor on this path — the same shape
+            // of mistake the assignment fix removed. On a degraded leg every
+            // cosine compresses upward: 9 of 37 spans on the conference fixture
+            // fall under 0.60 while sitting clear of every rival cluster, and
+            // demoting those costs their rows a name for a reason that is about
+            // the codec rather than the speaker. `settled_span_still_belongs`
+            // keeps the absolute floor underneath and adds the normalised lead
+            // on top, falling back to exactly this constant when there is no
+            // cohort to judge against.
+            if !self.engine.settled_span_still_belongs(&span.embedding) {
                 demotions.push((span.start_ms, span.end_ms));
                 continue;
             }

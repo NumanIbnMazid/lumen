@@ -426,6 +426,62 @@ pub const MIN_COHORT_Z_FOR_MATCH: f32 = 3.5;
 /// discriminating. Reusing 3.5 refused 60% of rows.
 pub const MIN_COHORT_Z_FOR_CLUSTER_MATCH: f32 = 2.0;
 
+/// See [`MIN_COHORT_Z_TO_RESCUE_FROM_DEMOTION`]'s own doc.
+pub const MIN_COHORT_Z_TO_RESCUE_FROM_DEMOTION: f32 = 3.0;
+
+/// Absolute floor a settled span must still clear to keep its name, underneath
+/// the normalised lead (LUM-0276).
+///
+/// The stop-time demotion used a bare 0.60 and nothing else. That is a constant
+/// doing a job a constant cannot do — on a degraded leg the whole scale
+/// compresses and 9 of 37 spans fall under it while sitting clear of every
+/// rival — but removing it entirely goes too far the other way: a span can be
+/// relatively decisive and still too weak in absolute terms to hang a visible
+/// name on.
+///
+/// Both bars, then. Swept on the conference fixture against the number that
+/// matters most here — how many rows end up carrying somebody else's name:
+///
+/// | floor | correct | wrong | unnamed |
+/// |---|---:|---:|---:|
+/// | 0.40 | 18 | **1** | 11 |
+/// | 0.50 | 18 | 0 | 12 |
+/// | 0.55 | 18 | 0 | 12 |
+/// | 0.60 (the old constant, alone) | 17 | 0 | 13 |
+///
+/// 0.50 and 0.55 measure identically, so the exact value inside that band is
+/// arbitrary and is recorded as such rather than presented as tuned. Below it,
+/// a span too weak to hang a visible name on survives and takes a row off the
+/// right speaker. The old 0.60 costs a correct row and an unnamed one for no
+/// accuracy in return, which is what makes this a strict improvement rather
+/// than a trade.
+pub const MIN_ACOUSTIC_COSINE_TO_SURVIVE_DEMOTION: f32 = 0.50;
+
+/// How decisive a span under [`MIN_ACOUSTIC_COSINE_FOR_SINGLE_OBS_MATCH`] must
+/// be against its own noise floor to keep its name anyway (LUM-0276).
+///
+/// Higher than [`MIN_COHORT_Z_FOR_CLUSTER_MATCH`] on purpose. Assignment is
+/// choosing among the voices in the room and can afford to be wrong cheaply —
+/// a refusal there costs an unnamed row. This rescues a span the confident path
+/// has already rejected, so it has to clear a taller bar than the decision that
+/// let it in.
+///
+/// Swept on both legs at once, which is the only way this could be chosen —
+/// the degraded fixture wants the rescue and the clean one must not notice it:
+///
+/// | z | conference (degraded) | live (clean) |
+/// |---|---|---|
+/// | 2.5 | 18 / 0 wrong / 12 | 23 / **2 wrong** / 5 |
+/// | **3.0** | **18 / 0 wrong / 12** | **22 / 1 wrong / 7 — baseline exactly** |
+/// | 3.5 | 18 / 0 wrong / 12 | 22 / 1 wrong / 7 |
+/// | 4.0 | 18 / 0 wrong / 12 | 22 / 1 wrong / 7 |
+///
+/// Below 3.0 the rescue reaches the clean fixture's contested spans and puts
+/// back the wrong row LUM-0267 removed. At 3.0 and above the clean leg does not
+/// move at all, and the degraded leg keeps its gain either way — so 3.0 is the
+/// most permissive value that costs nothing, which is the right place to sit
+/// for a rule whose whole purpose is recovering rows.
+
 /// Observations after which a cluster's centroid is well enough evidenced to
 /// be trusted at the relaxed bar below. Far above
 /// [`MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY`] on purpose: authority decides
@@ -1267,5 +1323,58 @@ mod tests {
         // itself noise. The caller must fall back rather than guess, which is
         // what `None` tells it to do.
         assert!(cohort_z_score(0.60, &cohort(0.2, 0.05, 3)).is_none());
+    }
+    #[test]
+    fn the_rescue_bar_is_taller_than_the_bar_that_admitted_the_span() {
+        // Assignment chooses among voices already in the room and a refusal
+        // there costs one unnamed row. This rescues a span the confident path
+        // has already rejected, so it must clear more than the decision that
+        // let the span in — otherwise "rejected" would mean nothing.
+        assert!(
+            MIN_COHORT_Z_TO_RESCUE_FROM_DEMOTION > MIN_COHORT_Z_FOR_CLUSTER_MATCH,
+            "a rescue must be harder to earn than an assignment"
+        );
+    }
+
+    #[test]
+    fn the_rescue_lives_strictly_below_the_constant_it_supplements() {
+        // The floor and the constant bracket the band the rescue operates in.
+        // If they crossed, the rescue would either be unreachable or would be
+        // deciding spans the confident path had already accepted.
+        assert!(
+            MIN_ACOUSTIC_COSINE_TO_SURVIVE_DEMOTION < MIN_ACOUSTIC_COSINE_FOR_SINGLE_OBS_MATCH,
+            "the rescue band must sit under the confident path, not overlap it"
+        );
+        assert!(
+            MIN_ACOUSTIC_COSINE_TO_SURVIVE_DEMOTION > MAX_ACOUSTIC_COSINE_FOR_DISTINCT,
+            "a span the engine calls confidently different must never be rescued"
+        );
+    }
+
+    #[test]
+    fn a_weak_but_unambiguous_span_clears_the_rescue() {
+        // What a compressed scale produces in bulk: everything is lower, and
+        // the winner still stands well clear of its rivals. This is the case
+        // the old constant threw away nine times out of thirty-seven.
+        let others = cohort(0.20, 0.05, 10);
+        let z = cohort_z_score(0.55, &others).expect("z");
+        assert!(
+            z >= MIN_COHORT_Z_TO_RESCUE_FROM_DEMOTION,
+            "0.55 against rivals near 0.20 is weak but not contested: z = {z}"
+        );
+    }
+
+    #[test]
+    fn a_weak_and_contested_span_does_not() {
+        // The case the constant was drawn to catch, and must still catch:
+        // LUM-0267 measured two spans at 0.556 and 0.584 that were the entire
+        // evidence for a 4 500 ms row named after the wrong reader. Weak *and*
+        // close to their rivals is the shape that must keep losing its name.
+        let others = cohort(0.50, 0.06, 10);
+        let z = cohort_z_score(0.556, &others).expect("z");
+        assert!(
+            z < MIN_COHORT_Z_TO_RESCUE_FROM_DEMOTION,
+            "a span barely ahead of its rivals must stay demoted: z = {z}"
+        );
     }
 }
