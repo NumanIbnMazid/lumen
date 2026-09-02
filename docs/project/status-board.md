@@ -337,7 +337,6 @@ this queue true at once.
 | [LUM-0138](./tickets/cloud-platform/LUM-0138-reconnect-blocked-by-own-concurrency-slot.md) | A mid-meeting reconnect is blocked by the concurrency slot it already holds | cloud-platform | P0 | #179 |
 | [LUM-0142](./tickets/dashboard-landing/LUM-0142-admin-table-false-row-interaction-hint.md) | Admin tables advertise unavailable row interaction | dashboard-landing | P2 | #183 |
 | [LUM-0203](./tickets/desktop-quality/LUM-0203-a-vendor-that-rarely-commits-renders-as-one-wall-of-text.md) | A vendor that rarely commits renders as one wall of text | desktop-quality | P1 | #264 |
-| [LUM-0276](./tickets/desktop-quality/LUM-0276-the-mixer-destroys-the-best-speaker-signal-lumen-has.md) | The mixer destroys the best speaker signal Lumen has (mic vs system-audio provenance is computed 50x/second and discarded before diarization) | desktop-quality | P0 | #360 |
 
 ## In Review
 
@@ -347,6 +346,7 @@ this queue true at once.
 | [LUM-0267](./tickets/desktop-quality/LUM-0267-a-known-voice-is-named-as-the-wrong-person-or-not-named-at-all.md) | A known voice is named as the wrong person, or not named at all (fix written and measured; whole speaker harness re-run clean 2026-09-01 — wrong rows 23.3% → 3.3% unpaced, 26.7% → 10.0% paced. landed in commit `9cb3b2cf`; the superseded acceptance criteria need the owner's confirmation) | desktop-quality | P0 | #340 |
 | [LUM-0022](./tickets/operations/LUM-0022-observability-and-diagnostics.md) | Observability and diagnostics | operations | P1 | #62 |
 | [LUM-0025](./tickets/desktop-quality/LUM-0025-speaker-correction-negative-learning.md) | Speaker correction: negative learning (un-teach wrong matches) | desktop-quality | P0 | #65 |
+| [LUM-0276](./tickets/desktop-quality/LUM-0276-a-second-speaker-can-be-structurally-unable-to-exist.md) | A second speaker can be structurally unable to exist (landed in commit `c83e3bc0`: cluster assignment is judged against its own noise floor, so a degraded leg stops merging people — wrong rows 16.7% to 0%, all four participants present) | desktop-quality | P0 | #360 |
 | [LUM-0041](./tickets/operations/LUM-0041-privacy-security-compliance-redesign-review.md) | Privacy, security, and compliance redesign review | operations | P0 | #81 |
 | [LUM-0043](./tickets/cloud-platform/LUM-0043-vendor-abstraction-and-routing-platform.md) | Vendor abstraction, capability routing, and hot-swap side-effect propagation | cloud-platform | P0 | #83 |
 | [LUM-0050](./tickets/cloud-platform/LUM-0050-speechmatics-diarization-adapter.md) | Speechmatics diarization capability adapter | cloud-platform | P1 | #90 |
