@@ -337,6 +337,7 @@ this queue true at once.
 | [LUM-0138](./tickets/cloud-platform/LUM-0138-reconnect-blocked-by-own-concurrency-slot.md) | A mid-meeting reconnect is blocked by the concurrency slot it already holds | cloud-platform | P0 | #179 |
 | [LUM-0142](./tickets/dashboard-landing/LUM-0142-admin-table-false-row-interaction-hint.md) | Admin tables advertise unavailable row interaction | dashboard-landing | P2 | #183 |
 | [LUM-0203](./tickets/desktop-quality/LUM-0203-a-vendor-that-rarely-commits-renders-as-one-wall-of-text.md) | A vendor that rarely commits renders as one wall of text | desktop-quality | P1 | #264 |
+| [LUM-0276](./tickets/desktop-quality/LUM-0276-the-mixer-destroys-the-best-speaker-signal-lumen-has.md) | The mixer destroys the best speaker signal Lumen has (mic vs system-audio provenance is computed 50x/second and discarded before diarization) | desktop-quality | P0 | #360 |
 
 ## In Review
 

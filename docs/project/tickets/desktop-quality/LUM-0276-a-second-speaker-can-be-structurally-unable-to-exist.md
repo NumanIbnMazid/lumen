@@ -1,0 +1,397 @@
+# LUM-0276 — A second speaker can be structurally unable to exist
+
+**Status:** In Progress
+**Track:** desktop-quality
+**Priority:** P0
+**Type:** bug
+**Owner:** Numan Ibn Mazid
+**Created:** 2026-09-02
+**Updated:** 2026-09-02 (cause corrected after measurement)
+**Issue:** #360
+**Landed:**
+**Related:** LUM-0137 (clean fixtures hide natural-meeting accuracy), LUM-0267
+(the row-level attribution fix that landed on top of this), LUM-0071
+(the threshold this ticket argues was calibrated on the wrong distribution)
+
+## Problem
+
+Owner report, 2026-09-02: speaker identification detects the wrong speaker,
+merges two people into one, and leaves speakers that cannot usefully be named.
+
+The session behind the report is 127 seconds long with 43 transcript rows and
+four speakers. Its shape is the whole story:
+
+| speaker | rows | speech | span |
+|---|---:|---:|---|
+| named A | 33 | 80.0 s | 1.1 s → 118.8 s |
+| named B | 3 | 6.9 s | 70.2 s → 116.3 s |
+| unnamed (provisional) | 1 | 1.1 s | 117.0 s → 118.1 s |
+| unnamed (unknown) | 4 | 5.9 s | 119.6 s → 126.8 s |
+
+One cluster holds 85% of all speech and spans the entire meeting. The other
+three are fragments, two of them confined to the last ten seconds. That is one
+cluster absorbing the room, plus tail over-splitting — exactly the two symptoms
+reported, in one recording.
+
+## Cause: the provenance is computed 50 times a second and thrown away
+
+Lumen records two physically separate sources:
+
+- the **microphone**, which is the person at this machine, and
+- **system audio**, which is every remote participant.
+
+Which channel a sound arrived on is the single most reliable speaker signal the
+product has. It is exact, it costs nothing, and it needs no model. Lumen
+destroys it before diarization begins.
+
+`Mixer::drain_one_chunk` sums both sources into one mono stream, and the
+speaker engine only ever sees the sum:
+
+```rust
+for (dst, &src) in mixed.iter_mut().zip(mic_chunk.iter())  { *dst  = src * mic_g; }
+for (dst, &src) in mixed.iter_mut().zip(sys_chunk.iter())  { *dst += src * sys_gain; }
+```
+
+The cruel detail is that the same function **already computes exactly what the
+engine needs**, every 20 ms tick:
+
+```rust
+*state.mic_rms_out.lock().unwrap() = mic_rms;
+*state.sys_rms_out.lock().unwrap() = sys_rms;
+```
+
+Those two numbers are a per-tick answer to "who could this possibly be". They
+are written into a `Mutex<f32>` that is overwritten fifty times a second, and
+the only reader in the entire codebase is the UI level meter:
+
+```rust
+.map(|a| a.mixer.mic_rms().max(a.mixer.system_rms()))
+```
+
+Nothing timestamps them. Nothing retains them. Nothing downstream can ask
+"was this window the local microphone or the far end?" — so nothing stops the
+engine putting the owner and a remote participant in the same cluster, and no
+cosine threshold can recover information that was discarded upstream.
+
+Per-source AGC compounds it: `update_agc` runs on the mic and the system chunk
+independently before summing, so one speaker's level is rescaled as the *other*
+source gets louder or quieter. The same voice lands at different levels within
+a single turn, which moves its embedding.
+
+## Why every gate is green while this happens
+
+The harness fixtures are stitched single-channel LibriSpeech read speech. They
+have no channel structure to lose and no codec degradation, so a fixture built
+from them cannot express this failure. That is why LUM-0267 could measure wrong
+rows down to 3.3% and the owner still sees the product merge two people: the
+benchmark and the product are not recording the same thing. LUM-0137 made the
+same argument for transcription accuracy; this is its diarization half.
+
+The 0.40 cosine floor (`MIN_ACOUSTIC_COSINE_FOR_MATCH`) was swept on
+LibriSpeech-20 and AMI. Neither is a close-talking microphone summed with
+codec-compressed conference audio, which is what Lumen actually records.
+
+## Approach, in order
+
+1. **Make the real condition measurable.** A `conference` profile for the
+   meeting fixture: one reader rendered as a clean local mic, the rest bandpass
+   filtered and codec round-tripped as a far end, then summed the way the mixer
+   sums them. Ground truth is unchanged, so the number is directly comparable to
+   the existing meeting leg. Until this exists, nothing here can be shown to
+   help.
+2. **Retain the provenance.** A timestamped channel track written by the mixer
+   beside the audio, queryable for any window, carrying the mic and system
+   energy fractions the mixer already computes.
+3. **Use it as a constraint, not a hint.** Two windows whose provenance is
+   confidently opposite cannot be the same speaker. This is a hard rule; it does
+   not compete with the cosine and cannot be tuned away.
+4. **The local speaker is known.** Mic-dominant audio is the device owner. One
+   identity, nameable once.
+5. **Re-derive the thresholds** on the conference fixture, and record what the
+   old ones were actually measuring.
+
+## Out of scope
+
+- Replacing the embedder or the segmenter. Both are adequate; the input is not.
+- Any change to the vendor transcription path. This is diarization only, and it
+  is vendor-independent by construction — the provenance track is Lumen's own
+  audio, so it applies identically to every vendor.
+- The naming UI. It was tested during this investigation and works: renaming a
+  "Speaker N" chip through the quick picker calls `speaker_rename` and the name
+  persists. The reason names felt unassignable is upstream — when one cluster
+  holds 85% of the meeting, naming it labels several people at once and there is
+  no correct name to give it.
+
+## On "100% perfect"
+
+Worth stating plainly once, because it shapes what is worth building. No
+diarization system is perfect; state of the art on natural meetings is roughly
+10–20% DER, and overlapping speech is unsolved in the general case. What is
+achievable, and what this ticket is for, is that Lumen stops making the
+*avoidable* errors — and the largest avoidable error in the product today is
+throwing away a perfect channel label before it decides who is speaking.
+
+## Acceptance criteria
+
+1. A `conference` fixture profile exists, with the same ground truth as the
+   balanced meeting profile, and the current engine's score on it is recorded.
+2. Channel provenance is retained per window and readable by the speaker engine.
+3. Two windows of confidently opposite provenance are never assigned the same
+   speaker.
+4. On the conference fixture: wrong-speaker time and the largest cluster's share
+   of total speech both improve against the recorded baseline, and no existing
+   harness leg regresses.
+5. The existing legs (LibriSpeech-20, meeting, AMI, live, live-paced) stay
+   inside their gates.
+
+## Verification
+
+- `scripts/speaker-harness.sh` — every leg, before and after.
+- The new conference leg, baseline recorded first, then re-measured.
+- `cargo nextest run` for the desktop binary.
+
+---
+
+## Update — 2026-09-02: the mixer hypothesis is wrong, and here is the real cause
+
+Everything above the line was written before any of it was measured. The
+headline claim — that summing the microphone and system audio is what merges two
+people — **is false**, and the measurement that disproved it is the reason this
+ticket now has a real cause instead of a plausible one.
+
+### What was built to test it
+
+`PROFILE=conference` in `scripts/der-meeting-turn-benchmark.sh`: the same turn
+table and therefore the same ground truth as `balanced`, but rendered the way
+Lumen records — reader A as a clean local microphone, readers B/C/D band-limited
+to 200–3800 Hz and round-tripped through Opus at 24 kbit/s as a far end, summed
+with `amix=normalize=0` exactly as `Mixer::drain_one_chunk` sums them.
+
+The fixture is honest: measured per channel, a local turn reads
+`mic_rms=1792.7 / sys_rms=0.1` and a far-end turn reads
+`mic_rms=0.0 / sys_rms=1071.0`.
+
+### What it showed
+
+| | clean `balanced` | `conference` |
+|---|---:|---:|
+| DER (shipped threshold) | 14.87% | **18.10%** |
+| B3-F1 time-weighted | 1.000 | **1.000** |
+| clusters (truth 4) | 4 | **4** |
+| purity | 1.000 | **1.000** |
+| confusion% | — | **2.46%** |
+
+And on the live lane — the one the product actually runs — the conference
+fixture is indistinguishable from the clean one: 4 clusters, 73.3% correct,
+3.3% wrong, all four readers recognised from the library.
+
+Channel mixing plus codec degradation costs about three points of DER, and
+**all** of it is miss (speech attributed to nobody), not confusion. Clustering
+stays perfect. So the mix is not what merges two people, and the provenance work
+proposed above would not have fixed the reported bug. Building it first would
+have been weeks of work aimed at the wrong thing.
+
+### The real cause: the origination gate has a hole a person can fall into
+
+`SpeakerEngine`'s assignment path has two thresholds:
+
+- **match** an existing cluster: cosine ≥ `MIN_ACOUSTIC_COSINE_FOR_MATCH` = **0.40**
+- **originate** a new one: cosine < `MAX_ACOUSTIC_COSINE_FOR_DISTINCT` = **0.30**,
+  *and* corroboration — either the segmenter's `cannot_link` or a second,
+  mutually similar unmatched window.
+
+A voice that sits between 0.30 and 0.40 of an existing cluster can do neither.
+It is not similar enough to join and not distinct enough to originate. And
+because the corroboration call is behind a short-circuiting `&&`:
+
+```rust
+let distinct = nearest < gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT;
+let corroborated = distinct && (cannot_link || st.corroborate_pending_voice(&incoming));
+```
+
+`corroborate_pending_voice` is **never called** for such a window, so it is never
+even remembered. The comment says so outright: "the gray zone below the distinct
+floor is forgotten outright". The speakers who most need corroboration are the
+only ones denied every chance to accumulate it. They can enter the meeting only
+if pyannote happens to emit a `cannot_link`, and otherwise they do not exist.
+
+**0.30–0.40 is not a rare band. It is where a real second speaker lives.** The
+harness prints its own runner-up cosines every run, on pristine studio readers:
+
+```text
+"A1": best=A cos=0.969 runner_up=0.311
+"A2": best=C cos=0.889 runner_up=0.257
+"A3": best=D cos=0.923 runner_up=0.294
+"A4": best=B cos=0.854 runner_up=0.334
+```
+
+Three of those four runner-ups are at or above the 0.30 distinctness floor —
+on clean LibriSpeech, which is the easiest material that exists. On voices
+sharing one conference codec, between-speaker similarity only goes up.
+
+### It matches the reported session exactly
+
+From the desktop log for the reported meeting:
+
+```text
+11:03:40  acoustic-first cluster 'A1' created
+11:04:01  merged cluster … (manual_meeting_speaker_reassign)
+11:05:36  acoustic-first cluster 'A3' created
+11:05:39  acoustic-first cluster 'A4' created
+11:05:39  acoustic-first cluster 'A5' created
+```
+
+One cluster for 116 seconds of a 127-second meeting, then three in the last
+three. Everyone in the room was funnelled into A1 because no one else was
+allowed to come into existence, and the tail clusters appeared only once
+conditions finally produced corroboration. The database agrees: one speaker
+holds 33 of 43 rows and 80 s of ~94 s of speech.
+
+The renames tell the same story from the owner's side — five manual corrections
+in ninety seconds, three of them on the same cluster. That is someone naming a
+speaker, watching the next person's words land under that name, and naming it
+again.
+
+### The fix
+
+Split the one threshold that is answering two different questions.
+
+"Is this window unlike everyone known?" gates **origination**. "Is this window
+worth remembering?" gates the **pending store**. Only the first needs the 0.30
+floor. A gray-zone window is remembered, and may originate a cluster when a
+later unmatched window corroborates it acoustically.
+
+The obvious risk is the reason the floor was drawn there: same-voice drift also
+lives in the gray zone, and two drifted windows of one person must not mint a
+duplicate. So gray-zone origination additionally requires a **margin** — the two
+windows must resemble each other substantially more than either resembles the
+nearest known cluster. Two windows at 0.75 to each other and 0.35 to A1 are a
+coherent voice that is not A1; two drifted A1 windows are not.
+
+Room tone is already excluded by machinery this does not touch:
+`corroborate_pending_voice` has a 0.90 *ceiling*, because a constant signal
+matches itself at ~0.97 while a person saying two different things sits at
+0.70–0.82. That protection is independent of the distinctness floor and stays
+exactly as it is.
+
+### What survives from the original plan
+
+The provenance finding is real and stays on the record: the mixer computes
+`mic_rms` and `sys_rms` every 20 ms and discards both into a mutex the level
+meter overwrites. It is a genuine unused signal and it would help with
+*overlapping* speech, which no fixture here yet models. It is simply not the
+cause of this bug, and it is now out of scope for this ticket rather than the
+centrepiece of it.
+
+---
+
+## Update — 2026-09-02 (later): the origination fix is wrong too, and here is what worked
+
+The gray-zone origination fix proposed above was built and measured. **It does
+not work**, and it is worth recording why before recording what does.
+
+### Attempt: let gray-zone sightings corroborate each other
+
+Built as described: remember gray-zone windows, and let two that resemble each
+other far more than either resembles the nearest cluster originate a speaker.
+
+| live leg | correct | wrong | unnamed |
+|---|---:|---:|---:|
+| baseline | 73.3% | **3.3%** | 23.3% |
+| gray-zone origination | 73.3% | **6.7%** | 20.0% |
+
+It converted an honest blank into a wrong name, which this repository has
+already decided is the worse of the two outcomes. Worse, on the degraded
+conference fixture — the one built specifically to reproduce the owner's bug —
+it made no difference at all: 3 of 4 readers still missing, 5 wrong rows still
+wrong.
+
+Two things were learned dismantling it. Sharing one pending store between the
+distinct and gray lanes changed the *distinct* lane's behaviour, because
+gray-zone sightings are often the same voice drifted and they corroborated
+windows they had no business corroborating; separating the stores restored it.
+And with gray-zone origination made unreachable, the numbers were identical —
+so the path never fired on any fixture and the whole mechanism was inert.
+
+Reverted in full.
+
+### The fixture that finally reproduced the bug
+
+`PROFILE=conference` at **8 kbit/s narrowband** — an ordinary VoIP leg, not a
+pathological one. Against the shipped engine:
+
+```text
+live row truth: rows=30 correct=18 (60.0%) wrong=5 (16.7%) unnamed=7 (23.3%)
+                distinct-readers-covered=3/4
+  "A2": obs=13 best=C cos=0.568 runner_up=0.525
+```
+
+One cluster holding 13 turns, five rows given to the wrong person, and **a
+participant who does not exist at all**. That is the owner's report, reproduced
+offline and deterministically for the first time.
+
+### The real cause: a raw cosine floor cannot transfer between conditions
+
+`A2` scored 0.568 against its best match and 0.525 against the runner-up. Both
+clear `MIN_ACOUSTIC_COSINE_FOR_MATCH` (0.40) comfortably, so the floor matched
+whichever happened to be nearer. On a degraded leg every cosine compresses
+upward and the absolute floor simply stops discriminating — the same 0.568 that
+is decisive when its rivals sit near 0.2 is a coin flip when they sit at 0.525,
+and no fixed threshold can tell those apart.
+
+The engine already knows this. `acoustic_library_match_iter` judges the *naming*
+decision with a cohort-normalised score — the best cosine measured against the
+candidate's own noise floor — precisely because the cosine scale does not
+transfer (LUM-0245 is named for it). That machinery was never applied to the
+decision that matters more: **which cluster a turn joins**, asked before
+origination is ever reached, where a wrong answer welds two people together for
+the rest of the meeting and no later gate can undo it.
+
+### The fix
+
+Cluster assignment now computes the turn's similarity to every other cluster —
+that spread is its own noise floor — and refuses the match when the winner's
+lead does not clear `MIN_COHORT_Z_FOR_CLUSTER_MATCH`. The reference cohort fills
+in when too few clusters exist to estimate a floor, and when normalisation is
+impossible the absolute gate is untouched.
+
+The bar is 2.0, its own constant rather than the naming bar of 3.5. The two
+decisions have different costs: refusing to assign leaves one unnamed row that
+the stop-time passes can still resolve, while assigning wrongly is unrecoverable.
+Swept on the conference fixture — 3.5 refused 60% of rows; below 2.0 nothing
+changed at all; the cliff is sharp.
+
+### Measured
+
+| leg | before | after |
+|---|---|---|
+| LibriSpeech-20 | DER 17.94%, B3-F1 0.957, 15 clusters | **unchanged** |
+| meeting-shaped | DER 14.87%, B3-F1 1.000, 4 clusters | **unchanged** |
+| AMI ES2004a | DER 22.74%, B3-F1 0.967, 4 clusters | **unchanged** |
+| live | 22 / 1 wrong / 7 unnamed, 4/4 readers | **unchanged** |
+| live-paced | 26 / 3 wrong / 1 unnamed, 4/4 readers | **unchanged** |
+| conference 24k | 22 / 1 wrong / 7 unnamed, 4/4 readers | **unchanged** |
+| **conference 8k** | 18 / **5 wrong** / 7 unnamed, **3/4 readers** | 17 / **0 wrong** / 13 unnamed, **4/4 readers** |
+
+Every clean leg is untouched, which is the right shape: normalisation only
+engages once the scale has actually compressed, and that is exactly when the
+absolute floor stops working.
+
+`scripts/speaker-harness.sh conference` is now a gated leg. It asserts zero
+wrong rows and, separately, that **every participant exists** — a leg can score
+well on DER while a person is missing, and that is the complaint. Verified to
+fail without the fix and pass with it.
+
+### What this does and does not buy
+
+It removes the failure the owner reported: one cluster no longer absorbs the
+meeting, and a speaker who was invisible now appears and can be named. What it
+buys that with is honest blanks — unnamed rows rise from 23% to 43% on the
+degraded fixture. That is the trade this repository has already chosen ("not a
+right name, not an honest blank, but a confident wrong name" is the outcome it
+calls worst), and the stop-time passes still resolve some of those rows.
+
+It is not perfection and does not claim to be. On a heavily degraded leg the
+embedder genuinely cannot separate some voices, and no decision rule downstream
+can recover information the audio does not carry. What it can do — and now
+does — is refuse to guess instead of merging two people.

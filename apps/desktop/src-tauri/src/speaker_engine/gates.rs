@@ -411,6 +411,21 @@ pub const MIN_COHORT_FOR_NORMALISED_MATCH: usize = 5;
 /// 0.540 against, instead of merely being withdrawn.
 pub const MIN_COHORT_Z_FOR_MATCH: f32 = 3.5;
 
+/// Cohort-z bar for deciding which cluster a turn joins (LUM-0276).
+///
+/// Separate from [`MIN_COHORT_Z_FOR_MATCH`] because it is a different question
+/// with a different cost. Naming a cluster against the enrolled library is a
+/// claim that outlives the meeting, so it is held to 3.5. Choosing among the
+/// voices already in this room is cheaper to refuse — an unnamed row, which the
+/// stop-time passes can still resolve — and much more expensive to get wrong,
+/// because a bad match welds two people into one cluster for the rest of the
+/// session and every later row inherits it.
+///
+/// Swept on the conference fixture at 8 kbit/s narrowband, whose whole point is
+/// that raw cosines compress upward there and the absolute floor stops
+/// discriminating. Reusing 3.5 refused 60% of rows.
+pub const MIN_COHORT_Z_FOR_CLUSTER_MATCH: f32 = 2.0;
+
 /// Observations after which a cluster's centroid is well enough evidenced to
 /// be trusted at the relaxed bar below. Far above
 /// [`MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY`] on purpose: authority decides
@@ -1173,5 +1188,84 @@ mod tests {
             false
         )
         .is_none());
+    }
+    // ── LUM-0276: the cluster-assignment bar ────────────────────────────────
+    //
+    // These describe the decision that merged two people in the field: not
+    // "which enrolled name is this" but "which of the voices already in this
+    // room does this turn belong to", asked before origination is ever reached.
+
+    #[test]
+    fn the_cluster_bar_is_lower_than_the_naming_bar_on_purpose() {
+        // Refusing to assign costs one unnamed row, which the stop-time passes
+        // can still resolve. Assigning wrongly welds two people together for
+        // the rest of the meeting and every later row inherits it. The two
+        // decisions are not equally expensive and do not share a bar.
+        assert!(
+            MIN_COHORT_Z_FOR_CLUSTER_MATCH < MIN_COHORT_Z_FOR_MATCH,
+            "the within-meeting bar must be the cheaper one"
+        );
+        assert!(
+            MIN_COHORT_Z_FOR_CLUSTER_MATCH > 0.0,
+            "a bar at or below zero would accept anything the floor let through"
+        );
+    }
+
+    #[test]
+    fn a_decisive_winner_clears_the_cluster_bar() {
+        // The healthy case, and the one that must not regress: the right
+        // cluster stands well clear of every rival, so the turn joins it.
+        let others = cohort(0.20, 0.05, 10);
+        let z = cohort_z_score(0.75, &others).expect("z");
+        assert!(
+            z >= MIN_COHORT_Z_FOR_CLUSTER_MATCH,
+            "0.75 against rivals near 0.20 is not a close call: z = {z}"
+        );
+    }
+
+    #[test]
+    fn a_winner_lost_in_the_spread_does_not_clear_the_cluster_bar() {
+        // The actual numbers from the conference fixture at 8 kbit/s
+        // narrowband, which is an ordinary VoIP leg: best 0.568, nearest rival
+        // 0.525. Both clear the 0.40 absolute floor comfortably, so the floor
+        // matched whichever happened to be nearer — one cluster took thirteen
+        // turns and a fourth speaker never appeared at all.
+        //
+        // A normalised score is the only thing that can tell this apart from
+        // the decisive case above, because the *gap* is what differs, not the
+        // magnitude.
+        // The magnitudes are taken from that run; the cohort spread here is
+        // illustrative, because what the rule keys on is the winner's lead
+        // relative to the spread rather than either number alone. That is also
+        // why this cannot be restated as a cosine threshold — the same 0.568 is
+        // decisive in `a_decisive_winner_clears_the_cluster_bar` and a coin
+        // flip here.
+        let others = cohort(0.525, 0.06, 10);
+        let z = cohort_z_score(0.568, &others).expect("z");
+        assert!(
+            z < MIN_COHORT_Z_FOR_CLUSTER_MATCH,
+            "a 0.043 lead over rivals spread twice that wide is not a decision: z = {z}"
+        );
+    }
+
+    #[test]
+    fn compression_alone_does_not_decide_it() {
+        // Guard against reading this as "high cosines are suspicious". A
+        // compressed scale with a real winner still assigns: it is the spread
+        // relative to the winner that matters, not the absolute level.
+        let others = cohort(0.52, 0.02, 10);
+        let z = cohort_z_score(0.80, &others).expect("z");
+        assert!(
+            z >= MIN_COHORT_Z_FOR_CLUSTER_MATCH,
+            "a genuine winner on a compressed scale must still be assigned: z = {z}"
+        );
+    }
+
+    #[test]
+    fn too_few_rivals_leaves_the_absolute_gate_in_charge() {
+        // With fewer than MIN_COHORT_FOR_NORMALISED_MATCH rivals the spread is
+        // itself noise. The caller must fall back rather than guess, which is
+        // what `None` tells it to do.
+        assert!(cohort_z_score(0.60, &cohort(0.2, 0.05, 3)).is_none());
     }
 }
