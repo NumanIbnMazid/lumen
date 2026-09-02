@@ -827,3 +827,60 @@ offered to library recognition. That is a much narrower place to look than
 The profile is committed because it reproduces a reported symptom that nothing
 else here could, and because a defect with a deterministic reproduction is a
 different kind of problem from one described in a sentence. No behaviour changed.
+
+## Fixed — a detected speaker is now offered a name
+
+The fixture above localised the defect to "the library match is never
+*attempted* for that cluster". Traced the rest of the way:
+
+```text
+distinct clusters offered to recognition: 4
+was A5's cluster offered?                 0 times
+```
+
+`apply_acoustic_recognition` is only ever called for clusters the
+re-attribution sweep hands back (`embedding_worker.rs`, the `local_clusters`
+loop). A cluster whose only row was claimed at commit time by
+`local_first_window`, and which no later sweep revisits, is never in that list.
+A speaker with many turns is swept eventually; a speaker with one turn may never
+be.
+
+Nothing about the naming rules was responsible. Instrumented, every verdict that
+path reaches is `Match` — including a one-observation cluster at 0.848 with
+z=9.2. The rules were simply never asked.
+
+### The fix
+
+`recognise_unnamed_row_owners` offers **every cluster that owns a transcript
+row** to library recognition once, at stop time, before re-clustering reads the
+timeline.
+
+Safe to call broadly because it decides nothing itself:
+`apply_acoustic_recognition` keeps every bar it already had — a manual name is
+never eligible, an `Auto` name that reached authority is left alone, and an
+unconvincing match still returns `Unknown`. All that changes is *which* clusters
+get asked.
+
+### Measured
+
+```text
+late recognition: 1 cluster(s) named at stop time
+
+  "A5": obs=1 best=E cos=0.684 runner_up=0.114
+        named=None       match_source=provisional     <- before
+        named=Some("E")  match_source=voice_library   <- after
+```
+
+| | before | after |
+|---|---|---|
+| durable speakers (truth 5) | 4 | **5** |
+| readers covered | 5/5 | 5/5 |
+| visible-unidentified | 4/31 (12.9%) | **3/31 (9.7%)** |
+
+Every other leg unchanged: LibriSpeech-20, meeting, AMI, live, live-paced,
+conference. `cargo nextest run` 1567 passed.
+
+`scripts/speaker-harness.sh single-turn` is a gated leg, and it asserts the
+thing that matters rather than a rate: **five readers speak, so five speakers
+must end the meeting durable.** Verified to fail without the fix —
+*"a missing person is never tolerated"* — and to pass with it.

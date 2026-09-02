@@ -8849,6 +8849,45 @@ impl LiveTranscriptBuffer {
         Some(rec)
     }
 
+    /// Offer every cluster that owns a transcript row, and has no name yet, to
+    /// library recognition once at stop time (LUM-0276).
+    ///
+    /// Recognition is otherwise only ever attempted for clusters the
+    /// re-attribution sweep hands back, and a cluster whose single row was
+    /// claimed at commit time and never revisited is not among them. Measured
+    /// on the `single-turn` fixture: five clusters own rows, **four are ever
+    /// offered to recognition**, and the fifth — a real participant, matching
+    /// their enrolled voice at 0.684 against a runner-up of 0.114 — is never
+    /// offered at all. Its row reads "Speaker 5" for the whole meeting, and
+    /// nothing about the naming rules is responsible: they simply never run.
+    ///
+    /// Safe to call broadly because it decides nothing itself.
+    /// `apply_acoustic_recognition` keeps every bar it already had — a manual
+    /// name is never eligible, an `Auto` name that reached authority is left
+    /// alone, and an unconvincing match still returns `Unknown`. All this
+    /// changes is *which* clusters get asked.
+    ///
+    /// Returns how many gained a name.
+    pub fn recognise_unnamed_row_owners(&self) -> usize {
+        let owners: std::collections::BTreeSet<String> = self
+            .segments
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .filter_map(|segment| segment.speaker_id.clone())
+            .collect();
+        let mut named = 0usize;
+        for cluster_id in owners {
+            if self
+                .try_acoustic_recognition_for_cluster(&cluster_id)
+                .is_some()
+            {
+                named += 1;
+            }
+        }
+        named
+    }
+
     /// Correction-time negatives awaiting DB persistence (drained).
     pub fn drain_pending_negative_examples(&self) -> Vec<(String, Vec<f32>)> {
         self.engine.drain_pending_negative_examples()

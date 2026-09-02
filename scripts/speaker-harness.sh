@@ -9,6 +9,7 @@
 #   scripts/speaker-harness.sh live       # the LIVE row-binding path, no vendor
 #   scripts/speaker-harness.sh live-paced # + the second relabel writer (~110 s)
 #   scripts/speaker-harness.sh conference # the degraded VoIP condition (LUM-0276)
+#   scripts/speaker-harness.sh single-turn # a participant who speaks once (LUM-0276)
 #   scripts/speaker-harness.sh ami        # owner-hosted natural-meeting leg only
 #   scripts/speaker-harness.sh library    # identification-only leg (no network)
 #
@@ -329,6 +330,76 @@ fi
 # participant appears at all. A leg that scores well on DER while one speaker is
 # missing has not measured the complaint.
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# 2f. Leg: a participant who speaks exactly once (LUM-0276). Opt-in.
+#
+# Gated on one thing the other legs cannot express: whether every participant
+# ends the meeting with a NAME. A speaker can be detected, correctly clustered,
+# and correctly matched to their enrolled voice, and still read "Speaker 5" for
+# the whole meeting — a different failure from a wrong name or a merged cluster,
+# and the one this leg exists to catch.
+# ---------------------------------------------------------------------------
+if [ "$LEG" = "single-turn" ]; then
+  echo "== single-turn replay [5 readers, one of whom speaks once]"
+  ST_PATHS="$(PROFILE=single-turn LUMEN_MEETING_FIXTURE_ONLY=1 \
+    bash "$ROOT/scripts/der-meeting-turn-benchmark.sh" | tail -2)"
+  ST_WAV="$(printf '%s\n' "$ST_PATHS" | head -1)"
+  ST_JSON="$(printf '%s\n' "$ST_PATHS" | tail -1)"
+  ST_FINALS="$(dirname "$ST_WAV")/st-finals.json"
+  python3 - "$ST_JSON" "$ST_FINALS" <<'PYEOF'
+import json, sys
+segments = json.load(open(sys.argv[1]))
+json.dump(
+    [
+        {
+            "start_ms": int(round(s["start"] * 1000)),
+            "end_ms": int(round(s["end"] * 1000)),
+            "text": f"turn {i}",
+            "language": "en",
+            "turn_key": f"t{i}",
+        }
+        for i, s in enumerate(segments)
+    ],
+    open(sys.argv[2], "w"),
+)
+PYEOF
+  ST_PROFILES="$(dirname "$ST_WAV")/st-profiles.json"
+  cat > "$ST_PROFILES" <<PROFILES
+{"A":"$ROOT/fixtures/audio/librispeech/1089.wav",
+ "B":"$ROOT/fixtures/audio/librispeech/1188.wav",
+ "C":"$ROOT/fixtures/audio/librispeech/121.wav",
+ "D":"$ROOT/fixtures/audio/librispeech/1221.wav",
+ "E":"$ROOT/fixtures/audio/librispeech/1284.wav"}
+PROFILES
+  LOG="$OUT/gate-single-turn.log"
+  if ( cd "$TAURI" && env \
+      LUMEN_LIVE_REPLAY_WAV="$ST_WAV" \
+      LUMEN_LIVE_REPLAY_FINALS="$ST_FINALS" \
+      LUMEN_LIVE_REPLAY_TRUTH_SEGMENTS="$ST_JSON" \
+      LUMEN_LIVE_REPLAY_PROFILES="$ST_PROFILES" \
+      LUMEN_LIVE_REPLAY_TRUTH=5 \
+      LUMEN_LIVE_REPLAY_MAX_SPURIOUS="${ST_MAX_SPURIOUS:-1}" \
+      LUMEN_LIVE_REPLAY_MAX_WRONG_PCT="${ST_MAX_WRONG_PCT:-10}" \
+      LUMEN_LIVE_REPLAY_MAX_UNNAMED_PCT="${ST_MAX_UNNAMED_PCT:-20}" \
+      cargo test --bin lumen speaker_engine::der_eval::captured_live_local_first_replay \
+      -- --ignored --nocapture ) > "$LOG" 2>&1; then
+    grep -E "live row truth|late recognition|distinct transcript owners|^  \"A" "$LOG" || true
+    # The point of this leg. Five readers speak, so five speakers must end the
+    # meeting durable — not provisional, not "Speaker N". Asserted separately
+    # from the row gate because every row can be right about four people.
+    if ! grep -q "durable speakers=5" "$LOG"; then
+      grep -E "distinct transcript owners" "$LOG" || true
+      echo "!! single-turn gate FAILED — a detected speaker never got a name (log: $LOG)"
+      exit 1
+    fi
+    echo "  single-turn gate PASS"
+  else
+    tail -30 "$LOG"
+    echo "!! single-turn gate FAILED — full log: $LOG"
+    exit 1
+  fi
+fi
+
 if [ "$LEG" = "conference" ]; then
   echo "== conference replay [degraded VoIP, 8 kbit/s narrowband]"
   CONF_PATHS="$(PROFILE=conference FAREND_BITRATE="${CONF_BITRATE:-8k}" \
