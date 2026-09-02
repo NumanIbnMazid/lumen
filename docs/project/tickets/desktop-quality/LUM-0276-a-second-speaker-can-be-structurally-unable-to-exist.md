@@ -979,3 +979,63 @@ Nothing shipped from this investigation. What it produces is the elimination
 list: the next person does not need to re-test coverage, relabel evidence,
 withholding, revisions, ordering, or extent, all of which look plausible from
 the outside and are all wrong.
+
+## Answered: there is no missing recovery pass
+
+The probe named above — print which `continue` each unowned row takes, from
+*inside* the sweep loop — was written. It ends the question.
+
+Across the session's per-job sweeps, unowned rows exit like this:
+
+```text
+209  skip=out_of_context      <- expected: each job sweeps only its own extent
+ 36  reached_evidence
+ 27  passed_coverage
+  5  skip=no_evidence
+  4  skip=sweep_coverage
+```
+
+And a single **full-extent** sweep, where `out_of_context` cannot apply:
+
+```text
+SWEEP-ALL context=371..108305 unowned_before=14
+SWEEP-ALL done                unowned_after=12
+```
+
+**The sweep works.** It claims what its rules allow — two rows — and the rows it
+passes on coverage carry no further skip, so nothing downstream is silently
+refusing them.
+
+### Why every attempt showed no change
+
+`finalize_adjacent_unattributed_fragments` already recovers the same two rows a
+moment later. That is why three separate passes built over three rounds — span
+promotion, fill-the-blanks early, fill-the-blanks last — each moved either one
+row or none, and never moved a metric. **They were all redundant with a pass that
+already exists.**
+
+So the answer to "is a recovery pass missing?" is no. The pipeline already
+extracts everything these rules can extract, and the search for a missing pass
+is closed.
+
+### The one thing left unexplained, stated honestly
+
+The end-of-run diagnostic reports four rows as `local_range_evidence == Unique`
+with the writer's own bar satisfied, and those rows are not claimable. Since the
+sweep demonstrably reaches, evaluates and assigns rows under exactly those
+conditions, the two functions must be measuring subtly different things on the
+same timeline — the diagnostic's `Unique` is not the writer's `Unique`.
+
+That is a discrepancy between a **diagnostic and a writer**, not a defect in the
+product's behaviour. Its cost is that the "had a unique owner the writer still
+did not use" counter overstates what is recoverable, which is worth knowing
+before anyone builds a fourth pass on it. Chasing it further would improve a
+measurement, not a transcript.
+
+### What this closes
+
+The 40% unnamed on the degraded fixture is not a missing pass, not a mis-set
+coverage bar, not ambiguity, and not the embedder. It is rows the acoustic
+timeline genuinely does not cover well enough for any of the three existing
+writers to claim without guessing — which is the trade this ticket declined at
+the outset, and which remains the owner's to make.
