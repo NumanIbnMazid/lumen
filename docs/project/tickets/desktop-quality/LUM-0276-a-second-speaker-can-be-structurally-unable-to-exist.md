@@ -884,3 +884,45 @@ conference. `cargo nextest run` 1567 passed.
 thing that matters rather than a rate: **five readers speak, so five speakers
 must end the meeting durable.** Verified to fail without the fix —
 *"a missing person is never tolerated"* — and to pass with it.
+
+## Correction — the two coverage rules are not the same bar
+
+An earlier update said the remaining unowned rows should be claimable because
+"`local_range_evidence` and the commit-time writer apply the *same* 50% coverage
+bar, so a row that reads `Unique` at the end should have been claimable". That
+is wrong, and the measurement that shows it is the second attempt at the
+fill-the-blanks pass.
+
+Rebuilt after the late-recognition fix, sweeping the **whole** retained timeline
+and restricted to rows with no owner at all — so nothing could be revised, only
+filled. It claimed **zero rows**, while the diagnostic on the same run reports:
+
+```text
+refusal reason: 0 ambiguous, 7 thin/absent coverage, 0 swept-across,
+                5 had a unique owner the writer still did not use
+```
+
+Five rows that `local_range_evidence` calls `Unique`, and the writer refuses
+every one of them. So the two rules genuinely disagree, and the earlier
+explanation — "the row was decided before the timeline was complete" — cannot be
+the whole story, because this pass runs against the final timeline and still
+gets nothing.
+
+Where they differ, on inspection rather than measurement:
+
+- `local_range_evidence` accepts at `coverage * 2 >= duration`; the writer
+  refuses at `overlap * 2 <= row_ms`. At exactly half a row they disagree by
+  construction, though that alone would not account for five rows.
+- `local_range_evidence` drops a long span that *sweeps across* a short row from
+  the candidate set entirely; `local_speaker_evidence` takes the strongest
+  overlapping observation regardless, so the two can be looking at different
+  clusters for the same row.
+
+Which of those accounts for the five is not established here, and guessing has
+already cost this ticket two reverted passes. **The next attempt should start by
+printing both verdicts side by side for the same row**, rather than by assuming
+they agree — which is what the diagnostic added in #364 and #369 makes cheap.
+
+Reverted. What stays is the correction: `Unique` from the diagnostic is not a
+promise that the writer would claim the row, and any future pass built on that
+assumption will claim nothing, exactly as this one did.
