@@ -1744,6 +1744,84 @@ impl SpeakerEngine {
     /// must apply their own bar to the match (LUM-0244's stop-time drain
     /// folds only at the single-observation bar, below which a weak match
     /// would merge one person into another's cluster).
+    /// Whether a settled span still belongs to any cluster, judged against its
+    /// own noise floor rather than a constant (LUM-0276).
+    ///
+    /// The stop-time pass demotes a span whose evidence has gone weak, and it
+    /// decided that with a fixed cosine floor. A fixed floor is exactly what
+    /// this file has already learned does not transfer between recording
+    /// conditions: on a degraded leg every cosine compresses upward, and 9 of
+    /// 37 spans on the conference fixture fall under 0.60 while sitting
+    /// perfectly clear of every rival cluster. Demoting those costs their rows
+    /// a name for a reason that is about the codec, not the speaker.
+    ///
+    /// Read-only, and the same two bars live assignment applies — so a span
+    /// kept here is never one live assignment would have refused.
+    pub fn settled_span_still_belongs(&self, embedding: &[f32]) -> bool {
+        if self.legacy_cluster_state_over_capacity() || !is_usable_embedding(embedding) {
+            return false;
+        }
+        let mut incoming = embedding.to_vec();
+        l2_normalize(&mut incoming);
+        let st = self.read();
+        let mut best: Option<f32> = None;
+        let mut cohort: Vec<f32> = Vec::new();
+        for c in st.clusters.values() {
+            let Some(centroid) = c.embedding.as_deref() else {
+                continue;
+            };
+            if centroid.len() != incoming.len() {
+                continue;
+            }
+            let cos = gates::cosine_similarity(centroid, &incoming);
+            match best {
+                Some(b) if cos <= b => cohort.push(cos),
+                Some(b) => {
+                    cohort.push(b);
+                    best = Some(cos);
+                }
+                None => best = Some(cos),
+            }
+        }
+        let Some(cos) = best else { return false };
+        // The old constant stays exactly as it was, as the confident path. It
+        // is load-bearing: LUM-0267 drew it at 0.60 because two spans at 0.556
+        // and 0.584 were the entire evidence for a 4 500 ms row named after the
+        // wrong reader, and lowering it puts that row back — measured, on the
+        // clean live leg, wrong rows 1 → 2.
+        //
+        // Normalisation is a RESCUE beneath it, not a replacement for it. A
+        // span under the constant survives only if it is decisively closer to
+        // its own cluster than to anything else, at a bar deliberately higher
+        // than assignment's. That is the difference between "weak but
+        // unambiguous", which a compressed scale produces in bulk, and "weak
+        // and contested", which is what the constant was drawn to catch.
+        if cos >= gates::MIN_ACOUSTIC_COSINE_FOR_SINGLE_OBS_MATCH {
+            return true;
+        }
+        if cos < gates::MIN_ACOUSTIC_COSINE_TO_SURVIVE_DEMOTION {
+            return false;
+        }
+        if cohort.len() < gates::MIN_COHORT_FOR_NORMALISED_MATCH {
+            cohort.extend(
+                reference_cohort::reference_cohort_for(embedder::EMBEDDING_MODEL_TAG)
+                    .iter()
+                    .map(|reference| gates::cosine_similarity(&incoming, reference)),
+            );
+        }
+        // No cohort means no floor to judge against, so fall back to the
+        // constant this replaces rather than keeping a span on an unjudged
+        // score. That is the one case where the old behaviour is still the
+        // best available answer.
+        match gates::cohort_z_score(cos, &cohort) {
+            Some(z) => z >= gates::MIN_COHORT_Z_TO_RESCUE_FROM_DEMOTION,
+            // No cohort, no floor to judge against: fall back to the constant,
+            // which here means demoting, because the span is already known to
+            // be under it.
+            None => false,
+        }
+    }
+
     pub fn nearest_cluster_cosine(&self, embedding: &[f32]) -> Option<(String, f32)> {
         if self.legacy_cluster_state_over_capacity() || !is_usable_embedding(embedding) {
             return None;

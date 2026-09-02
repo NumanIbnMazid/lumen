@@ -669,3 +669,60 @@ boundaries through speaker changes — and would have sent the next person to
 rebuild a component that is not at fault. The evidence against it was in the
 same table, two rows below the one being read. Worth recording as a reminder
 that a single row of a sweep is not a finding; the shape of the whole sweep is.
+
+---
+
+## Update — 2026-09-02: the last raw floor, and the first strict improvement in a while
+
+The correction above pointed at extending normalisation to the decisions still
+using a raw cosine floor, rather than at segmentation. There was one left on this
+path, and it was doing real damage.
+
+The stop-time demotion asked `nearest_cosine < 0.60` and nothing else. On the
+degraded conference fixture **9 of 37 spans fall under that constant** while
+sitting clear of every rival cluster — demoted for a reason that is about the
+codec, not the speaker, and every one of them costs its row a name.
+
+### It could not simply be lowered
+
+Tried first, because it is the obvious move. The floor is load-bearing on clean
+audio for exactly the reason LUM-0267 recorded: two spans at 0.556 and 0.584
+were the entire evidence for a 4 500 ms row named after the wrong reader.
+Lowering the constant to 0.50 puts that row back — measured, clean live leg,
+wrong rows **1 → 2**, and the gate failed.
+
+### So normalisation is a rescue underneath it, not a replacement for it
+
+The constant stays exactly as it was, as the confident path. A span below it
+survives only when it is decisively closer to its own cluster than to anything
+else, at a bar deliberately *taller* than assignment's — because this rescues a
+span the confident path has already rejected.
+
+That distinction is the whole idea: **weak but unambiguous** is what a compressed
+scale produces in bulk, and **weak and contested** is what the constant was drawn
+to catch. A single cosine cannot tell them apart; a normalised score can.
+
+Swept on both legs at once, which is the only way this could be chosen:
+
+| rescue z | conference (degraded) | live (clean) |
+|---|---|---|
+| 2.5 | 18 / 0 wrong / 12 | 23 / **2 wrong** / 5 |
+| **3.0** | **18 / 0 wrong / 12** | **22 / 1 wrong / 7 — baseline exactly** |
+| 3.5 | 18 / 0 wrong / 12 | 22 / 1 wrong / 7 |
+| 4.0 | 18 / 0 wrong / 12 | 22 / 1 wrong / 7 |
+
+### Measured
+
+| leg | before | after |
+|---|---|---|
+| **conference (degraded)** | 17 correct / **0 wrong** / 13 unnamed | **18 correct / 0 wrong / 12 unnamed** |
+| live (clean) | 22 / 1 / 7 | **unchanged** |
+| live-paced | 26 / 3 / 1 | **unchanged** |
+| LibriSpeech-20 | DER 17.94% | **unchanged** |
+| meeting | DER 14.87% | **unchanged** |
+| AMI | DER 22.74% | **unchanged** |
+
+A correct row gained and an unnamed row lost on the degraded leg, wrong rows
+still at zero, and nothing else moved at all. No trade — which is the first time
+that has been true since the ticket's original fix, and it is only true because
+the rescue is bounded by the constant instead of replacing it.
