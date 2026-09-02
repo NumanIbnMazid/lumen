@@ -7037,6 +7037,18 @@ impl DbHandle {
         // (the centroids have to be final for "final centroids" to mean
         // anything) and it must not run mid-session, where it would rewrite
         // names a reader is looking at on evidence that is still moving.
+        // LUM-0276: offer every row-owning cluster to library recognition once,
+        // before re-clustering reads the timeline. A cluster whose only row was
+        // claimed at commit time is never handed to recognition by the sweep,
+        // and stays "Speaker N" for the whole meeting however well it matches
+        // an enrolled voice.
+        let late_named = buffer.recognise_unnamed_row_owners();
+        if late_named > 0 {
+            log::info!(
+                "[live-finalize] late library recognition named {late_named} cluster(s) that \
+                 the attribution sweep never offered"
+            );
+        }
         let recluster = buffer.reconcile_local_timeline_against_final_centroids();
         if let Some((start_ms, end_ms)) = recluster.changed_extent {
             // Re-run the ordinary attribution over exactly what moved — never
