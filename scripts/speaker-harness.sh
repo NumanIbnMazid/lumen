@@ -8,6 +8,7 @@
 #   scripts/speaker-harness.sh meeting    # meeting-shaped committed fixture only
 #   scripts/speaker-harness.sh live       # the LIVE row-binding path, no vendor
 #   scripts/speaker-harness.sh live-paced # + the second relabel writer (~110 s)
+#   scripts/speaker-harness.sh conference # the degraded VoIP condition (LUM-0276)
 #   scripts/speaker-harness.sh ami        # owner-hosted natural-meeting leg only
 #   scripts/speaker-harness.sh library    # identification-only leg (no network)
 #
@@ -23,6 +24,16 @@
 #   ami         — the deterministic 720–840 s window of AMI ES2004a scored
 #                 against truth derived from the official manual words layer.
 #                 Audio and annotations come only from AMI owner endpoints.
+#   conference  — the same meeting-shaped fixture rendered the way Lumen
+#                 actually records a call: one reader as a clean local
+#                 microphone, the rest band-limited and Opus-coded at 8 kbit/s
+#                 as a far end, then summed as the mixer sums them. Every other
+#                 leg is stitched single-channel studio speech, which cannot
+#                 express the condition the owner reported — cosines compress
+#                 upward on a degraded leg until the absolute match floor stops
+#                 discriminating, one cluster absorbs the meeting, and a
+#                 participant never appears at all. This leg is the only one
+#                 that reproduces it (LUM-0276).
 #
 # Models: token-free sherpa-onnx GitHub releases. The embedder is fetched here
 # if absent; the pyannote segmentation model is fetched by the test itself
@@ -310,6 +321,75 @@ fi
 # correct 83.3% against 70.0%, unnamed 3.3% against 13.3% — which is the
 # measured case for the second writer being worth having.
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# 2e. Leg: the degraded VoIP condition (LUM-0276). Opt-in: `conference`.
+#
+# Gated on the two numbers that describe the reported bug rather than on DER:
+# how much of the transcript is given to the WRONG person, and whether every
+# participant appears at all. A leg that scores well on DER while one speaker is
+# missing has not measured the complaint.
+# ---------------------------------------------------------------------------
+if [ "$LEG" = "conference" ]; then
+  echo "== conference replay [degraded VoIP, 8 kbit/s narrowband]"
+  CONF_PATHS="$(PROFILE=conference FAREND_BITRATE="${CONF_BITRATE:-8k}" \
+    FAREND_BAND="${CONF_BAND:-highpass=f=300,lowpass=f=3400}" \
+    LUMEN_MEETING_FIXTURE_ONLY=1 bash "$ROOT/scripts/der-meeting-turn-benchmark.sh" | tail -2)"
+  CONF_WAV="$(printf '%s\n' "$CONF_PATHS" | head -1)"
+  CONF_JSON="$(printf '%s\n' "$CONF_PATHS" | tail -1)"
+  CONF_FINALS="$(dirname "$CONF_WAV")/conf-finals.json"
+  python3 - "$CONF_JSON" "$CONF_FINALS" <<'PYEOF'
+import json, sys
+segments = json.load(open(sys.argv[1]))
+json.dump(
+    [
+        {
+            "start_ms": int(round(s["start"] * 1000)),
+            "end_ms": int(round(s["end"] * 1000)),
+            "text": f"turn {i}",
+            "language": "en",
+            "turn_key": f"t{i}",
+        }
+        for i, s in enumerate(segments)
+    ],
+    open(sys.argv[2], "w"),
+)
+PYEOF
+  CONF_PROFILES="$(dirname "$CONF_WAV")/conf-profiles.json"
+  cat > "$CONF_PROFILES" <<PROFILES
+{"A":"$ROOT/fixtures/audio/librispeech/1089.wav",
+ "B":"$ROOT/fixtures/audio/librispeech/1188.wav",
+ "C":"$ROOT/fixtures/audio/librispeech/121.wav",
+ "D":"$ROOT/fixtures/audio/librispeech/1221.wav"}
+PROFILES
+  LOG="$OUT/gate-conference.log"
+  if ( cd "$TAURI" && env \
+      LUMEN_LIVE_REPLAY_WAV="$CONF_WAV" \
+      LUMEN_LIVE_REPLAY_FINALS="$CONF_FINALS" \
+      LUMEN_LIVE_REPLAY_TRUTH_SEGMENTS="$CONF_JSON" \
+      LUMEN_LIVE_REPLAY_PROFILES="$CONF_PROFILES" \
+      LUMEN_LIVE_REPLAY_TRUTH=4 \
+      LUMEN_LIVE_REPLAY_MAX_SPURIOUS="${CONF_MAX_SPURIOUS:-2}" \
+      LUMEN_LIVE_REPLAY_MAX_WRONG_PCT="${CONF_MAX_WRONG_PCT:-5}" \
+      LUMEN_LIVE_REPLAY_MAX_UNNAMED_PCT="${CONF_MAX_UNNAMED_PCT:-50}" \
+      cargo test --bin lumen speaker_engine::der_eval::captured_live_local_first_replay \
+      -- --ignored --nocapture ) > "$LOG" 2>&1; then
+    grep -E "live row truth|distinct transcript owners|library recognition|^  \"A" "$LOG" || true
+    # Coverage is the point of this leg, so assert it here rather than trusting
+    # the shared row gate: the reported bug was a participant who never existed,
+    # and every row can be right about the three people who did.
+    if ! grep -q "distinct-readers-covered=4/4" "$LOG"; then
+      grep -E "live row truth" "$LOG" || true
+      echo "!! conference gate FAILED — a participant is missing entirely (full log: $LOG)"
+      exit 1
+    fi
+    echo "  conference gate PASS"
+  else
+    tail -30 "$LOG"
+    echo "!! conference gate FAILED — full log: $LOG"
+    exit 1
+  fi
+fi
+
 if [ "$LEG" = "live-paced" ]; then
   echo "== live-path replay, PACED + boundary lane [meeting-shaped-4spk]"
   PACED_PATHS="$(LUMEN_MEETING_FIXTURE_ONLY=1 bash "$ROOT/scripts/der-meeting-turn-benchmark.sh" | tail -2)"
