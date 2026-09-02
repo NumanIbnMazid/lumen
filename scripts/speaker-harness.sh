@@ -400,7 +400,7 @@ PROFILES
       LUMEN_LIVE_REPLAY_MAX_UNNAMED_PCT="${CONF_MAX_UNNAMED_PCT:-50}" \
       cargo test --bin lumen speaker_engine::der_eval::captured_live_local_first_replay \
       -- --ignored --nocapture ) > "$LOG" 2>&1; then
-    grep -E "live row truth|unidentified split|provenance track|distinct transcript owners|library recognition|^  \"A" "$LOG" || true
+    grep -E "live row truth|unidentified split|unowned split|refusal reason|final-timeline fill|provenance track|distinct transcript owners|library recognition|^  \"A" "$LOG" || true
     # Coverage is the point of this leg, so assert it here rather than trusting
     # the shared row gate: the reported bug was a participant who never existed,
     # and every row can be right about the three people who did.

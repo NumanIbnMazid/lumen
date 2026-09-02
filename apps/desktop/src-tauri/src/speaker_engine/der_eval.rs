@@ -3951,6 +3951,48 @@ fn captured_live_local_first_replay() {
         .iter()
         .filter(|segment| segment.speaker_id.is_none())
         .count();
+    // LUM-0276 diagnostic: an unowned row is either a row the acoustic timeline
+    // never covered, or one it covered and the bars refused. Those have
+    // completely different fixes and the count alone cannot tell them apart.
+    {
+        let timeline = buffer.local_timeline_snapshot_for_test();
+        let (mut uncovered, mut covered_but_refused) = (0usize, 0usize);
+        for segment in segments.iter().filter(|s| s.speaker_id.is_none()) {
+            let overlap: i64 = timeline
+                .iter()
+                .map(|(start, end, _)| {
+                    (segment.end_ms.min(*end) - segment.start_ms.max(*start)).max(0)
+                })
+                .sum();
+            if overlap == 0 {
+                uncovered += 1;
+            } else {
+                covered_but_refused += 1;
+            }
+        }
+        println!(
+            "unowned split: {uncovered} row(s) the timeline never covered, \
+             {covered_but_refused} covered but refused by the bars"
+        );
+        // Which bar refused them. Ambiguity and thin coverage are different
+        // failures with different fixes, and the count of "refused" cannot
+        // distinguish them.
+        let (mut ambiguous, mut thin, mut swept, mut other) = (0, 0, 0, 0);
+        for segment in segments.iter().filter(|s| s.speaker_id.is_none()) {
+            match buffer.local_range_evidence_for_test(segment.start_ms, segment.end_ms) {
+                crate::live_transcript_buffer::LocalRangeEvidenceKind::Ambiguous => ambiguous += 1,
+                crate::live_transcript_buffer::LocalRangeEvidenceKind::None => thin += 1,
+                crate::live_transcript_buffer::LocalRangeEvidenceKind::SweepContradiction => {
+                    swept += 1
+                }
+                crate::live_transcript_buffer::LocalRangeEvidenceKind::Unique => other += 1,
+            }
+        }
+        println!(
+            "refusal reason: {ambiguous} ambiguous (two clusters), {thin} thin/absent coverage, \
+             {swept} swept-across, {other} had a unique owner the writer still did not use"
+        );
+    }
     let owned_but_unnamed_rows = visible_unidentified.saturating_sub(unowned_rows);
     let durable_document = crate::db::transcript_document::transcript_json_from_live_buffer(
         &buffer,
