@@ -395,3 +395,64 @@ It is not perfection and does not claim to be. On a heavily degraded leg the
 embedder genuinely cannot separate some voices, and no decision rule downstream
 can recover information the audio does not carry. What it can do — and now
 does — is refuse to guess instead of merging two people.
+
+---
+
+## Update — 2026-09-02 (last): the unnamed rate is not a stale-verdict problem
+
+The fix above trades wrong names for honest blanks, and on the degraded fixture
+that raised unnamed rows from 23% to 43%. Those rows are the obvious next thing
+to win back, so the obvious mechanism was built and measured.
+
+### Attempt: promote refused spans at stop time
+
+The reasoning was sound and is worth keeping. A span is refused when the engine
+cannot say whose it is *at that moment*, judged against centroids that early in
+a meeting barely exist. `reconcile_local_timeline_against_final_centroids`
+already acts on exactly that asymmetry — but only in one direction, demoting
+spans whose evidence has weakened by the end. Nothing ever reconsidered a span
+the engine could not place at second twenty and could place easily two minutes
+later.
+
+It could not even try: the refusal sites in `embedding_worker` recorded the
+span's time range through `record_unresolved_local_speaker_segment` and dropped
+the embedding on the floor, so the verdict was permanent however much the engine
+learned afterwards.
+
+Built: the embedding retained in its own store, a `cluster_for_settled_span`
+judgement applying the same absolute floor and the same cohort-normalised lead
+as live assignment, and a promotion half running before demotion (and
+snapshotting first, so the two halves cannot hand each other the same span).
+
+**It works mechanically and changes nothing measurable.**
+
+```text
+[recluster] promoted 9 of 9 unresolved span(s) against final centroids
+```
+
+Every refused span was placed, and every number was identical to the run
+without it — 17 correct, 0 wrong, 13 unnamed, `visible-unidentified` 13/30,
+5 distinct owners. Not a single row moved.
+
+Reverted, on this repository's own standard: a change that cannot be shown to
+help does not ship, however good its argument. LUM-0267 recorded four such
+attempts for the same reason.
+
+### What it ruled out, which is the useful part
+
+The remaining unnamed rows are **not** rows waiting for a cluster. They already
+have one — 9 of them gained an owner and stayed unnamed. So the bottleneck is
+downstream of assignment, in one of two places, and a future attempt should
+establish which before writing anything:
+
+- **Library naming of small clusters.** `visible_unidentified` counts a row as
+  unidentified when its speaker is not *durable* — `match_source ==
+  "provisional"`. In this run `A3` has one observation and is
+  `named=None match_source=unknown`, so its rows read as unnamed no matter how
+  confidently they are attributed. The row has an owner; the owner has no name.
+- **The attribution sweep's coverage bar.** LUM-0267 already found that
+  re-running attribution over a changed extent uses a lower coverage bar than
+  the commit path, and deliberately scoped the re-run because of it. Promoted
+  spans may simply not cover enough of a row to claim it.
+
+Both are testable cheaply, and neither is what this attempt assumed.
