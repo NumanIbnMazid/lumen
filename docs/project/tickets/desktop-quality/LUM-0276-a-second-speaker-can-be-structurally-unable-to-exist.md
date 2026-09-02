@@ -774,3 +774,56 @@ The fixture it needs is one where a speaker's first sighting is remembered and
 never corroborated — a brief participant whose only turns are short. The
 `brief-speaker` profile already builds that shape; what does not exist is a
 replay lane that drives the drain.
+
+## Follow-on — a fixture that reproduces "cannot assign a name to Speaker N"
+
+The drain gray zone above was left with "no fixture executes this path". One now
+does, and it found something better than the thing it was built for.
+
+`PROFILE=single-turn` adds a fifth pinned reader who speaks **exactly once**, for
+1.3 seconds. One turn is the point: two would corroborate each other and the
+sighting would never reach the stop-time drain. It is also, straightforwardly,
+the person on a call who says one thing all meeting.
+
+### What it shows
+
+```text
+live row truth: rows=31 correct=26 (83.9%) wrong=2 (6.5%) unnamed=3 (9.7%)
+                distinct-readers-covered=5/5
+
+  "A1": obs=12 best=A cos=0.949 runner_up=0.397 named=Some("A")  match_source=voice_library
+  "A2": obs=8  best=C cos=0.966 runner_up=0.214 named=Some("C")  match_source=voice_library
+  "A3": obs=8  best=D cos=0.960 runner_up=0.284 named=Some("D")  match_source=voice_library
+  "A4": obs=2  best=B cos=0.908 runner_up=0.262 named=Some("B")  match_source=voice_library
+  "A5": obs=1  best=E cos=0.684 runner_up=0.114 named=None       match_source=provisional
+```
+
+Reader E **is** detected. Their cluster exists, holds their row, and matches
+their enrolled profile at 0.684 against a runner-up of 0.114 — a margin of 0.57,
+unambiguous by any measure, and comfortably past the 0.60 single-observation
+naming floor that exists precisely for this case.
+
+**And they are never named.** `named=None`, `match_source=provisional`. In the
+app that row reads "Speaker 5" and stays that way.
+
+That is the owner's second complaint, reproduced deterministically for the first
+time: not a wrong name, not a merged cluster — a speaker the engine has
+correctly separated, correctly matched, and will not name.
+
+### Where it is not
+
+The obvious suspect was the naming path preferring its cohort-normalised verdict
+over the raised single-observation floor. Instrumented, that is wrong: every
+verdict the path reaches is `Match`, including a one-observation cluster at
+best=0.848 / z=9.2. **There is no verdict logged for 0.684 at all** — the library
+match is never *attempted* for that cluster.
+
+So the defect is upstream of the decision, in whatever gates which clusters get
+offered to library recognition. That is a much narrower place to look than
+"naming is broken", and it is where the next attempt should start.
+
+### Shipped as a fixture, not a fix
+
+The profile is committed because it reproduces a reported symptom that nothing
+else here could, and because a defect with a deterministic reproduction is a
+different kind of problem from one described in a sentence. No behaviour changed.
