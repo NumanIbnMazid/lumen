@@ -455,6 +455,17 @@ pub(crate) const FINALIZE_LOCAL_TIMELINE_REASON: &str = "finalize_local_timeline
 /// from a row that was never named at all.
 pub(crate) const RECLUSTER_EVIDENCE_WITHDRAWN: &str = "recluster_evidence_withdrawn";
 
+/// Measurement-only tag for [`LocalRangeEvidence`], so the harness can tell an
+/// ambiguous row from a thinly-covered one. The counts alone cannot, and the
+/// two have different fixes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalRangeEvidenceKind {
+    Unique,
+    Ambiguous,
+    SweepContradiction,
+    None,
+}
+
 /// What [`LiveTranscriptBuffer::reconcile_local_timeline_against_final_centroids`]
 /// did, so the caller can re-run attribution over exactly what moved.
 #[derive(Debug, Default, Clone, Copy)]
@@ -5136,6 +5147,22 @@ impl LiveTranscriptBuffer {
         }
     }
 
+    /// Which verdict `local_range_evidence` reaches for a range, as a plain
+    /// tag. For measurement only — the harness needs to tell an ambiguous row
+    /// from a thinly-covered one, and the counts alone cannot.
+    pub fn local_range_evidence_for_test(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> LocalRangeEvidenceKind {
+        match self.local_range_evidence(start_ms, end_ms) {
+            LocalRangeEvidence::Unique(_) => LocalRangeEvidenceKind::Unique,
+            LocalRangeEvidence::Ambiguous => LocalRangeEvidenceKind::Ambiguous,
+            LocalRangeEvidence::SweepContradiction => LocalRangeEvidenceKind::SweepContradiction,
+            LocalRangeEvidence::None => LocalRangeEvidenceKind::None,
+        }
+    }
+
     pub fn record_local_speaker_segment(&self, start_ms: i64, end_ms: i64, cluster_id: String) {
         if end_ms <= start_ms || cluster_id.is_empty() {
             return;
@@ -7061,6 +7088,14 @@ impl LiveTranscriptBuffer {
     /// Returns the distinct local cluster ids that own rows in the window so the
     /// worker can retry enrolled-voice recognition for each one.
     pub fn attribute_segments_to_local_speakers_in_range(
+        &self,
+        context_start_ms: i64,
+        context_end_ms: i64,
+    ) -> (Vec<String>, usize) {
+        self.attribute_segments_in_range(context_start_ms, context_end_ms)
+    }
+
+    fn attribute_segments_in_range(
         &self,
         context_start_ms: i64,
         context_end_ms: i64,
