@@ -509,6 +509,40 @@ remembered rather than originated, and the stop-time drain then folds or drops
 it. Confirming that needs a turn-to-truth mapping in the scorer so a refused
 sighting can be named — which the fixture supports and the probe did not yet do.
 
+## The achievable outcome is a trade, and it is the owner's call
+
+Criterion 1 below asks for 5 clusters from 5 participants. On the evidence
+gathered here that may not be reachable with the current embedder, and it is
+worth saying so before someone spends a week on it.
+
+The fifth participant's speech sits inside the timeline holes. Recovering them
+means embedding and clustering turns the engine refused, and those refusals are
+the measured ones: below 600 ms a padded window is at least half borrowed, and
+`no_score_threshold_can_separate_a_half_borrowed_window` shows the true and
+wrong score distributions overlap almost completely there. That is an evidence
+limit, not a threshold choice.
+
+What *is* reachable is the other half. The four wrong rows are named from
+adjacent evidence in regions with no local span. A change that makes the writer
+**refuse** rather than borrow would move them out of `wrong` and into `unnamed`:
+
+| metric | today | after such a change | gate |
+| --- | ---: | ---: | ---: |
+| wrong | 11.4% | ~0% | ceiling 10% |
+| unnamed | 28.6% | ~40% | ceiling 40% |
+| readers covered | 4/5 | 4/5 | wants 5 |
+
+That is the refusal-versus-error trade this repository has measured repeatedly,
+arriving here in its sharpest form: it trades the owner's first reported symptom
+("one speaker's transcription falls into other speaker") against their second
+("cannot assign a name"). It also lands `unnamed` exactly on its ceiling, with
+no headroom.
+
+**Which of those two symptoms matters more is not a decision this ticket should
+take on the owner's behalf.** Both were reported; only one can improve without
+new evidence. Recorded here so the choice is explicit rather than smuggled in
+as a threshold change.
+
 ## Acceptance criteria
 
 1. `dominant-conference` reports 5 clusters for 5 participants at 24k.
