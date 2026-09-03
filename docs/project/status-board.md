@@ -198,7 +198,6 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
-| [LUM-0283](./tickets/desktop-quality/LUM-0283-the-recap-turn-splitter-cannot-see-a-non-latin-sentence-end.md) | The recap's turn splitter cannot see a non-Latin sentence end (an ASCII-only predicate gated the only split condition; a Bengali turn reached 629 chars where Latin split at 399) | desktop-quality | P1 | #393 |
 | [LUM-0224](./tickets/desktop-quality/LUM-0224-a-saved-meeting-never-benefits-from-a-later-speaker-fix.md) | A saved meeting never benefits from a later speaker fix (option B landed in branch: the saved transcript now says so; option A still the owner's call) | desktop-quality | P1 | #286 |
 | [LUM-0227](./tickets/desktop-quality/LUM-0227-copied-transcript-text-is-corrupted-by-the-display-layer.md) | Copied transcript text is corrupted by the display layer (clipboard half landed in branch; the ingest half is blocked on capturing a raw token stream per vendor) | desktop-quality | P1 | #289 |
 | [LUM-0228](./tickets/desktop-quality/LUM-0228-a-block-of-one-speakers-lines-can-only-be-corrected-one-row-at-a-time.md) | A block of one speaker's lines can only be corrected one row at a time (landed in branch: the block header now changes the whole block's speaker) | desktop-quality | P1 | #290 |
@@ -422,6 +421,7 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
+| [LUM-0283](./tickets/desktop-quality/LUM-0283-the-recap-turn-splitter-cannot-see-a-non-latin-sentence-end.md) | The recap's turn splitter cannot see a non-Latin sentence end (an ASCII-only predicate gated the only split condition; a Bengali turn reached 629 chars where Latin split at 399) | desktop-quality | P1 | #393 |
 | [LUM-0278](./tickets/desktop-quality/LUM-0278-the-exported-transcript-still-breaks-sentences.md) | The exported transcript still breaks sentences in half (the display rule never reached the Rust exporters; 38% of adjacent exported lines split a sentence, now 2%) | desktop-quality | P1 | #381 |
 | [LUM-0281](./tickets/operations/LUM-0281-the-head-of-line-test-needs-a-quiet-machine.md) | The head-of-line test fails deterministically on Linux (the harness gives every arm a 4 KiB receive window, including the ones whose premise is that the socket is not the bottleneck) | operations | P1 | #387 |
 | [LUM-0233](./tickets/desktop-quality/LUM-0233-a-paragraphs-line-breaks-fall-mid-sentence.md) | A paragraph's line breaks fall mid-sentence (landed in commit `a60a912f`; live breaks 44 → 5, and LUM-0278 carries the same rule to the readable exporters) | desktop-quality | P1 | #294 |
