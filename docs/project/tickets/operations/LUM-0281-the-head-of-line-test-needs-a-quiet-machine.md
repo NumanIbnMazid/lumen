@@ -1,14 +1,14 @@
 # LUM-0281 — The head-of-line test fails deterministically on Linux
 
-**Status:** In Progress
+**Status:** Done
 **Track:** operations
 **Priority:** P1
 **Type:** bug
 **Owner:** Numan Ibn Mazid
 **Created:** 2026-09-03
-**Updated:** 2026-09-03
+**Updated:** 2026-09-04
 **Issue:** https://github.com/NumanIbnMazid/lumen/issues/387
-**Landed:**
+**Landed:** commit 97218e01
 
 ## Problem
 
