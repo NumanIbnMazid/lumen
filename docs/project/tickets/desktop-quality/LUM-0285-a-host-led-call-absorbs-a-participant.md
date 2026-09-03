@@ -509,6 +509,44 @@ remembered rather than originated, and the stop-time drain then folds or drops
 it. Confirming that needs a turn-to-truth mapping in the scorer so a refused
 sighting can be named — which the fixture supports and the probe did not yet do.
 
+## Delivered: names the timeline does not support are withdrawn
+
+The trade below was reasoned about and then **measured**, and the measurement was
+kinder than the arithmetic suggested.
+
+`LiveTranscriptBuffer::withdraw_unsupported_names` runs last in the meeting-save
+sequence, after every other repair has had its chance to supply the missing
+evidence. It clears a row's speaker when **no span for that cluster overlaps the
+row at all**. Deliberately narrow: a thin overlap is left alone, because thin
+coverage is what the commit-time bar already weighs, and re-judging it here would
+duplicate that decision with less context. An empty timeline withdraws nothing —
+before the embedder has produced anything, every name is unsupported by this
+rule's own definition, and acting on that would be a catastrophe rather than a
+repair.
+
+| leg | wrong | unnamed | readers covered | |
+| --- | --- | --- | --- | --- |
+| `dominant-live` | **11.4% → 8.6%** | 28.6% → 31.4% | 4/5 | now **under** its 10% ceiling |
+| `live` | 3.3% | 23.3% | 4/4 | **unchanged**, PASS |
+| `live-paced` | 10.0% | 3.3% | 4/4 | **unchanged**, PASS |
+| `single-turn` | 6.5% | 9.7% | 5/5 | **unchanged**, PASS |
+| `conference` | 0.0% | 40.0% | 4/4 | **unchanged**, PASS |
+
+The feared regression did not occur. `live-paced` sits on a 4% unnamed ceiling
+with a single row of headroom, and it is **untouched** — because on the balanced
+fixtures every named row genuinely has a span behind it. Only the host-led leg
+had names with nothing under them, which is precisely the condition this ticket
+is about.
+
+Not wired into the mid-session heartbeat, on purpose. There the embedder is
+behind the words, so a name can lack support simply because its span has not
+arrived; withdrawing then would un-name rows that are about to be earned.
+
+**What this does not fix.** `distinct-readers-covered` stays at 4/5 — the fifth
+participant's speech is in the timeline holes, and recovering it is the evidence
+limit recorded above, not something this pass can reach. The leg still fails on
+criterion 1, correctly.
+
 ## The achievable outcome is a trade, and it is the owner's call
 
 Criterion 1 below asks for 5 clusters from 5 participants. On the evidence
