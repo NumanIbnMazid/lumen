@@ -29,9 +29,12 @@ recording UI, or persistence.
 | --- | --- | --- | --- |
 | `nspk` | 20 committed CC BY 4.0 LibriSpeech excerpts, exact synthetic truth | DER ≤ 0.20, time-weighted B3-F1 ≥ 0.945, no over-split | **PASS** — shipped-threshold DER 17.94%, B3-F1<sub>tw</sub> 0.957, 15 clusters ≤ 20 truth |
 | `meeting` | four pinned readers, long explanations plus one-second interjections | DER ≤ 0.18, B3-F1<sub>tw</sub> ≥ 0.98, no over-split | **PASS** — DER 14.87%, B3-F1<sub>tw</sub> **1.000**, purity 1.000, 4 clusters = 4 truth |
+| `ami` | the deterministic 720-840 s window of AMI ES2004a, natural overlapping speech, truth from the official manual words layer | DER ≤ 0.38, B3-F1<sub>tw</sub> ≥ 0.960, no over-split | **PASS** — DER 22.74%, B3-F1<sub>tw</sub> 0.967, 4 clusters = 4 truth |
 | `conference` | the meeting fixture rendered as one clean local mic plus a band-limited 8 kbit/s Opus far end, summed as the mixer sums it | degraded-condition gate | **PASS** — 30 rows: 18 correct (60.0%), **0 wrong**, 12 unnamed (40.0%); 4/4 readers covered |
 | `single-turn` | a participant who speaks exactly once | single-turn gate | **PASS** — 31 rows: 26 correct (83.9%), 2 wrong (6.5%), 3 unnamed (9.7%); 5/5 readers covered |
 | `library` | 20 enrolled readers, second half of each held out, scored below the 1200 ms embedding floor | identification gate | **PASS** — named correctly 138 (98.6%), **named wrong 0 (0.0%)** |
+| `live` | the live row-binding path on the meeting fixture, no vendor | live-path gate | **PASS** — 30 rows: 22 correct (73.3%), 1 wrong (3.3%), 7 unnamed; 4/4 readers; all four clusters named from the library at cos 0.92-0.96 against runner-ups 0.17-0.36 |
+| `live-paced` | the same path plus the second relabel writer | paced live-path gate | **PASS** — 30 rows: 26 correct (86.7%), 3 wrong (10.0%), 1 unnamed; 4/4 readers |
 
 ### What the numbers say about each reported symptom
 
@@ -54,6 +57,11 @@ cos median 0.468, z median 3.52). That is why the shipped guard refuses the
 half-borrowed window outright instead of thresholding it —
 `no_score_threshold_can_separate_a_half_borrowed_window` pins the finding. With
 the guard on, every 600 ms turn is refused and none is misnamed.
+
+**The trade is visible directly.** `live` leaves 7 rows unnamed and gets 1
+wrong; `live-paced`, which adds the second relabel writer, leaves 1 unnamed and
+gets 3 wrong. Same audio, same truth. Naming more rows costs wrong names, which
+is worth knowing before anyone tunes toward "no unknowns".
 
 **Residual accuracy gap.** The largest one is refusal, not error: 40% of rows on
 the degraded conference leg stay unnamed, and that leg also yields 6 distinct
