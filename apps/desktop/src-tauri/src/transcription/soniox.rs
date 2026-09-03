@@ -2942,7 +2942,21 @@ mod uplink_replay {
         // window. Production peers are remote; this small test-only window
         // makes the slow-consumer condition deterministic with the shipped
         // 10-second uplink ceiling.
-        let _ = socket2::SockRef::from(&stream).set_recv_buffer_size(4 * 1_024);
+        //
+        // Only for a vendor that is *deliberately* slow (LUM-0281). A greedy
+        // vendor is the control: arms that pass `consume_rate == 0.0` are
+        // asserting the socket cannot be the bottleneck, and a 4 KiB window
+        // makes it one — the writer then blocks waiting for window updates no
+        // matter how fast the peer reads. That defeat is platform-dependent,
+        // which is worse than either outcome: macOS clamps this call away so
+        // the arm passed for the wrong reason, while Linux honours it and the
+        // head-of-line arm failed *deterministically* in CI at
+        // blocked=8381ms against starved=4062ms, repeatable to the millisecond
+        // across retries. Give a greedy peer the OS default so "the socket
+        // cannot be the cause" is true by construction on every platform.
+        if consume_rate > 0.0 {
+            let _ = socket2::SockRef::from(&stream).set_recv_buffer_size(4 * 1_024);
+        }
         let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
             return;
         };
