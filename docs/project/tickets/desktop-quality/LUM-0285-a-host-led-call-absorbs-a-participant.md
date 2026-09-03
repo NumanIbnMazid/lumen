@@ -547,6 +547,44 @@ participant's speech is in the timeline holes, and recovering it is the evidence
 limit recorded above, not something this pass can reach. The leg still fails on
 criterion 1, correctly.
 
+## The lost participant is not recoverable by tuning — measured
+
+The remaining failure after the fix above is `distinct-readers-covered = 4/5`.
+The obvious next lever is the corroboration bar: a distinct sighting only
+originates a participant if an earlier unmatched sighting resembles it, cosine
+in `[MIN_ACOUSTIC_COSINE_FOR_MATCH, MAX_ACOUSTIC_COSINE_FOR_CORROBORATION)` —
+0.40 to 0.90. If the fifth participant's sightings were landing just under 0.40,
+a small adjustment would recover them.
+
+They are not close. Every distinct sighting on the failing fixture, with its
+best cosine against the sightings already waiting:
+
+| sighting | nearest pending | verdict |
+| --- | ---: | --- |
+| turn 1 | 0.876 | corroborates |
+| turn 17 | **0.243** | no partner |
+| turn 18 | **0.184** | no partner |
+| turn 19 | **0.095** | no partner |
+| turn 20 | 0.578 | corroborates |
+| turn 24 | **0.131** | no partner |
+| turn 26 | 0.412 | corroborates |
+| turn 27 | 0.410 | corroborates |
+
+The ones that corroborate sit at 0.41 to 0.88. The ones that fail sit at **0.09
+to 0.24** — not near the bar, and not near each other. Two sightings of one
+voice do not produce cosines like that; these embeddings carry almost no shared
+speaker signal.
+
+Lowering the floor to admit 0.24 would not reunite a participant with themselves.
+It would pair whatever happened to be waiting, which is how a fixture mints a
+phantom — the defect LUM-0267 tightened `MAX_ACOUSTIC_COSINE_FOR_DISTINCT_SINGLE_OBS`
+from 0.30 to 0.15 to stop.
+
+**So the fifth participant is unrecoverable with the current embedder**, and
+criterion 1 of this ticket is not reachable by any threshold. That is the same
+evidence limit recorded above, now measured at the corroboration step
+specifically rather than inferred from turn lengths.
+
 ## The achievable outcome is a trade, and it is the owner's call
 
 Criterion 1 below asks for 5 clusters from 5 participants. On the evidence
