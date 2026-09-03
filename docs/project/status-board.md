@@ -198,6 +198,7 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
+| [LUM-0285](./tickets/desktop-quality/LUM-0285-a-host-led-call-absorbs-a-participant.md) | A host-led call over a degraded leg absorbs a participant (reproduced: 4 clusters for 5 participants; neither the shape nor the degradation does it alone) | desktop-quality | P1 | #403 |
 | [LUM-0224](./tickets/desktop-quality/LUM-0224-a-saved-meeting-never-benefits-from-a-later-speaker-fix.md) | A saved meeting never benefits from a later speaker fix (option B landed in branch: the saved transcript now says so; option A still the owner's call) | desktop-quality | P1 | #286 |
 | [LUM-0227](./tickets/desktop-quality/LUM-0227-copied-transcript-text-is-corrupted-by-the-display-layer.md) | Copied transcript text is corrupted by the display layer (clipboard half landed in branch; the ingest half is blocked on capturing a raw token stream per vendor) | desktop-quality | P1 | #289 |
 | [LUM-0228](./tickets/desktop-quality/LUM-0228-a-block-of-one-speakers-lines-can-only-be-corrected-one-row-at-a-time.md) | A block of one speaker's lines can only be corrected one row at a time (landed in branch: the block header now changes the whole block's speaker) | desktop-quality | P1 | #290 |
