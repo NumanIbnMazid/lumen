@@ -238,6 +238,63 @@ So the engine is not deciding badly in those regions. It is deciding with
 nothing, and the commit-time writer's only remaining move is the adjacent
 speaker — which is exactly what the wrong rows do.
 
+### Two symptoms, two mechanisms
+
+The per-row trace separates them. `LUMEN_LIVE_REPLAY_TRACE_WRONG=1` on the
+failing run:
+
+```
+row 64300..65800 (1500ms) truth=B got=A reason=local_first_window spans=[64000..67999 A +1500ms]
+row 69500..70700 (1200ms) truth=B got=A reason=local_first_window spans=[68000..70143 A +643ms]
+row 78400..79000  (600ms) truth=E got=D reason=local_first_window spans=[76000..78970 D +570ms]
+row 90800..91900 (1100ms) truth=B got=A reason=local_first_window spans=[90716..91240 B +440ms]
+```
+
+**The wrong rows are not uncovered. They are covered by a span that is too
+coarse.** Those spans run 2.1 s, 2.9 s and 4.0 s against turns of 0.6-1.5 s, and
+they begin at 64000, 68000 and 76000 — exactly the acoustic cadence boundaries,
+with `cadence=4000ms`. They are whole job windows.
+
+So within one four-second acoustic job containing a hand-off, segmentation
+emitted a **single** turn, the job decided one cluster for it, and the entire
+window was recorded as that speaker. A short contribution sharing a window with
+a long one is therefore filed under the long one — which is precisely "one
+speaker's transcription falls into another speaker".
+
+The last row is worth noting separately and is **unresolved**: its only
+overlapping span says **B**, which is the truth, and the row was still written
+as A. The trace lists every span overlapping the row, so on the evidence shown
+there was no A anywhere near it.
+
+Two candidate explanations, neither confirmed:
+
+- **The trace compares different moments.** It prints the timeline *snapshot
+  taken at the end*, while `local_first_window` decided live. If the timeline is
+  rewritten after a speaker merge — `local_timeline_rewrites_orphan_after_speaker_merge`
+  is a test in `live_transcript_buffer.rs`, so it happens — the spans shown need
+  not be the spans the writer saw. That would make this a limitation of the
+  trace rather than a defect.
+- **A genuine disagreement** between the row's own acoustic assignment and the
+  timeline covering it, resolved the wrong way.
+
+Ruled out: the LUM-0277 channel-provenance path. `sole_local_owner_for` requires
+`channel_verdict_for` to return `Local`, which needs recorded provenance, and
+this leg supplies none — unlike the `conference` leg, which computes it from the
+fixture's two channels. So that rule cannot have named this row.
+
+Worth resolving before anyone trusts a per-row trace from this leg.
+
+**So the two reported symptoms have two different causes**, and conflating them
+is what made this ticket wander:
+
+| symptom | mechanism |
+| --- | --- |
+| a row carries somebody else's name | a job window spanning a hand-off is labelled with one speaker, so the shorter contribution inherits the longer one's identity |
+| a row carries no name at all | a refused turn writes no span, consecutive refusals merge into multi-second holes, and rows in a hole have no evidence |
+
+Both are upstream of every threshold this ticket eliminated. Neither is a
+similarity bar being wrong.
+
 ### Why the holes form: the timeline records decisions, not speech
 
 `embedding_worker.rs` pushes a span only inside `if let Some(cluster_id) =
