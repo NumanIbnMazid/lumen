@@ -3916,6 +3916,12 @@ fn captured_live_local_first_replay() {
     }
     let provider_correlated = buffer.finalize_provider_correlated_fragments();
     let _ = buffer.finalize_adjacent_unattributed_fragments();
+    // LUM-0285: a name the local timeline does not support at all is worse than
+    // no name, because a reader cannot tell it from one that is earned.
+    let withdrawn = buffer.withdraw_unsupported_names();
+    if withdrawn > 0 {
+        println!("withdrew {withdrawn} unsupported name(s)");
+    }
 
     let segments = buffer.snapshot_segments();
     let distinct: HashSet<_> = segments
