@@ -173,6 +173,60 @@ the way `conference` already wraps the balanced one. Until that exists, this
 ticket demonstrates a defect in the clustering model that production is built
 on, not a reproduced production failure.
 
+## Located: the acoustic timeline never covers the short turns
+
+The live leg's own refusal accounting says where the rows go, and it is not a
+threshold:
+
+```
+unowned split: 8 row(s) the timeline never covered, 2 covered but refused by the bars
+refusal reason: 0 ambiguous (two clusters), 10 thin/absent coverage,
+                0 swept-across, 0 the range rule alone calls unique
+audio=120.800s finals=35 embedded=32
+```
+
+**Eight of the ten unnamed rows were never covered by the local acoustic
+timeline at all.** Only two reached a bar and were refused by it. Nothing was
+ambiguous between two clusters; nothing was swept across. Three finals were
+never embedded.
+
+### It is the shape that does it
+
+The same accounting on the balanced fixture, which differs only in how the
+airtime is distributed:
+
+| | balanced (`live`) | host-led (`dominant-live`) |
+| --- | ---: | ---: |
+| rows | 30 | 35 |
+| finals → embedded | 30 → 29 | 35 → **32** |
+| **timeline never covered** | 4 | **8** |
+| covered but refused by the bars | 3 | 2 |
+| unnamed | 7 (23.3%) | 10 (28.6%) |
+| wrong | 1 (3.3%) | **4 (11.4%)** |
+| distinct readers covered | 4/4 | **4/5** |
+
+The host-led shape **doubles** the rows the timeline never covers and
+**quadruples** the wrong ones. The refusals are not the engine being cautious
+about a hard decision — for most of these rows there was never any acoustic
+evidence to be cautious with.
+
+### Why this changes the direction
+
+Every hypothesis eliminated below concerned a *decision*: which bar a cosine
+must clear, whether a bar should be normalised, whether a fold was too
+permissive. This is upstream of all of them. A turn with no local span produces
+no decision at all, and no amount of threshold work reaches it.
+
+The next measurement is which turns fail to get a span and why — whether
+`pyannote` emits no speech region over a short turn wedged between long ones, or
+whether the embedding worker declines the window. `finals=35 embedded=32` says
+three finals never reached the embedder, which is the thread to pull.
+
+**This is a different subsystem from anything else in this ticket**, and it is
+the first mechanism found that is consistent with all three measured facts: the
+wrong rows are short, they take an adjacent speaker, and they come from the
+commit-time writer deciding without evidence.
+
 ## Hypotheses already eliminated
 
 Recorded so the next attempt does not re-tread them. Both were checked by
