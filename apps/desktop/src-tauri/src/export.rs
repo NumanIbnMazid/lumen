@@ -13,6 +13,7 @@ use tauri::State;
 use uuid::Uuid;
 
 use crate::db::{DbHandle, SummaryRow, TranscriptSegmentRow};
+use crate::sentence::{ends_sentence, SENTENCE_TERMINATORS};
 
 // ---------------------------------------------------------------------------
 // Commands
@@ -621,49 +622,9 @@ fn export_segment_owners(segments: &[TranscriptSegmentRow]) -> Vec<Option<String
 // Sentence-aligned re-flow (LUM-0278)
 // ---------------------------------------------------------------------------
 
-/// Terminal punctuation, mirroring `SENTENCE_TERMINATORS` in
-/// `transcriptTurns.ts` so an exported file breaks where the app breaks.
-///
-/// `…` is deliberately excluded there and here: an ellipsis ends a sentence
-/// sometimes and trails off mid-thought at least as often, and calling a
-/// trailing-off row complete is the same defect pointed the other way.
-const SENTENCE_TERMINATORS: [char; 13] = [
-    '.', '!', '?', '\u{0964}', // । Devanagari danda
-    '\u{0965}', // ॥ double danda
-    '\u{3002}', // 。 ideographic full stop
-    '\u{FF01}', // ！ fullwidth exclamation
-    '\u{FF1F}', // ？ fullwidth question
-    '\u{FF0E}', // ． fullwidth full stop
-    '\u{061F}', // ؟ Arabic question mark
-    '\u{06D4}', // ۔ Arabic full stop
-    '\u{0589}', // ։ Armenian full stop
-    '\u{1362}', // ። Ethiopic full stop
-];
-
-/// Closing punctuation allowed to trail a terminator — a quoted sentence still
-/// ends. Whitespace may precede it, because French puts a space inside the
-/// closing guillemet: `nous l'avons envoyé. »`.
-const SENTENCE_TRAILERS: [char; 7] = [
-    '"', '\'', '\u{201D}', '\u{2019}', '\u{300D}', '\u{FF09}', '\u{00BB}',
-];
-
 /// Same limit the live turn ledger uses, so a re-flowed export row is no longer
 /// than a row the app would print.
 const EXPORT_LINE_MAX_CHARS: usize = 200;
-
-/// Does this text end on a finished sentence?
-fn ends_sentence(text: &str) -> bool {
-    let trimmed = text.trim_end();
-    let body = match trimmed.chars().next_back() {
-        Some(last) if SENTENCE_TRAILERS.contains(&last) => {
-            trimmed[..trimmed.len() - last.len_utf8()].trim_end()
-        }
-        _ => trimmed,
-    };
-    body.chars()
-        .next_back()
-        .is_some_and(|last| SENTENCE_TERMINATORS.contains(&last))
-}
 
 /// Byte index just past the last terminal punctuation in `text`, or 0 when
 /// there is none.

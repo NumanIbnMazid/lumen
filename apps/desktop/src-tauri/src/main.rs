@@ -29,6 +29,7 @@ mod recap_outcome_ledger;
 mod recap_template_selection;
 mod recording_cleanup;
 mod runtime_paths;
+mod sentence;
 mod session_chat_ai;
 mod speaker_engine;
 mod speaker_rederivation;
