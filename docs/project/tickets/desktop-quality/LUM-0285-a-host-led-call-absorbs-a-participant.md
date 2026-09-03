@@ -261,28 +261,81 @@ window was recorded as that speaker. A short contribution sharing a window with
 a long one is therefore filed under the long one — which is precisely "one
 speaker's transcription falls into another speaker".
 
-The last row is worth noting separately and is **unresolved**: its only
-overlapping span says **B**, which is the truth, and the row was still written
-as A. The trace lists every span overlapping the row, so on the evidence shown
-there was no A anywhere near it.
+### Corrected: the commit-time writer did not name them, and the writer is unresolved
 
-Two candidate explanations, neither confirmed:
+The cheap next step named above was taken — instrument the writer to report what
+it saw *at decision time* rather than trusting the end-of-run snapshot — and it
+overturns the attribution.
 
-- **The trace compares different moments.** It prints the timeline *snapshot
-  taken at the end*, while `local_first_window` decided live. If the timeline is
-  rewritten after a speaker merge — `local_timeline_rewrites_orphan_after_speaker_merge`
-  is a test in `live_transcript_buffer.rs`, so it happens — the spans shown need
-  not be the spans the writer saw. That would make this a limitation of the
-  trace rather than a defect.
-- **A genuine disagreement** between the row's own acoustic assignment and the
-  timeline covering it, resolved the wrong way.
+For all four wrong rows, `local_first_window_candidate` was called **exactly
+once**, and saw nothing:
 
-Ruled out: the LUM-0277 channel-provenance path. `sole_local_owner_for` requires
-`channel_verdict_for` to return `Local`, which needs recorded provenance, and
-this leg supplies none — unlike the `conference` leg, which computes it from the
-fixture's two channels. So that rule cannot have named this row.
+```
+DECIDE row 64300..65800 (1500ms) evidence=None sole_local=None live_spans=[]
+DECIDE row 69500..70700 (1200ms) evidence=None sole_local=None live_spans=[]
+DECIDE row 78400..79000  (600ms) evidence=None sole_local=None live_spans=[]
+DECIDE row 90800..91900 (1100ms) evidence=None sole_local=None live_spans=[]
+```
 
-Worth resolving before anyone trusts a per-row trace from this leg.
+It returned `None` every time. So it did not name them — yet all four carry
+`speaker_update_reason = local_first_window`.
+
+**`LOCAL_FIRST_WINDOW` is stamped by two different writers.** The commit path
+(`live_transcript_buffer.rs:6517`, reached only when
+`local_first_window_candidate` returns `Some`) and the **bounded boundary
+planner** (`:4325`, which stamps `LOCAL_FIRST_WINDOW` for a row that had no
+speaker and `LOCAL_FIRST_RELABEL` for one that did).
+
+The probe rules out the commit path for these four rows. It does **not**
+establish the planner.
+
+A counter experiment was tried — one atomic per writer, bumped where each gives
+a row its first name, mirroring the `relabel_writer_counts_for_test` pair the
+repository already keeps for the same reason. It reported the planner at
+**zero** and the commit path at fifteen, which contradicts the probe rather than
+explaining it. That instrumentation was reverted rather than committed, because
+its placement could not be vouched for: `:4325` *creates* the planner's delta
+while `:4458` *applies* it, and whether every applied delta passes the point
+that was counted was not established.
+
+**So the writer that named these four rows is unresolved**, and the probe that
+seemed to settle it has a flaw worth recording.
+
+The DECIDE lines were matched to rows by their **final** `start_ms`. Rows are
+extended after commit — `append_segment` moves `start_ms`/`end_ms` as a turn
+grows — so the call that actually decided a row may have carried different
+bounds and been missed by that match. "Called once, returned `None`" is
+therefore not conclusive: it may be the wrong call.
+
+Two further facts that were established, and that bound the next attempt:
+
+- **Only two sites stamp `LOCAL_FIRST_WINDOW`** — `:4325` and `:6517`. The other
+  three occurrences the grep finds are doc comments.
+- **`:4325`'s delta is applied by `commit_soniox_boundary_plan`.** That is
+  vendor-specific, and this leg replays a synthetic source, so the planner
+  plausibly never runs here at all — which would explain a zero count without
+  implying anything about production.
+
+The next attempt should key the probe on the row **id**, not its bounds, and
+confirm whether `commit_soniox_boundary_plan` executes on this leg before
+drawing anything from its counters.
+
+This also resolves the row that resisted both mechanisms: its only overlapping
+span said B because *by the end* that is what the timeline held, but the writer
+that named it never consulted the timeline at all.
+
+And it means the earlier "coarse span" reading of the other three is **not
+established**. Those spans are what the end-of-run timeline holds over those
+rows; they are not what any writer used to decide. That conclusion is withdrawn.
+
+### A harness defect this exposes
+
+`wrong rows by writer: {"local_first_window": 4}` cannot distinguish the two
+writers, so it cannot answer the question above at all. The repository already knows this shape
+of problem — the harness prints `relabel writers: rolling local window=N bounded
+boundary planner=M (both stamp local_first_relabel, so only these counters can
+tell them apart)`. The same disambiguation is needed for `local_first_window`,
+otherwise every future investigation starts by blaming the commit path.
 
 **So the two reported symptoms have two different causes**, and conflating them
 is what made this ticket wander:
