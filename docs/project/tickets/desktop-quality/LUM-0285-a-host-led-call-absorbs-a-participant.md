@@ -238,6 +238,38 @@ So the engine is not deciding badly in those regions. It is deciding with
 nothing, and the commit-time writer's only remaining move is the adjacent
 speaker — which is exactly what the wrong rows do.
 
+### Why the holes form: the timeline records decisions, not speech
+
+`embedding_worker.rs` pushes a span only inside `if let Some(cluster_id) =
+sub_cluster` — a turn contributes to `local_timeline` **only when the engine
+managed to decide a cluster for it**. A refused turn writes nothing.
+
+That makes a refusal compound, and this is the heart of the defect:
+
+1. A short turn is refused — correctly, on the measured evidence.
+2. Because it is refused, **no span is written**.
+3. Several such turns in a row therefore merge into one multi-second hole.
+4. Every transcript row overlapping that hole now has **no acoustic evidence**,
+   including rows that were long enough to have been decided on their own —
+   1600 ms, 1400 ms and 1300 ms rows all report `overlap=0ms` here.
+5. The commit-time writer, having nothing, falls back to the adjacent speaker.
+
+So one justified refusal removes evidence from its neighbours, and in a
+host-led call — where the quiet participants speak in short bursts, back to
+back — the refusals land consecutively and the holes grow to 8.2 s and 5.9 s.
+
+That is why every threshold examined in this ticket looked correct in
+isolation. Each refusal *was* correct. What is wrong is that a refusal is
+recorded as **silence** rather than as *"somebody spoke here and I could not say
+who"* — and silence is indistinguishable from nobody having spoken at all.
+
+**The shape of a fix, stated but not attempted:** a refused turn should still
+leave a span carrying "speech present, speaker unknown", so a later pass and the
+coverage checks can tell an unnamed region from an empty one. That is additive —
+it changes what is recorded, not which decisions are taken — which is the kind
+of change this subsystem's history suggests is survivable. It needs its own
+measurement against `dominant-live` before anyone believes it.
+
 ### Why this changes the direction
 
 Every hypothesis eliminated below concerned a *decision*: which bar a cosine
