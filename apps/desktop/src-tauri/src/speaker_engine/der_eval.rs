@@ -4190,6 +4190,10 @@ fn captured_live_local_first_replay() {
     //
     // Optional: without `LUMEN_LIVE_REPLAY_TRUTH_SEGMENTS` nothing here runs, so
     // every existing caller of this replay is unchanged.
+    // Carried out of the truth-scored block below so the coverage gate can
+    // assert on it (LUM-0279). `None` when no truth file was supplied, which is
+    // when there is nothing to score against.
+    let mut covered_readers: Option<usize> = None;
     if let Ok(truth_path) = std::env::var("LUMEN_LIVE_REPLAY_TRUTH_SEGMENTS") {
         #[derive(serde::Deserialize)]
         struct TruthSpan {
@@ -4299,6 +4303,7 @@ fn captured_live_local_first_replay() {
         // Distinct readers actually covered, which is the count a merge cannot
         // hide: two readers folded into one cluster show up here as one.
         let covered: HashSet<&str> = dominant.values().copied().collect();
+        covered_readers = Some(covered.len());
         println!(
             "live row truth: rows={scored} correct={correct} ({:.1}%) wrong={wrong} ({:.1}%) \
              unnamed={unnamed} ({:.1}%) unscorable={unscorable} distinct-readers-covered={}/{truth}",
@@ -4306,6 +4311,13 @@ fn captured_live_local_first_replay() {
             pct(wrong),
             pct(unnamed),
             covered.len(),
+        );
+        // LUM-0279. Measured beside the export fold that defines it, so this
+        // number cannot drift from the line rule it explains: each mid-sentence
+        // owner change forces exactly one break in the readable projection.
+        println!(
+            "  mid-sentence owner changes: {}",
+            crate::export::mid_sentence_owner_changes(&segments)
         );
         println!(
             "  median row length: correct={}ms wrong={}ms unnamed={}ms",
@@ -4560,6 +4572,27 @@ fn captured_live_local_first_replay() {
         .ok()
         .and_then(|value| value.trim().parse().ok())
         .unwrap_or(0);
+    // LUM-0279 criterion 3. `durable_speakers` is a CLUSTER count: it stays at
+    // four when two readers fold into one cluster and something else splits, so
+    // it cannot see a participant being eroded. `covered` is the count a merge
+    // cannot hide, and until now it was printed and never asserted. Env-gated
+    // so a leg opts in only where its baseline is recorded.
+    if let Some(min_covered) = std::env::var("LUMEN_LIVE_REPLAY_MIN_COVERED")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+    {
+        let covered = covered_readers.expect(
+            "LUMEN_LIVE_REPLAY_MIN_COVERED needs LUMEN_LIVE_REPLAY_TRUTH_SEGMENTS: \
+             without truth there is nothing to count coverage against",
+        );
+        assert!(
+            covered >= min_covered,
+            "distinct readers covered {covered} < required {min_covered}: a participant \
+             was dissolved into somebody else. The cluster count alone cannot see this \
+             — it stays at truth when two readers fold together and something else \
+             splits — which is why it is asserted separately."
+        );
+    }
     let spurious = durable_speakers.len().saturating_sub(truth);
     assert!(
         durable_speakers.len() >= truth,

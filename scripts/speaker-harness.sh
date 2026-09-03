@@ -288,6 +288,7 @@ PROFILES
   if ( cd "$TAURI" && env \
       LUMEN_LIVE_REPLAY_WAV="$LIVE_WAV" \
       LUMEN_LIVE_REPLAY_FINALS="$LIVE_FINALS" \
+      LUMEN_LIVE_REPLAY_MIN_COVERED=4 \
       LUMEN_LIVE_REPLAY_TRUTH_SEGMENTS="$LIVE_JSON" \
       LUMEN_LIVE_REPLAY_PROFILES="$LIVE_PROFILES" \
       LUMEN_LIVE_REPLAY_TRUTH=4 \
@@ -296,7 +297,7 @@ PROFILES
       LUMEN_LIVE_REPLAY_MAX_UNNAMED_PCT="${LIVE_MAX_UNNAMED_PCT:-25}" \
       cargo test --bin lumen speaker_engine::der_eval::captured_live_local_first_replay \
       -- --ignored --nocapture ) > "$LOG" 2>&1; then
-    grep -E "^recluster:|\[recluster\]|captured live|audio=|unidentified split|distinct transcript owners|relabel writers|live row truth|median row length|wrong rows took|wrong rows that are|wrong rows in detail|^  row [0-9]|wrong rows by writer|correct rows by writer|enrolled .* voice profiles|library recognition|^  \"A" "$LOG" || true
+    grep -E "^recluster:|\[recluster\]|captured live|audio=|unidentified split|distinct transcript owners|relabel writers|live row truth|mid-sentence owner changes|median row length|wrong rows took|wrong rows that are|wrong rows in detail|^  row [0-9]|wrong rows by writer|correct rows by writer|enrolled .* voice profiles|library recognition|^  \"A" "$LOG" || true
     echo "  live-path gate PASS"
   else
     tail -30 "$LOG"
@@ -375,6 +376,7 @@ PROFILES
   if ( cd "$TAURI" && env \
       LUMEN_LIVE_REPLAY_WAV="$ST_WAV" \
       LUMEN_LIVE_REPLAY_FINALS="$ST_FINALS" \
+      LUMEN_LIVE_REPLAY_MIN_COVERED=5 \
       LUMEN_LIVE_REPLAY_TRUTH_SEGMENTS="$ST_JSON" \
       LUMEN_LIVE_REPLAY_PROFILES="$ST_PROFILES" \
       LUMEN_LIVE_REPLAY_TRUTH=5 \
@@ -383,7 +385,7 @@ PROFILES
       LUMEN_LIVE_REPLAY_MAX_UNNAMED_PCT="${ST_MAX_UNNAMED_PCT:-20}" \
       cargo test --bin lumen speaker_engine::der_eval::captured_live_local_first_replay \
       -- --ignored --nocapture ) > "$LOG" 2>&1; then
-    grep -E "live row truth|late recognition|distinct transcript owners|^  \"A" "$LOG" || true
+    grep -E "live row truth|mid-sentence owner changes|late recognition|distinct transcript owners|^  \"A" "$LOG" || true
     # The point of this leg. Five readers speak, so five speakers must end the
     # meeting durable — not provisional, not "Speaker N". Asserted separately
     # from the row gate because every row can be right about four people.
@@ -462,6 +464,7 @@ PROFILES
   if ( cd "$TAURI" && env \
       LUMEN_LIVE_REPLAY_WAV="$CONF_WAV" \
       LUMEN_LIVE_REPLAY_FINALS="$CONF_FINALS" \
+      LUMEN_LIVE_REPLAY_MIN_COVERED=4 \
       LUMEN_LIVE_REPLAY_TRUTH_SEGMENTS="$CONF_JSON" \
       LUMEN_LIVE_REPLAY_PROFILES="$CONF_PROFILES" \
       LUMEN_LIVE_REPLAY_PROVENANCE="$CONF_PROVENANCE" \
@@ -471,12 +474,12 @@ PROFILES
       LUMEN_LIVE_REPLAY_MAX_UNNAMED_PCT="${CONF_MAX_UNNAMED_PCT:-50}" \
       cargo test --bin lumen speaker_engine::der_eval::captured_live_local_first_replay \
       -- --ignored --nocapture ) > "$LOG" 2>&1; then
-    grep -E "live row truth|unidentified split|unowned split|refusal reason|final-timeline fill|provenance track|distinct transcript owners|library recognition|^  \"A" "$LOG" || true
+    grep -E "live row truth|mid-sentence owner changes|unidentified split|unowned split|refusal reason|final-timeline fill|provenance track|distinct transcript owners|library recognition|^  \"A" "$LOG" || true
     # Coverage is the point of this leg, so assert it here rather than trusting
     # the shared row gate: the reported bug was a participant who never existed,
     # and every row can be right about the three people who did.
     if ! grep -q "distinct-readers-covered=4/4" "$LOG"; then
-      grep -E "live row truth" "$LOG" || true
+      grep -E "live row truth|mid-sentence owner changes" "$LOG" || true
       echo "!! conference gate FAILED — a participant is missing entirely (full log: $LOG)"
       exit 1
     fi
@@ -522,6 +525,7 @@ PROFILES
   if ( cd "$TAURI" && env \
       LUMEN_LIVE_REPLAY_WAV="$PACED_WAV" \
       LUMEN_LIVE_REPLAY_FINALS="$PACED_FINALS" \
+      LUMEN_LIVE_REPLAY_MIN_COVERED=4 \
       LUMEN_LIVE_REPLAY_TRUTH_SEGMENTS="$PACED_JSON" \
       LUMEN_LIVE_REPLAY_PROFILES="$PACED_PROFILES" \
       LUMEN_LIVE_REPLAY_TRUTH=4 \
@@ -533,7 +537,7 @@ PROFILES
       LUMEN_LIVE_REPLAY_ASSERT_SECOND_WRITER=1 \
       cargo test --bin lumen speaker_engine::der_eval::captured_live_local_first_replay \
       -- --ignored --nocapture ) > "$LOG" 2>&1; then
-    grep -E "^recluster:|boundary lane:|relabel writers|distinct transcript owners|live row truth|median row length|wrong rows took|wrong rows that are|wrong rows in detail|^  row [0-9]|wrong rows by writer|correct rows by writer" "$LOG" || true
+    grep -E "^recluster:|boundary lane:|relabel writers|distinct transcript owners|live row truth|mid-sentence owner changes|median row length|wrong rows took|wrong rows that are|wrong rows in detail|^  row [0-9]|wrong rows by writer|correct rows by writer" "$LOG" || true
     echo "  paced live-path gate PASS"
   else
     tail -30 "$LOG"
