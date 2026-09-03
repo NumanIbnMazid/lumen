@@ -1,6 +1,6 @@
 # LUM-0283 — The recap's turn splitter cannot see a non-Latin sentence end
 
-**Status:** In Progress
+**Status:** Done
 **Track:** desktop-quality
 **Priority:** P1
 **Type:** bug
@@ -8,7 +8,7 @@
 **Created:** 2026-09-04
 **Updated:** 2026-09-04
 **Issue:** https://github.com/NumanIbnMazid/lumen/issues/393
-**Landed:**
+**Landed:** commit 8ce6ca40
 **Related:** LUM-0252, LUM-0278, LUM-0279
 
 ## Problem
