@@ -372,6 +372,43 @@ Either would mean the reason field records **which rule last wrote a name**, not
 conclusion in this ticket, including the ones already withdrawn, rests on
 assuming otherwise.
 
+### The reason field cannot be trusted for attribution — quantified
+
+The search was completed. In production code, exactly two sites set
+`speaker_update_reason = local_first_window`, and the third candidate —
+`assign_segment_speaker`, which takes the reason as a free string — has one
+non-test caller, which passes `"local_first"`, not this. Every other occurrence
+in the crate is inside a `#[cfg(test)]` module.
+
+Both production sites were then measured on the failing run:
+
+- **The Soniox boundary planner never runs.** `commit_soniox_boundary_plan`
+  reported **zero** invocations, and its whole chain
+  (`assemble_soniox_boundary_plan` → `plan_boundary_row_deltas` → commit) is
+  vendor-specific.
+- **The commit path fired 15 times.** Probed at its own call site, it named 15
+  rows, every one the dominant speaker on a long row.
+
+**But 24 rows carry that reason** — 20 correct plus the 4 wrong. Nine rows have
+a stamp that no observed naming event produced, and there is no cross-row copy
+to explain it: the one place that clones `speaker_update_reason` copies from an
+in-flight row to the **stored row of the same id**.
+
+That gap is unresolved, and it is the practical result of this whole line of
+enquiry. **`speaker_update_reason` does not reliably identify which rule named a
+row.** Every writer-attribution conclusion in this ticket rested on it, which is
+why four of them had to be withdrawn.
+
+Turn membership is ruled out as the explanation for the four wrong rows
+specifically: their `turn_key`s are buffer-generated and **distinct from each
+other**, so none of them shares a turn with a row that was named.
+
+### What a next attempt should do first
+
+Not tune anything. Establish where those nine stamps come from, because until
+that is known no measurement built on this field means what it appears to mean —
+including `wrong rows by writer`, which is the first thing anyone reads.
+
 ### A harness defect this exposes
 
 `wrong rows by writer: {"local_first_window": 4}` cannot distinguish the two
