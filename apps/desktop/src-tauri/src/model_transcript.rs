@@ -21,13 +21,13 @@ pub struct ModelTranscriptTurn {
 const MODEL_TURN_PAUSE_MS: i64 = 1_500;
 const MODEL_TURN_MAX_CHARS: usize = 360;
 
-fn ends_natural_sentence(text: &str) -> bool {
-    text.trim_end()
-        .chars()
-        .rev()
-        .find(|ch| !matches!(ch, '"' | '\'' | '”' | '’'))
-        .is_some_and(|ch| matches!(ch, '.' | '!' | '?'))
-}
+/// Where a sentence ends, from the one definition every caller shares
+/// (`crate::sentence`). This used to be an ASCII-only copy matching `.`, `!`
+/// and `?` alone, which meant an over-long turn in any non-Latin script could
+/// never reach its split condition — measured, a Bengali turn grew to 629
+/// characters where the identical Latin input produced three turns of at most
+/// 399 (LUM-0283).
+use crate::sentence::ends_sentence as ends_natural_sentence;
 
 #[must_use]
 pub fn coalesce_model_transcript(
@@ -83,6 +83,53 @@ pub fn coalesce_db_transcript(segments: &[TranscriptSegmentRow]) -> Vec<ModelTra
 #[cfg(test)]
 mod tests {
     use super::{coalesce_model_transcript, ModelTranscriptFragment, ModelTranscriptTurn};
+
+    /// LUM-0283. An over-long turn may split only at a sentence end, so a
+    /// predicate that cannot see one keeps the turn growing forever. Same
+    /// fragment count, same shape, different script: before the shared
+    /// predicate, Latin produced 3 turns of at most 399 characters and Bengali
+    /// produced 1 of 629.
+    #[test]
+    fn an_over_long_turn_splits_in_a_non_latin_script_too() {
+        fn frags(sentence: &str) -> Vec<ModelTranscriptFragment> {
+            (0..30)
+                .map(|i| ModelTranscriptFragment {
+                    raw_speaker_id: Some("s1".into()),
+                    text: sentence.to_string(),
+                    // Contiguous, so the pause rule never fires and the length
+                    // rule is the only thing that can split the turn.
+                    start_ms: i as i64 * 1_000,
+                    end_ms: i as i64 * 1_000 + 900,
+                })
+                .collect()
+        }
+        let longest = |turns: &[ModelTranscriptTurn]| {
+            turns
+                .iter()
+                .map(|t| t.text.chars().count())
+                .max()
+                .unwrap_or(0)
+        };
+
+        let latin = coalesce_model_transcript(frags("This is a sentence of some length here."));
+        // "সে একটি বাক্য বলেছি।" — ends on a Devanagari danda.
+        let bengali = coalesce_model_transcript(frags(
+            "\u{9b8}\u{9c7} \u{98f}\u{995}\u{99f}\u{9bf} \u{9ac}\u{9be}\u{995}\u{9cd}\u{9af} \u{9ac}\u{9b2}\u{9c7}\u{99b}\u{9bf}\u{964}",
+        ));
+
+        assert!(latin.len() > 1, "the Latin control must split");
+        assert!(
+            bengali.len() > 1,
+            "a danda ends a sentence: the turn must split, got {} turn(s) of {} chars",
+            bengali.len(),
+            longest(&bengali)
+        );
+        assert!(
+            longest(&bengali) < 629,
+            "the turn must stop growing past the limit, got {} chars",
+            longest(&bengali)
+        );
+    }
 
     fn fragment(
         speaker: Option<&str>,
