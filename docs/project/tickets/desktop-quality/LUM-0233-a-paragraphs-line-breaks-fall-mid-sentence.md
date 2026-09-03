@@ -1,13 +1,13 @@
 # LUM-0233 — A paragraph's line breaks fall mid-sentence
 
-**Status:** In Progress
-**Landed:** <not merged — at commit a60a912f (sentence-aligned re-flow, and the block identity fix it needed) on `feat/phase1-app-hardening`; `main` is not a descendant, so the status guard keeps this In Progress>
+**Status:** Done
+**Landed:** commit a60a912f
 **Track:** desktop-quality
 **Priority:** P1
 **Type:** bug
 **Owner:** Unassigned
 **Created:** 2026-08-19
-**Updated:** 2026-08-21
+**Updated:** 2026-09-03
 **Issue:** #294
 **Related:** LUM-0207, LUM-0223, LUM-0228, LUM-0230, LUM-0232
 
@@ -92,6 +92,12 @@ one predicate, and every surviving divider marks a real sentence boundary.
 - No display line exceeds the readable band where a sentence boundary exists to cut at; the 384
   and 257 character lines are gone.
 - Attribution, `turn_key`s and exported text are byte-identical to before.
+  - Superseded for the export half by LUM-0278 (2026-09-03). Holding exported
+    text byte-identical was right for this ticket, which was scoped to the
+    display. It also left every shared `.txt` and `.md` fragmented while the app
+    itself read correctly: measured on one session, 38% of adjacent exported
+    lines split a sentence against this ticket's 2%. LUM-0278 carries the rule
+    across; attribution and `turn_key`s remain untouched.
 - A per-line correction acts on **every** turn the merged line covers, and that is tested
   alongside LUM-0228's block-header correction.
 - No regression on either scorer lane (committed and regenerated).
