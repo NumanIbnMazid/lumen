@@ -365,6 +365,7 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
+| [LUM-0282](./tickets/operations/LUM-0282-re-run-ci-on-the-locally-verified-commits.md) | Re-run CI on the commits verified only by local parity (hosted CI is billing-blocked; local parity cannot see Linux-only failures, and LUM-0281 was exactly one) | operations | P1 | https://github.com/NumanIbnMazid/lumen/issues/390 |
 | [LUM-0279](./tickets/desktop-quality/LUM-0279-a-speaker-label-changes-in-the-middle-of-a-sentence.md) | A speaker label changes in the middle of a sentence (after LUM-0278, residual mid-sentence breaks equal mid-sentence owner changes exactly: 10/10, 19/19, 0/0) | desktop-quality | P1 | #385 |
 | [LUM-0280](./tickets/operations/LUM-0280-the-vendor-gates-cannot-fail-when-a-participant-is-lost.md) | The vendor gates cannot fail when a participant is lost (`durable_speakers <= truth` passes 3 of 4, and 0 of 4) | operations | P2 | #386 |
 | [LUM-0241](./tickets/desktop-quality/LUM-0241-the-unknown-speaker-assertions-contradict-the-decided-rendering-rule.md) | The Unknown speaker assertions contradict the decided rendering rule (scorer vs policy; needs independent review) | desktop-quality | P2 | #303 |
