@@ -631,13 +631,53 @@ it smaller globally would fix the host-led call by breaking meetings that work
 today. That is the same shape of mistake as every threshold change this ticket
 rejected, arriving one level up.
 
-### What this suggests instead
+### What this suggests instead — and why it is not small
 
 An adaptive window: shorter where the transcript shows rapid alternation, longer
-where one voice holds the floor. That is a real piece of work, it has a runtime
-cost — halving the cadence roughly doubles embedding work per second of audio,
-which is battery and thermal headroom during a live call — and it should be
-decided on the owner's product judgement rather than a fixture's DER.
+where one voice holds the floor. That is the right shape, and it is **not** a
+contained change.
+
+The cadence is read once, at worker start:
+
+```rust
+let cadence_ms = live_buffer.local_context_advance_ms();
+// ...
+let mut clock = LocalContextClock::new(cadence_ms);
+```
+
+and the code immediately above it guards the grid on purpose — *"Set the guard
+before the worker thread starts so a concurrently arriving vendor final cannot
+phase-shift the cadence frontier."* The local context clock tiles a **fixed
+grid**, and several invariants depend on that phase. Varying the advance
+mid-session is precisely the phase shift that guard exists to prevent.
+
+So adaptive cadence means reworking how contexts are tiled, not passing a
+different number.
+
+### And the granularity limit is not ours to tune
+
+Spans are already emitted **per segmentation sub-turn**, not per window —
+`pending_spans.push((acoustic_start_ms + a / 16, acoustic_start_ms + b / 16, …))`
+carries each sub-turn's own range. The 4 000 ms span in the wrong-row trace is a
+full window because **segmentation returned exactly one turn for it**: pyannote
+found no boundary at the hand-off.
+
+A shorter cadence helps by handing pyannote smaller windows, not by changing how
+this code cuts them. The boundary decision belongs to the segmentation model.
+
+### Where that leaves the ticket
+
+Every lever has now been measured and named:
+
+| lever | outcome |
+| --- | --- |
+| match / distinctness / corroboration thresholds | measured dead — the failing sightings are at 0.09-0.24, not near any bar |
+| adjacency widening | rejected — 6 of 7 candidates sit in the band measured at 81% over six field recordings |
+| vendor diarization prior | measured dead — 0 of 16 unnamed rows have a vendor label |
+| withdrawing unsupported names | **shipped** — wrong 11.4% → 8.6%, no regression |
+| shorter cadence, globally | rejected — loses a participant on two other legs |
+| adaptive cadence | right shape, conflicts with the fixed-grid invariant; a rework, not a constant |
+| finer segmentation | not ours — pyannote emits the boundary, or does not |
 
 `HARNESS_CADENCE_MS` and `DL_CADENCE_MS` now expose the cadence on every
 live-replay leg, defaulting to 4 000 ms so nothing changes, so that work can be
