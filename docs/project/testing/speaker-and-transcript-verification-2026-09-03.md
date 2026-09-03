@@ -148,6 +148,57 @@ attribution.
 The lever on the reported fragmentation is therefore naming more rows, not
 switching owners less often.
 
+### What 100% would cost — every unnamed row, explained
+
+The reported symptoms reduce to unnamed rows, so the question becomes whether
+they can be named. Measured on all three vendors' terminal rows for the 120 s
+AMI meeting, scored against the AMI turn truth — all 21 rows nobody owns,
+classified by which evidence was missing:
+
+| why the row is unnamed | rows |
+| --- | ---: |
+| below the 1 200 ms embedding floor only | 7 |
+| at a genuine speaker boundary only | 2 |
+| **both — short *and* at a boundary** | **12 (57%)** |
+| neither, i.e. an oversight | **0** |
+
+**No row is unnamed by oversight.** Every one lacks the evidence to decide.
+
+The 12 in the middle are the frontier. The acoustic path cannot decide, because
+the turn is below the floor at which an embedding is trustworthy on its own. The
+adjacency path cannot decide either, because the named neighbours on each side
+disagree — it is a real speaker boundary, which is precisely where borrowing a
+neighbour's identity is wrong.
+
+### Why widening the adjacency rule is not the answer
+
+Bridging a hole whose two named neighbours agree would have named 7 more rows
+across the three vendors, and against truth **none** of them wrongly. That looks
+like a free win and is not one.
+
+Six of those seven rows are 250 ms - 1 s long. That is the band this repository
+already measured over six field recordings, recorded beside
+`MAX_WORD_SLIVER_RUN_MS`: a row of that length between neighbours 0.75-2 s apart
+really is the same speaker only **81%** of the time, and 74% in the 2-5 s band.
+Seven rows from one 120 s slice cannot overturn a measurement over six
+recordings; they are a small sample drawn from a distribution already known to
+be about a fifth wrong. LUM-0193 records what happens when that rule is widened
+anyway: a quiet participant dissolves into whoever they interrupted.
+
+### The honest statement of the ceiling
+
+On these rows, **naming everything and naming nothing wrongly are mutually
+exclusive with the evidence available**. The engine currently chooses refusal,
+and the choice is measurement-backed: on labelled data it makes 138
+identifications with zero wrong names, and its residual failure is silence
+rather than error.
+
+Moving that frontier is an evidence problem, not a threshold problem. What would
+move it: a short-turn embedder that is trustworthy below 1 200 ms, or vendor
+diarization used as a prior where the local engine abstains. What would not move
+it: any change to the coverage fractions, the cohort z floors, or the adjacency
+bands — those are all downstream of evidence that is not there.
+
 ### A gate that cannot fail on the reported symptom
 
 Every gate in these legs is deliberately one-sided in the direction where
