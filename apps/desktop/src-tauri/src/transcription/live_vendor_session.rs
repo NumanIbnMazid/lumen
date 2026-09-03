@@ -4237,6 +4237,13 @@ fn meeting_capture_after_start<R: tauri::Runtime>(
             println!(
                 "[live {vendor} meeting] stop-time repair: {provider_correlated} provider-correlated, {healed} adjacent"
             );
+            // LUM-0279, on the terminal rows a reader actually keeps. Unlike the
+            // free legs, this fixture's text is real speech with real
+            // punctuation, so the count means what the ticket says it means.
+            println!(
+                "[live {vendor} meeting] mid-sentence owner changes: {}",
+                crate::export::mid_sentence_owner_changes(&live_buffer.snapshot_segments())
+            );
             (
                 live_buffer.snapshot_segments(),
                 live_buffer.snapshot_speakers_for_ui(),

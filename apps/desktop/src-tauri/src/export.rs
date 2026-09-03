@@ -806,13 +806,37 @@ fn join_turn_texts(texts: &[String]) -> String {
 /// display likewise refuses to put in one paragraph. Text itself is never
 /// edited — only the choice of where to end a line.
 fn reflow_export_turns(turns: Vec<ExportTurn>) -> Vec<ExportTurn> {
+    reflow_export_turns_counted(turns).0
+}
+
+/// The re-flow, plus the count of merges it had to refuse **only** because the
+/// two sides carry different named owners (LUM-0279).
+///
+/// Measured beside the fold rather than over its output, because that is the
+/// only place the quantity is well defined. A merge may never cross an owner
+/// change, so each such refusal forces exactly one mid-sentence line break and
+/// nothing else does — which is why, on every vendor measured, the residual
+/// break count equals this number exactly.
+///
+/// Deliberately narrow. A boundary where the previous side already ended a
+/// sentence is a line break the rule wanted; a boundary next to an unattributed
+/// turn is a coverage hole, which is a different defect with different repairs.
+/// Neither is counted here.
+fn reflow_export_turns_counted(turns: Vec<ExportTurn>) -> (Vec<ExportTurn>, usize) {
     let mut merged = Vec::<ExportTurn>::new();
+    let mut owner_split_mid_sentence = 0usize;
     for turn in turns {
+        let mut refused_on_owner = false;
         let continues = merged.last().is_some_and(|open: &ExportTurn| {
-            open.speaker_id.is_some()
-                && open.speaker_id == turn.speaker_id
-                && !ends_sentence(&open.joined_text())
+            let open_mid_sentence = !ends_sentence(&open.joined_text());
+            let both_named = open.speaker_id.is_some() && turn.speaker_id.is_some();
+            let same_owner = open.speaker_id == turn.speaker_id;
+            refused_on_owner = open_mid_sentence && both_named && !same_owner;
+            open.speaker_id.is_some() && same_owner && open_mid_sentence
         });
+        if refused_on_owner {
+            owner_split_mid_sentence += 1;
+        }
         if continues {
             if let Some(open) = merged.last_mut() {
                 open.absorb(turn);
@@ -824,7 +848,17 @@ fn reflow_export_turns(turns: Vec<ExportTurn>) -> Vec<ExportTurn> {
     for turn in &mut merged {
         turn.texts = split_overlong_text(&turn.joined_text());
     }
-    merged
+    (merged, owner_split_mid_sentence)
+}
+
+/// How many times a speaker label changes in the middle of a sentence
+/// (LUM-0279), over the projection a reader actually keeps.
+///
+/// The only item this module exports for the measurement: the sentence
+/// predicate and its punctuation tables stay private, so no caller elsewhere
+/// can grow a second, drifting definition of "ends a sentence".
+pub(crate) fn mid_sentence_owner_changes(segments: &[TranscriptSegmentRow]) -> usize {
+    reflow_export_turns_counted(export_turns(segments)).1
 }
 
 /// One projection feeds TXT, Markdown, SRT and JSON. Valid stored keys decide
@@ -1092,6 +1126,123 @@ mod tests {
             txt.contains("We should ship the release on Friday."),
             "the shared file must read as one sentence, got: {txt:?}"
         );
+    }
+
+    // -- LUM-0279: the mid-sentence owner-change instrument -------------------
+
+    #[test]
+    fn counts_a_sentence_split_between_two_named_owners() {
+        let segments = vec![
+            keyed_seg(
+                0,
+                1_000,
+                "we should ship the",
+                Some("s1"),
+                &turn_key(1),
+                None,
+            ),
+            keyed_seg(
+                1_000,
+                2_000,
+                "release on Friday.",
+                Some("s2"),
+                &turn_key(2),
+                None,
+            ),
+        ];
+        assert_eq!(mid_sentence_owner_changes(&segments), 1);
+    }
+
+    #[test]
+    fn a_speaker_change_at_a_full_stop_is_not_counted() {
+        // The line rule wanted this break; it is not the defect.
+        let segments = vec![
+            keyed_seg(0, 1_000, "Agreed.", Some("s1"), &turn_key(1), None),
+            keyed_seg(
+                1_000,
+                2_000,
+                "Let us move on.",
+                Some("s2"),
+                &turn_key(2),
+                None,
+            ),
+        ];
+        assert_eq!(mid_sentence_owner_changes(&segments), 0);
+    }
+
+    #[test]
+    fn an_unattributed_neighbour_is_a_hole_not_an_owner_change() {
+        // A coverage gap is a different defect with different repairs, and
+        // counting it here would inflate the number this ticket is scored on.
+        let segments = vec![
+            keyed_seg(
+                0,
+                1_000,
+                "we should ship the",
+                Some("s1"),
+                &turn_key(1),
+                None,
+            ),
+            keyed_seg(1_000, 2_000, "release on Friday.", None, &turn_key(2), None),
+        ];
+        assert_eq!(mid_sentence_owner_changes(&segments), 0);
+    }
+
+    #[test]
+    fn one_owner_talking_through_a_sentence_counts_nothing() {
+        let segments = vec![
+            keyed_seg(
+                0,
+                1_000,
+                "we should ship the",
+                Some("s1"),
+                &turn_key(1),
+                None,
+            ),
+            keyed_seg(
+                1_000,
+                2_000,
+                "release on Friday.",
+                Some("s1"),
+                &turn_key(2),
+                None,
+            ),
+        ];
+        assert_eq!(mid_sentence_owner_changes(&segments), 0);
+    }
+
+    #[test]
+    fn the_instrument_does_not_move_the_projection_it_measures() {
+        // The whole point of an instrument: reading it must change nothing.
+        let segments = vec![
+            keyed_seg(
+                0,
+                1_000,
+                "we should ship the",
+                Some("s1"),
+                &turn_key(1),
+                None,
+            ),
+            keyed_seg(
+                1_000,
+                2_000,
+                "release on Friday.",
+                Some("s2"),
+                &turn_key(2),
+                None,
+            ),
+            keyed_seg(2_000, 3_000, "Agreed", Some("s2"), &turn_key(3), None),
+            keyed_seg(3_000, 4_000, "entirely.", Some("s2"), &turn_key(4), None),
+        ];
+        let counted = reflow_export_turns_counted(export_turns(&segments));
+        let plain = reflow_export_turns(export_turns(&segments));
+        assert_eq!(counted.0.len(), plain.len());
+        for (a, b) in counted.0.iter().zip(plain.iter()) {
+            assert_eq!(a.texts, b.texts);
+            assert_eq!(a.speaker_id, b.speaker_id);
+            assert_eq!((a.start_ms, a.end_ms), (b.start_ms, b.end_ms));
+        }
+        assert_eq!(counted.1, 1, "one owner change lands mid-sentence");
     }
 
     #[test]
