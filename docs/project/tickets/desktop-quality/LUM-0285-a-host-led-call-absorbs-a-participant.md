@@ -328,6 +328,50 @@ And it means the earlier "coarse span" reading of the other three is **not
 established**. Those spans are what the end-of-run timeline holds over those
 rows; they are not what any writer used to decide. That conclusion is withdrawn.
 
+### The attribution on those rows is unaccounted for
+
+Both remaining questions from the previous revision were answered, and together
+they produce a contradiction worth stating rather than resolving badly.
+
+**The boundary planner never runs on this leg.** A probe inside
+`commit_soniox_boundary_plan` counted **zero** invocations. It is vendor-specific
+and this leg replays a synthetic source, so `:4325` cannot have named anything
+here.
+
+**The commit path did not name them either.** Probing at the call site — keyed on
+the deciding call rather than on bounds that move afterwards — produced 15 `NAME`
+lines for the whole run, every one of them the dominant speaker on a long row:
+
+```
+NAME row 0..7000     (7000ms) -> <dominant> spans=[371..1991 +1620ms, 2000..3991 +1991ms]
+NAME row 66100..69100 (3000ms) -> <dominant> spans=[64000..67999 +1899ms]
+NAME row 92200..98200 (6000ms) -> <dominant> spans=[92607..95999 +3392ms]
+...
+```
+
+None of the four wrong rows appears. So `local_first_window_candidate` never
+returned `Some` for them, at any bounds.
+
+**Yet all four carry `speaker_update_reason = local_first_window`**, and only two
+sites in the file set that reason. Both are excluded by direct measurement.
+
+So there is a third path — an inheritance rather than a decision. Two candidates
+worth checking first, neither verified:
+
+- **Turn membership.** A row may take its owner from another row in the same
+  turn. The vendor evidence for the reported session shows
+  `stable_turn_membership` and `vendor_epoch_bridge` among its assignment
+  reasons, so a membership-carried owner is a real mechanism in this codebase.
+  Note that the wrong row `64300..65800` sits inside the span `64000..67999`
+  that named a *different* row, `66100..69100`.
+- **Row merge.** `append_segment` folds rows and takes the newest repair's owner
+  and stamp, which would carry a reason its own decision never produced.
+
+Either would mean the reason field records **which rule last wrote a name**, not
+**which row that rule was reasoning about** — and every writer-attribution
+conclusion in this ticket, including the ones already withdrawn, rests on
+assuming otherwise.
+
 ### A harness defect this exposes
 
 `wrong rows by writer: {"local_first_window": 4}` cannot distinguish the two
