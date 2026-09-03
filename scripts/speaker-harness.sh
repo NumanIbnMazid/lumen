@@ -9,7 +9,8 @@
 #   scripts/speaker-harness.sh live       # the LIVE row-binding path, no vendor
 #   scripts/speaker-harness.sh live-paced # + the second relabel writer (~110 s)
 #   scripts/speaker-harness.sh conference # the degraded VoIP condition (LUM-0276)
-#   scripts/speaker-harness.sh dominant-conference # LUM-0285 reproduction (FAILS on purpose)
+#   scripts/speaker-harness.sh dominant-conference # LUM-0285, offline scorer (FAILS on purpose)
+#   scripts/speaker-harness.sh dominant-live       # LUM-0285, the LIVE path
 #   scripts/speaker-harness.sh single-turn # a participant who speaks once (LUM-0276)
 #   scripts/speaker-harness.sh ami        # owner-hosted natural-meeting leg only
 #   scripts/speaker-harness.sh library    # identification-only leg (no network)
@@ -434,6 +435,77 @@ fi
 # repository asserts `clusters <= truth`, which a lost participant satisfies —
 # see LUM-0280. That is exactly how this class of defect stays invisible.
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# LUM-0285 — the same host-led shape, through the LIVE path rather than the
+# offline scorer. Opt-in: `dominant-live`.
+#
+# `dominant-conference` exhibits two brief speakers merging, but it runs the DER
+# benchmark, whose clustering is `der_eval::cluster_as_shipped` — a model of
+# production's origination gate, not production. This leg drives the real
+# LiveTranscriptBuffer and embedding worker the way `live` and `conference` do,
+# so it answers the question that one cannot: does the shipping pipeline merge
+# them too?
+#
+# Five readers, so the gate wants five covered.
+# ---------------------------------------------------------------------------
+if [ "$LEG" = "dominant-live" ]; then
+  echo "== dominant-speaker call, LIVE path [LUM-0285]: five readers, one holding ~82%"
+  DL_PATHS="$(PROFILE=dominant-conference \
+    FAREND_BITRATE="${DL_BITRATE:-24k}" \
+    FAREND_BAND="${DL_BAND:-highpass=f=200,lowpass=f=3800}" \
+    LUMEN_MEETING_FIXTURE_ONLY=1 bash "$ROOT/scripts/der-meeting-turn-benchmark.sh" | tail -2)"
+  DL_WAV="$(printf '%s\n' "$DL_PATHS" | head -1)"
+  DL_JSON="$(printf '%s\n' "$DL_PATHS" | tail -1)"
+  DL_FINALS="$(dirname "$DL_WAV")/dominant-finals.json"
+  python3 - "$DL_JSON" "$DL_FINALS" <<'PYEOF'
+import json, sys
+segments = json.load(open(sys.argv[1]))
+json.dump(
+    [
+        {
+            "start_ms": int(round(s["start"] * 1000)),
+            "end_ms": int(round(s["end"] * 1000)),
+            "text": f"turn {i}." if i % 3 == 2 else f"turn {i}",
+            "language": "en",
+            "turn_key": f"t{i}",
+        }
+        for i, s in enumerate(segments)
+    ],
+    open(sys.argv[2], "w"),
+)
+PYEOF
+  DL_PROFILES="$(dirname "$DL_WAV")/dominant-profiles.json"
+  cat > "$DL_PROFILES" <<PROFILES
+{"A":"$ROOT/fixtures/audio/librispeech/1089.wav",
+ "B":"$ROOT/fixtures/audio/librispeech/1188.wav",
+ "C":"$ROOT/fixtures/audio/librispeech/121.wav",
+ "D":"$ROOT/fixtures/audio/librispeech/1221.wav",
+ "E":"$ROOT/fixtures/audio/librispeech/1284.wav"}
+PROFILES
+  LOG="$OUT/gate-dominant-live.log"
+  if ( cd "$TAURI" && env \
+      LUMEN_LIVE_REPLAY_WAV="$DL_WAV" \
+      LUMEN_LIVE_REPLAY_FINALS="$DL_FINALS" \
+      LUMEN_LIVE_REPLAY_MIN_COVERED=5 \
+      LUMEN_LIVE_REPLAY_TRUTH_SEGMENTS="$DL_JSON" \
+      LUMEN_LIVE_REPLAY_PROFILES="$DL_PROFILES" \
+      LUMEN_LIVE_REPLAY_TRUTH=5 \
+      LUMEN_LIVE_REPLAY_MAX_SPURIOUS="${DL_MAX_SPURIOUS:-1}" \
+      LUMEN_LIVE_REPLAY_MAX_WRONG_PCT="${DL_MAX_WRONG_PCT:-10}" \
+      LUMEN_LIVE_REPLAY_MAX_UNNAMED_PCT="${DL_MAX_UNNAMED_PCT:-40}" \
+      cargo test --bin lumen speaker_engine::der_eval::captured_live_local_first_replay \
+      -- --ignored --nocapture ) > "$LOG" 2>&1; then
+    grep -E "distinct transcript owners|live row truth|mid-sentence|wrong rows took|wrong rows by writer|library recognition|^  \"[A-E]" "$LOG" || true
+    echo "  dominant-live gate PASS"
+  else
+    grep -E "distinct transcript owners|live row truth|panicked|assert|UNDER-detected|dissolved" "$LOG" | head -12 || true
+    echo "!! dominant-live gate FAILED — full log: $LOG"
+    exit 1
+  fi
+  echo "== speaker harness done (live reproduction leg)"
+  exit 0
+fi
+
 if [ "$LEG" = "dominant-conference" ]; then
   echo "== dominant-speaker call [LUM-0285]: one voice at ~82% against four brief participants, over a degraded VoIP leg"
   LOG="$OUT/gate-dominant-conference.log"

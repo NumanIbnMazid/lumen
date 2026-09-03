@@ -108,6 +108,47 @@ well-established dominant one, which is exactly the pattern in the table.
 centroid and truth 3's first window has not been read yet; that is the next
 measurement, and it either confirms this or kills it like the previous two.
 
+## Reproduced in the LIVE path
+
+The limitation recorded below has been closed. `speaker-harness.sh dominant-live`
+drives the real `LiveTranscriptBuffer` and embedding worker — the same test the
+`live` and `conference` legs use — on the host-led fixture with five enrolled
+readers. Deterministic across runs:
+
+```
+distinct transcript owners=4  local hypotheses=4  durable speakers=4  truth=5
+live row truth: rows=35 correct=21 (60.0%) wrong=4 (11.4%) unnamed=10 (28.6%)
+                distinct-readers-covered=4/5
+```
+
+**A participant is lost in the shipping pipeline, not only in the clustering
+model.** The leg fails on the existing `durable_speakers >= truth` assertion —
+"a missing person is never tolerated" — which no fixture had previously been
+able to trip, because none had this shape.
+
+### What the wrong rows have in common
+
+```
+  median row length: correct=5000ms wrong=1200ms unnamed=1100ms
+  wrong rows took: previous speaker=2 next=2 unrelated=0
+  wrong rows by writer:   {"local_first_window": 4}
+  correct rows by writer: {"acoustic_relabel_heal": 1, "local_first_window": 20}
+```
+
+Three facts, and they agree with each other:
+
+- **Wrong rows are short.** 1 200 ms against 5 000 ms for the rows that land
+  correctly — right at the 1 200 ms embedding floor, where a window must be
+  padded from a neighbour to be embedded at all.
+- **They take an adjacent speaker, never an unrelated one.** Two took the
+  previous speaker and two the next; none took somebody from elsewhere in the
+  call. That is the signature of borrowed padding, not of a confused centroid.
+- **All four come from `local_first_window`**, the commit-time writer, which
+  decides while the embedder is still behind the words.
+
+The unnamed rows are the same length (1 100 ms), which is the same story ending
+in refusal instead of error.
+
 ## What the reproduction does and does not exercise
 
 Stated plainly, because it bounds every claim above.
