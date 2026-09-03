@@ -261,7 +261,7 @@ window was recorded as that speaker. A short contribution sharing a window with
 a long one is therefore filed under the long one — which is precisely "one
 speaker's transcription falls into another speaker".
 
-### Corrected: it is the boundary planner, not the commit-time writer
+### Corrected: the commit-time writer did not name them, and the writer is unresolved
 
 The cheap next step named above was taken — instrument the writer to report what
 it saw *at decision time* rather than trusting the end-of-run snapshot — and it
@@ -281,14 +281,26 @@ It returned `None` every time. So it did not name them — yet all four carry
 `speaker_update_reason = local_first_window`.
 
 **`LOCAL_FIRST_WINDOW` is stamped by two different writers.** The commit path
-(`live_transcript_buffer.rs:6517`) and the **bounded boundary planner**
-(`:4325`, which stamps `LOCAL_FIRST_WINDOW` for a row that had no speaker and
-`LOCAL_FIRST_RELABEL` for one that did). With the commit path ruled out by the
-probe above, the planner named these rows.
+(`live_transcript_buffer.rs:6517`, reached only when
+`local_first_window_candidate` returns `Some`) and the **bounded boundary
+planner** (`:4325`, which stamps `LOCAL_FIRST_WINDOW` for a row that had no
+speaker and `LOCAL_FIRST_RELABEL` for one that did).
 
-That matters, because the planner decides from `BoundaryRowProjection` — index,
-id, start, end, speaker id, revision. **No text and no embedding, in either
-direction.** It is working from boundary geometry.
+The probe rules out the commit path for these four rows. It does **not**
+establish the planner.
+
+A counter experiment was tried — one atomic per writer, bumped where each gives
+a row its first name, mirroring the `relabel_writer_counts_for_test` pair the
+repository already keeps for the same reason. It reported the planner at
+**zero** and the commit path at fifteen, which contradicts the probe rather than
+explaining it. That instrumentation was reverted rather than committed, because
+its placement could not be vouched for: `:4325` *creates* the planner's delta
+while `:4458` *applies* it, and whether every applied delta passes the point
+that was counted was not established.
+
+**So the writer that named these four rows is unresolved.** What is established
+is only that the commit-time candidate saw nothing and returned nothing for
+them.
 
 This also resolves the row that resisted both mechanisms: its only overlapping
 span said B because *by the end* that is what the timeline held, but the writer
@@ -301,7 +313,7 @@ rows; they are not what any writer used to decide. That conclusion is withdrawn.
 ### A harness defect this exposes
 
 `wrong rows by writer: {"local_first_window": 4}` cannot distinguish the two
-writers, so it pointed at the wrong one. The repository already knows this shape
+writers, so it cannot answer the question above at all. The repository already knows this shape
 of problem — the harness prints `relabel writers: rolling local window=N bounded
 boundary planner=M (both stamp local_first_relabel, so only these counters can
 tell them apart)`. The same disambiguation is needed for `local_first_window`,
