@@ -72,7 +72,7 @@ makes a reader say a speaker was detected as somebody else.
 4. A gate that fails on a rise. See LUM-0280 — the current vendor gates are
    one-sided in the direction where this defect hides.
 
-## Corrected: the free legs cannot measure this
+## Corrected twice: the free legs could not measure this, and now can
 
 An earlier revision of this ticket called `scripts/speaker-harness.sh live` "a
 reproduction that costs nothing". That was wrong, and the correction matters
@@ -98,13 +98,40 @@ speaker's identity, attributed to the `local_first_window` writer. That is
 evidence about the carry-over direction. It is not this metric, and tuning a
 threshold against it would be measuring the wrong thing.
 
-The honest measurement surfaces are:
+### Fixed, and the fixture's own claim held
 
-- the three `*_meeting_attribution_of_turn_openings` vendor legs, whose fixture
-  is real speech with real punctuation — they now print the number directly;
-- the free legs, **after** their fixtures carry punctuation and multi-row turn
-  keys. That change moves `wrong`/`unnamed` baselines, so it needs its own
-  ticket and a re-record rather than being smuggled in here.
+The fixture generator carries a comment saying its text is *"a placeholder: this
+leg scores who spoke, not what was said, and the buffer only needs a row to hang
+the attribution on"*. That is a testable claim, so it was tested: punctuate on a
+fixed cadence independent of the truth segmentation — every third row ends a
+sentence — and change nothing else.
+
+Every attribution number is unchanged, on all four legs, and every gate still
+passes. The claim holds: row text does not influence attribution. What moved is
+only the measurement:
+
+| leg | correct / wrong / unnamed | covered | mid-sentence changes, before → after |
+| --- | --- | --- | ---: |
+| `live` | 22 / 1 / 7 | 4/4 | 16 → **10** |
+| `live-paced` | 26 / 3 / 1 | 4/4 | 23 → **14** |
+| `single-turn` | 26 / 2 / 3 | 5/5 | 23 → **15** |
+| `conference` | 18 / 0 / 12 | 4/4 | 8 → **4** |
+
+The drop is the point. Before, with no punctuation anywhere, every boundary
+between two named owners read as mid-sentence and the number was just a count of
+speaker turns. Now roughly a third of boundaries fall at a sentence end and stop
+being counted, so what remains is the quantity this ticket is about.
+
+Deliberately *not* changed: the `turn_key`, which stays unique per row. Grouping
+rows into multi-row memberships would put two owners inside one `ExportTurn`,
+where `append_segment` hands the whole membership a single owner by newest
+repair — which could mask the very thing being measured. Unique keys mean every
+row is its own membership, so the fold compares row N's sentence end against row
+N+1's owner directly, which is exactly the definition.
+
+So the free legs are now a genuine iteration loop for this ticket, at no vendor
+cost. The three vendor meeting legs remain the scoreboard, because their audio is
+real speech rather than a synthetic ledger.
 
 ## The instrument, and what it revealed
 

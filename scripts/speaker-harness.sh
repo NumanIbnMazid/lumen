@@ -264,7 +264,7 @@ json.dump(
         {
             "start_ms": int(round(s["start"] * 1000)),
             "end_ms": int(round(s["end"] * 1000)),
-            "text": f"turn {i}",
+            "text": f"turn {i}." if i % 3 == 2 else f"turn {i}",
             "language": "en",
             "turn_key": f"t{i}",
         }
@@ -355,7 +355,7 @@ json.dump(
         {
             "start_ms": int(round(s["start"] * 1000)),
             "end_ms": int(round(s["end"] * 1000)),
-            "text": f"turn {i}",
+            "text": f"turn {i}." if i % 3 == 2 else f"turn {i}",
             "language": "en",
             "turn_key": f"t{i}",
         }
@@ -418,7 +418,7 @@ json.dump(
         {
             "start_ms": int(round(s["start"] * 1000)),
             "end_ms": int(round(s["end"] * 1000)),
-            "text": f"turn {i}",
+            "text": f"turn {i}." if i % 3 == 2 else f"turn {i}",
             "language": "en",
             "turn_key": f"t{i}",
         }
@@ -506,7 +506,7 @@ json.dump(
         {
             "start_ms": int(round(s["start"] * 1000)),
             "end_ms": int(round(s["end"] * 1000)),
-            "text": f"turn {i}",
+            "text": f"turn {i}." if i % 3 == 2 else f"turn {i}",
             "language": "en",
             "turn_key": f"t{i}",
         }
