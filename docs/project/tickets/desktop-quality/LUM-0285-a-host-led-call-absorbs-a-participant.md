@@ -210,6 +210,34 @@ The host-led shape **doubles** the rows the timeline never covers and
 about a hard decision — for most of these rows there was never any acoustic
 evidence to be cautious with.
 
+### The timeline's own gaps
+
+Printing the local timeline's spans and the intervals between them, on the same
+failing run:
+
+```
+  timeline has 33 span(s)
+  GAP 35999..37282  (1283ms with no span)
+  GAP 55763..64000  (8237ms with no span)
+  GAP 70143..76000  (5857ms with no span)
+  GAP 78970..80000  (1030ms with no span)
+  GAP 89164..90716  (1552ms with no span)
+  GAP 91240..92607  (1367ms with no span)
+```
+
+**Two holes of 8.2 s and 5.9 s**, and they land exactly on the rows the
+coverage check reports as uncovered — which sit at 56.2-64.0 s and 71.0-76.2 s.
+About fourteen seconds of a hundred-and-twenty second call has no local acoustic
+evidence whatsoever.
+
+And it is not only sub-floor turns that fall in them. Rows of **1600 ms, 1400 ms
+and 1300 ms** — comfortably above the 1200 ms embedding floor — report
+`overlap=0ms`, because they sit inside a hole their neighbours opened.
+
+So the engine is not deciding badly in those regions. It is deciding with
+nothing, and the commit-time writer's only remaining move is the adjacent
+speaker — which is exactly what the wrong rows do.
+
 ### Why this changes the direction
 
 Every hypothesis eliminated below concerned a *decision*: which bar a cosine
