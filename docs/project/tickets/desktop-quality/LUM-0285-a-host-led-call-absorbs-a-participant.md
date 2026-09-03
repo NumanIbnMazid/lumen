@@ -1,4 +1,4 @@
-# LUM-0285 — A host-led call over a degraded leg absorbs a participant
+# LUM-0285 — Two brief speakers merge on a degraded host-led call
 
 **Status:** In Progress
 **Track:** desktop-quality
@@ -63,6 +63,115 @@ Existing legs are unaffected: `nspk`, `meeting`, `conference`, `single-turn` and
 Every fix proposal for LUM-0279 was rejected because none could be measured.
 This leg is free, deterministic, and reproduces the reported symptom directly,
 so a fix can be attempted against evidence instead of intuition.
+
+## Located: two brief speakers merge with each other
+
+The turn-to-truth mapping the previous revision called for has now been run, and
+it corrects the framing this ticket opened with. Mapping every embedded turn's
+truth speaker to the cluster it lands in at the shipped threshold:
+
+| truth speaker | turns | speech | landed in |
+| --- | ---: | ---: | --- |
+| 0 (dominant) | 31 | 80.4 s | `c0` — correct |
+| 1 | 6 | 8.3 s | `c1` — correct |
+| **2** | 3 | 2.2 s | **`c3` ×2, unclaimed ×1** |
+| **3** | 2 | 5.0 s | **`c3` ×1, unclaimed ×1** |
+| 4 | 2 | 2.0 s | `c2` — correct |
+
+**The dominant speaker is not the attractor.** It takes 31 of its own turns and
+nothing else. What actually happens is that **truth 2 and truth 3 merge into one
+cluster** — two brief participants collapsing into each other, with one turn
+from each left unclaimed.
+
+That is a different defect from the one the title describes, and a more
+tractable one.
+
+## Why that shape is suspicious
+
+`MAX_ACOUSTIC_COSINE_FOR_DISTINCT_SINGLE_OBS` (0.15) requires a window to be
+markedly further from a **one-observation** cluster than from an authority-grade
+one before it may originate beside it. LUM-0267 tightened it from 0.30 for a
+good reason — a lone noisy vector was minting phantom participants — and its own
+doc records the tension it was accepting:
+
+> keeps the LUM-0193 case (a person who only ever says short things, whose turns
+> really do cluster away from everyone)
+
+The case here is the one that tension was always going to produce. Truth 3
+arrives while truth 2's cluster holds a single observation, so it must clear
+0.15 rather than 0.30 to stand apart — on a degraded leg, where every cosine
+compresses upward, that is close to unreachable. Two brief voices therefore have
+a far harder time separating from each other than either has from the
+well-established dominant one, which is exactly the pattern in the table.
+
+**Stated as a hypothesis, not a finding.** The cosine between truth 2's fledgling
+centroid and truth 3's first window has not been read yet; that is the next
+measurement, and it either confirms this or kills it like the previous two.
+
+## Reproduced in the LIVE path
+
+The limitation recorded below has been closed. `speaker-harness.sh dominant-live`
+drives the real `LiveTranscriptBuffer` and embedding worker — the same test the
+`live` and `conference` legs use — on the host-led fixture with five enrolled
+readers. Deterministic across runs:
+
+```
+distinct transcript owners=4  local hypotheses=4  durable speakers=4  truth=5
+live row truth: rows=35 correct=21 (60.0%) wrong=4 (11.4%) unnamed=10 (28.6%)
+                distinct-readers-covered=4/5
+```
+
+**A participant is lost in the shipping pipeline, not only in the clustering
+model.** The leg fails on the existing `durable_speakers >= truth` assertion —
+"a missing person is never tolerated" — which no fixture had previously been
+able to trip, because none had this shape.
+
+### What the wrong rows have in common
+
+```
+  median row length: correct=5000ms wrong=1200ms unnamed=1100ms
+  wrong rows took: previous speaker=2 next=2 unrelated=0
+  wrong rows by writer:   {"local_first_window": 4}
+  correct rows by writer: {"acoustic_relabel_heal": 1, "local_first_window": 20}
+```
+
+Three facts, and they agree with each other:
+
+- **Wrong rows are short.** 1 200 ms against 5 000 ms for the rows that land
+  correctly — right at the 1 200 ms embedding floor, where a window must be
+  padded from a neighbour to be embedded at all.
+- **They take an adjacent speaker, never an unrelated one.** Two took the
+  previous speaker and two the next; none took somebody from elsewhere in the
+  call. That is the signature of borrowed padding, not of a confused centroid.
+- **All four come from `local_first_window`**, the commit-time writer, which
+  decides while the embedder is still behind the words.
+
+The unnamed rows are the same length (1 100 ms), which is the same story ending
+in refusal instead of error.
+
+## What the reproduction does and does not exercise
+
+Stated plainly, because it bounds every claim above.
+
+`speaker-harness.sh dominant-conference` runs the **DER benchmark**, whose
+clustering is `der_eval::cluster_as_shipped` — a model of production's
+origination gate, not production itself. Two consequences:
+
+- **It is a model, and the model has a known gap.** Its fold path uses the plain
+  match threshold regardless of how many observations the target cluster holds,
+  while production takes `threshold.max(MIN_ACOUSTIC_COSINE_FOR_SINGLE_OBS_MATCH)`
+  — 0.60 rather than 0.40 — for a cluster carrying one embedding. Modelling that
+  bar was tried here and **the merge survives it**, so it does not explain this
+  result; but the divergence is real and worth closing on its own.
+- **It does not exercise the live path.** `conference` and `live` drive
+  `LiveTranscriptBuffer` and the embedding worker; this leg does not. So the
+  merge is demonstrated in the clustering model, and whether production's live
+  path merges the same two speakers is **not yet shown**.
+
+The honest next step is therefore a live-replay leg on the `dominant` fixture,
+the way `conference` already wraps the balanced one. Until that exists, this
+ticket demonstrates a defect in the clustering model that production is built
+on, not a reproduced production failure.
 
 ## Hypotheses already eliminated
 
