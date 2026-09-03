@@ -593,6 +593,56 @@ every bar this ticket has examined.
 four-second monologue produces one too. Distinguishing them is the actual
 problem, and it is not solved here.
 
+## The acoustic cadence is a real lever, and a global change is the wrong move
+
+The one remaining lever that is not a threshold: the acoustic job window itself,
+`DEFAULT_LOCAL_CONTEXT_ADVANCE_MS`, 4 000 ms. If a hand-off buried inside a
+window is what mislabels the rows underneath it, a shorter window should help.
+
+It does — on this shape:
+
+| cadence | correct | wrong | unnamed | readers covered |
+| ---: | ---: | ---: | ---: | --- |
+| 4 000 ms (today) | 21 (60.0%) | 3 | **11 (31.4%)** | 4/5 |
+| 2 000 ms | **28 (80.0%)** | 3 | **4 (11.4%)** | 4/5 |
+| 1 000 ms | 28 (80.0%) | 3 | 4 (11.4%) | 4/5 |
+
+Seven rows move from unnamed to correct, and the gain saturates at 2 000 ms.
+**That corrects part of the conclusion above**: those seven were not an evidence
+limit. The evidence was there and the window was too coarse to isolate it.
+
+### But the same change loses participants elsewhere
+
+| leg | at 4 000 ms | at 2 000 ms |
+| --- | --- | --- |
+| `live` | 22 correct, 1 wrong, 7 unnamed, 4/4 | 19 correct, 0 wrong, **11 unnamed**, 4/4 |
+| `live-paced` | 26 / 3 / 1, 4/4 | 25 / 3 / 2, 4/4 |
+| `single-turn` | 26 / 2 / 3, **5/5** | 19 / 1 / 11, **4/5** |
+| `conference` | 18 / 0 / 12, **4/4** | 16 / 2 / 12, **3/4** |
+
+`single-turn` and `conference` each **lose a participant entirely**, and `live`
+breaches its own unnamed ceiling. A shorter window gives every embedding less
+audio, so a brief participant becomes harder to establish, not easier. The
+cadence trades context for resolution, and the two shapes want opposite sides of
+that trade.
+
+**So 4 000 ms is not a bad default — it is tuned for the balanced case.** Making
+it smaller globally would fix the host-led call by breaking meetings that work
+today. That is the same shape of mistake as every threshold change this ticket
+rejected, arriving one level up.
+
+### What this suggests instead
+
+An adaptive window: shorter where the transcript shows rapid alternation, longer
+where one voice holds the floor. That is a real piece of work, it has a runtime
+cost — halving the cadence roughly doubles embedding work per second of audio,
+which is battery and thermal headroom during a live call — and it should be
+decided on the owner's product judgement rather than a fixture's DER.
+
+`HARNESS_CADENCE_MS` and `DL_CADENCE_MS` now expose the cadence on every
+live-replay leg, defaulting to 4 000 ms so nothing changes, so that work can be
+measured the moment somebody starts it.
+
 ## The lost participant is not recoverable by tuning — measured
 
 The remaining failure after the fix above is `distinct-readers-covered = 4/5`.
