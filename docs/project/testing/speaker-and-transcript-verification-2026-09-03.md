@@ -124,27 +124,29 @@ that short almost never carries terminal punctuation — 3 of 61 rows did on the
 reader fixture. This is what the reported "one sentence broken into multiple
 lines" looks like at source, and LUM-0278 is what makes it read as prose.
 
-**Fragmentation and attribution are the same defect, and the identity is exact.**
-Scored on each vendor's terminal rows — the state a reader actually keeps, after
-both stop-time repairs — before and after LUM-0278's rule:
+**Fragmentation and attribution — the identity claimed here was wrong.**
+Corrected 2026-09-04; see LUM-0279. This record originally stated that after
+LUM-0278 the count of residual mid-sentence breaks equals the count of
+mid-sentence owner changes (10=10, 19=19, 0=0). The two matched because they
+counted the same events twice: the owner-change tally treated a transition to or
+from an **unowned** row as an owner change, and those are holes, not label
+changes.
 
-| vendor | rows | chars/row | rows ending in punctuation | owner changes landing mid-sentence | mid-sentence breaks before | after LUM-0278 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| ElevenLabs | 60 | 32.2 | 15 | **10** | 45/59 (76%) | **10**/24 (42%) |
-| Soniox | 68 | 30.6 | 24 | **0** | 42/67 (63%) | **0**/23 (**0%**) |
-| Speechmatics | 266 | 7.0 | 26 | **19** | 225/265 (85%) | **19**/49 (39%) |
+Decomposed by what actually caused the fold to refuse a merge:
 
-The last two columns are the finding. After the rule, the number of remaining
-mid-sentence breaks **equals the number of mid-sentence owner changes** — 10 and
-10, 19 and 19, 0 and 0. A merge may never cross an owner change, so each one
-forces exactly one break and nothing else does.
+| vendor | rows | lines | mid-sentence breaks | caused by a hole | caused by an owner change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ElevenLabs | 60 | 25 | 10 | **9** | 1 |
+| Soniox | 68 | 24 | 0 | 0 | 0 |
+| Speechmatics | 266 | 50 | 24 | **20** | 4 |
 
-Two consequences. LUM-0278 removes every mid-sentence break that attribution
-does not cause; there is no further gain available in the line rule. And Soniox,
-with no mid-sentence owner change on this fixture, already reaches **0%** — so
-0% is not a target, it is a state one vendor reaches today. What stands between
-the other two and it is speaker attribution changing in the middle of a
-sentence.
+About 90% of residual fragmentation is rows nobody owns. Scored against AMI turn
+truth, every genuine owner change is a **real** speaker change (1 of 1, 4 of 4,
+0 spurious) — so suppressing them would improve the metric and worsen
+attribution.
+
+The lever on the reported fragmentation is therefore naming more rows, not
+switching owners less often.
 
 ### A gate that cannot fail on the reported symptom
 
