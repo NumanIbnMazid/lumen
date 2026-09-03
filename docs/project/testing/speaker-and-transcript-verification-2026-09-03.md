@@ -197,6 +197,50 @@ Moving that frontier is an evidence problem, not a threshold problem. What would
 not move it: any change to the coverage fractions, the cohort z floors, or the
 adjacency bands — those are all downstream of evidence that is not there.
 
+### Every unnamed row, individually accounted for
+
+The classification above says which evidence was missing. This says whether the
+system was *wrong* to refuse. All 21 unowned rows across the three vendors, by
+duration — the quantity that decides whether an embedding can be taken at all,
+since below the 1 200 ms floor a window must be padded from a neighbour:
+
+| duration | rows | what the measured guards say |
+| --- | ---: | --- |
+| < 600 ms | **12** | padding is ≥ 50% borrowed — `no_score_threshold_can_separate_a_half_borrowed_window` proves the true and wrong distributions overlap almost completely here |
+| 600 - 900 ms | 6 | 33 - 50% borrowed, past the `MAX_BORROWED_FRACTION_FOR_IDENTITY` refusal threshold |
+| 900 - 1 200 ms | 1 | 8 - 25% borrowed, the band the identification leg measured at **0 wrong** |
+| ≥ 1 200 ms | 2 | above the floor; no padding needed |
+
+Median unnamed duration: **520 ms**.
+
+The last three rows are the only ones the engine could in principle have
+decided, so each was checked against the AMI truth individually. **All three
+contain two speakers:**
+
+| row | truth overlap |
+| --- | --- |
+| 1 500 ms | D 69% / B 31% |
+| 1 240 ms | B 66% / A 34% |
+| 1 120 ms | D 96% / B 4% |
+
+They are not one person's rows. Naming the first two would file roughly a third
+of somebody else's words under the majority speaker's name — the reported defect,
+produced deliberately. The third is 96% dominated and is the single arguable
+case in the set.
+
+**So no unnamed row is one the system should have named and did not.** Eighteen
+are too short to embed cleanly; three are not single-speaker rows at all. The
+refusals are correct, individually, on the evidence.
+
+### What those three do point at
+
+A row spanning two speakers is a *segmentation* problem, not an attribution one.
+The vendor emitted one row across a speaker boundary and no attribution decision
+can be right for it — the honest repair is to split the row at the boundary the
+diarizer already found, which needs word-level timings the current row shape
+does not carry. That is a different piece of work from anything in LUM-0279, and
+it is the second thing after a short-turn embedder that would move this number.
+
 ### The vendor-prior lever, measured and closed
 
 Two levers were named. The second — vendor diarization used as a prior where the
