@@ -547,6 +547,52 @@ participant's speech is in the timeline holes, and recovering it is the evidence
 limit recorded above, not something this pass can reach. The leg still fails on
 criterion 1, correctly.
 
+## After the fix: the remaining wrong rows are supported by a wrong span
+
+Three wrong rows survive the withdrawal pass, and they survive it **correctly** —
+each is genuinely supported:
+
+| row | truth | span covering it | coverage of the row |
+| --- | --- | --- | ---: |
+| 64300..65800 (1500 ms) | B | 64000..67999 labelled **A** | 100% |
+| 69500..70700 (1200 ms) | B | 68000..70143 labelled **A** | 54% |
+| 78400..79000 (600 ms) | E | 76000..78970 labelled **D** | 95% |
+
+The withdrawal pass asks "does a span for this owner cover this row", and the
+answer is yes. The defect has moved down a level: **the span itself is wrong.**
+
+That snapshot is authoritative for this question, unlike the earlier reading it
+replaces — the withdrawal pass runs against exactly this timeline, so what it saw
+is what is printed.
+
+### It is a segmentation-granularity limit
+
+Look at the first span: `64000..67999`, four seconds, exactly one acoustic job
+window at the 4 000 ms cadence. It covers row `64300..65800`, which is truly B,
+**and** row `66100..69100`, which was correctly named A. One span, two speakers,
+one label.
+
+So within that job, segmentation emitted no boundary at the hand-off, the job
+decided a single cluster for the whole window, and every row inside inherited it.
+A short contribution sharing a window with a longer one is filed under the longer
+one.
+
+### Why this is not another threshold
+
+No attribution rule can recover from it. The row-level evidence *agrees* with the
+wrong answer, strongly — 100%, 95%, 54% coverage. Anything that overrode a span
+with that much support would be overriding good evidence in the general case to
+fix a bad span in this one.
+
+The repair has to happen where the span is made: either segmentation splits the
+window at the hand-off, or a span is not allowed to carry one label across a
+region where the transcript rows underneath it disagree. Both are upstream of
+every bar this ticket has examined.
+
+**A full-window span is not by itself evidence of a defect** — a genuine
+four-second monologue produces one too. Distinguishing them is the actual
+problem, and it is not solved here.
+
 ## The lost participant is not recoverable by tuning — measured
 
 The remaining failure after the fix above is `distinct-readers-covered = 4/5`.
