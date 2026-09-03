@@ -261,9 +261,28 @@ window was recorded as that speaker. A short contribution sharing a window with
 a long one is therefore filed under the long one — which is precisely "one
 speaker's transcription falls into another speaker".
 
-The last row is worth noting separately: its only span says **B**, which is the
-truth, and the row was still written as A. That is not explained by coarse
-spans and deserves its own look.
+The last row is worth noting separately and is **unresolved**: its only
+overlapping span says **B**, which is the truth, and the row was still written
+as A. The trace lists every span overlapping the row, so on the evidence shown
+there was no A anywhere near it.
+
+Two candidate explanations, neither confirmed:
+
+- **The trace compares different moments.** It prints the timeline *snapshot
+  taken at the end*, while `local_first_window` decided live. If the timeline is
+  rewritten after a speaker merge — `local_timeline_rewrites_orphan_after_speaker_merge`
+  is a test in `live_transcript_buffer.rs`, so it happens — the spans shown need
+  not be the spans the writer saw. That would make this a limitation of the
+  trace rather than a defect.
+- **A genuine disagreement** between the row's own acoustic assignment and the
+  timeline covering it, resolved the wrong way.
+
+Ruled out: the LUM-0277 channel-provenance path. `sole_local_owner_for` requires
+`channel_verdict_for` to return `Local`, which needs recorded provenance, and
+this leg supplies none — unlike the `conference` leg, which computes it from the
+fixture's two channels. So that rule cannot have named this row.
+
+Worth resolving before anyone trusts a per-row trace from this leg.
 
 **So the two reported symptoms have two different causes**, and conflating them
 is what made this ticket wander:
