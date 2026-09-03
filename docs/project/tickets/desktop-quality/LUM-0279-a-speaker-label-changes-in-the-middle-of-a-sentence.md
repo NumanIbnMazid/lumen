@@ -2,39 +2,61 @@
 
 **Status:** Todo
 **Track:** desktop-quality
-**Priority:** P1
+**Priority:** P3
 **Type:** bug
 **Owner:** Unassigned
 **Created:** 2026-09-03
-**Updated:** 2026-09-03
+**Updated:** 2026-09-04
 **Issue:** https://github.com/NumanIbnMazid/lumen/issues/385
 **Landed:**
 **Related:** LUM-0278 (removed every break this does not cause), LUM-0233
 
-## Problem
+## Problem — corrected 2026-09-04, and the correction inverts it
 
-A sentence is attributed to one speaker for its first half and another for its
-second. The reader sees both symptoms the owner reported at once: words landing
-under the wrong name, and one sentence broken across lines.
+This ticket was opened on a claimed identity: that after LUM-0278, the count of
+residual mid-sentence breaks **equals** the count of mid-sentence owner changes
+(10=10, 19=19, 0=0), so every remaining break was a speaker label moving. That
+was wrong, and it was wrong in a way worth recording.
 
-Measured 2026-09-03 on 120 s of AMI natural meeting audio, four speakers, on
-each vendor's terminal rows — the state a reader keeps, after both stop-time
-repairs — before and after LUM-0278's sentence rule:
+The two quantities matched because they were counting the same events under two
+names. The "owner change" tally treated a transition to or from an **unowned**
+row as an owner change. Those are not label changes; they are holes.
 
-| vendor | rows | chars/row | owner changes landing mid-sentence | mid-sentence breaks before | after LUM-0278 |
+Decomposed properly, on each vendor's terminal rows for the 120 s AMI meeting —
+every mid-sentence break classified by what actually caused the fold to refuse:
+
+| vendor | rows | lines | mid-sentence breaks | **caused by a hole** | caused by an owner change |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| ElevenLabs | 60 | 32.2 | **10** | 45/59 (76%) | **10**/24 (42%) |
-| Soniox | 68 | 30.6 | **0** | 42/67 (63%) | **0**/23 (**0%**) |
-| Speechmatics | 266 | 7.0 | **19** | 225/265 (85%) | **19**/49 (39%) |
+| ElevenLabs | 60 | 25 | 10 | **9** | 1 |
+| Soniox | 68 | 24 | 0 | 0 | 0 |
+| Speechmatics | 266 | 50 | 24 | **20** | 4 |
 
-The last two columns are the whole ticket. After the sentence rule, the count of
-remaining mid-sentence breaks **equals** the count of mid-sentence owner changes
-— 10 and 10, 19 and 19, 0 and 0. A merge may never cross an owner change, so
-each one forces exactly one break, and nothing else does.
+**Roughly 90% of the residual fragmentation is rows nobody owns**, not a label
+moving mid-sentence.
 
-So there is no remaining gain in the line rule, and 0% is not a target: Soniox
-reaches it today on this fixture. What separates the other two from it is
-attribution moving mid-sentence.
+And the few genuine owner changes are not defects. Scored against the AMI turn
+truth, every one of them is a **real** speaker change — 1 of 1 on ElevenLabs, 4
+of 4 on Speechmatics, 0 spurious anywhere. The speakers genuinely changed there.
+Suppressing those switches would improve this ticket's metric while making
+attribution worse, which is the trap the four rejected proposals were walking
+into.
+
+The correlation that does hold is with unattributed rows: Soniox leaves 1 row
+unowned and has 0 hole breaks; ElevenLabs leaves 5 and has 9; Speechmatics
+leaves 15 and has 20.
+
+## What this means
+
+The owner-change defect this ticket is named for is **real but rare**, and on
+the evidence it is not what the reader sees. The lever on the reported
+fragmentation is **naming more rows**, not switching owners less often — which
+is the refusal-versus-error trade already recorded across the legs (`live` 7
+unnamed / 1 wrong against `live-paced` 1 unnamed / 3 wrong, and `conference` at
+40% unnamed with 0 wrong).
+
+That work belongs with the coverage tickets, not here. This ticket stays open
+for the narrow case its title describes, at P3 rather than P1, with the
+measured note that no instance of it observed so far has been an error.
 
 ## Why this is not the same as "unattributed rows"
 
