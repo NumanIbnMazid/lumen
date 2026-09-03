@@ -108,6 +108,30 @@ well-established dominant one, which is exactly the pattern in the table.
 centroid and truth 3's first window has not been read yet; that is the next
 measurement, and it either confirms this or kills it like the previous two.
 
+## What the reproduction does and does not exercise
+
+Stated plainly, because it bounds every claim above.
+
+`speaker-harness.sh dominant-conference` runs the **DER benchmark**, whose
+clustering is `der_eval::cluster_as_shipped` — a model of production's
+origination gate, not production itself. Two consequences:
+
+- **It is a model, and the model has a known gap.** Its fold path uses the plain
+  match threshold regardless of how many observations the target cluster holds,
+  while production takes `threshold.max(MIN_ACOUSTIC_COSINE_FOR_SINGLE_OBS_MATCH)`
+  — 0.60 rather than 0.40 — for a cluster carrying one embedding. Modelling that
+  bar was tried here and **the merge survives it**, so it does not explain this
+  result; but the divergence is real and worth closing on its own.
+- **It does not exercise the live path.** `conference` and `live` drive
+  `LiveTranscriptBuffer` and the embedding worker; this leg does not. So the
+  merge is demonstrated in the clustering model, and whether production's live
+  path merges the same two speakers is **not yet shown**.
+
+The honest next step is therefore a live-replay leg on the `dominant` fixture,
+the way `conference` already wraps the balanced one. Until that exists, this
+ticket demonstrates a defect in the clustering model that production is built
+on, not a reproduced production failure.
+
 ## Hypotheses already eliminated
 
 Recorded so the next attempt does not re-tread them. Both were checked by
