@@ -79,22 +79,88 @@ mid-clause. Tracked as LUM-0278 / #381.
 
 ---
 
+## Lane: headless native core — real vendors
+
+`cargo test --config 'env.LUMEN_LIVE_VENDOR_LEGS="1"' … -- --ignored` over
+`live_vendor_session` and `live_vendor_conditions`. The real `TranscriptionHandle`,
+a real ring, a real acoustic tap and embedding worker, and a real vendor
+endpoint. Owner authorised the spend for baseline and condition legs.
+
+It proves the production live pipeline below the Record button. It does not
+prove first-row latency, pointer navigation, OS permission prompts, or native
+WebView behaviour.
+
+### Natural meeting, 120 s of AMI, four speakers
+
+| vendor | rows | characters | chars/row | unattributed | durable speakers |
+| --- | ---: | ---: | ---: | ---: | --- |
+| ElevenLabs | 60 | 1931 | 32 | 5 (8.3%) | **4/4** |
+| Soniox | 68 | 2082 | 31 | 1 (1.5%) | **4/4** |
+| Speechmatics | **266** | 1875 | **7.0** | 15 (5.6%) | **4/4** |
+
+Every vendor keeps all four participants durable on natural overlapping speech.
+
+### Degenerate audio — nine legs, all passed
+
+Clipped audio holds **4/4 durable on all three vendors**. Near-silence yields
+zero rows everywhere, which is the correct refusal. Quiet audio drives the
+embedder to zero clusters, so rows arrive unattributed rather than misattributed
+— degradation, not error.
+
+### Two things the numbers say
+
+**Speechmatics fragments roughly 4.5x harder than the other two**, and it is
+consistent rather than a one-off: 7.0 characters per row on the AMI meeting and
+6.5 on the reader fixture, against ~31 for Soniox and ~32 for ElevenLabs. A row
+that short almost never carries terminal punctuation — 3 of 61 rows did on the
+reader fixture. This is what the reported "one sentence broken into multiple
+lines" looks like at source, and LUM-0278 is what makes it read as prose.
+
+**Fragmentation and attribution are the same defect.** On that Speechmatics
+capture, 78% of adjacent rows split a sentence. Applying LUM-0278's rule gives
+53%. The residual is not the line rule: 7 owner changes land mid-sentence and a
+merge may never cross one. Remove attribution churn and the same rule gives
+**0%**. Whoever fixes mid-sentence owner changes also fixes what is left of the
+fragmentation.
+
+### A gate that cannot fail on the reported symptom
+
+Every gate in these legs is deliberately one-sided in the direction where
+undercounting helps — `durable_speakers <= truth` among them. A run that loses
+a participant therefore passes. "Cannot assign a name to a speaker" and "two
+people merged into one" are exactly undercounts, so the vendor legs cannot fail
+on the symptom that prompted this work. Worth a gate that is two-sided on a
+fixture whose truth count is known.
+
+---
+
 ## Not exercised
 
 Stated plainly, because a release claim needs the lanes its ticket requires and
 none of these ran:
 
 - **Native interactive**, including the background replay variant
-  (`LUMEN_TEST_BACKGROUND=1`). Blocked: the replay tuple
-  (`LUMEN_TEST_API_TOKEN`, `LUMEN_TEST_API_USER_ID`) is absent from the
-  environment, and the runbook requires it come from the approved local secret
-  environment. No cloud stack was running on the usual dev ports. Fabricating or
-  working around the account tuple would bypass authentication, which the safety
-  boundary forbids, so the lane is recorded as blocked rather than attempted.
-- **Headless native core** (`live_vendor_session`, `live_vendor_conditions`).
-  Not run: every leg spends real vendor money and the runbook makes that opt-in
-  through `LUMEN_LIVE_VENDOR_LEGS=1`. Spend needs the owner's authorization.
-- **Direct protocol probe.** Same reason.
+  (`LUMEN_TEST_BACKGROUND=1`). Brought up, then blocked before Record.
+
+  What was established: the replay bearer was rejected 401 by the running API,
+  whose replay mapping is built at start, so a dedicated second instance was
+  started on its own port per the runbook — never through `dev-cloud.sh`, which
+  would have rewritten the owner's env files. That instance returns 200 with an
+  active plan and quota, which is the runbook's acceptance bar. The desktop then
+  launched with the guard line `background replay: activation policy Accessory,
+  main window parked without focus`, on a fresh disposable root. Preflight was
+  clean: a single-instance proof showed only the debug build running, `lsof`
+  showed the process holding only the disposable root's `lumen.db` and never the
+  normal one, and that database held zero meetings and zero segments.
+
+  Blocked at input. This lane drives Start/Stop by pid-scoped `AXPress`, which
+  needs Accessibility for the automation host, and the host is not AX-trusted.
+  The runbook requires that permission be granted beforehand through System
+  Settings and never prompted mid-run, and the safety boundary treats an
+  unavailable permission as a result rather than something to evade. So the
+  fixture was never recorded and nothing is claimed from this lane.
+- **Direct protocol probe.** Not run, so nothing here speaks to vendor
+  partial/final timing or normalized WER/CER.
 - **Browser design QA.**
 
 Consequently nothing here speaks to first-row latency, macOS capture, vendor
