@@ -197,6 +197,60 @@ Moving that frontier is an evidence problem, not a threshold problem. What would
 not move it: any change to the coverage fractions, the cohort z floors, or the
 adjacency bands — those are all downstream of evidence that is not there.
 
+### The reported symptom, measured on the NAMED rows
+
+Everything above concerns rows nobody owns. The owner's first symptom was the
+opposite one — *"one speaker's transcription falls into other speaker"* — which
+is a property of rows that **are** named, and had not been measured.
+
+Scored against AMI turn truth, over each vendor's terminal rows:
+
+| vendor | named rows | rows spanning more than one truth speaker | speech time filed under a non-dominant speaker |
+| --- | ---: | ---: | ---: |
+| ElevenLabs | 55 | 27 (49%) | 19.5 s of 127.2 s (**15.4%**) |
+| Soniox | 67 | 34 (50%) | 19.9 s of 121.3 s (**16.4%**) |
+| Speechmatics | 251 | 64 (25%) | 17.4 s of 126.8 s (**13.7%**) |
+
+That is the reported defect, quantified, and it is an order of magnitude larger
+than the unnamed-row problem the rest of this record is about.
+
+### It is crosstalk, and it is not an attribution error
+
+Splitting these rows at a speaker boundary was the obvious repair. It does not
+apply. Classifying every multi-speaker row by whether its speakers are
+sequential or simultaneous:
+
+| vendor | sequential (a boundary exists to split at) | simultaneous (people talking over each other) |
+| --- | ---: | ---: |
+| ElevenLabs | **0** | 27 |
+| Soniox | **0** | 34 |
+| Speechmatics | **1** | 63 |
+
+Essentially every one is simultaneous. There is no boundary inside the row to
+split at, because the speakers are not taking turns — they are talking at the
+same time.
+
+The window itself confirms it: **17.8% of the speech in the scored 120 s has two
+or more speakers active at once**, against the 13.7-16.4% measured as misfiled.
+Same quantity, arriving from two directions.
+
+So the engine is not picking the wrong speaker. It is picking the dominant one,
+which is the only thing a row carrying exactly one owner can do when two people
+speak simultaneously. The error is in the shape of the record, not the decision.
+
+### What this means for the number the owner asked about
+
+AMI ES2004a is a natural meeting chosen because it has heavy crosstalk. On the
+committed four-reader meeting fixture, where nobody talks over anybody, the same
+engine scores **B3-F1 1.000, purity 1.000, four clusters for four truth
+speakers**. The defect scales with overlap; it is not a constant tax.
+
+The remaining lever is therefore neither a threshold nor a split: it is
+**overlap-aware output** — letting a region of audio carry more than one
+speaker, so simultaneous speech is not forced into a single owner. That is a
+transcript data-model change, and it is the third and last thing on the list of
+what would actually move this number.
+
 ### Every unnamed row, individually accounted for
 
 The classification above says which evidence was missing. This says whether the
