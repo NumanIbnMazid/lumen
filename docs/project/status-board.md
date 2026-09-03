@@ -205,7 +205,6 @@ this queue true at once.
 | [LUM-0230](./tickets/desktop-quality/LUM-0230-live-meeting-findings-2026-08-19.md) | The eight live-meeting findings, and where each one lives (index only — no scope of its own) | desktop-quality | P1 | #292 |
 | [LUM-0231](./tickets/desktop-quality/LUM-0231-a-library-name-needs-less-evidence-than-a-placeholder.md) | A library name needs less evidence than a placeholder (gate + enrolled-library proof landed in branch at commit `544fed6b` / ef9df060) | desktop-quality | P1 | #297 |
 | [LUM-0232](./tickets/desktop-quality/LUM-0232-vendor-diarization-is-evidence-the-speaker-engine-never-sees.md) | Vendor diarization is evidence the speaker engine never sees (95.2%-precision epoch bridge landed in branch at commit commit `2bcd02a4`; ambiguous-span extension measured at zero gain) | desktop-quality | P0 | #298 |
-| [LUM-0233](./tickets/desktop-quality/LUM-0233-a-paragraphs-line-breaks-fall-mid-sentence.md) | A paragraph's line breaks fall mid-sentence (sentence-aligned re-flow landed in branch at commit commit `a60a912f`; live breaks 44 → 5) | desktop-quality | P1 | #294 |
 | [LUM-0236](./tickets/desktop-quality/LUM-0236-record-fails-with-an-unactionable-unexpected.md) | Record fails with an unactionable UNEXPECTED (silent log fixed in branch at commit commit `d17759f6`; typed UI message + Cloud & sync route remain) | desktop-quality | P2 | #293 |
 | [LUM-0237](./tickets/desktop-quality/LUM-0237-the-desktop-can-be-tested-without-disturbing-the-person-at-the-keyboard.md) | The desktop can be tested without disturbing the person at the keyboard (guarded background mode + AX-by-pid helpers) | desktop-quality | P1 | #299 |
 | [LUM-0238](./tickets/cloud-platform/LUM-0238-a-bonus-granted-under-a-lagged-billing-period-is-never-applied.md) | A bonus granted under a lagged billing period is never applied (fixed in branch: adjustments keyed on stable period_start; live-verified) | cloud-platform | P1 | #300 |
@@ -419,6 +418,7 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
+| [LUM-0233](./tickets/desktop-quality/LUM-0233-a-paragraphs-line-breaks-fall-mid-sentence.md) | A paragraph's line breaks fall mid-sentence (landed in commit `a60a912f`; live breaks 44 → 5, and LUM-0278 carries the same rule to the readable exporters) | desktop-quality | P1 | #294 |
 | [LUM-0273](./tickets/desktop-quality/LUM-0273-a-boundary-plan-is-visible-before-it-is-counted.md) | A boundary plan is visible before it is counted (landed in commit `55cba7e8`; the test no longer fails in CI) | desktop-quality | P2 | #356 |
 | [LUM-0272](./tickets/operations/LUM-0272-the-landed-state-guard-is-red-on-every-pull-request.md) | The landed-state guard is red on every pull request (landed in commit `55cba7e8`; the check went green in real CI) | operations | P1 | #354 |
 | [LUM-0001](./tickets/cloud-platform/LUM-0001-production-auth-fail-closed.md) | Production auth must fail closed | cloud-platform | P0 | #41 |
