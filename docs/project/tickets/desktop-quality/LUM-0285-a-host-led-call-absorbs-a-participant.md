@@ -298,9 +298,27 @@ its placement could not be vouched for: `:4325` *creates* the planner's delta
 while `:4458` *applies* it, and whether every applied delta passes the point
 that was counted was not established.
 
-**So the writer that named these four rows is unresolved.** What is established
-is only that the commit-time candidate saw nothing and returned nothing for
-them.
+**So the writer that named these four rows is unresolved**, and the probe that
+seemed to settle it has a flaw worth recording.
+
+The DECIDE lines were matched to rows by their **final** `start_ms`. Rows are
+extended after commit — `append_segment` moves `start_ms`/`end_ms` as a turn
+grows — so the call that actually decided a row may have carried different
+bounds and been missed by that match. "Called once, returned `None`" is
+therefore not conclusive: it may be the wrong call.
+
+Two further facts that were established, and that bound the next attempt:
+
+- **Only two sites stamp `LOCAL_FIRST_WINDOW`** — `:4325` and `:6517`. The other
+  three occurrences the grep finds are doc comments.
+- **`:4325`'s delta is applied by `commit_soniox_boundary_plan`.** That is
+  vendor-specific, and this leg replays a synthetic source, so the planner
+  plausibly never runs here at all — which would explain a zero count without
+  implying anything about production.
+
+The next attempt should key the probe on the row **id**, not its bounds, and
+confirm whether `commit_soniox_boundary_plan` executes on this leg before
+drawing anything from its counters.
 
 This also resolves the row that resisted both mechanisms: its only overlapping
 span said B because *by the end* that is what the timeline held, but the writer
