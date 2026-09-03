@@ -103,7 +103,7 @@ fn format_transcript_txt(
 ) -> String {
     let mut out = String::new();
     let mut open_owner: Option<String> = None;
-    for turn in export_turns(segments) {
+    for turn in export_readable_turns(segments) {
         let speaker = speaker_label(&turn.speaker_id, speaker_map);
         let owner = speaker_continuation_owner(&turn.speaker_id, speaker_map);
         let continues_owner = owner
@@ -158,7 +158,7 @@ fn format_transcript_md(
 
     let mut out = format!("# {title}\n\n");
     let mut open_owner: Option<String> = None;
-    for turn in export_turns(segments) {
+    for turn in export_readable_turns(segments) {
         let start_s = turn.start_ms / 1000;
         let mm = start_s / 60;
         let ss = start_s % 60;
@@ -484,8 +484,26 @@ impl ExportTurn {
     /// (`SegmentAccum::last_word_boundary_index`), so the committed prefix
     /// always holds complete words. Two `TranscriptSegmentRow`s read back
     /// from SQLite are therefore always two distinct words.
+    /// Take on a following turn the sentence rule says belongs on this line.
+    /// The caller has already established both turns carry the same named
+    /// owner, so attribution cannot move here; only span, words and confidence
+    /// accumulate.
+    fn absorb(&mut self, other: ExportTurn) {
+        self.start_ms = self.start_ms.min(other.start_ms);
+        self.end_ms = self.end_ms.max(other.end_ms);
+        self.texts.extend(other.texts);
+        self.confidence_total += other.confidence_total;
+        self.confidence_count += other.confidence_count;
+        if other.speaker_updated_at.is_some_and(|updated| {
+            self.speaker_updated_at
+                .is_none_or(|current| updated >= current)
+        }) {
+            self.speaker_updated_at = other.speaker_updated_at;
+        }
+    }
+
     fn joined_text(&self) -> String {
-        self.texts.join(" ")
+        join_turn_texts(&self.texts)
     }
 
     fn mean_confidence(&self) -> Option<f64> {
@@ -599,6 +617,216 @@ fn export_segment_owners(segments: &[TranscriptSegmentRow]) -> Vec<Option<String
     owners
 }
 
+// ---------------------------------------------------------------------------
+// Sentence-aligned re-flow (LUM-0278)
+// ---------------------------------------------------------------------------
+
+/// Terminal punctuation, mirroring `SENTENCE_TERMINATORS` in
+/// `transcriptTurns.ts` so an exported file breaks where the app breaks.
+///
+/// `…` is deliberately excluded there and here: an ellipsis ends a sentence
+/// sometimes and trails off mid-thought at least as often, and calling a
+/// trailing-off row complete is the same defect pointed the other way.
+const SENTENCE_TERMINATORS: [char; 13] = [
+    '.', '!', '?', '\u{0964}', // । Devanagari danda
+    '\u{0965}', // ॥ double danda
+    '\u{3002}', // 。 ideographic full stop
+    '\u{FF01}', // ！ fullwidth exclamation
+    '\u{FF1F}', // ？ fullwidth question
+    '\u{FF0E}', // ． fullwidth full stop
+    '\u{061F}', // ؟ Arabic question mark
+    '\u{06D4}', // ۔ Arabic full stop
+    '\u{0589}', // ։ Armenian full stop
+    '\u{1362}', // ። Ethiopic full stop
+];
+
+/// Closing punctuation allowed to trail a terminator — a quoted sentence still
+/// ends. Whitespace may precede it, because French puts a space inside the
+/// closing guillemet: `nous l'avons envoyé. »`.
+const SENTENCE_TRAILERS: [char; 7] = [
+    '"', '\'', '\u{201D}', '\u{2019}', '\u{300D}', '\u{FF09}', '\u{00BB}',
+];
+
+/// Same limit the live turn ledger uses, so a re-flowed export row is no longer
+/// than a row the app would print.
+const EXPORT_LINE_MAX_CHARS: usize = 200;
+
+/// Does this text end on a finished sentence?
+fn ends_sentence(text: &str) -> bool {
+    let trimmed = text.trim_end();
+    let body = match trimmed.chars().next_back() {
+        Some(last) if SENTENCE_TRAILERS.contains(&last) => {
+            trimmed[..trimmed.len() - last.len_utf8()].trim_end()
+        }
+        _ => trimmed,
+    };
+    body.chars()
+        .next_back()
+        .is_some_and(|last| SENTENCE_TERMINATORS.contains(&last))
+}
+
+/// Byte index just past the last terminal punctuation in `text`, or 0 when
+/// there is none.
+fn last_sentence_end(text: &str) -> usize {
+    for (index, character) in text.char_indices().rev() {
+        if !matches!(character, '.' | '!' | '?') {
+            continue;
+        }
+        return index
+            + character.len_utf8()
+            + closing_quote_width(text, index + character.len_utf8());
+    }
+    0
+}
+
+/// Byte index just past the first terminal punctuation at or after `from`, or 0
+/// when there is none.
+fn first_sentence_end(text: &str, from: usize) -> usize {
+    for (index, character) in text.char_indices().skip_while(|(index, _)| *index < from) {
+        if !matches!(character, '.' | '!' | '?') {
+            continue;
+        }
+        return index
+            + character.len_utf8()
+            + closing_quote_width(text, index + character.len_utf8());
+    }
+    0
+}
+
+/// Width of a closing quote at `at`, so it stays with the sentence it ends.
+fn closing_quote_width(text: &str, at: usize) -> usize {
+    text[at..]
+        .chars()
+        .next()
+        .filter(|next| matches!(next, '"' | '\'' | '\u{201D}' | '\u{2019}'))
+        .map_or(0, char::len_utf8)
+}
+
+/// Byte index of the `max_chars`-th character, or the whole length.
+fn char_limit_byte(text: &str, max_chars: usize) -> usize {
+    text.char_indices()
+        .nth(max_chars)
+        .map_or(text.len(), |(index, _)| index)
+}
+
+/// Break one over-long line at sentence boundaries — the Rust twin of
+/// `splitOverlongTurnText`.
+///
+/// Splits only at terminal punctuation. A stretch of speech the recogniser
+/// never punctuated is returned whole: an over-long row is worse than a
+/// readable one, and a row starting mid-clause is worse than both.
+fn split_overlong_text(text: &str) -> Vec<String> {
+    if text.chars().count() <= EXPORT_LINE_MAX_CHARS {
+        return vec![text.to_string()];
+    }
+    let mut rows = Vec::new();
+    let mut rest = text;
+    while rest.chars().count() > EXPORT_LINE_MAX_CHARS {
+        let limit = char_limit_byte(rest, EXPORT_LINE_MAX_CHARS);
+        // Prefer the last sentence end at or before the limit so a row is never
+        // cut mid-clause; fall forward when one sentence is itself longer than
+        // the limit, because giving up there abandons the whole split.
+        let cut = match last_sentence_end(&rest[..limit]) {
+            0 => first_sentence_end(rest, limit),
+            found => found,
+        };
+        if cut == 0 || cut >= rest.len() {
+            break;
+        }
+        rows.push(rest[..cut].trim().to_string());
+        rest = rest[cut..].trim_start();
+    }
+    if !rest.is_empty() {
+        rows.push(rest.to_string());
+    }
+    if rows.is_empty() {
+        vec![text.to_string()]
+    } else {
+        rows
+    }
+}
+
+/// Punctuation that belongs to the word before it rather than the one after.
+///
+/// Deliberately excludes `"` and `'`, which open a quotation at least as often
+/// as they close one; attaching those would be the same defect reversed.
+fn attaches_to_previous_word(character: char) -> bool {
+    SENTENCE_TERMINATORS.contains(&character)
+        || matches!(
+            character,
+            ',' | ';'
+                | ':'
+                | ')'
+                | ']'
+                | '}'
+                | '%'
+                | '\u{2019}'
+                | '\u{201D}'
+                | '\u{300D}'
+                | '\u{300F}'
+                | '\u{FF09}'
+                | '\u{00BB}'
+        )
+}
+
+/// Join one turn's stored texts into a single readable line.
+///
+/// A vendor may commit punctuation as its own fragment — this repository's own
+/// fixtures carry a bare `.` arriving between two spoken runs. Joining on a
+/// plain space prints `alice speaking . Right then`; attaching such a fragment
+/// to the word before it prints `alice speaking. Right then`.
+fn join_turn_texts(texts: &[String]) -> String {
+    let mut out = String::new();
+    for text in texts {
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let attaches = text.chars().next().is_some_and(attaches_to_previous_word);
+        if !out.is_empty() && !attaches {
+            out.push(' ');
+        }
+        out.push_str(text);
+    }
+    out
+}
+
+/// Re-flow the projected turns so a printed line only ever breaks at a sentence
+/// end (LUM-0278).
+///
+/// The display has done this since LUM-0233 and the exporters never did, so a
+/// transcript read correctly inside the app and arrived fragmented in every
+/// file it was shared as — measured on one session, 39% of adjacent exported
+/// lines split a sentence against the display's 2%.
+///
+/// Two guards keep a merge from inventing attribution the stored rows do not
+/// support. A turn only ever absorbs the next one when **the same, named**
+/// speaker owns both: never across two owners, and never between two
+/// unattributed turns, which may well be two different people and which the
+/// display likewise refuses to put in one paragraph. Text itself is never
+/// edited — only the choice of where to end a line.
+fn reflow_export_turns(turns: Vec<ExportTurn>) -> Vec<ExportTurn> {
+    let mut merged = Vec::<ExportTurn>::new();
+    for turn in turns {
+        let continues = merged.last().is_some_and(|open: &ExportTurn| {
+            open.speaker_id.is_some()
+                && open.speaker_id == turn.speaker_id
+                && !ends_sentence(&open.joined_text())
+        });
+        if continues {
+            if let Some(open) = merged.last_mut() {
+                open.absorb(turn);
+            }
+        } else {
+            merged.push(turn);
+        }
+    }
+    for turn in &mut merged {
+        turn.texts = split_overlong_text(&turn.joined_text());
+    }
+    merged
+}
+
 /// One projection feeds TXT, Markdown, SRT and JSON. Valid stored keys decide
 /// current-format membership; owner changes only repair the row's chrome. The
 /// legacy resolver is reached only for segments with no valid stored key.
@@ -635,6 +863,17 @@ fn export_turns(segments: &[TranscriptSegmentRow]) -> Vec<ExportTurn> {
     }
 
     turns
+}
+
+/// The readable projection: stored turns, re-flowed so a printed line only ever
+/// ends at a sentence end (LUM-0278).
+///
+/// TXT and Markdown are prose a person reads, and they use this. SRT and JSON
+/// are timed records a tool consumes, and they deliberately do not: a cue and a
+/// segment each carry their own span, and collapsing two stored turns into one
+/// would throw away timing the stored rows still hold.
+fn export_readable_turns(segments: &[TranscriptSegmentRow]) -> Vec<ExportTurn> {
+    reflow_export_turns(export_turns(segments))
 }
 
 fn ms_to_srt_timestamp(ms: i64) -> String {
@@ -706,6 +945,184 @@ mod tests {
         format!("turn-{index:032x}")
     }
 
+    // -- LUM-0278: an exported line breaks only at a sentence end -------------
+
+    #[test]
+    fn merges_turns_whose_boundary_falls_mid_sentence() {
+        // Two stored turns, one sentence: the vendor committed early.
+        let segments = vec![
+            keyed_seg(
+                0,
+                1_000,
+                "We should ship the",
+                Some("s1"),
+                &turn_key(1),
+                None,
+            ),
+            keyed_seg(
+                1_000,
+                2_000,
+                "release on Friday.",
+                Some("s1"),
+                &turn_key(2),
+                None,
+            ),
+        ];
+        let turns = export_readable_turns(&segments);
+        assert_eq!(turns.len(), 1, "a split sentence must print as one line");
+        assert_eq!(
+            turns[0].texts,
+            vec!["We should ship the release on Friday."]
+        );
+        assert_eq!(turns[0].start_ms, 0);
+        assert_eq!(turns[0].end_ms, 2_000, "the merged line spans both rows");
+    }
+
+    #[test]
+    fn keeps_finished_sentences_on_their_own_lines() {
+        let segments = vec![
+            keyed_seg(0, 1_000, "Agreed.", Some("s1"), &turn_key(1), None),
+            keyed_seg(
+                1_000,
+                2_000,
+                "Let us move on.",
+                Some("s1"),
+                &turn_key(2),
+                None,
+            ),
+        ];
+        assert_eq!(
+            export_readable_turns(&segments).len(),
+            2,
+            "a complete sentence must not swallow the next one"
+        );
+    }
+
+    #[test]
+    fn never_merges_across_two_speakers() {
+        // The first row is mid-sentence, but the next belongs to someone else.
+        let segments = vec![
+            keyed_seg(0, 1_000, "and then we", Some("s1"), &turn_key(1), None),
+            keyed_seg(1_000, 2_000, "went home.", Some("s2"), &turn_key(2), None),
+        ];
+        let turns = export_readable_turns(&segments);
+        assert_eq!(turns.len(), 2, "a merge must never cross an owner");
+        assert_eq!(turns[0].speaker_id.as_deref(), Some("s1"));
+        assert_eq!(turns[1].speaker_id.as_deref(), Some("s2"));
+    }
+
+    #[test]
+    fn never_merges_two_unattributed_turns() {
+        // Two unnamed rows may well be two different people; the display
+        // refuses to put them in one paragraph and so does the export.
+        let segments = vec![
+            keyed_seg(0, 1_000, "and then we", None, &turn_key(1), None),
+            keyed_seg(1_000, 2_000, "went home.", None, &turn_key(2), None),
+        ];
+        assert_eq!(
+            export_readable_turns(&segments).len(),
+            2,
+            "an unowned row must not absorb the next"
+        );
+    }
+
+    #[test]
+    fn unpunctuated_speech_is_kept_whole_rather_than_cut_mid_clause() {
+        let unpunctuated = "word ".repeat(80);
+        let segments = vec![keyed_seg(
+            0,
+            1_000,
+            unpunctuated.trim(),
+            Some("s1"),
+            &turn_key(1),
+            None,
+        )];
+        let turns = export_readable_turns(&segments);
+        assert_eq!(
+            turns[0].texts.len(),
+            1,
+            "there is nowhere honest to cut, so the row stays whole"
+        );
+    }
+
+    #[test]
+    fn splits_an_overlong_line_at_a_sentence_end() {
+        let sentence = format!("{} end.", "filler ".repeat(30));
+        let segments = vec![keyed_seg(
+            0,
+            1_000,
+            &format!("{sentence} {sentence}"),
+            Some("s1"),
+            &turn_key(1),
+            None,
+        )];
+        let turns = export_readable_turns(&segments);
+        assert!(turns[0].texts.len() > 1, "an over-long line splits");
+        for line in &turns[0].texts {
+            assert!(
+                ends_sentence(line),
+                "every split line must end on a sentence: {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn exported_text_never_breaks_a_sentence_across_lines() {
+        let segments = vec![
+            keyed_seg(
+                0,
+                1_000,
+                "We should ship the",
+                Some("s1"),
+                &turn_key(1),
+                None,
+            ),
+            keyed_seg(
+                1_000,
+                2_000,
+                "release on Friday.",
+                Some("s1"),
+                &turn_key(2),
+                None,
+            ),
+        ];
+        let map = ExportSpeakerMap::default();
+        let txt = format_transcript_txt(&segments, &map);
+        assert!(
+            txt.contains("We should ship the release on Friday."),
+            "the shared file must read as one sentence, got: {txt:?}"
+        );
+    }
+
+    #[test]
+    fn a_punctuation_only_fragment_attaches_to_the_word_before_it() {
+        let texts = vec![
+            "alice speaking".to_string(),
+            ".".to_string(),
+            "Right then".to_string(),
+        ];
+        assert_eq!(join_turn_texts(&texts), "alice speaking. Right then");
+    }
+
+    #[test]
+    fn an_opening_quote_still_takes_its_space() {
+        let texts = vec!["she said".to_string(), "\"go on\"".to_string()];
+        assert_eq!(join_turn_texts(&texts), "she said \"go on\"");
+    }
+
+    #[test]
+    fn ends_sentence_accepts_a_quoted_or_non_latin_ending() {
+        assert!(ends_sentence("Done."));
+        assert!(ends_sentence("\u{201C}Done.\u{201D}"));
+        assert!(ends_sentence("nous l'avons envoy\u{e9}. \u{bb}"));
+        assert!(ends_sentence("\u{995}\u{9930}\u{9c7}\u{964}"));
+        assert!(!ends_sentence("and then we"));
+        assert!(
+            !ends_sentence("trailing off\u{2026}"),
+            "an ellipsis is not an ending"
+        );
+    }
+
     fn speakers() -> ExportSpeakerMap {
         ExportSpeakerMap::from_labels(HashMap::from([
             ("s1".to_string(), "Alice".to_string()),
@@ -748,7 +1165,7 @@ mod tests {
             seg(3, 4, "three", Some("s2")),
         ];
         let out = format_transcript_txt(&segs, &speakers());
-        assert_eq!(out, "Alice:\none\ntwo\n\nBob:\nthree\n");
+        assert_eq!(out, "Alice:\none two\n\nBob:\nthree\n");
     }
 
     /// A meeting shaped like an ordinary one: a named person, an anonymous
@@ -995,7 +1412,7 @@ mod tests {
         let map = build_speaker_map(&db, &mid).unwrap();
         assert_eq!(
             format_transcript_txt(&segments, &map),
-            "Alice:\nmorning all\nand then\n\nSpeaker 2:\nmorning\n\n\
+            "Alice:\nmorning all and then\n\nSpeaker 2:\nmorning\n\n\
              Unknown speaker:\nmm hm\n\nSpeaker 2:\nshall we start\n"
         );
     }
@@ -1011,7 +1428,7 @@ mod tests {
         assert!(heading.starts_with("# "), "{heading}");
         assert_eq!(
             body,
-            "\n**Alice** `[00:00]`\n\nmorning all\nand then\n\n\
+            "\n**Alice** `[00:00]`\n\nmorning all and then\n\n\
              **Speaker 2** `[00:02]`\n\nmorning\n\n\
              **Unknown speaker** `[00:03]`\n\nmm hm\n\n\
              **Speaker 2** `[00:04]`\n\nshall we start\n"
@@ -1029,7 +1446,7 @@ mod tests {
         ];
         assert_eq!(
             format_transcript_txt(&segs, &map),
-            "Alice:\nlong stretch by alice\num\nand another thing\n"
+            "Alice:\nlong stretch by alice um and another thing\n"
         );
     }
 
@@ -1047,7 +1464,7 @@ mod tests {
         ];
         assert_eq!(
             format_transcript_txt(&segs, &map),
-            "Alice:\nlong stretch by alice\nand then\n"
+            "Alice:\nlong stretch by alice and then\n"
         );
     }
 
@@ -1064,7 +1481,7 @@ mod tests {
         ];
         assert_eq!(
             format_transcript_txt(&over, &map),
-            "Alice:\nalice speaking\n\nBob:\nyeah\nthe main\nbob speaking\n"
+            "Alice:\nalice speaking\n\nBob:\nyeah the main bob speaking\n"
         );
 
         // Two spoken words, and the bare-punctuation token is not one of them —
@@ -1077,7 +1494,7 @@ mod tests {
         ];
         assert_eq!(
             format_transcript_txt(&under, &map),
-            "Alice:\nalice speaking\n.\nRight then\n\nBob:\nbob speaking\n"
+            "Alice:\nalice speaking. Right then\n\nBob:\nbob speaking\n"
         );
     }
 
@@ -1097,7 +1514,7 @@ mod tests {
         ];
         assert_eq!(
             format_transcript_txt(&segs, &map),
-            "Unknown speaker:\nopening words nobody\nhas been attributed yet\n\n\
+            "Unknown speaker:\nopening words nobody has been attributed yet\n\n\
              Alice:\nalice speaking\n"
         );
     }
@@ -1553,7 +1970,7 @@ mod tests {
 
         assert_eq!(
             format_transcript_txt(&segs, &map),
-            "Alice:\nalice speaking\num\nand another thing\nyeah\n\nBob:\nbob speaking\n"
+            "Alice:\nalice speaking um and another thing yeah\n\nBob:\nbob speaking\n"
         );
 
         let srt = format_transcript_srt(&segs, &map);

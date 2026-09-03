@@ -481,7 +481,6 @@ pub const MIN_ACOUSTIC_COSINE_TO_SURVIVE_DEMOTION: f32 = 0.50;
 /// move at all, and the degraded leg keeps its gain either way — so 3.0 is the
 /// most permissive value that costs nothing, which is the right place to sit
 /// for a rule whose whole purpose is recovering rows.
-
 /// Observations after which a cluster's centroid is well enough evidenced to
 /// be trusted at the relaxed bar below. Far above
 /// [`MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY`] on purpose: authority decides
