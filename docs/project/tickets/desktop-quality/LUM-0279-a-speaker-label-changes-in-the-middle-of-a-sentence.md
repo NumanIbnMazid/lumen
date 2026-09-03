@@ -72,33 +72,58 @@ makes a reader say a speaker was detected as somebody else.
 4. A gate that fails on a rise. See LUM-0280 — the current vendor gates are
    one-sided in the direction where this defect hides.
 
-## A reproduction that costs nothing
+## Corrected: the free legs cannot measure this
 
-The vendor legs are the real signal and each run spends money. The live
-row-binding leg reproduces the same shape for free, with no vendor in path:
+An earlier revision of this ticket called `scripts/speaker-harness.sh live` "a
+reproduction that costs nothing". That was wrong, and the correction matters
+more than the original claim did.
 
-```bash
-bash scripts/speaker-harness.sh live
+The free legs synthesise their vendor finals in-script:
+
+```python
+"text": f"turn {i}",          # speaker-harness.sh:267, :357, :419, :506
+"turn_key": f"t{i}",          # speaker-harness.sh:269, :359, :421, :508
 ```
 
-Measured 2026-09-03:
+No punctuation on any row, so `ends_sentence` is uniformly false and **every**
+boundary between two named owners reads as mid-sentence. And a unique
+`turn_key` per final means every export membership is exactly one row, so the
+merge fold never merges anything. Measured after instrumenting: the `live` leg
+reports **16** mid-sentence owner changes over 30 rows — which is simply its
+count of named-owner changes, an upper bound, not the quantity this ticket is
+about.
 
-```
-live row truth: rows=30 correct=22 (73.3%) wrong=1 (3.3%) unnamed=7 (23.3%)
-                distinct-readers-covered=4/4
-  median row length: correct=3500ms wrong=2000ms unnamed=1200ms
-  wrong rows took: previous speaker=1 next=0 unrelated=0
-  wrong rows by writer: {"local_first_window": 1}
-```
+What that leg does show is real but narrower: a wrong row taking the **previous**
+speaker's identity, attributed to the `local_first_window` writer. That is
+evidence about the carry-over direction. It is not this metric, and tuning a
+threshold against it would be measuring the wrong thing.
 
-Three things that leg hands you that the vendor legs do not. The wrong row took
-the **previous** speaker, which is the carry-over direction this ticket is
-about. It names the writer that made the call — `local_first_window`. And wrong
-rows are short (median 2 000 ms against 3 500 ms for correct ones), so whatever
-guard is added has to work where the evidence is thinnest.
+The honest measurement surfaces are:
 
-One row in thirty is a thin signal to tune against, so treat this leg as the
-fast loop and the three vendor legs as the scoreboard.
+- the three `*_meeting_attribution_of_turn_openings` vendor legs, whose fixture
+  is real speech with real punctuation — they now print the number directly;
+- the free legs, **after** their fixtures carry punctuation and multi-row turn
+  keys. That change moves `wrong`/`unnamed` baselines, so it needs its own
+  ticket and a re-record rather than being smuggled in here.
+
+## The instrument, and what it revealed
+
+`export::mid_sentence_owner_changes` (LUM-0279, landed) counts merges the
+re-flow refused **only** because two named owners differ. It is computed inside
+the fold in `reflow_export_turns_counted`, not over its output, because that is
+the only place the quantity is defined; `ends_sentence` and its punctuation
+tables stay private so a second, drifting definition cannot grow elsewhere.
+Holes and full-stop boundaries are deliberately excluded — the first is a
+coverage defect with different repairs, the second is a break the rule wanted.
+
+Instrumenting exposed a separate hole worth its own attention. `der_eval.rs`
+computes `covered` — distinct readers actually covered — under the comment
+*"the count a merge cannot hide: two readers folded into one cluster show up
+here as one"*, and then **never asserted it**. The only count assertion was
+`durable_speakers.len() >= truth`, a **cluster** count, which stays at four when
+two readers fold together and something else splits. So acceptance criterion 3
+below was assertable by any proposal without evidence. It is now gated per leg
+at that leg's own truth count via `LUMEN_LIVE_REPLAY_MIN_COVERED`.
 
 ## Do not simply make switching harder
 
