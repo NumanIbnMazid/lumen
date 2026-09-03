@@ -173,6 +173,120 @@ the way `conference` already wraps the balanced one. Until that exists, this
 ticket demonstrates a defect in the clustering model that production is built
 on, not a reproduced production failure.
 
+## Located: the acoustic timeline never covers the short turns
+
+The live leg's own refusal accounting says where the rows go, and it is not a
+threshold:
+
+```
+unowned split: 8 row(s) the timeline never covered, 2 covered but refused by the bars
+refusal reason: 0 ambiguous (two clusters), 10 thin/absent coverage,
+                0 swept-across, 0 the range rule alone calls unique
+audio=120.800s finals=35 embedded=32
+```
+
+**Eight of the ten unnamed rows were never covered by the local acoustic
+timeline at all.** Only two reached a bar and were refused by it. Nothing was
+ambiguous between two clusters; nothing was swept across. Three finals were
+never embedded.
+
+### It is the shape that does it
+
+The same accounting on the balanced fixture, which differs only in how the
+airtime is distributed:
+
+| | balanced (`live`) | host-led (`dominant-live`) |
+| --- | ---: | ---: |
+| rows | 30 | 35 |
+| finals → embedded | 30 → 29 | 35 → **32** |
+| **timeline never covered** | 4 | **8** |
+| covered but refused by the bars | 3 | 2 |
+| unnamed | 7 (23.3%) | 10 (28.6%) |
+| wrong | 1 (3.3%) | **4 (11.4%)** |
+| distinct readers covered | 4/4 | **4/5** |
+
+The host-led shape **doubles** the rows the timeline never covers and
+**quadruples** the wrong ones. The refusals are not the engine being cautious
+about a hard decision — for most of these rows there was never any acoustic
+evidence to be cautious with.
+
+### The timeline's own gaps
+
+Printing the local timeline's spans and the intervals between them, on the same
+failing run:
+
+```
+  timeline has 33 span(s)
+  GAP 35999..37282  (1283ms with no span)
+  GAP 55763..64000  (8237ms with no span)
+  GAP 70143..76000  (5857ms with no span)
+  GAP 78970..80000  (1030ms with no span)
+  GAP 89164..90716  (1552ms with no span)
+  GAP 91240..92607  (1367ms with no span)
+```
+
+**Two holes of 8.2 s and 5.9 s**, and they land exactly on the rows the
+coverage check reports as uncovered — which sit at 56.2-64.0 s and 71.0-76.2 s.
+About fourteen seconds of a hundred-and-twenty second call has no local acoustic
+evidence whatsoever.
+
+And it is not only sub-floor turns that fall in them. Rows of **1600 ms, 1400 ms
+and 1300 ms** — comfortably above the 1200 ms embedding floor — report
+`overlap=0ms`, because they sit inside a hole their neighbours opened.
+
+So the engine is not deciding badly in those regions. It is deciding with
+nothing, and the commit-time writer's only remaining move is the adjacent
+speaker — which is exactly what the wrong rows do.
+
+### Why the holes form: the timeline records decisions, not speech
+
+`embedding_worker.rs` pushes a span only inside `if let Some(cluster_id) =
+sub_cluster` — a turn contributes to `local_timeline` **only when the engine
+managed to decide a cluster for it**. A refused turn writes nothing.
+
+That makes a refusal compound, and this is the heart of the defect:
+
+1. A short turn is refused — correctly, on the measured evidence.
+2. Because it is refused, **no span is written**.
+3. Several such turns in a row therefore merge into one multi-second hole.
+4. Every transcript row overlapping that hole now has **no acoustic evidence**,
+   including rows that were long enough to have been decided on their own —
+   1600 ms, 1400 ms and 1300 ms rows all report `overlap=0ms` here.
+5. The commit-time writer, having nothing, falls back to the adjacent speaker.
+
+So one justified refusal removes evidence from its neighbours, and in a
+host-led call — where the quiet participants speak in short bursts, back to
+back — the refusals land consecutively and the holes grow to 8.2 s and 5.9 s.
+
+That is why every threshold examined in this ticket looked correct in
+isolation. Each refusal *was* correct. What is wrong is that a refusal is
+recorded as **silence** rather than as *"somebody spoke here and I could not say
+who"* — and silence is indistinguishable from nobody having spoken at all.
+
+**The shape of a fix, stated but not attempted:** a refused turn should still
+leave a span carrying "speech present, speaker unknown", so a later pass and the
+coverage checks can tell an unnamed region from an empty one. That is additive —
+it changes what is recorded, not which decisions are taken — which is the kind
+of change this subsystem's history suggests is survivable. It needs its own
+measurement against `dominant-live` before anyone believes it.
+
+### Why this changes the direction
+
+Every hypothesis eliminated below concerned a *decision*: which bar a cosine
+must clear, whether a bar should be normalised, whether a fold was too
+permissive. This is upstream of all of them. A turn with no local span produces
+no decision at all, and no amount of threshold work reaches it.
+
+The next measurement is which turns fail to get a span and why — whether
+`pyannote` emits no speech region over a short turn wedged between long ones, or
+whether the embedding worker declines the window. `finals=35 embedded=32` says
+three finals never reached the embedder, which is the thread to pull.
+
+**This is a different subsystem from anything else in this ticket**, and it is
+the first mechanism found that is consistent with all three measured facts: the
+wrong rows are short, they take an adjacent speaker, and they come from the
+commit-time writer deciding without evidence.
+
 ## Hypotheses already eliminated
 
 Recorded so the next attempt does not re-tread them. Both were checked by
