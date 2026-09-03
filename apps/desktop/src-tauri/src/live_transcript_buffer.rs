@@ -8868,6 +8868,53 @@ impl LiveTranscriptBuffer {
     /// changes is *which* clusters get asked.
     ///
     /// Returns how many gained a name.
+    /// Withdraw a name the local timeline does not support (LUM-0285).
+    ///
+    /// Measured on the host-led fixture: four rows carried somebody else's name
+    /// while no span for that cluster covered them — the writer had nothing and
+    /// took the neighbour. A name nobody's voice supports is worse than no name,
+    /// because a reader cannot tell it from one that is earned.
+    ///
+    /// Deliberately narrow. It only clears a name when the owning cluster has
+    /// **no** overlap at all with the row; a thin overlap is left alone, because
+    /// thin coverage is what the commit-time bar already weighs and re-judging
+    /// it here would duplicate that decision with less context.
+    pub fn withdraw_unsupported_names(&self) -> usize {
+        let timeline: Vec<LocalSpeakerSegment> = self
+            .local_timeline
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect();
+        if timeline.is_empty() {
+            return 0;
+        }
+        let mut segments = self
+            .segments_write()
+            .expect("segments content epoch exhausted");
+        let mut withdrawn = 0usize;
+        for row in segments.iter_mut() {
+            let Some(owner) = row.speaker_id.clone() else {
+                continue;
+            };
+            let supported = timeline.iter().any(|span| {
+                span.cluster_id == owner && span.start_ms < row.end_ms && span.end_ms > row.start_ms
+            });
+            if supported {
+                continue;
+            }
+            if !Self::advance_row_speaker_revision(row) {
+                continue;
+            }
+            row.speaker_id = None;
+            row.speaker_updated_at = Some(now_ms());
+            row.speaker_update_reason = Some("withdrawn_unsupported".to_string());
+            withdrawn += 1;
+        }
+        withdrawn
+    }
+
     pub fn recognise_unnamed_row_owners(&self) -> usize {
         let owners: std::collections::BTreeSet<String> = self
             .segments
@@ -11142,6 +11189,75 @@ mod tests {
     /// Stop-time repair asks for dominance, not purity: once the drain has
     /// completed the timeline is whole, and a lone 100 ms tail from the
     /// outgoing speaker is not a reason to leave a row unknown for good.
+    #[test]
+    fn withdraws_a_name_no_local_span_supports_and_keeps_one_that_is_supported() {
+        // LUM-0285. Measured on the host-led fixture: rows carried a neighbour's
+        // name in regions where no span for that cluster existed at all. A name
+        // nobody's voice supports reads exactly like one that was earned.
+        let buffer = LiveTranscriptBuffer::new("withdraw-unsupported".into());
+        buffer.set_local_first(true);
+        buffer.record_local_speaker_segment(0, 4_000, "host".into());
+
+        // The first row sits inside host's span, so the live path names it.
+        let (supported, _) =
+            buffer.push_final_segment(0, 3_000, "supported".into(), None, None, None);
+        // The second is far outside it and gets host's name anyway — which is
+        // the shape this pass exists to undo.
+        let (unsupported, _) =
+            buffer.push_final_segment(10_000, 11_000, "unsupported".into(), None, None, None);
+        let _ = buffer.assign_segment_speaker(&supported.id, "host", "local_first_window");
+        let _ = buffer.assign_segment_speaker(&unsupported.id, "host", "local_first_window");
+        let before = buffer.snapshot_segments();
+        assert!(
+            before
+                .iter()
+                .all(|r| r.speaker_id.as_deref() == Some("host")),
+            "both rows must start out named host for this test to mean anything"
+        );
+
+        assert_eq!(
+            buffer.withdraw_unsupported_names(),
+            1,
+            "exactly one row is unsupported"
+        );
+
+        let rows = buffer.snapshot_segments();
+        let by_id = |id: &str| {
+            rows.iter()
+                .find(|r| r.id == id)
+                .expect("row present")
+                .speaker_id
+                .clone()
+        };
+        assert_eq!(
+            by_id(&supported.id).as_deref(),
+            Some("host"),
+            "a row its owner's span covers keeps the name"
+        );
+        assert_eq!(
+            by_id(&unsupported.id),
+            None,
+            "a row no span of its owner touches loses it"
+        );
+    }
+
+    #[test]
+    fn withdrawal_does_nothing_when_the_timeline_is_empty() {
+        // Before the embedder has produced anything, every name is unsupported
+        // by this test's own definition — and withdrawing them all would be a
+        // catastrophe rather than a repair. So an empty timeline means no
+        // opinion, not "nobody is supported".
+        let buffer = LiveTranscriptBuffer::new("withdraw-empty-timeline".into());
+        buffer.set_local_first(true);
+        let (row, _) = buffer.push_final_segment(0, 3_000, "row".into(), None, None, None);
+        let _ = buffer.assign_segment_speaker(&row.id, "host", "local_first_window");
+        assert_eq!(buffer.withdraw_unsupported_names(), 0);
+        assert_eq!(
+            buffer.snapshot_segments()[0].speaker_id.as_deref(),
+            Some("host")
+        );
+    }
+
     #[test]
     fn stop_time_repair_names_a_row_one_voice_dominates_despite_a_tail() {
         let timeline = vec![

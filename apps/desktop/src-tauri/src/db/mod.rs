@@ -7077,6 +7077,17 @@ impl DbHandle {
                 "[live-finalize] resolved {healed} adjacent unattributed fragment(s) for {meeting_id}"
             );
         }
+        // LUM-0285. A name no local span supports is worse than no name: the
+        // reader cannot tell it from one that was earned, and measured on the
+        // host-led fixture these were rows the writer filled from a neighbour
+        // because it had nothing of its own. Runs last, so every repair above
+        // has had its chance to supply the missing support.
+        let withdrawn = buffer.withdraw_unsupported_names();
+        if withdrawn > 0 {
+            log::info!(
+                "[live-finalize] withdrew {withdrawn} unsupported speaker name(s) for {meeting_id}"
+            );
+        }
         let Some(doc) =
             transcript_document::transcript_json_from_live_buffer(buffer, metadata_source)?
         else {
