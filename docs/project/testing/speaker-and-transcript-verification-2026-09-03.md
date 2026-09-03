@@ -116,12 +116,27 @@ that short almost never carries terminal punctuation — 3 of 61 rows did on the
 reader fixture. This is what the reported "one sentence broken into multiple
 lines" looks like at source, and LUM-0278 is what makes it read as prose.
 
-**Fragmentation and attribution are the same defect.** On that Speechmatics
-capture, 78% of adjacent rows split a sentence. Applying LUM-0278's rule gives
-53%. The residual is not the line rule: 7 owner changes land mid-sentence and a
-merge may never cross one. Remove attribution churn and the same rule gives
-**0%**. Whoever fixes mid-sentence owner changes also fixes what is left of the
-fragmentation.
+**Fragmentation and attribution are the same defect, and the identity is exact.**
+Scored on each vendor's terminal rows — the state a reader actually keeps, after
+both stop-time repairs — before and after LUM-0278's rule:
+
+| vendor | rows | chars/row | rows ending in punctuation | owner changes landing mid-sentence | mid-sentence breaks before | after LUM-0278 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| ElevenLabs | 60 | 32.2 | 15 | **10** | 45/59 (76%) | **10**/24 (42%) |
+| Soniox | 68 | 30.6 | 24 | **0** | 42/67 (63%) | **0**/23 (**0%**) |
+| Speechmatics | 266 | 7.0 | 26 | **19** | 225/265 (85%) | **19**/49 (39%) |
+
+The last two columns are the finding. After the rule, the number of remaining
+mid-sentence breaks **equals the number of mid-sentence owner changes** — 10 and
+10, 19 and 19, 0 and 0. A merge may never cross an owner change, so each one
+forces exactly one break and nothing else does.
+
+Two consequences. LUM-0278 removes every mid-sentence break that attribution
+does not cause; there is no further gain available in the line rule. And Soniox,
+with no mid-sentence owner change on this fixture, already reaches **0%** — so
+0% is not a target, it is a state one vendor reaches today. What stands between
+the other two and it is speaker attribution changing in the middle of a
+sentence.
 
 ### A gate that cannot fail on the reported symptom
 
