@@ -10,22 +10,3 @@
 [[profile.default.overrides]]
 filter = 'test(timeline_tests) | test(overlapping_schema_migration)'
 retries = 2
-
-# The head-of-line starvation test needs an otherwise-idle machine, and retries
-# alone cannot give it one (LUM-0281).
-#
-# It attributes a cause by comparing two measured durations: a 4 s synchronous
-# hog on the uplink's current-thread runtime must read as STARVED, not BLOCKED.
-# The mock vendor already gets its own thread and its own runtime precisely so
-# the harness cannot manufacture that starvation — but that only holds while the
-# OS can actually run that thread. Under a full nextest runner every core is
-# busy, the vendor stops draining the socket, real backpressure appears, and the
-# comparison inverts: measured in CI, blocked 8 379 ms against starved 4 061 ms.
-#
-# So reserve the runner for it rather than weakening the comparison. The
-# assertion is the point of the test and stays exactly as written; retries cover
-# the residue.
-[[profile.default.overrides]]
-filter = 'test(persisted_timing_identifies_runtime_head_of_line_starvation)'
-threads-required = "num-test-threads"
-retries = 2

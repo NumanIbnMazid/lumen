@@ -1,4 +1,4 @@
-# LUM-0281 — The head-of-line test needs a quiet machine
+# LUM-0281 — The head-of-line test fails deterministically on Linux
 
 **Status:** In Progress
 **Track:** operations
@@ -13,59 +13,86 @@
 ## Problem
 
 `transcription::soniox::uplink_replay::persisted_timing_identifies_runtime_head_of_line_starvation`
-fails at random in CI and passes locally. Measured 2026-09-03 it failed on three
-consecutive pull requests, **two of which changed no Rust at all** — one was a
-docs-only change. Every PR's red check therefore means "look at the log and
-decide", which is how a real regression eventually gets waved through as "just
-the flake".
+fails in CI and passes on macOS. It reddened three consecutive pull requests,
+**two of which changed no Rust at all** — one was docs-only. So every red check
+means "read the log and decide", which is how a real regression eventually gets
+waved through.
+
+**It is not flaky.** That was the first diagnosis here and it was wrong. Three
+retries in one CI run:
+
+```
+TRY 1 FAIL  head-of-line blocking must read as STARVED, got blocked=8381ms starved=4062ms
+TRY 2 FAIL  head-of-line blocking must read as STARVED, got blocked=8381ms starved=4063ms
+TRY 3 FAIL  head-of-line blocking must read as STARVED, got blocked=8382ms starved=4062ms
+```
+
+Repeatable to the millisecond. This is a platform difference, and no amount of
+retrying or scheduling isolation can touch it.
 
 ## Cause
 
-The test attributes a cause by comparing two measured durations: a 4 s
-synchronous hog on the uplink's current-thread runtime must read as STARVED
-rather than BLOCKED, asserted as `starved_ms > blocked_ms * 2`.
+`run_mock_vendor` sets a deliberately tiny receive window on **every** arm:
 
-The harness already guards the obvious confound — the mock vendor gets its own
-thread and its own runtime, with a comment saying co-scheduling it "would let
-the harness's own mock compete for the thread under test and manufacture the
-very starvation the test is trying to attribute".
-
-That guard holds only while the OS can actually run that thread. Under a full
-nextest runner every core is busy, the vendor stops draining the socket, real
-socket backpressure appears, and the comparison inverts. In CI:
-
-```
-head-of-line blocking must read as STARVED, got blocked=8379ms starved=4061ms
+```rust
+let _ = socket2::SockRef::from(&stream).set_recv_buffer_size(4 * 1_024);
 ```
 
-So the premise "the socket cannot be the cause by construction" is true of the
-harness's design and false of the machine it runs on.
+That window exists for a good reason, and its comment says so: it "makes the
+slow-consumer condition deterministic". But it is applied to the greedy arms
+too — the ones that pass `consume_rate == 0.0` precisely so the socket is *not*
+the bottleneck. The head-of-line arm's own documentation states the premise:
+
+> Vendor reads as fast as it can, so the socket cannot be the cause by
+> construction.
+
+A 4 KiB receive window makes it the cause anyway. However fast the peer reads,
+the writer stalls waiting for window updates, and `blocked_ms` — the quantity
+the test compares against `starved_ms` to attribute a cause — is dominated by
+an artefact of the harness.
+
+The platform split is the last piece. macOS clamps that call away, so the window
+stays OS-sized, the writer never blocks, and the arm passes. Linux honours it,
+the writer blocks for 8.4 s of a 10 s run, and the comparison inverts. So the
+test has been passing on macOS **for the wrong reason** and failing on Linux for
+the right one.
 
 ## Fix
 
-Reserve the runner for this one test (`threads-required = "num-test-threads"`)
-and let retries cover the residue. `.config/nextest.toml` already carries this
-repository's position on the class — *"Rather than weaken their assertions,
-retry just those tests"* — and this extends it with the one thing retries alone
-cannot supply, which is an idle machine.
+Apply the small window only when the vendor is deliberately slow
+(`consume_rate > 0.0`). A greedy peer gets the OS default, which makes "the
+socket cannot be the cause" true by construction on every platform instead of
+by accident on one.
 
-The assertion is the point of the test and is unchanged.
+The assertion is untouched. `slow_vendor_cannot_grow_the_uplink_ring_without_bound`
+still gets its 4 KiB window, because that test *is* the slow-consumer condition.
+
+## Rejected: retry it, or reserve the runner
+
+The first attempt here added `retries = 2` and
+`threads-required = "num-test-threads"` for this test, on the theory that CPU
+contention on a shared runner was starving the mock vendor's thread. Reverted.
+The CI evidence above refutes it: three attempts produced the same number to the
+millisecond, and a genuinely contended machine does not do that. Retrying a
+deterministic failure only buys two more of it.
 
 ## Out of scope
 
 - `speaker_engine::embedding_worker::worker_tests::paused_boundary_planner_releases_session_and_exits_after_teardown`,
-  which also flakes under load. #349 is already open against it and treats the
-  cause (shared replay env vars under different locks, and a leak) rather than
-  the symptom. Masking it with a retry here would hide work that is already
-  done properly.
+  which is separately unreliable under load. #349 is already open against it and
+  treats its cause.
 
 ## Acceptance criteria
 
-1. The test still runs by default and its assertion is untouched.
-2. Consecutive full `cargo nextest run` invocations are clean.
-3. A genuine break still fails, because all attempts fail.
+1. The head-of-line arm passes on Linux CI, with its assertion unchanged.
+2. It still passes on macOS.
+3. `slow_vendor_cannot_grow_the_uplink_ring_without_bound` and
+   `a_bounded_ring_is_drained_faster_than_realtime_through_the_real_uplink`
+   still pass, the first still exercising a constrained window.
 
 ## Verification
 
-Three consecutive full `cargo nextest run --no-tests=pass` invocations, the
-command CI uses.
+- macOS, locally: all three `uplink_replay` tests pass.
+- Linux: CI is the only available Linux here — there is no container runtime on
+  this machine — so criterion 1 is proven by the check on this pull request and
+  not by a local run.
