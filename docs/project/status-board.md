@@ -198,7 +198,6 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
-| [LUM-0281](./tickets/operations/LUM-0281-the-head-of-line-test-needs-a-quiet-machine.md) | The head-of-line test fails deterministically on Linux (the harness gives every arm a 4 KiB receive window, including the ones whose premise is that the socket is not the bottleneck) | operations | P1 | #387 |
 | [LUM-0224](./tickets/desktop-quality/LUM-0224-a-saved-meeting-never-benefits-from-a-later-speaker-fix.md) | A saved meeting never benefits from a later speaker fix (option B landed in branch: the saved transcript now says so; option A still the owner's call) | desktop-quality | P1 | #286 |
 | [LUM-0227](./tickets/desktop-quality/LUM-0227-copied-transcript-text-is-corrupted-by-the-display-layer.md) | Copied transcript text is corrupted by the display layer (clipboard half landed in branch; the ingest half is blocked on capturing a raw token stream per vendor) | desktop-quality | P1 | #289 |
 | [LUM-0228](./tickets/desktop-quality/LUM-0228-a-block-of-one-speakers-lines-can-only-be-corrected-one-row-at-a-time.md) | A block of one speaker's lines can only be corrected one row at a time (landed in branch: the block header now changes the whole block's speaker) | desktop-quality | P1 | #290 |
@@ -366,6 +365,7 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
+| [LUM-0282](./tickets/operations/LUM-0282-re-run-ci-on-the-locally-verified-commits.md) | Re-run CI on the commits verified only by local parity (hosted CI is billing-blocked; local parity cannot see Linux-only failures, and LUM-0281 was exactly one) | operations | P1 | https://github.com/NumanIbnMazid/lumen/issues/390 |
 | [LUM-0279](./tickets/desktop-quality/LUM-0279-a-speaker-label-changes-in-the-middle-of-a-sentence.md) | A speaker label changes in the middle of a sentence (after LUM-0278, residual mid-sentence breaks equal mid-sentence owner changes exactly: 10/10, 19/19, 0/0) | desktop-quality | P1 | #385 |
 | [LUM-0280](./tickets/operations/LUM-0280-the-vendor-gates-cannot-fail-when-a-participant-is-lost.md) | The vendor gates cannot fail when a participant is lost (`durable_speakers <= truth` passes 3 of 4, and 0 of 4) | operations | P2 | #386 |
 | [LUM-0241](./tickets/desktop-quality/LUM-0241-the-unknown-speaker-assertions-contradict-the-decided-rendering-rule.md) | The Unknown speaker assertions contradict the decided rendering rule (scorer vs policy; needs independent review) | desktop-quality | P2 | #303 |
@@ -421,6 +421,8 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
+| [LUM-0278](./tickets/desktop-quality/LUM-0278-the-exported-transcript-still-breaks-sentences.md) | The exported transcript still breaks sentences in half (the display rule never reached the Rust exporters; 38% of adjacent exported lines split a sentence, now 2%) | desktop-quality | P1 | #381 |
+| [LUM-0281](./tickets/operations/LUM-0281-the-head-of-line-test-needs-a-quiet-machine.md) | The head-of-line test fails deterministically on Linux (the harness gives every arm a 4 KiB receive window, including the ones whose premise is that the socket is not the bottleneck) | operations | P1 | #387 |
 | [LUM-0233](./tickets/desktop-quality/LUM-0233-a-paragraphs-line-breaks-fall-mid-sentence.md) | A paragraph's line breaks fall mid-sentence (landed in commit `a60a912f`; live breaks 44 → 5, and LUM-0278 carries the same rule to the readable exporters) | desktop-quality | P1 | #294 |
 | [LUM-0273](./tickets/desktop-quality/LUM-0273-a-boundary-plan-is-visible-before-it-is-counted.md) | A boundary plan is visible before it is counted (landed in commit `55cba7e8`; the test no longer fails in CI) | desktop-quality | P2 | #356 |
 | [LUM-0272](./tickets/operations/LUM-0272-the-landed-state-guard-is-red-on-every-pull-request.md) | The landed-state guard is red on every pull request (landed in commit `55cba7e8`; the check went green in real CI) | operations | P1 | #354 |

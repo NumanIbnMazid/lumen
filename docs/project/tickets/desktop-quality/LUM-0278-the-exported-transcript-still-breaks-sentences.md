@@ -1,14 +1,14 @@
 # LUM-0278 — The exported transcript still breaks sentences in half
 
-**Status:** In Progress
+**Status:** Done
 **Track:** desktop-quality
 **Priority:** P1
 **Type:** bug
 **Owner:** Numan Ibn Mazid
 **Created:** 2026-09-03
-**Updated:** 2026-09-03
+**Updated:** 2026-09-04
 **Issue:** https://github.com/NumanIbnMazid/lumen/issues/381
-**Landed:**
+**Landed:** commit 5b084453
 **Related:** LUM-0233 (fixed this in the display layer and stopped there)
 
 ## Problem
