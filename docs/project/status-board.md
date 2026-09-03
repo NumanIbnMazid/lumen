@@ -365,6 +365,7 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
+| [LUM-0284](./tickets/desktop-quality/LUM-0284-simultaneous-speech-is-forced-into-a-single-speaker.md) | Simultaneous speech is forced into a single speaker (13.7-16.4% of speech filed under a non-dominant speaker on AMI; every multi-speaker row is simultaneous, so no split can fix it) | desktop-quality | P1 | #401 |
 | [LUM-0282](./tickets/operations/LUM-0282-re-run-ci-on-the-locally-verified-commits.md) | Re-run CI on the commits verified only by local parity (hosted CI is billing-blocked; local parity cannot see Linux-only failures, and LUM-0281 was exactly one) | operations | P1 | https://github.com/NumanIbnMazid/lumen/issues/390 |
 | [LUM-0279](./tickets/desktop-quality/LUM-0279-a-speaker-label-changes-in-the-middle-of-a-sentence.md) | A speaker label changes in the middle of a sentence (corrected: ~90% of residual breaks are unowned rows, not label changes, and every real label change measured was a genuine speaker change) | desktop-quality | P3 | #385 |
 | [LUM-0280](./tickets/operations/LUM-0280-the-vendor-gates-cannot-fail-when-a-participant-is-lost.md) | The vendor gates cannot fail when a participant is lost (`durable_speakers <= truth` passes 3 of 4, and 0 of 4) | operations | P2 | #386 |
