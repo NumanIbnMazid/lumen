@@ -194,10 +194,38 @@ identifications with zero wrong names, and its residual failure is silence
 rather than error.
 
 Moving that frontier is an evidence problem, not a threshold problem. What would
-move it: a short-turn embedder that is trustworthy below 1 200 ms, or vendor
-diarization used as a prior where the local engine abstains. What would not move
-it: any change to the coverage fractions, the cohort z floors, or the adjacency
-bands — those are all downstream of evidence that is not there.
+not move it: any change to the coverage fractions, the cohort z floors, or the
+adjacency bands — those are all downstream of evidence that is not there.
+
+### The vendor-prior lever, measured and closed
+
+Two levers were named. The second — vendor diarization used as a prior where the
+local engine abstains — is now measured, and it is dead for these rows.
+
+The pipeline already has that path, and the vendors differ sharply in how much
+it fires: over the same meeting Soniox resolves 440 owners from provider labels
+against Speechmatics' 20, and Soniox leaves 1 row unnamed against Speechmatics'
+15. That asymmetry looked like an underused path.
+
+It is not. Scored on terminal rows, mapping each provider turn token to a truth
+speaker learned only from the rows the engine had already named:
+
+| vendor | terminal rows | turn keys carrying a provider token | unnamed rows | unnamed rows a vendor label could name |
+| --- | ---: | ---: | ---: | ---: |
+| Soniox | 68 | 50 | 1 | **0** |
+| Speechmatics | 266 | 47 | 15 | **0** |
+
+**Not one unnamed row has a vendor label available.** The vendor abstained on
+exactly the rows the local engine abstained on — which is unsurprising once
+stated, because both are looking at the same short, boundary-straddling audio.
+
+So the honest position is stronger than before, and narrower. A row that ends
+unnamed is a row where the acoustic engine has no opinion, adjacency has no
+opinion, **and the vendor has no opinion**. There is no further evidence source
+to consult in the current pipeline.
+
+The one remaining lever is new evidence: a short-turn embedder trustworthy below
+1 200 ms. Everything else on the list has now been measured and ruled out.
 
 ### A gate that cannot fail on the reported symptom
 
