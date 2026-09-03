@@ -135,6 +135,31 @@ TURNS_BRIEF_SPEAKER=(
   "3 1.0 0.3"  "2 2.0 0.5"  "0 6.0 0.4"  "3 1.0 0.2"  "0 3.5 0.0"
 )
 
+# PROFILE=dominant (LUM-0285) — a host-led call: one participant holds most of
+# the airtime while several others contribute short interleaved bursts. An
+# interview, a demo, a stand-up with a facilitator.
+#
+# Every other profile here gives its speakers comparable airtime, so none can
+# express a centroid that has heard one voice for two minutes and a rival for
+# three seconds. `brief-speaker` comes closest and still gives D four turns
+# against a balanced remainder. This profile pairs with the conference
+# rendering (PROFILE=dominant-conference) to reproduce LUM-0285; on clean audio
+# it clusters correctly.
+TURNS_DOMINANT=(
+  "0 7.0 0.4"  "0 5.5 0.4"  "0 6.0 0.4"  "0 4.5 0.5"  "0 6.5 0.4"  "0 5.0 0.4"
+  "2 1.0 0.3"
+  "0 6.0 0.4"  "0 5.5 0.4"  "0 4.0 0.4"
+  "2 0.9 0.3"  "3 1.6 0.3"
+  "1 1.3 0.3"  "1 1.2 0.3"  "1 1.4 0.3"  "1 1.1 0.3"  "1 1.5 0.3"
+  "0 3.0 0.4"  "1 1.2 0.3"
+  "4 0.7 0.2"  "4 0.6 0.2"
+  "1 1.3 0.3"
+  "4 0.7 0.2"  "2 1.0 0.3"  "3 1.6 0.3"  "4 0.6 0.2"
+  "0 5.0 0.4"  "0 4.5 0.4"
+  "2 1.0 0.3"  "1 1.1 0.3"
+  "0 6.0 0.4"  "0 5.5 0.4"  "0 6.5 0.4"  "0 5.0 0.4"  "0 4.0 0.0"
+)
+
 case "$PROFILE" in
   balanced)      TURNS=("${TURNS_BALANCED[@]}") ;;
   brief-speaker) TURNS=("${TURNS_BRIEF_SPEAKER[@]}") ;;
@@ -145,7 +170,15 @@ case "$PROFILE" in
   # reported session's own log caught refusing a speaker ("1 refused (gray zone
   # or unusable)") and which no other fixture here executes at all.
   single-turn)   TURNS=("${TURNS_SINGLE_TURN[@]}") ;;
-  *) echo "unknown PROFILE '$PROFILE' (balanced | brief-speaker | conference | single-turn)"; exit 1 ;;
+  # LUM-0285: one speaker holding ~82% of the airtime against four brief
+  # participants, which is the reported session's own shape and the condition
+  # under which a dominant centroid can absorb a rival it has barely heard.
+  dominant)      TURNS=("${TURNS_DOMINANT[@]}") ;;
+  # LUM-0285: the reported session's shape AND the way it actually arrived —
+  # a call, not a studio. Neither condition alone reproduces what the owner
+  # saw; this profile exists to test whether together they do.
+  dominant-conference) TURNS=("${TURNS_DOMINANT[@]}") ;;
+  *) echo "unknown PROFILE '$PROFILE' (balanced | brief-speaker | conference | single-turn | dominant | dominant-conference)"; exit 1 ;;
 esac
 
 # Which reader sits on the local microphone. Everyone else is the far end.
@@ -195,7 +228,7 @@ for row in "${TURNS[@]}"; do
   seg="$OUT/t${idx}_${SPK_ID[$spk]}.wav"
   ffmpeg -y -ss "$off" -i "$src" -t "$dur" -ac 1 -ar 16000 -c:a pcm_s16le "$seg" 2>/dev/null
   printf "file '%s'\n" "$seg" >> "$OUT/concat.txt"
-  if [ "$PROFILE" = "conference" ]; then
+  if [ "$PROFILE" = "conference" ] || [ "$PROFILE" = "dominant-conference" ]; then
     if [ "$spk" = "$LOCAL_SPK" ]; then
       printf "file '%s'\n" "$seg" >> "$OUT/mic_concat.txt"
       pad_other "$OUT/sys_concat.txt" "$dur" "s$idx"
@@ -223,7 +256,7 @@ for row in "${TURNS[@]}"; do
     ffmpeg -y -f lavfi -i anullsrc=r=16000:cl=mono -t "$gap" -c:a pcm_s16le "$gapfile" 2>/dev/null
     t=$(awk -v s="$t" -v g="$(probe_duration "$gapfile")" 'BEGIN{printf "%.3f", s+g}')
     printf "file '%s'\n" "$gapfile" >> "$OUT/concat.txt"
-    if [ "$PROFILE" = "conference" ]; then
+    if [ "$PROFILE" = "conference" ] || [ "$PROFILE" = "dominant-conference" ]; then
       printf "file '%s'\n" "$gapfile" >> "$OUT/mic_concat.txt"
       printf "file '%s'\n" "$gapfile" >> "$OUT/sys_concat.txt"
     fi
@@ -234,7 +267,7 @@ seg_json+="]"
 printf '%s' "$seg_json" > "$OUT/segments.json"
 ffmpeg -y -f concat -safe 0 -i "$OUT/concat.txt" -c copy "$OUT/meeting.wav" 2>/dev/null
 
-if [ "$PROFILE" = "conference" ]; then
+if [ "$PROFILE" = "conference" ] || [ "$PROFILE" = "dominant-conference" ]; then
   # Two tracks, one timeline. The mic track is left alone — a close-talking
   # headset is the cleanest signal in the room and the product should be able to
   # rely on it. The far-end track goes through what a conference call actually

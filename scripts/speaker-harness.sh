@@ -9,6 +9,7 @@
 #   scripts/speaker-harness.sh live       # the LIVE row-binding path, no vendor
 #   scripts/speaker-harness.sh live-paced # + the second relabel writer (~110 s)
 #   scripts/speaker-harness.sh conference # the degraded VoIP condition (LUM-0276)
+#   scripts/speaker-harness.sh dominant-conference # LUM-0285 reproduction (FAILS on purpose)
 #   scripts/speaker-harness.sh single-turn # a participant who speaks once (LUM-0276)
 #   scripts/speaker-harness.sh ami        # owner-hosted natural-meeting leg only
 #   scripts/speaker-harness.sh library    # identification-only leg (no network)
@@ -400,6 +401,69 @@ PROFILES
     echo "!! single-turn gate FAILED — full log: $LOG"
     exit 1
   fi
+fi
+
+# ---------------------------------------------------------------------------
+# LUM-0285 — a host-led call, through the way a call actually arrives.
+#
+# Not in `all`, because it currently FAILS on purpose: it is the reproduction of
+# a defect, not a regression guard for a fixed one.
+#
+# The shape is one participant holding most of the airtime while several others
+# contribute short interleaved bursts — an interview, a demo, a stand-up with a
+# facilitator. Every other profile in this repository gives its speakers
+# comparable airtime, so none of them can express a centroid that has heard one
+# voice for two minutes and a rival for three seconds. `brief-speaker` comes
+# closest and still gives its quiet participant four turns against a balanced
+# remainder.
+#
+# Neither the shape nor the degradation reproduces the defect alone, which is
+# why no existing leg caught it:
+#
+#   PROFILE=dominant            (clean studio audio)    -> 5 clusters / 5 truth  OK
+#   PROFILE=conference          (balanced, degraded)    -> 4 clusters / 4 truth  OK
+#   PROFILE=dominant-conference (both, 24k wideband-ish)-> 4 clusters / 5 truth  ABSORBS ONE
+#   PROFILE=dominant-conference (both, 8k narrowband)   -> 6 clusters / 5 truth  SPLITS ONE
+#
+# The direction flips with how degraded the far end is, and both directions are
+# wrong. Absorption is the one a reader describes as "it detected two people as
+# one", so this leg defaults to the 24k rendering; set DOMCONF_BITRATE=8k and
+# DOMCONF_BAND for the narrowband case, which over-splits instead.
+#
+# The gate is two-sided here on purpose. Every other over-split gate in this
+# repository asserts `clusters <= truth`, which a lost participant satisfies —
+# see LUM-0280. That is exactly how this class of defect stays invisible.
+# ---------------------------------------------------------------------------
+if [ "$LEG" = "dominant-conference" ]; then
+  echo "== dominant-speaker call [LUM-0285]: one voice at ~82% against four brief participants, over a degraded VoIP leg"
+  LOG="$OUT/gate-dominant-conference.log"
+  PROFILE=dominant-conference \
+    FAREND_BITRATE="${DOMCONF_BITRATE:-24k}" \
+    FAREND_BAND="${DOMCONF_BAND:-highpass=f=200,lowpass=f=3800}" \
+    bash "$ROOT/scripts/der-meeting-turn-benchmark.sh" > "$LOG" 2>&1 || true
+  grep -E "=== meeting-shaped|=> best pipeline|=> SHIPPED thresh|OVER-SPLIT" "$LOG" || true
+  shipped="$(grep -oE "OVER-SPLIT AS SHIPPED: clusters [0-9]+ vs truth roster [0-9]+" "$LOG" | tail -1)"
+  got="$(printf '%s' "$shipped" | grep -oE "clusters [0-9]+" | grep -oE "[0-9]+")"
+  want="$(printf '%s' "$shipped" | grep -oE "truth roster [0-9]+" | grep -oE "[0-9]+")"
+  if [ -z "$got" ] || [ -z "$want" ]; then
+    echo "!! could not read the cluster count from $LOG"; exit 1
+  fi
+  if [ "$got" -eq "$want" ]; then
+    echo "  dominant-conference gate PASS ($got clusters for $want participants)"
+  else
+    if [ "$got" -lt "$want" ]; then
+      echo "  dominant-conference gate FAIL: $got clusters for $want participants —"
+      echo "  a participant was ABSORBED into somebody else's voice."
+    else
+      echo "  dominant-conference gate FAIL: $got clusters for $want participants —"
+      echo "  one participant's speech was SPLIT across more than one cluster."
+    fi
+    echo "  This leg reproduces LUM-0285 and is expected to fail until it is fixed;"
+    echo "  it is deliberately excluded from the default run."
+    exit 1
+  fi
+  echo "== speaker harness done (reproduction leg)"
+  exit 0
 fi
 
 if [ "$LEG" = "conference" ]; then
