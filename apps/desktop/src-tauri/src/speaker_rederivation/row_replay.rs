@@ -8,15 +8,12 @@
 //! known — so replaying causally pays an accuracy penalty for a constraint that
 //! no longer applies.
 //!
-//! This source pays nothing. It embeds each stored row's own audio between its
-//! own stored bounds, clusters every row together with average linkage, and
-//! names the clusters from the same enrolled library the live path seeds.
-//!
-//! Measured on the fixture LUM-0285 reproduced the owner's report in — same
-//! audio, same model, same enrolled voices — 21/35 rows correct through the
-//! grid against 35/35 from the row. Across all six meeting shapes the fixture
-//! generator can produce, the row arm is 0% wrong and 0% unnamed
-//! (`scripts/speaker-harness.sh rows`).
+//! This source embeds each stored row's own audio and clusters the rows
+//! together. Independent local segmentation supplies different-speaker
+//! constraints only when the rows also prefer separate acoustic anchor groups.
+//! This prevents moderate similarity between two voices from merging them,
+//! without treating every noisy segmenter change as a new person. The enrolled
+//! library names the resulting clusters.
 //!
 //! # What it deliberately does not decide
 //!
@@ -31,11 +28,11 @@
 //! guards apply to its output exactly as they apply to the live engine's.
 
 use super::{RederiveError, ReplayRequest, ReplayedRow, SpeakerReplaySource};
-use crate::speaker_engine::embedder;
 use crate::speaker_engine::row_attribution::{
     admit_attribution, attribute_rows_with_library_evidence, AttributionRow, LibraryEvidence, Opts,
     RowVerdict, ATTRIBUTION_LIMIT, SAMPLE_RATE,
 };
+use crate::speaker_engine::{embedder, segmentation};
 
 /// The offline replay.
 pub struct RowAnchoredReplay;
@@ -55,6 +52,15 @@ impl SpeakerReplaySource for RowAnchoredReplay {
             negatives: &request.profile_negatives,
         };
         admit_attribution(request.finals.len(), library).map_err(attribution_error)?;
+
+        let segmentation_path = segmentation::segmentation_model_path()
+            .filter(|path| path.is_file())
+            .ok_or_else(|| {
+                RederiveError::new(
+                    "model_missing",
+                    "The acoustic turn model is not installed. The transcript is unchanged.",
+                )
+            })?;
 
         // No embedder, no opinion. Saying so is important: returning "nothing
         // changed" here would read to the reader as "the fix does not help this
@@ -112,11 +118,20 @@ impl SpeakerReplaySource for RowAnchoredReplay {
             return Err(RederiveError::new("cancelled", "Stopped before deciding."));
         }
 
+        let segmenter =
+            segmentation::PyannoteSegmenter::load(&segmentation_path).map_err(|error| {
+                log::warn!("[rederive] acoustic turn model load failed: {error}");
+                RederiveError::new(
+                    "model_unreadable",
+                    "The acoustic turn model could not be loaded. The transcript is unchanged.",
+                )
+            })?;
         let verdicts = attribute_rows_with_library_evidence(
             &pcm,
             &rows,
             library,
             &embedder,
+            &segmenter,
             Opts::default(),
             cancelled,
         )
@@ -129,7 +144,10 @@ fn attribution_error(error: String) -> RederiveError {
     match error.as_str() {
         "cancelled" => RederiveError::new("cancelled", "Stopped during speaker attribution. The transcript is unchanged."),
         ATTRIBUTION_LIMIT => RederiveError::new(ATTRIBUTION_LIMIT, "This transcript exceeds the bounded speaker attribution work limit. The transcript is unchanged."),
-        _ => RederiveError::new("acoustic_analysis_failed", "Speaker attribution failed. The transcript is unchanged."),
+        _ => {
+            log::warn!("[rederive] speaker attribution or acoustic turn analysis failed: {error}");
+            RederiveError::new("acoustic_analysis_failed", "Speaker attribution failed. The transcript is unchanged.")
+        }
     }
 }
 

@@ -32,6 +32,7 @@ fn decide(
         },
         Opts::default(),
         observed,
+        &[],
         &|| false,
     )
     .unwrap()
@@ -182,6 +183,7 @@ fn cancellation_during_pair_scoring_returns_no_verdicts() {
         },
         Opts::default(),
         &observed,
+        &[],
         &|| {
             calls.set(calls.get() + 1);
             calls.get() >= 7
@@ -365,6 +367,7 @@ fn rejected_short_row_cannot_borrow_the_same_profile_from_neighbors() {
             },
             opts,
             &observed,
+            &[],
             &|| false,
         )
         .unwrap()
@@ -410,6 +413,7 @@ fn a_centroid_negative_blocks_a_name_even_when_individual_rows_do_not() {
             },
             opts,
             &observed,
+            &[],
             &|| false,
         )
         .unwrap()

@@ -35,6 +35,7 @@ fn decide(
         },
         Opts::default(),
         observed,
+        &[],
         &|| false,
     )
     .unwrap()
