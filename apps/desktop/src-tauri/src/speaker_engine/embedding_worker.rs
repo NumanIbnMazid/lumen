@@ -354,6 +354,80 @@ fn emit_speaker_heal(buffer: &LiveTranscriptBuffer) {
     }
 }
 
+/// Notifications are published after recognition has finished, including a
+/// withdrawal, which the engine reports as `None` rather than a naming event.
+#[derive(Default, Debug)]
+struct AcousticSpeakerUpdates {
+    updated: bool,
+    healed: bool,
+}
+
+impl AcousticSpeakerUpdates {
+    fn publish(self, buffer: &LiveTranscriptBuffer) {
+        if self.updated {
+            emit_speaker_updated(buffer);
+        }
+        if self.healed {
+            emit_speaker_heal(buffer);
+        }
+    }
+}
+
+/// Acoustic evidence arrives on its own clock. A vendor final may arrive after
+/// this context has passed, so row reassignment cannot schedule recognition.
+fn recognize_acoustic_clusters(
+    buffer: &LiveTranscriptBuffer,
+    clusters: impl IntoIterator<Item = String>,
+) -> AcousticSpeakerUpdates {
+    // Save labels before recognition can merge any of the clusters. Looking up
+    // those aliases immediately before each attempt follows the surviving
+    // cluster without creating a replacement for an orphaned id.
+    let labels: Vec<_> = clusters
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|id| buffer.diarization_label_for_speaker_id(&id))
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut updates = AcousticSpeakerUpdates::default();
+    for label in labels {
+        let Some(cluster) = buffer.speaker_id_by_label(&label) else {
+            continue;
+        };
+        if !seen.insert(cluster.clone()) {
+            continue;
+        }
+        // None can mean a name was withdrawn. Publish after all attempts even
+        // when none returned a new name, so clients cannot retain the old name.
+        updates.updated = true;
+        if let Some(recognition) = buffer.try_acoustic_recognition_for_cluster(&cluster) {
+            updates.healed |= recognition.merged.is_some();
+        }
+    }
+    updates
+}
+
+fn finish_local_acoustic_context(
+    buffer: &LiveTranscriptBuffer,
+    start_ms: i64,
+    end_ms: i64,
+    touched: impl IntoIterator<Item = String>,
+) -> AcousticSpeakerUpdates {
+    let (owners, reassigned) =
+        buffer.attribute_segments_to_local_speakers_in_range(start_ms, end_ms);
+    let provider_reassigned = buffer.reconcile_provider_fragments_in_range(start_ms, end_ms);
+    // Retain recognition for row owners recovered by this sweep, including
+    // those whose evidence came from an earlier context.
+    let mut updates = recognize_acoustic_clusters(buffer, touched.into_iter().chain(owners));
+    updates.updated |= provider_reassigned > 0;
+    updates.healed |= reassigned > 0 || provider_reassigned > 0;
+    if buffer.consolidate_local_first_speaker_clusters() {
+        updates.updated = true;
+        updates.healed = true;
+    }
+    updates
+}
+
 /// A voice seen once, clearly new, not yet allowed to exist (LUM-0244).
 ///
 /// The engine's pending-voice list remembers the *embedding*; the worker
@@ -466,7 +540,8 @@ fn drain_pending_first_sightings(
         })
         .collect();
     let mut assigned = 0usize;
-    let mut any_assigned = false;
+    let mut touched = Vec::new();
+    let mut reassigned_any = false;
     for (sighting, decision) in pending.drain(..).zip(decisions) {
         let id = match decision {
             DrainDecision::Fold(matched) => {
@@ -480,21 +555,19 @@ fn drain_pending_first_sightings(
             continue;
         };
         assigned += 1;
-        any_assigned = true;
+        touched.push(id.clone());
         buf.record_local_speaker_segment(sighting.start_ms, sighting.end_ms, id.clone());
         let (_clusters, reassigned) =
             buf.attribute_segments_to_local_speakers_in_range(sighting.start_ms, sighting.end_ms);
-        if reassigned > 0 {
-            emit_speaker_heal(buf);
-        }
+        reassigned_any |= reassigned > 0;
     }
     log::info!(
         "[speaker-engine] stop-time drain: {assigned}/{total} remembered first sighting(s) recorded, {} refused (gray zone or unusable)",
         total - assigned
     );
-    if any_assigned {
-        emit_speaker_updated(buf);
-    }
+    let mut updates = recognize_acoustic_clusters(buf, touched);
+    updates.healed |= reassigned_any;
+    updates.publish(buf);
 }
 
 /// One committed final segment to embed.
@@ -1585,6 +1658,7 @@ fn worker_loop(
         let mut dominant: Option<(usize, String)> = None; // (samples, cluster_id)
         let mut label_forked = false;
         let mut had_embedding = false;
+        let mut touched_clusters = std::collections::BTreeSet::new();
         // Sub-turns the segmentation model has already put together.
         //
         // `speaker_turn_spans` assigns every run in this window a local speaker,
@@ -1915,6 +1989,7 @@ fn worker_loop(
                             })
                     };
                     if let Some(cluster_id) = sub_cluster {
+                        touched_clusters.insert(cluster_id.clone());
                         // Queue this single-speaker sub-turn for the local speaker
                         // timeline (LUM-0073a1) — the source of truth for
                         // local-first attribution (Track A). pcm_16k is 16 kHz, so
@@ -1978,36 +2053,16 @@ fn worker_loop(
 
         // Local-first attribution (LUM-0073a2): one rolling acoustic window may
         // resolve several earlier short finals. Re-point every overlapping row
-        // and retry recognition for every local owner; provisional vendor-only
-        // clusters then lose evidence and disappear from UI/final persistence.
+        // and name every acoustically touched cluster even when the vendor has
+        // not committed its words yet. Publish only after the names settle.
         if buf.local_first() {
-            let (local_clusters, reassigned) = buf
-                .attribute_segments_to_local_speakers_in_range(acoustic_start_ms, acoustic_end_ms);
-            let provider_reassigned =
-                buf.reconcile_provider_fragments_in_range(acoustic_start_ms, acoustic_end_ms);
-            if !local_clusters.is_empty() || provider_reassigned > 0 {
-                emit_speaker_updated(&buf);
-            }
-            if reassigned > 0 || provider_reassigned > 0 {
-                emit_speaker_heal(&buf);
-            }
-            for local_cluster in local_clusters {
-                if let Some(rec) = buf.try_acoustic_recognition_for_cluster(&local_cluster) {
-                    log::info!(
-                        "[speaker-embedder] acoustically recognized '{}' (cos {:.3}, local-first)",
-                        rec.name,
-                        rec.cosine
-                    );
-                    emit_speaker_updated(&buf);
-                    if rec.merged.is_some() {
-                        emit_speaker_heal(&buf);
-                    }
-                }
-            }
-            if buf.consolidate_local_first_speaker_clusters() {
-                emit_speaker_updated(&buf);
-                emit_speaker_heal(&buf);
-            }
+            finish_local_acoustic_context(
+                &buf,
+                acoustic_start_ms,
+                acoustic_end_ms,
+                touched_clusters,
+            )
+            .publish(&buf);
             if finalize_pending_after_job {
                 drain_pending_first_sightings(&buf, &mut pending_first_sightings);
             }
@@ -3989,21 +4044,177 @@ mod worker_tests {
         acoustic_candidate_for_turn, apply_and_publish_local_boundary_result,
         attribute_padded_turn_via_cannot_link_door, borrowed_window_fraction,
         cannot_link_verdict_from_group, dominant_turn, drain_pending_first_sightings,
-        install_boundary_apply_test_barrier, local_cadence_start_ms, local_context_start_ms,
-        pump_local_context_clock_once, receive_next_work, record_boundary_commit_attempt,
-        record_boundary_commit_outcome, record_boundary_inference_outcome,
-        record_boundary_job_consumption, refuse_match_bound_to_a_cannot_link_sibling,
-        select_boundary_ranges, test_job_channel, AcousticEngineStatus, AcousticJob,
-        BoundaryCommitCounterOutcome, BoundaryInputs, EmbeddingJobSender, EmbeddingWorkerMessage,
-        LocalBoundaryEmbedding, LocalBoundaryJob, LocalContextClock, PendingFirstSighting,
-        PriorityEmbeddingWorkerMessage, TurnJob, WorkerInput, EARLY_FIRST_CONTEXT_MS,
-        MAX_BORROWED_FRACTION_FOR_IDENTITY,
+        finish_local_acoustic_context, install_boundary_apply_test_barrier, local_cadence_start_ms,
+        local_context_start_ms, pump_local_context_clock_once, receive_next_work,
+        record_boundary_commit_attempt, record_boundary_commit_outcome,
+        record_boundary_inference_outcome, record_boundary_job_consumption,
+        refuse_match_bound_to_a_cannot_link_sibling, select_boundary_ranges, test_job_channel,
+        AcousticEngineStatus, AcousticJob, BoundaryCommitCounterOutcome, BoundaryInputs,
+        EmbeddingJobSender, EmbeddingWorkerMessage, LocalBoundaryEmbedding, LocalBoundaryJob,
+        LocalContextClock, PendingFirstSighting, PriorityEmbeddingWorkerMessage, TurnJob,
+        WorkerInput, EARLY_FIRST_CONTEXT_MS, MAX_BORROWED_FRACTION_FOR_IDENTITY,
     };
     use crate::live_transcript_buffer::{
         BoundaryStability, LiveTranscriptBuffer, SonioxBoundaryPipelineCounter,
     };
     use crate::speaker_engine::segmentation::{SpeakerTurn, TurnOrigin};
     use crate::speaker_engine::turn_audio::TurnAudioTap;
+
+    fn known_voice_buffer() -> (LiveTranscriptBuffer, String) {
+        let buffer = LiveTranscriptBuffer::new("recognition-scheduling".into());
+        buffer.set_local_first(true);
+        let voice = vec![1.0, 0.0, 0.0, 0.0];
+        buffer.load_profile_embeddings(vec![("profile-a".into(), voice.clone())]);
+        buffer.load_profile_names(vec![("profile-a".into(), "Person A".into())]);
+        let cluster = buffer.assign_turn_acoustically(&voice).unwrap();
+        (buffer, cluster)
+    }
+
+    fn cluster_name(buffer: &LiveTranscriptBuffer, cluster: &str) -> Option<String> {
+        buffer
+            .snapshot_speakers()
+            .into_iter()
+            .find(|speaker| speaker.id == cluster)
+            .and_then(|speaker| speaker.name)
+    }
+
+    #[test]
+    fn late_final_does_not_delay_acoustic_library_recognition() {
+        let (buffer, cluster) = known_voice_buffer();
+        assert!(buffer.snapshot_segments().is_empty());
+        buffer.record_local_speaker_segment(0, 4_000, cluster.clone());
+        let updates = finish_local_acoustic_context(&buffer, 0, 4_000, [cluster.clone()]);
+        assert_eq!(cluster_name(&buffer, &cluster).as_deref(), Some("Person A"));
+        assert!(
+            updates.updated,
+            "publish the name after recognition completes"
+        );
+        let row = buffer
+            .push_final_segment(0, 4_000, "synthetic words".into(), None, None, None)
+            .0;
+        assert_eq!(row.speaker_id.as_deref(), Some(cluster.as_str()));
+        assert_eq!(cluster_name(&buffer, &cluster).as_deref(), Some("Person A"));
+    }
+
+    #[test]
+    fn terminal_row_ownership_does_not_suppress_library_recognition() {
+        let (buffer, cluster) = known_voice_buffer();
+        let row = buffer
+            .push_final_segment(0, 4_000, "synthetic words".into(), None, None, None)
+            .0;
+        assert!(buffer.assign_segment_speaker(&row.id, &cluster, "acoustic_cluster"));
+        buffer.record_local_speaker_segment(0, 4_000, cluster.clone());
+        let before = serde_json::to_value(buffer.snapshot_segments()).unwrap();
+        let updates = finish_local_acoustic_context(&buffer, 0, 4_000, [cluster.clone()]);
+        assert_eq!(cluster_name(&buffer, &cluster).as_deref(), Some("Person A"));
+        assert!(updates.updated);
+        assert_eq!(
+            serde_json::to_value(buffer.snapshot_segments()).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn acoustic_recognition_still_refuses_ambiguity_and_preserves_manual_names() {
+        let (buffer, cluster) = known_voice_buffer();
+        // Equally close, distinct profiles: the ordinary runner-up gate refuses.
+        buffer.load_profile_embeddings(vec![
+            ("profile-a".into(), vec![0.8, 0.6, 0.0, 0.0]),
+            ("profile-b".into(), vec![0.8, -0.6, 0.0, 0.0]),
+        ]);
+        buffer.load_profile_names(vec![("profile-b".into(), "Person B".into())]);
+        finish_local_acoustic_context(&buffer, 0, 4_000, [cluster.clone()]);
+        assert_eq!(cluster_name(&buffer, &cluster), None);
+        assert!(buffer
+            .apply_speaker_name_if_in_buffer(&cluster, "Chosen name")
+            .is_some());
+        finish_local_acoustic_context(&buffer, 0, 4_000, [cluster.clone()]);
+        assert_eq!(
+            cluster_name(&buffer, &cluster).as_deref(),
+            Some("Chosen name")
+        );
+    }
+
+    #[test]
+    fn acoustic_name_withdrawal_requests_publication_without_a_new_name() {
+        let (buffer, cluster) = known_voice_buffer();
+        assert!(buffer
+            .try_acoustic_recognition_for_cluster(&cluster)
+            .is_some());
+        // A thin auto name is revisable; later orthogonal evidence removes it.
+        for _ in 0..8 {
+            assert!(buffer.attach_embedding_to_cluster(&cluster, &[0.0, 1.0, 0.0, 0.0], true));
+        }
+        let updates = finish_local_acoustic_context(&buffer, 0, 4_000, [cluster.clone()]);
+        assert_eq!(cluster_name(&buffer, &cluster), None);
+        assert!(updates.updated, "withdrawal must also notify the frontend");
+    }
+
+    #[test]
+    fn acoustic_recognition_merges_duplicate_owners_and_keeps_aliases_valid() {
+        let (buffer, first) = known_voice_buffer();
+        let second = buffer
+            .observe_partial_label("other-label")
+            .unwrap()
+            .cluster_id;
+        assert!(buffer.attach_embedding_to_cluster(&second, &[1.0, 0.0, 0.0, 0.0], true));
+        let first_label = buffer.diarization_label_for_speaker_id(&first).unwrap();
+        let row = buffer
+            .push_final_segment(0, 4_000, "synthetic words".into(), None, None, None)
+            .0;
+        assert!(buffer.assign_segment_speaker(&row.id, &second, "acoustic_cluster"));
+        buffer.record_local_speaker_segment(0, 4_000, second.clone());
+        let updates = finish_local_acoustic_context(
+            &buffer,
+            0,
+            4_000,
+            [first.clone(), second.clone(), first],
+        );
+        assert!(updates.updated && updates.healed);
+        let speakers = buffer.snapshot_speakers();
+        assert_eq!(speakers.len(), 1);
+        let survivor = &speakers[0];
+        assert_eq!(survivor.name.as_deref(), Some("Person A"));
+        assert_eq!(
+            buffer.speaker_id_by_label(&first_label).as_deref(),
+            Some(survivor.id.as_str())
+        );
+        assert_eq!(
+            buffer.speaker_id_by_label("other-label").as_deref(),
+            Some(survivor.id.as_str())
+        );
+        assert_eq!(
+            buffer.snapshot_segments()[0].speaker_id.as_deref(),
+            Some(survivor.id.as_str())
+        );
+        assert_eq!(
+            buffer.local_speaker_at(0, 4_000).as_deref(),
+            Some(survivor.id.as_str())
+        );
+    }
+
+    #[test]
+    fn pending_sighting_drain_names_a_known_voice_without_transcript_rows() {
+        let buffer = Arc::new(LiveTranscriptBuffer::new("drain-recognition".into()));
+        buffer.set_local_first(true);
+        let voice = vec![1.0, 0.0, 0.0, 0.0];
+        buffer.load_profile_embeddings(vec![("profile-a".into(), voice.clone())]);
+        buffer.load_profile_names(vec![("profile-a".into(), "Person A".into())]);
+        let mut pending = vec![PendingFirstSighting {
+            embedding: voice,
+            start_ms: 0,
+            end_ms: 2_000,
+        }];
+        drain_pending_first_sightings(&buffer, &mut pending);
+        assert!(pending.is_empty());
+        let speakers = buffer.snapshot_speakers();
+        assert_eq!(speakers.len(), 1);
+        assert_eq!(speakers[0].name.as_deref(), Some("Person A"));
+        assert_eq!(
+            buffer.local_speaker_at(0, 2_000).as_deref(),
+            Some(speakers[0].id.as_str())
+        );
+    }
 
     // --- LUM-0206/LUM-0161 cannot-link refusal (worker-level, no ONNX model
     // needed: `attribute_turn_to_known_voice` and `assign_turn_acoustically`
