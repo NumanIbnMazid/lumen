@@ -2,7 +2,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const RATE = 16000;
@@ -64,6 +64,29 @@ const SCRIPT = [
     'The plan is clear. We have the containers, labels, and transport schedule ready for the next step.',
   ],
 ];
+const SHORT_SCRIPT = [
+  ['A', 'We can confirm that today.'],
+  ['B', 'Please check the list again.'],
+  SCRIPT[0],
+  SCRIPT[1],
+  ['C', 'I will send it tomorrow.'],
+  ['D', 'That is the revised date.'],
+  SCRIPT[5],
+  SCRIPT[8],
+  ['E', 'I have one more question.'],
+  SCRIPT[13],
+  ['A', 'The package is ready to leave.'],
+  ['C', 'Please include the new labels.'],
+  ['B', 'We have enough time for that.'],
+  ['D', 'The driver will return tomorrow.'],
+  ['E', 'Thank you for checking the schedule.'],
+];
+
+export function fixtureCase(name) {
+  if (name === 'standard') return { id: 'synthetic-held-out-v1', script: SCRIPT };
+  if (name === 'short') return { id: 'synthetic-held-out-short-v1', script: SHORT_SCRIPT };
+  throw new Error('Fixture case must be standard or short');
+}
 export const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
 export function wav(pcm) {
@@ -187,8 +210,11 @@ function synthesize(voice, text, path) {
   );
 }
 
-export function build(directory) {
-  mkdirSync(directory, { recursive: true });
+export function build(directory, name = 'standard') {
+  const selected = fixtureCase(name);
+  mkdirSync(dirname(directory), { recursive: true });
+  // A fixture generation is immutable; a repeat must use a fresh directory.
+  mkdirSync(directory);
   const enrollment = [];
   const profiles = {};
   for (const [speaker, voice] of Object.entries(VOICES)) {
@@ -206,12 +232,26 @@ export function build(directory) {
       pcmSha256: hash(pcm),
     });
   }
-  const clips = SCRIPT.map(([speaker, text], index) => {
+  const clips = selected.script.map(([speaker, text], index) => {
     const source = `evaluation-${index}.wav`;
     const trimmed = trimEdges(synthesize(VOICES[speaker], text, join(directory, source)));
     return { ...trimmed, source, speaker, text };
   });
   const { pcm, turns } = assemble(clips);
+  if (name === 'short') {
+    for (const speaker of Object.keys(VOICES)) {
+      if (
+        !turns.some(
+          (t) =>
+            t.speaker === speaker &&
+            t.endSample - t.startSample >= RATE * 1.2 &&
+            t.endSample - t.startSample <= RATE * 3
+        )
+      ) {
+        throw new Error(`Short fixture needs a natural 1.2–3 second turn for ${speaker}`);
+      }
+    }
+  }
   assertDisjoint(enrollment, turns);
   const noisy = adverse(pcm);
   writeFileSync(join(directory, 'clean.wav'), wav(pcm));
@@ -251,7 +291,7 @@ export function build(directory) {
     }))
   );
   const manifest = {
-    id: 'synthetic-held-out-v1',
+    id: selected.id,
     synthesis: {
       engine: 'macOS say',
       osVersion: execFileSync('sw_vers', ['-productVersion'], { encoding: 'utf8' }).trim(),
@@ -293,7 +333,9 @@ export function build(directory) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  if (process.argv.length !== 3)
-    throw new Error('Usage: node build-synthetic-speaker-fixture.mjs <ignored-output-directory>');
-  build(resolve(process.argv[2]));
+  if (process.argv.length < 3 || process.argv.length > 4)
+    throw new Error(
+      'Usage: node build-synthetic-speaker-fixture.mjs <fresh-output-directory> [standard|short]'
+    );
+  build(resolve(process.argv[2]), process.argv[3] ?? 'standard');
 }

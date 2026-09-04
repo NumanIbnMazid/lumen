@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const FIXTURE_ID: &str = "synthetic-held-out-v1";
+const SHORT_FIXTURE_ID: &str = "synthetic-held-out-short-v1";
 const MAX_SAMPLES: usize = 180 * RATE as usize;
 const MAX_SNAPSHOTS: usize = 2_400;
 const MAX_ROWS: usize = 1_000;
@@ -70,7 +71,7 @@ fn enrollment_speaker(value: &str) -> bool {
 }
 
 fn validate_manifest(manifest: &FixtureManifest) -> Result<(), &'static str> {
-    if manifest.id != FIXTURE_ID
+    if !matches!(manifest.id.as_str(), FIXTURE_ID | SHORT_FIXTURE_ID)
         || manifest.sample_rate != RATE
         || manifest.samples == 0
         || manifest.samples > MAX_SAMPLES
@@ -732,7 +733,7 @@ fn run_capture(vendor: VendorStart, label: &str, key_name: &str) {
             "embedding_model_tag": embedder::EMBEDDING_MODEL_TAG,
             "embedding_model_sha256": embedder::EMBEDDING_MODEL_SHA256,
         },
-        "fixture_id": FIXTURE_ID,
+        "fixture_id": fixture.manifest.id,
         "manifest_sha256": fixture.manifest_sha256,
         "truth_sha256": fixture.truth_sha256,
         "public_projection": "unlimited_buffer_roster",
@@ -884,6 +885,11 @@ fn manifest_rejects_reused_audio_bad_ranges_unknown_enrollment_and_paths() {
         adverse_pcm_sha256: "b".repeat(64),
     };
     assert!(validate_manifest(&manifest).is_ok());
+    let mut supplementary = manifest.clone();
+    supplementary.id = SHORT_FIXTURE_ID.into();
+    assert!(validate_manifest(&supplementary).is_ok());
+    supplementary.id = "unregistered-fixture".into();
+    assert!(validate_manifest(&supplementary).is_err());
     let mut bad = manifest.clone();
     bad.turns[0].clip.pcm_sha256 = bad.enrollment[0].pcm_sha256.clone();
     assert_eq!(

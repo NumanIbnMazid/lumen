@@ -1,13 +1,31 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import {
   adverse,
   assemble,
   assertDisjoint,
+  build,
+  fixtureCase,
   hash,
   trimEdges,
   wav,
 } from './build-synthetic-speaker-fixture.mjs';
+
+test('fixture generation refuses to overwrite a frozen directory before synthesis', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'lumen-frozen-fixture-'));
+  try {
+    writeFileSync(join(directory, 'manifest.json'), 'frozen');
+    assert.throws(() => build(directory, 'short'), { code: 'EEXIST' });
+    assert.equal(readFileSync(join(directory, 'manifest.json'), 'utf8'), 'frozen');
+    assert.throws(() => fixtureCase('unknown'), /standard or short/);
+    assert.notEqual(fixtureCase('standard').id, fixtureCase('short').id);
+  } finally {
+    rmSync(directory, { recursive: true });
+  }
+});
 
 function samples(values) {
   const bytes = Buffer.alloc(values.length * 2);

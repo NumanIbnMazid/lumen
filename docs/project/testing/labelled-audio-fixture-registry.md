@@ -349,3 +349,32 @@ Use the clean and adverse truth files with their respective WAVs. Score library
 identity against the fixed A–D profile IDs; anonymous speaker clustering and
 unknown control E must be reported separately. A majority cluster mapping must
 not turn a wrong enrolled name into a correct result.
+
+## Synthetic held-out short turns: intermediate duration coverage
+
+- **Registry ID:** `synthetic-held-out-short-v1` (LUM-0287).
+- **Source, separation and transforms:** the same synthetic system voices,
+  independently synthesized enrollment prose, sample provenance checks, and
+  clean/adverse transform as `synthetic-held-out-v1` above. This is a separate
+  generation; never replace the original frozen fixture when comparing fixes.
+- **Timing:** 15 utterances, including early and returning short turns and
+  longer context. The generator requires at least one naturally spoken
+  1.2–3 second utterance from each of the five voices. It fails if the installed
+  voice assets do not produce that coverage; it never truncates or stretches
+  speech to meet the duration range.
+- **Use and limits:** held-out library and empty-library checks of short-turn
+  identification, late correction, and unseen voice E. All source-utterance
+  truth and synthetic-voice limitations above apply. Record the actual hashes
+  and durations; this is not natural conversation or speech-activity DER.
+- **Immutability:** both generator cases require a fresh output directory and
+  refuse an existing one before synthesis. Reruns need a new directory.
+
+```bash
+node scripts/transcription-qa/build-synthetic-speaker-fixture.mjs \
+  "${XDG_CACHE_HOME:-$HOME/.cache}/lumen/eval/synthetic-held-out-short-v1" short
+```
+
+Point `LUMEN_RELIABILITY_FIXTURE_DIR` at that generation for the same three
+paid capture legs. `LUMEN_RELIABILITY_LIBRARY=none` skips enrollment; the default
+`heldout` condition enrolls the separate A–D clips. Use matching manifest and
+truth files with `score-speaker-reliability.mjs`.
