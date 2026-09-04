@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -21,6 +22,109 @@ function union(intervals) {
 const duration = (intervals) => intervals.reduce((sum, span) => sum + span.end - span.start, 0);
 const overlap = (a, b) => Math.max(0, Math.min(a.end, b.end) - Math.max(a.start, b.start));
 const sum = (values) => values.reduce((a, b) => a + b, 0);
+
+function validateProvenance(capture, manifest, manifestBytes, suppliedTruth, truthBytes) {
+  requireValue(
+    typeof manifestBytes === 'string' || Buffer.isBuffer(manifestBytes),
+    'exact manifest bytes are required'
+  );
+  const digest = createHash('sha256').update(manifestBytes).digest('hex');
+  requireValue(
+    capture.manifest_sha256 === digest &&
+      JSON.stringify(JSON.parse(manifestBytes.toString())) === JSON.stringify(manifest),
+    'capture and supplied manifest generations differ'
+  );
+  requireValue(
+    capture.fixture_id === manifest.id &&
+      Number.isInteger(manifest.samples) &&
+      manifest.samples > 0 &&
+      Number.isInteger(manifest.sampleRate) &&
+      manifest.sampleRate > 0 &&
+      capture.input_samples === manifest.samples &&
+      capture.sample_rate === manifest.sampleRate &&
+      /^[a-f0-9]{64}$/.test(manifest.cleanPcmSha256) &&
+      /^[a-f0-9]{64}$/.test(manifest.adversePcmSha256) &&
+      capture.clean_pcm_sha256 === manifest.cleanPcmSha256 &&
+      capture.adverse_pcm_sha256 === manifest.adversePcmSha256,
+    'capture PCM provenance differs from manifest'
+  );
+  requireValue(['clean', 'adverse'].includes(capture.variant), 'capture variant is invalid');
+  if (capture.variant === 'adverse')
+    requireValue(
+      manifest.transformVersion === 'noise-narrowband-echo-v1' && manifest.sampleRate === 16000,
+      'adverse truth transform is not supported'
+    );
+  const expected = manifest.turns.map((turn) => ({
+    speaker: turn.speaker,
+    start: turn.startSample / manifest.sampleRate,
+    end:
+      Math.min(manifest.samples, turn.endSample + (capture.variant === 'adverse' ? 1280 : 0)) /
+      manifest.sampleRate,
+  }));
+  if (suppliedTruth)
+    requireValue(
+      suppliedTruth.length === expected.length &&
+        suppliedTruth.every(
+          (turn, i) =>
+            turn.speaker === expected[i].speaker &&
+            turn.start === expected[i].start &&
+            turn.end === expected[i].end
+        ),
+      'supplied truth differs from the manifest derivation'
+    );
+  if (truthBytes !== undefined)
+    requireValue(
+      suppliedTruth &&
+        JSON.stringify(JSON.parse(truthBytes.toString())) === JSON.stringify(suppliedTruth),
+      'supplied truth bytes differ from parsed truth'
+    );
+  let truthHashChecked = false;
+  if (capture.truth_sha256 && truthBytes !== undefined) {
+    requireValue(
+      createHash('sha256').update(truthBytes).digest('hex') === capture.truth_sha256,
+      'captured truth hash differs from supplied truth'
+    );
+    truthHashChecked = true;
+  }
+  return {
+    manifestHashChecked: true,
+    pcmMetadataChecked: true,
+    truthDerivationChecked: true,
+    truthHashChecked,
+    legacyTruthBinding: !capture.truth_sha256,
+    variant: capture.variant,
+  };
+}
+
+function captureValidity(capture, terminal) {
+  const reasons = [];
+  for (const key of ['worker_started', 'embedder_loaded', 'acoustic_settled']) {
+    if (capture[key] !== true) reasons.push(key);
+  }
+  const inputDurationMs = Math.floor((capture.input_samples * 1000) / capture.sample_rate);
+  // The producer's drain assertion allows the final incomplete audio tick.
+  const drainToleranceMs = 100;
+  if (
+    !Number.isFinite(capture.sent_audio_ms) ||
+    capture.sent_audio_ms < inputDurationMs - drainToleranceMs
+  )
+    reasons.push('incomplete_audio_drain');
+  if (capture.dropped_audio_ms !== 0) reasons.push('dropped_audio');
+  if (
+    capture.uplink_wire_audio_ms != null &&
+    (!Number.isFinite(capture.uplink_wire_audio_ms) ||
+      capture.uplink_wire_audio_ms < inputDurationMs - drainToleranceMs)
+  )
+    reasons.push('incomplete_wire_delivery');
+  if (terminal.rows.count === 0) reasons.push('no_transcript_rows');
+  return {
+    valid: reasons.length === 0,
+    reasons,
+    inputDurationMs,
+    drainToleranceMs,
+    wireDeliveryMeasured: capture.uplink_wire_audio_ms != null,
+  };
+}
 
 function fixtureTruth(manifest, suppliedTruth) {
   requireValue(Array.isArray(manifest?.enrollment), 'manifest enrollment is required');
@@ -346,19 +450,19 @@ function liveTurn(turn, capture, known) {
     : { elapsed: onset, state: 'missing', visibleState: 'missing', signature: '[]' };
   const states = [initial, ...history];
   const correctState = known ? 'correct' : 'rejected';
-  const first = states.find(
+  const first = history.find(
     (entry) => entry.elapsed <= capture.end && entry.state === correctState
   );
-  const firstName = states.find(
+  const firstName = history.find(
     (entry) => entry.elapsed <= capture.end && entry.visibleState === 'correct'
   );
   let settled = null;
   for (
-    let i = states.length - 1;
-    i >= 0 && states[i].elapsed <= capture.end && states[i].state === correctState;
+    let i = history.length - 1;
+    i >= 0 && history[i].elapsed <= capture.end && history[i].state === correctState;
     i--
   )
-    settled = states[i];
+    settled = history[i];
   const dwell = { correctNameVisibleMs: 0, wrongVisibleMs: 0, unnamedVisibleMs: 0, absentMs: 0 };
   for (let i = 0; i < states.length; i++) {
     const ms = Math.max(0, (states[i + 1]?.elapsed ?? capture.end) - states[i].elapsed);
@@ -382,6 +486,7 @@ function liveTurn(turn, capture, known) {
     firstCorrectRejectionDelayMs: !known && first ? Math.max(0, first.elapsed - onset) : null,
     settledCorrectDelayMs: settled ? Math.max(0, settled.elapsed - onset) : null,
     observedAfterOnset: history.length > 0,
+    preOnsetRowEvidence: !!prior?.rows.some((row) => overlap(row, turn) > 0),
     stateTransitions: history.filter((entry, i) => i > 0 && entry.state !== history[i - 1].state)
       .length,
     identityTransitions: history.filter(
@@ -391,7 +496,20 @@ function liveTurn(turn, capture, known) {
   };
 }
 
-export function scoreSpeakerReliability({ capture, manifest, truth: suppliedTruth }) {
+export function scoreSpeakerReliability({
+  capture,
+  manifest,
+  manifestBytes,
+  truth: suppliedTruth,
+  truthBytes,
+}) {
+  const provenance = validateProvenance(
+    capture,
+    manifest,
+    manifestBytes,
+    suppliedTruth,
+    truthBytes
+  );
   requireValue(
     !capture?.fixture_id || capture.fixture_id === manifest?.id,
     'capture and manifest fixture IDs differ'
@@ -409,26 +527,37 @@ export function scoreSpeakerReliability({ capture, manifest, truth: suppliedTrut
     ),
     'capture profile truth differs from fixture enrollment'
   );
+  requireValue(
+    capture.public_projection === undefined ||
+      ['unlimited_buffer_roster', 'configured_limit_buffer_roster'].includes(
+        capture.public_projection
+      ),
+    'unsupported public projection scope'
+  );
   const normalized = normalizeCapture(capture);
   const perTurn = truth.turns.map((turn) =>
     liveTurn(turn, normalized, truth.known.has(turn.speaker))
   );
+  const terminal = scoreSnapshot(normalized.snapshots.at(-1), truth);
   return {
     schemaVersion: 1,
+    provenance,
+    captureValidity: captureValidity(capture, terminal),
+    publicProjection: capture.public_projection ?? 'unlimited_buffer_roster',
     lane: 'headless_native_core_public_projection',
     method: 'source_utterance_interval_coverage',
     formalDer: false,
     limitations: [
       'This scores public speaker projection on captured scalar rows, not actual React grouping or native rendering.',
       'Truth marks source utterances including internal pauses; these are not frame-level speech DER scores.',
-      'Snapshot dwell integrates piecewise-constant observed states; name delays are upper bounds at snapshot resolution.',
+      'Snapshot dwell integrates piecewise-constant observed states; name delays are snapshot-resolution estimates, since sequential projection reads are not atomic.',
       'A first correct name means a correctly named row overlaps the turn; it does not establish full-turn coverage. Fixed-identity delay and settle additionally require the right profile.',
       'A scalar row is evaluated against every overlapping truth speaker; mixed or duplicate competing owners cannot hide minority contamination.',
       'summedRowMinoritySourceMs sums minority overlap per distinct scalar row; coverage totals separately union overlapping rows.',
     ],
     truthSpeakerCount: truth.speakers.length,
     enrolledSpeakerCount: truth.known.size,
-    terminal: scoreSnapshot(normalized.snapshots.at(-1), truth),
+    terminal,
     live: {
       snapshotCount: normalized.snapshots.length,
       maxSnapshotGapMs: Math.max(
@@ -479,7 +608,12 @@ export function checkLimits(score, limits = {}) {
         Number.isFinite(maximum),
       'limits require finite numeric score fields and maxima'
     );
-    return { metric: path, maximum, actual: value, passed: value <= maximum };
+    return {
+      metric: path,
+      maximum,
+      actual: value,
+      passed: score.captureValidity.valid && value <= maximum,
+    };
   });
 }
 
@@ -497,16 +631,21 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     }
     requireValue(args.capture && args.manifest, 'capture and manifest arguments are required');
     const read = (file) => JSON.parse(readFileSync(file, 'utf8'));
+    const manifestBytes = readFileSync(args.manifest);
+    const truthBytes = args.truth ? readFileSync(args.truth) : undefined;
     const score = scoreSpeakerReliability({
       capture: read(args.capture),
-      manifest: read(args.manifest),
-      truth: args.truth ? read(args.truth) : undefined,
+      manifest: JSON.parse(manifestBytes.toString()),
+      manifestBytes,
+      truth: truthBytes ? JSON.parse(truthBytes.toString()) : undefined,
+      truthBytes,
     });
     if (args.limits) score.limits = checkLimits(score, read(args.limits));
     const output = `${JSON.stringify(score, null, 2)}\n`;
     if (args.out) writeFileSync(args.out, output);
     else process.stdout.write(output);
-    if (score.limits?.some((limit) => !limit.passed)) process.exitCode = 1;
+    if (!score.captureValidity.valid || score.limits?.some((limit) => !limit.passed))
+      process.exitCode = 1;
   } catch {
     // Input and filesystem errors may contain local paths or transcript text.
     console.error(

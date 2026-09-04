@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,6 +9,10 @@ import { fileURLToPath } from 'node:url';
 import { checkLimits, scoreSpeakerReliability } from './score-speaker-reliability.mjs';
 
 const manifest = {
+  id: 'test-fixture',
+  samples: 2500,
+  cleanPcmSha256: 'a'.repeat(64),
+  adversePcmSha256: 'b'.repeat(64),
   sampleRate: 1000,
   enrollment: [{ speaker: 'A' }, { speaker: 'B' }],
   turns: [
@@ -37,6 +42,19 @@ const snapshot = (elapsed, rows = [], speakers = []) => ({
 function capture(final, snapshots = [snapshot(0)], origin = 0) {
   return {
     schema_version: 1,
+    fixture_id: manifest.id,
+    variant: 'clean',
+    manifest_sha256: createHash('sha256').update(JSON.stringify(manifest)).digest('hex'),
+    clean_pcm_sha256: manifest.cleanPcmSha256,
+    adverse_pcm_sha256: manifest.adversePcmSha256,
+    input_samples: manifest.samples,
+    sample_rate: manifest.sampleRate,
+    worker_started: true,
+    embedder_loaded: true,
+    acoustic_settled: true,
+    sent_audio_ms: manifest.samples,
+    dropped_audio_ms: 0,
+    uplink_wire_audio_ms: null,
     lane: 'headless_native_core',
     audio_origin_elapsed_ms: origin,
     profile_truth: { A: 'A', B: 'B' },
@@ -47,8 +65,21 @@ function capture(final, snapshots = [snapshot(0)], origin = 0) {
 }
 const perfectRows = () => [row(0, 0, 1000, 1), row(1, 1000, 2000, 2), row(2, 2000, 2500, 3)];
 const perfectRoster = () => [speaker(1, 'A'), speaker(2, 'B'), speaker(3, null, 'unknown')];
-const score = (data, options = {}) =>
-  scoreSpeakerReliability({ manifest, capture: data, ...options });
+function score(data, options = {}) {
+  const fixture = options.truth
+    ? {
+        ...manifest,
+        turns: options.truth.map((turn) => ({
+          speaker: turn.speaker,
+          startSample: turn.start * manifest.sampleRate,
+          endSample: turn.end * manifest.sampleRate,
+        })),
+      }
+    : manifest;
+  const manifestBytes = JSON.stringify(fixture);
+  data.manifest_sha256 = createHash('sha256').update(manifestBytes).digest('hex');
+  return scoreSpeakerReliability({ manifest: fixture, manifestBytes, capture: data, ...options });
+}
 
 test('correct names and unseen rejection are separate from anonymous one-to-one mapping', () => {
   const result = score(capture(snapshot(3000, perfectRows(), perfectRoster())));
@@ -246,7 +277,7 @@ test('snapshot state is carried to a turn onset between observations', () => {
 test('adverse inputs require their own truth and decreasing snapshot clocks fail', () => {
   const adverse = capture(snapshot(3000));
   adverse.variant = 'adverse';
-  assert.throws(() => score(adverse), /explicit adverse truth/);
+  assert.throws(() => score(adverse), /adverse truth transform/);
   assert.throws(
     () => score(capture(snapshot(3000), [snapshot(500), snapshot(100)])),
     /must not decrease/
@@ -318,4 +349,139 @@ test('wrong profile behind the right visible name is an identity error, not a vi
   assert.equal(result.live.perTurn[0].firstCorrectIdentityDelayMs, null);
   assert.equal(result.live.perTurn[0].wrongVisibleMs, 0);
   assert.equal(result.live.perTurn[0].correctNameVisibleMs, 2500);
+});
+
+test('same fixture ID cannot hide a regenerated manifest or different PCM', () => {
+  const data = capture(snapshot(3000, perfectRows(), perfectRoster()));
+  const changed = { ...manifest, samples: 3000 };
+  assert.throws(
+    () =>
+      scoreSpeakerReliability({
+        capture: data,
+        manifest: changed,
+        manifestBytes: JSON.stringify(changed),
+      }),
+    /generations differ/
+  );
+  for (const [field, value] of [
+    ['input_samples', 2400],
+    ['sample_rate', 16000],
+    ['clean_pcm_sha256', 'c'.repeat(64)],
+    ['adverse_pcm_sha256', 'c'.repeat(64)],
+  ]) {
+    assert.throws(
+      () =>
+        scoreSpeakerReliability({
+          capture: { ...data, [field]: value },
+          manifest,
+          manifestBytes: JSON.stringify(manifest),
+        }),
+      /PCM provenance/
+    );
+  }
+});
+
+test('arbitrary supplied truth cannot bypass a correctly bound manifest', () => {
+  const data = capture(snapshot(3000, perfectRows(), perfectRoster()));
+  assert.throws(
+    () =>
+      scoreSpeakerReliability({
+        capture: data,
+        manifest,
+        manifestBytes: JSON.stringify(manifest),
+        truth: [{ speaker: 'A', start: 0, end: 2.5 }],
+      }),
+    /truth differs/
+  );
+});
+
+test('legacy adverse truth binds to the attested transform without inventing a captured hash', () => {
+  const fixture = {
+    ...manifest,
+    sampleRate: 16000,
+    samples: 40000,
+    transformVersion: 'noise-narrowband-echo-v1',
+    turns: manifest.turns.map((turn) => ({
+      ...turn,
+      startSample: turn.startSample * 16,
+      endSample: turn.endSample * 16,
+    })),
+  };
+  const bytes = JSON.stringify(fixture);
+  const data = {
+    ...capture(snapshot(3000, perfectRows(), perfectRoster())),
+    variant: 'adverse',
+    sample_rate: 16000,
+    input_samples: 40000,
+    manifest_sha256: createHash('sha256').update(bytes).digest('hex'),
+  };
+  const truth = fixture.turns.map((turn) => ({
+    speaker: turn.speaker,
+    start: turn.startSample / 16000,
+    end: Math.min(fixture.samples, turn.endSample + 1280) / 16000,
+  }));
+  const result = scoreSpeakerReliability({
+    capture: data,
+    manifest: fixture,
+    manifestBytes: bytes,
+    truth,
+  });
+  assert.equal(result.provenance.truthDerivationChecked, true);
+  assert.equal(result.provenance.legacyTruthBinding, true);
+  assert.equal(result.provenance.truthHashChecked, false);
+  const truthBytes = JSON.stringify(truth);
+  data.truth_sha256 = createHash('sha256').update(truthBytes).digest('hex');
+  const bound = scoreSpeakerReliability({
+    capture: data,
+    manifest: fixture,
+    manifestBytes: bytes,
+    truth,
+    truthBytes,
+  });
+  assert.equal(bound.provenance.truthHashChecked, true);
+  assert.throws(
+    () =>
+      scoreSpeakerReliability({
+        capture: data,
+        manifest: fixture,
+        manifestBytes: bytes,
+        truth,
+        truthBytes: `${truthBytes} `,
+      }),
+    /truth hash differs/
+  );
+});
+
+test('failed or incomplete capture cannot pass limits despite apparently correct rows', () => {
+  for (const fault of [
+    { acoustic_settled: false },
+    { embedder_loaded: false },
+    { worker_started: false },
+    { dropped_audio_ms: 1 },
+    { sent_audio_ms: 0 },
+    { uplink_wire_audio_ms: 0 },
+  ]) {
+    const data = { ...capture(snapshot(3000, perfectRows(), perfectRoster())), ...fault };
+    const result = score(data);
+    assert.equal(result.terminal.known.correctMs, 2000);
+    assert.equal(result.captureValidity.valid, false);
+    assert.equal(checkLimits(result, { 'terminal.known.wrongNameMs': 0 })[0].passed, false);
+  }
+});
+
+test('future row evidence observed before turn onset never earns zero name latency', () => {
+  const rows = [row(0, 1000, 2000, 2)];
+  const roster = [speaker(2, 'B')];
+  const result = score(
+    capture(snapshot(2000, rows, roster), [
+      snapshot(0),
+      snapshot(500, rows, roster),
+      snapshot(1500, rows, roster),
+    ])
+  );
+  const turn = result.live.perTurn[1];
+  assert.equal(turn.preOnsetRowEvidence, true);
+  assert.equal(turn.firstCorrectNameDelayMs, 500);
+  assert.equal(turn.firstCorrectIdentityDelayMs, 500);
+  assert.equal(turn.settledCorrectDelayMs, 500);
 });
