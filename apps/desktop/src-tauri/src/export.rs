@@ -818,6 +818,7 @@ fn reflow_export_turns_counted(turns: Vec<ExportTurn>) -> (Vec<ExportTurn>, usiz
 /// The only item this module exports for the measurement: the sentence
 /// predicate and its punctuation tables stay private, so no caller elsewhere
 /// can grow a second, drifting definition of "ends a sentence".
+#[cfg(test)]
 pub(crate) fn mid_sentence_owner_changes(segments: &[TranscriptSegmentRow]) -> usize {
     reflow_export_turns_counted(export_turns(segments)).1
 }
