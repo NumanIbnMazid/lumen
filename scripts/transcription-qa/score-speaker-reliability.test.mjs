@@ -94,6 +94,7 @@ function noLibrary(final, snapshots) {
   return {
     ...capture(final, snapshots),
     library_mode: 'none',
+    enrollment: [],
     profile_truth: {},
     profile_display_names: {},
   };
@@ -188,6 +189,35 @@ test('absent library mode preserves heldout behavior and unsupported modes fail 
   assert.equal(legacy.libraryMode, 'heldout');
   for (const mode of ['empty-ish', null, 0])
     assert.throws(() => score({ ...data, library_mode: mode }), /library mode/);
+});
+
+test('no-library captures must attest empty enrollment and profile maps', () => {
+  const clean = noLibrary(snapshot(3000, perfectRows(), [speaker(1), speaker(2), speaker(3)]));
+  for (const contradiction of [
+    { enrollment: undefined },
+    { enrollment: [{ profile_id: 'A' }] },
+    { enrollment: {} },
+    { profile_truth: { A: 'A' } },
+    { profile_display_names: { A: 'Synthetic A' } },
+    { profile_truth: [] },
+    { profile_display_names: null },
+  ])
+    assert.throws(() => score({ ...clean, ...contradiction }), /empty enrollment and profile maps/);
+
+  const relabeledHeldout = Object.freeze({
+    ...capture(snapshot(3000, perfectRows(), perfectRoster())),
+    enrollment: [{ profile_id: 'A' }, { profile_id: 'B' }],
+    library_mode: 'none',
+  });
+  assert.throws(
+    () =>
+      scoreSpeakerReliability({
+        manifest,
+        manifestBytes: JSON.stringify(manifest),
+        capture: relabeledHeldout,
+      }),
+    /empty enrollment and profile maps/
+  );
 });
 
 test('a perfect anonymous mapping cannot forgive swapped enrolled names', () => {

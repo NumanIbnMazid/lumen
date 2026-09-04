@@ -538,6 +538,19 @@ export function scoreSpeakerReliability({
 }) {
   const libraryMode = capture.library_mode === undefined ? 'heldout' : capture.library_mode;
   requireValue(['heldout', 'none'].includes(libraryMode), 'unsupported library mode');
+  if (libraryMode === 'none')
+    requireValue(
+      Array.isArray(capture.enrollment) &&
+        capture.enrollment.length === 0 &&
+        [capture.profile_truth, capture.profile_display_names].every(
+          (map) =>
+            map !== null &&
+            typeof map === 'object' &&
+            !Array.isArray(map) &&
+            Object.keys(map).length === 0
+        ),
+      'no-library captures require empty enrollment and profile maps'
+    );
   const provenance = validateProvenance(
     capture,
     manifest,
