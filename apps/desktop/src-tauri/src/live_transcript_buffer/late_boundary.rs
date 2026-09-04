@@ -89,7 +89,7 @@ struct Patch {
 struct Plan {
     row_epoch: u64,
     timeline_epoch: u64,
-    engine_epoch: u64,
+    engine_epoch: (u64, u64),
     transition_epoch: u64,
     stop: bool,
     generation: u64,
@@ -225,9 +225,15 @@ fn owner(
     Some(id.to_string())
 }
 
-fn distinct(buffer: &LiveTranscriptBuffer, a: &str, b: &str) -> bool {
+fn distinct(buffer: &LiveTranscriptBuffer, a: &str, b: &str, visits: &mut usize) -> bool {
     if a == b {
         return false;
+    }
+    if buffer
+        .engine
+        .trusted_distinct_library_profiles(a, b, visits)
+    {
+        return true;
     }
     let (Some((ea, na)), Some((eb, nb))) = (
         buffer.engine.embedding_for_cluster(a),
@@ -487,6 +493,7 @@ impl LiveTranscriptBuffer {
                         self,
                         replacement[*index - 1].speaker_id.as_deref().unwrap(),
                         replacement[*index].speaker_id.as_deref().unwrap(),
+                        &mut outcome.support_visits,
                     )
                 })
             {
@@ -604,7 +611,7 @@ impl LiveTranscriptBuffer {
             Some(Plan {
                 row_epoch,
                 timeline_epoch,
-                engine_epoch: engine.assignment_epoch,
+                engine_epoch: (engine.assignment_epoch, engine.library_identity_epoch),
                 transition_epoch,
                 stop,
                 generation,
@@ -875,6 +882,36 @@ mod tests {
             end_ms,
             score: Some(0.73),
         }
+    }
+
+    #[test]
+    fn late_acoustic_boundary_accepts_disjoint_library_evidence_in_the_cosine_gray_zone() {
+        let (buffer, a, b, _) = fixture("elevenlabs");
+        let av = voice(0);
+        let mut cv = voice(1);
+        cv[0] = 0.6;
+        cv[1] = 0.8;
+        // Reconstruct a retained second voice with gray-zone cross similarity.
+        for _ in 0..100 {
+            assert!(buffer.attach_embedding_to_cluster(&b, &cv, true));
+        }
+        assert_eq!(
+            buffer
+                .repair_late_acoustic_boundaries()
+                .repaired_memberships,
+            0
+        );
+        buffer.load_profile_embeddings(vec![("a".into(), av), ("c".into(), cv)]);
+        assert_eq!(
+            buffer
+                .repair_late_acoustic_boundaries()
+                .repaired_memberships,
+            1
+        );
+        assert_eq!(
+            buffer.snapshot_segments()[0].speaker_id.as_deref(),
+            Some(a.as_str())
+        );
     }
 
     #[test]

@@ -1394,7 +1394,11 @@ impl BoundaryPlannerReservation {
             checked_product(2, std::mem::size_of::<Option<FixedBoundaryKey>>())?,
             std::mem::size_of::<BoundaryEnginePlan>(),
         ])?;
-        let engine_bytes = checked_sum(&[engine_projection_bytes, engine_plan_bytes])?;
+        let engine_bytes = checked_sum(&[
+            engine_projection_bytes,
+            engine_plan_bytes,
+            crate::speaker_engine::MAX_BOUNDARY_LIBRARY_SCRATCH_BYTES,
+        ])?;
 
         let snapshot_bytes = checked_sum(&[
             checked_product(
@@ -3992,6 +3996,19 @@ impl LiveTranscriptBuffer {
             match_threshold,
             engine_inputs,
             cancellation,
+            &mut |assignment, library, candidates, input, visits| {
+                let session = cancellation
+                    .upgrade_current()
+                    .ok_or(BoundaryPlanError::Cancelled)?;
+                session.engine.boundary_library_eligibility(
+                    assignment,
+                    library,
+                    candidates,
+                    input,
+                    visits,
+                    cancellation,
+                )
+            },
         )
         .map_err(|error| match error {
             BoundaryPlanError::Cancelled => SonioxBoundaryCommitError::Stopped,
@@ -7009,11 +7026,17 @@ impl LiveTranscriptBuffer {
 
     /// [`crate::speaker_engine::SpeakerEngine::assign_turn_acoustically_corroborated`]
     /// — the live path's origination-gated variant (LUM-0244).
-    pub fn assign_turn_acoustically_corroborated(
+    pub(crate) fn assign_corroborated_excluding(
         &self,
         embedding: &[f32],
+        excluded: &[&str],
     ) -> crate::speaker_engine::AcousticAssignment {
-        self.engine.assign_turn_acoustically_corroborated(embedding)
+        self.engine
+            .assign_corroborated_excluding(embedding, excluded)
+    }
+
+    pub(crate) fn bind_borrowed_sibling(&self, cluster_id: &str) -> bool {
+        self.engine.bind_borrowed_sibling(cluster_id)
     }
 
     /// [`crate::speaker_engine::SpeakerEngine::originate_pending_voice`] —
@@ -8810,6 +8833,17 @@ impl LiveTranscriptBuffer {
         embedding: &[f32],
     ) -> Option<crate::speaker_engine::TurnEmbeddingOutcome> {
         self.engine.observe_turn_embedding(label, embedding)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn restore_historical_embedding_for_test(
+        &self,
+        id: &str,
+        embedding: Vec<f32>,
+        observations: u32,
+    ) {
+        self.engine
+            .restore_historical_embedding_for_test(id, embedding, observations);
     }
 
     /// Acoustic centroid + observation count for a speaker (persistence /
@@ -16123,6 +16157,64 @@ mod tests {
         };
         assert!(allocation_metrics.allocations > 0);
         assert!(allocation_metrics.deallocations <= allocation_metrics.allocations);
+        assert!(
+            lock_free && bounded_or_pre_rejected,
+            "max planner metrics: planner={planner_metrics:?} allocations={allocation_metrics:?} reported_visits={reported_visits} reported_bytes={reported_bytes}"
+        );
+    }
+
+    #[test]
+    fn incoming_library_max_boundary_planner_accounts_full_peak_and_all_read_locks() {
+        let buffer = LiveTranscriptBuffer::new("atomic-library-planner-accounting".into());
+        let (job, inference) = buffer.atomic_boundary_max_planner_fixture_for_test();
+        let mut a = vec![0.0; 256];
+        a[0] = 1.0;
+        let mut c = vec![0.0; 256];
+        c[0] = 0.6;
+        c[1] = 0.8;
+        buffer.load_profile_embeddings(vec![("a".into(), a), ("c".into(), c)]);
+        let cancelled = AtomicBool::new(false);
+        let ((result, planner_metrics), allocation_metrics) =
+            boundary_commit_allocations::measure_detailed(|| {
+                boundary_planner_test_metrics::measure(|| {
+                    buffer.plan_soniox_boundary_result(
+                        job.clone(),
+                        inference.clone(),
+                        0,
+                        &cancelled,
+                    )
+                })
+            });
+
+        let lock_free = planner_metrics.engine_lock_allocations == 0
+            && planner_metrics.engine_lock_deallocations == 0
+            && planner_metrics.row_lock_allocations == 0
+            && planner_metrics.row_lock_deallocations == 0
+            && planner_metrics.timeline_lock_allocations == 0
+            && planner_metrics.timeline_lock_deallocations == 0;
+        let (reported_visits, reported_bytes, bounded_or_pre_rejected) = match &result {
+            Ok(plan) => (
+                plan.primitive_visits,
+                plan.planner_bytes,
+                plan.primitive_visits >= planner_metrics.span_visits
+                    && plan.primitive_visits <= MAX_SONIOX_BOUNDARY_PLANNER_VISITS
+                    && plan.planner_bytes <= MAX_SONIOX_BOUNDARY_PLANNER_BYTES
+                    && plan.planner_bytes >= allocation_metrics.peak_live_bytes
+                    && allocation_metrics.peak_live_bytes <= MAX_SONIOX_BOUNDARY_PLANNER_BYTES,
+            ),
+            Err(SonioxBoundaryCommitError::Capacity) => (
+                0,
+                0,
+                planner_metrics.span_visits <= MAX_SONIOX_BOUNDARY_PLANNER_VISITS,
+            ),
+            Err(other) => panic!("unexpected max-shape planner error: {other:?}"),
+        };
+        assert!(allocation_metrics.allocations > 0);
+        assert!(
+            allocation_metrics.deallocations <= allocation_metrics.allocations,
+            "{allocation_metrics:?} error={:?}",
+            result.as_ref().err()
+        );
         assert!(
             lock_free && bounded_or_pre_rejected,
             "max planner metrics: planner={planner_metrics:?} allocations={allocation_metrics:?} reported_visits={reported_visits} reported_bytes={reported_bytes}"
