@@ -301,3 +301,51 @@ For each vendor/fixture/run, retain:
 
 No result may be labelled “all-vendor” unless all three implemented live
 vendors ran on the same fixture version and scoring boundary.
+
+## Synthetic held-out speaker recognition
+
+- **Registry ID:** `synthetic-held-out-v1` (LUM-0287).
+- **Source:** locally synthesized macOS system voices Samantha, Daniel, Karen,
+  Moira, and Tessa, speaking fully synthetic test prose. No human recording or
+  voice-library data is used.
+- **Use:** isolated library recognition, unknown-voice rejection, short turns,
+  late entry, and live/saved speaker attribution. Four voices are enrolled;
+  the fifth is deliberately absent from the library.
+- **Separation:** enrollment and evaluation are separate synthesis calls with
+  different prose. The manifest records source sample ranges and hashes; the
+  generator rejects reused PCM and overlapping source ranges. Existing replay
+  harnesses enroll the first half of each enrollment WAV. No part of those WAVs
+  is used in the meeting.
+- **Output:** `clean.wav`, `adverse.wav`, `finals.json`, `truth.json`,
+  `truth-adverse.json`, `ideal-boundary-finals.json`, `manifest.json`, and
+  `profiles.local.json`, under the
+  ignored local evaluation cache. The profile map contains execution-only local
+  paths and must not be published.
+- **Boundary controls:** `finals.json` has no speaker labels and tests acoustic
+  independence. `ideal-boundary-finals.json` carries synthetic truth labels for
+  an explicitly oracle-boundary diagnostic; it is never evidence of vendor
+  boundary quality. Real vendor captures supply their own boundaries.
+- **Timing:** 20 whole utterances with varied pauses. Short utterances are
+  synthesized naturally, not truncated mid-word. Final row bounds are rounded
+  outward to integer milliseconds; truth and provenance use exact samples.
+- **Adverse transform:** fixed-seed noise, narrowband filtering, reduced gain,
+  and an 80 ms echo, preserving the sample clock. Adverse truth includes each
+  echo tail and can overlap the next utterance.
+- **Boundary:** system synthesis can vary by OS/voice version; record the
+  generated manifest hashes per run. These are synthetic voices, not evidence
+  of natural conversational or demographic accuracy. Truth identifies the
+  placed utterance, including internal pauses; it is not frame-level speech
+  activity, and results must not be called speech-activity DER.
+
+Build and validate:
+
+```bash
+node --test scripts/transcription-qa/build-synthetic-speaker-fixture.test.mjs
+node scripts/transcription-qa/build-synthetic-speaker-fixture.mjs \
+  "${XDG_CACHE_HOME:-$HOME/.cache}/lumen/eval/synthetic-held-out-v1"
+```
+
+Use the clean and adverse truth files with their respective WAVs. Score library
+identity against the fixed A–D profile IDs; anonymous speaker clustering and
+unknown control E must be reported separately. A majority cluster mapping must
+not turn a wrong enrolled name into a correct result.
