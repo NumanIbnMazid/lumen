@@ -2127,7 +2127,7 @@ fn emit_segment<R: tauri::Runtime>(
                 span.language,
                 confidence,
                 span.lexical_evidence,
-                Some(span.speaker_label),
+                span.speaker_label,
                 meeting_id,
                 db,
                 app,
@@ -2406,7 +2406,7 @@ struct WordSpeakerSpan {
 /// remains the canonical rendering.
 #[derive(Debug, Clone)]
 struct SpeakerTextSpan {
-    speaker_label: String,
+    speaker_label: Option<String>,
     start_ms: i64,
     end_ms: i64,
     text: String,
@@ -2423,12 +2423,6 @@ impl SpeakerTextSpan {
     }
 }
 
-// A lone relabelled word immediately before a pause is a common streaming
-// diarization revision. Keep the actual next turn separate, but do not let
-// that blip pull the outgoing speaker's final word into a new caption row.
-const SPEECHMATICS_BOUNDARY_BLIP_MAX_WORDS: usize = 2;
-const SPEECHMATICS_BOUNDARY_PAUSE_MS: i64 = 750;
-
 fn append_speechmatics_token(text: &mut String, token: &str, is_punctuation: bool) {
     let token = token.trim();
     if token.is_empty() {
@@ -2440,11 +2434,10 @@ fn append_speechmatics_token(text: &mut String, token: &str, is_punctuation: boo
     text.push_str(token);
 }
 
-/// Preserve a provider handoff rather than collapsing a mixed message onto one
-/// "dominant" speaker. A label-free word is kept with the current run: some
-/// vendor messages omit the label for a word during revision, and dropping it
-/// would lose transcript content. The result intentionally contains no spans
-/// unless at least a labelled word was seen.
+/// Preserve every word and the provider's speaker boundaries. Missing labels
+/// form neutral spans; neither adjacent speech nor a pause identifies them.
+/// Punctuation stays with its preceding word, or prefixes the first word when
+/// it arrives before any speech.
 fn contiguous_speaker_text_spans(v: &Value) -> Vec<SpeakerTextSpan> {
     let Some(results) = v["results"].as_array() else {
         return Vec::new();
@@ -2466,64 +2459,57 @@ fn contiguous_speaker_text_spans(v: &Value) -> Vec<SpeakerTextSpan> {
             .unwrap_or(start_ms as f64 / 1000.0)
             * 1000.0) as i64;
 
-        match result_type {
-            "word" => {
-                let label = alt["speaker"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                if let Some(label) = label {
-                    let needs_new_span = spans.last().is_none_or(|span| {
-                        span.speaker_label != label
-                            || start_ms.saturating_sub(span.end_ms)
-                                >= SPEECHMATICS_BOUNDARY_PAUSE_MS
-                    });
-                    if needs_new_span {
-                        spans.push(SpeakerTextSpan {
-                            speaker_label: label.to_string(),
-                            start_ms,
-                            end_ms: end_ms.max(start_ms),
-                            text: String::new(),
-                            language: alt["language"].as_str().unwrap_or("en").to_string(),
-                            word_count: 0,
-                            confidence_sum: 0.0,
-                            confidence_count: 0,
-                            lexical_evidence: Vec::new(),
-                        });
-                    }
-                }
-                if let Some(current) = spans.last_mut() {
-                    append_speechmatics_token(&mut current.text, content, false);
-                    current.end_ms = current.end_ms.max(end_ms).max(start_ms);
-                    current.word_count += 1;
-                    let confidence =
-                        super::live_common::provider_confidence(alt["confidence"].as_f64());
-                    current
-                        .lexical_evidence
-                        .push(crate::db::TranscriptLexicalEvidenceJson {
-                            text: content.to_string(),
-                            start_ms,
-                            end_ms: end_ms.max(start_ms),
-                            score: confidence,
-                        });
-                    if let Some(confidence) = confidence {
-                        current.confidence_sum += confidence;
-                        current.confidence_count += 1;
-                    }
-                }
+        let is_word = result_type == "word";
+        if (!is_word && result_type != "punctuation") || content.trim().is_empty() {
+            continue;
+        }
+        let label = is_word
+            .then(|| alt["speaker"].as_str())
+            .flatten()
+            .map(str::trim)
+            .filter(|label| !label.is_empty());
+        let needs_new_span = spans.last().is_none_or(|span| {
+            is_word && span.word_count > 0 && span.speaker_label.as_deref() != label
+        });
+        if needs_new_span {
+            spans.push(SpeakerTextSpan {
+                speaker_label: label.map(str::to_string),
+                start_ms,
+                end_ms: end_ms.max(start_ms),
+                text: String::new(),
+                language: alt["language"].as_str().unwrap_or("en").to_string(),
+                word_count: 0,
+                confidence_sum: 0.0,
+                confidence_count: 0,
+                lexical_evidence: Vec::new(),
+            });
+        }
+        let current = spans.last_mut().expect("nonempty token opens a span");
+        if is_word && current.word_count == 0 {
+            current.speaker_label = label.map(str::to_string);
+            current.language = alt["language"].as_str().unwrap_or("en").to_string();
+        }
+        append_speechmatics_token(&mut current.text, content, !is_word);
+        current.end_ms = current.end_ms.max(end_ms).max(start_ms);
+        if is_word {
+            current.word_count += 1;
+            let confidence = super::live_common::provider_confidence(alt["confidence"].as_f64());
+            current
+                .lexical_evidence
+                .push(crate::db::TranscriptLexicalEvidenceJson {
+                    text: content.to_string(),
+                    start_ms,
+                    end_ms: end_ms.max(start_ms),
+                    score: confidence,
+                });
+            if let Some(confidence) = confidence {
+                current.confidence_sum += confidence;
+                current.confidence_count += 1;
             }
-            "punctuation" => {
-                if let Some(current) = spans.last_mut() {
-                    append_speechmatics_token(&mut current.text, content, true);
-                    current.end_ms = current.end_ms.max(end_ms).max(start_ms);
-                }
-            }
-            _ => {}
         }
     }
 
     spans.retain(|span| !span.text.trim().is_empty());
-    smooth_speechmatics_boundary_blips(&mut spans);
     for span in &mut spans {
         if span.end_ms < span.start_ms {
             span.end_ms = span.start_ms;
@@ -2554,34 +2540,6 @@ fn contiguous_speaker_text_spans(v: &Value) -> Vec<SpeakerTextSpan> {
 // simply not trustworthy enough to cut a turn on. Any future attempt must first
 // prove, on a model-free harness, that it preserves the word count exactly and
 // does not fragment single-speaker finals.
-
-fn smooth_speechmatics_boundary_blips(spans: &mut Vec<SpeakerTextSpan>) {
-    let mut index = 1usize;
-    while index + 1 < spans.len() {
-        let prev = &spans[index - 1];
-        let current = &spans[index];
-        let next = &spans[index + 1];
-        let is_isolated_early_label = prev.speaker_label != current.speaker_label
-            && current.speaker_label == next.speaker_label
-            && current.word_count <= SPEECHMATICS_BOUNDARY_BLIP_MAX_WORDS
-            && next.start_ms.saturating_sub(current.end_ms) >= SPEECHMATICS_BOUNDARY_PAUSE_MS;
-        if !is_isolated_early_label {
-            index += 1;
-            continue;
-        }
-
-        let blip = spans.remove(index);
-        let previous = &mut spans[index - 1];
-        append_speechmatics_token(&mut previous.text, &blip.text, false);
-        previous.end_ms = previous.end_ms.max(blip.end_ms);
-        previous.word_count += blip.word_count;
-        previous.confidence_sum += blip.confidence_sum;
-        previous.confidence_count += blip.confidence_count;
-        previous.lexical_evidence.extend(blip.lexical_evidence);
-        // Re-check the same index: consecutive revision blips may now be
-        // adjacent after the removal.
-    }
-}
 
 fn mean_word_confidence(v: &Value) -> Option<f64> {
     let mut sum = 0.0;
@@ -2833,7 +2791,7 @@ fn emit_partial<R: tauri::Runtime>(
             end_ms = incoming.end_ms;
             text = incoming.text.clone();
             lang = incoming.language.clone();
-            partial_label = Some(incoming.speaker_label.clone());
+            partial_label = incoming.speaker_label.clone();
         }
     }
     partial_label = LiveTranscriptBuffer::validated_provider_label_for_vendor(
@@ -5187,9 +5145,9 @@ mod tests {
 
         let spans = contiguous_speaker_text_spans(&payload);
         assert_eq!(spans.len(), 2);
-        assert_eq!(spans[0].speaker_label, "S2");
+        assert_eq!(spans[0].speaker_label.as_deref(), Some("S2"));
         assert_eq!(spans[0].text, "abroad.");
-        assert_eq!(spans[1].speaker_label, "S3");
+        assert_eq!(spans[1].speaker_label.as_deref(), Some("S3"));
         assert_eq!(spans[1].text, "I've arrived.");
         assert_eq!(spans[1].start_ms, 6_600);
     }
@@ -5479,7 +5437,7 @@ mod tests {
     }
 
     #[test]
-    fn keeps_an_isolated_early_boundary_word_with_the_outgoing_speaker() {
+    fn preserves_the_incoming_speakers_short_opening_before_a_pause() {
         let payload = serde_json::json!({
             "metadata": {"start_time": 6.0, "end_time": 10.0},
             "results": [
@@ -5492,10 +5450,158 @@ mod tests {
 
         let spans = contiguous_speaker_text_spans(&payload);
         assert_eq!(spans.len(), 2);
-        assert_eq!(spans[0].speaker_label, "S2");
-        assert_eq!(spans[0].text, "widening tail");
-        assert_eq!(spans[1].speaker_label, "S3");
-        assert_eq!(spans[1].text, "I've arrived");
+        assert_eq!(spans[0].speaker_label.as_deref(), Some("S2"));
+        assert_eq!(spans[0].text, "widening");
+        assert_eq!(spans[1].speaker_label.as_deref(), Some("S3"));
+        assert_eq!(spans[1].text, "tail I've arrived");
+    }
+
+    #[test]
+    fn mixed_final_preserves_unlabelled_words_and_lexical_evidence() {
+        let app = tauri::test::mock_app();
+        let db = Arc::new(DbHandle::open_in_memory().expect("in-memory db"));
+        let buffer = Arc::new(LiveTranscriptBuffer::new("unlabelled-boundaries".into()));
+        buffer.set_local_first(true);
+        let epoch = buffer.begin_vendor_epoch("speechmatics");
+        let payload = serde_json::json!({
+            "metadata": {"start_time": 0.0, "end_time": 1.6, "transcript": "Opening alpha between beta"},
+            "results": [
+                {"type":"word", "start_time":0.0, "end_time":0.4, "alternatives":[{"content":"Opening", "confidence":0.9}]},
+                {"type":"word", "start_time":0.4, "end_time":0.8, "alternatives":[{"content":"alpha", "speaker":"S1", "confidence":0.8}]},
+                {"type":"word", "start_time":0.8, "end_time":1.2, "alternatives":[{"content":"between"}]},
+                {"type":"word", "start_time":1.2, "end_time":1.6, "alternatives":[{"content":"beta", "speaker":"S2", "confidence":0.7}]}
+            ]
+        });
+        emit_segment(
+            &payload,
+            "unlabelled-boundaries",
+            &db,
+            app.handle(),
+            Some(&buffer),
+            Some(&epoch),
+        );
+        let rows = buffer.snapshot_segments();
+        assert_eq!(
+            rows.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
+            ["Opening", "alpha", "between", "beta"]
+        );
+        let evidence_by_row = buffer.snapshot_lexical_evidence();
+        let evidence = rows
+            .iter()
+            .flat_map(|r| evidence_by_row[&r.id].iter())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            evidence
+                .iter()
+                .map(|e| (e.text.as_str(), e.start_ms, e.end_ms, e.score))
+                .collect::<Vec<_>>(),
+            [
+                ("Opening", 0, 400, Some(0.9)),
+                ("alpha", 400, 800, Some(0.8)),
+                ("between", 800, 1200, None),
+                ("beta", 1200, 1600, Some(0.7)),
+            ]
+        );
+    }
+
+    #[test]
+    fn mixed_final_preserves_leading_and_boundary_punctuation() {
+        let payload = serde_json::json!({
+            "metadata": {"start_time":0.0, "end_time":1.0},
+            "results": [
+                {"type":"punctuation", "alternatives":[{"content":"…"}]},
+                {"type":"word", "start_time":0.0, "end_time":0.4, "alternatives":[{"content":"alpha", "speaker":"S1"}]},
+                {"type":"punctuation", "alternatives":[{"content":"."}]},
+                {"type":"word", "start_time":0.5, "end_time":1.0, "alternatives":[{"content":"beta", "speaker":"S2"}]},
+                {"type":"punctuation", "alternatives":[{"content":"!"}]}
+            ]
+        });
+        let spans = contiguous_speaker_text_spans(&payload);
+        assert_eq!(
+            spans.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(),
+            ["… alpha.", "beta!"]
+        );
+        assert_eq!(
+            spans.iter().flat_map(|s| s.lexical_evidence.iter()).count(),
+            2
+        );
+    }
+
+    #[test]
+    fn span_labels_preserve_missing_evidence_and_speaker_order() {
+        for labels in [
+            vec![None, Some("S1"), Some("S2")],
+            vec![Some("S1"), None, Some("S2")],
+            vec![Some("S1"), Some("S2"), Some("S1")],
+            vec![Some("S1"), None],
+            vec![None, None],
+        ] {
+            let results = labels
+                .iter()
+                .enumerate()
+                .map(|(index, label)| {
+                    serde_json::json!({
+                        "type":"word", "start_time": index as f64, "end_time": index as f64 + 0.5,
+                        "alternatives":[{"content":format!("word{index}"), "speaker":label}]
+                    })
+                })
+                .collect::<Vec<_>>();
+            let spans = contiguous_speaker_text_spans(&serde_json::json!({"results":results}));
+            let emitted = spans
+                .iter()
+                .flat_map(|span| {
+                    span.lexical_evidence
+                        .iter()
+                        .map(|word| (word.text.clone(), span.speaker_label.as_deref()))
+                })
+                .collect::<Vec<_>>();
+            let expected = labels
+                .iter()
+                .enumerate()
+                .map(|(i, label)| (format!("word{i}"), *label))
+                .collect::<Vec<_>>();
+            assert_eq!(emitted, expected);
+        }
+    }
+
+    #[test]
+    fn unlabelled_partial_tail_has_no_borrowed_provider_token() {
+        let app = tauri::test::mock_app();
+        let partials = Arc::new(TestMutex::new(Vec::<Value>::new()));
+        let sink = Arc::clone(&partials);
+        app.handle().listen("transcript-partial", move |event| {
+            sink.lock()
+                .unwrap()
+                .push(serde_json::from_str(event.payload()).unwrap());
+        });
+        let db = Arc::new(DbHandle::open_in_memory().expect("in-memory db"));
+        let buffer = Arc::new(LiveTranscriptBuffer::new("unlabelled-partial".into()));
+        buffer.set_local_first(true);
+        let epoch = buffer.begin_vendor_epoch("speechmatics");
+        let payload = serde_json::json!({
+            "metadata":{"start_time":0.0,"end_time":1.0,"transcript":"alpha tail"},
+            "results":[
+                {"type":"word","start_time":0.0,"end_time":0.5,"alternatives":[{"content":"alpha","speaker":"S1"}]},
+                {"type":"word","start_time":0.5,"end_time":1.0,"alternatives":[{"content":"tail"}]}
+            ]
+        });
+        emit_partial(
+            &payload,
+            "unlabelled-partial",
+            &db,
+            app.handle(),
+            Some(&buffer),
+            Some(&epoch),
+        );
+        assert!(super::super::live_common::drain_ordered_events(
+            &buffer,
+            Duration::from_secs(2)
+        ));
+        let partials = partials.lock().unwrap();
+        assert_eq!(partials.len(), 1);
+        assert_eq!(partials[0]["text"], "tail");
+        assert!(partials[0]["provider_turn_token"].is_null());
+        assert!(partials[0]["speaker_id"].is_null());
     }
 
     #[test]
