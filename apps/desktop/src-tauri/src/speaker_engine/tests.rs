@@ -2570,6 +2570,172 @@ fn profile_of(e: &SpeakerEngine, cluster_id: &str) -> Option<String> {
 }
 
 #[test]
+fn settled_auto_name_yields_to_a_decisive_library_challenger() {
+    let e = engine();
+    let first_voice = vec![1.0, 0.0, 0.0, 0.0];
+    let later_voice = vec![0.6, 0.8, 0.0, 0.0];
+    e.load_profile_embeddings(vec![
+        ("profile-a".into(), first_voice.clone()),
+        ("profile-b".into(), later_voice.clone()),
+    ]);
+    e.load_profile_names(vec![
+        ("profile-a".into(), "Test voice A".into()),
+        ("profile-b".into(), "Test voice B".into()),
+    ]);
+    let cluster = e.resolve_label("S1").expect("resolved").cluster_id;
+    feed_turn(&e, &cluster, &first_voice);
+    feed_turn(&e, &cluster, &first_voice);
+    assert_eq!(profile_of(&e, &cluster).as_deref(), Some("profile-a"));
+    assert!(!e.acoustic_match_is_below_authority(&cluster));
+
+    for _ in 0..30 {
+        feed_turn(&e, &cluster, &later_voice);
+    }
+    assert!(matches!(
+        e.seeded_acoustic_library_match(&cluster),
+        LibraryMatchVerdict::Match { profile_id, .. } if profile_id == "profile-b"
+    ));
+    assert_eq!(
+        profile_of(&e, &cluster).as_deref(),
+        Some("profile-b"),
+        "a decisive later match must correct an automatic name even when the old profile remains moderately similar"
+    );
+}
+
+#[test]
+fn settled_auto_name_keeps_supported_identity_when_library_is_ambiguous() {
+    let e = engine();
+    let first_voice = vec![1.0, 0.0, 0.0, 0.0];
+    let rival = vec![0.6, 0.8, 0.0, 0.0];
+    e.load_profile_embeddings(vec![
+        ("profile-a".into(), first_voice.clone()),
+        ("profile-b".into(), rival),
+    ]);
+    e.load_profile_names(vec![
+        ("profile-a".into(), "Test voice A".into()),
+        ("profile-b".into(), "Test voice B".into()),
+    ]);
+    let cluster = e.resolve_label("S1").expect("resolved").cluster_id;
+    feed_turn(&e, &cluster, &first_voice);
+    feed_turn(&e, &cluster, &first_voice);
+    for _ in 0..30 {
+        feed_turn(&e, &cluster, &[0.88, 0.475, 0.0, 0.0]);
+    }
+    assert!(matches!(
+        e.seeded_acoustic_library_match(&cluster),
+        LibraryMatchVerdict::Unknown
+    ));
+    assert_eq!(profile_of(&e, &cluster).as_deref(), Some("profile-a"));
+}
+
+#[test]
+fn settled_manual_identity_ignores_a_decisive_library_challenger() {
+    let e = engine();
+    let first_voice = vec![1.0, 0.0, 0.0, 0.0];
+    let rival = vec![0.6, 0.8, 0.0, 0.0];
+    e.load_profile_embeddings(vec![
+        ("profile-a".into(), first_voice.clone()),
+        ("profile-b".into(), rival.clone()),
+    ]);
+    e.load_profile_names(vec![
+        ("profile-a".into(), "Test voice A".into()),
+        ("profile-b".into(), "Test voice B".into()),
+    ]);
+    let cluster = e.resolve_label("S1").expect("resolved").cluster_id;
+    feed_turn(&e, &cluster, &first_voice);
+    assert!(e.link_profile(&cluster, "profile-a"));
+    assert!(e.rename(&cluster, "Manually chosen voice"));
+    for _ in 0..30 {
+        feed_turn(&e, &cluster, &rival);
+    }
+    assert!(
+        matches!(e.seeded_acoustic_library_match(&cluster), LibraryMatchVerdict::Match { profile_id, .. } if profile_id == "profile-b")
+    );
+    assert_eq!(profile_of(&e, &cluster).as_deref(), Some("profile-a"));
+}
+
+#[test]
+fn settled_auto_name_does_not_accept_a_negatively_corrected_challenger() {
+    let e = engine();
+    let first_voice = vec![1.0, 0.0, 0.0, 0.0];
+    let rival = vec![0.6, 0.8, 0.0, 0.0];
+    e.load_profile_embeddings(vec![
+        ("profile-a".into(), first_voice.clone()),
+        ("profile-b".into(), rival.clone()),
+    ]);
+    e.load_profile_names(vec![
+        ("profile-a".into(), "Test voice A".into()),
+        ("profile-b".into(), "Test voice B".into()),
+    ]);
+    let cluster = e.resolve_label("S1").expect("resolved").cluster_id;
+    feed_turn(&e, &cluster, &first_voice);
+    feed_turn(&e, &cluster, &first_voice);
+    e.load_profile_negatives(vec![("profile-b".into(), rival.clone())]);
+    for _ in 0..30 {
+        feed_turn(&e, &cluster, &rival);
+    }
+    assert!(matches!(
+        e.seeded_acoustic_library_match(&cluster),
+        LibraryMatchVerdict::Unknown
+    ));
+    assert_eq!(profile_of(&e, &cluster).as_deref(), Some("profile-a"));
+}
+
+#[test]
+fn settled_auto_name_stays_on_the_existing_duplicate_profile() {
+    let e = engine();
+    let first_voice = vec![1.0, 0.0, 0.0, 0.0];
+    let duplicate = vec![0.99, 0.141, 0.0, 0.0];
+    e.load_profile_embeddings(vec![
+        ("profile-a".into(), first_voice.clone()),
+        ("profile-copy".into(), duplicate.clone()),
+    ]);
+    e.load_profile_names(vec![
+        ("profile-a".into(), "Test voice A".into()),
+        ("profile-copy".into(), "Duplicate test voice".into()),
+    ]);
+    let cluster = e.resolve_label("S1").expect("resolved").cluster_id;
+    feed_turn(&e, &cluster, &first_voice);
+    feed_turn(&e, &cluster, &first_voice);
+    assert_eq!(profile_of(&e, &cluster).as_deref(), Some("profile-a"));
+    for _ in 0..30 {
+        feed_turn(&e, &cluster, &duplicate);
+    }
+    assert_eq!(profile_of(&e, &cluster).as_deref(), Some("profile-a"));
+}
+
+#[test]
+fn settled_challenger_abstains_when_a_manual_partition_forbids_the_merge() {
+    let e = engine();
+    let first_voice = vec![1.0, 0.0, 0.0, 0.0];
+    let rival = vec![0.6, 0.8, 0.0, 0.0];
+    e.load_profile_embeddings(vec![
+        ("profile-a".into(), first_voice.clone()),
+        ("profile-b".into(), rival.clone()),
+    ]);
+    e.load_profile_names(vec![
+        ("profile-a".into(), "Test voice A".into()),
+        ("profile-b".into(), "Test voice B".into()),
+    ]);
+    let cluster = e.resolve_label("S1").expect("resolved").cluster_id;
+    feed_turn(&e, &cluster, &first_voice);
+    feed_turn(&e, &cluster, &first_voice);
+    assert!(e.register_manual_cluster("held-b", "M1", Some("Test voice B"), Some("profile-b")));
+    assert!(e.route_label_to_cluster("S1", "held-b"));
+    for _ in 0..30 {
+        feed_turn(&e, &cluster, &rival);
+    }
+    assert_eq!(
+        profile_of(&e, &cluster),
+        None,
+        "reject a refuted name without overriding a manual partition"
+    );
+    assert_eq!(profile_of(&e, "held-b").as_deref(), Some("profile-b"));
+    assert!(e.contains_cluster(&cluster));
+    assert!(e.contains_cluster("held-b"));
+}
+
+#[test]
 fn a_settled_auto_name_is_withdrawn_once_the_audio_refutes_it() {
     // The defect this pins, measured across a five-meeting field replay: three
     // automatic names survived to the end of a meeting while their cluster's

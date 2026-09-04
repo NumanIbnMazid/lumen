@@ -2592,55 +2592,16 @@ impl SpeakerEngine {
         None
     }
 
-    /// Vendor-agnostic acoustic recognition (LUM-0064): when a cluster's own
-    /// acoustic centroid confidently matches ONE enrolled profile, attach that
-    /// profile's name — regardless of vendor. This is what gives Soniox /
-    /// ElevenLabs / relay (which have no wire-echo recognition path) a way to
-    /// name known voices at all. Precision-first, and deliberately conservative:
-    ///
-    /// - only upgrades an eligible cluster ([`Self::eligible_for_acoustic_naming`]:
-    ///   `Anonymous`, or an `Auto` name still below authority — never a
-    ///   confirmed `Auto` name or a Manual/user assertion);
-    /// - only when the acoustic gate returns a confident `Match` (clears the
-    ///   cosine threshold, beats the runner-up, not blocked by negatives);
-    /// - respects one-profile-one-cluster (skips if the profile already lives
-    ///   on another cluster).
-    ///
-    /// A name attached while the cluster was still below
-    /// `gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY` (LUM-0073's
-    /// single-observation shortcut) stays revisable: this function is called
-    /// again on the next turn's embedding and may confirm the same profile,
-    /// switch to a better-matching one, or withdraw to `Anonymous` when the
-    /// evidence no longer supports it (LUM-0231) — see
-    /// [`Cluster::auto_named_below_authority`].
-    ///
-    /// Returns the attached identity when a name was attached or changed (so
-    /// the caller can refresh the UI), else `None` — including when a thin
-    /// name was withdrawn, which is a removal, not an attachment.
-    /// Re-check a settled automatic name against the cluster's own, larger
-    /// centroid, and withdraw it when the audio now refutes it (LUM-0245).
-    ///
-    /// `eligible_for_acoustic_naming` re-checks only `Anonymous` clusters and
-    /// still-thin `Auto` ones, so an automatic name that reached authority used
-    /// to be frozen for the rest of the meeting no matter what arrived
-    /// afterwards. On field recordings three names survived to the end
-    /// scoring 0.361, 0.158 and 0.043 against the profile they carried — the
-    /// last is very nearly orthogonal.
-    ///
-    /// Two guards keep this a correction rather than a source of churn:
-    /// it only runs once the evidence behind the name has grown by half again
-    /// (so every re-check sees materially new audio, and at most one change can
-    /// happen per growth step), and it withdraws only below
-    /// [`gates::MIN_ACOUSTIC_COSINE_TO_RETAIN_AUTO_NAME`], which sits in the
-    /// empty quarter-unit gap between every supported name and every refuted
-    /// one. A `Manual` identity is a user assertion and is never touched.
-    ///
-    /// Returns true when a name was withdrawn — the caller may then re-resolve
-    /// the now-anonymous cluster in the same pass.
+    /// Revisit an automatic identity when its acoustic evidence has grown by
+    /// half. Withdraw a refuted match or one overtaken by a different profile
+    /// that clears the ordinary library gates, so this call can resolve it again.
+    /// Ambiguous alternatives retain a supported name; manual identities are
+    /// never changed. The observation count and identity are checked again under
+    /// the write lock before applying the read-side decision.
     fn withdraw_refuted_auto_name(&self, cluster_id: &str) -> bool {
         // Cheap read-only pre-check: the common case is "nothing to do", and it
         // must not take the write lock to discover that.
-        {
+        let (verified_profile, verified_count, verified_at, should_withdraw) = {
             let st = self.read();
             let Some(c) = st.clusters.get(cluster_id) else {
                 return false;
@@ -2672,18 +2633,28 @@ impl SpeakerEngine {
                 // refute the name with, so the name stands.
                 return false;
             };
-            if gates::cosine_similarity(centroid, stored)
-                >= gates::MIN_ACOUSTIC_COSINE_TO_RETAIN_AUTO_NAME
-            {
-                drop(st);
-                if let Some(mut w) = self.write_assignment() {
-                    if let Some(c) = w.clusters.get_mut(cluster_id) {
-                        c.auto_name_verified_at = c.embedding_count;
-                    }
-                }
-                return false;
-            }
-        }
+            let unsupported = gates::cosine_similarity(centroid, stored)
+                < gates::MIN_ACOUSTIC_COSINE_TO_RETAIN_AUTO_NAME;
+            // The retention floor alone cannot distinguish moderately similar
+            // voices. A different profile that clears every normal naming gate
+            // is evidence for correction even while the old profile clears it.
+            let challenger = matches!(
+                self.acoustic_library_match_iter(
+                    &st,
+                    cluster_id,
+                    st.profile_embeddings.iter().map(|(id, vector)| (id.as_str(), vector.as_slice())),
+                    st.profile_embeddings.len(),
+                ),
+                LibraryMatchVerdict::Match { profile_id: candidate, .. }
+                    if candidate != profile_id && st.profile_names.contains_key(&candidate)
+            );
+            (
+                profile_id.to_string(),
+                c.embedding_count,
+                c.auto_name_verified_at,
+                unsupported || challenger,
+            )
+        };
         let Some(mut st) = self.write_assignment() else {
             return false;
         };
@@ -2692,7 +2663,16 @@ impl SpeakerEngine {
         };
         // Re-verify under the write lock: the identity may have been confirmed,
         // corrected, or made Manual since the read above.
-        if !matches!(c.identity, Identity::Auto { .. }) || c.auto_named_below_authority {
+        if !matches!(c.identity, Identity::Auto { .. })
+            || c.auto_named_below_authority
+            || c.identity.profile_id() != Some(verified_profile.as_str())
+            || c.embedding_count != verified_count
+            || c.auto_name_verified_at != verified_at
+        {
+            return false;
+        }
+        if !should_withdraw {
+            c.auto_name_verified_at = c.embedding_count;
             return false;
         }
         c.identity = Identity::Anonymous;
@@ -2706,6 +2686,9 @@ impl SpeakerEngine {
         true
     }
 
+    /// Name a cluster using its acoustic centroid and the enrolled library.
+    /// Existing manual assertions are terminal. Automatic names can be revised
+    /// as evidence grows; removals without a replacement return `None` too.
     pub fn apply_acoustic_recognition(&self, cluster_id: &str) -> Option<AcousticRecognition> {
         if self.legacy_cluster_state_over_capacity() {
             return None;
