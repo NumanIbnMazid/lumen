@@ -530,8 +530,14 @@ pub(crate) fn transcript_json_from_live_buffer_with_budget(
     metadata_source: &str,
     live_speaker_budget: usize,
 ) -> Result<Option<TranscriptJson>, DbError> {
-    let segments = buffer.snapshot_segments();
-    let lexical_evidence = buffer.snapshot_lexical_evidence();
+    let (segments, lexical_evidence) = buffer.snapshot_segments_with_lexical_evidence();
+    #[cfg(test)]
+    AFTER_SEGMENT_SNAPSHOT.with(|hook| {
+        let callback = hook.borrow_mut().take();
+        if let Some(callback) = callback {
+            callback();
+        }
+    });
     // Filtered snapshot: anonymous zero-segment ghost rows (proactive
     // partial/SpeakersResult creations, abandoned forks) must not be
     // persisted into SQLite or the synced transcript document.
@@ -1280,6 +1286,14 @@ impl DbHandle {
 }
 
 #[cfg(test)]
+thread_local! {
+    // One-shot and local to the saving thread, so a test can schedule a buffer
+    // repair at this read boundary without affecting parallel document tests.
+    static AFTER_SEGMENT_SNAPSHOT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
 mod tests {
     use super::{
         confidence_kind_for_source, document_manual_alias_redirects,
@@ -1290,6 +1304,149 @@ mod tests {
     use crate::db::SpeakerRow;
     use crate::live_transcript_buffer::{LiveTranscriptBuffer, LocalRangeEvidence, TurnEvidence};
     use std::collections::HashMap;
+
+    fn late_boundary_buffer(
+        meeting: &str,
+    ) -> (
+        LiveTranscriptBuffer,
+        crate::db::TranscriptSegmentRow,
+        Vec<super::TranscriptLexicalEvidenceJson>,
+        [String; 2],
+    ) {
+        let buffer = LiveTranscriptBuffer::new(meeting.into());
+        buffer.set_local_first(true);
+        buffer.begin_vendor_epoch("elevenlabs");
+        let mut first_voice = vec![0.0; 256];
+        first_voice[0] = 1.0;
+        let mut second_voice = vec![0.0; 256];
+        second_voice[1] = 1.0;
+        let owners = [
+            buffer.assign_turn_acoustically(&first_voice).unwrap(),
+            buffer.originate_pending_voice(&second_voice).unwrap(),
+        ];
+        assert_ne!(owners[0], owners[1]);
+        let lexical = vec![
+            super::TranscriptLexicalEvidenceJson {
+                text: "Alpha".into(),
+                start_ms: 0,
+                end_ms: 1_800,
+                score: Some(0.91),
+            },
+            super::TranscriptLexicalEvidenceJson {
+                text: "bêta".into(),
+                start_ms: 2_000,
+                end_ms: 3_800,
+                score: None,
+            },
+        ];
+        let (source, _) = buffer.push_final_segment_with_lexical_evidence(
+            0,
+            4_000,
+            "“Alpha,”  bêta!".into(),
+            Some("en".into()),
+            Some(0.83),
+            None,
+            lexical.clone(),
+        );
+        buffer.record_local_speaker_segment(0, 2_000, owners[0].clone());
+        buffer.record_local_speaker_segment(2_000, 4_000, owners[1].clone());
+        (buffer, source, lexical, owners)
+    }
+
+    #[test]
+    fn late_boundary_save_raced_with_repair_keeps_one_complete_generation() {
+        let meeting = "synthetic-save-race";
+        let (buffer, source, lexical, _) = late_boundary_buffer(meeting);
+        let buffer = std::sync::Arc::new(buffer);
+        let writer = std::sync::Arc::clone(&buffer);
+        super::AFTER_SEGMENT_SNAPSHOT.with(|hook| {
+            assert!(hook.borrow().is_none());
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let repair = writer.repair_late_acoustic_boundaries();
+                assert_eq!(repair.added_rows, 1);
+            }));
+        });
+        let document = transcript_json_from_live_buffer(&buffer, "live_elevenlabs")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            buffer.snapshot_segments().len(),
+            2,
+            "repair occurred during save"
+        );
+        assert_eq!(
+            document.segments.len(),
+            1,
+            "save captured the source before repair"
+        );
+        assert_eq!(document.segments[0].id, source.id);
+        assert_eq!(document.segments[0].text, source.text);
+        assert_eq!(document.segments[0].lexical_evidence, lexical);
+        assert_eq!(document.segments[0].turn_key, source.turn_key);
+
+        let db = crate::db::DbHandle::open_in_memory().unwrap();
+        db.insert_meeting(meeting).unwrap();
+        db.apply_transcript_document_with_rebuild(meeting, &document)
+            .unwrap();
+        let reloaded = db
+            .test_read_transcript_document_json(meeting)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reloaded.segments[0].text, source.text);
+        assert_eq!(reloaded.segments[0].lexical_evidence, lexical);
+    }
+
+    #[test]
+    fn late_boundary_save_reload_and_rebuild_conserve_text_evidence_and_owners() {
+        let meeting = "synthetic-repaired-save";
+        let (buffer, source, lexical, owners) = late_boundary_buffer(meeting);
+        let repair = buffer.repair_late_acoustic_boundaries();
+        assert_eq!(repair.added_rows, 1);
+        let expected = buffer.snapshot_segments();
+        let db = crate::db::DbHandle::open_in_memory().unwrap();
+        db.insert_meeting(meeting).unwrap();
+        db.flush_live_transcript_buffer_with_source(meeting, &buffer, "live_elevenlabs")
+            .unwrap();
+        for rebuild in [false, true] {
+            if rebuild {
+                db.sync_transcript_document_snapshot(meeting, "live_elevenlabs")
+                    .unwrap();
+            }
+            let document = db
+                .test_read_transcript_document_json(meeting)
+                .unwrap()
+                .unwrap();
+            assert_eq!(document.segments.len(), 2);
+            assert_eq!(document.segments[0].id, source.id);
+            assert_eq!(
+                document
+                    .segments
+                    .iter()
+                    .map(|row| row.text.as_str())
+                    .collect::<String>(),
+                source.text
+            );
+            assert_eq!(
+                document
+                    .segments
+                    .iter()
+                    .flat_map(|row| row.lexical_evidence.clone())
+                    .collect::<Vec<_>>(),
+                lexical
+            );
+            assert_ne!(document.segments[0].turn_key, document.segments[1].turn_key);
+            for (index, row) in document.segments.iter().enumerate() {
+                assert_eq!(row.id, expected[index].id);
+                assert_eq!(row.speaker_id.as_deref(), Some(owners[index].as_str()));
+                assert_eq!(row.turn_key, expected[index].turn_key);
+                assert_eq!(row.start_ms, expected[index].start_ms);
+                assert_eq!(row.end_ms, expected[index].end_ms);
+                assert_eq!(row.text, expected[index].text);
+                assert_eq!(row.language.as_deref(), Some("en"));
+                assert_eq!(row.confidence, Some(0.83));
+            }
+        }
+    }
 
     /// Builds `clusters` distinct local acoustic clusters, cluster `i` owning
     /// `i + 1` short finals. This deterministic weak-tail shape exercises a
