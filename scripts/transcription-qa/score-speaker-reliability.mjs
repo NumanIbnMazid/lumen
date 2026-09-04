@@ -1,0 +1,517 @@
+#!/usr/bin/env node
+import { readFileSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { optimalClusterMapping } from './score-native-speaker-attribution.mjs';
+
+function requireValue(condition, message) {
+  if (!condition) throw new Error(message);
+}
+
+function union(intervals) {
+  const merged = [];
+  for (const interval of [...intervals].sort((a, b) => a.start - b.start || a.end - b.end)) {
+    const last = merged.at(-1);
+    if (last && interval.start <= last.end) last.end = Math.max(last.end, interval.end);
+    else merged.push({ start: interval.start, end: interval.end });
+  }
+  return merged;
+}
+
+const duration = (intervals) => intervals.reduce((sum, span) => sum + span.end - span.start, 0);
+const overlap = (a, b) => Math.max(0, Math.min(a.end, b.end) - Math.max(a.start, b.start));
+const sum = (values) => values.reduce((a, b) => a + b, 0);
+
+function fixtureTruth(manifest, suppliedTruth) {
+  requireValue(Array.isArray(manifest?.enrollment), 'manifest enrollment is required');
+  const known = new Set(manifest.enrollment.map((entry) => entry.speaker));
+  const input =
+    suppliedTruth ??
+    manifest.turns?.map((turn) => ({
+      speaker: turn.speaker,
+      start: turn.startSample / manifest.sampleRate,
+      end: turn.endSample / manifest.sampleRate,
+    }));
+  requireValue(Array.isArray(input) && input.length > 0, 'truth intervals are required');
+  const turns = input.map((turn, index) => {
+    requireValue(/^[A-Z]$/.test(turn.speaker), 'truth requires synthetic single-letter aliases');
+    const start = turn.start * 1000;
+    const end = turn.end * 1000;
+    requireValue(
+      Number.isFinite(start) && Number.isFinite(end) && start >= 0 && end > start,
+      'truth interval bounds are invalid'
+    );
+    return { speaker: turn.speaker, start, end, index };
+  });
+  const speakers = [...new Set(turns.map((turn) => turn.speaker))].sort();
+  requireValue(speakers.length <= 12, 'one-to-one mapping supports at most twelve truth speakers');
+  requireValue(
+    [...known].every((speaker) => speakers.includes(speaker)),
+    'enrollment alias is absent from truth'
+  );
+  const bySpeaker = new Map(
+    speakers.map((speaker) => [speaker, union(turns.filter((turn) => turn.speaker === speaker))])
+  );
+  return { known, turns, speakers, bySpeaker };
+}
+
+// Capture normalization is kept separate from scoring: an unconfirmed engine
+// name must never enter the fixed-identity evaluation as a public identity.
+function normalizeCapture(capture) {
+  requireValue(
+    capture?.schema_version === 1 && capture.lane === 'headless_native_core',
+    'unsupported capture schema or lane'
+  );
+  requireValue(
+    Array.isArray(capture.snapshots) && capture.snapshots.length > 0,
+    'capture snapshots are required'
+  );
+  requireValue(
+    Number.isFinite(capture.audio_origin_elapsed_ms) && capture.audio_origin_elapsed_ms >= 0,
+    'capture audio origin is required'
+  );
+  requireValue(
+    capture.profile_truth && typeof capture.profile_truth === 'object',
+    'fixed profile truth is required'
+  );
+  requireValue(
+    capture.profile_display_names && typeof capture.profile_display_names === 'object',
+    'fixed profile display names are required'
+  );
+  requireValue(capture.final_snapshot, 'capture final snapshot is required');
+  let previous = -1;
+  const snapshots = [];
+  for (const snapshot of [...capture.snapshots, capture.final_snapshot]) {
+    requireValue(
+      Number.isFinite(snapshot.elapsed_ms) &&
+        snapshot.elapsed_ms >= 0 &&
+        snapshot.elapsed_ms >= previous,
+      'snapshot elapsed times must not decrease'
+    );
+    previous = snapshot.elapsed_ms;
+    requireValue(
+      Array.isArray(snapshot.rows) && Array.isArray(snapshot.ui_speakers),
+      'snapshot public rows and roster are required'
+    );
+    const roster = new Map(
+      snapshot.ui_speakers.map((speaker) => {
+        requireValue(
+          Number.isInteger(speaker.speaker) &&
+            typeof speaker.match_source === 'string' &&
+            (speaker.display_name === null || typeof speaker.display_name === 'string'),
+          'public speaker state is invalid'
+        );
+        return [speaker.speaker, speaker];
+      })
+    );
+    const rows = snapshot.rows
+      .map((row) => {
+        requireValue(
+          Number.isFinite(row.start_ms) &&
+            Number.isFinite(row.end_ms) &&
+            row.start_ms >= 0 &&
+            row.end_ms >= row.start_ms,
+          'captured row bounds are invalid'
+        );
+        requireValue(
+          row.speaker === null || Number.isInteger(row.speaker),
+          'captured cluster state is invalid'
+        );
+        const publicSpeaker = roster.get(row.speaker);
+        const visibleCluster =
+          !!publicSpeaker && publicSpeaker.match_source.toLowerCase() !== 'provisional';
+        const named = visibleCluster && !!publicSpeaker.display_name?.trim();
+        const profileAlias =
+          publicSpeaker?.profile_id == null
+            ? null
+            : (capture.profile_truth[publicSpeaker.profile_id] ?? null);
+        const hasProfile = publicSpeaker?.profile_id != null;
+        const displayAlias = publicSpeaker?.display_name?.trim();
+        const nameProfile = Object.keys(capture.profile_display_names).find(
+          (profile) => capture.profile_display_names[profile] === displayAlias
+        );
+        const nameAlias =
+          named && nameProfile ? (capture.profile_truth[nameProfile] ?? null) : null;
+        return {
+          start: row.start_ms,
+          end: row.end_ms,
+          cluster: row.speaker === null ? null : String(row.speaker),
+          visibleCluster,
+          provisional: publicSpeaker?.match_source.toLowerCase() === 'provisional',
+          named,
+          nameKey: named ? displayAlias : null,
+          nameAlias,
+          profileAlias,
+          hasProfile,
+        };
+      })
+      .filter((row) => row.end > row.start);
+    const unique = new Map(rows.map((row) => [JSON.stringify(row), row]));
+    const normalized = {
+      elapsed: snapshot.elapsed_ms,
+      rows: [...unique.values()],
+      duplicateRows: rows.length - unique.size,
+    };
+    if (snapshots.at(-1)?.elapsed === normalized.elapsed) snapshots.pop();
+    snapshots.push(normalized);
+  }
+  return {
+    snapshots,
+    origin: capture.audio_origin_elapsed_ms,
+    end: capture.final_snapshot.elapsed_ms,
+  };
+}
+
+function classifyIdentity(rows, speaker, known) {
+  if (rows.length === 0) return 'missing';
+  const named = rows.filter((row) => row.named);
+  if (!known)
+    return named.length > 0 || rows.some((row) => row.hasProfile) ? 'falseAccepted' : 'rejected';
+  if (named.some((row) => row.nameAlias !== speaker)) return 'wrongName';
+  if (named.some((row) => row.profileAlias !== speaker)) return 'wrongIdentity';
+  if (named.length > 0) return 'correct';
+  return 'unnamed';
+}
+
+function cellsForTruth(rows, truth) {
+  const cells = [];
+  for (const [speaker, intervals] of truth.bySpeaker) {
+    for (const interval of intervals) {
+      const boundaries = [
+        ...new Set([
+          interval.start,
+          interval.end,
+          ...rows
+            .flatMap((row) => [row.start, row.end])
+            .filter((t) => t > interval.start && t < interval.end),
+        ]),
+      ].sort((a, b) => a - b);
+      for (let i = 1; i < boundaries.length; i++) {
+        const start = boundaries[i - 1];
+        const end = boundaries[i];
+        cells.push({
+          speaker,
+          start,
+          end,
+          rows: rows.filter((row) => overlap(row, { start, end }) > 0),
+        });
+      }
+    }
+  }
+  return cells;
+}
+
+function scoreSnapshot(snapshot, truth) {
+  const rows = snapshot.rows;
+  const rawClusters = new Set(rows.map((row) => row.cluster).filter(Boolean));
+  const visible = new Set(
+    rows.filter((row) => row.visibleCluster && row.cluster).map((row) => row.cluster)
+  );
+  const weights = new Map();
+  for (const cluster of visible) {
+    const spans = union(rows.filter((row) => row.visibleCluster && row.cluster === cluster));
+    weights.set(
+      cluster,
+      new Map(
+        truth.speakers.map((speaker) => [
+          speaker,
+          sum(
+            spans.flatMap((span) =>
+              truth.bySpeaker.get(speaker).map((target) => overlap(span, target))
+            )
+          ),
+        ])
+      )
+    );
+  }
+  const mapping = optimalClusterMapping(visible, truth.speakers, weights);
+  const result = {
+    sourceUtteranceMs: sum([...truth.bySpeaker.values()].map(duration)),
+    transcriptCoveredMs: 0,
+    missingMs: 0,
+    duplicateRows: snapshot.duplicateRows,
+    known: {
+      correctMs: 0,
+      wrongNameMs: 0,
+      wrongIdentityMs: 0,
+      unnamedMs: 0,
+      missingMs: 0,
+      correctProfileMs: 0,
+      wrongProfileMs: 0,
+      noProfileMs: 0,
+    },
+    unseen: { rejectedMs: 0, falseAcceptedMs: 0, missingMs: 0 },
+    anonymous: {
+      correctMs: 0,
+      confusedMs: 0,
+      noClusterMs: 0,
+      provisionalMs: 0,
+      unprojectedMs: 0,
+      rawClusterCount: rawClusters.size,
+      visibleClusterCount: visible.size,
+      mappedClusterCount: mapping.size,
+      extraVisibleClusterCount: visible.size - mapping.size,
+      missingMappedSpeakerCount: truth.speakers.length - mapping.size,
+    },
+    rows: { count: rows.length, mixedSpeakerCount: 0, summedRowMinoritySourceMs: 0 },
+    perSpeaker: [],
+  };
+  for (const cell of cellsForTruth(rows, truth)) {
+    const ms = cell.end - cell.start;
+    if (cell.rows.length > 0) result.transcriptCoveredMs += ms;
+    else result.missingMs += ms;
+    const known = truth.known.has(cell.speaker);
+    const bucket = known ? result.known : result.unseen;
+    bucket[`${classifyIdentity(cell.rows, cell.speaker, known)}Ms`] += ms;
+    if (known && cell.rows.length > 0) {
+      const profiles = cell.rows.filter((row) => row.hasProfile);
+      const profileBucket =
+        profiles.length === 0
+          ? 'noProfileMs'
+          : profiles.some((row) => row.profileAlias !== cell.speaker)
+            ? 'wrongProfileMs'
+            : 'correctProfileMs';
+      result.known[profileBucket] += ms;
+    }
+    if (cell.rows.length === 0) continue;
+    const clusters = cell.rows
+      .filter((row) => row.visibleCluster && row.cluster)
+      .map((row) => row.cluster);
+    if (clusters.length === 0) {
+      const unnamedKind = !cell.rows.some((row) => row.cluster)
+        ? 'noClusterMs'
+        : cell.rows.some((row) => row.provisional)
+          ? 'provisionalMs'
+          : 'unprojectedMs';
+      result.anonymous[unnamedKind] += ms;
+    } else if (clusters.some((cluster) => mapping.get(cluster) !== cell.speaker)) {
+      result.anonymous.confusedMs += ms;
+    } else result.anonymous.correctMs += ms;
+  }
+  for (const row of rows) {
+    const amounts = truth.speakers.map((speaker) =>
+      sum(truth.bySpeaker.get(speaker).map((span) => overlap(span, row)))
+    );
+    if (amounts.filter((ms) => ms > 0).length > 1) {
+      result.rows.mixedSpeakerCount++;
+      result.rows.summedRowMinoritySourceMs += sum(amounts) - Math.max(...amounts);
+    }
+  }
+  result.perSpeaker = truth.speakers.map((speaker) => {
+    const touched = [...weights.values()].filter((weight) => weight.get(speaker) > 0).length;
+    return {
+      speaker,
+      sourceUtteranceMs: duration(truth.bySpeaker.get(speaker)),
+      visibleClustersTouching: touched,
+      fragmentsBeyondOne: Math.max(0, touched - 1),
+      hasMappedCluster: [...mapping.values()].includes(speaker),
+    };
+  });
+  return result;
+}
+
+function liveTurn(turn, capture, known) {
+  const onset = capture.origin + turn.start;
+  const stateAt = (snapshot, elapsed = snapshot.elapsed) => {
+    const rows = snapshot.rows.filter((row) => overlap(row, turn) > 0);
+    return {
+      elapsed,
+      state: classifyIdentity(rows, turn.speaker, known),
+      visibleState:
+        rows.length === 0
+          ? 'missing'
+          : !rows.some((row) => row.named)
+            ? 'unnamed'
+            : known &&
+                rows.filter((row) => row.named).every((row) => row.nameAlias === turn.speaker)
+              ? 'correct'
+              : 'wrongName',
+      signature: JSON.stringify(
+        [
+          ...new Set(
+            rows.map((row) =>
+              row.named ? JSON.stringify([row.nameKey, row.profileAlias]) : 'unnamed'
+            )
+          ),
+        ].sort()
+      ),
+    };
+  };
+  const prior = capture.snapshots.findLast((snapshot) => snapshot.elapsed < onset);
+  const history = capture.snapshots
+    .filter((snapshot) => snapshot.elapsed >= onset)
+    .map((snapshot) => stateAt(snapshot));
+  const initial = prior
+    ? stateAt(prior, onset)
+    : { elapsed: onset, state: 'missing', visibleState: 'missing', signature: '[]' };
+  const states = [initial, ...history];
+  const correctState = known ? 'correct' : 'rejected';
+  const first = states.find(
+    (entry) => entry.elapsed <= capture.end && entry.state === correctState
+  );
+  const firstName = states.find(
+    (entry) => entry.elapsed <= capture.end && entry.visibleState === 'correct'
+  );
+  let settled = null;
+  for (
+    let i = states.length - 1;
+    i >= 0 && states[i].elapsed <= capture.end && states[i].state === correctState;
+    i--
+  )
+    settled = states[i];
+  const dwell = { correctNameVisibleMs: 0, wrongVisibleMs: 0, unnamedVisibleMs: 0, absentMs: 0 };
+  for (let i = 0; i < states.length; i++) {
+    const ms = Math.max(0, (states[i + 1]?.elapsed ?? capture.end) - states[i].elapsed);
+    const state = states[i].visibleState;
+    const key =
+      state === 'missing'
+        ? 'absentMs'
+        : state === 'unnamed'
+          ? 'unnamedVisibleMs'
+          : ['wrongName', 'falseAccepted'].includes(state)
+            ? 'wrongVisibleMs'
+            : 'correctNameVisibleMs';
+    dwell[key] += ms;
+  }
+  return {
+    turn: turn.index,
+    speaker: turn.speaker,
+    enrolled: known,
+    firstCorrectNameDelayMs: known && firstName ? Math.max(0, firstName.elapsed - onset) : null,
+    firstCorrectIdentityDelayMs: known && first ? Math.max(0, first.elapsed - onset) : null,
+    firstCorrectRejectionDelayMs: !known && first ? Math.max(0, first.elapsed - onset) : null,
+    settledCorrectDelayMs: settled ? Math.max(0, settled.elapsed - onset) : null,
+    observedAfterOnset: history.length > 0,
+    stateTransitions: history.filter((entry, i) => i > 0 && entry.state !== history[i - 1].state)
+      .length,
+    identityTransitions: history.filter(
+      (entry, i) => i > 0 && entry.signature !== history[i - 1].signature
+    ).length,
+    ...dwell,
+  };
+}
+
+export function scoreSpeakerReliability({ capture, manifest, truth: suppliedTruth }) {
+  requireValue(
+    !capture?.fixture_id || capture.fixture_id === manifest?.id,
+    'capture and manifest fixture IDs differ'
+  );
+  requireValue(
+    capture?.variant !== 'adverse' || Array.isArray(suppliedTruth),
+    'adverse capture requires explicit adverse truth'
+  );
+  const truth = fixtureTruth(manifest, suppliedTruth);
+  requireValue(
+    [...truth.known].every(
+      (alias) =>
+        capture?.profile_truth?.[alias] === alias &&
+        typeof capture?.profile_display_names?.[alias] === 'string'
+    ),
+    'capture profile truth differs from fixture enrollment'
+  );
+  const normalized = normalizeCapture(capture);
+  const perTurn = truth.turns.map((turn) =>
+    liveTurn(turn, normalized, truth.known.has(turn.speaker))
+  );
+  return {
+    schemaVersion: 1,
+    lane: 'headless_native_core_public_projection',
+    method: 'source_utterance_interval_coverage',
+    formalDer: false,
+    limitations: [
+      'This scores public speaker projection on captured scalar rows, not actual React grouping or native rendering.',
+      'Truth marks source utterances including internal pauses; these are not frame-level speech DER scores.',
+      'Snapshot dwell integrates piecewise-constant observed states; name delays are upper bounds at snapshot resolution.',
+      'A first correct name means a correctly named row overlaps the turn; it does not establish full-turn coverage. Fixed-identity delay and settle additionally require the right profile.',
+      'A scalar row is evaluated against every overlapping truth speaker; mixed or duplicate competing owners cannot hide minority contamination.',
+      'summedRowMinoritySourceMs sums minority overlap per distinct scalar row; coverage totals separately union overlapping rows.',
+    ],
+    truthSpeakerCount: truth.speakers.length,
+    enrolledSpeakerCount: truth.known.size,
+    terminal: scoreSnapshot(normalized.snapshots.at(-1), truth),
+    live: {
+      snapshotCount: normalized.snapshots.length,
+      maxSnapshotGapMs: Math.max(
+        0,
+        ...normalized.snapshots
+          .slice(1)
+          .map((snapshot, i) => snapshot.elapsed - normalized.snapshots[i].elapsed)
+      ),
+      knownTurnsUnresolved: perTurn.filter(
+        (turn) => turn.enrolled && turn.firstCorrectNameDelayMs === null
+      ).length,
+      knownTurnsIdentityUnresolved: perTurn.filter(
+        (turn) => turn.enrolled && turn.firstCorrectIdentityDelayMs === null
+      ).length,
+      knownTurnsNotSettled: perTurn.filter(
+        (turn) => turn.enrolled && turn.settledCorrectDelayMs === null
+      ).length,
+      unseenTurnsUnresolved: perTurn.filter(
+        (turn) => !turn.enrolled && turn.firstCorrectRejectionDelayMs === null
+      ).length,
+      perTurn,
+      perVoice: truth.speakers.map((speaker) => {
+        const turns = perTurn.filter((turn) => turn.speaker === speaker);
+        const onset = Math.min(
+          ...truth.turns.filter((turn) => turn.speaker === speaker).map((turn) => turn.start)
+        );
+        const delays = turns.flatMap((turn) => {
+          const delay = turn.firstCorrectNameDelayMs;
+          return delay === null ? [] : [truth.turns[turn.turn].start + delay - onset];
+        });
+        return {
+          speaker,
+          enrolled: truth.known.has(speaker),
+          firstCorrectNameDelayMs: delays.length ? Math.min(...delays) : null,
+        };
+      }),
+    },
+  };
+}
+
+export function checkLimits(score, limits = {}) {
+  return Object.entries(limits).map(([path, maximum]) => {
+    const value = path.split('.').reduce((entry, key) => entry?.[key], score);
+    requireValue(
+      typeof value === 'number' &&
+        Number.isFinite(value) &&
+        typeof maximum === 'number' &&
+        Number.isFinite(maximum),
+      'limits require finite numeric score fields and maxima'
+    );
+    return { metric: path, maximum, actual: value, passed: value <= maximum };
+  });
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  try {
+    const args = {};
+    for (let i = 2; i < process.argv.length; i += 2) {
+      const flag = process.argv[i];
+      requireValue(
+        ['--capture', '--manifest', '--truth', '--limits', '--out'].includes(flag) &&
+          process.argv[i + 1],
+        'usage: score-speaker-reliability.mjs --capture file --manifest file [--truth file] [--limits file] [--out file]'
+      );
+      args[flag.slice(2)] = process.argv[i + 1];
+    }
+    requireValue(args.capture && args.manifest, 'capture and manifest arguments are required');
+    const read = (file) => JSON.parse(readFileSync(file, 'utf8'));
+    const score = scoreSpeakerReliability({
+      capture: read(args.capture),
+      manifest: read(args.manifest),
+      truth: args.truth ? read(args.truth) : undefined,
+    });
+    if (args.limits) score.limits = checkLimits(score, read(args.limits));
+    const output = `${JSON.stringify(score, null, 2)}\n`;
+    if (args.out) writeFileSync(args.out, output);
+    else process.stdout.write(output);
+    if (score.limits?.some((limit) => !limit.passed)) process.exitCode = 1;
+  } catch {
+    // Input and filesystem errors may contain local paths or transcript text.
+    console.error(
+      'Speaker reliability scoring failed: check capture schema, truth, and numeric limits.'
+    );
+    process.exitCode = 2;
+  }
+}
