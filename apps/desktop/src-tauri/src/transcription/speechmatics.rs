@@ -2488,6 +2488,9 @@ fn contiguous_speaker_text_spans(v: &Value) -> Vec<SpeakerTextSpan> {
         if is_word && current.word_count == 0 {
             current.speaker_label = label.map(str::to_string);
             current.language = alt["language"].as_str().unwrap_or("en").to_string();
+            // Leading punctuation has no acoustic interval of its own.
+            current.start_ms = start_ms;
+            current.end_ms = end_ms.max(start_ms);
         }
         append_speechmatics_token(&mut current.text, content, !is_word);
         current.end_ms = current.end_ms.max(end_ms).max(start_ms);
@@ -2785,14 +2788,42 @@ fn emit_partial<R: tauri::Runtime>(
     // a real handoff, render only the incoming contiguous span; its preceding
     // counterpart remains on the already-stable live/final row.
     let split_spans = contiguous_speaker_text_spans(v);
-    if split_spans.len() > 1 {
-        if let Some(incoming) = split_spans.last() {
-            start_ms = incoming.start_ms;
-            end_ms = incoming.end_ms;
-            text = incoming.text.clone();
-            lang = incoming.language.clone();
-            partial_label = incoming.speaker_label.clone();
+    let latest_label = split_spans
+        .iter()
+        .rev()
+        .find_map(|span| span.speaker_label.as_deref());
+    let incoming_start = latest_label.and_then(|latest| {
+        split_spans
+            .iter()
+            .rposition(|span| {
+                span.speaker_label
+                    .as_deref()
+                    .is_some_and(|label| label != latest)
+            })
+            .map(|index| index + 1)
+    });
+    let incoming = &split_spans[incoming_start.unwrap_or(0)..];
+    if let Some(first) = incoming.first() {
+        if incoming_start.is_some() {
+            start_ms = first.start_ms;
+            end_ms = incoming.last().expect("nonempty incoming spans").end_ms;
+            text = incoming
+                .iter()
+                .map(|span| span.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            lang = first.language.clone();
         }
+        // A missing label cannot establish a handoff or inherit a neighbour's
+        // provider token. Keep those words visible with neutral attribution.
+        partial_label = if incoming
+            .iter()
+            .all(|span| span.speaker_label.as_deref() == latest_label)
+        {
+            latest_label.map(str::to_string)
+        } else {
+            None
+        };
     }
     partial_label = LiveTranscriptBuffer::validated_provider_label_for_vendor(
         "speechmatics",
@@ -5510,7 +5541,7 @@ mod tests {
             "metadata": {"start_time":0.0, "end_time":1.0},
             "results": [
                 {"type":"punctuation", "alternatives":[{"content":"…"}]},
-                {"type":"word", "start_time":0.0, "end_time":0.4, "alternatives":[{"content":"alpha", "speaker":"S1"}]},
+                {"type":"word", "start_time":0.2, "end_time":0.4, "alternatives":[{"content":"alpha", "speaker":"S1"}]},
                 {"type":"punctuation", "alternatives":[{"content":"."}]},
                 {"type":"word", "start_time":0.5, "end_time":1.0, "alternatives":[{"content":"beta", "speaker":"S2"}]},
                 {"type":"punctuation", "alternatives":[{"content":"!"}]}
@@ -5524,6 +5555,10 @@ mod tests {
         assert_eq!(
             spans.iter().flat_map(|s| s.lexical_evidence.iter()).count(),
             2
+        );
+        assert_eq!(
+            spans[0].start_ms, 200,
+            "untimed punctuation must not pad the acoustic interval"
         );
     }
 
@@ -5599,7 +5634,10 @@ mod tests {
         ));
         let partials = partials.lock().unwrap();
         assert_eq!(partials.len(), 1);
-        assert_eq!(partials[0]["text"], "tail");
+        assert_eq!(
+            partials[0]["text"], "alpha tail",
+            "a missing label is not evidence to discard uncommitted opening words"
+        );
         assert!(partials[0]["provider_turn_token"].is_null());
         assert!(partials[0]["speaker_id"].is_null());
     }
