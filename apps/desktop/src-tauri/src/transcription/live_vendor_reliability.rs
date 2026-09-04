@@ -251,6 +251,18 @@ fn load_fixture(root: &Path, variant: &str) -> Result<VerifiedFixture, &'static 
 fn enroll_library(fixture: &VerifiedFixture, buffer: &LiveTranscriptBuffer) {
     let model = embedder::ensure_embedding_model_available().expect("embedding model available");
     let embedder = SpeakerEmbedder::load(&model).expect("embedding model loads");
+    buffer.load_profile_embeddings(enrollment_profiles(fixture, &embedder));
+    buffer.load_profile_names(
+        ["A", "B", "C", "D"]
+            .map(|speaker| (speaker.to_string(), format!("Synthetic {speaker}")))
+            .to_vec(),
+    );
+}
+
+fn enrollment_profiles(
+    fixture: &VerifiedFixture,
+    embedder: &SpeakerEmbedder,
+) -> Vec<(String, Vec<f32>)> {
     let mut profiles = Vec::new();
     for (speaker, pcm) in &fixture.enrollment {
         // Match the row/replay harness: separate enrollment file's first half,
@@ -284,12 +296,86 @@ fn enroll_library(fixture: &VerifiedFixture, buffer: &LiveTranscriptBuffer) {
         normalize(&mut sum);
         profiles.push((speaker.clone(), sum));
     }
-    buffer.load_profile_embeddings(profiles);
-    buffer.load_profile_names(
-        ["A", "B", "C", "D"]
-            .map(|speaker| (speaker.to_string(), format!("Synthetic {speaker}")))
-            .to_vec(),
+    profiles
+}
+
+/// Oracle utterance cuts isolate model separability from live segmentation.
+/// This is diagnostic evidence only, never a live recognition score.
+#[test]
+#[ignore = "synthetic oracle diagnostic; needs registered fixture and may download pinned model"]
+fn synthetic_utterance_embedding_separability() {
+    let root =
+        PathBuf::from(std::env::var("LUMEN_RELIABILITY_FIXTURE_DIR").expect("fixture directory"));
+    let variant = std::env::var("LUMEN_RELIABILITY_VARIANT").expect("variant");
+    let fixture = load_fixture(&root, &variant).expect("verified synthetic fixture");
+    let model = embedder::ensure_embedding_model_available().expect("model available");
+    let embedder = SpeakerEmbedder::load(&model).expect("model loads");
+    let profiles = enrollment_profiles(&fixture, &embedder);
+    println!(
+        "{}",
+        serde_json::json!({
+            "diagnostic": "oracle_utterance_embedding_header",
+            "variant": variant,
+            "manifest_sha256": fixture.manifest_sha256,
+            "truth_sha256": fixture.truth_sha256,
+            "pcm_sha256": pcm_hash(&fixture.pcm),
+            "model_tag": embedder::EMBEDDING_MODEL_TAG,
+            "model_sha256": embedder::EMBEDDING_MODEL_SHA256,
+            "match_threshold": crate::speaker_engine::gates::MIN_ACOUSTIC_COSINE_FOR_MATCH,
+            "cuts": "ideal_clean_utterance_bounds_excluding_adverse_echo_tails",
+            "observations_per_verdict": 1,
+        })
     );
+    for (index, turn) in fixture.manifest.turns.iter().enumerate() {
+        let pcm: Vec<f32> = fixture.pcm[turn.start_sample..turn.end_sample]
+            .iter()
+            .map(|x| *x as f32 / 32768.0)
+            .collect();
+        let embedding = embedder.embed_turn_16k(&pcm).expect("utterance inference");
+        let verdict = embedding.as_ref().map(|embedding| {
+            let engine = crate::speaker_engine::SpeakerEngine::new("oracle-diagnostic".into());
+            engine.load_profile_embeddings(profiles.clone());
+            let cluster = engine
+                .assign_turn_acoustically(embedding)
+                .expect("oracle observation");
+            match engine.acoustic_library_match(&cluster, &profiles) {
+                crate::speaker_engine::LibraryMatchVerdict::Match {
+                    profile_id,
+                    cosine,
+                    normalised,
+                } => serde_json::json!({
+                    "kind": "match", "profile": profile_id,
+                    "cosine": cosine, "normalised": normalised,
+                }),
+                crate::speaker_engine::LibraryMatchVerdict::Unknown => {
+                    serde_json::json!({"kind": "unknown"})
+                }
+                crate::speaker_engine::LibraryMatchVerdict::NoEvidence => {
+                    serde_json::json!({"kind": "no_evidence"})
+                }
+            }
+        });
+        let scores: Vec<_> = embedding
+            .as_ref()
+            .map(|embedding| {
+                profiles.iter().map(|(id, profile)| {
+                serde_json::json!({
+                    "profile": id,
+                    "cosine": crate::speaker_engine::gates::cosine_similarity(embedding, profile),
+                })
+            }).collect()
+            })
+            .unwrap_or_default();
+        println!(
+            "{}",
+            serde_json::json!({
+                "diagnostic": "oracle_utterance_embedding", "variant": variant,
+                "turn": index, "truth": turn.clip.speaker,
+                "duration_ms": pcm.len() as f64 / 16.0,
+                "scores": scores, "library_verdict": verdict,
+            })
+        );
+    }
 }
 
 fn normalize(vector: &mut [f32]) {
