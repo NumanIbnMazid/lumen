@@ -48,6 +48,7 @@ struct FixtureManifest {
 struct VerifiedFixture {
     manifest: FixtureManifest,
     manifest_sha256: String,
+    truth_sha256: String,
     pcm: Vec<i16>,
     enrollment: Vec<(String, Vec<i16>)>,
 }
@@ -200,6 +201,16 @@ fn load_fixture(root: &Path, variant: &str) -> Result<VerifiedFixture, &'static 
     let manifest: FixtureManifest =
         serde_json::from_slice(&bytes).map_err(|_| "invalid manifest JSON")?;
     validate_manifest(&manifest)?;
+    let truth_name = if variant == "clean" {
+        "truth.json"
+    } else {
+        "truth-adverse.json"
+    };
+    let truth_bytes =
+        std::fs::read(confined_file(&root, truth_name)?).map_err(|_| "truth unreadable")?;
+    if truth_bytes.len() > 128 * 1024 {
+        return Err("truth too large");
+    }
     let clean = read_pcm(&root, "clean.wav")?;
     let adverse = read_pcm(&root, "adverse.wav")?;
     if clean.len() != manifest.samples
@@ -231,6 +242,7 @@ fn load_fixture(root: &Path, variant: &str) -> Result<VerifiedFixture, &'static 
     Ok(VerifiedFixture {
         manifest,
         manifest_sha256: format!("{:x}", Sha256::digest(bytes)),
+        truth_sha256: format!("{:x}", Sha256::digest(truth_bytes)),
         pcm: if variant == "clean" { clean } else { adverse },
         enrollment,
     })
@@ -373,7 +385,7 @@ impl SnapshotExporter {
     fn snapshot(
         &mut self,
         buffer: &LiveTranscriptBuffer,
-        elapsed: Duration,
+        started: Instant,
     ) -> Result<Snapshot, &'static str> {
         let source_rows = buffer.snapshot_segments();
         let source_speakers = buffer.snapshot_speakers();
@@ -408,7 +420,7 @@ impl SnapshotExporter {
             .map(|speaker| self.speaker(speaker))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Snapshot {
-            elapsed_ms: elapsed.as_millis() as u64,
+            elapsed_ms: started.elapsed().as_millis() as u64,
             rows,
             speakers,
             ui_speakers,
@@ -429,7 +441,7 @@ impl Sampler {
         let stopping = Arc::clone(&stop);
         let mut exporter = SnapshotExporter::default();
         let initial = exporter
-            .snapshot(&buffer, started.elapsed())
+            .snapshot(&buffer, started)
             .expect("initial empty capture");
         let thread = std::thread::spawn(move || {
             let mut snapshots = vec![initial];
@@ -441,7 +453,7 @@ impl Sampler {
                 if snapshots.len() >= MAX_SNAPSHOTS {
                     return Err("snapshot limit exceeded");
                 }
-                snapshots.push(exporter.snapshot(&buffer, started.elapsed())?);
+                snapshots.push(exporter.snapshot(&buffer, started)?);
             }
             Ok((exporter, snapshots))
         });
@@ -565,7 +577,7 @@ fn run_capture(vendor: VendorStart, label: &str, key_name: &str) {
     let settled = settle_acoustic(&buffer);
     let (mut exporter, snapshots) = sampler.finish();
     let final_snapshot = exporter
-        .snapshot(&buffer, started.elapsed())
+        .snapshot(&buffer, started)
         .expect("final synthetic snapshot");
     let outcome = observe(&buffer, stream_elapsed, settled);
     let input_ms = fixture.pcm.len() as i64 * 1_000 / RATE as i64;
@@ -577,6 +589,9 @@ fn run_capture(vendor: VendorStart, label: &str, key_name: &str) {
         "variant": variant,
         "fixture_id": FIXTURE_ID,
         "manifest_sha256": fixture.manifest_sha256,
+        "truth_sha256": fixture.truth_sha256,
+        "public_projection": "unlimited_buffer_roster",
+        "snapshot_clock": "read_end",
         "clean_pcm_sha256": fixture.manifest.clean_pcm_sha256,
         "adverse_pcm_sha256": fixture.manifest.adverse_pcm_sha256,
         "input_samples": fixture.pcm.len(),
@@ -656,14 +671,14 @@ fn snapshot_export_keeps_identity_changes_without_raw_identifiers_or_text() {
         .0;
     buffer.assign_segment_speaker(&row.id, &cluster, "acoustic_cluster");
     let mut exporter = SnapshotExporter::default();
-    let first = exporter.snapshot(&buffer, Duration::ZERO).unwrap();
+    let first = exporter.snapshot(&buffer, Instant::now()).unwrap();
     buffer.load_profile_embeddings(vec![("A".into(), vec![1.0, 0.0, 0.0, 0.0])]);
     buffer.load_profile_names(vec![("A".into(), "Synthetic A".into())]);
     buffer
         .try_acoustic_recognition_for_cluster(&cluster)
         .unwrap();
     let second = exporter
-        .snapshot(&buffer, Duration::from_millis(100))
+        .snapshot(&buffer, Instant::now() - Duration::from_millis(100))
         .unwrap();
     assert_eq!(first.rows[0].row, second.rows[0].row);
     assert_eq!(first.rows[0].speaker, second.rows[0].speaker);
@@ -679,7 +694,7 @@ fn snapshot_export_keeps_identity_changes_without_raw_identifiers_or_text() {
         assert!(!json.contains(forbidden));
     }
     buffer.apply_speaker_name_if_in_buffer(&cluster, "unapproved name");
-    let unexpected = exporter.snapshot(&buffer, Duration::ZERO).unwrap();
+    let unexpected = exporter.snapshot(&buffer, Instant::now()).unwrap();
     assert_eq!(
         unexpected.speakers[0].display_name.as_deref(),
         Some("Outside synthetic library")
@@ -797,7 +812,13 @@ fn fixture_loader_verifies_source_bytes_placement_and_confines_files() {
         serde_json::to_vec(&manifest).unwrap(),
     )
     .unwrap();
+    std::fs::write(root.join("truth.json"), b"[]\n").unwrap();
+    std::fs::write(root.join("truth-adverse.json"), b"[]\n").unwrap();
     assert!(load_fixture(&root, "clean").is_ok());
+    assert_eq!(
+        load_fixture(&root, "clean").unwrap().truth_sha256,
+        format!("{:x}", Sha256::digest(b"[]\n"))
+    );
     assert!(load_fixture(&root, "adverse").is_ok());
     assert!(load_fixture(&root, "unknown").is_err());
     for path in ["../outside.wav", "/absolute.wav", "nested/file.wav"] {
