@@ -569,6 +569,36 @@ impl Drop for Sampler {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LibraryMode {
+    HeldOut,
+    None,
+}
+
+impl LibraryMode {
+    fn parse(value: Option<&str>) -> Result<Self, &'static str> {
+        match value {
+            None | Some("heldout") => Ok(Self::HeldOut),
+            Some("none") => Ok(Self::None),
+            _ => Err("library condition must be heldout or none"),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::HeldOut => "heldout",
+            Self::None => "none",
+        }
+    }
+
+    fn output_suffix(self) -> &'static str {
+        match self {
+            Self::HeldOut => "",
+            Self::None => "-no-library",
+        }
+    }
+}
+
 fn run_capture(vendor: VendorStart, label: &str, key_name: &str) {
     assert_eq!(
         std::env::var(SPEND_OPT_IN).as_deref(),
@@ -580,11 +610,30 @@ fn run_capture(vendor: VendorStart, label: &str, key_name: &str) {
     );
     let variant = std::env::var("LUMEN_RELIABILITY_VARIANT").expect("set clean or adverse variant");
     let fixture = load_fixture(&directory, &variant).expect("verified disjoint synthetic fixture");
+    let library_value = match std::env::var("LUMEN_RELIABILITY_LIBRARY") {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => panic!("library condition must be UTF-8"),
+    };
+    let library_mode =
+        LibraryMode::parse(library_value.as_deref()).expect("valid library condition");
+    let match_threshold = std::env::var("LUMEN_ACOUSTIC_MATCH_THRESHOLD")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<f32>().ok())
+        .unwrap_or(crate::speaker_engine::gates::MIN_ACOUSTIC_COSINE_FOR_MATCH)
+        .clamp(0.35, 0.90);
+    assert!(
+        match_threshold.is_finite(),
+        "finite acoustic threshold required"
+    );
     let output = PathBuf::from(
         std::env::var("LUMEN_RELIABILITY_OUTPUT_DIR").expect("set capture output directory"),
     );
     std::fs::create_dir_all(&output).expect("create capture directory");
-    let destination = output.join(format!("{label}-{variant}.json"));
+    let destination = output.join(format!(
+        "{label}-{variant}{}.json",
+        library_mode.output_suffix()
+    ));
     // Reserve before spending: a rerun must use a fresh output directory.
     let mut file = std::fs::OpenOptions::new()
         .create_new(true)
@@ -594,7 +643,9 @@ fn run_capture(vendor: VendorStart, label: &str, key_name: &str) {
     let api_key = require_vendor_key(key_name);
     let meeting = format!("synthetic-reliability-{label}");
     let (ring, buffer, db) = session_scaffold(&meeting);
-    enroll_library(&fixture, &buffer);
+    if library_mode == LibraryMode::HeldOut {
+        enroll_library(&fixture, &buffer);
+    }
     let app = tauri::test::mock_app();
     let handle = Arc::new(super::super::TranscriptionHandle::new());
     let started = match vendor {
@@ -673,6 +724,14 @@ fn run_capture(vendor: VendorStart, label: &str, key_name: &str) {
         "vendor": label,
         "route": "direct_vendor_api",
         "variant": variant,
+        "library_mode": library_mode.as_str(),
+        "runtime_settings": {
+            "acoustic_match_threshold": match_threshold,
+            "local_context_advance_ms": buffer.local_context_advance_ms(),
+            "local_first": buffer.local_first(),
+            "embedding_model_tag": embedder::EMBEDDING_MODEL_TAG,
+            "embedding_model_sha256": embedder::EMBEDDING_MODEL_SHA256,
+        },
         "fixture_id": FIXTURE_ID,
         "manifest_sha256": fixture.manifest_sha256,
         "truth_sha256": fixture.truth_sha256,
@@ -682,13 +741,17 @@ fn run_capture(vendor: VendorStart, label: &str, key_name: &str) {
         "adverse_pcm_sha256": fixture.manifest.adverse_pcm_sha256,
         "input_samples": fixture.pcm.len(),
         "sample_rate": RATE,
-        "enrollment": fixture.manifest.enrollment.iter().map(|clip| serde_json::json!({
+        "enrollment": fixture.manifest.enrollment.iter().filter(|_| library_mode == LibraryMode::HeldOut).map(|clip| serde_json::json!({
             "profile_id": clip.speaker, "pcm_sha256": clip.pcm_sha256,
             "source_start": clip.source_start, "source_end": clip.source_end,
             "used_start": 0, "used_end": (clip.source_end-clip.source_start)/2
         })).collect::<Vec<_>>(),
-        "profile_truth": {"A": "A", "B": "B", "C": "C", "D": "D"},
-        "profile_display_names": {"A": "Synthetic A", "B": "Synthetic B", "C": "Synthetic C", "D": "Synthetic D"},
+        "profile_truth": if library_mode == LibraryMode::HeldOut {
+            serde_json::json!({"A": "A", "B": "B", "C": "C", "D": "D"})
+        } else { serde_json::json!({}) },
+        "profile_display_names": if library_mode == LibraryMode::HeldOut {
+            serde_json::json!({"A": "Synthetic A", "B": "Synthetic B", "C": "Synthetic C", "D": "Synthetic D"})
+        } else { serde_json::json!({}) },
         "unenrolled_control": "E",
         "audio_origin_elapsed_ms": audio_origin_elapsed_ms,
         "sample_interval_ms": SAMPLE_INTERVAL.as_millis(),
@@ -926,4 +989,21 @@ fn fixture_loader_verifies_source_bytes_placement_and_confines_files() {
         std::os::unix::fs::symlink(root.join("adverse.wav"), root.join("linked.wav")).unwrap();
         assert!(confined_file(&root, "linked.wav").is_err());
     }
+}
+
+#[test]
+fn library_condition_is_explicit_and_keeps_result_files_separate() {
+    assert_eq!(LibraryMode::parse(None), Ok(LibraryMode::HeldOut));
+    assert_eq!(
+        LibraryMode::parse(Some("heldout")),
+        Ok(LibraryMode::HeldOut)
+    );
+    assert_eq!(LibraryMode::parse(Some("none")), Ok(LibraryMode::None));
+    for invalid in ["", "unknown", "false", "NONE"] {
+        assert!(LibraryMode::parse(Some(invalid)).is_err());
+    }
+    assert_ne!(
+        LibraryMode::HeldOut.output_suffix(),
+        LibraryMode::None.output_suffix()
+    );
 }
