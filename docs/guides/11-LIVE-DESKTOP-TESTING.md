@@ -848,8 +848,11 @@ the same signal twice and contaminate both the mic and system paths.
    audio, first partial, first stable final, and first identified speaker.
 5. Verify Pulse opens with **Captions already expanded** and the window sized to
    the transcript — captions are the default disclosure (LUM-0196), so a session
-   must never open onto an empty shell. Then verify new rows append without old
-   words migrating between rows. Scroll up; verify a “return to live” affordance
+   must never open onto an empty shell. Then verify new rows append without
+   losing, duplicating, or reordering words. Late acoustic evidence can split a
+   mixed-speaker row at a word boundary: compare the complete text before and
+   after, check that each part has the correct owner, and confirm stale updates
+   do not restore the original mixed row. Scroll up; verify a “return to live” affordance
    appears if applicable, and live updates do not steal the reader's position.
    Collapse **Captions** and confirm the window shrinks to the compact HUD, then
    stop and start a new recording: the rebound shell must come back **expanded**,
@@ -897,6 +900,11 @@ Verify in both states:
 3. Against Pulse, with both open: row text, speaker labels, and terminal state
    must agree. They read the same transcript store, so a divergence is a real
    defect, not two views of different data.
+   Check a late speaker-boundary correction in both panes: the words remain
+   complete and ordered, corrected parts appear in time order, and manual
+   speaker edits remain protected. Compare the saved transcript again after
+   post-recording speaker processing finishes; a correct live result does not
+   establish that the saved result is correct.
 4. Not recording: the section is absent and the landing surface is unchanged.
 5. Backend refused the stream (no plan, no minutes, no vendor): the header reads
    **Captions off · Why**, and expanding shows the same reason Pulse shows —

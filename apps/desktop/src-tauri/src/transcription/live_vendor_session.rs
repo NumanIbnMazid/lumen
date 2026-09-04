@@ -3534,16 +3534,15 @@ fn run_row_sequence_leg(
     // red leg is exactly when someone needs to look at what the vendor actually
     // sent.
     write_sequence_capture(vendor, fixture_id, &frames);
-    assert_no_committed_row_was_rewritten(vendor, &frames);
+    assert_no_committed_row_was_rewritten(vendor, &frames, live_buffer);
     assert_capture_can_answer_the_question(vendor, &frames, resolutions);
 }
 
-/// A committed row's words are permanent. Its *speaker* may still resolve
-/// afterwards — that is the event the capture exists to contain — so only the
-/// text is compared here.
+/// Words remain permanent across ownership changes and proven lossless splits.
 fn assert_no_committed_row_was_rewritten(
     vendor: &str,
     frames: &[Vec<crate::db::TranscriptSegmentRow>],
+    buffer: &LiveTranscriptBuffer,
 ) {
     for pair in frames.windows(2) {
         for (index, before) in pair[0].iter().enumerate() {
@@ -3553,13 +3552,64 @@ fn assert_no_committed_row_was_rewritten(
                     before.id
                 );
             };
-            assert_eq!(
-                before.text, after.text,
+            assert!(
+                before.text == after.text
+                    || frame_preserves_split_words(
+                        before,
+                        &pair[0],
+                        &pair[1],
+                        buffer.has_lossless_boundary_receipt(before),
+                    ),
                 "{vendor}: row {index} ({}) had its words rewritten after commit",
                 before.id
             );
         }
     }
+}
+
+fn frame_preserves_split_words(
+    source: &crate::db::TranscriptSegmentRow,
+    previous: &[crate::db::TranscriptSegmentRow],
+    next: &[crate::db::TranscriptSegmentRow],
+    has_receipt: bool,
+) -> bool {
+    if !has_receipt {
+        return false;
+    }
+    let Some(first) = next.iter().position(|row| row.id == source.id) else {
+        return false;
+    };
+    let Some(last) = next[first..]
+        .iter()
+        .position(|row| row.end_ms == source.end_ms)
+    else {
+        return false;
+    };
+    let children = &next[first..=first + last];
+    if children.len() < 2
+        || children[0].id != source.id
+        || children[0].start_ms != source.start_ms
+        || children.last().unwrap().end_ms != source.end_ms
+    {
+        return false;
+    }
+    let mut ids = std::collections::HashSet::new();
+    for child in children {
+        if child.end_ms <= child.start_ms
+            || !ids.insert(child.id.as_str())
+            || (child.id != source.id && previous.iter().any(|row| row.id == child.id))
+        {
+            return false;
+        }
+    }
+    children
+        .windows(2)
+        .all(|pair| pair[0].end_ms == pair[1].start_ms)
+        && children
+            .iter()
+            .map(|row| row.text.as_str())
+            .collect::<String>()
+            == source.text
 }
 
 /// A clean sequence proves nothing unless the sequence contains the events that
@@ -3616,6 +3666,129 @@ fn sequence_row(id: &str, speaker: Option<&str>) -> crate::db::TranscriptSegment
         speaker_update_reason: None,
         created_at: 0,
     }
+}
+
+#[test]
+fn sequence_frames_accept_only_receipted_lossless_partitions() {
+    let mut source = sequence_row("source", Some("a"));
+    source.text = "Alpha bêta.".into();
+    let previous = vec![source.clone()];
+    let mut first = source.clone();
+    first.end_ms = 400;
+    first.text = "Alpha ".into();
+    let mut second = sequence_row("child", Some("b"));
+    second.start_ms = 400;
+    second.text = "bêta.".into();
+    let next = vec![first, second];
+    assert!(frame_preserves_split_words(&source, &previous, &next, true));
+    assert!(!frame_preserves_split_words(
+        &source, &previous, &next, false
+    ));
+
+    let mut changed_words = next.clone();
+    changed_words[1].text = "beta.".into();
+    let mut gap = next.clone();
+    gap[1].start_ms += 1;
+    let mut wrong_bounds = next.clone();
+    wrong_bounds[1].end_ms += 1;
+    let mut wrong_parent = next.clone();
+    wrong_parent[0].id = "replacement".into();
+    let mut duplicate_ids = next.clone();
+    duplicate_ids[1].id = source.id.clone();
+    let mut reversed = next.clone();
+    reversed.reverse();
+    for invalid in [
+        changed_words,
+        gap,
+        wrong_bounds,
+        wrong_parent,
+        duplicate_ids,
+        reversed,
+    ] {
+        assert!(!frame_preserves_split_words(
+            &source, &previous, &invalid, true
+        ));
+    }
+    let mut borrowed_previous = previous.clone();
+    borrowed_previous.push(next[1].clone());
+    assert!(!frame_preserves_split_words(
+        &source,
+        &borrowed_previous,
+        &next,
+        true
+    ));
+}
+
+#[test]
+fn sequence_capture_checks_real_shared_splits_and_each_intermediate_frame() {
+    use crate::db::TranscriptLexicalEvidenceJson;
+    use crate::live_transcript_buffer::{LocalRangeEvidence, TurnEvidence};
+
+    let buffer = LiveTranscriptBuffer::new("sequence-lossless".into());
+    buffer.set_local_first(true);
+    let evidence = TurnEvidence {
+        epoch: buffer.begin_vendor_epoch("speechmatics"),
+        provider_token: Some("speaker_1".into()),
+        local_evidence: LocalRangeEvidence::None,
+        continues_previous_word: false,
+    };
+    for (start, words) in [(0, ["Alpha", "bêta."]), (2_000, ["Gamma", "delta."])] {
+        let lexical = words
+            .iter()
+            .enumerate()
+            .map(|(i, word)| TranscriptLexicalEvidenceJson {
+                text: (*word).into(),
+                start_ms: start + i as i64 * 1_000,
+                end_ms: start + (i as i64 + 1) * 1_000,
+                score: Some(0.9),
+            })
+            .collect();
+        buffer.push_final_segment_with_turn_evidence(
+            start,
+            start + 2_000,
+            words.join(" "),
+            None,
+            None,
+            Some("speaker_1"),
+            lexical,
+            Some(&evidence),
+        );
+    }
+    let before = buffer.snapshot_segments();
+    assert_eq!(before[0].turn_key, before[1].turn_key);
+    for (axis, start, end) in [(0, 0, 1_000), (1, 1_000, 3_000), (2, 3_000, 4_000)] {
+        let mut voice = vec![0.0; 256];
+        voice[axis] = 1.0;
+        let owner = if axis == 0 {
+            buffer.assign_turn_acoustically(&voice)
+        } else {
+            buffer.originate_pending_voice(&voice)
+        }
+        .unwrap();
+        buffer.record_local_speaker_segment(start, end, owner);
+    }
+    assert_eq!(buffer.repair_late_acoustic_boundaries().added_rows, 2);
+    let after = buffer.snapshot_segments();
+    assert_ne!(before[1].turn_key, after[2].turn_key);
+    assert_no_committed_row_was_rewritten("synthetic", &[before.clone(), after.clone()], &buffer);
+
+    let mut corrupted = after.clone();
+    corrupted[1].text = "changed".into();
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_no_committed_row_was_rewritten(
+            "synthetic",
+            &[before.clone(), corrupted, after.clone()],
+            &buffer,
+        );
+    }))
+    .is_err());
+    let mut disappeared = after.clone();
+    disappeared.remove(0);
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_no_committed_row_was_rewritten("synthetic", &[before, disappeared], &buffer);
+    }))
+    .is_err());
+    assert_no_committed_row_was_rewritten("synthetic", &[after.clone(), after], &buffer);
 }
 
 #[test]
