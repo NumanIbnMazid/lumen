@@ -30,7 +30,7 @@ export interface TranscriptSegment {
   speakerUpdatedAt?: number | null;
   speaker_update_reason?: string | null;
   speakerUpdateReason?: string | null;
-  /** Immutable backend-owned membership for one logical speaking turn. */
+  /** Backend-owned speaking turn, revised only by an evidence-backed repair. */
   turn_key?: string | null;
   turnKey?: string | null;
   /** Server-side `now_ms()` at insert. Used as a cursor for incremental polling. */
@@ -236,6 +236,9 @@ function appendLiveFinalSegment(store: TranscriptStore, payload: TranscriptSegme
     // else is still ignored.
     const index = store.finalSegments.findIndex((seg) => seg.id === payload.id);
     const held = index >= 0 ? store.finalSegments[index] : undefined;
+    // A delayed original final must not restore a parent already partitioned
+    // by a newer atomic snapshot. Text length alone is not freshness.
+    if (held && rowCursorMs(held) > rowCursorMs(payload)) return;
     const grew =
       held !== undefined &&
       typeof payload.text === 'string' &&
@@ -256,7 +259,7 @@ function appendLiveFinalSegment(store: TranscriptStore, payload: TranscriptSegme
   const cursor = rowCursorMs(payload);
   if (cursor > store.cursorMs) store.cursorMs = cursor;
 
-  store.finalSegments = [...store.finalSegments, payload];
+  store.finalSegments = mergeTranscriptDelta(store.finalSegments, [payload]);
   refreshLastLabelledSpeaker(store);
   const partial = store.partialSegment;
   const pendingPartial = store.pendingPartial;
@@ -422,6 +425,9 @@ function applySnapshot(store: TranscriptStore, rows: TranscriptSegment[]): void 
   for (const existing of store.finalSegments) {
     if (!snapshotIds.has(existing.id)) reconciled.push(existing);
   }
+  // A lagging snapshot may omit children already delivered by a repair. Keep
+  // them adjacent to their retained parent rather than at the transcript end.
+  reconciled.sort((a, b) => a.start_ms - b.start_ms);
   for (const row of reconciled) store.seenIds.add(row.id);
   store.cursorMs = Math.max(store.cursorMs, highestCursorMs(reconciled));
   // Snapshots come from disk/cloud — they never include the live partial.

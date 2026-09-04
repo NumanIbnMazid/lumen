@@ -206,6 +206,59 @@ describe('useTranscript speaker-heal live bypass', () => {
     await new Promise<void>((r) => setTimeout(r, 10));
   });
 
+  it('keeps a repaired parent and child when stale snapshots and longer final events arrive', async () => {
+    const meetingId = 'late-boundary-order';
+    deferSnapshots = true;
+    await act(async () => root.render(<Probe id={meetingId} />));
+    await flush();
+    const parent = {
+      ...segment(meetingId, 'a', { id: 'parent', text: 'first second' }),
+      start_ms: 0,
+      end_ms: 2000,
+    };
+    const later = {
+      ...segment(meetingId, 'c', { id: 'later', text: 'later' }),
+      start_ms: 3000,
+      end_ms: 4000,
+    };
+    snapshotRequests[0]?.resolve([parent, later]);
+    await flush();
+    const retainedElement = container.querySelector('[data-row-id="parent"]');
+    const unchangedElement = container.querySelector('[data-row-id="later"]');
+
+    fire('speaker-heal', meetingId);
+    await flush();
+    fire('speaker-heal', meetingId);
+    await flush();
+    const left = { ...parent, text: 'first ', end_ms: 1000, speaker_updated_at: 30 };
+    const right = {
+      ...parent,
+      id: 'child',
+      text: 'second',
+      start_ms: 1000,
+      speaker_id: 'b',
+      speaker_updated_at: 30,
+      turn_key: 'turn-22222222222222222222222222222222',
+    };
+    snapshotRequests[2]?.resolve([left, right, later]);
+    await flush();
+    snapshotRequests[1]?.resolve([parent, later]);
+    await flush();
+    await act(async () => fire('transcript-segment', parent));
+    await flush();
+
+    const rows = Array.from(container.querySelectorAll('article'));
+    expect(rows.map((row) => row.getAttribute('data-row-id'))).toEqual([
+      'parent',
+      'child',
+      'later',
+    ]);
+    expect(rows.map((row) => row.firstChild?.textContent)).toEqual(['first ', 'second', 'later']);
+    expect(rows.map((row) => row.getAttribute('data-speaker-id'))).toEqual(['a', 'b', 'c']);
+    expect(rows[0]).toBe(retainedElement);
+    expect(rows[2]).toBe(unchangedElement);
+  });
+
   it('does not poll on routine speaker-updated while live (activeRefcount > 0)', async () => {
     await act(async () => {
       root.render(<Probe id="m-heal-1" />);

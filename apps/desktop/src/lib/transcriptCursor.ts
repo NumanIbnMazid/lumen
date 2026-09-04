@@ -78,6 +78,7 @@ export function normalizeSegment(segment: TranscriptSegment): TranscriptSegment 
     speaker_id: segment.speaker_id ?? segment.speakerId ?? null,
     speaker_updated_at: segment.speaker_updated_at ?? segment.speakerUpdatedAt ?? null,
     speaker_update_reason: segment.speaker_update_reason ?? segment.speakerUpdateReason ?? null,
+    created_at: segment.created_at ?? segment.createdAt ?? 0,
     turn_key: turnKey,
     turnKey,
     language: segment.language ?? null,
@@ -113,8 +114,7 @@ export function highestCursorMs(rows: TranscriptSegment[]): number {
 /**
  * Merges a delta batch into the existing transcript list.
  *
- * - New IDs are **appended** at the end (chronological order, since rows
- *   come back ordered by `start_ms` and only land after the cursor).
+ * - New IDs are inserted chronologically, including late boundary children.
  * - Existing IDs are **patched in place** (used when only `speaker_id` /
  *   `speaker_updated_at` changed but the row is otherwise unchanged).
  * - Returns the **same array reference** when nothing actually changed,
@@ -139,13 +139,13 @@ export function mergeTranscriptDelta(
       next.push(row);
       byId.set(row.id, next.length - 1);
     } else {
-      const cur = previous[idx];
-      if (cur && segmentsEqual(cur, row)) continue;
+      const cur = (next ?? previous)[idx];
+      if (cur && (rowCursorMs(cur) > rowCursorMs(row) || segmentsEqual(cur, row))) continue;
       if (!next) next = previous.slice();
       next[idx] = row;
     }
   }
-  return next ?? previous;
+  return next ? next.sort((a, b) => a.start_ms - b.start_ms) : previous;
 }
 
 /**

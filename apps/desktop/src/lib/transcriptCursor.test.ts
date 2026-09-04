@@ -114,6 +114,35 @@ describe('rowCursorMs / highestCursorMs', () => {
 });
 
 describe('mergeTranscriptDelta', () => {
+  it('inserts a late boundary child before later speech and rejects a stale parent', () => {
+    const original = mkRow('parent', 0, { text: 'first second', endMs: 2000, createdAt: 10 });
+    const later = mkRow('later', 3000, { createdAt: 20 });
+    const left = mkRow('parent', 0, {
+      text: 'first ',
+      endMs: 1000,
+      createdAt: 10,
+      speakerUpdatedAt: 30,
+    });
+    const right = mkRow('child', 1000, { text: 'second', createdAt: 30, speakerUpdatedAt: 30 });
+    const repaired = mergeTranscriptDelta([original, later], [left, right]);
+    expect(repaired.map((row) => row.id)).toEqual(['parent', 'child', 'later']);
+    expect(repaired[2]).toBe(later);
+    expect(
+      repaired
+        .slice(0, 2)
+        .map((row) => row.text)
+        .join('')
+    ).toBe(original.text);
+    expect(mergeTranscriptDelta(repaired, [original])).toBe(repaired);
+  });
+
+  it('compares repeated IDs against the newest row in the same batch', () => {
+    const old = mkRow('parent', 0, { text: 'first second', createdAt: 10 });
+    const repaired = mkRow('parent', 0, { text: 'first ', createdAt: 10, speakerUpdatedAt: 30 });
+    expect(mergeTranscriptDelta([old], [repaired, old])[0]).toBe(repaired);
+    expect(mergeTranscriptDelta([], [repaired, old])[0]).toBe(repaired);
+  });
+
   it('returns the same reference when delta is empty', () => {
     const prev = [mkRow('a', 0), mkRow('b', 1000)];
     expect(mergeTranscriptDelta(prev, [])).toBe(prev);
