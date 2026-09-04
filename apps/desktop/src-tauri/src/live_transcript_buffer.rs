@@ -6,6 +6,8 @@
 //! merge effects into segment reassignment. Everything speaker-related here
 //! is a thin delegate.
 
+mod late_boundary;
+
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
@@ -458,6 +460,7 @@ pub(crate) const RECLUSTER_EVIDENCE_WITHDRAWN: &str = "recluster_evidence_withdr
 /// Measurement-only tag for [`LocalRangeEvidence`], so the harness can tell an
 /// ambiguous row from a thinly-covered one. The counts alone cannot, and the
 /// two have different fixes.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalRangeEvidenceKind {
     Unique,
@@ -2115,7 +2118,7 @@ struct ReservationContext {
     timeline_reached_span_end: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct TurnMembership {
     key: Arc<str>,
     epoch_sequence: u64,
@@ -2133,11 +2136,13 @@ struct TurnMembership {
     has_committed_final: bool,
 }
 
+#[derive(Clone, PartialEq)]
 struct LiveTurnLedger {
     next_epoch_sequence: u64,
     evidence_salt: u64,
     memberships: VecDeque<TurnMembership>,
     active_by_epoch: HashMap<u64, Arc<str>>,
+    boundary_replays: VecDeque<late_boundary::ReplayReceipt>,
 }
 
 impl Default for LiveTurnLedger {
@@ -2148,6 +2153,7 @@ impl Default for LiveTurnLedger {
             evidence_salt: (uuid as u64) ^ ((uuid >> 64) as u64),
             memberships: VecDeque::new(),
             active_by_epoch: HashMap::new(),
+            boundary_replays: VecDeque::new(),
         }
     }
 }
@@ -2554,7 +2560,9 @@ pub struct LiveTranscriptBuffer {
     engine: SpeakerEngine,
     segments: RwLock<VecDeque<LiveTranscriptSegment>>,
     segments_content_epoch: AtomicU64,
-    /// Immutable membership allocator. When nested, lock before `segments`.
+    live_update_clock_ms: AtomicI64,
+    /// Membership allocator. Only a lossless boundary receipt may rekey a final.
+    /// When nested, lock before `segments`.
     turn_ledger: RwLock<LiveTurnLedger>,
     stream_evidence: RwLock<TranscriptStreamEvidence>,
     /// Optional handle to the acoustic embedding worker (LUM-0055). When
@@ -2726,6 +2734,7 @@ impl LiveTranscriptBuffer {
             ordered_emitter: OnceLock::new(),
             segments: RwLock::new(VecDeque::with_capacity(MAX_SEGMENTS_IN_MEMORY)),
             segments_content_epoch: AtomicU64::new(0),
+            live_update_clock_ms: AtomicI64::new(0),
             turn_ledger: RwLock::new(LiveTurnLedger::default()),
             stream_evidence: RwLock::new(TranscriptStreamEvidence::default()),
             embedding_jobs: RwLock::new(None),
@@ -2739,7 +2748,13 @@ impl LiveTranscriptBuffer {
             local_window_writer_relabels: AtomicU64::new(0),
             #[cfg(test)]
             boundary_writer_relabels: AtomicU64::new(0),
-            soniox_boundary_mutation_gate: Mutex::new(()),
+            // macOS initializes mutex storage on its first lock. Prepare it
+            // before live work, keeping later bounded commits allocation-free.
+            soniox_boundary_mutation_gate: {
+                let gate = Mutex::new(());
+                drop(gate.lock().unwrap_or_else(|error| error.into_inner()));
+                gate
+            },
             acoustic_status: Arc::new(
                 crate::speaker_engine::embedding_worker::AcousticEngineStatus::default(),
             ),
@@ -4446,7 +4461,9 @@ impl LiveTranscriptBuffer {
                 &mut row.speaker_update_reason,
                 delta.replacement_reason.take(),
             );
-            row.speaker_updated_at = delta.replacement_updated_at;
+            row.speaker_updated_at = delta
+                .replacement_updated_at
+                .map(|_| self.next_live_update_ms());
             row.speaker_revision += 1;
             row_garbage[slot] = Some(BoundaryRowGarbage {
                 _speaker_id: old_speaker,
@@ -5150,6 +5167,7 @@ impl LiveTranscriptBuffer {
     /// Which verdict `local_range_evidence` reaches for a range, as a plain
     /// tag. For measurement only — the harness needs to tell an ambiguous row
     /// from a thinly-covered one, and the counts alone cannot.
+    #[cfg(test)]
     pub fn local_range_evidence_for_test(
         &self,
         start_ms: i64,
@@ -6322,7 +6340,6 @@ impl LiveTranscriptBuffer {
         // The single critical section is ledger -> segments. Exact positioned
         // replay is rejected before key/row UUID allocation and before any
         // speaker-engine mutation or embedding job.
-        let now = now_ms();
         let mut ledger = self
             .turn_ledger
             .write()
@@ -6332,7 +6349,20 @@ impl LiveTranscriptBuffer {
         let mut segments = self
             .segments_write()
             .expect("segments content epoch exhausted");
+        let now = self.next_live_update_ms();
         if positioned {
+            if let Some(existing) = late_boundary::replayed_partition(
+                &ledger.boundary_replays,
+                &segments,
+                start_ms,
+                end_ms,
+                &text,
+                epoch,
+                provider_turn.as_ref(),
+                &lexical_evidence,
+            ) {
+                return (self.snapshot_row(existing), false);
+            }
             if let Some(existing) = Self::already_committed_in(
                 &segments,
                 start_ms,
@@ -6386,6 +6416,9 @@ impl LiveTranscriptBuffer {
                     previous
                         .lexical_evidence
                         .truncate(MAX_LEXICAL_EVIDENCE_UNITS_PER_SEGMENT);
+                }
+                if Self::advance_row_speaker_revision(previous) {
+                    previous.speaker_updated_at = Some(now);
                 }
                 let merged = previous.clone();
                 drop(segments);
@@ -7056,10 +7089,10 @@ impl LiveTranscriptBuffer {
     /// label-less segment commits with no speaker, then its embedding lands and
     /// names the acoustic cluster it belongs to). Returns true when it applied.
     pub fn assign_segment_speaker(&self, segment_id: &str, speaker_id: &str, reason: &str) -> bool {
-        let now = now_ms();
         let mut segments = self
             .segments_write()
             .expect("segments content epoch exhausted");
+        let now = self.next_live_update_ms();
         for row in segments.iter_mut() {
             if row.id == segment_id {
                 if row.speaker_id.as_deref() == Some(speaker_id) {
@@ -7118,12 +7151,12 @@ impl LiveTranscriptBuffer {
             return (Vec::new(), 0);
         }
 
-        let now = now_ms();
         let mut owners = HashSet::new();
         let mut reassigned = 0usize;
         let mut segments = self
             .segments_write()
             .expect("segments content epoch exhausted");
+        let now = self.next_live_update_ms();
         // Snapshot before the mutable pass below, the same way
         // `finalize_adjacent_unattributed_fragments` snapshots its donor pool:
         // the LUM-0232 provider-token contradiction check (see
@@ -7433,11 +7466,11 @@ impl LiveTranscriptBuffer {
             repairs.push((row.id.clone(), row.speaker_id.clone(), target_id.clone()));
         }
 
-        let now = now_ms();
         let mut resolved = 0usize;
         let mut segments = self
             .segments_write()
             .expect("segments content epoch exhausted");
+        let now = self.next_live_update_ms();
         for (segment_id, expected_current, target_id) in repairs {
             let Some(row) = segments.iter_mut().find(|row| row.id == segment_id) else {
                 continue;
@@ -7457,7 +7490,6 @@ impl LiveTranscriptBuffer {
     }
 
     pub fn finalize_adjacent_unattributed_fragments(&self) -> usize {
-        let now = now_ms();
         // A local cluster backed only by a tiny boundary fragment is rendered
         // as provisional/Unknown. Treat that row like a null attribution for
         // the conservative two-sided adjacency repair below. This does not
@@ -7487,6 +7519,7 @@ impl LiveTranscriptBuffer {
         let mut segments = self
             .segments_write()
             .expect("segments content epoch exhausted");
+        let now = self.next_live_update_ms();
         let mut resolved = 0usize;
         // LUM-0232 review B-3: a row the window writers withheld is not a row
         // this heartbeat repair (run every 10s, not only at stop) may hand
@@ -8032,7 +8065,7 @@ impl LiveTranscriptBuffer {
         let mut segments = self
             .segments_write()
             .expect("segments content epoch exhausted");
-        let now = now_ms();
+        let now = self.next_live_update_ms();
         let mut cleared = 0usize;
         for row in segments.iter_mut() {
             if row.speaker_id.is_none()
@@ -8063,18 +8096,6 @@ impl LiveTranscriptBuffer {
         cleared
     }
 
-    /// The span covered by the retained embeddings, so a caller can re-run
-    /// attribution over exactly what reconciliation could have changed.
-    pub fn retained_span_extent(&self) -> Option<(i64, i64)> {
-        let kept = self
-            .local_span_embeddings
-            .read()
-            .unwrap_or_else(|error| error.into_inner());
-        let start = kept.iter().map(|span| span.start_ms).min()?;
-        let end = kept.iter().map(|span| span.end_ms).max()?;
-        Some((start, end))
-    }
-
     /// Reassign every segment from one speaker UUID to another.
     pub fn reassign_all_segments_from_speaker(
         &self,
@@ -8085,11 +8106,11 @@ impl LiveTranscriptBuffer {
         if from_speaker_id == to_speaker_id {
             return 0;
         }
-        let now = now_ms();
         let mut count = 0usize;
         let mut segments = self
             .segments_write()
             .expect("segments content epoch exhausted");
+        let now = self.next_live_update_ms();
         for row in segments.iter_mut() {
             if row.speaker_id.as_deref() == Some(from_speaker_id) {
                 if !Self::advance_row_speaker_revision(row) {
@@ -8131,11 +8152,11 @@ impl LiveTranscriptBuffer {
         reason: &str,
         restriction: RangeOwnerRestriction<'_>,
     ) -> usize {
-        let now = now_ms();
         let mut count = 0usize;
         let mut segments = self
             .segments_write()
             .expect("segments content epoch exhausted");
+        let now = self.next_live_update_ms();
         for row in segments.iter_mut() {
             if !overlaps_half_open(row.start_ms, row.end_ms, start_ms, end_ms) {
                 continue;
@@ -8174,10 +8195,11 @@ impl LiveTranscriptBuffer {
             .map(|(sid, _)| sid)
     }
 
-    fn touch_segments_for_speaker(&self, speaker_id: &str, now: i64, reason: &str) {
+    fn touch_segments_for_speaker(&self, speaker_id: &str, reason: &str) {
         let mut segments = self
             .segments_write()
             .expect("segments content epoch exhausted");
+        let now = self.next_live_update_ms();
         for row in segments.iter_mut() {
             if row.speaker_id.as_deref() == Some(speaker_id) {
                 if !Self::advance_row_speaker_revision(row) {
@@ -8908,7 +8930,7 @@ impl LiveTranscriptBuffer {
                 continue;
             }
             row.speaker_id = None;
-            row.speaker_updated_at = Some(now_ms());
+            row.speaker_updated_at = Some(self.next_live_update_ms());
             row.speaker_update_reason = Some("withdrawn_unsupported".to_string());
             withdrawn += 1;
         }
@@ -8971,7 +8993,7 @@ impl LiveTranscriptBuffer {
             .recognize(label, voice_profile_id, display_name, source)
         {
             RecognitionOutcome::Applied { cluster_id } => {
-                self.touch_segments_for_speaker(&cluster_id, now_ms(), "voice_library_live");
+                self.touch_segments_for_speaker(&cluster_id, "voice_library_live");
                 true
             }
             RecognitionOutcome::Merged(effect) => {
@@ -9050,7 +9072,7 @@ impl LiveTranscriptBuffer {
             return None;
         }
         if self.engine.rename(speaker_id, name) {
-            self.touch_segments_for_speaker(speaker_id, now_ms(), "manual_live");
+            self.touch_segments_for_speaker(speaker_id, "manual_live");
             Some(self.meeting_id.clone())
         } else {
             None
@@ -9064,11 +9086,17 @@ impl LiveTranscriptBuffer {
         speaker_id: &str,
         voice_profile_id: &str,
     ) -> bool {
+        let Some(_transition) = self.begin_speaker_state_transition() else {
+            return false;
+        };
         self.engine.link_profile(speaker_id, voice_profile_id)
     }
 
     /// Register a manually created speaker row (per-line correction).
     pub fn register_manual_speaker(&self, row: SpeakerRow) -> bool {
+        let Some(_transition) = self.begin_speaker_state_transition() else {
+            return false;
+        };
         self.engine.register_manual_cluster(
             &row.id,
             &row.label,
@@ -9080,6 +9108,9 @@ impl LiveTranscriptBuffer {
     /// Per-line correction: future words tagged with `label` belong to
     /// `target`. Past segments keep their original attribution.
     pub fn route_diarization_label_for_future_segments(&self, label: &str, target: &SpeakerRow) {
+        let Some(_transition) = self.begin_speaker_state_transition() else {
+            return;
+        };
         if !self.engine.contains_cluster(&target.id) {
             let _ = self.engine.register_manual_cluster(
                 &target.id,
@@ -9152,7 +9183,7 @@ impl LiveTranscriptBuffer {
             Some(_) => {
                 // Label already resolves to the target — refresh segments so
                 // the UI re-renders with the asserted identity.
-                self.touch_segments_for_speaker(&target.id, now_ms(), reason);
+                self.touch_segments_for_speaker(&target.id, reason);
                 true
             }
             None => self.engine.route_label_to_cluster(label, &target.id),

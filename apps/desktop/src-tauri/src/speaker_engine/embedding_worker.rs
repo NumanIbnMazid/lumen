@@ -357,7 +357,7 @@ fn emit_speaker_heal(buffer: &LiveTranscriptBuffer) {
 /// Notifications are published after recognition has finished, including a
 /// withdrawal, which the engine reports as `None` rather than a naming event.
 #[derive(Default, Debug)]
-struct AcousticSpeakerUpdates {
+pub(crate) struct AcousticSpeakerUpdates {
     updated: bool,
     healed: bool,
 }
@@ -407,12 +407,13 @@ fn recognize_acoustic_clusters(
     updates
 }
 
-fn finish_local_acoustic_context(
+pub(crate) fn finish_local_acoustic_context(
     buffer: &LiveTranscriptBuffer,
     start_ms: i64,
     end_ms: i64,
     touched: impl IntoIterator<Item = String>,
 ) -> AcousticSpeakerUpdates {
+    let boundary = buffer.repair_late_acoustic_boundaries();
     let (owners, reassigned) =
         buffer.attribute_segments_to_local_speakers_in_range(start_ms, end_ms);
     let provider_reassigned = buffer.reconcile_provider_fragments_in_range(start_ms, end_ms);
@@ -420,7 +421,8 @@ fn finish_local_acoustic_context(
     // those whose evidence came from an earlier context.
     let mut updates = recognize_acoustic_clusters(buffer, touched.into_iter().chain(owners));
     updates.updated |= provider_reassigned > 0;
-    updates.healed |= reassigned > 0 || provider_reassigned > 0;
+    updates.healed |=
+        reassigned > 0 || provider_reassigned > 0 || boundary.repaired_memberships > 0;
     if buffer.consolidate_local_first_speaker_clusters() {
         updates.updated = true;
         updates.healed = true;
@@ -493,6 +495,14 @@ fn drain_pending_first_sightings(
     pending: &mut Vec<PendingFirstSighting>,
 ) {
     if pending.is_empty() {
+        AcousticSpeakerUpdates {
+            updated: false,
+            healed: buf
+                .repair_terminal_acoustic_boundaries()
+                .repaired_memberships
+                > 0,
+        }
+        .publish(buf);
         return;
     }
     let total = pending.len();
@@ -566,7 +576,11 @@ fn drain_pending_first_sightings(
         total - assigned
     );
     let mut updates = recognize_acoustic_clusters(buf, touched);
-    updates.healed |= reassigned_any;
+    updates.healed |= reassigned_any
+        || buf
+            .repair_terminal_acoustic_boundaries()
+            .repaired_memberships
+            > 0;
     updates.publish(buf);
 }
 
@@ -1407,6 +1421,9 @@ fn worker_loop(
                     debug_assert!(receipt.operation_count <= 2);
                     debug_assert!(receipt.row_swaps <= 64);
                     debug_assert!(receipt.attempt <= 1);
+                    // Allocating text/ledger repair stays outside the sealed commit.
+                    let late_repaired =
+                        buf.repair_late_acoustic_boundaries().repaired_memberships > 0;
                     let advisory_current = buf
                         .turn_tap_stream_end_for_boundary_planner()
                         .is_some_and(|clock_ms| {
@@ -1419,7 +1436,7 @@ fn worker_loop(
                             Arc::downgrade(&buf),
                         );
                     }
-                    if advisory_current && receipt.notify_heal {
+                    if advisory_current && (receipt.notify_heal || late_repaired) {
                         crate::transcription::live_common::submit_boundary_advisory(
                             crate::transcription::live_common::BoundaryAdvisory::SpeakerHeal,
                             result.job.generation,
@@ -2723,11 +2740,15 @@ fn apply_local_boundary_result(
     let Ok(receipt) = buffer.commit_soniox_boundary_plan(plan) else {
         return false;
     };
+    let late_repaired = buffer
+        .repair_late_acoustic_boundaries()
+        .repaired_memberships
+        > 0;
     debug_assert!(receipt.operation_count <= 2);
     debug_assert!(receipt.row_swaps <= 64);
     debug_assert!(receipt.attempt <= 1);
     #[cfg(test)]
-    if receipt.notify_updated || receipt.notify_heal {
+    if receipt.notify_updated || receipt.notify_heal || late_repaired {
         buffer.record_boundary_event_attempt_for_test();
     }
     true

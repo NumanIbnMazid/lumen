@@ -889,6 +889,11 @@ impl SpeakerEngine {
         self.read().clusters.len() > MAX_SESSION_CLUSTERS
     }
 
+    /// Nonallocating dependency check for the prepared late row transaction.
+    pub(crate) fn acoustic_assignment_epoch(&self) -> u64 {
+        self.read().acoustic_assignment_epoch
+    }
+
     pub(crate) fn snapshot_local_boundary_candidates(
         &self,
     ) -> Result<BoundaryEngineProjection, BoundaryPlanError> {
