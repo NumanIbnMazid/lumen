@@ -90,6 +90,106 @@ test('correct names and unseen rejection are separate from anonymous one-to-one 
   assert.equal(result.terminal.missingMs, 0);
 });
 
+function noLibrary(final, snapshots) {
+  return {
+    ...capture(final, snapshots),
+    library_mode: 'none',
+    profile_truth: {},
+    profile_display_names: {},
+  };
+}
+
+test('no-library scores correct anonymous separation without enrollment failure metrics', () => {
+  const result = score(
+    noLibrary(snapshot(3000, perfectRows(), [speaker(1), speaker(2), speaker(3)]))
+  );
+  assert.equal(result.libraryMode, 'none');
+  assert.equal(result.enrolledSpeakerCount, 0);
+  assert.equal(result.terminal.anonymous.correctMs, 2500);
+  assert.equal(result.terminal.noLibrary.unnamedUnlinkedMs, 2500);
+  assert.equal(result.terminal.noLibrary.invalidIdentityMs, 0);
+  assert.equal(result.terminal.known, undefined);
+  assert.equal(result.terminal.unseen, undefined);
+  assert.equal(result.live.knownTurnsUnresolved, undefined);
+  assert.equal(result.live.perTurn[0].firstCorrectNameDelayMs, undefined);
+  assert.equal(result.live.perTurn[0].firstUnnamedUnlinkedRowDelayMs, 3000);
+  const serialized = JSON.parse(JSON.stringify(result));
+  assert.equal(Object.hasOwn(serialized.terminal, 'known'), false);
+  assert.equal(checkLimits(result, { 'terminal.noLibrary.invalidIdentityMs': 0 })[0].passed, true);
+});
+
+test('no-library rejection cannot hide collapsed speakers or missing transcript coverage', () => {
+  const result = score(noLibrary(snapshot(3000, [row(0, 0, 2000, 1)], [speaker(1)])));
+  assert.equal(result.terminal.noLibrary.unnamedUnlinkedMs, 2000);
+  assert.equal(result.terminal.noLibrary.missingMs, 500);
+  assert.equal(result.terminal.missingMs, 500);
+  assert.equal(result.terminal.anonymous.correctMs, 1000);
+  assert.equal(result.terminal.anonymous.confusedMs, 1000);
+  assert.equal(result.terminal.anonymous.missingMappedSpeakerCount, 2);
+  assert.equal(result.terminal.rows.summedRowMinoritySourceMs, 1000);
+  assert.equal(result.live.unnamedUnlinkedTurnsUnresolved, 1);
+});
+
+test('no-library counts false names, profile-only links, and phantom roster names separately', () => {
+  const roster = [
+    speaker(1, null, 'unknown', 'Phantom'),
+    speaker(2, 'B', 'voice_library', null),
+    speaker(3),
+    speaker(4, 'A'),
+  ];
+  const result = score(
+    noLibrary(snapshot(3000, perfectRows(), roster), [
+      snapshot(0),
+      snapshot(1000, perfectRows(), roster),
+    ])
+  );
+  assert.equal(result.terminal.anonymous.correctMs, 2500);
+  assert.equal(result.terminal.noLibrary.falseNamedMs, 1000);
+  assert.equal(result.terminal.noLibrary.profileAssignedMs, 1000);
+  assert.equal(result.terminal.noLibrary.invalidIdentityMs, 2000);
+  assert.equal(result.terminal.noLibrary.unexpectedNamedSpeakerCount, 2);
+  assert.equal(result.terminal.noLibrary.unexpectedProfileSpeakerCount, 2);
+  assert.equal(result.live.perTurn[0].falseNamedVisibleMs, 2000);
+  assert.equal(result.live.perTurn[1].falseNamedVisibleMs, 0);
+  assert.equal(result.live.perTurn[1].firstUnnamedUnlinkedRowDelayMs, null);
+  assert.equal(
+    checkLimits(result, { 'terminal.noLibrary.unexpectedNamedSpeakerCount': 0 })[0].passed,
+    false
+  );
+});
+
+test('no-library preserves fragmentation and does not reveal unconfirmed raw names', () => {
+  const rows = [
+    row(0, 0, 500, 1),
+    row(1, 500, 1000, 4),
+    row(2, 1000, 2000, 2),
+    row(3, 2000, 2500, 3),
+  ];
+  const frame = snapshot(3000, rows, [
+    speaker(1),
+    speaker(2),
+    speaker(3),
+    speaker(4),
+    speaker(5, 'A', 'provisional'),
+  ]);
+  frame.speakers = [speaker(1, 'A'), speaker(2, 'B'), speaker(3), speaker(4, 'A')];
+  const result = score(noLibrary(frame));
+  assert.equal(result.terminal.noLibrary.falseNamedMs, 0);
+  assert.equal(result.terminal.noLibrary.unexpectedNamedSpeakerCount, 0);
+  assert.equal(result.terminal.anonymous.visibleClusterCount, 4);
+  assert.equal(result.terminal.perSpeaker[0].fragmentsBeyondOne, 1);
+});
+
+test('absent library mode preserves heldout behavior and unsupported modes fail closed', () => {
+  const data = capture(snapshot(3000, perfectRows(), perfectRoster()));
+  const legacy = score(data);
+  const explicit = score({ ...data, library_mode: 'heldout' });
+  assert.deepEqual(legacy, explicit);
+  assert.equal(legacy.libraryMode, 'heldout');
+  for (const mode of ['empty-ish', null, 0])
+    assert.throws(() => score({ ...data, library_mode: mode }), /library mode/);
+});
+
 test('a perfect anonymous mapping cannot forgive swapped enrolled names', () => {
   const roster = [speaker(1, 'B'), speaker(2, 'A'), speaker(3)];
   const result = score(capture(snapshot(3000, perfectRows(), roster)));

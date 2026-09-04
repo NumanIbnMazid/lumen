@@ -255,6 +255,12 @@ function normalizeCapture(capture) {
       elapsed: snapshot.elapsed_ms,
       rows: [...unique.values()],
       duplicateRows: rows.length - unique.size,
+      namedSpeakerCount: [...roster.values()].filter(
+        (speaker) =>
+          speaker.match_source.toLowerCase() !== 'provisional' && speaker.display_name?.trim()
+      ).length,
+      profileSpeakerCount: [...roster.values()].filter((speaker) => speaker.profile_id != null)
+        .length,
     };
     if (snapshots.at(-1)?.elapsed === normalized.elapsed) snapshots.pop();
     snapshots.push(normalized);
@@ -305,7 +311,7 @@ function cellsForTruth(rows, truth) {
   return cells;
 }
 
-function scoreSnapshot(snapshot, truth) {
+function scoreSnapshot(snapshot, truth, libraryMode) {
   const rows = snapshot.rows;
   const rawClusters = new Set(rows.map((row) => row.cluster).filter(Boolean));
   const visible = new Set(
@@ -360,6 +366,16 @@ function scoreSnapshot(snapshot, truth) {
     rows: { count: rows.length, mixedSpeakerCount: 0, summedRowMinoritySourceMs: 0 },
     perSpeaker: [],
   };
+  if (libraryMode === 'none')
+    result.noLibrary = {
+      unnamedUnlinkedMs: 0,
+      falseNamedMs: 0,
+      profileAssignedMs: 0,
+      invalidIdentityMs: 0,
+      missingMs: 0,
+      unexpectedNamedSpeakerCount: snapshot.namedSpeakerCount,
+      unexpectedProfileSpeakerCount: snapshot.profileSpeakerCount,
+    };
   for (const cell of cellsForTruth(rows, truth)) {
     const ms = cell.end - cell.start;
     if (cell.rows.length > 0) result.transcriptCoveredMs += ms;
@@ -367,6 +383,19 @@ function scoreSnapshot(snapshot, truth) {
     const known = truth.known.has(cell.speaker);
     const bucket = known ? result.known : result.unseen;
     bucket[`${classifyIdentity(cell.rows, cell.speaker, known)}Ms`] += ms;
+    if (result.noLibrary) {
+      const named = cell.rows.some((row) => row.named);
+      const linked = cell.rows.some((row) => row.hasProfile);
+      if (named) result.noLibrary.falseNamedMs += ms;
+      if (linked) result.noLibrary.profileAssignedMs += ms;
+      const category =
+        cell.rows.length === 0
+          ? 'missingMs'
+          : named || linked
+            ? 'invalidIdentityMs'
+            : 'unnamedUnlinkedMs';
+      result.noLibrary[category] += ms;
+    }
     if (known && cell.rows.length > 0) {
       const profiles = cell.rows.filter((row) => row.hasProfile);
       const profileBucket =
@@ -411,6 +440,10 @@ function scoreSnapshot(snapshot, truth) {
       hasMappedCluster: [...mapping.values()].includes(speaker),
     };
   });
+  if (libraryMode === 'none') {
+    result.known = undefined;
+    result.unseen = undefined;
+  }
   return result;
 }
 
@@ -503,6 +536,8 @@ export function scoreSpeakerReliability({
   truth: suppliedTruth,
   truthBytes,
 }) {
+  const libraryMode = capture.library_mode === undefined ? 'heldout' : capture.library_mode;
+  requireValue(['heldout', 'none'].includes(libraryMode), 'unsupported library mode');
   const provenance = validateProvenance(
     capture,
     manifest,
@@ -519,6 +554,7 @@ export function scoreSpeakerReliability({
     'adverse capture requires explicit adverse truth'
   );
   const truth = fixtureTruth(manifest, suppliedTruth);
+  if (libraryMode === 'none') truth.known.clear();
   requireValue(
     [...truth.known].every(
       (alias) =>
@@ -538,9 +574,10 @@ export function scoreSpeakerReliability({
   const perTurn = truth.turns.map((turn) =>
     liveTurn(turn, normalized, truth.known.has(turn.speaker))
   );
-  const terminal = scoreSnapshot(normalized.snapshots.at(-1), truth);
-  return {
+  const terminal = scoreSnapshot(normalized.snapshots.at(-1), truth, libraryMode);
+  const result = {
     schemaVersion: 1,
+    libraryMode,
     provenance,
     captureValidity: captureValidity(capture, terminal),
     publicProjection: capture.public_projection ?? 'unlimited_buffer_roster',
@@ -596,6 +633,29 @@ export function scoreSpeakerReliability({
       }),
     },
   };
+  if (libraryMode === 'none') {
+    result.limitations[3] =
+      'With no library, unnamed/unlinked row delay measures absence of an unexpected identity, not correct anonymous speaker separation; evaluate anonymous mapping and coverage separately.';
+    result.live = {
+      snapshotCount: result.live.snapshotCount,
+      maxSnapshotGapMs: result.live.maxSnapshotGapMs,
+      unnamedUnlinkedTurnsUnresolved: result.live.unseenTurnsUnresolved,
+      perTurn: perTurn.map((turn) => ({
+        turn: turn.turn,
+        speaker: turn.speaker,
+        firstUnnamedUnlinkedRowDelayMs: turn.firstCorrectRejectionDelayMs,
+        settledUnnamedUnlinkedRowDelayMs: turn.settledCorrectDelayMs,
+        observedAfterOnset: turn.observedAfterOnset,
+        preOnsetRowEvidence: turn.preOnsetRowEvidence,
+        stateTransitions: turn.stateTransitions,
+        identityTransitions: turn.identityTransitions,
+        falseNamedVisibleMs: turn.wrongVisibleMs,
+        unnamedVisibleMs: turn.unnamedVisibleMs,
+        absentMs: turn.absentMs,
+      })),
+    };
+  }
+  return result;
 }
 
 export function checkLimits(score, limits = {}) {
