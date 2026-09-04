@@ -6,6 +6,14 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 
 **Rule:** Update the ticket, GitHub issue, Project fields, and this board together whenever status changes.
 
+## Live speaker reliability across vendors — 2026-09-05
+
+| Ticket | Status | Priority | Outcome |
+| --- | --- | --- | --- |
+| LUM-0287 | In Progress | P0 | Reproduce and repair speaker swaps, turn-boundary leakage, unknown library voices, and delayed live corrections across all three vendors. |
+
+Tracked in #419. Baseline and held-out evaluation are being audited before implementation. Owner authorized real API testing and merge with recorded local parity while hosted CI is billing-blocked.
+
 ## Transcript recovery review repair — 2026-09-09
 
 LUM-0269 / #344 remains In Progress. PR #345 now has repairs for account-bound
