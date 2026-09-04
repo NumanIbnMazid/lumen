@@ -19,6 +19,9 @@
 //! was requested explicitly and a green summary that measured nothing is worse
 //! than a red one.
 
+#[path = "live_vendor_reliability.rs"]
+mod live_vendor_reliability;
+
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
