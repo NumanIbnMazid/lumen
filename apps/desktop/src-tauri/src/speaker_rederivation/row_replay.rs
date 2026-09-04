@@ -30,7 +30,7 @@
 use super::{RederiveError, ReplayRequest, ReplayedRow, SpeakerReplaySource};
 use crate::speaker_engine::row_attribution::{
     admit_attribution, attribute_rows_with_library_evidence, AttributionRow, LibraryEvidence, Opts,
-    RowVerdict, ATTRIBUTION_LIMIT, SAMPLE_RATE,
+    Reason, RowVerdict, ATTRIBUTION_LIMIT, SAMPLE_RATE,
 };
 use crate::speaker_engine::{embedder, segmentation};
 
@@ -156,6 +156,26 @@ pub(crate) fn project_verdicts(
     rows: &[AttributionRow],
     verdicts: &[RowVerdict],
 ) -> Vec<ReplayedRow> {
+    let stored: std::collections::HashMap<_, _> = request
+        .finals
+        .iter()
+        .map(|row| (row.id.as_str(), row))
+        .collect();
+    let withheld: Vec<_> = rows
+        .iter()
+        .zip(verdicts)
+        .map(|(row, verdict)| {
+            stored.get(row.id.as_str()).is_some_and(|source| {
+                source.speaker_id.is_none()
+                    && source.speaker_update_reason.as_deref() == Some("acoustic_source_uncertain")
+                    && matches!(
+                        verdict.reason,
+                        Reason::Enclosed | Reason::Ambiguous | Reason::NoVoicedAudio
+                    )
+            })
+        })
+        .collect();
+
     // A refusal references the same replay identity as the admitted cluster,
     // even when neither has a library name. Manual labels are not recognitions.
     let cluster_ids: std::collections::HashMap<usize, String> = verdicts
@@ -194,10 +214,14 @@ pub(crate) fn project_verdicts(
         // A named cluster and an anonymous one both need a stable key, and
         // they must not collide: two rows belong to one turn when they
         // resolve to the same speaker, named or not.
-        let key = verdicts[i]
-            .speaker
-            .clone()
-            .or_else(|| verdicts[i].cluster.map(|c| format!("row-cluster-{c}")));
+        let key = (!withheld[i])
+            .then(|| {
+                verdicts[i]
+                    .speaker
+                    .clone()
+                    .or_else(|| verdicts[i].cluster.map(|c| format!("row-cluster-{c}")))
+            })
+            .flatten();
         // A row the engine formed no opinion about neither continues a turn
         // nor starts one the next row may join. Grouping on an absent owner
         // would be inventing one.
@@ -214,13 +238,18 @@ pub(crate) fn project_verdicts(
             *tally.entry(verdict.reason.as_str()).or_default() += 1;
         }
         log::info!(
-            "[rederive] row-anchored pass: {} row(s) {tally:?}",
-            verdicts.len()
+            "[rederive] row-anchored pass: {} row(s) {tally:?}; {} source-uncertain row(s) withheld",
+            verdicts.len(),
+            withheld.iter().filter(|value| **value).count()
         );
     }
 
+    // Even a key-only rewrite replaces the stored reason. Omitting this row
+    // preserves its uncertainty across repeated passes; its None key above
+    // still breaks the surrounding turn. Fresh row evidence remains writable.
     rows.iter()
         .enumerate()
+        .filter(|(i, _)| !withheld[*i])
         .map(|(i, row)| {
             let verdict = &verdicts[i];
             // A cluster with no library match still gets a stable
@@ -568,3 +597,7 @@ mod end_to_end {
         assert!(replayed[1..].iter().any(|r| r.recognised_name.is_some()));
     }
 }
+
+#[cfg(test)]
+#[path = "row_replay/source_uncertainty_tests.rs"]
+mod source_uncertainty_tests;
