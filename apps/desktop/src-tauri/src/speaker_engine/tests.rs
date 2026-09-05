@@ -1672,6 +1672,43 @@ fn controlled_library_candidates_keep_canonical_duplicate_lookup() {
     );
 }
 
+#[test]
+fn stale_library_refresh_preserves_session_corrections_after_persist_drain() {
+    for previously_loaded in [false, true] {
+        let e = engine();
+        let mut query = vec![0.0; 32];
+        query[0] = 1.0;
+        let cluster = e.resolve_label("S1").unwrap().cluster_id;
+        e.observe_turn_embedding("S1", &query).unwrap();
+        e.observe_turn_embedding("S1", &query).unwrap();
+        e.load_profile_embeddings(vec![("profile".into(), query.clone())]);
+        if previously_loaded {
+            e.load_profile_negatives(vec![("profile".into(), query.clone())]);
+        }
+        assert!(e.record_correction_negative(&cluster, "profile"));
+        let _ = e.drain_pending_negative_examples();
+        e.load_profile_negatives(
+            (1..=MAX_NEGATIVES_PER_PROFILE)
+                .map(|index| {
+                    let mut other = vec![0.0; 32];
+                    other[index] = 1.0;
+                    ("profile".into(), other)
+                })
+                .collect(),
+        );
+        assert_eq!(
+            e.seeded_acoustic_library_match(&cluster),
+            LibraryMatchVerdict::Unknown,
+            "a stale refresh must preserve an explicit session correction"
+        );
+        assert_eq!(
+            e.negative_count_for_test("profile"),
+            MAX_NEGATIVES_PER_PROFILE
+        );
+        assert!(e.drain_pending_negative_examples().is_empty());
+    }
+}
+
 /// LUM-0245. The duplicate exemption lets one voice enrolled twice be named at
 /// all — but leaves which of the two names gets printed to whichever vector
 /// scored a hair higher, and between profiles 0.97 alike that is noise. One

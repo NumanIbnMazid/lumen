@@ -1199,6 +1199,38 @@ fn a_rederivation_is_handed_the_enrolled_voice_library() {
     assert_eq!(names[0].1, "Ada");
 }
 
+#[test]
+fn failed_negative_read_does_not_publish_positive_saved_authority() {
+    let db = DbHandle::open_in_memory().unwrap();
+    let mid = "m-rederive-negative-failure";
+    let ids = seed_meeting(&db, mid, &["S1"]);
+    seed_rows(
+        &db,
+        mid,
+        &[segment("r1", 0, 1_000, Some(&ids[0]), None, None)],
+    );
+    let _audio = with_audio(&db, mid);
+    let profile = db.upsert_voice_profile_by_name("Synthetic A").unwrap();
+    db.save_voice_profile_acoustic_embedding(
+        &profile,
+        &[1.0, 0.0, 0.0, 0.0],
+        crate::speaker_engine::embedder::EMBEDDING_MODEL_TAG,
+        2,
+    )
+    .unwrap();
+    db.with_test_conn(|conn| {
+        conn.execute_batch("DROP TABLE voice_profile_negative_embedding")
+            .unwrap();
+    });
+    let replay = CapturingReplay::new();
+    // The reviewed saved path fails closed: an incomplete snapshot is refused
+    // before replay, so no positive-only authority can reach it.
+    let error = run_rederivation(&db, mid, &replay).unwrap_err();
+    assert_eq!(error.code, "voice_library_unavailable");
+    assert!(replay.seen_embeddings.lock().unwrap().is_empty());
+    assert!(replay.seen_names.lock().unwrap().is_empty());
+}
+
 /// A library stored under a DIFFERENT embedding model is not comparable to
 /// today's centroids, and handing it over would invite exactly the silent
 /// cross-model comparison `EMBEDDING_MODEL_TAG` exists to prevent.

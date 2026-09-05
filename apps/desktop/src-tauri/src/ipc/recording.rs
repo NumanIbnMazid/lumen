@@ -240,24 +240,14 @@ pub async fn start_recording(
     // are filtered out by the DB query), so a model swap can't poison matching.
     {
         use crate::speaker_engine::embedder::EMBEDDING_MODEL_TAG;
-        let profiles = db
-            .get_voice_profile_acoustic_embeddings(EMBEDDING_MODEL_TAG)
-            .unwrap_or_default();
-        if !profiles.is_empty() {
-            let count = profiles.len();
-            let names: Vec<(String, String)> = profiles
-                .iter()
-                .map(|(id, name, _)| (id.clone(), name.clone()))
-                .collect();
-            let embeddings: Vec<(String, Vec<f32>)> =
-                profiles.into_iter().map(|(id, _, emb)| (id, emb)).collect();
-            let negatives = db
-                .list_voice_profile_negative_embeddings(EMBEDDING_MODEL_TAG)
-                .unwrap_or_default();
-            handle.seed_active_voice_library(embeddings, names, negatives);
-            log::info!(
-                "[lumen] seeded {count} enrolled voice(s) into the acoustic engine (vendor-agnostic recognition)"
-            );
+        match db.get_voice_library_snapshot(EMBEDDING_MODEL_TAG) {
+            Ok(library) => {
+                let count = library.profiles.len();
+                if handle.seed_active_voice_library(library) && count > 0 {
+                    log::info!("[lumen] seeded {count} complete acoustic voice-library profile(s)");
+                }
+            }
+            Err(error) => log::warn!("[lumen] loading complete voice library failed: {error}"),
         }
     }
 

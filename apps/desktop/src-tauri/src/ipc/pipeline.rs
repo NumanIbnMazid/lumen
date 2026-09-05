@@ -626,15 +626,16 @@ fn enroll_speaker_voice_prints(
                     // across sessions, and the canonical library vector is what
                     // every other session would match against.
                     let tag = crate::speaker_engine::embedder::EMBEDDING_MODEL_TAG;
-                    if let Ok(rows) = db.get_voice_profile_acoustic_embeddings(tag) {
-                        if let Some((id, name, merged)) =
-                            rows.into_iter().find(|(id, _, _)| id == profile_id)
-                        {
-                            buf.load_profile_embeddings(vec![(id.clone(), merged)]);
-                            buf.load_profile_names(vec![(id, name)]);
-                            log::info!(
-                                "[lumen] enrolled voice is now live in this session's engine"
-                            );
+                    match db.get_voice_library_snapshot(tag) {
+                        Ok(library) => {
+                            if buf.load_voice_library(library) {
+                                log::info!(
+                                    "[lumen] enrolled voice library refreshed in this session"
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            log::warn!("[lumen] refreshing complete voice library failed: {error}")
                         }
                     }
                 }

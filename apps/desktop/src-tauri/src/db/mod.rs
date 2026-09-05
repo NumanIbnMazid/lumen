@@ -24,6 +24,7 @@ mod summary_custom_template;
 pub(crate) mod transcript_document;
 mod vocabulary_store;
 mod voice_library;
+pub(crate) use voice_library::VoiceLibrarySnapshot;
 
 pub use summary_custom_template::SummaryTemplatePrefs;
 pub use transcript_document::{
@@ -9697,35 +9698,16 @@ impl DbHandle {
         }))
     }
 
-    /// Every live profile's canonical embedding for the given model tag:
-    /// `(profile_id, name, embedding)`. Seeds the speaker engine at session
-    /// start; embeddings from other model tags are excluded by design.
+    /// Positive-only reader for controlled fixture assertions. Runtime consumers
+    /// use the complete snapshot so negative-read failures cannot be ignored.
+    #[cfg(test)]
     pub fn get_voice_profile_acoustic_embeddings(
         &self,
         model_tag: &str,
     ) -> Result<Vec<(String, String, Vec<f32>)>, DbError> {
         let scope = voice_library_stamp_user_id();
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, name, acoustic_embedding FROM voice_profile \
-             WHERE deleted_at IS NULL AND acoustic_embedding IS NOT NULL \
-               AND acoustic_embedding_model = ?1 \
-               AND (?2 IS NULL OR user_id IS NULL OR user_id = ?2)",
-        )?;
-        let rows = stmt
-            .query_map(params![model_tag, scope], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Vec<u8>>(2)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows
-            .into_iter()
-            .map(|(id, name, blob)| (id, name, blob_to_embedding(&blob)))
-            .filter(|(_, _, emb)| !emb.is_empty())
-            .collect())
+        voice_library::read_profiles(&conn, model_tag, scope.as_deref())
     }
 
     /// Store a correction-time negative example: this embedding is NOT the
@@ -9754,40 +9736,6 @@ impl DbHandle {
             ],
         )?;
         Ok(())
-    }
-
-    /// All live negative examples for the given model tag, newest first,
-    /// as `(profile_id, embedding)` — seeds the engine at session start.
-    pub fn list_voice_profile_negative_embeddings(
-        &self,
-        model_tag: &str,
-    ) -> Result<Vec<(String, Vec<f32>)>, DbError> {
-        let scope = voice_library_stamp_user_id();
-        let conn = self.conn.lock().unwrap();
-        // Take the NEWEST 256, but hand them back oldest-first so the seed loop's
-        // overflow drain (which drops from the front) discards the oldest — the
-        // same ordering the in-session append path uses. Returning DESC here made
-        // the seed keep the 16 OLDEST negatives and drop the user's most recent
-        // corrections.
-        let mut stmt = conn.prepare(
-            "SELECT voice_profile_id, embedding FROM ( \
-               SELECT voice_profile_id, embedding, created_at \
-               FROM voice_profile_negative_embedding \
-               WHERE deleted_at IS NULL AND embedding_model = ?1 \
-                 AND (?2 IS NULL OR user_id IS NULL OR user_id = ?2) \
-               ORDER BY created_at DESC LIMIT 256 \
-             ) ORDER BY created_at ASC",
-        )?;
-        let rows = stmt
-            .query_map(params![model_tag, scope], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows
-            .into_iter()
-            .map(|(pid, blob)| (pid, blob_to_embedding(&blob)))
-            .filter(|(_, emb)| !emb.is_empty())
-            .collect())
     }
 
     pub fn assign_speaker_to_segment(

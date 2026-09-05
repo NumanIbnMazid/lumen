@@ -8890,6 +8890,11 @@ impl LiveTranscriptBuffer {
         self.engine.embedding_for_cluster(speaker_id)
     }
 
+    /// Publish a complete persisted library under one engine revision.
+    pub(crate) fn load_voice_library(&self, library: crate::db::VoiceLibrarySnapshot) -> bool {
+        self.engine.load_voice_library(library)
+    }
+
     /// Seed persisted negative examples ("this voice is NOT profile X").
     pub fn load_profile_negative_examples(&self, negatives: Vec<(String, Vec<f32>)>) {
         self.engine.load_profile_negatives(negatives)

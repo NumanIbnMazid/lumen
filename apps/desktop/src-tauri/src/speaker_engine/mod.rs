@@ -30,6 +30,7 @@ pub mod embedding_worker;
 pub mod fbank;
 pub mod gates;
 mod library_match;
+mod library_seed;
 pub mod offline_enroll;
 pub mod reference_cohort;
 pub mod row_attribution;
@@ -410,6 +411,8 @@ struct EngineState {
     /// learning): embeddings the user asserted are NOT this profile's voice.
     /// Seeded from the DB at session start; grown by corrections.
     profile_negatives: HashMap<String, Vec<Vec<f32>>>,
+    /// Bounded session corrections survive stale refreshes and persistence drains.
+    session_profile_negatives: HashMap<String, Vec<Vec<f32>>>,
     /// Correction-time negatives awaiting persistence — drained by the
     /// caller (pipeline) which owns DB I/O.
     pending_negative_persist: Vec<(String, Vec<f32>)>,
@@ -897,6 +900,7 @@ impl SpeakerEngine {
                 profile_embeddings: HashMap::new(),
                 profile_names: HashMap::new(),
                 profile_negatives: HashMap::new(),
+                session_profile_negatives: HashMap::new(),
                 pending_negative_persist: Vec::new(),
                 acoustic_enrolled: HashSet::new(),
             }),
@@ -2989,23 +2993,7 @@ impl SpeakerEngine {
         let Some(mut st) = self.write_library() else {
             return;
         };
-        for (profile_id, mut emb) in embeddings {
-            // Profile vectors come from the database and from cross-device
-            // sync, so they are as untrusted as a turn embedding and get the
-            // same admission test (LUM-0199). An unusable one is dropped rather
-            // than stored inert: a profile that can never match is a person the
-            // user enrolled and will never be recognised as, and that is worth
-            // failing loudly in the logs.
-            if !is_usable_embedding(&emb) {
-                log::warn!(
-                    "[speaker-engine] profile '{profile_id}' has an unusable voice vector; \
-                     it cannot be matched until re-enrolled"
-                );
-                continue;
-            }
-            l2_normalize(&mut emb);
-            st.profile_embeddings.insert(profile_id, emb);
-        }
+        library_seed::seed_embeddings(&mut st, embeddings);
     }
 
     /// Number of enrolled voice-library profiles seeded into the engine — the
@@ -3020,14 +3008,7 @@ impl SpeakerEngine {
         let Some(mut st) = self.write_metadata() else {
             return;
         };
-        for (profile_id, name) in names {
-            let name = name.trim();
-            if profile_id.trim().is_empty() || name.is_empty() {
-                continue;
-            }
-            st.profile_names
-                .insert(profile_id.trim().to_string(), name.to_string());
-        }
+        library_seed::seed_names(&mut st, names);
     }
 
     /// A cluster is eligible for [`Self::apply_acoustic_recognition`] to
@@ -3299,22 +3280,7 @@ impl SpeakerEngine {
         let Some(mut st) = self.write_library() else {
             return;
         };
-        for (profile_id, mut emb) in negatives {
-            // The same admission test the positive profile vectors get. A
-            // negative is what blocks a wrong match from repeating, so an
-            // unusable one silently removes a correction the user already made
-            // (LUM-0199).
-            if !is_usable_embedding(&emb) {
-                log::warn!(
-                    "[speaker-engine] profile '{profile_id}' has an unusable negative example; \
-                     the correction it recorded cannot be enforced"
-                );
-                continue;
-            }
-            l2_normalize(&mut emb);
-            let bucket = st.profile_negatives.entry(profile_id).or_default();
-            push_negative_dedup(bucket, emb);
-        }
+        library_seed::seed_negatives(&mut st, negatives);
     }
 
     /// Record that `cluster_id`'s voice is NOT `wrong_profile_id` (the user
@@ -3341,6 +3307,11 @@ impl SpeakerEngine {
         };
         let mut normalized = centroid.clone();
         l2_normalize(&mut normalized);
+        let session_bucket = st
+            .session_profile_negatives
+            .entry(wrong_profile_id.to_string())
+            .or_default();
+        push_negative_dedup(session_bucket, normalized.clone());
         let bucket = st
             .profile_negatives
             .entry(wrong_profile_id.to_string())
