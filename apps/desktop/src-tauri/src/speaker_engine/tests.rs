@@ -1640,6 +1640,38 @@ fn d_spk_2_library_match_confidence_gate() {
     }
 }
 
+#[test]
+fn controlled_library_candidates_keep_canonical_duplicate_lookup() {
+    let e = engine();
+    let cluster = e.resolve_label("S1").unwrap().cluster_id;
+    let _ = e.observe_turn_embedding("S1", &voice_a());
+    let _ = e.observe_turn_embedding("S1", &voice_a());
+    e.load_profile_embeddings(vec![
+        ("candidate-a".into(), voice_a()),
+        ("candidate-b".into(), voice_a()),
+        ("excluded".into(), voice_a()),
+    ]);
+    assert!(e.register_manual_cluster("established", "M1", None, Some("candidate-b")));
+    let candidates = vec![
+        ("candidate-a".into(), rival_one()),
+        ("candidate-b".into(), rival_two()),
+    ];
+    match e.acoustic_library_match(&cluster, &candidates) {
+        LibraryMatchVerdict::Match {
+            profile_id, cosine, ..
+        } => {
+            assert_eq!(profile_id, "candidate-b");
+            assert!((cosine - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.00001);
+        }
+        other => panic!("canonical duplicate identity must remain established: {other:?}"),
+    }
+    e.load_profile_embeddings(vec![("candidate-b".into(), voice_b())]);
+    assert_eq!(
+        e.acoustic_library_match(&cluster, &candidates),
+        LibraryMatchVerdict::Unknown
+    );
+}
+
 /// LUM-0245. The duplicate exemption lets one voice enrolled twice be named at
 /// all — but leaves which of the two names gets printed to whichever vector
 /// scored a hair higher, and between profiles 0.97 alike that is noise. One
@@ -1731,9 +1763,10 @@ fn voice_library_unknown_decisions_have_no_routine_log_path() {
         })
         .map(|(body, _)| body)
         .expect("shared voice-library decision function source");
+    let implementation = include_str!("library_match.rs");
     for output_macro in ["log::", "println!", "eprintln!", "dbg!"] {
         assert!(
-            !decision_path.contains(output_macro),
+            !decision_path.contains(output_macro) && !implementation.contains(output_macro),
             "routine matcher decision path must remain silent; found {output_macro}"
         );
     }
