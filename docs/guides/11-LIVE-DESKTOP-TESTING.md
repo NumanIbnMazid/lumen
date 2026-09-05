@@ -852,7 +852,10 @@ the same signal twice and contaminate both the mic and system paths.
    losing, duplicating, or reordering words. Late acoustic evidence can split a
    mixed-speaker row at a word boundary: compare the complete text before and
    after, check that each part has the correct owner, and confirm stale updates
-   do not restore the original mixed row. Scroll up; verify a “return to live” affordance
+   do not restore the original mixed row. If the engine withdraws an unsupported
+   name, that source text must appear without a speaker name even when adjacent
+   text shares its backend turn. A later source-supported correction names only
+   the affected text; continuing partials must not rename or duplicate it. Scroll up; verify a “return to live” affordance
    appears if applicable, and live updates do not steal the reader's position.
    Collapse **Captions** and confirm the window shrinks to the compact HUD, then
    stop and start a new recording: the rebound shell must come back **expanded**,

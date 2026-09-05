@@ -1,4 +1,5 @@
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
+import { sourceAttributionKind } from './sourceAttribution.js';
 import { type Sentence, groupIntoSentencesWithSpans } from './transcript.js';
 import { backendTurnKey } from './transcriptTurns.js';
 
@@ -58,6 +59,15 @@ export function regroupIncrementally(
   }
   if (keep > 0) keep--;
 
+  // Source-specific display fragments can share backend membership. Rebuild
+  // that membership from its beginning so fragment IDs match a full reload.
+  while (keep > 0) {
+    const start = cache.firstSegmentIndex[keep] ?? common;
+    const key = backendTurnKey(next[start]);
+    if (key === null || backendTurnKey(cache.sentences[keep - 1]) !== key) break;
+    keep--;
+  }
+
   const resumeAt = keep > 0 ? (cache.firstSegmentIndex[keep] ?? 0) : 0;
   // Carry the breaks that are already on screen into the rebuild, translated
   // into the slice's coordinates. This is what makes a row survive attribution
@@ -96,6 +106,7 @@ export function regroupIncrementally(
   let speakerBefore: string | null = null;
   if (next.every((segment) => backendTurnKey(segment) === null)) {
     for (let index = resumeAt - 1; index >= 0; index--) {
+      if (sourceAttributionKind(next[index]) !== null) break;
       const named = next[index]?.speaker_id ?? next[index]?.speakerId ?? null;
       if (named !== null) {
         speakerBefore = named;

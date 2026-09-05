@@ -47,12 +47,14 @@ export interface MeasuredTranscriptParagraphProjection {
 }
 
 /**
- * Current data uses `turnKey`; legacy rows retain their stable sentence id.
- * Callers must supply already-grouped transcript rows with unique membership
- * keys. Raw-segment validation/coalescing belongs to the turn grouper.
+ * Source-specific fragments use their distinct view key. Ordinary current
+ * turns and legacy rows retain their existing identity. Raw-segment grouping
+ * belongs to the turn grouper.
  */
-export function transcriptParagraphLineKey(sentence: Pick<Sentence, 'id' | 'turnKey'>): string {
-  return sentence.turnKey ?? sentence.id;
+export function transcriptParagraphLineKey(
+  sentence: Pick<Sentence, 'id' | 'turnKey' | 'displayKey'>
+): string {
+  return sentence.displayKey ?? sentence.turnKey ?? sentence.id;
 }
 
 /**

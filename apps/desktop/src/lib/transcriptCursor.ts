@@ -25,6 +25,7 @@
  */
 
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
+import { sourceSpeakerId } from './sourceAttribution.js';
 import { backendTurnKey } from './transcriptTurns.js';
 
 /**
@@ -75,7 +76,8 @@ export function normalizeSegment(segment: TranscriptSegment): TranscriptSegment 
     meeting_id: meetingId,
     start_ms: startMs,
     end_ms: endMs,
-    speaker_id: segment.speaker_id ?? segment.speakerId ?? null,
+    speaker_id: sourceSpeakerId(segment),
+    ...(segment.speakerId !== undefined ? { speakerId: sourceSpeakerId(segment) } : {}),
     speaker_updated_at: segment.speaker_updated_at ?? segment.speakerUpdatedAt ?? null,
     speaker_update_reason: segment.speaker_update_reason ?? segment.speakerUpdateReason ?? null,
     created_at: segment.created_at ?? segment.createdAt ?? 0,
