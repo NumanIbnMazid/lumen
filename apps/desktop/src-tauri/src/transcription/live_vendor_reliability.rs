@@ -15,6 +15,8 @@ const MAX_ROWS: usize = 1_000;
 const MAX_CAPTURED_ROWS: usize = 300_000;
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
 
+#[path = "synthetic_lexical_capture.rs"]
+mod lexical;
 #[path = "saved_vendor_reliability.rs"]
 mod saved;
 
@@ -477,7 +479,15 @@ impl SnapshotExporter {
         buffer: &LiveTranscriptBuffer,
         started: Instant,
     ) -> Result<Snapshot, &'static str> {
-        let source_rows = buffer.snapshot_segments();
+        self.snapshot_rows(buffer, started, buffer.snapshot_segments())
+    }
+
+    fn snapshot_rows(
+        &mut self,
+        buffer: &LiveTranscriptBuffer,
+        started: Instant,
+        source_rows: Vec<crate::db::TranscriptSegmentRow>,
+    ) -> Result<Snapshot, &'static str> {
         let source_speakers = buffer.snapshot_speakers();
         if source_rows.len() > MAX_ROWS
             || source_speakers.len() > 256
@@ -614,6 +624,7 @@ fn run_capture(vendor: VendorStart, label: &str, key_name: &str) {
     );
     let variant = std::env::var("LUMEN_RELIABILITY_VARIANT").expect("set clean or adverse variant");
     let fixture = load_fixture(&directory, &variant).expect("verified disjoint synthetic fixture");
+    let export_lexical = lexical::enabled().expect("valid lexical export opt-in");
     let library_value = match std::env::var("LUMEN_RELIABILITY_LIBRARY") {
         Ok(value) => Some(value),
         Err(std::env::VarError::NotPresent) => None,
@@ -633,6 +644,10 @@ fn run_capture(vendor: VendorStart, label: &str, key_name: &str) {
     let output = PathBuf::from(
         std::env::var("LUMEN_RELIABILITY_OUTPUT_DIR").expect("set capture output directory"),
     );
+    if export_lexical {
+        lexical::confine_output(&output)
+            .expect("lexical capture requires an existing cache directory");
+    }
     std::fs::create_dir_all(&output).expect("create capture directory");
     let destination = output.join(format!(
         "{label}-{variant}{}.json",
@@ -717,9 +732,9 @@ fn run_capture(vendor: VendorStart, label: &str, key_name: &str) {
     let stream_elapsed = started.elapsed();
     let settled = settle_acoustic(&buffer);
     let (mut exporter, snapshots) = sampler.finish();
-    let final_snapshot = exporter
-        .snapshot(&buffer, started)
-        .expect("final synthetic snapshot");
+    let final_snapshot =
+        lexical::final_snapshot(&mut exporter, &buffer, started, label, export_lexical)
+            .expect("final synthetic snapshot");
     let outcome = observe(&buffer, stream_elapsed, settled);
     let input_ms = fixture.pcm.len() as i64 * 1_000 / RATE as i64;
     let result = serde_json::json!({
@@ -771,7 +786,12 @@ fn run_capture(vendor: VendorStart, label: &str, key_name: &str) {
         "final_snapshot": final_snapshot,
         "limitations": ["Synthetic voices, not natural conversation.", "Direct paid route does not prove managed account routing or desktop UI.", "Rows and speakers are successive buffer reads, not an atomic UI frame.", "Wire delivery clock is unavailable on vendors that do not report it."]
     });
-    serde_json::to_writer(&mut file, &result).expect("write synthetic capture");
+    if export_lexical {
+        let bytes = lexical::encode_capture(&result).expect("bounded lexical capture");
+        file.write_all(&bytes).expect("write lexical capture");
+    } else {
+        serde_json::to_writer(&mut file, &result).expect("write synthetic capture");
+    }
     file.write_all(b"\n").expect("finish capture");
     file.sync_all().expect("persist capture before assertions");
     assert_acoustic_engine_was_alive(label, &outcome);

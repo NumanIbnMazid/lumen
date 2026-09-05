@@ -408,3 +408,33 @@ checks source bytes, capture health, enrollment, and unchanged ordered row
 identities and timing. It reports saved acoustic decisions only. It provides no
 live latency, dwell, persistence, or native UI evidence; live-only limits fail
 as unmeasured. A passing inference test is not an accuracy pass.
+
+### Retained word evidence for saved partition tests
+
+Set `LUMEN_RELIABILITY_EXPORT_LEXICAL=1` for a new synthetic paid capture to
+include `lexical_schema_version`, `lexical_rows`, and `lexical_score_kind` in
+the final snapshot. Prepare its fresh output directory inside the evaluation
+cache first; the opt-in refuses missing directories, paths outside that cache,
+and malformed flag values before vendor work. Existing capture files are never
+overwritten. Default and periodic scalar snapshots still omit transcript text.
+
+The final scalar rows and word evidence come from one atomic buffer snapshot.
+Each lexical row uses the corresponding scalar row ordinal and includes exact
+retained text, timing and optional score, including an empty unit list when
+evidence is absent. Scores retain their provider meaning: Speechmatics
+alternative confidence, Soniox token confidence, or ElevenLabs word log
+probability. They are not a common probability scale.
+
+This is retained production evidence: the buffer may already have filtered
+invalid units or reached its 512-unit cap. Capturing 512 units does not prove
+complete alignment. Consumers must verify lossless alignment before proposing
+any split; the exporter never invents or repairs word timings. New captures
+must be used for this verification, since prior scalar files contain no word
+evidence. Text is confined to local registered-fixture evaluation artifacts and
+must not be published.
+
+The export caps each source row at 64 KiB of text and 512 units, the combined
+row and unit text at 8 MiB, and the complete escaped JSON file at 64 MiB.
+Invalid scores or exceeded limits fail the capture without publishing a
+truncated success result. These artifacts establish neither saved persistence
+nor native desktop behavior.
